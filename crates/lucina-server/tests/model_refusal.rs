@@ -13,8 +13,9 @@ use serde_json::{json, Value};
 /// What the provider wrote on 2026-11-26. None of these words belong in the owner's reply.
 const BODY: &str = r#"{"error":{"message":"Insufficient Balance (request_id: 8a1b2c)","type":"insufficient_balance_error"}}"#;
 
-const EN: &str = "How are you doing right now?";
-const DA: &str = "Hvad laver du lige nu?";
+/// A plain chat message each way: no tier-0 rule takes it, so the turn always reaches the model.
+const EN: &str = "How are you feeling?";
+const DA: &str = "Hvad laver du?";
 
 const NO_LEAK: &[&str] = &[
     "Insufficient",
