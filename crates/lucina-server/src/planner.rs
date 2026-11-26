@@ -184,7 +184,7 @@ pub fn model_refusal_text(err: &LlmError, lang: &str) -> Option<&'static str> {
             "My model is over its limit right now. Try again in a little while.",
             "Min model har nået sin grænse lige nu. Prøv igen om lidt.",
         ),
-        LlmError::Status { status, .. } if (500..600).contains(status) => (
+        LlmError::Status { status, .. } if (500u16..=599).contains(status) => (
             "I can't reach my model right now. Try again in a little while.",
             "Jeg kan ikke nå min model lige nu. Prøv igen om lidt.",
         ),
