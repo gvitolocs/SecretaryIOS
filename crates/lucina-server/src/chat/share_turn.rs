@@ -117,7 +117,12 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
             "share_error",
         ),
         Err(e) => Finish::reply(
-            format!("I couldn't finish processing this share: {e}"),
+            match crate::planner::model_refusal_text(&e, &crate::planner::turn_lang()) {
+                // The model refusing is said by its class alone: the provider's own words never go
+                // to the owner.
+                Some(text) => text.to_owned(),
+                None => format!("I couldn't finish processing this share: {e}"),
+            },
             "share_error",
         ),
     }

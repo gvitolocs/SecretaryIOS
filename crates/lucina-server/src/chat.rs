@@ -106,6 +106,10 @@ pub fn juno_fact(st: &crate::AppState, session: &str, mcp: bool) -> String {
 
 pub const SECRETARY_EXTRA_SYSTEM: &str = "This conversation comes from the Secretary app on Giuseppe's iPhone. Reply in English, or in Danish when the message is in Danish; never in Italian. Keep it short: usually 1-3 sentences. Plain text only: no markdown tables or headings.";
 
+/// What she says when a model call gave her nothing to answer with, and the failure is not the provider
+/// refusing ([`crate::planner::model_refusal_or`] takes that case first).
+const NO_TEXT_REPLY: &str = "I could not generate a reply.";
+
 /// Validate the body, classify the turn's memory surface (once), dedupe
 /// `clientMessageId` retries, run the turn. `bearer`: the request passed the
 /// Secretary bearer check.
@@ -2564,8 +2568,11 @@ async fn json_turn_planner(
         Err(e) => {
             tracing::error!(surface = "secretary", error = %e, "response planning failed");
             // Planning failed twice (JSON mode, then one repair retry): say so briefly instead of a
-            // tool-less guess that may answer the wrong thing.
-            json!({"action": "reply", "text": crate::planner::plan_failed_text()})
+            // tool-less guess that may answer the wrong thing. A model that refused (no credit, a
+            // refused sign-in, its limit, unreachable, no key) is named by its class: asking the owner
+            // to send the message again would be a lie, the provider is the one that cannot answer.
+            let text = crate::planner::model_refusal_or(&e, crate::planner::plan_failed_text());
+            json!({"action": "reply", "text": text})
         }
     };
     let action = plan["action"]
@@ -2611,7 +2618,7 @@ async fn json_turn_planner(
                     instruction,
                     memo,
                 } => {
-                    let text = st
+                    let text = match st
                         .planner
                         .generate_skill_reply(
                             &t.input(memory, t.platform_label()),
@@ -2620,7 +2627,11 @@ async fn json_turn_planner(
                             &instruction,
                         )
                         .await
-                        .unwrap_or_default();
+                    {
+                        Ok(text) => text,
+                        // A model that refused is named by its class, whatever the action was.
+                        Err(e) => crate::planner::model_refusal_or(&e, NO_TEXT_REPLY).to_owned(),
+                    };
                     let text = if text.trim().is_empty() {
                         "I could not generate a reply.".to_owned()
                     } else {
@@ -2829,7 +2840,8 @@ async fn json_turn_planner(
             .filter(|s| !s.is_empty())
         {
             Some(text) => text.to_owned(),
-            None => st
+            // The writer call: with the model refusing, its class is what the owner hears.
+            None => match st
                 .planner
                 .generate_reply(
                     &t.input(memory, t.platform_label()),
@@ -2838,7 +2850,10 @@ async fn json_turn_planner(
                     "reply",
                 )
                 .await
-                .unwrap_or_default(),
+            {
+                Ok(text) => text,
+                Err(e) => crate::planner::model_refusal_or(&e, NO_TEXT_REPLY).to_owned(),
+            },
         };
         let text = if text.trim().is_empty() {
             "I could not generate a reply.".to_owned()
@@ -3743,8 +3758,15 @@ async fn tools_turn(
             }
         }
     }
-    let fallback = || {
-        format!("{persona}: I misread that turn and could not recover it. Please send the message once more.")
+    /// What the owner hears when one of this turn's model calls failed: the provider's class in one
+    /// plain sentence, today's admission for any other failure.
+    let fallback = |e: &lucina_llm::LlmError| -> String {
+        match crate::planner::model_refusal_text(e, &crate::planner::turn_lang()) {
+            Some(text) => text.to_owned(),
+            None => {
+                format!("{persona}: I misread that turn and could not recover it. Please send the message once more.")
+            }
+        }
     };
     // Her own computer ("explore Outlook in your sandbox"): before every other route, like the JSON turn.
     let computer = if secrets.is_none() {
@@ -3793,7 +3815,7 @@ async fn tools_turn(
     } else if let Some(o) = calendar {
         calendar_finish(o)
     } else if let Some(result) = settled {
-        let reply = st.planner.generate_skill_reply(&t, "pending action", &result, "Tell the owner what happened in one or two sentences, in English (Danish when he writes Danish; never Italian).").await.unwrap_or_else(|_| fallback());
+        let reply = st.planner.generate_skill_reply(&t, "pending action", &result, "Tell the owner what happened in one or two sentences, in English (Danish when he writes Danish; never Italian).").await.unwrap_or_else(|e| fallback(&e));
         effects_to_finish(&ctx.effects(), reply)
     } else {
         let extra = format!(
@@ -3848,7 +3870,7 @@ async fn tools_turn(
                         "reply",
                     )
                     .await
-                    .unwrap_or_else(|_| fallback());
+                    .unwrap_or_else(|e| fallback(&e));
                 effects_to_finish(&ctx.effects(), reply)
             }
         }
