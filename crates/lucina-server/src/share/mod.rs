@@ -164,6 +164,8 @@ pub struct ShareRuntime {
     vision: Mutex<Option<vision::Server>>,
     /// One start of the vision server at a time; `vision` itself is only held for a moment.
     vision_start: Mutex<()>,
+    /// Vision requests in flight right now; a lease release waits for these to reach zero.
+    vision_use: vision::UseCount,
     /// What Lucina read from every share (opened on first use).
     pub memory: Arc<memory::Memory>,
 }
@@ -177,6 +179,7 @@ impl ShareRuntime {
             recovered: AtomicBool::new(false),
             vision: Mutex::new(None),
             vision_start: Mutex::new(()),
+            vision_use: vision::UseCount::default(),
             memory: Arc::new(memory::Memory::new(cfg.dir.join("attachments.db"))),
         }
     }
@@ -1755,6 +1758,11 @@ async fn process(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Result<()>
             &job.share_id,
             &format!("{}\n{content}", job.note.trim()),
         );
+        // The reading above may have left the vision server on the GPU lease; hand it back before
+        // asking the text model, or the local model meets a gateway 503 (the follow-on turn of 18 Nov).
+        if let Err(e) = vision::release_for_text(st).await {
+            tracing::debug!(error = %e, "vision: the lease was not given back before the text model");
+        }
         let out = crate::chat::share_turn(
             st.clone(),
             message,

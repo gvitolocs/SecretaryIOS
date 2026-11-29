@@ -294,20 +294,30 @@ async fn close_reading(
     st: &AppState,
     jpg: &Path,
     timing: &ShareTiming,
-) -> (Option<String>, Outcome) {
+) -> (Option<String>, Outcome, Option<String>) {
     let Some(path) = jpg.to_str() else {
-        return (None, Outcome::Error);
+        return (None, Outcome::Error, None);
     };
+    // The second look reads with the server that just answered; it never starts one of its own. Gone
+    // already (an idle stop, a lease given back for the text model) is worth a word to the owner, not
+    // only a log line: without it the share silently loses its careful read of the small print.
+    if st.cfg.share.vision_url.is_none() && super::vision::running(st).await.is_none() {
+        return (
+            None,
+            Outcome::Error,
+            Some("the close reading did not run: the vision server was gone".into()),
+        );
+    }
     let Ok(tsv) = command("tesseract", &[path, "stdout", "-l", "eng", "tsv"]).await else {
-        return (None, Outcome::Error);
+        return (None, Outcome::Error, None);
     };
     let Some((x, y, w, h)) = text_box(&tsv) else {
-        return (None, Outcome::Skipped);
+        return (None, Outcome::Skipped, None);
     };
     let crop = jpg.with_extension("close.jpg");
     let geometry = format!("{w}x{h}+{x}+{y}");
     let Some(out) = crop.to_str() else {
-        return (None, Outcome::Error);
+        return (None, Outcome::Error, None);
     };
     let args = [
         path,
@@ -321,17 +331,55 @@ async fn close_reading(
         out,
     ];
     if command("convert", &args).await.is_err() {
-        return (None, Outcome::Error);
+        return (None, Outcome::Error, None);
     }
     let read = super::vision::read_text(st, &crop, timing).await;
     let _ = tokio::fs::remove_file(&crop).await;
     match read {
-        Ok(s) => (Some(s), Outcome::Ok),
+        Ok(s) => (Some(s), Outcome::Ok, None),
         Err(e) => {
             tracing::warn!(error = %e, "the close reading failed");
-            (None, Outcome::Error)
+            (None, Outcome::Error, None)
         }
     }
+}
+
+/// Hand the GPU lease back to the text model before asking it. The release logs its own single warning
+/// when it cannot confirm the server stopped; here that is never fatal, the read simply goes on.
+async fn lease_back(st: &AppState) {
+    let _ = super::vision::release_for_text(st).await;
+}
+
+/// The close reading (only when vision answered) folded into the extracted text. A close reading that
+/// could not run for want of a server is reported in `x.warnings`, not only in the log.
+async fn image_close(
+    st: &AppState,
+    x: &mut Extracted,
+    description: &str,
+    text: &str,
+    jpg: &Path,
+    timing: &ShareTiming,
+) {
+    let close = if description.is_empty() {
+        None
+    } else {
+        let close_phase = timing.begin("close_reading", false);
+        let (read, outcome, warning) = close_reading(st, jpg, timing).await;
+        close_phase.finish(
+            outcome,
+            Sizes::chars(read.as_ref().map_or(0, |s| s.chars().count())),
+        );
+        if let Some(w) = warning {
+            x.warnings.push(w);
+        }
+        read
+    };
+    x.text = match close {
+        Some(c) => {
+            format!("Vision: {description}\nClose reading of the text:\n{c}\nOCR text:\n{text}")
+        }
+        None => format!("Vision: {description}\nOCR text:\n{text}"),
+    };
 }
 
 /// This much OCR text (a screenshot, a page) is worth answering from at once when the GPU is taken.
@@ -438,23 +486,10 @@ async fn image(st: &AppState, path: &Path, timing: &ShareTiming) -> anyhow::Resu
         }
     };
     // Only when vision answered: the server is up, so this costs seconds.
-    let close = if description.is_empty() {
-        None
-    } else {
-        let close_phase = timing.begin("close_reading", false);
-        let (read, outcome) = close_reading(st, &jpg, timing).await;
-        close_phase.finish(
-            outcome,
-            Sizes::chars(read.as_ref().map_or(0, |s| s.chars().count())),
-        );
-        read
-    };
-    x.text = match close {
-        Some(c) => {
-            format!("Vision: {description}\nClose reading of the text:\n{c}\nOCR text:\n{text}")
-        }
-        None => format!("Vision: {description}\nOCR text:\n{text}"),
-    };
+    image_close(st, &mut x, &description, &text, &jpg, timing).await;
+    // The picture is fully read; the lease the vision server holds goes back before the text model is
+    // asked for the receipt or invoice fields (it is local, and 503s while the GPU is busy).
+    lease_back(st).await;
     let model = st.model.as_ref();
     match x.subtype.as_deref() {
         Some("receipt") => {
@@ -855,6 +890,9 @@ async fn video(
         x.text
             .push_str(&format!("\n## Frame {}\n{described}", i + 1));
     }
+    // The frames are the last thing the video asked the GPU for: give the lease back before whatever
+    // reads the text model next (the summary of all this text, the turn itself).
+    lease_back(st).await;
     phase.finish(
         if frames.is_empty() {
             Outcome::Skipped
@@ -1096,6 +1134,9 @@ pub(super) async fn read(
         // Summaries are for the owner: English or Danish, never Italian (the caption track above still
         // follows the video's language).
         let summary_lang = if lang == "it" { "en" } else { lang };
+        // The summary is a local text-model call: an image read above may still hold the GPU lease, so
+        // hand it back first (a remote provider leaves it be — the release only acts on a local model).
+        lease_back(st).await;
         // One line for the whole summary, whose model calls are inside it.
         let phase = timing.begin("summary", true);
         let summarized =
@@ -1320,5 +1361,42 @@ mod tests {
         assert!(x.text.contains("Hello PDF document"), "{}", x.text);
         assert_eq!(x.title.as_deref(), Some("Hello PDF document"));
         assert!(x.subtype.is_none() && x.structured.is_null());
+    }
+
+    #[tokio::test]
+    async fn a_close_reading_lost_with_the_server_reaches_the_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::AppState::build(crate::Config::for_data_dir(dir.path()), None).unwrap();
+        // No vision URL and no server in the slot: the careful read of the small print cannot run.
+        // The description came from a server that is now gone (an idle stop, a lease given back).
+        let mut x = Extracted::new("image");
+        let jpg = dir.path().join("x.vision.jpg");
+        image_close(
+            &st,
+            &mut x,
+            "a receipt photo",
+            "OCR",
+            &jpg,
+            ShareTiming::silent(),
+        )
+        .await;
+        assert!(
+            x.warnings.iter().any(|w| w.contains("close reading")),
+            "the lost close reading is a warning the owner sees, not only a log line: {:?}",
+            x.warnings
+        );
+        assert!(x.text.contains("Vision: a receipt photo"), "{}", x.text);
+    }
+
+    #[tokio::test]
+    async fn a_picture_read_without_a_server_keeps_its_description_and_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::AppState::build(crate::Config::for_data_dir(dir.path()), None).unwrap();
+        // An empty description means vision never answered: there is no close reading to lose, so no warning.
+        let mut x = Extracted::new("image");
+        let jpg = dir.path().join("y.vision.jpg");
+        image_close(&st, &mut x, "", "OCR text", &jpg, ShareTiming::silent()).await;
+        assert!(x.warnings.is_empty(), "{:?}", x.warnings);
+        assert_eq!(x.text, "Vision: \nOCR text:\nOCR text");
     }
 }
