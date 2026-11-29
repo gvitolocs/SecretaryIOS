@@ -109,7 +109,7 @@ pub fn crop_dir(cfg: &Config) -> PathBuf {
     cfg.data_dir.join("pets")
 }
 
-/// `<data_dir>/crops/<shard>/<crop_id>.jpg`, the shard being the id's first two characters after
+/// `<data_dir>/pets/<shard>/<crop_id>.jpg`, the shard being the id's first two characters after
 /// the prefix.
 pub fn crop_path(cfg: &Config, crop_id: &str) -> PathBuf {
     let tail = crop_id.rsplit('_').next().unwrap_or(crop_id);
@@ -471,7 +471,7 @@ mod tests {
         let cfg = Config::for_dirs("/data".into(), "/store".into());
         assert_eq!(
             crop_path(&cfg, "pc_ab12cd"),
-            PathBuf::from("/data/crops/ab/fc_ab12cd.jpg")
+            PathBuf::from("/data/pets/ab/pc_ab12cd.jpg")
         );
     }
 }
