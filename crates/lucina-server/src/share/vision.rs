@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use tokio::process::{Child, Command};
 use tokio::sync::Notify;
 
-use crate::{AppState, ModelProvider};
+use crate::AppState;
 
 use super::timing::{Outcome, ShareTiming, Sizes};
 
@@ -893,6 +893,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ModelProvider;
 
     #[test]
     fn only_the_vision_server_counts_as_an_orphan() {
