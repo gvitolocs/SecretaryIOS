@@ -457,6 +457,9 @@ async fn image(st: &AppState, path: &Path, timing: &ShareTiming) -> anyhow::Resu
     };
     // The GPU lease, the server coming up and its answer: the line where this wait begins is written
     // before it starts, so a share that never gets an answer is not silence.
+    // The whole look holds a use, from the description through the close reading, so another task's lease
+    // release cannot take the server in the gap between the two.
+    let vision_use = super::vision::hold_use(st);
     let vision = timing.begin("vision", true);
     let description = match tokio::time::timeout(
         st.cfg.share.vision_budget,
@@ -490,6 +493,7 @@ async fn image(st: &AppState, path: &Path, timing: &ShareTiming) -> anyhow::Resu
     };
     // Only when vision answered: the server is up, so this costs seconds.
     image_close(st, &mut x, &description, &text, &jpg, timing).await;
+    drop(vision_use);
     // The picture is fully read; the lease the vision server holds goes back before the text model is
     // asked for the receipt or invoice fields (it is local, and 503s while the GPU is busy).
     lease_back(st).await;

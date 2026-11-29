@@ -166,6 +166,8 @@ pub struct ShareRuntime {
     vision_start: Mutex<()>,
     /// Vision requests in flight right now; a lease release waits for these to reach zero.
     vision_use: vision::UseCount,
+    /// Vision servers this code ended and has not yet confirmed gone; a release waits for these.
+    ending: Arc<vision::Ending>,
     /// What Lucina read from every share (opened on first use).
     pub memory: Arc<memory::Memory>,
 }
@@ -180,6 +182,7 @@ impl ShareRuntime {
             vision: Mutex::new(None),
             vision_start: Mutex::new(()),
             vision_use: vision::UseCount::default(),
+            ending: Arc::default(),
             memory: Arc::new(memory::Memory::new(cfg.dir.join("attachments.db"))),
         }
     }

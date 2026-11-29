@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
@@ -49,7 +50,8 @@ pub(super) fn split_category(answer: &str) -> (Option<String>, String) {
 }
 
 pub(super) struct Server {
-    child: Child,
+    /// Taken by `Drop`, which hands it to the share's [`Ending`]; always there before that.
+    child: Option<Child>,
     process_group: Option<i32>,
     url: String,
     last_use: Instant,
@@ -57,20 +59,152 @@ pub(super) struct Server {
     log: std::path::PathBuf,
     /// Started through `gpu-lease`, so it holds the lease the text model needs. The CPU start holds none.
     leased: bool,
+    /// Where this server's group goes when it is dropped, so a release can wait for it.
+    ending: Arc<Ending>,
 }
+
+/// Where a server's leader stands. `Exited` is a zombie: dead, not yet reaped, so it still holds its pid
+/// and with it the group id.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Leader {
+    Running,
+    Exited,
+    Reaped,
+}
+
+/// Look at the leader without reaping it (`WNOWAIT`): the group id stays reserved by the zombie, so the
+/// group can still be signalled as ours afterwards. `try_wait` would reap first and leave no such proof.
+fn leader_state(child: &Child) -> Leader {
+    let Some(pid) = child.id() else {
+        return Leader::Reaped;
+    };
+    // SAFETY: an all-zero `siginfo_t` is a valid out-parameter; `waitid` with `WNOHANG | WNOWAIT` on the pid
+    // of a child this code spawned reaps nothing and signals nothing.
+    let exited = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ) == 0
+            && info.si_pid() != 0
+    };
+    if exited {
+        Leader::Exited
+    } else {
+        Leader::Running
+    }
+}
+
+/// SIGKILL the group, only while its leader is unreaped: the zombie then holds the id, so the id is ours.
+/// Once the leader is reaped the id may belong to anyone, and nothing is ever signalled to it again. An id
+/// of 1 or less is refused: `kill(-1)` is every process the user may signal.
+fn signal_group(group: Option<i32>, child: &Child) {
+    let Some(group) = group.filter(|&g| g > 1) else {
+        return;
+    };
+    if child.id().is_none() {
+        return;
+    }
+    // SAFETY: the id is the pid of the child this code spawned with `process_group(0)`, so the group is its
+    // own; it is above 1; the child is unreaped, so the id is reserved.
+    unsafe {
+        libc::kill(-group, libc::SIGKILL);
+    }
+}
+
+impl Server {
+    fn child(&mut self) -> &mut Child {
+        self.child.as_mut().expect("a live server holds its child")
+    }
+    /// The leader has exited (reaped or not): nothing answers on this server any more.
+    fn leader_gone(&self) -> bool {
+        self.child
+            .as_ref()
+            .is_some_and(|c| leader_state(c) != Leader::Running)
+    }
+}
+
 impl Drop for Server {
+    /// Kills the group now, and hands the child and the group to the share's [`Ending`] so that a release
+    /// can wait until the group is gone. Drop cannot await: a task is spawned to confirm it when there is a
+    /// runtime, and the entry stays where the release finds it either way, whether or not that task ever
+    /// runs or the release is cancelled.
     fn drop(&mut self) {
-        // Only a group this code created: an id of 1 or less would make the signal `kill(-1)`, which is
-        // every process the user may signal. The server's own process is covered by `kill_on_drop`.
-        if let Some(group) = self.process_group.take().filter(|&g| g > 1) {
-            // SAFETY: a negative pid addresses only the new process group
-            // created for this server and its lease wrapper/descendants.
-            unsafe {
-                libc::kill(-group, libc::SIGKILL);
-            }
+        let Some(child) = self.child.take() else {
+            return;
+        };
+        let group = take_group(self);
+        signal_group(group, &child);
+        let dying = Arc::new(Dying {
+            state: tokio::sync::Mutex::new(Reaping { child, group }),
+            leased: self.leased,
+        });
+        self.ending.add(dying.clone());
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let ending = self.ending.clone();
+            runtime.spawn(async move {
+                // A failure is logged by the wait itself; the entry stays for the next release.
+                let _ = ending.settle(&dying, Instant::now() + STOP_WAIT).await;
+            });
         }
     }
 }
+
+/// A server's child and group after the server itself is gone: still to be reaped, and its group still to
+/// be confirmed empty.
+struct Reaping {
+    child: Child,
+    group: Option<i32>,
+}
+
+/// One ended server that has not been confirmed gone.
+struct Dying {
+    state: tokio::sync::Mutex<Reaping>,
+    /// It held the lease.
+    leased: bool,
+}
+
+/// Every server this code has ended and not yet confirmed gone: the idle stop's `slot.take()`, a start
+/// dropped by cancellation, a leader found dead, the release's own take. An entry leaves only once its group
+/// has been seen gone, so a release that finds none leaves nothing behind.
+#[derive(Default)]
+pub(crate) struct Ending {
+    list: std::sync::Mutex<Vec<Arc<Dying>>>,
+}
+
+impl Ending {
+    fn entries(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Dying>>> {
+        self.list.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn add(&self, dying: Arc<Dying>) {
+        self.entries().push(dying);
+    }
+    /// The ended servers that held the lease.
+    fn leased(&self) -> Vec<Arc<Dying>> {
+        self.entries()
+            .iter()
+            .filter(|d| d.leased)
+            .cloned()
+            .collect()
+    }
+    fn contains(&self, dying: &Arc<Dying>) -> bool {
+        self.entries().iter().any(|d| Arc::ptr_eq(d, dying))
+    }
+    /// Wait until this ended server's group is gone, up to `deadline`. Two waiters on one entry take turns;
+    /// an entry another one confirmed is done. A wait that is cancelled or runs out leaves the entry.
+    async fn settle(&self, dying: &Arc<Dying>, deadline: Instant) -> anyhow::Result<()> {
+        let mut state = dying.state.lock().await;
+        if !self.contains(dying) {
+            return Ok(());
+        }
+        state.confirm_gone(deadline).await?;
+        self.entries().retain(|d| !Arc::ptr_eq(d, dying));
+        Ok(())
+    }
+}
+
 /// The lease wait (`--wait 90` below) plus a cold load. On 2 Nov 2026 a 120 s limit, counting the 51 s the
 /// lease waited for Qwen to unload, killed a load that needed longer; the slow CPU start then ate the read's
 /// whole limit, and the screenshot "stayed unread".
@@ -181,11 +315,12 @@ async fn start(st: &AppState, gpu: bool) -> anyhow::Result<Server> {
         .spawn()?;
     Ok(Server {
         process_group: child.id().map(|id| id as i32),
-        child,
+        child: Some(child),
         url: format!("http://127.0.0.1:{port}"),
         last_use: Instant::now(),
         log,
         leased: gpu,
+        ending: st.share.ending.clone(),
     })
 }
 /// Waiting for the server to answer `/health`. A start through gpu-lease answers only once the GPU has
@@ -209,10 +344,20 @@ async fn ready(
             }
             bail!("vision startup timeout");
         }
-        if let Some(status) = server.child.try_wait()? {
+        if server.leader_gone() {
             for phase in [gpu_lease.take(), health.take()].into_iter().flatten() {
                 phase.finish(Outcome::Error, Sizes::NONE);
             }
+            // The members it left are signalled before the leader is reaped, while the zombie still holds
+            // the group id; the reap only fetches the status. The group is then confirmed by whoever ends
+            // the server (the drop), never signalled again here.
+            signal_group(server.process_group, server.child());
+            let status = server
+                .child()
+                .try_wait()
+                .ok()
+                .flatten()
+                .map_or_else(|| "unknown".to_owned(), |s| s.to_string());
             bail!(
                 "vision process exited before becoming ready ({status}): {}",
                 last_lines(&server.log, 3)
@@ -296,10 +441,9 @@ async fn completion_timed(
 /// while starting the server or waiting for an answer must not stop every later picture (2 Nov 2026).
 pub(super) async fn running(st: &AppState) -> Option<String> {
     let mut slot = st.share.vision.lock().await;
-    if slot
-        .as_mut()
-        .is_some_and(|s| s.child.try_wait().ok().flatten().is_some())
-    {
+    // Seen without reaping, so the drop below still signals the group under a reserved id and the release
+    // waits for it.
+    if slot.as_ref().is_some_and(Server::leader_gone) {
         *slot = None;
     }
     slot.as_mut().map(|s| {
@@ -547,116 +691,127 @@ fn take_group(server: &mut Server) -> Option<i32> {
     }
 }
 
-/// Stop one vision server and return only once its whole process group is gone.
-///
-/// `scoped-llama-server` runs `exec systemd-run --user --scope -- <server>`: the scope is a new *cgroup*
-/// only, the payload keeps this child's pid and process group. One signal to that group therefore reaches
-/// wrapper, lease and server alike — there is no survivor in another group to hunt, and sweeping `/proc`
-/// for the mmproj would only find someone else's servers, a replacement being started, or a recycled pid.
-///
-/// The group is signalled while the child is still unreaped: the zombie holds the pid, and so the group id,
-/// reserved, which is what makes the `ESRCH` probe afterwards say *this* group. Reaping first would let an
-/// unrelated group take the id — then be reported as ours, or be signalled as ours. Nothing is signalled
-/// after the reap, for that same reason. `Err` is "signalled, not gone in time", never "the lease stays".
-async fn stop_and_confirm(server: &mut Server, deadline: Instant) -> anyhow::Result<()> {
-    let group = take_group(server);
-    if let Some(group) = group {
-        // SAFETY: the id is the pid of the child this code spawned with `process_group(0)`, so the group is
-        // its own; it is above 1, so this is never `kill(-1)`; the child is unreaped, so the id is reserved.
-        unsafe {
-            libc::kill(-group, libc::SIGKILL);
+impl Reaping {
+    /// Return only once the whole process group is gone.
+    ///
+    /// `scoped-llama-server` runs `exec systemd-run --user --scope -- <server>`: the scope is a new *cgroup*
+    /// only, the payload keeps this child's pid and process group. One signal to that group therefore reaches
+    /// wrapper, lease and server alike — there is no survivor in another group to hunt, and sweeping `/proc`
+    /// for the mmproj would only find someone else's servers, a replacement being started, or a recycled pid.
+    ///
+    /// The group is signalled only while the leader is unreaped: the zombie holds the pid, and so the group
+    /// id, reserved, which is what makes the `ESRCH` probe afterwards say *this* group. Once the leader is
+    /// reaped nothing is signalled again, for that same reason (the probe sends nothing). `Err` is "not gone
+    /// in time", never "the lease stays"; the entry is kept for the next wait.
+    async fn confirm_gone(&mut self, deadline: Instant) -> anyhow::Result<()> {
+        signal_group(self.group, &self.child);
+        let _ = self.child.start_kill();
+        loop {
+            if matches!(self.child.try_wait(), Ok(Some(_)) | Err(_)) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                tracing::warn!(
+                    "vision lease release: the vision server was signalled but never reaped; going on"
+                );
+                anyhow::bail!("the vision server was not reaped in time");
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
         }
-    }
-    let _ = server.child.start_kill();
-    loop {
-        if matches!(server.child.try_wait(), Ok(Some(_)) | Err(_)) {
-            break;
-        }
-        if Instant::now() >= deadline {
-            tracing::warn!(
-                "vision lease release: the vision server was signalled but never reaped; going on"
-            );
-            anyhow::bail!("the vision server was not reaped in time");
-        }
-        tokio::time::sleep(Duration::from_millis(40)).await;
-    }
-    let Some(group) = group else {
-        return Ok(());
-    };
-    // The leader is gone; the group may not be, since a member the payload forked outlives it. The lease is
-    // only back on the GPU with the last one.
-    loop {
-        // SAFETY: signal 0 to the group this code created, which asks whether any member exists and kills
-        // nothing. Nothing is signalled after the reap: the id is not ours to aim at any more.
-        let gone = unsafe { libc::kill(-group, 0) } == -1
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-        if gone {
+        let Some(group) = self.group else {
             return Ok(());
+        };
+        // The leader is gone; the group may not be, since a member the payload forked outlives it. The lease is
+        // only back on the GPU with the last one.
+        loop {
+            // SAFETY: signal 0 to the group this code created, which asks whether any member exists and kills
+            // nothing. Nothing is signalled after the reap: the id is not ours to aim at any more.
+            let gone = unsafe { libc::kill(-group, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            if gone {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                tracing::warn!(
+                    group,
+                    "vision lease release: the process group was signalled but is still there; going on"
+                );
+                anyhow::bail!("the vision process group did not go away in time");
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
         }
-        if Instant::now() >= deadline {
-            tracing::warn!(
-                group,
-                "vision lease release: the process group was signalled but is still there; going on"
-            );
-            anyhow::bail!("the vision process group did not go away in time");
-        }
-        tokio::time::sleep(Duration::from_millis(40)).await;
     }
 }
 
 /// Give the text model its GPU back before asking it: stop the leased vision server and return only once
-/// its process group is gone. Does nothing unless it would free something the turn's text model needs (it
-/// holds the lease, no external vision URL is set, and the text model is local). Every point where the share
+/// its process group is gone. Does nothing unless it would free something the turn's text model needs (no
+/// external vision URL is set, and the text model is local); then it returns Ok only when nothing leased is
+/// left — no server in the slot, and every leased server this code ended (idle stop, a start dropped by
+/// cancellation, a leader found dead, this release's own take) confirmed gone. Every point where the share
 /// asks the text model calls this after its close reading. An `Err` is "still in use" or "signalled, not
 /// confirmed gone"; callers go on regardless, so it is never fatal.
 pub(crate) async fn release_for_text(st: &AppState) -> anyhow::Result<()> {
     if st.cfg.share.vision_url.is_some() || !text_model_is_local(st) {
         return Ok(());
     }
-    // Never stop a server somebody is using: the drain happens with the server still in its slot, so an
-    // in-flight request keeps answering and no start of another one is raced. Nothing is signalled before
-    // it, so a busy server here is a lease that stays exactly where it was.
-    if !st
-        .share
-        .vision_use
-        .wait_idle(Instant::now() + RELEASE_WAIT)
-        .await
-    {
-        tracing::warn!(
-            "vision lease release: a vision request was still in use; the lease stays with it"
-        );
-        anyhow::bail!("the vision server was still in use");
-    }
-    // Taken out in the same lock section as the last checks: a use begun meanwhile holds the slot, and
-    // one begun just after finds it empty and starts its own server (never the stopped one).
-    let mut server = {
-        let mut slot = st.share.vision.lock().await;
-        if !st.share.vision_use.is_idle()
-            || st.cfg.share.vision_url.is_some()
-            || !text_model_is_local(st)
-            || !slot.as_ref().is_some_and(|s| s.leased)
-        {
+    let deadline = Instant::now() + RELEASE_WAIT;
+    loop {
+        // Never stop a server somebody is using: the drain happens with the server still in its slot, so an
+        // in-flight request keeps answering and no start of another one is raced. Nothing is signalled
+        // before it, so a busy server here is a lease that stays exactly where it was.
+        if !st.share.vision_use.wait_idle(deadline).await {
+            tracing::warn!(
+                "vision lease release: a vision request was still in use; the lease stays with it"
+            );
+            anyhow::bail!("the vision server was still in use");
+        }
+        let pending = {
+            let mut slot = st.share.vision.lock().await;
+            // A use begun between the drain and the lock holds the server: wait for it again, within the
+            // same bound, rather than report a lease that is still held as given back.
+            if !st.share.vision_use.is_idle() {
+                continue;
+            }
+            // Dropped in the same lock section as the last checks, so its group is in `ending` before
+            // anyone else can look: a use begun just after finds the slot empty and starts its own server
+            // (never the stopped one).
+            if slot.as_ref().is_some_and(|s| s.leased) {
+                drop(slot.take());
+            }
+            st.share.ending.leased()
+        };
+        if pending.is_empty() {
             return Ok(());
         }
-        slot.take()
-            .expect("the slot was just checked for a leased server")
-    };
-    // The drain's wait is spent; from here it is the stop's own, so a request that finished late cannot be
-    // reported as a server that did not go away.
-    stop_and_confirm(&mut server, Instant::now() + STOP_WAIT).await
+        // The drain's wait is spent; from here it is the stop's own, so a request that finished late cannot
+        // be reported as a server that did not go away.
+        for dying in &pending {
+            st.share
+                .ending
+                .settle(dying, Instant::now() + STOP_WAIT)
+                .await?;
+        }
+        // Something may have ended meanwhile: look again until nothing leased is left.
+    }
 }
 
 #[cfg(test)]
 impl Server {
     /// A stand-in server for a test that owns `child`: it exercises the release, not a real start.
-    pub(crate) fn for_test(child: Child, process_group: Option<i32>, leased: bool) -> Server {
+    pub(crate) fn for_test(
+        ending: Arc<Ending>,
+        child: Child,
+        process_group: Option<i32>,
+        leased: bool,
+    ) -> Server {
         Server {
-            child,
+            child: Some(child),
             process_group,
             url: "http://127.0.0.1:1".into(),
             last_use: Instant::now(),
             log: std::path::PathBuf::new(),
             leased,
+            ending,
         }
     }
 }
@@ -704,7 +859,12 @@ pub(crate) mod test_support {
 
     /// Put a stand-in server in the slot, leased or not, with the group id the test created for it.
     pub(crate) async fn hold_server(st: &AppState, child: Child, group: Option<i32>, leased: bool) {
-        *st.share.vision.lock().await = Some(Server::for_test(child, group, leased));
+        *st.share.vision.lock().await = Some(Server::for_test(
+            st.share.ending.clone(),
+            child,
+            group,
+            leased,
+        ));
     }
 
     /// The text model as the incident had it: 503 while a given vision process is alive (its lease is
@@ -853,7 +1013,7 @@ mod tests {
         // id of one or less is never the group this code created, so it is refused rather than aimed at.
         for group in [None, Some(0), Some(1), Some(-7)] {
             let (child, pid) = server_child();
-            let mut server = Server::for_test(child, group, true);
+            let mut server = Server::for_test(Arc::default(), child, group, true);
             assert_eq!(
                 take_group(&mut server),
                 group.filter(|&g| g > 1),
@@ -1017,8 +1177,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let st = app(&dir, "http://127.0.0.1:1/v1", None, None);
         let (child, pid) = server_child();
+        let ending = st.share.ending.clone();
         let cancelled = tokio::time::timeout(Duration::from_millis(50), async move {
-            let _server = Server::for_test(child, Some(pid as i32), true);
+            let _server = Server::for_test(ending, child, Some(pid as i32), true);
             std::future::pending::<()>().await;
         })
         .await;
@@ -1062,6 +1223,53 @@ mod tests {
             "the release returned Ok while the group of the dead leader was still there"
         );
         assert!(!alive(payload), "the payload is gone");
+    }
+
+    /// Once the leader is reaped its group id is not ours any more (an unrelated group may hold it): the
+    /// record may still be asked about, but nothing is signalled to it. The "other group" here is a stand-in
+    /// the test made and owns.
+    #[tokio::test]
+    async fn a_reaped_leaders_group_id_is_never_signalled_again() {
+        let mut leader = Command::new("true").process_group(0).spawn().unwrap();
+        leader.wait().await.unwrap();
+        assert_eq!(leader_state(&leader), Leader::Reaped);
+        let (bystander, other) = server_child();
+
+        // The recorded id is the bystander's group, as if the reaped id had been recycled for it.
+        signal_group(Some(other as i32), &leader);
+        let mut reaping = Reaping {
+            child: leader,
+            group: Some(other as i32),
+        };
+        let _ = reaping
+            .confirm_gone(Instant::now() + Duration::from_millis(100))
+            .await;
+
+        assert!(
+            alive(other),
+            "nothing was signalled to a reaped leader's id"
+        );
+        drop(bystander);
+    }
+
+    /// A release that is cancelled while it waits loses nothing: the ended server is still in the share's
+    /// record, and the next release waits for it.
+    #[tokio::test]
+    async fn a_cancelled_release_leaves_the_ended_group_for_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app(&dir, "http://127.0.0.1:1/v1", None, None);
+        let (child, pid) = server_child();
+        put_leased_server(&st, child, Some(pid as i32), true).await;
+
+        let first = tokio::time::timeout(Duration::ZERO, release_for_text(&st)).await;
+        drop(first);
+        release_for_text(&st).await.unwrap();
+
+        assert!(!test_support::group_exists(pid), "the group is gone");
+        assert!(
+            st.share.ending.leased().is_empty(),
+            "and nothing is left in the record"
+        );
     }
 
     #[tokio::test]
