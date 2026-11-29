@@ -211,6 +211,29 @@ pub fn model_refusal_or(err: &LlmError, other: &'static str) -> &'static str {
     model_refusal_text(err, &turn_lang()).unwrap_or(other)
 }
 
+/// What the owner reads when a model call failed and the failure is not one of the known classes: an
+/// unusable answer (`Decode`), a status nobody named. One plain sentence in the turn's language and
+/// never a word of what the provider wrote, which goes to the log instead. It does not ask him to send
+/// the message again: the model is the part that is broken.
+pub fn model_failure_text(lang: &str) -> &'static str {
+    if lang.starts_with("Reply language: Danish") {
+        "Mit modelkald gik ikke, så jeg kan ikke svare lige nu."
+    } else {
+        "My model call did not go through, so I can't answer right now."
+    }
+}
+
+/// A failed model call said wholly and safely: the class sentence when the provider refused, otherwise
+/// [`model_failure_text`]. Nothing here ever carries the provider's body, so nothing here may be shown
+/// to the owner without it. `lang` is [`turn_lang`], or the line a caller captured before it left the
+/// turn (a spawned job runs outside the turn's task and reads empty).
+pub fn model_error_text(err: &LlmError, lang: &str) -> &'static str {
+    match model_refusal_text(err, lang) {
+        Some(text) => text,
+        None => model_failure_text(lang),
+    }
+}
+
 /// Which language the reply uses: the owner's own text first; with no text of its own (a bare link, a
 /// photo, a file) the language of his recent messages, newest first; then English. Never the device
 /// locale or his location. `recent_owner` is newest first.
@@ -900,6 +923,50 @@ mod tests {
             refused,
             "Min modelkonto er løbet tør for kredit, så jeg kan ikke svare lige nu."
         );
+    }
+
+    /// A failure of no known class has a sentence of its own too: the share and the job paths have
+    /// nothing else to say, and "the provider's own words" is never an option.
+    #[test]
+    fn a_model_failure_of_no_known_class_is_said_plainly_too() {
+        use lucina_intent::lang::{language_line, Lang};
+        let en = language_line(Lang::En);
+        let da = language_line(Lang::Da);
+        let unknown = |status: u16| LlmError::Status {
+            status,
+            body: BODY.into(),
+        };
+        let plain_en = "My model call did not go through, so I can't answer right now.";
+        let plain_da = "Mit modelkald gik ikke, så jeg kan ikke svare lige nu.";
+        for err in [
+            unknown(400),
+            unknown(404),
+            unknown(422),
+            LlmError::Decode("No JSON object found in model response".into()),
+        ] {
+            assert_eq!(model_refusal_text(&err, &en), None, "{err}");
+            assert_eq!(model_error_text(&err, &en), plain_en, "{err}");
+            assert_eq!(model_error_text(&err, &da), plain_da, "{err}");
+            for leak in [
+                "Insufficient",
+                "Balance",
+                "request_id",
+                "8a1b2c",
+                "sk-",
+                "error",
+            ] {
+                assert!(!model_error_text(&err, &en).contains(leak), "{err}: {leak}");
+                assert!(!model_error_text(&err, &da).contains(leak), "{err}: {leak}");
+            }
+        }
+        // A known class keeps its own sentence: the plain one never replaces it.
+        assert_eq!(
+            model_error_text(&unknown(402), &da),
+            "Min modelkonto er løbet tør for kredit, så jeg kan ikke svare lige nu."
+        );
+        // Italian is not a reply language, and neither is the empty line outside a turn.
+        assert_eq!(model_failure_text(&language_line(Lang::It)), plain_en);
+        assert_eq!(model_failure_text(""), plain_en);
     }
 
     // ---- the JSON plan: JSON mode, one repair retry, language and the game block
