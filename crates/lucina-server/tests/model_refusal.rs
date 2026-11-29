@@ -223,9 +223,9 @@ async fn shared(rules: Value, id: &str, note: &str) -> Value {
         .header("x-share-gateway", "gateway-test-secret")
         .multipart(
             Form::new()
-                .text("shareId", id)
+                .text("shareId", id.to_owned())
                 .text("channel", "ios")
-                .text("note", note)
+                .text("note", note.to_owned())
                 .text("text", "Bolletta luce\nTotale da pagare 84,30 EUR"),
         )
         .send()
