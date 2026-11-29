@@ -440,7 +440,7 @@ impl UseCount {
             if now >= deadline {
                 return false;
             }
-            let notified = std::pin::pin!(self.idle.notified());
+            let mut notified = std::pin::pin!(self.idle.notified());
             notified.as_mut().enable();
             if self.is_idle() {
                 return true;
@@ -581,7 +581,7 @@ async fn stop_and_confirm(
                 match group {
                     Some(g) if g != 0 => libc::kill(-g, libc::SIGKILL),
                     _ => libc::kill(pid, libc::SIGKILL),
-                }
+                };
             }
         }
         if Instant::now() >= deadline {
@@ -930,7 +930,7 @@ mod tests {
             on_delta: &mut (dyn for<'s> FnMut(&'s str) + Send),
         ) -> Result<ChatResponse, LlmError> {
             let response = self.complete(request).await?;
-            on_delta(&response.message.text());
+            on_delta(response.message.text());
             Ok(response)
         }
     }
