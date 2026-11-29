@@ -95,8 +95,11 @@ kernel DK3).
 - `GET items/{id}/original` serves HTTP Range with ETag = blake3. `GET items/{id}/thumb?size=256|1024` and `GET items/{id}/poster` also exist.
 - `GET items/{id}/r/full` is the whole picture of a HEIF original at its own resolution, JPEG XL when the request asks
   for it (`Accept: image/jxl`) and JPEG otherwise; `urls.full` points there for a HEIC photo with ready renditions.
-  `GET items/{id}/original` answers that same rendition to a browser loading the URL into an image element
-  (`Sec-Fetch-Dest: image`), and the HEIC bytes to everyone else (`Vary: Sec-Fetch-Dest`). See "Renditions and the Rust viewer".
+  `GET items/{id}/original` answers that same rendition to a request that is loading the picture and cannot decode HEIC
+  — `Sec-Fetch-Dest: image`, or an `Accept` naming a concrete image type without `image/heic`/`image/heif` — and the HEIC
+  bytes to everyone else, both answers with `Vary: Accept, Sec-Fetch-Dest`. For a HEIF photo `urls.original` carries
+  `?v=<version>`, because viewers cached the raw HEIC of that URL for a year before there was anything to vary on.
+  See "Renditions and the Rust viewer".
 - Albums:
   - `GET|POST albums`, `GET|PATCH|DELETE albums/{id}` (system albums can't be deleted);
   - `POST|PUT|DELETE albums/{id}/items` (`PUT` replaces the items; Lucina uses it for `sys-lucina`, "Lucina's picks").
@@ -488,9 +491,15 @@ are the same item.
 | Original | blake3 store, `urls.original` | unchanged, only on explicit open |
 
 - `urls.grid` / `urls.preview` / `urls.full` are play-token URLs (`/v1/media/s/{token}/{id}/r/{grid|preview|full}`). p1 passes `/v1/media/s/*` without the login check, so tiles don't spend the device's 60 requests a minute. They expire with the token (12 h); clients cache by item id plus ThumbHash, not by URL. `urls.full` is set only for a HEIC photo whose renditions are ready, null for the rest.
-- **The `full` rendition** (`full.rs`) is only for a HEIF original, which no browser can show. Chromium asks for an image
-  with `Sec-Fetch-Dest: image`, so an `<img>` of `urls.original` is answered with this rendition while the apps, a download
-  and `fetch()` get the HEIC itself. It is the whole picture, uncapped and EXIF-oriented, JPEG XL at display distance when
+- **The `full` rendition** (`full.rs`) is only for a HEIF original, which no browser can show. A request for `/original`
+  is answered with it when it is loading a picture and says it cannot read HEIC: `Sec-Fetch-Dest: image`, or — since the
+  Mac app re-issues its requests through `session.fetch`, which may drop that header — an `Accept` naming a concrete image
+  type (`image/avif`, `image/webp`) without `image/heic`/`image/heif`. Safari names HEIC and gets the file it decodes; an
+  app (`*/*`), a `fetch()`, a navigation and `?download=1` get the file too, byte for byte, with `Vary: Accept,
+  Sec-Fetch-Dest` on both answers. For a HEIF photo `urls.original` also gains `?v=<version>` (and `?v=` is accepted by
+  the route, asking nothing of its own): the viewers cached the raw HEIC of that URL for a year under `immutable`, with no
+  `Vary` to tell the two apart, and only a new URL gets past those entries.
+  It is the whole picture, uncapped and EXIF-oriented, JPEG XL at display distance when
   the request accepts it and quality-90 JPEG otherwise, and it is made on the first request that wants it: the file lands in
   `<data_dir>/full-cache/` as `<item>-<version>-<hash 16>.<ext>` (never in the thumbnails dir, which the item's own renditions
   own), written through a temp name and renamed. `<data_dir>/full-cache/` is kept under 2 GiB by the same pruner the archive

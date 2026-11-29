@@ -16,7 +16,8 @@
 //! The original is never touched: `urls.original` and `urls.download` stay the original file, an
 //! edited item adds `edited: true`, `urls.edited` (the derivative) and `urls.download_edited`.
 //! (A browser that loads a HEIF original into an image element is answered with its `full` rendition
-//! — `full.rs` — but the URL still names the original, and every other client gets its bytes.)
+//! — `full.rs` — and that URL carries the version as `?v=` for the cache to key on; it still names the
+//! original's file, and every other client gets its bytes.)
 //! `edited` means "the derivative file exists"; renditions of an edited item carry the file's
 //! modification time in their URL version, so caches never mix the two looks, and a revert goes
 //! back to the URLs (and cached bytes) of the original look.
