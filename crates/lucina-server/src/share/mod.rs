@@ -1951,6 +1951,8 @@ mod tests {
         for provider in [&mut cfg.deepseek, &mut cfg.mistral, &mut cfg.raffy] {
             provider.base_url = "http://127.0.0.1:11434/v1".into();
         }
+        // The stand-in model fails every ask; this test only looks at what it saw at the first one.
+        cfg.model_busy_wait = std::time::Duration::ZERO;
         let st = AppState::build(cfg, Some(model.clone())).unwrap();
         vision::test_support::hold_server(&st, child, Some(pid as i32), true).await;
         let user_item = lucina_store::timeline::normalize(
