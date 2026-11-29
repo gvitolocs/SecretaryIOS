@@ -16,6 +16,8 @@ use tower::ServiceExt;
 const KEY: &str = "0123456789abcdef0123456789abcdef";
 /// What Chromium sends for an `<img>`; it names no JPEG XL.
 const CHROMIUM: &str = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
+/// What Safari sends for one; it names the formats it decodes, HEIC among them.
+const SAFARI: &str = "image/webp,image/avif,image/jxl,image/heic,image/heic-sequence,video/*;q=0.8,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5";
 
 fn setup() -> (tempfile::TempDir, Library, Router) {
     let tmp = tempfile::tempdir().unwrap();
@@ -201,7 +203,8 @@ async fn a_heic_photo_answers_with_its_whole_picture_and_keeps_its_bytes() {
     let heic = fixture("synth-grid.heic");
     let id = heic_photo(&app, &lib, "IMG_7934.HEIC", "synth-grid.heic").await;
 
-    // urls.full exists; urls.original and urls.download still point at the file itself.
+    // urls.full exists; urls.original is the file with the version for the cache to key on, and
+    // urls.download is the plain download of it.
     let (s, item) = json_of(&app, "GET", &format!("/v1/media/items/{id}"), None).await;
     assert_eq!(s, StatusCode::OK);
     let version = item["version"].as_i64().unwrap();
@@ -211,9 +214,11 @@ async fn a_heic_photo_answers_with_its_whole_picture_and_keeps_its_bytes() {
         full_url.ends_with(&format!("/r/full?v={version}")),
         "{full_url}"
     );
-    assert_eq!(
-        urls["original"],
-        json!(format!("/v1/media/items/{id}/original"))
+    assert!(
+        urls["original"]
+            .as_str()
+            .is_some_and(|u| u.ends_with(&format!("/original?v={version}"))),
+        "the URL of a HEIF original carries its version: {urls}"
     );
     assert_eq!(
         urls["download"],
@@ -379,6 +384,85 @@ async fn a_heic_photo_answers_with_its_whole_picture_and_keeps_its_bytes() {
     );
 }
 
+/// `/original` answers what the client can show, from its headers alone: the `Sec-Fetch-Dest` of an
+/// `<img>` may not survive the Mac app's `session.fetch`, and its `Accept` does.
+#[tokio::test]
+async fn an_image_load_of_a_heic_original_answers_with_what_the_client_reads() {
+    let (_tmp, lib, app) = setup();
+    let heic = fixture("synth-grid.heic");
+    let id = heic_photo(&app, &lib, "IMG_7934.HEIC", "synth-grid.heic").await;
+    let uri = format!("/v1/media/items/{id}/original");
+    let type_of = |h: &HeaderMap| {
+        h.get("content-type")
+            .map(|v| v.to_str().unwrap().to_string())
+    };
+    let vary_of = |h: &HeaderMap| {
+        h.get("vary")
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_default()
+    };
+
+    // The Chromium and Electron `<img>`: an Accept of image types it decodes, HEIC not among them.
+    for headers in [
+        vec![("accept", CHROMIUM), ("sec-fetch-dest", "image")],
+        vec![("accept", CHROMIUM)],
+        vec![("accept", "image/jxl,image/avif,image/*")],
+    ] {
+        let (s, h, body) = get(&app, &uri, &headers).await;
+        assert_eq!(s, StatusCode::OK, "{headers:?}");
+        assert_eq!(
+            type_of(&h),
+            Some(if headers[0].1.contains("image/jxl") {
+                "image/jxl"
+            } else {
+                "image/jpeg"
+            }),
+            "{headers:?}"
+        );
+        let img = if type_of(&h).as_deref() == Some("image/jxl") {
+            jxl(&body)
+        } else {
+            jpeg(&body)
+        };
+        assert_eq!((img.width(), img.height()), (1280, 960), "{headers:?}");
+        let vary = vary_of(&h);
+        assert!(
+            vary.contains("Accept") && vary.contains("Sec-Fetch-Dest"),
+            "{headers:?}: {vary}"
+        );
+    }
+
+    // Safari asked for the picture and said it reads HEIC: its own file, and the same for an app, a
+    // fetch() and a navigation, none of which names an image type. `?v=` is the version the item JSON
+    // puts in the URL: a cache key, asked for nothing, and still 200.
+    for (query, accept, dest) in [
+        ("", SAFARI, Some("image")),
+        ("", "*/*", None),
+        ("", "*/*", Some("empty")),
+        (
+            "",
+            "text/html,application/xhtml+xml,image/*",
+            Some("document"),
+        ),
+        ("?v=1", "*/*", None),
+        ("?v=99", SAFARI, Some("image")),
+    ] {
+        let mut headers = vec![("accept", accept)];
+        if let Some(d) = dest {
+            headers.push(("sec-fetch-dest", d));
+        }
+        let (s, h, body) = get(&app, &format!("{uri}{query}"), &headers).await;
+        assert_eq!(s, StatusCode::OK, "{accept} {dest:?}");
+        assert_eq!(type_of(&h), Some("image/heic"), "{accept} {dest:?}");
+        assert_eq!(body, heic, "{accept} {dest:?} is the file byte for byte");
+        let vary = vary_of(&h);
+        assert!(
+            vary.contains("Accept") && vary.contains("Sec-Fetch-Dest"),
+            "{accept} {dest:?}: {vary}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_heic_without_a_tile_grid_is_rendered_too() {
     let (_tmp, lib, app) = setup();
@@ -413,6 +497,12 @@ async fn a_jpeg_photo_has_no_full_rendition_and_its_original_its_own_bytes() {
 
     let (_, item) = json_of(&app, "GET", &format!("/v1/media/items/{id}"), None).await;
     assert!(item["urls"]["full"].is_null(), "{}", item["urls"]);
+    assert_eq!(
+        item["urls"]["original"],
+        json!(format!("/v1/media/items/{id}/original")),
+        "only a HEIF photo's URL carries the version: {}",
+        item["urls"]
+    );
 
     let (s, _, _) = get(
         &app,

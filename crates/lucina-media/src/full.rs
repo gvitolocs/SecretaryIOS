@@ -5,9 +5,9 @@
 //! image; the web viewer needs more than the 1440 px `preview` rendition as soon as the screen is
 //! Retina. `GET items/{id}/r/full` answers with the decoded original — JPEG XL when the request's
 //! `Accept` names it, JPEG quality 90 otherwise — and `GET items/{id}/original` answers with the
-//! very same file when the request is an image load (`Sec-Fetch-Dest: image`, see `http.rs`).
-//! Nothing here serves the HEIC bytes: an app that wants the file asks `/original` without that
-//! header, or `?download=1`.
+//! very same file when the request is a picture that cannot be shown from the file ([`needs_rendition`],
+//! see `http.rs`). Nothing here serves the HEIC bytes: an app that wants the file asks `/original`
+//! without either header, or `?download=1`.
 //!
 //! The picture is made on its first request and kept in `<data_dir>/full-cache/`, not in `thumbs/`:
 //! a whole 12 MP rendering is far bigger than a thumbnail and nezopt's root disk is nearly full.
@@ -61,6 +61,46 @@ fn form(jxl: bool, path: PathBuf) -> Rendition {
         etag_file: if jxl { "full.jxl" } else { "full.jpg" },
         ext: if jxl { "jxl" } else { "jpg" },
     }
+}
+
+/// One entry of an `Accept`, without its parameters: `image/webp` of `image/webp;q=0.8`.
+fn accept_type(entry: &str) -> &str {
+    entry.split(';').next().unwrap_or("").trim()
+}
+
+fn accept_types(accept: &str) -> impl Iterator<Item = String> + '_ {
+    accept
+        .split(',')
+        .map(|e| accept_type(e).to_ascii_lowercase())
+}
+
+/// A client that says it reads a HEIC: Safari names one in its `Accept`, and is happy with the
+/// file itself. A q-value says how much it likes the type, not whether it knows it.
+fn takes_heic(accept: &str) -> bool {
+    accept_types(accept).any(|t| t == "image/heic" || t == "image/heif")
+}
+
+/// An `Accept` naming a real image type — `image/avif`, not the general `image/*` or `*/*`: the
+/// request is asking for a picture to show.
+fn names_image_type(accept: &str) -> bool {
+    accept_types(accept).any(|t| t.starts_with("image/") && !t.ends_with("/*"))
+}
+
+/// Whether `/original` answers this request with the rendition instead of the file: something is
+/// loading a picture here, and it cannot decode HEIC. `Sec-Fetch-Dest: image` is the sure word of an
+/// `<img>`, but the Mac app re-issues its requests through `session.fetch` and may not carry it, so
+/// a concrete image type in `Accept` says the same. An app (`*/*`), a `fetch()` and a navigation name
+/// none of either.
+pub fn needs_rendition(headers: &HeaderMap) -> bool {
+    let dest = headers
+        .get("sec-fetch-dest")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|d| d.eq_ignore_ascii_case("image"));
+    let accept = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    (dest || names_image_type(accept)) && !takes_heic(accept)
 }
 
 /// A photo whose original is a HEIF file: by its type, or by the name it came with when the type
@@ -290,6 +330,37 @@ mod tests {
         );
         assert_eq!(display_name("IMG_7934.HEIC", "jpg"), "IMG_7934.jpg");
         assert_eq!(display_name("IMG_7934", "jxl"), "IMG_7934.jxl");
+    }
+
+    /// A browser loading a picture it cannot decode gets the rendition; every other client the file.
+    #[test]
+    fn the_original_negotiates_by_what_the_client_says_it_reads() {
+        let ask = |dest: Option<&str>, accept: &str| {
+            let mut h = HeaderMap::new();
+            if let Some(d) = dest {
+                h.insert("sec-fetch-dest", d.parse().unwrap());
+            }
+            h.insert(header::ACCEPT, accept.parse().unwrap());
+            needs_rendition(&h)
+        };
+        const CHROMIUM: &str = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
+        const SAFARI: &str = "image/webp,image/avif,image/jxl,image/heic,image/heic-sequence,video/*;q=0.8,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5";
+        assert!(ask(Some("image"), CHROMIUM));
+        // The Mac app: the same Accept, but its session.fetch may drop the destination.
+        assert!(ask(None, CHROMIUM));
+        assert!(ask(Some("empty"), "image/jxl,image/avif,image/*"));
+        assert!(!ask(Some("image"), SAFARI), "Safari reads the HEIC itself");
+        assert!(!ask(Some("image"), "text/html,image/heif;q=0.9,*/*"));
+        // Naming only the sequence type is not naming `image/heic`: the rule is the two names.
+        assert!(ask(Some("image"), "image/heic-sequence,image/*"));
+        assert!(!ask(Some("empty"), "*/*"), "an app and a fetch()");
+        assert!(!ask(None, "*/*"));
+        assert!(
+            !ask(Some("document"), "text/html,application/xhtml+xml"),
+            "a navigation"
+        );
+        assert!(!ask(None, ""), "a request that says nothing");
+        assert!(ask(Some("image"), ""), "the destination alone");
     }
 
     #[test]

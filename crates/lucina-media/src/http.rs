@@ -255,6 +255,11 @@ pub fn item_out_full(
         "play": matches!(it.kind.as_str(), "video" | "audio").then(|| format!("/v1/media/items/{id}/play")),
     });
     let mut urls = urls;
+    // A HEIF original answers an image load with a rendition now, so its URL changes: the viewers
+    // cached the raw HEIC of it for a year, `immutable` and without a `Vary` to tell them apart.
+    if heif_photo {
+        urls["original"] = json!(format!("/v1/media/items/{id}/original?v={v}"));
+    }
     if edit_stamp.is_some() {
         urls["edited"] = json!(rendition_url(lib, id, "edited", &v));
         urls["download_edited"] = json!(format!("/v1/media/items/{id}/edits/download"));
@@ -614,6 +619,10 @@ struct OriginalQuery {
     download: Option<String>,
     /// An older version of the item (`renditions` lists them); absent or the current one: the current original.
     version: Option<i64>,
+    /// The item's version, as `urls.original` carries it for a HEIF photo (`item_out_full`). A cache
+    /// key and nothing more: the answer is the same whatever it says, so no code reads it.
+    #[allow(dead_code)]
+    v: Option<String>,
 }
 
 /// `inline` or `attachment` with the file's name: ASCII for old clients, UTF-8 (RFC 5987) for the rest.
@@ -674,10 +683,11 @@ async fn original(
     // The rendition answers only the current file asked for its own sake: a download wants the HEIC
     // itself, and an older version has no rendition of its own.
     let negotiable = heif_bytes && !download && older.is_none();
-    // Chromium says so on an `<img>` load, and cannot decode a HEIC: that one request gets the
-    // `full` rendition of the same picture (`full.rs`). The apps, a download and fetch() never send
-    // the header, so they keep getting the file itself, byte for byte.
-    if negotiable && is_image_load(&headers) {
+    // A browser (or the Mac app) loading the picture into an image element cannot show a HEIC: that
+    // request gets the `full` rendition of the same picture (`full.rs`). An app, a download and a
+    // fetch() name no image type and keep getting the file itself, byte for byte, and Safari says it
+    // reads HEIC in its `Accept` and gets it.
+    if negotiable && crate::full::needs_rendition(&headers) {
         if let Some(r) = crate::full::rendition(&lib, &item, &path, &headers).await {
             let etag = format!("{}-{}-{}", item.hash, item.version, r.etag_file);
             let mut res = serve_file(
@@ -713,21 +723,14 @@ async fn original(
     if let Some(v) = content_disposition(kind, name) {
         res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
     }
-    // So a shared cache keeps the two answers of a HEIF original apart.
+    // So a cache keeps the two answers of a HEIF original apart: the negotiation reads both headers.
     if heif_bytes {
-        res.headers_mut()
-            .insert(header::VARY, HeaderValue::from_static("Sec-Fetch-Dest"));
+        res.headers_mut().insert(
+            header::VARY,
+            HeaderValue::from_static("Accept, Sec-Fetch-Dest"),
+        );
     }
     Ok(res)
-}
-
-/// A request whose destination is an image element: an `<img>`, and nothing else (`fetch`, an
-/// XMLHttpRequest and a download name their own destination).
-fn is_image_load(headers: &HeaderMap) -> bool {
-    headers
-        .get("sec-fetch-dest")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|d| d.eq_ignore_ascii_case("image"))
 }
 
 pub(crate) fn valid_item_id(id: &str) -> bool {
