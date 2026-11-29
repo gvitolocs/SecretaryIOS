@@ -2071,7 +2071,7 @@ async fn json_turn(
     if t.share {
         if t.guarded {
             // Not the owner: no tools, an answer from the extracted content only.
-            let reply = st
+            let reply = match st
                 .planner
                 .generate_reply(
                     &t.input(memory, t.platform_label()),
@@ -2080,7 +2080,15 @@ async fn json_turn(
                     "reply",
                 )
                 .await
-                .unwrap_or_default();
+            {
+                Ok(reply) => reply,
+                // A failed call used to answer him with an empty string. The class of the refusal is
+                // said instead; what the provider wrote stays in the log.
+                Err(e) => {
+                    tracing::error!(surface = "share", error = %e, "guarded share reply failed");
+                    crate::planner::model_error_text(&e, &crate::planner::turn_lang()).to_owned()
+                }
+            };
             return Finish::reply(reply, "reply");
         }
         return share_turn::run(t, memory).await;
@@ -2877,17 +2885,30 @@ async fn json_turn_planner(
             t.extra_system
         )
     };
-    let text = st
+    // The words for an answer that came back empty: the tool genuinely is unavailable.
+    let cannot = if t.origin.is_some() {
+        "I cannot do that here yet."
+    } else {
+        "I cannot do that from the app yet. Ask me on Telegram."
+    };
+    let text = match st
         .planner
         .generate_reply(&t.input(memory, t.platform_label()), &extra, "", "reply")
         .await
-        .unwrap_or_default();
-    let text = if text.trim().is_empty() {
-        if t.origin.is_some() {
-            "I cannot do that here yet.".to_owned()
-        } else {
-            "I cannot do that from the app yet. Ask me on Telegram.".to_owned()
+    {
+        Ok(text) => text,
+        // Blaming the tool here would be the wrong story: with the model refusing, nothing was written
+        // at all. The class of the refusal is said, what the provider wrote goes to the log.
+        Err(e) => {
+            tracing::error!(surface = "secretary", error = %e, "unavailable tool reply failed");
+            return Finish::reply(
+                crate::planner::model_error_text(&e, &crate::planner::turn_lang()).to_owned(),
+                "reply",
+            );
         }
+    };
+    let text = if text.trim().is_empty() {
+        cannot.to_owned()
     } else {
         text
     };
@@ -3140,7 +3161,11 @@ fn notify_job(
 /// `startJob`: run the action, report on the timeline and the job record
 /// (and, from a chat channel, in the chat: it has no polling client).
 fn spawn_job(st: AppState, job: Job, plan: Value, message: String, memory: String, dest: JobDest) {
-    tokio::spawn(async move {
+    // A spawned task starts with no turn language, so a failure of the job would be said in English no
+    // matter what he wrote. The line of the turn that queued the job travels with it. (A job resumed
+    // after a restart has no turn to carry: it stays English.)
+    let lang = crate::planner::turn_lang();
+    tokio::spawn(crate::planner::TURN_LANG.scope(lang, async move {
         let JobDest {
             turn_meta,
             session,
@@ -3190,17 +3215,24 @@ fn spawn_job(st: AppState, job: Job, plan: Value, message: String, memory: Strin
             platform: origin.as_ref().map_or(PLATFORM_LABEL, |o| o.platform_label),
             device: "",
         };
+        // A model call of the job that came back a failure: what the owner is told is the class of the
+        // refusal, or the one plain sentence for any other model failure. The provider's own words go to
+        // the log only — this text reaches the job record, the timeline and his phone.
+        let model_failed = |e: &lucina_llm::LlmError| -> String {
+            tracing::error!(job_id = %job.id, error = %e, "secretary job model call failed");
+            crate::planner::model_error_text(e, &crate::planner::turn_lang()).to_owned()
+        };
         let outcome: Result<(String, String), String> = async {
             match action.as_str() {
                 "cursor_task" => {
                     let result = jobs::run_harness(&st.tool_env.http, &st.cfg.dsh, plan["prompt"].as_str().unwrap_or(&message)).await?;
-                    let reply = st.planner.generate_skill_reply(&t, st.cfg.dsh.skill_name(), &result, "Answer in 1-3 short sentences. Say what was done or found. Do not dump raw logs.").await.map_err(|e| e.to_string())?;
+                    let reply = st.planner.generate_skill_reply(&t, st.cfg.dsh.skill_name(), &result, "Answer in 1-3 short sentences. Say what was done or found. Do not dump raw logs.").await.map_err(|e| model_failed(&e))?;
                     Ok((reply, result))
                 }
                 "spreadsheet_update_task" => {
                     let prompt = jobs::spreadsheet_prompt(plan["spreadsheetName"].as_str().unwrap_or(""), plan["prompt"].as_str().unwrap_or(""), &message, &memory);
                     let result = jobs::run_harness(&st.tool_env.http, &st.cfg.dsh, &prompt).await?;
-                    let reply = st.planner.generate_skill_reply(&t, "Google Drive spreadsheet update through Cursor", &result, "Answer in 1-3 short sentences. Say updated only if the result contains \"Verification: PASS\"; otherwise say it was not confirmed.").await.map_err(|e| e.to_string())?;
+                    let reply = st.planner.generate_skill_reply(&t, "Google Drive spreadsheet update through Cursor", &result, "Answer in 1-3 short sentences. Say updated only if the result contains \"Verification: PASS\"; otherwise say it was not confirmed.").await.map_err(|e| model_failed(&e))?;
                     Ok((reply, result))
                 }
                 "computer_task" => {
@@ -3326,7 +3358,7 @@ fn spawn_job(st: AppState, job: Job, plan: Value, message: String, memory: Strin
         if let Some(sink) = origin.as_ref().and_then(|o| o.on_job_done.clone()) {
             sink(sent).await;
         }
-    });
+    }));
 }
 
 /// Who a job's exchange is remembered for.
