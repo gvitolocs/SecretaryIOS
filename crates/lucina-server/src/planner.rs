@@ -163,6 +163,77 @@ pub fn plan_failed_text() -> &'static str {
     }
 }
 
+/// The owner's one plain sentence for a model call the provider refused, by the class of the error and
+/// in the turn's language (`lang` is [`turn_lang`], so Italian never wins). `None` when the failure is
+/// not the provider refusing: a `Decode` error (her own answer was unusable), a status outside the known
+/// classes. The caller then keeps its own words. The provider's body, request id and status text stay
+/// out of what the owner reads: only the class is spoken.
+pub fn model_refusal_text(err: &LlmError, lang: &str) -> Option<&'static str> {
+    let (en, da) = match err {
+        LlmError::Status { status: 402, .. } => (
+            "My model account is out of credit, so I can't answer right now.",
+            "Min modelkonto er løbet tør for kredit, så jeg kan ikke svare lige nu.",
+        ),
+        LlmError::Status {
+            status: 401 | 403, ..
+        } => (
+            "My model sign-in was refused, so I can't answer right now.",
+            "Mit model-login blev afvist, så jeg kan ikke svare lige nu.",
+        ),
+        LlmError::Status { status: 429, .. } => (
+            "My model is over its limit right now. Try again in a little while.",
+            "Min model har nået sin grænse lige nu. Prøv igen om lidt.",
+        ),
+        LlmError::Status { status, .. } if (500u16..=599).contains(status) => (
+            "I can't reach my model right now. Try again in a little while.",
+            "Jeg kan ikke nå min model lige nu. Prøv igen om lidt.",
+        ),
+        LlmError::Timeout | LlmError::Transport(_) => (
+            "I can't reach my model right now. Try again in a little while.",
+            "Jeg kan ikke nå min model lige nu. Prøv igen om lidt.",
+        ),
+        LlmError::NoKey => (
+            "I have no model key set up, so I can't answer.",
+            "Jeg har ingen modelnøgle sat op, så jeg kan ikke svare.",
+        ),
+        LlmError::Decode(_) | LlmError::Status { .. } => return None,
+    };
+    Some(if lang.starts_with("Reply language: Danish") {
+        da
+    } else {
+        en
+    })
+}
+
+/// What the owner hears when a model call of the turn failed: [`model_refusal_text`] for a provider that
+/// refused, `other` (today's words) for everything else. Reads the turn's language.
+pub fn model_refusal_or(err: &LlmError, other: &'static str) -> &'static str {
+    model_refusal_text(err, &turn_lang()).unwrap_or(other)
+}
+
+/// What the owner reads when a model call failed and the failure is not one of the known classes: an
+/// unusable answer (`Decode`), a status nobody named. One plain sentence in the turn's language and
+/// never a word of what the provider wrote, which goes to the log instead. It does not ask him to send
+/// the message again: the model is the part that is broken.
+pub fn model_failure_text(lang: &str) -> &'static str {
+    if lang.starts_with("Reply language: Danish") {
+        "Mit modelkald gik ikke, så jeg kan ikke svare lige nu."
+    } else {
+        "My model call did not go through, so I can't answer right now."
+    }
+}
+
+/// A failed model call said wholly and safely: the class sentence when the provider refused, otherwise
+/// [`model_failure_text`]. Nothing here ever carries the provider's body, so nothing here may be shown
+/// to the owner without it. `lang` is [`turn_lang`], or the line a caller captured before it left the
+/// turn (a spawned job runs outside the turn's task and reads empty).
+pub fn model_error_text(err: &LlmError, lang: &str) -> &'static str {
+    match model_refusal_text(err, lang) {
+        Some(text) => text,
+        None => model_failure_text(lang),
+    }
+}
+
 /// Which language the reply uses: the owner's own text first; with no text of its own (a bare link, a
 /// photo, a file) the language of his recent messages, newest first; then English. Never the device
 /// locale or his location. `recent_owner` is newest first.
@@ -719,6 +790,183 @@ mod tests {
             parse_plan_output("{\"action\":\"reply\",\"text\":\"Ciao, come st").unwrap()["text"],
             "Ciao, come st"
         );
+    }
+
+    // ---- the sentence for a model that refuses (LA-C060)
+
+    /// A body as the provider wrote it on 2026-11-26: none of it may reach the owner.
+    const BODY: &str = r#"{"error":{"message":"Insufficient Balance (request_id: 8a1b2c)","type":"insufficient_balance_error"}}"#;
+
+    #[test]
+    fn every_refusal_class_has_its_sentence_in_both_languages() {
+        use lucina_intent::lang::{language_line, Lang};
+        let (en, da, it) = (
+            language_line(Lang::En),
+            language_line(Lang::Da),
+            // An Italian message is answered in English.
+            language_line(Lang::It),
+        );
+        let status = |code: u16| LlmError::Status {
+            status: code,
+            body: BODY.into(),
+        };
+        let cases = [
+            (
+                status(402),
+                "My model account is out of credit, so I can't answer right now.",
+                "Min modelkonto er løbet tør for kredit, så jeg kan ikke svare lige nu.",
+            ),
+            (
+                status(401),
+                "My model sign-in was refused, so I can't answer right now.",
+                "Mit model-login blev afvist, så jeg kan ikke svare lige nu.",
+            ),
+            (
+                status(403),
+                "My model sign-in was refused, so I can't answer right now.",
+                "Mit model-login blev afvist, så jeg kan ikke svare lige nu.",
+            ),
+            (
+                status(429),
+                "My model is over its limit right now. Try again in a little while.",
+                "Min model har nået sin grænse lige nu. Prøv igen om lidt.",
+            ),
+            (
+                status(503),
+                "I can't reach my model right now. Try again in a little while.",
+                "Jeg kan ikke nå min model lige nu. Prøv igen om lidt.",
+            ),
+            (
+                status(500),
+                "I can't reach my model right now. Try again in a little while.",
+                "Jeg kan ikke nå min model lige nu. Prøv igen om lidt.",
+            ),
+            (
+                LlmError::Timeout,
+                "I can't reach my model right now. Try again in a little while.",
+                "Jeg kan ikke nå min model lige nu. Prøv igen om lidt.",
+            ),
+            (
+                LlmError::Transport(BODY.into()),
+                "I can't reach my model right now. Try again in a little while.",
+                "Jeg kan ikke nå min model lige nu. Prøv igen om lidt.",
+            ),
+            (
+                LlmError::NoKey,
+                "I have no model key set up, so I can't answer.",
+                "Jeg har ingen modelnøgle sat op, så jeg kan ikke svare.",
+            ),
+        ];
+        for (err, english, danish) in cases {
+            assert_eq!(model_refusal_text(&err, &en), Some(english), "{err}");
+            assert_eq!(model_refusal_text(&err, &da), Some(danish), "{err}");
+            assert_eq!(model_refusal_text(&err, &it), Some(english), "{err}");
+            // No provider body, request id, key name or status text in what the owner reads.
+            for line in [english, danish] {
+                for leak in [
+                    "Insufficient",
+                    "request_id",
+                    "8a1b2c",
+                    "error",
+                    "402",
+                    "sk-",
+                ] {
+                    assert!(!line.contains(leak), "{line} carries {leak}");
+                }
+                assert!(!line.contains(BODY), "{line} carries the body");
+            }
+        }
+        // No turn language pinned (outside a turn) is English, like `plan_failed_text`.
+        assert_eq!(
+            model_refusal_text(&status(402), ""),
+            Some("My model account is out of credit, so I can't answer right now.")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failure_that_is_not_the_provider_refusing_keeps_todays_words() {
+        use lucina_intent::lang::{language_line, Lang};
+        let da = language_line(Lang::Da);
+        // Her own answer was unusable, and a status of no known class: the caller's own words.
+        for err in [
+            LlmError::Decode("No JSON object found in model response".into()),
+            LlmError::Status {
+                status: 400,
+                body: BODY.into(),
+            },
+            LlmError::Status {
+                status: 404,
+                body: BODY.into(),
+            },
+        ] {
+            assert_eq!(model_refusal_text(&err, &da), None, "{err}");
+        }
+        // `model_refusal_or` reads the turn language and falls back to the line it is given.
+        let own_words = TURN_LANG
+            .scope(da.clone(), async {
+                model_refusal_or(&LlmError::Decode("no json".into()), "today's words")
+            })
+            .await;
+        let refused = TURN_LANG
+            .scope(da, async {
+                model_refusal_or(
+                    &LlmError::Status {
+                        status: 402,
+                        body: BODY.into(),
+                    },
+                    "today's words",
+                )
+            })
+            .await;
+        assert_eq!(own_words, "today's words");
+        assert_eq!(
+            refused,
+            "Min modelkonto er løbet tør for kredit, så jeg kan ikke svare lige nu."
+        );
+    }
+
+    /// A failure of no known class has a sentence of its own too: the share and the job paths have
+    /// nothing else to say, and "the provider's own words" is never an option.
+    #[test]
+    fn a_model_failure_of_no_known_class_is_said_plainly_too() {
+        use lucina_intent::lang::{language_line, Lang};
+        let en = language_line(Lang::En);
+        let da = language_line(Lang::Da);
+        let unknown = |status: u16| LlmError::Status {
+            status,
+            body: BODY.into(),
+        };
+        let plain_en = "My model call did not go through, so I can't answer right now.";
+        let plain_da = "Mit modelkald gik ikke, så jeg kan ikke svare lige nu.";
+        for err in [
+            unknown(400),
+            unknown(404),
+            unknown(422),
+            LlmError::Decode("No JSON object found in model response".into()),
+        ] {
+            assert_eq!(model_refusal_text(&err, &en), None, "{err}");
+            assert_eq!(model_error_text(&err, &en), plain_en, "{err}");
+            assert_eq!(model_error_text(&err, &da), plain_da, "{err}");
+            for leak in [
+                "Insufficient",
+                "Balance",
+                "request_id",
+                "8a1b2c",
+                "sk-",
+                "error",
+            ] {
+                assert!(!model_error_text(&err, &en).contains(leak), "{err}: {leak}");
+                assert!(!model_error_text(&err, &da).contains(leak), "{err}: {leak}");
+            }
+        }
+        // A known class keeps its own sentence: the plain one never replaces it.
+        assert_eq!(
+            model_error_text(&unknown(402), &da),
+            "Min modelkonto er løbet tør for kredit, så jeg kan ikke svare lige nu."
+        );
+        // Italian is not a reply language, and neither is the empty line outside a turn.
+        assert_eq!(model_failure_text(&language_line(Lang::It)), plain_en);
+        assert_eq!(model_failure_text(""), plain_en);
     }
 
     // ---- the JSON plan: JSON mode, one repair retry, language and the game block

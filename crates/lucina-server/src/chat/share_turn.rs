@@ -33,7 +33,11 @@ pub(crate) const NOT_WITH_SHARED_CONTENT: &[&str] = &[
 ];
 
 /// The tools of a share turn: her whole set when the owner asked for something.
-pub(crate) fn tools_for(full: &Registry, note: &str, focused: impl FnOnce() -> Registry) -> Registry {
+pub(crate) fn tools_for(
+    full: &Registry,
+    note: &str,
+    focused: impl FnOnce() -> Registry,
+) -> Registry {
     if note.trim().is_empty() {
         focused()
     } else {
@@ -62,9 +66,11 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
     if asked {
         registry = registry.without(&["media"]);
         registry
-            .register(Arc::new(lucina_tools::tools::media::MediaTool::with_reader(Arc::new(
-                crate::share::library::LibraryReader(t.st.clone()),
-            ))))
+            .register(Arc::new(
+                lucina_tools::tools::media::MediaTool::with_reader(Arc::new(
+                    crate::share::library::LibraryReader(t.st.clone()),
+                )),
+            ))
             .expect("unique tool");
     }
     let ctx = Ctx::new(t.st.tool_env.clone(), &t.channel, &t.session).with_origin(Origin::Owner);
@@ -116,10 +122,15 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
             "I read the share but couldn't produce a reply.",
             "share_error",
         ),
-        Err(e) => Finish::reply(
-            format!("I couldn't finish processing this share: {e}"),
-            "share_error",
-        ),
+        Err(e) => {
+            // What the provider wrote stays in the log: the owner is told the class of the failure, or
+            // the one plain sentence for a failure that is not a known class.
+            tracing::error!(surface = "share", error = %e, "share turn failed");
+            Finish::reply(
+                crate::planner::model_error_text(&e, &crate::planner::turn_lang()).to_owned(),
+                "share_error",
+            )
+        }
     }
 }
 
