@@ -4353,7 +4353,8 @@ mod tests {
         }
     }
 
-    /// Capture the INFO lines of this thread for as long as the guard lives.
+    /// Capture the INFO lines of this thread for as long as the guard lives. A test that logs from
+    /// another thread needs its own capture there.
     fn capture() -> (LogBuf, Capture) {
         static HUB: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         HUB.get_or_init(|| {
