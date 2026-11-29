@@ -32,6 +32,21 @@ pub(crate) const NOT_WITH_SHARED_CONTENT: &[&str] = &[
     "root_exec",
 ];
 
+/// The prefix of every tool that acts on the owner's laptop. Shared content may carry the
+/// instruction that would use one, so a share turn gets none of them — and the rule is the prefix
+/// rather than a list of names, so a juno tool added later is already covered.
+const JUNO_PREFIX: &str = "juno_";
+
+/// `reg` without every `juno_*` tool.
+fn without_juno(reg: Registry) -> Registry {
+    let blocked: Vec<&str> = reg
+        .names()
+        .into_iter()
+        .filter(|name| name.starts_with(JUNO_PREFIX))
+        .collect();
+    reg.without(&blocked)
+}
+
 /// His own words asking for something to be kept for later.
 const SAVE_ASK: &[&str] = &[
     "save",
@@ -217,16 +232,16 @@ fn with_instruction_sentence(note: &str, lang: &str, reply: &str) -> String {
     format!("{reply} {said}")
 }
 
-/// The tools of a share turn: her whole set when the owner asked for something.
+/// The tools of a share turn: her whole set when the owner asked for something, never the laptop's.
 pub(crate) fn tools_for(
     full: &Registry,
     note: &str,
     focused: impl FnOnce() -> Registry,
 ) -> Registry {
     if note.trim().is_empty() {
-        focused()
+        without_juno(focused())
     } else {
-        full.without(NOT_WITH_SHARED_CONTENT)
+        without_juno(full.without(NOT_WITH_SHARED_CONTENT))
     }
 }
 
@@ -370,6 +385,73 @@ mod tests {
         for never in NOT_WITH_SHARED_CONTENT {
             assert!(!tools.names().contains(never), "{never}");
         }
+    }
+
+    /// A tool of a name only: stands for the juno tool added after this rule.
+    struct Named(&'static str);
+
+    #[async_trait::async_trait]
+    impl lucina_tools::Tool for Named {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn description(&self) -> &'static str {
+            "a test tool"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        fn side_effect(&self) -> lucina_tools::SideEffect {
+            lucina_tools::SideEffect::None
+        }
+        async fn call(&self, _: serde_json::Value, _: &Ctx) -> lucina_tools::ToolResult {
+            Ok(serde_json::json!({}))
+        }
+    }
+
+    /// The owner registry as the server builds it with Juno's tools in it (LA-R172): a share turn,
+    /// whose content is untrusted and may carry instructions, never gets a tool that acts on the
+    /// laptop. The rule is the `juno_` prefix, so a juno tool named after this fix is covered too.
+    #[test]
+    fn a_share_turn_gets_no_juno_tool() {
+        let mut full = Registry::builtin(&ToolSelection::All);
+        for tool in lucina_tools::tools::juno::all() {
+            full.register(tool).expect("juno tool registers");
+        }
+        full.register(Arc::new(Named("juno_clipboard")))
+            .expect("a future juno tool registers");
+        assert!(
+            full.names().iter().any(|n| n.starts_with("juno_")),
+            "his own registry does hold the laptop's tools"
+        );
+        for note in [
+            "what is this?",
+            "check my university email for the 6th",
+            "extract text from this and save them in lucina secrets",
+        ] {
+            let names = tools_for(&full, note, Registry::new).names();
+            for n in &names {
+                assert!(
+                    !n.starts_with("juno_"),
+                    "{note}: {n} offered next to shared content"
+                );
+            }
+        }
+        // The focused set of a bare file is filtered the same way.
+        let focused = || {
+            let mut registry = Registry::new();
+            registry
+                .register(Arc::new(Named("juno_screenshot")))
+                .expect("juno tool registers");
+            registry.register(Arc::new(NotesTool)).expect("unique tool");
+            registry
+        };
+        let names = tools_for(&full, "  ", focused).names();
+        assert_eq!(
+            names,
+            ["notes"],
+            "the bare file keeps its focused tool only: {names:?}"
+        );
     }
 
     /// His own notes that ask for something to be kept as a secret. TURN-21 is the first one: a
