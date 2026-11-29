@@ -435,10 +435,10 @@ pub struct DeepSeekConfig {
 }
 
 impl DeepSeekConfig {
-    /// The provider as logs and /health name it: `local` for a model on this machine (a loopback base URL,
-    /// whatever API dialect it speaks), else the dialect's name.
+    /// The provider as logs and /health name it: `local` for a Mistral-dialect model whose base URL is on this
+    /// machine, else the dialect's name (a DeepSeek-dialect model on loopback is still `deepseek`).
     pub fn provider_label(&self) -> &'static str {
-        if host_is_loopback(&self.base_url) {
+        if self.dialect == Dialect::Mistral && host_is_loopback(&self.base_url) {
             "local"
         } else {
             self.dialect.name()

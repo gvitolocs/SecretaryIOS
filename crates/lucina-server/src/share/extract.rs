@@ -349,7 +349,7 @@ async fn close_reading(
 
 /// Hand the GPU lease back to the text model before asking it. The release logs its own single warning
 /// when it cannot confirm the server stopped; here that is never fatal, the read simply goes on.
-async fn lease_back(st: &AppState) {
+pub(super) async fn lease_back(st: &AppState) {
     let _ = super::vision::release_for_text(st).await;
 }
 
@@ -752,6 +752,8 @@ pub(super) async fn transcribe(
     if voice {
         level_wav(&wav).await?;
     }
+    // Whisper needs the card the vision server may still hold.
+    lease_back(st).await;
     let share = &st.cfg.share;
     let duration = lucina_memo::transcribe::duration(&share.whisper, &wav).await?;
     // A short clip (a voice note, chat voice) takes the small, quick Whisper when one is set up: it must not

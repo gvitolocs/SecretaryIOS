@@ -642,9 +642,9 @@ pub(crate) fn hold_use(st: &AppState) -> UseGuard {
 }
 
 /// Whether the text model this turn asks is one on this machine (so it wants the GPU the vision lease holds).
-/// Decided from the active provider's configured base URL, never from a probe.
+/// Decided when the state is built, from the base URL of the model wired to answer, never from a probe.
 fn text_model_is_local(st: &AppState) -> bool {
-    st.cfg.text_model_is_local()
+    st.model_is_local
 }
 
 /// The group a server's payload runs in, taken from the record so nothing ever signals it twice.

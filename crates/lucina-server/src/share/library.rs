@@ -123,7 +123,7 @@ impl DocumentReader for LibraryReader {
         }
         part.path = Some(req.path.to_owned());
         // Not a share: its read writes no timing lines of its own (the chat turn it belongs to is timed there).
-        let x = extract::read(
+        let read = extract::read(
             st,
             &st.cfg.share.dir,
             &mut part,
@@ -135,8 +135,10 @@ impl DocumentReader for LibraryReader {
                 timing: crate::share::ShareTiming::silent(),
             },
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await;
+        // Its caller asks the text model next, whether or not the read worked: the lease goes back first.
+        extract::lease_back(st).await;
+        let x = read.map_err(|e| e.to_string())?;
         let record = memory::Record {
             id,
             share_id: "drive".into(),

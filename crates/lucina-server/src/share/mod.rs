@@ -1464,6 +1464,8 @@ pub(crate) async fn read_local_file(
         }
     };
     let mut budget = TURN_TEXT_BUDGET;
+    // Its caller asks the text model next: the lease the read may have left goes back first.
+    give_the_lease_back(st).await;
     (section(1, &part, &x, &mut budget), part.attachment)
 }
 
@@ -1485,7 +1487,22 @@ pub(crate) fn turn_message(note: &str, _device_lang: &str, content: &str) -> Str
     format!("Owner's question or note: {owner}\n\n<Shared content>{content}</Shared content>")
 }
 
+/// One share, read and answered. Whatever way it ends — a reply, an error on any `?` — the vision lease is
+/// back afterwards (a read may have left the server on it); the text model's own ask is preceded by its
+/// release inside.
 async fn process(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Result<()> {
+    let done = process_parts(st, dir, job).await;
+    give_the_lease_back(st).await;
+    done
+}
+
+async fn give_the_lease_back(st: &AppState) {
+    if let Err(e) = vision::release_for_text(st).await {
+        tracing::debug!(error = %e, "vision: the lease was not given back");
+    }
+}
+
+async fn process_parts(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Result<()> {
     let timing = job.timing.clone();
     // The timeline append is synchronous: a disk that takes its time holds the whole task here.
     let user = timing.begin("ensure_user", true);
@@ -1633,6 +1650,9 @@ async fn process(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Result<()>
         manifest.finish(Outcome::of(&saved), Sizes::NONE);
         saved?;
     }
+    // Every part is read: the lease goes back before any branch below (the voice reply, the library note
+    // and the agent turn alike), whichever of them asks the text model or none.
+    give_the_lease_back(st).await;
     job.stage = "thinking".into();
     let manifest = timing.begin("manifest", false);
     let saved = save(dir, job).await;
@@ -1761,11 +1781,6 @@ async fn process(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Result<()>
             &job.share_id,
             &format!("{}\n{content}", job.note.trim()),
         );
-        // The reading above may have left the vision server on the GPU lease; hand it back before
-        // asking the text model, or the local model meets a gateway 503 (the follow-on turn of 18 Nov).
-        if let Err(e) = vision::release_for_text(st).await {
-            tracing::debug!(error = %e, "vision: the lease was not given back before the text model");
-        }
         let out = crate::chat::share_turn(
             st.clone(),
             message,
@@ -1937,7 +1952,7 @@ mod tests {
     }
 
     /// The incident's own call site: `process` hands the lease back before the share's agent turn. Delete
-    /// the `release_for_text` call above `share_turn` and the model is asked with the server still alive.
+    /// the release before the share's branches and the model is asked with the server still alive.
     #[tokio::test]
     async fn process_gives_the_lease_back_before_the_agent_turn() {
         let dir = tempfile::tempdir().unwrap();

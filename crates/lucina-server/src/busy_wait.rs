@@ -2,8 +2,9 @@
 //!
 //! The local text model answers HTTP 503 "GPU is busy" while another job holds the card. [`BusyWaitModel`]
 //! wraps the model a turn asks and, only when that model is local, waits and asks again instead of handing
-//! the 503 to the turn. The wait holds no vision lock and no vision use: it is a sleep inside the model
-//! call, so a turn that is cancelled or runs out of time drops it with the call.
+//! the 503 to the turn. Only the gateway's busy answer is waited out (any other 503 is told at once), only
+//! for the owner's turn (see [`waits_for`]). The wait holds no vision lock and no vision use: it is a sleep
+//! inside the model call, so a turn that is cancelled or runs out of time drops it with the call.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,22 +17,31 @@ const LONGEST_BACKOFF: Duration = Duration::from_secs(5);
 /// The purposes of the owner's turn: the intent classifier, the plan, the replies and the tool loop.
 /// Every other caller (HTTP routing, video reports, share extraction, shopping names, a model try) has no
 /// turn deadline of its own and never waits.
-pub fn waits_for(_purpose: &str) -> bool {
-    true
+pub fn waits_for(purpose: &str) -> bool {
+    matches!(
+        purpose,
+        "intent" | "plan" | "reply" | "heavy-reply" | "agent"
+    )
 }
 
-/// The longest one call keeps asking: the configured wait, kept inside the turn's deadline, so that when
-/// it runs out the caller still has time to answer with the 503 instead of meeting the deadline.
+/// The longest one call keeps asking: the configured wait, kept inside the turn's deadline (at most half of
+/// it), so that when it runs out the caller still has time to answer with the 503 instead of meeting the
+/// deadline.
 pub fn bound_for(wait: Duration, turn_deadline: Duration) -> Duration {
-    wait.min(turn_deadline)
+    wait.min(turn_deadline / 2)
+}
+
+/// The gateway's busy answer: a 503 whose body says the GPU is busy. Any other 503 (a model that is down, a
+/// proxy, a lease held for another reason) is an answer the turn should see at once.
+fn gpu_is_busy(error: &LlmError) -> bool {
+    matches!(error, LlmError::Status { status: 503, body } if body.to_ascii_lowercase().contains("gpu is busy"))
 }
 
 /// The model of the turn, with the wait for a busy local model (see the module).
 pub struct BusyWaitModel {
     inner: Arc<dyn ChatModel>,
     local: bool,
-    /// How long one call may keep asking, counted from its first ask. The caller passes the smaller of the
-    /// configured wait and the turn's deadline.
+    /// How long one call may keep asking, counted from its first ask. The caller passes [`bound_for`].
     bound: Duration,
     first_backoff: Duration,
 }
@@ -46,10 +56,16 @@ impl BusyWaitModel {
         }
     }
 
-    /// How long to pause after this failure, or `None` when it is not one to wait out: only a 503, only
-    /// from a local model, and only while the bound has time left.
-    fn pause(&self, error: &LlmError, since: Instant, backoff: &mut Duration) -> Option<Duration> {
-        if !self.local || !matches!(error, LlmError::Status { status: 503, .. }) {
+    /// How long to pause after this failure, or `None` when it is not one to wait out: only the gateway's
+    /// busy answer, only from a local model, only for the owner's turn, and only while the bound has time left.
+    fn pause(
+        &self,
+        purpose: &str,
+        error: &LlmError,
+        since: Instant,
+        backoff: &mut Duration,
+    ) -> Option<Duration> {
+        if !self.local || !waits_for(purpose) || !gpu_is_busy(error) {
             return None;
         }
         let left = self
@@ -65,6 +81,7 @@ impl BusyWaitModel {
 #[async_trait::async_trait]
 impl ChatModel for BusyWaitModel {
     async fn complete(&self, request: ChatRequest) -> Result<ChatResponse, LlmError> {
+        let purpose = request.purpose;
         let since = Instant::now();
         let mut backoff = self.first_backoff;
         loop {
@@ -72,7 +89,7 @@ impl ChatModel for BusyWaitModel {
                 Ok(r) => return Ok(r),
                 Err(e) => e,
             };
-            let Some(pause) = self.pause(&error, since, &mut backoff) else {
+            let Some(pause) = self.pause(purpose, &error, since, &mut backoff) else {
                 return Err(error);
             };
             tracing::info!(
@@ -89,6 +106,7 @@ impl ChatModel for BusyWaitModel {
         request: ChatRequest,
         on_delta: &mut (dyn for<'s> FnMut(&'s str) + Send),
     ) -> Result<ChatResponse, LlmError> {
+        let purpose = request.purpose;
         let since = Instant::now();
         let mut backoff = self.first_backoff;
         loop {
@@ -109,7 +127,7 @@ impl ChatModel for BusyWaitModel {
             if delivered {
                 return Err(error);
             }
-            let Some(pause) = self.pause(&error, since, &mut backoff) else {
+            let Some(pause) = self.pause(purpose, &error, since, &mut backoff) else {
                 return Err(error);
             };
             tracing::info!(
