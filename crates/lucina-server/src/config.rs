@@ -258,6 +258,8 @@ pub struct Config {
     pub planner: PlannerMode,
     pub tools: ToolSelection,
     pub turn_deadline: Duration,
+    /// How long a call to the local model that answers 503 "GPU is busy" is asked again (`LUCINA_MODEL_BUSY_WAIT_MS`).
+    pub model_busy_wait: Duration,
     pub oracle_monitor_enabled: bool,
     pub persona_path: Option<PathBuf>,
     /// `LUCINA_RECOVERY_COMPANION_PATH`; unset: the copy built into the binary.
@@ -683,6 +685,7 @@ impl Config {
             },
             tools: ToolSelection::parse(&get("LUCINA_TOOLS").unwrap_or_else(|| "all".into())),
             turn_deadline: Duration::from_millis(num("LUCINA_TURN_DEADLINE_MS", 90_000).max(1000)),
+            model_busy_wait: Duration::from_millis(num("LUCINA_MODEL_BUSY_WAIT_MS", 90_000)),
             oracle_monitor_enabled,
             persona_path: get("LUCINA_PERSONA_PATH").map(PathBuf::from),
             recovery_companion_path: get("LUCINA_RECOVERY_COMPANION_PATH").map(PathBuf::from),

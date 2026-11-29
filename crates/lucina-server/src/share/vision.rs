@@ -859,12 +859,20 @@ pub(crate) mod test_support {
 
     /// Put a stand-in server in the slot, leased or not, with the group id the test created for it.
     pub(crate) async fn hold_server(st: &AppState, child: Child, group: Option<i32>, leased: bool) {
-        *st.share.vision.lock().await = Some(Server::for_test(
-            st.share.ending.clone(),
-            child,
-            group,
-            leased,
-        ));
+        hold_server_at(st, child, group, leased, "http://127.0.0.1:1").await
+    }
+
+    /// [`hold_server`], answering at `url` (a stand-in vision endpoint of the test).
+    pub(crate) async fn hold_server_at(
+        st: &AppState,
+        child: Child,
+        group: Option<i32>,
+        leased: bool,
+        url: &str,
+    ) {
+        let mut server = Server::for_test(st.share.ending.clone(), child, group, leased);
+        server.url = url.to_owned();
+        *st.share.vision.lock().await = Some(server);
     }
 
     /// The text model as the incident had it: 503 while a given vision process is alive (its lease is
@@ -1364,5 +1372,30 @@ mod tests {
             .expect("the freed GPU answers");
         assert_eq!(fields["merchant"], "Netto", "{fields}");
         assert!(!alive(pid), "the vision server was stopped to free the GPU");
+    }
+
+    /// S-a: nothing leased, nothing dying: the release has nothing to give back, and a vision use of
+    /// another share (here held for the whole test) is none of its business. It used to wait out its 15 s
+    /// for that use and then say "still in use".
+    #[tokio::test]
+    async fn a_release_with_nothing_leased_does_not_wait_for_other_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app(&dir, "http://127.0.0.1:11434/v1", None, None);
+        let _use = hold_use(&st);
+        let started = Instant::now();
+        let done = tokio::time::timeout(Duration::from_secs(3), release_for_text(&st))
+            .await
+            .expect("the release stalled behind a use that holds nothing leased");
+        assert!(done.is_ok(), "{done:?}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // A server that holds no lease (the CPU start) is the same: nothing to give back.
+        let (child, pid) = server_child();
+        put_leased_server(&st, child, Some(pid as i32), false).await;
+        let done = tokio::time::timeout(Duration::from_secs(3), release_for_text(&st))
+            .await
+            .expect("the release stalled behind a use, with only an unleased server in the slot");
+        assert!(done.is_ok(), "{done:?}");
+        assert!(alive(pid), "the unleased server is left alone");
     }
 }

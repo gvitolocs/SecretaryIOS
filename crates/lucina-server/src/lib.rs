@@ -16,6 +16,7 @@ pub mod api;
 pub mod au;
 pub mod bot_hospital;
 pub mod bridges;
+pub mod busy_wait;
 pub mod callers;
 pub mod capabilities;
 pub mod card_state;

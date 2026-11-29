@@ -1464,4 +1464,57 @@ mod tests {
             x.warnings
         );
     }
+
+    /// S-c: the lease goes back right before the text model is asked, not after every picture. Two pictures
+    /// of a share, nothing asking the text model between them: the second finds the first one's server
+    /// still up, so the GPU is not cold-started per picture.
+    #[tokio::test]
+    async fn two_pictures_use_one_vision_server_when_nothing_asks_the_text_model_between() {
+        use crate::share::vision::test_support;
+        use wiremock::matchers::{method, path as url_path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let dir = tempfile::tempdir().unwrap();
+        let vision = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(url_path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": "CATEGORY: photo\nA white square."}}]
+            })))
+            .mount(&vision)
+            .await;
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.model_provider = crate::ModelProvider::DeepSeek;
+        for provider in [&mut cfg.deepseek, &mut cfg.mistral, &mut cfg.raffy] {
+            provider.base_url = "http://127.0.0.1:11434/v1".into();
+        }
+        let st = crate::AppState::build(cfg, Some(std::sync::Arc::new(lucina_llm::ScriptedModel::new())))
+            .unwrap();
+        let (child, pid) = test_support::server_child();
+        test_support::hold_server_at(&st, child, Some(pid as i32), true, &vision.uri()).await;
+        let mut pictures = Vec::new();
+        for name in ["one.png", "two.png"] {
+            let file = dir.path().join(name);
+            let made = std::process::Command::new("convert")
+                .args(["-size", "64x64", "xc:white"])
+                .arg(&file)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            pictures.push(file);
+        }
+        let first = image(&st, &pictures[0], ShareTiming::silent()).await.unwrap();
+        assert!(first.text.contains("A white square"), "{}", first.text);
+        assert!(
+            test_support::alive(pid),
+            "the first picture handed the lease back with nothing asking the text model"
+        );
+        let second = image(&st, &pictures[1], ShareTiming::silent()).await.unwrap();
+        assert!(second.text.contains("A white square"), "{}", second.text);
+        assert!(test_support::alive(pid));
+        assert_eq!(
+            vision.received_requests().await.unwrap().len(),
+            2,
+            "both pictures were read by the one server"
+        );
+    }
 }
