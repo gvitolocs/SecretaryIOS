@@ -32,6 +32,160 @@ pub(crate) const NOT_WITH_SHARED_CONTENT: &[&str] = &[
     "root_exec",
 ];
 
+/// His own words asking for something to be kept for later.
+const SAVE_ASK: &[&str] = &[
+    "save",
+    "saves",
+    "saved",
+    "saving",
+    "store",
+    "stores",
+    "stored",
+    "storing",
+    "keep",
+    "keeps",
+    "keeping",
+    "kept",
+    "add",
+    "adds",
+    "added",
+    "adding",
+    "record",
+    "records",
+    "remember",
+    "remembered",
+    "put",
+    "insert",
+    "import",
+    "stash",
+    "gem",
+    "gemmer",
+    "gemte",
+    "gemt",
+    "opbevar",
+    "opbevarer",
+    "tilføj",
+    "tilføjer",
+    "husk",
+    "huske",
+    "salva",
+    "salvami",
+    "salvare",
+    "salvi",
+    "aggiungi",
+    "aggiungere",
+    "inserisci",
+    "inserire",
+    "memorizza",
+    "memorizzare",
+    "conserva",
+    "conservare",
+    "registra",
+    "registrare",
+];
+/// A word naming the kind of thing only the owner may hand her, in his own text.
+const SECRET_WORD: &[&str] = &[
+    "secret",
+    "secrets",
+    "password",
+    "passwords",
+    "passcode",
+    "passcodes",
+    "passphrase",
+    "pinkode",
+    "token",
+    "tokens",
+    "credential",
+    "credentials",
+    "credenziale",
+    "credenziali",
+    "hemmelighed",
+    "hemmeligheder",
+    "adgangskode",
+    "adgangskoden",
+    "adgangskoder",
+    "kodeord",
+    "kodeordet",
+    "segreto",
+    "segreti",
+    "apikey",
+    "api-key",
+];
+/// An `api` alone is a system he is asking about; `api` with one of these is a key he wants kept.
+const KEY_WORD: &[&str] = &["key", "keys", "nøgle", "nøglen", "chiave", "chiavi"];
+/// Words that turn an ask around ("do not save", "ikke gem"): a mention, not a request.
+const NOT_WORD: &[&str] = &[
+    "not", "no", "dont", "don't", "never", "without", "uden", "ikke", "aldrig", "non", "mai",
+    "senza",
+];
+
+/// The note cut into lowercase words, punctuation off the ends.
+fn note_words(note: &str) -> Vec<String> {
+    note.replace('’', "'")
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-')
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Whether the owner's own note on a share asks to save, keep or store something as a secret. A
+/// storing verb and a secret word in the same note ("save them in lucina secrets", "gem
+/// adgangskoden", "salva i segreti"), the verb his and not turned around by a "do not". A note that
+/// only mentions a password asks for nothing and gets nothing.
+///
+/// Only his note is read, never the shared content: it is what a picture or a document says, not
+/// what he says, and it is untrusted. The decision is words only — no model, which is the part that
+/// cannot be told what to hide.
+fn note_asks_to_save_secret(note: &str) -> bool {
+    let words = note_words(note);
+    let asked = words.iter().enumerate().any(|(i, w)| {
+        SAVE_ASK.contains(&w.as_str())
+            && !words[i.saturating_sub(1)..i]
+                .iter()
+                .any(|before| NOT_WORD.contains(&before.as_str()))
+    });
+    let named = words.iter().any(|w| SECRET_WORD.contains(&w.as_str()))
+        || words
+            .windows(2)
+            .any(|pair| pair[0] == "api" && KEY_WORD.contains(&pair[1].as_str()));
+    asked && named
+}
+
+/// What he is told instead of the save: the secret tools never come near shared content, so a
+/// secret has to reach her through the chat. One plain sentence, Danish only for a Danish turn
+/// (an Italian note is answered in English, as everywhere else).
+const SECRET_SAVE_EN: &str =
+    "I don't save secrets from a shared picture or file; paste the text in chat and I can keep it.";
+const SECRET_SAVE_DA: &str = "Jeg gemmer ikke hemmeligheder fra et delt billede eller en delt fil; indsæt teksten i chatten, så kan jeg gemme den.";
+
+fn secret_save_sentence(lang: &str) -> &'static str {
+    if lang.starts_with("Reply language: Danish") {
+        SECRET_SAVE_DA
+    } else {
+        SECRET_SAVE_EN
+    }
+}
+
+/// The reply with that sentence in front of it, once: said whatever the turn got back, a model
+/// failure included, since the ask is known before the call and the answer to it does not need one.
+fn with_secret_sentence(note: &str, lang: &str, reply: &str) -> String {
+    let reply = reply.trim();
+    if !note_asks_to_save_secret(note) {
+        return reply.to_owned();
+    }
+    let sentence = secret_save_sentence(lang);
+    if reply.is_empty() {
+        sentence.to_owned()
+    } else if reply.starts_with(sentence) {
+        reply.to_owned()
+    } else {
+        format!("{sentence} {reply}")
+    }
+}
+
 /// The tools of a share turn: her whole set when the owner asked for something.
 pub(crate) fn tools_for(
     full: &Registry,
@@ -104,6 +258,9 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
             ..AgentConfig::default()
         }
     };
+    // His note is answered before the model is asked: the sentence goes in front of every way this
+    // turn ends, including a call that fails.
+    let lang = crate::planner::turn_lang();
     match agent::run(
         t.st.model.as_ref(),
         &registry,
@@ -115,11 +272,16 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
     )
     .await
     {
-        Ok(out) if !out.text.trim().is_empty() => {
-            super::effects_to_finish(&ctx.effects(), out.text)
-        }
+        Ok(out) if !out.text.trim().is_empty() => super::effects_to_finish(
+            &ctx.effects(),
+            with_secret_sentence(&t.share_note, &lang, &out.text),
+        ),
         Ok(_) => Finish::reply(
-            "I read the share but couldn't produce a reply.",
+            with_secret_sentence(
+                &t.share_note,
+                &lang,
+                "I read the share but couldn't produce a reply.",
+            ),
             "share_error",
         ),
         Err(e) => {
@@ -127,7 +289,11 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
             // the one plain sentence for a failure that is not a known class.
             tracing::error!(surface = "share", error = %e, "share turn failed");
             Finish::reply(
-                crate::planner::model_error_text(&e, &crate::planner::turn_lang()).to_owned(),
+                with_secret_sentence(
+                    &t.share_note,
+                    &lang,
+                    crate::planner::model_error_text(&e, &lang),
+                ),
                 "share_error",
             )
         }
