@@ -93,6 +93,11 @@ pub fn generate(
     std::fs::create_dir_all(&dir)?;
     let preview = dir.join("preview.jpg");
     let poster = dir.join("poster.jpg");
+    // New renditions of the picture mean the cached full one (`full.rs`) is stale, even when the
+    // version did not change (an edit's remake).
+    if kind == "photo" {
+        crate::full::purge_item(cfg, item_id);
+    }
     let source: Option<PathBuf> = match kind {
         // An edited photo's renditions show the edit (`edits.rs` keeps the derivative here).
         "photo" => {
