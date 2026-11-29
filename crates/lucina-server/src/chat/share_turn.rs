@@ -32,6 +32,21 @@ pub(crate) const NOT_WITH_SHARED_CONTENT: &[&str] = &[
     "root_exec",
 ];
 
+/// The prefix of every tool that acts on the owner's laptop. Shared content may carry the
+/// instruction that would use one, so a share turn gets none of them — and the rule is the prefix
+/// rather than a list of names, so a juno tool added later is already covered.
+const JUNO_PREFIX: &str = "juno_";
+
+/// `reg` without every `juno_*` tool.
+fn without_juno(reg: Registry) -> Registry {
+    let blocked: Vec<&str> = reg
+        .names()
+        .into_iter()
+        .filter(|name| name.starts_with(JUNO_PREFIX))
+        .collect();
+    reg.without(&blocked)
+}
+
 /// His own words asking for something to be kept for later.
 const SAVE_ASK: &[&str] = &[
     "save",
@@ -217,16 +232,16 @@ fn with_instruction_sentence(note: &str, lang: &str, reply: &str) -> String {
     format!("{reply} {said}")
 }
 
-/// The tools of a share turn: her whole set when the owner asked for something.
+/// The tools of a share turn: her whole set when the owner asked for something, never the laptop's.
 pub(crate) fn tools_for(
     full: &Registry,
     note: &str,
     focused: impl FnOnce() -> Registry,
 ) -> Registry {
     if note.trim().is_empty() {
-        focused()
+        without_juno(focused())
     } else {
-        full.without(NOT_WITH_SHARED_CONTENT)
+        without_juno(full.without(NOT_WITH_SHARED_CONTENT))
     }
 }
 
