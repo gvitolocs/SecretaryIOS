@@ -167,4 +167,110 @@ mod tests {
             assert!(!tools.names().contains(never), "{never}");
         }
     }
+
+    /// His own notes that ask for something to be kept as a secret. TURN-21 is the first one: a
+    /// picture of a passlist with "extract text from this and save them in lucina secrets" written
+    /// on it, which she can never do and used not to say.
+    const ASKING_NOTES: &[&str] = &[
+        "extract text from this and save them in lucina secrets",
+        "SAVE these secrets!",
+        "keep the api key from this pdf",
+        "gem adgangskoden til bæreren som hemmelighed",
+        "opbevar api nøglen fra filen",
+        "salva i segreti nel vault",
+        "store the token",
+        "add my passcode to your secrets",
+        "put the wifi kodeord in lucina secrets",
+    ];
+
+    /// Notes with a secret word in them that ask for nothing kept: no sentence.
+    const NOT_ASKING_NOTES: &[&str] = &[
+        "",
+        "   ",
+        "what is this?",
+        "check my university email for the 6th",
+        "Tell one agent to fix this",
+        "the file has my password in it, what does it say",
+        "why is my passcode written here?",
+        "do not save this password anywhere",
+        "don't keep the token in your notes",
+        "read this and tell me about the api",
+    ];
+
+    #[test]
+    fn an_asking_note_is_seen_and_a_mentioning_note_is_not() {
+        for note in ASKING_NOTES {
+            assert!(note_asks_to_save_secret(note), "{note}");
+        }
+        for note in NOT_ASKING_NOTES {
+            assert!(!note_asks_to_save_secret(note), "{note}");
+        }
+    }
+
+    /// The sentence is what he is told instead of the save; the guard itself stays, so the
+    /// secret tools are still nowhere near shared content.
+    #[test]
+    fn an_asking_note_still_gets_no_secret_tool() {
+        for note in ASKING_NOTES {
+            let tools = tools_for(&full(), note, Registry::new);
+            for never in NOT_WITH_SHARED_CONTENT {
+                assert!(!tools.names().contains(never), "{note}: {never}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_secret_sentence_is_one_plain_line_in_the_reply_language() {
+        use lucina_intent::lang::{language_line, Lang};
+        let en = "I don't save secrets from a shared picture or file; paste the text in chat and I can keep it.";
+        let da = "Jeg gemmer ikke hemmeligheder fra et delt billede eller en delt fil; indsæt teksten i chatten, så kan jeg gemme den.";
+        assert_eq!(secret_save_sentence(&language_line(Lang::En)), en);
+        assert_eq!(secret_save_sentence(&language_line(Lang::Da)), da);
+        // Italian notes are answered in English, as every other language but Danish.
+        assert_eq!(secret_save_sentence(&language_line(Lang::It)), en);
+        // Outside a turn there is no line at all: English.
+        assert_eq!(secret_save_sentence(""), en);
+        for line in [en, da] {
+            assert!(!line.contains('\n') && line.ends_with('.'), "{line}");
+            assert_eq!(line.matches('.').count(), 1, "{line}");
+        }
+    }
+
+    /// One sentence, first in the reply, once only — and also when the model call failed and the
+    /// turn has nothing else to say but its own plain failure line.
+    #[test]
+    fn the_share_reply_begins_with_the_secret_sentence_once() {
+        use lucina_intent::lang::{language_line, Lang};
+        let note = "extract text from this and save them in lucina secrets";
+        let en = secret_save_sentence("");
+        let reply = with_secret_sentence(note, "", "I saved them for you.");
+        assert!(reply.starts_with(en), "{reply}");
+        assert_eq!(reply.matches(en).count(), 1, "{reply}");
+        assert_eq!(
+            with_secret_sentence(note, "", &reply).matches(en).count(),
+            1,
+            "the sentence is never said twice"
+        );
+        let failure = crate::planner::model_failure_text("");
+        let failed = with_secret_sentence(note, "", failure);
+        assert!(
+            failed.starts_with(en) && failed.contains(failure),
+            "{failed}"
+        );
+        let da = secret_save_sentence(&language_line(Lang::Da));
+        assert!(
+            with_secret_sentence(
+                "gem adgangskoden som hemmelighed",
+                &language_line(Lang::Da),
+                "Okay."
+            )
+            .starts_with(da),
+            "the danish note gets the danish sentence"
+        );
+        assert_eq!(
+            with_secret_sentence("what is this?", "", "It is an invoice."),
+            "It is an invoice."
+        );
+        assert_eq!(with_secret_sentence(note, "", "   "), en);
+    }
 }
