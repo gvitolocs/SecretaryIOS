@@ -18,10 +18,11 @@
 //!
 //! Making one is heavy, so [`ENCODERS`] of them are made at a time however many items ask, and the
 //! requests for one picture share its encoding: the second waits for the file the first wrote rather
-//! than running the decoder again. Where the original cannot be decoded at all, the item's own
-//! rendering goes out instead — `edited.jpg` or `preview.jpg`, uncached and under a validator of its
-//! own, since it is a smaller picture than the one the route names. A failure is not retried for
-//! [`RETRY_AFTER`].
+//! than running the decoder again. Both slots belong to the job, so a client hanging up mid-decode
+//! starts neither a second encode nor a second charge on the budget. Where the original cannot be
+//! decoded at all, the item's own rendering goes out instead — `edited.jpg` or `preview.jpg`, uncached
+//! and under a validator of its own, since it is a smaller picture than the one the route names. Such
+//! a picture is remembered with a failure: neither is tried again for [`RETRY_AFTER`].
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -64,6 +65,9 @@ pub struct Rendition {
     pub ext: &'static str,
     /// What a client may keep it for: only the cached picture is the original's own size.
     pub cache: &'static str,
+    /// Ours to throw away when it turns out not to be readable: a cached encoding, not one of the
+    /// item's own files.
+    pub cached: bool,
 }
 
 /// JPEG XL only for a client that says it reads it; the rest get JPEG.
@@ -81,6 +85,7 @@ fn form(jxl: bool, path: PathBuf) -> Rendition {
         etag_file: if jxl { "full.jxl" } else { "full.jpg" },
         ext: if jxl { "jxl" } else { "jpg" },
         cache: CACHED,
+        cached: true,
     }
 }
 
@@ -94,6 +99,7 @@ fn fallback(path: PathBuf) -> Rendition {
         etag_file: "full-fallback.jpg",
         ext: "jpg",
         cache: UNCACHED,
+        cached: false,
     }
 }
 
@@ -121,20 +127,26 @@ fn names_image_type(accept: &str) -> bool {
 }
 
 /// Whether `/original` answers this request with the rendition instead of the file: something is
-/// loading a picture here, and it cannot decode HEIC. `Sec-Fetch-Dest: image` is the sure word of an
-/// `<img>`, but the Mac app re-issues its requests through `session.fetch` and may not carry it, so
-/// a concrete image type in `Accept` says the same. An app (`*/*`), a `fetch()` and a navigation name
-/// none of either.
+/// loading a picture here, and it cannot decode HEIC.
+///
+/// A `Sec-Fetch-Dest` says what the request is for and outranks the `Accept`, which for a browser is
+/// its standing list of decodable types rather than a wish: only `image` — an `<img>` — wants a
+/// picture. A `document`, an `empty` fetch() and a download keep the file. When the header is absent
+/// (the Mac app re-issues through `session.fetch`, which may drop it) the `Accept` is the only word,
+/// and a concrete image type without `image/heic`/`image/heif` means the same thing an `image`
+/// destination does.
 pub fn needs_rendition(headers: &HeaderMap) -> bool {
-    let dest = headers
-        .get("sec-fetch-dest")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|d| d.eq_ignore_ascii_case("image"));
     let accept = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    (dest || names_image_type(accept)) && !takes_heic(accept)
+    if takes_heic(accept) {
+        return false;
+    }
+    match headers.get("sec-fetch-dest").and_then(|v| v.to_str().ok()) {
+        Some(dest) => dest.eq_ignore_ascii_case("image"),
+        None => names_image_type(accept),
+    }
 }
 
 /// A photo whose original is a HEIF file: by its type, or by the name it came with when the type
@@ -167,18 +179,23 @@ pub fn encode_key(item_id: &str, version: i64, jxl: bool) -> String {
     )
 }
 
-/// The lock of one encoding, made when first asked for: requests for the same picture wait behind it
+/// The slot of one encoding, made when first asked for: requests for the same picture wait behind it
 /// and find the file the first one wrote, instead of each running the decoder.
-fn flight(lib: &Library, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let fresh = Arc::new(tokio::sync::Mutex::new(()));
-    match lib.full_flight.lock() {
-        Ok(mut map) => map
-            .entry(key.to_string())
-            .or_insert_with(|| fresh.clone())
-            .clone(),
-        // The map cannot be shared, so this request encodes on a lock of its own.
-        Err(_) => fresh,
+///
+/// The map holds a `Weak`, so an entry lives exactly as long as a request holds the slot and cannot
+/// grow with the items the service has ever rendered.
+fn flight(lib: &Library, key: &str) -> Arc<tokio::sync::Semaphore> {
+    let fresh = Arc::new(tokio::sync::Semaphore::new(1));
+    let Ok(mut map) = lib.full_flight.lock() else {
+        // The map cannot be shared, so this request encodes on a slot of its own.
+        return fresh;
+    };
+    map.retain(|_, slot| slot.strong_count() > 0);
+    if let Some(held) = map.get(key).and_then(|w| w.upgrade()) {
+        return held;
     }
+    map.insert(key.to_string(), Arc::downgrade(&fresh));
+    fresh
 }
 
 /// Whether a job for `key` failed so recently that asking again should not run it.
@@ -208,41 +225,42 @@ pub async fn rendition(
     let jxl = wants_jxl(headers);
     let dst = cache_path(&lib.cfg, item, jxl);
     let key = encode_key(&item.id, item.version, jxl);
-    let flight = flight(lib, &key);
-    let _guard = flight.lock().await;
-    // The cache is a file: its check and its bookkeeping belong on the blocking pool.
-    let cached = {
-        let path = dst.clone();
-        tokio::task::spawn_blocking(move || {
-            if !usable(&path) {
-                return false;
-            }
-            touch(&path);
-            true
-        })
-        .await
-        .unwrap_or(false)
-    };
-    if cached {
+    if is_cached(&dst).await {
         return Some(form(jxl, dst));
     }
+    // Remembered as one that cannot be made here: its rendering still answers, without the decoder
+    // running again for it on every request.
     if failed_recently(lib, &key) {
-        return None;
+        return stand_in(lib, &item.id).await;
     }
-    // The encoder slot is held by the job itself, so it counts while the picture is made.
-    let permit = lib.full_encodes.clone().acquire_owned().await.ok()?;
+    let slot = flight(lib, &key);
+    let permit = slot.clone().acquire_owned().await.ok()?;
+    let encoder = lib.full_encodes.clone().acquire_owned().await.ok()?;
     let cfg = lib.cfg.clone();
     let src = original.to_path_buf();
     let thumbs = thumbs::dir_for(&cfg, &item.id);
     let out = dst.clone();
     let made = tokio::task::spawn_blocking(move || {
+        // Both slots belong to the job: a client hanging up while it runs neither frees the picture
+        // for a second encode nor spends the service's budget twice. Waiting for the slots can mean
+        // another request made this very file, so the cache is looked at again here.
         let _permit = permit;
+        let _encoder = encoder;
+        if usable(&out) {
+            touch(&out);
+            return Ok(Made::Cached);
+        }
         make(&cfg, &src, &thumbs, &out, jxl)
     })
     .await;
     match made {
         Ok(Ok(Made::Cached)) => Some(form(jxl, dst)),
-        Ok(Ok(Made::Rendered(path))) => Some(fallback(path)),
+        Ok(Ok(Made::Rendered(path))) => {
+            // The original stands no better chance of decoding on the next request: remembered as a
+            // failure, though it is answered from the item's own rendering meanwhile.
+            note_failure(lib, &key);
+            Some(fallback(path))
+        }
         Ok(Err(e)) => {
             note_failure(lib, &key);
             tracing::warn!(item = %item.id, error = %e, "the full rendition could not be made");
@@ -254,6 +272,27 @@ pub async fn rendition(
             None
         }
     }
+}
+
+/// The cached file, checked and moved to the end of the queue off the runtime.
+async fn is_cached(path: &Path) -> bool {
+    let path = path.to_path_buf();
+    let want = move || -> bool {
+        if !usable(&path) {
+            return false;
+        }
+        touch(&path);
+        true
+    };
+    tokio::task::spawn_blocking(want).await.unwrap_or(false)
+}
+
+/// The item's own rendering, for a picture this server cannot decode: `None` when there is none.
+async fn stand_in(lib: &Library, item_id: &str) -> Option<Rendition> {
+    let dir = thumbs::dir_for(&lib.cfg, item_id);
+    tokio::task::spawn_blocking(move || fallback_source(&dir).map(fallback))
+        .await
+        .unwrap_or(None)
 }
 
 fn usable(path: &Path) -> bool {
@@ -455,6 +494,8 @@ mod tests {
     }
 
     /// A browser loading a picture it cannot decode gets the rendition; every other client the file.
+    /// Where the request says what it is for, that is what counts: its `Accept` is a browser's
+    /// standing list of types it can decode, not a wish about this particular URL.
     #[test]
     fn the_original_negotiates_by_what_the_client_says_it_reads() {
         let ask = |dest: Option<&str>, accept: &str| {
@@ -467,19 +508,34 @@ mod tests {
         };
         const CHROMIUM: &str = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
         const SAFARI: &str = "image/webp,image/avif,image/jxl,image/heic,image/heic-sequence,video/*;q=0.8,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5";
+        // What Chromium sends when the address bar or a page itself is asked for: the same image
+        // list as an `<img>`, and it is still not a picture being loaded.
+        const NAVIGATION: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8";
         assert!(ask(Some("image"), CHROMIUM));
         // The Mac app: the same Accept, but its session.fetch may drop the destination.
         assert!(ask(None, CHROMIUM));
-        assert!(ask(Some("empty"), "image/jxl,image/avif,image/*"));
+        assert!(ask(None, "image/jxl,image/avif,image/*"));
         assert!(!ask(Some("image"), SAFARI), "Safari reads the HEIC itself");
         assert!(!ask(Some("image"), "text/html,image/heif;q=0.9,*/*"));
         // Naming only the sequence type is not naming `image/heic`: the rule is the two names.
         assert!(ask(Some("image"), "image/heic-sequence,image/*"));
+        assert!(
+            !ask(Some("empty"), "image/jxl,image/avif,image/*"),
+            "a fetch() says where the bytes go, and it is not an <img>"
+        );
         assert!(!ask(Some("empty"), "*/*"), "an app and a fetch()");
         assert!(!ask(None, "*/*"));
         assert!(
+            !ask(Some("document"), NAVIGATION),
+            "a navigation, whatever its Accept names"
+        );
+        assert!(
             !ask(Some("document"), "text/html,application/xhtml+xml"),
             "a navigation"
+        );
+        assert!(
+            !ask(Some("empty"), CHROMIUM),
+            "the destination outranks the standing image list"
         );
         assert!(!ask(None, ""), "a request that says nothing");
         assert!(ask(Some("image"), ""), "the destination alone");
@@ -504,7 +560,7 @@ mod tests {
         (tmp, Library::open(cfg).unwrap())
     }
 
-    /// Requests for one picture share its lock, so the second finds the file the first wrote instead
+    /// Requests for one picture share its slot, so the second finds the file the first wrote instead
     /// of running the decoder again; another format or version is another question.
     #[tokio::test]
     async fn one_picture_is_made_by_one_request_at_a_time() {
@@ -512,12 +568,58 @@ mod tests {
         let a = flight(&lib, "itm_a-1-jxl");
         let same = flight(&lib, "itm_a-1-jxl");
         let other = flight(&lib, "itm_a-1-jpg");
-        assert!(Arc::ptr_eq(&a, &same), "the same question, the same lock");
+        assert!(Arc::ptr_eq(&a, &same), "the same question, the same slot");
         assert!(!Arc::ptr_eq(&a, &other), "the other format waits apart");
-        let guard = a.lock().await;
-        assert!(same.try_lock().is_err(), "held while the picture is made");
-        drop(guard);
-        assert!(same.try_lock().is_ok(), "free again once it is done");
+        let held = a.clone().try_acquire_owned().unwrap();
+        assert!(
+            same.clone().try_acquire_owned().is_err(),
+            "taken while the picture is made"
+        );
+        drop(held);
+        assert!(
+            same.clone().try_acquire_owned().is_ok(),
+            "free once it is done"
+        );
+    }
+
+    /// A picture nobody is waiting for any more leaves no entry: the map holds the encoding's slot
+    /// weakly, so it does not grow with every item and version the service has ever rendered.
+    #[test]
+    fn a_finished_flight_leaves_nothing_behind() {
+        let (_tmp, lib) = library();
+        let map = || lib.full_flight.lock().unwrap().len();
+        let a = flight(&lib, "itm_a-1-jxl");
+        let _same = flight(&lib, "itm_a-1-jxl");
+        let _b = flight(&lib, "itm_b-2-jpg");
+        assert_eq!(map(), 2);
+        drop(a);
+        drop(_same);
+        drop(_b);
+        let _next = flight(&lib, "itm_c-1-jpg");
+        assert_eq!(map(), 1, "only the flight that is held survives");
+    }
+
+    /// The item's own rendering is what stands in for a picture that cannot be decoded, and it is
+    /// found there without the decoder: the fallback is remembered as a failure.
+    #[tokio::test]
+    async fn a_standing_in_rendering_is_found_without_decoding() {
+        let (_tmp, lib) = library();
+        let dir = thumbs::dir_for(&lib.cfg, "itm_a");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("preview.jpg"), b"jpeg").unwrap();
+        let r = stand_in(&lib, "itm_a")
+            .await
+            .expect("the item's rendering answers");
+        assert_eq!(r.mime, "image/jpeg");
+        assert!(!r.cached, "not this item's cached rendition");
+        assert_eq!(r.cache, UNCACHED);
+        assert!(stand_in(&lib, "itm_b").await.is_none());
+        let key = encode_key("itm_a", 1, false);
+        note_failure(&lib, &key);
+        assert!(
+            failed_recently(&lib, &key),
+            "so the next request does not run ffmpeg again"
+        );
     }
 
     /// Two whole pictures are encoded at a time, however many items ask for one.
