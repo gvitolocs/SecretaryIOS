@@ -186,6 +186,37 @@ fn with_secret_sentence(note: &str, lang: &str, reply: &str) -> String {
     }
 }
 
+/// What he is told when the card was taken from the model that was to carry out his note: the
+/// instruction did not run, so it has to be sent again. English for every language but Danish, as the
+/// sentence about secrets.
+const NOT_RUN_EN: &str = "I did not carry out your instruction; send it again.";
+const NOT_RUN_DA: &str = "Jeg har ikke udført din besked; send den igen.";
+
+fn not_run_sentence(lang: &str) -> &'static str {
+    if lang.starts_with("Reply language: Danish") {
+        NOT_RUN_DA
+    } else {
+        NOT_RUN_EN
+    }
+}
+
+/// The model's own sentence, with the answer to his note after it: nothing of it ran. Only a share that
+/// carries a note of his gets it (a bare file asked for nothing), and it never says the same twice.
+fn with_instruction_sentence(note: &str, lang: &str, reply: &str) -> String {
+    let reply = reply.trim();
+    if note.trim().is_empty() {
+        return reply.to_owned();
+    }
+    let said = not_run_sentence(lang);
+    if reply.is_empty() {
+        return said.to_owned();
+    }
+    if reply.contains(said) {
+        return reply.to_owned();
+    }
+    format!("{reply} {said}")
+}
+
 /// The tools of a share turn: her whole set when the owner asked for something.
 pub(crate) fn tools_for(
     full: &Registry,
@@ -286,14 +317,21 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
         ),
         Err(e) => {
             // What the provider wrote stays in the log: the owner is told the class of the failure, or
-            // the one plain sentence for a failure that is not a known class.
+            // the one plain sentence for a failure that is not a known class. With the gateway's busy
+            // answer his own note is answered as well: nothing of it ran (LA-C066, TURN-15).
             tracing::error!(surface = "share", error = %e, "share turn failed");
+            let said = crate::planner::model_error_text_with(
+                &e,
+                &lang,
+                crate::planner::CardHolder::read(t.st),
+            );
+            let said = if crate::busy_wait::gpu_is_busy(&e) {
+                with_instruction_sentence(&t.share_note, &lang, said)
+            } else {
+                said.to_owned()
+            };
             Finish::reply(
-                with_secret_sentence(
-                    &t.share_note,
-                    &lang,
-                    crate::planner::model_error_text(&e, &lang),
-                ),
+                with_secret_sentence(&t.share_note, &lang, &said),
                 "share_error",
             )
         }
@@ -438,5 +476,98 @@ mod tests {
             "It is an invoice."
         );
         assert_eq!(with_secret_sentence(note, "", "   "), en);
+    }
+
+    /// LA-C066 (TURN-15): with his note on the share and the card taken from the model, the reply says
+    /// both — why there is no answer, and that the instruction did not run. Never for a bare file, never
+    /// twice, and never for a failure that is not the busy answer.
+    #[test]
+    fn the_busy_share_says_the_card_and_that_the_note_did_not_run() {
+        use crate::planner::CardHolder;
+        use lucina_intent::lang::{language_line, Lang};
+        let (en, da, it) = (
+            language_line(Lang::En),
+            language_line(Lang::Da),
+            language_line(Lang::It),
+        );
+        let card_en = "Another job is using the graphics card my model needs, so I can't answer yet. Try again in a few minutes.";
+        let card_da = "Et andet job bruger grafikkortet, som min model har brug for, så jeg kan ikke svare endnu. Prøv igen om nogle minutter.";
+        let picture_en = "My picture reader is still using the graphics card, so I can't answer yet. Try again in a few minutes.";
+        let not_run_en = "I did not carry out your instruction; send it again.";
+        let not_run_da = "Jeg har ikke udført din besked; send den igen.";
+        let busy = |status: u16, body: &str| lucina_llm::LlmError::Status {
+            status,
+            body: body.into(),
+        };
+        let said = |lang: &str, card: CardHolder| {
+            crate::planner::model_error_text_with(&busy(503, "GPU is busy"), lang, card)
+        };
+
+        // Both languages, with the model's sentence first.
+        assert_eq!(
+            with_instruction_sentence(
+                "remind me about this tonight",
+                &en,
+                said(&en, CardHolder::AnotherJob)
+            ),
+            format!("{card_en} {not_run_en}")
+        );
+        assert_eq!(
+            with_instruction_sentence(
+                "giv mig en påmindelse om den",
+                &da,
+                said(&da, CardHolder::AnotherJob)
+            ),
+            format!("{card_da} {not_run_da}")
+        );
+        // The reader that holds the card is named instead, and Italian is answered in English.
+        assert_eq!(
+            with_instruction_sentence("remind me", &en, said(&en, CardHolder::PictureModel)),
+            format!("{picture_en} {not_run_en}")
+        );
+        assert_eq!(
+            with_instruction_sentence("ricordamelo", &it, said(&it, CardHolder::PictureModel)),
+            format!("{picture_en} {not_run_en}")
+        );
+        // A bare file asked for nothing: the model's sentence on its own.
+        assert_eq!(
+            with_instruction_sentence("", &en, said(&en, CardHolder::AnotherJob)),
+            card_en
+        );
+        assert_eq!(
+            with_instruction_sentence("   ", &da, said(&da, CardHolder::AnotherJob)),
+            card_da
+        );
+        // It is said once, whatever it is joined to.
+        let twice = with_instruction_sentence(
+            "remind me",
+            &en,
+            &with_instruction_sentence("remind me", &en, said(&en, CardHolder::AnotherJob)),
+        );
+        assert_eq!(twice.matches(not_run_en).count(), 1, "{twice}");
+
+        // The sentence about secrets keeps its place in front of both, once (share_turn's own rule).
+        let note = "extract text from this and save them in lucina secrets";
+        let secret = secret_save_sentence(&en);
+        let full = with_secret_sentence(
+            note,
+            &en,
+            &with_instruction_sentence(note, &en, said(&en, CardHolder::AnotherJob)),
+        );
+        assert!(full.starts_with(secret), "{full}");
+        assert_eq!(full.matches(secret).count(), 1, "{full}");
+        assert_eq!(full.matches(not_run_en).count(), 1, "{full}");
+        assert!(full.contains(card_en), "{full}");
+
+        // Another failure, another holder: only the model's sentence, no word about an instruction.
+        assert!(!crate::busy_wait::gpu_is_busy(&busy(
+            503,
+            r#"{"error":"Insufficient Balance"}"#
+        )));
+        assert!(!crate::busy_wait::gpu_is_busy(&busy(429, "GPU is busy")));
+        assert!(crate::busy_wait::gpu_is_busy(&busy(
+            503,
+            "the GPU is busy, try later"
+        )));
     }
 }

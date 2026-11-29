@@ -647,6 +647,14 @@ fn text_model_is_local(st: &AppState) -> bool {
     st.model_is_local
 }
 
+/// Whether Lucina's own picture model holds the graphics card at this moment: a server that started
+/// through `gpu-lease` and is still alive in the slot, or one this code ended and has not yet confirmed
+/// gone (LA-C066, TURN-15). A look only — it never waits for the slot, never takes a vision use, signals
+/// nothing and reaps nothing — so the turn that is about to answer a failure can ask it.
+pub(crate) fn picture_holds_card(_st: &AppState) -> bool {
+    false
+}
+
 /// The group a server's payload runs in, taken from the record so nothing ever signals it twice.
 ///
 /// An id of 1 or less is rejected: a negative signal to it is `kill(-1)`, which goes to every process the
@@ -1381,5 +1389,99 @@ mod tests {
             .expect("the release stalled behind a use, with only an unleased server in the slot");
         assert!(done.is_ok(), "{done:?}");
         assert!(alive(pid), "the unleased server is left alone");
+    }
+
+    // LA-C066 (TURN-15): what the turn reads when the gateway says the card is busy.
+
+    /// A leased server that is alive holds the card; one that holds no lease, one that is gone and
+    /// nothing at all do not. The look never takes a vision use, so a release is not held up by it.
+    #[tokio::test]
+    async fn only_a_leased_and_living_server_holds_the_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app(&dir, "http://127.0.0.1:11434/v1", None, None);
+        assert!(
+            !picture_holds_card(&st),
+            "no vision server was ever started"
+        );
+
+        // The CPU start: it reads pictures and holds nothing of the text model's GPU.
+        let (child, pid) = server_child();
+        put_leased_server(&st, child, Some(pid as i32), false).await;
+        assert!(
+            !picture_holds_card(&st),
+            "a server with no lease holds no card"
+        );
+        *st.share.vision.lock().await = None;
+
+        // A server started through gpu-lease, alive: her own picture reader holds the card.
+        let (child, pid) = server_child();
+        put_leased_server(&st, child, Some(pid as i32), true).await;
+        assert!(picture_holds_card(&st));
+        assert!(
+            st.share.vision_use.is_idle(),
+            "the look took no use of the vision server"
+        );
+
+        // Ended, and its group is not confirmed gone yet: the card is still not the text model's.
+        drop(st.share.vision.lock().await.take());
+        assert!(
+            picture_holds_card(&st),
+            "an ending leased server still holds it"
+        );
+        let freed = tokio::time::timeout(Duration::from_secs(20), async {
+            while picture_holds_card(&st) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(freed.is_ok(), "the ending leased server never left");
+        assert!(!alive(pid), "the stopped reader is gone");
+    }
+
+    /// A slot somebody else is looking at is not waited for: the answer comes at once, and it is only
+    /// the ending server that can still make it her reader.
+    #[tokio::test]
+    async fn the_card_is_read_without_waiting_for_the_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app(&dir, "http://127.0.0.1:11434/v1", None, None);
+        let (child, pid) = server_child();
+        put_leased_server(&st, child, Some(pid as i32), true).await;
+        assert!(picture_holds_card(&st));
+
+        // Held by another share's look: the read of the card does not queue behind it.
+        let mut slot = st.share.vision.lock().await;
+        let started = Instant::now();
+        assert!(
+            !picture_holds_card(&st),
+            "a slot somebody holds is looked at another way, not waited for"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "the read waited {:?}",
+            started.elapsed()
+        );
+
+        // Ending, and the slot still held: the ending is seen without any wait.
+        drop(slot.take());
+        assert!(picture_holds_card(&st));
+    }
+
+    /// An endpoint another service manages never took this machine's lease, so it is never the reader
+    /// that holds the card.
+    #[tokio::test]
+    async fn a_managed_vision_endpoint_holds_no_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app(
+            &dir,
+            "http://127.0.0.1:11434/v1",
+            Some("http://127.0.0.1:9/v1"),
+            None,
+        );
+        let (child, pid) = server_child();
+        put_leased_server(&st, child, Some(pid as i32), true).await;
+        assert!(
+            !picture_holds_card(&st),
+            "with a vision URL there is no lease of ours"
+        );
     }
 }

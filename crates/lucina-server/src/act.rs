@@ -287,7 +287,12 @@ pub async fn job(
                 // This text is what the owner reads about the job: the class of the model's refusal,
                 // never the provider's own words, which go to the log.
                 tracing::error!(job_id = %job_id, error = %e, "agent job reply call failed");
-                crate::planner::model_error_text(&e, &crate::planner::turn_lang()).to_owned()
+                crate::planner::model_error_text_with(
+                    &e,
+                    &crate::planner::turn_lang(),
+                    crate::planner::CardHolder::read(st),
+                )
+                .to_owned()
             })
     })
     .await
