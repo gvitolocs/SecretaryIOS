@@ -123,7 +123,7 @@ impl DocumentReader for LibraryReader {
         }
         part.path = Some(req.path.to_owned());
         // Not a share: its read writes no timing lines of its own (the chat turn it belongs to is timed there).
-        let x = extract::read(
+        let read = extract::read(
             st,
             &st.cfg.share.dir,
             &mut part,
@@ -135,8 +135,10 @@ impl DocumentReader for LibraryReader {
                 timing: crate::share::ShareTiming::silent(),
             },
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await;
+        // Its caller asks the text model next, whether or not the read worked: the lease goes back first.
+        extract::lease_back(st).await;
+        let x = read.map_err(|e| e.to_string())?;
         let record = memory::Record {
             id,
             share_id: "drive".into(),
@@ -290,5 +292,41 @@ mod tests {
         assert!(!fresh(&r, Some("2026-10-21T08:00:00Z")));
         assert!(!fresh(&r, None));
         assert_eq!(from_record(r).kind, "pdf");
+    }
+
+    /// The Drive read hands the lease back before its caller asks the text model.
+    #[tokio::test]
+    async fn a_drive_read_gives_the_lease_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (child, pid) = crate::share::vision::test_support::server_child();
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.share.dir = dir.path().join("share");
+        cfg.model_provider = crate::ModelProvider::DeepSeek;
+        for provider in [&mut cfg.deepseek, &mut cfg.mistral, &mut cfg.raffy] {
+            provider.base_url = "http://127.0.0.1:11434/v1".into();
+        }
+        let st = AppState::build(
+            cfg,
+            Some(std::sync::Arc::new(lucina_llm::ScriptedModel::new())),
+        )
+        .unwrap();
+        crate::share::vision::test_support::hold_server(&st, child, Some(pid as i32), true).await;
+        let file = dir.path().join("orig");
+        std::fs::write(&file, "date,amount\n2026-10-01,12.50\n").unwrap();
+        LibraryReader(st.clone())
+            .read(DocumentRequest {
+                item_id: "itm_lease",
+                path: &file,
+                name: "spese.csv",
+                mime: "text/csv",
+                modified: None,
+                question: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            !crate::share::vision::test_support::alive(pid),
+            "the lease was kept"
+        );
     }
 }

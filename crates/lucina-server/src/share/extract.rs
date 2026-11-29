@@ -349,7 +349,7 @@ async fn close_reading(
 
 /// Hand the GPU lease back to the text model before asking it. The release logs its own single warning
 /// when it cannot confirm the server stopped; here that is never fatal, the read simply goes on.
-async fn lease_back(st: &AppState) {
+pub(super) async fn lease_back(st: &AppState) {
     let _ = super::vision::release_for_text(st).await;
 }
 
@@ -494,12 +494,12 @@ async fn image(st: &AppState, path: &Path, timing: &ShareTiming) -> anyhow::Resu
     // Only when vision answered: the server is up, so this costs seconds.
     image_close(st, &mut x, &description, &text, &jpg, timing).await;
     drop(vision_use);
-    // The picture is fully read; the lease the vision server holds goes back before the text model is
-    // asked for the receipt or invoice fields (it is local, and 503s while the GPU is busy).
-    lease_back(st).await;
+    // The lease the vision server holds goes back only right before the text model is asked (it is local,
+    // and 503s while the GPU is busy): the next picture of the share finds the server up, not cold.
     let model = st.model.as_ref();
     match x.subtype.as_deref() {
         Some("receipt") => {
+            lease_back(st).await;
             let phase = timing.begin("structured", false);
             let fields = super::structured::receipt(model, &x.text).await;
             phase.finish(
@@ -514,6 +514,7 @@ async fn image(st: &AppState, path: &Path, timing: &ShareTiming) -> anyhow::Resu
             x.structured = fields.unwrap_or(Value::Null);
         }
         Some("document_photo") if super::structured::looks_like_invoice(&text) => {
+            lease_back(st).await;
             let phase = timing.begin("structured", false);
             let fields = super::structured::invoice(model, &text).await;
             phase.finish(
@@ -751,6 +752,8 @@ pub(super) async fn transcribe(
     if voice {
         level_wav(&wav).await?;
     }
+    // Whisper needs the card the vision server may still hold.
+    lease_back(st).await;
     let share = &st.cfg.share;
     let duration = lucina_memo::transcribe::duration(&share.whisper, &wav).await?;
     // A short clip (a voice note, chat voice) takes the small, quick Whisper when one is set up: it must not
@@ -1463,5 +1466,103 @@ mod tests {
             "the freed GPU answers the text model: {:?}",
             x.warnings
         );
+    }
+
+    /// S-c: the lease goes back right before the text model is asked, not after every picture. Two pictures
+    /// of a share, nothing asking the text model between them: the second finds the first one's server
+    /// still up, so the GPU is not cold-started per picture.
+    #[tokio::test]
+    async fn two_pictures_use_one_vision_server_when_nothing_asks_the_text_model_between() {
+        use crate::share::vision::test_support;
+        use wiremock::matchers::{method, path as url_path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let dir = tempfile::tempdir().unwrap();
+        let vision = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(url_path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": "CATEGORY: photo\nA white square."}}]
+            })))
+            .mount(&vision)
+            .await;
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.model_provider = crate::ModelProvider::DeepSeek;
+        for provider in [&mut cfg.deepseek, &mut cfg.mistral, &mut cfg.raffy] {
+            provider.base_url = "http://127.0.0.1:11434/v1".into();
+        }
+        let st = crate::AppState::build(
+            cfg,
+            Some(std::sync::Arc::new(lucina_llm::ScriptedModel::new())),
+        )
+        .unwrap();
+        let (child, pid) = test_support::server_child();
+        test_support::hold_server_at(&st, child, Some(pid as i32), true, &vision.uri()).await;
+        let mut pictures = Vec::new();
+        for name in ["one.png", "two.png"] {
+            let file = dir.path().join(name);
+            let made = std::process::Command::new("convert")
+                .args(["-size", "64x64", "xc:white"])
+                .arg(&file)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            pictures.push(file);
+        }
+        let first = image(&st, &pictures[0], ShareTiming::silent())
+            .await
+            .unwrap();
+        assert!(first.text.contains("A white square"), "{}", first.text);
+        assert!(
+            test_support::alive(pid),
+            "the first picture handed the lease back with nothing asking the text model"
+        );
+        let second = image(&st, &pictures[1], ShareTiming::silent())
+            .await
+            .unwrap();
+        assert!(second.text.contains("A white square"), "{}", second.text);
+        assert!(test_support::alive(pid));
+        assert_eq!(
+            vision.received_requests().await.unwrap().len(),
+            2,
+            "both pictures were read by the one server"
+        );
+    }
+
+    /// Whisper needs the card: the lease is given back before a clip is transcribed.
+    #[tokio::test]
+    async fn the_lease_is_back_before_a_clip_is_transcribed() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let (child, pid) = test_support::server_child();
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.model_provider = crate::ModelProvider::DeepSeek;
+        for provider in [&mut cfg.deepseek, &mut cfg.mistral, &mut cfg.raffy] {
+            provider.base_url = "http://127.0.0.1:11434/v1".into();
+        }
+        // The real Whisper is never started: the binary does not exist.
+        cfg.share.whisper.cli = dir.path().join("no-such-whisper");
+        cfg.share.whisper_short = None;
+        let st = crate::AppState::build(
+            cfg,
+            Some(std::sync::Arc::new(lucina_llm::ScriptedModel::new())),
+        )
+        .unwrap();
+        test_support::hold_server(&st, child, Some(pid as i32), true).await;
+        let clip = dir.path().join("tone.wav");
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+            ])
+            .arg(&clip)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        assert!(transcribe(&st, &clip, false).await.is_err());
+        assert!(!test_support::alive(pid), "the lease was kept for Whisper");
     }
 }

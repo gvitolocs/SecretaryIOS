@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use tokio::process::{Child, Command};
 use tokio::sync::Notify;
 
-use crate::{AppState, ModelProvider};
+use crate::AppState;
 
 use super::timing::{Outcome, ShareTiming, Sizes};
 
@@ -642,34 +642,9 @@ pub(crate) fn hold_use(st: &AppState) -> UseGuard {
 }
 
 /// Whether the text model this turn asks is one on this machine (so it wants the GPU the vision lease holds).
-/// Decided from the active provider's configured base URL, never from a probe.
+/// Decided when the state is built, from the base URL of the model wired to answer, never from a probe.
 fn text_model_is_local(st: &AppState) -> bool {
-    let base = match st.cfg.model_provider {
-        ModelProvider::Mistral => st.cfg.mistral.base_url.as_str(),
-        ModelProvider::Raffy => st.cfg.raffy.base_url.as_str(),
-        ModelProvider::DeepSeek => st.cfg.deepseek.base_url.as_str(),
-    };
-    host_is_loopback(base)
-}
-
-/// A URL whose host is this machine: `localhost` by name, or a loopback address (`127.0.0.0/8`, `::1`).
-/// The host is taken from the parsed URL, never from a prefix of the string: an IPv6 host arrives
-/// bracketed (`[::1]`), and a name that merely starts with `127.` (a host like `127.evil.example`) is a
-/// domain, not a loopback address.
-fn host_is_loopback(url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(url) else {
-        return false;
-    };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    // `host_str` keeps the brackets of an IPv6 literal; `IpAddr` wants them off.
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    bare.parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+    st.model_is_local
 }
 
 /// The group a server's payload runs in, taken from the record so nothing ever signals it twice.
@@ -753,6 +728,14 @@ impl Reaping {
 pub(crate) async fn release_for_text(st: &AppState) -> anyhow::Result<()> {
     if st.cfg.share.vision_url.is_some() || !text_model_is_local(st) {
         return Ok(());
+    }
+    // Nothing leased in the slot and nothing leased dying: there is nothing to give back, and a vision use
+    // of another share is no reason to wait (it used to cost the whole RELEASE_WAIT and end in "still in use").
+    {
+        let slot = st.share.vision.lock().await;
+        if !slot.as_ref().is_some_and(|s| s.leased) && st.share.ending.leased().is_empty() {
+            return Ok(());
+        }
     }
     let deadline = Instant::now() + RELEASE_WAIT;
     loop {
@@ -859,12 +842,20 @@ pub(crate) mod test_support {
 
     /// Put a stand-in server in the slot, leased or not, with the group id the test created for it.
     pub(crate) async fn hold_server(st: &AppState, child: Child, group: Option<i32>, leased: bool) {
-        *st.share.vision.lock().await = Some(Server::for_test(
-            st.share.ending.clone(),
-            child,
-            group,
-            leased,
-        ));
+        hold_server_at(st, child, group, leased, "http://127.0.0.1:1").await
+    }
+
+    /// [`hold_server`], answering at `url` (a stand-in vision endpoint of the test).
+    pub(crate) async fn hold_server_at(
+        st: &AppState,
+        child: Child,
+        group: Option<i32>,
+        leased: bool,
+        url: &str,
+    ) {
+        let mut server = Server::for_test(st.share.ending.clone(), child, group, leased);
+        server.url = url.to_owned();
+        *st.share.vision.lock().await = Some(server);
     }
 
     /// The text model as the incident had it: 503 while a given vision process is alive (its lease is
@@ -902,6 +893,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ModelProvider;
 
     #[test]
     fn only_the_vision_server_counts_as_an_orphan() {
@@ -1364,5 +1356,30 @@ mod tests {
             .expect("the freed GPU answers");
         assert_eq!(fields["merchant"], "Netto", "{fields}");
         assert!(!alive(pid), "the vision server was stopped to free the GPU");
+    }
+
+    /// S-a: nothing leased, nothing dying: the release has nothing to give back, and a vision use of
+    /// another share (here held for the whole test) is none of its business. It used to wait out its 15 s
+    /// for that use and then say "still in use".
+    #[tokio::test]
+    async fn a_release_with_nothing_leased_does_not_wait_for_other_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app(&dir, "http://127.0.0.1:11434/v1", None, None);
+        let _use = hold_use(&st);
+        let started = Instant::now();
+        let done = tokio::time::timeout(Duration::from_secs(3), release_for_text(&st))
+            .await
+            .expect("the release stalled behind a use that holds nothing leased");
+        assert!(done.is_ok(), "{done:?}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // A server that holds no lease (the CPU start) is the same: nothing to give back.
+        let (child, pid) = server_child();
+        put_leased_server(&st, child, Some(pid as i32), false).await;
+        let done = tokio::time::timeout(Duration::from_secs(3), release_for_text(&st))
+            .await
+            .expect("the release stalled behind a use, with only an unleased server in the slot");
+        assert!(done.is_ok(), "{done:?}");
+        assert!(alive(pid), "the unleased server is left alone");
     }
 }
