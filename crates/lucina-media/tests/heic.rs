@@ -18,6 +18,9 @@ const KEY: &str = "0123456789abcdef0123456789abcdef";
 const CHROMIUM: &str = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
 /// What Safari sends for one; it names the formats it decodes, HEIC among them.
 const SAFARI: &str = "image/webp,image/avif,image/jxl,image/heic,image/heic-sequence,video/*;q=0.8,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5";
+/// What Chromium sends for a navigation: the standing list of the types it decodes, with the image
+/// entries an `<img>` would send, and `Sec-Fetch-Dest: document` saying no picture is being loaded.
+const NAVIGATING: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8";
 
 fn setup() -> (tempfile::TempDir, Library, Router) {
     let tmp = tempfile::tempdir().unwrap();
@@ -445,6 +448,11 @@ async fn an_image_load_of_a_heic_original_answers_with_what_the_client_reads() {
             "text/html,application/xhtml+xml,image/*",
             Some("document"),
         ),
+        // The navigation Chromium really sends: its image types are in the Accept, and the
+        // destination says what the request is for, which is what counts.
+        ("", NAVIGATING, Some("document")),
+        // A fetch() of the URL from the page: the destination is `empty`, not an image element.
+        ("", CHROMIUM, Some("empty")),
         ("?v=1", "*/*", None),
         ("?v=99", SAFARI, Some("image")),
     ] {
@@ -719,6 +727,133 @@ async fn a_heic_that_cannot_be_rendered_at_all_is_a_404_for_an_image_load() {
         assert_eq!(content_type(&h), Some("image/heic"), "{headers:?}");
         assert_eq!(body, broken, "{headers:?} is the file as it is");
     }
+}
+
+/// The cached picture can go, or turn out not to be readable, between the check and the open — the
+/// pruner, an owner clearing disk. The request makes it again instead of serving a 404 that wears the
+/// rendition's `immutable` (`ServeFile` answers a missing file with an OK-shaped 404).
+#[tokio::test]
+async fn a_cached_picture_that_cannot_be_read_is_made_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp, lib, app) = setup();
+    let id = heic_photo(&app, &lib, "IMG_7934.HEIC", "synth-grid.heic").await;
+    let url = format!("/v1/media/items/{id}/r/full");
+    let (s, _, good) = get(&app, &url, &[("accept", CHROMIUM)]).await;
+    assert_eq!(s, StatusCode::OK);
+    let cached = cached_full(&lib, &id);
+    assert_eq!(cached.len(), 1, "{cached:?}");
+
+    // There and not empty, so the cache says hit — and not there for the one who opens it.
+    std::fs::write(&cached[0], b"junk").unwrap();
+    std::fs::set_permissions(&cached[0], std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (s, h, body) = get(&app, &url, &[("accept", CHROMIUM)]).await;
+    let _ = std::fs::set_permissions(&cached[0], std::fs::Permissions::from_mode(0o644));
+    assert_eq!(s, StatusCode::OK, "made again rather than answered empty");
+    assert_eq!(
+        body, good,
+        "the picture, not the bytes that stood in its place"
+    );
+    let cache = h
+        .get("cache-control")
+        .map(|v| v.to_str().unwrap().to_string())
+        .unwrap_or_default();
+    assert!(cache.contains("immutable"), "{cache}");
+    assert_eq!(cached_full(&lib, &id), cached, "one file, the same name");
+}
+
+/// The other half of the same race: when it cannot be made good, the answer is a plain 404 with no
+/// validator and no year to keep it — not the file's own headers around an empty body.
+#[tokio::test]
+async fn a_full_rendition_that_cannot_be_made_good_is_a_plain_404() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp, lib, app) = setup();
+    let id = heic_photo(&app, &lib, "IMG_7934.HEIC", "synth-grid.heic").await;
+    let url = format!("/v1/media/items/{id}/r/full");
+    let (s, _, _) = get(&app, &url, &[("accept", CHROMIUM)]).await;
+    assert_eq!(s, StatusCode::OK);
+    let dir = full::cache_dir(&lib.cfg);
+    let cached = cached_full(&lib, &id);
+    // Unreadable, and no way to replace it: the remake cannot even remove what is there.
+    std::fs::set_permissions(&cached[0], std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let (s, h, _) = get(&app, &url, &[("accept", CHROMIUM)]).await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = std::fs::set_permissions(&cached[0], std::fs::Permissions::from_mode(0o644));
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(
+        h.get("cache-control"),
+        None,
+        "an empty answer promises nothing: {h:?}"
+    );
+    assert_eq!(h.get("etag"), None, "an empty answer has no validator");
+}
+
+/// `?version=N` of a HEIF original is a different picture, and the rendition is of the current one:
+/// an image load has nothing to show, so it is a 404 rather than raw HEIC. The bytes themselves are
+/// still there for anyone who asks for the file.
+#[tokio::test]
+async fn an_older_heif_version_is_not_shown_as_a_picture() {
+    let (_tmp, lib, app) = setup();
+    let first = fixture("synth-grid.heic");
+    let id = heic_photo(&app, &lib, "IMG_7934.HEIC", "synth-grid.heic").await;
+    // The same asset with other bytes is an edit: a new version, the old file kept.
+    let done = upload(
+        &app,
+        "IMG_7934.HEIC",
+        &fixture("synth-small.heic"),
+        json!({"device": "ios-9", "asset_id": "ASSET-9", "mime": "image/heic", "uti": "public.heic"}),
+    )
+    .await;
+    assert_eq!(done["item_id"].as_str().unwrap(), id, "{done}");
+    wait_thumbs(&lib).await;
+    let (_, item) = json_of(&app, "GET", &format!("/v1/media/items/{id}"), None).await;
+    assert!(
+        item["version"].as_i64().unwrap_or(1) >= 2,
+        "an edit is a new version: {item}"
+    );
+
+    let older = format!("/v1/media/items/{id}/original?version=1");
+    let (s, h, body) = get(
+        &app,
+        &older,
+        &[("accept", CHROMIUM), ("sec-fetch-dest", "image")],
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::NOT_FOUND,
+        "no rendition of an older version, and not its raw HEIC either"
+    );
+    assert_ne!(content_type(&h), Some("image/heic"));
+    assert_ne!(body, first);
+
+    for (query, headers) in [
+        ("", vec![]),
+        ("", vec![("accept", SAFARI), ("sec-fetch-dest", "image")]),
+        (
+            "&download=1",
+            vec![("accept", CHROMIUM), ("sec-fetch-dest", "image")],
+        ),
+    ] {
+        let (s, _, body) = get(&app, &format!("{older}{query}"), &headers).await;
+        assert_eq!(s, StatusCode::OK, "{query} {headers:?}");
+        assert_eq!(body, first, "{query} {headers:?} is that version's file");
+    }
+
+    // The current version's image load is still answered with its rendition.
+    let (s, h, body) = get(
+        &app,
+        &format!("/v1/media/items/{id}/original"),
+        &[("accept", CHROMIUM), ("sec-fetch-dest", "image")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(content_type(&h), Some("image/jpeg"));
+    assert_eq!(
+        (jpeg(&body).width(), jpeg(&body).height()),
+        (320, 240),
+        "the picture the item is on now"
+    );
 }
 
 #[tokio::test]
