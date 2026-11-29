@@ -93,6 +93,11 @@ pub fn generate(
     std::fs::create_dir_all(&dir)?;
     let preview = dir.join("preview.jpg");
     let poster = dir.join("poster.jpg");
+    // New renditions of the picture mean the cached full one (`full.rs`) is stale, even when the
+    // version did not change (an edit's remake).
+    if kind == "photo" {
+        crate::full::purge_item(cfg, item_id);
+    }
     let source: Option<PathBuf> = match kind {
         // An edited photo's renditions show the edit (`edits.rs` keeps the derivative here).
         "photo" => {
@@ -100,8 +105,12 @@ pub fn generate(
             if edited.is_file() {
                 Some(edited)
             } else {
-                // A HEIC that came without the phone's rendering (background uploads): make one.
-                if !preview.is_file() && !decodable(original) && crate::heif::is_heif(original) {
+                // A HEIC or an AVIF that came without the phone's rendering (background uploads):
+                // `ffmpeg` reads both, and `is_heif` no longer counts an AVIF as a HEIC.
+                if !preview.is_file()
+                    && !decodable(original)
+                    && (crate::heif::is_heif(original) || crate::heif::is_avif(original))
+                {
                     if let Err(e) = crate::heif::render_preview(cfg, original, &preview) {
                         tracing::warn!(item = %item_id, error = %e, "HEIF rendering failed");
                     }

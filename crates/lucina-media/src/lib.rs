@@ -37,6 +37,7 @@ pub mod edits;
 pub mod extract;
 pub mod faces;
 pub mod faces_http;
+pub mod full;
 pub mod gallery;
 pub mod geo;
 pub mod heif;
