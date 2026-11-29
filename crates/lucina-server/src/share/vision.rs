@@ -480,18 +480,24 @@ fn text_model_is_local(st: &AppState) -> bool {
     host_is_loopback(base)
 }
 
-/// A URL whose host is this machine: `localhost`, `127.0.0.1`, `::1` (or a loopback address by name).
+/// A URL whose host is this machine: `localhost` by name, or a loopback address (`127.0.0.0/8`, `::1`).
+/// The host is taken from the parsed URL, never from a prefix of the string: an IPv6 host arrives
+/// bracketed (`[::1]`), and a name that merely starts with `127.` (a host like `127.evil.example`) is a
+/// domain, not a loopback address.
 fn host_is_loopback(url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return false;
     };
-    match parsed.host_str() {
-        Some("localhost") => true,
-        Some(host) => host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback()),
-        None => false,
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
     }
+    // `host_str` keeps the brackets of an IPv6 literal; `IpAddr` wants them off.
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// The process group of `pid` (field 5 of `/proc/<pid>/stat`, after the parenthesised command name).
@@ -846,8 +852,11 @@ mod tests {
     async fn the_local_text_model_is_decided_from_its_configured_address() {
         for (base, local) in [
             ("http://127.0.0.1:11434/v1", true),
+            ("http://127.0.0.2:11434/v1", true),
             ("http://localhost:11434/v1", true),
             ("http://[::1]:11434/v1", true),
+            // A name is a name: only `localhost` is this machine by name.
+            ("http://127.evil.example:11434/v1", false),
             ("https://api.deepseek.com/v1", false),
             ("https://api.mistral.ai/v1", false),
         ] {
