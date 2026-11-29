@@ -2,6 +2,9 @@
 //! extension sends the original only). nezopt's libheif has no HEVC plugin, and ffmpeg 8 decodes an
 //! iPhone HEIC's tiles but does not join them, so the tiles are decoded one by one here and
 //! stitched into `preview.jpg`, the same file the app's own uploads bring along.
+//!
+//! [`render_full`] is the one decode path: the whole picture, uncapped and oriented. `preview.jpg`
+//! is it scaled to [`RENDER_PX`], and the `full` rendition (`full.rs`) is it as it is.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -73,18 +76,15 @@ pub fn is_heif(path: &Path) -> bool {
         )
 }
 
-/// Write a JPEG rendering of `src` (oriented, at most [`RENDER_PX`] long) to `dst`.
+/// The whole picture of a HEIF file, at its own resolution and EXIF orientation: the path every
+/// rendering takes, so a HEIC is decoded once and the same way wherever it is shown.
 /// Blocking: runs ffprobe and ffmpeg.
-pub fn render_preview(cfg: &Config, src: &Path, dst: &Path) -> anyhow::Result<()> {
-    let out = Command::new(&cfg.ffprobe)
-        .args(["-v", "error", "-of", "json", "-show_stream_groups"])
-        .arg(src)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()?;
-    anyhow::ensure!(out.status.success(), "ffprobe failed");
-    let probe: Value = serde_json::from_slice(&out.stdout)?;
-    let work = dst.with_extension(format!("tiles-{}", uuid::Uuid::new_v4().simple()));
+pub fn render_full(cfg: &Config, src: &Path) -> anyhow::Result<DynamicImage> {
+    let probe = stream_groups(cfg, src)?;
+    let work = std::env::temp_dir().join(format!(
+        "lucina-heif-tiles-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
     std::fs::create_dir_all(&work)?;
     let res = render_in(cfg, src, &work, grid_from_probe(&probe));
     let _ = std::fs::remove_dir_all(&work);
@@ -94,6 +94,24 @@ pub fn render_preview(cfg: &Config, src: &Path, dst: &Path) -> anyhow::Result<()
     {
         img.apply_orientation(o);
     }
+    Ok(img)
+}
+
+fn stream_groups(cfg: &Config, src: &Path) -> anyhow::Result<Value> {
+    let out = Command::new(&cfg.ffprobe)
+        .args(["-v", "error", "-of", "json", "-show_stream_groups"])
+        .arg(src)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()?;
+    anyhow::ensure!(out.status.success(), "ffprobe failed");
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+/// Write a JPEG rendering of `src` (oriented, at most [`RENDER_PX`] long) to `dst`.
+/// Blocking: runs ffprobe and ffmpeg.
+pub fn render_preview(cfg: &Config, src: &Path, dst: &Path) -> anyhow::Result<()> {
+    let mut img = render_full(cfg, src)?;
     if img.width().max(img.height()) > RENDER_PX {
         img = img.resize(RENDER_PX, RENDER_PX, image::imageops::FilterType::Triangle);
     }
@@ -203,6 +221,42 @@ mod tests {
         assert_eq!(grid_from_probe(&json!({})), None);
         let other = json!({"stream_groups": [{"type": "Tile Grid", "components": [{"width": 0, "height": 10, "subcomponents": []}]}]});
         assert_eq!(grid_from_probe(&other), None);
+    }
+
+    /// The grid fixture of the integration tests, decoded here so the tile stitching is covered too.
+    #[test]
+    fn render_full_is_the_whole_picture_and_preview_the_same_one_capped() {
+        let src =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/heic/synth-grid.heic");
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::for_dirs(tmp.path().join("data"), tmp.path().join("store"));
+        let img = render_full(&cfg, &src).unwrap();
+        assert_eq!((img.width(), img.height()), (1280, 960));
+        // The testsrc2 pattern: colour bars, so a black or flat frame fails here.
+        let (w, h) = (img.width(), img.height());
+        let left = mean_of(&img, 0, h / 2, w / 3, 40);
+        let right = mean_of(&img, 2 * w / 3, h / 2, w / 3, 40);
+        assert!(
+            left.iter()
+                .zip(&right)
+                .any(|(a, b)| (*a as i32 - *b as i32).abs() > 20),
+            "the left and the right third are the same colour: {left:?} {right:?}"
+        );
+        let dst = tmp.path().join("preview.jpg");
+        render_preview(&cfg, &src, &dst).unwrap();
+        assert_eq!(image::image_dimensions(&dst).unwrap(), (1280, 960));
+    }
+
+    fn mean_of(img: &DynamicImage, x: u32, y: u32, w: u32, h: u32) -> [u32; 3] {
+        let band = img.crop_imm(x, y, w, h).to_rgb8();
+        let n = u64::from(band.width()) * u64::from(band.height());
+        let mut sum = [0u64; 3];
+        for p in band.pixels() {
+            for (s, v) in sum.iter_mut().zip(p.0) {
+                *s += u64::from(v);
+            }
+        }
+        sum.map(|s| (s / n) as u32)
     }
 
     /// `LUCINA_HEIF_SAMPLE=<an iPhone .heic> cargo test -p lucina-media heif -- --ignored`
