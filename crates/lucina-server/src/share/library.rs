@@ -303,7 +303,11 @@ mod tests {
         for provider in [&mut cfg.deepseek, &mut cfg.mistral, &mut cfg.raffy] {
             provider.base_url = "http://127.0.0.1:11434/v1".into();
         }
-        let st = AppState::build(cfg, Some(Arc::new(lucina_llm::ScriptedModel::new()))).unwrap();
+        let st = AppState::build(
+            cfg,
+            Some(std::sync::Arc::new(lucina_llm::ScriptedModel::new())),
+        )
+        .unwrap();
         crate::share::vision::test_support::hold_server(&st, child, Some(pid as i32), true).await;
         let file = dir.path().join("orig");
         std::fs::write(&file, "date,amount\n2026-10-01,12.50\n").unwrap();

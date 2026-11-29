@@ -183,6 +183,13 @@ mod tests {
         }
     }
 
+    fn turn() -> ChatRequest {
+        ChatRequest {
+            purpose: "plan",
+            ..ChatRequest::default()
+        }
+    }
+
     fn wrapped(inner: Arc<Flaky>, local: bool, bound_ms: u64) -> BusyWaitModel {
         let mut m = BusyWaitModel::new(inner, local, Duration::from_millis(bound_ms));
         m.first_backoff = Duration::from_millis(10);
