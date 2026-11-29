@@ -104,7 +104,7 @@ async fn get(
         .method("GET")
         .uri(uri)
         .header("x-media-upstream-key", KEY);
-    for (k, v) in headers {
+    for &(k, v) in headers {
         b = b.header(k, v);
     }
     let res = app
@@ -134,20 +134,23 @@ async fn wait_thumbs(lib: &Library) {
         if pending == 0 {
             break;
         }
-        tokio::time
-            .sleep(std::time::Duration::from_millis(100))
-            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     h.abort();
+}
+
+/// The `Content-Type` a response came back with.
+fn content_type(h: &HeaderMap) -> Option<&str> {
+    h.get("content-type").map(|v| v.to_str().unwrap())
 }
 
 /// The picture a JPEG XL response holds.
 fn jxl(bytes: &[u8]) -> image::DynamicImage {
     let dec = jpegxl_rs::decoder_builder().build().unwrap();
     let (info, samples) = dec.decode_with::<u8>(bytes).unwrap();
-    let w = usize::try_from(info.width).unwrap();
-    let rgb = image::RgbImage::from_raw(w, usize::try_from(info.height).unwrap(), samples)
-        .expect("the samples match the size");
+    let w = u32::try_from(info.width).unwrap();
+    let h = u32::try_from(info.height).unwrap();
+    let rgb = image::RgbImage::from_raw(w, h, samples).expect("the samples match the size");
     image::DynamicImage::ImageRgb8(rgb)
 }
 
@@ -323,11 +326,7 @@ async fn a_heic_photo_answers_with_its_whole_picture_and_keeps_its_bytes() {
         ),
     ];
     for (uri, headers) in raw {
-        let want: Vec<(&str, &str)> = headers
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        let (s, h, body) = get(&app, &uri, &want).await;
+        let (s, h, body) = get(&app, &uri, &headers).await;
         assert_eq!(s, StatusCode::OK, "{uri}");
         assert_eq!(
             h.get("content-type").map(|v| v.to_str().unwrap()),
@@ -365,11 +364,11 @@ async fn a_heic_photo_answers_with_its_whole_picture_and_keeps_its_bytes() {
         h.get("content-type").map(|v| v.to_str().unwrap()),
         Some("image/jpeg")
     );
-    assert!(
-        image::image_dimensions(&std::io::Cursor::new(&body))
-            .unwrap()
-            .0
-            > 0
+    let thumb = jpeg(&body);
+    assert_eq!(
+        thumb.width().min(thumb.height()),
+        thumbs::SMALL_SHORT_SIDE,
+        "the grid thumb, at the small rendition's size"
     );
     // A regenerate is also the reason a cached full picture is dropped.
     assert!(
@@ -392,10 +391,6 @@ async fn an_image_load_of_a_heic_original_answers_with_what_the_client_reads() {
     let heic = fixture("synth-grid.heic");
     let id = heic_photo(&app, &lib, "IMG_7934.HEIC", "synth-grid.heic").await;
     let uri = format!("/v1/media/items/{id}/original");
-    let type_of = |h: &HeaderMap| {
-        h.get("content-type")
-            .map(|v| v.to_str().unwrap().to_string())
-    };
     let vary_of = |h: &HeaderMap| {
         h.get("vary")
             .map(|v| v.to_str().unwrap().to_string())
@@ -411,7 +406,7 @@ async fn an_image_load_of_a_heic_original_answers_with_what_the_client_reads() {
         let (s, h, body) = get(&app, &uri, &headers).await;
         assert_eq!(s, StatusCode::OK, "{headers:?}");
         assert_eq!(
-            type_of(&h),
+            content_type(&h),
             Some(if headers[0].1.contains("image/jxl") {
                 "image/jxl"
             } else {
@@ -419,7 +414,7 @@ async fn an_image_load_of_a_heic_original_answers_with_what_the_client_reads() {
             }),
             "{headers:?}"
         );
-        let img = if type_of(&h).as_deref() == Some("image/jxl") {
+        let img = if content_type(&h) == Some("image/jxl") {
             jxl(&body)
         } else {
             jpeg(&body)
@@ -453,7 +448,7 @@ async fn an_image_load_of_a_heic_original_answers_with_what_the_client_reads() {
         }
         let (s, h, body) = get(&app, &format!("{uri}{query}"), &headers).await;
         assert_eq!(s, StatusCode::OK, "{accept} {dest:?}");
-        assert_eq!(type_of(&h), Some("image/heic"), "{accept} {dest:?}");
+        assert_eq!(content_type(&h), Some("image/heic"), "{accept} {dest:?}");
         assert_eq!(body, heic, "{accept} {dest:?} is the file byte for byte");
         let vary = vary_of(&h);
         assert!(
