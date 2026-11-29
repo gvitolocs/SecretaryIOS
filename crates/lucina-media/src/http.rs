@@ -240,6 +240,7 @@ pub fn item_out_full(
         .flatten();
     let v = crate::edits::url_version(it.version, edit_stamp);
     let has_thumb = it.thumb_state == "ready";
+    let heif_photo = it.kind == "photo" && crate::full::is_heif_item(&it);
     let urls = json!({
         "original": format!("/v1/media/items/{id}/original"),
         "thumb": has_thumb.then(|| format!("/v1/media/items/{id}/thumb?size=256&v={v}")),
@@ -249,6 +250,8 @@ pub fn item_out_full(
         // Tokenised when the play secret is configured (no device rate limit, no header).
         "grid": has_thumb.then(|| rendition_url(lib, id, "grid", &v)),
         "preview": has_thumb.then(|| rendition_url(lib, id, "preview", &v)),
+        // The whole HEIF picture, for a viewer that cannot decode the original (`full.rs`).
+        "full": (has_thumb && heif_photo).then(|| rendition_url(lib, id, "full", &v)),
         "play": matches!(it.kind.as_str(), "video" | "audio").then(|| format!("/v1/media/items/{id}/play")),
     });
     let mut urls = urls;
@@ -647,7 +650,8 @@ async fn original(
         .ok_or_else(not_found)?;
     let info = lib.db.call(move |c| drive::info_for(c, &id)).await?;
     // An older version: its own blob, with the type its extension names.
-    let (path, mime, hash) = match oq.version.filter(|v| *v != item.version) {
+    let older = oq.version.filter(|v| *v != item.version);
+    let (path, mime, hash) = match older {
         Some(v) => {
             let (l, iid) = (lib.clone(), item.id.clone());
             crate::renditions::version_file(l, iid, v)
@@ -662,6 +666,39 @@ async fn original(
             "original is not reachable right now".into(),
         ));
     }
+    let name = info
+        .as_ref()
+        .map_or(item.title.as_str(), |d| d.name.as_str());
+    let download = matches!(oq.download.as_deref(), Some("1" | "true"));
+    let heif_bytes = crate::heif::is_heif(&path);
+    // The rendition answers only the current file asked for its own sake: a download wants the HEIC
+    // itself, and an older version has no rendition of its own.
+    let negotiable = heif_bytes && !download && older.is_none();
+    // Chromium says so on an `<img>` load, and cannot decode a HEIC: that one request gets the
+    // `full` rendition of the same picture (`full.rs`). The apps, a download and fetch() never send
+    // the header, so they keep getting the file itself, byte for byte.
+    if negotiable && is_image_load(&headers) {
+        if let Some(r) = crate::full::rendition(&lib, &item, &path, &headers).await {
+            let etag = format!("{}-{}-{}", item.hash, item.version, r.etag_file);
+            let mut res = serve_file(
+                headers,
+                r.path,
+                r.mime,
+                &etag,
+                "private, max-age=31536000, immutable",
+            )
+            .await?;
+            res.headers_mut().insert(
+                header::VARY,
+                HeaderValue::from_static("Accept, Sec-Fetch-Dest"),
+            );
+            if let Some(v) = content_disposition("inline", &crate::full::display_name(name, r.ext))
+            {
+                res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+            }
+            return Ok(res);
+        }
+    }
     // A PNG rebuilt from its archive copy has the original's pixels, not its bytes: weak ETag.
     let etag = crate::archive_jxl::original_etag(&lib.cfg, &path, &hash);
     let mut res = serve_file(
@@ -672,18 +709,25 @@ async fn original(
         "private, max-age=31536000, immutable",
     )
     .await?;
-    let kind = if matches!(oq.download.as_deref(), Some("1" | "true")) {
-        "attachment"
-    } else {
-        "inline"
-    };
-    let name = info
-        .as_ref()
-        .map_or(item.title.as_str(), |d| d.name.as_str());
+    let kind = if download { "attachment" } else { "inline" };
     if let Some(v) = content_disposition(kind, name) {
         res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
     }
+    // So a shared cache keeps the two answers of a HEIF original apart.
+    if heif_bytes {
+        res.headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Sec-Fetch-Dest"));
+    }
     Ok(res)
+}
+
+/// A request whose destination is an image element: an `<img>`, and nothing else (`fetch`, an
+/// XMLHttpRequest and a download name their own destination).
+fn is_image_load(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-dest")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|d| d.eq_ignore_ascii_case("image"))
 }
 
 pub(crate) fn valid_item_id(id: &str) -> bool {
@@ -1021,29 +1065,31 @@ async fn signed_rendition(
     rendition(State(lib), Path((id, which)), headers).await
 }
 
-/// `grid` (g.jxl) or `preview` (p.jxl), `image/jxl`, cached for a year (the URL carries the version).
+/// `grid` (g.jxl) or `preview` (p.jxl), `image/jxl`, cached for a year (the URL carries the version);
+/// `full` is the whole HEIF picture, made on request (`full.rs`).
 async fn rendition(
     State(lib): State<Library>,
     Path((id, rendition)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
+    if id.contains('/') || id.contains("..") {
+        return Err(not_found());
+    }
     let (file, mime) = match rendition.as_str() {
         "grid" => ("g.jxl", "image/jxl"),
         "preview" => ("p.jxl", "image/jxl"),
         // The photo editor's full-resolution derivative (`edits.rs`).
         "edited" => (thumbs::EDITED_FILE, "image/jpeg"),
+        "full" => return full_item(lib, id, headers).await,
         _ => return Err(not_found()),
     };
-    if id.contains('/') || id.contains("..") {
-        return Err(not_found());
-    }
     let iid = id.clone();
     let it = lib
         .db
         .call(move |c| db::get_item(c, &iid))
         .await?
         .ok_or_else(not_found)?;
-    let path = thumbs::dir_for(&lib.cfg, &id).join(file);
+    let path = rendition_file(&lib, &it, file).await;
     if !path.is_file() {
         return Err(not_found());
     }
@@ -1056,6 +1102,124 @@ async fn rendition(
         "private, max-age=31536000, immutable",
     )
     .await
+}
+
+/// The whole picture of a HEIF photo, JXL for a client that reads it and JPEG for the rest
+/// (`full.rs`). 404 for every other item: the browser decodes those originals itself.
+async fn full_item(lib: Library, id: String, headers: HeaderMap) -> ApiResult<Response> {
+    let l = lib.clone();
+    let iid = id.clone();
+    let (path, item) = tokio::task::spawn_blocking(move || ingest::original_path(&l, &iid))
+        .await??
+        .ok_or_else(not_found)?;
+    if item.kind != "photo"
+        // The catalog's word or the file's own brand: an original that is not on the disk right now
+        // still gets a rendition when `preview.jpg` of it is.
+        || !(crate::full::is_heif_item(&item) || crate::heif::is_heif(&path))
+    {
+        return Err(not_found());
+    }
+    let r = crate::full::rendition(&lib, &item, &path, &headers)
+        .await
+        .ok_or_else(not_found)?;
+    let etag = format!("{}-{}-{}", item.hash, item.version, r.etag_file);
+    let mut res = serve_file(
+        headers,
+        r.path,
+        r.mime,
+        &etag,
+        "private, max-age=31536000, immutable",
+    )
+    .await?;
+    res.headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("Accept"));
+    Ok(res)
+}
+
+/// The file of a small rendition, made now when a HEIF photo lost it.
+async fn rendition_file(lib: &Library, it: &Item, file: &str) -> PathBuf {
+    let path = thumbs::dir_for(&lib.cfg, &it.id).join(file);
+    if !path.is_file() {
+        generate_renditions(lib, it).await;
+    }
+    path
+}
+
+/// Gives an item back its slot in [`Library::regenerating`] once its job is over, however it ended.
+struct RegenLease {
+    busy: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for RegenLease {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.busy.lock() {
+            set.remove(&self.id);
+        }
+    }
+}
+
+/// A HEIF photo whose renditions were never made (or went): the picture can be read here, so make
+/// them now rather than answer 404 forever. One job per item at a time — a second request while one
+/// runs keeps its 404 instead of waiting. Whether the files are there to look for again.
+async fn generate_renditions(lib: &Library, it: &Item) -> bool {
+    if it.kind != "photo" {
+        return false;
+    }
+    let taken = lib
+        .regenerating
+        .lock()
+        .is_ok_and(|mut set| set.insert(it.id.clone()));
+    if !taken {
+        return false;
+    }
+    // The slot is held from here to the end of the job, whoever else asks meanwhile.
+    let _lease = RegenLease {
+        busy: lib.regenerating.clone(),
+        id: it.id.clone(),
+    };
+    let l = lib.clone();
+    let iid = it.id.clone();
+    let made = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        let Some((src, item)) = ingest::original_path(&l, &iid)? else {
+            return Ok(false);
+        };
+        if !crate::heif::is_heif(&src) {
+            return Ok(false);
+        }
+        let state = thumbs::generate(&l.cfg, &iid, &item.kind, &src, item.duration_ms)?;
+        let hash = match &state {
+            thumbs::ThumbState::Ready(h) => Some(h.clone()),
+            thumbs::ThumbState::None => None,
+        };
+        let ready = state.as_str() == "ready";
+        if ready {
+            let sid = iid.clone();
+            l.db.with(|c| {
+                c.execute(
+                    "UPDATE items SET thumb_state = ?2, thumbhash = COALESCE(?3, thumbhash) WHERE id = ?1",
+                    params![sid, state.as_str(), hash],
+                )
+            })?;
+        }
+        Ok(ready)
+    })
+    .await;
+    let ready = match made {
+        Ok(Ok(ready)) => ready,
+        Ok(Err(e)) => {
+            tracing::warn!(item = %it.id, error = %e, "the renditions could not be made again");
+            false
+        }
+        Err(e) => {
+            tracing::warn!(item = %it.id, error = %e, "the rendition job died");
+            false
+        }
+    };
+    if ready {
+        lib.emit("item.updated", &it.id);
+    }
+    ready
 }
 
 async fn poster(
@@ -1081,7 +1245,7 @@ async fn thumb_file(
         .call(move |c| db::get_item(c, &iid))
         .await?
         .ok_or_else(not_found)?;
-    let path = thumbs::dir_for(&lib.cfg, &id).join(file);
+    let path = rendition_file(&lib, &it, file).await;
     if !path.is_file() {
         return Err(not_found());
     }

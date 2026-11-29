@@ -34,6 +34,9 @@ pub struct Library {
     /// One heavy Drive job at a time (text extraction, PDF pages, Office conversion), whether the
     /// background worker or a viewer asked for it.
     pub jobs: Arc<tokio::sync::Semaphore>,
+    /// The items whose missing renditions a request is making right now (`http.rs`): one job per
+    /// item, so a gallery of them does not start the same decode a hundred times.
+    pub regenerating: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl Library {
@@ -60,6 +63,7 @@ impl Library {
             events,
             signer,
             jobs: Arc::new(tokio::sync::Semaphore::new(1)),
+            regenerating: Default::default(),
         })
     }
 
