@@ -1,17 +1,55 @@
 //! LA-C060 (AGENT-15): when the model provider refuses the call, the owner's chat says so in one
 //! plain sentence — in the turn's language, never with the provider's own words. The fake DeepSeek
 //! refuses every call of the turn (`status` in its script), as the account did on 2026-11-26.
+//!
+//! The chat turn is the easy one; the rest of the file walks the other paths that answer the owner
+//! with a model failure: the share turn, a queued job, a stranger's document, a tool the app cannot
+//! run, the tools loop and the Discord skill report.
 
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use common::{harness, script};
+use common::{harness, script, H};
+use lucina_discord::cache::SharedCache;
+use lucina_discord::rest::{perm, ChannelKind, DiscordRest};
+use lucina_discord::routing::Inbound;
 use lucina_llm::KeySource;
+use lucina_server::discord::testing::RecordingRest;
+use lucina_server::discord::Bot as DiscordBot;
+use lucina_server::telegram::Bot;
+use lucina_server::PlannerMode;
+use lucina_telegram::BotApi;
+use reqwest::multipart::Form;
 use serde_json::{json, Value};
+use wiremock::matchers::{method, path_regex};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// What the provider wrote on 2026-11-26. None of these words belong in the owner's reply.
 const BODY: &str = r#"{"error":{"message":"Insufficient Balance (request_id: 8a1b2c)","type":"insufficient_balance_error"}}"#;
+
+/// The one plain sentence for a model failure that is not a known class (`planner::model_failure_text`).
+const PLAIN_EN: &str = "My model call did not go through, so I can't answer right now.";
+const PLAIN_DA: &str = "Mit modelkald gik ikke, så jeg kan ikke svare lige nu.";
+
+/// The class sentence for an account out of credit (`planner::model_refusal_text`, 402).
+const CREDIT_EN: &str = "My model account is out of credit, so I can't answer right now.";
+const CREDIT_DA: &str = "Min modelkonto er løbet tør for kredit, så jeg kan ikke svare lige nu.";
+
+/// A model call of kind `kind` that the provider answers with `status` and its own body.
+fn refusal(kind: &str, status: u16) -> Value {
+    json!({"kind": kind, "status": status, "body": BODY})
+}
+
+/// A turn whose intent and plan are settled and whose every reply call is refused with `status`.
+fn planned_reply(plan: &str, status: u16) -> Value {
+    json!({"rules": [
+        {"kind": "intent", "content": "{\"intent\":\"unknown\",\"confidence\":0.2,\"reply_mode\":\"full_plan\"}"},
+        {"kind": "plan", "content": plan},
+        refusal("reply", status)
+    ]})
+}
 
 /// A plain chat message each way: no tier-0 rule takes it, so the turn always reaches the model.
 const EN: &str = "How are you feeling?";
@@ -161,4 +199,412 @@ async fn a_missing_key_is_said_plainly() {
         reply_with(DA, json!({}), |cfg| cfg.deepseek.key = KeySource::None).await,
         "Jeg har ingen modelnøgle sat op, så jeg kan ikke svare."
     );
+}
+
+/// The gateway's own secret and share dir, as tests/share.rs sets them.
+fn share_config(c: &mut lucina_server::Config) {
+    c.share.dir = c.data_dir.join("shares");
+    c.share.key_file = Some(c.data_dir.join("share.key"));
+    std::fs::write(
+        c.share.key_file.as_ref().unwrap(),
+        "  gateway-test-secret\n",
+    )
+    .unwrap();
+    c.share.test_allow_loopback = true;
+}
+
+/// A text share through the gateway route, waited out to the state the owner's app reads. The share
+/// turn always offers tools, so it is the `agent` call of `rules` that the turn fails on.
+async fn shared(rules: Value, id: &str, note: &str) -> Value {
+    let h = harness(script(rules), share_config).await;
+    let ack = h
+        .http
+        .post(format!("{}/v1/share", h.base))
+        .header("x-share-gateway", "gateway-test-secret")
+        .multipart(
+            Form::new()
+                .text("shareId", id)
+                .text("channel", "ios")
+                .text("note", note)
+                .text("text", "Bolletta luce\nTotale da pagare 84,30 EUR"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ack.status(), 202, "{id}");
+    tokio::time::timeout(Duration::from_secs(60), async move {
+        loop {
+            let v: Value = h
+                .http
+                .get(format!("{}/v1/share/{id}", h.base))
+                .header("x-share-gateway", "gateway-test-secret")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if v["status"] != "processing" {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("share {id} never finished"))
+}
+
+/// A share: the owner's own words are classified first, then `answer` is what the tool loop gets.
+fn share_turn(answer: Value) -> Value {
+    json!({"rules": [
+        {"kind": "intent", "content": "{\"intent\":\"chat\",\"confidence\":0.95,\"reply_mode\":\"chat\",\"needs_tools\":false}"},
+        answer
+    ]})
+}
+
+#[tokio::test]
+async fn a_share_that_fails_with_a_status_nobody_named_is_said_plainly() {
+    for status in [400u16, 404, 422] {
+        let done = shared(
+            share_turn(refusal("agent", status)),
+            &format!("share-status-{status}"),
+            "what is this?",
+        )
+        .await;
+        assert_eq!(done["status"], "error", "{status}: {done}");
+        let reply = done["reply"].as_str().unwrap_or_default();
+        assert_eq!(reply, PLAIN_EN, "{status}: {done}");
+        says_nothing_of_the_provider(reply);
+    }
+    let danish = shared(
+        share_turn(refusal("agent", 422)),
+        "share-status-422-da",
+        "hvad er det her?",
+    )
+    .await;
+    assert_eq!(danish["reply"], PLAIN_DA, "{danish}");
+}
+
+#[tokio::test]
+async fn a_share_whose_answer_cannot_be_read_is_said_plainly() {
+    // A 200 that is no completion at all: a Decode error, which is not the provider refusing. The
+    // owner used to be told `{e}`, and `{e}` is the text of the answer that could not be read.
+    let done = shared(
+        share_turn(
+            json!({"kind": "agent", "status": 200, "body": "<html>the gateway hiccuped</html>"}),
+        ),
+        "share-decode",
+        "what is this?",
+    )
+    .await;
+    assert_eq!(done["status"], "error", "{done}");
+    let reply = done["reply"].as_str().unwrap_or_default();
+    assert_eq!(reply, PLAIN_EN, "{done}");
+    says_nothing_of_the_provider(reply);
+}
+
+#[tokio::test]
+async fn a_share_out_of_credit_says_the_credit_sentence() {
+    let done = shared(
+        share_turn(refusal("agent", 402)),
+        "share-credit",
+        "what is this?",
+    )
+    .await;
+    assert_eq!(done["reply"], CREDIT_EN, "{done}");
+    says_nothing_of_the_provider(done["reply"].as_str().unwrap());
+}
+
+/// The harness (dsh-remote) is a JSON-RPC server, which the fake DeepSeek is not, so a job that runs
+/// gets this little one: every call is a task that finished with a short result.
+async fn harness_server() -> String {
+    async fn call(axum::Json(v): axum::Json<Value>) -> axum::Json<Value> {
+        axum::Json(json!({
+            "jsonrpc": "2.0",
+            "id": v["id"],
+            "result": {"content": [{"type": "text", "text": json!({"status": "completed", "output": "the logs look fine"}).to_string()}]}
+        }))
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            axum::Router::new().route("/", axum::routing::post(call)),
+        )
+        .await
+        .unwrap()
+    });
+    format!("http://{addr}")
+}
+
+/// The job record once its own task has settled it.
+async fn settled_job(h: &H, id: &str) -> (String, Option<String>) {
+    for _ in 0..600 {
+        if let Ok(Some(job)) = h.state.jobs.find(id) {
+            if job.status == "error" || job.status == "done" {
+                return (job.status, job.error);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("job {id} never finished");
+}
+
+/// A queued job: the harness ran, and the call that has to tell the owner about it is refused. This
+/// text reaches the job record, his timeline and his phone, so it is the class of the failure — the
+/// provider's body went to `e.to_string()`, which is what used to be written here.
+#[tokio::test]
+async fn a_queued_job_that_cannot_report_says_the_class_of_the_failure() {
+    let dsh = harness_server().await;
+    let h = harness(
+        script(planned_reply(
+            r#"{"action":"cursor_task","prompt":"check the build logs"}"#,
+            402,
+        )),
+        |c| {
+            c.dsh.enabled = true;
+            c.dsh.token = Some("t".into());
+            c.dsh.url = dsh.clone();
+            c.dsh.poll = Duration::from_millis(20);
+            c.dsh.timeout = Duration::from_secs(10);
+        },
+    )
+    .await;
+    let data = h.chat("check the build logs please").await;
+    let id = data["job"]["id"].as_str().unwrap_or_default().to_owned();
+    assert!(!id.is_empty(), "no job was queued: {data}");
+    let (status, error) = settled_job(&h, &id).await;
+    assert_eq!(status, "error", "{data}");
+    let error = error.unwrap_or_default();
+    assert_eq!(error, CREDIT_EN, "{error}");
+    says_nothing_of_the_provider(&error);
+    let texts: Vec<String> = h
+        .timeline_lines()
+        .iter()
+        .map(|i| i["text"].as_str().unwrap_or("").to_owned())
+        .collect();
+    assert!(
+        texts.contains(&format!("Harness task failed: {CREDIT_EN}")),
+        "{texts:?}"
+    );
+}
+
+/// The job runs in a task of its own, outside the turn, where `turn_lang()` reads empty: the line of
+/// the turn that queued it travels with it, so a Danish turn is answered in Danish — and a failure of
+/// no known class is the plain sentence, not the provider's words.
+#[tokio::test]
+async fn a_queued_job_says_its_failure_in_the_language_of_its_turn() {
+    let dsh = harness_server().await;
+    let h = harness(
+        script(planned_reply(
+            r#"{"action":"cursor_task","prompt":"check the build logs"}"#,
+            422,
+        )),
+        |c| {
+            c.dsh.enabled = true;
+            c.dsh.token = Some("t".into());
+            c.dsh.url = dsh.clone();
+            c.dsh.poll = Duration::from_millis(20);
+            c.dsh.timeout = Duration::from_secs(10);
+        },
+    )
+    .await;
+    let data = h.chat("kan du lige tjekke build-logfilerne").await;
+    let id = data["job"]["id"].as_str().unwrap_or_default().to_owned();
+    assert!(!id.is_empty(), "no job was queued: {data}");
+    let (status, error) = settled_job(&h, &id).await;
+    assert_eq!(status, "error", "{data}");
+    let error = error.unwrap_or_default();
+    assert_eq!(error, PLAIN_DA, "{error}");
+    says_nothing_of_the_provider(&error);
+}
+
+const BOT_TOKEN: &str = "555:TEST_BOT_SECRET";
+
+/// The Bot API calls a document turn makes: the download and the answers.
+async fn bot_api() -> MockServer {
+    let api = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"/sendMessage$"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"ok": true, "result": {"message_id": 1}})),
+        )
+        .mount(&api)
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"/(sendChatAction|getMe|getFile|deleteMessage)$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"ok": true, "result": {"id": 555, "username": "Lucina00_bot", "url": "", "file_id": "D1", "file_path": "documents/file_1.txt", "file_size": 40}}),
+        ))
+        .mount(&api)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"/file/bot.*/documents/file_1\.txt$"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("Bolletta luce\nTotale da pagare 84,30 EUR\n"),
+        )
+        .mount(&api)
+        .await;
+    api
+}
+
+async fn sent(api: &MockServer) -> Vec<Value> {
+    api.received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path().ends_with("/sendMessage"))
+        .map(|r| r.body_json::<Value>().unwrap())
+        .collect()
+}
+
+fn telegram_config(c: &mut lucina_server::Config) {
+    c.telegram.enabled = true;
+    c.telegram.allowed_chat_ids = vec!["42".into(), "-100".into()];
+    c.telegram.operator_chat_id = Some("42".into());
+    c.telegram_token = Some(BOT_TOKEN.into());
+    c.telegram.lock_dir = Some(c.data_dir.join("locks"));
+}
+
+/// A document shared into a group Lucina is allowed in, by someone who is not the owner: no tools,
+/// an answer from the extracted text only. When that call fails he used to be answered with nothing
+/// at all — an empty string. The class of the failure is what he reads now.
+#[tokio::test]
+async fn a_strangers_document_says_the_failure_instead_of_nothing() {
+    let h = harness(
+        script(json!({"rules": [
+            {"kind": "intent", "content": "{\"intent\":\"chat\",\"confidence\":0.95,\"reply_mode\":\"chat\",\"needs_tools\":false}"},
+            refusal("reply", 402)
+        ]})),
+        telegram_config,
+    )
+    .await;
+    let api = bot_api().await;
+    let bot = Bot::new(
+        h.state.clone(),
+        BotApi::with_base_url(BOT_TOKEN.into(), &api.uri()),
+    );
+    bot.clone()
+        .handle(json!({"update_id": 9, "message": {
+            "message_id": 9, "date": 1_790_000_000,
+            "chat": {"id": -100, "type": "supergroup", "title": "Famiglia"},
+            "from": {"id": 77, "is_bot": false, "first_name": "Anna"},
+            "caption": "what does this bill say?",
+            "document": {"file_id": "D1", "file_unique_id": "DU1", "file_name": "bolletta.txt", "mime_type": "text/plain", "file_size": 40}
+        }}))
+        .await;
+    let s = sent(&api).await;
+    assert_eq!(s.len(), 1, "{s:?}");
+    let text = s[0]["text"].as_str().unwrap_or_default();
+    assert_eq!(text, CREDIT_EN, "{s:?}");
+    says_nothing_of_the_provider(text);
+}
+
+/// A tool this Lucina cannot run: the answer used to blame the tool for a call the model refused.
+#[tokio::test]
+async fn a_tool_the_app_cannot_run_names_the_refusal_and_not_the_tool() {
+    let h = harness(
+        script(planned_reply(
+            r#"{"action":"discord_admin_task","operation":"server_summary"}"#,
+            402,
+        )),
+        |_| {},
+    )
+    .await;
+    let data = h.chat("set up the support channel on my discord").await;
+    let reply = data["reply"].as_str().unwrap_or_default();
+    assert_eq!(reply, CREDIT_EN, "{data}");
+    says_nothing_of_the_provider(reply);
+    assert!(
+        !reply.contains("I cannot do that"),
+        "the tool was blamed for the model: {reply}"
+    );
+    // Proof that the turn really reached that arm: its system text named the missing tool.
+    let asked = h.fake.requests().iter().any(|r| {
+        r.to_string()
+            .contains(r#"needs the "discord_admin_task" tool"#)
+    });
+    assert!(asked, "{:?}", h.fake.requests());
+}
+
+/// The tools loop (no JSON planner): its own answer and the reply call that follows it are both
+/// refused, so the turn ends on the class sentence rather than on "I misread that turn".
+#[tokio::test]
+async fn the_tools_loop_says_the_class_when_it_cannot_answer() {
+    let reply = reply_with(EN, json!({"default": {"status": 402, "body": BODY}}), |c| {
+        c.planner = PlannerMode::Tools
+    })
+    .await;
+    assert_eq!(reply, CREDIT_EN);
+    let danish = reply_with(DA, json!({"default": {"status": 402, "body": BODY}}), |c| {
+        c.planner = PlannerMode::Tools
+    })
+    .await;
+    assert_eq!(danish, CREDIT_DA);
+}
+
+/// The Discord skill report: the admin task ran, and the call that has to put it into words is
+/// refused. `tests/discord.rs` is the shape this follows.
+#[tokio::test]
+async fn a_skill_report_the_model_refused_says_the_class() {
+    const BOT: u64 = 900;
+    const OWNER: u64 = 4242;
+    let h = harness(
+        script(json!({"rules": [
+            {"kind": "intent", "contains": "riassunto", "content": "{\"intent\":\"unknown\",\"confidence\":0.2,\"reply_mode\":\"full_plan\"}"},
+            {"kind": "plan", "contains": "riassunto", "content": "{\"action\":\"discord_admin_task\",\"operation\":\"server_summary\",\"ack\":\"Controllo il server.\"}"},
+            refusal("reply", 402)
+        ]})),
+        |c| {
+            c.discord.enabled = true;
+            c.owner_discord_user_id = Some(OWNER.to_string());
+            c.telegram.operator_chat_id = Some("42".into());
+        },
+    )
+    .await;
+    let rest = Arc::new(RecordingRest::new(5, "Casa", 1));
+    rest.add_role(5, "@everyone", perm::VIEW_CHANNEL);
+    rest.add_role(500, "Bots", perm::MANAGE_CHANNELS);
+    rest.add_member(BOT, "Lucina", vec![500]);
+    rest.add_member(OWNER, "Giuseppe", vec![]);
+    rest.add_channel(20, "Ops", ChannelKind::Category, None);
+    rest.add_channel(10, "admin", ChannelKind::Text, Some(20));
+    let bot = DiscordBot::new(
+        h.state.clone(),
+        rest.clone() as Arc<dyn DiscordRest>,
+        SharedCache::default(),
+    );
+    let m = Inbound {
+        message_id: 12,
+        channel_id: 10,
+        guild_id: Some(5),
+        author_id: OWNER,
+        author_username: "giuseppe".into(),
+        content: format!("<@{BOT}> fammi un riassunto del server"),
+        mentions: vec![BOT],
+        bot_id: BOT,
+        ..Inbound::default()
+    };
+    bot.clone().handle(m).await;
+    let msgs = rest.sent();
+    let texts: Vec<&str> = msgs.iter().map(|s| s.1.as_str()).collect();
+    assert!(
+        texts.contains(&CREDIT_EN),
+        "the skill report was not said by its class: {msgs:?}"
+    );
+    for text in &texts {
+        says_nothing_of_the_provider(text);
+    }
+    // The admin task itself ran: the skill reply call carried its result.
+    let skill = h
+        .fake
+        .requests()
+        .iter()
+        .map(|r| r.to_string())
+        .find(|r| r.contains("Internal skill result"))
+        .expect("the skill reply request");
+    assert!(skill.contains("Text channels"), "{skill}");
 }
