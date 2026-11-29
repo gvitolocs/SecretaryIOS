@@ -505,11 +505,35 @@ are the same item.
   own), written through a temp name and renamed. `<data_dir>/full-cache/` is kept under 2 GiB by the same pruner the archive
   uses (`archive_jxl::prune_cache`), oldest-served first — a request touches the file it serves, so eviction follows the
   pictures the owner actually opens; when a picture is regenerated its cached `full` files go with it (`thumbs::generate`).
-  A HEIF whose original cannot be reached is rendered from `preview.jpg` instead, and a photo that is not HEIF has no `full`.
+  A photo that is not HEIF has no `full`.
+- **Making one costs CPU, so it is bounded.** Two whole pictures are encoded at a time for the whole service
+  (`Library::full_encodes`, `full::ENCODERS`) and the requests for one picture share its encoding: they queue behind a
+  per-item-and-format lock (`full::flight`), so four requests for a cold `r/full` run the decoder once and are served the
+  same file. A cache hit is answered before any of that, and blocking work (`is_heif`, the usability check, the touch) runs
+  on the blocking pool rather than on the async task. When the cached file vanishes between the check and the open — the
+  pruner, or an owner clearing disk — the request makes it once more instead of answering 500. A picture whose making
+  failed is not retried for ten minutes (`full::RETRY_AFTER`, in memory), and the same holds for the on-demand
+  regeneration of missing thumbnails.
+- **When the original cannot be decoded here at all** (removed from the store, or an HEVC this ffmpeg cannot read) the item's
+  own rendering answers instead: `edited.jpg` when there is one, else `preview.jpg`. It is a *smaller* picture than the one
+  the route names, so it is never written into `full-cache/` under the rendition's name: it goes out as it stands, as
+  `image/jpeg` whatever the client accepts, with `Cache-Control: private, no-cache` (no `immutable`) and an ETag naming
+  `full-fallback.jpg`. If there is no rendering either — nothing decodable and no `preview.jpg` — an image load of
+  `/original` is a 404 rather than the HEIC: bytes this client cannot show would only be a broken image
+  with a better name.
+- **On-demand regeneration covers only the four files the viewers ask for** (`g.jxl`, `p.jxl`, `s.jpg`, `l.jpg`). A missing
+  `poster.jpg` is Drive's or a video's and a missing `edited.jpg` the editor's: making the whole set for them would rewrite
+  the item — and with it throw away the cached full picture — for a file that is not theirs to make. One regeneration per
+  item at a time, and the slot belongs to the job rather than to the request that started it, so a client hanging up cannot
+  free the item mid-decode; `thumb_worker` takes the same slot and skips an item a request is regenerating.
 - **The HEIC decoder is ffmpeg** (`heif.rs::render_full`), because nezopt's libheif has no HEVC plugin: `ffprobe
   -show_stream_groups` gives the "Tile Grid" — the picture's size and each tile's stream and offset — `ffmpeg` then writes
   every tile stream to a PNG, and the tiles are stitched onto a canvas and turned as the EXIF orientation says. `preview.jpg`
-  and the `full` rendition are both that one picture, so a HEIC is decoded once and the same way wherever it is shown. The
+  and the `full` rendition are both that one picture, so a HEIC is decoded once and the same way wherever it is shown; its
+  tiles are decoded under `<data_dir>/heif-tiles/`, never `/tmp` (the service has no `TMPDIR` and nezopt's `/tmp` is RAM).
+  HEIF is told by the `ftyp` brands, not the file name: an HEVC-family major brand, or `mif1`/`msf1` with no `avif`/`avis`
+  among the compatible ones — an AVIF shares the container but every viewer reads it, so it gets no `full` rendition, while
+  `heif::is_avif` keeps its thumbnails (`thumbs.rs`). The
   long-term candidate is a pure-Rust HEIC/HEVC decoder in `secretary-image`, which would drop the external processes and give
   the apps the same path; it is future work, and until then a decoder crate is deliberately not added.
 - `crates/secretary-image` decodes everything the apps show: the ThumbHash placeholder, progressive JPEG XL fed as bytes arrive (jxl-oxide; the first picture after about 13% of the bytes), and JPEG/PNG. It also holds zoom/pan as pure functions.
