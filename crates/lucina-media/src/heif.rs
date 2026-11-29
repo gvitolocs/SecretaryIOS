@@ -170,10 +170,30 @@ fn stream_groups(cfg: &Config, src: &Path) -> anyhow::Result<Value> {
         .args(["-v", "error", "-of", "json", "-show_stream_groups"])
         .arg(src)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
         .output()?;
-    anyhow::ensure!(out.status.success(), "ffprobe failed");
+    anyhow::ensure!(
+        out.status.success(),
+        "ffprobe failed: {}",
+        stderr_tail(&out.stderr)
+    );
     Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+/// The last 2 KiB of a tool's stderr, where its reason is. `-v error` keeps it short, but a tool that
+/// cannot even start says its whole complaint here, and a message of `Result::unwrap` is the only
+/// trace of it: the bytes are bounded so a talkative failure cannot fill a log.
+fn stderr_tail(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let mut start = text.len().saturating_sub(2048);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = text[start..].trim();
+    if tail.is_empty() {
+        "<no stderr>".to_string()
+    } else {
+        tail.to_string()
+    }
 }
 
 /// Write a JPEG rendering of `src` (oriented, at most [`RENDER_PX`] long) to `dst`.
@@ -225,8 +245,12 @@ fn render_in(
             .arg(tile_path(0));
         }
     }
-    let status = cmd.stdin(Stdio::null()).stderr(Stdio::null()).status()?;
-    anyhow::ensure!(status.success(), "ffmpeg could not decode the HEIF");
+    let out = cmd.stdin(Stdio::null()).output()?;
+    anyhow::ensure!(
+        out.status.success(),
+        "ffmpeg could not decode the HEIF: {}",
+        stderr_tail(&out.stderr)
+    );
     let Some(g) = grid else {
         return Ok(image::open(tile_path(0))?);
     };
