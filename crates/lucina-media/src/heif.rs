@@ -62,32 +62,72 @@ pub fn grid_from_probe(probe: &Value) -> Option<Grid> {
     })
 }
 
-/// An ISO-BMFF file whose major brand is a HEIF one (the name is not trusted).
+/// An ISO-BMFF file whose brands say a HEIF still image (the name is not trusted): an HEVC-family
+/// major brand, or the generic `mif1`/`msf1` with no AVIF among its compatible brands. AVIF shares
+/// the container and is not a HEIC: every viewer reads it, so it needs no rendition here ([`is_avif`]).
 pub fn is_heif(path: &Path) -> bool {
+    with_brands(path, |major, compat| {
+        if matches!(
+            major,
+            b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx"
+        ) {
+            return true;
+        }
+        matches!(major, b"mif1" | b"msf1") && !compat.iter().any(|b| avif_brand(b))
+    })
+}
+
+/// An AVIF file: `ffmpeg` renders it as it renders a HEIC, but no client needs a rendition of it.
+pub fn is_avif(path: &Path) -> bool {
+    with_brands(path, |major, compat| {
+        matches!(major, b"avif" | b"avis") || compat.iter().any(|b| avif_brand(b))
+    })
+}
+
+fn avif_brand(brand: &[u8]) -> bool {
+    brand == b"avif" || brand == b"avis"
+}
+
+/// The `ftyp` box's major brand and its compatible brands, four bytes each: the box is small and at
+/// the file's start, so the first 64 bytes hold it. `false` for anything else, including a file that
+/// cannot be read.
+fn with_brands(path: &Path, f: impl FnOnce(&[u8], &[&[u8]]) -> bool) -> bool {
     use std::io::Read;
-    let mut head = [0u8; 12];
-    let ok = std::fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut head))
-        .is_ok();
-    ok && &head[4..8] == b"ftyp"
-        && matches!(
-            &head[8..12],
-            b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx" | b"mif1" | b"msf1"
-        )
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 64];
+    let Ok(n) = file.read(&mut head) else {
+        return false;
+    };
+    if n < 12 || &head[4..8] != b"ftyp" {
+        return false;
+    }
+    // The declared box length says where the brands stop; a file cut short of it is read as it is.
+    let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+    let end = n.clamp(12, size.max(12));
+    let compat: Vec<&[u8]> = head[12..end].chunks_exact(4).collect();
+    f(&head[8..12], &compat)
 }
 
 /// The whole picture of a HEIF file, at its own resolution and EXIF orientation: the path every
 /// rendering takes, so a HEIC is decoded once and the same way wherever it is shown.
 /// Blocking: runs ffprobe and ffmpeg.
 pub fn render_full(cfg: &Config, src: &Path) -> anyhow::Result<DynamicImage> {
+    // The tiles go where the renditions go: the service has no TMPDIR and nezopt's /tmp is RAM.
+    let work = cfg
+        .data_dir
+        .join("heif-tiles")
+        .join(format!("{}", uuid::Uuid::new_v4().simple()));
+    render_tiles(cfg, src, &work)
+}
+
+/// [`render_full`] with the tiles decoded into `work`, which is made and removed here.
+fn render_tiles(cfg: &Config, src: &Path, work: &Path) -> anyhow::Result<DynamicImage> {
     let probe = stream_groups(cfg, src)?;
-    let work = std::env::temp_dir().join(format!(
-        "lucina-heif-tiles-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    std::fs::create_dir_all(&work)?;
-    let res = render_in(cfg, src, &work, grid_from_probe(&probe));
-    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(work)?;
+    let res = render_in(cfg, src, work, grid_from_probe(&probe));
+    let _ = std::fs::remove_dir_all(work);
     let mut img = res?;
     if let Some(o) =
         exif_orientation(src).and_then(|o| image::metadata::Orientation::from_exif(o as u8))
@@ -111,7 +151,9 @@ fn stream_groups(cfg: &Config, src: &Path) -> anyhow::Result<Value> {
 /// Write a JPEG rendering of `src` (oriented, at most [`RENDER_PX`] long) to `dst`.
 /// Blocking: runs ffprobe and ffmpeg.
 pub fn render_preview(cfg: &Config, src: &Path, dst: &Path) -> anyhow::Result<()> {
-    let mut img = render_full(cfg, src)?;
+    // Its tiles beside the file they make, as they always were for this rendering.
+    let work = dst.with_extension(format!("tiles-{}", uuid::Uuid::new_v4().simple()));
+    let mut img = render_tiles(cfg, src, &work)?;
     if img.width().max(img.height()) > RENDER_PX {
         img = img.resize(RENDER_PX, RENDER_PX, image::imageops::FilterType::Triangle);
     }
@@ -286,5 +328,54 @@ mod tests {
         std::fs::write(&mp4, b"\0\0\0\x18ftypisom\0\0\0\0").unwrap();
         assert!(!is_heif(&mp4));
         assert!(!is_heif(&tmp.path().join("missing")));
+    }
+
+    /// An AVIF shares the container and the brand list: only the HEVC brands are a HEIC.
+    #[test]
+    fn an_avif_is_not_a_heic() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A hand-made `ftyp` box: the declared length, the major brand, the compatible ones.
+        let ftyp = |name: &str, major: &[u8; 4], compat: &[&[u8; 4]]| {
+            let path = tmp.path().join(name);
+            let size = (12 + 4 * compat.len()) as u32;
+            let mut bytes = size.to_be_bytes().to_vec();
+            bytes.extend_from_slice(b"ftyp");
+            bytes.extend_from_slice(major);
+            for b in compat {
+                bytes.extend_from_slice(*b);
+            }
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        // The generic brand with AVIF among the compatibles: what a converter writes.
+        let avif = ftyp("a.bin", b"mif1", &[b"avif", b"mif1"]);
+        assert!(!is_heif(&avif), "AVIF is not a HEIC");
+        assert!(is_avif(&avif));
+        let stills = ftyp("b.bin", b"avis", &[b"avif"]);
+        assert!(!is_heif(&stills));
+        assert!(is_avif(&stills));
+        // The HEVC brands, as a major brand and among the compatibles of a generic one.
+        assert!(is_heif(&ftyp("c.bin", b"heic", &[b"mif1"])));
+        assert!(is_heif(&ftyp("d.bin", b"mif1", &[b"heic", b"mif1"])));
+        assert!(is_heif(&ftyp("e.bin", b"msf1", &[b"hevx"])));
+        assert!(!is_avif(&ftyp("f.bin", b"heic", &[b"mif1"])));
+        // A box cut short of its declared length is read as far as the file goes.
+        let cut = tmp.path().join("g.bin");
+        std::fs::write(&cut, b"\0\0\0\x20ftypmif1avif").unwrap();
+        assert!(!is_heif(&cut));
+        let cut = tmp.path().join("h.bin");
+        std::fs::write(&cut, b"\0\0\0\x18ftypmif1").unwrap();
+        assert!(is_heif(&cut), "the major brand alone decides");
+    }
+
+    /// The fixtures the integration tests upload are HEIF by their brands.
+    #[test]
+    fn the_fixtures_are_heif() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/heic");
+        for name in ["synth-grid.heic", "synth-small.heic"] {
+            let path = dir.join(name);
+            assert!(is_heif(&path), "{name} is not a HEIF by its brands");
+            assert!(!is_avif(&path), "{name} reads as AVIF");
+        }
     }
 }
