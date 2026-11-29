@@ -106,7 +106,12 @@ fn with_brands(path: &Path, f: impl FnOnce(&[u8], &[&[u8]]) -> bool) -> bool {
     // The declared box length says where the brands stop; a file cut short of it is read as it is.
     let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
     let end = n.clamp(12, size.max(12));
-    let compat: Vec<&[u8]> = head[12..end].chunks_exact(4).collect();
+    let compat: Vec<&[u8]> = head[12..end]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| &b[..])
+        .collect();
     f(&head[8..12], &compat)
 }
 

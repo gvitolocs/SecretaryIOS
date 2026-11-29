@@ -79,7 +79,7 @@ impl Library {
             signer,
             jobs: Arc::new(tokio::sync::Semaphore::new(1)),
             regenerating: Default::default(),
-            full_encodes: Arc::new(tokio::sync::Semaphore::new(crate::full::ENCODERS as usize)),
+            full_encodes: Arc::new(tokio::sync::Semaphore::new(crate::full::ENCODERS)),
             full_flight: Default::default(),
             failed_recently: Default::default(),
         })

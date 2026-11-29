@@ -151,8 +151,8 @@ fn content_type(h: &HeaderMap) -> Option<&str> {
 fn jxl(bytes: &[u8]) -> image::DynamicImage {
     let dec = jpegxl_rs::decoder_builder().build().unwrap();
     let (info, samples) = dec.decode_with::<u8>(bytes).unwrap();
-    let w = u32::try_from(info.width).unwrap();
-    let h = u32::try_from(info.height).unwrap();
+    let w = info.width;
+    let h = info.height;
     let rgb = image::RgbImage::from_raw(w, h, samples).expect("the samples match the size");
     image::DynamicImage::ImageRgb8(rgb)
 }
