@@ -116,15 +116,15 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
             "I read the share but couldn't produce a reply.",
             "share_error",
         ),
-        Err(e) => Finish::reply(
-            match crate::planner::model_refusal_text(&e, &crate::planner::turn_lang()) {
-                // The model refusing is said by its class alone: the provider's own words never go
-                // to the owner.
-                Some(text) => text.to_owned(),
-                None => format!("I couldn't finish processing this share: {e}"),
-            },
-            "share_error",
-        ),
+        Err(e) => {
+            // What the provider wrote stays in the log: the owner is told the class of the failure, or
+            // the one plain sentence for a failure that is not a known class.
+            tracing::error!(surface = "share", error = %e, "share turn failed");
+            Finish::reply(
+                crate::planner::model_error_text(&e, &crate::planner::turn_lang()).to_owned(),
+                "share_error",
+            )
+        }
     }
 }
 
