@@ -4294,15 +4294,80 @@ mod tests {
         }
     }
 
+    // The captures open on this thread, innermost last: the buffer an event emitted here goes to.
+    thread_local! {
+        static SINKS: std::cell::RefCell<Vec<Box<dyn tracing::Subscriber>>> =
+            std::cell::RefCell::new(Vec::new());
+    }
+
+    /// The subscriber of the whole test process: every event goes to the capture open on the
+    /// thread that emitted it, and to none when that thread has none.
+    ///
+    /// A thread-local default (`set_default`) cannot do this job: the interest of a callsite is
+    /// cached for the whole process by whichever subscriber happened to be current when that
+    /// callsite first ran, so which lines a capture sees depends on what other tests ran first and
+    /// on which thread — a callsite cached as disabled is skipped before any subscriber, including
+    /// this thread's capture, is asked. This one is asked at every event and decides at that
+    /// moment, so the answer cannot depend on who registered the callsite or when.
+    struct Hub;
+
+    impl tracing::Subscriber for Hub {
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            meta.level() <= &tracing::Level::INFO
+        }
+
+        fn register_callsite(
+            &self,
+            _meta: &tracing::Metadata<'_>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            SINKS.with(|sinks| {
+                if let Some(sink) = sinks.borrow().last() {
+                    sink.event(event);
+                }
+            });
+        }
+    }
+
+    /// The end of a capture: after the guard is dropped this thread's lines are its own again.
+    struct Capture;
+
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            SINKS.with(|sinks| sinks.borrow_mut().pop());
+        }
+    }
+
     /// Capture the INFO lines of this thread for as long as the guard lives.
-    fn capture() -> (LogBuf, tracing::subscriber::DefaultGuard) {
+    fn capture() -> (LogBuf, Capture) {
+        static HUB: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        HUB.get_or_init(|| {
+            tracing::subscriber::set_global_default(Hub)
+                .expect("a subscriber that is not the tests' capture is installed already")
+        });
         let buf = LogBuf::default();
         let sub = tracing_subscriber::fmt()
             .with_writer(buf.clone())
             .with_ansi(false)
             .with_max_level(tracing::Level::INFO)
             .finish();
-        (buf, tracing::subscriber::set_default(sub))
+        SINKS.with(|sinks| sinks.borrow_mut().push(Box::new(sub)));
+        (buf, Capture)
     }
 
     #[tokio::test]
