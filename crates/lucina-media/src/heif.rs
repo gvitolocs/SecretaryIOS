@@ -110,16 +110,44 @@ fn with_brands(path: &Path, f: impl FnOnce(&[u8], &[&[u8]]) -> bool) -> bool {
     f(&head[8..12], &compat)
 }
 
+/// Where a HEIF's tiles are decoded: beside the renditions they make. The service runs without a
+/// `TMPDIR` and nezopt's `/tmp` is RAM, so never `std::env::temp_dir()`.
+pub fn tiles_dir(cfg: &Config) -> PathBuf {
+    cfg.data_dir.join("heif-tiles")
+}
+
 /// The whole picture of a HEIF file, at its own resolution and EXIF orientation: the path every
 /// rendering takes, so a HEIC is decoded once and the same way wherever it is shown.
 /// Blocking: runs ffprobe and ffmpeg.
 pub fn render_full(cfg: &Config, src: &Path) -> anyhow::Result<DynamicImage> {
-    // The tiles go where the renditions go: the service has no TMPDIR and nezopt's /tmp is RAM.
-    let work = cfg
-        .data_dir
-        .join("heif-tiles")
-        .join(format!("{}", uuid::Uuid::new_v4().simple()));
+    let work = tiles_dir(cfg).join(format!("{}", uuid::Uuid::new_v4().simple()));
     render_tiles(cfg, src, &work)
+}
+
+/// Tile folders older than an hour are the work of a run that died before its cleanup: nothing of
+/// theirs is wanted now. How many went.
+pub fn prune_leftover_tiles(cfg: &Config) -> usize {
+    prune_tiles_older(&tiles_dir(cfg), std::time::Duration::from_secs(3600))
+}
+
+fn prune_tiles_older(dir: &Path, older: std::time::Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut gone = 0;
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|when| now.duration_since(when).is_ok_and(|age| age > older))
+            .unwrap_or(false);
+        // A folder being decoded right now is young, and one that cannot be read stays: no guessing.
+        if stale && std::fs::remove_dir_all(entry.path()).is_ok() {
+            gone += 1;
+        }
+    }
+    gone
 }
 
 /// [`render_full`] with the tiles decoded into `work`, which is made and removed here.
@@ -366,6 +394,51 @@ mod tests {
         let cut = tmp.path().join("h.bin");
         std::fs::write(&cut, b"\0\0\0\x18ftypmif1").unwrap();
         assert!(is_heif(&cut), "the major brand alone decides");
+    }
+
+    /// A run that died mid-decode leaves its tile folders behind: an hour on they are nobody's work,
+    /// while one being decoded now is left alone.
+    #[test]
+    fn old_tile_folders_are_swept_at_start() {
+        use std::time::Duration;
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::for_dirs(tmp.path().join("data"), tmp.path().join("store"));
+        let tiles = tiles_dir(&cfg);
+        let young = tiles.join("young");
+        let old = tiles.join("old");
+        std::fs::create_dir_all(young.join("inner")).unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("0.png"), b"tile").unwrap();
+        assert_eq!(
+            prune_tiles_older(&tiles, Duration::from_secs(3600)),
+            0,
+            "nothing has aged yet"
+        );
+        set_age(&old, Duration::from_secs(7200));
+        assert_eq!(prune_tiles_older(&tiles, Duration::from_secs(3600)), 1);
+        assert!(!old.exists(), "the leftovers of a dead run go");
+        assert!(young.join("inner").is_dir(), "a decode in progress stays");
+        assert_eq!(
+            prune_tiles_older(&tiles.join("absent"), Duration::from_secs(1)),
+            0,
+            "no tiles at all is not an error"
+        );
+    }
+
+    /// The modification time of a directory: `File::set_modified` is a file's only.
+    fn set_age(path: &Path, age: std::time::Duration) {
+        use std::os::unix::ffi::OsStrExt;
+        let then = std::time::SystemTime::now() - age;
+        let sec = then
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as libc::time_t;
+        let tv = [libc::timespec {
+            tv_sec: sec,
+            tv_nsec: 0,
+        }; 2];
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), tv.as_ptr(), 0) };
     }
 
     /// The fixtures the integration tests upload are HEIF by their brands.

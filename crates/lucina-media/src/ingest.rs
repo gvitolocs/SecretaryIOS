@@ -40,9 +40,13 @@ pub struct Library {
     /// Whole pictures encoded at a time, however many items ask (`full.rs`).
     pub full_encodes: Arc<tokio::sync::Semaphore>,
     /// One encoding per item and format at a time: the second request waits for the first's file
-    /// rather than running the decoder again (`full.rs`).
-    pub full_flight:
-        Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// rather than running the decoder again (`full.rs`). Weak, so a picture nobody is waiting for
+    /// any more leaves nothing behind.
+    pub full_flight: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>,
+        >,
+    >,
     /// The jobs that failed recently and are not tried again until they age out (`full.rs`).
     pub failed_recently:
         Arc<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>>,
@@ -59,6 +63,8 @@ impl Library {
             std::fs::create_dir_all(d)?;
         }
         let db = Db::open(&cfg.db_path())?;
+        // Tiles a previous run died over are nobody's work any more.
+        crate::heif::prune_leftover_tiles(&cfg);
         let (events, _) = broadcast::channel(256);
         let signer = cfg.play_secret.as_deref().map(|s| {
             Arc::new(secretary_media_stream::Signer::new(
@@ -731,6 +737,7 @@ pub async fn thumb_worker(lib: Library) {
             tokio::time::sleep(Duration::from_secs(3)).await;
             continue;
         }
+        let mut worked = 0;
         for (id, kind) in batch {
             // A request may be making this item's renditions already: the slot says so, and the item
             // is left pending for the next pass rather than decoded twice.
@@ -738,6 +745,7 @@ pub async fn thumb_worker(lib: Library) {
                 Some(lease) => lease,
                 None => continue,
             };
+            worked += 1;
             let l = lib.clone();
             let tid = id.clone();
             let res = tokio::task::spawn_blocking(
@@ -780,6 +788,11 @@ pub async fn thumb_worker(lib: Library) {
             if state == "ready" {
                 lib.emit("item.updated", &id);
             }
+        }
+        if worked == 0 {
+            // Every pending item is a request's job right now: waiting a moment is the point, or the
+            // pass would ask the database again as fast as it can answer.
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
 }
@@ -1029,5 +1042,26 @@ mod tests {
                 "round {round}"
             );
         }
+    }
+
+    /// One rendition job per item: the worker's answer when a request holds the slot is to leave the
+    /// item pending and wait a moment (`thumb_worker`), not to ask again in a loop. The slot comes
+    /// back with the lease, which the job owns.
+    #[test]
+    fn one_rendition_job_per_item_and_the_slot_comes_back() {
+        let (_tmp, lib) = library();
+        let held = lib
+            .regen_lease("itm_a")
+            .expect("the item is nobody's job yet");
+        assert!(
+            lib.regen_lease("itm_a").is_none(),
+            "a request is making it: the worker skips it"
+        );
+        assert!(
+            lib.regen_lease("itm_b").is_some(),
+            "another item is its own question"
+        );
+        drop(held);
+        assert!(lib.regen_lease("itm_a").is_some(), "the slot came back");
     }
 }
