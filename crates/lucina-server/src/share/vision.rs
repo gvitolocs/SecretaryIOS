@@ -695,6 +695,13 @@ pub(crate) mod test_support {
         }
     }
 
+    /// Whether any process of the group is still there (a zombie counts: it holds the group until reaped).
+    /// Signal 0 kills nothing; only a group id the test created itself is ever asked about.
+    pub(crate) fn group_exists(group: u32) -> bool {
+        // SAFETY: signal 0 to a group the calling test created: a probe, nothing is signalled.
+        unsafe { libc::kill(-(group as i32), 0) == 0 }
+    }
+
     /// Put a stand-in server in the slot, leased or not, with the group id the test created for it.
     pub(crate) async fn hold_server(st: &AppState, child: Child, group: Option<i32>, leased: bool) {
         *st.share.vision.lock().await = Some(Server::for_test(child, group, leased));
@@ -952,6 +959,109 @@ mod tests {
             running(&st).await.is_none(),
             "the stopped server is not left in the slot"
         );
+    }
+
+    /// A use that begins after the release's drain but before it holds the slot (the test holds the slot to
+    /// make that gap): the release must wait for it again, never report Ok with the server still alive.
+    #[tokio::test]
+    async fn a_use_begun_in_the_gap_after_the_drain_holds_the_release_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app(&dir, "http://127.0.0.1:1/v1", None, None);
+        let (child, pid) = server_child();
+        put_leased_server(&st, child, Some(pid as i32), true).await;
+
+        let slot = st.share.vision.lock().await;
+        let releaser = {
+            let st = st.clone();
+            tokio::spawn(async move { release_for_text(&st).await })
+        };
+        // The release has seen no use and now waits for the slot.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let guard = st.share.vision_use.acquire(&st);
+        drop(slot);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert!(
+            !releaser.is_finished(),
+            "a use is in flight: the release must wait again, not return"
+        );
+        assert!(alive(pid), "and the server it uses is not stopped");
+
+        drop(guard);
+        releaser.await.unwrap().unwrap();
+        assert!(!alive(pid), "once the use ended the release stopped it");
+    }
+
+    /// The idle timer's `slot.take()`: the server is dropped, and the release that follows must not see an
+    /// empty slot as "nothing leased" while the group it signalled is still there.
+    #[tokio::test]
+    async fn a_server_the_idle_stop_dropped_is_waited_for_by_the_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app(&dir, "http://127.0.0.1:1/v1", None, None);
+        let (child, pid) = server_child();
+        put_leased_server(&st, child, Some(pid as i32), true).await;
+
+        drop(st.share.vision.lock().await.take());
+        release_for_text(&st).await.unwrap();
+
+        assert!(
+            !test_support::group_exists(pid),
+            "the release returned Ok while the group the idle stop killed was still there"
+        );
+    }
+
+    /// A start dropped by cancellation (`vision_budget` expiring during a GPU cold load): the server never
+    /// reached the slot, and the release must still wait for its group.
+    #[tokio::test]
+    async fn a_start_dropped_by_cancellation_is_waited_for_by_the_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app(&dir, "http://127.0.0.1:1/v1", None, None);
+        let (child, pid) = server_child();
+        let cancelled = tokio::time::timeout(Duration::from_millis(50), async move {
+            let _server = Server::for_test(child, Some(pid as i32), true);
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert!(cancelled.is_err(), "the start was cancelled");
+
+        release_for_text(&st).await.unwrap();
+
+        assert!(
+            !test_support::group_exists(pid),
+            "the release returned Ok while the group of the cancelled start was still there"
+        );
+    }
+
+    /// A leader that died on its own, found by `running()`: the payload it left in the group holds the
+    /// lease, and the release must wait for it.
+    #[tokio::test]
+    async fn a_leader_found_dead_by_running_leaves_a_group_the_release_waits_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app(&dir, "http://127.0.0.1:1/v1", None, None);
+        // The wrapper writes its payload's pid and exits, leaving the payload in its group.
+        let child = Command::new("/bin/bash")
+            .arg("-c")
+            .arg(format!(
+                "sleep 10 & echo $! > \"{}/payload.pid\"",
+                dir.path().display()
+            ))
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let payload = payload_pid(dir.path()).await;
+        put_leased_server(&st, child, Some(pid as i32), true).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert!(running(&st).await.is_none(), "a dead leader is no server");
+        release_for_text(&st).await.unwrap();
+
+        assert!(
+            !test_support::group_exists(pid),
+            "the release returned Ok while the group of the dead leader was still there"
+        );
+        assert!(!alive(payload), "the payload is gone");
     }
 
     #[tokio::test]
