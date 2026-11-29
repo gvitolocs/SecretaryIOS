@@ -402,6 +402,26 @@ impl Dialect {
     }
 }
 
+/// A URL whose host is this machine: `localhost` by name, or a loopback address (`127.0.0.0/8`, `::1`).
+/// The host is taken from the parsed URL, never from a prefix of the string: an IPv6 host arrives
+/// bracketed (`[::1]`), and a name that merely starts with `127.` (a host like `127.evil.example`) is a
+/// domain, not a loopback address.
+pub fn host_is_loopback(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    // `host_str` keeps the brackets of an IPv6 literal; `IpAddr` wants them off.
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 #[derive(Debug, Clone)]
 pub struct DeepSeekConfig {
     pub base_url: String,
@@ -412,6 +432,18 @@ pub struct DeepSeekConfig {
     /// First backoff step; doubles per retry (plus jitter), capped at 10 s.
     pub backoff: Duration,
     pub dialect: Dialect,
+}
+
+impl DeepSeekConfig {
+    /// The provider as logs and /health name it: `local` for a model on this machine (a loopback base URL,
+    /// whatever API dialect it speaks), else the dialect's name.
+    pub fn provider_label(&self) -> &'static str {
+        if host_is_loopback(&self.base_url) {
+            "local"
+        } else {
+            self.dialect.name()
+        }
+    }
 }
 
 impl Default for DeepSeekConfig {
@@ -754,7 +786,7 @@ impl DeepSeek {
                     let wait = retry_after.unwrap_or_else(|| {
                         Duration::from_millis((base + jitter(base / 2 + 1)).min(10_000))
                     });
-                    tracing::warn!(provider = self.cfg.dialect.name(), model, attempt = attempt + 1, wait_ms = wait.as_millis() as u64, error = %err, "model retry");
+                    tracing::warn!(provider = self.cfg.provider_label(), model, attempt = attempt + 1, wait_ms = wait.as_millis() as u64, error = %err, "model retry");
                     tokio::time::sleep(wait).await;
                     attempt += 1;
                 }
@@ -773,7 +805,7 @@ impl DeepSeek {
             .fetch_add(u.completion_tokens, Ordering::Relaxed);
         tracing::info!(
             target: "lucina_llm::usage",
-            provider = self.cfg.dialect.name(),
+            provider = self.cfg.provider_label(),
             purpose,
             model,
             prompt_tokens = u.prompt_tokens,
@@ -819,7 +851,7 @@ impl DeepSeek {
             Ok(r) => self.record(req.purpose, &model, r.usage.as_ref(), started),
             Err(e) => {
                 self.usage.failures.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(provider = self.cfg.dialect.name(), purpose = req.purpose, model = %model, error = %e, "model call failed");
+                tracing::warn!(provider = self.cfg.provider_label(), purpose = req.purpose, model = %model, error = %e, "model call failed");
             }
         }
         result

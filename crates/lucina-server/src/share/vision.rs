@@ -644,32 +644,7 @@ pub(crate) fn hold_use(st: &AppState) -> UseGuard {
 /// Whether the text model this turn asks is one on this machine (so it wants the GPU the vision lease holds).
 /// Decided from the active provider's configured base URL, never from a probe.
 fn text_model_is_local(st: &AppState) -> bool {
-    let base = match st.cfg.model_provider {
-        ModelProvider::Mistral => st.cfg.mistral.base_url.as_str(),
-        ModelProvider::Raffy => st.cfg.raffy.base_url.as_str(),
-        ModelProvider::DeepSeek => st.cfg.deepseek.base_url.as_str(),
-    };
-    host_is_loopback(base)
-}
-
-/// A URL whose host is this machine: `localhost` by name, or a loopback address (`127.0.0.0/8`, `::1`).
-/// The host is taken from the parsed URL, never from a prefix of the string: an IPv6 host arrives
-/// bracketed (`[::1]`), and a name that merely starts with `127.` (a host like `127.evil.example`) is a
-/// domain, not a loopback address.
-fn host_is_loopback(url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(url) else {
-        return false;
-    };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    // `host_str` keeps the brackets of an IPv6 literal; `IpAddr` wants them off.
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    bare.parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+    st.cfg.text_model_is_local()
 }
 
 /// The group a server's payload runs in, taken from the record so nothing ever signals it twice.
@@ -753,6 +728,14 @@ impl Reaping {
 pub(crate) async fn release_for_text(st: &AppState) -> anyhow::Result<()> {
     if st.cfg.share.vision_url.is_some() || !text_model_is_local(st) {
         return Ok(());
+    }
+    // Nothing leased in the slot and nothing leased dying: there is nothing to give back, and a vision use
+    // of another share is no reason to wait (it used to cost the whole RELEASE_WAIT and end in "still in use").
+    {
+        let slot = st.share.vision.lock().await;
+        if !slot.as_ref().is_some_and(|s| s.leased) && st.share.ending.leased().is_empty() {
+            return Ok(());
+        }
     }
     let deadline = Instant::now() + RELEASE_WAIT;
     loop {
@@ -976,6 +959,8 @@ mod tests {
             provider.base_url = base_url.into();
         }
         cfg.share.vision_url = vision_url.map(str::to_owned);
+        // The text model of these tests 503s on purpose: it is asked once, not waited for.
+        cfg.model_busy_wait = Duration::ZERO;
         AppState::build(cfg, model).unwrap()
     }
 

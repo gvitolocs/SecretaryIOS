@@ -268,6 +268,13 @@ impl AppState {
             };
         // The model is a sink: every prompt and reply goes through the redactor.
         let model: Arc<dyn ChatModel> = Arc::new(secrets::RedactingModel(model));
+        // A local model that answers 503 "GPU is busy" is asked again for a bounded time, never past the turn
+        // (a remote model, other errors and a stream that has begun are left alone).
+        let model: Arc<dyn ChatModel> = Arc::new(busy_wait::BusyWaitModel::new(
+            model,
+            cfg.text_model_is_local(),
+            cfg.model_busy_wait.min(cfg.turn_deadline),
+        ));
         let named_models = model_try::NamedModels {
             deepseek: Arc::new(secrets::RedactingModel(deepseek)),
             mistral: mistral.map(|m| Arc::new(secrets::RedactingModel(m)) as Arc<dyn ChatModel>),

@@ -2,17 +2,23 @@
 //!
 //! The local text model answers HTTP 503 "GPU is busy" while another job holds the card. [`BusyWaitModel`]
 //! wraps the model a turn asks and, only when that model is local, waits and asks again instead of handing
-//! the 503 to the turn.
+//! the 503 to the turn. The wait holds no vision lock and no vision use: it is a sleep inside the model
+//! call, so a turn that is cancelled or runs out of time drops it with the call.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lucina_llm::{ChatModel, ChatRequest, ChatResponse, LlmError};
+
+/// The longest pause between two asks.
+const LONGEST_BACKOFF: Duration = Duration::from_secs(5);
 
 /// The model of the turn, with the wait for a busy local model (see the module).
 pub struct BusyWaitModel {
     inner: Arc<dyn ChatModel>,
     local: bool,
+    /// How long one call may keep asking, counted from its first ask. The caller passes the smaller of the
+    /// configured wait and the turn's deadline.
     bound: Duration,
     first_backoff: Duration,
 }
@@ -26,21 +32,79 @@ impl BusyWaitModel {
             first_backoff: Duration::from_millis(500),
         }
     }
+
+    /// How long to pause after this failure, or `None` when it is not one to wait out: only a 503, only
+    /// from a local model, and only while the bound has time left.
+    fn pause(&self, error: &LlmError, since: Instant, backoff: &mut Duration) -> Option<Duration> {
+        if !self.local || !matches!(error, LlmError::Status { status: 503, .. }) {
+            return None;
+        }
+        let left = self
+            .bound
+            .checked_sub(since.elapsed())
+            .filter(|d| !d.is_zero())?;
+        let pause = (*backoff).min(left);
+        *backoff = (*backoff * 2).min(LONGEST_BACKOFF);
+        Some(pause)
+    }
 }
 
 #[async_trait::async_trait]
 impl ChatModel for BusyWaitModel {
     async fn complete(&self, request: ChatRequest) -> Result<ChatResponse, LlmError> {
-        let _ = (self.local, self.bound, self.first_backoff);
-        self.inner.complete(request).await
+        let since = Instant::now();
+        let mut backoff = self.first_backoff;
+        loop {
+            let error = match self.inner.complete(request.clone()).await {
+                Ok(r) => return Ok(r),
+                Err(e) => e,
+            };
+            let Some(pause) = self.pause(&error, since, &mut backoff) else {
+                return Err(error);
+            };
+            tracing::info!(
+                wait_ms = pause.as_millis() as u64,
+                "the local model is busy; asking again"
+            );
+            tokio::time::sleep(pause).await;
+        }
     }
 
+    /// Asked again only while nothing was delivered: text the listener has heard cannot be taken back.
     async fn complete_streaming(
         &self,
         request: ChatRequest,
         on_delta: &mut (dyn for<'s> FnMut(&'s str) + Send),
     ) -> Result<ChatResponse, LlmError> {
-        self.inner.complete_streaming(request, on_delta).await
+        let since = Instant::now();
+        let mut backoff = self.first_backoff;
+        loop {
+            let mut delivered = false;
+            let result = {
+                let mut forward = |d: &str| {
+                    delivered |= !d.is_empty();
+                    on_delta(d)
+                };
+                self.inner
+                    .complete_streaming(request.clone(), &mut forward)
+                    .await
+            };
+            let error = match result {
+                Ok(r) => return Ok(r),
+                Err(e) => e,
+            };
+            if delivered {
+                return Err(error);
+            }
+            let Some(pause) = self.pause(&error, since, &mut backoff) else {
+                return Err(error);
+            };
+            tracing::info!(
+                wait_ms = pause.as_millis() as u64,
+                "the local model is busy; asking again"
+            );
+            tokio::time::sleep(pause).await;
+        }
     }
 }
 

@@ -426,6 +426,21 @@ fn first_csv(v: &str) -> Option<String> {
 }
 
 impl Config {
+    /// The config of the model that answers turns (`LUCINA_MODEL_PROVIDER`).
+    pub fn active_model(&self) -> &lucina_llm::DeepSeekConfig {
+        match self.model_provider {
+            ModelProvider::Mistral => &self.mistral,
+            ModelProvider::Raffy => &self.raffy,
+            ModelProvider::DeepSeek => &self.deepseek,
+        }
+    }
+
+    /// Whether the model that answers turns runs on this machine: decided from its configured base URL,
+    /// never from a probe. It then wants the GPU the vision lease holds, and may answer 503 while it is busy.
+    pub fn text_model_is_local(&self) -> bool {
+        lucina_llm::host_is_loopback(&self.active_model().base_url)
+    }
+
     pub fn from_env() -> anyhow::Result<Self> {
         Self::from_lookup(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
     }
