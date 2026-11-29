@@ -537,10 +537,16 @@ are the same item.
   second when the whole pending batch was skipped rather than asking the database again at once.
 - **The HEIC decoder is ffmpeg** (`heif.rs::render_full`), because nezopt's libheif has no HEVC plugin: `ffprobe
   -show_stream_groups` gives the "Tile Grid" — the picture's size and each tile's stream and offset — `ffmpeg` then writes
-  every tile stream to a PNG, and the tiles are stitched onto a canvas and turned as the EXIF orientation says. `preview.jpg`
-  and the `full` rendition are both that one picture, so a HEIC is decoded once and the same way wherever it is shown; its
-  tiles are decoded under `<data_dir>/heif-tiles/`, never `/tmp` (the service has no `TMPDIR` and nezopt's `/tmp` is RAM);
-  folders there older than an hour are the work of a run that died and are swept when the service opens the library.
+  every tile stream to a PNG, one `ffmpeg` per tile, and the tiles are stitched onto a canvas and turned as the EXIF
+  orientation says. Both calls carry `-threads 1` and `-filter_threads 1`: ffmpeg takes a thread per CPU for every decoder
+  and every filter graph it opens, which for the six tiles of the test fixture is some 280 tasks in one call, 81 with the
+  flags and 16 one tile at a time. The merge gate runs a step in a `TasksMax=256` scope, where `tests/heic.rs` (eleven
+  tests, each rendering for itself) peaks at 423 tasks with the flags alone and 137 as it is now: past the cap a decode
+  fails for want of a thread.
+  `preview.jpg` and the `full` rendition are both that one picture, so a HEIC is decoded once and the same way wherever
+  it is shown; its tiles are decoded under `<data_dir>/heif-tiles/`, never `/tmp` (the service has no `TMPDIR` and
+  nezopt's `/tmp` is RAM); folders there older than an hour are the work of a run that died and are swept when the
+  service opens the library.
   HEIF is told by the `ftyp` brands, not the file name: an HEVC-family major brand, or `mif1`/`msf1` with no `avif`/`avis`
   among the compatible ones — an AVIF shares the container but every viewer reads it, so it gets no `full` rendition, while
   `heif::is_avif` keeps its thumbnails (`thumbs.rs`). The

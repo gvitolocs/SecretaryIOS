@@ -167,7 +167,15 @@ fn render_tiles(cfg: &Config, src: &Path, work: &Path) -> anyhow::Result<Dynamic
 
 fn stream_groups(cfg: &Config, src: &Path) -> anyhow::Result<Value> {
     let out = Command::new(&cfg.ffprobe)
-        .args(["-v", "error", "-of", "json", "-show_stream_groups"])
+        .args([
+            "-threads",
+            "1",
+            "-v",
+            "error",
+            "-of",
+            "json",
+            "-show_stream_groups",
+        ])
         .arg(src)
         .stdin(Stdio::null())
         .output()?;
@@ -220,37 +228,14 @@ fn render_in(
     work: &Path,
     grid: Option<Grid>,
 ) -> anyhow::Result<DynamicImage> {
-    let mut cmd = Command::new(&cfg.ffmpeg);
-    cmd.args(["-nostdin", "-v", "error", "-y", "-i"]).arg(src);
     let tile_path = |i: usize| -> PathBuf { work.join(format!("{i}.png")) };
-    match &grid {
-        Some(g) => {
-            for (i, t) in g.tiles.iter().enumerate() {
-                cmd.args(["-map", &format!("0:{}", t.stream)])
-                    .args(["-frames:v", "1", "-update", "1", "-pix_fmt", "rgb24"])
-                    .arg(tile_path(i));
-            }
-        }
-        None => {
-            cmd.args([
-                "-map",
-                "0:v:0",
-                "-frames:v",
-                "1",
-                "-update",
-                "1",
-                "-pix_fmt",
-                "rgb24",
-            ])
-            .arg(tile_path(0));
-        }
+    let streams: Vec<String> = match &grid {
+        Some(g) => g.tiles.iter().map(|t| format!("0:{}", t.stream)).collect(),
+        None => vec!["0:v:0".to_string()],
+    };
+    for (i, stream) in streams.iter().enumerate() {
+        decode_tile(cfg, src, &tile_path(i), stream)?;
     }
-    let out = cmd.stdin(Stdio::null()).output()?;
-    anyhow::ensure!(
-        out.status.success(),
-        "ffmpeg could not decode the HEIF: {}",
-        stderr_tail(&out.stderr)
-    );
     let Some(g) = grid else {
         return Ok(image::open(tile_path(0))?);
     };
@@ -261,6 +246,46 @@ fn render_in(
         image::imageops::replace(&mut canvas, &tile, i64::from(t.x), i64::from(t.y));
     }
     Ok(DynamicImage::ImageRgb8(canvas))
+}
+
+/// One tile of a grid, as its own ffmpeg. Every output of a call brings its own filter graph and a
+/// graph takes a thread per CPU, so the six tiles of the test grid peak at 81 tasks in one call and
+/// 16 one at a time — and a decode that wants more than a `TasksMax=` scope leaves is no picture at
+/// all. The tiles are the same bytes either way; what it costs is a process start per tile.
+fn decode_tile(cfg: &Config, src: &Path, dst: &Path, stream: &str) -> anyhow::Result<()> {
+    let mut cmd = Command::new(&cfg.ffmpeg);
+    // One thread for the decoder and one for the conversion, both on the input: given their head
+    // ffmpeg and swscale take one per CPU, which a 512 px tile has no use for.
+    cmd.args([
+        "-nostdin",
+        "-threads",
+        "1",
+        "-filter_threads",
+        "1",
+        "-v",
+        "error",
+        "-y",
+        "-i",
+    ])
+    .arg(src)
+    .args([
+        "-map",
+        stream,
+        "-frames:v",
+        "1",
+        "-update",
+        "1",
+        "-pix_fmt",
+        "rgb24",
+    ])
+    .arg(dst);
+    let out = cmd.stdin(Stdio::null()).output()?;
+    anyhow::ensure!(
+        out.status.success(),
+        "ffmpeg could not decode the HEIF: {}",
+        stderr_tail(&out.stderr)
+    );
+    Ok(())
 }
 
 /// The EXIF orientation (1 to 8) the camera stored: the tiles are the sensor's layout.
