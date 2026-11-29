@@ -341,9 +341,13 @@ async fn a_heic_photo_answers_with_its_whole_picture_and_keeps_its_bytes() {
         assert!(vary.contains("Sec-Fetch-Dest"), "{uri}: {vary}");
     }
 
-    // The store's file is the fixture still.
+    // The store's file is the fixture still: the bytes on the disk are the ones we uploaded, and the
+    // item's hash is of those — hashing the buffer instead would only repeat the upload's own check.
+    let (stored, _) = ingest::original_path(&lib, &id).unwrap().unwrap();
+    let original_bytes = std::fs::read(&stored).unwrap();
+    assert_eq!(original_bytes, heic, "{stored:?} is the fixture");
     assert_eq!(
-        blake3::hash(&heic).to_hex().to_string(),
+        blake3::hash(&original_bytes).to_hex().to_string(),
         item["hash"].as_str().unwrap()
     );
 
@@ -366,9 +370,10 @@ async fn a_heic_photo_answers_with_its_whole_picture_and_keeps_its_bytes() {
     );
     let thumb = jpeg(&body);
     assert_eq!(
-        thumb.width().min(thumb.height()),
-        thumbs::SMALL_SHORT_SIDE,
-        "the grid thumb, at the small rendition's size"
+        (thumb.width(), thumb.height()),
+        (480, thumbs::SMALL_SHORT_SIDE),
+        "the small rendition: {} px on the short side of a 1280x960 picture",
+        thumbs::SMALL_SHORT_SIDE
     );
     // A regenerate is also the reason a cached full picture is dropped.
     assert!(
@@ -402,6 +407,7 @@ async fn an_image_load_of_a_heic_original_answers_with_what_the_client_reads() {
         vec![("accept", CHROMIUM), ("sec-fetch-dest", "image")],
         vec![("accept", CHROMIUM)],
         vec![("accept", "image/jxl,image/avif,image/*")],
+        vec![("accept", "image/jxl,image/*")],
     ] {
         let (s, h, body) = get(&app, &uri, &headers).await;
         assert_eq!(s, StatusCode::OK, "{headers:?}");
@@ -475,6 +481,244 @@ async fn a_heic_without_a_tile_grid_is_rendered_too() {
     );
     let img = jpeg(&body);
     assert_eq!((img.width(), img.height()), (320, 240));
+}
+
+/// The whole pictures `full.rs` keeps for one item, the file and any half-written temp of it.
+fn cached_full(lib: &Library, id: &str) -> Vec<std::path::PathBuf> {
+    let dir = full::cache_dir(&lib.cfg);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            n.starts_with(&format!("{id}-")) || n.starts_with(&format!(".{id}-"))
+        })
+        .collect()
+}
+
+/// The original is gone from the store and the tiles cannot be decoded: the item's own rendering
+/// answers for it, byte for byte, and not as this item's cached rendition (`full.rs`) — a smaller
+/// picture than the route names, so it is neither written to the cache nor kept by the client.
+#[tokio::test]
+async fn a_heic_whose_file_is_gone_answers_with_its_rendering_and_not_from_the_cache() {
+    let (_tmp, lib, app) = setup();
+    let id = heic_photo(&app, &lib, "IMG_7934.HEIC", "synth-grid.heic").await;
+    let dir = thumbs::dir_for(&lib.cfg, &id);
+    let preview = dir.join("preview.jpg");
+    assert!(
+        preview.is_file(),
+        "the stitched rendering of the tiles is there"
+    );
+
+    let (stored, _) = ingest::original_path(&lib, &id).unwrap().unwrap();
+    std::fs::remove_file(&stored).unwrap();
+
+    let (s, h, body) = get(
+        &app,
+        &format!("/v1/media/items/{id}/r/full"),
+        &[("accept", CHROMIUM)],
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "the rendering stands in for the whole picture"
+    );
+    assert_eq!(content_type(&h), Some("image/jpeg"));
+    assert_eq!(
+        body,
+        std::fs::read(&preview).unwrap(),
+        "preview.jpg as it stands"
+    );
+    let cache = h
+        .get("cache-control")
+        .map(|v| v.to_str().unwrap().to_string())
+        .unwrap_or_default();
+    assert!(
+        !cache.contains("immutable"),
+        "a stand-in is not cached for a year: {cache}"
+    );
+    assert_eq!(cache, "private, no-cache");
+    let etag = h
+        .get("etag")
+        .map(|v| v.to_str().unwrap().to_string())
+        .unwrap_or_default();
+    assert!(etag.contains("full-fallback"), "says what it is: {etag}");
+    assert!(
+        cached_full(&lib, &id).is_empty(),
+        "nothing of it was written to the cache"
+    );
+
+    // Asked again, the same answer: a stand-in is not a failure to be remembered, and it does not
+    // become a cached rendition.
+    let (s, again_h, again) = get(
+        &app,
+        &format!("/v1/media/items/{id}/r/full"),
+        &[("accept", CHROMIUM)],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(again, body);
+    assert_eq!(
+        again_h.get("etag").map(|v| v.to_str().unwrap()),
+        h.get("etag").map(|v| v.to_str().unwrap())
+    );
+    assert!(cached_full(&lib, &id).is_empty());
+
+    // A client that reads JXL gets the same JPEG: only a JPEG rendering can stand in, and the
+    // `Content-Type` is never a claim about a file it did not make.
+    let (s, h, to_jxl) = get(
+        &app,
+        &format!("/v1/media/items/{id}/r/full"),
+        &[("accept", "image/jxl,*/*")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(content_type(&h), Some("image/jpeg"));
+    assert_eq!(to_jxl, body);
+    assert!(cached_full(&lib, &id).is_empty());
+}
+
+/// Only the four renditions the viewers ask for are made on request. A missing poster is Drive's or a
+/// video's and a missing `edited.jpg` the editor's: making the whole set for them would rewrite the
+/// item — and drop the cached full picture — for a file that is not theirs to make.
+#[tokio::test]
+async fn a_missing_poster_or_edit_never_remakes_the_renditions() {
+    let (_tmp, lib, app) = setup();
+    let id = heic_photo(&app, &lib, "IMG_7934.HEIC", "synth-grid.heic").await;
+    let (s, _, _) = get(
+        &app,
+        &format!("/v1/media/items/{id}/r/full"),
+        &[("accept", "image/jxl,*/*")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let grid = thumbs::dir_for(&lib.cfg, &id).join("g.jxl");
+    let made = std::fs::metadata(&grid).unwrap().modified().unwrap();
+    let cached = cached_full(&lib, &id);
+    assert_eq!(cached.len(), 1, "{cached:?}");
+    let mut events = lib.events.subscribe();
+
+    for uri in [
+        format!("/v1/media/items/{id}/poster"),
+        format!("/v1/media/items/{id}/r/edited"),
+    ] {
+        let (s, _, _) = get(&app, &uri, &[("accept", CHROMIUM)]).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{uri} is not a photo's file");
+    }
+
+    assert_eq!(
+        std::fs::metadata(&grid).unwrap().modified().unwrap(),
+        made,
+        "no rendition was remade"
+    );
+    assert_eq!(
+        cached_full(&lib, &id),
+        cached,
+        "the cached picture of a photo nobody regenerated"
+    );
+    while let Ok(ev) = events.try_recv() {
+        assert!(
+            !(ev.kind == "item.updated" && ev.item_id == id),
+            "the item was not rewritten"
+        );
+    }
+}
+
+/// Four requests for a whole picture that is not made yet: one encoding between them, one file, and
+/// the same bytes to each (`full.rs`).
+#[tokio::test]
+async fn four_requests_for_one_whole_picture_make_one_file() {
+    let (_tmp, lib, app) = setup();
+    let id = heic_photo(&app, &lib, "IMG_7934.HEIC", "synth-grid.heic").await;
+    let uri = format!("/v1/media/items/{id}/r/full");
+    async fn ask(app: &Router, uri: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
+        get(app, uri, &[("accept", "image/jxl,*/*")]).await
+    }
+    let (one, two, three, four) = tokio::join!(
+        ask(&app, &uri),
+        ask(&app, &uri),
+        ask(&app, &uri),
+        ask(&app, &uri)
+    );
+    let asked = [one, two, three, four];
+    for (s, h, body) in &asked {
+        assert_eq!(*s, StatusCode::OK);
+        assert_eq!(content_type(h), Some("image/jxl"));
+        assert_eq!(body, &asked[0].2, "every request got the same picture");
+    }
+    let cached = cached_full(&lib, &id);
+    assert_eq!(cached.len(), 1, "one file for four requests: {cached:?}");
+    assert_eq!(
+        std::fs::read(&cached[0]).unwrap(),
+        asked[0].2,
+        "the file they were all served from"
+    );
+    let picture = jxl(&asked[0].2);
+    assert_eq!((picture.width(), picture.height()), (1280, 960));
+}
+
+/// A HEIF this server can neither decode nor stand in for: an image load is answered with nothing
+/// rather than with bytes the client cannot show. A client that names HEIC still gets the file.
+#[tokio::test]
+async fn a_heic_that_cannot_be_rendered_at_all_is_a_404_for_an_image_load() {
+    let (_tmp, lib, app) = setup();
+    // The `ftyp` box of a real HEIC and nothing decodable after it: the brand says HEIF, ffmpeg says no.
+    let mut broken = fixture("synth-grid.heic");
+    broken.truncate(400);
+    let done = upload(
+        &app,
+        "IMG_8001.HEIC",
+        &broken,
+        json!({"mime": "image/heic", "uti": "public.heic"}),
+    )
+    .await;
+    wait_thumbs(&lib).await;
+    let id = done["item_id"].as_str().unwrap().to_string();
+    let dir = thumbs::dir_for(&lib.cfg, &id);
+    assert!(
+        !dir.join("preview.jpg").is_file(),
+        "nothing could be rendered from it"
+    );
+
+    let uri = format!("/v1/media/items/{id}/original");
+    let (s, h, body) = get(
+        &app,
+        &uri,
+        &[("accept", CHROMIUM), ("sec-fetch-dest", "image")],
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::NOT_FOUND,
+        "an <img> is not sent the HEIC bytes"
+    );
+    assert_ne!(content_type(&h), Some("image/heic"));
+    assert!(!body.starts_with(&broken[..12]));
+    let (s, _, _) = get(
+        &app,
+        &format!("/v1/media/items/{id}/r/full"),
+        &[("accept", CHROMIUM)],
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    for headers in [
+        vec![("accept", SAFARI), ("sec-fetch-dest", "image")],
+        vec![],
+    ] {
+        let (s, h, body) = get(&app, &uri, &headers).await;
+        assert_eq!(s, StatusCode::OK, "{headers:?}");
+        assert_eq!(content_type(&h), Some("image/heic"), "{headers:?}");
+        assert_eq!(body, broken, "{headers:?} is the file as it is");
+    }
 }
 
 #[tokio::test]
