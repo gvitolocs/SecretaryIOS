@@ -165,6 +165,11 @@ pub async fn inspect(
         }
         described.extend(join_all(jobs).await.into_iter().flatten());
     }
+    // The frames are the last GPU vision asked for: give the lease back before the local text model
+    // reads this next, or it meets a gateway 503 while the server still holds it.
+    if let Err(e) = crate::share::vision::release_for_text(st).await {
+        tracing::debug!(error = %e, "visual: the vision lease was not given back before the text model");
+    }
 
     // 5. archive.
     let mut frames = Vec::with_capacity(pending.len());
