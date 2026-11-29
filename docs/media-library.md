@@ -93,6 +93,10 @@ kernel DK3).
   - `POST stacks {ids, primary?, kind?}`, `GET|PUT|DELETE stacks/{id}`, `GET stacks/suggestions`,
     `POST stacks/suggestions/dismiss {ids}`; every item JSON has `stack: null | {id, count, primary}`.
 - `GET items/{id}/original` serves HTTP Range with ETag = blake3. `GET items/{id}/thumb?size=256|1024` and `GET items/{id}/poster` also exist.
+- `GET items/{id}/r/full` is the whole picture of a HEIF original at its own resolution, JPEG XL when the request asks
+  for it (`Accept: image/jxl`) and JPEG otherwise; `urls.full` points there for a HEIC photo with ready renditions.
+  `GET items/{id}/original` answers that same rendition to a browser loading the URL into an image element
+  (`Sec-Fetch-Dest: image`), and the HEIC bytes to everyone else (`Vary: Sec-Fetch-Dest`). See "Renditions and the Rust viewer".
 - Albums:
   - `GET|POST albums`, `GET|PATCH|DELETE albums/{id}` (system albums can't be deleted);
   - `POST|PUT|DELETE albums/{id}/items` (`PUT` replaces the items; Lucina uses it for `sys-lucina`, "Lucina's picks").
@@ -480,9 +484,25 @@ are the same item.
 | ThumbHash | `items.thumbhash`, base64 in the item JSON (`thumbhash`) | about 18 bytes |
 | Grid tile | `g.jxl`, 256 px square crop, JPEG XL d2.5 | 8.8 KB (JPEG `s.jpg` was 38.7 KB) |
 | Preview | `p.jxl`, 1440 px long side, progressive JPEG XL d2.5 | 57 KB (JPEG `l.jpg` was 135 KB) |
+| Full picture of a HEIC | `full-cache/`, `urls.full`, JPEG XL d1.5 at the original's size, made on first request | no stored file for a JPEG original |
 | Original | blake3 store, `urls.original` | unchanged, only on explicit open |
 
-- `urls.grid` / `urls.preview` are play-token URLs (`/v1/media/s/{token}/{id}/r/{grid|preview}`). p1 passes `/v1/media/s/*` without the login check, so tiles don't spend the device's 60 requests a minute. They expire with the token (12 h); clients cache by item id plus ThumbHash, not by URL.
+- `urls.grid` / `urls.preview` / `urls.full` are play-token URLs (`/v1/media/s/{token}/{id}/r/{grid|preview|full}`). p1 passes `/v1/media/s/*` without the login check, so tiles don't spend the device's 60 requests a minute. They expire with the token (12 h); clients cache by item id plus ThumbHash, not by URL. `urls.full` is set only for a HEIC photo whose renditions are ready, null for the rest.
+- **The `full` rendition** (`full.rs`) is only for a HEIF original, which no browser can show. Chromium asks for an image
+  with `Sec-Fetch-Dest: image`, so an `<img>` of `urls.original` is answered with this rendition while the apps, a download
+  and `fetch()` get the HEIC itself. It is the whole picture, uncapped and EXIF-oriented, JPEG XL at display distance when
+  the request accepts it and quality-90 JPEG otherwise, and it is made on the first request that wants it: the file lands in
+  `<data_dir>/full-cache/` as `<item>-<version>-<hash 16>.<ext>` (never in the thumbnails dir, which the item's own renditions
+  own), written through a temp name and renamed. `<data_dir>/full-cache/` is kept under 2 GiB by the same pruner the archive
+  uses (`archive_jxl::prune_cache`), oldest-served first — a request touches the file it serves, so eviction follows the
+  pictures the owner actually opens; when a picture is regenerated its cached `full` files go with it (`thumbs::generate`).
+  A HEIF whose original cannot be reached is rendered from `preview.jpg` instead, and a photo that is not HEIF has no `full`.
+- **The HEIC decoder is ffmpeg** (`heif.rs::render_full`), because nezopt's libheif has no HEVC plugin: `ffprobe
+  -show_stream_groups` gives the "Tile Grid" — the picture's size and each tile's stream and offset — `ffmpeg` then writes
+  every tile stream to a PNG, and the tiles are stitched onto a canvas and turned as the EXIF orientation says. `preview.jpg`
+  and the `full` rendition are both that one picture, so a HEIC is decoded once and the same way wherever it is shown. The
+  long-term candidate is a pure-Rust HEIC/HEVC decoder in `secretary-image`, which would drop the external processes and give
+  the apps the same path; it is future work, and until then a decoder crate is deliberately not added.
 - `crates/secretary-image` decodes everything the apps show: the ThumbHash placeholder, progressive JPEG XL fed as bytes arrive (jxl-oxide; the first picture after about 13% of the bytes), and JPEG/PNG. It also holds zoom/pan as pure functions.
 - The C ABI is `secretary_image_*` in `secretary-ffi` (header block at the end of SecretaryCore.h).
 - iOS uses it in `Features/Gallery/ImageCore.swift` (`RustTile`, `RustPhoto`). Debug options:
@@ -603,8 +623,8 @@ is upload work and performs the uploads itself, also while the app is closed.
 - **p1 Caddy** (`/etc/caddy/Caddyfile`): the POST needs a `Bearer` device key and passes forward_auth; the preflight and
   the capability URLs skip device auth, but Caddy still adds the upstream key.
 - **HEIC without the phone's preview.** The extension sends only the original. ffmpeg 8 decodes an iPhone HEIC's tiles
-  but does not join them, so `heif.rs` decodes each tile stream and stitches them (cropped, EXIF-oriented, 2048 px)
-  into `preview.jpg`.
+  but does not join them, so `heif.rs` decodes each tile stream and stitches them (cropped, EXIF-oriented) into
+  `preview.jpg` for the renditions and into the whole picture for `full.rs` ("Renditions and the Rust viewer").
 - **When it stops** (2026-11-01: from 13:01 UTC PhotoKit refused every new job, `PHPhotosErrorDomain -1` with no reason
   logged, and the run's `.failure` made iOS back off 5, 10, 30, then 60 minutes. It was stuck state, not the photo: the
   same photos were accepted 0.2 s after the app turned the extension off and on, and two reinstalls alone had not helped):
@@ -636,7 +656,8 @@ is upload work and performs the uploads itself, also while the app is closed.
 - The iOS consumer of the device deletion queue; face recognition (`people`).
 - Android upload: the Rust module for the Android app.
 - WebDAV upload endpoint.
-- HEIC decoding on the server (needs a user-space libde265 + libheif build); the phone's preview covers iPhone uploads.
+- A pure-Rust HEIC/HEVC decoder, so the server stops needing ffmpeg for a HEIC and the apps can decode one themselves
+  (`heif.rs` stitches ffmpeg's tiles today; a user-space libde265 + libheif build was the earlier idea).
 - Android and web bindings for `secretary-image` (JNI; wasm in the player's `ptr<<32|len` style).
 - Zoom/pan on the device is unit-tested only: XCUITest can't run on iOS 27 with Xcode 26.
 - Stateright/TLA+ model of the upload protocol.
