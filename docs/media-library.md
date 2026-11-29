@@ -484,7 +484,7 @@ are the same item.
 | ThumbHash | `items.thumbhash`, base64 in the item JSON (`thumbhash`) | about 18 bytes |
 | Grid tile | `g.jxl`, 256 px square crop, JPEG XL d2.5 | 8.8 KB (JPEG `s.jpg` was 38.7 KB) |
 | Preview | `p.jxl`, 1440 px long side, progressive JPEG XL d2.5 | 57 KB (JPEG `l.jpg` was 135 KB) |
-| Full picture of a HEIC | `full-cache/`, `urls.full`, JPEG XL d1.5 at the original's size, made on first request | no stored file for a JPEG original |
+| Full picture of a HEIC | `full-cache/`, `urls.full`, JPEG XL d1.0 (the archive's display distance) at the original's size, made on first request | no stored file for a JPEG original |
 | Original | blake3 store, `urls.original` | unchanged, only on explicit open |
 
 - `urls.grid` / `urls.preview` / `urls.full` are play-token URLs (`/v1/media/s/{token}/{id}/r/{grid|preview|full}`). p1 passes `/v1/media/s/*` without the login check, so tiles don't spend the device's 60 requests a minute. They expire with the token (12 h); clients cache by item id plus ThumbHash, not by URL. `urls.full` is set only for a HEIC photo whose renditions are ready, null for the rest.
