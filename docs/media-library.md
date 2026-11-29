@@ -96,8 +96,11 @@ kernel DK3).
 - `GET items/{id}/r/full` is the whole picture of a HEIF original at its own resolution, JPEG XL when the request asks
   for it (`Accept: image/jxl`) and JPEG otherwise; `urls.full` points there for a HEIC photo with ready renditions.
   `GET items/{id}/original` answers that same rendition to a request that is loading the picture and cannot decode HEIC
-  — `Sec-Fetch-Dest: image`, or an `Accept` naming a concrete image type without `image/heic`/`image/heif` — and the HEIC
-  bytes to everyone else, both answers with `Vary: Accept, Sec-Fetch-Dest`. For a HEIF photo `urls.original` carries
+  — `Sec-Fetch-Dest: image`, or (with no destination on the request) an `Accept` naming a concrete image type without
+  `image/heic`/`image/heif` — and the HEIC bytes to everyone else, both answers with `Vary: Accept, Sec-Fetch-Dest`.
+  A destination that is present and not `image` — `document`, `empty` — is the file whatever the `Accept` names. An image
+  load of `?version=N` of a HEIF original is a 404: the rendition is of the current picture, and the older bytes are not
+  a picture this client can show. For a HEIF photo `urls.original` carries
   `?v=<version>`, because viewers cached the raw HEIC of that URL for a year before there was anything to vary on.
   See "Renditions and the Rust viewer".
 - Albums:
@@ -507,30 +510,37 @@ are the same item.
   pictures the owner actually opens; when a picture is regenerated its cached `full` files go with it (`thumbs::generate`).
   A photo that is not HEIF has no `full`.
 - **Making one costs CPU, so it is bounded.** Two whole pictures are encoded at a time for the whole service
-  (`Library::full_encodes`, `full::ENCODERS`) and the requests for one picture share its encoding: they queue behind a
-  per-item-and-format lock (`full::flight`), so four requests for a cold `r/full` run the decoder once and are served the
-  same file. A cache hit is answered before any of that, and blocking work (`is_heif`, the usability check, the touch) runs
-  on the blocking pool rather than on the async task. When the cached file vanishes between the check and the open — the
-  pruner, or an owner clearing disk — the request makes it once more instead of answering 500. A picture whose making
-  failed is not retried for ten minutes (`full::RETRY_AFTER`, in memory), and the same holds for the on-demand
-  regeneration of missing thumbnails.
+  (`Library::full_encodes`, `full::ENCODERS`) and the requests for one picture share its encoding: they queue behind one
+  slot per item, version and format (`full::flight`), so four requests for a cold `r/full` run the decoder once and are
+  served the same file. Both slots are moved *into* the blocking job, so a client hanging up mid-decode neither frees the
+  picture for a second encode nor spends the service's budget twice. The flight map holds its slots weakly: an encoding
+  nobody waits for any more leaves no entry behind, so it cannot grow with the library. A cache hit is answered before any
+  of that, and blocking work (`is_heif`, the usability check, the touch, the `stat` of a rendition) runs off the async task.
+  A picture whose making failed — outright, or by falling back to the item's rendering — is not tried again for ten
+  minutes (`full::RETRY_AFTER`, in memory), and the same holds for the on-demand regeneration of missing thumbnails.
+- **A cached file that turns out to be gone is made again.** `ServeFile` answers a missing or unreadable file with a 404
+  (or a 500) of its own, and this route's headers would have gone around it: `serve_full` checks the status, drops its own
+  cache file and asks for the picture once more. What is left at the end is a plain 404 with no ETag and no
+  `Cache-Control` — never a year of `immutable` on an empty answer.
 - **When the original cannot be decoded here at all** (removed from the store, or an HEVC this ffmpeg cannot read) the item's
   own rendering answers instead: `edited.jpg` when there is one, else `preview.jpg`. It is a *smaller* picture than the one
   the route names, so it is never written into `full-cache/` under the rendition's name: it goes out as it stands, as
   `image/jpeg` whatever the client accepts, with `Cache-Control: private, no-cache` (no `immutable`) and an ETag naming
-  `full-fallback.jpg`. If there is no rendering either — nothing decodable and no `preview.jpg` — an image load of
-  `/original` is a 404 rather than the HEIC: bytes this client cannot show would only be a broken image
-  with a better name.
+  `full-fallback.jpg` — and remembered with the failures, so the decoder does not run again for it on every request. If
+  there is no rendering either — nothing decodable and no `preview.jpg` — an image load of `/original` is a 404 rather than
+  the HEIC: bytes this client cannot show would only be a broken image with a better name.
 - **On-demand regeneration covers only the four files the viewers ask for** (`g.jxl`, `p.jxl`, `s.jpg`, `l.jpg`). A missing
   `poster.jpg` is Drive's or a video's and a missing `edited.jpg` the editor's: making the whole set for them would rewrite
   the item — and with it throw away the cached full picture — for a file that is not theirs to make. One regeneration per
   item at a time, and the slot belongs to the job rather than to the request that started it, so a client hanging up cannot
-  free the item mid-decode; `thumb_worker` takes the same slot and skips an item a request is regenerating.
+  free the item mid-decode; `thumb_worker` takes the same slot and skips an item a request is regenerating, waiting a
+  second when the whole pending batch was skipped rather than asking the database again at once.
 - **The HEIC decoder is ffmpeg** (`heif.rs::render_full`), because nezopt's libheif has no HEVC plugin: `ffprobe
   -show_stream_groups` gives the "Tile Grid" — the picture's size and each tile's stream and offset — `ffmpeg` then writes
   every tile stream to a PNG, and the tiles are stitched onto a canvas and turned as the EXIF orientation says. `preview.jpg`
   and the `full` rendition are both that one picture, so a HEIC is decoded once and the same way wherever it is shown; its
-  tiles are decoded under `<data_dir>/heif-tiles/`, never `/tmp` (the service has no `TMPDIR` and nezopt's `/tmp` is RAM).
+  tiles are decoded under `<data_dir>/heif-tiles/`, never `/tmp` (the service has no `TMPDIR` and nezopt's `/tmp` is RAM);
+  folders there older than an hour are the work of a run that died and are swept when the service opens the library.
   HEIF is told by the `ftyp` brands, not the file name: an HEVC-family major brand, or `mif1`/`msf1` with no `avif`/`avis`
   among the compatible ones — an AVIF shares the container but every viewer reads it, so it gets no `full` rendition, while
   `heif::is_avif` keeps its thumbnails (`thumbs.rs`). The
