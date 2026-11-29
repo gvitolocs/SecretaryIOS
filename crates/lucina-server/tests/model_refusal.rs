@@ -37,6 +37,17 @@ const PLAIN_DA: &str = "Mit modelkald gik ikke, så jeg kan ikke svare lige nu."
 const CREDIT_EN: &str = "My model account is out of credit, so I can't answer right now.";
 const CREDIT_DA: &str = "Min modelkonto er løbet tør for kredit, så jeg kan ikke svare lige nu.";
 
+// ---- the gateway's busy answer (LA-C066, TURN-15)
+
+/// What the local gateway writes while the card is taken. None of it belongs in the owner's reply.
+const BUSY_BODY: &str = "GPU is busy";
+
+/// The busy answer with nothing of hers on the card, and with her own note on the share.
+const CARD_EN: &str = "Another job is using the graphics card my model needs, so I can't answer yet. Try again in a few minutes.";
+const CARD_DA: &str = "Et andet job bruger grafikkortet, som min model har brug for, så jeg kan ikke svare endnu. Prøv igen om nogle minutter.";
+const NOT_RUN_EN: &str = "I did not carry out your instruction; send it again.";
+const NOT_RUN_DA: &str = "Jeg har ikke udført din besked; send den igen.";
+
 /// The system text of a request the fake recorded.
 fn system_of(req: &Value) -> String {
     req["messages"]
@@ -643,4 +654,182 @@ async fn a_skill_report_the_model_refused_says_the_class() {
         .find(|r| r.contains("Internal skill result"))
         .expect("the skill reply request");
     assert!(skill.contains("Text channels"), "{skill}");
+}
+
+/// [`share_config`] with no wait for a card that stays taken: these tests are about the answer the
+/// owner is left with, not about the retry that got there.
+fn busy_share_config(c: &mut lucina_server::Config) {
+    share_config(c);
+    c.model_busy_wait = Duration::ZERO;
+}
+
+/// A share, as `shared` does, with the busy wait off.
+async fn busy_shared(rules: Value, id: &str, note: &str) -> Value {
+    let h = harness(script(rules), busy_share_config).await;
+    let ack = h
+        .http
+        .post(format!("{}/v1/share", h.base))
+        .header("x-share-gateway", "gateway-test-secret")
+        .multipart(
+            Form::new()
+                .text("shareId", id.to_owned())
+                .text("channel", "ios")
+                .text("note", note.to_owned())
+                .text("text", "Bolletta luce\nTotale da pagare 84,30 EUR"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ack.status(), 202, "{id}");
+    tokio::time::timeout(Duration::from_secs(60), async move {
+        loop {
+            let v: Value = h
+                .http
+                .get(format!("{}/v1/share/{id}", h.base))
+                .header("x-share-gateway", "gateway-test-secret")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if v["status"] != "processing" {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("share {id} never finished"))
+}
+
+/// The busy answer of the local gateway, whatever call of the turn it meets.
+fn busy_turn(answer: Value) -> Value {
+    json!({"rules": [
+        {"kind": "intent", "content": "{\"intent\":\"chat\",\"confidence\":0.95,\"reply_mode\":\"chat\",\"needs_tools\":false}"},
+        answer
+    ]})
+}
+
+fn busy(kind: &str) -> Value {
+    json!({"kind": kind, "status": 503, "body": BUSY_BODY})
+}
+
+/// A turn the gateway met with its busy answer is not told that her model cannot be reached: the card
+/// is named, and a few minutes is the wait. Her own picture reader holds nothing here, so it is the
+/// other job. Every turn path says it: the plan, the reply and the tools loop.
+#[tokio::test]
+async fn a_busy_card_is_said_as_the_card_and_not_as_an_unreachable_model() {
+    let reach_en = "I can't reach my model right now. Try again in a little while.";
+    let h = harness(
+        script(json!({"default": {"status": 503, "body": BUSY_BODY}})),
+        |c| c.model_busy_wait = Duration::ZERO,
+    )
+    .await;
+    let data = h.chat(EN).await;
+    let reply = data["reply"].as_str().unwrap_or_default();
+    assert_eq!(reply, CARD_EN, "{data}");
+    assert_ne!(reply, reach_en, "the class sentence hid the taken card");
+    says_nothing_of_the_provider(reply);
+    assert!(!reply.contains("GPU"), "the gateway's own words: {reply}");
+
+    let h = harness(
+        script(json!({"default": {"status": 503, "body": BUSY_BODY}})),
+        |c| c.model_busy_wait = Duration::ZERO,
+    )
+    .await;
+    let danish = h.chat(DA).await;
+    assert_eq!(
+        danish["reply"].as_str().unwrap_or_default(),
+        CARD_DA,
+        "{danish}"
+    );
+
+    // The tools loop, with the same answer from every call.
+    let tools = reply_with(
+        EN,
+        json!({"default": {"status": 503, "body": BUSY_BODY}}),
+        |c| {
+            c.planner = PlannerMode::Tools;
+            c.model_busy_wait = Duration::ZERO;
+        },
+    )
+    .await;
+    assert_eq!(tools, CARD_EN);
+}
+
+/// The share that carries his note says both: the card, and that the instruction did not run.
+#[tokio::test]
+async fn a_busy_share_with_a_note_says_that_the_instruction_did_not_run() {
+    let done = busy_shared(
+        busy_turn(busy("agent")),
+        "share-busy-note",
+        "put this in my notes and remind me tonight",
+    )
+    .await;
+    assert_eq!(done["status"], "error", "{done}");
+    let reply = done["reply"].as_str().unwrap_or_default();
+    assert_eq!(reply, format!("{CARD_EN} {NOT_RUN_EN}"), "{done}");
+    assert!(!reply.contains("GPU"), "the gateway's own words: {reply}");
+
+    let danish = busy_shared(
+        busy_turn(busy("agent")),
+        "share-busy-da",
+        "giv mig en påmindelse om den i morgen",
+    )
+    .await;
+    assert_eq!(
+        danish["reply"].as_str().unwrap_or_default(),
+        format!("{CARD_DA} {NOT_RUN_DA}"),
+        "{danish}"
+    );
+}
+
+/// A bare file carries no instruction of his, so none is said about one: the card sentence alone.
+#[tokio::test]
+async fn a_busy_share_without_a_note_says_only_the_card() {
+    let done = busy_shared(busy_turn(busy("agent")), "share-busy-bare", "").await;
+    assert_eq!(done["status"], "error", "{done}");
+    assert_eq!(done["reply"], CARD_EN, "{done}");
+    let blank = busy_shared(busy_turn(busy("agent")), "share-busy-blank", "   ").await;
+    assert_eq!(blank["reply"], CARD_EN, "{blank}");
+}
+
+/// Every other failure keeps today's words: a plain 503 — the account's own body, no card named — is
+/// still the reach sentence, with his note on the share and without it, and says nothing about an
+/// instruction. The busy answer of another status is a plain failure of that class too.
+#[tokio::test]
+async fn a_plain_503_and_a_busy_noteless_share_keep_todays_words() {
+    let reach_en = "I can't reach my model right now. Try again in a little while.";
+    let with_note = busy_shared(
+        share_turn(refusal("agent", 503)),
+        "share-plain-503-note",
+        "what is this?",
+    )
+    .await;
+    assert_eq!(with_note["reply"], reach_en, "{with_note}");
+    assert!(!with_note["reply"].as_str().unwrap().contains(NOT_RUN_EN));
+    let bare = busy_shared(
+        share_turn(refusal("agent", 503)),
+        "share-plain-503-bare",
+        "",
+    )
+    .await;
+    assert_eq!(bare["reply"], reach_en, "{bare}");
+    // The limit sentence is the limit sentence, even with the gateway's busy words under it.
+    let limit = busy_shared(
+        busy_turn(json!({"kind": "agent", "status": 429, "body": BUSY_BODY})),
+        "share-429-busy-body",
+        "remind me about this",
+    )
+    .await;
+    assert_eq!(
+        limit["reply"], "My model is over its limit right now. Try again in a little while.",
+        "{limit}"
+    );
+    let plain_chat = reply_with(EN, json!({"default": {"status": 503, "body": BODY}}), |c| {
+        c.model_busy_wait = Duration::ZERO;
+    })
+    .await;
+    assert_eq!(plain_chat, reach_en);
 }

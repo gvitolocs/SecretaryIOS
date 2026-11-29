@@ -33,7 +33,7 @@ pub fn bound_for(wait: Duration, turn_deadline: Duration) -> Duration {
 
 /// The gateway's busy answer: a 503 whose body says the GPU is busy. Any other 503 (a model that is down, a
 /// proxy, a lease held for another reason) is an answer the turn should see at once.
-fn gpu_is_busy(error: &LlmError) -> bool {
+pub(crate) fn gpu_is_busy(error: &LlmError) -> bool {
     matches!(error, LlmError::Status { status: 503, body } if body.to_ascii_lowercase().contains("gpu is busy"))
 }
 

@@ -2086,7 +2086,12 @@ async fn json_turn(
                 // said instead; what the provider wrote stays in the log.
                 Err(e) => {
                     tracing::error!(surface = "share", error = %e, "guarded share reply failed");
-                    crate::planner::model_error_text(&e, &crate::planner::turn_lang()).to_owned()
+                    crate::planner::model_error_text_with(
+                        &e,
+                        &crate::planner::turn_lang(),
+                        crate::planner::CardHolder::read(st),
+                    )
+                    .to_owned()
                 }
             };
             return Finish::reply(reply, "reply");
@@ -2579,7 +2584,11 @@ async fn json_turn_planner(
             // tool-less guess that may answer the wrong thing. A model that refused (no credit, a
             // refused sign-in, its limit, unreachable, no key) is named by its class: asking the owner
             // to send the message again would be a lie, the provider is the one that cannot answer.
-            let text = crate::planner::model_refusal_or(&e, crate::planner::plan_failed_text());
+            let text = crate::planner::model_refusal_or_with(
+                &e,
+                crate::planner::plan_failed_text(),
+                crate::planner::CardHolder::read(st),
+            );
             json!({"action": "reply", "text": text})
         }
     };
@@ -2638,7 +2647,12 @@ async fn json_turn_planner(
                     {
                         Ok(text) => text,
                         // A model that refused is named by its class, whatever the action was.
-                        Err(e) => crate::planner::model_refusal_or(&e, NO_TEXT_REPLY).to_owned(),
+                        Err(e) => crate::planner::model_refusal_or_with(
+                            &e,
+                            NO_TEXT_REPLY,
+                            crate::planner::CardHolder::read(st),
+                        )
+                        .to_owned(),
                     };
                     let text = if text.trim().is_empty() {
                         "I could not generate a reply.".to_owned()
@@ -2860,7 +2874,12 @@ async fn json_turn_planner(
                 .await
             {
                 Ok(text) => text,
-                Err(e) => crate::planner::model_refusal_or(&e, NO_TEXT_REPLY).to_owned(),
+                Err(e) => crate::planner::model_refusal_or_with(
+                    &e,
+                    NO_TEXT_REPLY,
+                    crate::planner::CardHolder::read(st),
+                )
+                .to_owned(),
             },
         };
         let text = if text.trim().is_empty() {
@@ -2902,7 +2921,12 @@ async fn json_turn_planner(
         Err(e) => {
             tracing::error!(surface = "secretary", error = %e, "unavailable tool reply failed");
             return Finish::reply(
-                crate::planner::model_error_text(&e, &crate::planner::turn_lang()).to_owned(),
+                crate::planner::model_error_text_with(
+                    &e,
+                    &crate::planner::turn_lang(),
+                    crate::planner::CardHolder::read(st),
+                )
+                .to_owned(),
                 "reply",
             );
         }
@@ -3220,7 +3244,12 @@ fn spawn_job(st: AppState, job: Job, plan: Value, message: String, memory: Strin
         // the log only — this text reaches the job record, the timeline and his phone.
         let model_failed = |e: &lucina_llm::LlmError| -> String {
             tracing::error!(job_id = %job.id, error = %e, "secretary job model call failed");
-            crate::planner::model_error_text(e, &crate::planner::turn_lang()).to_owned()
+            crate::planner::model_error_text_with(
+                e,
+                &crate::planner::turn_lang(),
+                crate::planner::CardHolder::read(&st),
+            )
+            .to_owned()
         };
         let outcome: Result<(String, String), String> = async {
             match action.as_str() {
@@ -3793,7 +3822,11 @@ async fn tools_turn(
     // What the owner hears when one of this turn's model calls failed: the provider's class in one
     // plain sentence, today's admission for any other failure.
     let fallback = |e: &lucina_llm::LlmError| -> String {
-        match crate::planner::model_refusal_text(e, &crate::planner::turn_lang()) {
+        match crate::planner::model_refusal_text_with(
+            e,
+            &crate::planner::turn_lang(),
+            crate::planner::CardHolder::read(&st),
+        ) {
             Some(text) => text.to_owned(),
             None => {
                 format!("{persona}: I misread that turn and could not recover it. Please send the message once more.")

@@ -167,7 +167,9 @@ pub fn plan_failed_text() -> &'static str {
 /// in the turn's language (`lang` is [`turn_lang`], so Italian never wins). `None` when the failure is
 /// not the provider refusing: a `Decode` error (her own answer was unusable), a status outside the known
 /// classes. The caller then keeps its own words. The provider's body, request id and status text stay
-/// out of what the owner reads: only the class is spoken.
+/// out of what the owner reads: only the class is spoken. A turn that can ask what holds the graphics
+/// card uses [`model_refusal_text_with`] instead, so the gateway's busy answer is not said as an
+/// unreachable model.
 pub fn model_refusal_text(err: &LlmError, lang: &str) -> Option<&'static str> {
     let (en, da) = match err {
         LlmError::Status { status: 402, .. } => (
@@ -205,8 +207,84 @@ pub fn model_refusal_text(err: &LlmError, lang: &str) -> Option<&'static str> {
     })
 }
 
+/// Who held the graphics card when the local model was told it is busy (LA-C066, TURN-15). The gateway
+/// only says that the card is taken; which of the two stories the owner hears is a fact about this
+/// machine at that moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardHolder {
+    /// Lucina's own picture model: a vision server on the lease, alive or on its way out.
+    PictureModel,
+    /// Anything else on this machine.
+    AnotherJob,
+}
+
+impl CardHolder {
+    /// Read at the moment of the failure, from the share that owns the vision server. Never waits for
+    /// the server and never takes a use of it (see [`crate::share::vision::picture_holds_card`]).
+    pub fn read(st: &crate::AppState) -> Self {
+        if crate::share::vision::picture_holds_card(st) {
+            CardHolder::PictureModel
+        } else {
+            CardHolder::AnotherJob
+        }
+    }
+}
+
+/// The busy answer, said by who holds the card (LA-C066, TURN-15). Her own picture reader is one story
+/// — the card is back when its server is gone — and any other job on the machine is another. Neither
+/// repeats a word of what the gateway wrote, and both end with the same few minutes.
+const BUSY_PICTURE_EN: &str = "My picture reader is still using the graphics card, so I can't answer yet. Try again in a few minutes.";
+const BUSY_PICTURE_DA: &str = "Min billedlæser bruger stadig grafikkortet, så jeg kan ikke svare endnu. Prøv igen om nogle minutter.";
+const BUSY_OTHER_EN: &str = "Another job is using the graphics card my model needs, so I can't answer yet. Try again in a few minutes.";
+const BUSY_OTHER_DA: &str = "Et andet job bruger grafikkortet, som min model har brug for, så jeg kan ikke svare endnu. Prøv igen om nogle minutter.";
+
+/// The busy answer in the turn's language (`lang` is [`turn_lang`], so Italian never wins).
+pub fn gpu_busy_text(card: CardHolder, lang: &str) -> &'static str {
+    let (en, da) = match card {
+        CardHolder::PictureModel => (BUSY_PICTURE_EN, BUSY_PICTURE_DA),
+        CardHolder::AnotherJob => (BUSY_OTHER_EN, BUSY_OTHER_DA),
+    };
+    if lang.starts_with("Reply language: Danish") {
+        da
+    } else {
+        en
+    }
+}
+
+/// As [`model_refusal_text`], for the gateway's busy answer (a 503 whose body says the GPU is busy):
+/// `card` says who holds the card, so the owner hears that instead of the 5xx class sentence, which
+/// hides the cause. Every other error keeps today's words.
+pub fn model_refusal_text_with(
+    err: &LlmError,
+    lang: &str,
+    card: CardHolder,
+) -> Option<&'static str> {
+    if crate::busy_wait::gpu_is_busy(err) {
+        return Some(gpu_busy_text(card, lang));
+    }
+    model_refusal_text(err, lang)
+}
+
+/// As [`model_refusal_or`], with the busy answer said by [`model_refusal_text_with`].
+pub fn model_refusal_or_with(
+    err: &LlmError,
+    other: &'static str,
+    card: CardHolder,
+) -> &'static str {
+    model_refusal_text_with(err, &turn_lang(), card).unwrap_or(other)
+}
+
+/// As [`model_error_text`], with the busy answer said by [`model_refusal_text_with`].
+pub fn model_error_text_with(err: &LlmError, lang: &str, card: CardHolder) -> &'static str {
+    match model_refusal_text_with(err, lang, card) {
+        Some(text) => text,
+        None => model_failure_text(lang),
+    }
+}
+
 /// What the owner hears when a model call of the turn failed: [`model_refusal_text`] for a provider that
-/// refused, `other` (today's words) for everything else. Reads the turn's language.
+/// refused, `other` (today's words) for everything else. Reads the turn's language. A turn with an
+/// AppState in hand uses [`model_refusal_or_with`] instead, which names the card for a busy answer.
 pub fn model_refusal_or(err: &LlmError, other: &'static str) -> &'static str {
     model_refusal_text(err, &turn_lang()).unwrap_or(other)
 }
@@ -226,7 +304,8 @@ pub fn model_failure_text(lang: &str) -> &'static str {
 /// A failed model call said wholly and safely: the class sentence when the provider refused, otherwise
 /// [`model_failure_text`]. Nothing here ever carries the provider's body, so nothing here may be shown
 /// to the owner without it. `lang` is [`turn_lang`], or the line a caller captured before it left the
-/// turn (a spawned job runs outside the turn's task and reads empty).
+/// turn (a spawned job runs outside the turn's task and reads empty). A turn with an AppState in hand
+/// uses [`model_error_text_with`] instead, which names the card for a busy answer.
 pub fn model_error_text(err: &LlmError, lang: &str) -> &'static str {
     match model_refusal_text(err, lang) {
         Some(text) => text,
@@ -1203,5 +1282,187 @@ mod tests {
             serde_json::to_string(markup).unwrap()
         ));
         assert!(planner(&model).plan_response(&t).await.is_err());
+    }
+
+    // ---- the gateway's busy answer (LA-C066, TURN-15)
+
+    /// The four sentences the busy answer is allowed to be.
+    const PICTURE_EN: &str = "My picture reader is still using the graphics card, so I can't answer yet. Try again in a few minutes.";
+    const PICTURE_DA: &str = "Min billedlæser bruger stadig grafikkortet, så jeg kan ikke svare endnu. Prøv igen om nogle minutter.";
+    const OTHER_EN: &str = "Another job is using the graphics card my model needs, so I can't answer yet. Try again in a few minutes.";
+    const OTHER_DA: &str = "Et andet job bruger grafikkortet, som min model har brug for, så jeg kan ikke svare endnu. Prøv igen om nogle minutter.";
+
+    /// A 503 as this gateway writes it, in any of its own phrasings.
+    fn busy(body: &str) -> LlmError {
+        LlmError::Status {
+            status: 503,
+            body: body.into(),
+        }
+    }
+
+    /// The busy answer is said by who holds the card, in the turn's language (Italian gets English), and
+    /// never with a word of what the gateway wrote.
+    #[test]
+    fn the_busy_answer_names_who_holds_the_card() {
+        use lucina_intent::lang::{language_line, Lang};
+        let (en, da, it) = (
+            language_line(Lang::En),
+            language_line(Lang::Da),
+            language_line(Lang::It),
+        );
+        let reach_en = "I can't reach my model right now. Try again in a little while.";
+        let cases = [
+            (CardHolder::PictureModel, PICTURE_EN, PICTURE_DA),
+            (CardHolder::AnotherJob, OTHER_EN, OTHER_DA),
+        ];
+        for body in [
+            "GPU is busy",
+            "The GPU is busy, try again later",
+            r#"{"error":{"message":"GPU is busy"}}"#,
+        ] {
+            let err = busy(body);
+            for (card, english, danish) in cases {
+                assert_eq!(
+                    model_refusal_text_with(&err, &en, card),
+                    Some(english),
+                    "{body} / {card:?}"
+                );
+                assert_eq!(
+                    model_refusal_text_with(&err, &da, card),
+                    Some(danish),
+                    "{body} / {card:?}"
+                );
+                // An Italian message is answered in English, as every other class.
+                assert_eq!(
+                    model_refusal_text_with(&err, &it, card),
+                    Some(english),
+                    "{body} / {card:?}"
+                );
+                assert_eq!(
+                    model_refusal_text_with(&err, "", card),
+                    Some(english),
+                    "outside a turn: English"
+                );
+                // The paths that speak a whole failure say the same sentence.
+                assert_eq!(model_error_text_with(&err, &en, card), english);
+                assert_eq!(model_error_text_with(&err, &da, card), danish);
+                // It is not the 5xx class sentence, which hid the cause.
+                assert_ne!(english, reach_en);
+                // Nothing of the gateway's body, and one plain line of two sentences.
+                for line in [english, danish] {
+                    assert!(!line.contains("GPU"), "{line}");
+                    assert!(!line.contains(body), "{line} carries the body");
+                    assert!(!line.contains('\n') && line.ends_with('.'), "{line}");
+                }
+            }
+        }
+    }
+
+    /// Only that answer is the busy one: another status with the same words, the same status with other
+    /// words and every other failure keep today's sentence, with either holder.
+    #[test]
+    fn every_other_failure_keeps_todays_words() {
+        use lucina_intent::lang::{language_line, Lang};
+        let (en, da) = (language_line(Lang::En), language_line(Lang::Da));
+        let reach_en = "I can't reach my model right now. Try again in a little while.";
+        let reach_da = "Jeg kan ikke nå min model lige nu. Prøv igen om lidt.";
+        let plain_en = "My model call did not go through, so I can't answer right now.";
+        let status = |code: u16, body: &str| LlmError::Status {
+            status: code,
+            body: body.into(),
+        };
+        for card in [CardHolder::PictureModel, CardHolder::AnotherJob] {
+            // A plain 503 (the account's own words, no card named) is the reach sentence as before.
+            assert_eq!(
+                model_refusal_text_with(&status(503, BODY), &en, card),
+                Some(reach_en)
+            );
+            assert_eq!(
+                model_refusal_text_with(&status(503, BODY), &da, card),
+                Some(reach_da)
+            );
+            assert_eq!(
+                model_error_text_with(&status(500, "GPU is busy"), &en, card),
+                reach_en,
+                "only the gateway's 503 is its busy answer"
+            );
+            // Words close to the busy body, and another status carrying it.
+            assert_eq!(
+                model_refusal_text_with(
+                    &status(503, "gpu busy: the vision lease is held"),
+                    &en,
+                    card
+                ),
+                Some(reach_en)
+            );
+            assert_eq!(
+                model_refusal_text_with(&status(429, "GPU is busy"), &en, card),
+                Some("My model is over its limit right now. Try again in a little while.")
+            );
+            // A class of its own, untouched by the card.
+            assert_eq!(
+                model_refusal_text_with(&status(402, "GPU is busy"), &en, card),
+                Some("My model account is out of credit, so I can't answer right now.")
+            );
+            // Not the provider refusing at all: the caller's own words, and the plain sentence.
+            assert_eq!(
+                model_refusal_text_with(&LlmError::Decode("no json".into()), &en, card),
+                None
+            );
+            assert_eq!(
+                model_error_text_with(&status(422, BODY), &en, card),
+                plain_en
+            );
+            assert_eq!(
+                model_error_text_with(&LlmError::NoKey, &en, card),
+                "I have no model key set up, so I can't answer."
+            );
+            assert_eq!(
+                model_error_text_with(&LlmError::Timeout, &da, card),
+                reach_da
+            );
+        }
+        // The two holders are the whole difference of the busy answer: nothing else reads the card.
+        assert_ne!(
+            model_error_text_with(&busy("GPU is busy"), &en, CardHolder::PictureModel),
+            model_error_text_with(&busy("GPU is busy"), &en, CardHolder::AnotherJob)
+        );
+    }
+
+    /// The plan path takes its fallback line for a failure that is not a refusal, and reads the turn's
+    /// language for one that is.
+    #[tokio::test]
+    async fn the_busy_answer_is_said_in_the_turn_language_by_the_or_helper() {
+        use lucina_intent::lang::{language_line, Lang};
+        let da = language_line(Lang::Da);
+        let refused = TURN_LANG
+            .scope(da.clone(), async {
+                model_refusal_or_with(
+                    &busy("GPU is busy"),
+                    "today's words",
+                    CardHolder::PictureModel,
+                )
+            })
+            .await;
+        assert_eq!(refused, PICTURE_DA);
+        let own_words = TURN_LANG
+            .scope(da, async {
+                model_refusal_or_with(
+                    &LlmError::Decode("no json".into()),
+                    "today's words",
+                    CardHolder::AnotherJob,
+                )
+            })
+            .await;
+        assert_eq!(own_words, "today's words");
+    }
+
+    /// The holder is read from the machine, never guessed by the caller that has no state to ask.
+    #[test]
+    fn the_card_holder_is_a_fact_about_the_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::AppState::build(crate::Config::for_data_dir(dir.path()), None).unwrap();
+        // Nothing of hers is on the card in a state that never started a vision server.
+        assert_eq!(CardHolder::read(&st), CardHolder::AnotherJob);
     }
 }
