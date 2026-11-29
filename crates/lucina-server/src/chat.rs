@@ -3758,8 +3758,8 @@ async fn tools_turn(
             }
         }
     }
-    /// What the owner hears when one of this turn's model calls failed: the provider's class in one
-    /// plain sentence, today's admission for any other failure.
+    // What the owner hears when one of this turn's model calls failed: the provider's class in one
+    // plain sentence, today's admission for any other failure.
     let fallback = |e: &lucina_llm::LlmError| -> String {
         match crate::planner::model_refusal_text(e, &crate::planner::turn_lang()) {
             Some(text) => text.to_owned(),
