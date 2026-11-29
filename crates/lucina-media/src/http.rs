@@ -646,6 +646,46 @@ pub(crate) fn content_disposition(kind: &str, name: &str) -> Option<HeaderValue>
     .ok()
 }
 
+/// A rendition's file opened, with the validators of the picture it stands for.
+async fn open_rendition(
+    headers: &HeaderMap,
+    item: &Item,
+    r: &crate::full::Rendition,
+) -> ApiResult<Response> {
+    serve_file(
+        headers.clone(),
+        r.path.clone(),
+        r.mime,
+        &format!("{}-{}-{}", item.hash, item.version, r.etag_file),
+        r.cache,
+    )
+    .await
+}
+
+/// The `full` rendition of a HEIF photo (`full.rs`): the file, made again once when the pruner took it
+/// between the check and the open, and the extension the original's name takes for it. `None` becomes
+/// a 404: for a client that cannot decode a HEIC the original's bytes are no answer either.
+async fn serve_full(
+    lib: &Library,
+    item: &Item,
+    original: &std::path::Path,
+    headers: HeaderMap,
+) -> ApiResult<(Response, &'static str)> {
+    let r = crate::full::rendition(lib, item, original, &headers)
+        .await
+        .ok_or_else(not_found)?;
+    let ext = r.ext;
+    match open_rendition(&headers, item, &r).await {
+        Ok(res) => Ok((res, ext)),
+        Err(_) => {
+            let r = crate::full::rendition(lib, item, original, &headers)
+                .await
+                .ok_or_else(not_found)?;
+            Ok((open_rendition(&headers, item, &r).await?, r.ext))
+        }
+    }
+}
+
 async fn original(
     State(lib): State<Library>,
     Path(id): Path<String>,
@@ -669,7 +709,14 @@ async fn original(
         }
         None => (path, item.mime.clone(), item.hash.clone()),
     };
-    if !path.is_file() {
+    // Whether the file is there, and whether its brands say HEIF: two reads, so on the blocking pool.
+    let (there, heif_bytes) = {
+        let p = path.clone();
+        tokio::task::spawn_blocking(move || (p.is_file(), crate::heif::is_heif(&p)))
+            .await
+            .unwrap_or((false, false))
+    };
+    if !there {
         return Err(ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
             "original is not reachable right now".into(),
@@ -679,7 +726,6 @@ async fn original(
         .as_ref()
         .map_or(item.title.as_str(), |d| d.name.as_str());
     let download = matches!(oq.download.as_deref(), Some("1" | "true"));
-    let heif_bytes = crate::heif::is_heif(&path);
     // The rendition answers only the current file asked for its own sake: a download wants the HEIC
     // itself, and an older version has no rendition of its own.
     let negotiable = heif_bytes && !download && older.is_none();
@@ -688,26 +734,17 @@ async fn original(
     // fetch() name no image type and keep getting the file itself, byte for byte, and Safari says it
     // reads HEIC in its `Accept` and gets it.
     if negotiable && crate::full::needs_rendition(&headers) {
-        if let Some(r) = crate::full::rendition(&lib, &item, &path, &headers).await {
-            let etag = format!("{}-{}-{}", item.hash, item.version, r.etag_file);
-            let mut res = serve_file(
-                headers,
-                r.path,
-                r.mime,
-                &etag,
-                "private, max-age=31536000, immutable",
-            )
-            .await?;
-            res.headers_mut().insert(
-                header::VARY,
-                HeaderValue::from_static("Accept, Sec-Fetch-Dest"),
-            );
-            if let Some(v) = content_disposition("inline", &crate::full::display_name(name, r.ext))
-            {
-                res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
-            }
-            return Ok(res);
+        // And no rendition to answer with — no original, nothing decodable — is a 404 rather than the
+        // HEIC: this client cannot show the file, so sending it is a broken image with a better name.
+        let (mut res, ext) = serve_full(&lib, &item, &path, headers.clone()).await?;
+        res.headers_mut().insert(
+            header::VARY,
+            HeaderValue::from_static("Accept, Sec-Fetch-Dest"),
+        );
+        if let Some(v) = content_disposition("inline", &crate::full::display_name(name, ext)) {
+            res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
         }
+        return Ok(res);
     }
     // A PNG rebuilt from its archive copy has the original's pixels, not its bytes: weak ETag.
     let etag = crate::archive_jxl::original_etag(&lib.cfg, &path, &hash);
@@ -1112,78 +1149,62 @@ async fn rendition(
 async fn full_item(lib: Library, id: String, headers: HeaderMap) -> ApiResult<Response> {
     let l = lib.clone();
     let iid = id.clone();
-    let (path, item) = tokio::task::spawn_blocking(move || ingest::original_path(&l, &iid))
+    // The brand check reads the file, so it goes along with the lookup that does.
+    let (path, item, branded) =
+        tokio::task::spawn_blocking(move || -> ApiResult<Option<(PathBuf, Item, bool)>> {
+            let Some((path, item)) = ingest::original_path(&l, &iid)? else {
+                return Ok(None);
+            };
+            let branded = crate::heif::is_heif(&path);
+            Ok(Some((path, item, branded)))
+        })
         .await??
         .ok_or_else(not_found)?;
     if item.kind != "photo"
         // The catalog's word or the file's own brand: an original that is not on the disk right now
         // still gets a rendition when `preview.jpg` of it is.
-        || !(crate::full::is_heif_item(&item) || crate::heif::is_heif(&path))
+        || !(crate::full::is_heif_item(&item) || branded)
     {
         return Err(not_found());
     }
-    let r = crate::full::rendition(&lib, &item, &path, &headers)
-        .await
-        .ok_or_else(not_found)?;
-    let etag = format!("{}-{}-{}", item.hash, item.version, r.etag_file);
-    let mut res = serve_file(
-        headers,
-        r.path,
-        r.mime,
-        &etag,
-        "private, max-age=31536000, immutable",
-    )
-    .await?;
+    let (mut res, _) = serve_full(&lib, &item, &path, headers).await?;
     res.headers_mut()
         .insert(header::VARY, HeaderValue::from_static("Accept"));
     Ok(res)
 }
 
-/// The file of a small rendition, made now when a HEIF photo lost it.
+/// The files of the small renditions, made now when a HEIF photo lost one. Only the four the viewers
+/// ask for: a missing poster is `drive.rs` or a video's, a missing `edited.jpg` the editor's, and
+/// making the renditions here would rewrite the item for a file that is not theirs to make.
 async fn rendition_file(lib: &Library, it: &Item, file: &str) -> PathBuf {
     let path = thumbs::dir_for(&lib.cfg, &it.id).join(file);
-    if !path.is_file() {
+    if !path.is_file() && ["g.jxl", "p.jxl", "s.jpg", "l.jpg"].contains(&file) {
         generate_renditions(lib, it).await;
     }
     path
 }
 
-/// Gives an item back its slot in [`Library::regenerating`] once its job is over, however it ended.
-struct RegenLease {
-    busy: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    id: String,
-}
-
-impl Drop for RegenLease {
-    fn drop(&mut self) {
-        if let Ok(mut set) = self.busy.lock() {
-            set.remove(&self.id);
-        }
-    }
-}
-
 /// A HEIF photo whose renditions were never made (or went): the picture can be read here, so make
-/// them now rather than answer 404 forever. One job per item at a time — a second request while one
-/// runs keeps its 404 instead of waiting. Whether the files are there to look for again.
+/// them now rather than answer 404 forever. One job per item at a time — the slot belongs to the job,
+/// so a client hanging up does not free the item mid-decode, and a second request while one runs
+/// keeps its 404 instead of waiting. A job that failed is not tried again for [`full::RETRY_AFTER`].
+/// Whether the files are there to look for again.
 async fn generate_renditions(lib: &Library, it: &Item) -> bool {
     if it.kind != "photo" {
         return false;
     }
-    let taken = lib
-        .regenerating
-        .lock()
-        .is_ok_and(|mut set| set.insert(it.id.clone()));
-    if !taken {
+    let key = format!("thumbs-{}", it.id);
+    if crate::full::failed_recently(lib, &key) {
         return false;
     }
-    // The slot is held from here to the end of the job, whoever else asks meanwhile.
-    let _lease = RegenLease {
-        busy: lib.regenerating.clone(),
-        id: it.id.clone(),
+    let Some(lease) = lib.regen_lease(&it.id) else {
+        return false;
     };
     let l = lib.clone();
     let iid = it.id.clone();
     let made = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        // Held until the job is over, whoever else asks meanwhile.
+        let _lease = lease;
         let Some((src, item)) = ingest::original_path(&l, &iid)? else {
             return Ok(false);
         };
@@ -1211,10 +1232,12 @@ async fn generate_renditions(lib: &Library, it: &Item) -> bool {
     let ready = match made {
         Ok(Ok(ready)) => ready,
         Ok(Err(e)) => {
+            crate::full::note_failure(lib, &key);
             tracing::warn!(item = %it.id, error = %e, "the renditions could not be made again");
             false
         }
         Err(e) => {
+            crate::full::note_failure(lib, &key);
             tracing::warn!(item = %it.id, error = %e, "the rendition job died");
             false
         }

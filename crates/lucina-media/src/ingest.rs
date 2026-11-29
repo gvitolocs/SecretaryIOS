@@ -37,6 +37,15 @@ pub struct Library {
     /// The items whose missing renditions a request is making right now (`http.rs`): one job per
     /// item, so a gallery of them does not start the same decode a hundred times.
     pub regenerating: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Whole pictures encoded at a time, however many items ask (`full.rs`).
+    pub full_encodes: Arc<tokio::sync::Semaphore>,
+    /// One encoding per item and format at a time: the second request waits for the first's file
+    /// rather than running the decoder again (`full.rs`).
+    pub full_flight:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// The jobs that failed recently and are not tried again until they age out (`full.rs`).
+    pub failed_recently:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>>,
 }
 
 impl Library {
@@ -64,6 +73,24 @@ impl Library {
             signer,
             jobs: Arc::new(tokio::sync::Semaphore::new(1)),
             regenerating: Default::default(),
+            full_encodes: Arc::new(tokio::sync::Semaphore::new(crate::full::ENCODERS as usize)),
+            full_flight: Default::default(),
+            failed_recently: Default::default(),
+        })
+    }
+
+    /// Takes the item's slot for a rendition job, `None` when one is already running. The slot comes
+    /// back with the lease, so whoever takes it moves it into the job: a client hanging up must not
+    /// free the item while its decode is still running.
+    pub fn regen_lease(&self, item_id: &str) -> Option<RegenLease> {
+        let mut set = self.regenerating.lock().ok()?;
+        if !set.insert(item_id.to_string()) {
+            return None;
+        }
+        drop(set);
+        Some(RegenLease {
+            busy: self.regenerating.clone(),
+            id: item_id.to_string(),
         })
     }
 
@@ -72,6 +99,20 @@ impl Library {
             kind,
             item_id: item_id.to_string(),
         });
+    }
+}
+
+/// Gives an item back its slot in [`Library::regenerating`] once its job is over, however it ended.
+pub struct RegenLease {
+    busy: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for RegenLease {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.busy.lock() {
+            set.remove(&self.id);
+        }
     }
 }
 
@@ -691,10 +732,18 @@ pub async fn thumb_worker(lib: Library) {
             continue;
         }
         for (id, kind) in batch {
+            // A request may be making this item's renditions already: the slot says so, and the item
+            // is left pending for the next pass rather than decoded twice.
+            let lease = match lib.regen_lease(&id) {
+                Some(lease) => lease,
+                None => continue,
+            };
             let l = lib.clone();
             let tid = id.clone();
             let res = tokio::task::spawn_blocking(
                 move || -> anyhow::Result<(&'static str, Option<Vec<u8>>)> {
+                    // The slot is held for as long as the job runs.
+                    let _lease = lease;
                     let Some((path, item)) = original_path(&l, &tid)? else {
                         return Ok(("none", None));
                     };

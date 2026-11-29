@@ -15,10 +15,19 @@
 //! `thumbs::generate` clears an item's files, which covers the other way a rendition goes stale (an
 //! edit remaking the display files at the same version). Above [`CACHE_LIMIT_BYTES`] the files go,
 //! least-recently-served first.
+//!
+//! Making one is heavy, so [`ENCODERS`] of them are made at a time however many items ask, and the
+//! requests for one picture share its encoding: the second waits for the file the first wrote rather
+//! than running the decoder again. Where the original cannot be decoded at all, the item's own
+//! rendering goes out instead — `edited.jpg` or `preview.jpg`, uncached and under a validator of its
+//! own, since it is a smaller picture than the one the route names. A failure is not retried for
+//! [`RETRY_AFTER`].
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::http::{header, HeaderMap};
 use image::DynamicImage;
@@ -30,6 +39,15 @@ use crate::thumbs;
 
 /// Above this the cache is pruned (never the file just written).
 pub const CACHE_LIMIT_BYTES: u64 = 2 << 30;
+/// Whole pictures encoded at a time: one of them is seconds of CPU and a megabyte of RAM for a
+/// phone's 12 MP original, and a gallery opening asks for many.
+pub const ENCODERS: usize = 2;
+/// A picture whose making failed is tried again after this, not on every request.
+pub const RETRY_AFTER: Duration = Duration::from_secs(600);
+/// A cached rendition is the original's own size, so it can be kept for a year.
+const CACHED: &str = "private, max-age=31536000, immutable";
+/// A rendering of it instead is somebody else's file, so a client must not keep it as the picture.
+const UNCACHED: &str = "private, no-cache";
 
 /// The full renditions live apart from the thumbnails: they are whole pictures.
 pub fn cache_dir(cfg: &Config) -> PathBuf {
@@ -44,6 +62,8 @@ pub struct Rendition {
     pub etag_file: &'static str,
     /// The extension the original's name takes in `Content-Disposition`.
     pub ext: &'static str,
+    /// What a client may keep it for: only the cached picture is the original's own size.
+    pub cache: &'static str,
 }
 
 /// JPEG XL only for a client that says it reads it; the rest get JPEG.
@@ -60,6 +80,20 @@ fn form(jxl: bool, path: PathBuf) -> Rendition {
         mime: if jxl { "image/jxl" } else { "image/jpeg" },
         etag_file: if jxl { "full.jxl" } else { "full.jpg" },
         ext: if jxl { "jxl" } else { "jpg" },
+        cache: CACHED,
+    }
+}
+
+/// A rendering of the picture rather than its whole: the editor's derivative or `preview.jpg`, served
+/// from where it is. It is a smaller picture than the rendition, so it is not written into the cache
+/// under the rendition's name and no client is asked to keep it: its validator says what it is.
+fn fallback(path: PathBuf) -> Rendition {
+    Rendition {
+        path,
+        mime: "image/jpeg",
+        etag_file: "full-fallback.jpg",
+        ext: "jpg",
+        cache: UNCACHED,
     }
 }
 
@@ -124,6 +158,45 @@ fn cache_path(cfg: &Config, item: &Item, jxl: bool) -> PathBuf {
     cache_dir(cfg).join(format!("{}-{}-{hash}.{ext}", item.id, item.version))
 }
 
+/// What one encoding is asked for: the item, its version and the format, so a new original or a
+/// different client is a different question.
+pub fn encode_key(item_id: &str, version: i64, jxl: bool) -> String {
+    format!(
+        "full-{item_id}-{version}-{}",
+        if jxl { "jxl" } else { "jpg" }
+    )
+}
+
+/// The lock of one encoding, made when first asked for: requests for the same picture wait behind it
+/// and find the file the first one wrote, instead of each running the decoder.
+fn flight(lib: &Library, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let fresh = Arc::new(tokio::sync::Mutex::new(()));
+    match lib.full_flight.lock() {
+        Ok(mut map) => map
+            .entry(key.to_string())
+            .or_insert_with(|| fresh.clone())
+            .clone(),
+        // The map cannot be shared, so this request encodes on a lock of its own.
+        Err(_) => fresh,
+    }
+}
+
+/// Whether a job for `key` failed so recently that asking again should not run it.
+pub fn failed_recently(lib: &Library, key: &str) -> bool {
+    lib.failed_recently.lock().is_ok_and(|set| {
+        set.get(key)
+            .is_some_and(|when| when.elapsed() < RETRY_AFTER)
+    })
+}
+
+/// Notes a failure, and forgets the ones the ten minutes have passed on.
+pub fn note_failure(lib: &Library, key: &str) {
+    if let Ok(mut set) = lib.failed_recently.lock() {
+        set.retain(|_, when| when.elapsed() < RETRY_AFTER);
+        set.insert(key.to_string(), Instant::now());
+    }
+}
+
 /// The whole HEIF picture, from the cache or made now on the blocking pool. `None` when there is
 /// nothing to show: no original and no rendering of it, or a picture no decoder reads.
 pub async fn rendition(
@@ -134,22 +207,49 @@ pub async fn rendition(
 ) -> Option<Rendition> {
     let jxl = wants_jxl(headers);
     let dst = cache_path(&lib.cfg, item, jxl);
-    if usable(&dst) {
-        touch(&dst);
+    let key = encode_key(&item.id, item.version, jxl);
+    let flight = flight(lib, &key);
+    let _guard = flight.lock().await;
+    // The cache is a file: its check and its bookkeeping belong on the blocking pool.
+    let cached = {
+        let path = dst.clone();
+        tokio::task::spawn_blocking(move || {
+            if !usable(&path) {
+                return false;
+            }
+            touch(&path);
+            true
+        })
+        .await
+        .unwrap_or(false)
+    };
+    if cached {
         return Some(form(jxl, dst));
     }
+    if failed_recently(lib, &key) {
+        return None;
+    }
+    // The encoder slot is held by the job itself, so it counts while the picture is made.
+    let permit = lib.full_encodes.clone().acquire_owned().await.ok()?;
     let cfg = lib.cfg.clone();
     let src = original.to_path_buf();
     let thumbs = thumbs::dir_for(&cfg, &item.id);
     let out = dst.clone();
-    let made = tokio::task::spawn_blocking(move || make(&cfg, &src, &thumbs, &out, jxl)).await;
+    let made = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        make(&cfg, &src, &thumbs, &out, jxl)
+    })
+    .await;
     match made {
-        Ok(Ok(())) => Some(form(jxl, dst)),
+        Ok(Ok(Made::Cached)) => Some(form(jxl, dst)),
+        Ok(Ok(Made::Rendered(path))) => Some(fallback(path)),
         Ok(Err(e)) => {
+            note_failure(lib, &key);
             tracing::warn!(item = %item.id, error = %e, "the full rendition could not be made");
             None
         }
         Err(e) => {
+            note_failure(lib, &key);
             tracing::warn!(item = %item.id, error = %e, "the full rendition job died");
             None
         }
@@ -160,14 +260,25 @@ fn usable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
+/// What making the picture came to.
+enum Made {
+    /// The rendition, in place in the cache.
+    Cached,
+    /// Only a rendering of the picture was to be had: served from where it is, and not cached.
+    Rendered(PathBuf),
+}
+
 /// The picture, encoded and in place. Blocking: the decode runs ffprobe and ffmpeg.
-fn make(cfg: &Config, src: &Path, thumb_dir: &Path, dst: &Path, jxl: bool) -> anyhow::Result<()> {
+fn make(cfg: &Config, src: &Path, thumb_dir: &Path, dst: &Path, jxl: bool) -> anyhow::Result<Made> {
     let img = match crate::heif::render_full(cfg, src) {
         Ok(img) => img,
-        // No original, or one this ffmpeg cannot read: the rendering we were given is the picture.
+        // No original, or one this ffmpeg cannot read: the rendering we were given is the picture,
+        // and it is a smaller one, so it goes out as it stands rather than as this item's rendition.
         Err(e) => {
-            let source = thumbs::display_source(thumb_dir, src).ok_or(e)?;
-            thumbs::load_oriented(&source)?
+            return match fallback_source(thumb_dir) {
+                Some(path) => Ok(Made::Rendered(path)),
+                None => Err(e),
+            }
         }
     };
     let bytes = if jxl {
@@ -177,7 +288,18 @@ fn make(cfg: &Config, src: &Path, thumb_dir: &Path, dst: &Path, jxl: bool) -> an
     };
     write_cached(dst, &bytes)?;
     crate::archive_jxl::prune_cache(&cache_dir(cfg), dst, CACHE_LIMIT_BYTES);
-    Ok(())
+    Ok(Made::Cached)
+}
+
+/// The JPEG to answer with when the original cannot be decoded here: the editor's derivative, or the
+/// rendering the phone sent (which `heif.rs` stitches when the upload came without one).
+fn fallback_source(thumb_dir: &Path) -> Option<PathBuf> {
+    let edited = thumb_dir.join(thumbs::EDITED_FILE);
+    if edited.is_file() {
+        return Some(edited);
+    }
+    let preview = thumb_dir.join("preview.jpg");
+    preview.is_file().then_some(preview)
 }
 
 /// Temp file in the same directory, then the rename: two requests making the same picture at the
@@ -371,5 +493,103 @@ mod tests {
         assert!(heif_named("", "img_2.heif"));
         assert!(!heif_named("image/jpeg", "IMG_1.JPG"));
         assert!(!heif_named("image/jpeg", "the-heic-one.jpg"));
+    }
+
+    fn library() -> (tempfile::TempDir, Library) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_dirs(tmp.path().join("data"), tmp.path().join("store"));
+        cfg.quiet_start = 0;
+        cfg.quiet_end = 0;
+        crate::store::init_store(&cfg).unwrap();
+        (tmp, Library::open(cfg).unwrap())
+    }
+
+    /// Requests for one picture share its lock, so the second finds the file the first wrote instead
+    /// of running the decoder again; another format or version is another question.
+    #[tokio::test]
+    async fn one_picture_is_made_by_one_request_at_a_time() {
+        let (_tmp, lib) = library();
+        let a = flight(&lib, "itm_a-1-jxl");
+        let same = flight(&lib, "itm_a-1-jxl");
+        let other = flight(&lib, "itm_a-1-jpg");
+        assert!(Arc::ptr_eq(&a, &same), "the same question, the same lock");
+        assert!(!Arc::ptr_eq(&a, &other), "the other format waits apart");
+        let guard = a.lock().await;
+        assert!(same.try_lock().is_err(), "held while the picture is made");
+        drop(guard);
+        assert!(same.try_lock().is_ok(), "free again once it is done");
+    }
+
+    /// Two whole pictures are encoded at a time, however many items ask for one.
+    #[tokio::test]
+    async fn two_encodes_at_a_time_whatever_asks() {
+        let (_tmp, lib) = library();
+        let first = lib.full_encodes.clone().acquire_owned().await.unwrap();
+        let second = lib.full_encodes.clone().acquire_owned().await.unwrap();
+        assert_eq!(
+            lib.full_encodes.available_permits(),
+            0,
+            "the service's whole budget is out"
+        );
+        drop(first);
+        assert!(lib.full_encodes.clone().try_acquire_owned().is_ok());
+        drop(second);
+    }
+
+    /// A decode that failed is not tried again for ten minutes, and only for that question.
+    #[test]
+    fn a_failure_is_not_retried_at_once() {
+        let (_tmp, lib) = library();
+        let jxl = encode_key("itm_a", 3, true);
+        assert_eq!(jxl, "full-itm_a-3-jxl");
+        assert!(!failed_recently(&lib, &jxl));
+        note_failure(&lib, &jxl);
+        assert!(failed_recently(&lib, &jxl));
+        assert!(
+            !failed_recently(&lib, &encode_key("itm_a", 3, false)),
+            "the JPEG of the same picture was never attempted"
+        );
+        assert!(
+            !failed_recently(&lib, &encode_key("itm_a", 4, true)),
+            "a new version is a new question"
+        );
+        assert!(!failed_recently(&lib, &encode_key("itm_b", 3, true)));
+        let aged = encode_key("itm_c", 1, true);
+        note_failure(&lib, &aged);
+        if let Ok(mut set) = lib.failed_recently.lock() {
+            set.insert(aged.clone(), Instant::now() - RETRY_AFTER);
+        }
+        assert!(
+            !failed_recently(&lib, &aged),
+            "after the wait the picture is attempted again"
+        );
+    }
+
+    /// A rendering of the picture is not the whole of it: it goes out uncached, under its own
+    /// validator, and only the two JPEGs the item has are candidates.
+    #[test]
+    fn a_rendering_is_served_as_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert!(fallback_source(dir).is_none(), "nothing here to serve");
+        std::fs::write(dir.join("preview.jpg"), b"p").unwrap();
+        assert_eq!(fallback_source(dir), Some(dir.join("preview.jpg")));
+        std::fs::write(dir.join(thumbs::EDITED_FILE), b"e").unwrap();
+        assert_eq!(
+            fallback_source(dir),
+            Some(dir.join(thumbs::EDITED_FILE)),
+            "an edited photo is shown as its edit"
+        );
+        let r = fallback(dir.join("preview.jpg"));
+        assert_eq!(r.mime, "image/jpeg");
+        assert_eq!(r.etag_file, "full-fallback.jpg");
+        assert_eq!(r.ext, "jpg");
+        assert_eq!(r.cache, "private, no-cache");
+        assert!(
+            !r.cache.contains("immutable"),
+            "no client is asked to keep a rendering for a year: {}",
+            r.cache
+        );
+        assert_eq!(form(true, PathBuf::from("x")).cache, CACHED);
     }
 }
