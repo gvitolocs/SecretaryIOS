@@ -60,7 +60,9 @@ pub(super) struct Server {
 }
 impl Drop for Server {
     fn drop(&mut self) {
-        if let Some(group) = self.process_group.take() {
+        // Only a group this code created: an id of 1 or less would make the signal `kill(-1)`, which is
+        // every process the user may signal. The server's own process is covered by `kill_on_drop`.
+        if let Some(group) = self.process_group.take().filter(|&g| g > 1) {
             // SAFETY: a negative pid addresses only the new process group
             // created for this server and its lease wrapper/descendants.
             unsafe {
@@ -306,6 +308,21 @@ pub(super) async fn running(st: &AppState) -> Option<String> {
     })
 }
 
+/// How long a running vision server may sit unused before the idle timer stops it.
+const IDLE_LIMIT: Duration = Duration::from_secs(300);
+
+/// What the idle timer does with a server: `Some(wait)` to look at it again later, `None` to stop it now.
+/// Past its idle time a server is still never taken while a vision request is in flight — the read holds
+/// the server it is answering, and cutting that off is what the lease rules forbid — it is looked at again
+/// shortly, when the request has had its answer.
+fn idle_wait(last_use: Instant, in_use: bool) -> Option<Duration> {
+    let remaining = IDLE_LIMIT.saturating_sub(last_use.elapsed());
+    if !remaining.is_zero() {
+        return Some(remaining);
+    }
+    in_use.then(|| Duration::from_secs(1))
+}
+
 /// The server's address, starting it when none runs. One start at a time; a wait for another's start is bounded.
 async fn server_url(st: &AppState, cpu_too: bool, timing: &ShareTiming) -> anyhow::Result<String> {
     if let Some(url) = running(st).await {
@@ -352,13 +369,13 @@ async fn server_url(st: &AppState, cpu_too: bool, timing: &ShareTiming) -> anyho
                 let mut slot = inner.share.vision.lock().await;
                 match slot.as_ref() {
                     Some(server) => {
-                        let remaining =
-                            Duration::from_secs(300).saturating_sub(server.last_use.elapsed());
-                        if remaining.is_zero() {
-                            slot.take();
-                            return;
+                        match idle_wait(server.last_use, !inner.share.vision_use.is_idle()) {
+                            Some(wait) => wait,
+                            None => {
+                                slot.take();
+                                return;
+                            }
                         }
-                        remaining
                     }
                     None => return,
                 }
@@ -406,10 +423,14 @@ pub(crate) async fn read_text(
     result
 }
 
-/// How long a lease release waits, all in, for in-flight vision uses to finish and the server process to
-/// go away before it gives up. SIGKILL is quick; the bound is only for a process stuck in uninterruptible
-/// sleep. The caller treats the give-up as "go on".
+/// How long a lease release waits for vision uses in flight to finish. This is the model's own time, not
+/// the stop's: a request holds the server it is answering, and the release will not cut it off. On give-up
+/// the lease stays where it is, with one warning, and the caller goes on.
 const RELEASE_WAIT: Duration = Duration::from_secs(15);
+/// How long the release waits, once its signal has gone out, for the process group to be gone. SIGKILL is
+/// quick; the bound is only for a process stuck in uninterruptible sleep. A use that finishes late and a
+/// server that will not die are different facts, so they have different waits and different warnings.
+const STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// One vision request in flight, or none, and wakers for a release waiting for it to reach zero.
 #[derive(Default)]
@@ -451,7 +472,7 @@ impl UseCount {
 }
 
 /// A live vision use: the release will not stop the server until this is dropped.
-struct UseGuard {
+pub(crate) struct UseGuard {
     st: AppState,
 }
 impl Drop for UseGuard {
@@ -500,121 +521,100 @@ fn host_is_loopback(url: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// The process group of `pid` (field 5 of `/proc/<pid>/stat`, after the parenthesised command name).
-fn process_group_of(pid: i32) -> Option<i32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The command name is in parentheses and may itself hold spaces: count fields after the last one.
-    let after = stat.rfind(')')? + 2;
-    stat[after..]
-        .split_whitespace()
-        .nth(2)? // state, ppid, pgroup
-        .parse::<i32>()
-        .ok()
-}
-
-/// Vision servers still running, found the same way startup finds an orphan. `keep` is a replacement the
-/// slot now holds: never one we may touch, so a release kills only the server it stopped, not a fresh one.
-fn vision_survivors(mmproj: &str, keep: Option<(i32, Option<i32>)>) -> Vec<i32> {
-    let mut out = Vec::new();
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return out;
-    };
-    for pid in dir
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
-    {
-        let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
-            continue;
-        };
-        let args: Vec<_> = raw
-            .split(|b| *b == 0)
-            .map(String::from_utf8_lossy)
-            .collect();
-        if !is_vision_server(&args, mmproj) {
-            continue;
+/// The group a server's payload runs in, taken from the record so nothing ever signals it twice.
+///
+/// An id of 1 or less is rejected: a negative signal to it is `kill(-1)`, which goes to every process the
+/// user may signal. `None` leaves only the server's own process, which `start_kill` and `kill_on_drop`
+/// cover.
+fn take_group(server: &mut Server) -> Option<i32> {
+    match server.process_group.take() {
+        Some(group) if group > 1 => Some(group),
+        Some(group) => {
+            tracing::warn!(
+                group,
+                "vision: this server holds no process group of its own, only its process is stopped"
+            );
+            None
         }
-        if let Some((keep_child, keep_group)) = keep {
-            if pid == keep_child {
-                continue;
-            }
-            if process_group_of(pid).is_some_and(|g| Some(g) == keep_group) {
-                continue;
-            }
-        }
-        out.push(pid);
+        None => None,
     }
-    out
 }
 
-/// Stop the server and confirm its process is gone before returning: the payload, not only the
-/// wrapper (the lease wrapper can leave `llama-server` in another process group). `server` is already out
-/// of the slot and no use holds it, so a later use starts fresh and nothing in use is ever signalled.
-/// Bounded by the release's own `deadline`: no confirmation in time logs one warning and errors.
-async fn stop_and_confirm(
-    st: &AppState,
-    server: &mut Server,
-    deadline: Instant,
-) -> anyhow::Result<()> {
-    // Signal the group we started this server in, then stop the process we hold.
-    if let Some(group) = server.process_group.take() {
-        // SAFETY: a negative pid addresses only the process group made for this server.
+/// Stop one vision server and return only once its whole process group is gone.
+///
+/// `scoped-llama-server` runs `exec systemd-run --user --scope -- <server>`: the scope is a new *cgroup*
+/// only, the payload keeps this child's pid and process group. One signal to that group therefore reaches
+/// wrapper, lease and server alike — there is no survivor in another group to hunt, and sweeping `/proc`
+/// for the mmproj would only find someone else's servers, a replacement being started, or a recycled pid.
+///
+/// The group is signalled while the child is still unreaped: the zombie holds the pid, and so the group id,
+/// reserved, which is what makes the `ESRCH` probe afterwards say *this* group. Reaping first would let an
+/// unrelated group take the id — then be reported as ours, or be signalled as ours. Nothing is signalled
+/// after the reap, for that same reason. `Err` is "signalled, not gone in time", never "the lease stays".
+async fn stop_and_confirm(server: &mut Server, deadline: Instant) -> anyhow::Result<()> {
+    let group = take_group(server);
+    if let Some(group) = group {
+        // SAFETY: the id is the pid of the child this code spawned with `process_group(0)`, so the group is
+        // its own; it is above 1, so this is never `kill(-1)`; the child is unreaped, so the id is reserved.
         unsafe {
             libc::kill(-group, libc::SIGKILL);
         }
     }
     let _ = server.child.start_kill();
-    let mmproj = st.cfg.share.vision_mmproj.to_string_lossy().into_owned();
     loop {
-        let child_gone = matches!(server.child.try_wait(), Ok(Some(_)) | Err(_));
-        // A replacement the slot now holds is someone else's server: never a survivor.
-        let keep = {
-            let slot = st.share.vision.lock().await;
-            slot.as_ref().and_then(|s| {
-                s.child
-                    .id()
-                    .map(|id| (id as i32, s.process_group.filter(|&g| g != 0)))
-            })
-        };
-        let survivors = vision_survivors(&mmproj, keep);
-        if child_gone && survivors.is_empty() {
-            return Ok(());
-        }
-        for pid in survivors {
-            // SAFETY: a process whose command line was just read as this server's mmproj, and that is
-            // neither the slot's current server nor in its process group.
-            let group = process_group_of(pid);
-            unsafe {
-                match group {
-                    Some(g) if g != 0 => libc::kill(-g, libc::SIGKILL),
-                    _ => libc::kill(pid, libc::SIGKILL),
-                };
-            }
+        if matches!(server.child.try_wait(), Ok(Some(_)) | Err(_)) {
+            break;
         }
         if Instant::now() >= deadline {
             tracing::warn!(
-                survivors = ?vision_survivors(&mmproj, keep),
-                "vision lease release: the server process did not go away in time; going on"
+                "vision lease release: the vision server was signalled but never reaped; going on"
             );
-            anyhow::bail!("the vision server did not stop in time");
+            anyhow::bail!("the vision server was not reaped in time");
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let Some(group) = group else {
+        return Ok(());
+    };
+    // The leader is gone; the group may not be, since a member the payload forked outlives it. The lease is
+    // only back on the GPU with the last one.
+    loop {
+        // SAFETY: signal 0 to the group this code created, which asks whether any member exists and kills
+        // nothing. Nothing is signalled after the reap: the id is not ours to aim at any more.
+        let gone = unsafe { libc::kill(-group, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if gone {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            tracing::warn!(
+                group,
+                "vision lease release: the process group was signalled but is still there; going on"
+            );
+            anyhow::bail!("the vision process group did not go away in time");
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 }
 
 /// Give the text model its GPU back before asking it: stop the leased vision server and return only once
-/// its process is gone. Does nothing unless it would free something the turn's text model needs (it holds
-/// the lease, no external vision URL is set, and the text model is local). Every point where the share asks
-/// the text model calls this after its close reading. An `Err` is "could not confirm it stopped": callers
-/// go on regardless, so it is never fatal.
+/// its process group is gone. Does nothing unless it would free something the turn's text model needs (it
+/// holds the lease, no external vision URL is set, and the text model is local). Every point where the share
+/// asks the text model calls this after its close reading. An `Err` is "still in use" or "signalled, not
+/// confirmed gone"; callers go on regardless, so it is never fatal.
 pub(crate) async fn release_for_text(st: &AppState) -> anyhow::Result<()> {
     if st.cfg.share.vision_url.is_some() || !text_model_is_local(st) {
         return Ok(());
     }
-    // Never stop a server somebody is using: the waits happen with the server still in its slot, so an
-    // in-flight request keeps answering and no start of another one is raced. The whole release is
-    // bounded by this one deadline; on give-up the lease stays where it is, with one warning.
-    let deadline = Instant::now() + RELEASE_WAIT;
-    if !st.share.vision_use.wait_idle(deadline).await {
+    // Never stop a server somebody is using: the drain happens with the server still in its slot, so an
+    // in-flight request keeps answering and no start of another one is raced. Nothing is signalled before
+    // it, so a busy server here is a lease that stays exactly where it was.
+    if !st
+        .share
+        .vision_use
+        .wait_idle(Instant::now() + RELEASE_WAIT)
+        .await
+    {
         tracing::warn!(
             "vision lease release: a vision request was still in use; the lease stays with it"
         );
@@ -634,7 +634,9 @@ pub(crate) async fn release_for_text(st: &AppState) -> anyhow::Result<()> {
         slot.take()
             .expect("the slot was just checked for a leased server")
     };
-    stop_and_confirm(st, &mut server, deadline).await
+    // The drain's wait is spent; from here it is the stop's own, so a request that finished late cannot be
+    // reported as a server that did not go away.
+    stop_and_confirm(&mut server, Instant::now() + STOP_WAIT).await
 }
 
 #[cfg(test)]
@@ -648,6 +650,77 @@ impl Server {
             last_use: Instant::now(),
             log: std::path::PathBuf::new(),
             leased,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use lucina_llm::{ChatModel, ChatRequest, ChatResponse, LlmError, ScriptedModel};
+
+    /// A stand-in for a started vision server: one sleeping process, in a process group of its own, which
+    /// only the test that spawned it signals. No vision binary and no model path come near it.
+    pub(crate) fn server_child() -> (Child, u32) {
+        let child = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        (child, pid)
+    }
+
+    /// Whether the process is still there. A stopped one often waits unreaped in the process table a moment
+    /// longer (a zombie), so the state is read rather than signalling it.
+    pub(crate) fn alive(pid: u32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        // Field 3, right after the parenthesised command name, which may itself hold spaces.
+        match stat.rfind(')').map(|i| &stat[i + 2..]) {
+            Some(after) => after
+                .split_whitespace()
+                .next()
+                .is_some_and(|state| state != "Z"),
+            None => true,
+        }
+    }
+
+    /// Put a stand-in server in the slot, leased or not, with the group id the test created for it.
+    pub(crate) async fn hold_server(st: &AppState, child: Child, group: Option<i32>, leased: bool) {
+        *st.share.vision.lock().await = Some(Server::for_test(child, group, leased));
+    }
+
+    /// The text model as the incident had it: 503 while a given vision process is alive (its lease is
+    /// still held), answering from `after` once that process is gone. A call site that asks the model
+    /// without releasing first therefore fails, rather than passing on a stub that always answers.
+    pub(crate) struct Contended {
+        pub(crate) holding: u32,
+        pub(crate) after: ScriptedModel,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatModel for Contended {
+        async fn complete(&self, request: ChatRequest) -> Result<ChatResponse, LlmError> {
+            if alive(self.holding) {
+                return Err(LlmError::Status {
+                    status: 503,
+                    body: "gpu busy: the vision lease is held".into(),
+                });
+            }
+            self.after.complete(request).await
+        }
+
+        async fn complete_streaming(
+            &self,
+            request: ChatRequest,
+            on_delta: &mut (dyn for<'s> FnMut(&'s str) + Send),
+        ) -> Result<ChatResponse, LlmError> {
+            let response = self.complete(request).await?;
+            on_delta(response.message.text());
+            Ok(response)
         }
     }
 }
@@ -699,35 +772,20 @@ mod tests {
         assert_eq!((c, d.as_str()), (None, "A cat on a sofa."));
     }
 
-    use lucina_llm::{ChatModel, ChatRequest, ChatResponse, LlmError, ScriptedModel};
+    use lucina_llm::{ChatModel, ScriptedModel};
     use std::sync::Arc;
     use tempfile::TempDir;
 
     use super::super::structured;
+    use super::test_support::{alive, server_child};
 
-    /// Whether the process is still there. A stopped one often waits unreaped in the process table
-    /// a moment longer (a zombie), so the state is read rather than signalling it.
-    fn alive(pid: u32) -> bool {
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            return false;
-        };
-        // Field 3, right after the parenthesised command name, which may itself hold spaces.
-        match stat.rfind(')').map(|i| &stat[i + 2..]) {
-            Some(after) => after
-                .split_whitespace()
-                .next()
-                .is_some_and(|state| state != "Z"),
-            None => true,
-        }
-    }
-
-    /// The AppState of a share with the given text-model URL, vision URL and mmproj; the temp dir lives
-    /// as long as the caller keeps it.
+    /// The AppState of a share with the given text-model and vision URL; the temp dir lives as long as the
+    /// caller keeps it. No vision binary or model path is set: the release stops the server in its slot, it
+    /// never goes looking for one by its arguments.
     fn app(
         dir: &TempDir,
         base_url: &str,
         vision_url: Option<&str>,
-        mmproj: &Path,
         model: Option<Arc<dyn ChatModel>>,
     ) -> AppState {
         let mut cfg = crate::Config::for_data_dir(dir.path());
@@ -736,22 +794,22 @@ mod tests {
             provider.base_url = base_url.into();
         }
         cfg.share.vision_url = vision_url.map(str::to_owned);
-        cfg.share.vision_mmproj = mmproj.to_path_buf();
         AppState::build(cfg, model).unwrap()
     }
 
     async fn put_leased_server(st: &AppState, child: Child, group: Option<i32>, leased: bool) {
-        *st.share.vision.lock().await = Some(Server::for_test(child, group, leased));
+        test_support::hold_server(st, child, group, leased).await;
     }
 
-    /// A stand-in that reads as Lucina's vision server to the `/proc` matcher (and is its own group).
-    async fn matcher_child(mmproj: &Path) -> (Child, u32) {
-        let bash = "/bin/bash";
-        let child = Command::new(bash)
+    /// The shape of the real start: a wrapper (`gpu-lease`, `systemd-run --scope`) whose payload stays in
+    /// the wrapper's own process group — a scope is a new *cgroup*, not a new group. The payload's pid is
+    /// written to a file so the test can look for it afterwards.
+    fn wrapper_child(dir: &Path) -> (Child, u32) {
+        let child = Command::new("/bin/bash")
             .arg("-c")
             .arg(format!(
-                "exec -a llama-server {bash} -c 'sleep 30 & wait' --mmproj {}",
-                mmproj.display()
+                "sleep 10 & echo $! > \"{}/payload.pid\"; wait",
+                dir.display()
             ))
             .process_group(0)
             .kill_on_drop(true)
@@ -761,30 +819,69 @@ mod tests {
         (child, pid)
     }
 
-    /// A process that is not a vision server (a lease wrapper, say): in its own group, unmatched.
-    async fn plain_child() -> (Child, u32) {
-        let child = Command::new("sleep")
-            .arg("30")
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let pid = child.id().unwrap();
-        (child, pid)
+    /// The payload pid the wrapper wrote, waiting for the file to appear.
+    async fn payload_pid(dir: &Path) -> u32 {
+        let file = dir.join("payload.pid");
+        for _ in 0..250 {
+            if let Ok(text) = tokio::fs::read_to_string(&file).await {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    return pid;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the wrapper never wrote its payload's pid");
+    }
+
+    #[tokio::test]
+    async fn a_group_of_one_or_less_is_never_a_target() {
+        // `kill(-1)` reaches every process the user may signal, and `kill(-(-7))` is a plain `kill(7)`: an
+        // id of one or less is never the group this code created, so it is refused rather than aimed at.
+        for group in [None, Some(0), Some(1), Some(-7)] {
+            let (child, pid) = server_child();
+            let mut server = Server::for_test(child, group, true);
+            assert_eq!(
+                take_group(&mut server),
+                group.filter(|&g| g > 1),
+                "the recorded group {group:?} is refused as a signal target"
+            );
+            assert!(alive(pid), "checking a group never harms the process");
+        }
+    }
+
+    /// The idle timer shares the release's rule: a server that is answering nobody may be stopped, one
+    /// with a request in flight is not — it is looked at again shortly.
+    #[test]
+    fn the_idle_timer_never_takes_a_server_somebody_is_using() {
+        let now = Instant::now();
+        let fresh = now - Duration::from_secs(10);
+        let stale = now - IDLE_LIMIT - Duration::from_secs(1);
+        assert!(
+            idle_wait(fresh, false).is_some(),
+            "in its idle time, it stays"
+        );
+        assert!(
+            idle_wait(stale, true).is_some(),
+            "out of its idle time but answering a request, it stays anyway"
+        );
+        assert_eq!(
+            idle_wait(stale, false),
+            None,
+            "idle and unused: it is stopped"
+        );
     }
 
     #[tokio::test]
     async fn the_release_returns_only_after_the_process_has_exited() {
         let dir = tempfile::tempdir().unwrap();
-        let mmproj = dir.path().join("mmproj.gguf");
-        let st = app(&dir, "http://127.0.0.1:1/v1", None, &mmproj, None);
-        let (child, pid) = matcher_child(&mmproj).await;
+        let st = app(&dir, "http://127.0.0.1:1/v1", None, None);
+        let (child, pid) = server_child();
         put_leased_server(&st, child, Some(pid as i32), true).await;
         assert!(alive(pid), "the stand-in is up before the release");
 
         release_for_text(&st).await.unwrap();
 
-        // It comes back only once the process is gone, not merely when the wrapper was signalled.
+        // It comes back only once the process is gone, not merely when it was signalled.
         assert!(
             !alive(pid),
             "the vision process is gone when the release returns"
@@ -793,34 +890,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_release_also_stops_a_survivor_in_another_process_group() {
+    async fn the_release_waits_for_the_whole_group_it_started() {
         let dir = tempfile::tempdir().unwrap();
-        let mmproj = dir.path().join("mmproj.gguf");
-        let st = app(&dir, "http://127.0.0.1:1/v1", None, &mmproj, None);
-        // The wrapper the slot holds: its own group, and not a vision server itself.
-        let (wrapper, wpid) = plain_child().await;
-        put_leased_server(&st, wrapper, Some(wpid as i32), true).await;
-        // The real payload, in yet another group, holding the lease: the slot never had its handle.
-        let (mut payload, ppid) = matcher_child(&mmproj).await;
-        assert!(alive(wpid) && alive(ppid), "both stand-ins are up");
+        let st = app(&dir, "http://127.0.0.1:1/v1", None, None);
+        // The slot holds the wrapper; the payload that actually holds the GPU is its group member.
+        let (child, pid) = wrapper_child(dir.path());
+        let payload = payload_pid(dir.path()).await;
+        put_leased_server(&st, child, Some(pid as i32), true).await;
+        assert!(
+            alive(pid) && alive(payload),
+            "wrapper and payload are up before the release"
+        );
 
         release_for_text(&st).await.unwrap();
 
-        assert!(!alive(wpid), "the wrapper the slot held is gone");
-        // Reaping proves it exited (not merely that no signal reached it).
+        // Stopping the process the slot holds is not enough, and returning before the group is empty is
+        // not enough either: this is what the wait is for, and a release that signals the child alone — or
+        // that never looks back — leaves the payload holding the lease.
         assert!(
-            payload.try_wait().unwrap().is_some(),
-            "the survivor in the other group was stopped by the matcher, not the wrapper's group"
+            !alive(payload),
+            "the payload in the group is gone, not just the wrapper"
         );
-        assert!(!alive(ppid), "the payload is gone");
+        assert!(!alive(pid), "the wrapper is gone");
+        assert!(running(&st).await.is_none(), "the slot is empty afterwards");
     }
 
     #[tokio::test]
     async fn the_release_waits_for_a_vision_request_still_in_flight() {
         let dir = tempfile::tempdir().unwrap();
-        let mmproj = dir.path().join("mmproj.gguf");
-        let st = app(&dir, "http://127.0.0.1:1/v1", None, &mmproj, None);
-        let (child, pid) = matcher_child(&mmproj).await;
+        let st = app(&dir, "http://127.0.0.1:1/v1", None, None);
+        let (child, pid) = server_child();
         put_leased_server(&st, child, Some(pid as i32), true).await;
 
         // A use in flight (a describe that has not answered): the release must wait, not kill.
@@ -861,8 +960,7 @@ mod tests {
             ("https://api.mistral.ai/v1", false),
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let mmproj = dir.path().join("mmproj.gguf");
-            let st = app(&dir, base, None, &mmproj, None);
+            let st = app(&dir, base, None, None);
             assert_eq!(text_model_is_local(&st), local, "{base}");
         }
     }
@@ -870,9 +968,8 @@ mod tests {
     #[tokio::test]
     async fn no_lease_is_given_back_for_a_remote_text_model() {
         let dir = tempfile::tempdir().unwrap();
-        let mmproj = dir.path().join("mmproj.gguf");
-        let st = app(&dir, "https://api.deepseek.com/v1", None, &mmproj, None);
-        let (child, pid) = matcher_child(&mmproj).await;
+        let st = app(&dir, "https://api.deepseek.com/v1", None, None);
+        let (child, pid) = server_child();
         put_leased_server(&st, child, Some(pid as i32), true).await;
 
         release_for_text(&st).await.unwrap();
@@ -888,24 +985,21 @@ mod tests {
     async fn no_lease_is_given_back_for_a_cpu_server_or_a_configured_url() {
         // A CPU start holds no lease: nothing to give back.
         let dir = tempfile::tempdir().unwrap();
-        let mmproj = dir.path().join("mmproj.gguf");
-        let st = app(&dir, "http://127.0.0.1:1/v1", None, &mmproj, None);
-        let (child, pid) = matcher_child(&mmproj).await;
+        let st = app(&dir, "http://127.0.0.1:1/v1", None, None);
+        let (child, pid) = server_child();
         put_leased_server(&st, child, Some(pid as i32), false).await;
         release_for_text(&st).await.unwrap();
         assert!(alive(pid), "a CPU server is not stopped");
 
         // An already-managed vision endpoint is not ours to stop, even for a local text model.
         let dir2 = tempfile::tempdir().unwrap();
-        let mmproj2 = dir2.path().join("mmproj.gguf");
         let st2 = app(
             &dir2,
             "http://127.0.0.1:1/v1",
             Some("http://127.0.0.1:1/v1"),
-            &mmproj2,
             None,
         );
-        let (child2, pid2) = matcher_child(&mmproj2).await;
+        let (child2, pid2) = server_child();
         put_leased_server(&st2, child2, Some(pid2 as i32), true).await;
         release_for_text(&st2).await.unwrap();
         assert!(
@@ -914,55 +1008,21 @@ mod tests {
         );
     }
 
-    /// The GPU stands in for the text model: it answers 503 while a given vision process is alive
-    /// (the lease is still held) and succeeds once it is gone.
-    struct GpuContended {
-        holding: u32,
-        after: ScriptedModel,
-    }
-
-    #[async_trait::async_trait]
-    impl ChatModel for GpuContended {
-        async fn complete(&self, request: ChatRequest) -> Result<ChatResponse, LlmError> {
-            if alive(self.holding) {
-                return Err(LlmError::Status {
-                    status: 503,
-                    body: "gpu busy: the vision lease is held".into(),
-                });
-            }
-            self.after.complete(request).await
-        }
-
-        async fn complete_streaming(
-            &self,
-            request: ChatRequest,
-            on_delta: &mut (dyn for<'s> FnMut(&'s str) + Send),
-        ) -> Result<ChatResponse, LlmError> {
-            let response = self.complete(request).await?;
-            on_delta(response.message.text());
-            Ok(response)
-        }
-    }
+    // The text model of the incident: 503 while the vision process is alive, an answer once it is gone.
+    use super::test_support::Contended as GpuContended;
 
     #[tokio::test]
     async fn a_leased_vision_server_no_longer_503s_the_follow_on_text_model() {
         let dir = tempfile::tempdir().unwrap();
-        let mmproj = dir.path().join("mmproj.gguf");
         // The text model is the local one; it is up against the same GPU the vision lease holds.
-        let (child, pid) = matcher_child(&mmproj).await;
+        let (child, pid) = server_child();
         let after = ScriptedModel::new();
         after.push_text(r#"{"merchant":"Netto","total":"42.00","currency":"DKK"}"#);
         let model = Arc::new(GpuContended {
             holding: pid,
             after,
         });
-        let st = app(
-            &dir,
-            "http://127.0.0.1:11434/v1",
-            None,
-            &mmproj,
-            Some(model.clone()),
-        );
+        let st = app(&dir, "http://127.0.0.1:11434/v1", None, Some(model.clone()));
         put_leased_server(&st, child, Some(pid as i32), true).await;
 
         let text = "Vision: a Netto receipt\nOCR text:\nNetto\n42.00 DKK";
