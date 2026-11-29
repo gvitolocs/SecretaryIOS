@@ -167,7 +167,9 @@ pub fn plan_failed_text() -> &'static str {
 /// in the turn's language (`lang` is [`turn_lang`], so Italian never wins). `None` when the failure is
 /// not the provider refusing: a `Decode` error (her own answer was unusable), a status outside the known
 /// classes. The caller then keeps its own words. The provider's body, request id and status text stay
-/// out of what the owner reads: only the class is spoken.
+/// out of what the owner reads: only the class is spoken. A turn that can ask what holds the graphics
+/// card uses [`model_refusal_text_with`] instead, so the gateway's busy answer is not said as an
+/// unreachable model.
 pub fn model_refusal_text(err: &LlmError, lang: &str) -> Option<&'static str> {
     let (en, da) = match err {
         LlmError::Status { status: 402, .. } => (
@@ -228,14 +230,38 @@ impl CardHolder {
     }
 }
 
+/// The busy answer, said by who holds the card (LA-C066, TURN-15). Her own picture reader is one story
+/// — the card is back when its server is gone — and any other job on the machine is another. Neither
+/// repeats a word of what the gateway wrote, and both end with the same few minutes.
+const BUSY_PICTURE_EN: &str = "My picture reader is still using the graphics card, so I can't answer yet. Try again in a few minutes.";
+const BUSY_PICTURE_DA: &str = "Min billedlæser bruger stadig grafikkortet, så jeg kan ikke svare endnu. Prøv igen om nogle minutter.";
+const BUSY_OTHER_EN: &str = "Another job is using the graphics card my model needs, so I can't answer yet. Try again in a few minutes.";
+const BUSY_OTHER_DA: &str = "Et andet job bruger grafikkortet, som min model har brug for, så jeg kan ikke svare endnu. Prøv igen om nogle minutter.";
+
+/// The busy answer in the turn's language (`lang` is [`turn_lang`], so Italian never wins).
+pub fn gpu_busy_text(card: CardHolder, lang: &str) -> &'static str {
+    let (en, da) = match card {
+        CardHolder::PictureModel => (BUSY_PICTURE_EN, BUSY_PICTURE_DA),
+        CardHolder::AnotherJob => (BUSY_OTHER_EN, BUSY_OTHER_DA),
+    };
+    if lang.starts_with("Reply language: Danish") {
+        da
+    } else {
+        en
+    }
+}
+
 /// As [`model_refusal_text`], for the gateway's busy answer (a 503 whose body says the GPU is busy):
 /// `card` says who holds the card, so the owner hears that instead of the 5xx class sentence, which
 /// hides the cause. Every other error keeps today's words.
 pub fn model_refusal_text_with(
     err: &LlmError,
     lang: &str,
-    _card: CardHolder,
+    card: CardHolder,
 ) -> Option<&'static str> {
+    if crate::busy_wait::gpu_is_busy(err) {
+        return Some(gpu_busy_text(card, lang));
+    }
     model_refusal_text(err, lang)
 }
 
@@ -257,7 +283,8 @@ pub fn model_error_text_with(err: &LlmError, lang: &str, card: CardHolder) -> &'
 }
 
 /// What the owner hears when a model call of the turn failed: [`model_refusal_text`] for a provider that
-/// refused, `other` (today's words) for everything else. Reads the turn's language.
+/// refused, `other` (today's words) for everything else. Reads the turn's language. A turn with an
+/// AppState in hand uses [`model_refusal_or_with`] instead, which names the card for a busy answer.
 pub fn model_refusal_or(err: &LlmError, other: &'static str) -> &'static str {
     model_refusal_text(err, &turn_lang()).unwrap_or(other)
 }
@@ -277,7 +304,8 @@ pub fn model_failure_text(lang: &str) -> &'static str {
 /// A failed model call said wholly and safely: the class sentence when the provider refused, otherwise
 /// [`model_failure_text`]. Nothing here ever carries the provider's body, so nothing here may be shown
 /// to the owner without it. `lang` is [`turn_lang`], or the line a caller captured before it left the
-/// turn (a spawned job runs outside the turn's task and reads empty).
+/// turn (a spawned job runs outside the turn's task and reads empty). A turn with an AppState in hand
+/// uses [`model_error_text_with`] instead, which names the card for a busy answer.
 pub fn model_error_text(err: &LlmError, lang: &str) -> &'static str {
     match model_refusal_text(err, lang) {
         Some(text) => text,

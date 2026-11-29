@@ -181,6 +181,10 @@ impl Ending {
     fn add(&self, dying: Arc<Dying>) {
         self.entries().push(dying);
     }
+    /// Whether an ended server that held the lease is still to be confirmed gone.
+    fn has_leased(&self) -> bool {
+        self.entries().iter().any(|d| d.leased)
+    }
     /// The ended servers that held the lease.
     fn leased(&self) -> Vec<Arc<Dying>> {
         self.entries()
@@ -651,8 +655,22 @@ fn text_model_is_local(st: &AppState) -> bool {
 /// through `gpu-lease` and is still alive in the slot, or one this code ended and has not yet confirmed
 /// gone (LA-C066, TURN-15). A look only — it never waits for the slot, never takes a vision use, signals
 /// nothing and reaps nothing — so the turn that is about to answer a failure can ask it.
-pub(crate) fn picture_holds_card(_st: &AppState) -> bool {
-    false
+pub(crate) fn picture_holds_card(st: &AppState) -> bool {
+    // An endpoint another service manages: reading a picture from it never took this machine's lease.
+    if st.cfg.share.vision_url.is_some() {
+        return false;
+    }
+    // An ended leased server holds the card until its group is confirmed gone, and that list needs no
+    // lock of the async kind.
+    if st.share.ending.has_leased() {
+        return true;
+    }
+    // The slot: looked at if nobody holds it this moment, never waited for. Whoever holds it is starting,
+    // stopping or releasing a server, which is a moment and not a wait.
+    match st.share.vision.try_lock() {
+        Ok(slot) => slot.as_ref().is_some_and(|s| s.leased && !s.leader_gone()),
+        Err(_) => false,
+    }
 }
 
 /// The group a server's payload runs in, taken from the record so nothing ever signals it twice.
