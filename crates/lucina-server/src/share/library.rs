@@ -291,4 +291,36 @@ mod tests {
         assert!(!fresh(&r, None));
         assert_eq!(from_record(r).kind, "pdf");
     }
+
+    /// The Drive read hands the lease back before its caller asks the text model.
+    #[tokio::test]
+    async fn a_drive_read_gives_the_lease_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (child, pid) = crate::share::vision::test_support::server_child();
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.share.dir = dir.path().join("share");
+        cfg.model_provider = crate::ModelProvider::DeepSeek;
+        for provider in [&mut cfg.deepseek, &mut cfg.mistral, &mut cfg.raffy] {
+            provider.base_url = "http://127.0.0.1:11434/v1".into();
+        }
+        let st = AppState::build(cfg, Some(Arc::new(lucina_llm::ScriptedModel::new()))).unwrap();
+        crate::share::vision::test_support::hold_server(&st, child, Some(pid as i32), true).await;
+        let file = dir.path().join("orig");
+        std::fs::write(&file, "date,amount\n2026-10-01,12.50\n").unwrap();
+        LibraryReader(st.clone())
+            .read(DocumentRequest {
+                item_id: "itm_lease",
+                path: &file,
+                name: "spese.csv",
+                mime: "text/csv",
+                modified: None,
+                question: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            !crate::share::vision::test_support::alive(pid),
+            "the lease was kept"
+        );
+    }
 }

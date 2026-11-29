@@ -960,8 +960,6 @@ mod tests {
             provider.base_url = base_url.into();
         }
         cfg.share.vision_url = vision_url.map(str::to_owned);
-        // The text model of these tests 503s on purpose: it is asked once, not waited for.
-        cfg.model_busy_wait = Duration::ZERO;
         AppState::build(cfg, model).unwrap()
     }
 

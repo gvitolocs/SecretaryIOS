@@ -117,6 +117,8 @@ pub type KeyProbe = Box<dyn Fn() -> bool + Send + Sync>;
 pub struct Inner {
     pub share: crate::share::ShareRuntime,
     pub cfg: Config,
+    /// Whether the model that answers turns runs on this machine (decided from the one wired into `model`).
+    pub model_is_local: bool,
     pub timeline: Arc<TimelineStore>,
     /// Self-test and diagnostic turns (crate::selftest), never the owner's timeline.
     pub selftest_timeline: Arc<TimelineStore>,
@@ -677,6 +679,7 @@ impl AppState {
             .clone()
             .map(|c| Arc::new(geocode::Geocoder::new(c)));
         let inner = Inner {
+            model_is_local: cfg.text_model_is_local(),
             geocoder,
             share,
             timeline,

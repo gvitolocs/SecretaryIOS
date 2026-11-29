@@ -13,6 +13,19 @@ use lucina_llm::{ChatModel, ChatRequest, ChatResponse, LlmError};
 /// The longest pause between two asks.
 const LONGEST_BACKOFF: Duration = Duration::from_secs(5);
 
+/// The purposes of the owner's turn: the intent classifier, the plan, the replies and the tool loop.
+/// Every other caller (HTTP routing, video reports, share extraction, shopping names, a model try) has no
+/// turn deadline of its own and never waits.
+pub fn waits_for(_purpose: &str) -> bool {
+    true
+}
+
+/// The longest one call keeps asking: the configured wait, kept inside the turn's deadline, so that when
+/// it runs out the caller still has time to answer with the 503 instead of meeting the deadline.
+pub fn bound_for(wait: Duration, turn_deadline: Duration) -> Duration {
+    wait.min(turn_deadline)
+}
+
 /// The model of the turn, with the wait for a busy local model (see the module).
 pub struct BusyWaitModel {
     inner: Arc<dyn ChatModel>,
@@ -187,7 +200,7 @@ mod tests {
     async fn the_wait_succeeds_when_the_model_frees_within_the_bound() {
         let inner = Flaky::new(3, 503);
         let m = wrapped(inner.clone(), true, 5_000);
-        let r = m.complete(ChatRequest::default()).await.unwrap();
+        let r = m.complete(turn()).await.unwrap();
         assert_eq!(r.message.text(), "answer");
         assert_eq!(inner.calls(), 4);
     }
@@ -197,7 +210,7 @@ mod tests {
         let inner = Flaky::new(usize::MAX, 503);
         let m = wrapped(inner.clone(), true, 300);
         let start = Instant::now();
-        let e = m.complete(ChatRequest::default()).await.unwrap_err();
+        let e = m.complete(turn()).await.unwrap_err();
         let took = start.elapsed();
         assert_eq!(status(&e), Some(503), "{e}");
         assert!(took >= Duration::from_millis(250), "{took:?}");
@@ -209,7 +222,7 @@ mod tests {
     async fn a_remote_model_is_not_retried() {
         let inner = Flaky::new(3, 503);
         let m = wrapped(inner.clone(), false, 5_000);
-        let e = m.complete(ChatRequest::default()).await.unwrap_err();
+        let e = m.complete(turn()).await.unwrap_err();
         assert_eq!(status(&e), Some(503));
         assert_eq!(inner.calls(), 1);
     }
@@ -219,7 +232,7 @@ mod tests {
         for code in [400u16, 429, 500, 502] {
             let inner = Flaky::new(3, code);
             let m = wrapped(inner.clone(), true, 5_000);
-            let e = m.complete(ChatRequest::default()).await.unwrap_err();
+            let e = m.complete(turn()).await.unwrap_err();
             assert_eq!(status(&e), Some(code));
             assert_eq!(inner.calls(), 1, "{code}");
         }
@@ -231,7 +244,7 @@ mod tests {
         let m = wrapped(inner.clone(), true, 5_000);
         let mut got = String::new();
         let r = m
-            .complete_streaming(ChatRequest::default(), &mut |d| got.push_str(d))
+            .complete_streaming(turn(), &mut |d| got.push_str(d))
             .await
             .unwrap();
         assert_eq!(r.message.text(), "answer");
@@ -249,7 +262,7 @@ mod tests {
         let m = wrapped(inner.clone(), true, 5_000);
         let mut got = String::new();
         let e = m
-            .complete_streaming(ChatRequest::default(), &mut |d| got.push_str(d))
+            .complete_streaming(turn(), &mut |d| got.push_str(d))
             .await
             .unwrap_err();
         assert_eq!(status(&e), Some(503));
@@ -262,11 +275,7 @@ mod tests {
         let inner = Flaky::new(usize::MAX, 503);
         let m = wrapped(inner.clone(), true, 60_000);
         let start = Instant::now();
-        let r = tokio::time::timeout(
-            Duration::from_millis(200),
-            m.complete(ChatRequest::default()),
-        )
-        .await;
+        let r = tokio::time::timeout(Duration::from_millis(200), m.complete(turn())).await;
         assert!(r.is_err(), "still waiting when the turn gave up");
         assert!(start.elapsed() < Duration::from_secs(2));
         let calls = inner.calls();
@@ -276,5 +285,140 @@ mod tests {
             calls,
             "nothing keeps asking after the cancel"
         );
+    }
+}
+
+#[cfg(test)]
+mod gateway_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Answers a 503 with `body` every time, counting the asks.
+    struct Always503 {
+        body: &'static str,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatModel for Always503 {
+        async fn complete(&self, _: ChatRequest) -> Result<ChatResponse, LlmError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(LlmError::Status {
+                status: 503,
+                body: self.body.into(),
+            })
+        }
+    }
+
+    fn asking(purpose: &'static str) -> ChatRequest {
+        ChatRequest {
+            purpose,
+            ..ChatRequest::default()
+        }
+    }
+
+    async fn asks_for(body: &'static str, purpose: &'static str) -> usize {
+        let inner = Arc::new(Always503 {
+            body,
+            calls: AtomicUsize::new(0),
+        });
+        let mut m = BusyWaitModel::new(inner.clone(), true, Duration::from_millis(300));
+        m.first_backoff = Duration::from_millis(10);
+        let e = m.complete(asking(purpose)).await.unwrap_err();
+        assert!(matches!(e, LlmError::Status { status: 503, .. }), "{e}");
+        inner.calls.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn only_the_gateways_busy_answer_is_waited_out() {
+        assert!(asks_for("GPU is busy", "plan").await > 2);
+        assert!(asks_for(r#"{"error":"the GPU is busy, try later"}"#, "plan").await > 2);
+        for body in [
+            "",
+            "Service Unavailable",
+            "upstream connect error",
+            "the lease is held",
+        ] {
+            assert_eq!(asks_for(body, "plan").await, 1, "{body:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_owners_turn_waits() {
+        for purpose in ["intent", "plan", "reply", "heavy-reply", "agent"] {
+            assert!(asks_for("GPU is busy", purpose).await > 2, "{purpose}");
+        }
+        for purpose in [
+            "",
+            "decide",
+            "yesno-reason",
+            "youtube_report",
+            "share_extract",
+            "share_summary",
+            "rich-reply",
+            "shopping-item-names",
+            "model_try",
+        ] {
+            assert_eq!(asks_for("GPU is busy", purpose).await, 1, "{purpose:?}");
+        }
+    }
+
+    #[test]
+    fn the_wait_ends_clearly_inside_the_turn_deadline() {
+        let deadline = Duration::from_secs(90);
+        let bound = bound_for(Duration::from_secs(90), deadline);
+        assert!(bound <= deadline / 2, "{bound:?}");
+        assert_eq!(
+            bound_for(Duration::from_secs(10), deadline),
+            Duration::from_secs(10)
+        );
+        assert_eq!(bound_for(Duration::ZERO, deadline), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_local_label_replaces_only_mistral() {
+        let cfg = |dialect, base: &str| lucina_llm::DeepSeekConfig {
+            base_url: base.into(),
+            dialect,
+            ..lucina_llm::DeepSeekConfig::default()
+        };
+        use lucina_llm::Dialect::{DeepSeek, Mistral};
+        assert_eq!(
+            cfg(Mistral, "http://127.0.0.1:11434/v1").provider_label(),
+            "local"
+        );
+        assert_eq!(
+            cfg(Mistral, "https://api.mistral.ai/v1").provider_label(),
+            "mistral"
+        );
+        assert_eq!(
+            cfg(DeepSeek, "http://127.0.0.1:11434/v1").provider_label(),
+            "deepseek"
+        );
+        assert_eq!(
+            cfg(DeepSeek, "https://api.deepseek.com").provider_label(),
+            "deepseek"
+        );
+    }
+
+    /// The model that answers decides, not the configured provider: a mistral setting without a key leaves
+    /// DeepSeek (remote) answering, and a local mistral base URL must not make that count as local.
+    #[tokio::test]
+    async fn local_is_the_model_that_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.model_provider = crate::ModelProvider::Mistral;
+        cfg.mistral.base_url = "http://127.0.0.1:11434/v1".into();
+        cfg.mistral.key = lucina_llm::KeySource::None;
+        cfg.deepseek.base_url = "https://api.deepseek.com".into();
+        let st = crate::AppState::build(cfg, None).unwrap();
+        assert!(!st.model_is_local, "DeepSeek answers, and it is remote");
+
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.model_provider = crate::ModelProvider::Mistral;
+        cfg.mistral.base_url = "http://127.0.0.1:11434/v1".into();
+        cfg.mistral.key = lucina_llm::KeySource::Inline("k".into());
+        let st = crate::AppState::build(cfg, None).unwrap();
+        assert!(st.model_is_local, "a keyed local mistral answers");
     }
 }
