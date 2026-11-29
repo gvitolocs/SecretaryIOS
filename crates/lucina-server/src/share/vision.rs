@@ -490,6 +490,13 @@ impl Drop for UseGuard {
     }
 }
 
+/// Hold a vision use for as long as the returned guard lives, without asking the server for anything.
+/// A caller that looks at the server twice — the close reading checks it is there, then reads from it —
+/// takes this in between, so a release cannot empty the slot under it.
+pub(crate) fn hold_use(st: &AppState) -> UseGuard {
+    st.share.vision_use.acquire(st)
+}
+
 /// Whether the text model this turn asks is one on this machine (so it wants the GPU the vision lease holds).
 /// Decided from the active provider's configured base URL, never from a probe.
 fn text_model_is_local(st: &AppState) -> bool {

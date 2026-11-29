@@ -295,6 +295,9 @@ async fn close_reading(
     jpg: &Path,
     timing: &ShareTiming,
 ) -> (Option<String>, Outcome, Option<String>) {
+    // The whole of this reading holds a vision use. The server it checks here is the one it reads from
+    // below, and a lease release must not step between the two looks: it waits for this guard instead.
+    let _use = super::vision::hold_use(st);
     let Some(path) = jpg.to_str() else {
         return (None, Outcome::Error, None);
     };
