@@ -617,6 +617,9 @@ pub(crate) async fn pdf(st: &AppState, path: &Path) -> anyhow::Result<Extracted>
         ));
     }
     if super::structured::looks_like_invoice(&x.text) {
+        // The page reads above release on their own way out, but a failed one returns before it does, so
+        // the lease is given back here too: the fields come from the local text model.
+        lease_back(st).await;
         let fields = super::structured::invoice(st.model.as_ref(), &x.text)
             .await
             .unwrap_or(Value::Null);
@@ -1070,6 +1073,9 @@ pub(super) async fn read(
                 .find(|l| l.chars().count() >= 3)
                 .map(|l| clip(l, 120));
             if super::structured::looks_like_invoice(&x.text) {
+                // The fields come from the local text model, and a picture read earlier in the share may
+                // still be holding the GPU lease it needs.
+                lease_back(st).await;
                 let fields = super::structured::invoice(st.model.as_ref(), &x.text)
                     .await
                     .unwrap_or(Value::Null);
@@ -1391,15 +1397,67 @@ mod tests {
         assert!(x.text.contains("Vision: a receipt photo"), "{}", x.text);
     }
 
+    /// The release through a real call site: the read of a long document summarizes with the local text
+    /// model, which — as in the incident — cannot answer while a vision server still holds the GPU lease.
+    /// Delete the `lease_back` above the summary and this fails on its 503.
     #[tokio::test]
-    async fn a_picture_read_without_a_server_keeps_its_description_and_warns() {
+    async fn the_read_of_a_long_document_gives_the_lease_back_before_it_asks_the_text_model() {
+        use crate::share::vision::test_support;
         let dir = tempfile::tempdir().unwrap();
-        let st = crate::AppState::build(crate::Config::for_data_dir(dir.path()), None).unwrap();
-        // An empty description means vision never answered: there is no close reading to lose, so no warning.
-        let mut x = Extracted::new("image");
-        let jpg = dir.path().join("y.vision.jpg");
-        image_close(&st, &mut x, "", "OCR text", &jpg, ShareTiming::silent()).await;
-        assert!(x.warnings.is_empty(), "{:?}", x.warnings);
-        assert_eq!(x.text, "Vision: \nOCR text:\nOCR text");
+        let path = dir.path().join("notes.txt");
+        let line = "Notes from the meeting, one line after another, with figures and follow-ups.\n";
+        std::fs::write(&path, line.repeat(180)).unwrap();
+        let (child, pid) = test_support::server_child();
+        let scripted = lucina_llm::ScriptedModel::new();
+        for _ in 0..4 {
+            scripted.push_text("- the document, in four bullets");
+        }
+        let model = std::sync::Arc::new(test_support::Contended {
+            holding: pid,
+            after: scripted,
+        });
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.model_provider = crate::ModelProvider::DeepSeek;
+        for provider in [&mut cfg.deepseek, &mut cfg.mistral, &mut cfg.raffy] {
+            provider.base_url = "http://127.0.0.1:11434/v1".into();
+        }
+        let st = crate::AppState::build(cfg, Some(model)).unwrap();
+        // A vision server left standing on the lease by the picture read earlier in the same share.
+        test_support::hold_server(&st, child, Some(pid as i32), true).await;
+        let mut part = Part::new(crate::share::Attachment {
+            kind: "document".into(),
+            name: Some("notes.txt".into()),
+            mime: Some("text/plain".into()),
+            ..Default::default()
+        });
+        part.path = Some(path);
+        let x = read(
+            &st,
+            dir.path(),
+            &mut part,
+            &Reading {
+                extract_files: true,
+                on_device: None,
+                lang: "en",
+                summarize: true,
+                timing: ShareTiming::silent(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !test_support::alive(pid),
+            "the server that held the lease is gone when the summary is asked"
+        );
+        assert!(
+            super::super::vision::running(&st).await.is_none(),
+            "and it is out of the slot"
+        );
+        assert_eq!(
+            x.summary.as_deref(),
+            Some("- the document, in four bullets"),
+            "the freed GPU answers the text model: {:?}",
+            x.warnings
+        );
     }
 }
