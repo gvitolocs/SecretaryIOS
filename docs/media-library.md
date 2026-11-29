@@ -93,6 +93,16 @@ kernel DK3).
   - `POST stacks {ids, primary?, kind?}`, `GET|PUT|DELETE stacks/{id}`, `GET stacks/suggestions`,
     `POST stacks/suggestions/dismiss {ids}`; every item JSON has `stack: null | {id, count, primary}`.
 - `GET items/{id}/original` serves HTTP Range with ETag = blake3. `GET items/{id}/thumb?size=256|1024` and `GET items/{id}/poster` also exist.
+- `GET items/{id}/r/full` is the whole picture of a HEIF original at its own resolution, JPEG XL when the request asks
+  for it (`Accept: image/jxl`) and JPEG otherwise; `urls.full` points there for a HEIC photo with ready renditions.
+  `GET items/{id}/original` answers that same rendition to a request that is loading the picture and cannot decode HEIC
+  — `Sec-Fetch-Dest: image`, or (with no destination on the request) an `Accept` naming a concrete image type without
+  `image/heic`/`image/heif` — and the HEIC bytes to everyone else, both answers with `Vary: Accept, Sec-Fetch-Dest`.
+  A destination that is present and not `image` — `document`, `empty` — is the file whatever the `Accept` names. An image
+  load of `?version=N` of a HEIF original is a 404: the rendition is of the current picture, and the older bytes are not
+  a picture this client can show. For a HEIF photo `urls.original` carries
+  `?v=<version>`, because viewers cached the raw HEIC of that URL for a year before there was anything to vary on.
+  See "Renditions and the Rust viewer".
 - Albums:
   - `GET|POST albums`, `GET|PATCH|DELETE albums/{id}` (system albums can't be deleted);
   - `POST|PUT|DELETE albums/{id}/items` (`PUT` replaces the items; Lucina uses it for `sys-lucina`, "Lucina's picks").
@@ -480,9 +490,68 @@ are the same item.
 | ThumbHash | `items.thumbhash`, base64 in the item JSON (`thumbhash`) | about 18 bytes |
 | Grid tile | `g.jxl`, 256 px square crop, JPEG XL d2.5 | 8.8 KB (JPEG `s.jpg` was 38.7 KB) |
 | Preview | `p.jxl`, 1440 px long side, progressive JPEG XL d2.5 | 57 KB (JPEG `l.jpg` was 135 KB) |
+| Full picture of a HEIC | `full-cache/`, `urls.full`, JPEG XL d1.0 (the archive's display distance) at the original's size, made on first request | no stored file for a JPEG original |
 | Original | blake3 store, `urls.original` | unchanged, only on explicit open |
 
-- `urls.grid` / `urls.preview` are play-token URLs (`/v1/media/s/{token}/{id}/r/{grid|preview}`). p1 passes `/v1/media/s/*` without the login check, so tiles don't spend the device's 60 requests a minute. They expire with the token (12 h); clients cache by item id plus ThumbHash, not by URL.
+- `urls.grid` / `urls.preview` / `urls.full` are play-token URLs (`/v1/media/s/{token}/{id}/r/{grid|preview|full}`). p1 passes `/v1/media/s/*` without the login check, so tiles don't spend the device's 60 requests a minute. They expire with the token (12 h); clients cache by item id plus ThumbHash, not by URL. `urls.full` is set only for a HEIC photo whose renditions are ready, null for the rest.
+- **The `full` rendition** (`full.rs`) is only for a HEIF original, which no browser can show. A request for `/original`
+  is answered with it when it is loading a picture and says it cannot read HEIC: `Sec-Fetch-Dest: image`, or — since the
+  Mac app re-issues its requests through `session.fetch`, which may drop that header — an `Accept` naming a concrete image
+  type (`image/avif`, `image/webp`) without `image/heic`/`image/heif`. Safari names HEIC and gets the file it decodes; an
+  app (`*/*`), a `fetch()`, a navigation and `?download=1` get the file too, byte for byte, with `Vary: Accept,
+  Sec-Fetch-Dest` on both answers. For a HEIF photo `urls.original` also gains `?v=<version>` (and `?v=` is accepted by
+  the route, asking nothing of its own): the viewers cached the raw HEIC of that URL for a year under `immutable`, with no
+  `Vary` to tell the two apart, and only a new URL gets past those entries.
+  It is the whole picture, uncapped and EXIF-oriented, JPEG XL at display distance when
+  the request accepts it and quality-90 JPEG otherwise, and it is made on the first request that wants it: the file lands in
+  `<data_dir>/full-cache/` as `<item>-<version>-<hash 16>.<ext>` (never in the thumbnails dir, which the item's own renditions
+  own), written through a temp name and renamed. `<data_dir>/full-cache/` is kept under 2 GiB by the same pruner the archive
+  uses (`archive_jxl::prune_cache`), oldest-served first — a request touches the file it serves, so eviction follows the
+  pictures the owner actually opens; when a picture is regenerated its cached `full` files go with it (`thumbs::generate`).
+  A photo that is not HEIF has no `full`.
+- **Making one costs CPU, so it is bounded.** Two whole pictures are encoded at a time for the whole service
+  (`Library::full_encodes`, `full::ENCODERS`) and the requests for one picture share its encoding: they queue behind one
+  slot per item, version and format (`full::flight`), so four requests for a cold `r/full` run the decoder once and are
+  served the same file. Both slots are moved *into* the blocking job, so a client hanging up mid-decode neither frees the
+  picture for a second encode nor spends the service's budget twice. The flight map holds its slots weakly: an encoding
+  nobody waits for any more leaves no entry behind, so it cannot grow with the library. A cache hit is answered before any
+  of that, and blocking work (`is_heif`, the usability check, the touch, the `stat` of a rendition) runs off the async task.
+  A picture whose making failed — outright, or by falling back to the item's rendering — is not tried again for ten
+  minutes (`full::RETRY_AFTER`, in memory), and the same holds for the on-demand regeneration of missing thumbnails.
+- **A cached file that turns out to be gone is made again.** `ServeFile` answers a missing or unreadable file with a 404
+  (or a 500) of its own, and this route's headers would have gone around it: `serve_full` checks the status, drops its own
+  cache file and asks for the picture once more. What is left at the end is a plain 404 with no ETag and no
+  `Cache-Control` — never a year of `immutable` on an empty answer.
+- **When the original cannot be decoded here at all** (removed from the store, or an HEVC this ffmpeg cannot read) the item's
+  own rendering answers instead: `edited.jpg` when there is one, else `preview.jpg`. It is a *smaller* picture than the one
+  the route names, so it is never written into `full-cache/` under the rendition's name: it goes out as it stands, as
+  `image/jpeg` whatever the client accepts, with `Cache-Control: private, no-cache` (no `immutable`) and an ETag naming
+  `full-fallback.jpg` — and remembered with the failures, so the decoder does not run again for it on every request. If
+  there is no rendering either — nothing decodable and no `preview.jpg` — an image load of `/original` is a 404 rather than
+  the HEIC: bytes this client cannot show would only be a broken image with a better name.
+- **On-demand regeneration covers only the four files the viewers ask for** (`g.jxl`, `p.jxl`, `s.jpg`, `l.jpg`). A missing
+  `poster.jpg` is Drive's or a video's and a missing `edited.jpg` the editor's: making the whole set for them would rewrite
+  the item — and with it throw away the cached full picture — for a file that is not theirs to make. One regeneration per
+  item at a time, and the slot belongs to the job rather than to the request that started it, so a client hanging up cannot
+  free the item mid-decode; `thumb_worker` takes the same slot and skips an item a request is regenerating, waiting a
+  second when the whole pending batch was skipped rather than asking the database again at once.
+- **The HEIC decoder is ffmpeg** (`heif.rs::render_full`), because nezopt's libheif has no HEVC plugin: `ffprobe
+  -show_stream_groups` gives the "Tile Grid" — the picture's size and each tile's stream and offset — `ffmpeg` then writes
+  every tile stream to a PNG, one `ffmpeg` per tile, and the tiles are stitched onto a canvas and turned as the EXIF
+  orientation says. Both calls carry `-threads 1` and `-filter_threads 1`: ffmpeg takes a thread per CPU for every decoder
+  and every filter graph it opens, which for the six tiles of the test fixture is some 280 tasks in one call, 81 with the
+  flags and 16 one tile at a time. The merge gate runs a step in a `TasksMax=256` scope, where `tests/heic.rs` (eleven
+  tests, each rendering for itself) peaks at 423 tasks with the flags alone and 137 as it is now: past the cap a decode
+  fails for want of a thread.
+  `preview.jpg` and the `full` rendition are both that one picture, so a HEIC is decoded once and the same way wherever
+  it is shown; its tiles are decoded under `<data_dir>/heif-tiles/`, never `/tmp` (the service has no `TMPDIR` and
+  nezopt's `/tmp` is RAM); folders there older than an hour are the work of a run that died and are swept when the
+  service opens the library.
+  HEIF is told by the `ftyp` brands, not the file name: an HEVC-family major brand, or `mif1`/`msf1` with no `avif`/`avis`
+  among the compatible ones — an AVIF shares the container but every viewer reads it, so it gets no `full` rendition, while
+  `heif::is_avif` keeps its thumbnails (`thumbs.rs`). The
+  long-term candidate is a pure-Rust HEIC/HEVC decoder in `secretary-image`, which would drop the external processes and give
+  the apps the same path; it is future work, and until then a decoder crate is deliberately not added.
 - `crates/secretary-image` decodes everything the apps show: the ThumbHash placeholder, progressive JPEG XL fed as bytes arrive (jxl-oxide; the first picture after about 13% of the bytes), and JPEG/PNG. It also holds zoom/pan as pure functions.
 - The C ABI is `secretary_image_*` in `secretary-ffi` (header block at the end of SecretaryCore.h).
 - iOS uses it in `Features/Gallery/ImageCore.swift` (`RustTile`, `RustPhoto`). Debug options:
@@ -603,8 +672,8 @@ is upload work and performs the uploads itself, also while the app is closed.
 - **p1 Caddy** (`/etc/caddy/Caddyfile`): the POST needs a `Bearer` device key and passes forward_auth; the preflight and
   the capability URLs skip device auth, but Caddy still adds the upstream key.
 - **HEIC without the phone's preview.** The extension sends only the original. ffmpeg 8 decodes an iPhone HEIC's tiles
-  but does not join them, so `heif.rs` decodes each tile stream and stitches them (cropped, EXIF-oriented, 2048 px)
-  into `preview.jpg`.
+  but does not join them, so `heif.rs` decodes each tile stream and stitches them (cropped, EXIF-oriented) into
+  `preview.jpg` for the renditions and into the whole picture for `full.rs` ("Renditions and the Rust viewer").
 - **When it stops** (2026-11-01: from 13:01 UTC PhotoKit refused every new job, `PHPhotosErrorDomain -1` with no reason
   logged, and the run's `.failure` made iOS back off 5, 10, 30, then 60 minutes. It was stuck state, not the photo: the
   same photos were accepted 0.2 s after the app turned the extension off and on, and two reinstalls alone had not helped):
@@ -636,7 +705,8 @@ is upload work and performs the uploads itself, also while the app is closed.
 - The iOS consumer of the device deletion queue; face recognition (`people`).
 - Android upload: the Rust module for the Android app.
 - WebDAV upload endpoint.
-- HEIC decoding on the server (needs a user-space libde265 + libheif build); the phone's preview covers iPhone uploads.
+- A pure-Rust HEIC/HEVC decoder, so the server stops needing ffmpeg for a HEIC and the apps can decode one themselves
+  (`heif.rs` stitches ffmpeg's tiles today; a user-space libde265 + libheif build was the earlier idea).
 - Android and web bindings for `secretary-image` (JNI; wasm in the player's `ptr<<32|len` style).
 - Zoom/pan on the device is unit-tested only: XCUITest can't run on iOS 27 with Xcode 26.
 - Stateright/TLA+ model of the upload protocol.

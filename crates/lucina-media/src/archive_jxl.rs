@@ -967,12 +967,13 @@ fn write_cache(cfg: &Config, dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
     ));
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, dst)?;
-    prune_cache(&dir, dst);
+    prune_cache(&dir, dst, CACHE_LIMIT_BYTES);
     Ok(())
 }
 
-/// Keep the cache under [`CACHE_LIMIT_BYTES`]: oldest first, never `keep`.
-fn prune_cache(dir: &Path, keep: &Path) {
+/// Keep a rebuilt-original cache under `limit` bytes: oldest first, never `keep`. A file being
+/// written (a dot at the front or `.part` at the end) is not cache and is left to its writer.
+pub(crate) fn prune_cache(dir: &Path, keep: &Path, limit: u64) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
@@ -981,19 +982,19 @@ fn prune_cache(dir: &Path, keep: &Path) {
         .filter_map(|e| {
             let m = e.metadata().ok()?;
             let name = e.file_name().to_string_lossy().into_owned();
-            if !(m.is_file() && (name.ends_with(".jpg") || name.ends_with(".png"))) {
+            if !m.is_file() || name.starts_with('.') || name.ends_with(".part") {
                 return None;
             }
             Some((m.modified().ok()?, m.len(), e.path()))
         })
         .collect();
     let mut total: u64 = files.iter().map(|f| f.1).sum();
-    if total <= CACHE_LIMIT_BYTES {
+    if total <= limit {
         return;
     }
     files.sort();
     for (_, len, path) in files {
-        if total <= CACHE_LIMIT_BYTES / 4 * 3 {
+        if total <= limit / 4 * 3 {
             break;
         }
         if path != keep && std::fs::remove_file(&path).is_ok() {
