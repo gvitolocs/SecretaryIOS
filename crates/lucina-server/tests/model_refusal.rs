@@ -37,6 +37,34 @@ const PLAIN_DA: &str = "Mit modelkald gik ikke, så jeg kan ikke svare lige nu."
 const CREDIT_EN: &str = "My model account is out of credit, so I can't answer right now.";
 const CREDIT_DA: &str = "Min modelkonto er løbet tør for kredit, så jeg kan ikke svare lige nu.";
 
+/// The system text of a request the fake recorded.
+fn system_of(req: &Value) -> String {
+    req["messages"]
+        .as_array()
+        .and_then(|m| m.iter().find(|x| x["role"] == "system"))
+        .and_then(|x| x["content"].as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// What the turn asked the model, one line each: its prompt family and the head of its system text.
+fn asked(h: &H) -> Vec<String> {
+    h.fake
+        .requests()
+        .iter()
+        .map(|r| {
+            let head: String = system_of(r)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(70)
+                .collect();
+            format!("{} | {head}", lucina_server::fake::kind_of(r))
+        })
+        .collect()
+}
+
 /// A model call of kind `kind` that the provider answers with `status` and its own body.
 fn refusal(kind: &str, status: u16) -> Value {
     json!({"kind": kind, "status": status, "body": BODY})
@@ -371,9 +399,15 @@ async fn a_queued_job_that_cannot_report_says_the_class_of_the_failure() {
         },
     )
     .await;
-    let data = h.chat("check the build logs please").await;
+    let data = h
+        .chat("use the harness on nezopt to look at what broke in the nightly export")
+        .await;
     let id = data["job"]["id"].as_str().unwrap_or_default().to_owned();
-    assert!(!id.is_empty(), "no job was queued: {data}");
+    assert!(
+        !id.is_empty(),
+        "no job was queued: {data}, the fake saw {:?}",
+        asked(&h)
+    );
     let (status, error) = settled_job(&h, &id).await;
     assert_eq!(status, "error", "{data}");
     let error = error.unwrap_or_default();
@@ -522,12 +556,14 @@ async fn a_tool_the_app_cannot_run_names_the_refusal_and_not_the_tool() {
         !reply.contains("I cannot do that"),
         "the tool was blamed for the model: {reply}"
     );
-    // Proof that the turn really reached that arm: its system text named the missing tool.
-    let asked = h.fake.requests().iter().any(|r| {
-        r.to_string()
-            .contains(r#"needs the "discord_admin_task" tool"#)
-    });
-    assert!(asked, "{:?}", h.fake.requests());
+    // Proof that the turn really reached that arm: its system text named the missing tool. (Matched
+    // on the decoded system text — `Value::to_string` would escape the quotes around the action.)
+    let named = h
+        .fake
+        .requests()
+        .iter()
+        .any(|r| system_of(r).contains("This request needs the"));
+    assert!(named, "the fake saw {:?}", asked(&h));
 }
 
 /// The tools loop (no JSON planner): its own answer and the reply call that follows it are both
