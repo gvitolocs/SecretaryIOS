@@ -356,13 +356,15 @@ pub fn recent_owner_texts(recent: &lucina_store::recent::RecentChat, chat_id: &s
 }
 
 /// `Reply language: X ...` for the turn, resolved from the owner's text and recent messages.
+/// The line describes his message in its own (input) language: an Italian message keeps the
+/// stronger reminder (answered in English, never in Italian) instead of being mislabelled English.
 pub fn reply_language_line(
     recent: &lucina_store::recent::RecentChat,
     chat_id: &str,
     owner_text: &str,
 ) -> String {
-    let lang = resolve_reply_language(owner_text, &recent_owner_texts(recent, chat_id));
-    Prompts::language_line(lang)
+    let content = resolve_content_language(owner_text, &recent_owner_texts(recent, chat_id));
+    lucina_intent::lang::language_line(content)
 }
 
 /// Last thing the planner reads, after the game block: the answer is one JSON object.
@@ -1268,6 +1270,21 @@ mod tests {
         assert_eq!(texts, vec!["Ho fatto la lavanderia".to_owned()]);
         // Detected as Italian, answered in English.
         assert!(reply_language_line(&recent, "s", "").contains("Reply language: English"));
+    }
+
+    #[test]
+    fn an_italian_message_keeps_the_never_italian_reminder() {
+        let recent = lucina_store::recent::RecentChat::new(None);
+        let line = reply_language_line(&recent, "s", "Cosa hai fatto oggi in agenda?");
+        // The reply is English, but the line does not pretend his message was English:
+        // it names Italian and says never to answer in it (owner rule 2026-11-30).
+        assert!(line.contains("Reply language: English"), "{line}");
+        assert!(line.contains("never in Italian"), "{line}");
+        assert!(!line.contains("message is in English"), "{line}");
+        // His Danish is named as it is.
+        let da = reply_language_line(&recent, "s", "hvad har jeg i kalenderen i morgen");
+        assert!(da.contains("Reply language: Danish"), "{da}");
+        assert!(!da.contains("Italian"), "{da}");
     }
 
     #[tokio::test]
