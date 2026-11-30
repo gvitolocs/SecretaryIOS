@@ -670,7 +670,9 @@ mod tests {
         assert_eq!(ReplyLang::from_code(""), ReplyLang::En);
         // No code produces an Italian reply, and the codes are only en/da.
         for tag in ["it", "IT", "it-IT", "en", "da", "de", "", " "] {
-            assert!(!ReplyLang::from_code(tag).language_line().contains("Italian"));
+            assert!(!ReplyLang::from_code(tag)
+                .language_line()
+                .contains("Italian"));
         }
         for l in ReplyLang::ALL {
             assert!(matches!(l.code(), "en" | "da"), "{}", l.code());
@@ -682,7 +684,10 @@ mod tests {
     fn one_chooser_answers_english_or_danish_from_the_message() {
         let none: [&str; 0] = [];
         // An Italian message gets an English reply.
-        assert_eq!(ReplyLang::pick("Di cosa stai parlando?", &none, ReplyLang::En), ReplyLang::En);
+        assert_eq!(
+            ReplyLang::pick("Di cosa stai parlando?", &none, ReplyLang::En),
+            ReplyLang::En
+        );
         assert_eq!(
             ReplyLang::pick("Cancella la riunione di domani", &none, ReplyLang::En),
             ReplyLang::En
@@ -735,7 +740,11 @@ mod tests {
         assert_eq!(detect(content), Some(Lang::It), "content stays Italian");
         // The reply language for an Italian message (e.g. "buy …") is English.
         assert_eq!(
-            ReplyLang::pick("compra latte integrale, uova, 2 limoni", &none, ReplyLang::En),
+            ReplyLang::pick(
+                "compra latte integrale, uova, 2 limoni",
+                &none,
+                ReplyLang::En
+            ),
             ReplyLang::En
         );
         // The bridge keeps content Italian recognised while answering in English.
@@ -758,23 +767,54 @@ mod tests {
             .parent()
             .and_then(|p| p.parent())
             .expect("repo root");
-        let migrated = [
-            "crates/lucina-intent/src/computer_route.rs",
-            "crates/lucina-proactive/src/lang.rs",
+        // Reply templates we migrated off Italian, each with the Italian output
+        // arm (`"it" =>`) and the Italian reply literals it no longer produces.
+        // Italian *input* samples and the shared stopword/cue lists (content
+        // detection, not reply language) are deliberately not matched.
+        let migrated: &[(&str, &[&str])] = &[
+            (
+                "crates/lucina-intent/src/computer_route.rs",
+                &[
+                    "\"it\" =>",
+                    "(\"it\",",
+                    "Ok, apro ",
+                    "Ok, cerco questi numeri",
+                    "un'occhiata — solo lettura",
+                ],
+            ),
+            ("crates/lucina-proactive/src/lang.rs", &["\"it\" =>"]),
+            (
+                "crates/lucina-server/src/chat/callers_turn.rs",
+                &[
+                    "\"it\" =>",
+                    "(\"it\",",
+                    "Cerca online",
+                    "Usa il tuo browser",
+                    "Ecco cosa ne pensa Jev",
+                    "consentito: non lo rifiuter",
+                ],
+            ),
+            (
+                "crates/lucina-server/src/telegram/mod.rs",
+                &[
+                    "Sono {persona}",
+                    "troppo lungo",
+                    "trascriverlo adesso",
+                    "analizzarla adesso",
+                    "gestire il documento",
+                ],
+            ),
+            ("crates/lucina-server/src/chat.rs", &["Apri nel Drive"]),
+            ("crates/lucina-memo/src/notify.rs", &["Memo pronto"]),
+            (
+                "crates/lucina-memo/src/meetings/publish.rs",
+                &["Riunione pronta"],
+            ),
         ];
-        // Markers of a reply output arm keyed on Italian, and the Italian reply
-        // sentences that used to be produced.
-        let banned = [
-            "\"it\" =>",
-            "(\"it\",",
-            "Ok, apro ",
-            "Ok, cerco questi numeri",
-            "un'occhiata — solo lettura",
-        ];
-        for rel in migrated {
+        for (rel, needles) in migrated {
             let text = std::fs::read_to_string(repo.join(rel))
                 .unwrap_or_else(|e| panic!("reading {rel}: {e}"));
-            for needle in banned {
+            for needle in *needles {
                 assert!(
                     !text.contains(needle),
                     "{rel} still carries an Italian reply arm/literal {needle:?}"
