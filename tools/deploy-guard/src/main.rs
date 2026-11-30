@@ -46,6 +46,8 @@ const ALIASES_RETIRED: &str = "aliases-retired";
 /// The retired deploy line a runtime used to deploy from (kept as a read-only alias until every session has moved to main).
 fn legacy_line(runtime: &str) -> &'static str {
     match runtime {
+        // A surya runtime is new (LA-C075): there is no retired line to keep in step.
+        r if r.ends_with(SURYA_SUFFIX) => "",
         "secretary-server" | "secretary-mcp" => "server-live",
         "web" => "web-live",
         "ios" => "ios-app",
@@ -55,9 +57,16 @@ fn legacy_line(runtime: &str) -> &'static str {
     }
 }
 
+/// The host name of the second machine, and the suffix of every runtime that deploys there.
+const SURYA: &str = "surya";
+const SURYA_SUFFIX: &str = "-surya";
+
 /// The deploy tag of a runtime's build, e.g. `deploy/web/20261030T0912Z-f401dc24`.
 pub fn deploy_tag(runtime: &str, stamp: &str, commit: &str) -> String {
-    format!("deploy/{runtime}/{stamp}-{}", &commit[..commit.len().min(8)])
+    format!(
+        "deploy/{runtime}/{stamp}-{}",
+        &commit[..commit.len().min(8)]
+    )
 }
 
 /// A live build of the runtime: the newest deploy tag or the ledger entry.
@@ -120,7 +129,11 @@ pub enum Verdict {
 
 /// At most `max` lines, indented, then `... and K more`.
 fn listing(lines: &[String], max: usize, indent: &str) -> String {
-    let mut out: String = lines.iter().take(max).map(|l| format!("\n{indent}{l}")).collect();
+    let mut out: String = lines
+        .iter()
+        .take(max)
+        .map(|l| format!("\n{indent}{l}"))
+        .collect();
     if lines.len() > max {
         out.push_str(&format!("\n{indent}... and {} more", lines.len() - max));
     }
@@ -245,13 +258,23 @@ fn parse() -> Result<Args, String> {
             },
         }
     }
-    if a.overrides.allow_not_main.as_deref().is_some_and(|r| r.trim().is_empty()) {
+    if a.overrides
+        .allow_not_main
+        .as_deref()
+        .is_some_and(|r| r.trim().is_empty())
+    {
         return Err("--allow-not-main needs a reason: --allow-not-main=<reason>".into());
     }
     a.overrides.rollback = match (rollback_to, reason) {
-        (Some(tag), Some(why)) if !tag.trim().is_empty() && !why.trim().is_empty() => Some((tag, why)),
+        (Some(tag), Some(why)) if !tag.trim().is_empty() && !why.trim().is_empty() => {
+            Some((tag, why))
+        }
         (None, None) => None,
-        _ => return Err("--rollback-to <deploy tag> and --reason <text> go together, both non-empty".into()),
+        _ => {
+            return Err(
+                "--rollback-to <deploy tag> and --reason <text> go together, both non-empty".into(),
+            )
+        }
     };
     Ok(a)
 }
@@ -326,7 +349,12 @@ fn lock_is_held(lock: &Path) -> bool {
     if !lock.is_file() {
         return false;
     }
-    match Command::new("flock").arg("-n").arg(lock).arg("true").status() {
+    match Command::new("flock")
+        .arg("-n")
+        .arg(lock)
+        .arg("true")
+        .status()
+    {
         Ok(st) => !st.success(),
         Err(_) => false,
     }
@@ -360,17 +388,26 @@ fn newest_tag(repo: &Path, runtime: &str) -> Result<Option<String>, String> {
     let prefix = format!("refs/tags/deploy/{runtime}/");
     let name = git_ok(
         repo,
-        &["for-each-ref", "--sort=-refname", "--count=1", "--format=%(refname)", &prefix],
+        &[
+            "for-each-ref",
+            "--sort=-refname",
+            "--count=1",
+            "--format=%(refname)",
+            &prefix,
+        ],
     )?;
     Ok(name.strip_prefix("refs/tags/").map(String::from))
 }
 
 /// `git log --oneline --reverse <range>`.
 fn log_lines(repo: &Path, range: &str) -> Result<Vec<String>, String> {
-    Ok(git_ok(repo, &["log", "--oneline", "--abbrev=8", "--reverse", range])?
-        .lines()
-        .map(String::from)
-        .collect())
+    Ok(git_ok(
+        repo,
+        &["log", "--oneline", "--abbrev=8", "--reverse", range],
+    )?
+    .lines()
+    .map(String::from)
+    .collect())
 }
 
 /// A rollback's deploy commit: the tag's, which must be a `deploy/<runtime>/` tag. `Ok(None)`: refused.
@@ -379,16 +416,35 @@ fn rollback_commit(repo: &Path, runtime: &str, tag: &str) -> Result<Option<Strin
     if !tag.starts_with(&format!("deploy/{runtime}/")) {
         return Ok(None);
     }
-    let out = git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/tags/{tag}^{{commit}}")])?;
+    let out = git(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/tags/{tag}^{{commit}}"),
+        ],
+    )?;
     if !out.status.success() {
         return Ok(None);
     }
-    Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()))
+    Ok(Some(
+        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+    ))
 }
 
-fn facts(a: &Args, runtime: &str, target: &str, rev: &str, lock_held: bool) -> Result<Facts, String> {
+fn facts(
+    a: &Args,
+    runtime: &str,
+    target: &str,
+    rev: &str,
+    lock_held: bool,
+) -> Result<Facts, String> {
     let repo = &a.repo;
-    let commit = git_ok(repo, &["rev-parse", "--verify", &format!("{rev}^{{commit}}")])?;
+    let commit = git_ok(
+        repo,
+        &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
+    )?;
     let head = git_ok(repo, &["rev-parse", "HEAD"])?;
     let mut dirty_paths: Vec<String> = git_ok(
         repo,
@@ -404,7 +460,12 @@ fn facts(a: &Args, runtime: &str, target: &str, rev: &str, lock_held: bool) -> R
     )?
     .lines()
     // `git_ok` trims, so the first line may have lost its leading status space: split at the first space instead.
-    .map(|l| l.trim_start().split_once(' ').map_or(l, |(_, p)| p.trim_start()).to_string())
+    .map(|l| {
+        l.trim_start()
+            .split_once(' ')
+            .map_or(l, |(_, p)| p.trim_start())
+            .to_string()
+    })
     .collect();
     if commit != head {
         dirty_paths.insert(
@@ -417,7 +478,10 @@ fn facts(a: &Args, runtime: &str, target: &str, rev: &str, lock_held: bool) -> R
         );
     }
     let main_ref = target_ref(repo, target);
-    let main = git_ok(repo, &["rev-parse", "--verify", &format!("{main_ref}^{{commit}}")])?;
+    let main = git_ok(
+        repo,
+        &["rev-parse", "--verify", &format!("{main_ref}^{{commit}}")],
+    )?;
     let on_main = is_ancestor(repo, &commit, &main)?;
     let newer = if on_main {
         log_lines(repo, &format!("{commit}..{main}"))?
@@ -426,11 +490,20 @@ fn facts(a: &Args, runtime: &str, target: &str, rev: &str, lock_held: bool) -> R
     };
     let mut live = Vec::new();
     if let Some(tag) = newest_tag(repo, runtime)? {
-        let c = git_ok(repo, &["rev-parse", "--verify", &format!("refs/tags/{tag}^{{commit}}")])?;
+        let c = git_ok(
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("refs/tags/{tag}^{{commit}}"),
+            ],
+        )?;
         live.push((format!("the live build {tag}"), c));
     }
     if let Some(l) = read_ledger(runtime) {
-        if !git(repo, &["cat-file", "-e", &format!("{l}^{{commit}}")]).is_ok_and(|o| o.status.success()) {
+        if !git(repo, &["cat-file", "-e", &format!("{l}^{{commit}}")])
+            .is_ok_and(|o| o.status.success())
+        {
             return Err(format!(
                 "the live build {} of {runtime} is not in {}: fetch first",
                 short(&l),
@@ -451,7 +524,12 @@ fn facts(a: &Args, runtime: &str, target: &str, rev: &str, lock_held: bool) -> R
             } else {
                 log_lines(repo, &format!("{commit}..{c}"))?
             };
-            Ok(Live { name, commit: c, ancestor, missing })
+            Ok(Live {
+                name,
+                commit: c,
+                ancestor,
+                missing,
+            })
         })
         .collect::<Result<Vec<_>, String>>()?;
     Ok(Facts {
@@ -518,6 +596,10 @@ fn run() -> Result<ExitCode, String> {
         Some(t) => t.clone(),
         None => TRUNK.to_string(),
     };
+    if let Some(why) = surya_refusal(&a.repo, &runtime) {
+        eprintln!("deploy-guard: REFUSED {runtime}: {why}");
+        return Ok(ExitCode::from(1));
+    }
     // The lock first: every check below must run inside it.
     let lock_held = a.no_lock_check || lock_is_held(&a.lock);
     if a.cmd == "check" && !lock_held {
@@ -540,7 +622,10 @@ fn run() -> Result<ExitCode, String> {
                 return Ok(ExitCode::from(1));
             };
             if let Some(rev) = &a.commit {
-                let given = git_ok(&a.repo, &["rev-parse", "--verify", &format!("{rev}^{{commit}}")])?;
+                let given = git_ok(
+                    &a.repo,
+                    &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
+                )?;
                 if given != c {
                     return Err(format!(
                         "--commit {rev} is {} but --rollback-to {tag} is {}: give one of them",
@@ -557,13 +642,21 @@ fn run() -> Result<ExitCode, String> {
         warn_alias(&a.repo, legacy_line(&runtime));
     }
     // An override is logged only when it is what let the deploy through.
-    let overridden = o.note().filter(|_| matches!(decide(&f, &Overrides::default(), &target), Verdict::Refused(_)));
+    let overridden = o.note().filter(|_| {
+        matches!(
+            decide(&f, &Overrides::default(), &target),
+            Verdict::Refused(_)
+        )
+    });
     if a.cmd == "check" {
         return Ok(match decide(&f, o, &target) {
             Verdict::Allowed => {
                 let live = f.live.first().map(|l| short(&l.commit)).unwrap_or("-");
                 if let Some((tag, why)) = &o.rollback {
-                    println!("deploy-guard: OK {runtime} {} ROLLBACK to {tag} (reason: {why})", short(&f.commit));
+                    println!(
+                        "deploy-guard: OK {runtime} {} ROLLBACK to {tag} (reason: {why})",
+                        short(&f.commit)
+                    );
                 } else if let (Some(why), true) = (&o.allow_not_main, overridden.is_some()) {
                     println!(
                         "deploy-guard: OK {runtime} {} OVERRIDE allow-not-main (reason: {why}; live {live} is an ancestor, clean, lock held)",
@@ -622,7 +715,12 @@ fn run() -> Result<ExitCode, String> {
         }
         _ => {}
     }
-    let overridden = o.note().filter(|_| matches!(decide(&g, &Overrides::default(), &target), Verdict::Refused(_)));
+    let overridden = o.note().filter(|_| {
+        matches!(
+            decide(&g, &Overrides::default(), &target),
+            Verdict::Refused(_)
+        )
+    });
     let dir = ledger_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let who = who();
@@ -641,8 +739,7 @@ fn run() -> Result<ExitCode, String> {
     let d = Deploy {
         runtime: runtime.clone(),
         commit: f.commit.clone(),
-        subject: git_ok(&a.repo, &["log", "-1", "--format=%s", &f.commit])
-            .unwrap_or_default(),
+        subject: git_ok(&a.repo, &["log", "-1", "--format=%s", &f.commit]).unwrap_or_default(),
         repo: a
             .repo
             .canonicalize()
@@ -657,20 +754,34 @@ fn run() -> Result<ExitCode, String> {
         override_note: overridden.clone(),
     };
     append_history(&dir, &d);
-    report_to_ops(&ops_record_json(&d, std::env::var("DEPLOY_GUARD_OPS_PROJECT").ok().as_deref()));
+    report_to_ops(&ops_record_json(
+        &d,
+        std::env::var("DEPLOY_GUARD_OPS_PROJECT").ok().as_deref(),
+    ));
     if overridden.is_some() {
         report_override(&a, &runtime, &f.commit, "record");
     }
     println!("deploy-guard: recorded {runtime} = {}", short(&f.commit));
     // Every deploy is tagged (rollbacks too), so the newest tag is always what is live.
     let on_main = target == TRUNK && f.on_main;
-    tag_and_alias(&a.repo, &runtime, &f.commit, &a.note.clone().unwrap_or_default(), on_main);
+    tag_and_alias(
+        &a.repo,
+        &runtime,
+        &f.commit,
+        &a.note.clone().unwrap_or_default(),
+        on_main,
+    );
     Ok(ExitCode::SUCCESS)
 }
 
 /// The ops record of a deploy an override let through.
 fn report_override(a: &Args, runtime: &str, commit: &str, step: &str) {
-    let repo = a.repo.canonicalize().unwrap_or(a.repo.clone()).display().to_string();
+    let repo = a
+        .repo
+        .canonicalize()
+        .unwrap_or(a.repo.clone())
+        .display()
+        .to_string();
     report_to_ops(&override_record_json(
         runtime,
         commit,
@@ -701,7 +812,10 @@ fn tag_and_alias(repo: &Path, runtime: &str, commit: &str, note: &str, on_main: 
     match git(repo, &["tag", "-a", &tag, commit, "-m", &msg]) {
         Ok(o) if o.status.success() => println!("deploy-guard: tagged {tag}"),
         Ok(o) => {
-            eprintln!("deploy-guard: warning: tag {tag}: {}", String::from_utf8_lossy(&o.stderr).trim());
+            eprintln!(
+                "deploy-guard: warning: tag {tag}: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
             return;
         }
         Err(e) => {
@@ -715,15 +829,31 @@ fn tag_and_alias(repo: &Path, runtime: &str, commit: &str, note: &str, on_main: 
     let tag_ref = format!("refs/tags/{tag}");
     match git(repo, &["push", "-q", "origin", &tag_ref]) {
         Ok(o) if o.status.success() => println!("deploy-guard: pushed {tag}"),
-        Ok(o) => eprintln!("deploy-guard: warning: push {tag}: {}", String::from_utf8_lossy(&o.stderr).trim()),
+        Ok(o) => eprintln!(
+            "deploy-guard: warning: push {tag}: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
         Err(e) => eprintln!("deploy-guard: warning: push {tag}: {e}"),
     }
     if !on_main || ledger_dir().join(ALIASES_RETIRED).exists() {
         return;
     }
     let line = legacy_line(runtime);
+    if line.is_empty() {
+        return;
+    }
     // Only lines that exist on origin get an alias (main-next was local-only).
-    if git(repo, &["rev-parse", "-q", "--verify", &format!("refs/remotes/origin/{line}")]).map_or(true, |o| !o.status.success()) {
+    if git(
+        repo,
+        &[
+            "rev-parse",
+            "-q",
+            "--verify",
+            &format!("refs/remotes/origin/{line}"),
+        ],
+    )
+    .map_or(true, |o| !o.status.success())
+    {
         return;
     }
     let spec = format!("{commit}:refs/heads/{line}");
@@ -739,6 +869,9 @@ fn tag_and_alias(repo: &Path, runtime: &str, commit: &str, note: &str, on_main: 
 
 /// `check`: a retired line that gained commits main lacks means someone still deploys the old way.
 fn warn_alias(repo: &Path, line: &str) {
+    if line.is_empty() {
+        return;
+    }
     let alias = format!("refs/remotes/origin/{line}");
     let main = format!("refs/remotes/origin/{TRUNK}");
     if !git(repo, &["rev-parse", "--verify", "--quiet", &alias]).is_ok_and(|o| o.status.success()) {
@@ -763,25 +896,87 @@ pub struct Target {
     pub paths: Vec<String>,
 }
 
-/// `runtime<TAB>host<TAB>path path ...`; blank lines and `#` comments are skipped.
-pub fn parse_targets(text: &str) -> Result<Vec<Target>, String> {
+/// A targets row with its `state` column. Only a surya row must carry one (`enabled` or `disabled`);
+/// every other row reads as enabled, exactly as before the column existed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub target: Target,
+    pub disabled: bool,
+}
+
+/// `runtime<TAB>host<TAB>path path ...[<TAB>enabled|disabled]`; blank lines and `#` comments are skipped.
+/// A surya row (host `surya`, runtime `<name>-surya`) must say its state: nothing deploys there by omission.
+pub fn parse_rows(text: &str) -> Result<Vec<Row>, String> {
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
         let line = line.trim_end();
         if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
         }
+        let at = |m: &str| format!("deploy/targets.tsv:{}: {m}", i + 1);
         let cols: Vec<&str> = line.split('\t').filter(|c| !c.is_empty()).collect();
-        let [runtime, host, paths] = cols[..] else {
-            return Err(format!("deploy/targets.tsv:{}: want runtime<TAB>host<TAB>paths", i + 1));
+        let (runtime, host, paths, state) = match cols[..] {
+            [r, h, p] => (r, h, p, None),
+            [r, h, p, s] => (r, h, p, Some(s.trim())),
+            _ => return Err(at("want runtime<TAB>host<TAB>paths[<TAB>enabled|disabled]")),
         };
-        out.push(Target {
-            runtime: runtime.trim().into(),
-            host: host.trim().into(),
-            paths: paths.split_whitespace().map(String::from).collect(),
+        let (runtime, host) = (runtime.trim(), host.trim());
+        let disabled = match state {
+            Some("enabled") => false,
+            Some("disabled") => true,
+            Some(other) => {
+                return Err(at(&format!("state is `{other}`, want enabled or disabled")))
+            }
+            None if host == SURYA => return Err(at("a surya row must say enabled or disabled")),
+            None => false,
+        };
+        if (host == SURYA) != runtime.ends_with(SURYA_SUFFIX) {
+            return Err(at(&format!(
+                "host {SURYA} and a runtime named <name>{SURYA_SUFFIX} go together"
+            )));
+        }
+        out.push(Row {
+            target: Target {
+                runtime: runtime.into(),
+                host: host.into(),
+                paths: paths.split_whitespace().map(String::from).collect(),
+            },
+            disabled,
         });
     }
     Ok(out)
+}
+
+/// `runtime<TAB>host<TAB>path path ...`; blank lines and `#` comments are skipped.
+pub fn parse_targets(text: &str) -> Result<Vec<Target>, String> {
+    Ok(parse_rows(text)?.into_iter().map(|r| r.target).collect())
+}
+
+/// Why a surya runtime may not be checked or recorded, or None. Any other runtime is not judged
+/// here, so every existing check stays as it was. A surya runtime needs an enabled row.
+fn surya_refusal(repo: &Path, runtime: &str) -> Option<String> {
+    if !runtime.ends_with(SURYA_SUFFIX) {
+        return None;
+    }
+    let file = repo.join("deploy/targets.tsv");
+    let rows = match std::fs::read_to_string(&file)
+        .map_err(|e| e.to_string())
+        .and_then(|t| parse_rows(&t))
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return Some(format!(
+                "{runtime} is a surya runtime and deploy/targets.tsv does not read ({e})"
+            ))
+        }
+    };
+    match rows.iter().find(|r| r.target.runtime == runtime) {
+        None => Some(format!("{runtime} has no enabled row in deploy/targets.tsv")),
+        Some(r) if r.disabled => Some(format!(
+            "{runtime} is disabled in deploy/targets.tsv: surya deploys nothing until its row is switched to enabled"
+        )),
+        Some(_) => None,
+    }
 }
 
 /// For each runtime: its live commit and how many commits on main touched its paths since.
@@ -789,7 +984,11 @@ fn plan(a: &Args) -> Result<ExitCode, String> {
     let file = a.repo.join("deploy/targets.tsv");
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     let main = target_ref(&a.repo, TRUNK);
-    for t in parse_targets(&text)? {
+    for Row {
+        target: t,
+        disabled,
+    } in parse_rows(&text)?
+    {
         if a.runtime.as_ref().is_some_and(|r| *r != t.runtime) {
             continue;
         }
@@ -808,7 +1007,12 @@ fn plan(a: &Args) -> Result<ExitCode, String> {
                 }
             }
         };
-        println!("{:<22} {:<7} {state}", t.runtime, t.host);
+        let off = if disabled {
+            " [DISABLED: nothing deploys here]"
+        } else {
+            ""
+        };
+        println!("{:<22} {:<7} {state}{off}", t.runtime, t.host);
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -853,12 +1057,19 @@ pub fn ops_place(runtime: &str, project_override: Option<&str>) -> (String, &'st
     let project = match project_override.map(str::trim).filter(|p| !p.is_empty()) {
         Some(p) => p.to_owned(),
         None if runtime == "lucina-agentd" => "lucina-agents".to_owned(),
-        None if matches!(runtime, "secretary-server" | "secretary-mcp" | "web" | "ios") => "secretary".to_owned(),
+        None if matches!(
+            runtime,
+            "secretary-server" | "secretary-mcp" | "web" | "ios"
+        ) =>
+        {
+            "secretary".to_owned()
+        }
         None => "lucina".to_owned(),
     };
     let host = match runtime {
         "secretary-server" | "secretary-mcp" | "web" => "p1",
         "ios" => "iphone",
+        r if r.ends_with(SURYA_SUFFIX) => SURYA,
         _ => "nezopt",
     };
     (project, host)
@@ -1071,7 +1282,10 @@ mod tests {
             ("lucina-agents".into(), "nezopt")
         );
         assert_eq!(ops_place("lucina-rs", None), ("lucina".into(), "nezopt"));
-        assert_eq!(ops_place("secretary-server", None), ("secretary".into(), "p1"));
+        assert_eq!(
+            ops_place("secretary-server", None),
+            ("secretary".into(), "p1")
+        );
         assert_eq!(ops_place("web", None), ("secretary".into(), "p1"));
         assert_eq!(
             ops_place("lucina-rs", Some("pokoin")),
@@ -1108,17 +1322,29 @@ mod tests {
             },
             commit: "c".repeat(40),
             main_ref: "origin/main".into(),
-            main: if main_tip { "c".repeat(40) } else { "b".repeat(40) },
+            main: if main_tip {
+                "c".repeat(40)
+            } else {
+                "b".repeat(40)
+            },
             main_tip,
             on_main: main_tip,
-            newer: if main_tip { vec![] } else { vec!["bbbbbbbb other chat".into()] },
+            newer: if main_tip {
+                vec![]
+            } else {
+                vec!["bbbbbbbb other chat".into()]
+            },
             live: live
                 .iter()
                 .map(|&ancestor| Live {
                     name: "the live build deploy/web/20261101T0027Z-aaaaaaaa".into(),
                     commit: "a".repeat(40),
                     ancestor,
-                    missing: if ancestor { vec![] } else { vec!["aaaaaaaa live fix".into()] },
+                    missing: if ancestor {
+                        vec![]
+                    } else {
+                        vec!["aaaaaaaa live fix".into()]
+                    },
                 })
                 .collect(),
             lock_held: lock,
@@ -1139,7 +1365,12 @@ mod tests {
                             for rollback in [false, true] {
                                 let o = Overrides {
                                     allow_not_main: allow.then(|| "hotfix".into()),
-                                    rollback: rollback.then(|| ("deploy/web/20200101T0000Z-aaaaaaaa".into(), "broke".into())),
+                                    rollback: rollback.then(|| {
+                                        (
+                                            "deploy/web/20200101T0000Z-aaaaaaaa".into(),
+                                            "broke".into(),
+                                        )
+                                    }),
                                 };
                                 let v = decide(&facts(dirty, main_tip, live, lock), &o, "main");
                                 let rule = !dirty
@@ -1147,8 +1378,12 @@ mod tests {
                                     && (main_tip || allow || rollback)
                                     && (rollback || live.iter().all(|&a| a));
                                 match v {
-                                    Verdict::Allowed => assert!(rule && (!live.is_empty() || rollback)),
-                                    Verdict::NoLedger => assert!(rule && live.is_empty() && !rollback),
+                                    Verdict::Allowed => {
+                                        assert!(rule && (!live.is_empty() || rollback))
+                                    }
+                                    Verdict::NoLedger => {
+                                        assert!(rule && live.is_empty() && !rollback)
+                                    }
                                     Verdict::Refused(why) => {
                                         assert!(!rule);
                                         assert!(!why.is_empty());
@@ -1170,14 +1405,37 @@ mod tests {
         let Verdict::Refused(why) = decide(&behind, &none, "main") else {
             panic!("must refuse")
         };
-        assert!(why[0].contains("is not main's tip bbbbbbbbbb: main has 1 newer commit(s)"), "{}", why[0]);
-        assert!(why[0].ends_with("\n      bbbbbbbb other chat"), "{}", why[0]);
-        let Verdict::Refused(why) = decide(&facts(false, true, &[false], true), &none, "main") else {
+        assert!(
+            why[0].contains("is not main's tip bbbbbbbbbb: main has 1 newer commit(s)"),
+            "{}",
+            why[0]
+        );
+        assert!(
+            why[0].ends_with("\n      bbbbbbbb other chat"),
+            "{}",
+            why[0]
+        );
+        let Verdict::Refused(why) = decide(&facts(false, true, &[false], true), &none, "main")
+        else {
             panic!("must refuse")
         };
-        assert!(why[0].contains("deploy/web/20261101T0027Z-aaaaaaaa (aaaaaaaaaa) is not an ancestor"), "{}", why[0]);
-        assert!(why[0].contains("would drop 1 live commit(s):\n      aaaaaaaa live fix\n    Merge origin/main"), "{}", why[0]);
-        assert!(why[0].contains("--rollback-to <deploy tag> --reason <text>"), "{}", why[0]);
+        assert!(
+            why[0].contains("deploy/web/20261101T0027Z-aaaaaaaa (aaaaaaaaaa) is not an ancestor"),
+            "{}",
+            why[0]
+        );
+        assert!(
+            why[0].contains(
+                "would drop 1 live commit(s):\n      aaaaaaaa live fix\n    Merge origin/main"
+            ),
+            "{}",
+            why[0]
+        );
+        assert!(
+            why[0].contains("--rollback-to <deploy tag> --reason <text>"),
+            "{}",
+            why[0]
+        );
         let lines: Vec<String> = (0..25).map(|i| format!("c{i}")).collect();
         assert!(listing(&lines, 20, "  ").ends_with("\n  c19\n  ... and 5 more"));
     }
@@ -1189,17 +1447,31 @@ mod tests {
             rollback: None,
         };
         let j = override_record_json("web", &"c".repeat(40), &o, "check", "repo\nby t", None);
-        assert!(j.contains("\"title\":\"web override allowed cccccccccc: allow-not-main: hotfix\""), "{j}");
-        assert!(j.contains(&format!("\"dedup_key\":\"deploy-override:web:{}:check\"", "c".repeat(40))), "{j}");
+        assert!(
+            j.contains("\"title\":\"web override allowed cccccccccc: allow-not-main: hotfix\""),
+            "{j}"
+        );
+        assert!(
+            j.contains(&format!(
+                "\"dedup_key\":\"deploy-override:web:{}:check\"",
+                "c".repeat(40)
+            )),
+            "{j}"
+        );
         let o = Overrides {
             allow_not_main: None,
-            rollback: Some(("deploy/web/20200101T0000Z-aaaaaaaa".into(), "B broke login".into())),
+            rollback: Some((
+                "deploy/web/20200101T0000Z-aaaaaaaa".into(),
+                "B broke login".into(),
+            )),
         };
         let j = override_record_json("web", &"a".repeat(40), &o, "record", "", None);
         assert!(j.contains("\"title\":\"web rollback allowed to deploy/web/20200101T0000Z-aaaaaaaa: B broke login\""), "{j}");
         let mut d = deploy("web");
         d.override_note = o.note();
-        assert!(ops_record_json(&d, None).contains("live\\noverride: rollback-to deploy/web/20200101T0000Z-aaaaaaaa: B broke login\\nby "));
+        assert!(ops_record_json(&d, None).contains(
+            "live\\noverride: rollback-to deploy/web/20200101T0000Z-aaaaaaaa: B broke login\\nby "
+        ));
         assert!(history_line(&d).ends_with("\"note\":\"phase 5\\tlive\",\"override\":\"rollback-to deploy/web/20200101T0000Z-aaaaaaaa: B broke login\"}"));
     }
 
@@ -1219,7 +1491,8 @@ mod tests {
 
     #[test]
     fn targets_file_parses_and_rejects_bad_lines() {
-        let t = parse_targets("# runtime\thost\tpaths\n\nweb\tp1\tweb packages/lucina-stage\n").unwrap();
+        let t = parse_targets("# runtime\thost\tpaths\n\nweb\tp1\tweb packages/lucina-stage\n")
+            .unwrap();
         assert_eq!(
             t,
             vec![Target {
@@ -1232,9 +1505,44 @@ mod tests {
     }
 
     #[test]
+    fn surya_rows_carry_a_state_and_nothing_else_changes() {
+        let t = "lucina-diagnostics\tnezopt\tcrates/x\nlucina-diagnostics-surya\tsurya\tcrates/x\tdisabled\nweb\tp1\tweb\tenabled\n";
+        let rows = parse_rows(t).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.disabled).collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        assert_eq!(parse_targets(t).unwrap()[1].host, "surya");
+        // A surya row must say its state, and the state is one of two words.
+        assert!(parse_rows("a-surya\tsurya\tx\n").is_err());
+        assert!(parse_rows("a-surya\tsurya\tx\toff\n").is_err());
+        // The host and the name go together, so a surya binary cannot be ledgered as a nezopt one.
+        assert!(parse_rows("a\tsurya\tx\tdisabled\n").is_err());
+        assert!(parse_rows("a-surya\tnezopt\tx\tdisabled\n").is_err());
+    }
+
+    #[test]
+    fn a_surya_runtime_has_no_retired_line_and_its_own_host() {
+        assert_eq!(legacy_line("lucina-diagnostics-surya"), "");
+        assert_eq!(legacy_line("lucina-diagnostics"), "lucina-rs");
+        assert_eq!(
+            ops_place("secretary-maps-surya", None),
+            ("lucina".into(), "surya")
+        );
+        assert_eq!(
+            ops_place("secretary-maps", None),
+            ("lucina".into(), "nezopt")
+        );
+    }
+
+    #[test]
     fn todays_bug_is_refused() {
         // 25 Oct: the live server had calls (not an ancestor of the clean main build).
-        let v = decide(&facts(false, true, &[false], true), &Overrides::default(), "main");
+        let v = decide(
+            &facts(false, true, &[false], true),
+            &Overrides::default(),
+            "main",
+        );
         let Verdict::Refused(why) = v else {
             panic!("must refuse")
         };
