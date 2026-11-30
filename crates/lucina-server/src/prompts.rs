@@ -217,9 +217,9 @@ impl Prompts {
         )
     }
 
-    /// The reply-language line for a language (`lucina_intent::lang`).
-    pub fn language_line(lang: lucina_intent::lang::Lang) -> String {
-        lucina_intent::lang::language_line(lang)
+    /// The reply-language line for a reply language (`lucina_intent::lang::ReplyLang`).
+    pub fn language_line(lang: lucina_intent::lang::ReplyLang) -> String {
+        lang.language_line()
     }
 
     /// The language rule of a reply or plan prompt: the turn's resolved line (`planner::TURN_LANG`, set by
@@ -820,7 +820,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_turn_language_line_beats_the_text_of_the_prompt() {
-        let line = Prompts::language_line(lucina_intent::lang::Lang::Da);
+        let line = Prompts::language_line(lucina_intent::lang::ReplyLang::Da);
         let rule = crate::planner::TURN_LANG
             .scope(line.clone(), async {
                 Prompts::language_rule("the weather")

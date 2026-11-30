@@ -14,6 +14,7 @@
 
 use std::sync::OnceLock;
 
+use lucina_intent::lang::ReplyLang;
 use lucina_jev::Question;
 use lucina_phone_core::caller::{self, LineType};
 use lucina_tools::tools::callers::{ScreenRequest, ScreenResponse};
@@ -104,7 +105,7 @@ pub async fn routes(text: &str) -> bool {
 }
 
 /// The text of the "Look up online" button: a read-only browser task for her computer.
-pub fn browser_request(numbers: &[String], lang: &str) -> String {
+pub fn browser_request(numbers: &[String], lang: ReplyLang) -> String {
     let list = numbers
         .iter()
         .take(MAX_WEB)
@@ -112,17 +113,15 @@ pub fn browser_request(numbers: &[String], lang: &str) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     match lang {
-        "it" => format!("Usa il tuo browser per cercare sul web chi ha chiamato da {list} (cita il testo di ogni pagina con il suo URL; solo lettura)."),
-        "da" => format!("Brug din browser og find på nettet hvem der har ringet fra {list} (citér teksten fra hver side med dens URL; kun læsning)."),
-        _ => format!("Use your browser to search the web for who called from {list} (quote each page's text with its URL; read only)."),
+        ReplyLang::Da => format!("Brug din browser og find på nettet hvem der har ringet fra {list} (citér teksten fra hver side med dens URL; kun læsning)."),
+        ReplyLang::En => format!("Use your browser to search the web for who called from {list} (quote each page's text with its URL; read only)."),
     }
 }
 
-fn web_button(numbers: &[String], lang: &str) -> Value {
+fn web_button(numbers: &[String], lang: ReplyLang) -> Value {
     let label = match lang {
-        "it" => "Cerca online",
-        "da" => "Slå op online",
-        _ => "Look up online",
+        ReplyLang::Da => "Slå op online",
+        ReplyLang::En => "Look up online",
     };
     json!({"id": "callers-web", "label": label, "emoji": "🔎", "kind": "reply",
         "payload": {"text": browser_request(numbers, lang)}})
@@ -130,19 +129,17 @@ fn web_button(numbers: &[String], lang: &str) -> Value {
 
 /// The reply: one line per number when there are few, then the table.
 pub fn render(r: &ScreenResponse) -> String {
-    let lang = r.lang;
+    let lang = ReplyLang::from_code(r.lang);
     let valid: Vec<_> = r
         .results
         .iter()
         .filter(|v| v.line != LineType::Invalid)
         .collect();
     let intro = match (lang, valid.len()) {
-        ("it", 1) => "Ecco cosa ne pensa Jev:",
-        ("it", _) => "Ecco cosa ne pensa Jev di questi numeri:",
-        ("da", 1) => "Her er Jevs vurdering:",
-        ("da", _) => "Her er Jevs vurdering af numrene:",
-        (_, 1) => "Here's what Jev makes of it:",
-        _ => "Here's what Jev makes of these numbers:",
+        (ReplyLang::Da, 1) => "Her er Jevs vurdering:",
+        (ReplyLang::Da, _) => "Her er Jevs vurdering af numrene:",
+        (ReplyLang::En, 1) => "Here's what Jev makes of it:",
+        (ReplyLang::En, _) => "Here's what Jev makes of these numbers:",
     };
     let mut out = String::from(intro);
     out.push_str("\n\n");
@@ -171,9 +168,9 @@ pub(super) async fn try_turn(t: &Turn<'_>, _memory: &str) -> Option<Finish> {
         // "consenti" is understood by `allow_request` and answered in English (owner rule 2026-11-02).
         let verb = text.trim_start().to_lowercase();
         let lang = if verb.starts_with("tillad") || verb.starts_with("fjern") {
-            "da"
+            ReplyLang::Da
         } else {
-            "en"
+            ReplyLang::En
         };
         let store = st.tool_env.callers.as_ref()?;
         if t.consult {
@@ -181,9 +178,8 @@ pub(super) async fn try_turn(t: &Turn<'_>, _memory: &str) -> Option<Finish> {
         }
         store.allow(&n.e164, &chrono::Utc::now().to_rfc3339());
         let reply = match lang {
-            "it" => format!("Ok, {} è consentito: non lo rifiuterò più. Il telefono lo saprà al prossimo aggiornamento.", n.display()),
-            "da" => format!("Ok, {} er tilladt: jeg afviser det ikke igen. Telefonen får det ved næste opdatering.", n.display()),
-            _ => format!("Ok, {} is allowed: I won't reject it again. Your phones pick it up on their next sync.", n.display()),
+            ReplyLang::Da => format!("Ok, {} er tilladt: jeg afviser det ikke igen. Telefonen får det ved næste opdatering.", n.display()),
+            ReplyLang::En => format!("Ok, {} is allowed: I won't reject it again. Your phones pick it up on their next sync.", n.display()),
         };
         return Some(
             Finish::reply(reply, ACTION).with(format!("[caller allow: {}]", n.e164), None),
@@ -193,10 +189,13 @@ pub(super) async fn try_turn(t: &Turn<'_>, _memory: &str) -> Option<Finish> {
         return None;
     }
     let numbers = caller::find_numbers(text);
-    let lang = caller::lang(crate::rich::guess_language(text, ""));
+    let lang = crate::planner::resolve_reply_language(
+        text,
+        &crate::planner::recent_owner_texts(t.recent(), &t.session),
+    );
     let req = ScreenRequest {
         numbers: numbers.iter().map(|n| n.e164.clone()).collect(),
-        lang: Some(lang.to_owned()),
+        lang: Some(lang.code().to_owned()),
         ..ScreenRequest::default()
     };
     let r = match crate::callers::screen(st, &req).await {
@@ -271,7 +270,7 @@ mod tests {
         assert!(!routes("who called me yesterday?").await);
         assert!(!routes("my new number is 20682758, write it down").await);
         // Her browser button goes to the computer, not here.
-        assert!(!routes(&browser_request(&["+45 70 40 52 05".into()], "en")).await);
+        assert!(!routes(&browser_request(&["+45 70 40 52 05".into()], ReplyLang::En)).await);
     }
 
     #[test]
@@ -295,7 +294,8 @@ mod tests {
 
     #[test]
     fn the_web_button_goes_to_her_computer() {
-        for lang in ["en", "it", "da"] {
+        for code in ["en", "it", "da"] {
+            let lang = ReplyLang::from_code(code);
             let text = browser_request(&["+45 70 40 52 05".into(), "+357 94 095733".into()], lang);
             assert!(
                 lucina_intent::computer_route::wants_computer(&text),
@@ -303,7 +303,7 @@ mod tests {
             );
         }
         assert_eq!(
-            web_button(&["+45 70 40 52 05".into()], "da")["label"],
+            web_button(&["+45 70 40 52 05".into()], ReplyLang::Da)["label"],
             "Slå op online"
         );
     }

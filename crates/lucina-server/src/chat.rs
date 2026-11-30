@@ -3450,9 +3450,8 @@ fn remember_job(
 /// "Open in Drive" (in the reply's language: it/en/da) for Drive documents.
 fn drive_label(lang: &str) -> &'static str {
     match lang {
-        "en" => "Open in Drive",
         "da" => "Åbn i Drive",
-        _ => "Apri nel Drive",
+        _ => "Open in Drive",
     }
 }
 
@@ -4179,7 +4178,7 @@ mod tests {
         );
         assert_eq!(one["payload"]["path"], "/drive/file/itm_df5");
         let folder = gallery_action("/drive/folder/Lezioni/Digital%20Forensics", 4, "it");
-        assert_eq!(folder["label"], "Apri nel Drive");
+        assert_eq!(folder["label"], "Open in Drive");
         assert_eq!(gallery_action("/drive", 9, "da")["label"], "Åbn i Drive");
         assert_eq!(gallery_action("/driveway", 2, "en")["id"], "gallery");
         let f = effects_to_finish(
