@@ -11,7 +11,8 @@
 //!   context and the recent turns as background. Live sources (calendar, list) go first.
 //! - **Answer:** a second Jev call ([`answer`]): P(yes), whether the facts settle it (`grounded`) and
 //!   which fact is the reason (`evidence`). From [`ANSWER_MIN`] (0.75) up, or down to 1 - 0.75, the reply
-//!   is "Sì / Ja / Yes" or "No / Nej" with the percentage, a confidence word and one sentence of reason.
+//!   is "Yes" or "No" ("Ja" / "Nej" in Danish) with the percentage, a confidence word and one
+//!   sentence of reason.
 //!   The reason is the evidence fact put into one sentence by Lucina's text model (thinking off) from
 //!   the facts only, else the fact itself; Jev writes no text.
 //! - **Otherwise:** in between she says she is not sure and her normal path answers ([`Outcome::Unsure`]);
@@ -31,6 +32,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
+use lucina_intent::lang::ReplyLang;
 use lucina_jev::{Jev, Question};
 use lucina_llm::{ChatRequest, Message};
 use reqwest::Method;
@@ -765,25 +767,23 @@ pub fn lang_code(line: &str) -> &'static str {
     }
 }
 
-fn language_name(lang: &str) -> &'static str {
+fn language_name(lang: ReplyLang) -> &'static str {
     match lang {
-        "it" => "Italian",
-        "da" => "Danish",
-        _ => "English",
+        ReplyLang::En => "English",
+        ReplyLang::Da => "Danish",
     }
 }
 
-pub fn answer_word(lang: &str, yes: bool) -> &'static str {
+pub fn answer_word(lang: ReplyLang, yes: bool) -> &'static str {
     match (lang, yes) {
-        ("it", true) => "Sì",
-        ("da", true) => "Ja",
+        (ReplyLang::Da, true) => "Ja",
         (_, true) => "Yes",
-        ("da", false) => "Nej",
+        (ReplyLang::Da, false) => "Nej",
         (_, false) => "No",
     }
 }
 
-pub fn confidence_word(lang: &str, certainty: f64) -> &'static str {
+pub fn confidence_word(lang: ReplyLang, certainty: f64) -> &'static str {
     let level = if certainty >= 0.95 {
         0
     } else if certainty >= 0.85 {
@@ -792,20 +792,17 @@ pub fn confidence_word(lang: &str, certainty: f64) -> &'static str {
         2
     };
     match (lang, level) {
-        ("it", 0) => "sicuro",
-        ("it", 1) => "quasi sicuro",
-        ("it", _) => "probabile",
-        ("da", 0) => "sikkert",
-        ("da", 1) => "næsten sikkert",
-        ("da", _) => "sandsynligt",
+        (ReplyLang::Da, 0) => "sikkert",
+        (ReplyLang::Da, 1) => "næsten sikkert",
+        (ReplyLang::Da, _) => "sandsynligt",
         (_, 0) => "certain",
         (_, 1) => "almost certain",
         _ => "likely",
     }
 }
 
-/// "Sì (93%, quasi sicuro). Oggi alle 17:00 hai Palestra."
-pub fn reply_text(lang: &str, yes: bool, certainty: f64, reason: &str) -> String {
+/// "Yes (93%, almost certain). You have Palestra at 17:00 today."
+pub fn reply_text(lang: ReplyLang, yes: bool, certainty: f64, reason: &str) -> String {
     let pct = (certainty * 100.0).round().clamp(0.0, 100.0) as u32;
     let head = format!(
         "{} ({pct}%, {})",
@@ -821,25 +818,23 @@ pub fn reply_text(lang: &str, yes: bool, certainty: f64, reason: &str) -> String
 }
 
 /// Said before the normal answer when Jev is not sure.
-pub fn unsure_line(lang: &str) -> &'static str {
+pub fn unsure_line(lang: ReplyLang) -> &'static str {
     match lang {
-        "it" => "Non ne sono sicura.",
-        "da" => "Det er jeg ikke sikker på.",
-        _ => "I'm not sure.",
+        ReplyLang::Da => "Det er jeg ikke sikker på.",
+        ReplyLang::En => "I'm not sure.",
     }
 }
 
 /// Said before the normal answer to a medical, legal or financial yes/no question.
-pub fn hedge_line(lang: &str, topic: &str) -> String {
-    let (it, da, en) = match topic {
-        "medical" => ("medica", "medicinsk", "medical"),
-        "legal" => ("legale", "juridisk", "legal"),
-        _ => ("finanziaria", "økonomisk", "financial"),
+pub fn hedge_line(lang: ReplyLang, topic: &str) -> String {
+    let (da, en) = match topic {
+        "medical" => ("medicinsk", "medical"),
+        "legal" => ("juridisk", "legal"),
+        _ => ("økonomisk", "financial"),
     };
     match lang {
-        "it" => format!("Su una questione {it} non ti do un sì o un no secco: prendilo come orientamento, non come un parere professionale."),
-        "da" => format!("Til et {da} spørgsmål giver jeg ikke et rent ja eller nej: tag det som en vejledning, ikke som professionel rådgivning."),
-        _ => format!("On a {en} question I won't give a bare yes or no: take this as orientation, not professional advice."),
+        ReplyLang::Da => format!("Til et {da} spørgsmål giver jeg ikke et rent ja eller nej: tag det som en vejledning, ikke som professionel rådgivning."),
+        ReplyLang::En => format!("On a {en} question I won't give a bare yes or no: take this as orientation, not professional advice."),
     }
 }
 
@@ -894,7 +889,7 @@ pub enum Reason {
 /// (general knowledge) the model may say DISAGREE, which makes the answer unsure.
 pub async fn phrase_reason(
     st: &AppState,
-    lang: &str,
+    lang: ReplyLang,
     question: &str,
     yes: bool,
     facts: &[String],
@@ -1051,6 +1046,8 @@ pub async fn run(
     now: DateTime<Utc>,
 ) -> Run {
     let started = Instant::now();
+    // His message may be Italian; every word she answers with is English or Danish.
+    let lang = ReplyLang::from_code(lang);
     if !looks_like_question(question) {
         return Run::pass("not_question_shaped", started);
     }

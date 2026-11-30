@@ -882,6 +882,17 @@ mod tests {
                 &["\"it\" =>", "(\"it\","],
             ),
             ("crates/lucina-server/src/bridges.rs", &["\"it\" =>"]),
+            (
+                "crates/lucina-server/src/jev_yesno.rs",
+                &[
+                    "\"it\" =>",
+                    "(\"it\",",
+                    "Sì",
+                    "quasi sicuro",
+                    "Non ne sono sicura",
+                    "Su una questione",
+                ],
+            ),
         ];
         for (rel, needles) in migrated {
             let text = std::fs::read_to_string(repo.join(rel))

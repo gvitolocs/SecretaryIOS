@@ -251,17 +251,20 @@ fn the_answer_questions_offer_every_fact_and_none() {
 
 #[test]
 fn replies_are_short_in_his_language() {
-    assert_eq!(reply_text("it", true, 0.93, "Oggi alle 17:00 hai Palestra."), "Sì (93%, quasi sicuro). Oggi alle 17:00 hai Palestra.");
-    assert_eq!(reply_text("da", false, 0.97, "Der står ingen forelæsning i kalenderen i morgen."), "Nej (97%, sikkert). Der står ingen forelæsning i kalenderen i morgen.");
-    assert_eq!(reply_text("en", true, 0.8, ""), "Yes (80%, likely).");
-    assert_eq!(answer_word("it", false), "No");
+    // An Italian message is answered in English (owner rule 2026-11-30); Danish in Danish.
+    assert_eq!(reply_text(ReplyLang::from_code("it"), true, 0.93, "You have Palestra at 17:00 today."), "Yes (93%, almost certain). You have Palestra at 17:00 today.");
+    assert_eq!(reply_text(ReplyLang::Da, false, 0.97, "Der står ingen forelæsning i kalenderen i morgen."), "Nej (97%, sikkert). Der står ingen forelæsning i kalenderen i morgen.");
+    assert_eq!(reply_text(ReplyLang::En, true, 0.8, ""), "Yes (80%, likely).");
+    assert_eq!(answer_word(ReplyLang::from_code("it"), false), "No");
+    assert_eq!(answer_word(ReplyLang::Da, true), "Ja");
     assert_eq!(lang_code("Reply language: Danish (the owner's message)."), "da");
     // The turn's line never pins Italian; an old line reads as English.
     assert_eq!(lang_code("Reply language: Italian …"), "en");
     assert_eq!(lang_code(""), "en");
-    assert!(unsure_line("it").starts_with("Non ne sono sicura"));
-    assert!(hedge_line("da", "medical").contains("medicinsk"));
-    assert!(hedge_line("en", "financial").contains("not professional advice"));
+    assert!(unsure_line(ReplyLang::from_code("it")).starts_with("I'm not sure"));
+    assert!(unsure_line(ReplyLang::Da).starts_with("Det er jeg ikke"));
+    assert!(hedge_line(ReplyLang::Da, "medical").contains("medicinsk"));
+    assert!(hedge_line(ReplyLang::En, "financial").contains("not professional advice"));
 }
 
 #[test]
@@ -293,7 +296,7 @@ fn model_reasons_are_one_clean_sentence_or_nothing() {
 #[test]
 fn the_badge_names_the_answer_and_never_a_pass() {
     let mut r = Run {
-        outcome: Outcome::Answer { reply: "Sì (93%, quasi sicuro).".into() },
+        outcome: Outcome::Answer { reply: "Yes (93%, almost certain).".into() },
         gate: None,
         verdict: Some(verdict(0.07, Some(0.9))),
         kind: Some(Kind::Personal),

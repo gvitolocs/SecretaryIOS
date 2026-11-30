@@ -434,7 +434,7 @@ mod tests {
         assert!(sub.ends_with("all day"), "{sub}");
         assert!(sub.starts_with("Wednesday"), "{sub}");
         let all = serde_json::to_string(&m).unwrap();
-        for bad in ["Naviga\"", "hele dagen", "tutto il giorno", " mere"] {
+        for bad in ["Naviga\"", "hele dagen", "tutto", " mere"] {
             assert!(!all.contains(bad), "{bad}");
         }
     }
