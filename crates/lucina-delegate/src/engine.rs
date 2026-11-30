@@ -653,7 +653,6 @@ impl Delegator {
             id,
             req.kind,
             &clean_task,
-            &lang,
             Some(&ws.workdir.to_string_lossy()),
             ws.branch.as_deref(),
         );
@@ -832,7 +831,10 @@ impl Delegator {
         job.finished_at = Some(now_iso());
         self.store(&job);
         self.post(&job);
-        if job.caller.is_none() && !self.sink.quiet(&job.session_id) && job.duration_ms > inline.as_millis() as u64 {
+        if job.caller.is_none()
+            && !self.sink.quiet(&job.session_id)
+            && job.duration_ms > inline.as_millis() as u64
+        {
             let instead = job
                 .fallback
                 .as_ref()
@@ -842,11 +844,7 @@ impl Delegator {
                 JobStatus::Done => format!(
                     "{}{instead} {}: {}",
                     answered.label(),
-                    if lang == "it" {
-                        "ha risposto"
-                    } else {
-                        "answered"
-                    },
+                    "answered",
                     clip(
                         job.summary
                             .as_deref()
@@ -858,11 +856,7 @@ impl Delegator {
                 _ => format!(
                     "{}{instead} {}: {}",
                     answered.label(),
-                    if lang == "it" {
-                        "non è riuscito"
-                    } else {
-                        "failed"
-                    },
+                    "failed",
                     job.error.as_deref().unwrap_or("")
                 ),
             };
@@ -947,8 +941,7 @@ impl Delegator {
 
     async fn summarize(&self, text: &str, agent: AgentId, lang: &str) -> Option<String> {
         let model = self.judge_model.as_ref()?;
-        let language = match lang {
-            "it" => "Italian",
+        let language = match crate::types::answer_lang(lang) {
             "da" => "Danish",
             _ => "English",
         };
@@ -982,45 +975,27 @@ impl Delegator {
     /// The owner's switches: the reply text.
     pub fn switch(&self, s: &SwitchIntent) -> String {
         let now = self.now();
-        // Never Italian (owner rule 2026-11-02): an Italian intent is answered in English.
-        let l = crate::types::answer_lang(s.lang);
-        let pick = |it: String, en: String| if l == "it" { it } else { en };
         match s.switch {
             Switch::Off(Some(a)) => {
                 self.state.set_enabled(Some(a), false, now);
-                pick(
-                    format!(
-                        "Ok, non uso più {} finché non mi dici \"puoi usare {}\".",
-                        a.label(),
-                        a.label()
-                    ),
-                    format!(
-                        "Ok, I will not use {} until you say \"you can use {} again\".",
-                        a.label(),
-                        a.label()
-                    ),
+                format!(
+                    "Ok, I will not use {} until you say \"you can use {} again\".",
+                    a.label(),
+                    a.label()
                 )
             }
             Switch::Off(None) => {
                 self.state.set_enabled(None, false, now);
-                pick(
-                    "Ok, smetto di delegare ad altri agenti. Dimmi \"riprendi a delegare\" quando vuoi.".into(),
-                    "Ok, I stop delegating to other agents. Say \"resume delegating\" when you want.".into(),
-                )
+                "Ok, I stop delegating to other agents. Say \"resume delegating\" when you want."
+                    .into()
             }
             Switch::On(Some(a)) => {
                 self.state.set_enabled(Some(a), true, now);
-                pick(
-                    format!("Ok, posso di nuovo usare {}.", a.label()),
-                    format!("Ok, I can use {} again.", a.label()),
-                )
+                format!("Ok, I can use {} again.", a.label())
             }
             Switch::On(None) => {
                 self.state.set_enabled(None, true, now);
-                pick(
-                    "Ok, riprendo a delegare quando serve.".into(),
-                    "Ok, I delegate again when it helps.".into(),
-                )
+                "Ok, I delegate again when it helps.".into()
             }
             Switch::Status => {
                 let snap = self.state.snapshot(&self.cfg.budget, now);
@@ -1047,49 +1022,27 @@ impl Delegator {
                     .collect::<Vec<_>>()
                     .join(" · ");
                 let stopped = snap["stopped"] == true;
-                pick(
-                    format!(
-                        "Deleghe oggi: {}/{}{}. {agents}",
-                        snap["totalCalls"],
-                        snap["totalCallsCap"],
-                        if stopped {
-                            " (ferme: mi hai detto di non delegare)"
-                        } else {
-                            ""
-                        }
-                    ),
-                    format!(
-                        "Delegations today: {}/{}{}. {agents}",
-                        snap["totalCalls"],
-                        snap["totalCallsCap"],
-                        if stopped {
-                            " (stopped: you told me not to delegate)"
-                        } else {
-                            ""
-                        }
-                    ),
+                format!(
+                    "Delegations today: {}/{}{}. {agents}",
+                    snap["totalCalls"],
+                    snap["totalCallsCap"],
+                    if stopped {
+                        " (stopped: you told me not to delegate)"
+                    } else {
+                        ""
+                    }
                 )
             }
         }
     }
 
     /// "annulla delega <id>": remove what a job left (its sandbox, its branch).
-    pub async fn undo(&self, id: &str, lang: &str) -> String {
-        // Never Italian (owner rule 2026-11-02).
-        let it = crate::types::answer_lang(lang) == "it";
+    pub async fn undo(&self, id: &str) -> String {
         let Some(mut job) = self.job(id) else {
-            return if it {
-                format!("Non trovo una delega {id}.")
-            } else {
-                format!("I cannot find delegation {id}.")
-            };
+            return format!("I cannot find delegation {id}.");
         };
         if job.undo.is_none() {
-            return if it {
-                "Quella delega non ha lasciato niente da annullare.".into()
-            } else {
-                "That delegation left nothing to undo.".into()
-            };
+            return "That delegation left nothing to undo.".into();
         }
         match sandbox::undo(
             &self.cfg,
@@ -1103,19 +1056,9 @@ impl Delegator {
                 job.undo = None;
                 self.store(&job);
                 self.audit(&job, "undone");
-                if it {
-                    format!("Fatto ↩️ ({}).", done.join(", "))
-                } else {
-                    format!("Done ↩️ ({}).", done.join(", "))
-                }
+                format!("Done ↩️ ({}).", done.join(", "))
             }
-            Err(e) => {
-                if it {
-                    format!("Non sono riuscita ad annullarla: {e}.")
-                } else {
-                    format!("I could not undo it: {e}.")
-                }
-            }
+            Err(e) => format!("I could not undo it: {e}."),
         }
     }
 

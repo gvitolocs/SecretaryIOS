@@ -2980,7 +2980,7 @@ async fn delegation_settings(
         if mcp {
             return Some(delegation_refused(lang));
         }
-        (d.undo(&id, lang).await, "delegation_undo")
+        (d.undo(&id).await, "delegation_undo")
     } else {
         return None;
     };

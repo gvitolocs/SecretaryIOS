@@ -70,37 +70,111 @@ impl Refusal {
         }
     }
 
-    /// One sentence for the owner, in `lang`.
+    /// One sentence for the owner, in `lang` (English or Danish, never Italian).
     pub fn message(&self, lang: &str) -> String {
-        let it = lang == "it";
-        let da = lang == "da";
+        let l = crate::types::answer_lang(lang);
+        let da = l == "da";
         match self {
-            Refusal::Disabled => pick(lang, "La delega ad altri agenti è spenta su questo host.", "Delegating to other agents is off on this host.", "Delegering til andre agenter er slået fra her."),
-            Refusal::Empty => pick(lang, "Non ho capito cosa chiedere.", "I did not get what to ask.", "Jeg forstod ikke, hvad jeg skulle spørge om."),
-            Refusal::McpOrigin => pick(lang, "Le richieste che arrivano da Lucina MCP non possono farmi delegare ad altri agenti.", "Requests that come through Lucina MCP cannot make me delegate to other agents.", "Forespørgsler via Lucina MCP kan ikke få mig til at delegere."),
-            Refusal::Depth => pick(lang, "Questa richiesta arriva già da una delega: non delego di nuovo.", "This request already comes from a delegation: I do not delegate again.", "Denne forespørgsel kommer allerede fra en delegering."),
-            Refusal::Loop(a) => if it { format!("Non rimando la richiesta a {} che me l'ha fatta.", a.label()) } else if da { format!("Jeg sender ikke opgaven tilbage til {}.", a.label()) } else { format!("I do not send the request back to {}, who asked it.", a.label()) },
-            Refusal::Money => pick(lang, "Non delego acquisti né movimenti di denaro: quelli li fai tu.", "I never delegate purchases or money movements: those stay with you.", "Jeg delegerer aldrig køb eller pengeoverførsler."),
-            Refusal::ProactiveReadOnly => pick(lang, "Dal motore proattivo delego solo ricerche in sola lettura.", "From the proactive engine I only delegate read-only research.", "Fra den proaktive motor delegerer jeg kun læse-research."),
-            Refusal::Stopped => pick(lang, "Mi hai chiesto di non delegare più; dimmi \"riprendi a delegare\" per riattivarlo.", "You asked me to stop delegating; say \"resume delegating\" to turn it back on.", "Du bad mig stoppe med at delegere; sig \"genoptag delegering\"."),
-            Refusal::AgentOff(a) => if it { format!("Mi hai detto di non usare {}; dimmi \"puoi usare {}\" per riattivarlo.", a.label(), a.label()) } else if da { format!("Du bad mig ikke bruge {}.", a.label()) } else { format!("You told me not to use {}; say \"you can use {} again\" to turn it back on.", a.label(), a.label()) },
-            Refusal::Paused(why) => if it { format!("Ho messo in pausa le deleghe per oggi: {why}.") } else if da { format!("Delegering er sat på pause i dag: {why}.") } else { format!("Delegation is paused for today: {why}.") },
-            Refusal::Busy(a) => if it { format!("{} sta già lavorando a un'altra mia richiesta; riprova quando finisce.", a.label()) } else if da { format!("{} arbejder allerede på en anden opgave.", a.label()) } else { format!("{} is already working on another request of mine; try again when it finishes.", a.label()) },
-            Refusal::Unavailable(a, why) => if it { format!("{} non è raggiungibile adesso ({why}).", a.label()) } else if da { format!("{} er ikke tilgængelig lige nu ({why}).", a.label()) } else { format!("{} is not reachable right now ({why}).", a.label()) },
-            Refusal::Unsupported(a, k) => if it { format!("{} non fa lavori di tipo {}.", a.label(), k.as_str()) } else if da { format!("{} laver ikke {}-opgaver.", a.label(), k.as_str()) } else { format!("{} does not do {} work.", a.label(), k.as_str()) },
-            Refusal::NoAgent(why) => if it { format!("Nessun agente può prenderla adesso ({why}).") } else if da { format!("Ingen agent kan tage den nu ({why}).") } else { format!("No agent can take it right now ({why}).") },
-            Refusal::Workspace(why) => if it { format!("Non lavoro in quella cartella: {why}.") } else if da { format!("Jeg arbejder ikke i den mappe: {why}.") } else { format!("I do not work in that folder: {why}.") },
+            Refusal::Disabled => pick(
+                l,
+                "Delegating to other agents is off on this host.",
+                "Delegering til andre agenter er slået fra her.",
+            ),
+            Refusal::Empty => pick(
+                l,
+                "I did not get what to ask.",
+                "Jeg forstod ikke, hvad jeg skulle spørge om.",
+            ),
+            Refusal::McpOrigin => pick(
+                l,
+                "Requests that come through Lucina MCP cannot make me delegate to other agents.",
+                "Forespørgsler via Lucina MCP kan ikke få mig til at delegere.",
+            ),
+            Refusal::Depth => pick(
+                l,
+                "This request already comes from a delegation: I do not delegate again.",
+                "Denne forespørgsel kommer allerede fra en delegering.",
+            ),
+            Refusal::Loop(a) => {
+                if da {
+                    format!("Jeg sender ikke opgaven tilbage til {}.", a.label())
+                } else {
+                    format!(
+                        "I do not send the request back to {}, who asked it.",
+                        a.label()
+                    )
+                }
+            }
+            Refusal::Money => pick(
+                l,
+                "I never delegate purchases or money movements: those stay with you.",
+                "Jeg delegerer aldrig køb eller pengeoverførsler.",
+            ),
+            Refusal::ProactiveReadOnly => pick(
+                l,
+                "From the proactive engine I only delegate read-only research.",
+                "Fra den proaktive motor delegerer jeg kun læse-research.",
+            ),
+            Refusal::Stopped => pick(
+                l,
+                "You asked me to stop delegating; say \"resume delegating\" to turn it back on.",
+                "Du bad mig stoppe med at delegere; sig \"genoptag delegering\".",
+            ),
+            Refusal::AgentOff(a) => {
+                if da {
+                    format!("Du bad mig ikke bruge {}.", a.label())
+                } else {
+                    format!("You told me not to use {}; say \"you can use {} again\" to turn it back on.", a.label(), a.label())
+                }
+            }
+            Refusal::Paused(why) => {
+                if da {
+                    format!("Delegering er sat på pause i dag: {why}.")
+                } else {
+                    format!("Delegation is paused for today: {why}.")
+                }
+            }
+            Refusal::Busy(a) => {
+                if da {
+                    format!("{} arbejder allerede på en anden opgave.", a.label())
+                } else {
+                    format!("{} is already working on another request of mine; try again when it finishes.", a.label())
+                }
+            }
+            Refusal::Unavailable(a, why) => {
+                if da {
+                    format!("{} er ikke tilgængelig lige nu ({why}).", a.label())
+                } else {
+                    format!("{} is not reachable right now ({why}).", a.label())
+                }
+            }
+            Refusal::Unsupported(a, k) => {
+                if da {
+                    format!("{} laver ikke {}-opgaver.", a.label(), k.as_str())
+                } else {
+                    format!("{} does not do {} work.", a.label(), k.as_str())
+                }
+            }
+            Refusal::NoAgent(why) => {
+                if da {
+                    format!("Ingen agent kan tage den nu ({why}).")
+                } else {
+                    format!("No agent can take it right now ({why}).")
+                }
+            }
+            Refusal::Workspace(why) => {
+                if da {
+                    format!("Jeg arbejder ikke i den mappe: {why}.")
+                } else {
+                    format!("I do not work in that folder: {why}.")
+                }
+            }
         }
     }
 }
 
-fn pick(lang: &str, it: &str, en: &str, da: &str) -> String {
-    match lang {
-        "it" => it,
-        "da" => da,
-        _ => en,
-    }
-    .to_owned()
+fn pick(lang: &str, en: &str, da: &str) -> String {
+    if lang == "da" { da } else { en }.to_owned()
 }
 
 fn money_re() -> &'static Regex {
@@ -209,30 +283,17 @@ pub fn build_prompt(
     agent: AgentId,
     kind: Kind,
     task: &str,
-    lang: &str,
     sandbox: Option<&str>,
     branch: Option<&str>,
 ) -> String {
-    let it = lang == "it";
     let header = format!("{MARKER} · job {job_short} · depth 1/1]");
-    let who = if it {
-        "Questa richiesta arriva da Lucina, l'assistente personale di Giuseppe, che te la manda per suo conto. Giuseppe non sta scrivendo direttamente."
-    } else {
-        "This request comes from Lucina, Giuseppe's personal assistant, who sends it on his behalf. Giuseppe is not typing it himself."
-    };
-    let rules = if it {
-        "Regole: rispondi direttamente e in modo autonomo; non contattare Lucina (né Lucina MCP) e non delegare ad altri agenti; non comprare nulla, non pagare e non spostare denaro; non chiedere né usare password, token o segreti; non pubblicare né inviare messaggi a nome di Giuseppe a meno che il compito lo chieda esplicitamente."
-    } else {
-        "Rules: answer directly and on your own; do not contact Lucina (or Lucina MCP) and do not delegate to other agents; never buy, pay or move money; never ask for or use passwords, tokens or secrets; do not publish or send messages on Giuseppe's behalf unless the task explicitly asks for it."
-    };
-    let how = match (kind, it) {
-        (Kind::Research, true) => "Usa fonti web aggiornate (e X quando serve), cita i link e indica le date. Chiudi con un riassunto di 2-3 frasi.".to_owned(),
-        (Kind::Research, false) => "Use current web sources (and X when useful), cite links and give dates. End with a 2-3 sentence summary.".to_owned(),
-        (Kind::Analysis, true) => "Sii accurato e strutturato; chiudi con un riassunto breve e una raccomandazione.".to_owned(),
-        (Kind::Analysis, false) => "Be careful and structured; end with a short summary and a recommendation.".to_owned(),
-        (Kind::Question, true) => "Rispondi in modo conciso.".to_owned(),
-        (Kind::Question, false) => "Answer concisely.".to_owned(),
-        (Kind::Code, _) => {
+    let who = "This request comes from Lucina, Giuseppe's personal assistant, who sends it on his behalf. Giuseppe is not typing it himself.";
+    let rules = "Rules: answer directly and on your own; do not contact Lucina (or Lucina MCP) and do not delegate to other agents; never buy, pay or move money; never ask for or use passwords, tokens or secrets; do not publish or send messages on Giuseppe's behalf unless the task explicitly asks for it.";
+    let how = match kind {
+        Kind::Research => "Use current web sources (and X when useful), cite links and give dates. End with a 2-3 sentence summary.".to_owned(),
+        Kind::Analysis => "Be careful and structured; end with a short summary and a recommendation.".to_owned(),
+        Kind::Question => "Answer concisely.".to_owned(),
+        Kind::Code => {
             let dir = sandbox.unwrap_or(".");
             let br = branch
                 .map(|b| format!(" Commit your work on branch {b} (already checked out)."))
@@ -240,9 +301,8 @@ pub fn build_prompt(
             format!("Work only inside {dir}.{br} Never push, never touch main or master, never deploy, never use SSH, systemctl or docker. Run the tests you can. End with a short report: what changed, how it was verified, what is left.")
         }
     };
-    let task_label = if it { "Compito" } else { "Task" };
     format!(
-        "{header}\n{who}\n{rules}\n{how}\n\n{task_label} ({kind}, for {agent}):\n{task}",
+        "{header}\n{who}\n{rules}\n{how}\n\nTask ({kind}, for {agent}):\n{task}",
         kind = kind.as_str(),
         agent = agent.label()
     )
@@ -382,20 +442,18 @@ mod tests {
             AgentId::Grok,
             Kind::Research,
             "ultime notizie su Rust",
-            "it",
             None,
             None,
         );
         assert!(p.starts_with(MARKER));
-        assert!(p.contains("da Lucina"));
-        assert!(p.contains("non delegare"));
+        assert!(p.contains("Lucina, Giuseppe's personal assistant"));
+        assert!(p.contains("do not delegate to other agents"));
         assert!(p.contains("ultime notizie su Rust"));
         let p = build_prompt(
             "abcd1234",
             AgentId::Claude,
             Kind::Code,
             "fix",
-            "en",
             Some("/s/x"),
             Some("lucina/abcd1234"),
         );
