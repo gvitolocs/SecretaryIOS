@@ -11,10 +11,11 @@ the binaries; surya builds nothing and pulls nothing.
 | File | What it is |
 |---|---|
 | `../targets.tsv`, `../../.lucina/pipeline.toml` | the four `<name>-surya` runtimes and their recipes, all **disabled** (see "Deploy recipe") |
-| `install-binary.sh` | pushes one aarch64 binary from nezopt to surya; refuses while the row is disabled |
+| `install-binary.sh` | on nezopt: asks deploy-guard again, then pushes one aarch64 binary over ssh as stdin of a forced command; refuses while the row is disabled |
+| `surya-receive` | on surya (root-owned, `/usr/local/sbin`): the one command the push key may run: install one of four named binaries, keep `.prev`, try-restart its unit |
 | `90-alert.conf` | `OnFailure=pokoin-notify@%n.service` drop-in for surya's user units |
-| `vault/` | encrypted storage: `surya-vault.target`, `surya-vault-locked.service`, `10-vault.conf`, `20-sandbox.conf`, `surya-unlock`, `surya-lock` |
-| `exposure/` | Tailscale ACL snippet, nezopt sshd and `authorized_keys` templates, `surya-forward.service`, nftables fence |
+| `vault/` | encrypted storage: `surya-vault.target`, `surya-vault-locked.service`, `10-vault.conf`, `20-sandbox.conf`, `surya-create`, `surya-unlock`, `surya-lock`, `surya-verify` |
+| `exposure/` | Tailscale ACL snippet, the second sshd of the forward user (config, unit, `authorized_keys`), surya's push sshd block and key line, `surya-forward.service`, nftables fence, nezopt ssh config |
 | `test-surya.sh` | checks the invariants of the files above (run by the `deploy shell tests` merge gate) |
 
 ## Deploy recipe and deploy-guard
@@ -42,38 +43,47 @@ never needs a step after it to be undone first, because later steps are not star
 ### Step 0: prepare, move nothing
 
 1. Merge this change (no behaviour changes: surya rows are disabled).
-2. surya: create the encrypted storage ("Encrypted storage" below), unlock it, create the `surya` user and its layout.
-3. surya: create the key pair of the forward in the encrypted storage; copy only the public half to nezopt.
+2. surya: preflight, then `sudo sh surya-create` (creates the encrypted storage, the `surya` account and its layout, "Encrypted storage" below), `surya-unlock`, the journal and swap settings.
+3. surya: create the key pair of the forward in the encrypted storage; copy only the public half to nezopt. nezopt: make the push key pair
+   there ("Pushing binaries"); copy only the public half to surya; install the push sshd block and the one-line `authorized_keys`.
 4. surya: register the broker's own machine identity (read-only on one Infisical folder, see "Credential conditions").
-5. nezopt: create the forward user, sshd drop-in and `authorized_keys` line from `exposure/`; load the nftables fence.
+5. nezopt: create the forward user, its second sshd (config, unit) and `authorized_keys` line from `exposure/`; load the nftables fence.
 6. Tailscale admin: tag surya `tag:surya`, merge the ACL snippet (its `tests` block must pass before saving).
 7. nezopt: check the Qwen gateway (11436) and the media API (8830) listen on nezopt's tailnet address and require their key. If
    the gateway is loopback-only today, that is a change to make and review first; this change does not make it.
 8. Check from surya (no service started): `curl` the two key-protected ports **without** a key (must be refused), connect to
-   nezopt port 22 and 5432 (must time out), and `ssh -N` the forward by hand (must open only 5432 and 8000). From nezopt,
+   nezopt port 22 and 5432 (must time out; 22 is denied by the ACL), and from nezopt `SURYA_PUSH_HOST=surya-push ssh surya-push "install other"` (must be refused), `ssh surya-push id` (must print the refusal, not an id), and `ssh -N` the forward by hand (must open only 5432 and 8000). From nezopt,
    `nft list table inet surya_fence` counters rise on a dropped probe.
 
-Rollback: nothing is live. Remove the ACL snippet, `sudo nft delete table inet surya_fence`, delete the forward user
-(`sudo userdel -r surya-fwd`), the sshd drop-in and the `authorized_keys.d` file, `sudo systemctl reload ssh`; on surya
-`sudo surya-lock` and, to remove the container, `sudo rm /var/lib/surya-vault/vault.img`.
+Rollback: nothing is live. Remove the ACL snippet, `sudo nft delete table inet surya_fence`, stop the second sshd
+(`sudo systemctl disable --now nezopt-sshd-surya-fwd`, delete its unit and config), delete the forward user (`sudo userdel -r surya-fwd`)
+and its `authorized_keys.d` file; delete nezopt's push key and its `~/.ssh/config` host; on surya remove
+`/etc/ssh/sshd_config.d/60-surya-push.conf` and `/etc/ssh/authorized_keys.d/surya`, reload sshd, then `sudo surya-lock` and, to remove the container,
+**copy anything you want to keep off the phone first** (it is encrypted and unrecoverable once the image is gone), then
+`sudo rm /var/lib/surya-vault/vault.img` (and the fstab line).
 
 ### Step 1: lucina-diagnostics
+
+**Precondition: no alert or diagnostics path to p1.** Under the ACL as decided, surya cannot reach p1 (the only inbound rules are p1 to surya and
+nezopt to surya), so on surya `90-alert.conf` has no `pokoin-notify@` to call and diagnostics' app-inbox notices to p1 cannot leave. Until
+the owner decides a path (an ACL rule surya to p1 on one port, or an alert relayed through nezopt), a failing surya unit is **silent**: do not
+switch the nezopt copy off, and do not count step 1 as done on alerts alone.
 
 1. Switch `lucina-diagnostics-surya` to `enabled` (reviewed commit, merged), then `lagent deploy lucina-diagnostics-surya`.
 2. surya: install the unit (adapt `deploy/lucina-diagnostics/lucina-diagnostics.service`: `EnvironmentFile`s and
    `LUCINA_DIAGNOSTICS_DIR` under `/srv/surya`, bind to `127.0.0.1:8794,SURYA_TAILNET_IP:8794`) with `10-vault.conf` and
-   `90-alert.conf`, `WantedBy=surya-vault.target`; copy the old data, pushed from nezopt (surya pulls nothing): `rsync -a ~/data/lucina-diagnostics/ surya:/srv/surya/data/lucina-diagnostics/`).
+   `20-sandbox.conf` ("Installing a service on surya"), `WantedBy=surya-vault.target`; copy the old data in by hand while the storage is unlocked, as the owner, over the owner's own ssh session to surya (surya pulls nothing, and the push key can run only `surya-receive`, so it cannot carry data), into `/srv/surya/data/lucina-diagnostics/`.
 3. Check `/health` on surya's loopback and, from p1, on surya:8794.
 4. p1: point the Caddy proxy (`deploy/lucina-diagnostics/Caddyfile.p1`) at surya:8794 instead of nezopt, `caddy reload`.
 5. Keep the nezopt service running one week as the fallback; then stop it.
 
 Rollback: repoint p1's Caddy to nezopt and reload (one line); stop `lucina-diagnostics` on surya; the nezopt copy never
-stopped. Reports sent in the meantime sit on surya; copy them back with the rsync reversed.
+stopped. Reports sent in the meantime sit on surya; copy them back by hand, the same way.
 
 ### Step 2: secretary-maps and secretary-nclient
 
 Same shape as step 1 for `secretary-maps-surya` then `secretary-nclient-surya` (each one at a time): row `enabled`, deploy,
-unit with `10-vault.conf` + `90-alert.conf`, data under `/srv/surya/data/{maps,nclient}`, keys from the surya broker only,
+unit with `10-vault.conf` + `20-sandbox.conf`, data under `/srv/surya/data/{maps,nclient}`, keys from the surya broker only,
 p1's Caddy repointed (`deploy/secretary-nclient/Caddyfile.snippet`, maps' `X-Maps-Upstream-Key`). Maps' tiles are large:
 check `df /srv/surya` first (container 12 GiB; enlarge it before copying if the data does not fit).
 
@@ -112,7 +122,11 @@ the owner unlocks it by hand after every restart of the phone, and until then no
   data/    each service's data directory          broker/  the broker's directories and its machine identity
   etc/     env files of the services              forward/ the forward key pair and known_hosts
   cache/   XDG_CACHE_HOME                         tmp/     TMPDIR
+/home/surya/.local/bin           the pushed binaries (unencrypted disk; no data, no secret)
+/home/surya/.config/systemd/user the units and drop-ins (unencrypted disk; no data, no secret)
 ```
+
+`surya-create` makes both `/home/surya` directories (owned by `surya`); `surya-receive` refuses to run if `.local/bin` is missing.
 
 Ordering and conditions (all in `vault/`):
 
@@ -121,71 +135,117 @@ Ordering and conditions (all in `vault/`):
 - Nothing is `WantedBy=default.target` except `surya-vault-locked.service`, which prints and records (to the tmpfs
   `$XDG_RUNTIME_DIR`) that the storage is locked and the services are waiting for the owner. Every service is
   `WantedBy=surya-vault.target`; `surya-unlock` starts that target after the mount, `surya-lock` stops it before the unmount.
-- `10-vault.conf` (on every service and on the forward): `PartOf=surya-vault.target`, `After=surya-vault.target`, and a first
-  `ExecStartPre` that exits **77** with *"surya: encrypted storage is LOCKED - <unit> waits for the owner (sudo surya-unlock)"*
+- `10-vault.conf` (on every service and on the forward): `PartOf=surya-vault.target`, `After=surya-vault.target`, and an
+  `ExecStartPre` (before `ExecStart`; the surya units have no other) that exits **77** with *"surya: encrypted storage is LOCKED - <unit> waits for the owner (sudo surya-unlock)"*
   when `/srv/surya` is not a mount point (77 is excluded from `Restart=`, so it does not loop). Cache and temp dirs point into
   `/srv/surya`.
-- `20-sandbox.conf` (optional, after its preflight): `ProtectSystem=strict` + `ReadWritePaths=/srv/surya`, so the unencrypted
-  disk is read-only to the service.
+- `20-sandbox.conf` (always installed with `10-vault.conf`, a pair): `ProtectSystem=strict` + `ReadWritePaths=/srv/surya`, so the
+  unencrypted disk is read-only to the service. `surya-verify` refuses to start the services when one lacks it.
 - Binaries and unit files stay on the unencrypted disk: they hold no data and no secret, so a push from nezopt works while locked.
 - The unencrypted disk must not collect copies: the journal and swap are settled below.
 
-### Once: create it (surya, as your admin user; you type the passphrase yourself, at the prompts)
+### Once: create it (surya; you type the passphrase yourself, at the prompts)
 
-Preflight, read-only (all must pass):
+Preflight, read-only. **All must pass**; if the sandbox line fails, stop and ask for a new design (the sandbox is a requirement):
 
 ```sh
 sudo modprobe dm_crypt && echo "dm_crypt ok"
 sudo modprobe loop && echo "loop ok"
-grep -m1 -o -w aes /proc/cpuinfo || echo "NO aes: use the adiantum cipher below"
-command -v cryptsetup mkfs.ext4 || echo "install: sudo apt install cryptsetup e2fsprogs util-linux"
-systemd-run --user -p ProtectSystem=strict -p ReadWritePaths=/tmp -P true && echo "sandbox ok (20-sandbox.conf may be used)"
+grep -m1 -o -w aes /proc/cpuinfo || echo "NO aes: surya-create switches to the adiantum cipher by itself"
+command -v cryptsetup mkfs.ext4 fallocate chattr runuser loginctl || echo "install: sudo apt install cryptsetup e2fsprogs util-linux"
+systemd-run --user -p ProtectSystem=strict -p ReadWritePaths=/tmp -P true && echo "sandbox ok"
 swapon --show
 ```
 
-Create (once):
+Create, **once**. Run it from a checkout of `deploy/surya/` that nezopt pushed or you copied (nothing is pulled), as root, at a terminal:
 
 ```sh
-sudo apt install cryptsetup e2fsprogs
-sudo useradd --system --create-home --shell /usr/sbin/nologin surya
-sudo loginctl enable-linger surya
-sudo install -d -m 0700 /var/lib/surya-vault
-sudo fallocate -l 12G /var/lib/surya-vault/vault.img
-sudo chmod 0600 /var/lib/surya-vault/vault.img
-# Asks you to type YES and then the passphrase twice. No --key-file, no passphrase in any argument.
-sudo cryptsetup luksFormat --type luks2 --cipher aes-xts-plain64 --key-size 512 --hash sha256 \
-     --pbkdf argon2id --pbkdf-memory 262144 /var/lib/surya-vault/vault.img
-#   if the preflight said NO aes: --cipher xchacha12,aes-adiantum-plain64 --key-size 256 instead
-sudo cryptsetup open /var/lib/surya-vault/vault.img surya-vault          # asks the passphrase
-sudo mkfs.ext4 -L surya-vault -m 0 /dev/mapper/surya-vault
-sudo cryptsetup close surya-vault
-# The mount point is made immutable while it is empty and nothing is mounted on it (chattr acts on the directory underneath):
-sudo install -d -m 0755 /srv/surya
-sudo chattr +i /srv/surya
-echo '/dev/mapper/surya-vault /srv/surya ext4 noauto,nofail,nodev,nosuid,noexec 0 0' | sudo tee -a /etc/fstab
-# Install the vault files (from a checkout of this directory that nezopt pushed or you copied; nothing is pulled):
-sudo install -m 0755 vault/surya-unlock vault/surya-lock /usr/local/sbin/
-sudo -u surya install -D -m 0644 vault/surya-vault.target vault/surya-vault-locked.service -t /home/surya/.config/systemd/user/
-sudo -u surya XDG_RUNTIME_DIR=/run/user/$(id -u surya) systemctl --user daemon-reload
-sudo -u surya XDG_RUNTIME_DIR=/run/user/$(id -u surya) systemctl --user enable surya-vault-locked.service
-# First unlock, then the layout inside (ext4 root is root-owned; hand the directories to surya):
-sudo surya-unlock
-sudo install -d -m 0700 -o surya -g surya /srv/surya/{data,etc,broker,forward,cache,tmp}
-# Back up the LUKS header OFF the phone (it plus your passphrase opens the data: keep it offline, never in the repo):
-sudo cryptsetup luksHeaderBackup /var/lib/surya-vault/vault.img --header-backup-file /root/surya-vault.header
-#   copy /root/surya-vault.header to offline storage, then: sudo shred -u /root/surya-vault.header
+cd deploy/surya/vault
+sudo sh surya-create
 ```
 
-The journal and swap, once (so no copy of vault data lands on the unencrypted disk):
+`surya-create` is the exact list of commands, in a file so that it can refuse to run twice: it **stops at once if
+`/var/lib/surya-vault/vault.img` exists, or the container is open, or `/srv/surya` is mounted** (formatting an existing image
+destroys it), and it adds the `/etc/fstab` line only if it is not there. In order it: creates the `surya` user (login shell
+`/bin/sh`, password locked, linger on; see "Once: the surya account" for why) if missing; `fallocate`s the 12 GiB image
+(mode 0600); `cryptsetup luksFormat --type luks2` (aes-xts, argon2id; xchacha12/adiantum when the CPU has no AES), where you
+type `YES` and the passphrase twice; opens it, `mkfs.ext4`, closes it; makes `/srv/surya` immutable while empty (`chattr +i`);
+adds `/dev/mapper/surya-vault /srv/surya ext4 noauto,nofail,nodev,nosuid,noexec 0 0` to fstab; installs
+`surya-unlock`, `surya-lock`, `surya-verify`, `surya-receive` into `/usr/local/sbin`; creates `/home/surya/.local/bin` and
+`/home/surya/.config/systemd/user` (owned by `surya`) and installs the target and the locked notice there; opens the vault once
+to make `/srv/surya/{data,etc,broker,forward,cache,tmp}` (mode 0700, owner `surya`), backs up the LUKS header to
+`/root/surya-vault.header`, and closes it. No passphrase or key is in the script, an argument or the environment.
+
+Then, by hand:
+
+```sh
+# copy /root/surya-vault.header to OFFLINE storage (it plus your passphrase opens the data; never the repo), and only after that:
+sudo shred -u /root/surya-vault.header      # the offline copy first; the header is the only way back if the image header is damaged
+```
+
+The journal and swap, once. `surya-verify` checks both at every unlock and refuses to start the services if either is wrong:
 
 ```sh
 sudo mkdir -p /etc/systemd/journald.conf.d
 printf '[Journal]\nStorage=volatile\n' | sudo tee /etc/systemd/journald.conf.d/volatile.conf
 sudo systemctl restart systemd-journald
-sudo swapoff -a        # and remove any swap line from /etc/fstab; or keep only zram: swapon --show must list no disk/file
+sudo swapoff -a        # and remove any swap line from /etc/fstab; zram (memory) is allowed, a disk or file is not
 ```
 
 With a volatile journal, the "LOCKED" lines are lost at the next restart, which is fine: the unit prints them again at every boot.
+
+### Once: the surya account (what it can do, and how binaries get there)
+
+The `surya` account runs the services (user manager, linger) **and** receives pushed binaries. It has a login shell (`/bin/sh`)
+only because sshd runs a forced command through the account's shell; a `nologin` shell would make every push fail. Nothing
+else can use that shell:
+
+- its password is locked and `AuthorizedKeysFile` points at a root-owned file (`/etc/ssh/authorized_keys.d/surya`) with **one**
+  line: the push key, `restrict`, `from=` nezopt's tailnet address, `command="/usr/local/sbin/surya-receive"`;
+- the sshd `Match User surya` block (`exposure/surya-sshd-push.conf`) forces the same command, with no tty, forwarding, agent
+  or tunnel;
+- `surya-receive` (root-owned, in `/usr/local/sbin`) accepts exactly `install lucina-diagnostics`, `install secretary-maps`,
+  `install secretary-nclient` or `install lucina-proactive`, reads the binary from stdin (aarch64 ELF, at most 256 MiB, else
+  refused), keeps the old one as `<name>.prev`, moves the new one into `~/.local/bin`, and runs
+  `systemctl --user try-restart <name>.service`. It runs nothing else and reads nothing else;
+- surya holds **no private key at all for the push**: the key pair is made on nezopt and only its public half comes here.
+
+As root on surya, after `surya-create`:
+
+```sh
+sudo install -m 0644 -o root -g root exposure/surya-sshd-push.conf /etc/ssh/sshd_config.d/60-surya-push.conf
+# edit the two placeholders (NEZOPT_TAILNET_IP, the public key from nezopt) in a copy, then:
+sudo install -d -m 0755 /etc/ssh/authorized_keys.d
+sudo install -m 0644 -o root -g root /path/to/your-filled-copy /etc/ssh/authorized_keys.d/surya
+sudo sshd -t && sudo systemctl reload ssh
+```
+
+### Pushing binaries (nezopt, once; then `lagent deploy <name>-surya` does it)
+
+```sh
+ssh-keygen -t ed25519 -N '' -C nezopt-push -f ~/.ssh/surya-push     # on nezopt; the private half never leaves it
+cat ~/.ssh/surya-push.pub                                            # this one line goes into the surya authorized_keys above
+# add exposure/nezopt-ssh-config.snippet to ~/.ssh/config (fill SURYA_TAILNET_IP and SURYA_SSH_PORT), then the host key of
+# surya: ssh-keyscan -p <port> <address> > /tmp/k; compare the fingerprint with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` ON surya, by eye,
+# and only then append it to ~/.ssh/known_hosts.
+export SURYA_PUSH_HOST=surya-push     # the recipe's install step reads it (set it in the environment of `lagent deploy`)
+```
+
+`install-binary.sh` then runs `deploy-guard check` for the commit again, and only if the guard approves does it run
+`ssh "$SURYA_PUSH_HOST" "install <name>" < <binary>`, which is the whole push.
+
+### Installing a service on surya (step 1 and 2)
+
+As the `surya` user's units, per service `<unit>`: the unit file (adapted from the nezopt one, paths under `/srv/surya`,
+`WantedBy=surya-vault.target`), **both** drop-ins, and `90-alert.conf` once an alert path exists (step 1 below):
+
+```sh
+d=/home/surya/.config/systemd/user/<unit>.service.d
+sudo -u surya install -D -m 0644 vault/10-vault.conf  $d/10-vault.conf
+sudo -u surya install -D -m 0644 vault/20-sandbox.conf $d/20-sandbox.conf
+sudo -u surya XDG_RUNTIME_DIR=/run/user/$(id -u surya) systemctl --user daemon-reload
+sudo -u surya XDG_RUNTIME_DIR=/run/user/$(id -u surya) systemctl --user enable <unit>.service
+```
 
 ### After every restart of the phone: unlock (surya, one command)
 
@@ -193,41 +253,63 @@ With a volatile journal, the "LOCKED" lines are lost at the next restart, which 
 sudo surya-unlock
 ```
 
-What it runs (so you can do it by hand if the script is ever missing):
+It asks the passphrase, mounts `/srv/surya`, runs `surya-verify`, and only if every check is `ok` starts the services. In
+order, by hand if the script is ever missing:
 
 ```sh
 sudo cryptsetup open /var/lib/surya-vault/vault.img surya-vault     # asks the passphrase
 sudo mount /srv/surya
+sudo surya-verify                                                   # must print no FAIL
 sudo -u surya XDG_RUNTIME_DIR=/run/user/$(id -u surya) systemctl --user start surya-vault.target
 ```
+
+`surya-verify` is the plaintext guarantee as checks: `/srv/surya` is on `/dev/mapper/surya-vault`, no swap on a disk, the
+journal is `Storage=volatile`, and every service under the target has `ProtectSystem=strict`. If it prints FAIL, nothing is
+started; fix the line it names. If the mount fails, `surya-unlock` closes the container only if that call opened it.
 
 Check it: `mountpoint /srv/surya` and `sudo -u surya XDG_RUNTIME_DIR=/run/user/$(id -u surya) systemctl --user status surya-vault.target`.
 Until you do this, after a restart: the services are not running, nothing is mounted, and `journalctl --user -u surya-vault-locked`
 (or `cat /run/user/$(id -u surya)/surya-vault.state`) says plainly that they are waiting for you. A service started by hand
 while locked refuses with *"encrypted storage is LOCKED ... (sudo surya-unlock)"* and has written nothing.
 
-Lock again without restarting: `sudo surya-lock` (stops the services, unmounts, closes the container).
+Lock again without restarting: `sudo surya-lock` (stops the services, unmounts, closes the container). It prints
+`surya-lock: locked` only when all three happened. If a service will not stop or the unmount is busy it says the vault is
+**STILL OPEN**, with what to do (`fuser -vm /srv/surya`), and exits 1: never read a silent end as locked.
 
 ## Exposure (templates in `exposure/`, applied by nobody)
 
 | Need | What reaches it | How |
 |---|---|---|
 | Qwen gateway `nezopt:11436`, media public API `nezopt:8830` (both key-protected) | surya, over the tailnet | ACL gives `tag:surya` exactly these two ports; the service's own key still applies |
-| Postgres `127.0.0.1:5432`, Honcho `127.0.0.1:8000` (loopback only) | surya's own `127.0.0.1:5432` / `:8000` | `surya-fwd` user on nezopt, restricted key, `surya-forward.service` on surya (binds `127.0.0.1` only) |
+| Postgres `127.0.0.1:5432`, Honcho `127.0.0.1:8000` (loopback only) | surya's own `127.0.0.1:5432` / `:8000` | `surya-fwd` user on a **second sshd** on nezopt, restricted key, `surya-forward.service` on surya (binds `127.0.0.1` only) |
 | nezopt's other non-loopback listeners | nobody on surya | the Tailscale ACL (first fence) and `nezopt-surya-fence.nft` (second fence) |
-| surya's diagnostics `:8794` | p1's proxy only | ACL `p1 -> tag:surya:8794`, nothing else inbound |
+| surya's diagnostics `:8794` | p1's proxy only | ACL `p1 -> tag:surya:8794` |
+| surya's sshd (push only) | nezopt only | ACL `nezopt -> tag:surya:SURYA_SSH_PORT`; one forced command, see "Once: the surya account" |
 
-- ACL: exactly `nezopt:11436`, `nezopt:8830`, `nezopt:FORWARD_SSH_PORT` for `tag:surya`; **no Tailscale SSH** for the tag (no `ssh`
-  rule, either direction). Merge the snippet; its `tests` fail the save if the merged policy lets the tag reach anything else.
-  Check the rest of the policy for a broad rule (`*:*`, `autogroup:member`) that would cover `tag:surya`.
-- nezopt: `sudo useradd --system --create-home --shell /usr/sbin/nologin surya-fwd`;
-  `sudo install -m 0644 -o root -g root authorized_keys.template /etc/ssh/authorized_keys.d/surya-fwd` after filling the two
-  placeholders; install `nezopt-sshd-surya-fwd.conf` as `/etc/ssh/sshd_config.d/60-surya-fwd.conf`; `sudo sshd -t && sudo systemctl reload ssh`.
-- The key pair is made **on surya, in the encrypted storage**, by the owner:
+- ACL: for `tag:surya` as source exactly `nezopt:11436`, `nezopt:8830`, `nezopt:FORWARD_SSH_PORT`; inbound to the tag exactly two rules
+  (p1 to 8794, nezopt to `SURYA_SSH_PORT`); **no Tailscale SSH** for the tag (no `ssh` rule, either direction). The
+  `tests` block asserts that nezopt:22 is **denied** to surya, so the forward cannot use nezopt's shared sshd on 22: it has a
+  **second sshd** instance of its own on `FORWARD_SSH_PORT`. Merge the snippet; its `tests` fail the save if the merged
+  policy lets the tag reach anything else. Check the rest of the policy for a broad rule (`*:*`, `autogroup:member`) that
+  would cover `tag:surya`.
+- nezopt (the forward user and its own sshd; `FORWARD_SSH_PORT` is any free port other than 22):
+  ```sh
+  sudo useradd --system --create-home --shell /usr/sbin/nologin surya-fwd
+  sudo install -d -m 0755 /etc/ssh/authorized_keys.d
+  sudo install -m 0644 -o root -g root /path/to/your-filled-copy-of-authorized_keys.template /etc/ssh/authorized_keys.d/surya-fwd
+  sudo install -m 0644 nezopt-sshd-surya-fwd.conf /etc/ssh/sshd_surya_fwd_config       # fill the two placeholders first
+  sudo sshd -t -f /etc/ssh/sshd_surya_fwd_config
+  sudo install -m 0644 nezopt-sshd-surya-fwd.service /etc/systemd/system/
+  sudo systemctl daemon-reload && sudo systemctl enable --now nezopt-sshd-surya-fwd.service
+  ```
+  (the shared sshd on port 22 is not touched).
+- The forward's key pair is made **on surya, in the encrypted storage**, by the owner:
   `sudo -u surya ssh-keygen -t ed25519 -N '' -C surya-forward -f /srv/surya/forward/id_ed25519` (no passphrase on this key: it opens
-  only two loopback ports and lives only inside the encrypted storage), and the host key of nezopt's sshd goes into
-  `/srv/surya/forward/known_hosts` after you compare its fingerprint by eye. Only `id_ed25519.pub` leaves surya.
+  only two loopback ports and lives only inside the encrypted storage), and the host key of nezopt's second sshd goes into
+  `/srv/surya/forward/known_hosts` after you compare its fingerprint by eye. Only `id_ed25519.pub` leaves surya. This is the
+  only private key surya holds, and it cannot open a shell anywhere.
 - nftables: `sudo nft -c -f nezopt-surya-fence.nft` checks it; `sudo nft -f ...` loads it (persist it the way nezopt keeps its other rules).
+  Write surya's address with `/32` (IPv4) and `/128` (IPv6) exactly as the template shows, never a wider prefix.
 
 ## Credential conditions (credential review) and how the files respect them
 
@@ -236,9 +318,11 @@ Lock again without restarting: `sudo surya-lock` (stops the services, unmounts, 
 - **No plaintext copy of `lucina.env`** goes to surya: services get single secrets through the broker
   (`infisical-broker exec ... --env NAME=secret://...`, the pattern of `deploy/lucina-memo/70-infisical.conf`) or from files the
   owner places by hand in `/srv/surya/etc`; the inventory below lists what each first mover needs.
-- surya **never holds a key that opens a shell** on nezopt, lubmipc or p1: the only key it holds for nezopt is the forward key
-  (`restrict`, two loopback ports, `command="/bin/false"`, `ForceCommand /bin/false`, no tty). It holds **no pull key**:
-  `install-binary.sh` runs on nezopt and pushes; surya has no git remote and no deploy key.
+- surya **never holds a key that opens a shell** on nezopt, lubmipc or p1: the only private key it holds is the forward key
+  (`restrict`, two loopback ports on nezopt, `command="/bin/false"`, `ForceCommand /bin/false`, no tty). It holds **no pull key**:
+  `install-binary.sh` runs on nezopt and pushes; surya has no git remote and no deploy key. The push key's private half is on
+  nezopt; on surya only its public half exists, and with `restrict` and a forced command it can run `surya-receive` and nothing
+  else (no shell, no tty, no forwarding), and only from nezopt's address.
 - Binaries are pushed from nezopt (`install-binary.sh`), never built or fetched on surya.
 
 ## Per-secret inventory (names only; values are never written down)
@@ -271,7 +355,9 @@ Lock again without restarting: `sudo surya-lock` (stops the services, unmounts, 
 5. **Revoke the broker's machine identity** in Infisical and rotate every secret in its one folder.
 6. **Rotate the per-service secrets** from the inventory (diagnostics tokens, maps keys, nclient secrets, Telegram token).
 7. **p1**: repoint the Caddy proxies for diagnostics, maps and nclient to nezopt (the nezopt copies were kept as fallback).
-8. **Wipe surya** when it is back in hand: `sudo cryptsetup luksErase /var/lib/surya-vault/vault.img`, then reinstall the image.
+8. **Wipe surya** when it is back in hand: copy anything you still need **off the phone first** (erase is final), then
+   `sudo cryptsetup luksErase /var/lib/surya-vault/vault.img`, then reinstall the image. Also delete the push key pair on nezopt
+   (`~/.ssh/surya-push*`) and its `~/.ssh/config` host.
 9. **Look back**: nezopt `journalctl -u ssh` for `surya-fwd` and `nft list table inet surya_fence` counters for the window,
    then record the incident (`ops_record`).
 
@@ -283,5 +369,11 @@ Lock again without restarting: `sudo surya-lock` (stops the services, unmounts, 
 - **Diagnostics' notices go to p1** (`LUCINA_SECRETARY_SERVER_URL`): the ACL as decided gives surya no route to p1, so the
   app-inbox notice from surya will fail until the owner decides a path. Telegram needs outbound internet from surya.
 - The Qwen gateway and media API names of keys are not in the repo: fill the inventory rows from `lucina.env` (names only).
-- `FORWARD_SSH_PORT`: the port of the sshd that serves `surya-fwd` on nezopt (the same sshd as everyone, or a second instance).
+- `FORWARD_SSH_PORT` is the port of the **second sshd** on nezopt that serves only `surya-fwd`: any free port except 22 (the ACL
+  `tests` deny nezopt:22). `SURYA_SSH_PORT` is the port of surya's own sshd.
+- **The ACL grows by one rule against the brief's "inbound to surya only from p1"**: `nezopt -> tag:surya:SURYA_SSH_PORT`. Without it
+  nezopt cannot push a binary, and the decided design pushes from nezopt. If the owner refuses it, binaries must reach surya some
+  other way; the rest of the design does not change.
+- Moving the existing data to surya (step 1 and 2) needs a path the push key does not give: the owner does it by hand while the
+  storage is unlocked.
 - The ACL tests and the `nft -c` check can only be done by the owner (no Tailscale or nft access from this change).
