@@ -324,20 +324,17 @@ pub fn range_words(q: &Question, now: DateTime<Utc>, tz: Tz) -> String {
     let span = (to - from).num_days() + 1;
     if from > today {
         return match q.lang {
-            "it" => "la prossima settimana".into(),
             "da" => "i næste uge".into(),
             _ => "next week".into(),
         };
     }
     if span == 7 {
         return match q.lang {
-            "it" => "questa settimana".into(),
             "da" => "i denne uge".into(),
             _ => "this week".into(),
         };
     }
     match q.lang {
-        "it" => format!("nei prossimi {span} giorni"),
         "da" => format!("de næste {span} dage"),
         _ => format!("in the next {span} days"),
     }
@@ -625,7 +622,12 @@ pub fn create_from_plan(
             .or_else(|_| chrono::NaiveDateTime::parse_from_str(v, "%Y-%m-%dT%H:%M:%S"))
             .or_else(|_| chrono::NaiveDateTime::parse_from_str(v, "%Y-%m-%d %H:%M"))
             .ok()?;
-        local_iso(&t.date().format("%Y-%m-%d").to_string(), t.hour(), t.minute(), tz)
+        local_iso(
+            &t.date().format("%Y-%m-%d").to_string(),
+            t.hour(),
+            t.minute(),
+            tz,
+        )
     };
     let mut event = json!({"title": title});
     let start = s("start");
@@ -668,16 +670,12 @@ pub fn create_from_plan(
 pub fn event_question(lang: &str, title: &str, missing: &str) -> String {
     let title = title.trim();
     match (missing, lang, title.is_empty()) {
-        ("missing_title", "it", _) => "Come si chiama l'evento? Dimmi il nome e lo aggiungo al tuo calendario.".into(),
         ("missing_title", "da", _) => "Hvad hedder begivenheden? Sig navnet, så sætter jeg den i din kalender.".into(),
         ("missing_title", _, _) => "What should I call the event? Tell me its name and I'll add it to your calendar.".into(),
-        ("in_past", "it", _) => format!("«{title}» risulta nel passato: per quale giorno e ora lo aggiungo al calendario?"),
         ("in_past", "da", _) => format!("\"{title}\" ligger i fortiden: hvilken dag og hvilket tidspunkt skal jeg sætte den til?"),
         ("in_past", _, _) => format!("\"{title}\" is in the past: which day and time should I add it to your calendar for?"),
-        (_, "it", false) => format!("Quando è «{title}»? Dimmi giorno e ora e lo aggiungo al tuo calendario."),
         (_, "da", false) => format!("Hvornår er \"{title}\"? Sig dag og tidspunkt, så sætter jeg den i din kalender."),
         (_, _, false) => format!("When is \"{title}\"? Tell me the day and time and I'll add it to your calendar."),
-        (_, "it", true) => "Quale evento e per quando? Dimmi nome, giorno e ora e lo aggiungo al tuo calendario.".into(),
         (_, "da", true) => "Hvilken begivenhed, og hvornår? Sig navn, dag og tidspunkt, så sætter jeg den i din kalender.".into(),
         _ => "Which event, and when? Tell me its name, day and time and I'll add it to your calendar.".into(),
     }
@@ -725,32 +723,6 @@ pub fn day_label(ymd: &str, lang: &str) -> String {
     let wd = d.weekday().num_days_from_monday() as usize;
     let m = d.month0() as usize;
     match lang {
-        "it" => {
-            const W: [&str; 7] = [
-                "lunedì",
-                "martedì",
-                "mercoledì",
-                "giovedì",
-                "venerdì",
-                "sabato",
-                "domenica",
-            ];
-            const M: [&str; 12] = [
-                "gennaio",
-                "febbraio",
-                "marzo",
-                "aprile",
-                "maggio",
-                "giugno",
-                "luglio",
-                "agosto",
-                "settembre",
-                "ottobre",
-                "novembre",
-                "dicembre",
-            ];
-            format!("{} {} {}", W[wd], d.day(), M[m])
-        }
         "da" => {
             const W: [&str; 7] = [
                 "mandag", "tirsdag", "onsdag", "torsdag", "fredag", "lørdag", "søndag",
@@ -803,7 +775,6 @@ pub fn day_label(ymd: &str, lang: &str) -> String {
 /// `eventLines`: one line per event in the owner's zone.
 pub fn event_lines(events: &[Value], tz: Tz, lang: &str) -> Vec<String> {
     let all_day = match lang {
-        "it" => "tutto il giorno",
         "da" => "hele dagen",
         _ => "all day",
     };
@@ -837,7 +808,6 @@ fn capitalize(s: &str) -> String {
 
 fn relative_day(q: &Question, now: DateTime<Utc>, tz: Tz) -> String {
     let (today, tomorrow) = match q.lang {
-        "it" => ("Oggi", "Domani"),
         "da" => ("I dag", "I morgen"),
         _ => ("Today", "Tomorrow"),
     };
@@ -862,7 +832,6 @@ pub fn format_answer(q: &Question, events: &[Value], now: DateTime<Utc>, tz: Tz)
         let range = range_words(q, now, tz);
         if events.is_empty() {
             return match lang {
-                "it" => format!("{} non hai niente in calendario.", capitalize(&range)),
                 "da" => format!("Du har intet i kalenderen {range}."),
                 _ => format!("Nothing on your calendar {range}."),
             };
@@ -897,14 +866,12 @@ pub fn format_answer(q: &Question, events: &[Value], now: DateTime<Utc>, tz: Tz)
     let when = relative_day(q, now, tz);
     if events.is_empty() {
         return match lang {
-            "it" => format!("{when} non hai niente in calendario."),
             "da" => format!("{when} har du intet i kalenderen."),
             _ => format!("{when} your calendar is clear."),
         };
     }
     let lines = event_lines(events, tz, lang).join("; ");
     match lang {
-        "it" => format!("{when} hai: {lines}."),
         "da" => format!("{when} har du: {lines}."),
         _ => format!("{when} you have: {lines}."),
     }
@@ -918,7 +885,6 @@ pub fn when_text(c: &Create, tz: Tz) -> String {
         return day;
     }
     let at = match c.lang {
-        "it" => "alle",
         "da" => "kl.",
         _ => "at",
     };
@@ -930,9 +896,6 @@ pub fn confirm_question(c: &Create, tz: Tz) -> String {
     let title = c.event["title"].as_str().unwrap_or("");
     let when = when_text(c, tz);
     match c.lang {
-        "it" => {
-            format!("Confermi? Aggiungo «{title}» {when} al tuo calendario. Rispondi sì o no.")
-        }
         "da" => {
             format!("Skal jeg tilføje \"{title}\" {when} i din kalender? Svar ja eller nej.")
         }
@@ -958,19 +921,14 @@ pub fn classify_yes_no(text: &str) -> &'static str {
 /// The texts of a calendar turn, by language.
 pub fn text(lang: &str, key: &str) -> &'static str {
     match (key, lang) {
-        ("unclear", "it") => "Cosa aggiungo e quando? Per esempio: «aggiungi in calendario dentista domani alle 9:30».",
         ("unclear", "da") => "Hvad skal jeg tilføje, og hvornår? For eksempel: \"sæt tandlæge i kalenderen i morgen kl. 9.30\".",
         ("unclear", _) => "What should I add, and when? For example: \"add dentist to my calendar tomorrow at 9:30\".",
-        ("unavailable", "it") => "Non riesco a leggere il calendario adesso.",
         ("unavailable", "da") => "Jeg kan ikke læse din kalender lige nu.",
         ("unavailable", _) => "I can't read your calendar right now.",
-        ("reconnect_note", "it") => " (Google Calendar va ricollegato in Collegamenti.)",
         ("reconnect_note", "da") => " (Google Kalender skal forbindes igen under Forbindelser.)",
         ("reconnect_note", _) => " (Google Calendar needs reconnecting in Links.)",
-        ("reconnect", "it") => "Non ci sono riuscita: Google Calendar va ricollegato in Secretary → Collegamenti.",
         ("reconnect", "da") => "Det lykkedes ikke: Google Kalender skal forbindes igen i Secretary → Forbindelser.",
         ("reconnect", _) => "I couldn't: Google Calendar needs reconnecting in Secretary → Links.",
-        ("declined", "it") => "Va bene, non lo aggiungo.",
         ("declined", "da") => "Okay, jeg tilføjer den ikke.",
         ("declined", _) => "Okay, I won't add it.",
         _ => "",
@@ -981,7 +939,6 @@ pub fn created_text(c: &Create, tz: Tz) -> String {
     let title = c.event["title"].as_str().unwrap_or("");
     let when = when_text(c, tz);
     match c.lang {
-        "it" => format!("Fatto: «{title}» è in calendario, {when}."),
         "da" => format!("Klaret: \"{title}\" er i din kalender, {when}."),
         _ => format!("Done: \"{title}\" is on your calendar, {when}."),
     }
@@ -995,14 +952,6 @@ pub fn added_text(c: &Create, tz: Tz, link: Option<&str>) -> String {
     let when = when_text(c, tz);
     let google = link.is_some_and(|l| l.starts_with("https://calendar.google.com/"));
     let (head, open) = match c.lang {
-        "it" => (
-            format!("Aggiunto al calendario: «{title}», {when}."),
-            if google {
-                "Apri in Google Calendar"
-            } else {
-                "Apri nel calendario"
-            },
-        ),
         "da" => (
             format!("Tilføjet til din kalender: \"{title}\", {when}."),
             if google {
@@ -1029,13 +978,10 @@ pub fn added_text(c: &Create, tz: Tz, link: Option<&str>) -> String {
 /// Why a direct create did not happen, for the reply and the proposal's `reason`.
 pub fn reason_text(lang: &str, code: &str) -> String {
     match (code, lang) {
-        ("google_reconnect_needed", "it") => "Google Calendar va ricollegato".into(),
         ("google_reconnect_needed", "da") => "Google Kalender skal forbindes igen".into(),
         ("google_reconnect_needed", _) => "Google Calendar needs reconnecting".into(),
-        ("google_not_connected", "it") => "Google Calendar non è collegato".into(),
         ("google_not_connected", "da") => "Google Kalender er ikke forbundet".into(),
         ("google_not_connected", _) => "Google Calendar isn't connected".into(),
-        (_, "it") => format!("Google Calendar ha risposto con un errore ({code})"),
         (_, "da") => format!("Google Kalender svarede med en fejl ({code})"),
         _ => format!("Google Calendar answered with an error ({code})"),
     }
@@ -1047,10 +993,8 @@ pub fn proposed_text(c: &Create, tz: Tz, reason: Option<&str>) -> String {
     let title = c.event["title"].as_str().unwrap_or("");
     let when = when_text(c, tz);
     match (c.lang, reason) {
-        ("it", Some(r)) => format!("Non sono riuscita ad aggiungerlo direttamente ({r}), quindi l'ho proposto: «{title}», {when}. Confermalo in Secretary → Collegamenti."),
         ("da", Some(r)) => format!("Jeg kunne ikke tilføje den direkte ({r}), så jeg har foreslået den: \"{title}\", {when}. Bekræft den i Secretary → Forbindelser."),
         (_, Some(r)) => format!("I couldn't add it directly ({r}), so I proposed it instead: \"{title}\", {when}. Confirm it in Secretary → Links."),
-        ("it", None) => format!("Ho proposto «{title}», {when}: confermalo in Secretary → Collegamenti."),
         ("da", None) => format!("Jeg har foreslået \"{title}\", {when}: bekræft den i Secretary → Forbindelser."),
         _ => format!("I proposed \"{title}\", {when}: confirm it in Secretary → Links."),
     }
@@ -1062,7 +1006,6 @@ pub const UNDO_MINUTES: i64 = 10;
 /// The Undo button: `(label, text it sends)`.
 pub fn undo_action(lang: &str) -> (&'static str, &'static str) {
     match lang {
-        "it" => ("Annulla", "annulla"),
         "da" => ("Fortryd", "fortryd"),
         _ => ("Undo", "undo"),
     }
@@ -1078,7 +1021,6 @@ pub fn is_undo(text: &str) -> bool {
 
 pub fn undone_text(lang: &str, title: &str) -> String {
     match lang {
-        "it" => format!("Annullato: ho tolto «{title}» dal calendario."),
         "da" => format!("Fortrudt: \"{title}\" er fjernet fra din kalender."),
         _ => format!("Undone: \"{title}\" is off your calendar."),
     }
@@ -1086,7 +1028,6 @@ pub fn undone_text(lang: &str, title: &str) -> String {
 
 pub fn undo_failed_text(lang: &str, code: &str) -> String {
     match lang {
-        "it" => format!("Non sono riuscita a toglierlo ({code}). Puoi eliminarlo da Google Calendar."),
         "da" => format!("Jeg kunne ikke fjerne den ({code}). Du kan slette den i Google Kalender."),
         _ => format!("I couldn't remove it ({code}). You can delete it in Google Calendar."),
     }
@@ -1094,7 +1035,6 @@ pub fn undo_failed_text(lang: &str, code: &str) -> String {
 
 pub fn create_failed_text(lang: &str, code: &str) -> String {
     match lang {
-        "it" => format!("Non sono riuscita ad aggiungerlo ({code}). Riprova tra poco."),
         "da" => format!("Jeg kunne ikke tilføje den ({code}). Prøv igen om lidt."),
         _ => format!("I couldn't add it ({code}). Try again in a moment."),
     }
@@ -1215,9 +1155,13 @@ mod tests {
             proposed_text(&c, TZ, Some(&reason_text("en", "google_reconnect_needed"))),
             "I couldn't add it directly (Google Calendar needs reconnecting), so I proposed it instead: \"Palestra\", Tuesday 27 October at 18:00. Confirm it in Secretary → Links."
         );
-        let en = parse_create("add Claude Max 5x unlocks to my calendar on 30/10 at 23:00", now(), TZ)
-            .unwrap()
-            .unwrap();
+        let en = parse_create(
+            "add Claude Max 5x unlocks to my calendar on 30/10 at 23:00",
+            now(),
+            TZ,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(
             added_text(&en, TZ, None),
             "Added to your calendar: \"Claude Max 5x unlocks\", Friday 30 October at 23:00."
@@ -1226,7 +1170,10 @@ mod tests {
             proposed_text(&en, TZ, None),
             "I proposed \"Claude Max 5x unlocks\", Friday 30 October at 23:00: confirm it in Secretary → Links."
         );
-        assert_eq!(reason_text("en", "http_500"), "Google Calendar answered with an error (http_500)");
+        assert_eq!(
+            reason_text("en", "http_500"),
+            "Google Calendar answered with an error (http_500)"
+        );
         for t in ["annulla", "Annulla!", "undo", "Undo that", "fortryd"] {
             assert!(is_undo(t), "{t}");
         }
@@ -1273,16 +1220,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.event["end"], "2026-11-06T12:00:00+01:00");
-        let c = create_from_plan(&json!({"title": "Trip", "start": "2026-11-20"}), at, cph, "it").unwrap();
+        let c = create_from_plan(
+            &json!({"title": "Trip", "start": "2026-11-20"}),
+            at,
+            cph,
+            "it",
+        )
+        .unwrap();
         assert!(c.all_day);
         assert_eq!(c.event, json!({"title": "Trip", "start": "2026-11-20"}));
         for (plan, missing) in [
             (json!({"start": "2026-11-06T12:30"}), "missing_title"),
             (json!({"title": "Mentor session"}), "missing_when"),
-            (json!({"title": "Mentor session", "start": "6 nov"}), "missing_when"),
-            (json!({"title": "Mentor session", "start": "2026-10-01T12:30"}), "in_past"),
+            (
+                json!({"title": "Mentor session", "start": "6 nov"}),
+                "missing_when",
+            ),
+            (
+                json!({"title": "Mentor session", "start": "2026-10-01T12:30"}),
+                "in_past",
+            ),
         ] {
-            assert_eq!(create_from_plan(&plan, at, cph, "en").unwrap_err(), missing, "{plan}");
+            assert_eq!(
+                create_from_plan(&plan, at, cph, "en").unwrap_err(),
+                missing,
+                "{plan}"
+            );
         }
         assert_eq!(
             event_question("en", "Mentor session", "missing_when"),
@@ -1290,7 +1253,7 @@ mod tests {
         );
         assert_eq!(
             event_question("it", "", "missing_title"),
-            "Come si chiama l'evento? Dimmi il nome e lo aggiungo al tuo calendario."
+            "What should I call the event? Tell me its name and I'll add it to your calendar."
         );
     }
 
