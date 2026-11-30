@@ -922,6 +922,11 @@ pub fn parse_rows(text: &str) -> Result<Vec<Row>, String> {
         };
         let (runtime, host) = (runtime.trim(), host.trim());
         let disabled = match state {
+            Some(_) if host != SURYA => {
+                return Err(at(
+                    "only a surya row carries a state column (enabled or disabled)",
+                ))
+            }
             Some("enabled") => false,
             Some("disabled") => true,
             Some(other) => {
@@ -933,6 +938,11 @@ pub fn parse_rows(text: &str) -> Result<Vec<Row>, String> {
         if (host == SURYA) != runtime.ends_with(SURYA_SUFFIX) {
             return Err(at(&format!(
                 "host {SURYA} and a runtime named <name>{SURYA_SUFFIX} go together"
+            )));
+        }
+        if out.iter().any(|r: &Row| r.target.runtime == runtime) {
+            return Err(at(&format!(
+                "runtime {runtime} appears twice; one row per runtime"
             )));
         }
         out.push(Row {
@@ -1506,7 +1516,7 @@ mod tests {
 
     #[test]
     fn surya_rows_carry_a_state_and_nothing_else_changes() {
-        let t = "lucina-diagnostics\tnezopt\tcrates/x\nlucina-diagnostics-surya\tsurya\tcrates/x\tdisabled\nweb\tp1\tweb\tenabled\n";
+        let t = "lucina-diagnostics\tnezopt\tcrates/x\nlucina-diagnostics-surya\tsurya\tcrates/x\tdisabled\nweb\tp1\tweb\n";
         let rows = parse_rows(t).unwrap();
         assert_eq!(
             rows.iter().map(|r| r.disabled).collect::<Vec<_>>(),
@@ -1519,6 +1529,44 @@ mod tests {
         // The host and the name go together, so a surya binary cannot be ledgered as a nezopt one.
         assert!(parse_rows("a\tsurya\tx\tdisabled\n").is_err());
         assert!(parse_rows("a-surya\tnezopt\tx\tdisabled\n").is_err());
+    }
+
+    #[test]
+    fn only_a_surya_row_may_carry_a_state_and_no_runtime_repeats() {
+        // A state column on a p1 or nezopt row was a parse error before surya and stays one: it would
+        // otherwise read as a switch that nothing honours (a "disabled" p1 row would still deploy).
+        for state in ["enabled", "disabled", "off"] {
+            let row = format!("web\tp1\tweb\t{state}\n");
+            assert!(parse_rows(&row).is_err(), "{state}");
+            assert!(parse_targets(&row).is_err(), "{state}");
+        }
+        // A runtime named twice is refused whatever the rows say, so an enabled copy never shadows a disabled one.
+        assert!(parse_rows(
+            "a-surya	surya	x	enabled
+a-surya	surya	x	disabled
+"
+        )
+        .is_err());
+        assert!(parse_rows(
+            "a-surya	surya	x	disabled
+a-surya	surya	x	enabled
+"
+        )
+        .is_err());
+        assert!(parse_rows(
+            "web	p1	web
+web	p1	web
+"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn the_surya_suffix_wins_over_a_known_name() {
+        assert_eq!(ops_place("web-surya", None).1, "surya");
+        assert_eq!(ops_place("secretary-server-surya", None).1, "surya");
+        assert_eq!(ops_place("web", None).1, "p1");
+        assert_eq!(legacy_line("web-surya"), "");
     }
 
     #[test]
