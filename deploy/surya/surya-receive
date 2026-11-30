@@ -1,0 +1,41 @@
+#!/bin/sh
+# surya-receive: the ONE command the push key may run on surya (LA-C075). Install it root-owned as
+# /usr/local/sbin/surya-receive; exposure/surya-push-authorized_keys.template forces it, and nothing else, for that key.
+#   nezopt:  ssh surya-push "install lucina-diagnostics" < aarch64-binary
+# It installs exactly one of four named binaries into ~/.local/bin of the surya user, keeps the previous one as .prev, and
+# try-restarts the unit of the same name. The command comes from SSH_ORIGINAL_COMMAND and is matched whole against an
+# allowlist, never interpreted; the binary comes from stdin and must be an aarch64 ELF. It opens no shell, reads no
+# other file, and needs no key: the unit's data is on the encrypted storage, this touches only the binary.
+set -eu
+umask 077
+cmd=${SSH_ORIGINAL_COMMAND-}
+case $cmd in
+    'install lucina-diagnostics') name=lucina-diagnostics ;;
+    'install secretary-maps') name=secretary-maps ;;
+    'install secretary-nclient') name=secretary-nclient ;;
+    'install lucina-proactive') name=lucina-proactive ;;
+    *) echo "surya-receive: refused: only 'install <name>' for one of the four first movers" >&2; exit 2 ;;
+esac
+bindir=${HOME:?}/.local/bin
+new=$bindir/$name.new
+[ -d "$bindir" ] || { echo "surya-receive: $bindir does not exist (README.md, 'Once: the surya account')" >&2; exit 1; }
+trap 'rm -f "$new"' EXIT
+# At most 256 MiB; a longer stream is cut and then fails the ELF check below or the size check here.
+head -c 268435457 > "$new"
+size=$(wc -c < "$new")
+[ "$size" -gt 64 ] && [ "$size" -le 268435456 ] || { echo "surya-receive: refused: size $size" >&2; exit 1; }
+# ELF magic, 64-bit little endian, e_machine 0xB7 (183, aarch64) at offset 18.
+head20=$(od -An -v -tx1 -N20 "$new" | tr -d ' \n')
+case $head20 in
+    7f454c460201*) ;;
+    *) echo "surya-receive: refused: not a 64-bit ELF" >&2; exit 1 ;;
+esac
+[ "$(printf '%s' "$head20" | cut -c37-40)" = b700 ] || { echo "surya-receive: refused: not an aarch64 binary" >&2; exit 1; }
+chmod 0755 "$new"
+[ ! -f "$bindir/$name" ] || cp -p "$bindir/$name" "$bindir/$name.prev"
+mv -f "$new" "$bindir/$name"
+trap - EXIT
+XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+export XDG_RUNTIME_DIR
+"${SURYA_SYSTEMCTL:-/usr/bin/systemctl}" --user try-restart "$name.service"
+echo "surya-receive: installed $name"

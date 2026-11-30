@@ -1,0 +1,13 @@
+# TEMPLATE for nezopt: ~/.ssh/config of the user that runs `lagent deploy`, applied by nobody. SURYA_PUSH_HOST=surya-push.
+# surya's tailnet address and its sshd port (SURYA_SSH_PORT) are the owner's to fill; the private key stays on nezopt.
+Host surya-push
+    HostName SURYA_TAILNET_IP
+    Port SURYA_SSH_PORT
+    User surya
+    IdentityFile ~/.ssh/surya-push
+    IdentitiesOnly yes
+    IdentityAgent none
+    BatchMode yes
+    StrictHostKeyChecking yes
+    ForwardAgent no
+    RequestTTY no
