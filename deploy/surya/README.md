@@ -12,7 +12,7 @@ the binaries; surya builds nothing and pulls nothing.
 |---|---|
 | `../targets.tsv`, `../../.lucina/pipeline.toml` | the four `<name>-surya` runtimes and their recipes, all **disabled** (see "Deploy recipe") |
 | `install-binary.sh` | on nezopt: asks deploy-guard again, then pushes one aarch64 binary over ssh as stdin of a forced command; refuses while the row is disabled |
-| `surya-receive` | on surya (root-owned, `/usr/local/sbin`): the one command the push key may run: install one of four named binaries, keep `.prev`, try-restart its unit |
+| `surya-receive` | on surya (root-owned, `/usr/local/sbin`): the one command the push key may run: install one of four named binaries, keep `.prev`, restart its unit and fail unless it is active |
 | `90-alert.conf` | `OnFailure=pokoin-notify@%n.service` drop-in for surya's user units |
 | `vault/` | encrypted storage: `surya-vault.target`, `surya-vault-locked.service`, `10-vault.conf`, `20-sandbox.conf`, `surya-create`, `surya-unlock`, `surya-lock`, `surya-verify` |
 | `exposure/` | Tailscale ACL snippet, the second sshd of the forward user (config, unit, `authorized_keys`), surya's push sshd block and key line, `surya-forward.service`, nftables fence, nezopt ssh config |
@@ -43,7 +43,7 @@ never needs a step after it to be undone first, because later steps are not star
 ### Step 0: prepare, move nothing
 
 1. Merge this change (no behaviour changes: surya rows are disabled).
-2. surya: preflight, then `sudo sh surya-create` (creates the encrypted storage, the `surya` account and its layout, "Encrypted storage" below), `surya-unlock`, the journal and swap settings.
+2. surya: preflight, then `sudo sh surya-create` (creates the encrypted storage, the `lucina-svc` service account and its layout, "Encrypted storage" below), `surya-unlock`, the journal and swap settings.
 3. surya: create the key pair of the forward in the encrypted storage; copy only the public half to nezopt. nezopt: make the push key pair
    there ("Pushing binaries"); copy only the public half to surya; install the push sshd block and the one-line `authorized_keys`.
 4. surya: register the broker's own machine identity (read-only on one Infisical folder, see "Credential conditions").
@@ -52,13 +52,13 @@ never needs a step after it to be undone first, because later steps are not star
 7. nezopt: check the Qwen gateway (11436) and the media API (8830) listen on nezopt's tailnet address and require their key. If
    the gateway is loopback-only today, that is a change to make and review first; this change does not make it.
 8. Check from surya (no service started): `curl` the two key-protected ports **without** a key (must be refused), connect to
-   nezopt port 22 and 5432 (must time out; 22 is denied by the ACL), and from nezopt `SURYA_PUSH_HOST=surya-push ssh surya-push "install other"` (must be refused), `ssh surya-push id` (must print the refusal, not an id), and `ssh -N` the forward by hand (must open only 5432 and 8000). From nezopt,
+   nezopt port 22 and 5432 (must time out; 22 is denied by the ACL), and from nezopt `ssh surya-push "install other"` (must be refused), `ssh surya-push id` (must print the refusal, not an id), and `ssh -N` the forward by hand (must open only 5432 and 8000). From nezopt,
    `nft list table inet surya_fence` counters rise on a dropped probe.
 
 Rollback: nothing is live. Remove the ACL snippet, `sudo nft delete table inet surya_fence`, stop the second sshd
 (`sudo systemctl disable --now nezopt-sshd-surya-fwd`, delete its unit and config), delete the forward user (`sudo userdel -r surya-fwd`)
 and its `authorized_keys.d` file; delete nezopt's push key and its `~/.ssh/config` host; on surya remove
-`/etc/ssh/sshd_config.d/60-surya-push.conf` and `/etc/ssh/authorized_keys.d/surya`, reload sshd, then `sudo surya-lock` and, to remove the container,
+`/etc/ssh/sshd_config.d/60-surya-push.conf` and `/etc/ssh/authorized_keys.d/lucina-svc`, reload sshd, then `sudo surya-lock` and, to remove the container,
 **copy anything you want to keep off the phone first** (it is encrypted and unrecoverable once the image is gone), then
 `sudo rm /var/lib/surya-vault/vault.img` (and the fstab line).
 
@@ -69,13 +69,33 @@ nezopt to surya), so on surya `90-alert.conf` has no `pokoin-notify@` to call an
 the owner decides a path (an ACL rule surya to p1 on one port, or an alert relayed through nezopt), a failing surya unit is **silent**: do not
 switch the nezopt copy off, and do not count step 1 as done on alerts alone.
 
-1. Switch `lucina-diagnostics-surya` to `enabled` (reviewed commit, merged), then `lagent deploy lucina-diagnostics-surya`.
-2. surya: install the unit (adapt `deploy/lucina-diagnostics/lucina-diagnostics.service`: `EnvironmentFile`s and
-   `LUCINA_DIAGNOSTICS_DIR` under `/srv/surya`, bind to `127.0.0.1:8794,SURYA_TAILNET_IP:8794`) with `10-vault.conf` and
-   `20-sandbox.conf` ("Installing a service on surya"), `WantedBy=surya-vault.target`; copy the old data in by hand while the storage is unlocked, as the owner, over the owner's own ssh session to surya (surya pulls nothing, and the push key can run only `surya-receive`, so it cannot carry data), into `/srv/surya/data/lucina-diagnostics/`.
-3. Check `/health` on surya's loopback and, from p1, on surya:8794.
-4. p1: point the Caddy proxy (`deploy/lucina-diagnostics/Caddyfile.p1`) at surya:8794 instead of nezopt, `caddy reload`.
-5. Keep the nezopt service running one week as the fallback; then stop it.
+1. Switch `lucina-diagnostics-surya` to `enabled` (reviewed commit, merged to main).
+2. surya, **before the first deploy** (the deploy restarts the unit and fails if it is not there): install the unit (adapt
+   `deploy/lucina-diagnostics/lucina-diagnostics.service`: `EnvironmentFile`s and `LUCINA_DIAGNOSTICS_DIR` under `/srv/surya`, bind to
+   `127.0.0.1:8794,SURYA_TAILNET_IP:8794`) with `10-vault.conf` and `20-sandbox.conf` ("Installing a service on surya"),
+   `WantedBy=surya-vault.target`, `daemon-reload` and `enable`, **not** start (there is no binary yet). With the storage unlocked, copy
+   the old data in by hand, as the owner, over the owner's own ssh session to surya (the push key can run only `surya-receive`, so it
+   cannot carry data), into `/srv/surya/data/lucina-diagnostics/`.
+3. nezopt, once, **the baseline record**. A runtime with no ledger entry is refused by `deploy-guard check` (exit 3), so the first deploy
+   cannot start. Record a baseline: it is **not a deployment** (nothing runs on surya yet), it only gives the guard a commit that the
+   first deploy must descend from. Take the lock and record main's tip, from a clean detached checkout of `origin/main`
+   (`docs/repo-workflow.md`, "Deploying"):
+   ```sh
+   cd <detached worktree at origin/main>
+   flock /tmp/lucina-merge.lock bash -c '
+     git fetch -q origin && git merge-base --is-ancestor HEAD origin/main &&
+     ~/.local/bin/deploy-guard record --runtime lucina-diagnostics-surya --commit "$(git rev-parse HEAD)" --bootstrap \
+       --note "baseline before the first surya deploy: nothing is deployed on surya yet"
+   '
+   ```
+   `record` writes the ledger entry, tags `deploy/lucina-diagnostics-surya/<stamp>-<sha8>` and pushes the tag, and reports to the ops
+   record; the note says it is a baseline. If the deploy never happens, `deploy-guard status` still lists it: delete
+   `~/.local/state/deploy-guard/lucina-diagnostics-surya.commit` and the tag by hand.
+4. `lagent deploy lucina-diagnostics-surya --note "first surya deploy"`: the lock, `deploy-guard check`, the recipe's build, then
+   `install-binary.sh`, which pushes, restarts the unit and fails unless it is active and `/health` answers; only then `record`.
+5. Check `/health` on surya's loopback and, from p1, on surya:8794.
+6. p1: point the Caddy proxy (`deploy/lucina-diagnostics/Caddyfile.p1`) at surya:8794 instead of nezopt, `caddy reload`.
+7. Keep the nezopt service running one week as the fallback; then stop it.
 
 Rollback: repoint p1's Caddy to nezopt and reload (one line); stop `lucina-diagnostics` on surya; the nezopt copy never
 stopped. Reports sent in the meantime sit on surya; copy them back by hand, the same way.
@@ -122,11 +142,11 @@ the owner unlocks it by hand after every restart of the phone, and until then no
   data/    each service's data directory          broker/  the broker's directories and its machine identity
   etc/     env files of the services              forward/ the forward key pair and known_hosts
   cache/   XDG_CACHE_HOME                         tmp/     TMPDIR
-/home/surya/.local/bin           the pushed binaries (unencrypted disk; no data, no secret)
-/home/surya/.config/systemd/user the units and drop-ins (unencrypted disk; no data, no secret)
+/home/lucina-svc/.local/bin           the pushed binaries (unencrypted disk; no data, no secret)
+/home/lucina-svc/.config/systemd/user the units and drop-ins (unencrypted disk; no data, no secret)
 ```
 
-`surya-create` makes both `/home/surya` directories (owned by `surya`); `surya-receive` refuses to run if `.local/bin` is missing.
+`surya-create` makes both `/home/lucina-svc` directories (owned by `lucina-svc`); `surya-receive` refuses to run if `.local/bin` is missing.
 
 Ordering and conditions (all in `vault/`):
 
@@ -166,14 +186,14 @@ sudo sh surya-create
 
 `surya-create` is the exact list of commands, in a file so that it can refuse to run twice: it **stops at once if
 `/var/lib/surya-vault/vault.img` exists, or the container is open, or `/srv/surya` is mounted** (formatting an existing image
-destroys it), and it adds the `/etc/fstab` line only if it is not there. In order it: creates the `surya` user (login shell
-`/bin/sh`, password locked, linger on; see "Once: the surya account" for why) if missing; `fallocate`s the 12 GiB image
+destroys it), and it adds the `/etc/fstab` line only if it is not there. In order it: creates the `lucina-svc` user (login shell
+`/bin/sh`, password locked, linger on; see "Once: the lucina-svc account" for why) if missing; `fallocate`s the 12 GiB image
 (mode 0600); `cryptsetup luksFormat --type luks2` (aes-xts, argon2id; xchacha12/adiantum when the CPU has no AES), where you
 type `YES` and the passphrase twice; opens it, `mkfs.ext4`, closes it; makes `/srv/surya` immutable while empty (`chattr +i`);
 adds `/dev/mapper/surya-vault /srv/surya ext4 noauto,nofail,nodev,nosuid,noexec 0 0` to fstab; installs
-`surya-unlock`, `surya-lock`, `surya-verify`, `surya-receive` into `/usr/local/sbin`; creates `/home/surya/.local/bin` and
-`/home/surya/.config/systemd/user` (owned by `surya`) and installs the target and the locked notice there; opens the vault once
-to make `/srv/surya/{data,etc,broker,forward,cache,tmp}` (mode 0700, owner `surya`), backs up the LUKS header to
+`surya-unlock`, `surya-lock`, `surya-verify`, `surya-receive` into `/usr/local/sbin`; creates `/home/lucina-svc/.local/bin` and
+`/home/lucina-svc/.config/systemd/user` (owned by `lucina-svc`) and installs the target and the locked notice there; opens the vault once
+to make `/srv/surya/{data,etc,broker,forward,cache,tmp}` (mode 0700, owner `lucina-svc`), backs up the LUKS header to
 `/root/surya-vault.header`, and closes it. No passphrase or key is in the script, an argument or the environment.
 
 Then, by hand:
@@ -194,21 +214,39 @@ sudo swapoff -a        # and remove any swap line from /etc/fstab; zram (memory)
 
 With a volatile journal, the "LOCKED" lines are lost at the next restart, which is fine: the unit prints them again at every boot.
 
-### Once: the surya account (what it can do, and how binaries get there)
+### Once: the lucina-svc account (what it can do, and how binaries get there)
 
-The `surya` account runs the services (user manager, linger) **and** receives pushed binaries. It has a login shell (`/bin/sh`)
-only because sshd runs a forced command through the account's shell; a `nologin` shell would make every push fail. Nothing
-else can use that shell:
+**The owner's login account on surya is called `surya`** (uid 1000, shell `/bin/bash`, member of `sudo` and `adm`, home
+`/home/surya`; nezopt reaches the phone as `ssh surya`, and the command-line workers run as it). **Nothing in `deploy/surya/`
+creates, locks, re-keys, forces a command on, or runs a service as that account**, and `test-surya.sh` fails if any file does.
+The services and the push use a **new, separate account, `lucina-svc`**: a system user (uid below 1000), in no `sudo`, `wheel`
+or `adm` group, home `/home/lucina-svc`, with `surya-create` refusing to continue (and changing nothing) if an account of that name
+already exists and is not exactly that. `lucina-svc` runs the services (user manager, linger) **and** receives pushed binaries.
+It has a login shell (`/bin/sh`) only because sshd runs a forced command through the account's shell; a `nologin` shell would
+make every push fail. Nothing else can use that shell:
 
-- its password is locked and `AuthorizedKeysFile` points at a root-owned file (`/etc/ssh/authorized_keys.d/surya`) with **one**
+- its password is locked and `AuthorizedKeysFile` points at a root-owned file (`/etc/ssh/authorized_keys.d/lucina-svc`) with **one**
   line: the push key, `restrict`, `from=` nezopt's tailnet address, `command="/usr/local/sbin/surya-receive"`;
-- the sshd `Match User surya` block (`exposure/surya-sshd-push.conf`) forces the same command, with no tty, forwarding, agent
-  or tunnel;
-- `surya-receive` (root-owned, in `/usr/local/sbin`) accepts exactly `install lucina-diagnostics`, `install secretary-maps`,
-  `install secretary-nclient` or `install lucina-proactive`, reads the binary from stdin (aarch64 ELF, at most 256 MiB, else
-  refused), keeps the old one as `<name>.prev`, moves the new one into `~/.local/bin`, and runs
-  `systemctl --user try-restart <name>.service`. It runs nothing else and reads nothing else;
+- the sshd `Match User lucina-svc` block (`exposure/surya-sshd-push.conf`) forces the same command, with no tty, forwarding, agent
+  or tunnel; the block names `lucina-svc` only, never `surya`;
+- `surya-receive` (root-owned, in `/usr/local/sbin`, program paths hardcoded) accepts exactly `install <name> <sha256> <commit>` for
+  `lucina-diagnostics`, `secretary-maps`, `secretary-nclient` or `lucina-proactive`; it reads the binary from stdin (at most
+  128 MiB, within 300 s, refusing below 288 MiB of free space and refusing a symlink at the `.new` path), requires the bytes to
+  hash to the claimed sha256 and to be an aarch64 ELF, keeps the old binary as `<name>.prev`, moves the new one into `~/.local/bin`,
+  writes `<name>.deployed` (sha256, commit, time), then runs `systemctl --user restart <name>.service`, waits, and fails unless
+  the unit is **active** (and, for diagnostics, `/health` on 127.0.0.1:8794 answers). A push that leaves nothing running fails,
+  so `lagent deploy` stops before `record` and no runtime is stamped live that never started. It runs nothing else;
 - surya holds **no private key at all for the push**: the key pair is made on nezopt and only its public half comes here.
+
+**Whoever holds the push key can run any aarch64 binary as `lucina-svc`**: the receiver checks the name, the hash the sender
+claims, and the architecture, not what the program does. The key lives on nezopt for that reason, and `lucina-svc` is an
+unprivileged account whose only writable disk is the encrypted storage.
+
+What ties a pushed binary to the commit the guard approved: the recipe's build step writes `<binary>.built-from` (the commit)
+only after a successful build; `install-binary.sh` refuses a binary whose marker is not `HEAD`, asks `deploy-guard check` again,
+and sends the **sha256** of the bytes and that commit; surya-receive refuses bytes that do not hash to it and records both. The
+guard approves a commit, not bytes; the marker and the hash are what bind the bytes to it, and they bind nothing against a
+holder of the push key who lies about the commit.
 
 As root on surya, after `surya-create`:
 
@@ -216,9 +254,23 @@ As root on surya, after `surya-create`:
 sudo install -m 0644 -o root -g root exposure/surya-sshd-push.conf /etc/ssh/sshd_config.d/60-surya-push.conf
 # edit the two placeholders (NEZOPT_TAILNET_IP, the public key from nezopt) in a copy, then:
 sudo install -d -m 0755 /etc/ssh/authorized_keys.d
-sudo install -m 0644 -o root -g root /path/to/your-filled-copy /etc/ssh/authorized_keys.d/surya
+sudo install -m 0644 -o root -g root /path/to/your-filled-copy /etc/ssh/authorized_keys.d/lucina-svc
 sudo sshd -t && sudo systemctl reload ssh
 ```
+
+### nezopt already has a standing path into the phone (the owner's decision)
+
+nezopt logs in to surya as the owner's login account, which is in `sudo`. **That is a standing path from nezopt into the phone
+that exists today and does not depend on the push key**; anyone who controls the owner's account on nezopt can already run
+commands on surya as `surya` and become root. The ACL rule `nezopt -> tag:surya:SURYA_SSH_PORT` in this change keeps SSH from
+nezopt to surya open (it is needed for the push); it does not create that path and does not narrow it, and this change adds no
+restriction on `surya`. Nothing in the push design makes it worse, and nothing makes it better.
+
+The **narrower option**, if the owner wants the push key to be the only way in from nezopt: run a second sshd on surya, only for
+`lucina-svc`, on its own port (the same pattern as the forward's second sshd on nezopt), grant the ACL `nezopt -> tag:surya:<that port>`
+only, and **remove** the rule that lets nezopt reach surya's sshd on 22. What it would break: `ssh surya` from nezopt, and every
+command-line worker that reaches the phone that way, would stop working unless a separate rule is kept for them; that is
+the owner's call, so this README states it and does not choose.
 
 ### Pushing binaries (nezopt, once; then `lagent deploy <name>-surya` does it)
 
@@ -228,23 +280,24 @@ cat ~/.ssh/surya-push.pub                                            # this one 
 # add exposure/nezopt-ssh-config.snippet to ~/.ssh/config (fill SURYA_TAILNET_IP and SURYA_SSH_PORT), then the host key of
 # surya: ssh-keyscan -p <port> <address> > /tmp/k; compare the fingerprint with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` ON surya, by eye,
 # and only then append it to ~/.ssh/known_hosts.
-export SURYA_PUSH_HOST=surya-push     # the recipe's install step reads it (set it in the environment of `lagent deploy`)
+# nothing to export: the pipeline gives a deploy step no environment, so install-binary.sh defaults SURYA_PUSH_HOST to surya-push
 ```
 
-`install-binary.sh` then runs `deploy-guard check` for the commit again, and only if the guard approves does it run
-`ssh "$SURYA_PUSH_HOST" "install <name>" < <binary>`, which is the whole push.
+`install-binary.sh` then checks the build marker against `HEAD`, runs `deploy-guard check` for the commit again, and only if the guard
+approves does it run `ssh surya-push "install <name> <sha256> <commit>" < <binary>`, which is the whole push. The alias is
+`surya-push` (override with `SURYA_PUSH_HOST` when running it by hand).
 
 ### Installing a service on surya (step 1 and 2)
 
-As the `surya` user's units, per service `<unit>`: the unit file (adapted from the nezopt one, paths under `/srv/surya`,
+As the `lucina-svc` service account's units, per service `<unit>`: the unit file (adapted from the nezopt one, paths under `/srv/surya`,
 `WantedBy=surya-vault.target`), **both** drop-ins, and `90-alert.conf` once an alert path exists (step 1 below):
 
 ```sh
-d=/home/surya/.config/systemd/user/<unit>.service.d
-sudo -u surya install -D -m 0644 vault/10-vault.conf  $d/10-vault.conf
-sudo -u surya install -D -m 0644 vault/20-sandbox.conf $d/20-sandbox.conf
-sudo -u surya XDG_RUNTIME_DIR=/run/user/$(id -u surya) systemctl --user daemon-reload
-sudo -u surya XDG_RUNTIME_DIR=/run/user/$(id -u surya) systemctl --user enable <unit>.service
+d=/home/lucina-svc/.config/systemd/user/<unit>.service.d
+sudo -u lucina-svc install -D -m 0644 vault/10-vault.conf  $d/10-vault.conf
+sudo -u lucina-svc install -D -m 0644 vault/20-sandbox.conf $d/20-sandbox.conf
+sudo -u lucina-svc XDG_RUNTIME_DIR=/run/user/$(id -u lucina-svc) systemctl --user daemon-reload
+sudo -u lucina-svc XDG_RUNTIME_DIR=/run/user/$(id -u lucina-svc) systemctl --user enable <unit>.service
 ```
 
 ### After every restart of the phone: unlock (surya, one command)
@@ -260,16 +313,18 @@ order, by hand if the script is ever missing:
 sudo cryptsetup open /var/lib/surya-vault/vault.img surya-vault     # asks the passphrase
 sudo mount /srv/surya
 sudo surya-verify                                                   # must print no FAIL
-sudo -u surya XDG_RUNTIME_DIR=/run/user/$(id -u surya) systemctl --user start surya-vault.target
+sudo -u lucina-svc XDG_RUNTIME_DIR=/run/user/$(id -u lucina-svc) systemctl --user start surya-vault.target
 ```
 
 `surya-verify` is the plaintext guarantee as checks: `/srv/surya` is on `/dev/mapper/surya-vault`, no swap on a disk, the
-journal is `Storage=volatile`, and every service under the target has `ProtectSystem=strict`. If it prints FAIL, nothing is
+journal is `Storage=volatile`, the service account is in no `sudo`, `wheel` or `adm` group, no service unit is enabled into
+`default.target` (it would start at boot, before the unlock; only the locked notice may), and every service under the target has
+`ProtectSystem=strict` and may write nowhere but `/srv/surya` (`ReadWritePaths` exactly that). If it prints FAIL, nothing is
 started; fix the line it names. If the mount fails, `surya-unlock` closes the container only if that call opened it.
 
-Check it: `mountpoint /srv/surya` and `sudo -u surya XDG_RUNTIME_DIR=/run/user/$(id -u surya) systemctl --user status surya-vault.target`.
+Check it: `mountpoint /srv/surya` and `sudo -u lucina-svc XDG_RUNTIME_DIR=/run/user/$(id -u lucina-svc) systemctl --user status surya-vault.target`.
 Until you do this, after a restart: the services are not running, nothing is mounted, and `journalctl --user -u surya-vault-locked`
-(or `cat /run/user/$(id -u surya)/surya-vault.state`) says plainly that they are waiting for you. A service started by hand
+(or `cat /run/user/$(id -u lucina-svc)/surya-vault.state`) says plainly that they are waiting for you. A service started by hand
 while locked refuses with *"encrypted storage is LOCKED ... (sudo surya-unlock)"* and has written nothing.
 
 Lock again without restarting: `sudo surya-lock` (stops the services, unmounts, closes the container). It prints
@@ -284,7 +339,7 @@ Lock again without restarting: `sudo surya-lock` (stops the services, unmounts, 
 | Postgres `127.0.0.1:5432`, Honcho `127.0.0.1:8000` (loopback only) | surya's own `127.0.0.1:5432` / `:8000` | `surya-fwd` user on a **second sshd** on nezopt, restricted key, `surya-forward.service` on surya (binds `127.0.0.1` only) |
 | nezopt's other non-loopback listeners | nobody on surya | the Tailscale ACL (first fence) and `nezopt-surya-fence.nft` (second fence) |
 | surya's diagnostics `:8794` | p1's proxy only | ACL `p1 -> tag:surya:8794` |
-| surya's sshd (push only) | nezopt only | ACL `nezopt -> tag:surya:SURYA_SSH_PORT`; one forced command, see "Once: the surya account" |
+| surya's sshd (push only) | nezopt only | ACL `nezopt -> tag:surya:SURYA_SSH_PORT`; one forced command, see "Once: the lucina-svc account" |
 
 - ACL: for `tag:surya` as source exactly `nezopt:11436`, `nezopt:8830`, `nezopt:FORWARD_SSH_PORT`; inbound to the tag exactly two rules
   (p1 to 8794, nezopt to `SURYA_SSH_PORT`); **no Tailscale SSH** for the tag (no `ssh` rule, either direction). The
@@ -304,7 +359,7 @@ Lock again without restarting: `sudo surya-lock` (stops the services, unmounts, 
   ```
   (the shared sshd on port 22 is not touched).
 - The forward's key pair is made **on surya, in the encrypted storage**, by the owner:
-  `sudo -u surya ssh-keygen -t ed25519 -N '' -C surya-forward -f /srv/surya/forward/id_ed25519` (no passphrase on this key: it opens
+  `sudo -u lucina-svc ssh-keygen -t ed25519 -N '' -C surya-forward -f /srv/surya/forward/id_ed25519` (no passphrase on this key: it opens
   only two loopback ports and lives only inside the encrypted storage), and the host key of nezopt's second sshd goes into
   `/srv/surya/forward/known_hosts` after you compare its fingerprint by eye. Only `id_ed25519.pub` leaves surya. This is the
   only private key surya holds, and it cannot open a shell anywhere.
