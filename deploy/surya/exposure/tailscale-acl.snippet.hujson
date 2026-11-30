@@ -19,6 +19,10 @@
 		// Inbound to surya, two rules and nothing else: p1 -> the diagnostics proxy port, and nezopt -> surya's sshd port
 		// (SURYA_SSH_PORT), where the push key can run one forced command (surya-receive) and nothing else. The second is the
 		// only path by which binaries reach surya; without it a deploy cannot work.
+		// NOTE for the owner: nezopt already logs in to surya as the owner's login account (in sudo), so nezopt is a standing path into
+		// the phone beyond the push key; this rule keeps SSH from nezopt to surya open and does not change that. The narrower option
+		// (a second sshd for lucina-svc only, on its own port, and no nezopt rule to surya's port 22) would stop `ssh surya` from nezopt
+		// and the command-line workers that use it: deploy/surya/README.md, "nezopt already has a standing path".
 		{"action": "accept", "src": ["p1"], "dst": ["tag:surya:8794"]},
 		{"action": "accept", "src": ["nezopt"], "dst": ["tag:surya:SURYA_SSH_PORT"]},
 	],

@@ -7,10 +7,37 @@ set -eu
 IMG=/var/lib/surya-vault/vault.img
 MAP=surya-vault
 MNT=/srv/surya
-SVC_USER=surya
+SVC_USER=lucina-svc
 SIZE=12G
 here=$(cd "$(dirname "$0")" && pwd)
 [ "$(id -u)" -eq 0 ] || { echo "surya-create: run it with sudo" >&2; exit 1; }
+# The service account is NEW and its own. The owner's login account on this phone is `surya` (uid 1000, in sudo and adm): this
+# script never reads, creates, locks or changes it. An account called lucina-svc that already exists is accepted only if it is
+# exactly what this script would have made; anything else is refused before a single change.
+HOME_DIR=/home/$SVC_USER
+refuse_account() {
+    echo "surya-create: the account $SVC_USER exists and is not the one this script makes: $1." >&2
+    echo "surya-create: refusing, nothing was changed. Fix the account by hand or choose another name (SVC_USER, in every file of deploy/surya)." >&2
+    exit 1
+}
+if id "$SVC_USER" > /dev/null 2>&1; then
+    entry=$(getent passwd "$SVC_USER")
+    a_uid=$(id -u "$SVC_USER")
+    a_home=$(printf '%s' "$entry" | cut -d: -f6)
+    a_shell=$(printf '%s' "$entry" | cut -d: -f7)
+    [ "$a_uid" -lt 1000 ] || refuse_account "its uid is $a_uid, not a system uid (below 1000)"
+    a_groups=$(id -nG "$SVC_USER" | tr ',' ' ')
+    for g in sudo wheel adm; do
+        case " $a_groups " in
+            *" $g "*) refuse_account "it is in the $g group" ;;
+        esac
+    done
+    [ "$a_home" = "$HOME_DIR" ] || refuse_account "its home is $a_home, not $HOME_DIR"
+    [ "$a_shell" = /bin/sh ] || refuse_account "its shell is $a_shell, not /bin/sh (the push needs /bin/sh for the forced command; the account is not for logins)"
+    if [ -s "$HOME_DIR/.ssh/authorized_keys" ]; then
+        refuse_account "it has its own $HOME_DIR/.ssh/authorized_keys (the only key for it is the root-owned /etc/ssh/authorized_keys.d/$SVC_USER)"
+    fi
+fi
 if [ -e "$IMG" ]; then
     echo "surya-create: $IMG already exists, so the vault is already created. Refusing: formatting it again would destroy its contents." >&2
     echo "surya-create: to start over, copy the data off the phone first, then sudo surya-lock, and remove the image by hand." >&2
@@ -24,8 +51,8 @@ for need in cryptsetup mkfs.ext4 fallocate chattr runuser loginctl; do
     command -v "$need" > /dev/null || { echo "surya-create: $need is missing (sudo apt install cryptsetup e2fsprogs util-linux)" >&2; exit 1; }
 done
 # The account: a login shell only so that sshd can run the ONE forced command (surya-receive); its key comes from a
-# root-owned file (exposure/surya-sshd-push.conf), the password is locked, and it has no other key.
-id "$SVC_USER" > /dev/null 2>&1 || useradd --system --create-home --shell /bin/sh "$SVC_USER"
+# root-owned file (exposure/surya-sshd-push.conf), the password is locked, and it has no other key. Only ever lucina-svc.
+id "$SVC_USER" > /dev/null 2>&1 || useradd --system --create-home --home-dir "$HOME_DIR" --shell /bin/sh "$SVC_USER"
 passwd -l "$SVC_USER" > /dev/null
 loginctl enable-linger "$SVC_USER"
 uid=$(id -u "$SVC_USER")

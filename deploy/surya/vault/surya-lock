@@ -4,7 +4,7 @@
 set -u
 MAP=surya-vault
 MNT=/srv/surya
-SVC_USER=surya
+SVC_USER=lucina-svc
 [ "$(id -u)" -eq 0 ] || { echo "surya-lock: run it with sudo" >&2; exit 1; }
 uid=$(id -u "$SVC_USER")
 if ! runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user stop surya-vault.target; then

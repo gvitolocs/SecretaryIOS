@@ -1,4 +1,4 @@
-# TEMPLATE, step 1: surya user unit ~/.config/systemd/user/surya-forward.service. Keeps the two nezopt loopback services
+# TEMPLATE, step 1: lucina-svc user unit ~/.config/systemd/user/surya-forward.service. Keeps the two nezopt loopback services
 # (Postgres 5432, Honcho 8000) reachable on surya's OWN loopback, and only there: every -L names 127.0.0.1 and
 # GatewayPorts=no refuses anything else. The key is in the encrypted storage, so this unit starts only after the unlock.
 # Placeholders: NEZOPT_TAILNET_IP, FORWARD_SSH_PORT.

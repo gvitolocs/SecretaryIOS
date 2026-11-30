@@ -8,7 +8,7 @@
 set -u
 MAP=surya-vault
 MNT=/srv/surya
-SVC_USER=surya
+SVC_USER=lucina-svc
 bad=0
 ok() { echo "surya-verify: ok: $1"; }
 fail() { echo "surya-verify: FAIL: $1" >&2; bad=1; }
@@ -21,10 +21,20 @@ if [ -z "$disk_swap" ]; then ok "no swap on a disk"; else fail "swap on the unen
 storage=$(systemd-analyze cat-config systemd/journald.conf 2> /dev/null | sed -n 's/^Storage=//p' | tail -n 1)
 if [ "$storage" = volatile ]; then ok "journal is volatile"; else fail "journal Storage is '${storage:-unset}', want volatile (README.md, 'The journal and swap')"; fi
 uid=$(id -u "$SVC_USER")
+groups=$(id -nG "$SVC_USER" 2> /dev/null || true)
+for g in sudo wheel adm; do
+    case " $groups " in
+        *" $g "*) fail "the service account $SVC_USER is in the $g group (it must be a plain service account)" ;;
+    esac
+done
+default_units=$(runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user show -p Wants -p Requires --value default.target 2> /dev/null | grep -o '[A-Za-z0-9_.@-]*\.service' | grep -v '^surya-vault-locked\.service$' || true)
+if [ -z "$default_units" ]; then ok "no service starts from default.target (only the locked notice)"; else fail "service units enabled into default.target start at boot, before the unlock: $default_units (they must be WantedBy=surya-vault.target)"; fi
 units=$(runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user list-dependencies --plain --no-pager surya-vault.target 2> /dev/null | grep -o '[A-Za-z0-9_.@-]*\.service' || true)
 if [ -z "$units" ]; then ok "no service is under surya-vault.target yet"; fi
 for u in $units; do
     p=$(runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user show -p ProtectSystem --value "$u" 2> /dev/null || true)
     if [ "$p" = strict ]; then ok "$u has ProtectSystem=strict"; else fail "$u has ProtectSystem='${p:-unknown}', want strict: install vault/20-sandbox.conf for it"; fi
+    rw=$(runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user show -p ReadWritePaths --value "$u" 2> /dev/null || true)
+    if [ "$rw" = "$MNT" ]; then ok "$u may write only $MNT"; else fail "$u has ReadWritePaths='${rw:-none}', want exactly $MNT: writable paths outside the encrypted storage"; fi
 done
 exit "$bad"

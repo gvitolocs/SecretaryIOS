@@ -2,12 +2,12 @@
 # surya-unlock: the owner's unlock after every restart of the phone. Run by hand, as root: sudo surya-unlock
 # Opens the LUKS container (cryptsetup asks for the passphrase on this terminal; it is never in a file, an argument or
 # the environment), mounts /srv/surya (fstab line with noauto), checks the plaintext guarantees (surya-verify), and only
-# then starts surya-vault.target as the surya user. It closes a container only if THIS call opened it.
+# then starts surya-vault.target as the lucina-svc service account. It closes a container only if THIS call opened it.
 set -eu
 IMG=/var/lib/surya-vault/vault.img
 MAP=surya-vault
 MNT=/srv/surya
-SVC_USER=surya
+SVC_USER=lucina-svc
 here=$(cd "$(dirname "$0")" && pwd)
 [ "$(id -u)" -eq 0 ] || { echo "surya-unlock: run it with sudo" >&2; exit 1; }
 if mountpoint -q "$MNT"; then
