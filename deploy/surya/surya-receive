@@ -1,41 +1,65 @@
 #!/bin/sh
 # surya-receive: the ONE command the push key may run on surya (LA-C075). Install it root-owned as
 # /usr/local/sbin/surya-receive; exposure/surya-push-authorized_keys.template forces it, and nothing else, for that key.
-#   nezopt:  ssh surya-push "install lucina-diagnostics" < aarch64-binary
-# It installs exactly one of four named binaries into ~/.local/bin of the surya user, keeps the previous one as .prev, and
-# try-restarts the unit of the same name. The command comes from SSH_ORIGINAL_COMMAND and is matched whole against an
-# allowlist, never interpreted; the binary comes from stdin and must be an aarch64 ELF. It opens no shell, reads no
-# other file, and needs no key: the unit's data is on the encrypted storage, this touches only the binary.
+#   nezopt:  ssh surya-push "install lucina-diagnostics <sha256> <commit>" < aarch64-binary
+# It installs exactly one of four named binaries into ~/.local/bin of the lucina-svc service account, keeps the previous one
+# as .prev, restarts the unit of the same name, and checks that it is active (diagnostics: and answers /health). The command
+# comes from SSH_ORIGINAL_COMMAND and is matched whole against an allowlist, never interpreted; the binary comes from stdin and
+# must be an aarch64 ELF whose sha256 is the one claimed. It opens no shell, reads no other file, and needs no key.
+# Space: the new file and the .prev copy are both on the unencrypted disk, up to 128 MiB each, so it wants 288 MiB of free
+# space in ~/.local/bin and refuses below that. Reading stdin gives up after 300 s.
 set -eu
 umask 077
 cmd=${SSH_ORIGINAL_COMMAND-}
+refuse() { echo "surya-receive: refused: $1" >&2; exit "${2:-2}"; }
 case $cmd in
-    'install lucina-diagnostics') name=lucina-diagnostics ;;
-    'install secretary-maps') name=secretary-maps ;;
-    'install secretary-nclient') name=secretary-nclient ;;
-    'install lucina-proactive') name=lucina-proactive ;;
-    *) echo "surya-receive: refused: only 'install <name>' for one of the four first movers" >&2; exit 2 ;;
+    *[!a-z0-9\ -]*) refuse "characters outside a-z 0-9 - and space" ;;
 esac
+set -f
+# shellcheck disable=SC2086  # the words are split on purpose; the characters were checked above
+set -- $cmd
+set +f
+[ $# -eq 4 ] && [ "$1" = install ] || refuse "only 'install <name> <sha256> <commit>'"
+case $2 in
+    lucina-diagnostics | secretary-maps | secretary-nclient | lucina-proactive) name=$2 ;;
+    *) refuse "$2 is not one of the four first movers" ;;
+esac
+sha=$3
+commit=$4
+[ "${#sha}" -eq 64 ] && [ -z "$(printf '%s' "$sha" | tr -d '0-9a-f')" ] || refuse "the sha256 must be 64 lowercase hex digits"
+[ "${#commit}" -eq 40 ] && [ -z "$(printf '%s' "$commit" | tr -d '0-9a-f')" ] || refuse "the commit must be 40 lowercase hex digits"
 bindir=${HOME:?}/.local/bin
 new=$bindir/$name.new
-[ -d "$bindir" ] || { echo "surya-receive: $bindir does not exist (README.md, 'Once: the surya account')" >&2; exit 1; }
+[ -d "$bindir" ] || refuse "$bindir does not exist (README.md, 'Once: the lucina-svc account')" 1
+if [ -L "$new" ]; then refuse "$new is a symlink; it is not followed" 1; fi
+if [ -L "$bindir/$name" ]; then refuse "$bindir/$name is a symlink" 1; fi
+avail=$(df -Pk "$bindir" | awk 'NR == 2 { print $4 }')
+[ "${avail:-0}" -ge 294912 ] || refuse "free space in $bindir is ${avail:-0} KiB, 294912 KiB (288 MiB) are needed" 1
+rm -f "$new"
 trap 'rm -f "$new"' EXIT
-# At most 256 MiB; a longer stream is cut and then fails the ELF check below or the size check here.
-head -c 268435457 > "$new"
+# At most 128 MiB (a longer stream is cut and fails the hash), at most 300 s.
+(set -C; timeout 300 head -c 134217729 > "$new")
 size=$(wc -c < "$new")
-[ "$size" -gt 64 ] && [ "$size" -le 268435456 ] || { echo "surya-receive: refused: size $size" >&2; exit 1; }
+[ "$size" -gt 64 ] && [ "$size" -le 134217728 ] || refuse "size $size" 1
+[ "$(sha256sum "$new" | cut -d' ' -f1)" = "$sha" ] || refuse "the bytes do not match the claimed sha256" 1
 # ELF magic, 64-bit little endian, e_machine 0xB7 (183, aarch64) at offset 18.
 head20=$(od -An -v -tx1 -N20 "$new" | tr -d ' \n')
 case $head20 in
     7f454c460201*) ;;
-    *) echo "surya-receive: refused: not a 64-bit ELF" >&2; exit 1 ;;
+    *) refuse "not a 64-bit ELF" 1 ;;
 esac
-[ "$(printf '%s' "$head20" | cut -c37-40)" = b700 ] || { echo "surya-receive: refused: not an aarch64 binary" >&2; exit 1; }
+[ "$(printf '%s' "$head20" | cut -c37-40)" = b700 ] || refuse "not an aarch64 binary" 1
 chmod 0755 "$new"
 [ ! -f "$bindir/$name" ] || cp -p "$bindir/$name" "$bindir/$name.prev"
 mv -f "$new" "$bindir/$name"
 trap - EXIT
+printf 'sha256 %s\ncommit %s\nat %s\n' "$sha" "$commit" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$bindir/$name.deployed"
 XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 export XDG_RUNTIME_DIR
-"${SURYA_SYSTEMCTL:-/usr/bin/systemctl}" --user try-restart "$name.service"
-echo "surya-receive: installed $name"
+/usr/bin/systemctl --user restart "$name.service" || { echo "surya-receive: $name installed, but its unit did not start (storage locked? see: journalctl --user -u $name)" >&2; exit 1; }
+sleep 2
+/usr/bin/systemctl --user is-active "$name.service" > /dev/null || { echo "surya-receive: $name installed, but $name.service is not active" >&2; exit 1; }
+if [ "$name" = lucina-diagnostics ]; then
+    /usr/bin/curl -fsS -m 5 -o /dev/null http://127.0.0.1:8794/health || { echo "surya-receive: $name is active but /health did not answer" >&2; exit 1; }
+fi
+echo "surya-receive: installed $name $sha"
