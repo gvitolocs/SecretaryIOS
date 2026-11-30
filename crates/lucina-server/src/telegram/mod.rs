@@ -890,7 +890,7 @@ impl Bot {
         let max_duration = self.cfg.max_audio_seconds;
         if max_duration > 0 && duration > max_duration {
             let text = format!(
-                "Sono {persona}: questo audio è troppo lungo ({duration}s). Limite attuale: {max_duration}s."
+                "I'm {persona}: this audio is too long ({duration}s). The current limit is {max_duration}s."
             );
             self.reply(m, &tl, (&caption, voice), &text, false).await;
             return;
@@ -957,7 +957,7 @@ impl Bot {
                     tracing::error!(update_id = m.update_id, chat_id = %m.chat_id, error = %e, "telegram {kind} handling failed");
                 }
                 let text = format!(
-                    "Sono {persona}: ho ricevuto il messaggio audio, ma non sono riuscito a trascriverlo adesso."
+                    "I'm {persona}: I got the voice message, but I couldn't transcribe it just now."
                 );
                 self.reply(m, &tl, (&caption, voice), &text, false).await;
             }
@@ -1042,10 +1042,10 @@ impl Bot {
             Err(e) => {
                 tracing::error!(update_id = m.update_id, error = %e, "telegram file handling failed");
                 let text = if photo {
-                    format!("Sono {persona}: ho ricevuto l’immagine, ma non sono riuscito ad analizzarla adesso.")
+                    format!("I'm {persona}: I got the image, but I couldn't analyse it just now.")
                 } else {
                     format!(
-                        "{persona}: non sono riuscito a gestire il documento: {}",
+                        "I'm {persona}: I couldn't process the document: {}",
                         e.to_string().chars().take(1000).collect::<String>()
                     )
                 };
