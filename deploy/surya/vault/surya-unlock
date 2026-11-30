@@ -1,0 +1,20 @@
+#!/bin/sh
+# surya-unlock: the owner's unlock after every restart of the phone. Run by hand, as root: sudo surya-unlock
+# Opens the LUKS container (cryptsetup asks for the passphrase on this terminal; it is never in a file, an argument or
+# the environment), mounts /srv/surya (fstab line with noauto), then starts surya-vault.target as the surya user.
+set -eu
+IMG=/var/lib/surya-vault/vault.img
+MAP=surya-vault
+MNT=/srv/surya
+SVC_USER=surya
+[ "$(id -u)" -eq 0 ] || { echo "surya-unlock: run it with sudo" >&2; exit 1; }
+if mountpoint -q "$MNT"; then
+    echo "surya-unlock: $MNT is already mounted"
+else
+    [ -e "/dev/mapper/$MAP" ] || cryptsetup open "$IMG" "$MAP"
+    mount "$MNT" || { cryptsetup close "$MAP"; echo "surya-unlock: mount failed, container closed again" >&2; exit 1; }
+fi
+uid=$(id -u "$SVC_USER")
+runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user start surya-vault.target
+rm -f "/run/user/$uid/surya-vault.state"
+echo "surya-unlock: unlocked, services started"

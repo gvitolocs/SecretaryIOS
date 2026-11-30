@@ -1,0 +1,13 @@
+#!/bin/sh
+# surya-lock: stop the services, unmount, close the container. Run by hand, as root: sudo surya-lock
+# After this nothing on surya can read the data until the next surya-unlock.
+set -eu
+MAP=surya-vault
+MNT=/srv/surya
+SVC_USER=surya
+[ "$(id -u)" -eq 0 ] || { echo "surya-lock: run it with sudo" >&2; exit 1; }
+uid=$(id -u "$SVC_USER")
+runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user stop surya-vault.target
+if mountpoint -q "$MNT"; then umount "$MNT"; fi
+if [ -e "/dev/mapper/$MAP" ]; then cryptsetup close "$MAP"; fi
+echo "surya-lock: locked"
