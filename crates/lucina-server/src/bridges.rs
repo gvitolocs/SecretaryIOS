@@ -237,7 +237,7 @@ pub async fn notes_turn(
     session: &str,
     source: &str,
 ) -> Outcome {
-    let lang = intent.lang();
+    let lang = lucina_intent::lang::ReplyLang::from_code(intent.lang());
     let out = |reply: String, action_result: String| Outcome {
         reply,
         action: "notes".into(),
