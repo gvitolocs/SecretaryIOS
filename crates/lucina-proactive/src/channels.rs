@@ -267,7 +267,7 @@ impl Channels {
     pub fn notify_body(&self, m: &Outgoing, timeline_id: Option<&str>) -> Value {
         let mut b = json!({
             "category": "lucina_message",
-            "title": lang::notify_title(&m.language),
+            "title": lang::notify_title(lang::ReplyLang::from_code(&m.language)),
             "body": text::clip(&m.text, 2000),
             "route": format!("/?outreach={}", m.outreach_id),
             "dedupKey": format!("proactive:{}", m.outreach_id),
@@ -384,7 +384,7 @@ impl Channels {
                         .send(
                             chat,
                             &m.text,
-                            Some((lang::telegram_button(&m.language), &link)),
+                            Some((lang::telegram_button(lang::ReplyLang::from_code(&m.language)), &link)),
                         )
                         .await
                     {

@@ -63,7 +63,9 @@ fn outreach(kind: Kind, now: DateTime<Utc>, c: Option<Uuid>, unsolicited: bool) 
         channel: "app".into(),
         message: "ciao".into(),
         priority: Priority::Normal,
-        actions: lucina_proactive::lang::feedback_actions("it"),
+        actions: lucina_proactive::lang::feedback_actions(
+            lucina_proactive::lang::ReplyLang::En,
+        ),
         why: "w".into(),
         language: "it".into(),
         dry_run: true,

@@ -17,6 +17,7 @@
 
 use serde_json::{json, Value};
 
+use crate::lang::ReplyLang;
 use crate::re;
 
 /// What the task is allowed to do.
@@ -238,22 +239,16 @@ pub fn task_text(text: &str, mode: Mode) -> String {
     }
 }
 
-/// The acknowledgement, in the owner's language (`en`, `it`, `da`).
-pub fn ack(lang: &str, app: App, mode: Mode) -> String {
+/// The acknowledgement, in the owner's reply language (English or Danish).
+pub fn ack(lang: ReplyLang, app: App, mode: Mode) -> String {
     let a = app.label();
     match (lang, mode) {
-        ("da", Mode::DesktopJob) => "Ok, det gør jeg på min computer nu.".to_owned(),
+        (ReplyLang::Da, Mode::DesktopJob) => "Ok, det gør jeg på min computer nu.".to_owned(),
         (_, Mode::DesktopJob) => "On it: I'm doing this on my computer now.".to_owned(),
-        ("it", Mode::ReadOnly) => {
-            format!("Ok, apro {a} sul mio computer e do un'occhiata — solo lettura.")
-        }
-        ("it", Mode::NeedsConfirmation) => format!(
-            "Ok, apro {a} sul mio computer: preparo al massimo una bozza, non invio nulla senza il tuo ok."
-        ),
-        ("da", Mode::ReadOnly) => {
+        (ReplyLang::Da, Mode::ReadOnly) => {
             format!("Ok, jeg åbner {a} på min computer og kigger — kun læsning.")
         }
-        ("da", Mode::NeedsConfirmation) => format!(
+        (ReplyLang::Da, Mode::NeedsConfirmation) => format!(
             "Ok, jeg åbner {a} på min computer: jeg laver højst et udkast og sender intet uden dit ok."
         ),
         (_, Mode::ReadOnly) => {
@@ -265,10 +260,11 @@ pub fn ack(lang: &str, app: App, mode: Mode) -> String {
     }
 }
 
-/// The owner's language (`en`, `it`, `da`): the words of these requests first, then the detectors.
-fn lang_of(text: &str) -> &'static str {
+/// The reply language for these requests (English or Danish): the words of the
+/// requests first, then the detectors. An Italian cue is answered in English.
+fn lang_of(text: &str) -> ReplyLang {
     if re!(r"\b(?:controlla\w*|guarda\w*|apri\w*|leggi|esplora\w*|vedi|dai un.occhiata|nel tuo|sul tuo|il tuo|la tua|mia posta|ho gi[àa]|posta inviata|posta in arrivo)\b", "i").test(text) {
-        return "it";
+        return ReplyLang::En;
     }
     if re!(
         r"\b(?:tjek\w*|[åa]bn\w*|kig\w*|din computer|min indbakke|indbakke|har giuseppe)\b|[æøå]",
@@ -276,11 +272,11 @@ fn lang_of(text: &str) -> &'static str {
     )
     .test(text)
     {
-        return "da";
+        return ReplyLang::Da;
     }
     crate::lang::detect(text)
-        .map(|l| l.reply().code())
-        .unwrap_or_else(|| crate::tasks::guess_lang(text))
+        .map(|l| l.reply())
+        .unwrap_or_else(|| ReplyLang::from_code(crate::tasks::guess_lang(text)))
 }
 
 /// The `computer_task` plan for a message, or `None` when it is not routed.
@@ -290,14 +286,22 @@ pub fn plan(text: &str) -> Option<Value> {
     let lang = lang_of(&fixed);
     let ack = match au_site(&fixed).filter(|_| mode == Mode::ReadOnly) {
         Some(site) => match lang {
-            "it" => format!("Ok, apro {site} sul mio computer e do un'occhiata — solo lettura."),
-            "da" => format!("Ok, jeg åbner {site} på min computer og kigger — kun læsning."),
-            _ => format!("Ok, I'm opening {site} on my computer and having a look — read-only."),
+            ReplyLang::Da => {
+                format!("Ok, jeg åbner {site} på min computer og kigger — kun læsning.")
+            }
+            ReplyLang::En => {
+                format!("Ok, I'm opening {site} on my computer and having a look — read-only.")
+            }
         },
         None if mode == Mode::ReadOnly && caller_lookup(&fixed) => match lang {
-            "it" => "Ok, cerco questi numeri sul web dal mio computer — solo lettura, con le fonti.".to_owned(),
-            "da" => "Ok, jeg slår numrene op på nettet fra min computer — kun læsning, med kilder.".to_owned(),
-            _ => "Ok, I'm looking these numbers up on the web from my computer — read-only, with sources.".to_owned(),
+            ReplyLang::Da => {
+                "Ok, jeg slår numrene op på nettet fra min computer — kun læsning, med kilder."
+                    .to_owned()
+            }
+            ReplyLang::En => {
+                "Ok, I'm looking these numbers up on the web from my computer — read-only, with sources."
+                    .to_owned()
+            }
         },
         None => ack(lang, app_of(&fixed), mode),
     };
@@ -466,10 +470,11 @@ mod tests {
         assert!(task.contains(READ_ONLY_SUFFIX));
         assert!(task.contains("open the Sent folder"));
 
+        // An Italian message gets an English ack (one deterministic template).
         let p = plan("controlla Outlook nel tuo browser").unwrap();
         assert_eq!(
             p["ack"],
-            "Ok, apro Outlook sul mio computer e do un'occhiata — solo lettura."
+            "Ok, I'm opening Outlook on my computer and having a look — read-only."
         );
         let p = plan("tjek Outlook på din computer").unwrap();
         assert!(p["ack"]
@@ -490,7 +495,11 @@ mod tests {
         assert!(p["ack"].as_str().unwrap().contains("read-only"), "{p}");
         let it = "Usa il tuo browser per cercare sul web chi ha chiamato da +45 70 40 52 05.";
         assert_eq!(classify(it), Some(Mode::ReadOnly));
-        assert!(plan(it).unwrap()["ack"].as_str().unwrap().starts_with("Ok, cerco"));
+        // Italian input is answered in English, not Italian.
+        assert!(plan(it).unwrap()["ack"]
+            .as_str()
+            .unwrap()
+            .starts_with("Ok, I'm looking these numbers up"));
         let da = "Brug din browser og find hvem der har ringet fra 70 40 52 05.";
         assert_eq!(classify(da), Some(Mode::ReadOnly));
         // Not her browser, or no number: not routed here.
