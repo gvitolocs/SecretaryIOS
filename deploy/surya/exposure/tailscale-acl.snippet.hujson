@@ -1,5 +1,5 @@
 // TEMPLATE, applied by nobody: the pieces to MERGE into the tailnet policy file by hand (admin console, Access controls).
-// Placeholders: NEZOPT, P1 are the machines' tailnet addresses or host aliases in the owner's policy; FORWARD_SSH_PORT is the
+// Placeholders: SURYA_SSH_PORT is the port of surya's sshd (exposure/surya-sshd-push.conf). NEZOPT, P1 are the machines' tailnet addresses or host aliases in the owner's policy; FORWARD_SSH_PORT is the
 // port of the sshd that serves the forward user (deploy/surya/exposure/nezopt-sshd-surya-fwd.conf).
 {
 	"tagOwners": {
@@ -16,8 +16,11 @@
 		{"action": "accept", "src": ["tag:surya"], "dst": ["nezopt:11436"]}, // Qwen gateway (key)
 		{"action": "accept", "src": ["tag:surya"], "dst": ["nezopt:8830"]},  // media public API (key)
 		{"action": "accept", "src": ["tag:surya"], "dst": ["nezopt:FORWARD_SSH_PORT"]}, // forward user: only 127.0.0.1:5432 and :8000
-		// p1 -> surya: only the proxy to diagnostics. Nothing else may open a connection to surya.
+		// Inbound to surya, two rules and nothing else: p1 -> the diagnostics proxy port, and nezopt -> surya's sshd port
+		// (SURYA_SSH_PORT), where the push key can run one forced command (surya-receive) and nothing else. The second is the
+		// only path by which binaries reach surya; without it a deploy cannot work.
 		{"action": "accept", "src": ["p1"], "dst": ["tag:surya:8794"]},
+		{"action": "accept", "src": ["nezopt"], "dst": ["tag:surya:SURYA_SSH_PORT"]},
 	],
 
 	// No Tailscale SSH for the tag: there is no "ssh" rule with tag:surya as src or dst, and none may be added.
@@ -34,6 +37,11 @@
 			"src": "P1_TAILNET_IP",
 			"accept": ["tag:surya:8794"],
 			"deny": ["tag:surya:22", "tag:surya:5432"],
+		},
+		{
+			"src": "NEZOPT_TAILNET_IP",
+			"accept": ["tag:surya:SURYA_SSH_PORT"],
+			"deny": ["tag:surya:8794", "tag:surya:5432"],
 		},
 	],
 }

@@ -2,10 +2,11 @@
 # (Postgres 5432, Honcho 8000) reachable on surya's OWN loopback, and only there: every -L names 127.0.0.1 and
 # GatewayPorts=no refuses anything else. The key is in the encrypted storage, so this unit starts only after the unlock.
 # Placeholders: NEZOPT_TAILNET_IP, FORWARD_SSH_PORT.
+# A user manager knows no system units, so there is no After= on the network or tailscaled here: Restart=on-failure
+# below retries every 10 s until the tailnet is up. The vault drop-in (vault/10-vault.conf) applies to this unit too.
 [Unit]
 Description=Forward nezopt 127.0.0.1:5432 and :8000 to surya 127.0.0.1 (ssh, restricted key)
-After=network-online.target tailscaled.service surya-vault.target
-Wants=network-online.target
+After=surya-vault.target
 PartOf=surya-vault.target
 
 [Service]

@@ -1,0 +1,63 @@
+#!/bin/sh
+# surya-create: make the encrypted storage, ONCE. Run by hand on surya, as root, from this directory (the files next to it are
+# installed from here, nothing is pulled):  sudo sh surya-create
+# It asks for the passphrase itself, at cryptsetup's prompts (never in a file or an argument). It refuses to run again over an
+# existing vault, because a second format of the same image destroys everything in it.
+set -eu
+IMG=/var/lib/surya-vault/vault.img
+MAP=surya-vault
+MNT=/srv/surya
+SVC_USER=surya
+SIZE=12G
+here=$(cd "$(dirname "$0")" && pwd)
+[ "$(id -u)" -eq 0 ] || { echo "surya-create: run it with sudo" >&2; exit 1; }
+if [ -e "$IMG" ]; then
+    echo "surya-create: $IMG already exists, so the vault is already created. Refusing: formatting it again would destroy its contents." >&2
+    echo "surya-create: to start over, copy the data off the phone first, then sudo surya-lock, and remove the image by hand." >&2
+    exit 1
+fi
+if cryptsetup status "$MAP" > /dev/null 2>&1 || mountpoint -q "$MNT"; then
+    echo "surya-create: $MAP is open or $MNT is mounted: refusing" >&2
+    exit 1
+fi
+for need in cryptsetup mkfs.ext4 fallocate chattr runuser loginctl; do
+    command -v "$need" > /dev/null || { echo "surya-create: $need is missing (sudo apt install cryptsetup e2fsprogs util-linux)" >&2; exit 1; }
+done
+# The account: a login shell only so that sshd can run the ONE forced command (surya-receive); its key comes from a
+# root-owned file (exposure/surya-sshd-push.conf), the password is locked, and it has no other key.
+id "$SVC_USER" > /dev/null 2>&1 || useradd --system --create-home --shell /bin/sh "$SVC_USER"
+passwd -l "$SVC_USER" > /dev/null
+loginctl enable-linger "$SVC_USER"
+uid=$(id -u "$SVC_USER")
+install -d -m 0700 /var/lib/surya-vault
+fallocate -l "$SIZE" "$IMG"
+chmod 0600 "$IMG"
+CIPHER="--cipher aes-xts-plain64 --key-size 512"
+grep -q -m1 -w aes /proc/cpuinfo || CIPHER="--cipher xchacha12,aes-adiantum-plain64 --key-size 256"
+# shellcheck disable=SC2086  # CIPHER is two options on purpose
+cryptsetup luksFormat --type luks2 $CIPHER --hash sha256 --pbkdf argon2id --pbkdf-memory 262144 "$IMG"
+cryptsetup open "$IMG" "$MAP"
+mkfs.ext4 -L surya-vault -m 0 "/dev/mapper/$MAP"
+cryptsetup close "$MAP"
+# The mount point is made immutable while it is empty and nothing is mounted on it.
+install -d -m 0755 "$MNT"
+chattr +i "$MNT"
+grep -q '^/dev/mapper/surya-vault ' /etc/fstab || echo '/dev/mapper/surya-vault /srv/surya ext4 noauto,nofail,nodev,nosuid,noexec 0 0' >> /etc/fstab
+install -m 0755 "$here/surya-unlock" "$here/surya-lock" "$here/surya-verify" /usr/local/sbin/
+install -m 0755 "$here/../surya-receive" /usr/local/sbin/
+home=$(getent passwd "$SVC_USER" | cut -d: -f6)
+install -d -m 0755 -o "$SVC_USER" -g "$SVC_USER" "$home/.local" "$home/.local/bin" "$home/.config" "$home/.config/systemd" "$home/.config/systemd/user"
+install -m 0644 -o "$SVC_USER" -g "$SVC_USER" "$here/surya-vault.target" "$here/surya-vault-locked.service" "$home/.config/systemd/user/"
+runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user daemon-reload
+runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user enable surya-vault-locked.service
+# First open: lay out the directories inside, then back up the header and close again.
+cryptsetup open "$IMG" "$MAP"
+mount "$MNT"
+install -d -m 0700 -o "$SVC_USER" -g "$SVC_USER" "$MNT/data" "$MNT/etc" "$MNT/broker" "$MNT/forward" "$MNT/cache" "$MNT/tmp"
+cryptsetup luksHeaderBackup "$IMG" --header-backup-file /root/surya-vault.header
+chmod 0600 /root/surya-vault.header
+umount "$MNT"
+cryptsetup close "$MAP"
+echo "surya-create: done, the vault is locked."
+echo "surya-create: copy /root/surya-vault.header to OFFLINE storage now (it plus your passphrase opens the data), then: sudo shred -u /root/surya-vault.header"
+echo "surya-create: next: sudo surya-unlock"

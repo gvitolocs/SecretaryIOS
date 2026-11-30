@@ -1,13 +1,22 @@
 #!/bin/sh
 # surya-lock: stop the services, unmount, close the container. Run by hand, as root: sudo surya-lock
-# After this nothing on surya can read the data until the next surya-unlock.
-set -eu
+# It says "locked" only when all three happened. Any step that fails is reported with what is still open, and it exits 1.
+set -u
 MAP=surya-vault
 MNT=/srv/surya
 SVC_USER=surya
 [ "$(id -u)" -eq 0 ] || { echo "surya-lock: run it with sudo" >&2; exit 1; }
 uid=$(id -u "$SVC_USER")
-runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user stop surya-vault.target
-if mountpoint -q "$MNT"; then umount "$MNT"; fi
-if [ -e "/dev/mapper/$MAP" ]; then cryptsetup close "$MAP"; fi
+if ! runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user stop surya-vault.target; then
+    echo "surya-lock: the services did NOT all stop: the vault is STILL OPEN and mounted, nothing was unmounted" >&2
+    exit 1
+fi
+if mountpoint -q "$MNT" && ! umount "$MNT"; then
+    echo "surya-lock: umount of $MNT failed (busy?): the services are stopped but the vault is STILL OPEN. See what holds it: fuser -vm $MNT" >&2
+    exit 1
+fi
+if cryptsetup status "$MAP" > /dev/null 2>&1 && ! cryptsetup close "$MAP"; then
+    echo "surya-lock: $MNT is unmounted but the container is STILL OPEN: sudo cryptsetup close $MAP" >&2
+    exit 1
+fi
 echo "surya-lock: locked"
