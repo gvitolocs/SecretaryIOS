@@ -810,6 +810,78 @@ mod tests {
                 "crates/lucina-memo/src/meetings/publish.rs",
                 &["Riunione pronta"],
             ),
+            // The rest of the reply surfaces (run LA-R177, second reader): every
+            // one of them answers in English or Danish, whatever the input.
+            (
+                "crates/lucina-intent/src/notes.rs",
+                &[
+                    "\"it\" =>",
+                    "Fatto: ho salvato la nota",
+                    "Le tue note",
+                    "Cosa devo salvare",
+                ],
+            ),
+            ("crates/lucina-intent/src/calendar.rs", &["\"it\" =>"]),
+            (
+                "crates/lucina-intent/src/calendar_event.rs",
+                &["\"it\" =>", "(\"it\","],
+            ),
+            (
+                "crates/lucina-server/src/agenda.rs",
+                &[
+                    "\"it\" =>",
+                    "(\"it\",",
+                    "=> \"Naviga\"",
+                    "\"{n} mere\"",
+                    "tutto il giorno",
+                ],
+            ),
+            (
+                "crates/lucina-intent/src/tasks.rs",
+                &[
+                    "\"it\" =>",
+                    "Fatto: ho spostato",
+                    "Aggiunta: ",
+                    "Bravo! Segnato",
+                    "Oggi hai ",
+                ],
+            ),
+            (
+                "crates/lucina-intent/src/game.rs",
+                &["\"it\" =>", "Pokémon Rosso", "sto giocando"],
+            ),
+            (
+                "crates/lucina-intent/src/outfit.rs",
+                &["\"it\" =>", "ho messo ", "Come sto?"],
+            ),
+            (
+                "crates/lucina-server/src/grocery_turn.rs",
+                &["\"it\" =>", "Ho aggiunto ", "Lista della spesa"],
+            ),
+            (
+                "crates/lucina-delegate/src/card.rs",
+                &[
+                    "\"it\" =>",
+                    "(\"it\",",
+                    "Ho chiesto a",
+                    "risposta pronta",
+                    "Perché:",
+                ],
+            ),
+            ("crates/lucina-delegate/src/judge.rs", &["\"it\" =>"]),
+            (
+                "crates/lucina-delegate/src/engine.rs",
+                &["\"it\" =>", "== \"it\"", "(\"it\","],
+            ),
+            (
+                "crates/lucina-delegate/src/policy.rs",
+                &["\"it\" =>", "(\"it\","],
+            ),
+            (
+                "crates/lucina-server/src/owner_secrets.rs",
+                &["\"it\" =>", "(\"it\","],
+            ),
+            ("crates/lucina-server/src/bridges.rs", &["\"it\" =>"]),
         ];
         for (rel, needles) in migrated {
             let text = std::fs::read_to_string(repo.join(rel))
