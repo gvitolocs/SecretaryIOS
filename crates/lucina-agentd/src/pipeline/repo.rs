@@ -978,17 +978,15 @@ mod tests {
         // cargo off, diffgate off: nothing.
         r.merge.cargo = "off".into();
         r.merge.diffgate = false;
-        assert!(
-            plan(
-                &r,
-                &changed(&["crates/lucina-agentd/src/a.rs"]),
-                &crates(),
-                true,
-                "A..B",
-                &[]
-            )
-            .is_empty()
-        );
+        assert!(plan(
+            &r,
+            &changed(&["crates/lucina-agentd/src/a.rs"]),
+            &crates(),
+            true,
+            "A..B",
+            &[]
+        )
+        .is_empty());
     }
 
     #[test]
@@ -1208,10 +1206,9 @@ mod tests {
             "cargo test: skipped (every touched crate is in test_skip)"
         );
         // The whole workspace is never run instead.
-        assert!(
-            g.iter()
-                .all(|g| !g.run.contains("--workspace") || g.run.starts_with("cargo check"))
-        );
+        assert!(g
+            .iter()
+            .all(|g| !g.run.contains("--workspace") || g.run.starts_with("cargo check")));
     }
 
     #[test]
