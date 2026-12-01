@@ -2836,4 +2836,45 @@ deep-codex = ["qoder", "codex-a"]
             assert_eq!(job.empty, None, "{lane_lost}");
         }
     }
+
+    /// A run the owner ended with `lane stop` is over on the very poll that reads the answer:
+    /// the job keeps its state no longer and is not called lost once `lost_after` has passed.
+    #[tokio::test]
+    async fn a_stopped_lane_run_is_terminal_on_the_poll_that_reads_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // A stand-in `lane` that only ever answers the status of a stopped run.
+        let lane = dir.path().join("lane");
+        std::fs::write(
+            &lane,
+            "#!/bin/sh\ncat <<'EOF'\n{\"id\":\"wk-1\",\"state\":\"stopped\",\"owner\":\"LA\",\"queue_position\":null,\"workspace\":\"/w\",\"final_lane\":null,\"model\":null,\"attempts\":[],\"verify\":null,\"dirty_files\":[],\"note\":null,\"updated\":\"2026-12-01T12:00:00Z\",\"runner_lost\":false}\nEOF\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&lane, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The run is a minute old and `lost_after` is an hour: this end may not wait for it.
+        let m = manager_at(dir.path(), &lane, Duration::from_secs(3600));
+        let run = issued_run(&m);
+        let at = |secs: i64| (chrono::Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339();
+        m.work().jobs().push(WorkJob {
+            id: "wk-1".into(),
+            lead: "LA".into(),
+            state: WorkState::Running,
+            run_id: Some(run.id.clone()),
+            created_at: at(-60),
+            ..WorkJob::default()
+        });
+        m.work_poll().await;
+        let kept = m.work_get("wk-1").expect("the job is gone");
+        assert_eq!(kept.state.as_str(), "stopped", "{kept:?}");
+        assert!(kept.state.is_terminal(), "{kept:?}");
+        assert_eq!(kept.lane_state.as_deref(), Some("stopped"));
+        assert_eq!(kept.note, None, "the state is one agentd knows: {kept:?}");
+        assert!(kept.ended_at.is_some(), "{kept:?}");
+        assert!(!pollable(&kept), "a stopped run is asked about no more");
+        assert_eq!(
+            m.inner.ids.latest_state(&run.id).as_deref(),
+            Some("failed"),
+            "the end row of a run `lane` stopped"
+        );
+    }
 }

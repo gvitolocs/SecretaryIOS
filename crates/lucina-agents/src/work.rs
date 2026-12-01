@@ -1788,6 +1788,43 @@ mod tests {
         assert_eq!(j.note, None);
     }
 
+    /// `lane stop` ends a run on purpose and calls it `stopped`. The three facts the brief asks
+    /// for, told without naming the variant: the word is known, the run is over, and the wait
+    /// has a code of its own.
+    #[test]
+    fn a_run_lane_stopped_is_known_over_at_once_and_exits_10() {
+        let s = WorkState::from_lane("stopped").expect("`stopped` is a state `lane` really says");
+        assert_eq!(s.as_str(), "stopped");
+        assert!(s.is_terminal(), "a run that was stopped is over");
+        assert_eq!(s.wait_exit_code(), 10);
+    }
+
+    #[test]
+    fn a_stopped_status_ends_the_job_instead_of_calling_the_state_unknown() {
+        // The sample of a run ended with `lane stop`, 2026-12-01.
+        let mut j = job(
+            "wk-1",
+            "LA",
+            WorkState::Running,
+            Priority::Normal,
+            "2026-12-01",
+        );
+        assert!(apply_status(
+            &mut j,
+            &json!({"state": "stopped", "lane": null, "note": null, "reason": null, "accepted": null})
+        ));
+        assert_eq!(j.state.as_str(), "stopped", "{j:?}");
+        assert!(j.state.is_terminal());
+        assert_eq!(j.lane_state.as_deref(), Some("stopped"));
+        assert_eq!(j.note, None, "not an unknown lane state");
+        assert!(!j.lane_lost, "a stopped run is not a lost one");
+        assert_eq!(
+            serde_json::to_value(j.state).unwrap(),
+            json!("stopped"),
+            "the board and the JSON say it too"
+        );
+    }
+
     #[test]
     fn only_lane_saying_lost_marks_the_run_as_final() {
         let mut j = job(

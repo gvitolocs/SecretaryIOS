@@ -500,6 +500,22 @@ mod tests {
         assert_eq!(start_exit_code(""), 0);
     }
 
+    /// A run `lane` stopped is printed by its own word and `lagent work wait` exits 10 for it.
+    #[test]
+    fn a_stopped_run_prints_and_waits_with_exit_10() {
+        let state: WorkState =
+            serde_json::from_value(json!("stopped")).expect("`stopped` is a state agentd knows");
+        assert_eq!(state.as_str(), "stopped");
+        assert_eq!(state.wait_exit_code(), 10);
+        let row = job_row(&json!({
+            "id": "wk-1", "state": state.as_str(), "priority": "normal", "cost": "build",
+            "lane": "qoder", "finalLane": null, "chain": null, "queuePosition": null,
+            "createdAt": "2026-12-01T12:00:00Z", "empty": null, "workspace": "/w", "note": null
+        }));
+        assert_eq!(row[1], "stopped");
+        assert!(show_text(&json!({"state": state.as_str()})).contains("stopped"));
+    }
+
     #[test]
     fn header_line() {
         let l = json!({"lead": "chat-1", "running": 2, "queued": 1, "ended": 5, "empty": 0});
