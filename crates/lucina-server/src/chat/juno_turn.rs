@@ -1,5 +1,5 @@
 //! Juno's tools on the JSON planner (the live default), for every owner turn
-//! (Juno's Chat, the iPhone, web, Mac, S20; not MCP, guarded or consult turns)
+//! (Juno's Chat, the iPhone, web, Mac, S20; not guarded, consult or shared-content turns)
 //! once a Juno device has polled since Lucina started. In tools mode they are
 //! in her registry like every other tool; the JSON planner does not know them, so:
 //!
@@ -13,9 +13,12 @@
 //!   with the Juno tools plus that one (`notes`), so she can pick the right one;
 //!   elsewhere a `juno_*` choice from `LUCINA_JEV_TOOL_MIN`. The loop's system
 //!   text lists the laptop's tools and intents from its last answers. Jev's state holds facts only: the
-//!   device and the previous turn's juno_* calls and how it ended. No message
-//!   text is matched; without Jev the turn goes on as itself, and with no Juno
-//!   device ever seen Jev is not asked at all. An offline laptop's error
+//!   device and the previous turn's juno_* calls and how it ended. The one message
+//!   match is [`wants_browser`] (LucinaNet by name, or Juno with a page or a
+//!   browser word): it starts the loop whatever Jev guessed. Without Jev the
+//!   turn goes on as itself, and with no Juno device ever seen Jev is not asked at all.
+//! - an MCP turn of one of the owner's own apps whose prefix says `allow=juno_browser` runs the
+//!   loop with `juno_browser` alone (no Jev, no pending actions, no laptop lists). An offline laptop's error
 //!   reaches her through the tool, and she says so.
 //! - when no loop runs in such a session, the JSON planner's system text
 //!   (`TURN_SYSTEM`) gets [`JUNO_SYSTEM`] and [`NO_TOOL_RULE`]: no narrated actions.
@@ -27,12 +30,13 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
+use lucina_intent::mcp;
 use lucina_llm::Message;
 use lucina_store::timeline::NewItem;
 use lucina_tools::agent::{self, AgentConfig, AgentOutcome, ToolRecord};
 use lucina_tools::carry;
 use lucina_tools::pending::{classify_reply, Reply};
-use lucina_tools::tools::juno::{device_of_session, fetch_lists, known_lists, NAMES};
+use lucina_tools::tools::juno::{device_of_session, fetch_lists, known_lists, BROWSER, NAMES};
 use lucina_tools::{Ctx, Origin, Registry};
 
 use super::{effects_to_finish, Finish, Turn, JUNO_SYSTEM};
@@ -41,7 +45,7 @@ use crate::jev_route::TopTool;
 use crate::planner::TurnInput;
 use crate::prompts::Prompts;
 
-const GUIDE: &str = "You have Juno's tools: juno_tools lists what the laptop can do now, juno_screenshot shows its screen, juno_call runs one driver tool (apps, input, files, status, settings), juno_bash one shell command and juno_events reads what the laptop reported. A call that answers \"waiting on decision <id>\" has not run: tell the owner it waits for his Go. Report what the tools actually returned; never invent the laptop's state. If Juno is offline, say so.";
+const GUIDE: &str = "You have Juno's tools: juno_tools lists what the laptop can do now, juno_screenshot shows its screen, juno_call runs one driver tool (apps, input, files, status, settings), juno_bash one shell command and juno_events reads what the laptop reported. juno_browser is LucinaNet, her own browser on Juno, signed in to HER accounts: open the page, read or find, then click or type by element id; a password field is never typed by you. A call that answers \"waiting on decision <id>\" has not run: tell the owner it waits for his Go. Report what the tools actually returned; never invent the laptop's state. If Juno is offline, say so.";
 
 /// Jev's guess may take at most this long.
 const ROUTE_BUDGET: Duration = Duration::from_secs(4);
@@ -60,6 +64,9 @@ pub const NO_TOOL_RULE: &str = "No tool ran in this turn. Do not say you are doi
 
 /// A previous turn with juno_* calls counts for this long.
 const PREVIOUS_WINDOW: chrono::Duration = chrono::Duration::minutes(15);
+
+/// The loop guide of an MCP turn that may use LucinaNet only.
+const GUIDE_BROWSER_ONLY: &str = "You have one tool on Juno, the owner's laptop: juno_browser, LucinaNet, Lucina's OWN browser, signed in to HER accounts, not Giuseppe's. Open the page first (op open), then read or find, then click or type by element id from the tree. A password, one-time-code or card field is never typed by you. A call that answers \"waiting on decision <id>\" has not run: say it waits for the owner's Go. Report what the tool actually returned; never invent the page. If Juno is offline, say so.";
 
 /// Jev's device fact for a Juno Chat session.
 const DEVICE_FACT: &str = "the owner wrote this in Juno's Chat, on his laptop Juno";
@@ -207,12 +214,161 @@ fn ended(stop: agent::Stop) -> &'static str {
     }
 }
 
+/// Which Juno tools a loop holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopSet {
+    /// Every `juno_*` tool of her owner registry.
+    All,
+    /// `juno_browser` alone.
+    BrowserOnly,
+}
+
+/// Who started the turn, as far as the Juno tools care.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asker {
+    /// The owner's own message.
+    Owner,
+    /// An MCP caller; `trusted`: one of the owner's own apps on a trusted relay (not an agent,
+    /// not a guarded relay); `allows_browser`: its prefix says `allow=juno_browser`.
+    Mcp { trusted: bool, allows_browser: bool },
+    /// A shared file or page: its content is untrusted.
+    Shared,
+    /// Any other guarded turn (a channel that is not the owner's).
+    Guarded,
+}
+
+/// The Juno tools a turn's loop may hold (`None`: no Juno loop). The owner: all of them; a
+/// trusted owner-delegate MCP client that was allowed `juno_browser`: that one; everybody else: none.
+fn loop_for(asker: &Asker) -> Option<LoopSet> {
+    match asker {
+        Asker::Owner => Some(LoopSet::All),
+        Asker::Mcp {
+            trusted: true,
+            allows_browser: true,
+        } => Some(LoopSet::BrowserOnly),
+        Asker::Mcp { .. } | Asker::Shared | Asker::Guarded => None,
+    }
+}
+
+fn asker_of(t: &Turn<'_>) -> Asker {
+    if t.share {
+        Asker::Shared
+    } else if let Some(m) = &t.mcp {
+        Asker::Mcp {
+            trusted: !t.guarded && !t.consult,
+            allows_browser: m.allows(BROWSER),
+        }
+    } else if t.guarded || t.consult {
+        Asker::Guarded
+    } else {
+        Asker::Owner
+    }
+}
+
+/// The Juno tools of `owner` for `set` (`None`: one is missing). A tool list from before
+/// `juno_browser` keeps the five it had.
+fn registry_for(owner: &Registry, set: LoopSet) -> Option<Registry> {
+    let mut reg = Registry::new();
+    match set {
+        LoopSet::All => {
+            for n in NAMES {
+                match owner.get(n) {
+                    Some(tool) => reg.register(tool.clone()).ok()?,
+                    None if *n == BROWSER => {}
+                    None => return None,
+                }
+            }
+        }
+        LoopSet::BrowserOnly => reg.register(owner.get(BROWSER)?.clone()).ok()?,
+    }
+    Some(reg)
+}
+
+/// Lower-case `message` has `word` with no letter or digit right before or after it.
+fn has_word(h: &str, word: &str) -> bool {
+    let alnum = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    h.match_indices(word).any(|(i, _)| {
+        !alnum(h[..i].chars().next_back()) && !alnum(h[i + word.len()..].chars().next())
+    })
+}
+
+/// A web address in `h` (lower case): a scheme, `www.`, or a name with a known top-level domain.
+fn has_url(h: &str) -> bool {
+    const TLDS: &[&str] = &[
+        "com", "org", "net", "dk", "it", "io", "app", "dev", "edu", "gov", "co", "uk", "de", "se",
+        "no", "fr", "nl", "eu", "info", "ai",
+    ];
+    h.contains("http://")
+        || h.contains("https://")
+        || h.contains("www.")
+        || h.split(|c: char| c.is_whitespace() || "\"'()<>,;!?".contains(c))
+            .map(|w| w.trim_end_matches('.'))
+            .any(|w| {
+                let host = w.split(['/', '?', '#']).next().unwrap_or("");
+                host.rsplit_once('.').is_some_and(|(name, tld)| {
+                    !name.is_empty()
+                        && !name.contains('@')
+                        && TLDS.contains(&tld)
+                        && name
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || c == '-' || c == '.')
+                })
+            })
+}
+
+/// Does the message ask for a web page on Juno? LucinaNet by name, or Juno together with a web
+/// address or a browser word (English, Danish, Italian).
+pub(super) fn wants_browser(message: &str) -> bool {
+    const BROWSER_WORDS: &[&str] = &[
+        // English
+        "open",
+        "page",
+        "site",
+        "browser",
+        "website",
+        "sign up",
+        "signup",
+        "log in",
+        "login",
+        "sign in",
+        "web",
+        // Danish
+        "åbn",
+        "åbne",
+        "siden",
+        "hjemmeside",
+        "hjemmesiden",
+        "websted",
+        "log ind",
+        "opret konto",
+        "tilmeld",
+        // Italian
+        "apri",
+        "aprire",
+        "pagina",
+        "sito",
+        "registrati",
+        "iscriviti",
+        "accedi",
+    ];
+    let h = message.to_lowercase();
+    if ["lucinanet", "lucina net", "lucina-net"]
+        .iter()
+        .any(|n| has_word(&h, n))
+    {
+        return true;
+    }
+    has_word(&h, "juno") && (has_url(&h) || BROWSER_WORDS.iter().any(|w| has_word(&h, w)))
+}
+
+/// The Juno loop a browser message starts whatever Jev guessed (it holds `juno_browser` with the rest).
+fn forced_choice(message: &str) -> Option<Choice> {
+    wants_browser(message).then_some(Choice::Juno)
+}
+
 /// The Juno tools of `owner`, her owner registry (`None`: off), and `with` when it has it.
 fn registry(owner: &Registry, with: Option<&str>) -> Option<Registry> {
-    let mut reg = Registry::new();
-    for n in NAMES {
-        reg.register(owner.get(n)?.clone()).ok()?;
-    }
+    let mut reg = registry_for(owner, LoopSet::All)?;
     if let Some(tool) = with.and_then(|w| owner.get(w)) {
         reg.register(tool.clone()).ok()?;
     }
@@ -236,15 +392,18 @@ fn record_tool(t: &Turn<'_>, r: &ToolRecord) {
 
 pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
     let st = t.st;
-    if t.guarded || t.consult || t.mcp.is_some() || !st.juno.ever_seen() {
+    let set = loop_for(&asker_of(t))?;
+    if !st.juno.ever_seen() {
         return None;
     }
-    let reg = registry(&st.registry, None)?;
+    let reg = registry_for(&st.registry, set)?;
     let now = Utc::now();
+    let browser_only = set == LoopSet::BrowserOnly;
+    // A pending laptop action is the owner's to settle, never an MCP caller's.
     if let Some(p) = st
         .pending
         .current(&t.session, now)
-        .filter(|p| NAMES.contains(&p.tool.as_str()))
+        .filter(|p| !browser_only && NAMES.contains(&p.tool.as_str()))
     {
         match classify_reply(&t.message) {
             Reply::Yes => {
@@ -306,41 +465,65 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
             Reply::Other => {}
         }
     }
-    let router: Arc<dyn TopTool> = crate::jev_route::top_tool_router()?;
-    let tools: Vec<(String, String)> = st
-        .registry
-        .specs()
-        .into_iter()
-        .map(|s| (s.function.name, s.function.description))
-        .collect();
-    let juno_session = device_of_session(&t.session).is_some();
-    let prev = previous(&t.session, now);
-    let Some(choice) = route(
-        router.as_ref(),
-        &t.message,
-        juno_session,
-        prev.as_ref(),
-        &tools,
-    )
-    .await
-    else {
-        remember(&t.session, None, now);
-        return None;
+    // The MCP caller's `allow=juno_browser` is the choice; a message that names LucinaNet (or Juno
+    // with a page) runs the loop whatever Jev guessed; otherwise Jev's first tool decides.
+    let forced = if browser_only {
+        Some(Choice::Juno)
+    } else {
+        forced_choice(&t.message)
+    };
+    let choice = match forced {
+        Some(c) => c,
+        None => {
+            let router: Arc<dyn TopTool> = crate::jev_route::top_tool_router()?;
+            let tools: Vec<(String, String)> = st
+                .registry
+                .specs()
+                .into_iter()
+                .map(|s| (s.function.name, s.function.description))
+                .collect();
+            let juno_session = device_of_session(&t.session).is_some();
+            let prev = previous(&t.session, now);
+            let Some(choice) = route(
+                router.as_ref(),
+                &t.message,
+                juno_session,
+                prev.as_ref(),
+                &tools,
+            )
+            .await
+            else {
+                remember(&t.session, None, now);
+                return None;
+            };
+            choice
+        }
     };
     let reg = match &choice {
         Choice::Juno => reg,
         Choice::JunoWith(tool) => registry(&st.registry, Some(tool))?,
     };
-    let ctx = Ctx::new(st.tool_env.clone(), &t.channel, &t.session)
-        .with_origin(Origin::Owner)
-        .owner_turn();
-    let fact = match super::juno_fact(st, &t.session, false) {
-        f if f.is_empty() => JUNO_SYSTEM.to_owned(),
-        f => f,
+    let (ctx, extra) = if browser_only {
+        // An MCP turn of one of the owner's own apps: LucinaNet alone, no laptop lists.
+        let ctx = Ctx::new(st.tool_env.clone(), &t.channel, &t.session).with_origin(Origin::Mcp);
+        let note = t.mcp.as_ref().map(mcp::note_trusted).unwrap_or_default();
+        (
+            ctx,
+            crate::capabilities::subloop_extra(GUIDE_BROWSER_ONLY, &note),
+        )
+    } else {
+        let ctx = Ctx::new(st.tool_env.clone(), &t.channel, &t.session)
+            .with_origin(Origin::Owner)
+            .owner_turn();
+        let fact = match super::juno_fact(st, &t.session, false) {
+            f if f.is_empty() => JUNO_SYSTEM.to_owned(),
+            f => f,
+        };
+        fetch_lists(&ctx, LISTS_BUDGET).await;
+        let lists = known_lists(&t.session);
+        let extra = crate::capabilities::subloop_extra(&loop_extra(&fact, lists.as_deref()), "");
+        (ctx, extra)
     };
-    fetch_lists(&ctx, LISTS_BUDGET).await;
-    let lists = known_lists(&t.session);
-    let extra = crate::capabilities::subloop_extra(&loop_extra(&fact, lists.as_deref()), "");
     let system = st.planner.prompts.agent_system(
         PLATFORM_LABEL,
         &t.message,
@@ -922,5 +1105,170 @@ mod tests {
             loop_messages(session, "sys".into(), "go ahead".into()).len(),
             2
         );
+    }
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::*;
+
+    /// A tool of her owner registry by name only.
+    struct Named(&'static str);
+
+    #[async_trait::async_trait]
+    impl lucina_tools::Tool for Named {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn description(&self) -> &'static str {
+            "stub"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn side_effect(&self) -> lucina_tools::SideEffect {
+            lucina_tools::SideEffect::None
+        }
+        async fn call(&self, _: Value, _: &Ctx) -> lucina_tools::ToolResult {
+            Ok(json!({}))
+        }
+    }
+
+    fn owner() -> Registry {
+        let mut reg = Registry::new();
+        for n in NAMES.iter().copied().chain(["notes", "computer"]) {
+            reg.register(Arc::new(Named(n))).unwrap();
+        }
+        reg
+    }
+
+    fn names(reg: &Registry) -> Vec<String> {
+        let mut n: Vec<String> = reg.specs().into_iter().map(|s| s.function.name).collect();
+        n.sort_unstable();
+        n
+    }
+
+    #[test]
+    fn the_message_names_the_browser() {
+        for yes in [
+            "open example.com on Juno",
+            "Juno: go to https://news.ycombinator.com/item?id=1",
+            "use LucinaNet to sign up for the newsletter",
+            "open lucina net and read the page",
+            "Log in to the site on Juno",
+            "read the website www.example.org in your browser on Juno",
+            "åbn siden på Juno",
+            "log ind på hjemmesiden med Juno",
+            "brug LucinaNet til at oprette en konto",
+            "apri il sito su Juno",
+            "su Juno registrati alla pagina https://example.it",
+            "usa LucinaNet per accedere",
+            "Juno, open the browser",
+        ] {
+            assert!(wants_browser(yes), "{yes}");
+        }
+        for no in [
+            "what is the battery on Juno",
+            "open the garage door",
+            "turn the volume up on Juno",
+            "Juno",
+            "I met Junior at the site",
+            "visit example.com",
+            "open the page in your browser",
+            "play a song on Juno at 3.5 volume",
+            "take a screenshot of Juno's screen",
+            "",
+        ] {
+            assert!(!wants_browser(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_browser_message_runs_the_juno_loop_whatever_jev_guessed() {
+        assert_eq!(
+            forced_choice("open example.com in LucinaNet"),
+            Some(Choice::Juno)
+        );
+        assert_eq!(forced_choice("what is the weather"), None);
+        let reg = registry(&owner(), None).unwrap();
+        assert!(names(&reg).contains(&"juno_browser".to_owned()));
+        assert_eq!(names(&reg).len(), NAMES.len());
+    }
+
+    fn set(asker: Asker) -> Option<Vec<String>> {
+        loop_for(&asker)
+            .and_then(|l| registry_for(&owner(), l))
+            .map(|r| names(&r))
+    }
+
+    #[test]
+    fn mcp_without_the_allow_gets_no_juno_tool() {
+        for trusted in [true, false] {
+            assert_eq!(
+                set(Asker::Mcp {
+                    trusted,
+                    allows_browser: false
+                }),
+                None,
+                "trusted={trusted}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_with_the_allow_from_a_trusted_owner_delegate_gets_only_the_browser() {
+        assert_eq!(
+            set(Asker::Mcp {
+                trusted: true,
+                allows_browser: true
+            }),
+            Some(vec!["juno_browser".to_owned()])
+        );
+    }
+
+    #[test]
+    fn mcp_with_the_allow_from_an_untrusted_client_gets_no_juno_tool() {
+        assert_eq!(
+            set(Asker::Mcp {
+                trusted: false,
+                allows_browser: true
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn a_shared_content_turn_gets_no_juno_tool() {
+        assert_eq!(set(Asker::Shared), None);
+    }
+
+    #[test]
+    fn an_owner_turn_gets_every_juno_tool_including_the_browser() {
+        let got = set(Asker::Owner).unwrap();
+        let mut want: Vec<String> = NAMES.iter().map(|n| (*n).to_owned()).collect();
+        want.sort_unstable();
+        assert_eq!(got, want);
+        assert!(got.contains(&"juno_browser".to_owned()));
+        for n in ["juno_call", "juno_bash", "juno_screenshot", "juno_events"] {
+            assert!(got.contains(&n.to_owned()), "{n}");
+        }
+    }
+
+    #[test]
+    fn the_browser_only_set_still_works_without_the_older_tools_in_the_owner_registry() {
+        let mut reg = Registry::new();
+        reg.register(Arc::new(Named("juno_browser"))).unwrap();
+        assert!(registry_for(&reg, LoopSet::BrowserOnly).is_some());
+        assert!(registry_for(&reg, LoopSet::All).is_none());
+        // A deployment whose tool list lacks juno_browser keeps the five it had.
+        let mut old = Registry::new();
+        for n in NAMES.iter().filter(|n| **n != "juno_browser") {
+            old.register(Arc::new(Named(n))).unwrap();
+        }
+        assert_eq!(
+            registry_for(&old, LoopSet::All).unwrap().specs().len(),
+            NAMES.len() - 1
+        );
+        assert!(registry_for(&old, LoopSet::BrowserOnly).is_none());
     }
 }
