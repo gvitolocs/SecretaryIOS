@@ -7,7 +7,11 @@
 //! A call travels through [`JunoLink`] (lucina-server's `JunoBridge`): it is
 //! queued for the laptop, which long-polls for work through secretary-server
 //! and posts the result back. Registered by the server in the owner's
-//! registry only (`LUCINA_JUNO_TOOLS`, default on), never on MCP turns.
+//! registry only (`LUCINA_JUNO_TOOLS`, default on), never in an MCP registry;
+//! an MCP turn that is allowed `juno_browser` gets that one tool alone
+//! (lucina-server's `chat/juno_turn.rs`). `juno_browser` is LucinaNet, Lucina's
+//! own browser on Juno: it runs through the same [`guarded`] path as `juno_call`,
+//! and its typed `value` never reaches a summary, the audit line or a store.
 //!
 //! - Which laptop: the turn's session (`secretary_juno-<device>` from Juno's
 //!   Chat) names it, see [`device_of_session`]; any other turn gets the one
@@ -668,6 +672,21 @@ pub fn driver_summary(tool: &str, a: &Value) -> String {
             chars(&a["title"]) + chars(&a["body"])
         )),
         "click" | "move_pointer" => Some(format!(" {},{}", a["x"], a["y"])),
+        "browser_navigate" => Some(format!(" {}", url_for_log(s(a, "url")))),
+        "ui_act" => {
+            let id = a["id"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| a["id"].as_u64().map(|n| n.to_string()))
+                .map(|i| format!(" {}", i.chars().take(120).collect::<String>()));
+            let typed = a.get("value").map(|v| format!(" ({} chars)", chars(v)));
+            Some(format!(
+                "{}{}{}",
+                id.unwrap_or_default(),
+                named("action").unwrap_or_default(),
+                typed.unwrap_or_default()
+            ))
+        }
         "bash" => {
             let cmd = s(a, "command").trim();
             let program: String = cmd
@@ -1339,7 +1358,287 @@ impl Tool for JunoEventsTool {
     }
 }
 
-/// The five tools, for the server's owner registry.
+/// LucinaNet's tool, in [`NAMES`].
+pub const BROWSER: &str = "juno_browser";
+
+/// `url` when it is an http or https page address: no spaces or control
+/// characters, a host, at most 2048 bytes.
+pub fn web_url(url: &str) -> Option<String> {
+    let u = url.trim();
+    if u.is_empty() || u.len() > 2048 || u.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let lower = u.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    (!host.is_empty()).then(|| u.to_owned())
+}
+
+/// A page address as it may be logged: host and path, without the scheme,
+/// credentials, query string and fragment.
+pub fn url_for_log(url: &str) -> String {
+    let u = url.trim();
+    let u = u.split_once("://").map_or(u, |(_, rest)| rest);
+    let u = u.split(['?', '#']).next().unwrap_or("");
+    let (authority, path) = match u.find('/') {
+        Some(i) => u.split_at(i),
+        None => (u, ""),
+    };
+    let host = authority.rsplit('@').next().unwrap_or("").to_lowercase();
+    format!("{host}{path}").chars().take(120).collect()
+}
+
+/// The device's refusal of `open`'s navigation because the app in front is not
+/// a browser (no socket, no tree, a bad request).
+fn not_a_browser(error: &str) -> bool {
+    let e = error.to_lowercase();
+    [
+        "no socket",
+        "no tree",
+        "not a browser",
+        "bad request",
+        "no browser",
+    ]
+    .iter()
+    .any(|m| e.contains(m))
+}
+
+/// The device's refusal of `set_value` on a password, one-time-code or card field.
+fn secret_refused(error: &str) -> bool {
+    let e = error.to_lowercase();
+    // Not "set_value": the guard's own errors name the call as `ui_act <id> set_value (N chars)`.
+    [
+        "secret",
+        "password",
+        "one-time",
+        "card field",
+        "setvalue",
+        "cannot set",
+        "not settable",
+    ]
+    .iter()
+    .any(|m| e.contains(m))
+}
+
+/// The answer to a `type` into a secret field.
+const SECRET_FIELD: &str = "That is a password or secret field: Lucina's own secrets are filled through her secret keeper, never typed by the model.";
+
+/// A typed value shorter than this stays in a device's echo.
+const MIN_SCRUBBED: usize = 3;
+
+/// Every occurrence of `value` in the strings of `v` becomes `(N chars)`.
+fn scrub(v: &mut Value, value: &str) {
+    if value.chars().count() < MIN_SCRUBBED {
+        return;
+    }
+    match v {
+        Value::String(t) => {
+            if t.contains(value) {
+                *t = t.replace(value, &format!("({} chars)", value.chars().count()));
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| scrub(x, value)),
+        Value::Object(m) => m.values_mut().for_each(|x| scrub(x, value)),
+        _ => {}
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum BrowserOp {
+    Open,
+    Read,
+    Find,
+    Click,
+    Type,
+    Wait,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct BrowserArgs {
+    /// open: load `url` (opens LucinaNet first when it is not in front); read: the page's accessibility tree; find: nodes of the page matching `query`; click: click element `id`; type: put `value` into the field `id`; wait: until `for`.
+    op: BrowserOp,
+    /// open: the page address, http or https.
+    #[serde(default)]
+    url: Option<String>,
+    /// find: the words to look for in names and labels.
+    #[serde(default)]
+    query: Option<String>,
+    /// find: only nodes with this role (button, link, textbox, …).
+    #[serde(default)]
+    role: Option<String>,
+    /// find: at most this many nodes (1-50).
+    #[serde(default)]
+    limit: Option<u32>,
+    /// click, type: the element id from read or find.
+    #[serde(default)]
+    id: Option<String>,
+    /// type: the text for the field. wait with `for` text: the text to wait for.
+    #[serde(default)]
+    value: Option<String>,
+    /// wait: `load`, `idle` or `text`.
+    #[serde(default, rename = "for")]
+    wait_for: Option<String>,
+    /// wait: at most this many milliseconds (default and cap 60000).
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    /// The decision that lets this exact call run (from an earlier "waiting on decision" answer).
+    #[serde(default)]
+    decision_id: Option<String>,
+}
+
+pub struct JunoBrowserTool;
+
+fn needed<'a>(v: &'a Option<String>, what: &str) -> Result<&'a str, ToolError> {
+    v.as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| ToolError::new(format!("`{what}` is needed for this op")))
+}
+
+#[async_trait::async_trait]
+impl Tool for JunoBrowserTool {
+    fn name(&self) -> &'static str {
+        BROWSER
+    }
+
+    fn description(&self) -> &'static str {
+        "LucinaNet is Lucina's OWN browser on Juno (the laptop), signed in to HER accounts, not Giuseppe's. Use it when asked to open, read or use a web page \"on Juno\", \"in LucinaNet\" or \"in your browser\". Open the page first (op open, url), then read it (op read: the page's elements) or find an element (op find, query), then click or type by element id from the tree (op click; op type with id and value); op wait waits for load, idle or some text. A password, one-time-code or card field is never typed by you. A control that sends, pays, deletes or signs out answers \"waiting on decision <id>\": once it is decided, repeat the same call with that decision_id."
+    }
+
+    fn parameters(&self) -> Value {
+        schema_for::<BrowserArgs>()
+    }
+
+    fn side_effect(&self) -> SideEffect {
+        SideEffect::Device
+    }
+
+    fn time_limit(&self, args: &Value) -> Duration {
+        if s(args, "op") == "wait" {
+            let ms = args["timeout_ms"]
+                .as_u64()
+                .unwrap_or(WAIT_MAX_MS)
+                .min(WAIT_MAX_MS);
+            return Duration::from_millis(ms) + Duration::from_secs(10);
+        }
+        DEFAULT_LIMIT
+    }
+
+    /// Never the typed `value` (only its length) and never a url's query string.
+    fn summarize(&self, args: &Value) -> String {
+        let short = |k: &str| s(args, k).trim().chars().take(60).collect::<String>();
+        let with = |op: &str, k: &str| {
+            format!("juno_browser {op} {}", short(k))
+                .trim_end()
+                .to_owned()
+        };
+        match s(args, "op") {
+            "open" => format!("juno_browser open {}", url_for_log(s(args, "url"))),
+            "read" => "juno_browser read".into(),
+            "find" => with("find", "query"),
+            "click" => with("click", "id"),
+            "type" => format!(
+                "juno_browser type {} ({} chars)",
+                short("id"),
+                chars(&args["value"])
+            ),
+            "wait" => with("wait", "for"),
+            _ => "juno_browser".into(),
+        }
+    }
+
+    async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
+        let limit = self.time_limit(&args);
+        let a: BrowserArgs = super::args(args)?;
+        let decision = a.decision_id.as_deref();
+        match a.op {
+            BrowserOp::Open => {
+                let url = web_url(needed(&a.url, "url")?).ok_or_else(|| {
+                    ToolError::new("`url` must be an http or https page address; nothing was sent")
+                })?;
+                let go = json!({"url": url});
+                match guarded(
+                    ctx,
+                    "browser_navigate",
+                    go.clone(),
+                    decision,
+                    limit,
+                    "opened",
+                )
+                .await
+                {
+                    Err(e) if not_a_browser(&e.0) => {
+                        guarded(ctx, "open_app", json!({"id": "net"}), None, limit, "opened")
+                            .await?;
+                        guarded(ctx, "browser_navigate", go, decision, limit, "opened").await
+                    }
+                    r => r,
+                }
+            }
+            BrowserOp::Read => {
+                guarded(ctx, "ui_tree", json!({}), decision, limit, "empty page").await
+            }
+            BrowserOp::Find => {
+                let mut f = json!({"query": needed(&a.query, "query")?});
+                if let Some(role) = a.role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                    f["role"] = json!(role);
+                }
+                if let Some(n) = a.limit {
+                    f["limit"] = json!(n.clamp(1, 50));
+                }
+                guarded(ctx, "ui_find", f, decision, limit, "nothing found").await
+            }
+            BrowserOp::Click => {
+                let act = json!({"id": needed(&a.id, "id")?, "action": "click"});
+                guarded(ctx, "ui_act", act, decision, limit, "done").await
+            }
+            BrowserOp::Type => {
+                let id = needed(&a.id, "id")?;
+                let value = a
+                    .value
+                    .as_deref()
+                    .ok_or_else(|| ToolError::new("`value` is needed for this op"))?;
+                let act = json!({"id": id, "action": "set_value", "value": value});
+                let secret = || Ok(json!({"tool": BROWSER, "text": SECRET_FIELD}));
+                match guarded(ctx, "ui_act", act, decision, limit, "done").await {
+                    Err(e) if secret_refused(&e.0) => secret(),
+                    Err(e) => {
+                        let mut t = Value::String(e.0);
+                        scrub(&mut t, value);
+                        Err(ToolError::new(t.as_str().unwrap_or_default()))
+                    }
+                    Ok(r) if r["secret"] == json!(true) || r["node"]["secret"] == json!(true) => {
+                        secret()
+                    }
+                    Ok(mut r) => {
+                        scrub(&mut r, value);
+                        Ok(r)
+                    }
+                }
+            }
+            BrowserOp::Wait => {
+                let on = needed(&a.wait_for, "for")?;
+                if !matches!(on, "load" | "idle" | "text") {
+                    return Err(ToolError::new("`for` is load, idle or text"));
+                }
+                let mut w = json!({"for": on});
+                if on == "text" {
+                    w["value"] = json!(needed(&a.value, "value")?);
+                }
+                if let Some(ms) = a.timeout_ms {
+                    w["timeout_ms"] = json!(ms.min(WAIT_MAX_MS));
+                }
+                guarded(ctx, "browser_wait", w, decision, limit, "done").await
+            }
+        }
+    }
+}
+
+/// The six tools, for the server's owner registry.
 pub fn all() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(JunoToolsTool),
@@ -1347,6 +1646,7 @@ pub fn all() -> Vec<Arc<dyn Tool>> {
         Arc::new(JunoScreenshotTool),
         Arc::new(JunoBashTool),
         Arc::new(JunoEventsTool),
+        Arc::new(JunoBrowserTool),
     ]
 }
 
@@ -1357,6 +1657,7 @@ pub const NAMES: &[&str] = &[
     "juno_screenshot",
     "juno_bash",
     "juno_events",
+    "juno_browser",
 ];
 
 #[cfg(test)]
@@ -2361,5 +2662,357 @@ mod tests {
         let takes = e.0.split("It takes: ").nth(1).unwrap_or("");
         assert!(takes.ends_with("…. Call juno_call again with them."), "{e}");
         assert!(e.0.chars().count() < 2000, "{}", e.0.chars().count());
+    }
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// A planted value no output may ever carry.
+    const CANARY: &str = "hunter2-CANARY-7731";
+
+    /// One recorded call: tool and arguments.
+    type Seen = (String, Value);
+
+    /// Answers each call from a script (then `{"text": "ok"}`) and records it.
+    #[derive(Default)]
+    struct Script {
+        calls: Mutex<Vec<Seen>>,
+        answers: Mutex<VecDeque<Result<Value, String>>>,
+        asked: Mutex<Vec<Ask>>,
+    }
+
+    impl Script {
+        fn new(answers: Vec<Result<Value, String>>) -> Arc<Self> {
+            let s = Self::default();
+            *s.answers.lock().unwrap() = answers.into();
+            Arc::new(s)
+        }
+        fn tools(&self) -> Vec<String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|c| c.0.clone())
+                .collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl JunoLink for Script {
+        async fn call(
+            &self,
+            _device: Option<String>,
+            tool: &str,
+            args: Value,
+            _timeout: Duration,
+            _opts: &CallOpts,
+        ) -> Result<Value, String> {
+            self.calls.lock().unwrap().push((tool.to_owned(), args));
+            self.answers
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Ok(json!({"text": "ok"})))
+        }
+        fn status(&self) -> Value {
+            json!({"devices": []})
+        }
+        async fn ask(&self, ask: Ask) -> Result<String, String> {
+            let mut a = self.asked.lock().unwrap();
+            a.push(ask);
+            Ok(format!("dc-{:012}", a.len()))
+        }
+        fn decided(&self, _id: &str, _hash: &str) -> Result<(), String> {
+            Err("not decided".into())
+        }
+        fn events(&self, _device: Option<&str>, _q: &EventQuery) -> Value {
+            json!({"events": [], "lost": 0})
+        }
+    }
+
+    fn ctx(link: &Arc<Script>) -> Ctx {
+        let mut env = crate::ToolEnv::new(std::env::temp_dir(), chrono_tz::Europe::Copenhagen);
+        env.juno = Some(link.clone());
+        Ctx::new(Arc::new(env), "ios", "secretary_juno-br1")
+    }
+
+    async fn run_op(link: &Arc<Script>, args: Value) -> ToolResult {
+        JunoBrowserTool.call(args, &ctx(link)).await
+    }
+
+    #[test]
+    fn the_browser_tool_is_registered_and_described_for_the_router() {
+        assert!(NAMES.contains(&"juno_browser"));
+        assert!(all().iter().any(|t| t.name() == "juno_browser"));
+        let d = JunoBrowserTool.description();
+        for word in ["LucinaNet", "OWN", "Juno", "open", "element id"] {
+            assert!(d.contains(word), "description names {word}: {d}");
+        }
+    }
+
+    #[tokio::test]
+    async fn open_navigates_and_only_http_and_https_go_out() {
+        let l = Script::new(vec![]);
+        run_op(
+            &l,
+            json!({"op": "open", "url": "https://example.com/a?q=1"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(l.tools(), ["browser_navigate"]);
+        assert_eq!(
+            l.calls.lock().unwrap()[0].1,
+            json!({"url": "https://example.com/a?q=1"})
+        );
+        for bad in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ftp://x.org/a",
+            "example.com",
+            "",
+            "https://",
+            "https://a b.com",
+        ] {
+            let l = Script::new(vec![]);
+            let e = run_op(&l, json!({"op": "open", "url": bad}))
+                .await
+                .unwrap_err();
+            assert!(l.tools().is_empty(), "{bad} sent nothing: {e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn open_falls_back_to_the_net_app_once_when_the_front_app_is_no_browser() {
+        for err in [
+            "the app in front has no socket",
+            "no tree",
+            "bad request: not a browser",
+        ] {
+            let l = Script::new(vec![Err(err.into())]);
+            run_op(&l, json!({"op": "open", "url": "https://example.com/"}))
+                .await
+                .unwrap();
+            assert_eq!(
+                l.tools(),
+                ["browser_navigate", "open_app", "browser_navigate"],
+                "{err}"
+            );
+            assert_eq!(l.calls.lock().unwrap()[1].1, json!({"id": "net"}));
+        }
+        // Another failure is not retried, and a second failure ends it.
+        let l = Script::new(vec![Err("timed out".into())]);
+        assert!(
+            run_op(&l, json!({"op": "open", "url": "https://example.com/"}))
+                .await
+                .is_err()
+        );
+        assert_eq!(l.tools(), ["browser_navigate"]);
+        let l = Script::new(vec![
+            Err("no socket".into()),
+            Ok(json!({})),
+            Err("no socket".into()),
+        ]);
+        assert!(
+            run_op(&l, json!({"op": "open", "url": "https://example.com/"}))
+                .await
+                .is_err()
+        );
+        assert_eq!(l.tools().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_other_ops_map_to_their_device_tools() {
+        let cases = [
+            (json!({"op": "read"}), "ui_tree", json!({})),
+            (
+                json!({"op": "find", "query": "sign up", "role": "button", "limit": 5}),
+                "ui_find",
+                json!({"query": "sign up", "role": "button", "limit": 5}),
+            ),
+            (
+                json!({"op": "click", "id": "n7"}),
+                "ui_act",
+                json!({"id": "n7", "action": "click"}),
+            ),
+            (
+                json!({"op": "wait", "for": "text", "value": "Welcome", "timeout_ms": 5000}),
+                "browser_wait",
+                json!({"for": "text", "value": "Welcome", "timeout_ms": 5000}),
+            ),
+        ];
+        for (args, tool, sent) in cases {
+            let l = Script::new(vec![]);
+            run_op(&l, args.clone()).await.unwrap();
+            let calls = l.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1, "{args}");
+            assert_eq!(calls[0].0, tool);
+            assert_eq!(calls[0].1, sent, "{args}");
+        }
+        // Missing arguments send nothing.
+        for args in [
+            json!({"op": "click"}),
+            json!({"op": "type", "id": "n1"}),
+            json!({"op": "find"}),
+            json!({"op": "open"}),
+        ] {
+            let l = Script::new(vec![]);
+            assert!(run_op(&l, args.clone()).await.is_err(), "{args}");
+            assert!(l.tools().is_empty(), "{args}");
+        }
+    }
+
+    #[tokio::test]
+    async fn type_sets_the_value_through_ui_act() {
+        let l = Script::new(vec![]);
+        run_op(&l, json!({"op": "type", "id": "n3", "value": "Lucina"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            l.calls.lock().unwrap()[0],
+            (
+                "ui_act".to_owned(),
+                json!({"id": "n3", "action": "set_value", "value": "Lucina"})
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_secret_field_is_refused_in_plain_words_and_nothing_else_is_sent() {
+        let plain = "That is a password or secret field: Lucina's own secrets are filled through her secret keeper, never typed by the model.";
+        for answer in [
+            Err("secret field: set_value refused".to_owned()),
+            Ok(json!({"secret": true, "text": "no value"})),
+        ] {
+            let l = Script::new(vec![answer]);
+            let r = run_op(&l, json!({"op": "type", "id": "n9", "value": CANARY}))
+                .await
+                .unwrap();
+            assert_eq!(r["text"], plain);
+            assert_eq!(l.tools(), ["ui_act"], "nothing else sent");
+            assert!(!r.to_string().contains(CANARY));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_canary_never_reaches_a_summary_an_audit_line_or_the_model_text() {
+        let args = json!({"op": "type", "id": "n3", "value": CANARY});
+        let s = JunoBrowserTool.summarize(&args);
+        assert!(!s.contains(CANARY), "{s}");
+        assert!(s.contains(&format!("({} chars)", CANARY.len())), "{s}");
+        // The device call's audit line (the bridge logs `driver_summary`).
+        let audit = driver_summary(
+            "ui_act",
+            &json!({"id": "n3", "action": "set_value", "value": CANARY}),
+        );
+        assert!(!audit.contains(CANARY), "{audit}");
+        assert!(audit.contains("chars"), "{audit}");
+        // A device that echoes the value back.
+        let l = Script::new(vec![Ok(json!({
+            "text": format!("set value to {CANARY}"),
+            "value": CANARY,
+            "node": {"label": format!("Name: {CANARY}")},
+        }))]);
+        let r = run_op(&l, args.clone()).await.unwrap();
+        assert!(!r.to_string().contains(CANARY), "{r}");
+        // The decision asked for a device-guarded control carries no value either.
+        let l = Script::new(vec![Ok(
+            json!({"needs_decision": true, "effect": "external"}),
+        )]);
+        let r = run_op(&l, args.clone()).await.unwrap();
+        assert!(!r.to_string().contains(CANARY), "{r}");
+        for a in l.asked.lock().unwrap().iter() {
+            assert!(!format!("{a:?}").contains(CANARY), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn urls_are_logged_as_host_and_path_only() {
+        let args =
+            json!({"op": "open", "url": "https://user:pw@Example.com/a/b?token=SECRET#frag"});
+        let s = JunoBrowserTool.summarize(&args);
+        assert!(s.contains("example.com/a/b"), "{s}");
+        for leak in ["token", "SECRET", "frag", "user", "pw@"] {
+            assert!(!s.contains(leak), "{leak} in {s}");
+        }
+        let audit = driver_summary(
+            "browser_navigate",
+            &json!({"url": "https://example.com/a?token=SECRET"}),
+        );
+        assert!(
+            audit.contains("example.com/a") && !audit.contains("SECRET"),
+            "{audit}"
+        );
+        assert_eq!(url_for_log("https://example.com"), "example.com");
+    }
+
+    #[test]
+    fn the_url_check_accepts_web_pages_only() {
+        assert!(web_url("https://example.com/a?b=c").is_some());
+        assert!(web_url("HTTP://example.com").is_some());
+        assert!(web_url("  https://example.com  ").is_some());
+        for bad in [
+            "ftp://a.b",
+            "javascript:1",
+            "data:text/html,x",
+            "//a.b",
+            "https:///x",
+        ] {
+            assert!(web_url(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guarded_control_waits_for_a_decision_like_juno_call() {
+        let l = Script::new(vec![Ok(
+            json!({"needs_decision": true, "effect": "external", "call_hash": "ab"}),
+        )]);
+        let r = run_op(&l, json!({"op": "click", "id": "n5"}))
+            .await
+            .unwrap();
+        assert!(
+            r["text"].as_str().unwrap().contains("waiting on decision"),
+            "{r}"
+        );
+        assert_eq!(l.asked.lock().unwrap().len(), 1);
+        // A decision id that was not decided Go does not run it.
+        let l = Script::new(vec![]);
+        let e = run_op(
+            &l,
+            json!({"op": "click", "id": "n5", "decision_id": "dc-1"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.0.contains("does not let this run"), "{e}");
+        assert!(l.tools().is_empty());
+    }
+
+    #[tokio::test]
+    async fn off_limits_arguments_are_never_sent() {
+        let l = Script::new(vec![]);
+        let e = run_op(
+            &l,
+            json!({"op": "type", "id": "n1", "value": "cat /dev/ufs0lun1"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.0.contains("off limits"), "{e}");
+        assert!(l.tools().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_long_page_is_clipped_and_redacted_like_juno_call() {
+        let l = Script::new(vec![Ok(json!({
+            "text": format!("{} code 482913", "x".repeat(MAX_TEXT + 500)),
+        }))]);
+        let r = run_op(&l, json!({"op": "read"})).await.unwrap();
+        assert!(r["text"].as_str().unwrap().chars().count() <= MAX_TEXT + 20);
+        let l = Script::new(vec![Ok(
+            json!({"text": "Your verification code is 482913"}),
+        )]);
+        let r = run_op(&l, json!({"op": "read"})).await.unwrap();
+        assert!(!r["text"].as_str().unwrap().contains("482913"), "{r}");
     }
 }
