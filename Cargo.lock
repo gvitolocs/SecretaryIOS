@@ -3322,6 +3322,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lucina-assertion"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ring",
+ "serde_json",
+]
+
+[[package]]
 name = "lucina-computer-use"
 version = "0.1.0"
 dependencies = [

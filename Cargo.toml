@@ -19,6 +19,7 @@ members = [
     "crates/secretary-chat",
     "crates/lucina-secrets",
     "crates/lucina-approvals",
+    "crates/lucina-assertion",
     "crates/lucina-llm",
     "crates/lucina-jev",
     "crates/lucina-prompter",

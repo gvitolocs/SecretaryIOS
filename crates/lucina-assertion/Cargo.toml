@@ -1,0 +1,11 @@
+[package]
+name = "lucina-assertion"
+description = "The delivery assertion: secretary-server signs, per request, that an authenticated MCP session with the `secrets` capability asked for this exact secret delivery; lucina-rs verifies it. One format, both sides."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = "=0.22.1"
+ring = "0.17"
+serde_json = { workspace = true }
