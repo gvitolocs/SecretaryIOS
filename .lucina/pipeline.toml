@@ -50,6 +50,15 @@ paths = ["deploy/", "scripts/check-deploy-sh.sh"]
 run = "sh scripts/check-deploy-sh.sh"
 timeout_min = 5
 
+# The INSTALLED deploy-guard must still read the merged deploy/targets.tsv (LA-C076, PIPE-11): a merge added a 4th column that the
+# installed tool, built weeks earlier, refused, and every deploy failed. The other gates test the guard built from the branch.
+# `plan` only reads and parses the whole file. A missing binary fails too (127 -> the message). $HOME is in the gate's environment.
+[[gate]]
+name = "installed deploy-guard reads targets.tsv"
+paths = ["deploy/targets.tsv"]
+run = '$HOME/.local/bin/deploy-guard plan --runtime lucina-rs --repo . >/dev/null || { echo "The installed deploy-guard cannot read deploy/targets.tsv as this merge leaves it (or is missing): the merge changes the file format, so the new deploy-guard must be installed first, and the coordinator must approve that install. Ask the coordinator, then merge again." >&2; exit 2; }'
+timeout_min = 5
+
 # `lagent deploy <runtime>`: from main's tip, inside the merge lock, between deploy-guard check and record.
 # Runtimes without a recipe still deploy by hand (docs/repo-workflow.md, "Deploying").
 [deploy.lucina-agentd]
