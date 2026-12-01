@@ -170,6 +170,8 @@ pub struct Inner {
     pub secret_requests: Arc<secret_requests::SecretRequests>,
     /// Lucina's own moves of a secret to Infisical, through the local model.
     pub secret_keep: Arc<secret_keep::Keeper>,
+    /// Lucina puts a secret where he needs it (docs/design/secret-deliver.md); `None`: no config file, off.
+    pub secret_deliver: Option<Arc<secret_deliver::Deliverer>>,
     /// The owner's own Add secret cards (`secret_tile`), his queue and a self-test one.
     pub secret_cards: Arc<secret_requests::OwnerCards>,
     /// What she knows about him (crate::about).
@@ -630,6 +632,12 @@ impl AppState {
                 token_file: cfg.secretary_service_token_file.clone(),
             },
         ));
+        let secret_deliver = secret_deliver::Deliverer::from_env(
+            &cfg.data_dir,
+            cfg.broker.socket.clone(),
+            approvals.clone(),
+            timeline.clone(),
+        );
         if cfg.tools.allows("secret_request") {
             registry
                 .register(Arc::new(
@@ -671,6 +679,14 @@ impl AppState {
                     },
                 ))
                 .expect("secret_project registers");
+        }
+        if let Some(d) = secret_deliver.as_ref().filter(|_| cfg.tools.allows("secret_deliver")) {
+            registry
+                .register(Arc::new(lucina_tools::tools::secret_deliver::SecretDeliverTool { deliverer: d.clone() }))
+                .expect("secret_deliver registers");
+            registry
+                .register(Arc::new(lucina_tools::tools::secret_deliver::SecretTargetsTool { deliverer: d.clone() }))
+                .expect("secret_targets registers");
         }
         // Juno, the owner's laptop (LUCINA_JUNO_TOOLS): owner turns only, so added after the MCP registries.
         if cfg.juno_tools {
@@ -753,6 +769,7 @@ impl AppState {
             secret_cards,
             about,
             secret_keep,
+            secret_deliver,
             briefings: tokio::sync::Mutex::new(HashMap::new()),
             streams: AtomicUsize::new(0),
             started: Instant::now(),

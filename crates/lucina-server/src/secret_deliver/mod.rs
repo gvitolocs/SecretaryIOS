@@ -523,3 +523,56 @@ impl Deliverer {
         Ok(value)
     }
 }
+
+impl Deliverer {
+    /// Load the owner's config (`LUCINA_SECRET_DELIVER_CONFIG`, default `<data_dir>/secret-deliver.toml`). No file:
+    /// the feature is off. A file that is refused (a readable kind, a target without refs, ...): off, and loudly.
+    pub fn from_env(
+        data_dir: &std::path::Path,
+        broker_socket: PathBuf,
+        approvals: Option<Arc<Approvals>>,
+        timeline: Arc<TimelineStore>,
+    ) -> Option<Arc<Deliverer>> {
+        let get = |k: &str| std::env::var(k).ok();
+        let path = config::config_path(&get, data_dir);
+        let cfg = match config::load(&path) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                tracing::info!(path = %path.display(), "secret_deliver: no config, off");
+                return None;
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "secret_deliver: config refused, off");
+                return None;
+            }
+        };
+        let token_file = get("LUCINA_SECRET_DELIVER_TOKEN_FILE").map(|p| PathBuf::from(p.trim())).filter(|p| !p.as_os_str().is_empty());
+        tracing::info!(targets = cfg.targets.len(), devices = cfg.devices.len(), "secret_deliver: on");
+        Some(Arc::new(Deliverer::new(Deps {
+            tailnet: Arc::new(tailnet::TailscaleCli { binary: cfg.tailscale.clone() }),
+            receiver: Arc::new(receiver::SshReceiver { cfg: cfg.ssh.clone() }),
+            cfg,
+            approvals,
+            timeline,
+            broker_socket,
+            token_file,
+            card_wait: Duration::from_secs(20),
+        })))
+    }
+
+    /// `POST /api/secretary/secrets/deliver`: the reply as JSON, or the refusal of a bad body.
+    pub async fn handle(&self, body: &Value) -> Result<Value, String> {
+        let req = Request::from_json(body)?;
+        Ok(self.deliver(&req).await.to_json())
+    }
+}
+
+#[async_trait::async_trait]
+impl lucina_tools::tools::secret_deliver::SecretDeliverer for Deliverer {
+    async fn deliver(&self, body: Value) -> Result<Value, String> {
+        self.handle(&body).await
+    }
+    async fn targets(&self) -> Result<Value, String> {
+        Ok(Deliverer::targets(self))
+    }
+}
