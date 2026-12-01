@@ -4,8 +4,10 @@
 //! line, built in a zeroizing buffer. Never in argv, never in the child's environment, never in a reply.
 
 use std::ffi::OsString;
+use std::time::Duration;
 
 use lucina_secrets::SecretValue;
+use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use super::config::Ssh;
@@ -56,40 +58,195 @@ pub struct Hello {
 pub trait Receiver: Send + Sync {
     async fn hello(&self, ip: &str) -> Result<Hello, RecvError>;
     /// `Ok(verified)`.
-    async fn deliver(&self, ip: &str, target: &str, value: &SecretValue) -> Result<bool, RecvError>;
+    async fn deliver(&self, ip: &str, target: &str, value: &SecretValue)
+        -> Result<bool, RecvError>;
     /// Whether the keychain item exists.
     async fn check(&self, ip: &str, target: &str) -> Result<bool, RecvError>;
 }
 
 /// The deliver line, `{"v":1,"op":"deliver","target":…,"value_b64":…}\n`, in a buffer that is wiped on drop.
 pub fn deliver_line(target: &str, value: &SecretValue) -> Zeroizing<Vec<u8>> {
-    let _ = (target, value);
-    Zeroizing::new(Vec::new())
+    use base64::Engine;
+    let bytes = value.expose_secret().as_bytes();
+    let b64_len = base64::encoded_len(bytes.len(), true).unwrap_or(0);
+    let head = format!(
+        "{{\"v\":1,\"op\":\"deliver\",\"target\":{},\"value_b64\":\"",
+        serde_json::to_string(target).unwrap_or_default()
+    );
+    // One allocation of the final size, so no earlier copy of the value is left behind by a regrow.
+    let mut buf = Zeroizing::new(Vec::with_capacity(head.len() + b64_len + 3));
+    buf.extend_from_slice(head.as_bytes());
+    let start = buf.len();
+    buf.resize(start + b64_len, 0);
+    let written = base64::engine::general_purpose::STANDARD
+        .encode_slice(bytes, &mut buf[start..])
+        .unwrap_or(0);
+    buf.truncate(start + written);
+    buf.extend_from_slice(b"\"}\n");
+    buf
 }
 
 /// The ssh argv of the contract, for the Mac at `ip`. No remote command.
 pub fn ssh_args(cfg: &Ssh, ip: &str) -> Vec<OsString> {
-    let _ = (cfg, ip);
-    Vec::new()
+    let mut a: Vec<OsString> = Vec::new();
+    let mut push = |s: &str| a.push(OsString::from(s));
+    push("-T");
+    push("-o");
+    push("BatchMode=yes");
+    push("-o");
+    push("IdentitiesOnly=yes");
+    push("-i");
+    a.push(cfg.deliver_key.clone().into_os_string());
+    let mut push = |s: String| a.push(OsString::from(s));
+    push("-o".into());
+    push("StrictHostKeyChecking=yes".into());
+    push("-o".into());
+    push(format!("UserKnownHostsFile={}", cfg.known_hosts.display()));
+    push("-o".into());
+    push(format!("ConnectTimeout={}", cfg.connect_timeout_secs));
+    push(format!("{}@{}", cfg.user, ip));
+    a
 }
 
 pub struct SshReceiver {
     pub cfg: Ssh,
 }
 
+/// Longest reply line the receiver may send (its own limit for a request).
+const MAX_REPLY: u64 = 64 * 1024 + 1;
+
+impl SshReceiver {
+    /// One ssh session, one request line, the first reply line.
+    async fn session(&self, ip: &str, line: &[u8]) -> Result<Value, RecvError> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let mut cmd = tokio::process::Command::new(&self.cfg.binary);
+        cmd.args(ssh_args(&self.cfg, ip))
+            .env_clear()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().map_err(|_| RecvError::Protocol)?;
+        let mut stdin = child.stdin.take().ok_or(RecvError::Protocol)?;
+        let stdout = child.stdout.take().ok_or(RecvError::Protocol)?;
+        let wait = Duration::from_secs(self.cfg.connect_timeout_secs + 20);
+        let talk = async {
+            // A write that fails is ssh gone early; its exit code below says why.
+            let _ = stdin.write_all(line).await;
+            let _ = stdin.flush().await;
+            drop(stdin);
+            let mut reply = Vec::new();
+            BufReader::new(stdout.take(MAX_REPLY))
+                .read_until(b'\n', &mut reply)
+                .await
+                .ok();
+            reply
+        };
+        let Ok(reply) = tokio::time::timeout(wait, talk).await else {
+            let _ = child.kill().await;
+            return Err(RecvError::Timeout);
+        };
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+        let code = match status {
+            Ok(Ok(s)) => s.code(),
+            _ => {
+                let _ = child.kill().await;
+                None
+            }
+        };
+        if code == Some(255) {
+            return Err(RecvError::Identity);
+        }
+        if reply.is_empty() || reply.len() as u64 >= MAX_REPLY || code.is_some_and(|c| c != 0) {
+            return Err(RecvError::Protocol);
+        }
+        serde_json::from_slice(&reply).map_err(|_| RecvError::Protocol)
+    }
+}
+
+fn nonce() -> Result<String, RecvError> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|_| RecvError::Protocol)?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// `ok: false` replies carry only a code.
+fn refusal(v: &Value) -> RecvError {
+    RecvError::Refused(
+        v["reason"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .take(32)
+            .collect(),
+    )
+}
+
+fn request(v: Value) -> Vec<u8> {
+    let mut line = serde_json::to_vec(&v).unwrap_or_default();
+    line.push(b'\n');
+    line
+}
+
 #[async_trait::async_trait]
 impl Receiver for SshReceiver {
     async fn hello(&self, ip: &str) -> Result<Hello, RecvError> {
-        let _ = ip;
-        Err(RecvError::Protocol)
+        let nonce = nonce()?;
+        let v = self
+            .session(ip, &request(json!({"v": 1, "op": "hello", "nonce": nonce})))
+            .await?;
+        if v["ok"] != true {
+            return Err(refusal(&v));
+        }
+        let receiver = v["receiver"].as_str().filter(|r| !r.is_empty());
+        let console = match v["console"].as_str() {
+            Some("unlocked") => Console::Unlocked,
+            Some("locked") => Console::Locked,
+            Some("no_user") => Console::NoUser,
+            _ => return Err(RecvError::Protocol),
+        };
+        match receiver {
+            Some(r) if v["op"] == "hello" && v["nonce"].as_str() == Some(nonce.as_str()) => {
+                Ok(Hello {
+                    receiver: r.to_owned(),
+                    console,
+                })
+            }
+            _ => Err(RecvError::Protocol),
+        }
     }
-    async fn deliver(&self, ip: &str, target: &str, value: &SecretValue) -> Result<bool, RecvError> {
-        let _ = (ip, target, value);
-        Err(RecvError::Protocol)
+
+    async fn deliver(
+        &self,
+        ip: &str,
+        target: &str,
+        value: &SecretValue,
+    ) -> Result<bool, RecvError> {
+        let line = deliver_line(target, value);
+        let v = self.session(ip, &line).await?;
+        if v["op"] != "deliver" {
+            return Err(RecvError::Protocol);
+        }
+        if v["ok"] != true {
+            return Err(refusal(&v));
+        }
+        Ok(v["verified"] == true)
     }
+
     async fn check(&self, ip: &str, target: &str) -> Result<bool, RecvError> {
-        let _ = (ip, target);
-        Err(RecvError::Protocol)
+        let v = self
+            .session(
+                ip,
+                &request(json!({"v": 1, "op": "check", "target": target})),
+            )
+            .await?;
+        if v["op"] != "check" {
+            return Err(RecvError::Protocol);
+        }
+        if v["ok"] != true {
+            return Err(refusal(&v));
+        }
+        v["present"].as_bool().ok_or(RecvError::Protocol)
     }
 }
 
@@ -105,7 +262,10 @@ pub(crate) mod fake_ssh {
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("scratch/tmp")))
             .expect("TMPDIR or HOME");
         std::fs::create_dir_all(&base).unwrap();
-        tempfile::Builder::new().prefix("sd-deliver-").tempdir_in(base).unwrap()
+        tempfile::Builder::new()
+            .prefix("sd-deliver-")
+            .tempdir_in(base)
+            .unwrap()
     }
 
     pub fn install(dir: &Path) -> PathBuf {
@@ -169,12 +329,27 @@ mod tests {
 
     #[test]
     fn the_ssh_argv_is_the_contract_and_has_no_remote_command() {
-        let args: Vec<String> = ssh_args(&cfg(Path::new("/usr/bin/ssh")), "100.64.0.7").iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        let args: Vec<String> = ssh_args(&cfg(Path::new("/usr/bin/ssh")), "100.64.0.7")
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
         assert_eq!(
             args,
             [
-                "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-i", "/keys/deliver", "-o", "StrictHostKeyChecking=yes", "-o",
-                "UserKnownHostsFile=/keys/known", "-o", "ConnectTimeout=8", "giuseppe@100.64.0.7"
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "IdentitiesOnly=yes",
+                "-i",
+                "/keys/deliver",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "UserKnownHostsFile=/keys/known",
+                "-o",
+                "ConnectTimeout=8",
+                "giuseppe@100.64.0.7"
             ]
         );
     }
@@ -189,22 +364,42 @@ mod tests {
         assert_eq!(v["v"], 1);
         assert_eq!(v["op"], "deliver");
         assert_eq!(v["target"], "canary-vpn");
-        let got = base64::engine::general_purpose::STANDARD.decode(v["value_b64"].as_str().unwrap()).unwrap();
+        let got = base64::engine::general_purpose::STANDARD
+            .decode(v["value_b64"].as_str().unwrap())
+            .unwrap();
         assert_eq!(got, CANARY.as_bytes());
     }
 
     #[tokio::test]
     async fn hello_deliver_and_check_through_a_fake_ssh() {
         let dir = scratch();
-        let rx = SshReceiver { cfg: cfg(&install(dir.path())) };
+        let rx = SshReceiver {
+            cfg: cfg(&install(dir.path())),
+        };
         let h = rx.hello("100.64.0.7").await.unwrap();
-        assert_eq!(h, Hello { receiver: "mac-test".into(), console: Console::Unlocked });
+        assert_eq!(
+            h,
+            Hello {
+                receiver: "mac-test".into(),
+                console: Console::Unlocked
+            }
+        );
         std::fs::write(dir.path().join("console"), "locked").unwrap();
-        assert_eq!(rx.hello("100.64.0.7").await.unwrap().console, Console::Locked);
+        assert_eq!(
+            rx.hello("100.64.0.7").await.unwrap().console,
+            Console::Locked
+        );
         std::fs::write(dir.path().join("console"), "no_user").unwrap();
-        assert_eq!(rx.hello("100.64.0.7").await.unwrap().console, Console::NoUser);
+        assert_eq!(
+            rx.hello("100.64.0.7").await.unwrap().console,
+            Console::NoUser
+        );
 
-        assert_eq!(rx.deliver("100.64.0.7", "canary-vpn", &SecretValue::new(CANARY.into())).await, Ok(true));
+        assert_eq!(
+            rx.deliver("100.64.0.7", "canary-vpn", &SecretValue::new(CANARY.into()))
+                .await,
+            Ok(true)
+        );
         assert_eq!(rx.check("100.64.0.7", "canary-vpn").await, Ok(true));
         std::fs::write(dir.path().join("present"), "false").unwrap();
         assert_eq!(rx.check("100.64.0.7", "canary-vpn").await, Ok(false));
@@ -217,16 +412,29 @@ mod tests {
             assert!(!text.contains(CANARY), "{f}");
             assert!(!text.contains("Y2FuYXJ5"), "{f} holds base64 of the value");
         }
-        assert!(read(dir.path(), "env").lines().count() <= 3, "the child's environment is empty: {}", read(dir.path(), "env"));
+        assert!(
+            read(dir.path(), "env").lines().count() <= 3,
+            "the child's environment is empty: {}",
+            read(dir.path(), "env")
+        );
     }
 
     #[tokio::test]
     async fn the_receivers_refusal_codes_become_plain_reasons() {
         let dir = scratch();
-        let rx = SshReceiver { cfg: cfg(&install(dir.path())) };
-        for (code, text) in [("locked", "your Mac is locked"), ("no_user", "nobody is logged in on your Mac"), ("verify_failed", "the Mac could not verify what it wrote")] {
+        let rx = SshReceiver {
+            cfg: cfg(&install(dir.path())),
+        };
+        for (code, text) in [
+            ("locked", "your Mac is locked"),
+            ("no_user", "nobody is logged in on your Mac"),
+            ("verify_failed", "the Mac could not verify what it wrote"),
+        ] {
             std::fs::write(dir.path().join("deliver_reason"), code).unwrap();
-            let err = rx.deliver("100.64.0.7", "t", &SecretValue::new(CANARY.into())).await.unwrap_err();
+            let err = rx
+                .deliver("100.64.0.7", "t", &SecretValue::new(CANARY.into()))
+                .await
+                .unwrap_err();
             assert_eq!(err, RecvError::Refused(code.into()));
             assert_eq!(err.reason(), text);
         }
@@ -235,10 +443,15 @@ mod tests {
     #[tokio::test]
     async fn ssh_exit_255_is_an_identity_failure() {
         let dir = scratch();
-        let rx = SshReceiver { cfg: cfg(&install(dir.path())) };
+        let rx = SshReceiver {
+            cfg: cfg(&install(dir.path())),
+        };
         std::fs::write(dir.path().join("exit"), "255").unwrap();
         assert_eq!(rx.hello("100.64.0.7").await, Err(RecvError::Identity));
-        assert_eq!(RecvError::Identity.reason(), "receiver identity check failed");
+        assert_eq!(
+            RecvError::Identity.reason(),
+            "receiver identity check failed"
+        );
         std::fs::write(dir.path().join("exit"), "1").unwrap();
         assert_eq!(rx.hello("100.64.0.7").await, Err(RecvError::Protocol));
     }
@@ -246,7 +459,12 @@ mod tests {
     #[tokio::test]
     async fn a_garbled_or_missing_reply_is_a_protocol_error() {
         let dir = scratch();
-        let rx = SshReceiver { cfg: Ssh { binary: dir.path().join("nonexistent-ssh"), ..cfg(Path::new("x")) } };
+        let rx = SshReceiver {
+            cfg: Ssh {
+                binary: dir.path().join("nonexistent-ssh"),
+                ..cfg(Path::new("x"))
+            },
+        };
         assert_eq!(rx.hello("100.64.0.7").await, Err(RecvError::Protocol));
     }
 }
