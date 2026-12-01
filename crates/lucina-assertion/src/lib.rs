@@ -74,20 +74,150 @@ impl Assertion {
 
 /// Compact JSON with object keys sorted.
 pub fn canonical_json(v: &Value) -> String {
-    let _ = v;
-    String::new()
+    let mut out = String::new();
+    write(v, &mut out);
+    out
+}
+
+fn write(v: &Value, out: &mut String) {
+    match v {
+        Value::Array(a) => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write(x, out);
+            }
+            out.push(']');
+        }
+        Value::Object(o) => {
+            let mut keys: Vec<&String> = o.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (i, k) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push(':');
+                write(&o[k], out);
+            }
+            out.push('}');
+        }
+        other => out.push_str(&serde_json::to_string(other).unwrap_or_default()),
+    }
 }
 
 /// The public key as base64 of 32 bytes.
 pub fn public_key_from_base64(s: &str) -> Result<[u8; 32], String> {
-    let _ = s;
-    Err("not written".into())
+    let raw = STANDARD
+        .decode(s.trim())
+        .map_err(|_| "assertion public key is not base64".to_owned())?;
+    <[u8; 32]>::try_from(raw.as_slice())
+        .map_err(|_| format!("assertion public key is {} bytes, expected 32", raw.len()))
 }
 
+fn text(v: &Value, k: &str) -> Result<String, AssertionError> {
+    v[k].as_str()
+        .map(str::to_owned)
+        .ok_or(AssertionError::Malformed)
+}
+
+fn maybe(v: &Value, k: &str) -> Result<Option<String>, AssertionError> {
+    match &v[k] {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s.clone())),
+        _ => Err(AssertionError::Malformed),
+    }
+}
+
+const FIELDS: [&str; 14] = [
+    "aud",
+    "v",
+    "caller_name",
+    "caller_id",
+    "capabilities",
+    "name",
+    "target",
+    "project",
+    "environment",
+    "path",
+    "nonce",
+    "iat",
+    "exp",
+    "sig",
+];
+
 /// Check shape, audience, time window and signature. The fields are the caller's to compare with the request.
-pub fn verify(public_key: &[u8; 32], signed: &Value, now: i64) -> Result<Assertion, AssertionError> {
-    let _ = (public_key, signed, now);
-    Err(AssertionError::Malformed)
+pub fn verify(
+    public_key: &[u8; 32],
+    signed: &Value,
+    now: i64,
+) -> Result<Assertion, AssertionError> {
+    let obj = signed.as_object().ok_or(AssertionError::Malformed)?;
+    if obj.len() != FIELDS.len() || !FIELDS.iter().all(|f| obj.contains_key(*f)) {
+        return Err(AssertionError::Malformed);
+    }
+    let sig = STANDARD
+        .decode(signed["sig"].as_str().ok_or(AssertionError::Malformed)?)
+        .map_err(|_| AssertionError::Malformed)?;
+    if sig.len() != 64 {
+        return Err(AssertionError::Malformed);
+    }
+    let capabilities = signed["capabilities"]
+        .as_array()
+        .ok_or(AssertionError::Malformed)?
+        .iter()
+        .map(|c| {
+            c.as_str()
+                .map(str::to_owned)
+                .ok_or(AssertionError::Malformed)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let a = Assertion {
+        caller_name: text(signed, "caller_name")?,
+        caller_id: text(signed, "caller_id")?,
+        capabilities,
+        name: text(signed, "name")?,
+        target: text(signed, "target")?,
+        project: maybe(signed, "project")?,
+        environment: maybe(signed, "environment")?,
+        path: maybe(signed, "path")?,
+        nonce: text(signed, "nonce")?,
+        iat: signed["iat"].as_i64().ok_or(AssertionError::Malformed)?,
+        exp: signed["exp"].as_i64().ok_or(AssertionError::Malformed)?,
+    };
+    if signed["v"] != 1
+        || a.nonce.len() != 32
+        || !a
+            .nonce
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(AssertionError::Malformed);
+    }
+    // The signature first: nothing below is believed before it holds. The audience is inside the signed bytes.
+    let mut unsigned = signed.clone();
+    if let Some(o) = unsigned.as_object_mut() {
+        o.remove("sig");
+    }
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public_key)
+        .verify(canonical_json(&unsigned).as_bytes(), &sig)
+        .map_err(|_| AssertionError::BadSignature)?;
+    if signed["aud"] != AUD {
+        return Err(AssertionError::WrongAudience);
+    }
+    if a.exp <= a.iat || a.exp - a.iat > MAX_LIFETIME_SECS {
+        return Err(AssertionError::TooLong);
+    }
+    if a.iat > now + SKEW_SECS {
+        return Err(AssertionError::NotYetValid);
+    }
+    if now > a.exp + SKEW_SECS {
+        return Err(AssertionError::Expired);
+    }
+    Ok(a)
 }
 
 #[cfg(test)]
@@ -128,15 +258,21 @@ mod tests {
             sample().canonical(),
             r#"{"aud":"lucina-rs/secret-deliver","caller_id":"sess-1","caller_name":"grok-bot","capabilities":["secrets"],"environment":"prod","exp":1800000120,"iat":1800000000,"name":"VODAFONE_SALERNO_L2TP_PSK","nonce":"00112233445566778899aabbccddeeff","path":null,"project":null,"target":"vpn-vodafone-salerno-l2tp","v":1}"#
         );
-        assert_eq!(STANDARD.encode(pubkey()), "TODO-PUBLIC-KEY");
-        assert_eq!(sample().sign(&key())["sig"], "TODO-SIGNATURE");
+        assert_eq!(
+            STANDARD.encode(pubkey()),
+            "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw="
+        );
+        assert_eq!(sample().sign(&key())["sig"], "omPpEsBSojwJvkOQQDGw9b0qAcodwbjnAfYXz2Y9HGygf6iJMaQnn9weGkia4Ei7JygxAA55kR8i3vEG6GiIAw==");
     }
 
     #[test]
     fn a_signed_assertion_verifies_and_round_trips() {
         let signed = sample().sign(&key());
         assert_eq!(verify(&pubkey(), &signed, NOW + 5), Ok(sample()));
-        assert_eq!(public_key_from_base64(&STANDARD.encode(pubkey())), Ok(pubkey()));
+        assert_eq!(
+            public_key_from_base64(&STANDARD.encode(pubkey())),
+            Ok(pubkey())
+        );
         assert!(public_key_from_base64("AAAA").is_err());
         assert!(public_key_from_base64("not base64!").is_err());
     }
@@ -146,7 +282,10 @@ mod tests {
         let signed = sample().sign(&key());
         let other = Ed25519KeyPair::from_seed_unchecked(&[8u8; 32]).unwrap();
         let other_pub: [u8; 32] = other.public_key().as_ref().try_into().unwrap();
-        assert_eq!(verify(&other_pub, &signed, NOW), Err(AssertionError::BadSignature));
+        assert_eq!(
+            verify(&other_pub, &signed, NOW),
+            Err(AssertionError::BadSignature)
+        );
         for (field, value) in [
             ("target", json!("canary-vpn")),
             ("name", json!("OTHER")),
@@ -157,7 +296,11 @@ mod tests {
         ] {
             let mut v = signed.clone();
             v[field] = value;
-            assert_eq!(verify(&pubkey(), &v, NOW), Err(AssertionError::BadSignature), "{field}");
+            assert_eq!(
+                verify(&pubkey(), &v, NOW),
+                Err(AssertionError::BadSignature),
+                "{field}"
+            );
         }
         let mut v = signed.clone();
         v["sig"] = json!("");
@@ -166,13 +309,39 @@ mod tests {
 
     #[test]
     fn the_time_window_is_two_minutes_with_thirty_seconds_of_skew() {
-        let sign = |iat: i64, exp: i64| Assertion { iat, exp, ..sample() }.sign(&key());
-        assert!(verify(&pubkey(), &sign(NOW, NOW + 120), NOW + 150).is_ok(), "exp + skew");
-        assert_eq!(verify(&pubkey(), &sign(NOW, NOW + 120), NOW + 151), Err(AssertionError::Expired));
-        assert!(verify(&pubkey(), &sign(NOW + 30, NOW + 100), NOW).is_ok(), "iat within skew");
-        assert_eq!(verify(&pubkey(), &sign(NOW + 31, NOW + 100), NOW), Err(AssertionError::NotYetValid));
-        assert_eq!(verify(&pubkey(), &sign(NOW, NOW + 121), NOW), Err(AssertionError::TooLong));
-        assert_eq!(verify(&pubkey(), &sign(NOW, NOW), NOW), Err(AssertionError::TooLong), "exp must be after iat");
+        let sign = |iat: i64, exp: i64| {
+            Assertion {
+                iat,
+                exp,
+                ..sample()
+            }
+            .sign(&key())
+        };
+        assert!(
+            verify(&pubkey(), &sign(NOW, NOW + 120), NOW + 150).is_ok(),
+            "exp + skew"
+        );
+        assert_eq!(
+            verify(&pubkey(), &sign(NOW, NOW + 120), NOW + 151),
+            Err(AssertionError::Expired)
+        );
+        assert!(
+            verify(&pubkey(), &sign(NOW + 30, NOW + 100), NOW).is_ok(),
+            "iat within skew"
+        );
+        assert_eq!(
+            verify(&pubkey(), &sign(NOW + 31, NOW + 100), NOW),
+            Err(AssertionError::NotYetValid)
+        );
+        assert_eq!(
+            verify(&pubkey(), &sign(NOW, NOW + 121), NOW),
+            Err(AssertionError::TooLong)
+        );
+        assert_eq!(
+            verify(&pubkey(), &sign(NOW, NOW), NOW),
+            Err(AssertionError::TooLong),
+            "exp must be after iat"
+        );
     }
 
     #[test]
@@ -181,18 +350,47 @@ mod tests {
             // A correctly signed object that is wrong in itself: sign the edited bytes.
             let mut v = sample().to_value();
             edit(&mut v);
-            v["sig"] = json!(STANDARD.encode(key().sign(canonical_json(&{
-                let mut c = v.clone();
-                c.as_object_mut().unwrap().remove("sig");
-                c
-            }).as_bytes()).as_ref()));
+            v["sig"] = json!(STANDARD.encode(
+                key()
+                    .sign(
+                        canonical_json(&{
+                            let mut c = v.clone();
+                            c.as_object_mut().unwrap().remove("sig");
+                            c
+                        })
+                        .as_bytes()
+                    )
+                    .as_ref()
+            ));
             v
         };
-        assert_eq!(verify(&pubkey(), &resign(&|v| v["aud"] = json!("lucina-rs/other")), NOW), Err(AssertionError::WrongAudience));
-        assert_eq!(verify(&pubkey(), &resign(&|v| v["v"] = json!(2)), NOW), Err(AssertionError::Malformed));
-        assert_eq!(verify(&pubkey(), &resign(&|v| v["extra"] = json!(1)), NOW), Err(AssertionError::Malformed));
-        assert_eq!(verify(&pubkey(), &resign(&|v| v["nonce"] = json!("ABCD")), NOW), Err(AssertionError::Malformed));
-        assert_eq!(verify(&pubkey(), &resign(&|v| v["capabilities"] = json!([1])), NOW), Err(AssertionError::Malformed));
-        assert_eq!(verify(&pubkey(), &json!("x"), NOW), Err(AssertionError::Malformed));
+        assert_eq!(
+            verify(
+                &pubkey(),
+                &resign(&|v| v["aud"] = json!("lucina-rs/other")),
+                NOW
+            ),
+            Err(AssertionError::WrongAudience)
+        );
+        assert_eq!(
+            verify(&pubkey(), &resign(&|v| v["v"] = json!(2)), NOW),
+            Err(AssertionError::Malformed)
+        );
+        assert_eq!(
+            verify(&pubkey(), &resign(&|v| v["extra"] = json!(1)), NOW),
+            Err(AssertionError::Malformed)
+        );
+        assert_eq!(
+            verify(&pubkey(), &resign(&|v| v["nonce"] = json!("ABCD")), NOW),
+            Err(AssertionError::Malformed)
+        );
+        assert_eq!(
+            verify(&pubkey(), &resign(&|v| v["capabilities"] = json!([1])), NOW),
+            Err(AssertionError::Malformed)
+        );
+        assert_eq!(
+            verify(&pubkey(), &json!("x"), NOW),
+            Err(AssertionError::Malformed)
+        );
     }
 }
