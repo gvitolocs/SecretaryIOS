@@ -59,6 +59,7 @@ pub mod prompts;
 pub mod reach;
 pub mod reminder_delivery;
 pub mod rich;
+pub mod secret_deliver;
 pub mod secret_keep;
 pub mod secret_requests;
 pub mod secrets;
