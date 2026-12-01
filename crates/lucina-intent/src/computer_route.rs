@@ -20,6 +20,12 @@
 //! words, not a job on his mail. And every instruction named here says how its accessibility
 //! tools are reached — the `cua` server's `call_tool` with the desktop's space, the one name in
 //! `lucina_computer_use` — because a call without it fails with "missing field `space`".
+//!
+//! The route fires on a request for his mail, never on the word "mail" alone (LA-C080, TURN-43):
+//! a mail mention the turn rules out ("use your own computer (the desktop, not a mailbox) to take
+//! a screenshot … do not open any mail") counts as no mail at all, and a mail word that nothing
+//! asks about is not a job on the mailbox. Not clearly about his inbox means `None`, so the
+//! message gets its normal chat answer: a turn that is not about his inbox does not read it.
 
 use serde_json::{json, Value};
 
@@ -123,6 +129,83 @@ const MAIL_STRONG: &str = r"\b(?:out[\s-]?look|g[\s-]?mail|google mail|inbox|mai
 /// Words that are mail only when her computer is named too ("posta" is also the post office).
 const MAIL_WEAK: &str = r"\b(?:e-?mails?|mails?|posta|post\s?kasse)\b";
 
+/// A word that rules the mail out from in front of it: the turn names something else than his
+/// mailbox, or forbids touching it ("the desktop, not a mailbox", "do not open any mail", "uden
+/// at åbne Outlook", "senza aprire la posta"). A bare "no" is not here — MAIL_DENIAL_NEAR.
+const MAIL_DENIAL: &str = r"\b(?:not|never|without|needn'?t|need not|don'?t|dont|doesn'?t|does'?n'?t|didn'?t|won'?t|can'?t|cannot|avoid\w*|skip\w*|ignore\w*|instead of|rather than|non|senza|niente|nulla|mai|evita|ignora|invece di|i stedet for|ikke|ingen|uden|undg[åa])\b";
+
+/// "no mail involved": a bare "no" rules out only the mail word it is attached to, so that
+/// "no I mean check my inbox" — speech-to-text drops the comma — stays a request.
+const MAIL_DENIAL_NEAR: &str = r"\b(?:no|none|nessun\w*)\s+(?:(?:a|an|the|his|her|its|their|your|my|any|new|unread|recent|other|real)\s+)*$";
+
+/// A contrast ends a denial's reach: "not the inbox but my mail" asks about the mail.
+const MAIL_CONTRAST: &str = r"\b(?:but|however|men|ma)\b";
+
+/// The clause ends: a denial reaches only the mail words of its own clause.
+const CLAUSE_ENDS: &str = ".!?;:,\n\r\t()[]";
+
+/// [`MAIL_STRONG`] and [`MAIL_WEAK`] as one pattern: every word a denial can cancel.
+fn mail_mention() -> &'static crate::jsre::Re {
+    static MENTION: std::sync::OnceLock<crate::jsre::Re> = std::sync::OnceLock::new();
+    MENTION.get_or_init(|| crate::jsre::Re::new(&format!("(?:{MAIL_STRONG})|(?:{MAIL_WEAK})"), "i"))
+}
+
+/// The mail words the message actually asks about: the text with every mention a denial stands in
+/// front of blanked. A clause that asks a question keeps them — "can you not check his inbox?" is
+/// still a request for it (LA-C080, TURN-43).
+fn mail_asked(text: &str) -> std::borrow::Cow<'_, str> {
+    let mention = mail_mention();
+    if !mention.test(text) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0usize;
+    for (i, c) in text.char_indices() {
+        if !CLAUSE_ENDS.contains(c) {
+            continue;
+        }
+        write_clause(&mut out, &text[start..i], c == '?', mention);
+        out.push(c);
+        start = i + c.len_utf8();
+    }
+    write_clause(&mut out, &text[start..], false, mention);
+    std::borrow::Cow::Owned(out)
+}
+
+/// One clause copied out, with every mail mention a denial stands in front of turned into spaces.
+fn write_clause(out: &mut String, body: &str, asks: bool, mention: &crate::jsre::Re) {
+    if asks {
+        out.push_str(body);
+        return;
+    }
+    let denial = re!(MAIL_DENIAL, "i");
+    let near = re!(MAIL_DENIAL_NEAR, "i");
+    let mut last = 0usize;
+    let mut pos = 0usize;
+    while let Some((a, b, _)) = mention.find(&body[pos..]) {
+        let (s, e) = (pos + a, pos + b);
+        out.push_str(&body[last..s]);
+        // The denial only counts when nothing contradicts it between it and the mail word.
+        let head = governed(&body[..s]);
+        if denial.test(head) || near.test(head) {
+            out.push_str(&" ".repeat(e - s));
+        } else {
+            out.push_str(&body[s..e]);
+        }
+        last = e;
+        pos = e;
+    }
+    out.push_str(&body[last..]);
+}
+
+/// The part of a clause a denial in it still governs: nothing behind a contrast.
+fn governed(head: &str) -> &str {
+    match re!(MAIL_CONTRAST, "i").find(head) {
+        Some((_, e, _)) => &head[e..],
+        None => head,
+    }
+}
+
 /// Her own computer.
 const COMPUTER: &str = r"(?:\bsandbox\b|\blucina-workspace\b|\bchromium\b|\b(?:your|ur)\s+(?:own\s+)?(?:computer|pc|desktop|browser|machine|workspace|laptop)\b|\b(?:in|on|from|via|using|with|inside)\s+(?:the\s+)?(?:computer|desktop|browser)\s+(?:of\s+)?(?:yours|lucina)\b|\b(?:tuo|tua|tuoi|tue)\s+(?:computer|pc|desktop|browser|sandbox|macchina)\b|\b(?:nel|sul|dal|col)\s+tuo\s+(?:computer|pc|desktop|browser)\b|\b(?:din|dit)\s+(?:egen\s+)?(?:computer|pc|browser|sandbox)\b)";
 
@@ -137,7 +220,7 @@ pub const DESKTOP_SUFFIX: &str = concat!(
 );
 
 /// Asking to look at the mailbox.
-const LOOK: &str = r"\b(?:check\w*|explor\w*|open\w*|read\w*|look\w*|see|seen|peek\w*|brows\w*|scan\w*|view\w*|show\w*|find\w*|search\w*|list\w*|go to|visit\w*|review\w*|summari[sz]\w*|tell me|replied|answered|received|arrived|controlla\w*|guarda\w*|apri\w*|leggi\w*|legg\w*|esplora\w*|vedi|vedere|vedi\w*|cerca\w*|mostra\w*|dai un.occhiata|ricevut\w*|risposto|arrivat\w*|tjek\w*|[åa]bn\w*|kig\w*|l[æa]s\w*|find\w*)\b";
+const LOOK: &str = r"\b(?:check\w*|explor\w*|open\w*|read\w*|look\w*|see|seen|peek\w*|brows\w*|scan\w*|view\w*|show\w*|find\w*|search\w*|list\w*|go to|visit\w*|review\w*|summari[sz]\w*|tell me|replied|answered|received|arrived|controlla\w*|guarda\w*|apri\w*|leggi\w*|legg\w*|esplora\w*|vedi|vedere|vedi\w*|cerca\w*|mostra\w*|dai un.occhiata|ricevut\w*|risposto|arrivat\w*|kontroller\w*|tjek\w*|[åa]bn\w*|kig\w*|l[æa]s\w*|find\w*)\b";
 
 /// Something that writes to the mailbox.
 const WRITE: &str = r"\b(?:send|reply|respond|forward|delete|archive|trash|move|mark as|invia\w*|inviare|manda\w*|spedisci|rispondi|rispondere|inoltra\w*|cancella\w*|elimina\w*|archivia\w*|sposta\w*|svar\w*|slet\w*|videresend\w*)\b";
@@ -193,7 +276,7 @@ pub fn fix_stt(text: &str) -> String {
 
 /// The AU site a browser request names (`www.au.dk`), when it is not about the mail.
 fn au_site(text: &str) -> Option<String> {
-    if re!(MAIL_STRONG, "i").test(text) {
+    if re!(MAIL_STRONG, "i").test(&mail_asked(text)) {
         return None;
     }
     re!(AU_SITE, "i")
@@ -207,12 +290,13 @@ fn caller_lookup(text: &str) -> bool {
         && re!(CALLER_LOOKUP, "i").test(text)
         && re!(LOOK, "i").test(text)
         && re!(r"\d[\d ]{6,}\d", "").test(text)
-        && !re!(MAIL_STRONG, "i").test(text)
+        && !re!(MAIL_STRONG, "i").test(&mail_asked(text))
 }
 
 fn app_of(text: &str) -> App {
-    if re!(r"\b(?:g[\s-]?mail|google mail)\b", "i").test(text)
-        && !re!(r"\bout[\s-]?look\b", "i").test(text)
+    let asked = mail_asked(text);
+    if re!(r"\b(?:g[\s-]?mail|google mail)\b", "i").test(&asked)
+        && !re!(r"\bout[\s-]?look\b", "i").test(&asked)
     {
         App::Gmail
     } else {
@@ -233,19 +317,26 @@ pub fn classify(text: &str) -> Option<Mode> {
     if about_her_own_mail(t) {
         return None;
     }
-    let strong = re!(MAIL_STRONG, "i").test(t);
-    let weak = re!(MAIL_WEAK, "i").test(t);
+    // The route fires on a request for HIS mail, not on the word "mail": a mail word the turn
+    // rules out ("the desktop, not a mailbox", "do not open any mail") is no mail word at all,
+    // and a mail word that nothing asks about is not a job on the mailbox either (LA-C080).
+    let asked = mail_asked(t);
+    let asked: &str = &asked;
+    let strong = re!(MAIL_STRONG, "i").test(asked);
+    let weak = re!(MAIL_WEAK, "i").test(asked);
     let computer = re!(COMPUTER, "i").test(t);
-    let routed = (computer && (strong || weak))
-        || (strong && re!(LOOK, "i").test(t))
+    let look = re!(LOOK, "i").test(t);
+    let write = re!(WRITE, "i").test(t);
+    let routed = (computer && (strong || weak) && (look || write))
+        || (strong && look)
         || (re!(OWNER_SENT, "i").test(t) && (strong || weak))
-        || (re!(MY_MAIL, "i").test(t) && re!(LOOK, "i").test(t))
-        || (computer && re!(AU_SITE, "i").test(t) && re!(LOOK, "i").test(t))
+        || (re!(MY_MAIL, "i").test(asked) && look)
+        || (computer && re!(AU_SITE, "i").test(asked) && look)
         || caller_lookup(t);
     if !routed {
         return (computer && re!(DESKTOP_JOB, "i").test(t)).then_some(Mode::DesktopJob);
     }
-    Some(if re!(WRITE, "i").test(t) {
+    Some(if write {
         Mode::NeedsConfirmation
     } else {
         Mode::ReadOnly
@@ -588,6 +679,106 @@ mod tests {
         // Not her browser, or no number: not routed here.
         assert!(classify("who called from +45 70 40 52 05?").is_none());
         assert!(classify("use your browser to find who called me yesterday").is_none());
+    }
+
+    /// 2026-12-01, sent over MCP: she opened his Outlook on the word "mailbox" and answered
+    /// "Ok, I'm opening Outlook on my computer and having a look — read-only".
+    const LA_SCREENSHOT: &str = "Read-only check from the lead agent LA: use your own computer (the desktop, not a mailbox) to take a screenshot and tell me in one sentence what you see on the screen. Do not click anything or open any mail.";
+
+    /// TURN-43: a turn that is not about his inbox never reads his inbox. The route fired on the
+    /// word "mail", not on a request for his mail: the question forms, the sample above and every
+    /// negation of the mail — English, Danish, Italian — stay a normal chat answer.
+    #[test]
+    fn a_turn_that_is_not_about_his_inbox_never_reads_it() {
+        for t in [
+            LA_SCREENSHOT,
+            "use your own computer to take a screenshot and tell me what you see",
+            // the three questions
+            "what is your email address?",
+            "can you read your mailbox?",
+            "which address is yours?",
+            "hvad er din e-mailadresse?",
+            "kan du læse din indbakke?",
+            "hvilken adresse er din?",
+            "qual è il tuo indirizzo email?",
+            "puoi leggere la tua casella di posta?",
+            "quale indirizzo è il tuo?",
+            // the negations
+            "do not open any mail",
+            "not a mailbox",
+            "without opening Outlook",
+            "use your own computer (the desktop, not a mailbox) to see the screen",
+            "use your computer to read the screen, no mail involved",
+            "åbn ikke nogen mail",
+            "ikke en indbakke",
+            "uden at åbne Outlook",
+            "brug din computer til skærmbilledet, ikke mailen",
+            "non aprire nessuna mail",
+            "non è una mailbox",
+            "senza aprire Outlook",
+            "usa il computer per lo screenshot, non la mail",
+        ] {
+            assert_eq!(classify(t), None, "{t}");
+            assert!(plan(t).is_none(), "{t}");
+        }
+    }
+
+    /// TURN-43: a mail word that is not the request is not a mail job; the desktop job wins.
+    #[test]
+    fn a_mail_word_that_is_not_the_request_does_not_open_the_mail() {
+        for (t, want) in [
+            (
+                "run the terminal on your pc, my inbox can wait",
+                Some(Mode::DesktopJob),
+            ),
+            (
+                "install the deb on your computer, the mail from Amazon is unrelated",
+                Some(Mode::DesktopJob),
+            ),
+            ("take a screenshot on your computer", None),
+            ("what is on your screen right now", None),
+        ] {
+            assert_eq!(classify(t), want, "{t}");
+        }
+        // A request that really is about his mail still routes, next to a denial about something else.
+        assert_eq!(
+            classify("check my mail on your computer, do not reply to anyone"),
+            Some(Mode::NeedsConfirmation)
+        );
+        assert_eq!(
+            classify("open Outlook on your desktop, never send anything"),
+            Some(Mode::NeedsConfirmation)
+        );
+        // A "no" that is not attached to the mail word, a contrast, and a question about the mail:
+        // all three still ask for his mail.
+        for t in [
+            "no I mean check my inbox on your computer",
+            "not the inbox but my mail, look at it on your computer",
+            "can you not check his inbox?",
+        ] {
+            assert!(wants_computer(t), "{t}");
+        }
+    }
+
+    /// TURN-43 changed nothing about HIS mail: every request that routed before still routes.
+    #[test]
+    fn a_request_for_his_mail_still_routes() {
+        for t in [
+            "has he sent an email to Marianne?",
+            "has Giuseppe already sent an email to Arkaitz?",
+            "explore Outlook",
+            "check my mail",
+            "check my emails on your computer",
+            "EXPLORE OUTLOOK",
+            "kontroller Outlook pa din computer",
+            "tjek min indbakke på din computer",
+            "controlla la mia posta nel tuo browser",
+            "guarda se ci sono mail nella mia inbox",
+        ] {
+            assert!(wants_computer(t), "{t}");
+        }
+        let p = plan(LA_SCREENSHOT);
+        assert!(p.is_none(), "{p:?}");
     }
 
     /// TURN-39: a question about HER OWN address or mailbox is a question about her, never a
