@@ -180,6 +180,13 @@ path-dependency closure from `cargo tree -e normal,build`, plus `Cargo.toml`, `C
 `deploy-guard plan` reads it to tell whether `main` changed anything for a runtime since its live commit. Regenerate a
 row when a crate gains a path dependency.
 
+The host column is `nezopt`, `p1` or `iphone`, or `surya` (LA-C075). A **surya** row is named `<name>-surya`, has its own ledger and
+tags, and must carry a fourth column, `enabled` or `disabled`; every surya row is `disabled` until a reviewed commit switches it,
+and `deploy-guard check|record` refuse a disabled row (and a `-surya` runtime with no enabled row) with exit 1 before any other
+check. Only a surya row may carry that column (a state on any other row is a parse error), and a runtime may appear in one row only.
+Surya builds are aarch64 (`cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41`) and are pushed from nezopt
+(`deploy/surya/README.md`).
+
 | Runtime | Host | Built from | Install | Old line |
 |---|---|---|---|---|
 | `lucina-rs` | nezopt | `crates/lucina-server` and its path deps | `deploy/lucina-rs/install.sh` | lucina-rs |

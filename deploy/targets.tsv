@@ -17,3 +17,12 @@ secretary-server	p1	Cargo.toml Cargo.lock deploy/secretary-server.service crates
 secretary-mcp	p1	Cargo.toml Cargo.lock deploy/secretary-mcp.service crates/lucina-agents crates/secretary-core crates/secretary-mcp
 web	p1	web packages/lucina-stage assets/icons
 ios	iphone	ios design crates/ink-obsidian crates/lucina-vault crates/secretary-body crates/secretary-core crates/secretary-ffi crates/secretary-gym crates/secretary-image crates/secretary-player
+# --- surya (LA-R179 / LA-C075): the second machine, aarch64 Debian 13, built on nezopt with
+# `cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41` and pushed from nezopt (deploy/surya/README.md).
+# The runtime is <name>-surya, with its own ledger and deploy tags; the 4th column is the switch. Every row below is
+# DISABLED: deploy-guard check/record refuse it, and the nezopt runtime of the same binary keeps deploying on nezopt.
+# Switching a row to `enabled` is a reviewed commit, made only after step 0-2 of deploy/surya/README.md are done by hand.
+lucina-diagnostics-surya	surya	Cargo.toml Cargo.lock deploy/surya deploy/lucina-diagnostics crates/lucina-diagnostics	disabled
+secretary-maps-surya	surya	Cargo.toml Cargo.lock deploy/surya deploy/secretary-maps deploy/secretary-maps.service crates/secretary-maps	disabled
+secretary-nclient-surya	surya	Cargo.toml Cargo.lock deploy/surya deploy/secretary-nclient crates/nclient-core crates/secretary-nclient	disabled
+lucina-proactive-surya	surya	Cargo.toml Cargo.lock deploy/surya crates/lucina-llm crates/lucina-memory crates/lucina-phone-core crates/lucina-proactive crates/lucina-secrets crates/lucina-store	disabled

@@ -449,6 +449,11 @@ every build and deploy runs): `check` before the push, `record` right after it, 
 runtime deploys from `main` (`docs/repo-workflow.md`): any other `--target` is refused, `record` tags the deploy
 `deploy/<runtime>/<stamp>-<sha8>`, and `plan` lists the runtimes `main` changed since their live commit
 (`deploy/targets.tsv`).
+`deploy/targets.tsv` rows may carry a fourth column, `enabled` or `disabled`, and a surya row (host `surya`, runtime `<name>-surya`)
+must: `check` and `record` exit 1 for a disabled row, or a `-surya` runtime without an enabled row, before the lock and the tree are
+looked at, and write nothing; a state on a non-surya row, a surya row without one, or a runtime named twice is a parse error
+(`plan` fails with exit 2). An enabled surya runtime is judged by the same rules, with its own ledger and tags (LA-C075,
+`deploy/surya/README.md`).
 Its tests (`cargo test --manifest-path tools/deploy-guard/Cargo.toml`, in the models section of `verify.sh`)
 check the rule for every input combination and replay the 25 Oct incident on real git repos.
 ### 8. Lucina's Pokémon Red: game control and the planner

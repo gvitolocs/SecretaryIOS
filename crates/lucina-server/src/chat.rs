@@ -106,6 +106,10 @@ pub fn juno_fact(st: &crate::AppState, session: &str, mcp: bool) -> String {
 
 pub const SECRETARY_EXTRA_SYSTEM: &str = "This conversation comes from the Secretary app on Giuseppe's iPhone. Reply in English, or in Danish when the message is in Danish; never in Italian. Keep it short: usually 1-3 sentences. Plain text only: no markdown tables or headings.";
 
+/// What she says when a model call gave her nothing to answer with, and the failure is not the provider
+/// refusing ([`crate::planner::model_refusal_or`] takes that case first).
+const NO_TEXT_REPLY: &str = "I could not generate a reply.";
+
 /// Validate the body, classify the turn's memory surface (once), dedupe
 /// `clientMessageId` retries, run the turn. `bearer`: the request passed the
 /// Secretary bearer check.
@@ -2067,7 +2071,7 @@ async fn json_turn(
     if t.share {
         if t.guarded {
             // Not the owner: no tools, an answer from the extracted content only.
-            let reply = st
+            let reply = match st
                 .planner
                 .generate_reply(
                     &t.input(memory, t.platform_label()),
@@ -2076,7 +2080,20 @@ async fn json_turn(
                     "reply",
                 )
                 .await
-                .unwrap_or_default();
+            {
+                Ok(reply) => reply,
+                // A failed call used to answer him with an empty string. The class of the refusal is
+                // said instead; what the provider wrote stays in the log.
+                Err(e) => {
+                    tracing::error!(surface = "share", error = %e, "guarded share reply failed");
+                    crate::planner::model_error_text_with(
+                        &e,
+                        &crate::planner::turn_lang(),
+                        crate::planner::CardHolder::read(st),
+                    )
+                    .to_owned()
+                }
+            };
             return Finish::reply(reply, "reply");
         }
         return share_turn::run(t, memory).await;
@@ -2564,8 +2581,15 @@ async fn json_turn_planner(
         Err(e) => {
             tracing::error!(surface = "secretary", error = %e, "response planning failed");
             // Planning failed twice (JSON mode, then one repair retry): say so briefly instead of a
-            // tool-less guess that may answer the wrong thing.
-            json!({"action": "reply", "text": crate::planner::plan_failed_text()})
+            // tool-less guess that may answer the wrong thing. A model that refused (no credit, a
+            // refused sign-in, its limit, unreachable, no key) is named by its class: asking the owner
+            // to send the message again would be a lie, the provider is the one that cannot answer.
+            let text = crate::planner::model_refusal_or_with(
+                &e,
+                crate::planner::plan_failed_text(),
+                crate::planner::CardHolder::read(st),
+            );
+            json!({"action": "reply", "text": text})
         }
     };
     let action = plan["action"]
@@ -2611,7 +2635,7 @@ async fn json_turn_planner(
                     instruction,
                     memo,
                 } => {
-                    let text = st
+                    let text = match st
                         .planner
                         .generate_skill_reply(
                             &t.input(memory, t.platform_label()),
@@ -2620,7 +2644,16 @@ async fn json_turn_planner(
                             &instruction,
                         )
                         .await
-                        .unwrap_or_default();
+                    {
+                        Ok(text) => text,
+                        // A model that refused is named by its class, whatever the action was.
+                        Err(e) => crate::planner::model_refusal_or_with(
+                            &e,
+                            NO_TEXT_REPLY,
+                            crate::planner::CardHolder::read(st),
+                        )
+                        .to_owned(),
+                    };
                     let text = if text.trim().is_empty() {
                         "I could not generate a reply.".to_owned()
                     } else {
@@ -2829,7 +2862,8 @@ async fn json_turn_planner(
             .filter(|s| !s.is_empty())
         {
             Some(text) => text.to_owned(),
-            None => st
+            // The writer call: with the model refusing, its class is what the owner hears.
+            None => match st
                 .planner
                 .generate_reply(
                     &t.input(memory, t.platform_label()),
@@ -2838,7 +2872,15 @@ async fn json_turn_planner(
                     "reply",
                 )
                 .await
-                .unwrap_or_default(),
+            {
+                Ok(text) => text,
+                Err(e) => crate::planner::model_refusal_or_with(
+                    &e,
+                    NO_TEXT_REPLY,
+                    crate::planner::CardHolder::read(st),
+                )
+                .to_owned(),
+            },
         };
         let text = if text.trim().is_empty() {
             "I could not generate a reply.".to_owned()
@@ -2862,17 +2904,35 @@ async fn json_turn_planner(
             t.extra_system
         )
     };
-    let text = st
+    // The words for an answer that came back empty: the tool genuinely is unavailable.
+    let cannot = if t.origin.is_some() {
+        "I cannot do that here yet."
+    } else {
+        "I cannot do that from the app yet. Ask me on Telegram."
+    };
+    let text = match st
         .planner
         .generate_reply(&t.input(memory, t.platform_label()), &extra, "", "reply")
         .await
-        .unwrap_or_default();
-    let text = if text.trim().is_empty() {
-        if t.origin.is_some() {
-            "I cannot do that here yet.".to_owned()
-        } else {
-            "I cannot do that from the app yet. Ask me on Telegram.".to_owned()
+    {
+        Ok(text) => text,
+        // Blaming the tool here would be the wrong story: with the model refusing, nothing was written
+        // at all. The class of the refusal is said, what the provider wrote goes to the log.
+        Err(e) => {
+            tracing::error!(surface = "secretary", error = %e, "unavailable tool reply failed");
+            return Finish::reply(
+                crate::planner::model_error_text_with(
+                    &e,
+                    &crate::planner::turn_lang(),
+                    crate::planner::CardHolder::read(st),
+                )
+                .to_owned(),
+                "reply",
+            );
         }
+    };
+    let text = if text.trim().is_empty() {
+        cannot.to_owned()
     } else {
         text
     };
@@ -3125,7 +3185,11 @@ fn notify_job(
 /// `startJob`: run the action, report on the timeline and the job record
 /// (and, from a chat channel, in the chat: it has no polling client).
 fn spawn_job(st: AppState, job: Job, plan: Value, message: String, memory: String, dest: JobDest) {
-    tokio::spawn(async move {
+    // A spawned task starts with no turn language, so a failure of the job would be said in English no
+    // matter what he wrote. The line of the turn that queued the job travels with it. (A job resumed
+    // after a restart has no turn to carry: it stays English.)
+    let lang = crate::planner::turn_lang();
+    tokio::spawn(crate::planner::TURN_LANG.scope(lang, async move {
         let JobDest {
             turn_meta,
             session,
@@ -3175,17 +3239,29 @@ fn spawn_job(st: AppState, job: Job, plan: Value, message: String, memory: Strin
             platform: origin.as_ref().map_or(PLATFORM_LABEL, |o| o.platform_label),
             device: "",
         };
+        // A model call of the job that came back a failure: what the owner is told is the class of the
+        // refusal, or the one plain sentence for any other model failure. The provider's own words go to
+        // the log only — this text reaches the job record, the timeline and his phone.
+        let model_failed = |e: &lucina_llm::LlmError| -> String {
+            tracing::error!(job_id = %job.id, error = %e, "secretary job model call failed");
+            crate::planner::model_error_text_with(
+                e,
+                &crate::planner::turn_lang(),
+                crate::planner::CardHolder::read(&st),
+            )
+            .to_owned()
+        };
         let outcome: Result<(String, String), String> = async {
             match action.as_str() {
                 "cursor_task" => {
                     let result = jobs::run_harness(&st.tool_env.http, &st.cfg.dsh, plan["prompt"].as_str().unwrap_or(&message)).await?;
-                    let reply = st.planner.generate_skill_reply(&t, st.cfg.dsh.skill_name(), &result, "Answer in 1-3 short sentences. Say what was done or found. Do not dump raw logs.").await.map_err(|e| e.to_string())?;
+                    let reply = st.planner.generate_skill_reply(&t, st.cfg.dsh.skill_name(), &result, "Answer in 1-3 short sentences. Say what was done or found. Do not dump raw logs.").await.map_err(|e| model_failed(&e))?;
                     Ok((reply, result))
                 }
                 "spreadsheet_update_task" => {
                     let prompt = jobs::spreadsheet_prompt(plan["spreadsheetName"].as_str().unwrap_or(""), plan["prompt"].as_str().unwrap_or(""), &message, &memory);
                     let result = jobs::run_harness(&st.tool_env.http, &st.cfg.dsh, &prompt).await?;
-                    let reply = st.planner.generate_skill_reply(&t, "Google Drive spreadsheet update through Cursor", &result, "Answer in 1-3 short sentences. Say updated only if the result contains \"Verification: PASS\"; otherwise say it was not confirmed.").await.map_err(|e| e.to_string())?;
+                    let reply = st.planner.generate_skill_reply(&t, "Google Drive spreadsheet update through Cursor", &result, "Answer in 1-3 short sentences. Say updated only if the result contains \"Verification: PASS\"; otherwise say it was not confirmed.").await.map_err(|e| model_failed(&e))?;
                     Ok((reply, result))
                 }
                 "computer_task" => {
@@ -3311,7 +3387,7 @@ fn spawn_job(st: AppState, job: Job, plan: Value, message: String, memory: Strin
         if let Some(sink) = origin.as_ref().and_then(|o| o.on_job_done.clone()) {
             sink(sent).await;
         }
-    });
+    }));
 }
 
 /// Who a job's exchange is remembered for.
@@ -3743,8 +3819,19 @@ async fn tools_turn(
             }
         }
     }
-    let fallback = || {
-        format!("{persona}: I misread that turn and could not recover it. Please send the message once more.")
+    // What the owner hears when one of this turn's model calls failed: the provider's class in one
+    // plain sentence, today's admission for any other failure.
+    let fallback = |e: &lucina_llm::LlmError| -> String {
+        match crate::planner::model_refusal_text_with(
+            e,
+            &crate::planner::turn_lang(),
+            crate::planner::CardHolder::read(&st),
+        ) {
+            Some(text) => text.to_owned(),
+            None => {
+                format!("{persona}: I misread that turn and could not recover it. Please send the message once more.")
+            }
+        }
     };
     // Her own computer ("explore Outlook in your sandbox"): before every other route, like the JSON turn.
     let computer = if secrets.is_none() {
@@ -3793,7 +3880,7 @@ async fn tools_turn(
     } else if let Some(o) = calendar {
         calendar_finish(o)
     } else if let Some(result) = settled {
-        let reply = st.planner.generate_skill_reply(&t, "pending action", &result, "Tell the owner what happened in one or two sentences, in English (Danish when he writes Danish; never Italian).").await.unwrap_or_else(|_| fallback());
+        let reply = st.planner.generate_skill_reply(&t, "pending action", &result, "Tell the owner what happened in one or two sentences, in English (Danish when he writes Danish; never Italian).").await.unwrap_or_else(|e| fallback(&e));
         effects_to_finish(&ctx.effects(), reply)
     } else {
         let extra = format!(
@@ -3848,7 +3935,7 @@ async fn tools_turn(
                         "reply",
                     )
                     .await
-                    .unwrap_or_else(|_| fallback());
+                    .unwrap_or_else(|e| fallback(&e));
                 effects_to_finish(&ctx.effects(), reply)
             }
         }

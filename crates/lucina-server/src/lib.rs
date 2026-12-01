@@ -16,6 +16,7 @@ pub mod api;
 pub mod au;
 pub mod bot_hospital;
 pub mod bridges;
+pub mod busy_wait;
 pub mod callers;
 pub mod capabilities;
 pub mod card_state;
@@ -116,6 +117,8 @@ pub type KeyProbe = Box<dyn Fn() -> bool + Send + Sync>;
 pub struct Inner {
     pub share: crate::share::ShareRuntime,
     pub cfg: Config,
+    /// Whether the model that answers turns runs on this machine (decided from the one wired into `model`).
+    pub model_is_local: bool,
     pub timeline: Arc<TimelineStore>,
     /// Self-test and diagnostic turns (crate::selftest), never the owner's timeline.
     pub selftest_timeline: Arc<TimelineStore>,
@@ -242,31 +245,51 @@ impl AppState {
                 "LUCINA_MODEL_PROVIDER=raffy does not answer turns: the tailnet llama-server is reached by name, DeepSeek answers"
             );
         }
-        let (model, usage, has_key): (Arc<dyn ChatModel>, Option<Arc<UsageTotals>>, KeyProbe) =
-            match (
-                model,
-                mistral
-                    .clone()
-                    .filter(|_| cfg.model_provider == ModelProvider::Mistral),
-            ) {
-                (Some(m), _) => (m, None, Box::new(|| true)),
-                (None, Some(m)) => {
-                    let usage = m.usage.clone();
-                    let probe = m.clone();
-                    (m, Some(usage), Box::new(move || probe.has_key()))
-                }
-                (None, None) => {
-                    let usage = deepseek.usage.clone();
-                    let probe = deepseek.clone();
-                    (
-                        deepseek.clone(),
-                        Some(usage),
-                        Box::new(move || probe.has_key()),
-                    )
-                }
-            };
+        // `answering` is the config of the model that really answers (a mistral setting without a key
+        // leaves DeepSeek answering): whether that one is local is decided from its base URL.
+        let (model, usage, has_key, answering): (
+            Arc<dyn ChatModel>,
+            Option<Arc<UsageTotals>>,
+            KeyProbe,
+            &lucina_llm::DeepSeekConfig,
+        ) = match (
+            model,
+            mistral
+                .clone()
+                .filter(|_| cfg.model_provider == ModelProvider::Mistral),
+        ) {
+            (Some(m), _) => (m, None, Box::new(|| true), cfg.active_model()),
+            (None, Some(m)) => {
+                let usage = m.usage.clone();
+                let probe = m.clone();
+                (
+                    m,
+                    Some(usage),
+                    Box::new(move || probe.has_key()),
+                    &cfg.mistral,
+                )
+            }
+            (None, None) => {
+                let usage = deepseek.usage.clone();
+                let probe = deepseek.clone();
+                (
+                    deepseek.clone(),
+                    Some(usage),
+                    Box::new(move || probe.has_key()),
+                    &cfg.deepseek,
+                )
+            }
+        };
+        let model_is_local = lucina_llm::host_is_loopback(&answering.base_url);
         // The model is a sink: every prompt and reply goes through the redactor.
         let model: Arc<dyn ChatModel> = Arc::new(secrets::RedactingModel(model));
+        // A local model that answers 503 "GPU is busy" is asked again for a bounded time, never past the turn
+        // (a remote model, other errors and a stream that has begun are left alone).
+        let model: Arc<dyn ChatModel> = Arc::new(busy_wait::BusyWaitModel::new(
+            model,
+            model_is_local,
+            busy_wait::bound_for(cfg.model_busy_wait, cfg.turn_deadline),
+        ));
         let named_models = model_try::NamedModels {
             deepseek: Arc::new(secrets::RedactingModel(deepseek)),
             mistral: mistral.map(|m| Arc::new(secrets::RedactingModel(m)) as Arc<dyn ChatModel>),
@@ -669,6 +692,7 @@ impl AppState {
             .clone()
             .map(|c| Arc::new(geocode::Geocoder::new(c)));
         let inner = Inner {
+            model_is_local,
             geocoder,
             share,
             timeline,

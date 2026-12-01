@@ -294,20 +294,33 @@ async fn close_reading(
     st: &AppState,
     jpg: &Path,
     timing: &ShareTiming,
-) -> (Option<String>, Outcome) {
+) -> (Option<String>, Outcome, Option<String>) {
+    // The whole of this reading holds a vision use. The server it checks here is the one it reads from
+    // below, and a lease release must not step between the two looks: it waits for this guard instead.
+    let _use = super::vision::hold_use(st);
     let Some(path) = jpg.to_str() else {
-        return (None, Outcome::Error);
+        return (None, Outcome::Error, None);
     };
+    // The second look reads with the server that just answered; it never starts one of its own. Gone
+    // already (an idle stop, a lease given back for the text model) is worth a word to the owner, not
+    // only a log line: without it the share silently loses its careful read of the small print.
+    if st.cfg.share.vision_url.is_none() && super::vision::running(st).await.is_none() {
+        return (
+            None,
+            Outcome::Error,
+            Some("the close reading did not run: the vision server was gone".into()),
+        );
+    }
     let Ok(tsv) = command("tesseract", &[path, "stdout", "-l", "eng", "tsv"]).await else {
-        return (None, Outcome::Error);
+        return (None, Outcome::Error, None);
     };
     let Some((x, y, w, h)) = text_box(&tsv) else {
-        return (None, Outcome::Skipped);
+        return (None, Outcome::Skipped, None);
     };
     let crop = jpg.with_extension("close.jpg");
     let geometry = format!("{w}x{h}+{x}+{y}");
     let Some(out) = crop.to_str() else {
-        return (None, Outcome::Error);
+        return (None, Outcome::Error, None);
     };
     let args = [
         path,
@@ -321,17 +334,55 @@ async fn close_reading(
         out,
     ];
     if command("convert", &args).await.is_err() {
-        return (None, Outcome::Error);
+        return (None, Outcome::Error, None);
     }
     let read = super::vision::read_text(st, &crop, timing).await;
     let _ = tokio::fs::remove_file(&crop).await;
     match read {
-        Ok(s) => (Some(s), Outcome::Ok),
+        Ok(s) => (Some(s), Outcome::Ok, None),
         Err(e) => {
             tracing::warn!(error = %e, "the close reading failed");
-            (None, Outcome::Error)
+            (None, Outcome::Error, None)
         }
     }
+}
+
+/// Hand the GPU lease back to the text model before asking it. The release logs its own single warning
+/// when it cannot confirm the server stopped; here that is never fatal, the read simply goes on.
+pub(super) async fn lease_back(st: &AppState) {
+    let _ = super::vision::release_for_text(st).await;
+}
+
+/// The close reading (only when vision answered) folded into the extracted text. A close reading that
+/// could not run for want of a server is reported in `x.warnings`, not only in the log.
+async fn image_close(
+    st: &AppState,
+    x: &mut Extracted,
+    description: &str,
+    text: &str,
+    jpg: &Path,
+    timing: &ShareTiming,
+) {
+    let close = if description.is_empty() {
+        None
+    } else {
+        let close_phase = timing.begin("close_reading", false);
+        let (read, outcome, warning) = close_reading(st, jpg, timing).await;
+        close_phase.finish(
+            outcome,
+            Sizes::chars(read.as_ref().map_or(0, |s| s.chars().count())),
+        );
+        if let Some(w) = warning {
+            x.warnings.push(w);
+        }
+        read
+    };
+    x.text = match close {
+        Some(c) => {
+            format!("Vision: {description}\nClose reading of the text:\n{c}\nOCR text:\n{text}")
+        }
+        None => format!("Vision: {description}\nOCR text:\n{text}"),
+    };
 }
 
 /// This much OCR text (a screenshot, a page) is worth answering from at once when the GPU is taken.
@@ -406,6 +457,9 @@ async fn image(st: &AppState, path: &Path, timing: &ShareTiming) -> anyhow::Resu
     };
     // The GPU lease, the server coming up and its answer: the line where this wait begins is written
     // before it starts, so a share that never gets an answer is not silence.
+    // The whole look holds a use, from the description through the close reading, so another task's lease
+    // release cannot take the server in the gap between the two.
+    let vision_use = super::vision::hold_use(st);
     let vision = timing.begin("vision", true);
     let description = match tokio::time::timeout(
         st.cfg.share.vision_budget,
@@ -438,26 +492,14 @@ async fn image(st: &AppState, path: &Path, timing: &ShareTiming) -> anyhow::Resu
         }
     };
     // Only when vision answered: the server is up, so this costs seconds.
-    let close = if description.is_empty() {
-        None
-    } else {
-        let close_phase = timing.begin("close_reading", false);
-        let (read, outcome) = close_reading(st, &jpg, timing).await;
-        close_phase.finish(
-            outcome,
-            Sizes::chars(read.as_ref().map_or(0, |s| s.chars().count())),
-        );
-        read
-    };
-    x.text = match close {
-        Some(c) => {
-            format!("Vision: {description}\nClose reading of the text:\n{c}\nOCR text:\n{text}")
-        }
-        None => format!("Vision: {description}\nOCR text:\n{text}"),
-    };
+    image_close(st, &mut x, &description, &text, &jpg, timing).await;
+    drop(vision_use);
+    // The lease the vision server holds goes back only right before the text model is asked (it is local,
+    // and 503s while the GPU is busy): the next picture of the share finds the server up, not cold.
     let model = st.model.as_ref();
     match x.subtype.as_deref() {
         Some("receipt") => {
+            lease_back(st).await;
             let phase = timing.begin("structured", false);
             let fields = super::structured::receipt(model, &x.text).await;
             phase.finish(
@@ -472,6 +514,7 @@ async fn image(st: &AppState, path: &Path, timing: &ShareTiming) -> anyhow::Resu
             x.structured = fields.unwrap_or(Value::Null);
         }
         Some("document_photo") if super::structured::looks_like_invoice(&text) => {
+            lease_back(st).await;
             let phase = timing.begin("structured", false);
             let fields = super::structured::invoice(model, &text).await;
             phase.finish(
@@ -579,6 +622,9 @@ pub(crate) async fn pdf(st: &AppState, path: &Path) -> anyhow::Result<Extracted>
         ));
     }
     if super::structured::looks_like_invoice(&x.text) {
+        // The page reads above release on their own way out, but a failed one returns before it does, so
+        // the lease is given back here too: the fields come from the local text model.
+        lease_back(st).await;
         let fields = super::structured::invoice(st.model.as_ref(), &x.text)
             .await
             .unwrap_or(Value::Null);
@@ -706,6 +752,8 @@ pub(super) async fn transcribe(
     if voice {
         level_wav(&wav).await?;
     }
+    // Whisper needs the card the vision server may still hold.
+    lease_back(st).await;
     let share = &st.cfg.share;
     let duration = lucina_memo::transcribe::duration(&share.whisper, &wav).await?;
     // A short clip (a voice note, chat voice) takes the small, quick Whisper when one is set up: it must not
@@ -855,6 +903,9 @@ async fn video(
         x.text
             .push_str(&format!("\n## Frame {}\n{described}", i + 1));
     }
+    // The frames are the last thing the video asked the GPU for: give the lease back before whatever
+    // reads the text model next (the summary of all this text, the turn itself).
+    lease_back(st).await;
     phase.finish(
         if frames.is_empty() {
             Outcome::Skipped
@@ -1029,6 +1080,9 @@ pub(super) async fn read(
                 .find(|l| l.chars().count() >= 3)
                 .map(|l| clip(l, 120));
             if super::structured::looks_like_invoice(&x.text) {
+                // The fields come from the local text model, and a picture read earlier in the share may
+                // still be holding the GPU lease it needs.
+                lease_back(st).await;
                 let fields = super::structured::invoice(st.model.as_ref(), &x.text)
                     .await
                     .unwrap_or(Value::Null);
@@ -1096,6 +1150,9 @@ pub(super) async fn read(
         // Summaries are for the owner: English or Danish, never Italian (the caption track above still
         // follows the video's language).
         let summary_lang = if lang == "it" { "en" } else { lang };
+        // The summary is a local text-model call: an image read above may still hold the GPU lease, so
+        // hand it back first (a remote provider leaves it be — the release only acts on a local model).
+        lease_back(st).await;
         // One line for the whole summary, whose model calls are inside it.
         let phase = timing.begin("summary", true);
         let summarized =
@@ -1320,5 +1377,192 @@ mod tests {
         assert!(x.text.contains("Hello PDF document"), "{}", x.text);
         assert_eq!(x.title.as_deref(), Some("Hello PDF document"));
         assert!(x.subtype.is_none() && x.structured.is_null());
+    }
+
+    #[tokio::test]
+    async fn a_close_reading_lost_with_the_server_reaches_the_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::AppState::build(crate::Config::for_data_dir(dir.path()), None).unwrap();
+        // No vision URL and no server in the slot: the careful read of the small print cannot run.
+        // The description came from a server that is now gone (an idle stop, a lease given back).
+        let mut x = Extracted::new("image");
+        let jpg = dir.path().join("x.vision.jpg");
+        image_close(
+            &st,
+            &mut x,
+            "a receipt photo",
+            "OCR",
+            &jpg,
+            ShareTiming::silent(),
+        )
+        .await;
+        assert!(
+            x.warnings.iter().any(|w| w.contains("close reading")),
+            "the lost close reading is a warning the owner sees, not only a log line: {:?}",
+            x.warnings
+        );
+        assert!(x.text.contains("Vision: a receipt photo"), "{}", x.text);
+    }
+
+    /// The release through a real call site: the read of a long document summarizes with the local text
+    /// model, which — as in the incident — cannot answer while a vision server still holds the GPU lease.
+    /// Delete the `lease_back` above the summary and this fails on its 503.
+    #[tokio::test]
+    async fn the_read_of_a_long_document_gives_the_lease_back_before_it_asks_the_text_model() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        let line = "Notes from the meeting, one line after another, with figures and follow-ups.\n";
+        std::fs::write(&path, line.repeat(180)).unwrap();
+        let (child, pid) = test_support::server_child();
+        let scripted = lucina_llm::ScriptedModel::new();
+        for _ in 0..4 {
+            scripted.push_text("- the document, in four bullets");
+        }
+        let model = std::sync::Arc::new(test_support::Contended {
+            holding: pid,
+            after: scripted,
+        });
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.model_provider = crate::ModelProvider::DeepSeek;
+        for provider in [&mut cfg.deepseek, &mut cfg.mistral, &mut cfg.raffy] {
+            provider.base_url = "http://127.0.0.1:11434/v1".into();
+        }
+        let st = crate::AppState::build(cfg, Some(model)).unwrap();
+        // A vision server left standing on the lease by the picture read earlier in the same share.
+        test_support::hold_server(&st, child, Some(pid as i32), true).await;
+        let mut part = Part::new(crate::share::Attachment {
+            kind: "document".into(),
+            name: Some("notes.txt".into()),
+            mime: Some("text/plain".into()),
+            ..Default::default()
+        });
+        part.path = Some(path);
+        let x = read(
+            &st,
+            dir.path(),
+            &mut part,
+            &Reading {
+                extract_files: true,
+                on_device: None,
+                lang: "en",
+                summarize: true,
+                timing: ShareTiming::silent(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !test_support::alive(pid),
+            "the server that held the lease is gone when the summary is asked"
+        );
+        assert!(
+            super::super::vision::running(&st).await.is_none(),
+            "and it is out of the slot"
+        );
+        assert_eq!(
+            x.summary.as_deref(),
+            Some("- the document, in four bullets"),
+            "the freed GPU answers the text model: {:?}",
+            x.warnings
+        );
+    }
+
+    /// S-c: the lease goes back right before the text model is asked, not after every picture. Two pictures
+    /// of a share, nothing asking the text model between them: the second finds the first one's server
+    /// still up, so the GPU is not cold-started per picture.
+    #[tokio::test]
+    async fn two_pictures_use_one_vision_server_when_nothing_asks_the_text_model_between() {
+        use crate::share::vision::test_support;
+        use wiremock::matchers::{method, path as url_path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let dir = tempfile::tempdir().unwrap();
+        let vision = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(url_path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": "CATEGORY: photo\nA white square."}}]
+            })))
+            .mount(&vision)
+            .await;
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.model_provider = crate::ModelProvider::DeepSeek;
+        for provider in [&mut cfg.deepseek, &mut cfg.mistral, &mut cfg.raffy] {
+            provider.base_url = "http://127.0.0.1:11434/v1".into();
+        }
+        let st = crate::AppState::build(
+            cfg,
+            Some(std::sync::Arc::new(lucina_llm::ScriptedModel::new())),
+        )
+        .unwrap();
+        let (child, pid) = test_support::server_child();
+        test_support::hold_server_at(&st, child, Some(pid as i32), true, &vision.uri()).await;
+        let mut pictures = Vec::new();
+        for name in ["one.png", "two.png"] {
+            let file = dir.path().join(name);
+            let made = std::process::Command::new("convert")
+                .args(["-size", "64x64", "xc:white"])
+                .arg(&file)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            pictures.push(file);
+        }
+        let first = image(&st, &pictures[0], ShareTiming::silent())
+            .await
+            .unwrap();
+        assert!(first.text.contains("A white square"), "{}", first.text);
+        assert!(
+            test_support::alive(pid),
+            "the first picture handed the lease back with nothing asking the text model"
+        );
+        let second = image(&st, &pictures[1], ShareTiming::silent())
+            .await
+            .unwrap();
+        assert!(second.text.contains("A white square"), "{}", second.text);
+        assert!(test_support::alive(pid));
+        assert_eq!(
+            vision.received_requests().await.unwrap().len(),
+            2,
+            "both pictures were read by the one server"
+        );
+    }
+
+    /// Whisper needs the card: the lease is given back before a clip is transcribed.
+    #[tokio::test]
+    async fn the_lease_is_back_before_a_clip_is_transcribed() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let (child, pid) = test_support::server_child();
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.model_provider = crate::ModelProvider::DeepSeek;
+        for provider in [&mut cfg.deepseek, &mut cfg.mistral, &mut cfg.raffy] {
+            provider.base_url = "http://127.0.0.1:11434/v1".into();
+        }
+        // The real Whisper is never started: the binary does not exist.
+        cfg.share.whisper.cli = dir.path().join("no-such-whisper");
+        cfg.share.whisper_short = None;
+        let st = crate::AppState::build(
+            cfg,
+            Some(std::sync::Arc::new(lucina_llm::ScriptedModel::new())),
+        )
+        .unwrap();
+        test_support::hold_server(&st, child, Some(pid as i32), true).await;
+        let clip = dir.path().join("tone.wav");
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+            ])
+            .arg(&clip)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        assert!(transcribe(&st, &clip, false).await.is_err());
+        assert!(!test_support::alive(pid), "the lease was kept for Whisper");
     }
 }

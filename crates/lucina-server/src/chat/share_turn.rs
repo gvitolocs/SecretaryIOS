@@ -32,12 +32,216 @@ pub(crate) const NOT_WITH_SHARED_CONTENT: &[&str] = &[
     "root_exec",
 ];
 
-/// The tools of a share turn: her whole set when the owner asked for something.
-pub(crate) fn tools_for(full: &Registry, note: &str, focused: impl FnOnce() -> Registry) -> Registry {
-    if note.trim().is_empty() {
-        focused()
+/// The prefix of every tool that acts on the owner's laptop. Shared content may carry the
+/// instruction that would use one, so a share turn gets none of them — and the rule is the prefix
+/// rather than a list of names, so a juno tool added later is already covered.
+const JUNO_PREFIX: &str = "juno_";
+
+/// `reg` without every `juno_*` tool.
+fn without_juno(reg: Registry) -> Registry {
+    let blocked: Vec<&str> = reg
+        .names()
+        .into_iter()
+        .filter(|name| name.starts_with(JUNO_PREFIX))
+        .collect();
+    reg.without(&blocked)
+}
+
+/// His own words asking for something to be kept for later.
+const SAVE_ASK: &[&str] = &[
+    "save",
+    "saves",
+    "saved",
+    "saving",
+    "store",
+    "stores",
+    "stored",
+    "storing",
+    "keep",
+    "keeps",
+    "keeping",
+    "kept",
+    "add",
+    "adds",
+    "added",
+    "adding",
+    "record",
+    "records",
+    "remember",
+    "remembered",
+    "put",
+    "insert",
+    "import",
+    "stash",
+    "gem",
+    "gemmer",
+    "gemte",
+    "gemt",
+    "opbevar",
+    "opbevarer",
+    "tilføj",
+    "tilføjer",
+    "husk",
+    "huske",
+    "salva",
+    "salvami",
+    "salvare",
+    "salvi",
+    "aggiungi",
+    "aggiungere",
+    "inserisci",
+    "inserire",
+    "memorizza",
+    "memorizzare",
+    "conserva",
+    "conservare",
+    "registra",
+    "registrare",
+];
+/// A word naming the kind of thing only the owner may hand her, in his own text.
+const SECRET_WORD: &[&str] = &[
+    "secret",
+    "secrets",
+    "password",
+    "passwords",
+    "passcode",
+    "passcodes",
+    "passphrase",
+    "pinkode",
+    "token",
+    "tokens",
+    "credential",
+    "credentials",
+    "credenziale",
+    "credenziali",
+    "hemmelighed",
+    "hemmeligheder",
+    "adgangskode",
+    "adgangskoden",
+    "adgangskoder",
+    "kodeord",
+    "kodeordet",
+    "segreto",
+    "segreti",
+    "apikey",
+    "api-key",
+];
+/// An `api` alone is a system he is asking about; `api` with one of these is a key he wants kept.
+const KEY_WORD: &[&str] = &["key", "keys", "nøgle", "nøglen", "chiave", "chiavi"];
+/// Words that turn an ask around ("do not save", "ikke gem"): a mention, not a request.
+const NOT_WORD: &[&str] = &[
+    "not", "no", "dont", "don't", "never", "without", "uden", "ikke", "aldrig", "non", "mai",
+    "senza",
+];
+
+/// The note cut into lowercase words, punctuation off the ends.
+fn note_words(note: &str) -> Vec<String> {
+    note.replace('’', "'")
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-')
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Whether the owner's own note on a share asks to save, keep or store something as a secret. A
+/// storing verb and a secret word in the same note ("save them in lucina secrets", "gem
+/// adgangskoden", "salva i segreti"), the verb his and not turned around by a "do not". A note that
+/// only mentions a password asks for nothing and gets nothing.
+///
+/// Only his note is read, never the shared content: it is what a picture or a document says, not
+/// what he says, and it is untrusted. The decision is words only — no model, which is the part that
+/// cannot be told what to hide.
+fn note_asks_to_save_secret(note: &str) -> bool {
+    let words = note_words(note);
+    let asked = words.iter().enumerate().any(|(i, w)| {
+        SAVE_ASK.contains(&w.as_str())
+            && !words[i.saturating_sub(1)..i]
+                .iter()
+                .any(|before| NOT_WORD.contains(&before.as_str()))
+    });
+    let named = words.iter().any(|w| SECRET_WORD.contains(&w.as_str()))
+        || words
+            .windows(2)
+            .any(|pair| pair[0] == "api" && KEY_WORD.contains(&pair[1].as_str()));
+    asked && named
+}
+
+/// What he is told instead of the save: the secret tools never come near shared content, so a
+/// secret has to reach her through the chat. One plain sentence, Danish only for a Danish turn
+/// (an Italian note is answered in English, as everywhere else).
+const SECRET_SAVE_EN: &str =
+    "I don't save secrets from a shared picture or file; paste the text in chat and I can keep it.";
+const SECRET_SAVE_DA: &str = "Jeg gemmer ikke hemmeligheder fra et delt billede eller en delt fil; indsæt teksten i chatten, så kan jeg gemme den.";
+
+fn secret_save_sentence(lang: &str) -> &'static str {
+    if lang.starts_with("Reply language: Danish") {
+        SECRET_SAVE_DA
     } else {
-        full.without(NOT_WITH_SHARED_CONTENT)
+        SECRET_SAVE_EN
+    }
+}
+
+/// The reply with that sentence in front of it, once: said whatever the turn got back, a model
+/// failure included, since the ask is known before the call and the answer to it does not need one.
+fn with_secret_sentence(note: &str, lang: &str, reply: &str) -> String {
+    let reply = reply.trim();
+    if !note_asks_to_save_secret(note) {
+        return reply.to_owned();
+    }
+    let sentence = secret_save_sentence(lang);
+    if reply.is_empty() {
+        sentence.to_owned()
+    } else if reply.starts_with(sentence) {
+        reply.to_owned()
+    } else {
+        format!("{sentence} {reply}")
+    }
+}
+
+/// What he is told when the card was taken from the model that was to carry out his note: the
+/// instruction did not run, so it has to be sent again. English for every language but Danish, as the
+/// sentence about secrets.
+const NOT_RUN_EN: &str = "I did not carry out your instruction; send it again.";
+const NOT_RUN_DA: &str = "Jeg har ikke udført din besked; send den igen.";
+
+fn not_run_sentence(lang: &str) -> &'static str {
+    if lang.starts_with("Reply language: Danish") {
+        NOT_RUN_DA
+    } else {
+        NOT_RUN_EN
+    }
+}
+
+/// The model's own sentence, with the answer to his note after it: nothing of it ran. Only a share that
+/// carries a note of his gets it (a bare file asked for nothing), and it never says the same twice.
+fn with_instruction_sentence(note: &str, lang: &str, reply: &str) -> String {
+    let reply = reply.trim();
+    if note.trim().is_empty() {
+        return reply.to_owned();
+    }
+    let said = not_run_sentence(lang);
+    if reply.is_empty() {
+        return said.to_owned();
+    }
+    if reply.contains(said) {
+        return reply.to_owned();
+    }
+    format!("{reply} {said}")
+}
+
+/// The tools of a share turn: her whole set when the owner asked for something, never the laptop's.
+pub(crate) fn tools_for(
+    full: &Registry,
+    note: &str,
+    focused: impl FnOnce() -> Registry,
+) -> Registry {
+    if note.trim().is_empty() {
+        without_juno(focused())
+    } else {
+        without_juno(full.without(NOT_WITH_SHARED_CONTENT))
     }
 }
 
@@ -62,9 +266,11 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
     if asked {
         registry = registry.without(&["media"]);
         registry
-            .register(Arc::new(lucina_tools::tools::media::MediaTool::with_reader(Arc::new(
-                crate::share::library::LibraryReader(t.st.clone()),
-            ))))
+            .register(Arc::new(
+                lucina_tools::tools::media::MediaTool::with_reader(Arc::new(
+                    crate::share::library::LibraryReader(t.st.clone()),
+                )),
+            ))
             .expect("unique tool");
     }
     let ctx = Ctx::new(t.st.tool_env.clone(), &t.channel, &t.session).with_origin(Origin::Owner);
@@ -98,6 +304,9 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
             ..AgentConfig::default()
         }
     };
+    // His note is answered before the model is asked: the sentence goes in front of every way this
+    // turn ends, including a call that fails.
+    let lang = crate::planner::turn_lang();
     match agent::run(
         t.st.model.as_ref(),
         &registry,
@@ -109,17 +318,38 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
     )
     .await
     {
-        Ok(out) if !out.text.trim().is_empty() => {
-            super::effects_to_finish(&ctx.effects(), out.text)
-        }
+        Ok(out) if !out.text.trim().is_empty() => super::effects_to_finish(
+            &ctx.effects(),
+            with_secret_sentence(&t.share_note, &lang, &out.text),
+        ),
         Ok(_) => Finish::reply(
-            "I read the share but couldn't produce a reply.",
+            with_secret_sentence(
+                &t.share_note,
+                &lang,
+                "I read the share but couldn't produce a reply.",
+            ),
             "share_error",
         ),
-        Err(e) => Finish::reply(
-            format!("I couldn't finish processing this share: {e}"),
-            "share_error",
-        ),
+        Err(e) => {
+            // What the provider wrote stays in the log: the owner is told the class of the failure, or
+            // the one plain sentence for a failure that is not a known class. With the gateway's busy
+            // answer his own note is answered as well: nothing of it ran (LA-C066, TURN-15).
+            tracing::error!(surface = "share", error = %e, "share turn failed");
+            let said = crate::planner::model_error_text_with(
+                &e,
+                &lang,
+                crate::planner::CardHolder::read(t.st),
+            );
+            let said = if crate::busy_wait::gpu_is_busy(&e) {
+                with_instruction_sentence(&t.share_note, &lang, said)
+            } else {
+                said.to_owned()
+            };
+            Finish::reply(
+                with_secret_sentence(&t.share_note, &lang, &said),
+                "share_error",
+            )
+        }
     }
 }
 
@@ -155,5 +385,271 @@ mod tests {
         for never in NOT_WITH_SHARED_CONTENT {
             assert!(!tools.names().contains(never), "{never}");
         }
+    }
+
+    /// A tool of a name only: stands for the juno tool added after this rule.
+    struct Named(&'static str);
+
+    #[async_trait::async_trait]
+    impl lucina_tools::Tool for Named {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn description(&self) -> &'static str {
+            "a test tool"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        fn side_effect(&self) -> lucina_tools::SideEffect {
+            lucina_tools::SideEffect::None
+        }
+        async fn call(&self, _: serde_json::Value, _: &Ctx) -> lucina_tools::ToolResult {
+            Ok(serde_json::json!({}))
+        }
+    }
+
+    /// The owner registry as the server builds it with Juno's tools in it (LA-R172): a share turn,
+    /// whose content is untrusted and may carry instructions, never gets a tool that acts on the
+    /// laptop. The rule is the `juno_` prefix, so a juno tool named after this fix is covered too.
+    #[test]
+    fn a_share_turn_gets_no_juno_tool() {
+        let mut full = Registry::builtin(&ToolSelection::All);
+        for tool in lucina_tools::tools::juno::all() {
+            full.register(tool).expect("juno tool registers");
+        }
+        full.register(Arc::new(Named("juno_clipboard")))
+            .expect("a future juno tool registers");
+        assert!(
+            full.names().iter().any(|n| n.starts_with("juno_")),
+            "his own registry does hold the laptop's tools"
+        );
+        for note in [
+            "what is this?",
+            "check my university email for the 6th",
+            "extract text from this and save them in lucina secrets",
+        ] {
+            let names = tools_for(&full, note, Registry::new).names();
+            for n in &names {
+                assert!(
+                    !n.starts_with("juno_"),
+                    "{note}: {n} offered next to shared content"
+                );
+            }
+        }
+        // The focused set of a bare file is filtered the same way.
+        let focused = || {
+            let mut registry = Registry::new();
+            registry
+                .register(Arc::new(Named("juno_screenshot")))
+                .expect("juno tool registers");
+            registry.register(Arc::new(NotesTool)).expect("unique tool");
+            registry
+        };
+        let names = tools_for(&full, "  ", focused).names();
+        assert_eq!(
+            names,
+            ["notes"],
+            "the bare file keeps its focused tool only: {names:?}"
+        );
+    }
+
+    /// His own notes that ask for something to be kept as a secret. TURN-21 is the first one: a
+    /// picture of a passlist with "extract text from this and save them in lucina secrets" written
+    /// on it, which she can never do and used not to say.
+    const ASKING_NOTES: &[&str] = &[
+        "extract text from this and save them in lucina secrets",
+        "SAVE these secrets!",
+        "keep the api key from this pdf",
+        "gem adgangskoden til bæreren som hemmelighed",
+        "opbevar api nøglen fra filen",
+        "salva i segreti nel vault",
+        "store the token",
+        "add my passcode to your secrets",
+        "put the wifi kodeord in lucina secrets",
+    ];
+
+    /// Notes with a secret word in them that ask for nothing kept: no sentence.
+    const NOT_ASKING_NOTES: &[&str] = &[
+        "",
+        "   ",
+        "what is this?",
+        "check my university email for the 6th",
+        "Tell one agent to fix this",
+        "the file has my password in it, what does it say",
+        "why is my passcode written here?",
+        "do not save this password anywhere",
+        "don't keep the token in your notes",
+        "read this and tell me about the api",
+    ];
+
+    #[test]
+    fn an_asking_note_is_seen_and_a_mentioning_note_is_not() {
+        for note in ASKING_NOTES {
+            assert!(note_asks_to_save_secret(note), "{note}");
+        }
+        for note in NOT_ASKING_NOTES {
+            assert!(!note_asks_to_save_secret(note), "{note}");
+        }
+    }
+
+    /// The sentence is what he is told instead of the save; the guard itself stays, so the
+    /// secret tools are still nowhere near shared content.
+    #[test]
+    fn an_asking_note_still_gets_no_secret_tool() {
+        for note in ASKING_NOTES {
+            let tools = tools_for(&full(), note, Registry::new);
+            for never in NOT_WITH_SHARED_CONTENT {
+                assert!(!tools.names().contains(never), "{note}: {never}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_secret_sentence_is_one_plain_line_in_the_reply_language() {
+        use lucina_intent::lang::{language_line, Lang};
+        let en = "I don't save secrets from a shared picture or file; paste the text in chat and I can keep it.";
+        let da = "Jeg gemmer ikke hemmeligheder fra et delt billede eller en delt fil; indsæt teksten i chatten, så kan jeg gemme den.";
+        assert_eq!(secret_save_sentence(&language_line(Lang::En)), en);
+        assert_eq!(secret_save_sentence(&language_line(Lang::Da)), da);
+        // Italian notes are answered in English, as every other language but Danish.
+        assert_eq!(secret_save_sentence(&language_line(Lang::It)), en);
+        // Outside a turn there is no line at all: English.
+        assert_eq!(secret_save_sentence(""), en);
+        for line in [en, da] {
+            assert!(!line.contains('\n') && line.ends_with('.'), "{line}");
+            assert_eq!(line.matches('.').count(), 1, "{line}");
+        }
+    }
+
+    /// One sentence, first in the reply, once only — and also when the model call failed and the
+    /// turn has nothing else to say but its own plain failure line.
+    #[test]
+    fn the_share_reply_begins_with_the_secret_sentence_once() {
+        use lucina_intent::lang::{language_line, Lang};
+        let note = "extract text from this and save them in lucina secrets";
+        let en = secret_save_sentence("");
+        let reply = with_secret_sentence(note, "", "I saved them for you.");
+        assert!(reply.starts_with(en), "{reply}");
+        assert_eq!(reply.matches(en).count(), 1, "{reply}");
+        assert_eq!(
+            with_secret_sentence(note, "", &reply).matches(en).count(),
+            1,
+            "the sentence is never said twice"
+        );
+        let failure = crate::planner::model_failure_text("");
+        let failed = with_secret_sentence(note, "", failure);
+        assert!(
+            failed.starts_with(en) && failed.contains(failure),
+            "{failed}"
+        );
+        let da = secret_save_sentence(&language_line(Lang::Da));
+        assert!(
+            with_secret_sentence(
+                "gem adgangskoden som hemmelighed",
+                &language_line(Lang::Da),
+                "Okay."
+            )
+            .starts_with(da),
+            "the danish note gets the danish sentence"
+        );
+        assert_eq!(
+            with_secret_sentence("what is this?", "", "It is an invoice."),
+            "It is an invoice."
+        );
+        assert_eq!(with_secret_sentence(note, "", "   "), en);
+    }
+
+    /// LA-C066 (TURN-15): with his note on the share and the card taken from the model, the reply says
+    /// both — why there is no answer, and that the instruction did not run. Never for a bare file, never
+    /// twice, and never for a failure that is not the busy answer.
+    #[test]
+    fn the_busy_share_says_the_card_and_that_the_note_did_not_run() {
+        use crate::planner::CardHolder;
+        use lucina_intent::lang::{language_line, Lang};
+        let (en, da, it) = (
+            language_line(Lang::En),
+            language_line(Lang::Da),
+            language_line(Lang::It),
+        );
+        let card_en = "Another job is using the graphics card my model needs, so I can't answer yet. Try again in a few minutes.";
+        let card_da = "Et andet job bruger grafikkortet, som min model har brug for, så jeg kan ikke svare endnu. Prøv igen om nogle minutter.";
+        let picture_en = "My picture reader is still using the graphics card, so I can't answer yet. Try again in a few minutes.";
+        let not_run_en = "I did not carry out your instruction; send it again.";
+        let not_run_da = "Jeg har ikke udført din besked; send den igen.";
+        let busy = |status: u16, body: &str| lucina_llm::LlmError::Status {
+            status,
+            body: body.into(),
+        };
+        let said = |lang: &str, card: CardHolder| {
+            crate::planner::model_error_text_with(&busy(503, "GPU is busy"), lang, card)
+        };
+
+        // Both languages, with the model's sentence first.
+        assert_eq!(
+            with_instruction_sentence(
+                "remind me about this tonight",
+                &en,
+                said(&en, CardHolder::AnotherJob)
+            ),
+            format!("{card_en} {not_run_en}")
+        );
+        assert_eq!(
+            with_instruction_sentence(
+                "giv mig en påmindelse om den",
+                &da,
+                said(&da, CardHolder::AnotherJob)
+            ),
+            format!("{card_da} {not_run_da}")
+        );
+        // The reader that holds the card is named instead, and Italian is answered in English.
+        assert_eq!(
+            with_instruction_sentence("remind me", &en, said(&en, CardHolder::PictureModel)),
+            format!("{picture_en} {not_run_en}")
+        );
+        assert_eq!(
+            with_instruction_sentence("ricordamelo", &it, said(&it, CardHolder::PictureModel)),
+            format!("{picture_en} {not_run_en}")
+        );
+        // A bare file asked for nothing: the model's sentence on its own.
+        assert_eq!(
+            with_instruction_sentence("", &en, said(&en, CardHolder::AnotherJob)),
+            card_en
+        );
+        assert_eq!(
+            with_instruction_sentence("   ", &da, said(&da, CardHolder::AnotherJob)),
+            card_da
+        );
+        // It is said once, whatever it is joined to.
+        let twice = with_instruction_sentence(
+            "remind me",
+            &en,
+            &with_instruction_sentence("remind me", &en, said(&en, CardHolder::AnotherJob)),
+        );
+        assert_eq!(twice.matches(not_run_en).count(), 1, "{twice}");
+
+        // The sentence about secrets keeps its place in front of both, once (share_turn's own rule).
+        let note = "extract text from this and save them in lucina secrets";
+        let secret = secret_save_sentence(&en);
+        let full = with_secret_sentence(
+            note,
+            &en,
+            &with_instruction_sentence(note, &en, said(&en, CardHolder::AnotherJob)),
+        );
+        assert!(full.starts_with(secret), "{full}");
+        assert_eq!(full.matches(secret).count(), 1, "{full}");
+        assert_eq!(full.matches(not_run_en).count(), 1, "{full}");
+        assert!(full.contains(card_en), "{full}");
+
+        // Another failure, another holder: only the model's sentence, no word about an instruction.
+        assert!(!crate::busy_wait::gpu_is_busy(&busy(
+            503,
+            r#"{"error":"Insufficient Balance"}"#
+        )));
+        assert!(!crate::busy_wait::gpu_is_busy(&busy(429, "GPU is busy")));
+        assert!(crate::busy_wait::gpu_is_busy(&busy(
+            503,
+            "the GPU is busy, try later"
+        )));
     }
 }

@@ -18,6 +18,8 @@
 //! tried in order; `once: true` rules are used at most once. `delayMs` holds the answer back (a slow
 //! model). A request with `"stream": true` is answered as SSE `chat.completion.chunk` events, the
 //! content cut into words (`chunkDelayMs` between them), so the streaming client can be tested.
+//! A rule with `status` answers with that HTTP status and this `body` instead of a completion, so a
+//! provider that refuses the call (402, 401/403, 429, 5xx) can be tested.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -52,6 +54,13 @@ pub struct Rule {
     /// A streamed answer waits this long between two chunks.
     #[serde(default)]
     pub chunk_delay_ms: Option<u64>,
+    /// Answer with this HTTP status instead of a completion: a provider that refuses the call (402 out
+    /// of credit, 401/403 sign-in, 429 limit, 5xx down). `body` is what it says with it.
+    #[serde(default)]
+    pub status: Option<u16>,
+    /// The body of a refused request. Never shown to the owner by the chat turn (LA-C060).
+    #[serde(default)]
+    pub body: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -215,6 +224,14 @@ async fn chat(State(st): State<Arc<FakeState>>, Json(req): Json<Value>) -> Respo
     let rule = rule.as_ref().or(st.default.as_ref());
     if let Some(ms) = rule.and_then(|r| r.delay_ms) {
         tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    }
+    if let Some(status) = rule.and_then(|r| r.status) {
+        let code =
+            axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+        let body = rule
+            .and_then(|r| r.body.clone())
+            .unwrap_or_else(|| format!("{{\"error\":{{\"message\":\"fake refusal {status}\"}}}}"));
+        return (code, body).into_response();
     }
     let done = completion(rule, n);
     if req["stream"] != true {

@@ -164,6 +164,10 @@ pub struct ShareRuntime {
     vision: Mutex<Option<vision::Server>>,
     /// One start of the vision server at a time; `vision` itself is only held for a moment.
     vision_start: Mutex<()>,
+    /// Vision requests in flight right now; a lease release waits for these to reach zero.
+    vision_use: vision::UseCount,
+    /// Vision servers this code ended and has not yet confirmed gone; a release waits for these.
+    ending: Arc<vision::Ending>,
     /// What Lucina read from every share (opened on first use).
     pub memory: Arc<memory::Memory>,
 }
@@ -177,6 +181,8 @@ impl ShareRuntime {
             recovered: AtomicBool::new(false),
             vision: Mutex::new(None),
             vision_start: Mutex::new(()),
+            vision_use: vision::UseCount::default(),
+            ending: Arc::default(),
             memory: Arc::new(memory::Memory::new(cfg.dir.join("attachments.db"))),
         }
     }
@@ -1458,6 +1464,8 @@ pub(crate) async fn read_local_file(
         }
     };
     let mut budget = TURN_TEXT_BUDGET;
+    // Its caller asks the text model next: the lease the read may have left goes back first.
+    give_the_lease_back(st).await;
     (section(1, &part, &x, &mut budget), part.attachment)
 }
 
@@ -1479,7 +1487,22 @@ pub(crate) fn turn_message(note: &str, _device_lang: &str, content: &str) -> Str
     format!("Owner's question or note: {owner}\n\n<Shared content>{content}</Shared content>")
 }
 
+/// One share, read and answered. Whatever way it ends — a reply, an error on any `?` — the vision lease is
+/// back afterwards (a read may have left the server on it); the text model's own ask is preceded by its
+/// release inside.
 async fn process(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Result<()> {
+    let done = process_parts(st, dir, job).await;
+    give_the_lease_back(st).await;
+    done
+}
+
+async fn give_the_lease_back(st: &AppState) {
+    if let Err(e) = vision::release_for_text(st).await {
+        tracing::debug!(error = %e, "vision: the lease was not given back");
+    }
+}
+
+async fn process_parts(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Result<()> {
     let timing = job.timing.clone();
     // The timeline append is synchronous: a disk that takes its time holds the whole task here.
     let user = timing.begin("ensure_user", true);
@@ -1627,6 +1650,9 @@ async fn process(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Result<()>
         manifest.finish(Outcome::of(&saved), Sizes::NONE);
         saved?;
     }
+    // Every part is read: the lease goes back before any branch below (the voice reply, the library note
+    // and the agent turn alike), whichever of them asks the text model or none.
+    give_the_lease_back(st).await;
     job.stage = "thinking".into();
     let manifest = timing.begin("manifest", false);
     let saved = save(dir, job).await;
@@ -1895,6 +1921,98 @@ mod tests {
         assert!(s.contains("Text (beginning"));
     }
 
+    /// The text model of the incident, recording whether the vision process still held its lease when
+    /// the share's agent turn first asked it.
+    struct AsksWhileHolding {
+        holding: u32,
+        held_at_first_ask: std::sync::Mutex<Option<bool>>,
+    }
+    #[async_trait::async_trait]
+    impl lucina_llm::ChatModel for AsksWhileHolding {
+        async fn complete(
+            &self,
+            _request: lucina_llm::ChatRequest,
+        ) -> Result<lucina_llm::ChatResponse, lucina_llm::LlmError> {
+            self.held_at_first_ask
+                .lock()
+                .unwrap()
+                .get_or_insert(vision::test_support::alive(self.holding));
+            Err(lucina_llm::LlmError::Status {
+                status: 503,
+                body: "stop here: the question is only whether the lease was back".into(),
+            })
+        }
+        async fn complete_streaming(
+            &self,
+            request: lucina_llm::ChatRequest,
+            _on_delta: &mut (dyn for<'s> FnMut(&'s str) + Send),
+        ) -> Result<lucina_llm::ChatResponse, lucina_llm::LlmError> {
+            self.complete(request).await
+        }
+    }
+
+    /// The incident's own call site: `process` hands the lease back before the share's agent turn. Delete
+    /// the release before the share's branches and the model is asked with the server still alive.
+    #[tokio::test]
+    async fn process_gives_the_lease_back_before_the_agent_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (child, pid) = vision::test_support::server_child();
+        let model = Arc::new(AsksWhileHolding {
+            holding: pid,
+            held_at_first_ask: std::sync::Mutex::new(None),
+        });
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.model_provider = crate::ModelProvider::DeepSeek;
+        for provider in [&mut cfg.deepseek, &mut cfg.mistral, &mut cfg.raffy] {
+            provider.base_url = "http://127.0.0.1:11434/v1".into();
+        }
+        let st = AppState::build(cfg, Some(model.clone())).unwrap();
+        vision::test_support::hold_server(&st, child, Some(pid as i32), true).await;
+        let user_item = lucina_store::timeline::normalize(
+            NewItem {
+                channel: "web".into(),
+                role: "user".into(),
+                text: "what is this?".into(),
+                meta: Some(Meta {
+                    share_id: Some("lease-share-1".into()),
+                    intent: Some("ask".into()),
+                    ..Meta::kind("share")
+                }),
+                ..NewItem::default()
+            },
+            Utc::now().timestamp_millis(),
+        )
+        .unwrap();
+        let mut job = Job {
+            share_id: "lease-share-1".into(),
+            status: "processing".into(),
+            stage: "received".into(),
+            user_item,
+            parts: Vec::new(),
+            intent: "ask".into(),
+            note: "what is this?".into(),
+            lang: "en".into(),
+            session: "lease-test".into(),
+            source: "test".into(),
+            from_device: None,
+            meta: ShareMeta::default(),
+            lucina_item_id: None,
+            reply: None,
+            error: None,
+            timing: ShareTiming::silent().clone(),
+        };
+        let share_dir = dir.path().join("lease-share-1");
+        std::fs::create_dir_all(&share_dir).unwrap();
+
+        let _ = process(&st, &share_dir, &mut job).await;
+
+        assert_eq!(
+            *model.held_at_first_ask.lock().unwrap(),
+            Some(false),
+            "the agent turn must ask the text model only after the vision lease is back (None: it never asked)"
+        );
+    }
+
     #[test]
     fn meta_field_shape() {
         let m: ShareMeta = serde_json::from_str(
@@ -1909,5 +2027,125 @@ mod tests {
             .unwrap()
             .files
             .is_empty());
+    }
+
+    /// A state whose text model is local, with a stand-in vision server on the lease.
+    async fn state_with_the_lease(dir: &Path) -> (AppState, u32) {
+        let (child, pid) = vision::test_support::server_child();
+        let mut cfg = crate::Config::for_data_dir(dir);
+        cfg.model_provider = crate::ModelProvider::DeepSeek;
+        for provider in [&mut cfg.deepseek, &mut cfg.mistral, &mut cfg.raffy] {
+            provider.base_url = "http://127.0.0.1:11434/v1".into();
+        }
+        cfg.share.whisper.cli = dir.join("no-such-whisper");
+        let st = AppState::build(cfg, Some(Arc::new(lucina_llm::ScriptedModel::new()))).unwrap();
+        vision::test_support::hold_server(&st, child, Some(pid as i32), true).await;
+        (st, pid)
+    }
+
+    fn job_of(share_id: &str, intent: &str, parts: Vec<Part>) -> Job {
+        let user_item = lucina_store::timeline::normalize(
+            NewItem {
+                channel: "web".into(),
+                role: "user".into(),
+                text: "here".into(),
+                meta: Some(Meta {
+                    share_id: Some(share_id.into()),
+                    intent: Some(intent.into()),
+                    ..Meta::kind("share")
+                }),
+                ..NewItem::default()
+            },
+            Utc::now().timestamp_millis(),
+        )
+        .unwrap();
+        Job {
+            share_id: share_id.into(),
+            status: "processing".into(),
+            stage: "received".into(),
+            user_item,
+            parts,
+            intent: intent.into(),
+            note: String::new(),
+            lang: "en".into(),
+            session: "lease-test".into(),
+            source: "test".into(),
+            from_device: None,
+            meta: ShareMeta::default(),
+            lucina_item_id: None,
+            reply: None,
+            error: None,
+            timing: ShareTiming::silent().clone(),
+        }
+    }
+
+    /// The lease is back on every way out of the reading, not only before the agent turn.
+    #[tokio::test]
+    async fn the_lease_is_back_when_the_share_could_not_hear_the_voice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, pid) = state_with_the_lease(dir.path()).await;
+        let share_dir = dir.path().join("voice-share");
+        std::fs::create_dir_all(&share_dir).unwrap();
+        let file = share_dir.join("v.m4a");
+        std::fs::write(&file, b"not audio").unwrap();
+        let mut part = Part::new(Attachment {
+            kind: "voice".into(),
+            name: Some("v.m4a".into()),
+            ..Default::default()
+        });
+        part.path = Some(file);
+        let mut job = job_of("voice-share", "ask", vec![part]);
+        process(&st, &share_dir, &mut job).await.unwrap();
+        assert!(
+            job.reply.as_deref().is_some_and(|r| r.contains("hear")),
+            "{:?}",
+            job.reply
+        );
+        assert!(!vision::test_support::alive(pid), "the lease was kept");
+    }
+
+    #[tokio::test]
+    async fn the_lease_is_back_on_the_library_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, pid) = state_with_the_lease(dir.path()).await;
+        let share_dir = dir.path().join("lib-share");
+        std::fs::create_dir_all(&share_dir).unwrap();
+        let mut part = Part::new(Attachment {
+            kind: "text".into(),
+            name: Some("note".into()),
+            ..Default::default()
+        });
+        part.text = Some("a line to keep".into());
+        let mut job = job_of("lib-share", "library", vec![part]);
+        process(&st, &share_dir, &mut job).await.unwrap();
+        assert!(job.reply.is_some(), "{:?}", job.error);
+        assert!(!vision::test_support::alive(pid), "the lease was kept");
+    }
+
+    #[tokio::test]
+    async fn the_lease_is_back_when_the_share_fails_on_a_question_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, pid) = state_with_the_lease(dir.path()).await;
+        // No share directory: the manifest cannot be saved and `process` leaves with an error.
+        let share_dir = dir.path().join("never-made");
+        let mut part = Part::new(Attachment {
+            kind: "text".into(),
+            ..Default::default()
+        });
+        part.text = Some("x".into());
+        let mut job = job_of("failing-share", "ask", vec![part]);
+        assert!(process(&st, &share_dir, &mut job).await.is_err());
+        assert!(!vision::test_support::alive(pid), "the lease was kept");
+    }
+
+    #[tokio::test]
+    async fn a_local_file_read_gives_the_lease_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, pid) = state_with_the_lease(dir.path()).await;
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, "a short note").unwrap();
+        let (section, _) = read_local_file(&st, dir.path(), &file, "notes.txt", "text/plain").await;
+        assert!(section.contains("a short note"), "{section}");
+        assert!(!vision::test_support::alive(pid), "the lease was kept");
     }
 }
