@@ -371,6 +371,7 @@ pub fn app(state: AppState) -> Router {
         .merge(system_health::routes())
         .merge(system_overview::routes())
         .merge(computer::routes())
+        .merge(secrets_deliver::routes())
         .merge(ops::routes())
         .merge(flaws::routes())
         .merge(reach::routes())

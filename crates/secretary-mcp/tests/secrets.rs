@@ -13,9 +13,12 @@ use axum::{Json, Router};
 use common::*;
 use serde_json::{json, Value};
 
+/// (method, path, headers, body) of one request.
+type Seen = (String, String, HeaderMap, Value);
+
 #[derive(Clone, Default)]
 struct Fake {
-    seen: Arc<Mutex<Vec<(String, String, HeaderMap, Value)>>>,
+    seen: Arc<Mutex<Vec<Seen>>>,
     reply: Arc<Mutex<Value>>,
 }
 

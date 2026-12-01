@@ -24,7 +24,7 @@ const NAME_MAX: usize = 128;
 const TARGET_MAX: usize = 64;
 const SLUG_MAX: usize = 128;
 const PATH_MAX: usize = 256;
-const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(125);
 
 /// Arguments of `secret_deliver`. Unknown fields (a `caller`, a `value`) are not read at all.
 #[derive(Debug, Deserialize, JsonSchema)]

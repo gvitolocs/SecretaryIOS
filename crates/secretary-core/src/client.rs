@@ -142,6 +142,26 @@ impl Call {
         Ok(Self::new(Method::POST, &["secrets", "request"]).with_body(body))
     }
 
+    /// `POST /secrets/deliver {name, target, project?, environment?, path?, caller}`: Lucina puts the
+    /// named secret on one of the owner's fixed targets herself (`secretary-server` builds the body;
+    /// it never holds a value). A JSON object up to 8 KiB; the write can take a while.
+    pub fn secrets_deliver(body: Value) -> Result<Self> {
+        if !body.is_object() || body.to_string().len() > 8 * 1024 {
+            return Err(Error::Invalid {
+                field: "body",
+                message: "must be a JSON object up to 8 KB".into(),
+            });
+        }
+        let mut c = Self::new(Method::POST, &["secrets", "deliver"]).with_body(body);
+        c.class = TimeoutClass::Chat;
+        Ok(c)
+    }
+
+    /// `GET /secrets/targets`: the owner's fixed delivery targets (ids, labels, kinds).
+    pub fn secrets_targets() -> Self {
+        Self::new(Method::GET, &["secrets", "targets"])
+    }
+
     /// `GET /secrets/requests`: the owner's queue of secret requests, names only.
     pub fn secret_requests() -> Self {
         Self::new(Method::GET, &["secrets", "requests"])

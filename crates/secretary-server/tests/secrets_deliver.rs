@@ -19,18 +19,30 @@ struct Mock {
 }
 
 fn caller_header(h: &HeaderMap) -> Option<String> {
-    h.get("x-lucina-caller").and_then(|v| v.to_str().ok()).map(str::to_owned)
+    h.get("x-lucina-caller")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
 }
 
 async fn deliver(State(m): State<Arc<Mock>>, h: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
-    m.seen.lock().unwrap().push(("deliver".into(), body, caller_header(&h)));
-    Json(json!({"ok": true, "data": {"status": "done", "secret_name": "K", "target": "t1",
-        "target_label": "Vodafone Salerno L2TP", "target_kind": "vpn", "value": "hunter2-VALUE"}}))
+    m.seen
+        .lock()
+        .unwrap()
+        .push(("deliver".into(), body, caller_header(&h)));
+    Json(
+        json!({"ok": true, "data": {"status": "done", "secret_name": "K", "target": "t1",
+        "target_label": "Vodafone Salerno L2TP", "target_kind": "vpn", "value": "hunter2-VALUE"}}),
+    )
 }
 
 async fn targets(State(m): State<Arc<Mock>>, h: HeaderMap) -> Json<Value> {
-    m.seen.lock().unwrap().push(("targets".into(), Value::Null, caller_header(&h)));
-    Json(json!({"ok": true, "data": {"targets": [{"id": "t1", "label": "Vodafone Salerno L2TP", "kind": "vpn", "value": "hunter2-VALUE"}]}}))
+    m.seen
+        .lock()
+        .unwrap()
+        .push(("targets".into(), Value::Null, caller_header(&h)));
+    Json(
+        json!({"ok": true, "data": {"targets": [{"id": "t1", "label": "Vodafone Salerno L2TP", "kind": "vpn", "value": "hunter2-VALUE"}]}}),
+    )
 }
 
 struct Rig {
@@ -53,17 +65,31 @@ async fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config::new(lucina_url, Some("lucina-secret".into()));
     cfg.data_dir = dir.path().join("state");
-    let (_, token) = DeviceStore::new(&cfg.data_dir).issue("Secretary MCP").unwrap();
+    let (_, token) = DeviceStore::new(&cfg.data_dir)
+        .issue("Secretary MCP")
+        .unwrap();
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
     let state = AppState::new(&cfg).unwrap();
-    tokio::spawn(async move { serve_on(l, app(state), std::future::pending()).await.unwrap() });
-    Rig { mock, base, token, http: reqwest::Client::new(), _dir: dir }
+    tokio::spawn(async move {
+        serve_on(l, app(state), std::future::pending())
+            .await
+            .unwrap()
+    });
+    Rig {
+        mock,
+        base,
+        token,
+        http: reqwest::Client::new(),
+        _dir: dir,
+    }
 }
 
 impl Rig {
     fn deliver(&self, body: Value) -> reqwest::RequestBuilder {
-        self.http.post(format!("{}/v1/secrets/deliver", self.base)).json(&body)
+        self.http
+            .post(format!("{}/v1/secrets/deliver", self.base))
+            .json(&body)
     }
 }
 
@@ -100,12 +126,26 @@ async fn the_caller_is_the_session_and_the_reply_has_no_value() {
 async fn unauthenticated_non_mcp_and_value_shaped_calls_never_reach_lucina() {
     let r = rig().await;
     let ok = json!({"name": "K", "target": "t1"});
-    let c = r.deliver(ok.clone()).header("x-secretary-caller", "mcp:grok-bot").header("x-secretary-caller-id", "tok_1");
+    let c = r
+        .deliver(ok.clone())
+        .header("x-secretary-caller", "mcp:grok-bot")
+        .header("x-secretary-caller-id", "tok_1");
     assert_eq!(c.send().await.unwrap().status(), 401);
     // An owner app (no MCP caller): not for this route.
-    assert_eq!(r.deliver(ok.clone()).bearer_auth(&r.token).send().await.unwrap().status(), 403);
+    assert_eq!(
+        r.deliver(ok.clone())
+            .bearer_auth(&r.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
     // Value-shaped argument.
-    for bad in [json!({"name": "a b c", "target": "t1"}), json!({"name": "K=v", "target": "t1"})] {
+    for bad in [
+        json!({"name": "a b c", "target": "t1"}),
+        json!({"name": "K=v", "target": "t1"}),
+    ] {
         let s = r
             .deliver(bad)
             .bearer_auth(&r.token)
@@ -124,7 +164,16 @@ async fn targets_need_the_same_session_and_come_back_without_values() {
     let r = rig().await;
     let url = format!("{}/v1/secrets/targets", r.base);
     assert_eq!(r.http.get(&url).send().await.unwrap().status(), 401);
-    assert_eq!(r.http.get(&url).bearer_auth(&r.token).send().await.unwrap().status(), 403);
+    assert_eq!(
+        r.http
+            .get(&url)
+            .bearer_auth(&r.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
     let resp = r
         .http
         .get(&url)
@@ -138,6 +187,12 @@ async fn targets_need_the_same_session_and_come_back_without_values() {
     let text = resp.text().await.unwrap();
     assert!(!text.contains("hunter2"), "{text}");
     let v: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(v, json!({"targets": [{"id": "t1", "label": "Vodafone Salerno L2TP", "kind": "vpn"}]}));
-    assert_eq!(r.mock.seen.lock().unwrap()[0].2.as_deref(), Some("mcp:grok-bot"));
+    assert_eq!(
+        v,
+        json!({"targets": [{"id": "t1", "label": "Vodafone Salerno L2TP", "kind": "vpn"}]})
+    );
+    assert_eq!(
+        r.mock.seen.lock().unwrap()[0].2.as_deref(),
+        Some("mcp:grok-bot")
+    );
 }
