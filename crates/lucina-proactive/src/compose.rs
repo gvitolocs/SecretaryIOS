@@ -134,10 +134,7 @@ pub fn template(req: &ComposeRequest) -> Composed {
         }
         Kind::ThreadOpen => {
             let sum = s(f, "/summary");
-            pick(
-                format!("Still open: {sum}"),
-                format!("Stadig åbent: {sum}"),
-            )
+            pick(format!("Still open: {sum}"), format!("Stadig åbent: {sum}"))
         }
         Kind::ServiceDown => {
             let (svc, m) = (
@@ -151,10 +148,7 @@ pub fn template(req: &ComposeRequest) -> Composed {
         }
         Kind::ServiceRecovered => {
             let svc = s(f, "/service");
-            pick(
-                format!("{svc} is back up."),
-                format!("{svc} kører igen."),
-            )
+            pick(format!("{svc} is back up."), format!("{svc} kører igen."))
         }
         Kind::Pulse => {
             let [h1, h2, h3] = lang::pulse_headers(l);
@@ -468,7 +462,10 @@ mod tests {
         let system = sent[0].messages[0].text().to_owned();
         let input = sent[0].messages[1].text().to_owned();
         assert!(input.contains("12:00"), "{input}");
-        assert!(input.contains("13:00"), "the end time is local too: {input}");
+        assert!(
+            input.contains("13:00"),
+            "the end time is local too: {input}"
+        );
         assert!(!input.contains("11:00"), "{input}");
         assert!(!input.contains("UTC") && !input.contains("00Z"), "{input}");
         assert!(system.contains("never write UTC, GMT or a trailing Z"));

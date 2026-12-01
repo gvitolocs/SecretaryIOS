@@ -327,7 +327,10 @@ mod tests {
         let p = plan("on your pc sandbox install the steam deb").unwrap();
         assert_eq!(p["action"], "computer_task");
         let task = p["task"].as_str().unwrap();
-        assert!(task.starts_with("on your pc sandbox install the steam deb"), "{task}");
+        assert!(
+            task.starts_with("on your pc sandbox install the steam deb"),
+            "{task}"
+        );
         assert!(task.contains("passwordless sudo"), "{task}");
         assert_eq!(p["ack"], "On it: I'm doing this on my computer now.");
         for t in [
@@ -347,12 +350,24 @@ mod tests {
         ] {
             assert_eq!(classify(t), None, "{t}");
         }
-        assert_eq!(classify("check my outlook on your computer"), Some(Mode::ReadOnly));
+        assert_eq!(
+            classify("check my outlook on your computer"),
+            Some(Mode::ReadOnly)
+        );
 
-        for t in ["its cua check all the tools", "what tools do you have?", "list your tools", "which tools are on your computer"] {
+        for t in [
+            "its cua check all the tools",
+            "what tools do you have?",
+            "list your tools",
+            "which tools are on your computer",
+        ] {
             assert!(asks_for_her_tools(t), "{t}");
         }
-        for t in ["what tools do I need for a bike?", "toolbox", "the tools are in the garage"] {
+        for t in [
+            "what tools do I need for a bike?",
+            "toolbox",
+            "the tools are in the garage",
+        ] {
             assert!(!asks_for_her_tools(t), "{t}");
         }
     }
@@ -491,7 +506,10 @@ mod tests {
         let en = "Use your browser to search the web for who called from +45 70 40 52 05 and +357 94 095733.";
         assert_eq!(classify(en), Some(Mode::ReadOnly));
         let p = plan(en).unwrap();
-        assert!(p["task"].as_str().unwrap().ends_with(CALLER_WEB_SUFFIX), "{p}");
+        assert!(
+            p["task"].as_str().unwrap().ends_with(CALLER_WEB_SUFFIX),
+            "{p}"
+        );
         assert!(p["ack"].as_str().unwrap().contains("read-only"), "{p}");
         let it = "Usa il tuo browser per cercare sul web chi ha chiamato da +45 70 40 52 05.";
         assert_eq!(classify(it), Some(Mode::ReadOnly));

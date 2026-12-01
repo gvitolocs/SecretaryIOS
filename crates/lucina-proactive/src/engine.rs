@@ -501,7 +501,10 @@ impl Engine {
             let title = prep_title.as_str();
             if dry {
                 result["prepNote"] = json!({"wouldCreate": slug, "content": prep});
-                actions.push(lang::open_note_action(lang::ReplyLang::from_code(language), &slug));
+                actions.push(lang::open_note_action(
+                    lang::ReplyLang::from_code(language),
+                    &slug,
+                ));
             } else {
                 match self
                     .d
@@ -516,7 +519,10 @@ impl Engine {
                 {
                     Ok(s) => {
                         result["prepNote"] = json!({"created": s});
-                        actions.push(lang::open_note_action(lang::ReplyLang::from_code(language), &s));
+                        actions.push(lang::open_note_action(
+                            lang::ReplyLang::from_code(language),
+                            &s,
+                        ));
                     }
                     Err(err) => result["prepNote"] = json!({"error": err.to_string()}),
                 }
@@ -528,11 +534,16 @@ impl Engine {
                 .or_else(|| p.pointer("/note/slug"))
                 .and_then(Value::as_str);
             if let Some(slug) = note {
-                actions.push(lang::open_note_action(lang::ReplyLang::from_code(language), slug));
+                actions.push(lang::open_note_action(
+                    lang::ReplyLang::from_code(language),
+                    slug,
+                ));
             }
         }
         if e.kind == Kind::DueNoPlan {
-            actions.push(lang::open_calendar_action(lang::ReplyLang::from_code(language)));
+            actions.push(lang::open_calendar_action(lang::ReplyLang::from_code(
+                language,
+            )));
         }
         actions.truncate(2);
         actions.extend(lang::feedback_actions(lang::ReplyLang::from_code(language)));

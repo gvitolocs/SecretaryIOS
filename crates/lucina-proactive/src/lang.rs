@@ -102,7 +102,11 @@ mod tests {
             ReplyLang::Da
         );
         assert_eq!(
-            ReplyLang::pick("can you check if the site is still down?", &none, ReplyLang::En),
+            ReplyLang::pick(
+                "can you check if the site is still down?",
+                &none,
+                ReplyLang::En
+            ),
             ReplyLang::En
         );
         assert_eq!(feedback_actions(ReplyLang::En)[0].label, "Useful");

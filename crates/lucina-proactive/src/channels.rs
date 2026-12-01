@@ -384,7 +384,10 @@ impl Channels {
                         .send(
                             chat,
                             &m.text,
-                            Some((lang::telegram_button(lang::ReplyLang::from_code(&m.language)), &link)),
+                            Some((
+                                lang::telegram_button(lang::ReplyLang::from_code(&m.language)),
+                                &link,
+                            )),
                         )
                         .await
                     {
