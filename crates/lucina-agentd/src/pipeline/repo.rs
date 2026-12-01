@@ -202,7 +202,10 @@ impl Rules {
     pub fn parse(text: &str) -> Result<Rules, String> {
         let rules: Rules = toml::from_str(text).map_err(|e| format!("{FILE}: {e}"))?;
         if cargo_mode(&rules.merge.cargo).is_none() {
-            return Err(format!("{FILE}: [merge] cargo = {:?} is not a known value; accepted values: {CARGO_VALUES}", rules.merge.cargo));
+            return Err(format!(
+                "{FILE}: [merge] cargo = {:?} is not a known value; accepted values: {CARGO_VALUES}",
+                rules.merge.cargo
+            ));
         }
         Ok(rules)
     }
@@ -975,15 +978,17 @@ mod tests {
         // cargo off, diffgate off: nothing.
         r.merge.cargo = "off".into();
         r.merge.diffgate = false;
-        assert!(plan(
-            &r,
-            &changed(&["crates/lucina-agentd/src/a.rs"]),
-            &crates(),
-            true,
-            "A..B",
-            &[]
-        )
-        .is_empty());
+        assert!(
+            plan(
+                &r,
+                &changed(&["crates/lucina-agentd/src/a.rs"]),
+                &crates(),
+                true,
+                "A..B",
+                &[]
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -1203,9 +1208,10 @@ mod tests {
             "cargo test: skipped (every touched crate is in test_skip)"
         );
         // The whole workspace is never run instead.
-        assert!(g
-            .iter()
-            .all(|g| !g.run.contains("--workspace") || g.run.starts_with("cargo check")));
+        assert!(
+            g.iter()
+                .all(|g| !g.run.contains("--workspace") || g.run.starts_with("cargo check"))
+        );
     }
 
     #[test]
@@ -1304,6 +1310,31 @@ mod tests {
             .collect()
     }
 
+    /// LA-C076 (PIPE-11): the installed deploy-guard (not the one built from the branch) must parse the merged deploy/targets.tsv.
+    #[test]
+    fn the_real_pipeline_has_the_installed_deploy_guard_gate() {
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../.lucina/pipeline.toml"
+        ))
+        .unwrap();
+        let rules = Rules::parse(&text).unwrap();
+        let g = rules
+            .gates
+            .iter()
+            .find(|g| g.run.contains("$HOME/.local/bin/deploy-guard"))
+            .expect("a gate runs the installed deploy-guard");
+        assert!(g.paths.iter().any(|p| p == "deploy/targets.tsv"));
+        assert!(g.run.contains("plan --runtime lucina-rs --repo ."));
+        // A missing binary fails too: the command must not be guarded by an existence test that passes without it.
+        assert!(!g.run.contains("-x ") && !g.run.contains("command -v"));
+        assert!(
+            !takes_slot(&g.run, g.queue),
+            "plan only reads; no build slot"
+        );
+        assert!(g.run.contains("installed deploy-guard"));
+        assert!(g.run.contains("coordinator"));
+    }
     #[test]
     fn the_real_waiver_of_a_merge_job_round_trips() {
         let log = std::fs::read_to_string(concat!(
