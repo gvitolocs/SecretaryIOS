@@ -23,10 +23,25 @@ pub const WORKSPACE_SANDBOX_SHELL: &str = "/home/nez/Projects/Lucina/lucina-cua/
 /// The Android container's MCP proxy.
 pub const ANDROID_SANDBOX_SHELL: &str =
     "/home/nez/Projects/Lucina/lucina-cua/scripts/android-cua-mcp.sh";
+/// The desktop's space name as a literal, so a prompt constant can `concat!` it. The one
+/// definition of the name: [`WORKSPACE_SPACE`] is built from it and nothing else spells it out.
+#[macro_export]
+macro_rules! workspace_space {
+    () => {
+        "local:lucina-workspace"
+    };
+}
 /// `local:lucina-workspace`: the Linux desktop container.
-pub const WORKSPACE_SPACE: &str = "local:lucina-workspace";
+pub const WORKSPACE_SPACE: &str = crate::workspace_space!();
+/// The phone's space name as a literal, for the same reason as [`workspace_space!`].
+#[macro_export]
+macro_rules! android_space {
+    () => {
+        "direct:127.0.0.1:32792"
+    };
+}
 /// `direct:127.0.0.1:32792`: the Android container.
-pub const ANDROID_SPACE: &str = "direct:127.0.0.1:32792";
+pub const ANDROID_SPACE: &str = crate::android_space!();
 
 /// Tool calls reach a container, not the host: these are never allowed.
 pub const HOST_PATHS: [&str; 5] = [

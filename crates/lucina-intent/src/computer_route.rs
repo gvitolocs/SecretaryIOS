@@ -14,6 +14,12 @@
 //!
 //! Speech-to-text slips are corrected by context first ("Explode outlook" is
 //! "Explore Outlook"); the task carries the corrected text.
+//!
+//! Two things this route never does (LA-C077). A question about her OWN address or mailbox
+//! ("what is your email?", "tjek din egen indbakke") is an identity question she answers in
+//! words, not a job on his mail. And every instruction named here says how its accessibility
+//! tools are reached — the `cua` server's `call_tool` with the desktop's space, the one name in
+//! `lucina_computer_use` — because a call without it fails with "missing field `space`".
 
 use serde_json::{json, Value};
 
@@ -48,23 +54,60 @@ impl App {
     }
 }
 
+/// The one sentence naming the Cua space. It is a macro because the instructions below are
+/// `const`: the space itself comes from the `workspace_space!` macro of `lucina_computer_use`,
+/// so its name is spelled nowhere in this crate (LA-C077, TURN-40).
+#[macro_export]
+macro_rules! cua_space_note {
+    () => {
+        concat!(
+            "Those tools are reached through the `cua` MCP server's `call_tool`, which requires space=\"",
+            lucina_computer_use::workspace_space!(),
+            "\" (`list_spaces` shows it): a call without the space fails with \"missing field `space`\"."
+        )
+    };
+}
+
+/// The sentence on its own, for an instruction assembled at runtime.
+pub const SPACE_NOTE: &str = cua_space_note!();
+
 /// Appended to the corrected request (the Outlook account and the rules of the sandbox).
-pub const READ_ONLY_SUFFIX: &str = "Use the Outlook (givi@au.dk) tab already open and signed in in your one Chromium window, through accessibility tools (get_window_state, click, type_text, press_key). Read only: do not send, reply, forward, delete, move, archive or change anything.";
+pub const READ_ONLY_SUFFIX: &str = concat!(
+    "Use the Outlook (givi@au.dk) tab already open and signed in in your one Chromium window, through accessibility tools (get_window_state, click, type_text, press_key). ",
+    cua_space_note!(),
+    " Read only: do not send, reply, forward, delete, move, archive or change anything."
+);
 
 /// The same for a request that names Gmail (Google account) and not Outlook.
-pub const READ_ONLY_SUFFIX_GMAIL: &str = "Use the Gmail (Google account) tab already open and signed in in your one Chromium window, through accessibility tools (get_window_state, click, type_text, press_key). Read only: do not send, reply, forward, delete, move, archive or change anything.";
+pub const READ_ONLY_SUFFIX_GMAIL: &str = concat!(
+    "Use the Gmail (Google account) tab already open and signed in in your one Chromium window, through accessibility tools (get_window_state, click, type_text, press_key). ",
+    cua_space_note!(),
+    " Read only: do not send, reply, forward, delete, move, archive or change anything."
+);
 
 /// For a request that asks for something that writes: no send path exists, so it stays a draft.
-pub const CONFIRM_SUFFIX: &str = "Use the Outlook (givi@au.dk) tab already open and signed in in your one Chromium window, through accessibility tools (get_window_state, click, type_text, press_key). Do not send, reply, forward, delete, move, archive or change anything now. If the request asks for one of these, only prepare it: describe exactly what you would do (or leave the text as an unsent draft), tell the owner, and ask for his explicit OK in your answer. Never click Send.";
+pub const CONFIRM_SUFFIX: &str = concat!(
+    "Use the Outlook (givi@au.dk) tab already open and signed in in your one Chromium window, through accessibility tools (get_window_state, click, type_text, press_key). ",
+    cua_space_note!(),
+    " Do not send, reply, forward, delete, move, archive or change anything now. If the request asks for one of these, only prepare it: describe exactly what you would do (or leave the text as an unsent draft), tell the owner, and ask for his explicit OK in your answer. Never click Send."
+);
 
 /// Added when the question is about mail already sent.
 pub const SENT_HINT: &str = "For a question about sent mail, open the Sent folder (Sent Items, Posta inviata) first, and answer briefly with what you actually saw (yes or no).";
 
 /// For an AU site in her browser (not the mail): the four AU sites, quoted text, no logins.
-pub const AU_WEB_SUFFIX: &str = "Use your one Chromium window (a new tab with ctrl+t) through accessibility tools (get_window_state, click, type_text, press_key). Read only: stay on www.au.dk, mit.au.dk, brightspace.au.dk and pure.au.dk and links actually seen on their pages; quote the exact page text with its URL; stop at any login or credentials page and never type the owner's AU credentials.";
+pub const AU_WEB_SUFFIX: &str = concat!(
+    "Use your one Chromium window (a new tab with ctrl+t) through accessibility tools (get_window_state, click, type_text, press_key). ",
+    cua_space_note!(),
+    " Read only: stay on www.au.dk, mit.au.dk, brightspace.au.dk and pure.au.dk and links actually seen on their pages; quote the exact page text with its URL; stop at any login or credentials page and never type the owner's AU credentials."
+);
 
 /// For a public "who called" lookup in her browser: search pages and who-called sites, quoted, read only.
-pub const CALLER_WEB_SUFFIX: &str = "Use your one Chromium window (a new tab with ctrl+t) through accessibility tools (get_window_state, click, type_text, press_key). Read only: search the web for each phone number (a search engine and public who-called pages such as tellows, hvemringer.dk or who-called sites); for each number quote the exact text you saw with its URL, or say nothing was found. Never call, text, report or rate the number, never sign in, and decline cookies and terms.";
+pub const CALLER_WEB_SUFFIX: &str = concat!(
+    "Use your one Chromium window (a new tab with ctrl+t) through accessibility tools (get_window_state, click, type_text, press_key). ",
+    cua_space_note!(),
+    " Read only: search the web for each phone number (a search engine and public who-called pages such as tellows, hvemringer.dk or who-called sites); for each number quote the exact text you saw with its URL, or say nothing was found. Never call, text, report or rate the number, never sign in, and decline cookies and terms."
+);
 
 /// "who called from <number>" asked of her browser.
 const CALLER_LOOKUP: &str = r"\b(?:who\s+(?:called|owns|is\s+calling)|caller\s+lookup|chi\s+(?:ha\s+chiamato|mi\s+ha\s+chiamato|è\s+il\s+numero)|hvem\s+(?:der\s+)?(?:ringede|har\s+ringet|ejer))\b";
@@ -87,7 +130,11 @@ const COMPUTER: &str = r"(?:\bsandbox\b|\blucina-workspace\b|\bchromium\b|\b(?:y
 const DESKTOP_JOB: &str = r"\b(?:install\w*|uninstall\w*|run|execute|launch|download\w*|update|upgrade|terminal|shell|apt|dpkg|sudo|\.?deb|installa\w*|disinstalla\w*|scarica\w*|esegui|avvia|lancia|install[ée]r\w*|k[øo]r|hent)\b";
 
 /// Added to a desktop job: what she can really do there.
-pub const DESKTOP_SUFFIX: &str = "This is on your own Linux desktop (lucina-workspace), and it is the owner's own request, so do it and leave it done. Use what the job needs: the terminal (space_bash) runs commands as user cua, with passwordless sudo; files are under /home/cua (his downloads in ~/Downloads); get_window_state, click and type_text work on any window. For a package: find the file or the name, install it with sudo apt-get install -y, and check that it is really installed. Never install or launch Firefox or a second browser, and leave the signed-in Chromium sessions alone unless the job is about them. Answer briefly with what you actually ran and how it ended; if something blocks it, say exactly what.";
+pub const DESKTOP_SUFFIX: &str = concat!(
+    "This is on your own Linux desktop (lucina-workspace), and it is the owner's own request, so do it and leave it done. Use what the job needs: the terminal (space_bash) runs commands as user cua, with passwordless sudo; files are under /home/cua (his downloads in ~/Downloads); get_window_state, click and type_text work on any window. ",
+    cua_space_note!(),
+    " For a package: find the file or the name, install it with sudo apt-get install -y, and check that it is really installed. Never install or launch Firefox or a second browser, and leave the signed-in Chromium sessions alone unless the job is about them. Answer briefly with what you actually ran and how it ended; if something blocks it, say exactly what."
+);
 
 /// Asking to look at the mailbox.
 const LOOK: &str = r"\b(?:check\w*|explor\w*|open\w*|read\w*|look\w*|see|seen|peek\w*|brows\w*|scan\w*|view\w*|show\w*|find\w*|search\w*|list\w*|go to|visit\w*|review\w*|summari[sz]\w*|tell me|replied|answered|received|arrived|controlla\w*|guarda\w*|apri\w*|leggi\w*|legg\w*|esplora\w*|vedi|vedere|vedi\w*|cerca\w*|mostra\w*|dai un.occhiata|ricevut\w*|risposto|arrivat\w*|tjek\w*|[åa]bn\w*|kig\w*|l[æa]s\w*|find\w*)\b";
@@ -584,6 +631,47 @@ mod tests {
             "check Outlook and reply to Marianne",
         ] {
             assert!(wants_computer(t), "{t}");
+        }
+    }
+
+    /// TURN-40: the accessibility tools are not their own MCP tools. Every instruction she
+    /// hands her desktop agent names the `call_tool` call and the space it requires, taken
+    /// from the one constant in `lucina_computer_use`.
+    #[test]
+    fn every_desktop_instruction_names_the_space() {
+        let space = lucina_computer_use::WORKSPACE_SPACE;
+        for (name, text) in [
+            ("READ_ONLY_SUFFIX", READ_ONLY_SUFFIX),
+            ("READ_ONLY_SUFFIX_GMAIL", READ_ONLY_SUFFIX_GMAIL),
+            ("CONFIRM_SUFFIX", CONFIRM_SUFFIX),
+            ("AU_WEB_SUFFIX", AU_WEB_SUFFIX),
+            ("CALLER_WEB_SUFFIX", CALLER_WEB_SUFFIX),
+            ("DESKTOP_SUFFIX", DESKTOP_SUFFIX),
+        ] {
+            assert!(text.contains("get_window_state"), "{name} lost its tools");
+            assert!(
+                text.contains("call_tool"),
+                "{name} does not name call_tool: {text}"
+            );
+            assert!(
+                text.contains(space),
+                "{name} does not name the space: {text}"
+            );
+            assert!(
+                text.contains("list_spaces"),
+                "{name} does not say list_spaces: {text}"
+            );
+        }
+        for text in [
+            task_text(EXPLODE, Mode::ReadOnly),
+            task_text(MCP_CHECK, Mode::ReadOnly),
+            task_text(
+                "check Outlook and reply to Marianne",
+                Mode::NeedsConfirmation,
+            ),
+            task_text("on your pc sandbox install the steam deb", Mode::DesktopJob),
+        ] {
+            assert!(text.contains(space), "{text}");
         }
     }
 
