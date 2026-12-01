@@ -127,6 +127,22 @@ the item types) stays Paseo's.
 On restart agentd marks agents that were running as `interrupted` instead of `running` (Paseo 0.13 fixed the same
 bug) and delivers pending notify-on-finish messages to parents.
 
+### The guidelines every agent starts with
+
+agentd has one instructions channel and it is the prompt. On the **first turn of a session** only, `Manager::start_turn`
+(`crates/lucina-agentd/src/guidelines.rs`) puts `docs/agent-guidelines.md` in front of everything else the provider is
+handed — `<guidelines>…</guidelines>`, then a fork's chat history, then the prompt — for every provider alike. A resumed
+session, a later turn, and an external agent (which agentd sends nothing to) carry no block. The text is read from the
+**trunk** of the repo holding the agent's cwd — `git show <trunk>:docs/agent-guidelines.md`, the trunk being what
+`trunks::resolve` decides and the ref its `base_ref()` names (`origin/<trunk>`, or the local branch when that remote ref
+has never been fetched) — never from the working tree and never from the branch the agent itself works on, so a run
+cannot loosen the rules it is given. A file over **4096 bytes** is not injected at all: the run is started anyway and
+told why, in its timeline and in the log (`guidelines not injected: N bytes, cap 4096`). No repo, no trunk, no file or
+an empty one is no guidelines, exactly as before this existed. The twelve hex characters of the injected text's sha256
+go on the agent record (`guidelinesHash`, and the `agents.guidelines_hash` column) and into `lagent inspect`, so a later
+job can count which runs saw which version. The read is one `git` child process, off the state mutex and given five
+seconds: nothing here may fail or delay a turn. Test: `tests/guidelines.rs`.
+
 ### Finished-run gate (owner: "smartest and consistent")
 
 Every run ends with the same three checks, and the run card shows all three. This follows current practice for
