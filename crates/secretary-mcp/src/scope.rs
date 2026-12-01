@@ -250,6 +250,25 @@ mod tests {
     }
 
     #[test]
+    fn secrets_is_its_own_explicit_scope() {
+        let s = Scopes::parse_list("read,secrets").unwrap();
+        assert!(s.contains(Scope::Secrets) && !s.contains(Scope::Write) && !s.contains(Scope::Chat));
+        assert_eq!(s.to_string(), "read,secrets");
+        assert_eq!(Scope::parse("secrets"), Some(Scope::Secrets));
+        assert!(Scope::Secrets.explicit_only());
+        // Not in the default grant, and no other scope set implies it.
+        assert!(!Scopes::default_grant().contains(Scope::Secrets));
+        for other in Scope::ALL.into_iter().filter(|s| *s != Scope::Secrets) {
+            assert!(!Scopes::of([other]).contains(Scope::Secrets), "{other}");
+        }
+        let everything_else = Scopes::of(Scope::ALL.into_iter().filter(|s| *s != Scope::Secrets));
+        assert!(!everything_else.contains(Scope::Secrets));
+        assert!(Scopes::all().contains(Scope::Secrets));
+        assert_eq!(Scopes::parse_lenient("openid secrets").to_oauth(), "secrets");
+        assert!(Scope::Secrets.describe().contains("secret"));
+    }
+
+    #[test]
     fn caller_names() {
         for ok in ["claude-code", "chatgpt", "grok", "a", "x1-2"] {
             assert!(valid_caller_name(ok), "{ok}");

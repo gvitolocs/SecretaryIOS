@@ -34,6 +34,7 @@ pub mod oauth;
 pub mod flaws;
 pub mod ops;
 pub mod photos;
+pub mod secrets;
 pub mod ratelimit;
 pub mod reach;
 pub mod scope;
