@@ -95,10 +95,17 @@ struct RawFile {
     ssh: RawSsh,
     #[serde(default)]
     cards: BTreeMap<String, bool>,
+    mcp: Option<RawMcp>,
     #[serde(default)]
     device: Vec<RawDevice>,
     #[serde(default)]
     target: Vec<RawTarget>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMcp {
+    assertion_public_key: String,
 }
 
 #[derive(Deserialize)]
@@ -242,6 +249,13 @@ pub fn parse(text: &str) -> Result<DeliverConfig, String> {
             sealed_reason: t.sealed_reason.trim().to_owned(),
         });
     }
+    let assertion_key = raw
+        .mcp
+        .map(|m| {
+            lucina_assertion::public_key_from_base64(&m.assertion_public_key)
+                .map_err(|e| format!("mcp: {e}"))
+        })
+        .transpose()?;
     let ssh = raw.ssh;
     if ssh.user.trim().is_empty() || ssh.user.contains(|c: char| c.is_whitespace() || c == '@') {
         return Err("ssh: user is empty or has a space or @".into());
@@ -260,7 +274,7 @@ pub fn parse(text: &str) -> Result<DeliverConfig, String> {
         devices,
         targets,
         mcp_secrets_needs_card,
-        assertion_key: None,
+        assertion_key,
     })
 }
 
@@ -337,7 +351,12 @@ mod tests {
     #[test]
     fn the_assertion_key_is_read_and_must_be_32_bytes_of_base64() {
         let key = "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=";
-        let with = |k: &str| with("[cards]", &format!("[mcp]\nassertion_public_key = \"{k}\"\n\n[cards]"));
+        let with = |k: &str| {
+            with(
+                "[cards]",
+                &format!("[mcp]\nassertion_public_key = \"{k}\"\n\n[cards]"),
+            )
+        };
         let c = parse(&with(key)).unwrap();
         assert_eq!(c.assertion_key.map(|k| k[0]), Some(0xea));
         assert!(parse(EXAMPLE).unwrap().assertion_key.is_none());

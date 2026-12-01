@@ -83,7 +83,16 @@ impl Request {
     pub fn from_json(body: &Value) -> Result<Request, String> {
         let obj = body.as_object().ok_or("the body must be an object")?;
         if let Some(k) = obj.keys().find(|k| {
-            !["name", "project", "environment", "path", "target", "caller", "assertion"].contains(&k.as_str())
+            ![
+                "name",
+                "project",
+                "environment",
+                "path",
+                "target",
+                "caller",
+                "assertion",
+            ]
+            .contains(&k.as_str())
         }) {
             return Err(format!(
                 "unknown field {k:?}: callers pass names and targets, never values"
@@ -202,6 +211,9 @@ pub struct Deps {
 
 pub struct Deliverer {
     deps: Deps,
+    /// Assertion nonces already used, until they would no longer verify anyway. In memory: a restart inside the two
+    /// minutes of an assertion forgets them, so one assertion could be used once more across a restart (accepted).
+    seen: std::sync::Mutex<std::collections::HashMap<String, i64>>,
 }
 
 /// What the timeline entry says about one attempt, besides the reply.
@@ -247,7 +259,10 @@ fn broker_reason(code: &str) -> &'static str {
 
 impl Deliverer {
     pub fn new(deps: Deps) -> Self {
-        Self { deps }
+        Self {
+            deps,
+            seen: Default::default(),
+        }
     }
 
     /// The target ids and labels, for `secret_targets`. No refs and no values.
@@ -546,11 +561,21 @@ impl Deliverer {
                 return None;
             }
         };
-        let token_file = get("LUCINA_SECRET_DELIVER_TOKEN_FILE").map(|p| PathBuf::from(p.trim())).filter(|p| !p.as_os_str().is_empty());
-        tracing::info!(targets = cfg.targets.len(), devices = cfg.devices.len(), "secret_deliver: on");
+        let token_file = get("LUCINA_SECRET_DELIVER_TOKEN_FILE")
+            .map(|p| PathBuf::from(p.trim()))
+            .filter(|p| !p.as_os_str().is_empty());
+        tracing::info!(
+            targets = cfg.targets.len(),
+            devices = cfg.devices.len(),
+            "secret_deliver: on"
+        );
         Some(Arc::new(Deliverer::new(Deps {
-            tailnet: Arc::new(tailnet::TailscaleCli { binary: cfg.tailscale.clone() }),
-            receiver: Arc::new(receiver::SshReceiver { cfg: cfg.ssh.clone() }),
+            tailnet: Arc::new(tailnet::TailscaleCli {
+                binary: cfg.tailscale.clone(),
+            }),
+            receiver: Arc::new(receiver::SshReceiver {
+                cfg: cfg.ssh.clone(),
+            }),
             cfg,
             approvals,
             timeline,
@@ -562,8 +587,72 @@ impl Deliverer {
 
     /// `POST /api/secretary/secrets/deliver`: the reply as JSON, or the refusal of a bad body.
     pub async fn handle(&self, body: &Value) -> Result<Value, String> {
-        let req = Request::from_json(body)?;
+        let mut req = Request::from_json(body)?;
+        match self.authenticate(&req, body.get("assertion")) {
+            Ok(caller) => req.caller = caller,
+            Err(()) => {
+                // The body claimed more than it proved: refused, and on the record under what it claimed.
+                let reply = Reply::refused(&req.target, "", "the request could not be verified");
+                req.caller.kind = format!("unverified (claimed {})", req.caller.kind);
+                self.record(
+                    &req,
+                    &reply,
+                    &Trail {
+                        approval: "none (unverified)".into(),
+                        device: None,
+                    },
+                );
+                return Ok(reply.to_json());
+            }
+        }
         Ok(self.deliver(&req).await.to_json())
+    }
+
+    /// Who is really asking. The body is only a claim: `/api/secretary/*` has one bearer token that several of Lucina's
+    /// own services hold. `kind: "mcp"` (and any request carrying an assertion) must come with a delivery assertion
+    /// signed by secretary-server for exactly this request, with a nonce not seen before; anything else is a plain
+    /// service caller with no capabilities, which needs the owner's card.
+    fn authenticate(&self, req: &Request, assertion: Option<&Value>) -> Result<Caller, ()> {
+        let claimed = req.caller.kind.as_str();
+        let Some(signed) = assertion else {
+            if claimed == "mcp" {
+                return Err(());
+            }
+            let kind = if matches!(claimed, "chat" | "telegram" | "web") {
+                claimed
+            } else {
+                "service"
+            };
+            return Ok(Caller {
+                kind: kind.into(),
+                name: req.caller.name.clone(),
+                id: req.caller.id.clone(),
+                capabilities: Vec::new(),
+            });
+        };
+        let key = self.deps.cfg.assertion_key.ok_or(())?;
+        let now = lucina_approvals::now_unix();
+        let a = lucina_assertion::verify(&key, signed, now).map_err(|_| ())?;
+        let same = a.name == req.name
+            && a.target == req.target
+            && a.project == req.project
+            && a.environment == req.environment
+            && a.path == req.path;
+        if !same {
+            return Err(());
+        }
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.retain(|_, until| *until >= now);
+        if seen.contains_key(&a.nonce) {
+            return Err(());
+        }
+        seen.insert(a.nonce.clone(), a.exp + lucina_assertion::SKEW_SECS);
+        Ok(Caller {
+            kind: "mcp".into(),
+            name: a.caller_name,
+            id: a.caller_id,
+            capabilities: a.capabilities,
+        })
     }
 }
 

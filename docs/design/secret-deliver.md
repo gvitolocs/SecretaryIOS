@@ -66,9 +66,32 @@ answering right now, not that he is looking at it.
 - Readable target kinds (`clipboard`, `file`, `env_file`, anything unknown) cannot be listed: the config is refused at load,
   and the feature stays off. A target without allowed refs, an unknown device, a device with no receiver, an empty
   `sealed_reason`: refused.
-- The caller block is set by the forwarding server from the authenticated session. Lucina's own chat tool sets
-  `{kind: "chat", name: "lucina", capabilities: []}` itself, so the model cannot claim more. Slice C (p1) must forward
-  `kind: "mcp"` and the session's real capabilities only for an authenticated MCP login, and `kind` of its own otherwise.
+- **The body is only a claim.** `/api/secretary/*` on lucina-rs has ONE shared bearer token (the Secretary service
+  token), and several of Lucina's own services hold it (agentd, memo, media, proactive, diagnostics, ...). Any of them,
+  or anything that steals the token from one of them, could write `{kind: "mcp", capabilities: ["secrets"]}` in a body.
+  So `caller.kind` and `caller.capabilities` in the body decide nothing. The no-card path rests on a **delivery
+  assertion** signed by secretary-server (p1), which is the one place that knows an MCP login was authenticated and what
+  capabilities it holds:
+  - the format and the verify function are the tiny crate `crates/lucina-assertion`, used by both sides (fixed vector in
+    its tests): canonical JSON (keys sorted) of `{aud: "lucina-rs/secret-deliver", v: 1, caller_name, caller_id,
+    capabilities, name, target, project|null, environment|null, path|null, nonce (32 hex), iat, exp}` plus `sig`, the
+    Ed25519 signature (base64) over those exact bytes. `exp - iat` is at most 120 s, clock skew 30 s either way.
+  - the key is secretary-server's own for this purpose, NOT the owner-grant key the broker trusts, so a leak of one does
+    not give the other. lucina-rs pins the public key in `secret-deliver.toml`: `[mcp] assertion_public_key`.
+  - lucina-rs checks signature, audience, version and time, that name, target, project, environment and path equal the
+    request's (an assertion for another request is worthless), and that the nonce was not used before (kept in memory
+    until the assertion could no longer verify). A restart inside those two minutes forgets the nonces, so one assertion
+    could then be used once more; accepted, since it still only reaches the listed targets.
+  - only a VALID assertion carrying `secrets` makes the caller `mcp+secrets` (no card). A valid assertion without
+    `secrets` is an MCP caller that needs a card. A body with no assertion is a `service` caller (or `chat`, `telegram`,
+    `web` as named) with no capabilities: a card. A body that says `kind: "mcp"`, or that carries an assertion, but whose
+    assertion is missing, wrong, expired, replayed or for other fields is refused with "the request could not be
+    verified", and the refusal is a line in the owner's timeline (shown as "unverified (claimed ...)").
+  - an assertion is single use, so a `pending_card` retry of an MCP caller without `secrets` needs a new assertion.
+  - without the key in the config nothing can be verified: MCP callers are refused, everyone else needs a card.
+  - slice C (p1) signs one assertion per request with the real session's capabilities, and forwards it as the request's
+    `assertion` field. Lucina's own chat tool sets `{kind: "chat", name: "lucina", capabilities: []}` itself, and no
+    assertion.
 - The broker token is a dedicated caller, `svc-lucina-deliver` (class services, `bind_unit` lucina-rs.service, exec grant on
   exactly the listed refs), read from `LUCINA_SECRET_DELIVER_TOKEN_FILE`. The broker logs the read (op exec, caller, ref).
 - Broker error text is never echoed: only fixed plain reasons ("Lucina has no access to that secret", "the secret store is
@@ -99,8 +122,8 @@ IPv4 from `tailscale status --json` for its pinned node ID at that moment. One J
 64 KiB); `hello` (nonce, receiver id, console), `deliver` (target id, `value_b64`), `check` (present). The server uses one ssh
 session per request. Exit 255 maps to "receiver identity check failed". Replies carry no value, length or digest.
 
-Assumption to confirm: the broker's `exec` reply is `{"ok":true,"result":{"env":{"V":"…"}}}` (`broker_call` returns
-`result`); the code also accepts `result.V`.
+The broker's `exec` reply is exactly `{"env":{"V":"…"}}` (infisical-mcp `src/broker/mod.rs`); `broker_call` returns it as
+`result`. Anything else is a `broker_bad_reply` refusal.
 
 ## Decisions (owner)
 

@@ -1122,8 +1122,8 @@ async fn the_self_test_fails_when_the_canary_is_planted_in_any_sink() {
 // `/api/secretary/*` has one shared bearer token that several of Lucina's own services hold, so a body saying
 // `{kind: "mcp", capabilities: ["secrets"]}` proves nothing. The no-card path needs secretary-server's signature.
 
-use lucina_assertion::Assertion;
 use lucina_assertion::ring::signature::{Ed25519KeyPair, KeyPair};
+use lucina_assertion::Assertion;
 
 fn assertion_key() -> Ed25519KeyPair {
     Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap()
@@ -1167,7 +1167,11 @@ fn body(kind: &str, caps: &[&str], assertion: Option<Value>) -> Value {
 }
 
 async fn keyed() -> Rig {
-    Rig::with(|c| c.assertion_key = Some(assertion_key().public_key().as_ref().try_into().unwrap()), None).await
+    Rig::with(
+        |c| c.assertion_key = Some(assertion_key().public_key().as_ref().try_into().unwrap()),
+        None,
+    )
+    .await
 }
 
 async fn handled(rig: &Rig, b: &Value) -> Value {
@@ -1192,9 +1196,17 @@ async fn the_body_alone_cannot_claim_mcp_with_secrets() {
     let rig = keyed().await;
     // Claims MCP, no proof: refused and audited, nothing read, no card asked.
     let r = handled(&rig, &body("mcp", &["secrets"], None)).await;
-    assert_eq!((r["status"].as_str(), r["reason"].as_str()), (Some("refused"), Some(UNVERIFIED)), "{r}");
+    assert_eq!(
+        (r["status"].as_str(), r["reason"].as_str()),
+        (Some("refused"), Some(UNVERIFIED)),
+        "{r}"
+    );
     assert_eq!((rig.fetched(), rig.fx.mock.created().len()), (0, 0));
-    assert!(rig.timeline_text().contains("unverified"), "{}", rig.timeline_text());
+    assert!(
+        rig.timeline_text().contains("unverified"),
+        "{}",
+        rig.timeline_text()
+    );
     assert_eq!(rig.entries(), 1);
     // Any other kind claiming the capability is a service caller: the card path, never no-card.
     for kind in ["service", "chat", "agentd", ""] {
@@ -1217,26 +1229,71 @@ async fn a_valid_assertion_without_secrets_is_a_card_caller_even_if_the_body_say
 #[tokio::test]
 async fn a_bad_signature_a_replay_an_expired_or_another_requests_assertion_is_refused() {
     let rig = keyed().await;
-    let refused = |r: &Value, why: &str| assert_eq!((r["status"].as_str(), r["reason"].as_str()), (Some("refused"), Some(UNVERIFIED)), "{why}: {r}");
+    let refused = |r: &Value, why: &str| {
+        assert_eq!(
+            (r["status"].as_str(), r["reason"].as_str()),
+            (Some("refused"), Some(UNVERIFIED)),
+            "{why}: {r}"
+        )
+    };
 
     let other = Ed25519KeyPair::from_seed_unchecked(&[9u8; 32]).unwrap();
-    let r = handled(&rig, &body("mcp", &["secrets"], Some(assertion(|_| {}).sign(&other)))).await;
+    let r = handled(
+        &rig,
+        &body("mcp", &["secrets"], Some(assertion(|_| {}).sign(&other))),
+    )
+    .await;
     refused(&r, "bad signature");
 
-    let r = handled(&rig, &body("mcp", &["secrets"], Some(assertion(|a| (a.iat, a.exp) = (now() - 400, now() - 280)).sign(&assertion_key())))).await;
+    let r = handled(
+        &rig,
+        &body(
+            "mcp",
+            &["secrets"],
+            Some(assertion(|a| (a.iat, a.exp) = (now() - 400, now() - 280)).sign(&assertion_key())),
+        ),
+    )
+    .await;
     refused(&r, "expired");
 
-    let r = handled(&rig, &body("mcp", &["secrets"], Some(assertion(|a| a.target = "canary-two".into()).sign(&assertion_key())))).await;
+    let r = handled(
+        &rig,
+        &body(
+            "mcp",
+            &["secrets"],
+            Some(assertion(|a| a.target = "canary-two".into()).sign(&assertion_key())),
+        ),
+    )
+    .await;
     refused(&r, "another target");
-    let r = handled(&rig, &body("mcp", &["secrets"], Some(assertion(|a| a.name = "OTHER".into()).sign(&assertion_key())))).await;
+    let r = handled(
+        &rig,
+        &body(
+            "mcp",
+            &["secrets"],
+            Some(assertion(|a| a.name = "OTHER".into()).sign(&assertion_key())),
+        ),
+    )
+    .await;
     refused(&r, "another name");
-    let r = handled(&rig, &body("mcp", &["secrets"], Some(assertion(|a| a.project = Some("work".into())).sign(&assertion_key())))).await;
+    let r = handled(
+        &rig,
+        &body(
+            "mcp",
+            &["secrets"],
+            Some(assertion(|a| a.project = Some("work".into())).sign(&assertion_key())),
+        ),
+    )
+    .await;
     refused(&r, "another project");
     assert_eq!((rig.fetched(), rig.delivered().len()), (0, 0));
 
     // Replay: the first use is fine, the second with the same nonce is not.
     let once = assertion(|_| {}).sign(&assertion_key());
-    assert_eq!(handled(&rig, &body("mcp", &["secrets"], Some(once.clone()))).await["status"], "done");
+    assert_eq!(
+        handled(&rig, &body("mcp", &["secrets"], Some(once.clone()))).await["status"],
+        "done"
+    );
     let r = handled(&rig, &body("mcp", &["secrets"], Some(once))).await;
     refused(&r, "replay");
     assert_eq!(rig.delivered().len(), 1);
@@ -1251,5 +1308,8 @@ async fn an_assertion_for_other_fields_does_not_burn_its_nonce_and_a_missing_key
     assert_eq!(r["reason"], UNVERIFIED);
     assert_eq!(rig.fetched(), 0);
     // And a non-MCP caller still works through the card.
-    assert_eq!(handled(&rig, &body("chat", &[], None)).await["status"], "pending_card");
+    assert_eq!(
+        handled(&rig, &body("chat", &[], None)).await["status"],
+        "pending_card"
+    );
 }
