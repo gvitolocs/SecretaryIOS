@@ -1,0 +1,5 @@
+# TEMPLATE for surya: /etc/ssh/authorized_keys.d/lucina-svc (root:root 0644), applied by nobody. One line, nothing else in the file.
+# The key pair is made on NEZOPT by the owner (ssh-keygen there, README.md "Pushing binaries"); only the PUBLIC half is copied
+# here. restrict turns everything off (no forwarding, no pty, no agent), command= is the only thing the key can run, from= is
+# nezopt's tailnet address. Surya holds no private key for anything.
+from="NEZOPT_TAILNET_IP",restrict,command="/usr/local/sbin/surya-receive" ssh-ed25519 PUBLIC_KEY_BASE64_PLACEHOLDER nezopt-push

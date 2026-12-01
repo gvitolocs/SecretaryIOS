@@ -85,10 +85,31 @@ impl Repo {
         let root = r.dir.parent().unwrap().to_path_buf();
         let origin = root.join("origin.git");
         let other = root.join("other");
-        sh(&root, &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]);
-        sh(&r.dir, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        sh(
+            &root,
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                origin.to_str().unwrap(),
+            ],
+        );
+        sh(
+            &r.dir,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
         sh(&r.dir, &["push", "-q", "-u", "origin", "main"]);
-        sh(&root, &["clone", "-q", origin.to_str().unwrap(), other.to_str().unwrap()]);
+        sh(
+            &root,
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                other.to_str().unwrap(),
+            ],
+        );
         sh(&other, &["config", "user.email", "o@example.test"]);
         sh(&other, &["config", "user.name", "o"]);
         (r, other)
@@ -214,12 +235,23 @@ fn record_tags_the_deploy_and_plan_reports_changes() {
     r.take_lock();
     std::fs::create_dir_all(r.dir.join("deploy")).unwrap();
     std::fs::create_dir_all(r.dir.join("web")).unwrap();
-    std::fs::write(r.dir.join("deploy/targets.tsv"), "web\tp1\tweb\nios\tiphone\tios\n").unwrap();
+    std::fs::write(
+        r.dir.join("deploy/targets.tsv"),
+        "web\tp1\tweb\nios\tiphone\tios\n",
+    )
+    .unwrap();
     std::fs::write(r.dir.join("web/a.ts"), "1").unwrap();
     sh(&r.dir, &["add", "."]);
     sh(&r.dir, &["commit", "-q", "-m", "targets"]);
     let base = sh(&r.dir, &["rev-parse", "HEAD"]);
-    let (rc, out) = r.guard(&["record", "--runtime", "web", "--commit", &base, "--bootstrap"]);
+    let (rc, out) = r.guard(&[
+        "record",
+        "--runtime",
+        "web",
+        "--commit",
+        &base,
+        "--bootstrap",
+    ]);
     assert_eq!(rc, 0, "{out}");
     let tags = sh(&r.dir, &["tag", "--list", "deploy/web/*"]);
     assert!(tags.ends_with(&format!("-{}", &base[..8])), "{tags}");
@@ -297,7 +329,10 @@ fn a_missing_live_commit_is_refused() {
     sh(&other, &["checkout", "-q", "-b", "hotfix"]);
     let hotfix = commit_in(&other, "live-hotfix.rs");
     let tag = deploy_tag(&other, "20200101T0000Z", &hotfix);
-    sh(&other, &["push", "-q", "origin", &format!("refs/tags/{tag}")]);
+    sh(
+        &other,
+        &["push", "-q", "origin", &format!("refs/tags/{tag}")],
+    );
     assert!(sh(&r.dir, &["tag", "--list"]).is_empty());
     // This deploy is origin/main's tip but lacks the live hotfix.
     r.commit("main-change.rs");
@@ -324,28 +359,168 @@ fn an_explicit_rollback_is_allowed() {
     let rollback = ["--rollback-to", tag_a.as_str(), "--reason", "B broke login"];
     let (rc, out) = r.guard(&[&["check", "--runtime", "web"][..], &rollback].concat());
     assert_eq!(rc, 0, "{out}");
-    assert!(out.contains(&format!("ROLLBACK to {tag_a} (reason: B broke login)")), "{out}");
+    assert!(
+        out.contains(&format!("ROLLBACK to {tag_a} (reason: B broke login)")),
+        "{out}"
+    );
     let (rc, out) = r.guard(&["check", "--runtime", "web"]);
     assert_eq!(rc, 1, "{out}");
     assert!(out.contains("would drop 1 live commit(s)"), "{out}");
-    let (rc, out) = r.guard(&["check", "--runtime", "web", "--rollback-to", "v1", "--reason", "x"]);
+    let (rc, out) = r.guard(&[
+        "check",
+        "--runtime",
+        "web",
+        "--rollback-to",
+        "v1",
+        "--reason",
+        "x",
+    ]);
     assert_eq!(rc, 1, "{out}");
     assert!(out.contains("not a deploy/web/ tag"), "{out}");
     let (rc, out) = r.guard(&["check", "--runtime", "web", "--rollback-to", &tag_a]);
     assert_eq!(rc, 2, "{out}");
     let (rc, out) = r.guard(&["check", "--runtime", "web", "--reason", "x"]);
     assert_eq!(rc, 2, "{out}");
-    let (rc, out) = r.guard(&[&["check", "--runtime", "web", "--commit", &b][..], &rollback].concat());
+    let (rc, out) = r.guard(
+        &[
+            &["check", "--runtime", "web", "--commit", &b][..],
+            &rollback,
+        ]
+        .concat(),
+    );
     assert_eq!(rc, 2, "{out}");
     // The record tags the rollback, so the newest deploy tag is what is live again.
     let (rc, out) = r.guard(&[&["record", "--runtime", "web"][..], &rollback].concat());
     assert_eq!(rc, 0, "{out}");
     let newest = sh(
         &r.dir,
-        &["for-each-ref", "--sort=-refname", "--count=1", "--format=%(refname:short)", "refs/tags/deploy/web/"],
+        &[
+            "for-each-ref",
+            "--sort=-refname",
+            "--count=1",
+            "--format=%(refname:short)",
+            "refs/tags/deploy/web/",
+        ],
     );
     assert_ne!(newest, tag_a);
-    assert_eq!(sh(&r.dir, &["rev-parse", &format!("{newest}^{{commit}}")]), a);
+    assert_eq!(
+        sh(&r.dir, &["rev-parse", &format!("{newest}^{{commit}}")]),
+        a
+    );
     let history = std::fs::read_to_string(r.ledger.join("history.jsonl")).unwrap();
-    assert!(history.contains(&format!("\"override\":\"rollback-to {tag_a}: B broke login\"")), "{history}");
+    assert!(
+        history.contains(&format!(
+            "\"override\":\"rollback-to {tag_a}: B broke login\""
+        )),
+        "{history}"
+    );
+}
+
+/// LA-C075: a repo whose targets file has a surya row (`state` column) next to a nezopt one.
+fn repo_with_surya_row(name: &str, state: &str) -> Repo {
+    let r = Repo::new(name);
+    r.take_lock();
+    std::fs::create_dir_all(r.dir.join("deploy")).unwrap();
+    std::fs::create_dir_all(r.dir.join("crates/x")).unwrap();
+    std::fs::write(
+        r.dir.join("deploy/targets.tsv"),
+        format!(
+            "lucina-diagnostics\tnezopt\tcrates/x\nlucina-diagnostics-surya\tsurya\tcrates/x\t{state}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(r.dir.join("crates/x/a.rs"), "1").unwrap();
+    sh(&r.dir, &["add", "."]);
+    sh(&r.dir, &["commit", "-q", "-m", "targets"]);
+    r
+}
+
+#[test]
+fn a_disabled_surya_row_refuses_check_and_record_and_writes_nothing() {
+    let r = repo_with_surya_row("surya-off", "disabled");
+    let head = sh(&r.dir, &["rev-parse", "HEAD"]);
+    let (rc, out) = r.guard(&["check", "--runtime", "lucina-diagnostics-surya"]);
+    assert_eq!(rc, 1, "{out}");
+    assert!(out.contains("disabled"), "{out}");
+    let (rc, out) = r.guard(&[
+        "record",
+        "--runtime",
+        "lucina-diagnostics-surya",
+        "--commit",
+        &head,
+        "--bootstrap",
+    ]);
+    assert_eq!(rc, 1, "{out}");
+    assert!(out.contains("disabled"), "{out}");
+    assert!(!r.ledger.join("lucina-diagnostics-surya.commit").exists());
+    assert_eq!(sh(&r.dir, &["tag", "--list", "deploy/*"]), "");
+}
+
+#[test]
+fn a_surya_runtime_without_an_enabled_row_is_refused() {
+    let r = Repo::new("surya-norow");
+    r.take_lock();
+    let (rc, out) = r.guard(&["check", "--runtime", "secretary-maps-surya"]);
+    assert_eq!(rc, 1, "{out}");
+    assert!(
+        out.contains("REFUSED") && out.contains("secretary-maps-surya"),
+        "{out}"
+    );
+    std::fs::create_dir_all(r.dir.join("deploy")).unwrap();
+    std::fs::write(r.dir.join("deploy/targets.tsv"), "web\tp1\tweb\n").unwrap();
+    sh(&r.dir, &["add", "."]);
+    sh(&r.dir, &["commit", "-q", "-m", "targets"]);
+    let (rc, out) = r.guard(&["check", "--runtime", "secretary-maps-surya"]);
+    assert_eq!(rc, 1, "{out}");
+    assert!(out.contains("no enabled row"), "{out}");
+}
+
+#[test]
+fn an_enabled_surya_row_is_checked_exactly_like_a_nezopt_one() {
+    let r = repo_with_surya_row("surya-on", "enabled");
+    let head = sh(&r.dir, &["rev-parse", "HEAD"]);
+    let (rc, out) = r.guard(&["check", "--runtime", "lucina-diagnostics-surya"]);
+    assert_eq!(rc, 3, "no ledger yet: {out}");
+    let (rc, out) = r.guard(&[
+        "record",
+        "--runtime",
+        "lucina-diagnostics-surya",
+        "--commit",
+        &head,
+        "--bootstrap",
+    ]);
+    assert_eq!(rc, 0, "{out}");
+    let tags = sh(
+        &r.dir,
+        &["tag", "--list", "deploy/lucina-diagnostics-surya/*"],
+    );
+    assert!(tags.ends_with(&format!("-{}", &head[..8])), "{tags}");
+    // The nezopt runtime of the same binary has its own ledger and is untouched.
+    assert!(!r.ledger.join("lucina-diagnostics.commit").exists());
+    let (rc, out) = r.guard(&["check", "--runtime", "lucina-diagnostics-surya"]);
+    assert_eq!(rc, 0, "{out}");
+    // Same refusals: a dirty tree, a missing lock, a build that is not main's tip.
+    std::fs::write(r.dir.join("crates/x/a.rs"), "dirty").unwrap();
+    let (rc, out) = r.guard(&["check", "--runtime", "lucina-diagnostics-surya"]);
+    assert_eq!(rc, 1, "{out}");
+    sh(&r.dir, &["checkout", "-q", "--", "crates/x/a.rs"]);
+    std::fs::remove_dir_all(&r.lock).unwrap();
+    let (rc, out) = r.guard(&["check", "--runtime", "lucina-diagnostics-surya"]);
+    assert_eq!(rc, 1, "{out}");
+    r.take_lock();
+    sh(&r.dir, &["switch", "-q", "-c", "side"]);
+    r.commit("side.rs");
+    let (rc, out) = r.guard(&["check", "--runtime", "lucina-diagnostics-surya"]);
+    assert_eq!(rc, 1, "{out}");
+}
+
+#[test]
+fn plan_shows_the_disabled_surya_row_and_its_drift() {
+    let r = repo_with_surya_row("surya-plan", "disabled");
+    let (_, out) = r.guard(&["plan", "--runtime", "lucina-diagnostics-surya"]);
+    assert!(out.contains("surya"), "{out}");
+    assert!(out.contains("DISABLED"), "{out}");
+    assert!(out.contains("no ledger entry"), "{out}");
+    let (_, out) = r.guard(&["plan", "--runtime", "lucina-diagnostics"]);
+    assert!(!out.contains("DISABLED"), "{out}");
 }

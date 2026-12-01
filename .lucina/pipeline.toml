@@ -87,3 +87,26 @@ timeout_min = 30
 # install.sh builds lucina-media, installs it, restarts the unit and checks /healthz.
 install = "deploy/lucina-media/install.sh"
 timeout_min = 30
+
+# surya (LA-R179 / LA-C075): aarch64 builds on nezopt, pushed to surya. INERT: every surya row in deploy/targets.tsv is
+# disabled, so deploy-guard refuses these recipes (and install-binary.sh refuses a second time). See deploy/surya/README.md.
+# The build step ends by writing <binary>.built-from (the commit), which install-binary.sh checks against HEAD.
+[deploy.lucina-diagnostics-surya]
+build = "cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41 -p lucina-diagnostics && git rev-parse HEAD > \"${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-gnu/release/lucina-diagnostics.built-from\""
+install = "bash deploy/surya/install-binary.sh lucina-diagnostics-surya"
+timeout_min = 30
+
+[deploy.secretary-maps-surya]
+build = "cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41 -p secretary-maps && git rev-parse HEAD > \"${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-gnu/release/secretary-maps.built-from\""
+install = "bash deploy/surya/install-binary.sh secretary-maps-surya"
+timeout_min = 30
+
+[deploy.secretary-nclient-surya]
+build = "cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41 -p secretary-nclient && git rev-parse HEAD > \"${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-gnu/release/secretary-nclient.built-from\""
+install = "bash deploy/surya/install-binary.sh secretary-nclient-surya"
+timeout_min = 30
+
+[deploy.lucina-proactive-surya]
+build = "cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41 -p lucina-proactive && git rev-parse HEAD > \"${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-gnu/release/lucina-proactive.built-from\""
+install = "bash deploy/surya/install-binary.sh lucina-proactive-surya"
+timeout_min = 30

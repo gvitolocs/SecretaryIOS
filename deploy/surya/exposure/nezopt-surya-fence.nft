@@ -1,0 +1,19 @@
+# TEMPLATE for nezopt: /etc/nftables.d/surya-fence.nft, applied by nobody (nft -c -f <file> checks it; loading is the owner's).
+# Why: ufw does not filter tailnet traffic on nezopt (deploy/secretary-maps.service), and the Tailscale ACL is the first
+# fence, not the only one. This is the second: from surya's address nezopt accepts the three ports the ACL grants and
+# drops every other non-loopback listener. Loopback is not touched: the forward arrives from sshd on 127.0.0.1.
+# Placeholders: SURYA_TAILNET_IP (surya's ONE tailnet IPv4, written with /32), SURYA_TAILNET_IP6 (surya's ONE tailnet IPv6,
+# written with /128), FORWARD_SSH_PORT. Fill each with that single address and keep the /32 and /128: a shorter prefix
+# would drop every other peer of the tailnet and lock the owner out of nezopt. `nft -c` does not catch that; read the
+# two address lines twice before loading.
+table inet surya_fence {
+	chain input {
+		type filter hook input priority -10; policy accept;
+		iifname "lo" accept
+		ip  saddr SURYA_TAILNET_IP/32   ct state established,related accept
+		ip6 saddr SURYA_TAILNET_IP6/128 ct state established,related accept
+		ip  saddr SURYA_TAILNET_IP/32   tcp dport { 11436, 8830, FORWARD_SSH_PORT } accept
+		ip  saddr SURYA_TAILNET_IP/32   counter drop
+		ip6 saddr SURYA_TAILNET_IP6/128 counter drop
+	}
+}
