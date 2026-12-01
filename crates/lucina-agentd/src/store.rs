@@ -12,9 +12,9 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use lucina_agents::external::AgentCommand;
 use lucina_agents::subagent::Subagent;
 use lucina_agents::workspace::{ProjectRecord, WorkspaceRecord};
-use lucina_agents::external::AgentCommand;
 use lucina_agents::{AgentRecord, TimelineRow};
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -106,7 +106,10 @@ impl Store {
              );",
         )?;
         migrate(&db)?;
-        Ok(Store { db: Mutex::new(db), timelines })
+        Ok(Store {
+            db: Mutex::new(db),
+            timelines,
+        })
     }
 
     fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -151,13 +154,19 @@ impl Store {
     pub fn find_by_idempotency_key(&self, key: &str) -> Result<Option<String>, StoreError> {
         Ok(self
             .db()
-            .query_row("SELECT id FROM agents WHERE idempotency_key = ?1", params![key], |r| r.get(0))
+            .query_row(
+                "SELECT id FROM agents WHERE idempotency_key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
             .optional()?)
     }
 
     pub fn delete(&self, id: &str) -> Result<(), StoreError> {
-        self.db().execute("DELETE FROM agents WHERE id = ?1", params![id])?;
-        self.db().execute("DELETE FROM commands WHERE agent_id = ?1", params![id])?;
+        self.db()
+            .execute("DELETE FROM agents WHERE id = ?1", params![id])?;
+        self.db()
+            .execute("DELETE FROM commands WHERE agent_id = ?1", params![id])?;
         self.delete_subagents(id)?;
         if valid_id(id) {
             match fs::remove_file(self.timelines.join(format!("{id}.jsonl"))) {
@@ -178,7 +187,10 @@ impl Store {
     pub fn append_row(&self, id: &str, row: &TimelineRow) -> Result<(), StoreError> {
         let mut line = serde_json::to_string(row)?;
         line.push('\n');
-        let mut f = OpenOptions::new().create(true).append(true).open(self.timeline_path(id)?)?;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.timeline_path(id)?)?;
         f.write_all(line.as_bytes())?;
         Ok(())
     }
@@ -214,7 +226,9 @@ impl Store {
             }
             match serde_json::from_str::<TimelineRow>(&line) {
                 Ok(row) => rows.push(row),
-                Err(e) => tracing::warn!(agent = id, error = %e, "skipping unreadable timeline row"),
+                Err(e) => {
+                    tracing::warn!(agent = id, error = %e, "skipping unreadable timeline row")
+                }
             }
         }
         Ok(rows)
@@ -250,7 +264,8 @@ impl Store {
     }
 
     pub fn delete_project(&self, id: &str) -> Result<(), StoreError> {
-        self.db().execute("DELETE FROM projects WHERE id = ?1", params![id])?;
+        self.db()
+            .execute("DELETE FROM projects WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -299,7 +314,12 @@ pub struct StoredCommand {
 }
 
 impl Store {
-    pub fn insert_command(&self, command: &AgentCommand, device_id: &str, expires_at_ms: u64) -> Result<(), StoreError> {
+    pub fn insert_command(
+        &self,
+        command: &AgentCommand,
+        device_id: &str,
+        expires_at_ms: u64,
+    ) -> Result<(), StoreError> {
         self.db().execute(
             "INSERT INTO commands (id, agent_id, device_id, expires_at_ms, record) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![command.command_id, command.agent_id, device_id, expires_at_ms as i64, serde_json::to_string(command)?],
@@ -313,17 +333,33 @@ impl Store {
             .query_row(
                 "SELECT record, device_id, expires_at_ms, state FROM commands WHERE id = ?1",
                 params![id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
             )
             .optional()?;
         row.map(|(json, device_id, exp, state)| {
-            Ok(StoredCommand { command: serde_json::from_str(&json)?, device_id, expires_at_ms: exp.max(0) as u64, state: CommandState::parse(&state) })
+            Ok(StoredCommand {
+                command: serde_json::from_str(&json)?,
+                device_id,
+                expires_at_ms: exp.max(0) as u64,
+                state: CommandState::parse(&state),
+            })
         })
         .transpose()
     }
 
     /// Pending commands of one device that have not expired by `now_ms`, oldest first.
-    pub fn pending_commands(&self, device_id: &str, now_ms: u64) -> Result<Vec<AgentCommand>, StoreError> {
+    pub fn pending_commands(
+        &self,
+        device_id: &str,
+        now_ms: u64,
+    ) -> Result<Vec<AgentCommand>, StoreError> {
         let db = self.db();
         let mut stmt = db.prepare(
             "SELECT record FROM commands WHERE device_id = ?1 AND state = 'pending' AND expires_at_ms > ?2 ORDER BY rowid",
@@ -337,7 +373,10 @@ impl Store {
     }
 
     pub fn set_command_state(&self, id: &str, state: CommandState) -> Result<(), StoreError> {
-        self.db().execute("UPDATE commands SET state = ?2 WHERE id = ?1", params![id, state.as_str()])?;
+        self.db().execute(
+            "UPDATE commands SET state = ?2 WHERE id = ?1",
+            params![id, state.as_str()],
+        )?;
         Ok(())
     }
 
@@ -351,10 +390,16 @@ impl Store {
             out.push(serde_json::from_str(&json?)?);
         }
         drop(stmt);
-        db.execute("UPDATE commands SET state = 'expired' WHERE state = 'pending' AND expires_at_ms <= ?1", params![now_ms as i64])?;
+        db.execute(
+            "UPDATE commands SET state = 'expired' WHERE state = 'pending' AND expires_at_ms <= ?1",
+            params![now_ms as i64],
+        )?;
         // Finished commands are kept a week for inspection, then dropped.
         let week = 7 * 24 * 3_600_000_i64;
-        db.execute("DELETE FROM commands WHERE state != 'pending' AND expires_at_ms <= ?1", params![now_ms as i64 - week])?;
+        db.execute(
+            "DELETE FROM commands WHERE state != 'pending' AND expires_at_ms <= ?1",
+            params![now_ms as i64 - week],
+        )?;
         Ok(out)
     }
 }
@@ -369,7 +414,12 @@ impl Store {
         Ok(())
     }
 
-    pub fn append_subagent_row(&self, agent_id: &str, subagent_id: &str, row: &TimelineRow) -> Result<(), StoreError> {
+    pub fn append_subagent_row(
+        &self,
+        agent_id: &str,
+        subagent_id: &str,
+        row: &TimelineRow,
+    ) -> Result<(), StoreError> {
         self.db().execute(
             "INSERT OR REPLACE INTO provider_subagent_rows (agent_id, subagent_id, seq, record) VALUES (?1, ?2, ?3, ?4)",
             params![agent_id, subagent_id, row.seq as i64, serde_json::to_string(row)?],
@@ -378,31 +428,56 @@ impl Store {
     }
 
     /// An agent's provider subagents with their rows, oldest first. An unreadable record is skipped.
-    pub fn load_subagents(&self, agent_id: &str) -> Result<Vec<(Subagent, Vec<TimelineRow>)>, StoreError> {
+    pub fn load_subagents(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<(Subagent, Vec<TimelineRow>)>, StoreError> {
         let db = self.db();
         let mut stmt = db.prepare("SELECT record FROM provider_subagents WHERE agent_id = ?1")?;
         let records = stmt.query_map(params![agent_id], |r| r.get::<_, String>(0))?;
-        let mut subs: Vec<Subagent> = records.flatten().filter_map(|j| serde_json::from_str(&j).ok()).collect();
-        subs.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        let mut subs: Vec<Subagent> = records
+            .flatten()
+            .filter_map(|j| serde_json::from_str(&j).ok())
+            .collect();
+        subs.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         let mut rows_stmt = db.prepare("SELECT record FROM provider_subagent_rows WHERE agent_id = ?1 AND subagent_id = ?2 ORDER BY seq")?;
         let mut out = Vec::new();
         for sub in subs {
             let rows = rows_stmt.query_map(params![agent_id, sub.id], |r| r.get::<_, String>(0))?;
-            let rows: Vec<TimelineRow> = rows.flatten().filter_map(|j| serde_json::from_str(&j).ok()).collect();
+            let rows: Vec<TimelineRow> = rows
+                .flatten()
+                .filter_map(|j| serde_json::from_str(&j).ok())
+                .collect();
             out.push((sub, rows));
         }
         Ok(out)
     }
 
     pub fn delete_subagent(&self, agent_id: &str, subagent_id: &str) -> Result<(), StoreError> {
-        self.db().execute("DELETE FROM provider_subagents WHERE agent_id = ?1 AND id = ?2", params![agent_id, subagent_id])?;
-        self.db().execute("DELETE FROM provider_subagent_rows WHERE agent_id = ?1 AND subagent_id = ?2", params![agent_id, subagent_id])?;
+        self.db().execute(
+            "DELETE FROM provider_subagents WHERE agent_id = ?1 AND id = ?2",
+            params![agent_id, subagent_id],
+        )?;
+        self.db().execute(
+            "DELETE FROM provider_subagent_rows WHERE agent_id = ?1 AND subagent_id = ?2",
+            params![agent_id, subagent_id],
+        )?;
         Ok(())
     }
 
     pub fn delete_subagents(&self, agent_id: &str) -> Result<(), StoreError> {
-        self.db().execute("DELETE FROM provider_subagents WHERE agent_id = ?1", params![agent_id])?;
-        self.db().execute("DELETE FROM provider_subagent_rows WHERE agent_id = ?1", params![agent_id])?;
+        self.db().execute(
+            "DELETE FROM provider_subagents WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+        self.db().execute(
+            "DELETE FROM provider_subagent_rows WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
         Ok(())
     }
 }
