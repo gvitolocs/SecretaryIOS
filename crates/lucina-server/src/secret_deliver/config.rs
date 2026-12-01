@@ -58,6 +58,9 @@ pub struct DeliverConfig {
     pub targets: Vec<Target>,
     /// Whether a request through the authenticated MCP with capability `secrets` needs a card.
     pub mcp_secrets_needs_card: bool,
+    /// `[mcp] assertion_public_key`: secretary-server's key for delivery assertions. Without it no request can be
+    /// verified as an authenticated MCP one, so every caller needs a card (or is refused when it claims to be MCP).
+    pub assertion_key: Option<[u8; 32]>,
 }
 
 impl DeliverConfig {
@@ -257,6 +260,7 @@ pub fn parse(text: &str) -> Result<DeliverConfig, String> {
         devices,
         targets,
         mcp_secrets_needs_card,
+        assertion_key: None,
     })
 }
 
@@ -328,6 +332,18 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["mac", "iphone", "juno"]
         );
+    }
+
+    #[test]
+    fn the_assertion_key_is_read_and_must_be_32_bytes_of_base64() {
+        let key = "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=";
+        let with = |k: &str| with("[cards]", &format!("[mcp]\nassertion_public_key = \"{k}\"\n\n[cards]"));
+        let c = parse(&with(key)).unwrap();
+        assert_eq!(c.assertion_key.map(|k| k[0]), Some(0xea));
+        assert!(parse(EXAMPLE).unwrap().assertion_key.is_none());
+        for bad in ["", "AAAA", "not base64!"] {
+            assert!(parse(&with(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

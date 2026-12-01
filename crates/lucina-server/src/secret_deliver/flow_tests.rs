@@ -1116,3 +1116,140 @@ async fn the_self_test_fails_when_the_canary_is_planted_in_any_sink() {
     }
     let _ = &mut h;
 }
+
+// --- the delivery assertion (SDV-02) ----------------------------------------------------------------------------
+//
+// `/api/secretary/*` has one shared bearer token that several of Lucina's own services hold, so a body saying
+// `{kind: "mcp", capabilities: ["secrets"]}` proves nothing. The no-card path needs secretary-server's signature.
+
+use lucina_assertion::Assertion;
+use lucina_assertion::ring::signature::{Ed25519KeyPair, KeyPair};
+
+fn assertion_key() -> Ed25519KeyPair {
+    Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap()
+}
+
+fn now() -> i64 {
+    lucina_approvals::now_unix()
+}
+
+fn nonce() -> String {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).unwrap();
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn assertion(edit: impl FnOnce(&mut Assertion)) -> Assertion {
+    let mut a = Assertion {
+        caller_name: "grok-bot".into(),
+        caller_id: "sess-1".into(),
+        capabilities: vec!["secrets".into()],
+        name: "CANARY_PSK".into(),
+        target: "canary-vpn".into(),
+        project: None,
+        environment: None,
+        path: None,
+        nonce: nonce(),
+        iat: now(),
+        exp: now() + 120,
+    };
+    edit(&mut a);
+    a
+}
+
+fn body(kind: &str, caps: &[&str], assertion: Option<Value>) -> Value {
+    let mut b = json!({"name": "CANARY_PSK", "target": "canary-vpn",
+        "caller": {"kind": kind, "name": "grok-bot", "id": "sess-1", "capabilities": caps}});
+    if let Some(a) = assertion {
+        b["assertion"] = a;
+    }
+    b
+}
+
+async fn keyed() -> Rig {
+    Rig::with(|c| c.assertion_key = Some(assertion_key().public_key().as_ref().try_into().unwrap()), None).await
+}
+
+async fn handled(rig: &Rig, b: &Value) -> Value {
+    rig.deliverer.handle(b).await.unwrap()
+}
+
+const UNVERIFIED: &str = "the request could not be verified";
+
+#[tokio::test]
+async fn a_valid_assertion_with_secrets_needs_no_card() {
+    let rig = keyed().await;
+    let a = assertion(|_| {}).sign(&assertion_key());
+    let r = handled(&rig, &body("mcp", &["secrets"], Some(a))).await;
+    assert_eq!(r["status"], "done", "{r}");
+    assert!(rig.fx.mock.created().is_empty());
+    assert!(rig.timeline_text().contains("mcp, no card"));
+    assert_eq!(rig.delivered().len(), 1);
+}
+
+#[tokio::test]
+async fn the_body_alone_cannot_claim_mcp_with_secrets() {
+    let rig = keyed().await;
+    // Claims MCP, no proof: refused and audited, nothing read, no card asked.
+    let r = handled(&rig, &body("mcp", &["secrets"], None)).await;
+    assert_eq!((r["status"].as_str(), r["reason"].as_str()), (Some("refused"), Some(UNVERIFIED)), "{r}");
+    assert_eq!((rig.fetched(), rig.fx.mock.created().len()), (0, 0));
+    assert!(rig.timeline_text().contains("unverified"), "{}", rig.timeline_text());
+    assert_eq!(rig.entries(), 1);
+    // Any other kind claiming the capability is a service caller: the card path, never no-card.
+    for kind in ["service", "chat", "agentd", ""] {
+        let r = handled(&rig, &body(kind, &["secrets"], None)).await;
+        assert_eq!(r["status"], "pending_card", "{kind}: {r}");
+    }
+    assert_eq!(rig.fetched(), 0);
+    assert!(rig.delivered().is_empty());
+}
+
+#[tokio::test]
+async fn a_valid_assertion_without_secrets_is_a_card_caller_even_if_the_body_says_secrets() {
+    let rig = keyed().await;
+    let a = assertion(|a| a.capabilities = vec!["notes".into()]).sign(&assertion_key());
+    let r = handled(&rig, &body("mcp", &["secrets"], Some(a))).await;
+    assert_eq!(r["status"], "pending_card", "{r}");
+    assert_eq!(rig.fetched(), 0);
+}
+
+#[tokio::test]
+async fn a_bad_signature_a_replay_an_expired_or_another_requests_assertion_is_refused() {
+    let rig = keyed().await;
+    let refused = |r: &Value, why: &str| assert_eq!((r["status"].as_str(), r["reason"].as_str()), (Some("refused"), Some(UNVERIFIED)), "{why}: {r}");
+
+    let other = Ed25519KeyPair::from_seed_unchecked(&[9u8; 32]).unwrap();
+    let r = handled(&rig, &body("mcp", &["secrets"], Some(assertion(|_| {}).sign(&other)))).await;
+    refused(&r, "bad signature");
+
+    let r = handled(&rig, &body("mcp", &["secrets"], Some(assertion(|a| (a.iat, a.exp) = (now() - 400, now() - 280)).sign(&assertion_key())))).await;
+    refused(&r, "expired");
+
+    let r = handled(&rig, &body("mcp", &["secrets"], Some(assertion(|a| a.target = "canary-two".into()).sign(&assertion_key())))).await;
+    refused(&r, "another target");
+    let r = handled(&rig, &body("mcp", &["secrets"], Some(assertion(|a| a.name = "OTHER".into()).sign(&assertion_key())))).await;
+    refused(&r, "another name");
+    let r = handled(&rig, &body("mcp", &["secrets"], Some(assertion(|a| a.project = Some("work".into())).sign(&assertion_key())))).await;
+    refused(&r, "another project");
+    assert_eq!((rig.fetched(), rig.delivered().len()), (0, 0));
+
+    // Replay: the first use is fine, the second with the same nonce is not.
+    let once = assertion(|_| {}).sign(&assertion_key());
+    assert_eq!(handled(&rig, &body("mcp", &["secrets"], Some(once.clone()))).await["status"], "done");
+    let r = handled(&rig, &body("mcp", &["secrets"], Some(once))).await;
+    refused(&r, "replay");
+    assert_eq!(rig.delivered().len(), 1);
+    assert_eq!(rig.entries(), 7, "every refusal is in the timeline");
+}
+
+#[tokio::test]
+async fn an_assertion_for_other_fields_does_not_burn_its_nonce_and_a_missing_key_refuses_mcp() {
+    let rig = Rig::new().await; // no assertion key in this config
+    let a = assertion(|_| {}).sign(&assertion_key());
+    let r = handled(&rig, &body("mcp", &["secrets"], Some(a))).await;
+    assert_eq!(r["reason"], UNVERIFIED);
+    assert_eq!(rig.fetched(), 0);
+    // And a non-MCP caller still works through the card.
+    assert_eq!(handled(&rig, &body("chat", &[], None)).await["status"], "pending_card");
+}

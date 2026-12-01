@@ -3854,6 +3854,7 @@ dependencies = [
  "libc",
  "lopdf 0.38.0",
  "lucina-approvals",
+ "lucina-assertion",
  "lucina-computer-use",
  "lucina-deals",
  "lucina-delegate",

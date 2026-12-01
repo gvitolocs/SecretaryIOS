@@ -83,7 +83,7 @@ impl Request {
     pub fn from_json(body: &Value) -> Result<Request, String> {
         let obj = body.as_object().ok_or("the body must be an object")?;
         if let Some(k) = obj.keys().find(|k| {
-            !["name", "project", "environment", "path", "target", "caller"].contains(&k.as_str())
+            !["name", "project", "environment", "path", "target", "caller", "assertion"].contains(&k.as_str())
         }) {
             return Err(format!(
                 "unknown field {k:?}: callers pass names and targets, never values"

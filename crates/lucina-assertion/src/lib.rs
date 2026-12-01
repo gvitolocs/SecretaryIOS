@@ -11,6 +11,7 @@
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+pub use ring;
 use serde_json::{json, Value};
 
 pub const AUD: &str = "lucina-rs/secret-deliver";
