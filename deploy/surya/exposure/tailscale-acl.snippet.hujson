@@ -1,0 +1,51 @@
+// TEMPLATE, applied by nobody: the pieces to MERGE into the tailnet policy file by hand (admin console, Access controls).
+// Placeholders: SURYA_SSH_PORT is the port of surya's sshd (exposure/surya-sshd-push.conf). NEZOPT, P1 are the machines' tailnet addresses or host aliases in the owner's policy; FORWARD_SSH_PORT is the
+// port of the sshd that serves the forward user (deploy/surya/exposure/nezopt-sshd-surya-fwd.conf).
+{
+	"tagOwners": {
+		"tag:surya": ["autogroup:admin"],
+	},
+
+	"hosts": {
+		"nezopt": "NEZOPT_TAILNET_IP",
+		"p1":     "P1_TAILNET_IP",
+	},
+
+	"acls": [
+		// surya -> nezopt: the two key-protected services and the forward user's SSH port. Nothing else.
+		{"action": "accept", "src": ["tag:surya"], "dst": ["nezopt:11436"]}, // Qwen gateway (key)
+		{"action": "accept", "src": ["tag:surya"], "dst": ["nezopt:8830"]},  // media public API (key)
+		{"action": "accept", "src": ["tag:surya"], "dst": ["nezopt:FORWARD_SSH_PORT"]}, // forward user: only 127.0.0.1:5432 and :8000
+		// Inbound to surya, two rules and nothing else: p1 -> the diagnostics proxy port, and nezopt -> surya's sshd port
+		// (SURYA_SSH_PORT), where the push key can run one forced command (surya-receive) and nothing else. The second is the
+		// only path by which binaries reach surya; without it a deploy cannot work.
+		// NOTE for the owner: nezopt already logs in to surya as the owner's login account (in sudo), so nezopt is a standing path into
+		// the phone beyond the push key; this rule keeps SSH from nezopt to surya open and does not change that. The narrower option
+		// (a second sshd for lucina-svc only, on its own port, and no nezopt rule to surya's port 22) would stop `ssh surya` from nezopt
+		// and the command-line workers that use it: deploy/surya/README.md, "nezopt already has a standing path".
+		{"action": "accept", "src": ["p1"], "dst": ["tag:surya:8794"]},
+		{"action": "accept", "src": ["nezopt"], "dst": ["tag:surya:SURYA_SSH_PORT"]},
+	],
+
+	// No Tailscale SSH for the tag: there is no "ssh" rule with tag:surya as src or dst, and none may be added.
+	// (A rule that already exists for autogroup:member or "*" must be narrowed so that it does not reach tag:surya.)
+
+	// These tests make the policy editor refuse a save that widens the above. Replace NEZOPT_TAILNET_IP / P1_TAILNET_IP.
+	"tests": [
+		{
+			"src": "tag:surya",
+			"accept": ["NEZOPT_TAILNET_IP:11436", "NEZOPT_TAILNET_IP:8830", "NEZOPT_TAILNET_IP:FORWARD_SSH_PORT"],
+			"deny": ["NEZOPT_TAILNET_IP:5432", "NEZOPT_TAILNET_IP:8000", "NEZOPT_TAILNET_IP:22", "P1_TAILNET_IP:22", "P1_TAILNET_IP:443"],
+		},
+		{
+			"src": "P1_TAILNET_IP",
+			"accept": ["tag:surya:8794"],
+			"deny": ["tag:surya:22", "tag:surya:5432"],
+		},
+		{
+			"src": "NEZOPT_TAILNET_IP",
+			"accept": ["tag:surya:SURYA_SSH_PORT"],
+			"deny": ["tag:surya:8794", "tag:surya:5432"],
+		},
+	],
+}
