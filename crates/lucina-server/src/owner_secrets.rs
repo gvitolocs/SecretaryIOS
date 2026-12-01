@@ -219,15 +219,19 @@ pub(crate) async fn broker_call(
                     format!("read: {}", e.kind()),
                 )
             })?;
-        let v: Value = serde_json::from_slice(&buf).map_err(|_| {
+        let parsed: Result<Value, _> = serde_json::from_slice(&buf);
+        buf.zeroize();
+        let mut v: Value = parsed.map_err(|_| {
             (
                 "broker_unavailable".to_owned(),
                 "malformed broker answer".to_owned(),
             )
         })?;
-        buf.zeroize();
         if v["ok"] == Value::Bool(true) {
-            return Ok(v["result"].clone());
+            // Move the result out (no second copy of a value in it) and wipe what is left of the reply.
+            let result = v["result"].take();
+            wipe(&mut v);
+            return Ok(result);
         }
         Err((
             v["error"]["code"]

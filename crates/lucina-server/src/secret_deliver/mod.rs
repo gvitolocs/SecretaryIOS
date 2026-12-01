@@ -19,11 +19,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lucina_approvals::Approvals;
+use lucina_approvals::client::clip;
+use lucina_approvals::{ApprovalError, Approvals, GrantError, NewApproval, Outcome, RequesterInfo};
+use lucina_secrets::SecretValue;
 use lucina_store::timeline::TimelineStore;
 use serde_json::{json, Value};
+use zeroize::Zeroize;
 
 use config::DeliverConfig;
+use decide::{Approval, CardState, DeviceObs, ResolveError};
 use receiver::Receiver;
 use tailnet::Tailnet;
 
@@ -48,11 +52,82 @@ pub struct Request {
     pub caller: Caller,
 }
 
+/// A key (`VODAFONE_SALERNO_L2TP_PSK`) or a whole ref. Anything else (a space, a quote, a pasted value) is not a name.
+fn name_ok(s: &str) -> bool {
+    if s.starts_with(lucina_secrets::SecretRef::SCHEME) {
+        return s.len() <= 300 && lucina_secrets::SecretRef::parse(s).is_ok();
+    }
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn plain(v: &Value, key: &str, max: usize) -> Result<String, String> {
+    match &v[key] {
+        Value::String(s) if s.chars().count() <= max && !s.chars().any(char::is_control) => {
+            Ok(s.trim().to_owned())
+        }
+        Value::Null => Ok(String::new()),
+        _ => Err(format!("{key} must be a short plain string")),
+    }
+}
+
+fn optional(v: &Value, key: &str) -> Result<Option<String>, String> {
+    Ok(Some(plain(v, key, 128)?).filter(|s| !s.is_empty()))
+}
+
 impl Request {
-    /// `{name, project?, environment?, path?, target, caller:{kind, name, id, capabilities}}`.
+    /// `{name, project?, environment?, path?, target, caller:{kind, name, id, capabilities}}`. Any other field, a
+    /// `value` above all, is refused.
     pub fn from_json(body: &Value) -> Result<Request, String> {
-        let _ = body;
-        Err("not written".into())
+        let obj = body.as_object().ok_or("the body must be an object")?;
+        if let Some(k) = obj.keys().find(|k| {
+            !["name", "project", "environment", "path", "target", "caller"].contains(&k.as_str())
+        }) {
+            return Err(format!(
+                "unknown field {k:?}: callers pass names and targets, never values"
+            ));
+        }
+        let name = plain(body, "name", 300)?;
+        if !name_ok(&name) {
+            return Err("name must be a secret's name (or a secret:// ref)".into());
+        }
+        let target = plain(body, "target", 64)?;
+        if target.is_empty() {
+            return Err("target is required".into());
+        }
+        let c = &body["caller"];
+        if !c.is_object() {
+            return Err(
+                "caller is required: the forwarding server sets it from the authenticated session"
+                    .into(),
+            );
+        }
+        let caller = Caller {
+            kind: plain(c, "kind", 32)?,
+            name: plain(c, "name", 64)?,
+            id: plain(c, "id", 128)?,
+            capabilities: match &c["capabilities"] {
+                Value::Array(a) => a
+                    .iter()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect(),
+                Value::Null => Vec::new(),
+                _ => return Err("caller.capabilities must be a list".into()),
+            },
+        };
+        if caller.kind.is_empty() || caller.name.is_empty() {
+            return Err("caller.kind and caller.name are required".into());
+        }
+        Ok(Request {
+            name,
+            project: optional(body, "project")?,
+            environment: optional(body, "environment")?,
+            path: optional(body, "path")?,
+            target,
+            caller,
+        })
     }
 }
 
@@ -61,6 +136,16 @@ pub enum Status {
     Done,
     Refused,
     PendingCard,
+}
+
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Status::Done => "done",
+            Status::Refused => "refused",
+            Status::PendingCard => "pending_card",
+        }
+    }
 }
 
 /// The answer: names and a status, never a value, a length or a hash of one.
@@ -76,8 +161,28 @@ pub struct Reply {
 
 impl Reply {
     pub fn to_json(&self) -> Value {
-        let _ = json!({});
-        Value::Null
+        let mut v = json!({"status": self.status.as_str(), "secret_name": self.secret_name, "target": self.target});
+        if let Some(r) = &self.reason {
+            v["reason"] = json!(r);
+        }
+        if let Some(c) = &self.card_id {
+            v["card_id"] = json!(c);
+        }
+        if let Some(b) = self.verified {
+            v["verified"] = json!(b);
+        }
+        v
+    }
+
+    fn refused(target: &str, name: &str, reason: impl Into<String>) -> Reply {
+        Reply {
+            status: Status::Refused,
+            secret_name: name.into(),
+            target: target.into(),
+            reason: Some(reason.into()),
+            card_id: None,
+            verified: None,
+        }
     }
 }
 
@@ -99,6 +204,47 @@ pub struct Deliverer {
     deps: Deps,
 }
 
+/// What the timeline entry says about one attempt, besides the reply.
+struct Trail {
+    approval: String,
+    device: Option<String>,
+}
+
+/// A card lives ten minutes.
+const CARD_TTL_SECS: u64 = 600;
+/// The receiver reads lines of 64 KiB; base64 of the value must fit with the framing.
+const MAX_VALUE_BYTES: usize = 40_000;
+
+fn card_state(r: &Result<Outcome, ApprovalError>) -> CardState {
+    match r {
+        Ok(Outcome::Approved(_)) => CardState::Approved,
+        Ok(Outcome::Denied { .. }) => CardState::Denied,
+        Ok(Outcome::Expired { .. }) | Err(ApprovalError::Grant(GrantError::Expired)) => {
+            CardState::Expired
+        }
+        Ok(Outcome::Pending { .. }) => CardState::Waiting,
+        Err(ApprovalError::Grant(GrantError::Replay)) => CardState::Replayed,
+        Err(ApprovalError::Grant(
+            GrantError::WrongPayload | GrantError::WrongAction { .. } | GrantError::WrongId,
+        )) => CardState::WrongRequest,
+        Err(_) => CardState::Unavailable,
+    }
+}
+
+fn broker_reason(code: &str) -> &'static str {
+    match code {
+        "not_allowed" | "unauthorized" => "Lucina has no access to that secret",
+        c if c.starts_with("grant_") => "Lucina has no access to that secret",
+        "broker_unavailable" | "upstream_unavailable" | "upstream_error" => {
+            "the secret store is unreachable"
+        }
+        "not_found" | "unknown_project" | "unknown_environment" => {
+            "that secret does not exist in the secret store"
+        }
+        _ => "the secret store refused",
+    }
+}
+
 impl Deliverer {
     pub fn new(deps: Deps) -> Self {
         Self { deps }
@@ -106,18 +252,274 @@ impl Deliverer {
 
     /// The target ids and labels, for `secret_targets`. No refs and no values.
     pub fn targets(&self) -> Value {
-        let _ = &self.deps;
-        Value::Null
+        let list: Vec<Value> = self
+            .deps
+            .cfg
+            .targets
+            .iter()
+            .map(|t| json!({"id": t.id, "label": t.label}))
+            .collect();
+        json!({"targets": list})
     }
 
+    /// One attempt, whatever its end, leaves one entry in the owner's timeline.
     pub async fn deliver(&self, req: &Request) -> Reply {
-        Reply {
-            status: Status::Refused,
-            secret_name: String::new(),
-            target: req.target.clone(),
-            reason: Some("not built".into()),
-            card_id: None,
-            verified: None,
+        let mut trail = Trail {
+            approval: "none".into(),
+            device: None,
+        };
+        let reply = self.run(req, &mut trail).await;
+        self.record(req, &reply, &trail);
+        reply
+    }
+
+    fn record(&self, req: &Request, reply: &Reply, trail: &Trail) {
+        let label = self.deps.cfg.target(&req.target).map(|t| t.label.as_str());
+        let name = if reply.secret_name.is_empty() {
+            "(not on the list)"
+        } else {
+            reply.secret_name.as_str()
+        };
+        let result = match reply.status {
+            Status::Done => "done".to_owned(),
+            Status::PendingCard => "waiting for the card".to_owned(),
+            Status::Refused => format!("refused: {}", reply.reason.as_deref().unwrap_or("")),
+        };
+        let mut text = format!(
+            "Secret delivery: {name} to {} ({}). Caller: {} {}. Approval: {}. Presence: {}. Result: {result}. At {}.",
+            label.unwrap_or("unknown target"),
+            req.target,
+            req.caller.kind,
+            req.caller.name,
+            trail.approval,
+            trail.device.as_deref().unwrap_or("none"),
+            chrono::Utc::now().to_rfc3339(),
+        );
+        lucina_secrets::redactor().redact_string(&mut text);
+        tracing::info!(secret = name, target = %req.target, caller_kind = %req.caller.kind, caller = %req.caller.name, result = reply.status.as_str(), "secret delivery");
+        let _ =
+            crate::owner_secrets::lucina_item(&self.deps.timeline, &text, "secret_deliver", None);
+    }
+
+    async fn run(&self, req: &Request, trail: &mut Trail) -> Reply {
+        let cfg = &self.deps.cfg;
+        let Some(target) = cfg.target(&req.target) else {
+            return Reply::refused(&req.target, "", "that target is not on the owner's list");
+        };
+        let secret = match decide::resolve_ref(
+            &target.allowed,
+            req.name.trim(),
+            req.project.as_deref(),
+            req.environment.as_deref(),
+            req.path.as_deref(),
+        ) {
+            Ok(r) => r,
+            Err(ResolveError::NotAllowed) => {
+                return Reply::refused(
+                    &target.id,
+                    "",
+                    "that is not one of the secrets this target may receive",
+                )
+            }
+            Err(ResolveError::Ambiguous) => {
+                return Reply::refused(
+                    &target.id,
+                    &req.name,
+                    "that name is in more than one project: name the project",
+                )
+            }
+        };
+        let refuse = |why: &str| Reply::refused(&target.id, &secret.key, why);
+
+        // Approval: a card, unless this is the authenticated MCP with `secrets` and the config says so.
+        let needs_card = decide::card_needed(
+            &req.caller.kind,
+            &req.caller.capabilities,
+            cfg.mcp_secrets_needs_card,
+        );
+        let mut card = CardState::None;
+        let mut card_id = None;
+        if needs_card {
+            let Some(approvals) = &self.deps.approvals else {
+                return refuse(
+                    "owner approvals are not configured here, so a card cannot be asked",
+                );
+            };
+            let ask = self.card(req, target, &secret);
+            let begun = approvals.begin(&ask).await;
+            let result = match &begun {
+                Ok(b) => {
+                    card_id = Some(b.id.clone());
+                    trail.approval = format!("card {}", b.id);
+                    approvals.finish(&ask, b, self.deps.card_wait).await
+                }
+                Err(e) => Err(e.clone()),
+            };
+            card = card_state(&result);
+        } else {
+            trail.approval = "mcp, no card".into();
         }
+        match decide::approval_decision(needs_card, card) {
+            Approval::Go => {}
+            Approval::Wait => {
+                return Reply {
+                    status: Status::PendingCard,
+                    secret_name: secret.key.clone(),
+                    target: target.id.clone(),
+                    reason: Some(
+                        "waiting for Giuseppe to answer the card; ask again after he has".into(),
+                    ),
+                    card_id,
+                    verified: None,
+                }
+            }
+            Approval::Stop(why) => return refuse(why),
+        }
+
+        // Presence: one of his daily devices is online and proves itself right now.
+        let peers = match self.deps.tailnet.peers().await {
+            Ok(p) => p,
+            Err(_) => {
+                return refuse("I can't tell whether you are around: Tailscale did not answer")
+            }
+        };
+        let mut seen = Vec::new();
+        for d in &cfg.devices {
+            let peer = peers.iter().find(|p| p.id == d.node_id);
+            let online = peer.is_some_and(|p| p.online);
+            let ip = peer.and_then(|p| p.ip.as_deref());
+            let proven = match (online, ip) {
+                (true, Some(ip)) => match d.proof {
+                    config::Proof::Receiver => self.deps.receiver.hello(ip).await.is_ok(),
+                    config::Proof::Ping => self.deps.tailnet.ping(ip).await,
+                },
+                _ => false,
+            };
+            seen.push(DeviceObs {
+                name: d.name.clone(),
+                online,
+                proven,
+            });
+            if online && proven {
+                break;
+            }
+        }
+        match decide::presence_decision(&seen) {
+            Ok(device) => trail.device = Some(device),
+            Err(why) => return refuse(why),
+        }
+
+        // The target's own precondition: the Mac is on the tailnet and unlocked.
+        let mac = cfg
+            .device(&target.device)
+            .and_then(|d| peers.iter().find(|p| p.id == d.node_id));
+        let Some(mac_ip) = mac.filter(|p| p.online).and_then(|p| p.ip.clone()) else {
+            return refuse("your Mac is not on the tailnet right now");
+        };
+        match self.deps.receiver.hello(&mac_ip).await {
+            Ok(h) => {
+                if let Err(why) = decide::console_decision(h.console) {
+                    return refuse(why);
+                }
+            }
+            Err(e) => return refuse(&e.reason()),
+        }
+
+        // Fetch: the broker, straight into a SecretValue.
+        let value = match self.fetch(&secret).await {
+            Ok(v) => v,
+            Err(why) => return refuse(&why),
+        };
+        if value.is_empty() || value.len() > MAX_VALUE_BYTES {
+            return refuse("the secret store returned a value the Mac receiver cannot take");
+        }
+
+        // Deliver and check. The value is dropped (zeroized) when this function ends.
+        match self
+            .deps
+            .receiver
+            .deliver(&mac_ip, &target.id, &value)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return refuse("the Mac could not verify what it wrote"),
+            Err(e) => return refuse(&e.reason()),
+        }
+        drop(value);
+        match self.deps.receiver.check(&mac_ip, &target.id).await {
+            Ok(true) => Reply {
+                status: Status::Done,
+                secret_name: secret.key.clone(),
+                target: target.id.clone(),
+                reason: None,
+                card_id,
+                verified: Some(true),
+            },
+            _ => refuse("the secret was sent but could not be checked on the Mac"),
+        }
+    }
+
+    /// The owner's card: names the secret, the target and the caller; one use; ten minutes.
+    fn card(
+        &self,
+        req: &Request,
+        target: &config::Target,
+        secret: &lucina_secrets::SecretRef,
+    ) -> NewApproval {
+        let caller = format!("{} {}", req.caller.kind, req.caller.name);
+        let hash = lucina_approvals::payload_hash(&json!({
+            "action": "secret.deliver",
+            "ref": secret.to_string(),
+            "target": target.id,
+            "caller": {"kind": req.caller.kind, "name": req.caller.name, "id": req.caller.id},
+        }));
+        NewApproval {
+            requester: RequesterInfo { kind: "lucina".into(), name: "Lucina".into(), detail: clip(&format!("{caller} via Lucina"), 200) },
+            action: "secret.deliver".into(),
+            summary: clip(&format!("{caller} asks Lucina to put {} into {}", secret.key, target.label), 200),
+            details: format!(
+                "caller: {} {} (id {})\nsecret: {}\ntarget: {} ({})\nLucina places it there herself; nobody sees the value.",
+                req.caller.kind, req.caller.name, req.caller.id, secret.key, target.label, target.id
+            ),
+            risk: "high".into(),
+            sensitive: true,
+            payload_hash: hash,
+            ttl_secs: CARD_TTL_SECS,
+        }
+    }
+
+    /// Broker op `exec` with the dedicated token: the value is in the reply at `env.V`.
+    async fn fetch(&self, secret: &lucina_secrets::SecretRef) -> Result<SecretValue, String> {
+        let not_set_up =
+            || "secret delivery is not set up on this server (no broker token)".to_owned();
+        let file = self.deps.token_file.as_ref().ok_or_else(not_set_up)?;
+        let mut raw = std::fs::read_to_string(file).map_err(|_| not_set_up())?;
+        let token = SecretValue::new(raw.trim().to_owned());
+        raw.zeroize();
+        if token.is_empty() {
+            return Err(not_set_up());
+        }
+        lucina_secrets::redactor().register("LUCINA_SECRET_DELIVER_TOKEN", token.expose_secret());
+        let req =
+            json!({"token": token.expose_secret(), "op": "exec", "env": {"V": secret.to_string()}});
+        let mut result =
+            match crate::owner_secrets::broker_call(&self.deps.broker_socket, req).await {
+                Ok(r) => r,
+                Err((code, _message)) => return Err(broker_reason(&code).to_owned()),
+            };
+        let taken = match result["env"]["V"].take() {
+            Value::String(s) => s,
+            _ => match result["V"].take() {
+                Value::String(s) => s,
+                _ => String::new(),
+            },
+        };
+        crate::owner_secrets::wipe_value(&mut result);
+        if taken.is_empty() {
+            return Err("the secret store returned nothing for that secret".into());
+        }
+        let value = SecretValue::new(taken);
+        lucina_secrets::redactor().register(&secret.key, value.expose_secret());
+        Ok(value)
     }
 }

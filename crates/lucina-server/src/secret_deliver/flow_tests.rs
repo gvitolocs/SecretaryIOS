@@ -20,6 +20,8 @@ use super::tailnet::{Peer, Tailnet};
 use super::*;
 
 const CANARY: &str = "canary-psk-Zq7v3Lk9wRt2-not-real";
+/// Never given to the flow, so no redactor masks it: for planting.
+const PLANT: &str = "plant-canary-Xk2m9Qw4Rt7-not-real";
 const TOKEN: &str = "canary-broker-token-Hh5n8Pq1-not-real";
 const MAC_IP: &str = "100.64.0.7";
 const IPHONE_IP: &str = "100.64.0.8";
@@ -853,4 +855,263 @@ fn a_request_body_parses_and_a_bad_one_does_not() {
         ok.to_json(),
         json!({"status": "done", "secret_name": "A", "target": "t", "verified": true})
     );
+}
+
+// --- the canary self-test ---------------------------------------------------------------------------------------
+//
+// The whole flow with a canary value behind the fake broker, the real ssh client over a fake `ssh` script, a fake
+// tailnet and the approvals mock. After each scenario the canary (raw and base64) must be in none of the sinks: the
+// replies, the timeline, the captured log lines, the ssh argv and the ssh child's environment. (The one place it
+// MUST be is the ssh child's stdin, as base64 inside the deliver line, and the fake receiver's record.)
+
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
+}
+
+struct Harness {
+    rig: Rig,
+    ssh_dir: tempfile::TempDir,
+    logs: LogBuf,
+    replies: Vec<Reply>,
+    _guard: tracing::subscriber::DefaultGuard,
+}
+
+async fn harness() -> Harness {
+    let logs = LogBuf::default();
+    let guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish(),
+    );
+    let ssh_dir = scratch();
+    let ssh = fake_ssh::install(ssh_dir.path());
+    let cfg = Ssh {
+        binary: ssh,
+        user: "giuseppe".into(),
+        deliver_key: "/k".into(),
+        known_hosts: "/h".into(),
+        connect_timeout_secs: 8,
+    };
+    let rig = Rig::with(|_| {}, Some(Arc::new(SshReceiver { cfg }))).await;
+    Harness {
+        rig,
+        ssh_dir,
+        logs,
+        replies: Vec::new(),
+        _guard: guard,
+    }
+}
+
+fn b64(s: &str) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(s)
+}
+
+/// Where the canary shows, by sink name. Empty: clean.
+fn leaks(canary: &str, sinks: &[(&'static str, String)]) -> Vec<&'static str> {
+    let enc = b64(canary);
+    sinks
+        .iter()
+        .filter(|(_, text)| text.contains(canary) || text.contains(&enc))
+        .map(|(name, _)| *name)
+        .collect()
+}
+
+impl Harness {
+    async fn ask(&mut self, req: &Request) -> Reply {
+        let r = self.rig.deliverer.deliver(req).await;
+        self.replies.push(r.clone());
+        r
+    }
+
+    fn sinks(&self) -> Vec<(&'static str, String)> {
+        let read =
+            |f: &str| std::fs::read_to_string(self.ssh_dir.path().join(f)).unwrap_or_default();
+        vec![
+            (
+                "replies",
+                self.replies
+                    .iter()
+                    .map(|r| r.to_json().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            (
+                "errors",
+                self.replies
+                    .iter()
+                    .filter_map(|r| r.reason.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            ("timeline", self.rig.timeline_text()),
+            (
+                "logs",
+                String::from_utf8_lossy(&self.logs.0.lock().unwrap()).into_owned(),
+            ),
+            ("ssh argv", read("argv")),
+            ("ssh env", read("env")),
+            (
+                "approval cards",
+                serde_json::to_string(&self.rig.fx.mock.created()).unwrap(),
+            ),
+        ]
+    }
+
+    fn assert_clean(&self) {
+        let found = leaks(CANARY, &self.sinks());
+        assert!(found.is_empty(), "the canary reached: {found:?}");
+    }
+}
+
+#[tokio::test]
+async fn canary_success_leaves_the_value_only_on_the_ssh_stdin() {
+    let mut h = harness().await;
+    let r = h.ask(&request(mcp_secrets())).await;
+    assert_eq!(r.status, Status::Done, "{r:?}");
+    h.assert_clean();
+    let stdin = std::fs::read_to_string(h.ssh_dir.path().join("stdin")).unwrap();
+    assert!(
+        stdin.contains(&b64(CANARY)),
+        "the deliver line carried the value as base64"
+    );
+    assert!(!stdin.contains(CANARY));
+    assert!(
+        !h.sinks()
+            .iter()
+            .any(|(n, t)| t.is_empty() && *n != "errors"),
+        "every sink was actually read: {:?}",
+        h.sinks()
+            .iter()
+            .map(|(n, t)| (*n, t.len()))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn canary_refusals_card_expiry_and_broker_failure_leave_nothing() {
+    let mut h = harness().await;
+    // presence refusal
+    for id in [MAC_ID, IPHONE_ID, JUNO_ID] {
+        h.rig.tailnet.set_online(id, false);
+    }
+    assert_eq!(h.ask(&request(mcp_secrets())).await.status, Status::Refused);
+    for id in [MAC_ID, IPHONE_ID, JUNO_ID] {
+        h.rig.tailnet.set_online(id, true);
+    }
+    // card expiry
+    let id = h.ask(&request(chat())).await.card_id.unwrap();
+    h.rig.fx.mock.expire(&id);
+    assert_eq!(h.ask(&request(chat())).await.status, Status::Refused);
+    // broker failure whose message holds the canary
+    *h.rig.broker.mode.lock().unwrap() = BrokerMode::Error {
+        code: "not_allowed",
+        message: format!("no access to {CANARY}"),
+    };
+    assert_eq!(h.ask(&request(mcp_secrets())).await.status, Status::Refused);
+    *h.rig.broker.mode.lock().unwrap() = BrokerMode::Error {
+        code: "upstream_unavailable",
+        message: format!("{CANARY} {}", b64(CANARY)),
+    };
+    assert_eq!(h.ask(&request(mcp_secrets())).await.status, Status::Refused);
+    // the receiver refuses the write
+    *h.rig.broker.mode.lock().unwrap() = BrokerMode::Value(CANARY.into());
+    std::fs::write(h.ssh_dir.path().join("deliver_reason"), "verify_failed").unwrap();
+    assert_eq!(
+        h.ask(&request(mcp_secrets())).await.reason.as_deref(),
+        Some("the Mac could not verify what it wrote")
+    );
+    // the Mac is locked
+    std::fs::remove_file(h.ssh_dir.path().join("deliver_reason")).unwrap();
+    std::fs::write(h.ssh_dir.path().join("console"), "locked").unwrap();
+    assert_eq!(
+        h.ask(&request(mcp_secrets())).await.reason.as_deref(),
+        Some("your Mac is locked")
+    );
+    h.assert_clean();
+    assert_eq!(h.rig.entries(), 7, "one timeline entry per attempt");
+}
+
+#[tokio::test]
+async fn the_self_test_fails_when_the_canary_is_planted_in_any_sink() {
+    use tracing::info;
+    let mut h = harness().await;
+    assert_eq!(h.ask(&request(mcp_secrets())).await.status, Status::Done);
+    assert!(leaks(PLANT, &h.sinks()).is_empty());
+
+    // Plant it, for real, in each sink in turn; the scan must name that sink.
+    let plant: Vec<(&str, Box<dyn Fn(&mut Harness)>)> = vec![
+        (
+            "replies",
+            Box::new(|h| h.replies.push(Reply::refused("canary-vpn", PLANT, "x"))),
+        ),
+        (
+            "errors",
+            Box::new(|h| {
+                h.replies.push(Reply::refused(
+                    "canary-vpn",
+                    "N",
+                    format!("failed for {PLANT}"),
+                ))
+            }),
+        ),
+        (
+            "timeline",
+            Box::new(|h| {
+                let _ = crate::owner_secrets::lucina_item(
+                    &h.rig.timeline,
+                    &format!("planted {PLANT}"),
+                    "secret_deliver",
+                    None,
+                );
+            }),
+        ),
+        ("logs", Box::new(|_| info!("planted {}", PLANT))),
+        (
+            "ssh argv",
+            Box::new(|h| std::fs::write(h.ssh_dir.path().join("argv"), PLANT).unwrap()),
+        ),
+        (
+            "ssh env",
+            Box::new(|h| {
+                std::fs::write(h.ssh_dir.path().join("env"), format!("V={}", b64(PLANT))).unwrap()
+            }),
+        ),
+    ];
+    for (sink, plant) in plant {
+        let mut h2 = harness().await;
+        assert_eq!(h2.ask(&request(mcp_secrets())).await.status, Status::Done);
+        plant(&mut h2);
+        let found = leaks(PLANT, &h2.sinks());
+        assert!(
+            found.contains(&sink),
+            "planting in {sink} was not seen: {found:?}"
+        );
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert!(leaks(PLANT, &h2.sinks()).is_empty())
+        }));
+        assert!(
+            failed.is_err(),
+            "assert_clean must fail with the canary in {sink}"
+        );
+    }
+    let _ = &mut h;
 }
