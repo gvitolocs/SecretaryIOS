@@ -143,7 +143,8 @@ impl Engine {
             .unwrap_or_else(|| Quiet::fallback(self.cfg(), now))
     }
 
-    /// The owner's language: his last messages, else the app's, else the config's.
+    /// The owner's reply language: his last messages, else the app's, else the
+    /// config's — chosen by the one `lucina-intent` chooser (never Italian).
     pub fn language(&self, now: DateTime<Utc>, quiet: &Quiet) -> String {
         let fallback = quiet
             .language
@@ -160,7 +161,9 @@ impl Engine {
             .filter(|e| e.role == "user")
             .map(|e| e.text.as_str())
             .collect();
-        lang::follow_owner(owner, &fallback)
+        lang::ReplyLang::pick("", &owner, lang::ReplyLang::from_code(&fallback))
+            .code()
+            .to_owned()
     }
 
     async fn ledger(&self, kind: Kind, now: DateTime<Utc>) -> Result<Ledger> {
@@ -498,7 +501,10 @@ impl Engine {
             let title = prep_title.as_str();
             if dry {
                 result["prepNote"] = json!({"wouldCreate": slug, "content": prep});
-                actions.push(lang::open_note_action(language, &slug));
+                actions.push(lang::open_note_action(
+                    lang::ReplyLang::from_code(language),
+                    &slug,
+                ));
             } else {
                 match self
                     .d
@@ -513,7 +519,10 @@ impl Engine {
                 {
                     Ok(s) => {
                         result["prepNote"] = json!({"created": s});
-                        actions.push(lang::open_note_action(language, &s));
+                        actions.push(lang::open_note_action(
+                            lang::ReplyLang::from_code(language),
+                            &s,
+                        ));
                     }
                     Err(err) => result["prepNote"] = json!({"error": err.to_string()}),
                 }
@@ -525,14 +534,19 @@ impl Engine {
                 .or_else(|| p.pointer("/note/slug"))
                 .and_then(Value::as_str);
             if let Some(slug) = note {
-                actions.push(lang::open_note_action(language, slug));
+                actions.push(lang::open_note_action(
+                    lang::ReplyLang::from_code(language),
+                    slug,
+                ));
             }
         }
         if e.kind == Kind::DueNoPlan {
-            actions.push(lang::open_calendar_action(language));
+            actions.push(lang::open_calendar_action(lang::ReplyLang::from_code(
+                language,
+            )));
         }
         actions.truncate(2);
-        actions.extend(lang::feedback_actions(language));
+        actions.extend(lang::feedback_actions(lang::ReplyLang::from_code(language)));
 
         let why = format!("{} · {}", e.signal, reason);
         let out = Outgoing {
@@ -711,7 +725,7 @@ impl Engine {
             draft.watch.len(),
             new_items
         );
-        let actions = lang::feedback_actions(language);
+        let actions = lang::feedback_actions(lang::ReplyLang::from_code(language));
         let out = Outgoing {
             outreach_id: id.clone(),
             kind: Kind::Pulse,

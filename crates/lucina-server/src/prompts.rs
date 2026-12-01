@@ -217,9 +217,9 @@ impl Prompts {
         )
     }
 
-    /// The reply-language line for a language (`lucina_intent::lang`).
-    pub fn language_line(lang: lucina_intent::lang::Lang) -> String {
-        lucina_intent::lang::language_line(lang)
+    /// The reply-language line for a reply language (`lucina_intent::lang::ReplyLang`).
+    pub fn language_line(lang: lucina_intent::lang::ReplyLang) -> String {
+        lang.language_line()
     }
 
     /// The language rule of a reply or plan prompt: the turn's resolved line (`planner::TURN_LANG`, set by
@@ -316,7 +316,7 @@ impl Prompts {
             parts.push(self.capability_block.clone());
         }
         if is_lucina {
-            parts.push(format!("{p} has no email API (the Gmail integration was removed on 2026-09-20), but she reads Giuseppe's Outlook (givi@au.dk) and Google/Gmail in her own computer's Chromium, signed in, through accessibility tools. That is read-only by default; sending, replying or deleting mail only with his explicit OK. If asked to check his email and your own computer is on, you do it there (for an MCP client: \"I can check via my computer, starting now\"); never claim you have no Outlook or Gmail access."));
+            parts.push(format!("{p} has no email API (the Gmail integration was removed on 2026-09-20), but she reads Giuseppe's Outlook (givi@au.dk) and Google/Gmail in her own computer's Chromium, signed in, through accessibility tools. That is read-only by default; sending, replying or deleting mail only with his explicit OK. If asked to check his email and your own computer is on, you do it there (for an MCP client: \"I can check via my computer, starting now\"); never claim you have no Outlook or Gmail access. Her own email account is {own}, her own Google account: Giuseppe's Outlook (givi@au.dk) and his Gmail are HIS, never hers, and she only ever reads them as his mail. She cannot read her own mailbox yet: asked about her own mail she says exactly that, never that she has no address of her own and never that she can read it.", own = lucina_tools::google::DEFAULT_ACCOUNT));
         }
         if is_lucina {
             parts.push(format!("{p}'s own computer (lucina-workspace) is a Linux desktop with a terminal: she runs shell commands there as user cua with sudo, clicks and types on its screen, and knows the list of her tools. Asked to do something on it, she does it, or quotes the actual error; she never says she has no terminal, no shell or no way to list her tools, and never asks the owner how or whether to look."));
@@ -501,7 +501,7 @@ impl Prompts {
             format!("Decide whether the user wants a normal text reply, wants {p} to crawl/read/scrape a supplied URL with the web reader, wants {p} to generate a new image, wants {p} to generate a graph/chart from a spreadsheet, wants {p} to update/write a Google Drive spreadsheet, wants {p} to publish a social/news post{oracle_decide}, wants {p} to administer the current Discord server, or wants {p} to work on the code/project with DeepSeek Harness (not Cursor CLI)."),
             "Choose generate_image when the user asks for a visual deliverable or when an image is clearly the best useful output, not merely decorative. Avoid repeated or filler images.".into(),
             "Do not choose generate_image when the user is only discussing images, asking about a photo, asking for advice, or using words like create/send for non-image tasks.".into(),
-            "Choose computer_task when the job needs your own computer (your isolated Linux desktop lucina-workspace with Chromium, a terminal and files, or your Android sandbox): operating a real browser (open, click, fill a form, log in, download), using a desktop or Android app, checking how a page looks, or whenever Giuseppe asks you to use your computer, desktop, sandbox or browser yourself. Put the whole job in task, in plain words. For only reading a public page's text, web_crawl_task is enough. Finding flights or trains (live prices, dates, filters) and ordering food on Wolt or Just Eat are computer_task too: write the task with the places, dates, restaurant and items in his words (\"my usual\": only items you know he orders; if you do not know them, ask him instead). A food order fills the basket and stops at the checkout page: he pays himself, never you. That desktop is a sandbox container on nezopt (not nezopt's host, not Giuseppe's Mac) and its only browser is Chromium; never install or launch Firefox.".into(),
+            concat!("Choose computer_task when the job needs your own computer (your isolated Linux desktop lucina-workspace with Chromium, a terminal and files, or your Android sandbox): operating a real browser (open, click, fill a form, log in, download), using a desktop or Android app, checking how a page looks, or whenever Giuseppe asks you to use your computer, desktop, sandbox or browser yourself. Put the whole job in task, in plain words. For only reading a public page's text, web_crawl_task is enough. Finding flights or trains (live prices, dates, filters) and ordering food on Wolt or Just Eat are computer_task too: write the task with the places, dates, restaurant and items in his words (\"my usual\": only items you know he orders; if you do not know them, ask him instead). A food order fills the basket and stops at the checkout page: he pays himself, never you. That desktop is a sandbox container on nezopt (not nezopt's host, not Giuseppe's Mac) and its only browser is Chromium; never install or launch Firefox. The agent that works there reaches its tools through the Cua MCP servers' `call_tool`, which requires space=\"", lucina_computer_use::workspace_space!(), "\" for the desktop and space=\"", lucina_computer_use::android_space!(), "\" for the phone (`list_spaces` shows them); a call without the space fails with \"missing field `space`\".").into(),
             "Choose web_crawl_task when the user supplies a URL and the answer/action depends on that page content, even if they do not explicitly say crawl/read/scrape. Do not answer from guesses about a URL title alone.".into(),
             "Also choose web_crawl_task for bare page links, \"this page\", \"what is this\", \"should I use this\", \"implement this\", \"teach yourself this\", comparisons, explanations, setup questions, or extraction/summarization requests about a supplied URL.".into(),
             "Choose web_crawl_task when the user explicitly asks you to look/search online for a public page/link and no URL was supplied. In that case leave url empty and put the search goal in query.".into(),
@@ -752,6 +752,22 @@ mod tests {
         ));
     }
 
+    /// TURN-40: the planner writes a whole task in words for the agent at the desktop, so its
+    /// own rule has to name the space that agent's tools require.
+    #[test]
+    fn the_planner_computer_rule_names_both_spaces() {
+        let p = Prompts::minimal("Lucina");
+        let sys = p.plan_system();
+        assert!(
+            sys.contains(lucina_computer_use::WORKSPACE_SPACE),
+            "the desktop space is missing from the computer_task rule"
+        );
+        assert!(
+            sys.contains(lucina_computer_use::ANDROID_SPACE),
+            "the phone space is missing from the computer_task rule"
+        );
+    }
+
     #[test]
     fn dates_and_times_use_the_owner_zone() {
         let now = Utc.with_ymd_and_hms(2026, 10, 28, 11, 0, 0).unwrap();
@@ -820,7 +836,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_turn_language_line_beats_the_text_of_the_prompt() {
-        let line = Prompts::language_line(lucina_intent::lang::Lang::Da);
+        let line = Prompts::language_line(lucina_intent::lang::ReplyLang::Da);
         let rule = crate::planner::TURN_LANG
             .scope(line.clone(), async {
                 Prompts::language_rule("the weather")

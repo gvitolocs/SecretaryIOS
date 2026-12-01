@@ -1,5 +1,5 @@
-//! The timeline card of a delegation (Lucina message format v1): "Ho
-//! chiesto a Grok: … ✅ risposta pronta", the agent, the duration, her
+//! The timeline card of a delegation (Lucina message format v1): "I asked
+//! Grok: … ✅ answer ready", the agent, the duration, her
 //! judgement ("I did X because Y"), a link to the full note and the undo
 //! command when there is one.
 
@@ -20,19 +20,15 @@ pub fn duration(ms: u64) -> String {
     }
 }
 
-fn t<'a>(lang: &str, it: &'a str, en: &'a str, da: &'a str) -> &'a str {
-    match lang {
-        "it" => it,
+fn t<'a>(lang: &str, en: &'a str, da: &'a str) -> &'a str {
+    match crate::types::answer_lang(lang) {
         "da" => da,
         _ => en,
     }
 }
 
 fn risk_word(lang: &str, r: Risk) -> &'static str {
-    match (lang, r) {
-        ("it", Risk::Low) => "rischio basso",
-        ("it", Risk::Med) => "rischio medio",
-        ("it", Risk::High) => "rischio alto",
+    match (crate::types::answer_lang(lang), r) {
         ("da", Risk::Low) => "lav risiko",
         ("da", Risk::Med) => "middel risiko",
         ("da", Risk::High) => "høj risiko",
@@ -44,18 +40,16 @@ fn risk_word(lang: &str, r: Risk) -> &'static str {
 
 /// The card's title line.
 pub fn title(job: &JobRecord) -> String {
-    let l = job.lang.as_str();
+    let l = crate::types::answer_lang(&job.lang);
     let task = clip(&job.task, 90);
     let agent = job.agent.label();
     if job.status == JobStatus::Skipped {
         match l {
-            "it" => format!("Ho deciso di non chiedere a {agent}: «{task}»"),
             "da" => format!("Jeg valgte ikke at spørge {agent}: «{task}»"),
             _ => format!("I decided not to ask {agent}: “{task}”"),
         }
     } else {
         match l {
-            "it" => format!("Ho chiesto a {agent}: «{task}»"),
             "da" => format!("Jeg spurgte {agent}: «{task}»"),
             _ => format!("I asked {agent}: “{task}”"),
         }
@@ -67,40 +61,34 @@ pub fn status_line(job: &JobRecord) -> String {
     let l = job.lang.as_str();
     let d = duration(job.duration_ms);
     match job.status {
-        JobStatus::Running => t(
-            l,
-            "⏳ ci sta lavorando",
-            "⏳ working on it",
-            "⏳ arbejder på det",
-        )
-        .to_owned(),
+        JobStatus::Running => t(l, "⏳ working on it", "⏳ arbejder på det").to_owned(),
         JobStatus::Done => format!(
             "{} · {d} · {}",
-            t(l, "✅ risposta pronta", "✅ answer ready", "✅ svar klar"),
+            t(l, "✅ answer ready", "✅ svar klar"),
             job.backend
         ),
         JobStatus::Error => format!(
             "{} · {d}: {}",
-            t(l, "⚠️ non riuscito", "⚠️ failed", "⚠️ mislykkedes"),
+            t(l, "⚠️ failed", "⚠️ mislykkedes"),
             clip(job.error.as_deref().unwrap_or(""), 160)
         ),
-        JobStatus::Skipped => t(l, "⏭️ non l'ho fatto", "⏭️ not done", "⏭️ ikke gjort").to_owned(),
+        JobStatus::Skipped => t(l, "⏭️ not done", "⏭️ ikke gjort").to_owned(),
     }
 }
 
-/// "Perché: … (rischio basso, reversibile)", plus the plain warning for a
+/// "Why: … (low risk, reversible)", plus the plain warning for a
 /// high-risk irreversible act.
 pub fn why_line(job: &JobRecord) -> Option<String> {
     let j = job.judgement.as_ref()?;
     let l = job.lang.as_str();
     let rev = if j.reversible {
-        t(l, "reversibile", "reversible", "kan fortrydes")
+        t(l, "reversible", "kan fortrydes")
     } else {
-        t(l, "non reversibile", "not reversible", "kan ikke fortrydes")
+        t(l, "not reversible", "kan ikke fortrydes")
     };
     let mut s = format!(
         "{} {} ({}, {rev})",
-        t(l, "Perché:", "Why:", "Hvorfor:"),
+        t(l, "Why:", "Hvorfor:"),
         j.why.trim(),
         risk_word(l, j.risk)
     );
@@ -108,7 +96,6 @@ pub fn why_line(job: &JobRecord) -> Option<String> {
         s.push(' ');
         s.push_str(t(
             l,
-            "⚠️ Rischio alto e non reversibile: ho deciso di procedere comunque.",
             "⚠️ High risk and not reversible: I decided to go ahead anyway.",
             "⚠️ Høj risiko og kan ikke fortrydes: jeg valgte at fortsætte alligevel.",
         ));
@@ -124,8 +111,7 @@ pub fn fallback_sentence(f: &Fallback, answered: AgentId, lang: &str) -> String 
         format!(" ({})", f.from_backend)
     };
     let (from, by, reason) = (f.from.label(), answered.label(), f.reason.as_str());
-    match lang {
-        "it" => format!("{from} non era disponibile: {reason}{backend}, quindi ha risposto {by}"),
+    match crate::types::answer_lang(lang) {
         "da" => format!("{from} var {reason}{backend}, så {by} svarede"),
         _ => format!("{from} was {reason}{backend}, so {by} answered"),
     }
@@ -157,21 +143,16 @@ pub fn render(job: &JobRecord) -> (String, Option<RichMessage>) {
     let undo = job.undo.as_ref().map(|u| {
         format!(
             "{} `{u}` {} «{} {}»",
-            t(l, "Annulla:", "Undo:", "Fortryd:"),
-            t(l, "oppure scrivimi", "or tell me", "eller skriv"),
-            t(l, "annulla delega", "undo delegation", "fortryd delegering"),
+            t(l, "Undo:", "Fortryd:"),
+            t(l, "or tell me", "eller skriv"),
+            t(l, "undo delegation", "fortryd delegering"),
             job.short_id()
         )
     });
     let note = job.note_slug.as_ref().map(|s| {
         format!(
             "{} /notes/{s}",
-            t(
-                l,
-                "📝 Risposta completa nelle Note:",
-                "📝 Full answer in Notes:",
-                "📝 Hele svaret i Noter:"
-            )
+            t(l, "📝 Full answer in Notes:", "📝 Hele svaret i Noter:")
         )
     });
     let plain = [
@@ -199,26 +180,23 @@ pub fn render(job: &JobRecord) -> (String, Option<RichMessage>) {
     if let Some(w) = &why {
         let bold = job.judgement.as_ref().is_some_and(|j| j.bold());
         blocks.push(json!({
-            "type": "card", "emoji": "🧭", "title": t(l, "La mia valutazione", "My judgement", "Min vurdering"),
+            "type": "card", "emoji": "🧭", "title": t(l, "My judgement", "Min vurdering"),
             "body": w, "tone": if bold { "warning" } else { "info" },
         }));
     }
     if let Some(u) = &undo {
-        blocks.push(json!({"type": "card", "emoji": "↩️", "title": t(l, "Come annullare", "How to undo", "Sådan fortryder du"), "body": u, "tone": "info"}));
+        blocks.push(json!({"type": "card", "emoji": "↩️", "title": t(l, "How to undo", "Sådan fortryder du"), "body": u, "tone": "info"}));
     }
     let mut actions: Vec<Value> = Vec::new();
     if let Some(s) = &job.note_slug {
-        actions.push(json!({"id": "delegation-note", "label": t(l, "Apri la nota", "Open the note", "Åbn noten"), "emoji": "📝", "kind": "route", "payload": {"path": format!("/notes/{s}")}}));
+        actions.push(json!({"id": "delegation-note", "label": t(l, "Open the note", "Åbn noten"), "emoji": "📝", "kind": "route", "payload": {"path": format!("/notes/{s}")}}));
     }
     if job.undo.is_some() {
-        actions.push(json!({"id": "delegation-undo", "label": t(l, "Annulla", "Undo", "Fortryd"), "emoji": "↩️", "kind": "reply",
-            "payload": {"text": format!("{} {}", t(l, "annulla delega", "undo delegation", "fortryd delegering"), job.short_id()), "prefill": true}}));
+        actions.push(json!({"id": "delegation-undo", "label": t(l, "Undo", "Fortryd"), "emoji": "↩️", "kind": "reply",
+            "payload": {"text": format!("{} {}", t(l, "undo delegation", "fortryd delegering"), job.short_id()), "prefill": true}}));
     }
     let bubble = match job.status {
-        JobStatus::Done => format!(
-            "{head} {}",
-            t(l, "✅ risposta pronta", "✅ answer ready", "✅ svar klar")
-        ),
+        JobStatus::Done => format!("{head} {}", t(l, "✅ answer ready", "✅ svar klar")),
         _ => format!("{head} — {status}"),
     };
     let msg = json!({
@@ -234,8 +212,7 @@ pub fn render(job: &JobRecord) -> (String, Option<RichMessage>) {
 
 /// The one-time message when a cap pauses delegation.
 pub fn pause_text(lang: &str, why: &str) -> String {
-    match lang {
-        "it" => format!("⏸️ Ho messo in pausa le deleghe per oggi: {why}. Riprendo domani da sola; se ti serve prima, alza il limite in delegate.toml."),
+    match crate::types::answer_lang(lang) {
         "da" => format!("⏸️ Jeg har sat delegering på pause i dag: {why}. Jeg fortsætter i morgen."),
         _ => format!("⏸️ I paused delegation for today: {why}. I resume on my own tomorrow; raise the cap in delegate.toml if you need it sooner."),
     }
@@ -291,17 +268,17 @@ mod tests {
         let (plain, rich) = render(&job());
         assert!(
             plain.starts_with(
-                "Ho chiesto a Grok: «ultime notizie su Rust» — ✅ risposta pronta · 42 s · xai-api"
+                "I asked Grok: “ultime notizie su Rust” — ✅ answer ready · 42 s · xai-api"
             ),
             "{plain}"
         );
-        assert!(plain.contains("Perché: Chiedo a Grok"));
-        assert!(plain.contains("(rischio basso, reversibile)"));
+        assert!(plain.contains("Why: Chiedo a Grok"));
+        assert!(plain.contains("(low risk, reversible)"));
         assert!(plain.contains("/notes/grok-ultime-notizie"));
         let m = rich.unwrap();
         assert_eq!(
             m.bubbles,
-            vec!["Ho chiesto a Grok: «ultime notizie su Rust» ✅ risposta pronta"]
+            vec!["I asked Grok: “ultime notizie su Rust” ✅ answer ready"]
         );
         assert_eq!(m.blocks.len(), 2);
         assert_eq!(m.blocks[0]["tone"], "success");

@@ -8,6 +8,7 @@ use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::jsre::{group, Re};
+use crate::lang::ReplyLang;
 
 pub const MAX_CONTEXT_CHARS: usize = 6000;
 pub const MAX_CONTEXT_NOTES: usize = 2;
@@ -382,17 +383,16 @@ pub fn view(note: &Value) -> NoteView {
     }
 }
 
-pub fn reply_saved(lang: &str, n: &NoteView, more: bool) -> String {
+pub fn reply_saved(lang: ReplyLang, n: &NoteView, more: bool) -> String {
     match lang {
-        "en" => format!("Done: I saved the note \"{}\" (name: {}, {} characters). It's in the Secretary app under Notes, and I can recall it any time: ask me \"what's in the note {}\".{}", n.title, n.slug, n.chars, n.slug, if more { " Waiting for the next part." } else { "" }),
-        "da" => format!("Klaret: jeg har gemt noten \"{}\" (navn: {}, {} tegn). Den ligger i Secretary-appen under Noter, og jeg kan finde den frem når som helst: spørg \"hvad står der i noten {}\".{}", n.title, n.slug, n.chars, n.slug, if more { " Jeg venter på næste del." } else { "" }),
-        _ => format!("Fatto: ho salvato la nota \"{}\" (nome: {}, {} caratteri). La trovi nell'app Secretary in Note e la ritrovo quando vuoi: chiedimi \"cosa c'è nella nota {}\".{}", n.title, n.slug, n.chars, n.slug, if more { " Aspetto la parte successiva." } else { "" }),
+        ReplyLang::En => format!("Done: I saved the note \"{}\" (name: {}, {} characters). It's in the Secretary app under Notes, and I can recall it any time: ask me \"what's in the note {}\".{}", n.title, n.slug, n.chars, n.slug, if more { " Waiting for the next part." } else { "" }),
+        ReplyLang::Da => format!("Klaret: jeg har gemt noten \"{}\" (navn: {}, {} tegn). Den ligger i Secretary-appen under Noter, og jeg kan finde den frem når som helst: spørg \"hvad står der i noten {}\".{}", n.title, n.slug, n.chars, n.slug, if more { " Jeg venter på næste del." } else { "" }),
     }
 }
 
-pub fn reply_appended(lang: &str, n: &NoteView, more: bool) -> String {
+pub fn reply_appended(lang: ReplyLang, n: &NoteView, more: bool) -> String {
     match lang {
-        "en" => format!(
+        ReplyLang::En => format!(
             "Added to the note \"{}\" ({}): now {} characters.{}",
             n.title,
             n.slug,
@@ -403,7 +403,7 @@ pub fn reply_appended(lang: &str, n: &NoteView, more: bool) -> String {
                 " It's complete in the Secretary app under Notes."
             }
         ),
-        "da" => format!(
+        ReplyLang::Da => format!(
             "Tilføjet til noten \"{}\" ({}): nu {} tegn.{}",
             n.title,
             n.slug,
@@ -414,40 +414,25 @@ pub fn reply_appended(lang: &str, n: &NoteView, more: bool) -> String {
                 " Den er komplet i Secretary-appen under Noter."
             }
         ),
-        _ => format!(
-            "Aggiunto alla nota \"{}\" ({}): ora {} caratteri.{}",
-            n.title,
-            n.slug,
-            n.chars,
-            if more {
-                " Aspetto la parte successiva."
-            } else {
-                " È completa nell'app Secretary, in Note."
-            }
-        ),
     }
 }
 
-pub fn reply_existed(lang: &str, n: &NoteView) -> String {
+pub fn reply_existed(lang: ReplyLang, n: &NoteView) -> String {
     match lang {
-        "en" => format!(
+        ReplyLang::En => format!(
             "The note \"{}\" already existed, so I added the text at the end (now {} characters).",
             n.slug, n.chars
         ),
-        "da" => format!(
+        ReplyLang::Da => format!(
             "Noten \"{}\" fandtes allerede, så jeg tilføjede teksten til sidst (nu {} tegn).",
-            n.slug, n.chars
-        ),
-        _ => format!(
-            "La nota \"{}\" esisteva già, quindi ho aggiunto il testo in fondo (ora {} caratteri).",
             n.slug, n.chars
         ),
     }
 }
 
-pub fn reply_ask_content(lang: &str, name: &str) -> String {
+pub fn reply_ask_content(lang: ReplyLang, name: &str) -> String {
     match lang {
-        "en" => format!(
+        ReplyLang::En => format!(
             "What should I save{}? Send the text in the same message, after a colon.",
             if name.is_empty() {
                 String::new()
@@ -455,7 +440,7 @@ pub fn reply_ask_content(lang: &str, name: &str) -> String {
                 format!(" in the note \"{name}\"")
             }
         ),
-        "da" => format!(
+        ReplyLang::Da => format!(
             "Hvad skal jeg gemme{}? Send teksten i samme besked efter et kolon.",
             if name.is_empty() {
                 String::new()
@@ -463,36 +448,30 @@ pub fn reply_ask_content(lang: &str, name: &str) -> String {
                 format!(" i noten \"{name}\"")
             }
         ),
-        _ => format!(
-            "Cosa devo salvare{}? Mandami il testo nello stesso messaggio, dopo i due punti.",
-            if name.is_empty() {
-                String::new()
-            } else {
-                format!(" nella nota \"{name}\"")
-            }
-        ),
     }
 }
 
-pub fn reply_too_long(lang: &str) -> &'static str {
+pub fn reply_too_long(lang: ReplyLang) -> &'static str {
     match lang {
-        "en" => "That text is over 256 KB, the most a note holds: split it into several notes.",
-        "da" => "Teksten er over 256 KB, det meste en note kan rumme: del den op i flere noter.",
-        _ => "Il testo è più lungo di 256 KB, il massimo di una nota: dividilo in più note.",
+        ReplyLang::En => {
+            "That text is over 256 KB, the most a note holds: split it into several notes."
+        }
+        ReplyLang::Da => {
+            "Teksten er over 256 KB, det meste en note kan rumme: del den op i flere noter."
+        }
     }
 }
 
-pub fn reply_failed(lang: &str, code: &str) -> String {
+pub fn reply_failed(lang: ReplyLang, code: &str) -> String {
     match lang {
-        "en" => format!("I couldn't save the note right now ({code}). Try again in a moment."),
-        "da" => format!("Jeg kunne ikke gemme noten lige nu ({code}). Prøv igen om lidt."),
-        _ => format!(
-            "Non sono riuscita a salvare la nota in questo momento ({code}). Riprova tra poco."
-        ),
+        ReplyLang::En => {
+            format!("I couldn't save the note right now ({code}). Try again in a moment.")
+        }
+        ReplyLang::Da => format!("Jeg kunne ikke gemme noten lige nu ({code}). Prøv igen om lidt."),
     }
 }
 
-pub fn reply_not_found(lang: &str, name: &str, list: &str) -> String {
+pub fn reply_not_found(lang: ReplyLang, name: &str, list: &str) -> String {
     let tail = |label: &str| {
         if list.is_empty() {
             String::new()
@@ -501,41 +480,35 @@ pub fn reply_not_found(lang: &str, name: &str, list: &str) -> String {
         }
     };
     match lang {
-        "en" => format!("I can't find a note \"{name}\".{}", tail("Your notes")),
-        "da" => format!(
+        ReplyLang::En => format!("I can't find a note \"{name}\".{}", tail("Your notes")),
+        ReplyLang::Da => format!(
             "Jeg kan ikke finde en note \"{name}\".{}",
             tail("Dine noter")
         ),
-        _ => format!("Non trovo una nota \"{name}\".{}", tail("Le tue note")),
     }
 }
 
-pub fn reply_read_failed(lang: &str, code: &str) -> String {
+pub fn reply_read_failed(lang: ReplyLang, code: &str) -> String {
     match lang {
-        "en" => format!("I can't read the notes right now ({code})."),
-        "da" => format!("Jeg kan ikke læse noterne lige nu ({code})."),
-        _ => format!("Non riesco a leggere le note in questo momento ({code})."),
+        ReplyLang::En => format!("I can't read the notes right now ({code})."),
+        ReplyLang::Da => format!("Jeg kan ikke læse noterne lige nu ({code})."),
     }
 }
 
-pub fn reply_none(lang: &str) -> &'static str {
+pub fn reply_none(lang: ReplyLang) -> &'static str {
     match lang {
-        "en" => "You have no notes yet. Tell me \"save this as note <name>: …\".",
-        "da" => "Du har ingen noter endnu. Sig \"gem dette som note <navn>: …\".",
-        _ => "Non hai ancora note. Puoi dirmi \"salva questo come nota <nome>: …\".",
+        ReplyLang::En => "You have no notes yet. Tell me \"save this as note <name>: …\".",
+        ReplyLang::Da => "Du har ingen noter endnu. Sig \"gem dette som note <navn>: …\".",
     }
 }
 
-pub fn reply_list(lang: &str, count: usize, lines: &str) -> String {
+pub fn reply_list(lang: ReplyLang, count: usize, lines: &str) -> String {
     match lang {
-        "en" => {
+        ReplyLang::En => {
             format!("Your notes ({count}):\n{lines}\nThey're all in the Secretary app under Notes.")
         }
-        "da" => {
+        ReplyLang::Da => {
             format!("Dine noter ({count}):\n{lines}\nDe ligger alle i Secretary-appen under Noter.")
-        }
-        _ => {
-            format!("Le tue note ({count}):\n{lines}\nLe trovi tutte nell'app Secretary, in Note.")
         }
     }
 }
@@ -751,6 +724,50 @@ mod tests {
         assert_eq!(slugify("CRAFT-IT4SD — Meeting!"), "craft-it4sd-meeting");
         assert_eq!(slugify("Æble Grød"), "aeble-grod");
         assert_eq!(slugify("new"), "new-note");
+    }
+
+    #[test]
+    fn an_italian_note_request_is_answered_in_english() {
+        // The intent still says the message was Italian (it titles the note in his language);
+        // no reply of the notes surface is ever Italian (owner rule 2026-11-30).
+        let i =
+            parse_notes_intent("salva questo come nota spesa-casa: latte, pane", false).unwrap();
+        assert_eq!(i.lang(), "it");
+        let lang = ReplyLang::from_code(i.lang());
+        assert_eq!(lang, ReplyLang::En);
+        let n = NoteView {
+            title: "Nota spesa-casa".into(),
+            slug: "spesa-casa".into(),
+            chars: 12,
+        };
+        assert!(
+            reply_saved(lang, &n, false).starts_with("Done: I saved the note "),
+            "{}",
+            reply_saved(lang, &n, false)
+        );
+        assert!(reply_appended(lang, &n, true).starts_with("Added to the note "));
+        assert!(reply_existed(lang, &n).starts_with("The note "));
+        assert!(reply_ask_content(lang, "spesa-casa").starts_with("What should I save"));
+        assert_eq!(
+            reply_too_long(lang),
+            "That text is over 256 KB, the most a note holds: split it into several notes."
+        );
+        assert!(reply_failed(lang, "store_offline").starts_with("I couldn't save the note "));
+        assert!(reply_read_failed(lang, "store_offline").starts_with("I can't read the notes "));
+        assert!(
+            reply_not_found(lang, "spesa", "Nota spesa-casa").starts_with("I can't find a note ")
+        );
+        assert_eq!(
+            reply_none(lang),
+            "You have no notes yet. Tell me \"save this as note <name>: …\"."
+        );
+        assert!(reply_list(lang, 1, "- Nota spesa-casa").starts_with("Your notes (1)"));
+        // The "seconda parte" cue keeps the content Italian and the answer English.
+        let p = parse_notes_intent("Seconda parte del briefing: altro testo", true).unwrap();
+        assert_eq!(p.lang(), "it");
+        assert!(reply_appended(ReplyLang::from_code(p.lang()), &n, true).starts_with("Added to "));
+        // His Danish is still answered in Danish.
+        assert_eq!(ReplyLang::from_code("da"), ReplyLang::Da);
     }
 
     #[test]

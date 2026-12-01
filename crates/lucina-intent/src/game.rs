@@ -68,7 +68,6 @@ pub fn parse_game_intent(text: &str) -> Option<GameIntent> {
 
 pub fn off(lang: &str) -> &'static str {
     match lang {
-        "it" => "Il mio gioco Pokémon non è attivo in questo momento (il server del gioco non risponde).",
         "da" => "Mit Pokémon-spil kører ikke lige nu (spilserveren svarer ikke).",
         _ => "My Pokémon game is not running right now (the game server does not answer).",
     }
@@ -77,17 +76,17 @@ pub fn off(lang: &str) -> &'static str {
 /// Reply to a start (`running` true) or pause request; `changed` false when it already was that way.
 pub fn control_reply(lang: &str, running: bool, changed: bool) -> &'static str {
     match (lang, running, changed) {
-        ("it", true, true) => "Riprendo Pokémon Rosso: sto giocando di nuovo.",
-        ("it", true, false) => "Sto già giocando a Pokémon Rosso.",
-        ("it", false, true) => "Ho messo in pausa la mia partita a Pokémon Rosso. Dimmi \"riprendi Pokémon\" quando vuoi che continui.",
-        ("it", false, false) => "La partita a Pokémon Rosso è già in pausa.",
         ("da", true, true) => "Jeg spiller Pokémon Red igen.",
         ("da", true, false) => "Jeg spiller allerede Pokémon Red.",
-        ("da", false, true) => "Mit Pokémon Red-spil er sat på pause. Sig \"spil Pokémon\", når jeg skal fortsætte.",
+        ("da", false, true) => {
+            "Mit Pokémon Red-spil er sat på pause. Sig \"spil Pokémon\", når jeg skal fortsætte."
+        }
         ("da", false, false) => "Mit Pokémon Red-spil er allerede på pause.",
         (_, true, true) => "Back to Pokémon Red — I'm playing again.",
         (_, true, false) => "I'm already playing Pokémon Red.",
-        (_, false, true) => "Paused my Pokémon Red run. Say \"riprendi Pokémon\" or \"play Pokémon\" when you want me to continue.",
+        (_, false, true) => {
+            "Paused my Pokémon Red run. Say \"play Pokémon\" when you want me to continue."
+        }
         (_, false, false) => "My Pokémon Red run is already paused.",
     }
 }
@@ -130,7 +129,6 @@ pub fn status_reply(state: &Value, lang: &str) -> String {
         })
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| match lang {
-            "it" => "ancora nessun Pokémon".into(),
             "da" => "ingen Pokémon endnu".into(),
             _ => "no Pokémon yet".into(),
         });
@@ -149,21 +147,6 @@ pub fn status_reply(state: &Value, lang: &str) -> String {
     let badges = state["badges"].as_u64().unwrap_or(0);
     let objective = state["objective"].as_str().unwrap_or("");
     match lang {
-        "it" => format!(
-            "Pokémon Rosso ({}): sono a {place}{}. Squadra: {team}. Medaglie: {badges}.{}{}",
-            if running { "sto giocando" } else { "in pausa" },
-            if battle { ", in lotta" } else { "" },
-            if objective.is_empty() {
-                String::new()
-            } else {
-                format!(" Obiettivo: {objective}.")
-            },
-            if note.is_empty() {
-                String::new()
-            } else {
-                format!(" Ultima nota: {note}")
-            }
-        ),
         "da" => format!(
             "Pokémon Red ({}): jeg er i {place}{}. Hold: {team}. Medaljer: {badges}.{}{}",
             if running { "spiller" } else { "på pause" },
@@ -232,8 +215,13 @@ mod tests {
             "party": [{"name": "SHELLY", "species": "WARTORTLE", "level": 25, "hp": 60, "max_hp": 75}],
             "events": ["Lucina is playing", "Bubble is 4x on Geodude."]});
         assert_eq!(
+            status_reply(&s, "da"),
+            "Pokémon Red (spiller): jeg er i Mt Moon B2F. Hold: SHELLY (WARTORTLE) Lv25 60/75. Medaljer: 1. Mål: Reach Cerulean City. Seneste note: Bubble is 4x on Geodude."
+        );
+        // An Italian message is still answered in English.
+        assert_eq!(
             status_reply(&s, "it"),
-            "Pokémon Rosso (sto giocando): sono a Mt Moon B2F. Squadra: SHELLY (WARTORTLE) Lv25 60/75. Medaglie: 1. Obiettivo: Reach Cerulean City. Ultima nota: Bubble is 4x on Geodude."
+            "Pokémon Red (playing): I'm in Mt Moon B2F. Team: SHELLY (WARTORTLE) Lv25 60/75. Badges: 1. Objective: Reach Cerulean City. Last note: Bubble is 4x on Geodude."
         );
     }
 }

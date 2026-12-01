@@ -327,10 +327,9 @@ fn local(iso: &str, tz: Tz) -> Option<DateTime<Tz>> {
         .map(|d| d.with_timezone(&tz))
 }
 
-/// "oggi", "domani", "lunedì 2 novembre" (`en`: "today", "tomorrow", "on Monday 2 November").
+/// "today", "tomorrow", "on Monday 2 November" (`da`: "i dag", "i morgen", "mandag 2. november").
 pub fn day_words(ymd: &str, now: DateTime<Utc>, tz: Tz, lang: &str) -> String {
     let (today, tomorrow) = match lang {
-        "it" => ("oggi", "domani"),
         "da" => ("i dag", "i morgen"),
         _ => ("today", "tomorrow"),
     };
@@ -345,8 +344,8 @@ pub fn day_words(ymd: &str, now: DateTime<Utc>, tz: Tz, lang: &str) -> String {
     }
 }
 
-/// The one-sentence answer for the first event: what, when, where ("Hack Night: Rust meets AI è
-/// domani alle 17:00, presso Folkehuset Møllestien.").
+/// The one-sentence answer for the first event: what, when, where ("Hack Night: Rust meets AI is
+/// tomorrow at 17:00, at Folkehuset Møllestien.").
 pub fn answer_sentence(event: &Value, now: DateTime<Utc>, tz: Tz, lang: &str) -> String {
     let title = clean_title(text(event, "title"));
     let all_day = event["allDay"].as_bool().unwrap_or(false);
@@ -361,16 +360,12 @@ pub fn answer_sentence(event: &Value, now: DateTime<Utc>, tz: Tz, lang: &str) ->
     let day = day_words(&ymd, now, tz, lang);
     let location = text(event, "location");
     let when = match (lang, hm) {
-        ("it", Some(hm)) => format!("{day} alle {hm}"),
         ("da", Some(hm)) => format!("{day} kl. {hm}"),
         (_, Some(hm)) => format!("{day} at {hm}"),
-        ("it", None) => format!("{day}, tutto il giorno"),
         ("da", None) => format!("{day}, hele dagen"),
         (_, None) => format!("{day}, all day"),
     };
     match (lang, location.is_empty()) {
-        ("it", true) => format!("{title} è {when}."),
-        ("it", false) => format!("{title} è {when}, presso {location}."),
         ("da", true) => format!("{title} er {when}."),
         ("da", false) => format!("{title} er {when} på {location}."),
         (_, true) => format!("{title} is {when}."),
@@ -397,8 +392,6 @@ pub fn listing_sentence(
         .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
         .unwrap_or_default();
     match (q.lang, n) {
-        ("it", 1) => format!("{when} hai un impegno 📅"),
-        ("it", _) => format!("{when} hai {n} impegni 📅"),
         ("da", 1) => format!("{when} har du én aftale 📅"),
         ("da", _) => format!("{when} har du {n} aftaler 📅"),
         (_, 1) => format!("{when} you have one event 📅"),

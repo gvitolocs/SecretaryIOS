@@ -3223,7 +3223,11 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 name = "lucina-a2ui"
 version = "0.1.0"
 dependencies = [
+ "regex",
+ "serde_json",
  "sha2 0.10.9",
+ "unicode-ident",
+ "yaml-rust",
 ]
 
 [[package]]
@@ -3476,6 +3480,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "fancy-regex 0.19.2",
+ "lucina-computer-use",
  "lucina-grocery",
  "lucina-store",
  "serde",
@@ -3769,6 +3774,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "clap",
+ "lucina-intent",
  "lucina-llm",
  "lucina-memory",
  "lucina-store",

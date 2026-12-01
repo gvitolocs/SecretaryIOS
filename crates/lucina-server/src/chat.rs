@@ -2004,7 +2004,7 @@ fn web_crawl_as_computer_task(plan: &Value, message: &str) -> Value {
     };
     json!({
         "action": "computer_task",
-        "task": format!("{what}. Use your one Chromium window through accessibility tools (get_window_state, click, type_text, press_key; ctrl+t opens a new tab). Read only: do not log in, buy, post, send or change anything. Answer briefly with what the page actually says and its URL."),
+        "task": format!("{what}. Use your one Chromium window through accessibility tools (get_window_state, click, type_text, press_key; ctrl+t opens a new tab). {} Read only: do not log in, buy, post, send or change anything. Answer briefly with what the page actually says and its URL.", lucina_intent::computer_route::SPACE_NOTE),
         "ack": ack,
     })
 }
@@ -2980,7 +2980,7 @@ async fn delegation_settings(
         if mcp {
             return Some(delegation_refused(lang));
         }
-        (d.undo(&id, lang).await, "delegation_undo")
+        (d.undo(&id).await, "delegation_undo")
     } else {
         return None;
     };
@@ -3450,9 +3450,8 @@ fn remember_job(
 /// "Open in Drive" (in the reply's language: it/en/da) for Drive documents.
 fn drive_label(lang: &str) -> &'static str {
     match lang {
-        "en" => "Open in Drive",
         "da" => "Åbn i Drive",
-        _ => "Apri nel Drive",
+        _ => "Open in Drive",
     }
 }
 
@@ -4103,6 +4102,21 @@ mod tests {
         assert_eq!(p["ack"], "Cerco subito.");
     }
 
+    /// TURN-40: this task goes to the same agent, so it names the space its tools require.
+    #[test]
+    fn a_page_read_instruction_names_the_space() {
+        let p = web_crawl_as_computer_task(
+            &json!({"action": "web_crawl_task", "url": "https://example.com", "query": "x"}),
+            "Read https://example.com.",
+        );
+        let task = p["task"].as_str().unwrap();
+        assert!(task.contains("call_tool"), "{task}");
+        assert!(
+            task.contains(lucina_computer_use::WORKSPACE_SPACE),
+            "the space is missing: {task}"
+        );
+    }
+
     #[tokio::test]
     async fn a_failed_plan_is_said_in_the_turn_language() {
         let da = crate::planner::TURN_LANG
@@ -4179,7 +4193,7 @@ mod tests {
         );
         assert_eq!(one["payload"]["path"], "/drive/file/itm_df5");
         let folder = gallery_action("/drive/folder/Lezioni/Digital%20Forensics", 4, "it");
-        assert_eq!(folder["label"], "Apri nel Drive");
+        assert_eq!(folder["label"], "Open in Drive");
         assert_eq!(gallery_action("/drive", 9, "da")["label"], "Åbn i Drive");
         assert_eq!(gallery_action("/driveway", 2, "en")["id"], "gallery");
         let f = effects_to_finish(

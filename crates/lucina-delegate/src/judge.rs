@@ -11,8 +11,7 @@ use serde_json::Value;
 use crate::types::{AgentId, Decision, Judgement, Kind, Request, Risk};
 
 pub fn system_prompt(lang: &str) -> String {
-    let language = match lang {
-        "it" => "Italian",
+    let language = match crate::types::answer_lang(lang) {
         "da" => "Danish",
         _ => "English",
     };
@@ -44,8 +43,7 @@ pub fn user_prompt(req: &Request, agent: AgentId, sandbox_note: &str) -> String 
 /// The judgement when the judge model is unavailable: read-only work and
 /// sandboxed code go ahead (she says the review was unavailable).
 pub fn fallback(kind: Kind, lang: &str) -> Judgement {
-    let why = match lang {
-        "it" => "Autovalutazione non disponibile; procedo perché il lavoro è in sola lettura o isolato in una sandbox.",
+    let why = match crate::types::answer_lang(lang) {
         "da" => "Selvvurdering ikke tilgængelig; jeg fortsætter, fordi opgaven kun læser eller kører i en sandkasse.",
         _ => "Self-review unavailable; I go ahead because the work is read-only or isolated in a sandbox.",
     };

@@ -23,7 +23,15 @@ pub const SCOPE_DRIVE_READONLY: &str = "https://www.googleapis.com/auth/drive.re
 /// Full Drive (read and write): Lucina's own account, so she may manage her files.
 pub const SCOPE_DRIVE: &str = "https://www.googleapis.com/auth/drive";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
-pub const DEFAULT_ACCOUNT: &str = "mylucina20@gmail.com";
+/// Lucina's own address as a literal, so a prompt constant can `concat!` it. The one definition:
+/// [`DEFAULT_ACCOUNT`] is built from it and nothing else spells the address out.
+#[macro_export]
+macro_rules! default_account {
+    () => {
+        "mylucina20@gmail.com"
+    };
+}
+pub const DEFAULT_ACCOUNT: &str = crate::default_account!();
 pub const DEFAULT_REDIRECT_URI: &str = "http://127.0.0.1:8788/oauth2callback";
 /// The OAuth client Lucina's Gmail already uses (project `lucinaporygon`).
 pub const DEFAULT_CLIENT_FILE: &str =

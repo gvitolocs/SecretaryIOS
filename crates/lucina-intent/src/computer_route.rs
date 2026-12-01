@@ -14,9 +14,16 @@
 //!
 //! Speech-to-text slips are corrected by context first ("Explode outlook" is
 //! "Explore Outlook"); the task carries the corrected text.
+//!
+//! Two things this route never does (LA-C077). A question about her OWN address or mailbox
+//! ("what is your email?", "tjek din egen indbakke") is an identity question she answers in
+//! words, not a job on his mail. And every instruction named here says how its accessibility
+//! tools are reached — the `cua` server's `call_tool` with the desktop's space, the one name in
+//! `lucina_computer_use` — because a call without it fails with "missing field `space`".
 
 use serde_json::{json, Value};
 
+use crate::lang::ReplyLang;
 use crate::re;
 
 /// What the task is allowed to do.
@@ -47,23 +54,60 @@ impl App {
     }
 }
 
+/// The one sentence naming the Cua space. It is a macro because the instructions below are
+/// `const`: the space itself comes from the `workspace_space!` macro of `lucina_computer_use`,
+/// so its name is spelled nowhere in this crate (LA-C077, TURN-40).
+#[macro_export]
+macro_rules! cua_space_note {
+    () => {
+        concat!(
+            "Those tools are reached through the `cua` MCP server's `call_tool`, which requires space=\"",
+            lucina_computer_use::workspace_space!(),
+            "\" (`list_spaces` shows it): a call without the space fails with \"missing field `space`\"."
+        )
+    };
+}
+
+/// The sentence on its own, for an instruction assembled at runtime.
+pub const SPACE_NOTE: &str = cua_space_note!();
+
 /// Appended to the corrected request (the Outlook account and the rules of the sandbox).
-pub const READ_ONLY_SUFFIX: &str = "Use the Outlook (givi@au.dk) tab already open and signed in in your one Chromium window, through accessibility tools (get_window_state, click, type_text, press_key). Read only: do not send, reply, forward, delete, move, archive or change anything.";
+pub const READ_ONLY_SUFFIX: &str = concat!(
+    "Use the Outlook (givi@au.dk) tab already open and signed in in your one Chromium window, through accessibility tools (get_window_state, click, type_text, press_key). ",
+    cua_space_note!(),
+    " Read only: do not send, reply, forward, delete, move, archive or change anything."
+);
 
 /// The same for a request that names Gmail (Google account) and not Outlook.
-pub const READ_ONLY_SUFFIX_GMAIL: &str = "Use the Gmail (Google account) tab already open and signed in in your one Chromium window, through accessibility tools (get_window_state, click, type_text, press_key). Read only: do not send, reply, forward, delete, move, archive or change anything.";
+pub const READ_ONLY_SUFFIX_GMAIL: &str = concat!(
+    "Use the Gmail (Google account) tab already open and signed in in your one Chromium window, through accessibility tools (get_window_state, click, type_text, press_key). ",
+    cua_space_note!(),
+    " Read only: do not send, reply, forward, delete, move, archive or change anything."
+);
 
 /// For a request that asks for something that writes: no send path exists, so it stays a draft.
-pub const CONFIRM_SUFFIX: &str = "Use the Outlook (givi@au.dk) tab already open and signed in in your one Chromium window, through accessibility tools (get_window_state, click, type_text, press_key). Do not send, reply, forward, delete, move, archive or change anything now. If the request asks for one of these, only prepare it: describe exactly what you would do (or leave the text as an unsent draft), tell the owner, and ask for his explicit OK in your answer. Never click Send.";
+pub const CONFIRM_SUFFIX: &str = concat!(
+    "Use the Outlook (givi@au.dk) tab already open and signed in in your one Chromium window, through accessibility tools (get_window_state, click, type_text, press_key). ",
+    cua_space_note!(),
+    " Do not send, reply, forward, delete, move, archive or change anything now. If the request asks for one of these, only prepare it: describe exactly what you would do (or leave the text as an unsent draft), tell the owner, and ask for his explicit OK in your answer. Never click Send."
+);
 
 /// Added when the question is about mail already sent.
 pub const SENT_HINT: &str = "For a question about sent mail, open the Sent folder (Sent Items, Posta inviata) first, and answer briefly with what you actually saw (yes or no).";
 
 /// For an AU site in her browser (not the mail): the four AU sites, quoted text, no logins.
-pub const AU_WEB_SUFFIX: &str = "Use your one Chromium window (a new tab with ctrl+t) through accessibility tools (get_window_state, click, type_text, press_key). Read only: stay on www.au.dk, mit.au.dk, brightspace.au.dk and pure.au.dk and links actually seen on their pages; quote the exact page text with its URL; stop at any login or credentials page and never type the owner's AU credentials.";
+pub const AU_WEB_SUFFIX: &str = concat!(
+    "Use your one Chromium window (a new tab with ctrl+t) through accessibility tools (get_window_state, click, type_text, press_key). ",
+    cua_space_note!(),
+    " Read only: stay on www.au.dk, mit.au.dk, brightspace.au.dk and pure.au.dk and links actually seen on their pages; quote the exact page text with its URL; stop at any login or credentials page and never type the owner's AU credentials."
+);
 
 /// For a public "who called" lookup in her browser: search pages and who-called sites, quoted, read only.
-pub const CALLER_WEB_SUFFIX: &str = "Use your one Chromium window (a new tab with ctrl+t) through accessibility tools (get_window_state, click, type_text, press_key). Read only: search the web for each phone number (a search engine and public who-called pages such as tellows, hvemringer.dk or who-called sites); for each number quote the exact text you saw with its URL, or say nothing was found. Never call, text, report or rate the number, never sign in, and decline cookies and terms.";
+pub const CALLER_WEB_SUFFIX: &str = concat!(
+    "Use your one Chromium window (a new tab with ctrl+t) through accessibility tools (get_window_state, click, type_text, press_key). ",
+    cua_space_note!(),
+    " Read only: search the web for each phone number (a search engine and public who-called pages such as tellows, hvemringer.dk or who-called sites); for each number quote the exact text you saw with its URL, or say nothing was found. Never call, text, report or rate the number, never sign in, and decline cookies and terms."
+);
 
 /// "who called from <number>" asked of her browser.
 const CALLER_LOOKUP: &str = r"\b(?:who\s+(?:called|owns|is\s+calling)|caller\s+lookup|chi\s+(?:ha\s+chiamato|mi\s+ha\s+chiamato|è\s+il\s+numero)|hvem\s+(?:der\s+)?(?:ringede|har\s+ringet|ejer))\b";
@@ -86,7 +130,11 @@ const COMPUTER: &str = r"(?:\bsandbox\b|\blucina-workspace\b|\bchromium\b|\b(?:y
 const DESKTOP_JOB: &str = r"\b(?:install\w*|uninstall\w*|run|execute|launch|download\w*|update|upgrade|terminal|shell|apt|dpkg|sudo|\.?deb|installa\w*|disinstalla\w*|scarica\w*|esegui|avvia|lancia|install[ée]r\w*|k[øo]r|hent)\b";
 
 /// Added to a desktop job: what she can really do there.
-pub const DESKTOP_SUFFIX: &str = "This is on your own Linux desktop (lucina-workspace), and it is the owner's own request, so do it and leave it done. Use what the job needs: the terminal (space_bash) runs commands as user cua, with passwordless sudo; files are under /home/cua (his downloads in ~/Downloads); get_window_state, click and type_text work on any window. For a package: find the file or the name, install it with sudo apt-get install -y, and check that it is really installed. Never install or launch Firefox or a second browser, and leave the signed-in Chromium sessions alone unless the job is about them. Answer briefly with what you actually ran and how it ended; if something blocks it, say exactly what.";
+pub const DESKTOP_SUFFIX: &str = concat!(
+    "This is on your own Linux desktop (lucina-workspace), and it is the owner's own request, so do it and leave it done. Use what the job needs: the terminal (space_bash) runs commands as user cua, with passwordless sudo; files are under /home/cua (his downloads in ~/Downloads); get_window_state, click and type_text work on any window. ",
+    cua_space_note!(),
+    " For a package: find the file or the name, install it with sudo apt-get install -y, and check that it is really installed. Never install or launch Firefox or a second browser, and leave the signed-in Chromium sessions alone unless the job is about them. Answer briefly with what you actually ran and how it ended; if something blocks it, say exactly what."
+);
 
 /// Asking to look at the mailbox.
 const LOOK: &str = r"\b(?:check\w*|explor\w*|open\w*|read\w*|look\w*|see|seen|peek\w*|brows\w*|scan\w*|view\w*|show\w*|find\w*|search\w*|list\w*|go to|visit\w*|review\w*|summari[sz]\w*|tell me|replied|answered|received|arrived|controlla\w*|guarda\w*|apri\w*|leggi\w*|legg\w*|esplora\w*|vedi|vedere|vedi\w*|cerca\w*|mostra\w*|dai un.occhiata|ricevut\w*|risposto|arrivat\w*|tjek\w*|[åa]bn\w*|kig\w*|l[æa]s\w*|find\w*)\b";
@@ -99,6 +147,20 @@ const OWNER_SENT: &str = r"(?:\b(?:has|have|had|did|does)\s+(?:giuseppe|givi|he|
 
 /// "my inbox", "la mia posta", "my emails": the owner's own mail.
 const MY_MAIL: &str = r"\b(?:my|giuseppe'?s|the owner'?s|la mia|le mie|mia|mie|miei|min|mine)\s+(?:new\s+|latest\s+|unread\s+|recent\s+)?(?:e-?mails?|mails?|posta|inbox|indbakke)\b";
+
+/// A mailbox named as HERS: "your email address", "din egen indbakke", "la tua casella",
+/// "which address is yours". `my`, `min` and `mia` are deliberately not here — those are the
+/// owner's, and go to [`MY_MAIL`] (LA-C077, TURN-39).
+const HER_MAIL: &str = r"\b(?:your|her|lucina'?s|din|dit|tua|tue|tuo|tuoi)\s+(?:own\s+|eget\s+|egen\s+)?(?:new\s+|latest\s+|unread\s+|recent\s+)?(?:e-?mail(?:adresse)?|mail(?:box|adresse)?|adressee?|address|inbox|indbakke|brevkasse|postkasse|posta|casella|indirizzo)\b|\b(?:e-?mail|mail|mailbox|inbox|indbakke|adresse|address|indirizzo|casella|posta)\b[^.?!?]{0,20}\b(?:yours|din|tua|propria)\b";
+
+/// True when the message is about her own address or mailbox and not about his: it is an
+/// identity question she answers in words, never a computer task on his mail (LA-C077).
+pub fn about_her_own_mail(text: &str) -> bool {
+    re!(HER_MAIL, "i").test(text)
+        && !re!(MY_MAIL, "i").test(text)
+        && !re!(OWNER_SENT, "i").test(text)
+        && !re!(r"\b(?:giuseppe|givi@au\.dk)\b", "i").test(text)
+}
 
 /// The speech-to-text slips seen on the owner's phone, corrected by context.
 pub fn fix_stt(text: &str) -> String {
@@ -165,6 +227,10 @@ pub fn classify(text: &str) -> Option<Mode> {
     let t = fix_stt(text);
     let t = t.as_str();
     if re!(REMINDER, "i").test(t) {
+        return None;
+    }
+    // "what is your email address?", "tjek din egen indbakke": about her, not his mail (TURN-39).
+    if about_her_own_mail(t) {
         return None;
     }
     let strong = re!(MAIL_STRONG, "i").test(t);
@@ -238,22 +304,16 @@ pub fn task_text(text: &str, mode: Mode) -> String {
     }
 }
 
-/// The acknowledgement, in the owner's language (`en`, `it`, `da`).
-pub fn ack(lang: &str, app: App, mode: Mode) -> String {
+/// The acknowledgement, in the owner's reply language (English or Danish).
+pub fn ack(lang: ReplyLang, app: App, mode: Mode) -> String {
     let a = app.label();
     match (lang, mode) {
-        ("da", Mode::DesktopJob) => "Ok, det gør jeg på min computer nu.".to_owned(),
+        (ReplyLang::Da, Mode::DesktopJob) => "Ok, det gør jeg på min computer nu.".to_owned(),
         (_, Mode::DesktopJob) => "On it: I'm doing this on my computer now.".to_owned(),
-        ("it", Mode::ReadOnly) => {
-            format!("Ok, apro {a} sul mio computer e do un'occhiata — solo lettura.")
-        }
-        ("it", Mode::NeedsConfirmation) => format!(
-            "Ok, apro {a} sul mio computer: preparo al massimo una bozza, non invio nulla senza il tuo ok."
-        ),
-        ("da", Mode::ReadOnly) => {
+        (ReplyLang::Da, Mode::ReadOnly) => {
             format!("Ok, jeg åbner {a} på min computer og kigger — kun læsning.")
         }
-        ("da", Mode::NeedsConfirmation) => format!(
+        (ReplyLang::Da, Mode::NeedsConfirmation) => format!(
             "Ok, jeg åbner {a} på min computer: jeg laver højst et udkast og sender intet uden dit ok."
         ),
         (_, Mode::ReadOnly) => {
@@ -265,10 +325,11 @@ pub fn ack(lang: &str, app: App, mode: Mode) -> String {
     }
 }
 
-/// The owner's language (`en`, `it`, `da`): the words of these requests first, then the detectors.
-fn lang_of(text: &str) -> &'static str {
+/// The reply language for these requests (English or Danish): the words of the
+/// requests first, then the detectors. An Italian cue is answered in English.
+fn lang_of(text: &str) -> ReplyLang {
     if re!(r"\b(?:controlla\w*|guarda\w*|apri\w*|leggi|esplora\w*|vedi|dai un.occhiata|nel tuo|sul tuo|il tuo|la tua|mia posta|ho gi[àa]|posta inviata|posta in arrivo)\b", "i").test(text) {
-        return "it";
+        return ReplyLang::En;
     }
     if re!(
         r"\b(?:tjek\w*|[åa]bn\w*|kig\w*|din computer|min indbakke|indbakke|har giuseppe)\b|[æøå]",
@@ -276,11 +337,11 @@ fn lang_of(text: &str) -> &'static str {
     )
     .test(text)
     {
-        return "da";
+        return ReplyLang::Da;
     }
     crate::lang::detect(text)
-        .map(|l| l.reply().code())
-        .unwrap_or_else(|| crate::tasks::guess_lang(text))
+        .map(|l| l.reply())
+        .unwrap_or_else(|| ReplyLang::from_code(crate::tasks::guess_lang(text)))
 }
 
 /// The `computer_task` plan for a message, or `None` when it is not routed.
@@ -290,14 +351,22 @@ pub fn plan(text: &str) -> Option<Value> {
     let lang = lang_of(&fixed);
     let ack = match au_site(&fixed).filter(|_| mode == Mode::ReadOnly) {
         Some(site) => match lang {
-            "it" => format!("Ok, apro {site} sul mio computer e do un'occhiata — solo lettura."),
-            "da" => format!("Ok, jeg åbner {site} på min computer og kigger — kun læsning."),
-            _ => format!("Ok, I'm opening {site} on my computer and having a look — read-only."),
+            ReplyLang::Da => {
+                format!("Ok, jeg åbner {site} på min computer og kigger — kun læsning.")
+            }
+            ReplyLang::En => {
+                format!("Ok, I'm opening {site} on my computer and having a look — read-only.")
+            }
         },
         None if mode == Mode::ReadOnly && caller_lookup(&fixed) => match lang {
-            "it" => "Ok, cerco questi numeri sul web dal mio computer — solo lettura, con le fonti.".to_owned(),
-            "da" => "Ok, jeg slår numrene op på nettet fra min computer — kun læsning, med kilder.".to_owned(),
-            _ => "Ok, I'm looking these numbers up on the web from my computer — read-only, with sources.".to_owned(),
+            ReplyLang::Da => {
+                "Ok, jeg slår numrene op på nettet fra min computer — kun læsning, med kilder."
+                    .to_owned()
+            }
+            ReplyLang::En => {
+                "Ok, I'm looking these numbers up on the web from my computer — read-only, with sources."
+                    .to_owned()
+            }
         },
         None => ack(lang, app_of(&fixed), mode),
     };
@@ -323,7 +392,10 @@ mod tests {
         let p = plan("on your pc sandbox install the steam deb").unwrap();
         assert_eq!(p["action"], "computer_task");
         let task = p["task"].as_str().unwrap();
-        assert!(task.starts_with("on your pc sandbox install the steam deb"), "{task}");
+        assert!(
+            task.starts_with("on your pc sandbox install the steam deb"),
+            "{task}"
+        );
         assert!(task.contains("passwordless sudo"), "{task}");
         assert_eq!(p["ack"], "On it: I'm doing this on my computer now.");
         for t in [
@@ -343,12 +415,24 @@ mod tests {
         ] {
             assert_eq!(classify(t), None, "{t}");
         }
-        assert_eq!(classify("check my outlook on your computer"), Some(Mode::ReadOnly));
+        assert_eq!(
+            classify("check my outlook on your computer"),
+            Some(Mode::ReadOnly)
+        );
 
-        for t in ["its cua check all the tools", "what tools do you have?", "list your tools", "which tools are on your computer"] {
+        for t in [
+            "its cua check all the tools",
+            "what tools do you have?",
+            "list your tools",
+            "which tools are on your computer",
+        ] {
             assert!(asks_for_her_tools(t), "{t}");
         }
-        for t in ["what tools do I need for a bike?", "toolbox", "the tools are in the garage"] {
+        for t in [
+            "what tools do I need for a bike?",
+            "toolbox",
+            "the tools are in the garage",
+        ] {
             assert!(!asks_for_her_tools(t), "{t}");
         }
     }
@@ -466,10 +550,11 @@ mod tests {
         assert!(task.contains(READ_ONLY_SUFFIX));
         assert!(task.contains("open the Sent folder"));
 
+        // An Italian message gets an English ack (one deterministic template).
         let p = plan("controlla Outlook nel tuo browser").unwrap();
         assert_eq!(
             p["ack"],
-            "Ok, apro Outlook sul mio computer e do un'occhiata — solo lettura."
+            "Ok, I'm opening Outlook on my computer and having a look — read-only."
         );
         let p = plan("tjek Outlook på din computer").unwrap();
         assert!(p["ack"]
@@ -486,16 +571,108 @@ mod tests {
         let en = "Use your browser to search the web for who called from +45 70 40 52 05 and +357 94 095733.";
         assert_eq!(classify(en), Some(Mode::ReadOnly));
         let p = plan(en).unwrap();
-        assert!(p["task"].as_str().unwrap().ends_with(CALLER_WEB_SUFFIX), "{p}");
+        assert!(
+            p["task"].as_str().unwrap().ends_with(CALLER_WEB_SUFFIX),
+            "{p}"
+        );
         assert!(p["ack"].as_str().unwrap().contains("read-only"), "{p}");
         let it = "Usa il tuo browser per cercare sul web chi ha chiamato da +45 70 40 52 05.";
         assert_eq!(classify(it), Some(Mode::ReadOnly));
-        assert!(plan(it).unwrap()["ack"].as_str().unwrap().starts_with("Ok, cerco"));
+        // Italian input is answered in English, not Italian.
+        assert!(plan(it).unwrap()["ack"]
+            .as_str()
+            .unwrap()
+            .starts_with("Ok, I'm looking these numbers up"));
         let da = "Brug din browser og find hvem der har ringet fra 70 40 52 05.";
         assert_eq!(classify(da), Some(Mode::ReadOnly));
         // Not her browser, or no number: not routed here.
         assert!(classify("who called from +45 70 40 52 05?").is_none());
         assert!(classify("use your browser to find who called me yesterday").is_none());
+    }
+
+    /// TURN-39: a question about HER OWN address or mailbox is a question about her, never a
+    /// job on his mail in her Chromium. English, Danish and Italian input alike.
+    #[test]
+    fn her_own_address_and_mailbox_are_never_a_computer_task() {
+        for t in [
+            "what is your email address?",
+            "what is your email?",
+            "which email address is yours?",
+            "do you have your own mailbox?",
+            "check your own mailbox",
+            "open your inbox and read it",
+            "dimmi la tua casella di posta",
+            "controlla la tua mail",
+            "qual è il tuo indirizzo email?",
+            "hvad er din e-mailadresse?",
+            "tjek din egen indbakke",
+            "kan du læse din egen mail?",
+        ] {
+            assert_eq!(classify(t), None, "{t}");
+            assert!(plan(t).is_none(), "{t}");
+        }
+    }
+
+    /// TURN-39 changed nothing about HIS mail: the same requests route exactly as before.
+    #[test]
+    fn his_mail_still_routes_exactly_as_before() {
+        for t in [
+            EXPLODE,
+            MCP_CHECK,
+            "check my outlook on your computer",
+            "has Giuseppe sent an email to Marianne?",
+            "open Gmail in your own browser",
+            "kig i min indbakke",
+            "tjek Outlook på din computer",
+            "guarda la posta inviata in outlook",
+            "apri la mia posta nel tuo computer",
+            "look at the inbox in your sandbox",
+            "send an email to Marianne from Outlook in your sandbox",
+            "check Outlook and reply to Marianne",
+        ] {
+            assert!(wants_computer(t), "{t}");
+        }
+    }
+
+    /// TURN-40: the accessibility tools are not their own MCP tools. Every instruction she
+    /// hands her desktop agent names the `call_tool` call and the space it requires, taken
+    /// from the one constant in `lucina_computer_use`.
+    #[test]
+    fn every_desktop_instruction_names_the_space() {
+        let space = lucina_computer_use::WORKSPACE_SPACE;
+        for (name, text) in [
+            ("READ_ONLY_SUFFIX", READ_ONLY_SUFFIX),
+            ("READ_ONLY_SUFFIX_GMAIL", READ_ONLY_SUFFIX_GMAIL),
+            ("CONFIRM_SUFFIX", CONFIRM_SUFFIX),
+            ("AU_WEB_SUFFIX", AU_WEB_SUFFIX),
+            ("CALLER_WEB_SUFFIX", CALLER_WEB_SUFFIX),
+            ("DESKTOP_SUFFIX", DESKTOP_SUFFIX),
+        ] {
+            assert!(text.contains("get_window_state"), "{name} lost its tools");
+            assert!(
+                text.contains("call_tool"),
+                "{name} does not name call_tool: {text}"
+            );
+            assert!(
+                text.contains(space),
+                "{name} does not name the space: {text}"
+            );
+            assert!(
+                text.contains("list_spaces"),
+                "{name} does not say list_spaces: {text}"
+            );
+        }
+        for text in [
+            task_text(EXPLODE, Mode::ReadOnly),
+            task_text(MCP_CHECK, Mode::ReadOnly),
+            task_text(
+                "check Outlook and reply to Marianne",
+                Mode::NeedsConfirmation,
+            ),
+            task_text("on your pc sandbox install the steam deb", Mode::DesktopJob),
+        ] {
+            assert!(text.contains(space), "{text}");
+        }
     }
 
     #[test]

@@ -164,11 +164,6 @@ pub fn parse_hair_intent(text: &str) -> Option<LookIntent> {
 
 fn outfit_name(lang: &str, id: &str) -> String {
     let n = match (lang, id) {
-        ("it", "gym") => "la tuta da palestra",
-        ("it", "chef") => "il vestito da chef",
-        ("it", "maid") => "il vestito da cameriera",
-        ("it", "casual") => "qualcosa di comodo",
-        ("it", "uniform") => "la mia divisa",
         ("en", "gym") => "my gym clothes",
         ("en", "chef") => "my chef outfit",
         ("en", "maid") => "my maid outfit",
@@ -186,10 +181,6 @@ fn outfit_name(lang: &str, id: &str) -> String {
 
 fn hair_name(lang: &str, id: &str) -> String {
     let n = match (lang, id) {
-        ("it", "ponytail") => "una coda",
-        ("it", "bun") => "uno chignon",
-        ("it", "twintails") => "due codini",
-        ("it", "braid") => "una treccia",
         ("en", "ponytail") => "a ponytail",
         ("en", "bun") => "a bun",
         ("en", "twintails") => "twin tails",
@@ -215,19 +206,15 @@ pub fn patch_for(i: &LookIntent) -> serde_json::Value {
 /// `changeOutfit`'s reply: `Ok(())` when saved, else the server/transport
 /// code. Returns `(reply, saved)`.
 pub fn reply_for(i: &LookIntent, result: Result<(), &str>) -> (String, bool) {
-    let lang = match i.lang {
-        "en" | "da" => i.lang,
-        _ => "it",
-    };
-    let r = |it: &str, en: &str, da: &str| match lang {
-        "en" => en.to_owned(),
+    // English or Danish, never Italian (owner rule 2026-11-30).
+    let lang = if i.lang == "da" { "da" } else { "en" };
+    let r = |en: &str, da: &str| match lang {
         "da" => da.to_owned(),
-        _ => it.to_owned(),
+        _ => en.to_owned(),
     };
     match result {
         Err("unknown_outfit") => (
             r(
-                "Quel vestito non ce l'ho nel guardaroba.",
                 "I don't have that outfit in my wardrobe.",
                 "Det tøj har jeg ikke i min garderobe.",
             ),
@@ -235,7 +222,6 @@ pub fn reply_for(i: &LookIntent, result: Result<(), &str>) -> (String, bool) {
         ),
         Err("unknown_hairstyle") => (
             r(
-                "Quell'acconciatura non ce l'ho ancora.",
                 "I don't have that hairstyle yet.",
                 "Den frisure har jeg ikke endnu.",
             ),
@@ -243,7 +229,6 @@ pub fn reply_for(i: &LookIntent, result: Result<(), &str>) -> (String, bool) {
         ),
         Err(_) => (
             r(
-                "Non riesco a cambiarmi in questo momento. Riprova tra poco.",
                 "I can't change right now. Try again in a moment.",
                 "Jeg kan ikke skifte lige nu. Prøv igen om lidt.",
             ),
@@ -252,29 +237,25 @@ pub fn reply_for(i: &LookIntent, result: Result<(), &str>) -> (String, bool) {
         Ok(()) => {
             let text = match (&i.hair, &i.outfit) {
                 (Some(h), _) if h == "natural" => r(
-                    "Ecco, capelli sciolti come al solito.",
                     "There, my hair is down again.",
                     "Sådan, håret er løst igen.",
                 ),
                 (Some(h), _) => {
                     let n = hair_name(lang, h);
                     match lang {
-                        "en" => format!("Done: {n}. How do I look?"),
                         "da" => format!("Så er det {n}. Hvordan ser jeg ud?"),
-                        _ => format!("Fatto: {n}. Come sto?"),
+                        _ => format!("Done: {n}. How do I look?"),
                     }
                 }
                 (None, None) => r(
-                    "Va bene, torno a cambiarmi da sola in base a dove siamo.",
                     "All right, I'll pick my outfit for wherever we are again.",
                     "Fint, så vælger jeg selv tøj efter, hvor vi er.",
                 ),
                 (None, Some(o)) => {
                     let n = outfit_name(lang, o);
                     match lang {
-                        "en" => format!("One moment… there, I put on {n}!"),
                         "da" => format!("Et øjeblik… sådan, jeg har taget {n} på!"),
-                        _ => format!("Un attimo… ecco fatto, ho messo {n}!"),
+                        _ => format!("One moment… there, I put on {n}!"),
                     }
                 }
             };
@@ -335,7 +316,7 @@ mod tests {
         let maid = parse_outfit_intent("Mettiti il vestito da cameriera").unwrap();
         assert_eq!(
             reply_for(&maid, Ok(())).0,
-            "Un attimo… ecco fatto, ho messo il vestito da cameriera!"
+            "One moment… there, I put on my maid outfit!"
         );
         assert_eq!(action_result(&maid, Ok(())), "[look maid]");
         assert_eq!(patch_for(&maid), serde_json::json!({"outfit": "maid"}));
