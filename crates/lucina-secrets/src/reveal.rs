@@ -543,6 +543,16 @@ mod tests {
     }
 
     #[test]
+    fn the_refusal_offers_to_deliver_it_instead() {
+        for l in [Lang::It, Lang::En] {
+            assert!(refusal(l).contains("ask me to deliver it"), "{l:?}");
+        }
+        assert!(refusal(Lang::Da).contains("bed mig om at levere den"));
+        // The MCP refusal stays as it is: no offer to a caller that may not even ask about secrets.
+        assert!(!mcp_refusal(Lang::En).contains("deliver"));
+    }
+
+    #[test]
     fn refusals_are_fixed_and_name_no_value() {
         for l in [Lang::It, Lang::En, Lang::Da] {
             assert!(refusal(l).contains("Infisical"));
