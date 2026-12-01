@@ -198,3 +198,6 @@ value there answers `exists`, and it stays. The CLI and the local API are the di
    `bind_unit = "lucina-rs.service"` and `deposit` patterns (`deploy/broker.example.toml`). A root step.
 2. Lucina: `LUCINA_BROKER_KEEPER_TOKEN_FILE=…` in `mode.env`. Unset, the tools are off and the old cards stay.
 3. `LUCINA_SECRET_KEEP_BACKUP_DIR=/home/nez/mnt/mybook/backups/secretary-notes`.
+
+2026-12-01: the other direction, putting a stored secret where he needs it (the VPN entry on his Mac) with no model in the
+step, is `secret_deliver`: see `docs/design/secret-deliver.md`.
