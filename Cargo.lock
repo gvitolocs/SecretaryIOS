@@ -3480,6 +3480,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "fancy-regex 0.19.2",
+ "lucina-computer-use",
  "lucina-grocery",
  "lucina-store",
  "serde",

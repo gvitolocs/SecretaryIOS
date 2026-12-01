@@ -2004,7 +2004,7 @@ fn web_crawl_as_computer_task(plan: &Value, message: &str) -> Value {
     };
     json!({
         "action": "computer_task",
-        "task": format!("{what}. Use your one Chromium window through accessibility tools (get_window_state, click, type_text, press_key; ctrl+t opens a new tab). Read only: do not log in, buy, post, send or change anything. Answer briefly with what the page actually says and its URL."),
+        "task": format!("{what}. Use your one Chromium window through accessibility tools (get_window_state, click, type_text, press_key; ctrl+t opens a new tab). {} Read only: do not log in, buy, post, send or change anything. Answer briefly with what the page actually says and its URL.", lucina_intent::computer_route::SPACE_NOTE),
         "ack": ack,
     })
 }
@@ -4100,6 +4100,21 @@ mod tests {
             "Search the web for this in a new tab (Google): Search online: when does daylight saving time start in Denmark in 2027?"
         ));
         assert_eq!(p["ack"], "Cerco subito.");
+    }
+
+    /// TURN-40: this task goes to the same agent, so it names the space its tools require.
+    #[test]
+    fn a_page_read_instruction_names_the_space() {
+        let p = web_crawl_as_computer_task(
+            &json!({"action": "web_crawl_task", "url": "https://example.com", "query": "x"}),
+            "Read https://example.com.",
+        );
+        let task = p["task"].as_str().unwrap();
+        assert!(task.contains("call_tool"), "{task}");
+        assert!(
+            task.contains(lucina_computer_use::WORKSPACE_SPACE),
+            "the space is missing: {task}"
+        );
     }
 
     #[tokio::test]

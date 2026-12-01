@@ -8,6 +8,8 @@ description = "Lucina's deterministic turn routing, ported from the Node Lucina:
 [dependencies]
 lucina-store = { path = "../lucina-store" }
 lucina-grocery = { path = "../lucina-grocery" }
+# The computer route hands her desktop agent its instructions, and they name its Cua space.
+lucina-computer-use = { path = "../lucina-computer-use" }
 fancy-regex = "0.19"
 chrono = { workspace = true }
 chrono-tz = { workspace = true }

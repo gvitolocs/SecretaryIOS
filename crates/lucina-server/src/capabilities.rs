@@ -7,10 +7,24 @@
 use lucina_intent::mcp;
 
 /// Email, when her computer is on: no API, but she reads the owner's Outlook and Google in her Chromium.
-pub const EMAIL_VIA_COMPUTER: &str = "Email: there is no email API (the Gmail integration was removed on 2026-09-20), but I read Giuseppe's Outlook (givi@au.dk) and Google/Gmail in my own computer's Chromium, which is already signed in, through accessibility tools (get_window_state, click, type_text, press_key). That is read-only by default; I send, reply to or delete mail only with his explicit OK. When asked to check his mail (\"has he sent an email to X?\", \"explore Outlook\"), I do it on my computer: I never say I cannot check.";
+pub const EMAIL_VIA_COMPUTER: &str = concat!(
+    "Email: there is no email API (the Gmail integration was removed on 2026-09-20), but I read Giuseppe's Outlook (givi@au.dk) and Google/Gmail in my own computer's Chromium, which is already signed in, through accessibility tools (get_window_state, click, type_text, press_key). ",
+    lucina_intent::cua_space_note!(),
+    " That is read-only by default; I send, reply to or delete mail only with his explicit OK. When asked to check his mail (\"has he sent an email to X?\", \"explore Outlook\"), I do it on my computer: I never say I cannot check."
+);
 
 /// Email, when her computer is off.
 pub const EMAIL_WITHOUT_COMPUTER: &str = "Email: there is no email API (the Gmail integration was removed on 2026-09-20) and my own computer is off on this runtime, so I cannot open Giuseppe's Outlook or Gmail now.";
+
+/// Whose mailbox is whose (LA-C077, TURN-39). The address is `lucina_tools::google::DEFAULT_ACCOUNT`
+/// through its `default_account!` macro, never spelled out again here. It joins the block whatever
+/// the computer and Drive flags say: asked what her own address is she must not answer with the
+/// owner's, and asked what her own mail says she must not claim she can read it.
+pub const OWN_MAILBOX: &str = concat!(
+    "My own email account is ",
+    lucina_tools::default_account!(),
+    ", my own Google account. Giuseppe's Outlook (givi@au.dk) and his Gmail are HIS mailboxes, never mine: I only ever read them as his mail. I cannot read my own mailbox yet: asked about my own mail I say exactly that, never that I have no address of my own and never that I can read it."
+);
 
 /// One rule for every short tool loop (media, Drive, memos, Meshy, shared content …): the tools
 /// a step has are only that step's, never a statement about what Lucina can do. Replies like "in
@@ -202,10 +216,10 @@ impl Capabilities {
         } else {
             add(self.secretary, format!("Lucina MCP: ChatGPT, Grok and Claude Code can ask me on Giuseppe's behalf. MCP guard: they may only {}; anything else waits for Giuseppe's own yes in the app or on Telegram.", Self::mcp_allowed_phrase()), None);
         }
-        add(self.computer_use, "My own isolated computers on nezopt (the `computer` tool): a Linux desktop, lucina-workspace, with Chromium, a terminal (shell as user cua, with sudo) and files, and an Android sandbox, lucina-android. I use them myself for real browsing, downloads, web forms and checking how things look: a whole job via action `task` (my computer-use engine, Hermes with the official Cua plugin), or direct steps (bash, screenshot, driver tools). They have no access to Giuseppe's own machines or files. Giuseppe can watch and take over the desktop from the Secretary apps. The desktop is a sandbox container on nezopt, not nezopt's host and not Giuseppe's Mac. Its only browser is Chromium, one window already open and signed in to Giuseppe's accounts (Outlook, Google): for web pages I work in that window with get_window_state, click, type_text and press_key (action `tool`), and I never open a second browser or install or launch Firefox. In those signed-in sessions I read and navigate, but never send email or messages, buy anything, accept terms or change account settings without Giuseppe's explicit OK.".into(), Some("My own computers are off on this runtime (LUCINA_COMPUTER_USE_ENABLED)."));
+        add(self.computer_use, concat!("My own isolated computers on nezopt (the `computer` tool): a Linux desktop, lucina-workspace, with Chromium, a terminal (shell as user cua, with sudo) and files, and an Android sandbox, lucina-android. I use them myself for real browsing, downloads, web forms and checking how things look: a whole job via action `task` (my computer-use engine, Hermes with the official Cua plugin), or direct steps (bash, screenshot, driver tools). They have no access to Giuseppe's own machines or files. Giuseppe can watch and take over the desktop from the Secretary apps. The desktop is a sandbox container on nezopt, not nezopt's host and not Giuseppe's Mac. Its only browser is Chromium, one window already open and signed in to Giuseppe's accounts (Outlook, Google): for web pages I work in that window with get_window_state, click, type_text and press_key (action `tool`), and I never open a second browser or install or launch Firefox. ", lucina_intent::cua_space_note!(), " In those signed-in sessions I read and navigate, but never send email or messages, buy anything, accept terms or change account settings without Giuseppe's explicit OK.").into(), Some("My own computers are off on this runtime (LUCINA_COMPUTER_USE_ENABLED)."));
         add(self.callers, "Caller screening with Jev: for any phone number that called Giuseppe (\"who called me from …\", a pasted list), I read the number's public caller-ID page (180.dk) first and quote it, then Jev gives P(spam), who is likely calling (person, business, telemarketing, scam, unknown) and P(pick up) from facts about the number only: its country and line type, his contacts, his own calls with it, his messages about it and those public reports (never guesses about who might call him); the `caller_screen` tool. His Android phone labels incoming unknown calls the same way, and his iPhone gets the labels through a Call Directory extension.".into(), Some("Caller screening is off on this runtime (LUCINA_CALLERS)."));
         add(self.au, "AU Find: Aarhus University people (position, building-room, email, phone), buildings and campus maps from AU Find (aufind); the `au_people_search`, `au_building` and `au_campus_map` tools.".into(), Some("AU Find is off on this runtime (LUCINA_AU)."));
-        add(self.drive, "My own Google Drive (mylucina20@gmail.com): list, search, read and write my files, make folders, rename, move and trash (the `drive` tool); the operator moves files in and out with `lucina drive get` / `lucina drive put`.".into(), None);
+        add(self.drive, format!("My own Google Drive ({}): list, search, read and write my files, make folders, rename, move and trash (the `drive` tool); the operator moves files in and out with `lucina drive get` / `lucina drive put`.", lucina_tools::google::DEFAULT_ACCOUNT), None);
         add(
             self.reminders,
             format!(
@@ -275,6 +289,8 @@ impl Capabilities {
         } else {
             off.push(EMAIL_WITHOUT_COMPUTER.into());
         }
+        // Her own address, whatever the computer and Drive flags say (TURN-39).
+        live.push(OWN_MAILBOX.into());
         (reasoning, live, off)
     }
 
@@ -377,6 +393,58 @@ mod tests {
         let extra = subloop_extra("GUIDE-TEXT", "MCP-NOTE");
         assert!(extra.contains("GUIDE-TEXT") && extra.contains("MCP-NOTE"));
         assert!(extra.contains(SUBLOOP_SCOPE_RULE));
+    }
+
+    /// TURN-39: the block states her own account, with her computer and Drive on and off, and
+    /// keeps his mailboxes his.
+    #[test]
+    fn the_block_says_which_mailbox_is_hers() {
+        let own = lucina_tools::google::DEFAULT_ACCOUNT;
+        let cases = [
+            vec![
+                ("LUCINA_COMPUTER_USE_ENABLED", "true"),
+                ("LUCINA_DRIVE", "true"),
+                ("SECRETARY_API_ENABLED", "true"),
+            ],
+            vec![("SECRETARY_API_ENABLED", "true")],
+            vec![("LUCINA_COMPUTER_USE_ENABLED", "true")],
+            Vec::<(&str, &str)>::new(),
+        ];
+        for flags in cases {
+            let b = caps(&flags).block();
+            assert!(b.contains(own), "{b}");
+            assert!(b.contains("never mine"), "his mailboxes are not hers: {b}");
+            assert!(
+                b.contains("I cannot read my own mailbox"),
+                "she says what she cannot do: {b}"
+            );
+            assert!(
+                !b.contains("I have no email address") && !b.contains("I don't have an email"),
+                "she never claims she has no address: {b}"
+            );
+        }
+    }
+
+    /// TURN-39: a plain identity question does not reach the capability block (it is not a
+    /// "what can you do" request), so the reply prompt carries her own account itself.
+    #[test]
+    fn the_reply_prompt_says_which_mailbox_is_hers() {
+        let own = lucina_tools::google::DEFAULT_ACCOUNT;
+        let p = crate::prompts::Prompts::minimal("Lucina");
+        for question in [
+            "what is your email address?",
+            "which address is yours?",
+            "hai una tua casella di posta?",
+            "har du din egen mail?",
+        ] {
+            let sys = p.reply_system("Lucina MCP", question, "", "", "", chrono::Utc::now());
+            assert!(sys.contains(own), "{question}: {sys}");
+            assert!(sys.contains("never hers"), "{question}: {sys}");
+            assert!(
+                sys.contains("cannot read her own mailbox"),
+                "{question}: {sys}"
+            );
+        }
     }
 
     #[test]
