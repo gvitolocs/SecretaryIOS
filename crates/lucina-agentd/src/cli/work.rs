@@ -27,7 +27,7 @@ pub enum WorkCommand {
     },
     /// Wait for a run to end; the exit code says how it ended: 0 done or verified, 1 failed,
     /// 3 all lanes exhausted, 4 dirty after quota, 5 still going at the timeout, 6 ended with
-    /// jobs queued, 7 ended dirty, 8 ended empty, 9 lost
+    /// jobs queued, 7 ended dirty, 8 ended empty, 9 lost, 10 stopped (`lane stop`)
     Wait(WaitArgs),
 }
 
@@ -498,6 +498,25 @@ mod tests {
         assert_eq!(start_exit_code("failed"), 1);
         assert_eq!(start_exit_code("starting"), 0);
         assert_eq!(start_exit_code(""), 0);
+    }
+
+    /// A run `lane` stopped is printed by its own word and `lagent work wait` exits 10 for it.
+    #[test]
+    fn a_stopped_run_prints_and_waits_with_exit_10() {
+        assert_eq!(WorkState::Stopped.as_str(), "stopped");
+        assert_eq!(WorkState::Stopped.wait_exit_code(), 10);
+        // The board and `--json` carry the state under that same word.
+        assert_eq!(
+            serde_json::to_value(WorkState::Stopped).unwrap(),
+            json!("stopped")
+        );
+        let row = job_row(&json!({
+            "id": "wk-1", "state": WorkState::Stopped.as_str(), "priority": "normal", "cost": "build",
+            "lane": "qoder", "finalLane": null, "chain": null, "queuePosition": null,
+            "createdAt": "2026-12-01T12:00:00Z", "empty": null, "workspace": "/w", "note": null
+        }));
+        assert_eq!(row[1], "stopped");
+        assert!(show_text(&json!({"state": WorkState::Stopped.as_str()})).contains("stopped"));
     }
 
     #[test]
