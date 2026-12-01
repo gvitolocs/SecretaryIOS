@@ -31,7 +31,7 @@ const LIST_TTL_MS: u64 = 60_000;
 
 const INSTRUCTIONS: &str = "Lucina is the owner's personal AI assistant (memory, reminders, shopping, gym and body tracking). \
 Use lucina_decide for go-aheads instead of asking the owner; follow pending decisions with lucina_decision_status, or take them back with lucina_decision_withdraw when no answer is needed. \
-When you need a secret the owner has (an API key, a passphrase), ask for it by name with secret_request: he pastes it in the app, straight into Infisical; never ask him to paste a secret into a chat. ask_lucina is answers-only for agents, for consultation and memory; Lucina is told which client is asking, \
+When you need a secret the owner has (an API key, a passphrase), ask for it by name with secret_request: he pastes it in the app, straight into Infisical; never ask him to paste a secret into a chat. If he wants a secret placed on one of his devices (e.g. a VPN entry on his Mac), use secret_deliver instead; it needs the `secrets` capability on your MCP login. ask_lucina is answers-only for agents, for consultation and memory; Lucina is told which client is asking, \
 and only the owner's own trusted apps can hand her a task for his Lucina Agents from it. \
 Use the direct tools for quick reads (lucina_timeline, shopping_list, reminders_list, gym_summary, body_summary, lucina_status) \
 and small edits (shopping_add, shopping_mark_bought, reminder_create, reminder_cancel). \
@@ -60,6 +60,7 @@ notebook_create and notebook_add_source (a link, text, a file on Lucina's deskto
 with numbered citations (the text cites [source:<source id>-<n>]: keep those markers), notebook_search finds passages without a model, \
 notebook_transform runs a saved prompt on a source and notebook_podcast makes an episode. Sources take a moment to be read after they are added; nothing here deletes anything.\n\n\
 With the `photos` scope you can see the owner's photos: photo_search finds them and photo_get returns the picture.\n\n\
+With the `secrets` scope secret_deliver puts one of the owner's secrets, by name, on one of his fixed targets (secret_targets lists them): Lucina fetches and writes it herself, you never send or receive a value, and you get back only done or a plain reason.\n\n\
 Times are in the owner's time zone (see lucina_status). Never use these tools to buy things or contact other people; ask the owner first.";
 
 #[derive(Clone)]
@@ -270,6 +271,7 @@ impl LucinaMcp {
             "lucina_decision_status" => t.decision_status(args).await,
             "lucina_decision_withdraw" => t.decision_withdraw(args).await,
             "secret_request" => t.secret_request(args).await,
+            "secret_deliver" | "secret_targets" => t.secrets(name, args).await,
             "lucina_job_status" => t.job_status(args).await,
             "lucina_timeline" => t.timeline(args).await,
             "shopping_list" => t.shopping_list(args).await,

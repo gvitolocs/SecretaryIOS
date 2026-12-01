@@ -100,6 +100,7 @@ fn mask(s: &Scopes) -> u8 {
             Scope::Agents => 16,
             Scope::Notebooks => 32,
             Scope::Photos => 64,
+            Scope::Secrets => 128,
         })
         .fold(0, |a, b| a | b)
 }

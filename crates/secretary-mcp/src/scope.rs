@@ -24,6 +24,11 @@ use serde::{Deserialize, Serialize};
 ///   Separate from `read` and `write` because the sources are the owner's documents,
 ///   and never implied: explicit-only, like `agents`.
 ///
+/// - `secrets`: `secret_deliver` / `secret_targets` (`crate::secrets`): Lucina fetches one of the owner's
+///   secrets from Infisical BY NAME and writes it to one of his fixed targets herself; the client never sends
+///   or receives a value. Granted only like `computer` is (consent page, `token add-scope`, `oauth add-scope`)
+///   and never by default or implied: explicit-only, like `agents`, `notebooks` and `photos`.
+///
 /// - `photos`: the owner's photos themselves (`crate::photos`): search the Gallery and fetch a picture.
 ///   Separate from `read`, which many connectors hold, because a photo shows far more than a record;
 ///   never implied: explicit-only, like `agents` and `notebooks`.
@@ -37,10 +42,11 @@ pub enum Scope {
     Agents,
     Notebooks,
     Photos,
+    Secrets,
 }
 
 impl Scope {
-    pub const ALL: [Scope; 7] = [Scope::Read, Scope::Chat, Scope::Write, Scope::Computer, Scope::Agents, Scope::Notebooks, Scope::Photos];
+    pub const ALL: [Scope; 8] = [Scope::Read, Scope::Chat, Scope::Write, Scope::Computer, Scope::Agents, Scope::Notebooks, Scope::Photos, Scope::Secrets];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -51,6 +57,7 @@ impl Scope {
             Scope::Agents => "agents",
             Scope::Notebooks => "notebooks",
             Scope::Photos => "photos",
+            Scope::Secrets => "secrets",
         }
     }
 
@@ -63,13 +70,14 @@ impl Scope {
             "agents" => Some(Scope::Agents),
             "notebooks" => Some(Scope::Notebooks),
             "photos" => Some(Scope::Photos),
+            "secrets" => Some(Scope::Secrets),
             _ => None,
         }
     }
 
     /// Granted only when asked for by name (OAuth `scope`, `--scopes`, `add-scope`).
     pub fn explicit_only(self) -> bool {
-        matches!(self, Scope::Agents | Scope::Notebooks | Scope::Photos)
+        matches!(self, Scope::Agents | Scope::Notebooks | Scope::Photos | Scope::Secrets)
     }
 
     pub fn describe(self) -> &'static str {
@@ -83,6 +91,7 @@ impl Scope {
             Scope::Agents => "Run and steer your coding agents (Lucina Agents on nezopt) in worktrees: start runs, send follow-ups, read logs, diffs and files, stop and archive. It can never answer their permission requests, push or open PRs",
             Scope::Notebooks => "Use your Lucina Notebooks: read notebooks and their sources, add sources (links, text, files from Lucina's desktop, notes), ask questions answered only from the sources with citations, run transformations and make podcasts. It cannot delete anything",
             Scope::Photos => "See your photos: search the Gallery and fetch the pictures themselves",
+            Scope::Secrets => "Have Lucina put one of your secrets, by name, on one of your fixed targets (for example a VPN entry on your Mac) without asking you on your phone. The client never sees or sends a value",
         }
     }
 }
@@ -245,7 +254,7 @@ mod tests {
         assert!(!Scopes::parse_list("read,write,chat,computer,agents").unwrap().contains(Scope::Notebooks));
         assert!(!Scopes::default_grant().contains(Scope::Notebooks));
         assert!(Scopes::all().contains(Scope::Notebooks));
-        assert_eq!(Scopes::all().to_string(), "read,chat,write,computer,agents,notebooks,photos");
+        assert_eq!(Scopes::all().to_string(), "read,chat,write,computer,agents,notebooks,photos,secrets");
         assert_eq!(Scopes::parse_lenient("openid notebooks agents").to_oauth(), "agents notebooks");
     }
 

@@ -19,14 +19,26 @@ struct Fake {
     reply: Arc<Mutex<Value>>,
 }
 
-async fn handle(State(f): State<Fake>, m: Method, uri: Uri, h: HeaderMap, body: axum::body::Bytes) -> Json<Value> {
+async fn handle(
+    State(f): State<Fake>,
+    m: Method,
+    uri: Uri,
+    h: HeaderMap,
+    body: axum::body::Bytes,
+) -> Json<Value> {
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    f.seen.lock().unwrap().push((m.to_string(), uri.path().to_owned(), h, body));
+    f.seen
+        .lock()
+        .unwrap()
+        .push((m.to_string(), uri.path().to_owned(), h, body));
     Json(f.reply.lock().unwrap().clone())
 }
 
 async fn fake(reply: Value) -> (String, Fake) {
-    let f = Fake { reply: Arc::new(Mutex::new(reply)), ..Default::default() };
+    let f = Fake {
+        reply: Arc::new(Mutex::new(reply)),
+        ..Default::default()
+    };
     let app = Router::new().fallback(any(handle)).with_state(f.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
@@ -38,9 +50,17 @@ async fn fake(reply: Value) -> (String, Fake) {
 async fn a_token_without_secrets_cannot_list_or_call_them() {
     let (url, f) = fake(json!({})).await;
     let h = start_with(|cfg, _| cfg.backend_url = url).await;
-    let others = h.issue("mistral", "read,chat,write,computer,agents,notebooks,photos");
+    let others = h.issue(
+        "mistral",
+        "read,chat,write,computer,agents,notebooks,photos",
+    );
     let names = h.tool_names(&others).await;
-    assert!(!names.iter().any(|n| n == "secret_deliver" || n == "secret_targets"), "{names:?}");
+    assert!(
+        !names
+            .iter()
+            .any(|n| n == "secret_deliver" || n == "secret_targets"),
+        "{names:?}"
+    );
     for (tool, args) in [
         ("secret_deliver", json!({"name": "K", "target": "mac"})),
         ("secret_targets", json!({})),
@@ -62,7 +82,10 @@ async fn the_caller_comes_from_the_session_and_replies_are_one_sentence() {
     let h = start_with(|cfg, _| cfg.backend_url = url).await;
     let (id, tok) = h.issue_at("grok-bot", "secrets", 0);
     let names = h.tool_names(&tok).await;
-    assert!(names.iter().any(|n| n == "secret_deliver") && names.iter().any(|n| n == "secret_targets"), "{names:?}");
+    assert!(
+        names.iter().any(|n| n == "secret_deliver") && names.iter().any(|n| n == "secret_targets"),
+        "{names:?}"
+    );
 
     let (err, text) = h
         .call(
@@ -82,11 +105,20 @@ async fn the_caller_comes_from_the_session_and_replies_are_one_sentence() {
     let seen = f.seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     let (method, path, headers, body) = &seen[0];
-    assert_eq!((method.as_str(), path.as_str()), ("POST", "/v1/secrets/deliver"));
-    assert_eq!(headers["authorization"], format!("Bearer {DEVICE_TOKEN}").as_str());
+    assert_eq!(
+        (method.as_str(), path.as_str()),
+        ("POST", "/v1/secrets/deliver")
+    );
+    assert_eq!(
+        headers["authorization"],
+        format!("Bearer {DEVICE_TOKEN}").as_str()
+    );
     assert_eq!(headers["x-secretary-caller"], "mcp:grok-bot");
     assert_eq!(headers["x-secretary-caller-id"], id.as_str());
-    assert_eq!(body, &json!({"name": "VODAFONE_SALERNO_L2TP_PSK", "target": "mac-vpn-vodafone-salerno"}));
+    assert_eq!(
+        body,
+        &json!({"name": "VODAFONE_SALERNO_L2TP_PSK", "target": "mac-vpn-vodafone-salerno"})
+    );
 }
 
 #[tokio::test]
@@ -100,7 +132,10 @@ async fn value_shaped_arguments_never_reach_the_backend() {
         json!({"name": "A", "target": "mac", "project": "x".repeat(200)}),
     ] {
         let (err, text) = h.call(&tok, "secret_deliver", args).await;
-        assert!(err && text.contains("pass the secret's name, never its value"), "{text}");
+        assert!(
+            err && text.contains("pass the secret's name, never its value"),
+            "{text}"
+        );
         assert!(!text.contains("hunter2"), "{text}");
     }
     assert!(f.seen.lock().unwrap().is_empty());
@@ -111,18 +146,38 @@ async fn refused_pending_and_targets() {
     let (url, f) = fake(json!({"status": "refused", "secret_name": "K", "target": "t1", "reason": "your Mac is locked"})).await;
     let h = start_with(|cfg, _| cfg.backend_url = url).await;
     let tok = h.issue("grok-bot", "secrets");
-    let (err, text) = h.call(&tok, "secret_deliver", json!({"name": "K", "target": "t1"})).await;
-    assert!(!err && text == "Refused: your Mac is locked.", "{err} {text}");
+    let (err, text) = h
+        .call(&tok, "secret_deliver", json!({"name": "K", "target": "t1"}))
+        .await;
+    assert!(
+        !err && text == "Refused: your Mac is locked.",
+        "{err} {text}"
+    );
 
-    *f.reply.lock().unwrap() = json!({"status": "pending_card", "secret_name": "K", "target": "t1", "card_id": "card_9"});
-    let (err, text) = h.call(&tok, "secret_deliver", json!({"name": "K", "target": "t1"})).await;
-    assert!(!err && text.starts_with("Pending: ") && text.contains("card_9"), "{text}");
+    *f.reply.lock().unwrap() =
+        json!({"status": "pending_card", "secret_name": "K", "target": "t1", "card_id": "card_9"});
+    let (err, text) = h
+        .call(&tok, "secret_deliver", json!({"name": "K", "target": "t1"}))
+        .await;
+    assert!(
+        !err && text.starts_with("Pending: ") && text.contains("card_9"),
+        "{text}"
+    );
 
-    *f.reply.lock().unwrap() = json!({"targets": [{"id": "t1", "label": "Vodafone Salerno L2TP", "kind": "vpn"}]});
+    *f.reply.lock().unwrap() =
+        json!({"targets": [{"id": "t1", "label": "Vodafone Salerno L2TP", "kind": "vpn"}]});
     let (err, text) = h.call(&tok, "secret_targets", json!({})).await;
-    assert!(!err && text.contains("t1") && text.contains("Vodafone Salerno L2TP") && text.contains("vpn"), "{text}");
+    assert!(
+        !err && text.contains("t1")
+            && text.contains("Vodafone Salerno L2TP")
+            && text.contains("vpn"),
+        "{text}"
+    );
     let seen = f.seen.lock().unwrap();
     let last = seen.last().unwrap();
-    assert_eq!((last.0.as_str(), last.1.as_str()), ("GET", "/v1/secrets/targets"));
+    assert_eq!(
+        (last.0.as_str(), last.1.as_str()),
+        ("GET", "/v1/secrets/targets")
+    );
     assert_eq!(last.2["x-secretary-caller"], "mcp:grok-bot");
 }

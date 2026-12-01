@@ -1062,6 +1062,8 @@ pub struct AuthorizeForm {
     scope_notebooks: Option<String>,
     #[serde(default)]
     scope_photos: Option<String>,
+    #[serde(default)]
+    scope_secrets: Option<String>,
 }
 
 pub async fn authorize_post(
@@ -1120,6 +1122,7 @@ pub async fn authorize_post(
             (Scope::Agents, &f.scope_agents),
             (Scope::Notebooks, &f.scope_notebooks),
             (Scope::Photos, &f.scope_photos),
+            (Scope::Secrets, &f.scope_secrets),
         ]
         .into_iter()
         .filter(|(_, v)| v.is_some())
