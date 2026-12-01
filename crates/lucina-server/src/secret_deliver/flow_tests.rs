@@ -1058,7 +1058,8 @@ async fn the_self_test_fails_when_the_canary_is_planted_in_any_sink() {
     assert!(leaks(PLANT, &h.sinks()).is_empty());
 
     // Plant it, for real, in each sink in turn; the scan must name that sink.
-    let plant: Vec<(&str, Box<dyn Fn(&mut Harness)>)> = vec![
+    type Plant = Box<dyn Fn(&mut Harness)>;
+    let plant: Vec<(&str, Plant)> = vec![
         (
             "replies",
             Box::new(|h| h.replies.push(Reply::refused("canary-vpn", PLANT, "x"))),

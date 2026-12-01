@@ -315,6 +315,22 @@ mod tests {
     }
 
     #[test]
+    fn the_shipped_example_loads_and_sets_only_mcp_secrets_free() {
+        let c = parse(include_str!(
+            "../../../../deploy/lucina-rs/secret-deliver.example.toml"
+        ))
+        .unwrap();
+        assert!(!c.mcp_secrets_needs_card);
+        assert_eq!(
+            c.devices
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>(),
+            ["mac", "iphone", "juno"]
+        );
+    }
+
+    #[test]
     fn the_example_loads() {
         let c = parse(EXAMPLE).unwrap();
         assert_eq!(c.devices.len(), 3);
