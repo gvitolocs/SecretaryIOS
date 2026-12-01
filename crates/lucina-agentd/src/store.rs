@@ -37,6 +37,34 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
+/// A database from before a column: `CREATE TABLE IF NOT EXISTS` never changes a table that is
+/// already there, so the columns added since this one are created here. Rows from before read as
+/// NULL, which is what they mean: an agent that was never given the guidelines has no version.
+fn migrate(c: &Connection) -> Result<(), StoreError> {
+    add_column(c, "agents", "guidelines_hash", "TEXT")
+}
+
+/// `ALTER TABLE .. ADD COLUMN` when the column is not there yet. Two daemons opening one file at
+/// once may both try; the one that loses the race finds the column and goes on.
+fn add_column(c: &Connection, table: &str, column: &str, decl: &str) -> Result<(), StoreError> {
+    let has = c
+        .prepare(&format!(
+            "SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{column}'"
+        ))?
+        .exists([])?;
+    if has {
+        return Ok(());
+    }
+    match c.execute(
+        &format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"),
+        [],
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if e.to_string().contains("duplicate column") => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 impl Store {
     pub fn open(dir: &Path) -> Result<Self, StoreError> {
         fs::create_dir_all(dir)?;
@@ -49,7 +77,8 @@ impl Store {
                  id TEXT PRIMARY KEY,
                  idempotency_key TEXT UNIQUE,
                  created_at TEXT NOT NULL,
-                 record TEXT NOT NULL
+                 record TEXT NOT NULL,
+                 guidelines_hash TEXT
              );
              CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, record TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS workspaces (id TEXT PRIMARY KEY, record TEXT NOT NULL);
@@ -76,6 +105,7 @@ impl Store {
                  PRIMARY KEY (agent_id, subagent_id, seq)
              );",
         )?;
+        migrate(&db)?;
         Ok(Store { db: Mutex::new(db), timelines })
     }
 
@@ -92,9 +122,17 @@ impl Store {
     pub fn save(&self, record: &AgentRecord) -> Result<(), StoreError> {
         let json = serde_json::to_string(record)?;
         self.db().execute(
-            "INSERT INTO agents (id, idempotency_key, created_at, record) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(id) DO UPDATE SET record = excluded.record",
-            params![record.id, record.idempotency_key, record.created_at, json],
+            "INSERT INTO agents (id, idempotency_key, created_at, record, guidelines_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET record = excluded.record,
+                                           guidelines_hash = excluded.guidelines_hash",
+            params![
+                record.id,
+                record.idempotency_key,
+                record.created_at,
+                json,
+                record.guidelines_hash
+            ],
         )?;
         Ok(())
     }

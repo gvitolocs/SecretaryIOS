@@ -6,6 +6,7 @@
 //! that is never held across an await; provider calls run outside it.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -921,6 +922,7 @@ impl Manager {
             external: r.external.then_some(true),
             owner_device_id: r.owner_device_id.clone(),
             host: r.host.clone(),
+            guidelines_hash: r.guidelines_hash.clone(),
         }
     }
 
@@ -1535,6 +1537,7 @@ impl Manager {
             owner_device_id: req.owner_device_id.clone(),
             host: req.host.clone(),
             seed_context: req.seed_context.clone().filter(|c| !c.trim().is_empty()),
+            guidelines_hash: None,
         };
         self.inner.store.save(&record)?;
         let id = record.id.clone();
@@ -1703,9 +1706,36 @@ impl Manager {
         }
     }
 
+    /// The directory an agent's guidelines are read from: its cwd, but only for the turn that
+    /// starts a session. `None` when the agent has a history, when it was already given the
+    /// guidelines (the once guard, and the reason its version is on the record), when agentd
+    /// sends it nothing at all (an external agent) and when it is not in the table.
+    ///
+    /// Sampled in one short lock, before [`Self::start_turn`] marks the turn as started: the
+    /// read itself is a `git` child process, so it never happens with the lock held.
+    fn guidelines_dir(&self, id: &str) -> Option<PathBuf> {
+        let agents = self.lock();
+        let a = agents.get(id)?;
+        if !a.rows.is_empty() || a.record.guidelines_hash.is_some() {
+            return None;
+        }
+        let r = &a.record;
+        if r.external || r.provider == ext::PROVIDER || ext::is_session(&r.provider) {
+            return None;
+        }
+        Some(PathBuf::from(&r.cwd))
+    }
+
     /// A foreground turn: running right away (Paseo `streamAgent`), the provider's
     /// own `turn_started` is then a no-op.
     async fn start_turn(&self, id: &str, prompt: &str) -> Result<(), ManagerError> {
+        // The shared guidelines, ahead of the first prompt of a session (LA-C082,
+        // [`crate::guidelines`]). Reading them is git work, so it happens here — off the
+        // blocking pool and outside the state mutex — and a turn is never delayed for it.
+        let found = match self.guidelines_dir(id) {
+            Some(cwd) => crate::guidelines::load(&cwd).await,
+            None => crate::guidelines::Found::Nothing,
+        };
         let session = self.ensure_loaded(id).await?;
         self.note_base(id).await;
         // A fork's chat history goes ahead of its first prompt, once; the timeline shows
@@ -1729,10 +1759,38 @@ impl Manager {
             }
             agent.record.last_user_message_at = Some(now_iso());
             let seed = agent.record.seed_context.take();
-            let sent = match &seed {
-                Some(context) => format!("{context}\n\n{prompt}"),
-                None => prompt.to_string(),
+            // Guidelines, then the fork's history, then the prompt. An oversized file is only
+            // ever a note: the turn starts, and the run is told in its timeline and in the log.
+            let block = match &found {
+                _ if agent.record.guidelines_hash.is_some() => None,
+                crate::guidelines::Found::Text(text) => {
+                    agent.record.guidelines_hash = Some(crate::guidelines::hash(text));
+                    Some(crate::guidelines::wrap(text))
+                }
+                crate::guidelines::Found::Oversized(bytes) => {
+                    let note = format!(
+                        "guidelines not injected: {bytes} bytes, cap {}",
+                        crate::guidelines::CAP
+                    );
+                    tracing::warn!("agent {}: {note}", agent.record.id);
+                    self.append(
+                        agent,
+                        TimelineItem::Notification {
+                            level: lucina_agents::timeline::NotificationLevel::Warning,
+                            message: note,
+                        },
+                        None,
+                    );
+                    None
+                }
+                crate::guidelines::Found::Nothing => None,
             };
+            let mut sent = block.unwrap_or_default();
+            if let Some(context) = &seed {
+                sent.push_str(context);
+                sent.push_str("\n\n");
+            }
+            sent.push_str(prompt);
             self.persist(agent);
             self.publish_state(agent);
             (sent, seed)
@@ -1761,6 +1819,9 @@ impl Manager {
                     agent.record.last_error = Some(e.0.clone());
                     // The history wasn't delivered: the next prompt carries it.
                     agent.record.seed_context = seed;
+                    // Nor were the guidelines: the next one carries those too, and its own
+                    // version is what the record ends up naming.
+                    agent.record.guidelines_hash = None;
                     if let Some((class, detector)) =
                         failed.then(|| self.handoff_check(agent)).flatten()
                     {

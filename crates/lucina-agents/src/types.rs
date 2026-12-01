@@ -225,6 +225,11 @@ pub struct AgentRecord {
     /// agent's first prompt and then forgotten.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_context: Option<String>,
+    /// Lucina only: the guidelines this agent was given on its first turn
+    /// (`lucina_agentd::guidelines`), as the first twelve hex characters of their sha256.
+    /// `None` when it was given none, so a later job can count the runs that saw each version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidelines_hash: Option<String>,
 }
 
 impl AgentRecord {
@@ -354,6 +359,10 @@ pub struct AgentSnapshot {
     pub owner_device_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// Lucina only: the guidelines the agent was given, as in
+    /// [`AgentRecord::guidelines_hash`]; absent when it was given none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidelines_hash: Option<String>,
 }
 
 /// Paseo `AgentListItemPayloadSchema`, plus Lucina's state bucket.

@@ -606,6 +606,10 @@ fn inspect_data(snap: &Value) -> Value {
     if !snap["gate"].is_null() {
         data["Gate"] = snap["gate"].clone();
     }
+    // Likewise the guidelines version, only for a run that was given one (LA-C082).
+    if !snap["guidelinesHash"].is_null() {
+        data["GuidelinesHash"] = snap["guidelinesHash"].clone();
+    }
     data
 }
 
@@ -1402,6 +1406,9 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
                         .join(", ")
                 }
             }]);
+            if !data["GuidelinesHash"].is_null() {
+                rows.push(vec!["GuidelinesHash".into(), s(&data["GuidelinesHash"])]);
+            }
             if !subs.is_empty() {
                 rows.push(vec![
                     "Subagents".into(),
@@ -1729,5 +1736,16 @@ mod tests {
             "since": "2026-11-19T10:00:00Z",
         }));
         assert!(!cell.contains("SECRET-ERROR-TEXT"), "{cell}");
+    }
+
+    /// A run that was given the guidelines shows its version in `lagent inspect`; one that
+    /// was not shows Paseo's key set unchanged (LA-C082).
+    #[test]
+    fn the_guidelines_version_shows_in_inspect_only_for_a_run_that_has_one() {
+        use super::inspect_data;
+        let given = inspect_data(&json!({"id": "abc1234", "guidelinesHash": "deadbeef0000"}));
+        assert_eq!(given["GuidelinesHash"], "deadbeef0000");
+        let none = inspect_data(&json!({"id": "abc1234"}));
+        assert!(none.get("GuidelinesHash").is_none(), "{none}");
     }
 }
