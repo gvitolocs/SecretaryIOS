@@ -69,8 +69,14 @@ impl Tool for SecretDeliverTool {
         )
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let _ = (&args, ctx);
-        Err(ToolError::new("not built"))
+        let a: DeliverArgs = super::args(args)?;
+        // The caller is Lucina's own chat, fixed here: the model cannot say it is anything else, so the server
+        // always asks the owner's card.
+        let body = json!({
+            "name": a.name, "project": a.project, "environment": a.environment, "path": a.path, "target": a.target,
+            "caller": {"kind": "chat", "name": "lucina", "id": ctx.session_id, "capabilities": []},
+        });
+        self.deliverer.deliver(body).await.map_err(ToolError::new)
     }
 }
 
@@ -97,8 +103,8 @@ impl Tool for SecretTargetsTool {
         SideEffect::None
     }
     async fn call(&self, args: Value, _ctx: &Ctx) -> ToolResult {
-        let _ = args;
-        Err(ToolError::new("not built"))
+        let _: NoArgs = super::args(args)?;
+        self.deliverer.targets().await.map_err(ToolError::new)
     }
 }
 
