@@ -45,6 +45,7 @@ pub mod ratelimit;
 pub mod reach;
 pub mod routes;
 pub mod secrets;
+pub mod secrets_deliver;
 pub mod service;
 pub mod sessions;
 pub mod shopping;
