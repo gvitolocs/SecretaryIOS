@@ -3,3 +3,5 @@
 
 pub mod config;
 pub mod decide;
+pub mod receiver;
+pub mod tailnet;
