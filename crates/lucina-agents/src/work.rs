@@ -100,6 +100,8 @@ pub enum WorkState {
     EndedEmpty,
     /// The run is gone: `lane` ended it as `lost`, or it stopped answering for a run old enough.
     Lost,
+    /// The owner ended the run on purpose: `lane stop` says `stopped`.
+    Stopped,
 }
 
 impl WorkState {
@@ -119,6 +121,7 @@ impl WorkState {
             "ended_empty" => WorkState::EndedEmpty,
             "ended_with_jobs_queued" => WorkState::EndedJobsQueued,
             "lost" => WorkState::Lost,
+            "stopped" => WorkState::Stopped,
             _ => return None,
         })
     }
@@ -138,6 +141,7 @@ impl WorkState {
             WorkState::EndedEmpty => "ended_empty",
             WorkState::EndedJobsQueued => "ended_jobs_queued",
             WorkState::Lost => "lost",
+            WorkState::Stopped => "stopped",
         }
     }
 
@@ -159,8 +163,9 @@ impl WorkState {
             WorkState::EndedJobsQueued => 6,
             WorkState::EndedDirty => 7,
             WorkState::EndedEmpty => 8,
-            // 9 is what `lane wait` itself gives for a lost run.
+            // 9 is what `lane wait` itself gives for a lost run; stopped takes the next code.
             WorkState::Lost => 9,
+            WorkState::Stopped => 10,
         }
     }
 }
@@ -725,7 +730,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const ALL: [WorkState; 13] = [
+    const ALL: [WorkState; 14] = [
         WorkState::Starting,
         WorkState::Queued,
         WorkState::Running,
@@ -739,6 +744,7 @@ mod tests {
         WorkState::EndedJobsQueued,
         WorkState::EndedEmpty,
         WorkState::Lost,
+        WorkState::Stopped,
     ];
 
     fn job(id: &str, lead: &str, state: WorkState, priority: Priority, created: &str) -> WorkJob {
@@ -767,6 +773,7 @@ mod tests {
             ("ended_dirty", WorkState::EndedDirty),
             ("ended_empty", WorkState::EndedEmpty),
             ("ended_with_jobs_queued", WorkState::EndedJobsQueued),
+            ("stopped", WorkState::Stopped),
         ];
         for (raw, want) in pairs {
             assert_eq!(WorkState::from_lane(raw), Some(want), "{raw}");
@@ -792,6 +799,7 @@ mod tests {
             (WorkState::EndedJobsQueued, true, 6),
             (WorkState::EndedEmpty, true, 8),
             (WorkState::Lost, true, 9),
+            (WorkState::Stopped, true, 10),
         ];
         assert_eq!(want.len(), ALL.len());
         for (state, terminal, code) in want {
@@ -1788,15 +1796,14 @@ mod tests {
         assert_eq!(j.note, None);
     }
 
-    /// `lane stop` ends a run on purpose and calls it `stopped`. The three facts the brief asks
-    /// for, told without naming the variant: the word is known, the run is over, and the wait
-    /// has a code of its own.
+    /// `lane stop` ends a run on purpose and calls it `stopped`: the word is known, the run is
+    /// over at once, and the wait has a code of its own.
     #[test]
     fn a_run_lane_stopped_is_known_over_at_once_and_exits_10() {
-        let s = WorkState::from_lane("stopped").expect("`stopped` is a state `lane` really says");
-        assert_eq!(s.as_str(), "stopped");
-        assert!(s.is_terminal(), "a run that was stopped is over");
-        assert_eq!(s.wait_exit_code(), 10);
+        assert_eq!(WorkState::from_lane("stopped"), Some(WorkState::Stopped));
+        assert_eq!(WorkState::Stopped.as_str(), "stopped");
+        assert!(WorkState::Stopped.is_terminal(), "a stopped run is over");
+        assert_eq!(WorkState::Stopped.wait_exit_code(), 10);
     }
 
     #[test]
@@ -1813,7 +1820,7 @@ mod tests {
             &mut j,
             &json!({"state": "stopped", "lane": null, "note": null, "reason": null, "accepted": null})
         ));
-        assert_eq!(j.state.as_str(), "stopped", "{j:?}");
+        assert_eq!(j.state, WorkState::Stopped, "{j:?}");
         assert!(j.state.is_terminal());
         assert_eq!(j.lane_state.as_deref(), Some("stopped"));
         assert_eq!(j.note, None, "not an unknown lane state");

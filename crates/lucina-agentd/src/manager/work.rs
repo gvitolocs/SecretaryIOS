@@ -2865,7 +2865,7 @@ deep-codex = ["qoder", "codex-a"]
         });
         m.work_poll().await;
         let kept = m.work_get("wk-1").expect("the job is gone");
-        assert_eq!(kept.state.as_str(), "stopped", "{kept:?}");
+        assert_eq!(kept.state, WorkState::Stopped, "{kept:?}");
         assert!(kept.state.is_terminal(), "{kept:?}");
         assert_eq!(kept.lane_state.as_deref(), Some("stopped"));
         assert_eq!(kept.note, None, "the state is one agentd knows: {kept:?}");

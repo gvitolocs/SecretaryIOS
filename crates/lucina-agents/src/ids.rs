@@ -937,8 +937,9 @@ pub fn lane_run_id(run_id: &str, name: &str) -> String {
 
 /// The run state a work job's end gives, when it gives one. `Verified` is `verified` (`empty`
 /// when the job left nothing); `Done` is only `empty` when it left nothing (the lead accepts
-/// or dismisses it); every ending that went wrong is `failed`; `EndedEmpty` (lane itself found
-/// nothing) is `empty`; a job that has not ended gives `None`.
+/// or dismisses it); every ending that went wrong is `failed`, `lane`'s own `stopped` end with
+/// them (the store has no state of its own for a run that was stopped); `EndedEmpty` (lane
+/// itself found nothing) is `empty`; a job that has not ended gives `None`.
 pub fn run_state_for(work_state: WorkState, empty: Option<bool>) -> Option<&'static str> {
     let nothing = empty == Some(true);
     match work_state {
@@ -951,7 +952,8 @@ pub fn run_state_for(work_state: WorkState, empty: Option<bool>) -> Option<&'sta
         | WorkState::DirtyAfterQuota
         | WorkState::EndedDirty
         | WorkState::EndedJobsQueued
-        | WorkState::Lost => Some("failed"),
+        | WorkState::Lost
+        | WorkState::Stopped => Some("failed"),
         WorkState::Starting | WorkState::Queued | WorkState::Running => None,
     }
 }
@@ -1944,6 +1946,7 @@ GC\tJS\tgarbage collector, twice\nHOST\tLucinaJS: host objects (CRASH-04)\nREENT
             EndedDirty,
             EndedJobsQueued,
             Lost,
+            Stopped,
         ] {
             assert_eq!(run_state_for(s, None), Some("failed"), "{s:?}");
             assert_eq!(run_state_for(s, Some(true)), Some("failed"), "{s:?}");
