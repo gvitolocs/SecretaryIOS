@@ -30,6 +30,8 @@
 //!   session's way to main, production and the owner's devices).
 //! - [`trunks`]: which branch is a repo's trunk, and the table that overrides it where the
 //!   remote does not carry it.
+//! - [`guidelines`]: the one shared text every agent is given on its first turn, read off the
+//!   trunk of its repo and never off the working tree.
 
 #![forbid(unsafe_code)]
 
@@ -43,6 +45,7 @@ pub mod devices;
 /// starts with, instead of whatever the daemon's own environment holds.
 pub mod env;
 pub mod external;
+pub mod guidelines;
 pub mod journal;
 pub mod jsonrpc;
 pub mod juno_mcp;
