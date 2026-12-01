@@ -264,7 +264,7 @@ async fn voice_over_the_limit_gets_nodes_refusal() {
     assert_eq!(s.len(), 1);
     assert_eq!(
         s[0]["text"],
-        "Sono Lucina: questo audio è troppo lungo (1000s). Limite attuale: 900s."
+        "I'm Lucina: this audio is too long (1000s). The current limit is 900s."
     );
     let reqs = api.received_requests().await.unwrap();
     assert!(!reqs.iter().any(|r| r.url.path().ends_with("/getFile")));
