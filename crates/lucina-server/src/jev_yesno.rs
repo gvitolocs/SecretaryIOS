@@ -94,10 +94,10 @@ pub fn sensitive_min() -> f64 {
 
 /// Open-question words: such a message is never a yes/no question, so no Jev call.
 const OPEN_WORDS: &[&str] = &[
-    "what", "when", "where", "who", "whom", "whose", "why", "how", "which", "cosa", "che", "quando",
-    "dove", "chi", "perché", "perche", "come", "quanto", "quanti", "quanta", "quante", "quale",
-    "quali", "hvad", "hvornår", "hvor", "hvem", "hvorfor", "hvordan", "hvilken", "hvilke", "hvilket",
-    // the stems of "cos'è", "com'è", "dov'è", "quant'è"
+    "what", "when", "where", "who", "whom", "whose", "why", "how", "which", "cosa", "che",
+    "quando", "dove", "chi", "perché", "perche", "come", "quanto", "quanti", "quanta", "quante",
+    "quale", "quali", "hvad", "hvornår", "hvor", "hvem", "hvorfor", "hvordan", "hvilken", "hvilke",
+    "hvilket", // the stems of "cos'è", "com'è", "dov'è", "quant'è"
     "cos", "com", "dov", "quant",
 ];
 
@@ -239,7 +239,10 @@ pub async fn gate(jev: &Jev, text: &str, recent: &str) -> Option<Gate> {
     }
     let recent: String = tail_chars(recent, 800);
     let state = json!({"message": text, "recent_turns": recent});
-    let d = jev.decide("yesno_gate", state, &gate_questions()).await.ok()?;
+    let d = jev
+        .decide("yesno_gate", state, &gate_questions())
+        .await
+        .ok()?;
     let p = d.yes("yes_no")?;
     let (kind, kind_p) = d.choice("kind")?;
     let kind = Kind::from_name(kind)?;
@@ -322,8 +325,8 @@ pub fn calendar_facts(events: &[Value], now: DateTime<Utc>, tz: Tz) -> Vec<Fact>
         .iter()
         .filter_map(|e| {
             let day = event_day(e, tz)?;
-            let line = lucina_intent::calendar::event_lines(std::slice::from_ref(e), tz, "en")
-                .pop()?;
+            let line =
+                lucina_intent::calendar::event_lines(std::slice::from_ref(e), tz, "en").pop()?;
             let rel = match (day - today).num_days() {
                 0 => " (today)",
                 1 => " (tomorrow)",
@@ -332,7 +335,11 @@ pub fn calendar_facts(events: &[Value], now: DateTime<Utc>, tz: Tz) -> Vec<Fact>
             Some(Fact {
                 source: "calendar",
                 text: clip(
-                    &format!("{} {}{rel} {line}", day.format("%a"), day.format("%Y-%m-%d")),
+                    &format!(
+                        "{} {}{rel} {line}",
+                        day.format("%a"),
+                        day.format("%Y-%m-%d")
+                    ),
                     240,
                 ),
             })
@@ -344,7 +351,13 @@ pub fn calendar_facts(events: &[Value], now: DateTime<Utc>, tz: Tz) -> Vec<Fact>
 pub fn calendar_coverage(ranges: &[(String, String)]) -> String {
     let r: Vec<String> = ranges
         .iter()
-        .map(|(f, t)| if f == t { f.clone() } else { format!("{f}..{t}") })
+        .map(|(f, t)| {
+            if f == t {
+                f.clone()
+            } else {
+                format!("{f}..{t}")
+            }
+        })
         .collect();
     format!(
         "Calendar shown for {} only; other days are not shown here (unknown, not empty).",
@@ -384,7 +397,10 @@ pub fn shopping_facts(items: &[Value]) -> Vec<Fact> {
         out.push(Fact {
             source: "shopping",
             text: clip(
-                &format!("Shopping list, recently bought (not to buy): {}", bought.join(", ")),
+                &format!(
+                    "Shopping list, recently bought (not to buy): {}",
+                    bought.join(", ")
+                ),
                 400,
             ),
         });
@@ -508,7 +524,9 @@ pub async fn gather(
     let tz = st.cfg.time_zone;
     let local = now.with_timezone(&tz).date_naive();
     let from = local.format("%Y-%m-%d").to_string();
-    let to = (local + chrono::Days::new(7)).format("%Y-%m-%d").to_string();
+    let to = (local + chrono::Days::new(7))
+        .format("%Y-%m-%d")
+        .to_string();
     // A day he names outside the next week ("per il 28 agosto…") is read too.
     let asked = lucina_intent::calendar::parse_question(question, now, tz)
         .map(|q| (q.from, q.to))
@@ -571,14 +589,26 @@ pub async fn gather(
             .secretary
             .call(Method::GET, &format!("/v1/gym/state?timezone={tz_q}"), None)
             .await;
-        if r.ok { gym_facts(&r.data) } else { Vec::new() }
+        if r.ok {
+            gym_facts(&r.data)
+        } else {
+            Vec::new()
+        }
     });
     let body = within(async {
         let r = st
             .secretary
-            .call(Method::GET, &format!("/v1/body/state?timezone={tz_q}"), None)
+            .call(
+                Method::GET,
+                &format!("/v1/body/state?timezone={tz_q}"),
+                None,
+            )
             .await;
-        if r.ok { body_facts(&r.data) } else { Vec::new() }
+        if r.ok {
+            body_facts(&r.data)
+        } else {
+            Vec::new()
+        }
     });
     let (calendar, shopping, reminders, gym, body) =
         tokio::join!(calendar, shopping, reminders, gym, body);
@@ -852,7 +882,12 @@ pub fn reason_facts(facts: &Facts, evidence: Option<usize>) -> Vec<String> {
                     .take(8),
             )
             .collect(),
-        None => facts.facts.iter().take(25).map(|f| f.text.clone()).collect(),
+        None => facts
+            .facts
+            .iter()
+            .take(25)
+            .map(|f| f.text.clone())
+            .collect(),
     }
 }
 
@@ -860,7 +895,9 @@ pub fn reason_facts(facts: &Facts, evidence: Option<usize>) -> Vec<String> {
 /// first, or the model disagreeing with the answer).
 pub fn clean_reason(raw: &str) -> Option<String> {
     let line = raw.trim().lines().next()?.trim();
-    let line = line.trim_matches(|c| c == '"' || c == '“' || c == '”' || c == '«' || c == '»').trim();
+    let line = line
+        .trim_matches(|c| c == '"' || c == '“' || c == '”' || c == '«' || c == '»')
+        .trim();
     let up = line.to_uppercase();
     if line.chars().count() < 3
         || line.chars().count() > 240
@@ -917,7 +954,11 @@ pub async fn phrase_reason(
         if general {
             "(general knowledge)".to_owned()
         } else {
-            facts.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n")
+            facts
+                .iter()
+                .map(|f| format!("- {f}"))
+                .collect::<Vec<_>>()
+                .join("\n")
         }
     );
     let req = ChatRequest {
@@ -950,12 +991,20 @@ pub async fn phrase_reason(
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     /// Her whole reply.
-    Answer { reply: String },
+    Answer {
+        reply: String,
+    },
     /// Say this, then the normal answer.
-    Unsure { line: String },
-    Hedge { line: String },
+    Unsure {
+        line: String,
+    },
+    Hedge {
+        line: String,
+    },
     /// The normal path, unchanged; why (for the log).
-    Pass { why: &'static str },
+    Pass {
+        why: &'static str,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1074,10 +1123,20 @@ pub async fn run(
     }
     // About her or the conversation ("sei sicura?", "are you online?"): her own words answer best.
     if g.kind == Kind::Lucina {
-        return finish(run, Outcome::Pass { why: "about_lucina" });
+        return finish(
+            run,
+            Outcome::Pass {
+                why: "about_lucina",
+            },
+        );
     }
     if let Some(topic) = g.sensitive {
-        return finish(run, Outcome::Hedge { line: hedge_line(lang, topic) });
+        return finish(
+            run,
+            Outcome::Hedge {
+                line: hedge_line(lang, topic),
+            },
+        );
     }
     let facts = if g.kind == Kind::General {
         Facts {
@@ -1089,7 +1148,12 @@ pub async fn run(
     };
     run.facts = facts.facts.len();
     let Some(v) = answer(jev, question, g.kind, &facts).await else {
-        return finish(run, Outcome::Pass { why: "jev_unavailable" });
+        return finish(
+            run,
+            Outcome::Pass {
+                why: "jev_unavailable",
+            },
+        );
     };
     run.jev_ms += v.ms;
     run.verdict = Some(v.clone());
@@ -1099,9 +1163,21 @@ pub async fn run(
         Decision::NotSettled if g.kind == Kind::Live => {
             return finish(run, Outcome::Pass { why: "live_lookup" })
         }
-        Decision::NotSettled => return finish(run, Outcome::Pass { why: "not_in_facts" }),
+        Decision::NotSettled => {
+            return finish(
+                run,
+                Outcome::Pass {
+                    why: "not_in_facts",
+                },
+            )
+        }
         Decision::Unsure => {
-            return finish(run, Outcome::Unsure { line: unsure_line(lang).into() })
+            return finish(
+                run,
+                Outcome::Unsure {
+                    line: unsure_line(lang).into(),
+                },
+            )
         }
     };
     let evidence = v.evidence.filter(|(_, p)| *p >= 0.3).map(|(i, _)| i);
@@ -1113,7 +1189,12 @@ pub async fn run(
     let reason = match phrase_reason(st, lang, question, yes, &reason_from).await {
         Reason::Text(t) => t,
         Reason::Disagree => {
-            return finish(run, Outcome::Unsure { line: unsure_line(lang).into() })
+            return finish(
+                run,
+                Outcome::Unsure {
+                    line: unsure_line(lang).into(),
+                },
+            )
         }
         // The model failed: the evidence fact as it is (never a sentence of our own).
         Reason::None => evidence
@@ -1123,7 +1204,12 @@ pub async fn run(
     };
     // No reason to give: a bare "No (94%)" is not an answer he can check.
     if reason.trim().is_empty() {
-        return finish(run, Outcome::Unsure { line: unsure_line(lang).into() });
+        return finish(
+            run,
+            Outcome::Unsure {
+                line: unsure_line(lang).into(),
+            },
+        );
     }
     finish(
         run,
@@ -1135,7 +1221,13 @@ pub async fn run(
 
 /// `POST /api/secretary/jev/yesno`: the same path on a text, no turn (calibration and the replay).
 /// `gate_only`: the screen and Jev's gate, no state or answer (old questions about "today").
-pub async fn preview(st: &AppState, text: &str, recent: &str, lang: &str, gate_only: bool) -> Value {
+pub async fn preview(
+    st: &AppState,
+    text: &str,
+    recent: &str,
+    lang: &str,
+    gate_only: bool,
+) -> Value {
     if gate_only {
         let screened = looks_like_question(text);
         let g = match screened {

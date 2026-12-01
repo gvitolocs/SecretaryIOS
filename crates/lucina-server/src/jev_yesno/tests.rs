@@ -73,14 +73,30 @@ fn first_word_handles_apostrophes_and_leading_punctuation() {
 #[test]
 fn thresholds_answer_only_when_sure_and_settled() {
     let d = |k, p, g| decide_with(k, &verdict(p, g), 0.75, 0.6);
-    assert_eq!(d(Kind::Personal, 0.93, Some(0.9)), Decision::Answer { yes: true, certainty: 0.93 });
-    let Decision::Answer { yes: false, certainty } = d(Kind::Personal, 0.1, Some(0.8)) else {
+    assert_eq!(
+        d(Kind::Personal, 0.93, Some(0.9)),
+        Decision::Answer {
+            yes: true,
+            certainty: 0.93
+        }
+    );
+    let Decision::Answer {
+        yes: false,
+        certainty,
+    } = d(Kind::Personal, 0.1, Some(0.8))
+    else {
         panic!("a sure no");
     };
     assert!((certainty - 0.9).abs() < 1e-9);
     // The bars themselves count.
-    assert!(matches!(d(Kind::Personal, 0.75, Some(0.6)), Decision::Answer { yes: true, .. }));
-    assert!(matches!(d(Kind::Personal, 0.25, Some(0.6)), Decision::Answer { yes: false, .. }));
+    assert!(matches!(
+        d(Kind::Personal, 0.75, Some(0.6)),
+        Decision::Answer { yes: true, .. }
+    ));
+    assert!(matches!(
+        d(Kind::Personal, 0.25, Some(0.6)),
+        Decision::Answer { yes: false, .. }
+    ));
     // Between the bars: unsure.
     assert_eq!(d(Kind::Personal, 0.74, Some(0.9)), Decision::Unsure);
     assert_eq!(d(Kind::Opinion, 0.5, None), Decision::Unsure);
@@ -93,8 +109,14 @@ fn thresholds_answer_only_when_sure_and_settled() {
     // Settled but between the bars: unsure, not "not settled".
     assert_eq!(d(Kind::Personal, 0.6, Some(0.9)), Decision::Unsure);
     // General knowledge and advice need no facts.
-    assert!(matches!(d(Kind::General, 0.97, None), Decision::Answer { yes: true, .. }));
-    assert!(matches!(d(Kind::Opinion, 0.1, None), Decision::Answer { yes: false, .. }));
+    assert!(matches!(
+        d(Kind::General, 0.97, None),
+        Decision::Answer { yes: true, .. }
+    ));
+    assert!(matches!(
+        d(Kind::Opinion, 0.1, None),
+        Decision::Answer { yes: false, .. }
+    ));
 }
 
 #[test]
@@ -124,10 +146,24 @@ fn calendar_facts_carry_the_day_and_today_or_tomorrow() {
     let f = calendar_facts(&evs, now(), tz());
     assert_eq!(f.len(), 3);
     assert_eq!(f[0].source, "calendar");
-    assert!(f[0].text.starts_with("Thu 2026-10-29 (today) 08:00–12:00 Research Methodology"), "{}", f[0].text);
+    assert!(
+        f[0].text
+            .starts_with("Thu 2026-10-29 (today) 08:00–12:00 Research Methodology"),
+        "{}",
+        f[0].text
+    );
     assert!(f[0].text.contains("@ 5124-038"));
-    assert!(f[1].text.starts_with("Fri 2026-10-30 (tomorrow) 08:00–12:00 Ethical Hacking"), "{}", f[1].text);
-    assert!(f[2].text.starts_with("Sat 2026-10-31 all day Halloween"), "{}", f[2].text);
+    assert!(
+        f[1].text
+            .starts_with("Fri 2026-10-30 (tomorrow) 08:00–12:00 Ethical Hacking"),
+        "{}",
+        f[1].text
+    );
+    assert!(
+        f[2].text.starts_with("Sat 2026-10-31 all day Halloween"),
+        "{}",
+        f[2].text
+    );
 }
 
 #[test]
@@ -138,7 +174,11 @@ fn the_calendar_says_which_days_it_covers() {
         "Calendar shown for 2026-10-29..2026-11-05 and 2027-08-28 only; other days are not shown here (unknown, not empty)."
     );
     // The day he names is read when the parser knows it.
-    let q = lucina_intent::calendar::parse_question("per il 28 agosto ho da fare qualcosa?", now(), tz());
+    let q = lucina_intent::calendar::parse_question(
+        "per il 28 agosto ho da fare qualcosa?",
+        now(),
+        tz(),
+    );
     if let Some(q) = q {
         assert!(q.from.ends_with("-08-28"), "{}", q.from);
     }
@@ -194,8 +234,14 @@ fn reminder_facts_keep_pending_ones_in_local_time() {
     done.status = "sent".into();
     let f = reminder_facts(&[r, done], tz());
     assert_eq!(f.len(), 1);
-    assert_eq!(f[0].text, "Reminder Fri 2026-10-30 09:00: chiama il dentista");
-    assert_eq!(reminder_facts(&[], tz())[0].text, "Reminders: none pending.");
+    assert_eq!(
+        f[0].text,
+        "Reminder Fri 2026-10-30 09:00: chiama il dentista"
+    );
+    assert_eq!(
+        reminder_facts(&[], tz())[0].text,
+        "Reminders: none pending."
+    );
 }
 
 #[test]
@@ -203,21 +249,41 @@ fn the_state_numbers_facts_live_sources_first_and_keeps_background_last() {
     let facts = Facts {
         now: now_line(now(), tz()),
         facts: vec![
-            Fact { source: "calendar", text: "Thu 2026-10-29 (today) 17:00–18:30 Palestra".into() },
-            Fact { source: "shopping", text: "Shopping list, still to buy: latte".into() },
+            Fact {
+                source: "calendar",
+                text: "Thu 2026-10-29 (today) 17:00–18:30 Palestra".into(),
+            },
+            Fact {
+                source: "shopping",
+                text: "Shopping list, still to buy: latte".into(),
+            },
         ],
-        background: background("Giuseppe goes to the gym on Mondays.", "Giuseppe: ciao\nLucina: ciao!"),
+        background: background(
+            "Giuseppe goes to the gym on Mondays.",
+            "Giuseppe: ciao\nLucina: ciao!",
+        ),
     };
     let s = state_text("Ho palestra oggi?", Kind::Personal, &facts);
     assert!(s.starts_with("Now: Thursday 29 October 2026, 12:47 (Europe/Copenhagen). Today is Thu 2026-10-29, tomorrow is Fri 2026-10-30."), "{s}");
     assert!(s.contains("asks Lucina (his assistant): \"Ho palestra oggi?\""));
-    let f1 = s.find("f1 [calendar] Thu 2026-10-29 (today) 17:00–18:30 Palestra").unwrap();
-    let f2 = s.find("f2 [shopping] Shopping list, still to buy: latte").unwrap();
+    let f1 = s
+        .find("f1 [calendar] Thu 2026-10-29 (today) 17:00–18:30 Palestra")
+        .unwrap();
+    let f2 = s
+        .find("f2 [shopping] Shopping list, still to buy: latte")
+        .unwrap();
     let bg = s.find("Background").unwrap();
     assert!(f1 < f2 && f2 < bg);
     // General knowledge: no personal data in the state at all.
-    let g = state_text("Is Copenhagen the capital of Denmark?", Kind::General, &facts);
-    assert!(!g.contains("Palestra") && !g.contains("latte") && !g.contains("Mondays"), "{g}");
+    let g = state_text(
+        "Is Copenhagen the capital of Denmark?",
+        Kind::General,
+        &facts,
+    );
+    assert!(
+        !g.contains("Palestra") && !g.contains("latte") && !g.contains("Mondays"),
+        "{g}"
+    );
 }
 
 #[test]
@@ -231,13 +297,20 @@ fn background_is_clipped_and_keeps_the_newest_turns() {
 #[test]
 fn the_answer_questions_offer_every_fact_and_none() {
     let facts = Facts {
-        facts: (0..3).map(|i| Fact { source: "calendar", text: format!("event {i}") }).collect(),
+        facts: (0..3)
+            .map(|i| Fact {
+                source: "calendar",
+                text: format!("event {i}"),
+            })
+            .collect(),
         ..Facts::default()
     };
     let qs = answer_questions(Kind::Personal, &facts);
     let names: Vec<&str> = qs.iter().map(|(n, _)| *n).collect();
     assert_eq!(names, ["answer", "grounded", "evidence"]);
-    let Question::Choice { options, .. } = &qs[2].1 else { panic!() };
+    let Question::Choice { options, .. } = &qs[2].1 else {
+        panic!()
+    };
     let keys: Vec<&str> = options.iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(keys, ["f1", "f2", "f3", "none"]);
     for (n, q) in &qs {
@@ -252,12 +325,34 @@ fn the_answer_questions_offer_every_fact_and_none() {
 #[test]
 fn replies_are_short_in_his_language() {
     // An Italian message is answered in English (owner rule 2026-11-30); Danish in Danish.
-    assert_eq!(reply_text(ReplyLang::from_code("it"), true, 0.93, "You have Palestra at 17:00 today."), "Yes (93%, almost certain). You have Palestra at 17:00 today.");
-    assert_eq!(reply_text(ReplyLang::Da, false, 0.97, "Der står ingen forelæsning i kalenderen i morgen."), "Nej (97%, sikkert). Der står ingen forelæsning i kalenderen i morgen.");
-    assert_eq!(reply_text(ReplyLang::En, true, 0.8, ""), "Yes (80%, likely).");
+    assert_eq!(
+        reply_text(
+            ReplyLang::from_code("it"),
+            true,
+            0.93,
+            "You have Palestra at 17:00 today."
+        ),
+        "Yes (93%, almost certain). You have Palestra at 17:00 today."
+    );
+    assert_eq!(
+        reply_text(
+            ReplyLang::Da,
+            false,
+            0.97,
+            "Der står ingen forelæsning i kalenderen i morgen."
+        ),
+        "Nej (97%, sikkert). Der står ingen forelæsning i kalenderen i morgen."
+    );
+    assert_eq!(
+        reply_text(ReplyLang::En, true, 0.8, ""),
+        "Yes (80%, likely)."
+    );
     assert_eq!(answer_word(ReplyLang::from_code("it"), false), "No");
     assert_eq!(answer_word(ReplyLang::Da, true), "Ja");
-    assert_eq!(lang_code("Reply language: Danish (the owner's message)."), "da");
+    assert_eq!(
+        lang_code("Reply language: Danish (the owner's message)."),
+        "da"
+    );
     // The turn's line never pins Italian; an old line reads as English.
     assert_eq!(lang_code("Reply language: Italian …"), "en");
     assert_eq!(lang_code(""), "en");
@@ -271,9 +366,18 @@ fn replies_are_short_in_his_language() {
 fn reasons_come_from_the_evidence_and_its_source() {
     let facts = Facts {
         facts: vec![
-            Fact { source: "calendar", text: "A".into() },
-            Fact { source: "shopping", text: "B".into() },
-            Fact { source: "calendar", text: "C".into() },
+            Fact {
+                source: "calendar",
+                text: "A".into(),
+            },
+            Fact {
+                source: "shopping",
+                text: "B".into(),
+            },
+            Fact {
+                source: "calendar",
+                text: "C".into(),
+            },
         ],
         ..Facts::default()
     };
@@ -284,10 +388,17 @@ fn reasons_come_from_the_evidence_and_its_source() {
 
 #[test]
 fn model_reasons_are_one_clean_sentence_or_nothing() {
-    assert_eq!(clean_reason(" \"Oggi alle 17:00 hai Palestra.\" ").as_deref(), Some("Oggi alle 17:00 hai Palestra."));
+    assert_eq!(
+        clean_reason(" \"Oggi alle 17:00 hai Palestra.\" ").as_deref(),
+        Some("Oggi alle 17:00 hai Palestra.")
+    );
     assert_eq!(clean_reason("NONE"), None);
     assert_eq!(clean_reason("DISAGREE"), None);
-    assert_eq!(clean_reason("Sì, hai palestra."), None, "no yes/no word first");
+    assert_eq!(
+        clean_reason("Sì, hai palestra."),
+        None,
+        "no yes/no word first"
+    );
     assert_eq!(clean_reason("Line one.\nLine two."), None);
     assert_eq!(clean_reason(&"a".repeat(300)), None);
     assert_eq!(clean_reason(""), None);
@@ -296,7 +407,9 @@ fn model_reasons_are_one_clean_sentence_or_nothing() {
 #[test]
 fn the_badge_names_the_answer_and_never_a_pass() {
     let mut r = Run {
-        outcome: Outcome::Answer { reply: "Yes (93%, almost certain).".into() },
+        outcome: Outcome::Answer {
+            reply: "Yes (93%, almost certain).".into(),
+        },
         gate: None,
         verdict: Some(verdict(0.07, Some(0.9))),
         kind: Some(Kind::Personal),
