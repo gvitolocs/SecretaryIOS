@@ -12,6 +12,16 @@ pub const EMAIL_VIA_COMPUTER: &str = "Email: there is no email API (the Gmail in
 /// Email, when her computer is off.
 pub const EMAIL_WITHOUT_COMPUTER: &str = "Email: there is no email API (the Gmail integration was removed on 2026-09-20) and my own computer is off on this runtime, so I cannot open Giuseppe's Outlook or Gmail now.";
 
+/// Whose mailbox is whose (LA-C077, TURN-39). The address is `lucina_tools::google::DEFAULT_ACCOUNT`
+/// through its `default_account!` macro, never spelled out again here. It joins the block whatever
+/// the computer and Drive flags say: asked what her own address is she must not answer with the
+/// owner's, and asked what her own mail says she must not claim she can read it.
+pub const OWN_MAILBOX: &str = concat!(
+    "My own email account is ",
+    lucina_tools::default_account!(),
+    ", my own Google account. Giuseppe's Outlook (givi@au.dk) and his Gmail are HIS mailboxes, never mine: I only ever read them as his mail. I cannot read my own mailbox yet: asked about my own mail I say exactly that, never that I have no address of my own and never that I can read it."
+);
+
 /// One rule for every short tool loop (media, Drive, memos, Meshy, shared content …): the tools
 /// a step has are only that step's, never a statement about what Lucina can do. Replies like "in
 /// this session the only tool live for me is the media library" came from loops that knew nothing
@@ -275,6 +285,8 @@ impl Capabilities {
         } else {
             off.push(EMAIL_WITHOUT_COMPUTER.into());
         }
+        // Her own address, whatever the computer and Drive flags say (TURN-39).
+        live.push(OWN_MAILBOX.into());
         (reasoning, live, off)
     }
 
@@ -377,6 +389,58 @@ mod tests {
         let extra = subloop_extra("GUIDE-TEXT", "MCP-NOTE");
         assert!(extra.contains("GUIDE-TEXT") && extra.contains("MCP-NOTE"));
         assert!(extra.contains(SUBLOOP_SCOPE_RULE));
+    }
+
+    /// TURN-39: the block states her own account, with her computer and Drive on and off, and
+    /// keeps his mailboxes his.
+    #[test]
+    fn the_block_says_which_mailbox_is_hers() {
+        let own = lucina_tools::google::DEFAULT_ACCOUNT;
+        let cases = [
+            vec![
+                ("LUCINA_COMPUTER_USE_ENABLED", "true"),
+                ("LUCINA_DRIVE", "true"),
+                ("SECRETARY_API_ENABLED", "true"),
+            ],
+            vec![("SECRETARY_API_ENABLED", "true")],
+            vec![("LUCINA_COMPUTER_USE_ENABLED", "true")],
+            Vec::<(&str, &str)>::new(),
+        ];
+        for flags in cases {
+            let b = caps(&flags).block();
+            assert!(b.contains(own), "{b}");
+            assert!(b.contains("never mine"), "his mailboxes are not hers: {b}");
+            assert!(
+                b.contains("I cannot read my own mailbox"),
+                "she says what she cannot do: {b}"
+            );
+            assert!(
+                !b.contains("I have no email address") && !b.contains("I don't have an email"),
+                "she never claims she has no address: {b}"
+            );
+        }
+    }
+
+    /// TURN-39: a plain identity question does not reach the capability block (it is not a
+    /// "what can you do" request), so the reply prompt carries her own account itself.
+    #[test]
+    fn the_reply_prompt_says_which_mailbox_is_hers() {
+        let own = lucina_tools::google::DEFAULT_ACCOUNT;
+        let p = crate::prompts::Prompts::minimal("Lucina");
+        for question in [
+            "what is your email address?",
+            "which address is yours?",
+            "hai una tua casella di posta?",
+            "har du din egen mail?",
+        ] {
+            let sys = p.reply_system("Lucina MCP", question, "", "", "", chrono::Utc::now());
+            assert!(sys.contains(own), "{question}: {sys}");
+            assert!(sys.contains("never hers"), "{question}: {sys}");
+            assert!(
+                sys.contains("cannot read her own mailbox"),
+                "{question}: {sys}"
+            );
+        }
     }
 
     #[test]

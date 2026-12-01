@@ -101,6 +101,20 @@ const OWNER_SENT: &str = r"(?:\b(?:has|have|had|did|does)\s+(?:giuseppe|givi|he|
 /// "my inbox", "la mia posta", "my emails": the owner's own mail.
 const MY_MAIL: &str = r"\b(?:my|giuseppe'?s|the owner'?s|la mia|le mie|mia|mie|miei|min|mine)\s+(?:new\s+|latest\s+|unread\s+|recent\s+)?(?:e-?mails?|mails?|posta|inbox|indbakke)\b";
 
+/// A mailbox named as HERS: "your email address", "din egen indbakke", "la tua casella",
+/// "which address is yours". `my`, `min` and `mia` are deliberately not here — those are the
+/// owner's, and go to [`MY_MAIL`] (LA-C077, TURN-39).
+const HER_MAIL: &str = r"\b(?:your|her|lucina'?s|din|dit|tua|tue|tuo|tuoi)\s+(?:own\s+|eget\s+|egen\s+)?(?:new\s+|latest\s+|unread\s+|recent\s+)?(?:e-?mail(?:adresse)?|mail(?:box|adresse)?|adressee?|address|inbox|indbakke|brevkasse|postkasse|posta|casella|indirizzo)\b|\b(?:e-?mail|mail|mailbox|inbox|indbakke|adresse|address|indirizzo|casella|posta)\b[^.?!?]{0,20}\b(?:yours|din|tua|propria)\b";
+
+/// True when the message is about her own address or mailbox and not about his: it is an
+/// identity question she answers in words, never a computer task on his mail (LA-C077).
+pub fn about_her_own_mail(text: &str) -> bool {
+    re!(HER_MAIL, "i").test(text)
+        && !re!(MY_MAIL, "i").test(text)
+        && !re!(OWNER_SENT, "i").test(text)
+        && !re!(r"\b(?:giuseppe|givi@au\.dk)\b", "i").test(text)
+}
+
 /// The speech-to-text slips seen on the owner's phone, corrected by context.
 pub fn fix_stt(text: &str) -> String {
     let mut out = text.to_owned();
@@ -166,6 +180,10 @@ pub fn classify(text: &str) -> Option<Mode> {
     let t = fix_stt(text);
     let t = t.as_str();
     if re!(REMINDER, "i").test(t) {
+        return None;
+    }
+    // "what is your email address?", "tjek din egen indbakke": about her, not his mail (TURN-39).
+    if about_her_own_mail(t) {
         return None;
     }
     let strong = re!(MAIL_STRONG, "i").test(t);
@@ -523,6 +541,50 @@ mod tests {
         // Not her browser, or no number: not routed here.
         assert!(classify("who called from +45 70 40 52 05?").is_none());
         assert!(classify("use your browser to find who called me yesterday").is_none());
+    }
+
+    /// TURN-39: a question about HER OWN address or mailbox is a question about her, never a
+    /// job on his mail in her Chromium. English, Danish and Italian input alike.
+    #[test]
+    fn her_own_address_and_mailbox_are_never_a_computer_task() {
+        for t in [
+            "what is your email address?",
+            "what is your email?",
+            "which email address is yours?",
+            "do you have your own mailbox?",
+            "check your own mailbox",
+            "open your inbox and read it",
+            "dimmi la tua casella di posta",
+            "controlla la tua mail",
+            "qual è il tuo indirizzo email?",
+            "hvad er din e-mailadresse?",
+            "tjek din egen indbakke",
+            "kan du læse din egen mail?",
+        ] {
+            assert_eq!(classify(t), None, "{t}");
+            assert!(plan(t).is_none(), "{t}");
+        }
+    }
+
+    /// TURN-39 changed nothing about HIS mail: the same requests route exactly as before.
+    #[test]
+    fn his_mail_still_routes_exactly_as_before() {
+        for t in [
+            EXPLODE,
+            MCP_CHECK,
+            "check my outlook on your computer",
+            "has Giuseppe sent an email to Marianne?",
+            "open Gmail in your own browser",
+            "kig i min indbakke",
+            "tjek Outlook på din computer",
+            "guarda la posta inviata in outlook",
+            "apri la mia posta nel tuo computer",
+            "look at the inbox in your sandbox",
+            "send an email to Marianne from Outlook in your sandbox",
+            "check Outlook and reply to Marianne",
+        ] {
+            assert!(wants_computer(t), "{t}");
+        }
     }
 
     #[test]
