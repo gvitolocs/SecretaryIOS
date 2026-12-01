@@ -590,6 +590,91 @@ mod tests {
         assert!(classify("use your browser to find who called me yesterday").is_none());
     }
 
+    /// 2026-12-01, sent over MCP: she opened his Outlook on the word "mailbox" and answered
+    /// "Ok, I'm opening Outlook on my computer and having a look — read-only".
+    const LA_SCREENSHOT: &str = "Read-only check from the lead agent LA: use your own computer (the desktop, not a mailbox) to take a screenshot and tell me in one sentence what you see on the screen. Do not click anything or open any mail.";
+
+    /// TURN-43: a turn that is not about his inbox never reads his inbox. The route fired on the
+    /// word "mail", not on a request for his mail: the question forms, the sample above and every
+    /// negation of the mail — English, Danish, Italian — stay a normal chat answer.
+    #[test]
+    fn a_turn_that_is_not_about_his_inbox_never_reads_it() {
+        for t in [
+            LA_SCREENSHOT,
+            "use your own computer to take a screenshot and tell me what you see",
+            // the three questions
+            "what is your email address?",
+            "can you read your mailbox?",
+            "which address is yours?",
+            "hvad er din e-mailadresse?",
+            "kan du læse din indbakke?",
+            "hvilken adresse er din?",
+            "qual è il tuo indirizzo email?",
+            "puoi leggere la tua casella di posta?",
+            "quale indirizzo è il tuo?",
+            // the negations
+            "do not open any mail",
+            "not a mailbox",
+            "without opening Outlook",
+            "use your own computer (the desktop, not a mailbox) to see the screen",
+            "use your computer to read the screen, no mail involved",
+            "åbn ikke nogen mail",
+            "ikke en indbakke",
+            "uden at åbne Outlook",
+            "brug din computer til skærmbilledet, ikke mailen",
+            "non aprire nessuna mail",
+            "non è una mailbox",
+            "senza aprire Outlook",
+            "usa il computer per lo screenshot, non la mail",
+        ] {
+            assert_eq!(classify(t), None, "{t}");
+            assert!(plan(t).is_none(), "{t}");
+        }
+    }
+
+    /// TURN-43: a mail word that is not the request is not a mail job; the desktop job wins.
+    #[test]
+    fn a_mail_word_that_is_not_the_request_does_not_open_the_mail() {
+        for (t, want) in [
+            ("run the terminal on your pc, my inbox can wait", Some(Mode::DesktopJob)),
+            ("install the deb on your computer, the mail from Amazon is unrelated", Some(Mode::DesktopJob)),
+            ("take a screenshot on your computer", None),
+            ("what is on your screen right now", None),
+        ] {
+            assert_eq!(classify(t), want, "{t}");
+        }
+        // A request that really is about his mail still routes, next to a denial about something else.
+        assert_eq!(
+            classify("check my mail on your computer, do not reply to anyone"),
+            Some(Mode::NeedsConfirmation)
+        );
+        assert_eq!(
+            classify("open Outlook on your desktop, never send anything"),
+            Some(Mode::NeedsConfirmation)
+        );
+    }
+
+    /// TURN-43 changed nothing about HIS mail: every request that routed before still routes.
+    #[test]
+    fn a_request_for_his_mail_still_routes() {
+        for t in [
+            "has he sent an email to Marianne?",
+            "has Giuseppe already sent an email to Arkaitz?",
+            "explore Outlook",
+            "check my mail",
+            "check my emails on your computer",
+            "EXPLORE OUTLOOK",
+            "kontroller Outlook pa din computer",
+            "tjek min indbakke på din computer",
+            "controlla la mia posta nel tuo browser",
+            "guarda se ci sono mail nella mia inbox",
+        ] {
+            assert!(wants_computer(t), "{t}");
+        }
+        let p = plan(LA_SCREENSHOT);
+        assert!(p.is_none(), "{p:?}");
+    }
+
     /// TURN-39: a question about HER OWN address or mailbox is a question about her, never a
     /// job on his mail in her Chromium. English, Danish and Italian input alike.
     #[test]
