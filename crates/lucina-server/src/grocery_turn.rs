@@ -46,15 +46,6 @@ pub(crate) fn shopping_reply(lang: &str, kind: &str, name: &str) -> String {
     // (owner rule 2026-11-02).
     let lang = if lang == "da" { "da" } else { "en" };
     match (lang, kind) {
-        ("it", "added") => format!("Ho aggiunto {name} alla lista della spesa."),
-        ("it", "already") => format!("{name} è già nella lista della spesa."),
-        ("it", "removed") => format!("Ho tolto {name} dalla lista della spesa."),
-        ("it", "not_found") => format!("{name} non è nella lista della spesa."),
-        ("it", "list") => format!("Lista della spesa: {name}."),
-        ("it", "empty") => "La lista della spesa è vuota.".into(),
-        ("it", "finished") => {
-            format!("Ho segnato {name} come finito e l'ho aggiunto alla lista della spesa.")
-        }
         ("da", "added") => format!("Jeg har tilføjet {name} til indkøbslisten."),
         ("da", "already") => format!("{name} står allerede på indkøbslisten."),
         ("da", "removed") => format!("Jeg har fjernet {name} fra indkøbslisten."),
@@ -147,7 +138,10 @@ pub(crate) fn add_reply(
         many => out.push(if lang == "da" {
             format!("{} står allerede på indkøbslisten.", join_names(lang, many))
         } else {
-            format!("{} are already on your shopping list.", join_names(lang, many))
+            format!(
+                "{} are already on your shopping list.",
+                join_names(lang, many)
+            )
         }),
     }
     out.extend(questions.iter().cloned());
@@ -521,22 +515,32 @@ mod tests {
     use super::*;
 
     fn catalog() -> lucina_grocery::CatalogIndex {
-        let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/catalog/catalog.v1.json"))
-            .expect("catalog");
+        let raw = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/catalog/catalog.v1.json"
+        ))
+        .expect("catalog");
         lucina_grocery::CatalogIndex::build(&serde_json::from_str(&raw).expect("catalog json"))
     }
 
     /// The message that made one item of a sentence on 2026-11-03.
     #[test]
     fn the_owners_message_adds_five_items() {
-        let text = "Add to shopping list patatine fritte, ricotta, redbull, mortadella e 4 baguettes.";
+        let text =
+            "Add to shopping list patatine fritte, ricotta, redbull, mortadella e 4 baguettes.";
         let parsed = lucina_intent::grocery::parse_grocery_intent(text).expect("grocery intent");
         assert_eq!(parsed.intent, "grocery.shopping_list.add");
         let idx = catalog();
         let parts = chat_parts(&idx, &parsed.raw_product);
         let got: Vec<(String, Option<u32>, Option<String>)> = parts
             .iter()
-            .map(|p| (p.name.clone(), p.quantity, idx.find(&p.name).map(|i| i.id.clone())))
+            .map(|p| {
+                (
+                    p.name.clone(),
+                    p.quantity,
+                    idx.find(&p.name).map(|i| i.id.clone()),
+                )
+            })
             .collect();
         let want: Vec<(String, Option<u32>, Option<String>)> = [
             ("patatine fritte", None, "french-fries"),
@@ -554,10 +558,20 @@ mod tests {
     #[test]
     fn one_item_stays_one_item() {
         let idx = catalog();
-        for (text, name) in [("add milk to my shopping list", "milk"), ("aggiungi Pane di segale tostato alla lista", "Pane di segale tostato")] {
+        for (text, name) in [
+            ("add milk to my shopping list", "milk"),
+            (
+                "aggiungi Pane di segale tostato alla lista",
+                "Pane di segale tostato",
+            ),
+        ] {
             let parsed = lucina_intent::grocery::parse_grocery_intent(text).expect(text);
             let parts = chat_parts(&idx, &parsed.raw_product);
-            assert_eq!(parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), [name], "{text}");
+            assert_eq!(
+                parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+                [name],
+                "{text}"
+            );
         }
     }
 
@@ -566,19 +580,35 @@ mod tests {
     fn a_remove_names_each_item() {
         let idx = catalog();
         for (text, want) in [
-            ("togli latte e uova dalla lista della spesa", vec!["latte", "uova"]),
-            ("togli il latte e le uova dalla lista della spesa", vec!["latte", "uova"]),
-            ("remove milk, eggs and 2 baguettes from my shopping list", vec!["milk", "eggs", "baguettes"]),
+            (
+                "togli latte e uova dalla lista della spesa",
+                vec!["latte", "uova"],
+            ),
+            (
+                "togli il latte e le uova dalla lista della spesa",
+                vec!["latte", "uova"],
+            ),
+            (
+                "remove milk, eggs and 2 baguettes from my shopping list",
+                vec!["milk", "eggs", "baguettes"],
+            ),
             ("remove Red Bull from the list", vec!["Red Bull"]),
         ] {
             let parsed = lucina_intent::grocery::parse_grocery_intent(text).expect(text);
             assert_eq!(parsed.intent, "grocery.shopping_list.remove", "{text}");
             let parts = chat_parts(&idx, &parsed.raw_product);
-            assert_eq!(parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), want, "{text}");
+            assert_eq!(
+                parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+                want,
+                "{text}"
+            );
         }
         // A Danish remove reaches this arm through Jev; its text splits the same way.
         let parts = chat_parts(&idx, "mælk og æg");
-        assert_eq!(parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["mælk", "æg"]);
+        assert_eq!(
+            parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["mælk", "æg"]
+        );
     }
 
     #[test]
@@ -609,7 +639,11 @@ mod tests {
             add_reply("da", &names(&["Mælk", "6 Æg"]), &names(&["Kaffe", "Te"]), &names(&["Hvad mente du?"])),
             "Jeg har tilføjet Mælk og 6 Æg til indkøbslisten. Kaffe og Te står allerede på indkøbslisten. Hvad mente du?"
         );
-        let p = lucina_grocery::ItemPart { name: "burro".into(), quantity: Some(500), unit: Some("g".into()) };
+        let p = lucina_grocery::ItemPart {
+            name: "burro".into(),
+            quantity: Some(500),
+            unit: Some("g".into()),
+        };
         assert_eq!(part_label(&p, "Burro"), "500 g Burro");
     }
 }

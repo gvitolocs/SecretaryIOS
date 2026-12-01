@@ -462,7 +462,7 @@ fn intent(s: &str) -> bool {
 /// his recent messages, else English. The device locale (`lang` on the request) is never used: on
 /// 2026-10-26/27 a Danish device made the app's default line, the summaries and Lucina's replies Danish for
 /// Italian notes and bare links.
-fn owner_language(st: &AppState, session: &str, note: &str) -> lucina_intent::lang::Lang {
+fn owner_language(st: &AppState, session: &str, note: &str) -> lucina_intent::lang::ReplyLang {
     crate::planner::resolve_reply_language(
         note,
         &crate::planner::recent_owner_texts(&st.recent, session),
@@ -1550,9 +1550,12 @@ async fn process_parts(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Resu
         if let Some(p) = &original {
             job.parts[i].path = Some(work_path(dir, i, p).await?);
         }
-        let lang = owner_language(st, &job.session, &job.note)
-            .code()
-            .to_owned();
+        let lang = crate::planner::resolve_content_language(
+            &job.note,
+            &crate::planner::recent_owner_texts(&st.recent, &job.session),
+        )
+        .code()
+        .to_owned();
         let result = tokio::time::timeout(
             Duration::from_secs(seconds),
             extract::read(
@@ -1683,10 +1686,7 @@ async fn process_parts(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Resu
             .any(|p| p.attachment.kind == "voice" && p.attachment.transcript.is_none())
     {
         let silent = silent_voice && voice_transcripts.is_empty();
-        let reply = match (
-            owner_language(st, &job.session, &job.note).reply().code(),
-            silent,
-        ) {
+        let reply = match (owner_language(st, &job.session, &job.note).code(), silent) {
             ("da", true) => SILENT_REPLY_DA,
             (_, true) => SILENT_REPLY,
             ("da", false) => "Jeg kunne ikke høre dig. Kan du gentage det?",
@@ -1737,7 +1737,7 @@ async fn process_parts(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Resu
                 .context("saving shared note timed out")?
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         }
-        let reply = match owner_language(st, &job.session, &job.note).reply().code() {
+        let reply = match owner_language(st, &job.session, &job.note).code() {
             "da" => "Gemt i samlingen Shared.",
             _ => "Saved to the Shared library.",
         };

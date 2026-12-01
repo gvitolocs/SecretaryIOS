@@ -36,11 +36,88 @@ impl Lang {
 
     /// The language Lucina answers a message in this language with: Danish for
     /// Danish, English for English and for Italian (never Italian).
-    pub fn reply(self) -> Lang {
+    pub fn reply(self) -> ReplyLang {
+        ReplyLang::from_detected(self)
+    }
+}
+
+/// The language Lucina answers the owner in: English, or Danish when he writes
+/// Danish. There is deliberately no Italian variant — the owner is never
+/// answered in Italian (owner rule 2026-11-02), so a template that takes this
+/// type cannot write an Italian output arm. This is the one reply-language type
+/// every surface uses; [`Lang`] stays the detector of the *input/content*
+/// language (which may be Italian), and [`ReplyLang::from_detected`] /
+/// [`Lang::reply`] are the only bridges from content to reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyLang {
+    En,
+    Da,
+}
+
+impl ReplyLang {
+    /// The two reply languages, for exhaustive checks and tests.
+    pub const ALL: [ReplyLang; 2] = [ReplyLang::En, ReplyLang::Da];
+
+    pub fn code(self) -> &'static str {
         match self {
-            Lang::Da => Lang::Da,
-            Lang::En | Lang::It => Lang::En,
+            ReplyLang::En => "en",
+            ReplyLang::Da => "da",
         }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ReplyLang::En => "English",
+            ReplyLang::Da => "Danish",
+        }
+    }
+
+    pub fn is_danish(self) -> bool {
+        matches!(self, ReplyLang::Da)
+    }
+
+    /// A language tag read as a reply language: Danish only for `da`, English
+    /// for everything else — so a config or setting that says `it` (or anything
+    /// unknown, or empty) reads as English, never as Italian.
+    pub fn from_code(tag: &str) -> ReplyLang {
+        if tag.trim().eq_ignore_ascii_case("da") {
+            ReplyLang::Da
+        } else {
+            ReplyLang::En
+        }
+    }
+
+    /// The reply language for a detected input/content language: Danish stays
+    /// Danish, English and Italian are answered in English.
+    pub fn from_detected(l: Lang) -> ReplyLang {
+        match l {
+            Lang::Da => ReplyLang::Da,
+            Lang::En | Lang::It => ReplyLang::En,
+        }
+    }
+
+    /// The one reply-language chooser. Danish if the owner's own message is
+    /// Danish, English otherwise (an English, Italian or unclear message). With
+    /// no clear signal in the message, the newest of his recent messages that
+    /// has a clear language decides — Danish only when that one is Danish. If
+    /// none of them does, `fallback`: English everywhere the reply follows a
+    /// message (the chat, notification and Telegram paths); a proactive composer
+    /// may pass its own already-normalised [`ReplyLang`] (never Italian). Never
+    /// the device locale or his location. `recent` is newest first.
+    pub fn pick<S: AsRef<str>>(owner_text: &str, recent: &[S], fallback: ReplyLang) -> ReplyLang {
+        detect(owner_text)
+            .or_else(|| recent.iter().find_map(|t| detect(t.as_ref())))
+            .map(ReplyLang::from_detected)
+            .unwrap_or(fallback)
+    }
+
+    /// The prompt line that pins this reply language. By construction it is
+    /// never Italian.
+    pub fn language_line(self) -> String {
+        format!(
+            "Reply language: {n} — the owner's latest message is in {n}; earlier turns in other languages do not change this.",
+            n = self.name()
+        )
     }
 }
 
@@ -474,7 +551,7 @@ pub fn detect(text: &str) -> Option<Lang> {
 /// answered in English (see [`Lang::reply`]).
 pub fn language_line(l: Lang) -> String {
     let r = l.reply();
-    if r == l {
+    if r.name() == l.name() {
         format!(
             "Reply language: {n} — the owner's latest message is in {n}; earlier turns in other languages do not change this.",
             n = r.name()
@@ -561,7 +638,7 @@ mod tests {
         assert!(l.starts_with("Reply language: English"), "{l}");
         assert!(l.contains("never in Italian"), "{l}");
         assert!(!l.contains("Reply language: Italian"));
-        assert_eq!(Lang::It.reply(), Lang::En);
+        assert_eq!(Lang::It.reply(), ReplyLang::En);
         // Detection is unchanged: Italian input is still recognised.
         assert_eq!(detect("Di cosa stai parlando?"), Some(Lang::It));
         let da = reply_language_line("hvad har jeg i kalenderen i morgen").unwrap();
@@ -579,5 +656,253 @@ mod tests {
         assert!(l.starts_with("Reply language: English"));
         assert!(l.contains("earlier turns in other languages do not change this"));
         assert!(reply_language_line("12:30").is_none());
+    }
+
+    #[test]
+    fn the_reply_language_type_has_no_italian_variant() {
+        assert_eq!(ReplyLang::ALL, [ReplyLang::En, ReplyLang::Da]);
+        // A language tag read as a reply language: only Danish wins, so a config
+        // or setting that says "it" (or anything else) reads as English.
+        assert_eq!(ReplyLang::from_code("it"), ReplyLang::En);
+        assert_eq!(ReplyLang::from_code("en"), ReplyLang::En);
+        assert_eq!(ReplyLang::from_code("da"), ReplyLang::Da);
+        assert_eq!(ReplyLang::from_code("it-IT"), ReplyLang::En);
+        assert_eq!(ReplyLang::from_code(""), ReplyLang::En);
+        // No code produces an Italian reply, and the codes are only en/da.
+        for tag in ["it", "IT", "it-IT", "en", "da", "de", "", " "] {
+            assert!(!ReplyLang::from_code(tag)
+                .language_line()
+                .contains("Italian"));
+        }
+        for l in ReplyLang::ALL {
+            assert!(matches!(l.code(), "en" | "da"), "{}", l.code());
+            assert!(!l.name().contains("Italian"));
+        }
+    }
+
+    #[test]
+    fn one_chooser_answers_english_or_danish_from_the_message() {
+        let none: [&str; 0] = [];
+        // An Italian message gets an English reply.
+        assert_eq!(
+            ReplyLang::pick("Di cosa stai parlando?", &none, ReplyLang::En),
+            ReplyLang::En
+        );
+        assert_eq!(
+            ReplyLang::pick("Cancella la riunione di domani", &none, ReplyLang::En),
+            ReplyLang::En
+        );
+        // A Danish message gets a Danish reply.
+        assert_eq!(
+            ReplyLang::pick("hvad har jeg i kalenderen i morgen", &none, ReplyLang::En),
+            ReplyLang::Da
+        );
+        // An English message stays English.
+        assert_eq!(
+            ReplyLang::pick("what's on my calendar tomorrow?", &none, ReplyLang::En),
+            ReplyLang::En
+        );
+        // No signal in the message: the recent messages decide, then English.
+        assert_eq!(
+            ReplyLang::pick("📎 photo.jpg", &["hvad har jeg i morgen"], ReplyLang::En),
+            ReplyLang::Da
+        );
+        assert_eq!(
+            ReplyLang::pick("📎 photo.jpg", &["Cancella la riunione"], ReplyLang::En),
+            ReplyLang::En
+        );
+        assert_eq!(ReplyLang::pick("", &none, ReplyLang::En), ReplyLang::En);
+        // With no message and no recent signal the caller's fallback wins, but a
+        // clear message always beats it, and only Danish can pick Danish.
+        assert_eq!(ReplyLang::pick("", &none, ReplyLang::Da), ReplyLang::Da);
+        assert_eq!(
+            ReplyLang::pick("hvad har jeg i morgen", &none, ReplyLang::En),
+            ReplyLang::Da
+        );
+        assert_eq!(
+            ReplyLang::pick("what's on tomorrow?", &none, ReplyLang::Da),
+            ReplyLang::En
+        );
+        // An Italian fallback cannot survive: there is no Italian to return.
+        assert_eq!(ReplyLang::from_code("it"), ReplyLang::En);
+        // Every reply the chooser can produce is English or Danish, never Italian.
+        assert!(matches!(
+            ReplyLang::pick("Di cosa stai parlando?", &none, ReplyLang::En),
+            ReplyLang::En | ReplyLang::Da
+        ));
+    }
+
+    #[test]
+    fn an_italian_grocery_name_stays_italian_inside_an_english_reply() {
+        let none: [&'static str; 0] = [];
+        // The item name is CONTENT: it is detected and kept as Italian.
+        let content = "Latte integrale, uova, 2 limoni";
+        assert_eq!(detect(content), Some(Lang::It), "content stays Italian");
+        // The reply language for an Italian message (e.g. "buy …") is English.
+        assert_eq!(
+            ReplyLang::pick(
+                "compra latte integrale, uova, 2 limoni",
+                &none,
+                ReplyLang::En
+            ),
+            ReplyLang::En
+        );
+        // The bridge keeps content Italian recognised while answering in English.
+        assert_eq!(Lang::It.reply(), ReplyLang::En);
+        // A template that takes ReplyLang cannot pin Italian: its line is English.
+        assert!(!ReplyLang::pick("compra le uova", &none, ReplyLang::En)
+            .language_line()
+            .contains("Italian"));
+    }
+
+    #[test]
+    fn no_italian_output_arm_in_the_reply_templates() {
+        // Requirement: a new user-facing Italian arm in a migrated reply template
+        // must fail this test. The type has no Italian variant (see
+        // the_reply_language_type_has_no_italian_variant); on top of that we scan
+        // the reply-template files we have migrated for an Italian output arm or
+        // the Italian reply literals we removed. Italian *input* samples and the
+        // stopword cue lists (content detection) are not matched here.
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("repo root");
+        // Reply templates we migrated off Italian, each with the Italian output
+        // arm (`"it" =>`) and the Italian reply literals it no longer produces.
+        // Italian *input* samples and the shared stopword/cue lists (content
+        // detection, not reply language) are deliberately not matched.
+        let migrated: &[(&str, &[&str])] = &[
+            (
+                "crates/lucina-intent/src/computer_route.rs",
+                &[
+                    "\"it\" =>",
+                    "(\"it\",",
+                    "Ok, apro ",
+                    "Ok, cerco questi numeri",
+                    "un'occhiata — solo lettura",
+                ],
+            ),
+            ("crates/lucina-proactive/src/lang.rs", &["\"it\" =>"]),
+            (
+                "crates/lucina-server/src/chat/callers_turn.rs",
+                &[
+                    "\"it\" =>",
+                    "(\"it\",",
+                    "Cerca online",
+                    "Usa il tuo browser",
+                    "Ecco cosa ne pensa Jev",
+                    "consentito: non lo rifiuter",
+                ],
+            ),
+            (
+                "crates/lucina-server/src/telegram/mod.rs",
+                &[
+                    "Sono {persona}",
+                    "troppo lungo",
+                    "trascriverlo adesso",
+                    "analizzarla adesso",
+                    "gestire il documento",
+                ],
+            ),
+            ("crates/lucina-server/src/chat.rs", &["Apri nel Drive"]),
+            ("crates/lucina-memo/src/notify.rs", &["Memo pronto"]),
+            (
+                "crates/lucina-memo/src/meetings/publish.rs",
+                &["Riunione pronta"],
+            ),
+            // The rest of the reply surfaces (run LA-R177, second reader): every
+            // one of them answers in English or Danish, whatever the input.
+            (
+                "crates/lucina-intent/src/notes.rs",
+                &[
+                    "\"it\" =>",
+                    "Fatto: ho salvato la nota",
+                    "Le tue note",
+                    "Cosa devo salvare",
+                ],
+            ),
+            ("crates/lucina-intent/src/calendar.rs", &["\"it\" =>"]),
+            (
+                "crates/lucina-intent/src/calendar_event.rs",
+                &["\"it\" =>", "(\"it\","],
+            ),
+            (
+                "crates/lucina-server/src/agenda.rs",
+                &[
+                    "\"it\" =>",
+                    "(\"it\",",
+                    "=> \"Naviga\"",
+                    "\"{n} mere\"",
+                    "tutto il giorno",
+                ],
+            ),
+            (
+                "crates/lucina-intent/src/tasks.rs",
+                &[
+                    "\"it\" =>",
+                    "Fatto: ho spostato",
+                    "Aggiunta: ",
+                    "Bravo! Segnato",
+                    "Oggi hai ",
+                ],
+            ),
+            (
+                "crates/lucina-intent/src/game.rs",
+                &["\"it\" =>", "Pokémon Rosso", "sto giocando"],
+            ),
+            (
+                "crates/lucina-intent/src/outfit.rs",
+                &["\"it\" =>", "ho messo ", "Come sto?"],
+            ),
+            (
+                "crates/lucina-server/src/grocery_turn.rs",
+                &["\"it\" =>", "Ho aggiunto ", "Lista della spesa"],
+            ),
+            (
+                "crates/lucina-delegate/src/card.rs",
+                &[
+                    "\"it\" =>",
+                    "(\"it\",",
+                    "Ho chiesto a",
+                    "risposta pronta",
+                    "Perché:",
+                ],
+            ),
+            ("crates/lucina-delegate/src/judge.rs", &["\"it\" =>"]),
+            (
+                "crates/lucina-delegate/src/engine.rs",
+                &["\"it\" =>", "== \"it\"", "(\"it\","],
+            ),
+            (
+                "crates/lucina-delegate/src/policy.rs",
+                &["\"it\" =>", "(\"it\","],
+            ),
+            (
+                "crates/lucina-server/src/owner_secrets.rs",
+                &["\"it\" =>", "(\"it\","],
+            ),
+            ("crates/lucina-server/src/bridges.rs", &["\"it\" =>"]),
+            (
+                "crates/lucina-server/src/jev_yesno.rs",
+                &[
+                    "\"it\" =>",
+                    "(\"it\",",
+                    "Sì",
+                    "quasi sicuro",
+                    "Non ne sono sicura",
+                    "Su una questione",
+                ],
+            ),
+        ];
+        for (rel, needles) in migrated {
+            let text = std::fs::read_to_string(repo.join(rel))
+                .unwrap_or_else(|e| panic!("reading {rel}: {e}"));
+            for needle in *needles {
+                assert!(
+                    !text.contains(needle),
+                    "{rel} still carries an Italian reply arm/literal {needle:?}"
+                );
+            }
+        }
     }
 }

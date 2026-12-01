@@ -266,9 +266,8 @@ fn truthy(v: &Value) -> bool {
     }
 }
 
-fn pick(lang: &str, it: &str, en: &str, da: &str) -> String {
+fn pick(lang: &str, en: &str, da: &str) -> String {
     match lang {
-        "it" => it,
         "da" => da,
         _ => en,
     }
@@ -284,12 +283,7 @@ fn due_text(t: &Value, lang: &str) -> String {
         Some(rel) if rel < 0.0 => {
             let n = js(&serde_json::json!(-rel));
             let n = n.strip_suffix(".0").unwrap_or(&n).to_owned();
-            pick(
-                lang,
-                &format!("in ritardo di {n} g"),
-                &format!("{n}d overdue"),
-                &format!("{n} d. forsinket"),
-            )
+            pick(lang, &format!("{n}d overdue"), &format!("{n} d. forsinket"))
         }
         _ if truthy(&d["time"]) => js(&d["time"]),
         _ => String::new(),
@@ -337,14 +331,12 @@ pub fn today_answer(view: &Value, lang: &str, events: Option<&[String]>) -> Stri
     let head = if open == 0 {
         pick(
             lang,
-            "Per oggi non hai attività aperte.",
             "You have no open tasks for today.",
             "Du har ingen åbne opgaver i dag.",
         )
     } else {
         pick(
             lang,
-            &format!("Oggi hai {open} attività:"),
             &format!(
                 "You have {open} {} today:",
                 if open == 1 { "task" } else { "tasks" }
@@ -362,30 +354,22 @@ pub fn today_answer(view: &Value, lang: &str, events: Option<&[String]>) -> Stri
         let (c, g) = (js(&goal["completed_today"]), js(&goal["daily_goal"]));
         parts.push(pick(
             lang,
-            &format!("Obiettivo: {c}/{g} fatte."),
             &format!("Goal: {c}/{g} done."),
             &format!("Mål: {c}/{g} klaret."),
         ));
     }
     if let Some(evs) = events.filter(|e| !e.is_empty()) {
-        parts.push(pick(
-            lang,
-            "In calendario:",
-            "On your calendar:",
-            "I kalenderen:",
-        ));
+        parts.push(pick(lang, "On your calendar:", "I kalenderen:"));
         parts.extend(evs.iter().take(8).map(|e| format!("- {e}")));
     }
     match view["sync"]["status"].as_str() {
         Some("reconnect") => parts.push(pick(
             lang,
-            "(Todoist va ricollegato in Secretary → Link.)",
             "(Todoist needs reconnecting in Secretary → Links.)",
             "(Todoist skal forbindes igen i Secretary → Links.)",
         )),
         Some("disconnected") => parts.push(pick(
             lang,
-            "(Todoist non è ancora collegato: lo colleghi in Secretary → Link.)",
             "(Todoist is not connected yet: connect it in Secretary → Links.)",
             "(Todoist er ikke forbundet endnu: forbind den i Secretary → Links.)",
         )),
@@ -397,7 +381,6 @@ pub fn today_answer(view: &Value, lang: &str, events: Option<&[String]>) -> Stri
 pub fn unavailable(lang: &str) -> String {
     pick(
         lang,
-        "Non riesco a leggere le tue attività adesso.",
         "I can't reach your tasks right now.",
         "Jeg kan ikke nå dine opgaver lige nu.",
     )
@@ -406,7 +389,6 @@ pub fn unavailable(lang: &str) -> String {
 pub fn delete_refused(lang: &str) -> String {
     pick(
         lang,
-        "Le attività le elimini tu nell’app Secretary (Attività) o in Todoist: io non cancello nulla.",
         "You delete tasks yourself in the Secretary app (Tasks) or in Todoist; I never delete them.",
         "Opgaver sletter du selv i Secretary-appen (Opgaver) eller i Todoist; jeg sletter aldrig noget.",
     )
@@ -421,18 +403,12 @@ pub fn added(lang: &str, parsed: &Value, typed: &str) -> String {
     };
     let when = if truthy(&parsed["due_string"]) {
         let d = js(&parsed["due_string"]);
-        pick(
-            lang,
-            &format!(", per {d}"),
-            &format!(", due {d}"),
-            &format!(", {d}"),
-        )
+        pick(lang, &format!(", due {d}"), &format!(", {d}"))
     } else {
         String::new()
     };
     pick(
         lang,
-        &format!("Aggiunta: «{content}»{when}. La trovi anche in Todoist tra poco."),
         &format!("Added \"{content}\"{when}. It shows up in Todoist shortly."),
         &format!("Tilføjet: \"{content}\"{when}. Den dukker op i Todoist om lidt."),
     )
@@ -457,7 +433,6 @@ pub fn overdue_date(date: Option<&str>) -> String {
 pub fn overdue_moved(lang: &str) -> String {
     pick(
         lang,
-        "Fatto: ho spostato le attività in ritardo.",
         "Done: I moved your overdue tasks.",
         "Klaret: jeg har flyttet dine forfaldne opgaver.",
     )
@@ -473,7 +448,6 @@ pub fn which_one(lang: &str, hits: &[&Value]) -> String {
     };
     pick(
         lang,
-        &format!("Quale? {}", names("«", "»")),
         &format!("Which one? {}", names("\"", "\"")),
         &format!("Hvilken? {}", names("\"", "\"")),
     )
@@ -485,7 +459,6 @@ pub fn completed(lang: &str, task: &Value, goal: &Value) -> String {
         let (c, g) = (js(&goal["completed_today"]), js(&goal["daily_goal"]));
         pick(
             lang,
-            &format!(" ({c}/{g} oggi)"),
             &format!(" ({c}/{g} today)"),
             &format!(" ({c}/{g} i dag)"),
         )
@@ -495,7 +468,6 @@ pub fn completed(lang: &str, task: &Value, goal: &Value) -> String {
     let again = if task["due"]["is_recurring"].as_bool() == Some(true) {
         pick(
             lang,
-            " Torna alla prossima ripetizione.",
             " It comes back at its next repeat.",
             " Den kommer igen ved næste gentagelse.",
         )
@@ -505,7 +477,6 @@ pub fn completed(lang: &str, task: &Value, goal: &Value) -> String {
     let c = js(&task["content"]);
     pick(
         lang,
-        &format!("Bravo! Segnato «{c}» come fatto{tail}.{again}"),
         &format!("Nice! Marked \"{c}\" done{tail}.{again}"),
         &format!("Godt! \"{c}\" er markeret som klaret{tail}.{again}"),
     )
@@ -623,7 +594,7 @@ mod tests {
         assert!(match_tasks(&view, "la").is_empty());
         assert_eq!(
             today_answer(&view, "it", Some(&["09:30–10:30 Dentista".into()])),
-            "Oggi hai 2 attività:\n- 15 min Shadowing (09:00 ↻)\n- Anki (in ritardo di 2 g p1)\nObiettivo: 1/5 fatte.\nIn calendario:\n- 09:30–10:30 Dentista"
+            "You have 2 tasks today:\n- 15 min Shadowing (09:00 ↻)\n- Anki (2d overdue p1)\nGoal: 1/5 done.\nOn your calendar:\n- 09:30–10:30 Dentista"
         );
         let empty = json!({"list": {"groups": [{"tasks": []}]}, "goal": {"daily_goal": 5, "completed_today": 0}, "sync": {"status": "disconnected"}});
         assert_eq!(
@@ -638,7 +609,7 @@ mod tests {
                 &json!({"content": "Chiamare Marco", "due_string": "domani alle 9"}),
                 "x"
             ),
-            "Aggiunta: «Chiamare Marco», per domani alle 9. La trovi anche in Todoist tra poco."
+            "Added \"Chiamare Marco\", due domani alle 9. It shows up in Todoist shortly."
         );
         assert_eq!(
             completed(

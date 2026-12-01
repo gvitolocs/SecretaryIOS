@@ -260,8 +260,9 @@ pub async fn register_media(store: &MeetingStore, m: &Meeting, transcript_url: &
 }
 
 fn ready_title(lang: &str) -> &'static str {
+    // Lucina's own words: Danish only when the owner speaks Danish, never Italian
+    // (an Italian meeting is content, not a reply language — owner rule 2026-11-02).
     match lang {
-        "it" => "Riunione pronta",
         "da" => "Møde klar",
         _ => "Meeting brief ready",
     }

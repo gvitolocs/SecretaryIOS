@@ -313,10 +313,26 @@ pub fn model_error_text(err: &LlmError, lang: &str) -> &'static str {
     }
 }
 
-/// Which language the reply uses: the owner's own text first; with no text of its own (a bare link, a
-/// photo, a file) the language of his recent messages, newest first; then English. Never the device
-/// locale or his location. `recent_owner` is newest first.
+/// Which language the reply uses: the one `lucina-intent` chooser — the owner's own text first; with no
+/// text of its own (a bare link, a photo, a file) the language of his recent messages, newest first; then
+/// English. An Italian message is answered in English. Never the device locale or his location.
+/// `recent_owner` is newest first.
 pub fn resolve_reply_language<S: AsRef<str>>(
+    owner_text: &str,
+    recent_owner: &[S],
+) -> lucina_intent::lang::ReplyLang {
+    lucina_intent::lang::ReplyLang::pick(
+        owner_text,
+        recent_owner,
+        lucina_intent::lang::ReplyLang::En,
+    )
+}
+
+/// The language of the owner's own CONTENT (a shared note or link) for reading and
+/// summarising: English, Italian or Danish — the input language, which may well be
+/// Italian. This is NOT a reply language ([`resolve_reply_language`] answers only in
+/// English or Danish); it drives extraction prompts, not what Lucina writes back.
+pub fn resolve_content_language<S: AsRef<str>>(
     owner_text: &str,
     recent_owner: &[S],
 ) -> lucina_intent::lang::Lang {
@@ -326,7 +342,7 @@ pub fn resolve_reply_language<S: AsRef<str>>(
         .unwrap_or(Lang::En)
 }
 
-/// The owner's recent plain messages in `chat_id`, newest first (share wrappers are skipped: they hold
+/// The owner's recent plain messages in chat_id, newest first (share wrappers are skipped: they hold
 /// English instructions and extracted content, not his words).
 pub fn recent_owner_texts(recent: &lucina_store::recent::RecentChat, chat_id: &str) -> Vec<String> {
     recent
@@ -340,13 +356,15 @@ pub fn recent_owner_texts(recent: &lucina_store::recent::RecentChat, chat_id: &s
 }
 
 /// `Reply language: X ...` for the turn, resolved from the owner's text and recent messages.
+/// The line describes his message in its own (input) language: an Italian message keeps the
+/// stronger reminder (answered in English, never in Italian) instead of being mislabelled English.
 pub fn reply_language_line(
     recent: &lucina_store::recent::RecentChat,
     chat_id: &str,
     owner_text: &str,
 ) -> String {
-    let lang = resolve_reply_language(owner_text, &recent_owner_texts(recent, chat_id));
-    Prompts::language_line(lang)
+    let content = resolve_content_language(owner_text, &recent_owner_texts(recent, chat_id));
+    lucina_intent::lang::language_line(content)
 }
 
 /// Last thing the planner reads, after the game block: the answer is one JSON object.
@@ -1182,7 +1200,7 @@ mod tests {
 
     #[test]
     fn the_reply_language_is_the_owner_s_own_text_then_his_recent_messages_then_english() {
-        use lucina_intent::lang::Lang;
+        use lucina_intent::lang::ReplyLang;
         let none: [&str; 0] = [];
         // His own text wins, whatever came before.
         assert_eq!(
@@ -1190,19 +1208,21 @@ mod tests {
                 "You know what time is the meeting therese è teresa",
                 &["Di cosa stai parlando?"]
             ),
-            Lang::En
+            ReplyLang::En
         );
         assert_eq!(
             resolve_reply_language("Explode outlook in your sandbox", &["Cancella"]),
-            Lang::En
+            ReplyLang::En
         );
+        // An Italian message is answered in English, never Italian.
         assert_eq!(
             resolve_reply_language("Di cosa stai parlando?", &["hello there my friend"]),
-            Lang::It
+            ReplyLang::En
         );
+        // A Danish message is answered in Danish.
         assert_eq!(
             resolve_reply_language("hvad har jeg i kalenderen i morgen", &none),
-            Lang::Da
+            ReplyLang::Da
         );
         // No text of its own (a bare link, a photo, a file): his recent messages, newest first, then English.
         let recent = [
@@ -1210,26 +1230,27 @@ mod tests {
             "Ho fatto la lavanderia, poi vado alla posta per il pacco",
             "hello there my friend",
         ];
-        assert_eq!(resolve_reply_language("", &recent), Lang::It);
+        assert_eq!(resolve_reply_language("", &recent), ReplyLang::En);
         assert_eq!(
             resolve_reply_language("📎 The Little Mermaid (statue)", &recent[..1]),
-            Lang::En
+            ReplyLang::En
         );
-        assert_eq!(resolve_reply_language("", &none), Lang::En);
-        // The exact texts that came back in Danish on 2026-10-26/27.
+        assert_eq!(resolve_reply_language("", &none), ReplyLang::En);
+        // The exact texts that came back in Danish on 2026-10-26/27: Italian input,
+        // answered in English — never Danish, never Italian.
         for t in [
             "[selftest] Comprare: latte, uova, pane integrale, 2 limoni",
             "[selftest] promemoria: chiamare il dentista domani alle 10",
             "[selftest] tre foto: cosa hanno in comune?",
         ] {
-            assert_eq!(resolve_reply_language(t, &none), Lang::It, "{t}");
+            assert_eq!(resolve_reply_language(t, &none), ReplyLang::En, "{t}");
         }
         assert_eq!(
             resolve_reply_language(
                 "https://en.wikipedia.org/wiki/The_Little_Mermaid_(statue)",
                 &none
             ),
-            Lang::En
+            ReplyLang::En
         );
     }
 
@@ -1249,6 +1270,21 @@ mod tests {
         assert_eq!(texts, vec!["Ho fatto la lavanderia".to_owned()]);
         // Detected as Italian, answered in English.
         assert!(reply_language_line(&recent, "s", "").contains("Reply language: English"));
+    }
+
+    #[test]
+    fn an_italian_message_keeps_the_never_italian_reminder() {
+        let recent = lucina_store::recent::RecentChat::new(None);
+        let line = reply_language_line(&recent, "s", "Cosa hai fatto oggi in agenda?");
+        // The reply is English, but the line does not pretend his message was English:
+        // it names Italian and says never to answer in it (owner rule 2026-11-30).
+        assert!(line.contains("Reply language: English"), "{line}");
+        assert!(line.contains("never in Italian"), "{line}");
+        assert!(!line.contains("message is in English"), "{line}");
+        // His Danish is named as it is.
+        let da = reply_language_line(&recent, "s", "hvad har jeg i kalenderen i morgen");
+        assert!(da.contains("Reply language: Danish"), "{da}");
+        assert!(!da.contains("Italian"), "{da}");
     }
 
     #[tokio::test]

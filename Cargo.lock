@@ -3773,6 +3773,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "clap",
+ "lucina-intent",
  "lucina-llm",
  "lucina-memory",
  "lucina-store",

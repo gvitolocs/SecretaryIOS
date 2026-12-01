@@ -72,11 +72,12 @@ fn bullets(items: &Value) -> Vec<String> {
 /// The fallback text (no model).
 pub fn template(req: &ComposeRequest) -> Composed {
     let f = &req.facts;
-    let l = req.language.as_str();
-    // Owner rule (2026-11-02): English or Danish, never Italian; the Italian wording is not used.
-    let pick = |_it: String, en: String, da: String| match l {
-        "da" => da,
-        _ => en,
+    let l = lang::ReplyLang::from_code(&req.language);
+    // Owner rule (2026-11-02): English or Danish, never Italian. `pick` takes
+    // only those two, so an Italian wording cannot be offered here.
+    let pick = |en: String, da: String| match l {
+        lang::ReplyLang::Da => da,
+        lang::ReplyLang::En => en,
     };
     let title = s(f, "/event/title");
     let mins = f
@@ -88,13 +89,11 @@ pub fn template(req: &ComposeRequest) -> Composed {
             let notes = f.get("notes").and_then(Value::as_array).map_or(0, Vec::len);
             if notes > 0 {
                 pick(
-                    format!("Tra {mins} minuti hai «{title}». Ti ho preparato un riepilogo da {notes} nota/e: lo trovi nelle note."),
                     format!("\"{title}\" starts in {mins} minutes. I put together a short prep from {notes} note(s); it's in your notes."),
                     format!("\"{title}\" starter om {mins} minutter. Jeg har samlet et kort overblik fra {notes} note(r) i dine noter."),
                 )
             } else {
                 pick(
-                    format!("Tra {mins} minuti hai «{title}»."),
                     format!("\"{title}\" starts in {mins} minutes."),
                     format!("\"{title}\" starter om {mins} minutter."),
                 )
@@ -103,7 +102,6 @@ pub fn template(req: &ComposeRequest) -> Composed {
         Kind::ReminderOverdue => {
             let t = s(f, "/reminder/text");
             pick(
-                format!("Questo promemoria doveva arrivarti e non è partito: «{t}»."),
                 format!("This reminder should have reached you and didn't go out: \"{t}\"."),
                 format!("Denne påmindelse skulle være kommet frem, men blev ikke sendt: \"{t}\"."),
             )
@@ -111,17 +109,11 @@ pub fn template(req: &ComposeRequest) -> Composed {
         Kind::DueNoPlan => {
             let t = s(f, "/reminder/text");
             pick(
-                format!("In scadenza a breve, e non vedo niente in calendario per farlo: «{t}»."),
                 format!("Due soon, and I don't see time blocked for it: \"{t}\"."),
                 format!("Snart deadline, og jeg kan ikke se tid sat af til det: \"{t}\"."),
             )
         }
         Kind::NoteForEvent => pick(
-            format!(
-                "Per «{}» hai la nota fissata «{}».",
-                s(f, "/event/title"),
-                s(f, "/note/title")
-            ),
             format!(
                 "For \"{}\" you have the pinned note \"{}\".",
                 s(f, "/event/title"),
@@ -136,18 +128,13 @@ pub fn template(req: &ComposeRequest) -> Composed {
         Kind::ThreadResolved => {
             let sum = s(f, "/summary");
             pick(
-                format!("Quella cosa che seguivamo sembra risolta. {sum}"),
                 format!("Something we were following looks solved. {sum}"),
                 format!("Noget, vi holdt øje med, ser ud til at være løst. {sum}"),
             )
         }
         Kind::ThreadOpen => {
             let sum = s(f, "/summary");
-            pick(
-                format!("Ancora aperto: {sum}"),
-                format!("Still open: {sum}"),
-                format!("Stadig åbent: {sum}"),
-            )
+            pick(format!("Still open: {sum}"), format!("Stadig åbent: {sum}"))
         }
         Kind::ServiceDown => {
             let (svc, m) = (
@@ -155,23 +142,17 @@ pub fn template(req: &ComposeRequest) -> Composed {
                 f.get("minutesDown").and_then(Value::as_i64).unwrap_or(0),
             );
             pick(
-                format!("{svc} non risponde da circa {m} minuti (controlli ripetuti, non un singolo errore)."),
                 format!("{svc} has not been answering for about {m} minutes (repeated checks, not a blip)."),
                 format!("{svc} har ikke svaret i cirka {m} minutter (gentagne tjek, ikke et enkelt udfald)."),
             )
         }
         Kind::ServiceRecovered => {
             let svc = s(f, "/service");
-            pick(
-                format!("{svc} è tornato su."),
-                format!("{svc} is back up."),
-                format!("{svc} kører igen."),
-            )
+            pick(format!("{svc} is back up."), format!("{svc} kører igen."))
         }
         Kind::Pulse => {
             let [h1, h2, h3] = lang::pulse_headers(l);
             let mut parts = vec![pick(
-                "Buongiorno. Il punto di oggi:".into(),
                 "Good morning. Today in short:".into(),
                 "Godmorgen. Dagen kort:".into(),
             )];
@@ -481,7 +462,10 @@ mod tests {
         let system = sent[0].messages[0].text().to_owned();
         let input = sent[0].messages[1].text().to_owned();
         assert!(input.contains("12:00"), "{input}");
-        assert!(input.contains("13:00"), "the end time is local too: {input}");
+        assert!(
+            input.contains("13:00"),
+            "the end time is local too: {input}"
+        );
         assert!(!input.contains("11:00"), "{input}");
         assert!(!input.contains("UTC") && !input.contains("00Z"), "{input}");
         assert!(system.contains("never write UTC, GMT or a trailing Z"));

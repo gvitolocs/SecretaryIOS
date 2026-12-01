@@ -4,7 +4,7 @@
 //! - The first three events with a location are `place` cards (kind `event`: time, title,
 //!   address, travel time when known); the others are `card` blocks (time and location in the
 //!   subtitle). Past the block limit, the rest is one `list`.
-//! - Every place gets a "Naviga" `route` button to the in-app place map (`/map/place?…`, which
+//! - Every place gets a "Navigate" `route` button to the in-app place map (`/map/place?…`, which
 //!   iOS also opens as `secretary://open/map/place?…`), never an external maps URL.
 //! - Titles lose the calendar noise ([`clean_title`]).
 //! - Plain surfaces (Telegram, MCP callers, the timeline text) get one compact line per event.
@@ -19,7 +19,7 @@ use lucina_store::rich::{
 };
 use serde_json::{json, Value};
 
-/// The sentence above the cards, in the question's language.
+/// The sentence above the cards, already in his reply language (English or Danish).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Agenda {
     pub sentence: String,
@@ -44,11 +44,10 @@ fn day_of(e: &Value, tz: Tz) -> String {
     }
 }
 
-/// "17:00–20:00", or "tutto il giorno" / "all day" / "hele dagen".
+/// "17:00–20:00", or "all day" / "hele dagen".
 fn time_range(e: &Value, tz: Tz, lang: &str) -> String {
     if e["allDay"].as_bool().unwrap_or(false) {
         return match lang {
-            "it" => "tutto il giorno",
             "da" => "hele dagen",
             _ => "all day",
         }
@@ -80,7 +79,6 @@ fn when_label(e: &Value, tz: Tz, lang: &str, multi: bool) -> String {
 
 fn overflow(events: &[Value], tz: Tz, lang: &str, multi: bool) -> Value {
     let title = match lang {
-        "it" => format!("Altri {}", events.len()),
         "da" => format!("{} mere", events.len()),
         _ => format!("{} more", events.len()),
     };
@@ -184,12 +182,11 @@ fn clip(s: &str, max: usize) -> String {
     }
 }
 
-/// One "Naviga" button per place card: the in-app navigation, never Apple or Google Maps.
+/// One "Navigate" button per place card: the in-app navigation, never Apple or Google Maps.
 pub fn navigate_actions(blocks: &[Value], lang: &str) -> Vec<Value> {
     let label = match lang {
-        "en" => "Navigate",
         "da" => "Navigér",
-        _ => "Naviga",
+        _ => "Navigate",
     };
     let places: Vec<&Value> = blocks.iter().filter(|b| b["type"] == "place").collect();
     places
@@ -224,7 +221,7 @@ pub fn message(agenda: &Agenda, events: &[Value], tz: Tz) -> RichMessage {
     }
 }
 
-/// The "Naviga" buttons, once the places have their coordinates.
+/// The "Navigate" buttons, once the places have their coordinates.
 pub fn with_navigation(m: &mut RichMessage) {
     let lang = m.lang.clone().unwrap_or_default();
     m.actions = navigate_actions(&m.blocks, &lang);
@@ -328,7 +325,7 @@ mod tests {
                 "/map/place?navigate=1&title=Hack%20Night%3A%20Rust%20meets%20AI&when=2026-10-27T16%3A00%3A00.000Z&address=Folkehuset%20M%C3%B8llestien&end=2026-10-27T19%3A00%3A00.000Z&eventId=iphone%3A42",
             ]
         );
-        assert_eq!(m.actions[0]["label"], "Naviga · Security and Privacy");
+        assert_eq!(m.actions[0]["label"], "Navigate · Security and Privacy");
         assert_eq!(m.actions[0]["kind"], "route");
         // Never an external maps link, never the noise, never a 📍 list in the text.
         let all = serde_json::to_string(&m).unwrap();
@@ -411,7 +408,39 @@ mod tests {
     }
 
     #[test]
-    fn naviga_starts_the_in_app_navigation() {
+    fn an_italian_agenda_is_worded_in_english() {
+        // The agenda of an Italian question: same cards, English words (owner rule 2026-11-30).
+        let events = vec![
+            json!({"id": "g:1", "title": "Hack Night: Rust meets AI",
+                   "start": "2026-10-27T16:00:00.000Z", "end": "2026-10-27T19:00:00.000Z",
+                   "allDay": false, "location": "Folkehuset Møllestien"}),
+            json!({"id": "g:2", "title": "Whole day thing", "start": "2026-10-28", "end": "2026-10-29",
+                   "allDay": true}),
+        ];
+        let a = Agenda {
+            // calendar_event already words the sentence in English; here it is agenda's own
+            // labels and subtitles that must not fall back to Italian.
+            sentence: "Tomorrow you have 2 events 📅".into(),
+            lang: "it",
+        };
+        let mut m = message(&a, &events, TZ);
+        m.blocks[0]["lat"] = json!(56.172282);
+        m.blocks[0]["lng"] = json!(10.192006);
+        with_navigation(&mut m);
+        assert_eq!(m.actions.len(), 1);
+        assert_eq!(m.actions[0]["label"], "Navigate");
+        // The card spans days, so the subtitle is the day plus the all-day word: both English.
+        let sub = m.blocks[1]["subtitle"].as_str().unwrap().to_owned();
+        assert!(sub.ends_with("all day"), "{sub}");
+        assert!(sub.starts_with("Wednesday"), "{sub}");
+        let all = serde_json::to_string(&m).unwrap();
+        for bad in ["Naviga\"", "hele dagen", "tutto", " mere"] {
+            assert!(!all.contains(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn navigate_starts_the_in_app_navigation() {
         let b = vec![
             json!({"type": "place", "kind": "event", "title": "Security and Privacy",
                             "address": "5789-003B Seminarrum", "lat": 56.172282, "lng": 10.192006,
@@ -419,7 +448,7 @@ mod tests {
         ];
         let actions = navigate_actions(&b, "it");
         assert_eq!(actions.len(), 1);
-        assert_eq!(actions[0]["label"], "Naviga");
+        assert_eq!(actions[0]["label"], "Navigate");
         let path = actions[0]["payload"]["path"].as_str().unwrap();
         assert!(path.starts_with(
             "/map/place?navigate=1&lat=56.172282&lng=10.192006&title=Security%20and%20Privacy"
