@@ -373,6 +373,13 @@ fn wait_state(d: &Daemon, id: &str, state: &str) -> Value {
     }
 }
 
+/// Nothing of the run went to the host: the only ssh call, if there was one, asked the host
+/// which tools it has.
+fn assert_nothing_sent(f: &Fixture) {
+    let log = std::fs::read_to_string(f.bin().join("ssh.log")).unwrap_or_default();
+    assert!(log.lines().all(|l| l.contains("command -v")), "{log}");
+}
+
 fn read(p: &Path) -> String {
     std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
 }
@@ -525,7 +532,7 @@ fn a_finding_in_the_bundle_stops_the_send() {
     let failed = wait_state(&d, id, "failed");
     let note = failed["note"].as_str().unwrap_or_default();
     assert!(note.contains("gitleaks"), "{failed}");
-    assert!(!f.bin().join("ssh.log").exists(), "the bundle was sent");
+    assert_nothing_sent(&f);
 }
 
 #[test]
@@ -614,7 +621,7 @@ fn a_secret_in_the_spec_stops_the_send() {
         "{failed}"
     );
     // Neither the bundle nor the spec went anywhere.
-    assert!(!f.bin().join("ssh.log").exists(), "something was sent");
+    assert_nothing_sent(&f);
 }
 
 #[test]

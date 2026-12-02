@@ -172,16 +172,15 @@ impl Drop for Unlaunch {
 }
 
 impl Manager {
-    /// The host table's checks of a start that names a host, then the probe and the count.
-    /// Refusals are errors; a host that is down or full is a [`Placement::Fallback`]. The
-    /// caller holds the placement lock until the job is saved.
-    pub(in crate::manager) async fn place(
+    /// The host table's checks of a start that names a host: the host and the run's timeout,
+    /// or the refusal. Nothing here asks the host anything.
+    pub(in crate::manager) fn host_for_start(
         &self,
         name: &str,
         lane: Option<&str>,
         verify: Option<&str>,
         timeout: Option<u64>,
-    ) -> Result<Placement, ManagerError> {
+    ) -> Result<(Host, u64), ManagerError> {
         let host = self.work().hosts.get(name).cloned().ok_or_else(|| {
             ManagerError::Invalid(format!(
                 "no host \"{name}\" in {}",
@@ -202,19 +201,66 @@ impl Manager {
         if self.work().cfg.ssh.is_none() {
             return Err(ManagerError::Invalid("no ssh on this host".into()));
         }
-        let held = self.host_runs(name, None);
+        Ok((host, timeout))
+    }
+
+    /// Where a start that names `host` goes: the probe, the host's tools (asked before the
+    /// lock, by [`Manager::check_tools`]) and the count. A host that is down, lacks a tool or
+    /// is full is a [`Placement::Fallback`]. The caller holds the placement lock until the job is
+    /// saved.
+    pub(in crate::manager) async fn place(
+        &self,
+        host: Host,
+        timeout: u64,
+        tools: Result<(), String>,
+    ) -> Placement {
+        let name = host.name.clone();
+        let held = self.host_runs(&name, None);
         if !self.probe_host(&host).await {
-            return Ok(Placement::Fallback(format!(
-                "{name} offline: ran on nezopt"
-            )));
+            return Placement::Fallback(format!("{name} offline: ran on nezopt"));
+        }
+        if let Err(why) = tools {
+            return Placement::Fallback(format!("{name} {why}: ran on nezopt"));
         }
         if held >= host.max_runs {
-            return Ok(Placement::Fallback(format!(
+            return Placement::Fallback(format!(
                 "{name} busy ({held} of {} runs): ran on nezopt",
                 host.max_runs
-            )));
+            ));
         }
-        Ok(Placement::Host(host, timeout))
+        Placement::Host(host, timeout)
+    }
+
+    /// Whether the host has every tool a remote run needs (`timeout` with `-k`, `sha256sum`,
+    /// `wc`), asked over ssh the first time and remembered once it said yes. `Err` is the end of
+    /// the run's note (`lacks sha256sum`). A host that does not answer its probe is not asked:
+    /// the placement says that itself.
+    pub(in crate::manager) async fn check_tools(&self, host: &Host) -> Result<(), String> {
+        let name = host.name.as_str();
+        let known = self
+            .work()
+            .tools_ok
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(name);
+        if known || self.work().cfg.ssh.is_none() || !self.probe_host(host).await {
+            return Ok(());
+        }
+        let out = self
+            .ssh(host, &hosts::tools_cmd(), Input::None, None, SSH_SHORT)
+            .await;
+        match out.ok().and_then(|o| hosts::parse_tools(&o.stdout)) {
+            Some(missing) if missing.is_empty() => {
+                self.work()
+                    .tools_ok
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(name.to_string());
+                Ok(())
+            }
+            Some(missing) => Err(format!("lacks {}", missing.join(", "))),
+            None => Err("did not answer the check for its tools".into()),
+        }
     }
 
     /// The runs that hold a place on the host ([`holds_place`]), leaving `except` out.

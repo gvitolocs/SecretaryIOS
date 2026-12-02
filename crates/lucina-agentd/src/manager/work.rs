@@ -152,6 +152,8 @@ pub(super) struct Work {
     /// Held from a host's probe and count to the saved job, so two starts cannot both take
     /// the last place on a host.
     place: tokio::sync::Mutex<()>,
+    /// The hosts that showed they have every tool a remote run needs (asked once each).
+    tools_ok: Mutex<HashSet<String>>,
 }
 
 /// One saved time as this daemon counts it: the age the clock gave at the first look, and the
@@ -230,6 +232,7 @@ impl Work {
             hosts,
             probes: Mutex::new(HashMap::new()),
             place: tokio::sync::Mutex::new(()),
+            tools_ok: Mutex::new(HashSet::new()),
         }
     }
 
@@ -1009,9 +1012,17 @@ impl Manager {
         let placement = match &wanted_host {
             None => Placement::Nezopt,
             Some(name) => {
+                // The refusals first, then the host's tools, asked before the lock: an ssh call
+                // never holds it.
+                let (host, timeout) = self.host_for_start(
+                    name,
+                    lane.as_deref(),
+                    verify.as_deref(),
+                    req.timeout_secs,
+                )?;
+                let tools = self.check_tools(&host).await;
                 placing = Some(self.work().place.lock().await);
-                self.place(name, lane.as_deref(), verify.as_deref(), req.timeout_secs)
-                    .await?
+                self.place(host, timeout, tools).await
             }
         };
         let (host, place_note, timeout_secs) = match placement {

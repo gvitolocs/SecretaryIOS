@@ -366,12 +366,20 @@ pub fn stream_cap(size: u64) -> u64 {
 /// The tools every remote line needs: `timeout` (with `-k`), `sha256sum` and `wc`. Prints
 /// `missing <tool>` for each one the host lacks, then `LUCINA-OK`.
 pub fn tools_cmd() -> String {
-    "echo LUCINA-OK".to_string()
+    "for t in timeout sha256sum wc; do command -v \"$t\" >/dev/null 2>&1 || echo \"missing $t\"; done; \
+     if command -v timeout >/dev/null 2>&1; then timeout -k 1 5 sh -c : >/dev/null 2>&1 || echo 'missing timeout -k'; fi; \
+     echo LUCINA-OK"
+        .to_string()
 }
 
 /// What [`tools_cmd`] printed: the missing tools, or `None` when the end marker is not there.
 pub fn parse_tools(text: &str) -> Option<Vec<String>> {
-    text.lines().any(|l| l.trim() == "LUCINA-OK").then(Vec::new)
+    text.lines().any(|l| l.trim() == "LUCINA-OK").then(|| {
+        text.lines()
+            .filter_map(|l| l.trim().strip_prefix("missing "))
+            .map(str::to_string)
+            .collect()
+    })
 }
 
 /// Streams the bundle [`bundle_cmd`] wrote, after a `LUCINA-BEGIN` line.
