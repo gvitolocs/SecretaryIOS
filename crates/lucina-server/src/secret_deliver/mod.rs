@@ -215,7 +215,7 @@ pub struct Deliverer {
     deps: Deps,
     /// Assertion nonces already used, until they would no longer verify anyway. In memory: a restart inside the two
     /// minutes of an assertion forgets them, so one assertion could be used once more across a restart (accepted).
-    seen: std::sync::Mutex<std::collections::HashMap<String, i64>>,
+    seen: std::sync::Mutex<Seen>,
     /// [`RUN_DEADLINE`]; shorter in tests.
     deadline: Duration,
     /// Unix seconds for the assertion checks: [`lucina_approvals::now_unix`] unless set.
@@ -224,6 +224,29 @@ pub struct Deliverer {
 
 /// The source of `now` (unix seconds) for the assertion checks.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+/// The nonce cache (nonce -> the last second it is kept) and the largest `now` any check has used. Every check runs
+/// under its one lock with `max(clock, floor)`, so no check sees an earlier `now` than one before it (SDV-04: a
+/// replay that read the clock before another call's eviction, or a clock stepping back, found its nonce gone).
+#[derive(Default)]
+struct Seen {
+    nonces: std::collections::HashMap<String, i64>,
+    floor: i64,
+}
+
+/// The cache reads as its nonce map.
+impl std::ops::Deref for Seen {
+    type Target = std::collections::HashMap<String, i64>;
+    fn deref(&self) -> &Self::Target {
+        &self.nonces
+    }
+}
+
+impl std::ops::DerefMut for Seen {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.nonces
+    }
+}
 
 /// What the timeline entry says about one attempt, besides the reply.
 #[derive(Default)]
@@ -699,7 +722,10 @@ impl Deliverer {
             });
         };
         let key = self.deps.cfg.assertion_key.ok_or(())?;
-        let now = (self.clock)();
+        // One lock and one `now`, never below an earlier check's, from the verify to the insert.
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let now = (self.clock)().max(seen.floor);
+        seen.floor = now;
         let a = lucina_assertion::verify(&key, signed, now).map_err(|_| ())?;
         let same = a.name == req.name
             && a.target == req.target
@@ -709,12 +735,14 @@ impl Deliverer {
         if !same {
             return Err(());
         }
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         seen.retain(|_, until| *until >= now);
         if seen.contains_key(&a.nonce) {
             return Err(());
         }
-        seen.insert(a.nonce.clone(), a.exp + lucina_assertion::SKEW_SECS);
+        seen.insert(
+            a.nonce.clone(),
+            a.exp.saturating_add(lucina_assertion::SKEW_SECS),
+        );
         Ok(Caller {
             kind: "mcp".into(),
             name: a.caller_name,
