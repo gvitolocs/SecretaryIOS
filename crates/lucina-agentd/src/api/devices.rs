@@ -50,11 +50,7 @@ impl From<DevError> for ApiError {
 fn writer(m: &Manager, p: &Peer, headers: &HeaderMap) -> Result<(), ApiError> {
     match peer::origin(p, headers, &m.provider_pids()) {
         Origin::Local | Origin::Agent | Origin::OwnerDevice => Ok(()),
-        _ => Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "DEVICE_FORBIDDEN".into(),
-            "only the owner's lagent, an agent or an owner device installs on devices".into(),
-        )),
+        _ => Err(ApiError(StatusCode::FORBIDDEN, "DEVICE_FORBIDDEN".into(), "only the owner's lagent, an agent or an owner device installs on devices".into())),
     }
 }
 
@@ -67,36 +63,17 @@ struct Limit {
     limit: Option<usize>,
 }
 
-async fn history(
-    State(m): State<Manager>,
-    Path(d): Path<String>,
-    Query(q): Query<Limit>,
-) -> ApiResult {
-    to_json(
-        m.devices()
-            .history_tail(&d, q.limit.unwrap_or(20).min(500))?,
-    )
+async fn history(State(m): State<Manager>, Path(d): Path<String>, Query(q): Query<Limit>) -> ApiResult {
+    to_json(m.devices().history_tail(&d, q.limit.unwrap_or(20).min(500))?)
 }
 
-async fn install(
-    State(m): State<Manager>,
-    ConnectInfo(p): ConnectInfo<Peer>,
-    headers: HeaderMap,
-    Path(d): Path<String>,
-    Json(b): Json<serde_json::Value>,
-) -> ApiResult {
+async fn install(State(m): State<Manager>, ConnectInfo(p): ConnectInfo<Peer>, headers: HeaderMap, Path(d): Path<String>, Json(b): Json<serde_json::Value>) -> ApiResult {
     writer(&m, &p, &headers)?;
     let req: InstallRequest = body(b)?;
     to_json(m.devices().install(&m, &d, &req).await?)
 }
 
-async fn grant(
-    State(m): State<Manager>,
-    ConnectInfo(p): ConnectInfo<Peer>,
-    headers: HeaderMap,
-    Path(d): Path<String>,
-    Json(b): Json<serde_json::Value>,
-) -> ApiResult {
+async fn grant(State(m): State<Manager>, ConnectInfo(p): ConnectInfo<Peer>, headers: HeaderMap, Path(d): Path<String>, Json(b): Json<serde_json::Value>) -> ApiResult {
     writer(&m, &p, &headers)?;
     let req: GrantRequest = body(b)?;
     to_json(m.devices().grant(&m, &d, &req).await?)
@@ -106,13 +83,7 @@ async fn grant_check(State(m): State<Manager>, Path((d, id)): Path<(String, Stri
     to_json(m.devices().grant_check(&m, &d, &id)?)
 }
 
-async fn grant_done(
-    State(m): State<Manager>,
-    ConnectInfo(p): ConnectInfo<Peer>,
-    headers: HeaderMap,
-    Path((d, id)): Path<(String, String)>,
-    Json(b): Json<serde_json::Value>,
-) -> ApiResult {
+async fn grant_done(State(m): State<Manager>, ConnectInfo(p): ConnectInfo<Peer>, headers: HeaderMap, Path((d, id)): Path<(String, String)>, Json(b): Json<serde_json::Value>) -> ApiResult {
     writer(&m, &p, &headers)?;
     let done: GrantDone = body(b)?;
     to_json(m.devices().grant_done(&d, &id, &done)?)

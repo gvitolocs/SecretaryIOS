@@ -44,8 +44,7 @@ use crate::provider::Provider;
 pub fn installed(lanes: &LaneConfig, registry: &Registry) -> Vec<Arc<dyn Provider>> {
     let mut out: Vec<Arc<dyn Provider>> = Vec::new();
     let lane = |kind: &str| lanes.first_of_kind(kind).map(|(_, l)| l.clone());
-    if let Some(bin) = resolve_program("claude").or_else(|| resolve_program("~/.local/bin/claude"))
-    {
+    if let Some(bin) = resolve_program("claude").or_else(|| resolve_program("~/.local/bin/claude")) {
         let l = lane("claude");
         out.push(Arc::new(claude::ClaudeProvider {
             bin,
@@ -64,37 +63,18 @@ pub fn installed(lanes: &LaneConfig, registry: &Registry) -> Vec<Arc<dyn Provide
         }));
     }
     for def in acp::builtin() {
-        if let Some(bin) = resolve_program(def.bin)
-            .or_else(|| resolve_program(&format!("~/.local/bin/{}", def.bin)))
-            .or_else(|| resolve_program(&format!("~/bin/{}", def.bin)))
-        {
-            let default_model = if def.id == "cursor" {
-                lane("cursor").and_then(|l| l.model)
-            } else {
-                None
-            };
-            out.push(Arc::new(acp::AcpProvider::new(
-                def,
-                bin,
-                default_model,
-                Some(registry.clone()),
-            )));
+        if let Some(bin) = resolve_program(def.bin).or_else(|| resolve_program(&format!("~/.local/bin/{}", def.bin))).or_else(|| resolve_program(&format!("~/bin/{}", def.bin))) {
+            let default_model = if def.id == "cursor" { lane("cursor").and_then(|l| l.model) } else { None };
+            out.push(Arc::new(acp::AcpProvider::new(def, bin, default_model, Some(registry.clone()))));
         }
     }
     out.extend(acp::custom(registry));
     if let Some(bin) = resolve_program("pi").or_else(|| resolve_program("~/.local/bin/pi")) {
-        out.push(Arc::new(pi::PiProvider {
-            bin,
-            registry: Some(registry.clone()),
-        }));
+        out.push(Arc::new(pi::PiProvider { bin, registry: Some(registry.clone()) }));
     }
     if let Some(dir) = zcode::find_dir(lane("zcode").and_then(|l| l.dir).as_deref()) {
         if let Some(node) = resolve_program("node") {
-            out.push(Arc::new(zcode::ZcodeProvider {
-                node,
-                dir,
-                registry: Some(registry.clone()),
-            }));
+            out.push(Arc::new(zcode::ZcodeProvider { node, dir, registry: Some(registry.clone()) }));
         }
     }
     out
@@ -112,27 +92,10 @@ mod tests {
     fn real_providers_claim_no_rewind_yet() {
         let bin = || PathBuf::from("/nonexistent/bin");
         let mut all: Vec<Arc<dyn Provider>> = vec![
-            Arc::new(claude::ClaudeProvider {
-                bin: bin(),
-                default_model: None,
-                default_effort: None,
-                registry: None,
-            }),
-            Arc::new(codex::CodexProvider {
-                bin: bin(),
-                default_model: None,
-                default_effort: None,
-                registry: None,
-            }),
-            Arc::new(pi::PiProvider {
-                bin: bin(),
-                registry: None,
-            }),
-            Arc::new(zcode::ZcodeProvider {
-                node: bin(),
-                dir: bin(),
-                registry: None,
-            }),
+            Arc::new(claude::ClaudeProvider { bin: bin(), default_model: None, default_effort: None, registry: None }),
+            Arc::new(codex::CodexProvider { bin: bin(), default_model: None, default_effort: None, registry: None }),
+            Arc::new(pi::PiProvider { bin: bin(), registry: None }),
+            Arc::new(zcode::ZcodeProvider { node: bin(), dir: bin(), registry: None }),
         ];
         for def in acp::builtin() {
             all.push(Arc::new(acp::AcpProvider::new(def, bin(), None, None)));
@@ -141,19 +104,9 @@ mod tests {
         for p in all {
             let info = p.info();
             let c = &info.capabilities;
-            assert!(
-                !(c.supports_rewind_conversation
-                    || c.supports_rewind_files
-                    || c.supports_rewind_both),
-                "{} claims a rewind",
-                info.id
-            );
+            assert!(!(c.supports_rewind_conversation || c.supports_rewind_files || c.supports_rewind_both), "{} claims a rewind", info.id);
         }
         let mock = crate::mock::MockProvider.info().capabilities;
-        assert!(
-            mock.supports_rewind_conversation
-                && mock.supports_rewind_files
-                && mock.supports_rewind_both
-        );
+        assert!(mock.supports_rewind_conversation && mock.supports_rewind_files && mock.supports_rewind_both);
     }
 }

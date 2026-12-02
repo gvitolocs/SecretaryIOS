@@ -90,26 +90,14 @@ pub enum ScheduleCommand {
     /// List schedules and heartbeats
     Ls,
     /// Show a schedule with its run history
-    Inspect {
-        id: String,
-    },
+    Inspect { id: String },
     /// Recent runs of a schedule
-    Logs {
-        id: String,
-    },
-    Pause {
-        id: String,
-    },
-    Resume {
-        id: String,
-    },
-    Delete {
-        id: String,
-    },
+    Logs { id: String },
+    Pause { id: String },
+    Resume { id: String },
+    Delete { id: String },
     /// Trigger one run without touching the cadence
-    RunOnce {
-        id: String,
-    },
+    RunOnce { id: String },
     /// Update a schedule in place
     Update(ScheduleUpdateArgs),
 }
@@ -142,9 +130,7 @@ pub enum HeartbeatCommand {
         #[arg(long)]
         timezone: Option<String>,
     },
-    Delete {
-        id: String,
-    },
+    Delete { id: String },
 }
 
 #[derive(Args, Debug)]
@@ -159,9 +145,7 @@ pub struct SearchArgs {
 
 fn failed(code: &'static str) -> impl Fn(ClientError) -> CmdError {
     move |e| match e {
-        ClientError::Api {
-            code: c, message, ..
-        } if c == "SCHEDULE_NOT_FOUND" || c == "SCHEDULE_FORBIDDEN" => CmdError::new(&c, message),
+        ClientError::Api { code: c, message, .. } if c == "SCHEDULE_NOT_FOUND" || c == "SCHEDULE_FORBIDDEN" => CmdError::new(&c, message),
         ClientError::Api { message, .. } => CmdError::new(code, message),
         other => other.into(),
     }
@@ -170,29 +154,17 @@ fn failed(code: &'static str) -> impl Fn(ClientError) -> CmdError {
 fn expires_ms(e: &Option<String>) -> Result<Option<u64>, CmdError> {
     e.as_deref()
         .map(|x| {
-            let days = x
-                .strip_suffix('d')
-                .and_then(|n| n.trim().parse::<u64>().ok())
-                .map(|n| n * 86_400_000);
-            days.or_else(|| parse_duration_ms(x))
-                .ok_or_else(|| CmdError::new("INVALID_DURATION", format!("Invalid duration: {x}")))
+            let days = x.strip_suffix('d').and_then(|n| n.trim().parse::<u64>().ok()).map(|n| n * 86_400_000);
+            days.or_else(|| parse_duration_ms(x)).ok_or_else(|| CmdError::new("INVALID_DURATION", format!("Invalid duration: {x}")))
         })
         .transpose()
 }
 
 fn cadence(c: &CadenceArgs, body: &mut Value, required: bool) -> Result<(), CmdError> {
     match (&c.every, &c.cron) {
-        (Some(_), Some(_)) => {
-            return Err(CmdError::new(
-                "INVALID_CADENCE",
-                "Use either --every or --cron, not both",
-            ))
-        }
+        (Some(_), Some(_)) => return Err(CmdError::new("INVALID_CADENCE", "Use either --every or --cron, not both")),
         (Some(e), None) => {
-            body["everyMs"] = json!(parse_duration_ms(e).ok_or_else(|| CmdError::new(
-                "INVALID_CADENCE",
-                format!("Invalid --every value: {e}")
-            ))?);
+            body["everyMs"] = json!(parse_duration_ms(e).ok_or_else(|| CmdError::new("INVALID_CADENCE", format!("Invalid --every value: {e}")))?);
         }
         (None, Some(cron)) => {
             body["cron"] = json!(cron);
@@ -200,12 +172,7 @@ fn cadence(c: &CadenceArgs, body: &mut Value, required: bool) -> Result<(), CmdE
                 body["timezone"] = json!(tz);
             }
         }
-        (None, None) if required => {
-            return Err(CmdError::new(
-                "INVALID_CADENCE",
-                "Provide --every or --cron",
-            ))
-        }
+        (None, None) if required => return Err(CmdError::new("INVALID_CADENCE", "Provide --every or --cron")),
         (None, None) => {
             if let Some(tz) = &c.timezone {
                 body["timezone"] = json!(tz);
@@ -218,16 +185,10 @@ fn cadence(c: &CadenceArgs, body: &mut Value, required: bool) -> Result<(), CmdE
 fn cadence_text(s: &Value) -> String {
     match s["cadence"]["type"].as_str() {
         Some("cron") => {
-            let tz = s["cadence"]["timezone"]
-                .as_str()
-                .map(|t| format!(" ({t})"))
-                .unwrap_or_default();
+            let tz = s["cadence"]["timezone"].as_str().map(|t| format!(" ({t})")).unwrap_or_default();
             format!("{}{tz}", s["cadence"]["expression"].as_str().unwrap_or(""))
         }
-        _ => format!(
-            "every {}",
-            every_text(s["cadence"]["everyMs"].as_u64().unwrap_or(0))
-        ),
+        _ => format!("every {}", every_text(s["cadence"]["everyMs"].as_u64().unwrap_or(0))),
     }
 }
 
@@ -242,21 +203,8 @@ fn every_text(ms: u64) -> String {
 
 fn target_text(s: &Value) -> String {
     match s["target"]["type"].as_str() {
-        Some("agent") => format!(
-            "heartbeat → {}",
-            s["target"]["agentId"]
-                .as_str()
-                .unwrap_or("")
-                .chars()
-                .take(8)
-                .collect::<String>()
-        ),
-        _ => format!(
-            "new {}",
-            s["target"]["config"]["provider"]
-                .as_str()
-                .unwrap_or("agent")
-        ),
+        Some("agent") => format!("heartbeat → {}", s["target"]["agentId"].as_str().unwrap_or("").chars().take(8).collect::<String>()),
+        _ => format!("new {}", s["target"]["config"]["provider"].as_str().unwrap_or("agent")),
     }
 }
 
@@ -275,26 +223,12 @@ fn schedule_rows(list: &[Value]) -> String {
             ]
         })
         .collect();
-    table(
-        &[
-            "SCHEDULE ID",
-            "NAME",
-            "CADENCE",
-            "TARGET",
-            "STATUS",
-            "NEXT RUN",
-            "CREATED BY",
-        ],
-        &rows,
-    )
+    table(&["SCHEDULE ID", "NAME", "CADENCE", "TARGET", "STATUS", "NEXT RUN", "CREATED BY"], &rows)
 }
 
 fn one(v: Value) -> Output {
     let text = schedule_rows(std::slice::from_ref(&v));
-    Output {
-        text,
-        json: Some(v),
-    }
+    Output { text, json: Some(v) }
 }
 
 pub async fn schedule(client: &Client, cmd: &ScheduleCommand) -> Result<Output, CmdError> {
@@ -302,9 +236,7 @@ pub async fn schedule(client: &Client, cmd: &ScheduleCommand) -> Result<Output, 
         ScheduleCommand::Create(a) => {
             let mut body = json!({"prompt": a.prompt});
             cadence(&a.cadence, &mut body, true)?;
-            let me = std::env::var("LUCINA_AGENT_ID")
-                .ok()
-                .filter(|s| !s.is_empty());
+            let me = std::env::var("LUCINA_AGENT_ID").ok().filter(|s| !s.is_empty());
             let provider = match (&a.provider, &me) {
                 (Some(p), _) => p.clone(),
                 (None, Some(m)) => {
@@ -314,23 +246,12 @@ pub async fn schedule(client: &Client, cmd: &ScheduleCommand) -> Result<Output, 
                         None => s(&mine["provider"]),
                     }
                 }
-                (None, None) => {
-                    return Err(CmdError::new("MISSING_PROVIDER", "--provider is required"))
-                }
+                (None, None) => return Err(CmdError::new("MISSING_PROVIDER", "--provider is required")),
             };
             body["provider"] = json!(provider);
-            let cwd = a.cwd.clone().unwrap_or_else(|| {
-                std::env::current_dir()
-                    .map(|d| d.display().to_string())
-                    .unwrap_or_default()
-            });
+            let cwd = a.cwd.clone().unwrap_or_else(|| std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default());
             body["cwd"] = json!(cwd);
-            for (k, v) in [
-                ("name", &a.name),
-                ("modeId", &a.mode),
-                ("thinkingOptionId", &a.thinking),
-                ("isolation", &a.isolation),
-            ] {
+            for (k, v) in [("name", &a.name), ("modeId", &a.mode), ("thinkingOptionId", &a.thinking), ("isolation", &a.isolation)] {
                 if let Some(v) = v {
                     body[k] = json!(v);
                 }
@@ -347,40 +268,21 @@ pub async fn schedule(client: &Client, cmd: &ScheduleCommand) -> Result<Output, 
             if let Some(ms) = expires_ms(&a.expires_in)? {
                 body["expiresInMs"] = json!(ms);
             }
-            Ok(one(client
-                .post("/schedules", &body)
-                .await
-                .map_err(failed("SCHEDULE_CREATE_FAILED"))?))
+            Ok(one(client.post("/schedules", &body).await.map_err(failed("SCHEDULE_CREATE_FAILED"))?))
         }
         ScheduleCommand::Ls => {
             let v = client.get("/schedules").await?;
             let list = v["schedules"].as_array().cloned().unwrap_or_default();
-            Ok(Output {
-                text: schedule_rows(&list),
-                json: Some(Value::Array(list)),
-            })
+            Ok(Output { text: schedule_rows(&list), json: Some(Value::Array(list)) })
         }
         ScheduleCommand::Inspect { id } => {
-            let v = client
-                .get(&format!("/schedules/{id}"))
-                .await
-                .map_err(failed("SCHEDULE_NOT_FOUND"))?;
+            let v = client.get(&format!("/schedules/{id}")).await.map_err(failed("SCHEDULE_NOT_FOUND"))?;
             let mut text = schedule_rows(std::slice::from_ref(&v));
-            text.push_str(&format!(
-                "\n\nPrompt:\n{}\n\nRuns: {}",
-                s(&v["prompt"]),
-                v["runs"].as_array().map(|r| r.len()).unwrap_or(0)
-            ));
-            Ok(Output {
-                text,
-                json: Some(v),
-            })
+            text.push_str(&format!("\n\nPrompt:\n{}\n\nRuns: {}", s(&v["prompt"]), v["runs"].as_array().map(|r| r.len()).unwrap_or(0)));
+            Ok(Output { text, json: Some(v) })
         }
         ScheduleCommand::Logs { id } => {
-            let v = client
-                .get(&format!("/schedules/{id}/logs"))
-                .await
-                .map_err(failed("SCHEDULE_NOT_FOUND"))?;
+            let v = client.get(&format!("/schedules/{id}/logs")).await.map_err(failed("SCHEDULE_NOT_FOUND"))?;
             let runs = v["runs"].as_array().cloned().unwrap_or_default();
             let rows: Vec<Vec<String>> = runs
                 .iter()
@@ -389,53 +291,24 @@ pub async fn schedule(client: &Client, cmd: &ScheduleCommand) -> Result<Output, 
                         s(&r["id"]).chars().take(8).collect(),
                         s(&r["scheduledFor"]),
                         s(&r["status"]),
-                        r["agentId"]
-                            .as_str()
-                            .map(|a| a.chars().take(8).collect())
-                            .unwrap_or_default(),
-                        r["error"]
-                            .as_str()
-                            .or_else(|| r["output"].as_str())
-                            .unwrap_or("")
-                            .lines()
-                            .next()
-                            .unwrap_or("")
-                            .chars()
-                            .take(80)
-                            .collect(),
+                        r["agentId"].as_str().map(|a| a.chars().take(8).collect()).unwrap_or_default(),
+                        r["error"].as_str().or_else(|| r["output"].as_str()).unwrap_or("").lines().next().unwrap_or("").chars().take(80).collect(),
                     ]
                 })
                 .collect();
-            Ok(Output {
-                text: table(
-                    &["RUN", "SCHEDULED FOR", "STATUS", "AGENT", "OUTPUT"],
-                    &rows,
-                ),
-                json: Some(Value::Array(runs)),
-            })
+            Ok(Output { text: table(&["RUN", "SCHEDULED FOR", "STATUS", "AGENT", "OUTPUT"], &rows), json: Some(Value::Array(runs)) })
         }
-        ScheduleCommand::Pause { id }
-        | ScheduleCommand::Resume { id }
-        | ScheduleCommand::RunOnce { id } => {
+        ScheduleCommand::Pause { id } | ScheduleCommand::Resume { id } | ScheduleCommand::RunOnce { id } => {
             let action = match cmd {
                 ScheduleCommand::Pause { .. } => "pause",
                 ScheduleCommand::Resume { .. } => "resume",
                 _ => "run-once",
             };
-            Ok(one(client
-                .post(&format!("/schedules/{id}/{action}"), &json!({}))
-                .await
-                .map_err(failed("SCHEDULE_UPDATE_FAILED"))?))
+            Ok(one(client.post(&format!("/schedules/{id}/{action}"), &json!({})).await.map_err(failed("SCHEDULE_UPDATE_FAILED"))?))
         }
         ScheduleCommand::Delete { id } => {
-            client
-                .request("DELETE", &format!("/schedules/{id}"), None)
-                .await
-                .map_err(failed("SCHEDULE_DELETE_FAILED"))?;
-            Ok(Output {
-                text: format!("Deleted schedule {id}"),
-                json: Some(json!({"scheduleId": id, "deleted": true})),
-            })
+            client.request("DELETE", &format!("/schedules/{id}"), None).await.map_err(failed("SCHEDULE_DELETE_FAILED"))?;
+            Ok(Output { text: format!("Deleted schedule {id}"), json: Some(json!({"scheduleId": id, "deleted": true})) })
         }
         ScheduleCommand::Update(a) => {
             let mut body = json!({});
@@ -449,36 +322,17 @@ pub async fn schedule(client: &Client, cmd: &ScheduleCommand) -> Result<Output, 
             match (a.max_runs, a.no_max_runs) {
                 (Some(m), false) => body["maxRuns"] = json!(m),
                 (None, true) => body["maxRuns"] = Value::Null,
-                (Some(_), true) => {
-                    return Err(CmdError::new(
-                        "INVALID_ARGUMENTS",
-                        "Use either --max-runs or --no-max-runs",
-                    ))
-                }
+                (Some(_), true) => return Err(CmdError::new("INVALID_ARGUMENTS", "Use either --max-runs or --no-max-runs")),
                 _ => {}
             }
             match (expires_ms(&a.expires_in)?, a.no_expires_in) {
-                (Some(ms), false) => {
-                    body["expiresAt"] = json!(crate::schedules::iso(
-                        chrono::Utc::now() + chrono::Duration::milliseconds(ms as i64)
-                    ))
-                }
+                (Some(ms), false) => body["expiresAt"] = json!(crate::schedules::iso(chrono::Utc::now() + chrono::Duration::milliseconds(ms as i64))),
                 (None, true) => body["expiresAt"] = Value::Null,
-                (Some(_), true) => {
-                    return Err(CmdError::new(
-                        "INVALID_ARGUMENTS",
-                        "Use either --expires-in or --no-expires-in",
-                    ))
-                }
+                (Some(_), true) => return Err(CmdError::new("INVALID_ARGUMENTS", "Use either --expires-in or --no-expires-in")),
                 _ => {}
             }
             let mut cfg = json!({});
-            for (k, v) in [
-                ("provider", &a.provider),
-                ("model", &a.model),
-                ("modeId", &a.mode),
-                ("cwd", &a.cwd),
-            ] {
+            for (k, v) in [("provider", &a.provider), ("model", &a.model), ("modeId", &a.mode), ("cwd", &a.cwd)] {
                 if let Some(v) = v {
                     cfg[k] = json!(v);
                 }
@@ -486,10 +340,7 @@ pub async fn schedule(client: &Client, cmd: &ScheduleCommand) -> Result<Output, 
             if cfg.as_object().is_some_and(|o| !o.is_empty()) {
                 body["newAgentConfig"] = cfg;
             }
-            Ok(one(client
-                .request("PATCH", &format!("/schedules/{}", a.id), Some(&body))
-                .await
-                .map_err(failed("SCHEDULE_UPDATE_FAILED"))?))
+            Ok(one(client.request("PATCH", &format!("/schedules/{}", a.id), Some(&body)).await.map_err(failed("SCHEDULE_UPDATE_FAILED"))?))
         }
     }
 }
@@ -497,14 +348,8 @@ pub async fn schedule(client: &Client, cmd: &ScheduleCommand) -> Result<Output, 
 pub async fn heartbeat(client: &Client, cmd: &HeartbeatCommand) -> Result<Output, CmdError> {
     match cmd {
         HeartbeatCommand::Create(a) => {
-            if std::env::var("LUCINA_AGENT_ID")
-                .map(|s| s.is_empty())
-                .unwrap_or(true)
-            {
-                return Err(CmdError::new(
-                    "NOT_IN_AGENT",
-                    "lagent heartbeat works only inside an agent ($LUCINA_AGENT_ID)",
-                ));
+            if std::env::var("LUCINA_AGENT_ID").map(|s| s.is_empty()).unwrap_or(true) {
+                return Err(CmdError::new("NOT_IN_AGENT", "lagent heartbeat works only inside an agent ($LUCINA_AGENT_ID)"));
             }
             let mut body = json!({"prompt": a.prompt, "cron": a.cron, "agentId": "self", "runOnCreate": false});
             for (k, v) in [("timezone", &a.timezone), ("name", &a.name)] {
@@ -518,10 +363,7 @@ pub async fn heartbeat(client: &Client, cmd: &HeartbeatCommand) -> Result<Output
             if let Some(ms) = expires_ms(&a.expires_in)? {
                 body["expiresInMs"] = json!(ms);
             }
-            Ok(one(client
-                .post("/schedules", &body)
-                .await
-                .map_err(failed("HEARTBEAT_CREATE_FAILED"))?))
+            Ok(one(client.post("/schedules", &body).await.map_err(failed("HEARTBEAT_CREATE_FAILED"))?))
         }
         HeartbeatCommand::Update { id, cron, timezone } => {
             let mut body = json!({});
@@ -531,69 +373,35 @@ pub async fn heartbeat(client: &Client, cmd: &HeartbeatCommand) -> Result<Output
             if let Some(t) = timezone {
                 body["timezone"] = json!(t);
             }
-            Ok(one(client
-                .request("PATCH", &format!("/schedules/{id}"), Some(&body))
-                .await
-                .map_err(failed("HEARTBEAT_UPDATE_FAILED"))?))
+            Ok(one(client.request("PATCH", &format!("/schedules/{id}"), Some(&body)).await.map_err(failed("HEARTBEAT_UPDATE_FAILED"))?))
         }
         HeartbeatCommand::Delete { id } => {
-            client
-                .request("DELETE", &format!("/schedules/{id}"), None)
-                .await
-                .map_err(failed("HEARTBEAT_DELETE_FAILED"))?;
-            Ok(Output {
-                text: format!("Deleted heartbeat {id}"),
-                json: Some(json!({"scheduleId": id, "deleted": true})),
-            })
+            client.request("DELETE", &format!("/schedules/{id}"), None).await.map_err(failed("HEARTBEAT_DELETE_FAILED"))?;
+            Ok(Output { text: format!("Deleted heartbeat {id}"), json: Some(json!({"scheduleId": id, "deleted": true})) })
         }
     }
 }
 
 pub async fn search(client: &Client, a: &SearchArgs) -> Result<Output, CmdError> {
-    let v = client
-        .get(&format!(
-            "/agents/search?q={}&limit={}&archived={}",
-            urlencode(&a.query),
-            a.limit,
-            !a.no_archived
-        ))
-        .await?;
+    let v = client.get(&format!("/agents/search?q={}&limit={}&archived={}", urlencode(&a.query), a.limit, !a.no_archived)).await?;
     let results = v["results"].as_array().cloned().unwrap_or_default();
     let rows: Vec<Vec<String>> = results
         .iter()
         .map(|r| {
-            let m = r["matches"]
-                .as_array()
-                .and_then(|m| m.first())
-                .cloned()
-                .unwrap_or(Value::Null);
+            let m = r["matches"].as_array().and_then(|m| m.first()).cloned().unwrap_or(Value::Null);
             vec![
                 s(&r["agentId"]).chars().take(8).collect(),
                 r["title"].as_str().unwrap_or("").to_string(),
                 s(&r["status"]),
                 m["field"].as_str().unwrap_or("").to_string(),
-                m["snippet"]
-                    .as_str()
-                    .unwrap_or("")
-                    .replace('\n', " ")
-                    .chars()
-                    .take(80)
-                    .collect(),
+                m["snippet"].as_str().unwrap_or("").replace('\n', " ").chars().take(80).collect(),
             ]
         })
         .collect();
-    Ok(Output {
-        text: table(&["AGENT ID", "TITLE", "STATUS", "MATCH", "SNIPPET"], &rows),
-        json: Some(v),
-    })
+    Ok(Output { text: table(&["AGENT ID", "TITLE", "STATUS", "MATCH", "SNIPPET"], &rows), json: Some(v) })
 }
 
 pub async fn detach(client: &Client, id: &str) -> Result<Output, CmdError> {
-    let v = client
-        .post(&format!("/agents/{id}/detach"), &json!({}))
-        .await?;
-    Ok(Output {
-        text: format!("Detached {}", s(&v["id"])),
-        json: Some(v),
-    })
+    let v = client.post(&format!("/agents/{id}/detach"), &json!({})).await?;
+    Ok(Output { text: format!("Detached {}", s(&v["id"])), json: Some(v) })
 }

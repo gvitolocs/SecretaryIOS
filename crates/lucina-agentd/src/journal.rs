@@ -42,12 +42,7 @@ impl State {
     }
 
     fn evict(&mut self, now: u64) {
-        while self.kept.len() > self.keep_max
-            || self
-                .kept
-                .front()
-                .is_some_and(|e| now.saturating_sub(e.at_ms) > self.keep_ms)
-        {
+        while self.kept.len() > self.keep_max || self.kept.front().is_some_and(|e| now.saturating_sub(e.at_ms) > self.keep_ms) {
             self.kept.pop_front();
         }
     }
@@ -70,10 +65,7 @@ pub struct Journal {
 }
 
 pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 impl Journal {
@@ -92,12 +84,7 @@ impl Journal {
     pub fn with(first_id: u64, keep_max: usize, keep_ms: u64) -> Self {
         let (tx, _) = broadcast::channel(4096);
         Journal {
-            state: Arc::new(Mutex::new(State {
-                next: first_id,
-                kept: VecDeque::new(),
-                keep_max,
-                keep_ms,
-            })),
+            state: Arc::new(Mutex::new(State { next: first_id, kept: VecDeque::new(), keep_max, keep_ms })),
             tx,
         }
     }
@@ -119,12 +106,7 @@ impl Journal {
         let mut st = self.lock();
         let id = st.next;
         st.next += 1;
-        let entry = Arc::new(Sequenced {
-            id,
-            at_ms: now,
-            event,
-            data,
-        });
+        let entry = Arc::new(Sequenced { id, at_ms: now, event, data });
         st.kept.push_back(entry.clone());
         st.evict(now);
         let _ = self.tx.send(entry);
@@ -140,12 +122,7 @@ impl Journal {
             Resume::After(l) => st.after(l),
             Resume::Live | Resume::Reset => Vec::new(),
         };
-        Subscription {
-            resume,
-            replay,
-            last: st.next - 1,
-            live: self.tx.subscribe(),
-        }
+        Subscription { resume, replay, last: st.next - 1, live: self.tx.subscribe() }
     }
 
     /// The kept events after `last`, or `None` when some of them were evicted (a
@@ -175,9 +152,7 @@ mod tests {
     use super::*;
 
     fn ev(n: usize) -> BusEvent {
-        BusEvent::AgentDeleted {
-            agent_id: format!("a{n}"),
-        }
+        BusEvent::AgentDeleted { agent_id: format!("a{n}") }
     }
 
     #[test]
@@ -188,10 +163,7 @@ mod tests {
         }
         let s = j.subscribe(Some("1000"));
         assert_eq!(s.resume, Resume::After(1000));
-        assert_eq!(
-            s.replay.iter().map(|e| e.id).collect::<Vec<_>>(),
-            vec![1001, 1002]
-        );
+        assert_eq!(s.replay.iter().map(|e| e.id).collect::<Vec<_>>(), vec![1001, 1002]);
         assert_eq!(s.last, 1002);
         assert!(s.replay[0].data.contains("\"agentId\":\"a1\""));
         let s = j.subscribe(Some("1002"));
@@ -218,11 +190,7 @@ mod tests {
     fn a_fresh_run_resumes_from_just_before_its_first_id() {
         let j = Journal::with(5000, 10, 60_000);
         assert_eq!(j.subscribe(Some("4999")).resume, Resume::After(4999));
-        assert_eq!(
-            j.subscribe(Some("4000")).resume,
-            Resume::Reset,
-            "an earlier run"
-        );
+        assert_eq!(j.subscribe(Some("4000")).resume, Resume::Reset, "an earlier run");
         assert_eq!(j.last_id(), 4999);
     }
 

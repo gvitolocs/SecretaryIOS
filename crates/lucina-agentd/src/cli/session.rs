@@ -47,71 +47,29 @@ pub async fn session_cmd(client: &Client, cmd: &SessionCommand) -> Result<Output
             let rows: Vec<Vec<String>> = sessions
                 .iter()
                 .map(|x| {
-                    let branches: Vec<String> = x["branches"]
-                        .as_array()
-                        .map(|b| b.iter().map(s).collect())
-                        .unwrap_or_default();
+                    let branches: Vec<String> = x["branches"].as_array().map(|b| b.iter().map(s).collect()).unwrap_or_default();
                     let seen = (now - x["lastSeenMs"].as_i64().unwrap_or(now)).max(0) / 1000;
-                    vec![
-                        s(&x["sessionId"]),
-                        s(&x["title"]),
-                        s(&x["host"]),
-                        s(&x["status"]),
-                        branches.join(", "),
-                        format!("{seen}s ago"),
-                    ]
+                    vec![s(&x["sessionId"]), s(&x["title"]), s(&x["host"]), s(&x["status"]), branches.join(", "), format!("{seen}s ago")]
                 })
                 .collect();
-            Ok(Output {
-                text: table(
-                    &["SESSION", "TITLE", "HOST", "STATUS", "BRANCH", "HEARD"],
-                    &rows,
-                ),
-                json: Some(Value::Array(sessions)),
-            })
+            Ok(Output { text: table(&["SESSION", "TITLE", "HOST", "STATUS", "BRANCH", "HEARD"], &rows), json: Some(Value::Array(sessions)) })
         }
-        SessionCommand::Register {
-            session: id,
-            title,
-            host,
-            workspace,
-        } => {
+        SessionCommand::Register { session: id, title, host, workspace } => {
             let id = id.clone().unwrap_or_else(session);
             let body = json!({"sessionId": id, "event": "link", "title": title, "host": host, "workspaces": workspace, "register": true, "noCommands": true});
             let v = client.post("/sessions/beat", &body).await.map_err(failed)?;
-            Ok(Output {
-                text: format!("Session {id} shows as agent {}.", s(&v["agentId"])),
-                json: Some(v),
-            })
+            Ok(Output { text: format!("Session {id} shows as agent {}.", s(&v["agentId"])), json: Some(v) })
         }
         SessionCommand::Beat => {
             let mut text = String::new();
-            std::io::stdin()
-                .read_to_string(&mut text)
-                .map_err(|e| CmdError::new("SESSION_FAILED", e.to_string()))?;
-            let body: Value = serde_json::from_str(&text)
-                .map_err(|e| CmdError::new("INVALID_BEAT", e.to_string()))?;
+            std::io::stdin().read_to_string(&mut text).map_err(|e| CmdError::new("SESSION_FAILED", e.to_string()))?;
+            let body: Value = serde_json::from_str(&text).map_err(|e| CmdError::new("INVALID_BEAT", e.to_string()))?;
             let v = client.post("/sessions/beat", &body).await.map_err(failed)?;
-            Ok(Output {
-                text: v.to_string(),
-                json: Some(v),
-            })
+            Ok(Output { text: v.to_string(), json: Some(v) })
         }
-        SessionCommand::Ack {
-            session: id,
-            command_ids,
-        } => {
-            let v = client
-                .post(
-                    &format!("/sessions/{id}/ack"),
-                    &json!({"commandIds": command_ids}),
-                )
-                .await
-                .map_err(failed)?;
-            Ok(Output {
-                text: v.to_string(),
-                json: Some(v),
-            })
+        SessionCommand::Ack { session: id, command_ids } => {
+            let v = client.post(&format!("/sessions/{id}/ack"), &json!({"commandIds": command_ids})).await.map_err(failed)?;
+            Ok(Output { text: v.to_string(), json: Some(v) })
         }
     }
 }

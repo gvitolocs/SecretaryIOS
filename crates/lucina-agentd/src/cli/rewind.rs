@@ -62,61 +62,37 @@ pub struct ForkArgs {
 }
 
 fn mode_error(mode: &str) -> CmdError {
-    CmdError::new("INVALID_MODE", format!("Invalid rewind mode: {mode}"))
-        .details("Use conversation, files or both")
+    CmdError::new("INVALID_MODE", format!("Invalid rewind mode: {mode}")).details("Use conversation, files or both")
 }
 
 /// The user message `--to` names, from the agent's prompt index; anything that matches no
 /// prompt goes to the daemon as is (a `clientMessageId`), which says if it knows it.
 async fn resolve_target(client: &Client, id: &str, to: &str) -> Result<String, CmdError> {
     let v = client.get(&format!("/agents/{id}/prompts")).await?;
-    let ids: Vec<String> = v["prompts"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|p| p["messageId"].as_str().map(str::to_string))
-        .collect();
+    let ids: Vec<String> = v["prompts"].as_array().cloned().unwrap_or_default().iter().filter_map(|p| p["messageId"].as_str().map(str::to_string)).collect();
     if ids.iter().any(|m| m == to) {
         return Ok(to.to_string());
     }
     if to == "last" {
-        return ids.last().cloned().ok_or_else(|| {
-            CmdError::new(
-                "REWIND_TARGET_NOT_FOUND",
-                "The agent has no user message to go back to",
-            )
-        });
+        return ids.last().cloned().ok_or_else(|| CmdError::new("REWIND_TARGET_NOT_FOUND", "The agent has no user message to go back to"));
     }
     if let Ok(n) = to.parse::<usize>() {
         return match n.checked_sub(1).and_then(|i| ids.get(i)) {
             Some(m) => Ok(m.clone()),
-            None => Err(CmdError::new(
-                "REWIND_TARGET_NOT_FOUND",
-                format!(
-                    "The agent has {} user messages; there is no number {n}",
-                    ids.len()
-                ),
-            )),
+            None => Err(CmdError::new("REWIND_TARGET_NOT_FOUND", format!("The agent has {} user messages; there is no number {n}", ids.len()))),
         };
     }
     let by_prefix: Vec<&String> = ids.iter().filter(|m| m.starts_with(to)).collect();
     match by_prefix.as_slice() {
         [one] => Ok((*one).clone()),
         [] => Ok(to.to_string()),
-        _ => Err(CmdError::new(
-            "AMBIGUOUS_MESSAGE",
-            format!("Message id prefix {to} matches more than one message"),
-        )),
+        _ => Err(CmdError::new("AMBIGUOUS_MESSAGE", format!("Message id prefix {to} matches more than one message"))),
     }
 }
 
 pub async fn rewind(client: &Client, a: &RewindArgs) -> Result<Output, CmdError> {
     let mode = RewindMode::parse(&a.mode).ok_or_else(|| mode_error(&a.mode))?;
-    let id = super::resolve(client, &a.id).await?["id"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
+    let id = super::resolve(client, &a.id).await?["id"].as_str().unwrap_or_default().to_string();
     let message_id = resolve_target(client, &id, &a.to).await?;
     let mut body = json!({"messageId": message_id, "mode": mode.as_str()});
     if a.allow_main_checkout {
@@ -131,28 +107,17 @@ async fn boundary(client: &Client, id: &str, at: &str) -> Result<Value, CmdError
     let cursor = |epoch: String, seq: u64| json!({"boundaryCursor": {"epoch": epoch, "seq": seq}});
     if let Ok(seq) = at.parse::<u64>() {
         // An empty window still says which epoch the timeline is in.
-        let t = client
-            .get(&format!("/agents/{id}/timeline?afterSeq={}", u64::MAX / 2))
-            .await?;
-        return Ok(cursor(
-            t["epoch"].as_str().unwrap_or_default().to_string(),
-            seq,
-        ));
+        let t = client.get(&format!("/agents/{id}/timeline?afterSeq={}", u64::MAX / 2)).await?;
+        return Ok(cursor(t["epoch"].as_str().unwrap_or_default().to_string(), seq));
     }
-    if let Some((epoch, seq)) = at
-        .rsplit_once(':')
-        .and_then(|(e, s)| s.parse::<u64>().ok().map(|s| (e, s)))
-    {
+    if let Some((epoch, seq)) = at.rsplit_once(':').and_then(|(e, s)| s.parse::<u64>().ok().map(|s| (e, s))) {
         return Ok(cursor(epoch.to_string(), seq));
     }
     Ok(json!({"boundaryMessageId": at}))
 }
 
 pub async fn fork(client: &Client, a: &ForkArgs) -> Result<Output, CmdError> {
-    let id = super::resolve(client, &a.id).await?["id"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
+    let id = super::resolve(client, &a.id).await?["id"].as_str().unwrap_or_default().to_string();
     let mut body = match &a.at {
         Some(at) => boundary(client, &id, at).await?,
         None => json!({}),
@@ -183,12 +148,5 @@ pub async fn fork(client: &Client, a: &ForkArgs) -> Result<Output, CmdError> {
         "agentId": v["agent"]["id"], "forkedFrom": v["forkedFrom"], "provider": v["agent"]["provider"],
         "status": v["agent"]["status"], "itemCount": v["itemCount"],
     });
-    Ok(Output {
-        text: single(
-            shown,
-            &["agentId", "forkedFrom", "provider", "status", "itemCount"],
-        )
-        .text,
-        json: Some(v),
-    })
+    Ok(Output { text: single(shown, &["agentId", "forkedFrom", "provider", "status", "itemCount"]).text, json: Some(v) })
 }

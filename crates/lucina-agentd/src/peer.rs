@@ -35,22 +35,14 @@ pub struct Peer {
 
 impl Connected<IncomingStream<'_, UnixListener>> for Peer {
     fn connect_info(stream: IncomingStream<'_, UnixListener>) -> Self {
-        let pid = stream
-            .io()
-            .peer_cred()
-            .ok()
-            .and_then(|c| c.pid())
-            .filter(|p| *p > 0);
+        let pid = stream.io().peer_cred().ok().and_then(|c| c.pid()).filter(|p| *p > 0);
         Peer { pid, unix: true }
     }
 }
 
 impl Connected<IncomingStream<'_, TcpListener>> for Peer {
     fn connect_info(_: IncomingStream<'_, TcpListener>) -> Self {
-        Peer {
-            pid: None,
-            unix: false,
-        }
+        Peer { pid: None, unix: false }
     }
 }
 
@@ -102,11 +94,7 @@ pub fn agent_of(provider_pid: u32) -> Option<String> {
     env.split(|b| *b == 0)
         .find_map(|kv| kv.strip_prefix(b"LUCINA_AGENT_ID="))
         .map(|v| String::from_utf8_lossy(v).to_string())
-        .filter(|v| {
-            !v.is_empty()
-                && v.len() <= 64
-                && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        })
+        .filter(|v| !v.is_empty() && v.len() <= 64 && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
 }
 
 /// The origin of a request (see the module docs).
@@ -114,15 +102,11 @@ pub fn origin(peer: &Peer, headers: &HeaderMap, providers: &HashSet<u32>) -> Ori
     if !peer.unix {
         return Origin::Unknown;
     }
-    let Some(pid) = peer.pid else {
-        return Origin::Unknown;
-    };
+    let Some(pid) = peer.pid else { return Origin::Unknown };
     if descends_from(pid, providers) {
         return Origin::Agent;
     }
-    let header = headers
-        .get(ORIGIN_HEADER)
-        .map(|v| v.to_str().unwrap_or("?"));
+    let header = headers.get(ORIGIN_HEADER).map(|v| v.to_str().unwrap_or("?"));
     match header {
         None | Some("local") => Origin::Local,
         Some("mcp") => Origin::Mcp,
@@ -138,9 +122,7 @@ pub fn device(origin: Origin, headers: &HeaderMap) -> Option<String> {
         return None;
     }
     let h = headers.get(ORIGIN_HEADER)?.to_str().ok()?;
-    h.strip_prefix("device:")
-        .filter(|d| valid_device_id(d))
-        .map(str::to_string)
+    h.strip_prefix("device:").filter(|d| valid_device_id(d)).map(str::to_string)
 }
 
 /// A service secretary-server vouches for (`service:<name>`, the Infisical broker).
@@ -149,11 +131,7 @@ fn service(headers: &HeaderMap) -> bool {
         .get(ORIGIN_HEADER)
         .and_then(|v| v.to_str().ok())
         .and_then(|h| h.strip_prefix("service:"))
-        .is_some_and(|n| {
-            (1..=40).contains(&n.len())
-                && n.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
+        .is_some_and(|n| (1..=40).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
 }
 
 /// The origin for creating an external permission request: a `service:<name>` caller
@@ -172,10 +150,7 @@ mod tests {
 
     #[test]
     fn origins() {
-        let me = Peer {
-            pid: Some(std::process::id() as i32),
-            unix: true,
-        };
+        let me = Peer { pid: Some(std::process::id() as i32), unix: true };
         let none = HashSet::new();
         let mut h = HeaderMap::new();
         assert_eq!(origin(&me, &h, &none), Origin::Local);
@@ -193,31 +168,11 @@ mod tests {
         h.insert(ORIGIN_HEADER, "service:infisical-broker".parse().unwrap());
         assert_eq!(origin(&me, &h, &none), Origin::Unknown);
         assert_eq!(requester(&me, &h, &none), Origin::Local);
-        assert_eq!(
-            requester(
-                &Peer {
-                    pid: None,
-                    unix: false
-                },
-                &h,
-                &none
-            ),
-            Origin::Unknown
-        );
+        assert_eq!(requester(&Peer { pid: None, unix: false }, &h, &none), Origin::Unknown);
         h.insert(ORIGIN_HEADER, "service:Bad Name".parse().unwrap());
         assert_eq!(requester(&me, &h, &none), Origin::Unknown);
         h.insert(ORIGIN_HEADER, "device:dev_1".parse().unwrap());
-        assert_eq!(
-            origin(
-                &Peer {
-                    pid: None,
-                    unix: false
-                },
-                &HeaderMap::new(),
-                &none
-            ),
-            Origin::Unknown
-        );
+        assert_eq!(origin(&Peer { pid: None, unix: false }, &HeaderMap::new(), &none), Origin::Unknown);
         // This test process runs under its own parent: as a "provider", it is an agent.
         let parent = stat_ids(std::process::id() as i32).unwrap().0 as u32;
         let providers: HashSet<u32> = [parent].into();

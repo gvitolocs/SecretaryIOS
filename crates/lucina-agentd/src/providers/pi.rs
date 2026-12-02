@@ -32,12 +32,7 @@ pub struct PiProvider {
 }
 
 impl PiProvider {
-    async fn start(
-        &self,
-        config: SessionConfig,
-        events: EventSink,
-        resume: Option<&str>,
-    ) -> Result<Arc<dyn Session>, ProviderError> {
+    async fn start(&self, config: SessionConfig, events: EventSink, resume: Option<&str>) -> Result<Arc<dyn Session>, ProviderError> {
         let mut args = vec!["--mode".to_string(), "rpc".to_string()];
         if let Some(m) = &config.model {
             args.extend(["--model".into(), m.clone()]);
@@ -48,15 +43,8 @@ impl PiProvider {
         if let Some(r) = resume {
             args.extend(["--session".into(), r.to_string()]);
         }
-        let spec = Spec {
-            program: self.bin.clone(),
-            args,
-            cwd: config.cwd.clone(),
-            env: config.env.clone(),
-            env_remove: Vec::new(),
-        };
-        let (proc_, stdin, stdout) = Proc::spawn(&spec, self.registry.as_ref())
-            .map_err(|e| ProviderError::new(format!("cannot start pi: {e}")))?;
+        let spec = Spec { program: self.bin.clone(), args, cwd: config.cwd.clone(), env: config.env.clone(), env_remove: Vec::new() };
+        let (proc_, stdin, stdout) = Proc::spawn(&spec, self.registry.as_ref()).map_err(|e| ProviderError::new(format!("cannot start pi: {e}")))?;
         let session = Arc::new(PiSession {
             stdin: tokio::sync::Mutex::new(stdin),
             proc_: Arc::new(tokio::sync::Mutex::new(proc_)),
@@ -85,22 +73,11 @@ impl PiProvider {
                 st.session_file = Some(f.to_string());
             }
             if let Some(m) = state["model"]["id"].as_str() {
-                st.model = Some(
-                    format!(
-                        "{}/{}",
-                        state["model"]["provider"].as_str().unwrap_or(""),
-                        m
-                    )
-                    .trim_start_matches('/')
-                    .to_string(),
-                );
+                st.model = Some(format!("{}/{}", state["model"]["provider"].as_str().unwrap_or(""), m).trim_start_matches('/').to_string());
             }
         }
         let id = session.lock().session_id.clone();
-        let _ = events.send(StreamEvent::ThreadStarted {
-            session_id: id,
-            provider: ID.into(),
-        });
+        let _ = events.send(StreamEvent::ThreadStarted { session_id: id, provider: ID.into() });
         Ok(session)
     }
 }
@@ -131,24 +108,12 @@ impl Provider for PiProvider {
         }
     }
 
-    async fn create_session(
-        &self,
-        config: SessionConfig,
-        events: EventSink,
-    ) -> Result<Arc<dyn Session>, ProviderError> {
+    async fn create_session(&self, config: SessionConfig, events: EventSink) -> Result<Arc<dyn Session>, ProviderError> {
         self.start(config, events, None).await
     }
 
-    async fn resume_session(
-        &self,
-        handle: &PersistenceHandle,
-        config: SessionConfig,
-        events: EventSink,
-    ) -> Result<Arc<dyn Session>, ProviderError> {
-        let target = handle
-            .native_handle
-            .clone()
-            .unwrap_or_else(|| handle.session_id.clone());
+    async fn resume_session(&self, handle: &PersistenceHandle, config: SessionConfig, events: EventSink) -> Result<Arc<dyn Session>, ProviderError> {
+        let target = handle.native_handle.clone().unwrap_or_else(|| handle.session_id.clone());
         self.start(config, events, Some(&target)).await
     }
 }
@@ -182,12 +147,7 @@ fn result_text(v: &Value) -> Option<String> {
         Value::String(t) => Some(t.clone()),
         Value::Object(_) => v["content"]
             .as_array()
-            .map(|c| {
-                c.iter()
-                    .filter_map(|b| b["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
+            .map(|c| c.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"))
             .or_else(|| s(&v["output"])),
         Value::Null => None,
         other => Some(other.to_string()),
@@ -198,32 +158,11 @@ fn result_text(v: &Value) -> Option<String> {
 pub fn pi_detail(name: &str, args: &Value, result: Option<&Value>) -> ToolCallDetail {
     let out = result.and_then(result_text);
     match name {
-        "bash" => ToolCallDetail::Shell {
-            command: s(&args["command"]).unwrap_or_default(),
-            cwd: None,
-            output: out,
-            exit_code: None,
-        },
-        "read" => ToolCallDetail::Read {
-            file_path: s(&args["path"]).unwrap_or_default(),
-            content: None,
-            offset: None,
-            limit: None,
-        },
-        "edit" => ToolCallDetail::Edit {
-            file_path: s(&args["path"]).unwrap_or_default(),
-            old_string: s(&args["oldText"]),
-            new_string: s(&args["newText"]),
-            unified_diff: None,
-        },
-        "write" => ToolCallDetail::Write {
-            file_path: s(&args["path"]).unwrap_or_default(),
-            content: s(&args["content"]),
-        },
-        _ => ToolCallDetail::Unknown {
-            input: args.clone(),
-            output: result.cloned().unwrap_or(Value::Null),
-        },
+        "bash" => ToolCallDetail::Shell { command: s(&args["command"]).unwrap_or_default(), cwd: None, output: out, exit_code: None },
+        "read" => ToolCallDetail::Read { file_path: s(&args["path"]).unwrap_or_default(), content: None, offset: None, limit: None },
+        "edit" => ToolCallDetail::Edit { file_path: s(&args["path"]).unwrap_or_default(), old_string: s(&args["oldText"]), new_string: s(&args["newText"]), unified_diff: None },
+        "write" => ToolCallDetail::Write { file_path: s(&args["path"]).unwrap_or_default(), content: s(&args["content"]) },
+        _ => ToolCallDetail::Unknown { input: args.clone(), output: result.cloned().unwrap_or(Value::Null) },
     }
 }
 
@@ -238,11 +177,7 @@ impl PiSession {
 
     fn timeline(&self, item: TimelineItem) {
         let turn = self.lock().turn_id.clone();
-        self.emit(StreamEvent::Timeline {
-            provider: ID.into(),
-            item,
-            turn_id: turn,
-        });
+        self.emit(StreamEvent::Timeline { provider: ID.into(), item, turn_id: turn });
     }
 
     /// Send a command and wait for its `response`.
@@ -265,27 +200,18 @@ impl PiSession {
         line.push('\n');
         {
             let mut w = self.stdin.lock().await;
-            w.write_all(line.as_bytes())
-                .await
-                .map_err(|e| ProviderError::new(format!("pi stdin: {e}")))?;
-            w.flush()
-                .await
-                .map_err(|e| ProviderError::new(format!("pi stdin: {e}")))?;
+            w.write_all(line.as_bytes()).await.map_err(|e| ProviderError::new(format!("pi stdin: {e}")))?;
+            w.flush().await.map_err(|e| ProviderError::new(format!("pi stdin: {e}")))?;
         }
         let resp = match tokio::time::timeout(RESPONSE_TIMEOUT, rx).await {
             Ok(Ok(v)) => v,
             _ => {
                 let tail = self.proc_.lock().await.stderr_tail();
-                return Err(ProviderError::new(format!(
-                    "pi {kind}: no response\n{tail}"
-                )));
+                return Err(ProviderError::new(format!("pi {kind}: no response\n{tail}")));
             }
         };
         if resp["success"] == false {
-            return Err(ProviderError::new(format!(
-                "pi {kind}: {}",
-                resp["error"].as_str().unwrap_or("failed")
-            )));
+            return Err(ProviderError::new(format!("pi {kind}: {}", resp["error"].as_str().unwrap_or("failed"))));
         }
         Ok(resp["data"].clone())
     }
@@ -294,9 +220,7 @@ impl PiSession {
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(ev) = serde_json::from_str::<Value>(line.trim()) else {
-                    continue;
-                };
+                let Ok(ev) = serde_json::from_str::<Value>(line.trim()) else { continue };
                 self.on_event(&ev);
             }
             let (turn, waiting) = {
@@ -306,13 +230,7 @@ impl PiSession {
             drop(waiting);
             if let Some(turn) = turn {
                 let tail = self.proc_.lock().await.stderr_tail();
-                self.emit(StreamEvent::TurnFailed {
-                    provider: ID.into(),
-                    turn_id: Some(turn),
-                    error: "pi exited".into(),
-                    code: None,
-                    diagnostic: (!tail.is_empty()).then_some(tail),
-                });
+                self.emit(StreamEvent::TurnFailed { provider: ID.into(), turn_id: Some(turn), error: "pi exited".into(), code: None, diagnostic: (!tail.is_empty()).then_some(tail) });
             }
         });
     }
@@ -320,9 +238,7 @@ impl PiSession {
     fn on_event(&self, ev: &Value) {
         match ev["type"].as_str() {
             Some("response") => {
-                let waiter = ev["id"]
-                    .as_str()
-                    .and_then(|id| self.lock().waiting.remove(id));
+                let waiter = ev["id"].as_str().and_then(|id| self.lock().waiting.remove(id));
                 if let Some(w) = waiter {
                     let _ = w.send(ev.clone());
                 }
@@ -330,13 +246,8 @@ impl PiSession {
             Some("message_update") => {
                 let d = &ev["assistantMessageEvent"];
                 match d["type"].as_str() {
-                    Some("text_delta") => self.timeline(TimelineItem::AssistantMessage {
-                        text: s(&d["delta"]).unwrap_or_default(),
-                        message_id: None,
-                    }),
-                    Some("thinking_delta") => self.timeline(TimelineItem::Reasoning {
-                        text: s(&d["delta"]).unwrap_or_default(),
-                    }),
+                    Some("text_delta") => self.timeline(TimelineItem::AssistantMessage { text: s(&d["delta"]).unwrap_or_default(), message_id: None }),
+                    Some("thinking_delta") => self.timeline(TimelineItem::Reasoning { text: s(&d["delta"]).unwrap_or_default() }),
                     _ => {}
                 }
             }
@@ -352,83 +263,37 @@ impl PiSession {
                 let id = s(&ev["toolCallId"]).unwrap_or_default();
                 let name = s(&ev["toolName"]).unwrap_or_default();
                 let args = ev["args"].clone();
-                self.timeline(TimelineItem::ToolCall(Box::new(ToolCall {
-                    agent_message: None,
-                    call_id: id.clone(),
-                    name: name.clone(),
-                    detail: pi_detail(&name, &args, None),
-                    metadata: None,
-                    status: ToolCallStatus::Running,
-                    error: Value::Null,
-                })));
+                self.timeline(TimelineItem::ToolCall(Box::new(ToolCall { agent_message: None, call_id: id.clone(), name: name.clone(), detail: pi_detail(&name, &args, None), metadata: None, status: ToolCallStatus::Running, error: Value::Null })));
                 self.lock().tools.insert(id, (name, args));
             }
             Some("tool_execution_end") => {
                 let id = s(&ev["toolCallId"]).unwrap_or_default();
-                let (name, args) = self
-                    .lock()
-                    .tools
-                    .remove(&id)
-                    .unwrap_or_else(|| (s(&ev["toolName"]).unwrap_or_default(), Value::Null));
+                let (name, args) = self.lock().tools.remove(&id).unwrap_or_else(|| (s(&ev["toolName"]).unwrap_or_default(), Value::Null));
                 let failed = ev["isError"] == true;
-                let error = if failed {
-                    json!(result_text(&ev["result"]).unwrap_or_else(|| "failed".into()))
-                } else {
-                    Value::Null
-                };
+                let error = if failed { json!(result_text(&ev["result"]).unwrap_or_else(|| "failed".into())) } else { Value::Null };
                 self.timeline(TimelineItem::ToolCall(Box::new(ToolCall {
                     agent_message: None,
                     call_id: id,
                     name: name.clone(),
                     detail: pi_detail(&name, &args, Some(&ev["result"])),
                     metadata: None,
-                    status: if failed {
-                        ToolCallStatus::Failed
-                    } else {
-                        ToolCallStatus::Completed
-                    },
+                    status: if failed { ToolCallStatus::Failed } else { ToolCallStatus::Completed },
                     error,
                 })));
             }
-            Some("compaction_start") => self.timeline(TimelineItem::Compaction {
-                status: CompactionStatus::Loading,
-                trigger: None,
-                pre_tokens: None,
-            }),
-            Some("compaction_end") => self.timeline(TimelineItem::Compaction {
-                status: CompactionStatus::Completed,
-                trigger: None,
-                pre_tokens: None,
-            }),
+            Some("compaction_start") => self.timeline(TimelineItem::Compaction { status: CompactionStatus::Loading, trigger: None, pre_tokens: None }),
+            Some("compaction_end") => self.timeline(TimelineItem::Compaction { status: CompactionStatus::Completed, trigger: None, pre_tokens: None }),
             Some("agent_end") if ev["willRetry"] != true => {
                 let (turn, aborted, error) = {
                     let mut st = self.lock();
-                    (
-                        st.turn_id.take(),
-                        std::mem::take(&mut st.aborting),
-                        st.last_error.take(),
-                    )
+                    (st.turn_id.take(), std::mem::take(&mut st.aborting), st.last_error.take())
                 };
                 let ev = if aborted {
-                    StreamEvent::TurnCanceled {
-                        provider: ID.into(),
-                        turn_id: turn,
-                        reason: "Interrupted".into(),
-                    }
+                    StreamEvent::TurnCanceled { provider: ID.into(), turn_id: turn, reason: "Interrupted".into() }
                 } else if let Some(error) = error {
-                    StreamEvent::TurnFailed {
-                        provider: ID.into(),
-                        turn_id: turn,
-                        error,
-                        code: None,
-                        diagnostic: None,
-                    }
+                    StreamEvent::TurnFailed { provider: ID.into(), turn_id: turn, error, code: None, diagnostic: None }
                 } else {
-                    StreamEvent::TurnCompleted {
-                        provider: ID.into(),
-                        turn_id: turn,
-                        usage: None,
-                    }
+                    StreamEvent::TurnCompleted { provider: ID.into(), turn_id: turn, usage: None }
                 };
                 self.emit(ev);
             }
@@ -443,11 +308,7 @@ impl Session for PiSession {
         self.lock().session_id.clone()
     }
 
-    async fn start_turn(
-        &self,
-        prompt: &str,
-        _client_message_id: Option<String>,
-    ) -> Result<String, ProviderError> {
+    async fn start_turn(&self, prompt: &str, _client_message_id: Option<String>) -> Result<String, ProviderError> {
         let turn = uuid::Uuid::new_v4().to_string();
         {
             let mut st = self.lock();
@@ -457,10 +318,7 @@ impl Session for PiSession {
             st.turn_id = Some(turn.clone());
             st.last_error = None;
         }
-        self.emit(StreamEvent::TurnStarted {
-            provider: ID.into(),
-            turn_id: Some(turn.clone()),
-        });
+        self.emit(StreamEvent::TurnStarted { provider: ID.into(), turn_id: Some(turn.clone()) });
         if let Err(e) = self.command("prompt", json!({"message": prompt})).await {
             self.lock().turn_id = None;
             return Err(e);
@@ -472,9 +330,7 @@ impl Session for PiSession {
         if self.lock().turn_id.as_deref() != Some(expected_turn_id) {
             return Ok(false);
         }
-        self.command("steer", json!({"message": prompt}))
-            .await
-            .map(|_| true)
+        self.command("steer", json!({"message": prompt})).await.map(|_| true)
     }
 
     async fn interrupt(&self) -> Result<(), ProviderError> {
@@ -485,33 +341,18 @@ impl Session for PiSession {
         self.command("abort", json!({})).await.map(|_| ())
     }
 
-    async fn respond_permission(
-        &self,
-        _request_id: &str,
-        _response: PermissionResponse,
-    ) -> Result<(), ProviderError> {
+    async fn respond_permission(&self, _request_id: &str, _response: PermissionResponse) -> Result<(), ProviderError> {
         Ok(())
     }
 
     async fn close(&self) {
         let _ = self.interrupt().await;
-        self.proc_
-            .lock()
-            .await
-            .shutdown(Duration::from_secs(3))
-            .await;
+        self.proc_.lock().await.shutdown(Duration::from_secs(3)).await;
     }
 
     fn runtime_info(&self) -> RuntimeInfo {
         let st = self.lock();
-        RuntimeInfo {
-            provider: ID.into(),
-            session_id: Some(st.session_id.clone()),
-            model: st.model.clone(),
-            thinking_option_id: st.thinking.clone(),
-            mode_id: None,
-            extra: None,
-        }
+        RuntimeInfo { provider: ID.into(), session_id: Some(st.session_id.clone()), model: st.model.clone(), thinking_option_id: st.thinking.clone(), mode_id: None, extra: None }
     }
 
     fn persistence(&self) -> PersistenceHandle {
@@ -520,12 +361,7 @@ impl Session for PiSession {
         if let Some(m) = &st.model {
             meta.insert("model".into(), json!(m));
         }
-        PersistenceHandle {
-            provider: ID.into(),
-            session_id: st.session_id.clone(),
-            native_handle: st.session_file.clone(),
-            metadata: Some(meta),
-        }
+        PersistenceHandle { provider: ID.into(), session_id: st.session_id.clone(), native_handle: st.session_file.clone(), metadata: Some(meta) }
     }
 
     fn current_mode(&self) -> Option<String> {
@@ -539,24 +375,9 @@ mod tests {
 
     #[test]
     fn tool_details() {
-        let d = pi_detail(
-            "bash",
-            &json!({"command":"ls"}),
-            Some(&json!({"content":[{"type":"text","text":"a"}]})),
-        );
-        assert_eq!(
-            serde_json::to_value(d).unwrap(),
-            json!({"type":"shell","command":"ls","output":"a"})
-        );
-        assert_eq!(
-            pi_detail(
-                "edit",
-                &json!({"path":"/a","oldText":"x","newText":"y"}),
-                None
-            )
-            .kind(),
-            "edit"
-        );
+        let d = pi_detail("bash", &json!({"command":"ls"}), Some(&json!({"content":[{"type":"text","text":"a"}]})));
+        assert_eq!(serde_json::to_value(d).unwrap(), json!({"type":"shell","command":"ls","output":"a"}));
+        assert_eq!(pi_detail("edit", &json!({"path":"/a","oldText":"x","newText":"y"}), None).kind(), "edit");
         assert_eq!(pi_detail("custom", &json!({}), None).kind(), "unknown");
     }
 }

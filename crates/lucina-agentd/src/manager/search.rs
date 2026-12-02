@@ -114,11 +114,7 @@ fn fts_query(q: &str) -> Option<String> {
     // The unicode61 tokenizer splits on anything but letters and digits; so do we.
     let tokens: Vec<String> = tokenize(q)
         .iter()
-        .flat_map(|t| {
-            t.split(|c: char| !c.is_alphanumeric())
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
+        .flat_map(|t| t.split(|c: char| !c.is_alphanumeric()).map(str::to_string).collect::<Vec<_>>())
         .filter(|t| !t.is_empty())
         .map(|t| format!("\"{t}\"*"))
         .collect();
@@ -129,21 +125,14 @@ impl Manager {
     /// Paseo `buildTimelinePromptIndex`.
     pub fn prompts(&self, id: &str) -> Result<(String, Vec<PromptEntry>), ManagerError> {
         let agents = self.lock();
-        let a = agents
-            .get(id)
-            .ok_or_else(|| ManagerError::NotFound(id.to_string()))?;
+        let a = agents.get(id).ok_or_else(|| ManagerError::NotFound(id.to_string()))?;
         let prompts = a
             .rows
             .iter()
             .filter_map(|r| match &r.item {
-                TimelineItem::UserMessage {
-                    text, message_id, ..
-                } => Some(PromptEntry {
-                    seq: r.seq,
-                    timestamp: r.timestamp.clone(),
-                    preview: prompt_preview(text),
-                    message_id: message_id.clone(),
-                }),
+                TimelineItem::UserMessage { text, message_id, .. } => {
+                    Some(PromptEntry { seq: r.seq, timestamp: r.timestamp.clone(), preview: prompt_preview(text), message_id: message_id.clone() })
+                }
                 _ => None,
             })
             .collect();
@@ -170,9 +159,7 @@ impl Manager {
             .store
             .with_db(|db| -> rusqlite::Result<HashMap<String, u64>> {
                 let mut stmt = db.prepare("SELECT agent_id, indexed_seq FROM search_state")?;
-                let rows = stmt.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
-                })?;
+                let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))?;
                 Ok(rows.flatten().collect())
             })
             .unwrap_or_default();
@@ -180,15 +167,11 @@ impl Manager {
         {
             let agents = self.lock();
             for a in agents.values() {
-                if a.record.internal
-                    || matches!(a.k.status, AgentStatus::Running | AgentStatus::Initializing)
-                {
+                if a.record.internal || matches!(a.k.status, AgentStatus::Running | AgentStatus::Initializing) {
                     continue;
                 }
                 let from = done.get(&a.record.id).copied().unwrap_or(0);
-                let Some(last) = a.rows.last().map(|r| r.seq) else {
-                    continue;
-                };
+                let Some(last) = a.rows.last().map(|r| r.seq) else { continue };
                 if last <= from {
                     continue;
                 }
@@ -198,30 +181,17 @@ impl Manager {
                     .filter_map(|e| {
                         let (kind, text) = match e.item {
                             TimelineItem::UserMessage { text, .. } => ("user_message", text),
-                            TimelineItem::AssistantMessage { text, .. }
-                                if !text
-                                    .starts_with(lucina_agents::events::SYSTEM_ERROR_PREFIX) =>
-                            {
-                                ("assistant_message", text)
-                            }
+                            TimelineItem::AssistantMessage { text, .. } if !text.starts_with(lucina_agents::events::SYSTEM_ERROR_PREFIX) => ("assistant_message", text),
                             TimelineItem::ToolCall(t) => match t.agent_message {
                                 Some(m) => ("agent_message", m.text),
                                 None => return None,
                             },
                             _ => return None,
                         };
-                        (!text.trim().is_empty()).then_some(IndexEntry {
-                            seq: e.seq_start,
-                            kind,
-                            text,
-                        })
+                        (!text.trim().is_empty()).then_some(IndexEntry { seq: e.seq_start, kind, text })
                     })
                     .collect();
-                batch.push(Pending {
-                    agent: a.record.id.clone(),
-                    last,
-                    entries,
-                });
+                batch.push(Pending { agent: a.record.id.clone(), last, entries });
             }
         }
         let known: Vec<String> = self.lock().keys().cloned().collect();
@@ -298,51 +268,19 @@ impl Manager {
             .collect();
         for (id, (base, ws)) in &visible {
             let w = ws.as_deref().and_then(|w| self.inner.workspaces.get(w));
-            let workspace = w
-                .as_ref()
-                .map(|w| w.title.clone().unwrap_or_else(|| w.display_name.clone()))
-                .unwrap_or_default();
-            let branch = w
-                .as_ref()
-                .and_then(|w| w.branch.clone())
-                .unwrap_or_default();
-            let project = w
-                .as_ref()
-                .map(|w| self.inner.workspaces.project_name(w))
-                .unwrap_or_default();
+            let workspace = w.as_ref().map(|w| w.title.clone().unwrap_or_else(|| w.display_name.clone())).unwrap_or_default();
+            let branch = w.as_ref().and_then(|w| w.branch.clone()).unwrap_or_default();
+            let project = w.as_ref().map(|w| self.inner.workspaces.project_name(w)).unwrap_or_default();
             let title = base.title.clone().unwrap_or_default();
-            let fields = [
-                workspace.as_str(),
-                title.as_str(),
-                branch.as_str(),
-                project.as_str(),
-            ];
+            let fields = [workspace.as_str(), title.as_str(), branch.as_str(), project.as_str()];
             if let Some(score) = score_text_fields(q, &fields, true) {
                 let mut matches = Vec::new();
-                for (name, value) in [
-                    ("title", &title),
-                    ("workspace", &workspace),
-                    ("branch", &branch),
-                    ("project", &project),
-                ] {
-                    if !value.is_empty() && score_text_fields(q, &[value.as_str()], true).is_some()
-                    {
-                        matches.push(SearchMatch {
-                            field: name,
-                            seq: None,
-                            kind: None,
-                            snippet: value.clone(),
-                        });
+                for (name, value) in [("title", &title), ("workspace", &workspace), ("branch", &branch), ("project", &project)] {
+                    if !value.is_empty() && score_text_fields(q, &[value.as_str()], true).is_some() {
+                        matches.push(SearchMatch { field: name, seq: None, kind: None, snippet: value.clone() });
                     }
                 }
-                hits.insert(
-                    id.clone(),
-                    Hit {
-                        name: Some(score),
-                        fts: None,
-                        matches,
-                    },
-                );
+                hits.insert(id.clone(), Hit { name: Some(score), fts: None, matches });
             }
         }
         if let Some(fts) = fts_query(q) {
@@ -358,30 +296,14 @@ impl Manager {
                     Ok(rows.flatten().collect())
                 })
                 .unwrap_or_default();
-            for FtsHit {
-                agent,
-                seq,
-                kind,
-                snippet,
-                rank,
-            } in rows
-            {
+            for FtsHit { agent, seq, kind, snippet, rank } in rows {
                 if !visible.contains_key(&agent) {
                     continue;
                 }
-                let hit = hits.entry(agent).or_insert(Hit {
-                    name: None,
-                    fts: None,
-                    matches: Vec::new(),
-                });
+                let hit = hits.entry(agent).or_insert(Hit { name: None, fts: None, matches: Vec::new() });
                 hit.fts = Some(hit.fts.map_or(rank, |r| r.min(rank)));
                 if hit.matches.iter().filter(|m| m.field == "timeline").count() < 3 {
-                    hit.matches.push(SearchMatch {
-                        field: "timeline",
-                        seq: Some(seq as u64),
-                        kind: Some(kind),
-                        snippet,
-                    });
+                    hit.matches.push(SearchMatch { field: "timeline", seq: Some(seq as u64), kind: Some(kind), snippet });
                 }
             }
         }
@@ -401,11 +323,7 @@ impl Manager {
             (Some(x), Some(y)) => compare(x, y).then_with(|| b.2.updated_at.cmp(&a.2.updated_at)),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => {
-                a.1.partial_cmp(&b.1)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| b.2.updated_at.cmp(&a.2.updated_at))
-            }
+            (None, None) => a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| b.2.updated_at.cmp(&a.2.updated_at)),
         });
         out.into_iter().take(limit).map(|(_, _, r)| r).collect()
     }
@@ -422,10 +340,7 @@ mod tests {
         let p = prompt_preview(&long);
         assert_eq!(jsstr::len(&p), 120);
         assert!(p.ends_with('…'));
-        assert_eq!(
-            fts_query("scroll \"anchor\" x-y").as_deref(),
-            Some("\"scroll\"* AND \"anchor\"* AND \"x\"* AND \"y\"*")
-        );
+        assert_eq!(fts_query("scroll \"anchor\" x-y").as_deref(), Some("\"scroll\"* AND \"anchor\"* AND \"x\"* AND \"y\"*"));
         assert_eq!(fts_query("  \"\" "), None);
     }
 }

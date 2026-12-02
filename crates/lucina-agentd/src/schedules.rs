@@ -8,45 +8,30 @@
 
 use chrono::{DateTime, Datelike, Duration, SecondsFormat, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
-use lucina_agents::schedule::{
-    parse_cron, Cadence, RunStatus, Schedule, ScheduleRun, ScheduleStatus, Target,
-    DROPPED_RUNS_LABEL, MAX_RUNS_KEPT,
-};
+use lucina_agents::schedule::{parse_cron, Cadence, RunStatus, Schedule, ScheduleRun, ScheduleStatus, Target, DROPPED_RUNS_LABEL, MAX_RUNS_KEPT};
 
 pub fn iso(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 pub fn parse_iso(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|d| d.with_timezone(&Utc))
+    DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&Utc))
 }
 
 /// Paseo `assertValidTimeZone` (Intl accepts names in any case).
 pub fn time_zone(name: &str) -> Result<Tz, String> {
     name.parse::<Tz>()
         .ok()
-        .or_else(|| {
-            chrono_tz::TZ_VARIANTS
-                .iter()
-                .copied()
-                .find(|t| t.name().eq_ignore_ascii_case(name))
-        })
+        .or_else(|| chrono_tz::TZ_VARIANTS.iter().copied().find(|t| t.name().eq_ignore_ascii_case(name)))
         .ok_or_else(|| format!("Invalid cron time zone: {name}"))
 }
 
 /// Paseo `validateScheduleCadence`.
 pub fn validate(cadence: &Cadence) -> Result<(), String> {
     match cadence {
-        Cadence::Every { every_ms } if *every_ms == 0 => {
-            Err("everyMs must be a positive integer".into())
-        }
+        Cadence::Every { every_ms } if *every_ms == 0 => Err("everyMs must be a positive integer".into()),
         Cadence::Every { .. } => Ok(()),
-        Cadence::Cron {
-            expression,
-            timezone,
-        } => {
+        Cadence::Cron { expression, timezone } => {
             parse_cron(expression)?;
             if let Some(tz) = timezone {
                 time_zone(tz)?;
@@ -61,43 +46,21 @@ pub fn validate(cadence: &Cadence) -> Result<(), String> {
 pub fn next_run_at(cadence: &Cadence, after: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
     let (expression, timezone) = match cadence {
         Cadence::Every { every_ms } => return Ok(after + Duration::milliseconds(*every_ms as i64)),
-        Cadence::Cron {
-            expression,
-            timezone,
-        } => (expression, timezone),
+        Cadence::Cron { expression, timezone } => (expression, timezone),
     };
     let cron = parse_cron(expression)?;
     let tz = timezone.as_deref().map(time_zone).transpose()?;
     let minute_start = Utc
-        .with_ymd_and_hms(
-            after.year(),
-            after.month(),
-            after.day(),
-            after.hour(),
-            after.minute(),
-            0,
-        )
+        .with_ymd_and_hms(after.year(), after.month(), after.day(), after.hour(), after.minute(), 0)
         .single()
         .ok_or("bad time")?;
     let mut cursor = minute_start + Duration::minutes(1);
     for _ in 0..366 * 24 * 60 {
         let (minute, hour, day, month, weekday) = match tz {
-            None => (
-                cursor.minute(),
-                cursor.hour(),
-                cursor.day(),
-                cursor.month(),
-                cursor.weekday().num_days_from_sunday(),
-            ),
+            None => (cursor.minute(), cursor.hour(), cursor.day(), cursor.month(), cursor.weekday().num_days_from_sunday()),
             Some(tz) => {
                 let l = cursor.with_timezone(&tz);
-                (
-                    l.minute(),
-                    l.hour(),
-                    l.day(),
-                    l.month(),
-                    l.weekday().num_days_from_sunday(),
-                )
+                (l.minute(), l.hour(), l.day(), l.month(), l.weekday().num_days_from_sunday())
             }
         };
         if cron.minute.matches(minute)
@@ -110,9 +73,7 @@ pub fn next_run_at(cadence: &Cadence, after: DateTime<Utc>) -> Result<DateTime<U
         }
         cursor += Duration::minutes(1);
     }
-    Err(format!(
-        "Unable to compute next run time for cron expression: {expression}"
-    ))
+    Err(format!("Unable to compute next run time for cron expression: {expression}"))
 }
 
 fn next_iso(cadence: &Cadence, after: DateTime<Utc>) -> Option<String> {
@@ -120,11 +81,7 @@ fn next_iso(cadence: &Cadence, after: DateTime<Utc>) -> Option<String> {
 }
 
 /// Paseo `advanceNextRunAtPast`.
-fn advance_past(
-    cadence: &Cadence,
-    mut next: DateTime<Utc>,
-    now: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
+fn advance_past(cadence: &Cadence, mut next: DateTime<Utc>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     while next <= now {
         next = next_run_at(cadence, next).ok()?;
     }
@@ -133,11 +90,7 @@ fn advance_past(
 
 /// Paseo `shouldCompleteSchedule`.
 pub fn should_complete(s: &Schedule, now: DateTime<Utc>) -> bool {
-    if s.expires_at
-        .as_deref()
-        .and_then(parse_iso)
-        .is_some_and(|e| e <= now)
-    {
+    if s.expires_at.as_deref().and_then(parse_iso).is_some_and(|e| e <= now) {
         return true;
     }
     s.max_runs.is_some_and(|m| s.completed_runs() >= m as u64)
@@ -153,17 +106,9 @@ pub fn complete(s: &mut Schedule, now: DateTime<Utc>) {
 
 /// The first run time of a new schedule (Paseo `buildScheduleRecord`): now when it
 /// runs on create (the default for `every`), else the next match.
-pub fn first_run(
-    cadence: &Cadence,
-    run_on_create: Option<bool>,
-    now: DateTime<Utc>,
-) -> Result<String, String> {
+pub fn first_run(cadence: &Cadence, run_on_create: Option<bool>, now: DateTime<Utc>) -> Result<String, String> {
     let run_now = run_on_create.unwrap_or(matches!(cadence, Cadence::Every { .. }));
-    Ok(iso(if run_now {
-        now
-    } else {
-        next_run_at(cadence, now)?
-    }))
+    Ok(iso(if run_now { now } else { next_run_at(cadence, now)? }))
 }
 
 pub fn pause(s: &mut Schedule, now: DateTime<Utc>) -> Result<(), String> {
@@ -197,18 +142,9 @@ pub fn resume(s: &mut Schedule, now: DateTime<Utc>) -> Result<(), String> {
 /// Paseo `mergeScheduleCadenceTimezone`: a new cron cadence without a zone keeps the old one.
 pub fn merge_timezone(current: &Cadence, next: Cadence) -> Cadence {
     match (current, next) {
-        (
-            Cadence::Cron {
-                timezone: Some(tz), ..
-            },
-            Cadence::Cron {
-                expression,
-                timezone: None,
-            },
-        ) => Cadence::Cron {
-            expression,
-            timezone: Some(tz.clone()),
-        },
+        (Cadence::Cron { timezone: Some(tz), .. }, Cadence::Cron { expression, timezone: None }) => {
+            Cadence::Cron { expression, timezone: Some(tz.clone()) }
+        }
         (_, next) => next,
     }
 }
@@ -235,16 +171,11 @@ pub fn claim_due(s: &mut Schedule, run_id: String, now: DateTime<Utc>) -> Option
         return None;
     }
     let scheduled_for = s.next_run_at.clone()?;
-    let is_final = s
-        .max_runs
-        .is_some_and(|m| s.completed_runs() + 1 >= m as u64);
+    let is_final = s.max_runs.is_some_and(|m| s.completed_runs() + 1 >= m as u64);
     s.next_run_at = if is_final {
         None
     } else {
-        next_run_at(&s.cadence, due)
-            .ok()
-            .and_then(|n| advance_past(&s.cadence, n, now))
-            .map(iso)
+        next_run_at(&s.cadence, due).ok().and_then(|n| advance_past(&s.cadence, n, now)).map(iso)
     };
     s.updated_at = iso(now);
     s.runs.push(running_run(run_id.clone(), scheduled_for, now));
@@ -305,16 +236,9 @@ pub fn finish_run(s: &mut Schedule, run_id: &str, end: RunEnd, now: DateTime<Utc
 /// Keep at most [`MAX_RUNS_KEPT`] runs; the dropped finished ones still count for `maxRuns`.
 fn trim_runs(s: &mut Schedule) {
     while s.runs.len() > MAX_RUNS_KEPT {
-        let Some(i) = s.runs.iter().position(|r| r.status != RunStatus::Running) else {
-            break;
-        };
+        let Some(i) = s.runs.iter().position(|r| r.status != RunStatus::Running) else { break };
         s.runs.remove(i);
-        let n = s
-            .labels
-            .get(DROPPED_RUNS_LABEL)
-            .and_then(|n| n.parse::<u64>().ok())
-            .unwrap_or(0)
-            + 1;
+        let n = s.labels.get(DROPPED_RUNS_LABEL).and_then(|n| n.parse::<u64>().ok()).unwrap_or(0) + 1;
         s.labels.insert(DROPPED_RUNS_LABEL.into(), n.to_string());
     }
 }
@@ -340,16 +264,8 @@ pub fn recover(s: &mut Schedule, now: DateTime<Utc>) -> (bool, Option<String>) {
         dirty = true;
     }
     if s.status == ScheduleStatus::Active {
-        if let Some(due) = s
-            .next_run_at
-            .as_deref()
-            .and_then(parse_iso)
-            .filter(|d| *d <= now)
-        {
-            s.next_run_at = next_run_at(&s.cadence, due)
-                .ok()
-                .and_then(|n| advance_past(&s.cadence, n, now))
-                .map(iso);
+        if let Some(due) = s.next_run_at.as_deref().and_then(parse_iso).filter(|d| *d <= now) {
+            s.next_run_at = next_run_at(&s.cadence, due).ok().and_then(|n| advance_past(&s.cadence, n, now)).map(iso);
             dirty = true;
         }
     }
@@ -361,9 +277,7 @@ pub fn recover(s: &mut Schedule, now: DateTime<Utc>) -> (bool, Option<String>) {
 
 /// The next run after a cadence change (Paseo `update`).
 pub fn next_after_update(s: &Schedule, now: DateTime<Utc>) -> Option<String> {
-    (s.status == ScheduleStatus::Active)
-        .then(|| next_iso(&s.cadence, now))
-        .flatten()
+    (s.status == ScheduleStatus::Active).then(|| next_iso(&s.cadence, now)).flatten()
 }
 
 #[cfg(test)]
@@ -382,9 +296,7 @@ mod tests {
             prompt: "p".into(),
             next_run_at: Some(first_run(&cadence, None, now).unwrap()),
             cadence,
-            target: Target::Agent {
-                agent_id: "a".into(),
-            },
+            target: Target::Agent { agent_id: "a".into() },
             status: ScheduleStatus::Active,
             created_at: iso(now),
             updated_at: iso(now),
@@ -399,23 +311,13 @@ mod tests {
     }
 
     fn end(manual: bool) -> RunEnd {
-        RunEnd {
-            status: RunStatus::Succeeded,
-            agent_id: None,
-            output: None,
-            error: None,
-            target_gone: false,
-            manual,
-        }
+        RunEnd { status: RunStatus::Succeeded, agent_id: None, output: None, error: None, target_gone: false, manual }
     }
 
     #[test]
     fn claim_and_finish_follow_the_cadence() {
         let t0 = at("2026-10-28T10:00:30.000Z");
-        let cron = Cadence::Cron {
-            expression: "*/5 * * * *".into(),
-            timezone: None,
-        };
+        let cron = Cadence::Cron { expression: "*/5 * * * *".into(), timezone: None };
         let mut s = schedule(cron, Some(2), t0);
         assert_eq!(s.next_run_at.as_deref(), Some("2026-10-28T10:05:00.000Z"));
         assert_eq!(claim_due(&mut s, "r0".into(), t0), None, "not due yet");
@@ -424,11 +326,7 @@ mod tests {
         assert_eq!(claim_due(&mut s, "r1".into(), late).as_deref(), Some("r1"));
         assert_eq!(s.runs[0].scheduled_for, "2026-10-28T10:05:00.000Z");
         assert_eq!(s.next_run_at.as_deref(), Some("2026-10-28T10:20:00.000Z"));
-        assert_eq!(
-            claim_due(&mut s, "r2".into(), late),
-            None,
-            "one run at a time per slot"
-        );
+        assert_eq!(claim_due(&mut s, "r2".into(), late), None, "one run at a time per slot");
         finish_run(&mut s, "r1", end(false), late);
         assert_eq!(s.status, ScheduleStatus::Active);
         // The second run is the last one (maxRuns 2): no successor, then completed.
@@ -460,21 +358,9 @@ mod tests {
         assert_eq!(s.runs[0].status, RunStatus::Failed);
         assert_eq!(s.next_run_at.as_deref(), Some("2026-10-28T11:01:00.000Z"));
         claim_due(&mut s, "r2".into(), at("2026-10-28T11:01:00.000Z")).unwrap();
-        finish_run(
-            &mut s,
-            "r2",
-            RunEnd {
-                target_gone: true,
-                status: RunStatus::Failed,
-                ..end(false)
-            },
-            t0,
-        );
+        finish_run(&mut s, "r2", RunEnd { target_gone: true, status: RunStatus::Failed, ..end(false) }, t0);
         assert_eq!(s.status, ScheduleStatus::Completed);
-        assert_eq!(
-            pause(&mut s, t0).unwrap_err(),
-            "Schedule ab12cd34 is already completed"
-        );
+        assert_eq!(pause(&mut s, t0).unwrap_err(), "Schedule ab12cd34 is already completed");
     }
 
     #[test]
@@ -494,17 +380,8 @@ mod tests {
     #[test]
     fn time_zones() {
         assert!(time_zone("europe/rome").is_ok());
-        assert_eq!(
-            time_zone("Mars/Base").unwrap_err(),
-            "Invalid cron time zone: Mars/Base"
-        );
-        let rome = Cadence::Cron {
-            expression: "0 7 * * *".into(),
-            timezone: Some("Europe/Rome".into()),
-        };
-        assert_eq!(
-            iso(next_run_at(&rome, at("2026-10-28T10:00:00.000Z")).unwrap()),
-            "2026-10-29T06:00:00.000Z"
-        );
+        assert_eq!(time_zone("Mars/Base").unwrap_err(), "Invalid cron time zone: Mars/Base");
+        let rome = Cadence::Cron { expression: "0 7 * * *".into(), timezone: Some("Europe/Rome".into()) };
+        assert_eq!(iso(next_run_at(&rome, at("2026-10-28T10:00:00.000Z")).unwrap()), "2026-10-29T06:00:00.000Z");
     }
 }

@@ -104,10 +104,7 @@ pub(super) struct Subagents {
 }
 
 fn event(e: SubagentEvent) -> StreamEvent {
-    StreamEvent::ProviderSubagent {
-        provider: ID.into(),
-        event: e,
-    }
+    StreamEvent::ProviderSubagent { provider: ID.into(), event: e }
 }
 
 fn status_event(id: &str, status: SubagentStatus) -> StreamEvent {
@@ -162,14 +159,7 @@ fn tokens_text(total: u64) -> String {
 impl Child {
     /// `Explore · claude-opus-5-5 · 1.2k tokens` (Paseo `buildClaudeSubagentSubtitle`, without the effort).
     fn make_subtitle(&self) -> Option<String> {
-        let parts: Vec<String> = [
-            self.title.clone(),
-            self.model.clone(),
-            self.tokens.filter(|t| *t > 0).map(tokens_text),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let parts: Vec<String> = [self.title.clone(), self.model.clone(), self.tokens.filter(|t| *t > 0).map(tokens_text)].into_iter().flatten().collect();
         (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
@@ -188,12 +178,7 @@ impl Child {
 
 impl Subagents {
     fn find_call(&self, tools: &HashMap<String, ToolUse>, call_id: &str) -> Option<ToolUse> {
-        tools.get(call_id).cloned().or_else(|| {
-            self.owner_of_call
-                .get(call_id)
-                .and_then(|o| self.children.get(o))
-                .and_then(|c| c.tools.get(call_id).cloned())
-        })
+        tools.get(call_id).cloned().or_else(|| self.owner_of_call.get(call_id).and_then(|o| self.children.get(o)).and_then(|c| c.tools.get(call_id).cloned()))
     }
 
     /// Where a child's card goes: the parent's timeline, or its owner's.
@@ -206,31 +191,15 @@ impl Subagents {
             log: c.card_log(),
             actions: Some(Vec::new()),
         };
-        let item = tool_item(
-            id,
-            &c.call.name,
-            detail,
-            c.call.status,
-            c.call.error.clone(),
-        );
+        let item = tool_item(id, &c.call.name, detail, c.call.status, c.call.error.clone());
         Some(match &c.owner {
-            Some(owner) => event(SubagentEvent::Timeline {
-                id: owner.clone(),
-                item,
-            }),
-            None => StreamEvent::Timeline {
-                provider: ID.into(),
-                item,
-                turn_id: None,
-            },
+            Some(owner) => event(SubagentEvent::Timeline { id: owner.clone(), item }),
+            None => StreamEvent::Timeline { provider: ID.into(), item, turn_id: None },
         })
     }
 
     fn timeline(id: &str, item: TimelineItem) -> StreamEvent {
-        event(SubagentEvent::Timeline {
-            id: id.into(),
-            item,
-        })
+        event(SubagentEvent::Timeline { id: id.into(), item })
     }
 
     fn set_status(&mut self, id: &str, status: SubagentStatus, out: &mut Vec<StreamEvent>) {
@@ -243,9 +212,7 @@ impl Subagents {
     }
 
     fn refresh_subtitle(&mut self, id: &str, out: &mut Vec<StreamEvent>) {
-        let Some(c) = self.children.get_mut(id) else {
-            return;
-        };
+        let Some(c) = self.children.get_mut(id) else { return };
         let subtitle = c.make_subtitle();
         if subtitle.is_some() && subtitle != c.subtitle {
             c.subtitle = subtitle.clone();
@@ -263,13 +230,7 @@ impl Subagents {
     }
 
     fn declare(&mut self, id: &str, facts: Facts, out: &mut Vec<StreamEvent>) {
-        let Facts {
-            title,
-            description,
-            subagent_type,
-            call_name,
-            owner,
-        } = facts;
+        let Facts { title, description, subagent_type, call_name, owner } = facts;
         let child = Child {
             subtitle: title.clone(),
             title: title.clone(),
@@ -278,12 +239,7 @@ impl Subagents {
             owner: owner.clone(),
             status: SubagentStatus::Running,
             background: false,
-            call: Call {
-                name: call_name,
-                status: ToolCallStatus::Running,
-                error: Value::Null,
-                output: None,
-            },
+            call: Call { name: call_name, status: ToolCallStatus::Running, error: Value::Null, output: None },
             tools: HashMap::new(),
             log: Vec::new(),
             skip: HashSet::new(),
@@ -304,26 +260,13 @@ impl Subagents {
     }
 
     /// A `system` message. `tools` is the parent's open tool calls (where the `Task` call's input is).
-    pub(super) fn observe_system(
-        &mut self,
-        msg: &Value,
-        tools: &HashMap<String, ToolUse>,
-    ) -> Vec<StreamEvent> {
+    pub(super) fn observe_system(&mut self, msg: &Value, tools: &HashMap<String, ToolUse>) -> Vec<StreamEvent> {
         let mut out = Vec::new();
         match msg["subtype"].as_str() {
             Some("task_started") => self.task_started(msg, tools, &mut out),
             Some("task_updated") => {
-                let Some(id) = msg["task_id"]
-                    .as_str()
-                    .and_then(|t| self.by_task.get(t))
-                    .cloned()
-                else {
-                    return out;
-                };
-                if let (Some(c), Some(bg)) = (
-                    self.children.get_mut(&id),
-                    msg["patch"]["is_backgrounded"].as_bool(),
-                ) {
+                let Some(id) = msg["task_id"].as_str().and_then(|t| self.by_task.get(t)).cloned() else { return out };
+                if let (Some(c), Some(bg)) = (self.children.get_mut(&id), msg["patch"]["is_backgrounded"].as_bool()) {
                     c.background = bg;
                 }
                 if let Some(status) = task_status(&msg["patch"]["status"]) {
@@ -331,17 +274,8 @@ impl Subagents {
                 }
             }
             Some("task_notification") | Some("task_progress") => {
-                let Some(id) = msg["task_id"]
-                    .as_str()
-                    .and_then(|t| self.by_task.get(t))
-                    .cloned()
-                else {
-                    return out;
-                };
-                if let (Some(c), Some(total)) = (
-                    self.children.get_mut(&id),
-                    msg["usage"]["total_tokens"].as_u64(),
-                ) {
+                let Some(id) = msg["task_id"].as_str().and_then(|t| self.by_task.get(t)).cloned() else { return out };
+                if let (Some(c), Some(total)) = (self.children.get_mut(&id), msg["usage"]["total_tokens"].as_u64()) {
                     c.tokens = Some(total);
                 }
                 self.refresh_subtitle(&id, &mut out);
@@ -356,63 +290,32 @@ impl Subagents {
         out
     }
 
-    fn task_started(
-        &mut self,
-        msg: &Value,
-        tools: &HashMap<String, ToolUse>,
-        out: &mut Vec<StreamEvent>,
-    ) {
+    fn task_started(&mut self, msg: &Value, tools: &HashMap<String, ToolUse>, out: &mut Vec<StreamEvent>) {
         // Recorded before the filter: this CLI announces its tasks.
         self.announces = true;
-        let (Some(task_id), Some(id)) = (s(&msg["task_id"]), text(&msg["tool_use_id"])) else {
-            return;
-        };
+        let (Some(task_id), Some(id)) = (s(&msg["task_id"]), text(&msg["tool_use_id"])) else { return };
         if msg["skip_transcript"] == true || !is_subagent_task(msg) {
             return;
         }
         self.protocol = true;
         let workflow = msg["task_type"] == "local_workflow";
-        let prompt = if workflow {
-            text(&msg["description"])
-        } else {
-            text(&msg["prompt"])
-        };
+        let prompt = if workflow { text(&msg["description"]) } else { text(&msg["prompt"]) };
         if let Some(existing) = self.by_task.get(&task_id).cloned() {
             // The same task asked again: running once more, with a new prompt.
             self.set_status(&existing, SubagentStatus::Running, out);
             if let Some(p) = prompt {
-                out.push(Self::timeline(
-                    &existing,
-                    TimelineItem::UserMessage {
-                        text: p,
-                        message_id: None,
-                        client_message_id: None,
-                    },
-                ));
+                out.push(Self::timeline(&existing, TimelineItem::UserMessage { text: p, message_id: None, client_message_id: None }));
             }
             return;
         }
         let call = self.find_call(tools, &id);
-        let input = call
-            .as_ref()
-            .map(|c| c.input.clone())
-            .unwrap_or(Value::Null);
+        let input = call.as_ref().map(|c| c.input.clone()).unwrap_or(Value::Null);
         // An explicit `name` on the call wins over the type: five Explores must not read as five identical rows.
-        let title = if workflow {
-            Some("Workflow".to_string())
-        } else {
-            one_line(&input["name"]).or_else(|| text(&msg["subagent_type"]))
-        };
+        let title = if workflow { Some("Workflow".to_string()) } else { one_line(&input["name"]).or_else(|| text(&msg["subagent_type"])) };
         let owner = self.owner_of_call.get(&id).cloned();
         let name = call.map(|c| c.name).unwrap_or_else(|| "Task".into());
         self.by_task.insert(task_id, id.clone());
-        let facts = Facts {
-            title,
-            description: one_line(&msg["description"]),
-            subagent_type: text(&msg["subagent_type"]),
-            call_name: name,
-            owner,
-        };
+        let facts = Facts { title, description: one_line(&msg["description"]), subagent_type: text(&msg["subagent_type"]), call_name: name, owner };
         self.declare(&id, facts, out);
         if msg["is_backgrounded"] == true {
             if let Some(c) = self.children.get_mut(&id) {
@@ -421,24 +324,12 @@ impl Subagents {
         }
         // The pane opens with the task it was given, not mid-conversation.
         if let Some(p) = prompt {
-            out.push(Self::timeline(
-                &id,
-                TimelineItem::UserMessage {
-                    text: p,
-                    message_id: None,
-                    client_message_id: None,
-                },
-            ));
+            out.push(Self::timeline(&id, TimelineItem::UserMessage { text: p, message_id: None, client_message_id: None }));
         }
     }
 
     /// A frame from inside the subagent started by `Task` call `parent_id`.
-    pub(super) fn sidechain(
-        &mut self,
-        msg: &Value,
-        parent_id: &str,
-        tools: &HashMap<String, ToolUse>,
-    ) -> Vec<StreamEvent> {
+    pub(super) fn sidechain(&mut self, msg: &Value, parent_id: &str, tools: &HashMap<String, ToolUse>) -> Vec<StreamEvent> {
         let mut out = Vec::new();
         if !self.children.contains_key(parent_id) {
             // Once a CLI announces its tasks, a frame for one it never declared is work the
@@ -448,20 +339,11 @@ impl Subagents {
             }
             // An older CLI: the first frame of the sidechain declares the child.
             let call = self.find_call(tools, parent_id);
-            let input = call
-                .as_ref()
-                .map(|c| c.input.clone())
-                .unwrap_or(Value::Null);
+            let input = call.as_ref().map(|c| c.input.clone()).unwrap_or(Value::Null);
             let title = one_line(&input["name"]).or_else(|| text(&input["subagent_type"]));
             let owner = self.owner_of_call.get(parent_id).cloned();
             let name = call.map(|c| c.name).unwrap_or_else(|| "Task".into());
-            let facts = Facts {
-                title,
-                description: one_line(&input["description"]),
-                subagent_type: text(&input["subagent_type"]),
-                call_name: name,
-                owner,
-            };
+            let facts = Facts { title, description: one_line(&input["description"]), subagent_type: text(&input["subagent_type"]), call_name: name, owner };
             self.declare(parent_id, facts, &mut out);
         }
         match msg["type"].as_str() {
@@ -479,13 +361,7 @@ impl Subagents {
             match block["type"].as_str() {
                 Some("text") => {
                     if let Some(t) = text(&block["text"]) {
-                        out.push(Self::timeline(
-                            id,
-                            TimelineItem::AssistantMessage {
-                                text: t,
-                                message_id: message_id.clone(),
-                            },
-                        ));
+                        out.push(Self::timeline(id, TimelineItem::AssistantMessage { text: t, message_id: message_id.clone() }));
                     }
                 }
                 Some("thinking") => {
@@ -497,40 +373,20 @@ impl Subagents {
                     let call_id = s(&block["id"]).unwrap_or_default();
                     let name = s(&block["name"]).unwrap_or_default();
                     let input = block["input"].clone();
-                    let Some(c) = self.children.get_mut(id) else {
-                        return;
-                    };
+                    let Some(c) = self.children.get_mut(id) else { return };
                     if name == HANDBACK {
                         // The report is the child's last message; the call and its acknowledgement are not cards.
                         c.skip.insert(call_id);
                         if let Some(report) = text(&input["message"]) {
-                            out.push(Self::timeline(
-                                id,
-                                TimelineItem::AssistantMessage {
-                                    text: report,
-                                    message_id: message_id.clone(),
-                                },
-                            ));
+                            out.push(Self::timeline(id, TimelineItem::AssistantMessage { text: report, message_id: message_id.clone() }));
                         }
                         continue;
                     }
                     if name == "TodoWrite" {
-                        out.push(Self::timeline(
-                            id,
-                            TimelineItem::Todo {
-                                items: todo_items(&input),
-                            },
-                        ));
+                        out.push(Self::timeline(id, TimelineItem::Todo { items: todo_items(&input) }));
                     }
                     let detail = detail_for(&name, &input, None);
-                    let display = tool_call_display(&ToolCallDisplayInput {
-                        name: &name,
-                        detail: &detail,
-                        metadata: None,
-                        agent_message: None,
-                        cwd: None,
-                        target_agent_title: None,
-                    });
+                    let display = tool_call_display(&ToolCallDisplayInput { name: &name, detail: &detail, metadata: None, agent_message: None, cwd: None, target_agent_title: None });
                     let summary = display.summary.as_deref().and_then(|t| one_line(&json!(t)));
                     let line = match summary {
                         Some(sum) => format!("[{name}] {sum}"),
@@ -543,16 +399,7 @@ impl Subagents {
                         }
                         log_changed = true;
                     }
-                    out.push(Self::timeline(
-                        id,
-                        tool_item(
-                            &call_id,
-                            &name,
-                            detail,
-                            ToolCallStatus::Running,
-                            Value::Null,
-                        ),
-                    ));
+                    out.push(Self::timeline(id, tool_item(&call_id, &name, detail, ToolCallStatus::Running, Value::Null)));
                     c.tools.insert(call_id.clone(), ToolUse { name, input });
                     self.owner_of_call.insert(call_id, id.to_string());
                 }
@@ -573,21 +420,11 @@ impl Subagents {
 
     fn sidechain_user(&mut self, msg: &Value, id: &str, out: &mut Vec<StreamEvent>) {
         for block in msg["message"]["content"].as_array().into_iter().flatten() {
-            if block["type"]
-                .as_str()
-                .is_none_or(|t| !t.ends_with("tool_result"))
-            {
+            if block["type"].as_str().is_none_or(|t| !t.ends_with("tool_result")) {
                 // The prompt: task_started carried it. Without that protocol, it opens the timeline here.
                 if !self.announces && block["type"] == "text" {
                     if let Some(t) = text(&block["text"]) {
-                        out.push(Self::timeline(
-                            id,
-                            TimelineItem::UserMessage {
-                                text: t,
-                                message_id: None,
-                                client_message_id: None,
-                            },
-                        ));
+                        out.push(Self::timeline(id, TimelineItem::UserMessage { text: t, message_id: None, client_message_id: None }));
                     }
                 }
                 continue;
@@ -595,48 +432,25 @@ impl Subagents {
             let call_id = s(&block["tool_use_id"]).unwrap_or_default();
             let failed = block["is_error"] == true;
             let output = &block["content"];
-            let (status, error) = if failed {
-                (ToolCallStatus::Failed, json!(tool_result_text(output)))
-            } else {
-                (ToolCallStatus::Completed, Value::Null)
-            };
+            let (status, error) = if failed { (ToolCallStatus::Failed, json!(tool_result_text(output))) } else { (ToolCallStatus::Completed, Value::Null) };
             // A call that started a child of its own: that child's card.
             if let Some(events) = self.settle(&call_id, status, &error, Some(output)) {
                 out.extend(events);
                 continue;
             }
-            let Some(c) = self.children.get_mut(id) else {
-                return;
-            };
+            let Some(c) = self.children.get_mut(id) else { return };
             if c.skip.remove(&call_id) {
                 continue;
             }
-            let Some(tool) = c.tools.remove(&call_id) else {
-                continue;
-            };
+            let Some(tool) = c.tools.remove(&call_id) else { continue };
             self.owner_of_call.remove(&call_id);
-            out.push(Self::timeline(
-                id,
-                tool_item(
-                    &call_id,
-                    &tool.name,
-                    detail_for(&tool.name, &tool.input, Some(output)),
-                    status,
-                    error,
-                ),
-            ));
+            out.push(Self::timeline(id, tool_item(&call_id, &tool.name, detail_for(&tool.name, &tool.input, Some(output)), status, error)));
         }
     }
 
     /// The `Task` call `call_id` got its result (or was left open at the end of the turn).
     /// `None` when it is not a subagent's call: the caller records it as any tool call.
-    pub(super) fn settle(
-        &mut self,
-        call_id: &str,
-        status: ToolCallStatus,
-        error: &Value,
-        output: Option<&Value>,
-    ) -> Option<Vec<StreamEvent>> {
+    pub(super) fn settle(&mut self, call_id: &str, status: ToolCallStatus, error: &Value, output: Option<&Value>) -> Option<Vec<StreamEvent>> {
         let c = self.children.get_mut(call_id)?;
         c.call.status = status;
         c.call.error = error.clone();
@@ -671,14 +485,7 @@ impl Subagents {
         if self.protocol && ended != Ended::Canceled {
             return Vec::new();
         }
-        let ids: Vec<String> = self
-            .children
-            .iter()
-            .filter(|(_, c)| {
-                c.status == SubagentStatus::Running && !(self.protocol && c.background)
-            })
-            .map(|(i, _)| i.clone())
-            .collect();
+        let ids: Vec<String> = self.children.iter().filter(|(_, c)| c.status == SubagentStatus::Running && !(self.protocol && c.background)).map(|(i, _)| i.clone()).collect();
         let mut out = Vec::new();
         for id in ids {
             self.set_status(&id, status, &mut out);
@@ -688,12 +495,7 @@ impl Subagents {
 
     /// The Claude process went away: nothing it ran is still running.
     pub(super) fn lost(&mut self) -> Vec<StreamEvent> {
-        let ids: Vec<String> = self
-            .children
-            .iter()
-            .filter(|(_, c)| c.status == SubagentStatus::Running)
-            .map(|(i, _)| i.clone())
-            .collect();
+        let ids: Vec<String> = self.children.iter().filter(|(_, c)| c.status == SubagentStatus::Running).map(|(i, _)| i.clone()).collect();
         let mut out = Vec::new();
         for id in ids {
             self.set_status(&id, SubagentStatus::Failed, &mut out);
@@ -718,58 +520,27 @@ mod tests {
 
     impl Driver {
         fn new() -> Self {
-            Driver {
-                subs: Subagents::default(),
-                tools: HashMap::new(),
-                events: Vec::new(),
-            }
+            Driver { subs: Subagents::default(), tools: HashMap::new(), events: Vec::new() }
         }
 
         fn feed(&mut self, msg: &Value) {
             if let Some(parent) = sidechain_parent(msg) {
-                self.events
-                    .extend(self.subs.sidechain(msg, &parent, &self.tools));
+                self.events.extend(self.subs.sidechain(msg, &parent, &self.tools));
                 return;
             }
             match msg["type"].as_str() {
-                Some("system") => self
-                    .events
-                    .extend(self.subs.observe_system(msg, &self.tools)),
+                Some("system") => self.events.extend(self.subs.observe_system(msg, &self.tools)),
                 Some("assistant") => {
-                    for b in msg["message"]["content"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|b| b["type"] == "tool_use")
-                    {
-                        self.tools.insert(
-                            s(&b["id"]).unwrap(),
-                            ToolUse {
-                                name: s(&b["name"]).unwrap(),
-                                input: b["input"].clone(),
-                            },
-                        );
+                    for b in msg["message"]["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
+                        self.tools.insert(s(&b["id"]).unwrap(), ToolUse { name: s(&b["name"]).unwrap(), input: b["input"].clone() });
                     }
                 }
                 Some("user") => {
-                    for b in msg["message"]["content"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|b| b["type"] == "tool_result")
-                    {
+                    for b in msg["message"]["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result") {
                         let id = s(&b["tool_use_id"]).unwrap();
                         self.tools.remove(&id);
-                        let (status, error) = if b["is_error"] == true {
-                            (ToolCallStatus::Failed, json!("boom"))
-                        } else {
-                            (ToolCallStatus::Completed, Value::Null)
-                        };
-                        self.events.extend(
-                            self.subs
-                                .settle(&id, status, &error, Some(&b["content"]))
-                                .unwrap_or_default(),
-                        );
+                        let (status, error) = if b["is_error"] == true { (ToolCallStatus::Failed, json!("boom")) } else { (ToolCallStatus::Completed, Value::Null) };
+                        self.events.extend(self.subs.settle(&id, status, &error, Some(&b["content"])).unwrap_or_default());
                     }
                 }
                 _ => {}
@@ -792,16 +563,11 @@ mod tests {
         events
             .iter()
             .filter_map(|e| match e {
-                StreamEvent::ProviderSubagent {
-                    event: SubagentEvent::Timeline { id: i, item },
-                    ..
-                } if i == id => Some(match item {
+                StreamEvent::ProviderSubagent { event: SubagentEvent::Timeline { id: i, item }, .. } if i == id => Some(match item {
                     TimelineItem::UserMessage { text, .. } => format!("user: {text}"),
                     TimelineItem::AssistantMessage { text, .. } => format!("assistant: {text}"),
                     TimelineItem::Reasoning { text } => format!("reasoning: {text}"),
-                    TimelineItem::ToolCall(c) => {
-                        format!("tool {} {} {}", c.call_id, c.name, c.status.as_str())
-                    }
+                    TimelineItem::ToolCall(c) => format!("tool {} {} {}", c.call_id, c.name, c.status.as_str()),
                     other => other.kind().to_string(),
                 }),
                 _ => None,
@@ -813,10 +579,7 @@ mod tests {
         events
             .iter()
             .filter_map(|e| match e {
-                StreamEvent::ProviderSubagent {
-                    event: ev @ SubagentEvent::Upsert { .. },
-                    ..
-                } => Some(serde_json::to_value(ev).unwrap()),
+                StreamEvent::ProviderSubagent { event: ev @ SubagentEvent::Upsert { .. }, .. } => Some(serde_json::to_value(ev).unwrap()),
                 _ => None,
             })
             .collect()
@@ -827,13 +590,8 @@ mod tests {
         events
             .iter()
             .filter_map(|e| match e {
-                StreamEvent::Timeline {
-                    item: TimelineItem::ToolCall(c),
-                    ..
-                } if c.call_id == id => match &c.detail {
-                    ToolCallDetail::SubAgent { log, .. } => {
-                        Some((c.status.as_str().to_string(), log.clone()))
-                    }
+                StreamEvent::Timeline { item: TimelineItem::ToolCall(c), .. } if c.call_id == id => match &c.detail {
+                    ToolCallDetail::SubAgent { log, .. } => Some((c.status.as_str().to_string(), log.clone())),
                     _ => None,
                 },
                 _ => None,
@@ -858,22 +616,12 @@ mod tests {
             ]
         );
         // The sidechain's streamed deltas and prompt frame are in no timeline: only the card is the parent's.
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| matches!(e, StreamEvent::Timeline { .. }))
-                .count(),
-            2,
-            "the parent's card, twice"
-        );
+        assert_eq!(events.iter().filter(|e| matches!(e, StreamEvent::Timeline { .. })).count(), 2, "the parent's card, twice");
         assert_eq!(
             cards(&events, id),
             [
                 ("running".to_string(), "[Bash] ls".to_string()),
-                (
-                    "completed".to_string(),
-                    "[Bash] ls\nThe directory has a.txt and b.txt.".to_string()
-                ),
+                ("completed".to_string(), "[Bash] ls\nThe directory has a.txt and b.txt.".to_string()),
             ]
         );
         let ups = upserts(&events);
@@ -885,12 +633,7 @@ mod tests {
         let subtitles: Vec<&str> = ups.iter().filter_map(|u| u["subtitle"].as_str()).collect();
         assert_eq!(
             subtitles,
-            [
-                "general-purpose",
-                "general-purpose · claude-opus-5-5",
-                "general-purpose · claude-opus-5-5 · 4.2k tokens",
-                "general-purpose · claude-opus-5-5 · 5.1k tokens"
-            ]
+            ["general-purpose", "general-purpose · claude-opus-5-5", "general-purpose · claude-opus-5-5 · 4.2k tokens", "general-purpose · claude-opus-5-5 · 5.1k tokens"]
         );
         // One completion, from the protocol; the Task result does not repeat it.
         let completions = ups.iter().filter(|u| u["status"] == "completed").count();
@@ -907,10 +650,7 @@ mod tests {
         d.feed(&json!({"type":"system","subtype":"task_started","task_id":"k3","tool_use_id":"h1","task_type":"local_agent","subagent_type":"x","skip_transcript":true}));
         let ups = upserts(&d.take());
         assert_eq!(ups.len(), 1);
-        assert_eq!(
-            (ups[0]["title"].as_str(), ups[0]["description"].as_str()),
-            (Some("scout"), Some("look around"))
-        );
+        assert_eq!((ups[0]["title"].as_str(), ups[0]["description"].as_str()), (Some("scout"), Some("look around")));
         // Once tasks are announced, a frame for one that was never declared is dropped.
         d.feed(&json!({"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"stray"}]},"parent_tool_use_id":"b1"}));
         assert!(d.take().is_empty());
@@ -925,22 +665,11 @@ mod tests {
         d.feed(&json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"u1","content":"x.rs:1:foo","is_error":false}]},"parent_tool_use_id":"t1"}));
         d.feed(&json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"found it"}]},"parent_tool_use_id":null}));
         let events = d.take();
-        assert_eq!(
-            child_items(&events, "t1"),
-            [
-                "user: find it",
-                "reasoning: hm",
-                "tool u1 Grep running",
-                "tool u1 Grep completed"
-            ]
-        );
+        assert_eq!(child_items(&events, "t1"), ["user: find it", "reasoning: hm", "tool u1 Grep running", "tool u1 Grep completed"]);
         let ups = upserts(&events);
         assert_eq!(ups[0]["title"], "Explore");
         assert_eq!(ups.last().unwrap()["status"], "completed");
-        assert_eq!(
-            cards(&events, "t1").last().unwrap(),
-            &("completed".to_string(), "[Grep] foo\nfound it".to_string())
-        );
+        assert_eq!(cards(&events, "t1").last().unwrap(), &("completed".to_string(), "[Grep] foo\nfound it".to_string()));
     }
 
     #[test]
@@ -951,14 +680,8 @@ mod tests {
         d.feed(&json!({"type":"assistant","message":{"id":"s1","content":[{"type":"tool_use","id":"h1","name":"SubagentHandback","input":{"message":"All done: 3 files."}}]},"parent_tool_use_id":"t1"}));
         d.feed(&json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"h1","content":"ok"}]},"parent_tool_use_id":"t1"}));
         let events = d.take();
-        assert_eq!(
-            child_items(&events, "t1"),
-            ["user: go", "assistant: All done: 3 files."]
-        );
-        assert!(
-            cards(&events, "t1").is_empty(),
-            "the handback is not a tool call of the child's log"
-        );
+        assert_eq!(child_items(&events, "t1"), ["user: go", "assistant: All done: 3 files."]);
+        assert!(cards(&events, "t1").is_empty(), "the handback is not a tool call of the child's log");
     }
 
     #[test]
@@ -975,21 +698,11 @@ mod tests {
         let ups = upserts(&events);
         let inner = ups.iter().find(|u| u["id"] == "B").expect("inner declared");
         assert_eq!(inner["parentSubagentId"], "A");
-        assert_eq!(
-            child_items(&events, "B"),
-            ["user: dig", "tool C Bash running", "tool C Bash completed"]
-        );
+        assert_eq!(child_items(&events, "B"), ["user: dig", "tool C Bash running", "tool C Bash completed"]);
         // A's timeline holds the Task call that started B (its card as B works, and when B returns).
         let in_a = child_items(&events, "A");
-        assert_eq!(
-            in_a.iter().filter(|i| i.starts_with("tool B Task")).count(),
-            3,
-            "the call, the card with B's log, the final card: {in_a:?}"
-        );
-        assert!(
-            cards(&events, "B").is_empty(),
-            "B's card is not in the parent's timeline"
-        );
+        assert_eq!(in_a.iter().filter(|i| i.starts_with("tool B Task")).count(), 3, "the call, the card with B's log, the final card: {in_a:?}");
+        assert!(cards(&events, "B").is_empty(), "B's card is not in the parent's timeline");
     }
 
     #[test]
@@ -1000,21 +713,9 @@ mod tests {
             d.feed(&json!({"type":"system","subtype":"task_started","task_id":task,"tool_use_id":call,"task_type":"local_agent","subagent_type":"general-purpose","description":"d","prompt":"p","is_backgrounded":bg}));
         }
         d.take();
-        assert!(
-            d.subs.turn_ended(Ended::Completed).is_empty(),
-            "the protocol owns completion"
-        );
+        assert!(d.subs.turn_ended(Ended::Completed).is_empty(), "the protocol owns completion");
         let canceled = d.subs.turn_ended(Ended::Canceled);
-        let ids: Vec<&str> = canceled
-            .iter()
-            .map(|e| {
-                if let StreamEvent::ProviderSubagent { event, .. } = e {
-                    event.id()
-                } else {
-                    ""
-                }
-            })
-            .collect();
+        let ids: Vec<&str> = canceled.iter().map(|e| if let StreamEvent::ProviderSubagent { event, .. } = e { event.id() } else { "" }).collect();
         assert_eq!(ids, ["fg"]);
         // The process dying takes the background child too.
         assert_eq!(d.subs.lost().len(), 1);
@@ -1025,44 +726,16 @@ mod tests {
             d.feed(&json!({"type":"system","subtype":"task_started","task_id":task,"tool_use_id":call,"task_type":"local_agent","subagent_type":"x","description":"d","prompt":"p","is_backgrounded":bg}));
             d.feed(&json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":call,"content":"r"}]},"parent_tool_use_id":null}));
         }
-        let statuses: Vec<(String, String)> = upserts(&d.take())
-            .iter()
-            .filter(|u| u["status"] != "running")
-            .map(|u| {
-                (
-                    u["id"].as_str().unwrap().into(),
-                    u["status"].as_str().unwrap().into(),
-                )
-            })
-            .collect();
+        let statuses: Vec<(String, String)> = upserts(&d.take()).iter().filter(|u| u["status"] != "running").map(|u| (u["id"].as_str().unwrap().into(), u["status"].as_str().unwrap().into())).collect();
         assert_eq!(statuses, [("fg".to_string(), "completed".to_string())]);
     }
 
     #[test]
     fn heartbeats_and_other_frames_are_not_sidechains() {
-        assert_eq!(
-            sidechain_parent(
-                &json!({"type":"tool_progress","parent_tool_use_id":"t1","heartbeat":true})
-            ),
-            None
-        );
-        assert_eq!(
-            sidechain_parent(
-                &json!({"type":"system","subtype":"task_started","parent_tool_use_id":"t1"})
-            ),
-            None
-        );
-        assert_eq!(
-            sidechain_parent(&json!({"type":"assistant","parent_tool_use_id":null})),
-            None
-        );
-        assert_eq!(
-            sidechain_parent(&json!({"type":"assistant","parent_tool_use_id":""})),
-            None
-        );
-        assert_eq!(
-            sidechain_parent(&json!({"type":"stream_event","parent_tool_use_id":"t1"})).as_deref(),
-            Some("t1")
-        );
+        assert_eq!(sidechain_parent(&json!({"type":"tool_progress","parent_tool_use_id":"t1","heartbeat":true})), None);
+        assert_eq!(sidechain_parent(&json!({"type":"system","subtype":"task_started","parent_tool_use_id":"t1"})), None);
+        assert_eq!(sidechain_parent(&json!({"type":"assistant","parent_tool_use_id":null})), None);
+        assert_eq!(sidechain_parent(&json!({"type":"assistant","parent_tool_use_id":""})), None);
+        assert_eq!(sidechain_parent(&json!({"type":"stream_event","parent_tool_use_id":"t1"})).as_deref(), Some("t1"));
     }
 }
