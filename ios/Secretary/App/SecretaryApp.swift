@@ -53,6 +53,7 @@ private struct AppWindow: View {
             .environment(app.notes)
             .environment(app.tasks)
             .environment(app.agents)
+            .environment(app.agentsOverview)
             .environment(app.server)
             .environment(app.memos)
             .environment(app.health)
