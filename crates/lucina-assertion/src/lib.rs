@@ -209,13 +209,21 @@ pub fn verify(
     if signed["aud"] != AUD {
         return Err(AssertionError::WrongAudience);
     }
-    if a.exp <= a.iat || a.exp - a.iat > MAX_LIFETIME_SECS {
+    // Checked: a sum or difference outside i64 is a refusal by the check it belongs to, never a wrap (SDV-05).
+    if a.exp <= a.iat
+        || a.exp
+            .checked_sub(a.iat)
+            .is_none_or(|life| life > MAX_LIFETIME_SECS)
+    {
         return Err(AssertionError::TooLong);
     }
-    if a.iat > now + SKEW_SECS {
+    if now
+        .checked_add(SKEW_SECS)
+        .is_none_or(|latest| a.iat > latest)
+    {
         return Err(AssertionError::NotYetValid);
     }
-    if now > a.exp + SKEW_SECS {
+    if a.exp.checked_add(SKEW_SECS).is_none_or(|last| now > last) {
         return Err(AssertionError::Expired);
     }
     Ok(a)

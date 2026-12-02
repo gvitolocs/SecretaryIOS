@@ -288,7 +288,7 @@ pub(crate) fn sign_assertion(
         path: opt(forwarded, "path"),
         nonce: nonce.iter().map(|b| format!("{b:02x}")).collect(),
         iat: now,
-        exp: now + lucina_assertion::MAX_LIFETIME_SECS,
+        exp: now.saturating_add(lucina_assertion::MAX_LIFETIME_SECS),
     }
     .sign(key)
 }
