@@ -2333,6 +2333,8 @@ mod tests {
         let dir = root.join("job-fn");
         std::fs::create_dir_all(&dir).unwrap();
         let mut x = Exec::open(&dir, spec(root, &repo, "topic", &head)).unwrap();
+        // The gate runs with a commit ledger, as a real merge job has one.
+        x.spec.ledger = Some(root.join("ledger.jsonl").display().to_string());
         x.path = format!("{}:{}", bin.display(), x.path);
         x.source_env =
             crate::testutil::env_source(&[("BASH_FUNC_cargo%%", "() { echo HIJACKED; }")]);
@@ -4818,6 +4820,8 @@ mod tests {
         let head = commit(&repo, "b.txt", "b\n", "add b");
         let (mut x, dir) = slot_exec(root, Some(bq.clone()));
         x.spec = spec(root, &repo, "topic", &head);
+        // The gates run with a commit ledger, as a real merge job has one.
+        x.spec.ledger = Some(root.join("ledger.jsonl").display().to_string());
         let out = x.merge();
         assert_eq!(out.code, "MERGED", "{out:?}\n{}", slot_log(&dir));
         assert!(
@@ -4841,6 +4845,7 @@ mod tests {
         let head = commit(&repo, "c.txt", "c\n", "add c");
         let (mut x, dir) = slot_exec(root, Some(bq));
         x.spec = spec(root, &repo, "topic2", &head);
+        x.spec.ledger = Some(root.join("ledger.jsonl").display().to_string());
         x.path = format!("{}:{}", bin.display(), x.path);
         let out = x.merge();
         assert_eq!(out.code, "MERGED", "{out:?}\n{}", slot_log(&dir));
@@ -5022,6 +5027,8 @@ mod tests {
         let head = commit(&repo, "b.txt", "b\n", "add b");
         let (mut x, dir) = slot_exec(root, Some(bq));
         x.spec = spec(root, &repo, "topic", &head);
+        // The gate runs with a commit ledger, as a real merge job has one.
+        x.spec.ledger = Some(root.join("ledger.jsonl").display().to_string());
         let out = x.merge();
         let log = slot_log(&dir);
         assert_eq!(out.code, "GATE_FAILED", "{out:?}\n{log}");
