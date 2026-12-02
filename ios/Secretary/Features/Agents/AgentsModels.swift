@@ -144,7 +144,7 @@ struct AgentListItem: Decodable, Identifiable, Equatable, Sendable {
     var stateLabel: String {
         switch bucket {
         case .needsInput: return String(localized: "Needs permission")
-        case .failed: return String(localized: "Error")
+        case .failed: return String(localized: "Failed")
         case .running: return String(localized: "Running")
         case .attention: return String(localized: "Finished")
         case .done:
