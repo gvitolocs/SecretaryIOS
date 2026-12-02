@@ -336,7 +336,10 @@ impl Manager {
 
     /// [`claim_suspended`] on the stored list, saved when it took.
     /// The run's place in `launching`, then [`claim_suspended`] on the stored list, saved when
-    /// it took. A claim that does not take gives the place back.
+    /// it took. A claim that does not take gives back only a place this call took itself: a
+    /// resume that lost the race to another finds the id already there (the winner's), and
+    /// taking it out would hand the winner's run to the poller, which follows it through `lane`,
+    /// calls it lost, and frees its place on the host for a run too many.
     pub(super) fn claim_launch(
         &self,
         id: &str,
@@ -344,7 +347,8 @@ impl Manager {
         expect_resumes: Option<u32>,
         next: impl FnOnce(&mut WorkJob),
     ) -> Result<WorkJob, ManagerError> {
-        self.work()
+        let mine = self
+            .work()
             .launching
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -357,7 +361,9 @@ impl Manager {
             }
             Err(e) => {
                 drop(jobs);
-                self.work().unlaunch(id);
+                if mine {
+                    self.work().unlaunch(id);
+                }
                 Err(ManagerError::Invalid(e))
             }
         }
