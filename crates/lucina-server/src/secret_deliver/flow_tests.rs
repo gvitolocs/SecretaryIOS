@@ -19,20 +19,20 @@ use super::receiver::{Hello, Receiver, RecvError, SshReceiver};
 use super::tailnet::{Peer, Tailnet};
 use super::*;
 
-const CANARY: &str = "canary-psk-Zq7v3Lk9wRt2-not-real";
+pub(super) const CANARY: &str = "canary-psk-Zq7v3Lk9wRt2-not-real";
 /// Never given to the flow, so no redactor masks it: for planting.
 const PLANT: &str = "plant-canary-Xk2m9Qw4Rt7-not-real";
 const TOKEN: &str = "canary-broker-token-Hh5n8Pq1-not-real";
-const MAC_IP: &str = "100.64.0.7";
-const IPHONE_IP: &str = "100.64.0.8";
-const JUNO_IP: &str = "100.64.0.9";
-const MAC_ID: &str = "nMpNyhesGB21CNTRL";
-const IPHONE_ID: &str = "n2Jo8XKcGa11CNTRL";
-const JUNO_ID: &str = "nVnaJjNDrh11CNTRL";
+pub(super) const MAC_IP: &str = "100.64.0.7";
+pub(super) const IPHONE_IP: &str = "100.64.0.8";
+pub(super) const JUNO_IP: &str = "100.64.0.9";
+pub(super) const MAC_ID: &str = "nMpNyhesGB21CNTRL";
+pub(super) const IPHONE_ID: &str = "n2Jo8XKcGa11CNTRL";
+pub(super) const JUNO_ID: &str = "nVnaJjNDrh11CNTRL";
 
-struct FakeTailnet {
-    peers: Mutex<Vec<Peer>>,
-    pongs: Mutex<HashSet<String>>,
+pub(super) struct FakeTailnet {
+    pub(super) peers: Mutex<Vec<Peer>>,
+    pub(super) pongs: Mutex<HashSet<String>>,
     pings: Mutex<Vec<String>>,
 }
 
@@ -53,7 +53,7 @@ impl FakeTailnet {
             pings: Mutex::default(),
         }
     }
-    fn set_online(&self, id: &str, online: bool) {
+    pub(super) fn set_online(&self, id: &str, online: bool) {
         for p in self.peers.lock().unwrap().iter_mut().filter(|p| p.id == id) {
             p.online = online;
         }
@@ -74,16 +74,16 @@ impl Tailnet for FakeTailnet {
     }
 }
 
-struct FakeReceiver {
-    console: Mutex<Console>,
-    hello_error: Mutex<Option<RecvError>>,
-    deliver_result: Mutex<Result<bool, RecvError>>,
-    present: Mutex<bool>,
-    delivered: Mutex<Vec<(String, String, String)>>,
+pub(super) struct FakeReceiver {
+    pub(super) console: Mutex<Console>,
+    pub(super) hello_error: Mutex<Option<RecvError>>,
+    pub(super) deliver_result: Mutex<Result<bool, RecvError>>,
+    pub(super) present: Mutex<bool>,
+    pub(super) delivered: Mutex<Vec<(String, String, String)>>,
     hellos: AtomicUsize,
     /// A Mac that is slow to answer: each hello, or each deliver, takes this long.
-    hello_delay: Mutex<Duration>,
-    deliver_delay: Mutex<Duration>,
+    pub(super) hello_delay: Mutex<Duration>,
+    pub(super) deliver_delay: Mutex<Duration>,
 }
 
 impl FakeReceiver {
@@ -136,7 +136,7 @@ impl Receiver for FakeReceiver {
 }
 
 #[derive(Clone)]
-enum BrokerMode {
+pub(super) enum BrokerMode {
     Value(String),
     Error {
         code: &'static str,
@@ -146,10 +146,10 @@ enum BrokerMode {
     Raw(Value),
 }
 
-struct Broker {
-    calls: Arc<AtomicUsize>,
+pub(super) struct Broker {
+    pub(super) calls: Arc<AtomicUsize>,
     well_formed: Arc<AtomicUsize>,
-    mode: Arc<Mutex<BrokerMode>>,
+    pub(super) mode: Arc<Mutex<BrokerMode>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -202,17 +202,17 @@ fn broker(socket: &Path) -> Broker {
     }
 }
 
-struct Rig {
-    dir: tempfile::TempDir,
-    fx: Fixture,
-    tailnet: Arc<FakeTailnet>,
-    receiver: Arc<FakeReceiver>,
-    broker: Broker,
-    timeline: Arc<TimelineStore>,
-    deliverer: Deliverer,
+pub(super) struct Rig {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) fx: Fixture,
+    pub(super) tailnet: Arc<FakeTailnet>,
+    pub(super) receiver: Arc<FakeReceiver>,
+    pub(super) broker: Broker,
+    pub(super) timeline: Arc<TimelineStore>,
+    pub(super) deliverer: Deliverer,
 }
 
-fn mcp_secrets() -> Caller {
+pub(super) fn mcp_secrets() -> Caller {
     Caller {
         kind: "mcp".into(),
         name: "grok-bot".into(),
@@ -220,13 +220,13 @@ fn mcp_secrets() -> Caller {
         capabilities: vec!["secrets".into()],
     }
 }
-fn mcp_notes() -> Caller {
+pub(super) fn mcp_notes() -> Caller {
     Caller {
         capabilities: vec!["notes".into()],
         ..mcp_secrets()
     }
 }
-fn chat() -> Caller {
+pub(super) fn chat() -> Caller {
     Caller {
         kind: "chat".into(),
         name: "lucina".into(),
@@ -235,7 +235,7 @@ fn chat() -> Caller {
     }
 }
 
-fn request(caller: Caller) -> Request {
+pub(super) fn request(caller: Caller) -> Request {
     Request {
         name: "CANARY_PSK".into(),
         project: None,
@@ -247,7 +247,7 @@ fn request(caller: Caller) -> Request {
 }
 
 impl Rig {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         Self::with(|_| {}, None).await
     }
 
@@ -1142,11 +1142,11 @@ async fn the_self_test_fails_when_the_canary_is_planted_in_any_sink() {
 use lucina_assertion::ring::signature::{Ed25519KeyPair, KeyPair};
 use lucina_assertion::Assertion;
 
-fn assertion_key() -> Ed25519KeyPair {
+pub(super) fn assertion_key() -> Ed25519KeyPair {
     Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap()
 }
 
-fn now() -> i64 {
+pub(super) fn now() -> i64 {
     lucina_approvals::now_unix()
 }
 
@@ -1156,7 +1156,7 @@ fn nonce() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn assertion(edit: impl FnOnce(&mut Assertion)) -> Assertion {
+pub(super) fn assertion(edit: impl FnOnce(&mut Assertion)) -> Assertion {
     let mut a = Assertion {
         caller_name: "grok-bot".into(),
         caller_id: "sess-1".into(),

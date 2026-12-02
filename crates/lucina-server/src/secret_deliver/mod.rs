@@ -14,6 +14,8 @@ pub mod tailnet;
 
 #[cfg(test)]
 mod flow_tests;
+#[cfg(test)]
+mod verus_gate_tests;
 
 use std::path::PathBuf;
 use std::sync::Arc;
