@@ -107,8 +107,11 @@ answering right now, not that he is looking at it.
 
 | place | how long |
 |---|---|
-| broker reply (read from the unix socket) | until the parse; the buffer is zeroized, the parsed reply's strings are wiped after the value is moved out |
-| `lucina_secrets::SecretValue` in `Deliverer::fetch` / `run` | from the read to the end of `run`; zeroized on drop. Registered with the redactor on read |
+| broker reply line (read from the unix socket) | until the parse. `broker_call` reads the socket straight into one `Zeroizing<Vec<u8>>` of the line limit (1 MiB), with no `BufReader` and no regrow, and wipes it right after the parse |
+| the parsed reply (`serde_json::Value`) | until the value is moved out; the rest of the reply's strings are wiped then |
+| `serde_json`'s parse scratch | NOT wiped: while parsing a string with escapes, `serde_json` copies it into an internal scratch `Vec` that is freed without wiping (a plain value with no escapes is not copied there) |
+| the redactor's copies (`lucina_secrets::redactor().register`) | NOT wiped, for the life of the process: the redactor keeps the value and its encodings (`encodings()`: the value JSON-escaped once and twice, URL-encoded, base64 at three alignments) and the matcher built from them, to mask them in any later output |
+| `lucina_secrets::SecretValue` in `Deliverer::fetch` / `go` | from the read to the end of `go` (or until the 90 s deadline drops it); zeroized on drop. Registered with the redactor on read |
 | deliver line (`Zeroizing<Vec<u8>>`, base64 inside the JSON line) | built in one allocation, wiped after the write to ssh stdin |
 | ssh child's stdin pipe | until the child reads it |
 | the Mac (receiver, helper stdin, keychain item) | the Mac slice; the keychain item is the destination |
@@ -117,7 +120,7 @@ It is never in: a prompt or reply, a tool argument or result, an HTTP reply, the
 text, argv, or a child's environment (ssh runs with an empty environment). The canary self-test in
 `secret_deliver/flow_tests.rs` checks replies, errors, timeline, captured tracing, ssh argv and ssh environment on success,
 refusal, card expiry, broker failure, receiver failure and a locked Mac, and a second test plants a canary in each sink to
-prove the check fails when it should. Limits: the `String` inside the broker's `serde_json::Value` is wiped but the kernel
+prove the check fails when it should. Limits: besides the two NOT-wiped rows above, the kernel
 socket buffers and the Mac side are outside this process; `SecretValue` uses `secrecy`.
 
 ## Protocol v1 (server to Mac receiver, fixed by the lead)

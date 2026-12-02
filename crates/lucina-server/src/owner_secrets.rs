@@ -39,7 +39,7 @@ use base64::Engine as _;
 use lucina_secrets::SecretValue;
 use lucina_store::timeline::{Meta, NewItem, TimelineStore};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroize;
 
 use crate::api::ApiError;
@@ -184,6 +184,32 @@ fn wipe(v: &mut Value) {
     }
 }
 
+/// The broker's reply line (up to and with its `\n`, at most `max` bytes), read from the socket straight into one
+/// buffer of `max` bytes that is wiped on drop: no reader's internal buffer and no regrow of the vector leaves an
+/// unwiped copy of a value behind.
+async fn read_reply_line(
+    rd: &mut (impl tokio::io::AsyncRead + Unpin),
+    max: usize,
+) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(max));
+    while buf.len() < max {
+        let from = buf.len();
+        // Never past `max`: the spare capacity is there, so `read_buf` does not grow the vector.
+        let n = (&mut *rd)
+            .take((max - from) as u64)
+            .read_buf(&mut *buf)
+            .await?;
+        if n == 0 {
+            break;
+        }
+        if let Some(i) = buf[from..].iter().position(|b| *b == b'\n') {
+            buf.truncate(from + i + 1);
+            break;
+        }
+    }
+    Ok(buf)
+}
+
 /// One request to the broker; `Err((code, message))` for its refusals.
 pub(crate) async fn broker_call(
     socket: &std::path::Path,
@@ -196,7 +222,7 @@ pub(crate) async fn broker_call(
                 format!("connect: {}", e.kind()),
             )
         })?;
-        let (rd, mut wr) = stream.into_split();
+        let (mut rd, mut wr) = stream.into_split();
         let mut line = serde_json::to_vec(&req).unwrap_or_default();
         line.push(b'\n');
         let w = wr.write_all(&line).await;
@@ -208,10 +234,7 @@ pub(crate) async fn broker_call(
             )
         })?;
         let _ = wr.flush().await;
-        let mut buf = Vec::new();
-        BufReader::new(rd)
-            .take(MAX_LINE)
-            .read_until(b'\n', &mut buf)
+        let buf = read_reply_line(&mut rd, MAX_LINE as usize)
             .await
             .map_err(|e| {
                 (
@@ -220,7 +243,7 @@ pub(crate) async fn broker_call(
                 )
             })?;
         let parsed: Result<Value, _> = serde_json::from_slice(&buf);
-        buf.zeroize();
+        drop(buf);
         let mut v: Value = parsed.map_err(|_| {
             (
                 "broker_unavailable".to_owned(),
@@ -1909,5 +1932,42 @@ mod tests {
             assert!(lucina_secrets::redact::detect(t).is_empty(), "{t}");
             assert_eq!(lucina_secrets::redactor().redact(t).as_ref(), t, "{t}");
         }
+    }
+}
+
+#[cfg(test)]
+mod reply_line_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn the_broker_reply_line_is_read_whole_into_one_wiped_buffer() {
+        let (mut tx, mut rx) = tokio::io::duplex(8);
+        let writer = tokio::spawn(async move {
+            for part in [&b"{\"ok\":tr"[..], b"ue}\n", b"after the line"] {
+                // The reader stops at the newline and goes away: the last write may fail.
+                let _ = tx.write_all(part).await;
+            }
+        });
+        let line: zeroize::Zeroizing<Vec<u8>> = read_reply_line(&mut rx, 64).await.unwrap();
+        assert_eq!(&line[..], b"{\"ok\":true}\n");
+        assert!(line.capacity() >= 64, "one allocation of the largest size");
+        drop(rx);
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reply_over_the_limit_stops_at_the_limit_without_a_newline() {
+        let (mut tx, mut rx) = tokio::io::duplex(1024);
+        tx.write_all(&[b'x'; 100]).await.unwrap();
+        drop(tx);
+        let line = read_reply_line(&mut rx, 16).await.unwrap();
+        assert_eq!(line.len(), 16);
+        assert!(!line.contains(&b'\n'));
+        // And an early close gives what was there.
+        let (mut tx, mut rx) = tokio::io::duplex(64);
+        tx.write_all(b"abc").await.unwrap();
+        drop(tx);
+        assert_eq!(&read_reply_line(&mut rx, 16).await.unwrap()[..], b"abc");
     }
 }
