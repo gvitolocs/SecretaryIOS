@@ -1,0 +1,67 @@
+# The nightly learner (LA-C085, docs/design/agent-lessons.md): every night it reads how Lucina
+# Agents was used and writes a report and, for a finding that crossed a stated threshold, a
+# proposal package. It reports and proposes only — it changes no rule, no gate, no config and no
+# line of code, and it applies nothing it proposed.
+#
+# THIS FILE IS NOT INSTALLED. As of 2026-12-01 nothing of the nightly is deployed: no copy to
+# ~/.local/bin, no `systemctl --user daemon-reload`, no enable, no start. It is carried here so the
+# owner can read the sandbox before anything runs in it. When he decides to install it, the shape is
+# the repo's usual one for a user unit (deploy/lucina-memo/lucina-memo-backup.service for the
+# oneshot-and-notify pattern, deploy/surya/vault/20-sandbox.conf for the read-only-world pattern):
+#
+#   cp tools/agent-lessons/target/release/agent-lessons ~/.local/bin/
+#   cp deploy/lucina-agent-lessons.{service,timer} ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now lucina-agent-lessons.timer
+#
+# and add it to ~/.config/pokoin/expected-active.txt so the watchdog counts it.
+[Unit]
+Description=Lucina Agents nightly lessons: read the run records, write a report and proposals
+# It reads the agentd run store, so it is worth asking for after the daemon that writes it. Not
+# Requires=: the nightly must run on a host where lucina-agentd is down — a night with no records is
+# a report that says so, which is the whole point of it.
+After=lucina-agentd.service
+# A night that could not write its report, or that raised something, is worth one line to the owner.
+# Note the exit code: 1 means proposals were raised and is not a failure to notify about — see
+# SuccessExitStatus below.
+OnFailure=pokoin-notify@%n.service
+
+[Service]
+Type=oneshot
+# The binary's own defaults name the three directories it works with — /home/nez/scratch/offload/lane
+# for the lane runs, /home/nez/.local/share/lucina-agentd for the agentd state, and
+# /home/nez/scratch/agent-lessons for its output; --out is spelled out anyway because ReadWritePaths
+# below has to agree with it, and a default that moved would otherwise turn a working unit into one
+# that cannot write. The other two are left to the defaults so a relocated store is a thing the
+# nightly reports about rather than one this file has to be edited for.
+ExecStart=%h/.local/bin/agent-lessons --out %h/scratch/agent-lessons
+# Exit 1 says "proposals were raised" and exit 0 "nothing crossed a line"; both are a good run. Only
+# 2 — bad arguments, or an --out it cannot write — is a unit that failed.
+SuccessExitStatus=0 1
+# It is a reader of a few hundred kilobytes of JSON, once a night: last in every queue it joins.
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=10
+# Where a nightly would be allowed to grow (a year of reports), a cap keeps it small and makes the
+# host say so rather than feel it.
+MemoryMax=256M
+TasksMax=16
+TimeoutStartSec=10min
+# The promise of the tool, said in the unit as well: it may read the world and write in one
+# directory. ProtectSystem=strict keeps /usr, /etc and the rest read-only; ProtectHome=read-only
+# covers the owner's own files, which include the records it reads; ReadWritePaths re-opens exactly
+# the output root and nothing else. So a build of the tool that tried to write anywhere else would
+# get EROFS, not a silent success.
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/scratch/agent-lessons
+# No network, no new privileges. PrivateTmp is deliberately not set: the tool writes nothing outside
+# --out, and a private /tmp would only make a bug of that rule harder to see afterwards.
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# Its own output and the records it reads are the only thing that should carry the owner's umask
+# decision; 0077 keeps a report off other readers of a shared host.
+UMask=0077
