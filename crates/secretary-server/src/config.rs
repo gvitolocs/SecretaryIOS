@@ -21,6 +21,7 @@
 //! | `SECRETARY_TRANSCRIPTION_MODEL` | `gemini-3.5-transcribe` | the transcription model (`gemini-…`) |
 //! | `SECRETARY_TRANSCRIPTION_URL` | `https://generativelanguage.googleapis.com` | transcription API origin (tests point it at a mock) |
 //! | `SECRETARY_CATALOG_DIR` | `/var/lib/secretary/catalog` | `catalog.{it,en,da}.json` for `GET /v1/shopping/catalog` |
+//! | `SECRETARY_DELIVER_ASSERTION_KEY_FILE` | `/var/lib/secretary/deliver-assertion.key` | the Ed25519 key (0600, owned by the service user) that signs delivery assertions for `POST /v1/secrets/deliver`; make it with `secretary-server deliver-key init <path>`; without it the route answers 503 |
 //! | `SECRETARY_DEVICE_EVENTS_PER_MINUTE` | `120` | `POST /v1/device/events` requests per device per minute |
 //! | `SECRETARY_OWNER_AUTH_PER_MINUTE` | `600` | `GET /v1/auth/owner` (Caddy forward_auth for the owner-only plugins) per device per minute, its own bucket |
 //! | `SECRETARY_MEDIA_AUTH_PER_MINUTE` | `6000` | `GET /v1/auth/media` (Caddy forward_auth for `/v1/media`, once per thumbnail) per device per minute, its own bucket |
@@ -63,6 +64,7 @@ pub const DEFAULT_LUCINA_URL: &str = "http://127.0.0.1:18788";
 pub const DEFAULT_DATA_DIR: &str = "/var/lib/secretary";
 pub const DEFAULT_PRIVATE_ASSETS_DIR: &str = "/var/lib/secretary/private-assets";
 pub const DEFAULT_CATALOG_DIR: &str = "/var/lib/secretary/catalog";
+pub const DEFAULT_DELIVER_KEY_FILE: &str = "/var/lib/secretary/deliver-assertion.key";
 pub const DEFAULT_PUBLIC_URL: &str = "https://getsecretary.tech";
 pub const BODY_LIMIT: usize = 256 * 1024;
 
@@ -112,6 +114,8 @@ pub struct Config {
     pub private_assets_dir: PathBuf,
     /// Holds `catalog.{lang}.json` (shopping catalog).
     pub catalog_dir: PathBuf,
+    /// The Ed25519 key that signs delivery assertions (`SECRETARY_DELIVER_ASSERTION_KEY_FILE`).
+    pub deliver_key_file: PathBuf,
     pub tts_url: String,
     /// Local speech-to-text for `POST /v1/voice` (`None` = Gemini only).
     pub voice_stt_url: Option<String>,
@@ -190,6 +194,7 @@ impl Config {
             service_token: None,
             private_assets_dir: PathBuf::from(DEFAULT_PRIVATE_ASSETS_DIR),
             catalog_dir: PathBuf::from(DEFAULT_CATALOG_DIR),
+            deliver_key_file: PathBuf::from(DEFAULT_DELIVER_KEY_FILE),
             tts_url: crate::tts::DEFAULT_URL.into(),
             voice_stt_url: Some(crate::voice::DEFAULT_STT_URL.into()),
             voice_share_url: Some(crate::voice_note::DEFAULT_SHARE_URL.into()),
@@ -248,6 +253,9 @@ impl Config {
         }
         if let Some(d) = get("SECRETARY_PRIVATE_ASSETS_DIR") {
             cfg.private_assets_dir = PathBuf::from(d);
+        }
+        if let Some(f) = get("SECRETARY_DELIVER_ASSERTION_KEY_FILE") {
+            cfg.deliver_key_file = PathBuf::from(f);
         }
         if let Some(d) = get("SECRETARY_CATALOG_DIR") {
             cfg.catalog_dir = PathBuf::from(d);

@@ -5991,6 +5991,7 @@ dependencies = [
  "ink-obsidian",
  "ink-sync",
  "lucina-agentd",
+ "lucina-assertion",
  "lucina-vocab",
  "mime",
  "p256",

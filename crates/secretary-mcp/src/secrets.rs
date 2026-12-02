@@ -207,6 +207,9 @@ impl Tools<'_> {
     /// token or grant id.
     fn secrets_headers(&self) -> reqwest::header::HeaderMap {
         let mut h = crate::computer::caller_headers(&self.caller.name);
+        if let Ok(v) = HeaderValue::from_str(&self.caller.scopes.to_string()) {
+            h.insert("x-secretary-caller-scopes", v);
+        }
         if let Ok(v) = HeaderValue::from_str(&self.caller.id) {
             h.insert("x-secretary-caller-id", v);
         }

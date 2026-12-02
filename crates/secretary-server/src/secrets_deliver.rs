@@ -13,10 +13,14 @@
 //! through a whitelist of fields (`status`, `secret_name`, `target`, `target_label`, `target_kind`,
 //! `reason`, `card_id`, `verified`), so a stray `value` never reaches the client.
 
+use std::path::Path;
+
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use lucina_assertion::ring::signature::{Ed25519KeyPair, KeyPair};
+use lucina_assertion::Assertion;
 use secretary_core::Call;
 use serde_json::{json, Map, Value};
 
@@ -26,6 +30,7 @@ use crate::AppState;
 type ApiResult = Result<(StatusCode, Json<Value>), ApiError>;
 
 const ID_HEADER: &str = "x-secretary-caller-id";
+const SCOPES_HEADER: &str = "x-secretary-caller-scopes";
 const VALUE_HINT: &str = "pass the secret's name, never its value";
 
 fn bad(msg: impl Into<String>) -> ApiError {
@@ -82,10 +87,21 @@ fn field<'a>(
 }
 
 /// The body for Lucina: the known fields, checked, plus the caller from the session.
+#[cfg(test)]
 pub(crate) fn deliver_body(
     body: &Value,
     caller_name: &str,
     caller_id: &str,
+) -> Result<Value, ApiError> {
+    deliver_body_for(body, caller_name, caller_id, true)
+}
+
+/// [`deliver_body`] with the capabilities the session really holds.
+pub(crate) fn deliver_body_for(
+    body: &Value,
+    caller_name: &str,
+    caller_id: &str,
+    secrets: bool,
 ) -> Result<Value, ApiError> {
     let m = body
         .as_object()
@@ -124,11 +140,171 @@ pub(crate) fn deliver_body(
         }
         out["path"] = json!(p);
     }
-    out["caller"] =
-        json!({"kind": "mcp", "name": caller_name, "id": caller_id, "capabilities": ["secrets"]});
+    out["caller"] = json!({"kind": "mcp", "name": caller_name, "id": caller_id, "capabilities": capabilities(secrets)});
     Ok(out)
 }
 
+fn capabilities(secrets: bool) -> Vec<&'static str> {
+    if secrets {
+        vec!["secrets"]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Does the authenticated MCP session hold the `secrets` scope? The MCP names its session's scopes in
+/// `X-Secretary-Caller-Scopes`; without the header the answer is no.
+pub(crate) fn has_secrets(headers: &HeaderMap) -> bool {
+    headers
+        .get(SCOPES_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.split(',').any(|p| p.trim() == "secrets"))
+}
+
+/// Why the signing key cannot be used. Never holds key bytes.
+#[derive(Debug)]
+pub enum KeyError {
+    Missing,
+    NotOurs(&'static str),
+    Unreadable,
+    Malformed,
+}
+
+impl std::fmt::Display for KeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => f.write_str("the key file does not exist"),
+            Self::NotOurs(why) => write!(f, "the key file is not safe to use: {why}"),
+            Self::Unreadable => f.write_str("the key file cannot be read"),
+            Self::Malformed => {
+                f.write_str("the key file is not an Ed25519 key (PKCS#8 or a 32-byte seed)")
+            }
+        }
+    }
+}
+
+impl std::error::Error for KeyError {}
+
+/// The uid this process runs as.
+fn own_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+/// The signing key: a regular file (not a link), no group or other access, owned by the user the
+/// service runs as, holding a PKCS#8 Ed25519 key or a 32-byte seed. Read on every use, never kept.
+pub fn load_signing_key(path: &Path) -> Result<Ed25519KeyPair, KeyError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            KeyError::Missing
+        } else {
+            KeyError::Unreadable
+        }
+    })?;
+    if !meta.is_file() {
+        return Err(KeyError::NotOurs("not a regular file"));
+    }
+    if meta.permissions().mode() & 0o177 != 0 {
+        return Err(KeyError::NotOurs("it must be mode 0600"));
+    }
+    if own_uid() != Some(meta.uid()) {
+        return Err(KeyError::NotOurs("it is not owned by the service user"));
+    }
+    let bytes = zeroing(std::fs::read(path).map_err(|_| KeyError::Unreadable)?);
+    let pair = if bytes.0.len() == 32 {
+        Ed25519KeyPair::from_seed_unchecked(&bytes.0)
+    } else {
+        Ed25519KeyPair::from_pkcs8_maybe_unchecked(&bytes.0)
+    };
+    pair.map_err(|_| KeyError::Malformed)
+}
+
+/// Key bytes wiped when dropped.
+struct Wiped(Vec<u8>);
+
+fn zeroing(v: Vec<u8>) -> Wiped {
+    Wiped(v)
+}
+
+impl Drop for Wiped {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
+/// `secretary-server deliver-key init <path>`: a new key (32-byte seed, mode 0600, never overwrites).
+/// Returns the base64 PUBLIC key for lucina-rs's `[mcp] assertion_public_key`.
+pub fn init_key(path: &Path) -> std::io::Result<String> {
+    use base64::Engine;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let result = (|| {
+        let pair = Ed25519KeyPair::from_seed_unchecked(&seed)
+            .map_err(|_| std::io::Error::other("could not make the key"))?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(&seed)?;
+        f.sync_all()?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(pair.public_key().as_ref()))
+    })();
+    seed.fill(0);
+    result
+}
+
+fn opt(body: &Value, k: &str) -> Option<String> {
+    body[k].as_str().map(str::to_owned)
+}
+
+/// The assertion for exactly this forwarded body, for this authenticated session.
+pub(crate) fn sign_assertion(
+    key: &Ed25519KeyPair,
+    forwarded: &Value,
+    caller_name: &str,
+    caller_id: &str,
+    secrets: bool,
+    now: i64,
+) -> Value {
+    let mut nonce = [0u8; 16];
+    // The OS RNG failing is not survivable for a nonce: a fixed nonce would be refused as a replay.
+    getrandom::fill(&mut nonce).expect("OS random source");
+    Assertion {
+        caller_name: caller_name.to_owned(),
+        caller_id: caller_id.to_owned(),
+        capabilities: capabilities(secrets)
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        name: opt(forwarded, "name").unwrap_or_default(),
+        target: opt(forwarded, "target").unwrap_or_default(),
+        project: opt(forwarded, "project"),
+        environment: opt(forwarded, "environment"),
+        path: opt(forwarded, "path"),
+        nonce: nonce.iter().map(|b| format!("{b:02x}")).collect(),
+        iat: now,
+        exp: now + lucina_assertion::MAX_LIFETIME_SECS,
+    }
+    .sign(key)
+}
+
+fn not_set_up() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "secrets_not_set_up",
+        "secret delivery is not set up",
+    )
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
 const REPLY_FIELDS: [&str; 8] = [
     "status",
     "secret_name",
@@ -171,7 +347,13 @@ async fn deliver(
     JsonBody(body): JsonBody<Value>,
 ) -> ApiResult {
     let (name, id) = require_mcp(&headers)?;
-    let body = deliver_body(&body, &name, &id)?;
+    let secrets = has_secrets(&headers);
+    let mut body = deliver_body_for(&body, &name, &id, secrets)?;
+    let key = load_signing_key(&st.deliver_key_file).map_err(|e| {
+        tracing::warn!(target: "secretary_server::audit", event = "secret_deliver_not_set_up", reason = %e);
+        not_set_up()
+    })?;
+    body["assertion"] = sign_assertion(&key, &body, &name, &id, secrets, unix_now());
     let call = Call::secrets_deliver(body)?.with_caller(&format!("mcp:{name}"));
     let (status, data) = st.lucina()?.call_with_status::<Value>(&call).await?;
     tracing::info!(target: "secretary_server::audit", event = "secret_deliver", caller = %name, status);
@@ -298,13 +480,25 @@ mod tests {
     fn the_key_file_must_be_0600_a_seed_or_pkcs8_and_ours() {
         let d = tempfile::tempdir().unwrap();
         let seed = [9u8; 32];
-        let want: [u8; 32] = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap().public_key().as_ref().try_into().unwrap();
+        let want: [u8; 32] = Ed25519KeyPair::from_seed_unchecked(&seed)
+            .unwrap()
+            .public_key()
+            .as_ref()
+            .try_into()
+            .unwrap();
         let ok = write_key(d.path(), "seed", &seed, 0o600);
         let k = load_signing_key(&ok).unwrap();
         assert_eq!(k.public_key().as_ref(), want);
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&lucina_assertion::ring::rand::SystemRandom::new()).unwrap();
+        let pkcs8 =
+            Ed25519KeyPair::generate_pkcs8(&lucina_assertion::ring::rand::SystemRandom::new())
+                .unwrap();
         assert!(load_signing_key(&write_key(d.path(), "p8", pkcs8.as_ref(), 0o600)).is_ok());
-        for (name, bytes, mode) in [("loose", &seed[..], 0o644), ("group", &seed[..], 0o640), ("short", &seed[..31], 0o600), ("empty", &[][..], 0o600)] {
+        for (name, bytes, mode) in [
+            ("loose", &seed[..], 0o644),
+            ("group", &seed[..], 0o640),
+            ("short", &seed[..31], 0o600),
+            ("empty", &[][..], 0o600),
+        ] {
             let p = write_key(d.path(), name, bytes, mode);
             assert!(load_signing_key(&p).is_err(), "{name}");
         }
@@ -321,9 +515,15 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("k.key");
         let public = init_key(&p).unwrap();
-        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let k = load_signing_key(&p).unwrap();
-        assert_eq!(public, base64::engine::general_purpose::STANDARD.encode(k.public_key().as_ref()));
+        assert_eq!(
+            public,
+            base64::engine::general_purpose::STANDARD.encode(k.public_key().as_ref())
+        );
         let before = std::fs::read(&p).unwrap();
         assert!(init_key(&p).is_err());
         assert_eq!(std::fs::read(&p).unwrap(), before);
@@ -334,11 +534,20 @@ mod tests {
     fn capabilities_follow_the_session_scopes() {
         let mut h = headers(Some("mcp:grok-bot"), Some("tok_1"));
         assert!(!has_secrets(&h));
-        h.insert("x-secretary-caller-scopes", HeaderValue::from_static("read,chat,write"));
+        h.insert(
+            "x-secretary-caller-scopes",
+            HeaderValue::from_static("read,chat,write"),
+        );
         assert!(!has_secrets(&h));
-        h.insert("x-secretary-caller-scopes", HeaderValue::from_static("read,secrets"));
+        h.insert(
+            "x-secretary-caller-scopes",
+            HeaderValue::from_static("read,secrets"),
+        );
         assert!(has_secrets(&h));
-        h.insert("x-secretary-caller-scopes", HeaderValue::from_static("read,secretsx"));
+        h.insert(
+            "x-secretary-caller-scopes",
+            HeaderValue::from_static("read,secretsx"),
+        );
         assert!(!has_secrets(&h));
     }
 
@@ -351,10 +560,16 @@ mod tests {
             let body = deliver_body_for(&raw, "grok-bot", "tok_1", secrets).unwrap();
             let signed = sign_assertion(&key, &body, "grok-bot", "tok_1", secrets, 1_800_000_000);
             let a = lucina_assertion::verify(&public, &signed, 1_800_000_010).unwrap();
-            assert_eq!((a.caller_name.as_str(), a.caller_id.as_str()), ("grok-bot", "tok_1"));
+            assert_eq!(
+                (a.caller_name.as_str(), a.caller_id.as_str()),
+                ("grok-bot", "tok_1")
+            );
             assert_eq!(a.capabilities, caps);
             assert_eq!((a.name.as_str(), a.target.as_str()), ("K", "t1"));
-            assert_eq!((a.project, a.environment.as_deref(), a.path), (None, Some("prod"), None));
+            assert_eq!(
+                (a.project, a.environment.as_deref(), a.path),
+                (None, Some("prod"), None)
+            );
             assert_eq!((a.iat, a.exp), (1_800_000_000, 1_800_000_120));
             assert_eq!(body["caller"]["capabilities"], json!(caps));
         }
@@ -372,14 +587,32 @@ mod tests {
         use clap::Parser;
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("k.key");
-        let cli = crate::cli::Cli::try_parse_from(["secretary-server", "deliver-key", "init", p.to_str().unwrap()]).unwrap();
-        let Some(crate::cli::Command::DeliverKey { action }) = cli.command else { panic!("not parsed") };
+        let cli = crate::cli::Cli::try_parse_from([
+            "secretary-server",
+            "deliver-key",
+            "init",
+            p.to_str().unwrap(),
+        ])
+        .unwrap();
+        let Some(crate::cli::Command::DeliverKey { action }) = cli.command else {
+            panic!("not parsed")
+        };
         let mut out = Vec::new();
         crate::cli::run_deliver_key(action, &mut out).unwrap();
         let printed = String::from_utf8(out).unwrap();
         let k = load_signing_key(&p).unwrap();
         use base64::Engine;
-        assert_eq!(printed, format!("{}\n", base64::engine::general_purpose::STANDARD.encode(k.public_key().as_ref())));
-        assert!(crate::cli::run_deliver_key(crate::cli::DeliverKeyAction::Init { path: p }, &mut Vec::new()).is_err());
+        assert_eq!(
+            printed,
+            format!(
+                "{}\n",
+                base64::engine::general_purpose::STANDARD.encode(k.public_key().as_ref())
+            )
+        );
+        assert!(crate::cli::run_deliver_key(
+            crate::cli::DeliverKeyAction::Init { path: p },
+            &mut Vec::new()
+        )
+        .is_err());
     }
 }

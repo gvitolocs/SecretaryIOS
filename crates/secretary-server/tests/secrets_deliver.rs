@@ -65,6 +65,14 @@ async fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config::new(lucina_url, Some("lucina-secret".into()));
     cfg.data_dir = dir.path().join("state");
+    // SDV-02: the delivery assertion needs the signing key.
+    cfg.deliver_key_file = dir.path().join("deliver-assertion.key");
+    std::fs::write(&cfg.deliver_key_file, [7u8; 32]).unwrap();
+    std::fs::set_permissions(
+        &cfg.deliver_key_file,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
     let (_, token) = DeviceStore::new(&cfg.data_dir)
         .issue("Secretary MCP")
         .unwrap();
@@ -102,6 +110,7 @@ async fn the_caller_is_the_session_and_the_reply_has_no_value() {
         .bearer_auth(&r.token)
         .header("x-secretary-caller", "mcp:grok-bot")
         .header("x-secretary-caller-id", "tok_77")
+        .header("x-secretary-caller-scopes", "read,secrets")
         .send()
         .await
         .unwrap();
@@ -115,7 +124,12 @@ async fn the_caller_is_the_session_and_the_reply_has_no_value() {
     let seen = r.mock.seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     assert_eq!(
-        seen[0].1,
+        {
+            let mut b = seen[0].1.clone();
+            assert!(b["assertion"].is_object(), "signed: {b}");
+            b.as_object_mut().unwrap().remove("assertion");
+            b
+        },
         json!({"name": "K", "target": "t1",
             "caller": {"kind": "mcp", "name": "grok-bot", "id": "tok_77", "capabilities": ["secrets"]}})
     );

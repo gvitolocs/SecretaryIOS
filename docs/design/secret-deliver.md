@@ -188,9 +188,22 @@ MCP client ──tool call──▶ secretary-mcp ──▶ secretary-server (p1
   session: `X-Secretary-Caller: mcp:<name>` and `X-Secretary-Caller-Id: <token or grant id>`. Without
   those headers (an app, a bare device token) the routes answer 403.
 - The body secretary-server sends to lucina-rs is built, not copied:
-  `{name, target, project?, environment?, path?, caller: {kind: "mcp", name, id, capabilities: ["secrets"]}}`.
+  `{name, target, project?, environment?, path?, caller: {kind: "mcp", name, id, capabilities}, assertion}`.
   `caller` comes from the authenticated session only; a `caller` (or `value`, or any other field) in
   the client's arguments is dropped, in secretary-mcp and again in secretary-server.
+- Signing (SDV-02): lucina-rs gives the no-card path only to a request with a valid delivery assertion
+  (`crates/lucina-assertion`), so secretary-server signs one for every forwarded deliver and sends it in
+  the body as `assertion`. It is built from the authenticated session and the body as forwarded:
+  caller name and id from the headers above, `capabilities: ["secrets"]` only if the session holds the
+  scope (secretary-mcp names the session's scopes in `X-Secretary-Caller-Scopes`; absent means none, and
+  nothing in the client's arguments can change it), the same name/target/project/environment/path, a fresh
+  random nonce, `iat` now, `exp` iat+120. `caller.capabilities` in the body says the same.
+- The signing key is its own Ed25519 key, never the owner-grant key: a PKCS#8 file or a 32-byte seed at
+  `SECRETARY_DELIVER_ASSERTION_KEY_FILE` (default `/var/lib/secretary/deliver-assertion.key`), a regular file,
+  mode 0600, owned by the service user. Otherwise (or if it is missing) the route answers 503 "secret
+  delivery is not set up" and forwards nothing. Setup, once, on p1 as the service user:
+  `secretary-server deliver-key init /var/lib/secretary/deliver-assertion.key` (refuses to overwrite) prints
+  only the base64 PUBLIC key; put it in lucina-rs's `[mcp] assertion_public_key`.
 - lucina-rs's reply is passed through a field whitelist:
   `{status: "done"|"refused"|"pending_card", secret_name, target, reason?, card_id?, verified?}`, plus
   optional `target_label` and `target_kind` (see below). Anything else, a `value` included, is dropped.

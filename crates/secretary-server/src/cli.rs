@@ -53,6 +53,11 @@ pub enum Command {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
+    /// The key that signs delivery assertions for `POST /v1/secrets/deliver`.
+    DeliverKey {
+        #[command(subcommand)]
+        action: DeliverKeyAction,
+    },
     /// Notes in $SECRETARY_DATA_DIR/notes (import seed files, list).
     Notes {
         /// Overrides SECRETARY_DATA_DIR.
@@ -257,6 +262,25 @@ pub enum ServiceTokenAction {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum DeliverKeyAction {
+    /// Make the key file (mode 0600, never overwritten) and print only the base64 PUBLIC key,
+    /// for lucina-rs's `[mcp] assertion_public_key`.
+    Init { path: PathBuf },
+}
+
+/// Run a `deliver-key` action, writing the public key to `out`.
+pub fn run_deliver_key(action: DeliverKeyAction, out: &mut dyn Write) -> anyhow::Result<()> {
+    match action {
+        DeliverKeyAction::Init { path } => {
+            let public = crate::secrets_deliver::init_key(&path)
+                .map_err(|e| anyhow::anyhow!("{}: {}", path.display(), e))?;
+            writeln!(out, "{public}")?;
+            Ok(())
+        }
+    }
+}
+
 /// Run a `service-token` action, writing human output to `out`.
 pub fn run_service_token(action: ServiceTokenAction, out: &mut dyn Write) -> anyhow::Result<()> {
     match action {
@@ -388,6 +412,7 @@ pub fn main_with(cli: Cli) -> anyhow::Result<()> {
         Command::Notes { data_dir, action } => {
             run_notes(data_dir, action, &mut std::io::stdout().lock())
         }
+        Command::DeliverKey { action } => run_deliver_key(action, &mut std::io::stdout().lock()),
         Command::SecretGrantKey { data_dir: d } => {
             let key = crate::owner_secrets::GrantSigner::new(&data_dir(d)).public_key()?;
             writeln!(std::io::stdout().lock(), "{key}")?;

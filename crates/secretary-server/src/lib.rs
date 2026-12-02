@@ -176,6 +176,7 @@ pub struct Inner {
     /// The 3D model gallery (models/ in the data dir).
     pub models: Arc<models::ModelStore>,
     pub catalog_dir: PathBuf,
+    pub deliver_key_file: PathBuf,
     /// Client-side Google Maps keys (`GET /v1/grocery/deals/map`).
     pub maps: config::MapsKeys,
     pub tts: tts::Tts,
@@ -271,6 +272,7 @@ impl AppState {
             library: library::store(&cfg.data_dir),
             models: models::store(&cfg.data_dir),
             catalog_dir: cfg.catalog_dir.clone(),
+            deliver_key_file: cfg.deliver_key_file.clone(),
             maps: cfg.maps.clone(),
             tts: tts::Tts::new(&cfg.tts_url, cfg.tts_voices.clone(), cfg.tts_timeout)?,
             voice: voice::Voice::new(cfg.voice_stt_url.clone(), cfg.voice_share_url.clone())?,

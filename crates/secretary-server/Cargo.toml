@@ -23,6 +23,7 @@ secretary-body = { path = "../secretary-body" }
 secretary-calendar = { path = "../secretary-calendar" }
 secretary-tasks = { path = "../secretary-tasks" }
 ring = "0.17"
+lucina-assertion = { path = "../lucina-assertion" }
 chrono-tz = { workspace = true }
 axum = { version = "0.8", features = ["ws"] }
 hyper = "1"

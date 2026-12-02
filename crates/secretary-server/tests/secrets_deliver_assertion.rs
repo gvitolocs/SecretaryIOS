@@ -51,14 +51,27 @@ async fn rig(key: Option<(&[u8], u32)>) -> Rig {
     cfg.deliver_key_file = dir.path().join("deliver-assertion.key");
     if let Some((bytes, mode)) = key {
         std::fs::write(&cfg.deliver_key_file, bytes).unwrap();
-        std::fs::set_permissions(&cfg.deliver_key_file, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::set_permissions(&cfg.deliver_key_file, std::fs::Permissions::from_mode(mode))
+            .unwrap();
     }
-    let (_, token) = DeviceStore::new(&cfg.data_dir).issue("Secretary MCP").unwrap();
+    let (_, token) = DeviceStore::new(&cfg.data_dir)
+        .issue("Secretary MCP")
+        .unwrap();
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
     let state = AppState::new(&cfg).unwrap();
-    tokio::spawn(async move { serve_on(l, app(state), std::future::pending()).await.unwrap() });
-    Rig { mock, base, token, http: reqwest::Client::new(), dir }
+    tokio::spawn(async move {
+        serve_on(l, app(state), std::future::pending())
+            .await
+            .unwrap()
+    });
+    Rig {
+        mock,
+        base,
+        token,
+        http: reqwest::Client::new(),
+        dir,
+    }
 }
 
 impl Rig {
@@ -78,11 +91,19 @@ impl Rig {
 }
 
 fn public() -> [u8; 32] {
-    Ed25519KeyPair::from_seed_unchecked(&SEED).unwrap().public_key().as_ref().try_into().unwrap()
+    Ed25519KeyPair::from_seed_unchecked(&SEED)
+        .unwrap()
+        .public_key()
+        .as_ref()
+        .try_into()
+        .unwrap()
 }
 
 fn now() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
 }
 
 #[tokio::test]
@@ -91,14 +112,25 @@ async fn the_assertion_verifies_and_equals_what_is_forwarded() {
     let args = json!({"name": "K", "target": "t1", "project": "p", "environment": "prod", "path": "/vpn",
         "caller": {"kind": "app", "capabilities": ["secrets"]}, "assertion": {"forged": true}});
     // The session holds `secrets`, so the capability is signed; the args cannot add or remove it.
-    assert_eq!(r.deliver(args.clone(), Some("read,secrets")).await.status(), 200);
+    assert_eq!(
+        r.deliver(args.clone(), Some("read,secrets")).await.status(),
+        200
+    );
     // The session does not: capabilities [], whatever the body says.
-    assert_eq!(r.deliver(args, Some("read,chat,write,computer")).await.status(), 200);
+    assert_eq!(
+        r.deliver(args, Some("read,chat,write,computer"))
+            .await
+            .status(),
+        200
+    );
     let seen = r.mock.seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
     for (body, caps) in seen.iter().zip([vec!["secrets"], vec![]]) {
         let a = lucina_assertion::verify(&public(), &body["assertion"], now()).unwrap();
-        assert_eq!((a.caller_name.as_str(), a.caller_id.as_str()), ("grok-bot", "tok_77"));
+        assert_eq!(
+            (a.caller_name.as_str(), a.caller_id.as_str()),
+            ("grok-bot", "tok_77")
+        );
         assert_eq!(a.capabilities, caps);
         assert_eq!(a.name, body["name"].as_str().unwrap());
         assert_eq!(a.target, body["target"].as_str().unwrap());
@@ -114,9 +146,16 @@ async fn the_assertion_verifies_and_equals_what_is_forwarded() {
 
 #[tokio::test]
 async fn no_usable_key_means_503_and_nothing_is_forwarded() {
-    for key in [None, Some((&SEED[..], 0o644)), Some((&SEED[..], 0o640)), Some((&SEED[..16], 0o600))] {
+    for key in [
+        None,
+        Some((&SEED[..], 0o644)),
+        Some((&SEED[..], 0o640)),
+        Some((&SEED[..16], 0o600)),
+    ] {
         let r = rig(key).await;
-        let resp = r.deliver(json!({"name": "K", "target": "t1"}), Some("secrets")).await;
+        let resp = r
+            .deliver(json!({"name": "K", "target": "t1"}), Some("secrets"))
+            .await;
         assert_eq!(resp.status(), 503);
         let text = resp.text().await.unwrap();
         assert!(text.contains("secret delivery is not set up"), "{text}");
@@ -147,12 +186,21 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
 #[tokio::test]
 async fn the_key_never_appears_in_a_reply_or_a_log_line() {
     let sink = Sink::default();
-    let sub = tracing_subscriber::fmt().with_max_level(tracing::Level::TRACE).with_ansi(false).with_writer(sink.clone()).finish();
+    let sub = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(sink.clone())
+        .finish();
     let _g = tracing::subscriber::set_default(sub);
     let mut all = String::new();
-    for (key, scopes) in [(Some((&SEED[..], 0o600)), "secrets"), (Some((&SEED[..], 0o644)), "secrets")] {
+    for (key, scopes) in [
+        (Some((&SEED[..], 0o600)), "secrets"),
+        (Some((&SEED[..], 0o644)), "secrets"),
+    ] {
         let r = rig(key).await;
-        let resp = r.deliver(json!({"name": "K", "target": "t1"}), Some(scopes)).await;
+        let resp = r
+            .deliver(json!({"name": "K", "target": "t1"}), Some(scopes))
+            .await;
         all += &resp.text().await.unwrap();
         let _ = r.dir.path();
     }
