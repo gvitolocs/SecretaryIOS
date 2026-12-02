@@ -48,7 +48,14 @@ const SUMMARY: &str = "the nightly learner of Lucina Agents: it reads how the ag
 report of the numbers, and a proposal for each crossed threshold. It reports and proposes only:
 it changes no rule, no gate, no config and no line of code, and it applies nothing.
 It reads metadata only: never a message, a prompt, a transcript or a diff.
-It writes only under --out.";
+It writes only under --out.
+
+What it reads, and where it writes, unless the flags say otherwise:
+  --lane-dir   the lane run directories, each with a status.json  (/home/nez/scratch/offload/lane)
+  --state-dir  agentd's state: work/jobs.json and ids/ids.jsonl  (/home/nez/.local/share/lucina-agentd)
+  --out        the report and the proposals  (/home/nez/scratch/agent-lessons)
+  --date       the day to report for, else the newest timestamp in the records
+  --window-days  how many days back to look, 1..=365  (14)";
 
 const DEFAULT_LANE_DIR: &str = "/home/nez/scratch/offload/lane";
 const DEFAULT_STATE_DIR: &str = "/home/nez/.local/share/lucina-agentd";
@@ -164,9 +171,12 @@ fn run(args: &Args) -> Result<Done, String> {
 
     let mut names = Vec::new();
     for p in &raised {
-        let dir = format!("proposals/{}", p.slug);
+        let dir = format!("proposals/{}", output::slug(&p.slug));
         out.write(&format!("{dir}/proposal.md"), &report::proposal_md(p, &m))?;
-        out.write(&format!("{dir}/evidence/metrics.csv"), &report::evidence_csv(p, &m))?;
+        out.write(
+            &format!("{dir}/evidence/metrics.csv"),
+            &report::evidence_csv(p, &m),
+        )?;
         out.write(&format!("{dir}/check.md"), &report::check_md(p, &m))?;
         names.push(dir);
     }
@@ -222,7 +232,10 @@ fn main() -> ExitCode {
                 if done.stale.is_empty() {
                     String::new()
                 } else {
-                    format!(", {} proposal directories left from an earlier night", done.stale.len())
+                    format!(
+                        ", {} proposal directories left from an earlier night",
+                        done.stale.len()
+                    )
                 }
             );
             if done.proposals.is_empty() {

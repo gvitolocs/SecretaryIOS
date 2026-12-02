@@ -6,8 +6,8 @@
 //! consequence on a corpus whose input tree is read-only: the run succeeds and nothing but `--out`
 //! is different afterwards.
 //!
-//! Directory names of proposals come out of run records (a lane name, a lead code), so they are
-//! slugified by [`slug`] and cannot carry a separator at all.
+//! Proposal directory names are written by this crate, never taken from a record, and each one still
+//! passes through [`slug`], so no name can carry a separator even if a rule is later reworded.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,8 +31,12 @@ impl Out {
 
     /// Make sure the root exists. Creating it is the only thing done outside a write.
     pub fn prepare(&self) -> Result<(), String> {
-        fs::create_dir_all(&self.root)
-            .map_err(|e| format!("cannot create the output directory {}: {e}", self.root.display()))
+        fs::create_dir_all(self.root()).map_err(|e| {
+            format!(
+                "cannot write the output directory {}: {e}",
+                self.root().display()
+            )
+        })
     }
 
     /// The path a relative name would land on, and `None` when it would not land under the root.
@@ -45,6 +49,7 @@ impl Out {
             let ok = !part.is_empty()
                 && part != "."
                 && part != ".."
+                && !part.contains('\\')
                 && !part.chars().any(|c| (c as u32) < 0x20 || c == '/');
             if !ok {
                 return None;
@@ -114,7 +119,10 @@ mod tests {
     /// A scratch directory under the system temp dir, unique to this test.
     fn scratch(tag: &str) -> PathBuf {
         let n = N.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("agent-lessons-out-{tag}-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "agent-lessons-out-{tag}-{}-{n}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("the scratch directory is created");
         dir
@@ -125,9 +133,14 @@ mod tests {
         let root = scratch("write");
         let out = Out::new(&root);
         out.prepare().expect("the root is created");
-        out.write("report-2026-12-01.md", "# nightly\n").expect("writes");
-        out.write("proposals/la-x/proposal.md", "text").expect("nested writes");
-        assert_eq!(fs::read_to_string(root.join("report-2026-12-01.md")).expect("there"), "# nightly\n");
+        out.write("report-2026-12-01.md", "# nightly\n")
+            .expect("writes");
+        out.write("proposals/la-x/proposal.md", "text")
+            .expect("nested writes");
+        assert_eq!(
+            fs::read_to_string(root.join("report-2026-12-01.md")).expect("there"),
+            "# nightly\n"
+        );
         assert!(root.join("proposals/la-x/proposal.md").is_file());
         fs::remove_dir_all(&root).ok();
     }
@@ -178,10 +191,18 @@ mod tests {
         out.prepare().expect("root");
         out.write("proposals/zebra/proposal.md", "z").expect("z");
         out.write("proposals/alpha/proposal.md", "a").expect("a");
-        out.write("proposals/notes.md", "not a directory").expect("n");
-        assert_eq!(out.dirs("proposals"), vec!["alpha".to_string(), "zebra".to_string()]);
+        out.write("proposals/notes.md", "not a directory")
+            .expect("n");
+        assert_eq!(
+            out.dirs("proposals"),
+            vec!["alpha".to_string(), "zebra".to_string()]
+        );
         assert_eq!(out.dirs("nowhere"), Vec::<String>::new());
-        assert_eq!(out.dirs(".."), Vec::<String>::new(), "a listing never leaves the root");
+        assert_eq!(
+            out.dirs(".."),
+            Vec::<String>::new(),
+            "a listing never leaves the root"
+        );
         fs::remove_dir_all(&root).ok();
     }
 

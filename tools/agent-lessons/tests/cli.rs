@@ -38,7 +38,11 @@ fn a_bad_argument_is_refused_with_the_usage_line() {
         full.extend(args.iter().copied());
         let run = bare(&full);
         assert_eq!(run.code, 2, "{args:?} was not refused: {}", run.stdout);
-        assert!(has(&run.stderr, "usage:"), "{args:?} gave no usage: {}", run.stderr);
+        assert!(
+            has(&run.stderr, "usage:"),
+            "{args:?} gave no usage: {}",
+            run.stderr
+        );
     }
 }
 
@@ -59,7 +63,10 @@ fn both_flag_shapes_work() {
     ]);
     assert_eq!(b.code, 1, "stderr: {}", b.stderr);
     assert!(
-        has(&read(&w.out.join(format!("report-{DATE}.md"))), "2026-11-25"),
+        has(
+            &read(&w.out.join(format!("report-{DATE}.md"))),
+            "2026-11-25"
+        ),
         "the = form did not take the window"
     );
 }
@@ -79,7 +86,10 @@ fn an_out_dir_that_does_not_exist_is_made_and_nothing_outside_it_touched() {
         DATE,
     ]);
     assert_eq!(run.code, 1, "stderr: {}", run.stderr);
-    assert!(deep.join(format!("report-{DATE}.md")).is_file(), "no report under a fresh --out");
+    assert!(
+        deep.join(format!("report-{DATE}.md")).is_file(),
+        "no report under a fresh --out"
+    );
 }
 
 #[test]
@@ -87,8 +97,11 @@ fn an_out_dir_that_cannot_be_written_is_said_so_in_words() {
     let w = world("corpus");
     let blocked = w.root.join("locked");
     std::fs::create_dir_all(&blocked).unwrap();
-    std::fs::set_permissions(&blocked, std::os::unix::fs::PermissionsExt::from_mode(0o500))
-        .unwrap();
+    std::fs::set_permissions(
+        &blocked,
+        std::os::unix::fs::PermissionsExt::from_mode(0o500),
+    )
+    .unwrap();
     let run = bare(&[
         "--lane-dir",
         w.lane.to_str().unwrap(),
@@ -99,14 +112,21 @@ fn an_out_dir_that_cannot_be_written_is_said_so_in_words() {
         "--date",
         DATE,
     ]);
-    std::fs::set_permissions(&blocked, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(
+        &blocked,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
     assert_eq!(run.code, 2, "an unwritable --out was not reported as one");
     assert!(
         has(&run.stderr, "cannot write"),
         "it said something else: {:?}",
         run.stderr
     );
-    assert!(!has(&run.stdout, "# Lucina"), "it wrote a report to stdout instead");
+    assert!(
+        !has(&run.stdout, "# Lucina"),
+        "it wrote a report to stdout instead"
+    );
 }
 
 #[test]
@@ -116,16 +136,25 @@ fn the_date_decides_which_night_a_run_belongs_to() {
     let run = nightly(&w, &["--date", "2026-11-01"]);
     assert_eq!(run.code, 0, "stderr: {}", run.stderr);
     let text = read(&w.out.join("report-2026-11-01.md"));
-    assert!(has(&text, "0 runs in the window"), "an old night has runs in it?");
+    assert!(
+        has(&text, "0 runs in the window"),
+        "an old night has runs in it?"
+    );
     assert!(has(&text, "2026-10-19"), "the window line is wrong");
 }
 
 #[test]
 fn it_needs_no_arguments_to_tell_you_what_it_would_read() {
     let run = bare(&["--help"]);
-    assert!(has(&run.stdout, "/home/nez/scratch/offload/lane"), "no default lane dir");
+    assert!(
+        has(&run.stdout, "/home/nez/scratch/offload/lane"),
+        "no default lane dir"
+    );
     assert!(has(&run.stdout, "lucina-agentd"), "no default state dir");
-    assert!(has(&run.stdout, "/home/nez/scratch/agent-lessons"), "no default out dir");
+    assert!(
+        has(&run.stdout, "/home/nez/scratch/agent-lessons"),
+        "no default out dir"
+    );
 }
 
 #[test]

@@ -86,9 +86,21 @@ const BAN: &[(&str, &[&str], &str)] = &[
     ("std::fs::remove", &[], "deleting anything"),
     ("rename(", &[], "moving a file"),
     ("set_permissions", &[], "changing a file's modes"),
-    ("std::fs::read", &["input.rs", "output.rs"], "reading a file"),
-    ("read_dir", &["input.rs", "output.rs"], "listing a directory"),
-    ("read_to_string", &["input.rs", "output.rs"], "reading a file"),
+    (
+        "std::fs::read",
+        &["input.rs", "output.rs"],
+        "reading a file",
+    ),
+    (
+        "read_dir",
+        &["input.rs", "output.rs"],
+        "listing a directory",
+    ),
+    (
+        "read_to_string",
+        &["input.rs", "output.rs"],
+        "reading a file",
+    ),
     ("File::open", &["input.rs", "output.rs"], "opening a file"),
     ("std::io::stdin", &[], "reading a pipe"),
     ("std::io::stdout", &["main.rs"], "writing the terminal"),
@@ -118,7 +130,10 @@ fn no_module_uses_a_call_the_nightly_is_forbidden() {
 fn main_writes_nothing_and_reads_nothing_itself() {
     // Only the two funnels touch the disk: `input` for the records, `output` for what is written.
     let code = shorn(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"));
-    assert!(!has(&code, "std::fs::"), "main.rs touches the filesystem directly");
+    assert!(
+        !has(&code, "std::fs::"),
+        "main.rs touches the filesystem directly"
+    );
     assert!(!has(&code, "File::"), "main.rs opens a file itself");
 }
 
@@ -133,7 +148,10 @@ fn the_reader_names_only_keys_that_hold_metadata() {
     let rest = &code[start..];
     let end = rest.find("];").expect("the READ list is unterminated");
     let list = &rest[..end];
-    assert!(list.len() > 200, "the READ list is too short to be the allowlist: {list}");
+    assert!(
+        list.len() > 200,
+        "the READ list is too short to be the allowlist: {list}"
+    );
     for forbidden in [
         "note",
         "result_excerpt",
@@ -170,7 +188,10 @@ fn the_reader_names_only_keys_that_hold_metadata() {
             let Some((_, key)) = entry.split_once(':') else {
                 continue;
             };
-            for token in key.split(|c| ".[] ()".contains(c)).filter(|t| !t.is_empty()) {
+            for token in key
+                .split(|c| ".[] ()".contains(c))
+                .filter(|t| !t.is_empty())
+            {
                 assert!(
                     token != forbidden,
                     "the READ list reads {forbidden:?} ({entry}): a field holding what a run said"

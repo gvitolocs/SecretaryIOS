@@ -54,7 +54,11 @@ fn the_out_directory_is_never_written_into_the_report() {
         ]);
         assert_eq!(run.code, 1, "stderr: {}", run.stderr);
     }
-    assert_eq!(contents(&a), contents(&b), "the output depends on where it was written");
+    assert_eq!(
+        contents(&a),
+        contents(&b),
+        "the output depends on where it was written"
+    );
     assert!(
         !has(&read(&a.join(format!("report-{DATE}.md"))), "out-a"),
         "the report names its own out directory"
@@ -88,7 +92,11 @@ fn the_environment_changes_nothing_about_the_night() {
         let out = cmd.output().expect("run");
         assert_eq!(out.status.code(), Some(1), "{key} changed the exit code");
     }
-    assert_eq!(plain, contents(&w.out), "an environment value reached the output");
+    assert_eq!(
+        plain,
+        contents(&w.out),
+        "an environment value reached the output"
+    );
 }
 
 #[test]
@@ -118,6 +126,10 @@ fn a_run_without_a_date_still_picks_the_same_one_as_a_run_with_it() {
     );
     let text = report(&w);
     nightly(&w, &["--date", DATE]);
-    assert_eq!(inferred, contents(&w.out), "passing --date changed what the night said");
+    assert_eq!(
+        inferred,
+        contents(&w.out),
+        "passing --date changed what the night said"
+    );
     assert!(has(&text, DATE));
 }

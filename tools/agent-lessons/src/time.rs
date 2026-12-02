@@ -28,7 +28,11 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 /// The inverse of [`days_from_civil`]: the civil date `z` days after 1970-01-01.
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let shifted = z + 719_468;
-    let era_base = if shifted >= 0 { shifted } else { shifted - 146_096 };
+    let era_base = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    };
     let era = era_base / 146_097;
     let doe = shifted - era * 146_097; // [0, 146096]
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
@@ -81,15 +85,15 @@ pub fn parse_utc(text: &str) -> Option<Secs> {
         return None;
     }
     let hh = digits(time, 0, 2)?;
-    if &time[1..2] != ":" {
+    if &time[2..3] != ":" {
         return None;
     }
-    let mm = digits(time, 2, 2)?;
-    if &time[3..4] != ":" {
+    let mm = digits(time, 3, 2)?;
+    if &time[5..6] != ":" {
         return None;
     }
-    let ss = digits(time, 4, 2)?;
-    let mut at = 6;
+    let ss = digits(time, 6, 2)?;
+    let mut at = 8;
     if time.get(at..at + 1) == Some(".") {
         let mut n = 1;
         while time
@@ -108,9 +112,7 @@ pub fn parse_utc(text: &str) -> Option<Secs> {
     let offset = match time.get(at..) {
         Some("Z") | Some("z") => 0,
         Some(rest) => {
-            let Some(sign) = rest.as_bytes().first().copied() else {
-                return None;
-            };
+            let sign = rest.as_bytes().first().copied()?;
             let sign = match sign {
                 b'+' => 1,
                 b'-' => -1,
@@ -126,14 +128,17 @@ pub fn parse_utc(text: &str) -> Option<Secs> {
             if !tail.is_empty() && !tail.starts_with(':') {
                 return None;
             }
-            -sign * (oh * SECS_PER_HOUR + om * SECS_PER_MIN)
+            sign * (oh * SECS_PER_HOUR + om * SECS_PER_MIN)
         }
         None => return None,
     };
     if m > 12 || d < 1 || d > days_in_month(y, m) || hh > 23 || mm > 59 || ss > 60 {
         return None;
     }
-    Some(days_from_civil(y, m, d) * SECS_PER_DAY + hh * SECS_PER_HOUR + mm * SECS_PER_MIN + ss - offset)
+    Some(
+        days_from_civil(y, m, d) * SECS_PER_DAY + hh * SECS_PER_HOUR + mm * SECS_PER_MIN + ss
+            - offset,
+    )
 }
 
 /// `YYYY-MM-DD` as a real calendar date: the month and the day have to exist.
@@ -206,10 +211,10 @@ mod tests {
     fn known_timestamps_land_on_known_seconds() {
         assert_eq!(parse_utc("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_utc("2000-02-29T12:00:00Z"), Some(951_825_600));
-        assert_eq!(parse_utc("2026-12-01T00:00:00Z"), Some(1_764_547_200));
+        assert_eq!(parse_utc("2026-12-01T00:00:00Z"), Some(1_796_083_200));
         assert_eq!(
             parse_utc("2026-12-01T03:10:00Z"),
-            Some(1_764_547_200 + 3 * SECS_PER_HOUR + 10 * SECS_PER_MIN)
+            Some(1_796_083_200 + 3 * SECS_PER_HOUR + 10 * SECS_PER_MIN)
         );
         // A day, an hour and a minute the same in +01:00 as in Zulu.
         assert_eq!(
@@ -225,13 +230,16 @@ mod tests {
             parse_utc("2026-12-01t03:10:00.250z"),
             parse_utc("2026-12-01T03:10:00Z")
         );
-        assert_eq!(parse_utc("2026-12-01"), Some(1_764_547_200));
-        assert_eq!(parse_utc(" 2026-12-01T03:10:00Z "), Some(1_764_547_200 + 11_400));
+        assert_eq!(parse_utc("2026-12-01"), Some(1_796_083_200));
+        assert_eq!(
+            parse_utc(" 2026-12-01T03:10:00Z "),
+            Some(1_796_083_200 + 11_400)
+        );
         // A leap day that is not one, in a year that is not a leap year.
         assert_eq!(parse_utc("2025-02-29T00:00:00Z"), None);
         assert!(parse_utc("2024-02-29T00:00:00Z").is_some());
         // A time before noon UTC is still the same day.
-        assert_eq!(day_of(1_764_547_200 - 1), "2026-11-30");
+        assert_eq!(day_of(1_796_083_200 - 1), "2026-11-30");
     }
 
     #[test]
@@ -275,7 +283,7 @@ mod tests {
         assert_eq!(day_of(0), "1970-01-01");
         assert_eq!(day_of(-1), "1969-12-31");
         assert_eq!(stamp(0), "1970-01-01 00:00 UTC");
-        assert_eq!(stamp(1_764_547_200 + 11_400), "2026-12-01 03:10 UTC");
+        assert_eq!(stamp(1_796_083_200 + 11_400), "2026-12-01 03:10 UTC");
         // 2000 and 2100 are not the same about a leap year, and the round trip says so.
         let new_millennium = parse_utc("2000-03-01T00:00:00Z").expect("reads");
         assert_eq!(day_of(new_millennium), "2000-03-01");
@@ -300,7 +308,7 @@ mod tests {
         assert_eq!(span(2_760), "46m");
         assert_eq!(span(3_600), "1h 00m");
         assert_eq!(span(8_280), "2h 18m");
-        assert_eq!(span(288_000), "3d 04h");
+        assert_eq!(span(288_000), "3d 08h");
         assert_eq!(span(-8_280), "-2h 18m");
     }
 

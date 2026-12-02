@@ -138,8 +138,7 @@ fn exec(cmd: &mut Command) -> Run {
 }
 
 pub fn read(path: &Path) -> String {
-    fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+    fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
 }
 
 pub fn report(w: &World) -> String {
@@ -261,16 +260,17 @@ pub fn line<'a>(report: &'a str, code: &str) -> &'a str {
             return l.trim_end();
         }
     }
-    panic!(
-        "the report has no {code} line; it reads:\n{report}"
-    );
+    panic!("the report has no {code} line; it reads:\n{report}");
 }
 
 /// True when a metric line says all of these.
 pub fn line_says(report: &str, code: &str, needles: &[&str]) {
     let l = line(report, code);
     for n in needles {
-        assert!(l.contains(n), "{code} line says {l:?}, not what was asked: {n:?}");
+        assert!(
+            l.contains(n),
+            "{code} line says {l:?}, not what was asked: {n:?}"
+        );
     }
 }
 
@@ -358,8 +358,8 @@ pub const VERIFY_TIMEOUTS: &str = "1";
 
 /// M11, M12.
 pub const SETTLE_MEASURED: &str = "5";
-pub const SETTLE_MEDIAN: &str = "2d 20h";
-pub const SETTLE_MAX: &str = "3d 07h";
+pub const SETTLE_MEDIAN: &str = "2d 19h";
+pub const SETTLE_MAX: &str = "3d 03h";
 pub const DURATION_MEASURED: &str = "15";
 pub const DURATION_MEDIAN: &str = "4h 00m";
 pub const DURATION_MAX: &str = "14h 00m";
@@ -367,18 +367,21 @@ pub const DURATION_MAX: &str = "14h 00m";
 /// M15: no live record carries a guideline version.
 pub const GUIDELINE_OF: (&str, &str) = ("0", "17");
 
-/// Which thresholds fired, which did not, and the packages that came of it.
+/// Which thresholds fired, which did not, and the packages that came of it. Each fired threshold
+/// writes its own directory; the two quiet ones are the retry rate (29%, limit 40%) and the answer
+/// lag (median 2d 19h, limit 3d).
 pub const FIRED: &[&str] = &[
     "T1", "T2", "T4", "T5", "T7", "T8", "T9", "T10", "T11", "T12",
 ];
 pub const QUIET: &[&str] = &["T3", "T6"];
 pub const PROPOSAL_SLUGS: &[&str] = &[
-    "an-answer-takes-days",
-    "lanes-need-too-many-attempts",
+    "a-lane-ran-out-of-quota",
     "nobody-answers-the-runs-that-say-done",
     "numbers-the-records-do-not-hold",
+    "quota-stops-runs-before-they-finish",
     "records-cannot-be-read",
     "runs-come-back-empty",
+    "runs-end-with-a-dirty-workspace",
     "the-diff-gate-refuses-repeatedly",
     "the-guideline-version-is-not-recorded",
     "verify-fails-on-a-fifth-of-the-runs",

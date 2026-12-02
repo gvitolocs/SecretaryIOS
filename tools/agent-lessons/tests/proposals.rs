@@ -7,7 +7,7 @@ use support::*;
 
 fn raised() -> (World, String) {
     let w = world("corpus");
-    let run = nightly(&w, &["--date", DATE]);
+    let _run = nightly(&w, &["--date", DATE]);
     let text = report(&w);
     (w, text)
 }
@@ -37,7 +37,10 @@ fn every_fired_threshold_has_its_line_and_a_package() {
     }
     for code in QUIET {
         let l = line(&r, code);
-        assert!(!has(l, "FIRED"), "{code} was quiet and the report says otherwise: {l}");
+        assert!(
+            !has(l, "FIRED"),
+            "{code} was quiet and the report says otherwise: {l}"
+        );
         assert!(has(l, "quiet"), "{code} is not marked quiet: {l}");
     }
     let got = proposals(&w);
@@ -119,7 +122,7 @@ fn a_proposal_is_text_and_never_a_change() {
             assert!(!has(&f, ".patch"), "{slug} wrote a patch file");
         }
         assert!(
-            !has(&slug, "patch"),
+            !has(slug, "patch"),
             "a proposal slug cannot be about applying anything: {slug}"
         );
     }
@@ -135,7 +138,12 @@ fn a_proposal_is_text_and_never_a_change() {
 fn evidence_is_metric_rows_and_never_a_sentence_from_a_run() {
     let (w, _) = raised();
     for slug in PROPOSAL_SLUGS {
-        let text = read(&w.out.join("proposals").join(slug).join("evidence/metrics.csv"));
+        let text = read(
+            &w.out
+                .join("proposals")
+                .join(slug)
+                .join("evidence/metrics.csv"),
+        );
         assert!(
             text.starts_with("metric,"),
             "{slug}/evidence/metrics.csv does not start with a metric header:\n{text}"
@@ -151,7 +159,10 @@ fn evidence_is_metric_rows_and_never_a_sentence_from_a_run() {
                 "{slug} put a run's own words into its evidence"
             );
         }
-        assert!(text.lines().count() >= 2, "{slug} raised a proposal with no evidence");
+        assert!(
+            text.lines().count() >= 2,
+            "{slug} raised a proposal with no evidence"
+        );
     }
 }
 
@@ -160,7 +171,10 @@ fn a_check_file_tells_the_owner_how_to_see_it_worked() {
     let (w, _) = raised();
     for slug in PROPOSAL_SLUGS {
         let text = read(&w.out.join("proposals").join(slug).join("check.md"));
-        assert!(has(&text, "agent-lessons"), "{slug}/check.md does not say what to re-run");
+        assert!(
+            has(&text, "agent-lessons"),
+            "{slug}/check.md does not say what to re-run"
+        );
         assert!(
             has(&text, "not") && (has(&text, "apply") || has(&text, "changed")),
             "{slug}/check.md never says what must not happen: {text}"
@@ -170,9 +184,12 @@ fn a_check_file_tells_the_owner_how_to_see_it_worked() {
 
 #[test]
 fn the_report_lists_what_it_raised() {
-    let (w, r) = raised();
+    let (_w, r) = raised();
     for slug in PROPOSAL_SLUGS {
-        assert!(has(&r, slug), "the report does not list the proposal {slug}");
+        assert!(
+            has(&r, slug),
+            "the report does not list the proposal {slug}"
+        );
     }
     assert!(has(&r, "stale"), "the report never mentions stale packages");
 }
@@ -188,7 +205,10 @@ fn a_corpus_too_small_to_say_anything_raises_nothing() {
         proposals(&v)
     );
     let text = read(&v.out.join(format!("report-{DATE}.md")));
-    assert!(has(&text, "nothing crossed"), "the report hides that it raised nothing");
+    assert!(
+        has(&text, "nothing crossed"),
+        "the report hides that it raised nothing"
+    );
 }
 
 #[test]
@@ -204,11 +224,21 @@ fn an_empty_input_still_writes_a_report() {
         "--date",
         DATE,
     ]);
-    assert_eq!(run.code, 0, "an empty corpus must not be an error: {}", run.stderr);
+    assert_eq!(
+        run.code, 0,
+        "an empty corpus must not be an error: {}",
+        run.stderr
+    );
     let text = read(&v.out.join(format!("report-{DATE}.md")));
-    assert!(has(&text, "no data"), "the report invents numbers for an empty corpus");
+    assert!(
+        has(&text, "no data"),
+        "the report invents numbers for an empty corpus"
+    );
     assert!(has(&text, "0 runs in the window"));
-    assert!(proposals(&v).is_empty(), "an empty corpus raised a proposal");
+    assert!(
+        proposals(&v).is_empty(),
+        "an empty corpus raised a proposal"
+    );
 }
 
 #[test]

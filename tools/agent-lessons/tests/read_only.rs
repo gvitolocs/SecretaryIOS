@@ -22,10 +22,13 @@ fn forbidden_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
+/// One read-only part of a world: its root and what it held before the night ran.
+type Snapshot = (std::path::PathBuf, Vec<(String, u64, String)>);
+
 #[test]
 fn nothing_outside_the_out_directory_changes() {
     let w = world("corpus");
-    let before: Vec<(std::path::PathBuf, Vec<(String, u64, String)>)> = w
+    let before: Vec<Snapshot> = w
         .read_only_parts()
         .iter()
         .map(|p| (p.clone(), manifest(p)))
@@ -37,7 +40,10 @@ fn nothing_outside_the_out_directory_changes() {
 
     let run = nightly(&w, &["--date", DATE]);
     assert_eq!(run.code, 1, "stderr: {}", run.stderr);
-    assert!(!list(&w.out).is_empty(), "the nightly wrote no output at all");
+    assert!(
+        !list(&w.out).is_empty(),
+        "the nightly wrote no output at all"
+    );
 
     for ((root, m), paths_root) in before.iter().zip(paths_before.iter()) {
         assert_eq!(
@@ -48,7 +54,12 @@ fn nothing_outside_the_out_directory_changes() {
             manifest(root),
             m
         );
-        assert_eq!(&paths(root), paths_root, "a path appeared or vanished under {}", root.display());
+        assert_eq!(
+            &paths(root),
+            paths_root,
+            "a path appeared or vanished under {}",
+            root.display()
+        );
     }
 }
 
@@ -63,8 +74,16 @@ fn the_repository_of_the_owner_is_untouched_and_still_there() {
     );
     let run = nightly(&w, &["--date", DATE]);
     assert_eq!(run.code, 1, "stderr: {}", run.stderr);
-    assert_eq!(contents(&w.repo), before, "the nightly changed the owner's files");
-    assert_eq!(list(&w.repo), names, "the nightly added to or removed from a checkout");
+    assert_eq!(
+        contents(&w.repo),
+        before,
+        "the nightly changed the owner's files"
+    );
+    assert_eq!(
+        list(&w.repo),
+        names,
+        "the nightly added to or removed from a checkout"
+    );
 }
 
 #[test]
@@ -118,7 +137,9 @@ fn a_report_needs_nothing_but_the_three_record_files() {
         .chain(forbidden_files(&w.state))
         .collect();
     assert!(
-        sealed.iter().any(|p| p.to_string_lossy().ends_with("spec.md")),
+        sealed
+            .iter()
+            .any(|p| p.to_string_lossy().ends_with("spec.md")),
         "the corpus lost the spec.md it is meant to protect"
     );
     for p in &sealed {
@@ -139,8 +160,7 @@ fn a_report_needs_nothing_but_the_three_record_files() {
         let _ = fs::set_permissions(p, PermissionsExt::from_mode(0o644));
     }
     assert_eq!(
-        again.code,
-        run.code,
+        again.code, run.code,
         "a run's own files became unreadable and the night changed its mind: {}",
         again.stderr
     );
@@ -155,10 +175,21 @@ fn a_report_needs_nothing_but_the_three_record_files() {
 fn it_does_not_need_a_readable_lane_root_to_say_so() {
     // A run directory that cannot be opened at all is a record it could not read, not a crash.
     let w = world("corpus");
-    fs::set_permissions(w.lane.join("la-r100-alpha"), PermissionsExt::from_mode(0o000)).unwrap();
+    fs::set_permissions(
+        w.lane.join("la-r100-alpha"),
+        PermissionsExt::from_mode(0o000),
+    )
+    .unwrap();
     let run = nightly(&w, &["--date", DATE]);
-    let _ = fs::set_permissions(w.lane.join("la-r100-alpha"), PermissionsExt::from_mode(0o755));
-    assert_eq!(run.code, 1, "an unreadable run dir must not be fatal: {}", run.stderr);
+    let _ = fs::set_permissions(
+        w.lane.join("la-r100-alpha"),
+        PermissionsExt::from_mode(0o755),
+    );
+    assert_eq!(
+        run.code, 1,
+        "an unreadable run dir must not be fatal: {}",
+        run.stderr
+    );
     let r = report(&w);
     assert!(
         has(&r, "la-r100-alpha"),

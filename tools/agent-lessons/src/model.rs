@@ -137,17 +137,6 @@ impl Run {
     }
 }
 
-/// One row of the id store, with the text of the ledger left out of it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct IdEvent {
-    pub id: String,
-    pub kind: String,
-    pub state: String,
-    pub utc: Option<Secs>,
-    /// `daemon`, `lead`, `import` — who wrote the row.
-    pub declared_by: Option<String>,
-}
-
 /// Everything the id store says about one id.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Ledger {
@@ -188,6 +177,16 @@ pub struct Metrics {
     pub jobs_read: usize,
     pub id_rows_read: usize,
     pub id_rows_unreadable: usize,
+    pub id_rows_blank: usize,
+    pub id_rows_run: usize,
+    pub ledger_ids: usize,
+    pub annotations: usize,
+    /// Runs whose record came from one store only, and runs whose record both stores gave.
+    pub lane_only: usize,
+    pub both: usize,
+    pub agentd_only: usize,
+    /// Fields the two stores disagreed about, for one run. A number, not a judgement.
+    pub conflicts: usize,
     pub runs: usize,
     pub runs_outside_window: usize,
     pub problems: Vec<Problem>,
@@ -206,24 +205,32 @@ pub struct Metrics {
     pub single_attempt: usize,
 
     // M6 — refusals.
+    pub gate_runs: usize,
     pub refused_runs: usize,
     pub refusal_events: usize,
     pub waivers: usize,
 
     // M7 — the workspace left dirty.
     pub dirty_runs: usize,
+    pub dirty_files_total: usize,
+    pub started_dirty: usize,
 
     // M8 — the runs nobody answered.
+    pub done_total: usize,
     pub unanswered: usize,
+    pub unanswered_ids: Vec<String>,
     pub unanswered_days_max: Option<i64>,
     pub answered: usize,
 
-    // M9 — quota.
+    // M9 — quota, and the machinery that could not be reached.
     pub exhausted: usize,
     pub dirty_after_quota: usize,
+    pub quota_attempts: usize,
+    pub no_lane_left: usize,
+    pub status_error_runs: usize,
 
     // M10 — verify.
-    pub verified_runs: usize,
+    pub verify_ran: usize,
     pub verify_failed: usize,
     pub verify_timeouts: usize,
 
@@ -234,17 +241,40 @@ pub struct Metrics {
     pub duration_measured: usize,
     pub duration_median: Option<i64>,
     pub duration_max: Option<i64>,
+    /// Runs that hold no two timestamps to bound them: printed as not recorded, never guessed.
+    pub unmeasured: usize,
 
     // M13 and M14 — the same numbers per lane and per lead.
     pub per_lane: Vec<Slice>,
     pub per_lead: Vec<Slice>,
+    /// M-rows of one run each, in the order the report prints them: every run in the window.
+    pub run_rows: Vec<RunRow>,
 
+    /// The newest timestamp any record carried: where the day the report speaks for came from.
+    pub newest: Option<Secs>,
     // M15 — guideline versions.
     pub guideline_versions: Vec<(String, usize)>,
     pub guideline_known: usize,
 
     /// The M-numbers the data cannot give today. Printed as such, and one of the proposals.
     pub not_recorded: Vec<&'static str>,
+}
+
+/// One run as the report's per-run line prints it: the same fields `Run` holds, kept in the
+/// metrics because the report is built from metrics and nothing else.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RunRow {
+    pub id: String,
+    pub lead: String,
+    pub lane: String,
+    pub outcome: String,
+    pub attempts: usize,
+    pub verify_ran: bool,
+    pub verify_exit: Option<i64>,
+    pub dirty_files: usize,
+    /// `accepted`, `dismissed`, or `open` for a run nobody answered.
+    pub answer: String,
+    pub duration: Option<i64>,
 }
 
 /// The same numbers cut one way: by lane name, or by lead.
@@ -320,7 +350,10 @@ mod tests {
         for open in ["starting", "queued", "running"] {
             assert!(!run(Some(open)).terminal(), "{open} is open");
         }
-        assert!(!run(None).terminal(), "a state nobody wrote is not an ending");
+        assert!(
+            !run(None).terminal(),
+            "a state nobody wrote is not an ending"
+        );
         for closed in ["done", "verified", "verify_failed", "lost", "ended_empty"] {
             assert!(run(Some(closed)).terminal(), "{closed} is closed");
         }
@@ -335,7 +368,7 @@ mod tests {
         let mut dismissed = run(Some("done"));
         dismissed.dismissed_at = Some(1_764_500_000);
         assert!(!dismissed.unanswered(), "dismissed is an answer too");
-        let mut verified = run(Some("verified"));
+        let verified = run(Some("verified"));
         assert!(!verified.unanswered(), "a verified run needs no answer");
     }
 
@@ -347,11 +380,19 @@ mod tests {
         r.updated = Some(180);
         assert_eq!(r.duration(), Some(80));
         r.ended = Some(280);
-        assert_eq!(r.duration(), Some(180), "an ended time wins over an updated one");
+        assert_eq!(
+            r.duration(),
+            Some(180),
+            "an ended time wins over an updated one"
+        );
         r.started_at = Some(50);
         r.accepted_at = Some(650);
         assert_eq!(r.settle_lag(), Some(600));
-        assert_eq!(r.begun(), Some(50), "the ledger row is earlier than the created field");
+        assert_eq!(
+            r.begun(),
+            Some(50),
+            "the ledger row is earlier than the created field"
+        );
         assert_eq!(r.duration(), Some(230), "…and so it bounds the run");
     }
 }

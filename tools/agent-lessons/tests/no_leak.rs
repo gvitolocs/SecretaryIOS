@@ -47,10 +47,18 @@ fn evidence_rows_hold_numbers_ids_and_names_and_no_paths() {
     let w = world("corpus");
     nightly(&w, &["--date", DATE]);
     for slug in PROPOSAL_SLUGS {
-        let csv = read(&w.out.join("proposals").join(slug).join("evidence/metrics.csv"));
+        let csv = read(
+            &w.out
+                .join("proposals")
+                .join(slug)
+                .join("evidence/metrics.csv"),
+        );
         for l in csv.lines().skip(1) {
             assert!(!has(l, "/"), "{slug} put a path in an evidence row: {l}");
-            assert!(!has(l, "CANARY"), "{slug} put a sentence in an evidence row: {l}");
+            assert!(
+                !has(l, "CANARY"),
+                "{slug} put a sentence in an evidence row: {l}"
+            );
         }
     }
 }
@@ -65,7 +73,9 @@ fn the_output_never_names_the_machine_it_ran_on() {
         if f.starts_with("proposals/") {
             assert!(!has(&text, "out/"), "{f} names its own directory");
             assert!(
-                !text.lines().any(|l| l.trim_start().starts_with('/') && l.contains('/')),
+                !text
+                    .lines()
+                    .any(|l| l.trim_start().starts_with('/') && l.contains('/')),
                 "{f} holds an absolute path of its own:\n{text}"
             );
         }

@@ -119,7 +119,10 @@ impl<'a> Reader<'a> {
     }
 
     fn skip_space(&mut self) {
-        while matches!(self.peek(), Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n')) {
+        while matches!(
+            self.peek(),
+            Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n')
+        ) {
             self.pos += 1;
         }
     }
@@ -371,9 +374,10 @@ impl<'a> Reader<'a> {
         }
         match text.parse::<i64>() {
             Ok(i) => Ok(Value::Int(i)),
-            Err(_) => text.parse::<f64>().map(Value::Float).map_err(|_| {
-                self.describe("a number too large for an integer and not a float")
-            }),
+            Err(_) => text
+                .parse::<f64>()
+                .map(Value::Float)
+                .map_err(|_| self.describe("a number too large for an integer and not a float")),
         }
     }
 }
@@ -430,10 +434,11 @@ mod tests {
 
     #[test]
     fn a_nested_array_of_objects_reads() {
-        let got = v(
-            r#"{"attempts":[{"lane":"a","outcome":"ok"},{"lane":"b","outcome":"quota"}]}"#,
-        );
-        let attempts = got.get("attempts").and_then(Value::as_array).expect("attempts");
+        let got = v(r#"{"attempts":[{"lane":"a","outcome":"ok"},{"lane":"b","outcome":"quota"}]}"#);
+        let attempts = got
+            .get("attempts")
+            .and_then(Value::as_array)
+            .expect("attempts");
         assert_eq!(attempts.len(), 2);
         assert_eq!(field(&attempts[1], "outcome").as_deref(), Some("quota"));
         assert_eq!(got.get("attempts").map(Value::count), Some(2));
@@ -465,10 +470,7 @@ mod tests {
     #[test]
     fn escapes_and_utf8_survive_a_round() {
         let got = v(r#"{"s":"a\"b\\c\/d\ne\tf◀é😀"}"#);
-        assert_eq!(
-            field(&got, "s").as_deref(),
-            Some("a\"b\\c/d\ne\tf◀é😀")
-        );
+        assert_eq!(field(&got, "s").as_deref(), Some("a\"b\\c/d\ne\tf◀é😀"));
         assert_eq!(v(r#""\ud83d\ude00""#).as_str(), Some("😀"));
         assert_eq!(v(r#""\u00e9""#).as_str(), Some("é"));
     }
@@ -531,8 +533,14 @@ mod tests {
         let (rows, blank) = lines("{\"id\":\"a\"}\n\n{\"id\":\"b\"}\nnot json\n");
         assert_eq!(blank, 1);
         assert_eq!(rows.len(), 3);
-        assert_eq!(field(rows[0].as_ref().expect("row"), "id").as_deref(), Some("a"));
-        assert_eq!(field(rows[1].as_ref().expect("row"), "id").as_deref(), Some("b"));
+        assert_eq!(
+            field(rows[0].as_ref().expect("row"), "id").as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            field(rows[1].as_ref().expect("row"), "id").as_deref(),
+            Some("b")
+        );
         assert!(rows[2].is_err());
     }
 
