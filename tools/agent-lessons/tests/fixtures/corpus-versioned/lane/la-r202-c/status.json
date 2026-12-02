@@ -1,0 +1,20 @@
+{
+  "id": "la-r202-c",
+  "state": "all_exhausted",
+  "lead": "CO",
+  "run": "LA-R202",
+  "change": "LA-C082",
+  "final_lane": "deepseek-v3",
+  "model": "deepseek-v3.2",
+  "created": "2026-11-28T06:00:00Z",
+  "updated": "2026-11-28T20:00:00Z",
+  "attempts": [
+    { "lane": "deepseek-v3", "outcome": "quota", "reason": "CANARY", "duration_s": 3600 },
+    { "lane": "deepseek-v3", "outcome": "quota", "reason": "CANARY", "duration_s": 3600 },
+    { "lane": "deepseek-v3", "outcome": "unavailable", "reason": "CANARY", "duration_s": 60 }
+  ],
+  "verify": null,
+  "cooldowns": [{ "lane": "deepseek-v3", "until": "2026-11-28T22:00:00Z" }],
+  "dirty_files": [],
+  "note": "CANARY"
+}

@@ -1,0 +1,32 @@
+{
+  "id": "la-r104-eps",
+  "state": "all_exhausted",
+  "owner": "nez",
+  "lead": "LA",
+  "run": "LA-R104",
+  "change": "LA-C054",
+  "runner_lost": false,
+  "queued_at": "2026-11-28T06:00:00Z",
+  "queue_position": 1,
+  "category": "deep-lucina",
+  "final_lane": "deepseek-v3",
+  "model": null,
+  "attempts": [
+    { "lane": "qwen-3-coder", "outcome": "quota", "reason": "CANARY quota reached", "duration_s": 900, "changed_files": [] },
+    { "lane": "deepseek-v3", "outcome": "quota", "reason": "CANARY quota reached", "duration_s": 700, "changed_files": [] },
+    { "lane": "gb-4", "outcome": "unavailable", "reason": "CANARY lane down", "duration_s": 20, "changed_files": [] }
+  ],
+  "running_looks": [],
+  "verify": null,
+  "diffgate": null,
+  "dirty_files": [],
+  "dirty_check": null,
+  "cooldowns": [
+    { "lane": "qwen-3-coder", "until": "2026-11-28T22:00:00Z", "reason": "CANARY" },
+    { "lane": "deepseek-v3", "until": "manual", "reason": "CANARY" }
+  ],
+  "dir": "/home/nez/secret-offload/lane/la-r104-eps",
+  "updated": "2026-11-28T20:00:00Z",
+  "note": "CANARY every lane is out of quota",
+  "result_excerpt": null
+}

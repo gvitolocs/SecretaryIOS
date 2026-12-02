@@ -1,0 +1,32 @@
+{
+  "id": "la-r103-delta",
+  "state": "verify_failed",
+  "owner": "nez",
+  "lead": "CO",
+  "run": "LA-R103",
+  "change": "LA-C053",
+  "runner_lost": false,
+  "queued_at": "2026-11-24T09:00:00Z",
+  "queue_position": 2,
+  "category": "deep-lucina",
+  "workspace": "/home/nez/secret-worktree/la-r103",
+  "repo": "/home/nez/secret-worktree/la-r103/.git",
+  "final_lane": "qwen-3-coder",
+  "model": "qwen3-coder-480b",
+  "session_id": "CANARY",
+  "attempts": [
+    { "lane": "qwen-3-coder", "outcome": "ok", "reason": "CANARY first attempt", "duration_s": 14000, "changed_files": ["crates/lucina-server/src/chat.rs"] },
+    { "lane": "deepseek-v3", "outcome": "failed", "reason": "CANARY second attempt", "duration_s": 600, "changed_files": [] }
+  ],
+  "running_looks": [],
+  "verify": { "cmd": "CANARY", "exit_code": 1, "timed_out": false, "ran": true, "head": "ee55ff66aa11" },
+  "diffgate": { "exit_code": 0, "refused": false, "base": "8fa9f175", "report": { "ok": true, "refusals": [], "waived": [] } },
+  "dirty_files": [],
+  "dirty_check": "CANARY the git status output",
+  "cooldowns": [{ "lane": "deepseek-v3", "until": "2026-11-24T18:00:00Z", "reason": "CANARY why the lane cooled down" }],
+  "accepted": { "at": "2026-11-27T09:00:00Z", "by": "CANARY", "commit": "ff66aa11bb22", "note": "CANARY" },
+  "dir": "/home/nez/secret-offload/lane/la-r103-delta",
+  "updated": "2026-11-24T15:00:00Z",
+  "note": "CANARY the note lane wrote",
+  "result_excerpt": "CANARY the excerpt of the reply"
+}

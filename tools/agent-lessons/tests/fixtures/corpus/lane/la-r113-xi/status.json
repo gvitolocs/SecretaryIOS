@@ -1,0 +1,21 @@
+{
+  "id": "la-r113-xi",
+  "state": "reported_done",
+  "lead": "CO",
+  "run": "LA-R113",
+  "change": "LA-C063",
+  "final_lane": "qwen-3-coder",
+  "model": "qwen3-coder-480b",
+  "created": "2026-11-20T08:00:00Z",
+  "updated": "2026-11-20T12:00:00Z",
+  "attempts": [
+    { "lane": "qwen-3-coder", "outcome": "ok", "reason": "CANARY", "duration_s": 14100, "changed_files": ["crates/lucina-agents/src/sandbox.rs"] }
+  ],
+  "verify": { "exit_code": null, "timed_out": true, "ran": true, "head": null },
+  "diffgate": null,
+  "dirty_files": [],
+  "dirty_baseline": { "taken": "2026-11-20T07:55:00Z", "paths": [] },
+  "cooldowns": [],
+  "note": "CANARY",
+  "result_excerpt": "CANARY"
+}

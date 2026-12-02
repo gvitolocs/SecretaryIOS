@@ -1,0 +1,20 @@
+{
+  "id": "la-r203-d",
+  "state": "ended_empty",
+  "lead": "LA",
+  "run": "LA-R203",
+  "change": "LA-C083",
+  "final_lane": "qwen-3-coder",
+  "model": "qwen3-coder-480b",
+  "created": "2026-11-30T08:00:00Z",
+  "updated": "2026-11-30T09:30:00Z",
+  "attempts": [
+    { "lane": "qwen-3-coder", "outcome": "failed", "reason": "CANARY", "duration_s": 5400 }
+  ],
+  "verify": null,
+  "dirty_files": [],
+  "cooldowns": [],
+  "expect_files": 1,
+  "empty_retry": 1,
+  "note": "CANARY"
+}

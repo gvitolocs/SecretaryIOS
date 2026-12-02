@@ -1,0 +1,24 @@
+{
+  "id": "la-r112-nu",
+  "state": "verified",
+  "owner": "nez",
+  "lead": "LB",
+  "run": "LA-R112",
+  "change": "LA-C062",
+  "queued_at": "2026-11-22T09:00:00Z",
+  "queue_position": 3,
+  "final_lane": "gb-4",
+  "model": "gb-4",
+  "attempts": [
+    { "lane": "gb-4", "outcome": "ok", "reason": "CANARY", "duration_s": 10500, "changed_files": ["crates/secretary-gym/src/lib.rs"] }
+  ],
+  "verify": { "exit_code": 0, "timed_out": false, "ran": true, "head": "5566778899aa" },
+  "diffgate": { "exit_code": 0, "refused": false, "report": { "ok": true, "refusals": [], "waived": [] } },
+  "dirty_files": [],
+  "cooldowns": [],
+  "dismissed": { "at": "2026-11-23T09:05:00Z", "by": "CANARY who dismissed it", "note": "CANARY why" },
+  "dir": "/home/nez/secret-offload/lane/la-r112-nu",
+  "updated": "2026-11-22T12:00:00Z",
+  "note": "CANARY",
+  "result_excerpt": "CANARY"
+}

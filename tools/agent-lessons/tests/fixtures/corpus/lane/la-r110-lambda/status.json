@@ -1,0 +1,22 @@
+{
+  "id": "la-r110-lambda",
+  "state": "running",
+  "lead": "LA",
+  "run": "LA-R110",
+  "change": "LA-C060",
+  "final_lane": null,
+  "model": null,
+  "created": "2026-12-01T05:00:00Z",
+  "updated": "2026-12-01T05:20:00Z",
+  "attempts": [],
+  "current": { "lane": "qwen-3-coder", "n": 1, "writer": "CANARY", "email": "CANARY.invalid" },
+  "verify": null,
+  "diffgate": null,
+  "dirty_files": [],
+  "dirty_baseline": { "taken": "2026-12-01T04:58:00Z", "paths": [] },
+  "cooldowns": [],
+  "runner_pid": 4242,
+  "runner_cgroup": "0::/user.slice/user-1000.slice/lane-la-r110",
+  "note": null,
+  "result_excerpt": null
+}

@@ -1,0 +1,2 @@
+CANARY run.out: everything the runner printed, including the model's words.
+A tool that read this would read a transcript.

@@ -1,0 +1,49 @@
+{
+  "id": "la-r111-mu",
+  "state": "verified",
+  "lead": "LA",
+  "run": "LA-R111",
+  "change": "LA-C061",
+  "final_lane": "qwen-3-coder",
+  "model": "qwen3-coder-480b",
+  "created": "2026-11-27T07:00:00Z",
+  "updated": "2026-11-27T11:00:00Z",
+  "attempts": [
+    { "lane": "qwen-3-coder", "outcome": "ok", "reason": "CANARY", "duration_s": 14100, "changed_files": ["crates/lucina-server/src/chat.rs", "crates/lucina-tools/src/tools/juno.rs"] }
+  ],
+  "verify": { "exit_code": 0, "timed_out": false, "ran": true, "head": "445566778899" },
+  "diffgate": {
+    "exit_code": 1,
+    "refused": true,
+    "base": "8fa9f175",
+    "report": {
+      "ok": false,
+      "refusals": [
+        {
+          "file": "CANARY/src/path.rs",
+          "line": 41,
+          "rule": "no-unwrap",
+          "side": "added",
+          "snippet": "CANARY the line of code the gate refused",
+          "why": "CANARY the sentence the gate wrote"
+        },
+        {
+          "file": "CANARY/src/other.rs",
+          "line": 8,
+          "rule": "no-secret-in-log",
+          "side": "added",
+          "snippet": "CANARY another line of code",
+          "why": "CANARY another sentence"
+        }
+      ],
+      "schema": "diffgate-2",
+      "stats": { "added": 120, "files": 2, "removed": 4, "rules": { "no-unwrap": 1 } },
+      "waived": [{ "file": "CANARY/src/third.rs", "rule": "no-clone", "by": "CANARY", "why": "CANARY why it was waived" }]
+    }
+  },
+  "dirty_files": [],
+  "dirty_baseline": { "taken": "2026-11-27T06:55:00Z", "paths": [] },
+  "cooldowns": [],
+  "note": "CANARY",
+  "result_excerpt": "CANARY"
+}
