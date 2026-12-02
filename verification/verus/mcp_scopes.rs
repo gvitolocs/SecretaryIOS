@@ -289,13 +289,13 @@ pub open spec fn explicit_only(s: u8) -> bool {
 /// M6: the default grant holds no explicit-only scope.
 pub proof fn default_has_no_explicit_scope()
     ensures
-        forall|s: u8| #![trigger has(DEFAULT, s)] explicit_only(s) ==> !has(DEFAULT, s),
-        !has(DEFAULT, AGENTS),
-        !has(DEFAULT, NOTEBOOKS),
-        !has(DEFAULT, PHOTOS),
-        !has(DEFAULT, SECRETS),
+        forall|s: u8| #![trigger has(DEFAULT, s)] explicit_only(s) ==> has(DEFAULT, s) == false,
+        has(DEFAULT, AGENTS) == false,
+        has(DEFAULT, NOTEBOOKS) == false,
+        has(DEFAULT, PHOTOS) == false,
+        has(DEFAULT, SECRETS) == false,
 {
-    assert forall|s: u8| #![trigger has(DEFAULT, s)] explicit_only(s) implies !has(DEFAULT, s) by {
+    assert forall|s: u8| #![trigger has(DEFAULT, s)] explicit_only(s) implies has(DEFAULT, s) == false by {
         let d = DEFAULT;
         assert(d & s != s) by (bit_vector)
             requires
@@ -321,7 +321,7 @@ pub proof fn authorize_explicit_needs_a_request(present: bool, names: Seq<u8>, s
     default_has_no_explicit_scope();
     if !present || lenient(names) == 0 {
         assert(authorize_scopes(present, names) == DEFAULT);
-        assert(!has(DEFAULT, s));
+        assert(has(DEFAULT, s) == false);
         assert(false);
     }
     assert(authorize_scopes(present, names) == lenient(names));
@@ -375,9 +375,9 @@ pub proof fn refresh_chain_adds_no_explicit_scope(
 )
     requires
         explicit_only(s),
-        !has(grant, s),
+        has(grant, s) == false,
     ensures
-        !has(chain(grant, refreshes), s),
+        has(chain(grant, refreshes), s) == false,
 {
     refresh_chain(grant, refreshes);
     let h = chain(grant, refreshes);
@@ -397,7 +397,7 @@ pub proof fn witness_secrets_on_request() {
     assert(has(authorize_scopes(true, names), SECRETS));
     default_has_no_explicit_scope();
     assert(authorize_scopes(false, names) == DEFAULT);
-    assert(!has(authorize_scopes(false, names), SECRETS));
+    assert(has(authorize_scopes(false, names), SECRETS) == false);
 }
 
 // exec copies of the code's operations
