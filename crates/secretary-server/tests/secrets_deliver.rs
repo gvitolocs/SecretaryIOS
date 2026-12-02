@@ -49,6 +49,8 @@ struct Rig {
     mock: Arc<Mock>,
     base: String,
     token: String,
+    /// A second, valid owner device (not the pinned MCP one).
+    other_token: String,
     http: reqwest::Client,
     _dir: tempfile::TempDir,
 }
@@ -73,8 +75,13 @@ async fn rig() -> Rig {
         std::os::unix::fs::PermissionsExt::from_mode(0o600),
     )
     .unwrap();
-    let (_, token) = DeviceStore::new(&cfg.data_dir)
+    let (mcp_device, token) = DeviceStore::new(&cfg.data_dir)
         .issue("Secretary MCP")
+        .unwrap();
+    // SD-R007: only the MCP service's own device may call /v1/secrets/*.
+    cfg.mcp_device_id = Some(mcp_device.id);
+    let (_, other_token) = DeviceStore::new(&cfg.data_dir)
+        .issue("Owner phone")
         .unwrap();
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
@@ -88,6 +95,49 @@ async fn rig() -> Rig {
         mock,
         base,
         token,
+        other_token,
+        http: reqwest::Client::new(),
+        _dir: dir,
+    }
+}
+
+/// A rig built with `mcp_device_id: None` (the env var unset).
+async fn rig_unpinned() -> Rig {
+    let mock = Arc::new(Mock::default());
+    let lucina = Router::new()
+        .route("/api/secretary/secrets/deliver", post(deliver))
+        .route("/api/secretary/secrets/targets", get(targets))
+        .with_state(mock.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lucina_url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, lucina).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::new(lucina_url, Some("lucina-secret".into()));
+    cfg.data_dir = dir.path().join("state");
+    cfg.deliver_key_file = dir.path().join("deliver-assertion.key");
+    std::fs::write(&cfg.deliver_key_file, [7u8; 32]).unwrap();
+    std::fs::set_permissions(
+        &cfg.deliver_key_file,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    let (_, token) = DeviceStore::new(&cfg.data_dir)
+        .issue("Secretary MCP")
+        .unwrap();
+    cfg.mcp_device_id = None;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let state = AppState::new(&cfg).unwrap();
+    tokio::spawn(async move {
+        serve_on(l, app(state), std::future::pending())
+            .await
+            .unwrap()
+    });
+    Rig {
+        mock,
+        base,
+        token,
+        other_token: token.clone(),
         http: reqwest::Client::new(),
         _dir: dir,
     }
@@ -209,4 +259,73 @@ async fn targets_need_the_same_session_and_come_back_without_values() {
         r.mock.seen.lock().unwrap()[0].2.as_deref(),
         Some("mcp:grok-bot")
     );
+}
+
+// --- SD-R007: only the MCP service's own device may call /v1/secrets/* ------------------------------
+
+#[tokio::test]
+async fn another_device_with_the_mcp_headers_is_refused_and_reaches_nothing() {
+    let r = rig().await;
+    // A valid owner device token that is NOT the pinned MCP device, with all three
+    // caller headers and a perfectly valid body: 403, nothing forwarded.
+    let resp = r
+        .deliver(json!({"name": "K", "target": "t1"}))
+        .bearer_auth(&r.other_token)
+        .header("x-secretary-caller", "mcp:grok-bot")
+        .header("x-secretary-caller-id", "tok_77")
+        .header("x-secretary-caller-scopes", "read,secrets")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "forbidden");
+    // The fake Lucina sees no request at all (no assertion signed, nothing forwarded).
+    assert!(r.mock.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn another_device_is_refused_on_targets_too() {
+    let r = rig().await;
+    let resp = r
+        .http
+        .get(format!("{}/v1/secrets/targets", r.base))
+        .bearer_auth(&r.other_token)
+        .header("x-secretary-caller", "mcp:grok-bot")
+        .header("x-secretary-caller-id", "tok_77")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "forbidden");
+    assert!(r.mock.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn without_a_pinned_device_the_routes_answer_503_and_forward_nothing() {
+    let r = rig_unpinned().await;
+    let resp = r
+        .deliver(json!({"name": "K", "target": "t1"}))
+        .bearer_auth(&r.token)
+        .header("x-secretary-caller", "mcp:grok-bot")
+        .header("x-secretary-caller-id", "tok_77")
+        .header("x-secretary-caller-scopes", "read,secrets")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "secrets_not_set_up");
+    let s = r
+        .http
+        .get(format!("{}/v1/secrets/targets", r.base))
+        .bearer_auth(&r.token)
+        .header("x-secretary-caller", "mcp:grok-bot")
+        .header("x-secretary-caller-id", "tok_77")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s.status(), 503);
+    assert!(r.mock.seen.lock().unwrap().is_empty());
 }
