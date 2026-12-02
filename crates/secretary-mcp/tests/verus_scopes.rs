@@ -23,6 +23,8 @@ mod kernel {
     pub const COMPUTER: u8 = 8;
     pub const AGENTS: u8 = 16;
     pub const NOTEBOOKS: u8 = 32;
+    pub const PHOTOS: u8 = 64;
+    pub const SECRETS: u8 = 128;
 
     pub fn bit_exec(name: u8) -> u8 {
         if name == 1 {
@@ -37,6 +39,10 @@ mod kernel {
             AGENTS
         } else if name == 6 {
             NOTEBOOKS
+        } else if name == 7 {
+            PHOTOS
+        } else if name == 8 {
+            SECRETS
         } else {
             0
         }
@@ -51,7 +57,7 @@ mod kernel {
     }
 
     pub fn parse_list(names: &[u8]) -> Option<u8> {
-        if names.iter().any(|&n| !(1..=6).contains(&n)) {
+        if names.iter().any(|&n| !(1..=8).contains(&n)) {
             return None;
         }
         Some(parse_lenient(names))
@@ -83,6 +89,8 @@ const NAMES: &[(&str, u8)] = &[
     ("computer", 4),
     ("agents", 5),
     ("notebooks", 6),
+    ("photos", 7),
+    ("secrets", 8),
     ("admin", 0),
     ("openid", 0),
     ("offline_access", 0),
@@ -115,10 +123,11 @@ fn from_mask(m: u8) -> Scopes {
             (16, Scope::Agents),
             (32, Scope::Notebooks),
             (64, Scope::Photos),
+            (128, Scope::Secrets),
         ]
-            .into_iter()
-            .filter(|(b, _)| m & b != 0)
-            .map(|(_, s)| s),
+        .into_iter()
+        .filter(|(b, _)| m & b != 0)
+        .map(|(_, s)| s),
     )
 }
 
@@ -170,8 +179,8 @@ fn scope_parsing_agrees_with_the_kernel() {
 
 #[test]
 fn scope_algebra_agrees_with_the_kernel() {
-    for a in 0..64u8 {
-        for b in 0..64u8 {
+    for a in 0..=255u8 {
+        for b in 0..=255u8 {
             let (sa, sb) = (from_mask(a), from_mask(b));
             assert_eq!(mask(&sa.intersect(&sb)), kernel::intersect(a, b));
             assert_eq!(sa.is_subset_of(&sb), kernel::is_subset_of(a, b), "{a} {b}");
@@ -183,11 +192,23 @@ fn scope_algebra_agrees_with_the_kernel() {
                 (16, Scope::Agents),
                 (32, Scope::Notebooks),
                 (64, Scope::Photos),
+                (128, Scope::Secrets),
             ] {
                 assert_eq!(sa.contains(s), a & bit != 0);
             }
         }
     }
+}
+
+/// The kernel's DEFAULT (15) and explicit-only bits (agents, notebooks, photos, secrets: M6) are the code's.
+#[test]
+fn default_grant_and_explicit_only_agree_with_the_kernel() {
+    assert_eq!(mask(&Scopes::default_grant()), 15);
+    for s in Scope::ALL {
+        let bit = mask(&Scopes::of([s]));
+        assert_eq!(s.explicit_only(), [16, 32, 64, 128].contains(&bit), "{s}");
+    }
+    assert_eq!(mask(&Scopes::all()), 255);
 }
 
 struct Rng(u64);
