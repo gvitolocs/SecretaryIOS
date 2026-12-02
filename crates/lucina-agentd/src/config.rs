@@ -10,11 +10,20 @@ pub const DEV_ENV: &str = "LUCINA_AGENTD_DEV";
 /// The home directory a `HOME` value names: refused when it is missing, empty or relative, so
 /// nothing ever falls back to a shared directory like `/tmp` (LA-C088).
 pub fn home_from(value: Option<std::ffi::OsString>) -> Result<PathBuf, String> {
-    Ok(value.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp")))
+    match value.map(PathBuf::from) {
+        Some(p) if p.is_absolute() => Ok(p),
+        Some(p) if p.as_os_str().is_empty() => Err("HOME is empty".into()),
+        Some(p) => Err(format!("HOME is not an absolute path: {}", p.display())),
+        None => Err("HOME is not set".into()),
+    }
 }
 
+/// `$HOME`. Without one the daemon and `lagent` stop here, saying what to pass instead, rather
+/// than keep their socket and state in a directory every user can write to.
 fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"))
+    home_from(std::env::var_os("HOME")).unwrap_or_else(|e| {
+        panic!("{e}: set HOME, or pass --state-dir and --socket (or LUCINA_AGENTD_SOCKET)")
+    })
 }
 
 /// `$LUCINA_AGENTD_SOCKET`, else `$XDG_RUNTIME_DIR/lucina-agentd/agentd.sock`, else

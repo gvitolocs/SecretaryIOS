@@ -107,9 +107,16 @@ impl BridgeConfig {
         let (Some(url), Some(token)) = (text(URL_ENV), text(TOKEN_ENV)) else {
             return Err(format!("{URL_ENV} and {TOKEN_ENV} are not both set"));
         };
-        let home = text("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
-        let pubkey = text(PUBKEY_ENV).map(PathBuf::from).unwrap_or_else(|| home.join(".config/lucina-rs/approval-grant.pub"));
-        let used = text(USED_ENV).map(PathBuf::from).unwrap_or_else(|| home.join(".local/state/lucina-agentd/approvals-used.jsonl"));
+        // A default path needs a home; without one the bridge stays off, never in /tmp.
+        let home = || crate::config::home_from(text("HOME").map(Into::into)).map_err(|e| format!("{e}: the approval key and used file have no default"));
+        let pubkey = match text(PUBKEY_ENV) {
+            Some(p) => PathBuf::from(p),
+            None => home()?.join(".config/lucina-rs/approval-grant.pub"),
+        };
+        let used = match text(USED_ENV) {
+            Some(p) => PathBuf::from(p),
+            None => home()?.join(".local/state/lucina-agentd/approvals-used.jsonl"),
+        };
         PubKey::load(&pubkey).map_err(|e| format!("no pinned approval key ({e})"))?;
         Ok(Self::new(&url, &token, pubkey, used))
     }
