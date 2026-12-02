@@ -384,6 +384,9 @@ struct Exec {
     /// carries its marker ([`super::BUILD_ROOT_MARKER`]). `None` on a host without one
     /// ([`super::build_root`]), and in a test unless the test sets one.
     build_root: Option<PathBuf>,
+    /// The line a failed build-root check said (LA-R201 M1): once a step finds the root unmounted,
+    /// every later step is refused with it and the job ends with it.
+    not_mounted: Option<String>,
 }
 
 /// The unit this process runs in, when it is the runner unit of `job_id`: the last component of its
@@ -446,6 +449,7 @@ impl Exec {
             } else {
                 super::build_root()
             },
+            not_mounted: None,
             spec,
             log,
             path,
@@ -527,15 +531,31 @@ impl Exec {
         }
     }
 
-    /// Finish cleanup while the executor still holds the job's flock, regardless of outcome.
+    /// [`Exec::build_root_mounted`], asked again before every step that can use the target (LA-R201
+    /// M1: the volume can go away mid-job). Sticky: once it fails, it fails for the rest of the job.
+    fn check_build_root(&mut self) -> Result<(), String> {
+        if let Some(line) = &self.not_mounted {
+            return Err(line.clone());
+        }
+        self.build_root_mounted().inspect_err(|line| {
+            self.not_mounted = Some(line.clone());
+        })
+    }
+
+    /// Finish cleanup while the executor still holds the job's flock, regardless of outcome. A job
+    /// that found its build root unmounted, at the start or before any step, ends with that line and
+    /// sweeps nothing.
     fn job(&mut self) -> Outcome {
-        if let Err(line) = self.build_root_mounted() {
+        if let Err(line) = self.check_build_root() {
             return fail("BUILD_ROOT_NOT_MOUNTED", line);
         }
         let outcome = match self.spec.kind {
             JobKind::Merge => self.merge(),
             JobKind::Deploy => self.deploy(),
         };
+        if let Some(line) = self.not_mounted.clone() {
+            return fail("BUILD_ROOT_NOT_MOUNTED", line);
+        }
         let root = self
             .spec
             .target_root
@@ -951,6 +971,11 @@ impl Exec {
         timed_out: &str,
         slot: Option<&SlotRun>,
     ) -> Option<String> {
+        // LA-R201 M1: every step (warm-up, gate, metadata read, deploy build, install, health) can
+        // use the target, so each one asks again whether the build root is still mounted.
+        if let Err(line) = self.check_build_root() {
+            return Some(line);
+        }
         // A step with a slot says its command line when it is granted; "queued" is said once the
         // `bq run` has started (R090 F11), not before bash, the scope and bq are known to exist.
         if slot.is_none() {
@@ -2259,6 +2284,172 @@ mod tests {
         let (out, home) = merge_on_host(root.path(), false, false);
         assert_eq!(out.code, "INVALID", "{out:?}");
         assert!(!home.join("mnt").exists(), "it made the mount point");
+    }
+
+    /// LA-R201 M1: a mounted build root `<root>/mybook/cargo-target` (marker present) that a step of the
+    /// job unmounts part way (by removing the marker). Returns the build root and its marker.
+    fn mounted_build_root(root: &Path) -> (PathBuf, PathBuf) {
+        let build = root.join("mybook/cargo-target");
+        std::fs::create_dir_all(&build).unwrap();
+        let marker = build.join(crate::pipeline::BUILD_ROOT_MARKER);
+        std::fs::write(&marker, "").unwrap();
+        (build, marker)
+    }
+
+    /// A `kind` job of `spec` whose landing target lies under `build`, run whole ([`Exec::job`]),
+    /// with `bin` ahead on the job's PATH. Returns the outcome and the job log.
+    fn job_on_build_root(
+        root: &Path,
+        build: &Path,
+        mut s: Spec,
+        bin: Option<&Path>,
+    ) -> (Outcome, String) {
+        s.target_root = Some(build.join("landing"));
+        s.target_dir = build.join("landing/R-landing").display().to_string();
+        let dir = root.join(format!("job-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut x = Exec::open(&dir, s).unwrap();
+        x.build_root = Some(build.to_path_buf());
+        if let Some(bin) = bin {
+            x.path = format!("{}:{}", bin.display(), x.path);
+        }
+        let out = x.job();
+        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
+        (out, log)
+    }
+
+    /// What every case of M1 asks: the job ends not mounted, the landing folder was never made, and
+    /// the closing sweep did not run.
+    fn assert_ended_not_mounted(out: &Outcome, log: &str, build: &Path) {
+        assert_eq!(out.code, "BUILD_ROOT_NOT_MOUNTED", "{out:?}\nLOG:\n{log}");
+        assert_eq!(
+            out.message,
+            format!(
+                "the build root's volume is not mounted: {} has no .lucina-build-root",
+                build.display()
+            )
+        );
+        assert!(
+            !build.join("landing").exists(),
+            "a step made the landing folder\nLOG:\n{log}"
+        );
+        assert!(!log.contains("target sweep:"), "the sweep ran\nLOG:\n{log}");
+    }
+
+    #[test]
+    fn a_marker_removed_between_two_gates_stops_the_second() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (build, marker) = mounted_build_root(root);
+        let (_origin, repo) = setup(root);
+        std::fs::create_dir_all(repo.join(".lucina")).unwrap();
+        std::fs::write(
+            repo.join(".lucina/pipeline.toml"),
+            format!(
+                "[merge]\ndiffgate = false\ncargo = \"off\"\n[[gate]]\nname = \"unmount\"\nrun = 'rm -f \"{}\"'\n[[gate]]\nname = \"build\"\nrun = 'mkdir -p \"$CARGO_TARGET_DIR\"'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "rules"]);
+        git(&repo, &["push", "-q", "origin", "main"]);
+        git(&repo, &["checkout", "-q", "-b", "topic"]);
+        let head = commit(&repo, "b.txt", "b\n", "add b");
+        let (out, log) = job_on_build_root(root, &build, spec(root, &repo, "topic", &head), None);
+        assert!(log.contains("unmount"), "{log}");
+        assert_ended_not_mounted(&out, &log, &build);
+    }
+
+    #[test]
+    fn a_marker_removed_by_the_warm_up_stops_the_first_gate() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (build, marker) = mounted_build_root(root);
+        let rules = "[merge]\ndiffgate = false\ncargo = \"check\"\n[[gate]]\nname = \"build\"\nrun = 'mkdir -p \"$CARGO_TARGET_DIR\"'\n";
+        let (_origin, repo) = main_with_cargo(root, rules);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_exec(
+            &bin.join("cargo"),
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = check ]; then rm -f \"{}\"; fi\nexit 0\n",
+                marker.display()
+            ),
+        );
+        git(&repo, &["checkout", "-q", "-b", "topic"]);
+        let head = commit(&repo, "b.txt", "b\n", "add b");
+        let (out, log) =
+            job_on_build_root(root, &build, spec(root, &repo, "topic", &head), Some(&bin));
+        assert!(
+            log.contains("warm-up: cargo check of the merge base"),
+            "{log}"
+        );
+        assert!(!marker.exists(), "the warm-up did not run its cargo\n{log}");
+        assert_ended_not_mounted(&out, &log, &build);
+    }
+
+    #[test]
+    fn a_marker_removed_in_one_merge_attempt_stops_the_next() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (build, marker) = mounted_build_root(root);
+        let (_origin, repo) = setup(root);
+        // Attempt 1: the gate unmounts and moves the trunk, so the push fails and attempt 2 starts;
+        // its gate would make the target folder.
+        let gate = format!(
+            "if [ -f \"{m}\" ]; then rm -f \"{m}\" && git -C \"{r}\" commit -q --allow-empty -m moved && git -C \"{r}\" push -q origin main; else mkdir -p \"$CARGO_TARGET_DIR\"; fi",
+            m = marker.display(),
+            r = repo.display()
+        );
+        std::fs::create_dir_all(repo.join(".lucina")).unwrap();
+        std::fs::write(
+            repo.join(".lucina/pipeline.toml"),
+            format!("[merge]\ndiffgate = false\ncargo = \"off\"\n[[gate]]\nname = \"move\"\nrun = '{gate}'\n"),
+        )
+        .unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "rules"]);
+        git(&repo, &["push", "-q", "origin", "main"]);
+        git(&repo, &["checkout", "-q", "-b", "topic"]);
+        let head = commit(&repo, "b.txt", "b\n", "add b");
+        git(&repo, &["checkout", "-q", "main"]);
+        let (out, log) = job_on_build_root(root, &build, spec(root, &repo, "topic", &head), None);
+        assert!(log.contains("(attempt 2)"), "no second attempt\n{log}");
+        assert_ended_not_mounted(&out, &log, &build);
+    }
+
+    #[test]
+    fn a_marker_removed_by_a_deploy_build_stops_the_install() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (build, marker) = mounted_build_root(root);
+        let (_origin, repo) = setup(root);
+        std::fs::create_dir_all(repo.join(".lucina")).unwrap();
+        std::fs::write(
+            repo.join(".lucina/pipeline.toml"),
+            format!(
+                "[merge]\ndiffgate = false\n[deploy.alpha]\nbuild = 'rm -f \"{}\"'\ninstall = 'mkdir -p \"$CARGO_TARGET_DIR\"'\nhealth = 'mkdir -p \"$CARGO_TARGET_DIR\"'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "rules"]);
+        git(&repo, &["push", "-q", "origin", "main"]);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_exec(
+            &bin.join("deploy-guard"),
+            "#!/bin/sh\ncase \"$1\" in\nplan) echo \"1 change(s) to deploy\";;\nesac\nexit 0\n",
+        );
+        let _on_path = path_stand_in(&bin);
+        let mut s = spec(root, &repo, "main", "x");
+        s.kind = JobKind::Deploy;
+        s.runtime = Some("alpha".into());
+        let (out, log) = job_on_build_root(root, &build, s, Some(&bin));
+        assert!(!marker.exists(), "the build step did not run\n{log}");
+        assert_ended_not_mounted(&out, &log, &build);
     }
 
     #[test]
