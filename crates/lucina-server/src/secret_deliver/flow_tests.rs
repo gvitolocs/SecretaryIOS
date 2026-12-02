@@ -1452,3 +1452,38 @@ async fn an_unknown_target_reads_nothing_and_makes_no_card() {
     assert!(rig.fx.mock.created().is_empty(), "no card was made");
     assert!(rig.delivered().is_empty());
 }
+
+async fn get_targets(d: Option<&Deliverer>, method: &str) -> (u16, Value) {
+    use http_body_util::BodyExt;
+    match targets_route(d, method) {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, serde_json::from_slice(&bytes).unwrap_or_default())
+        }
+        Err(e) => (
+            e.status.as_u16(),
+            json!({"code": e.code, "message": e.message}),
+        ),
+    }
+}
+
+#[tokio::test]
+async fn the_targets_route_lists_ids_labels_and_kinds_and_only_for_get() {
+    let rig = Rig::new().await;
+    let (status, v) = get_targets(Some(&rig.deliverer), "GET").await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        v["data"],
+        json!({"targets": [
+            {"id": "vpn-vodafone-salerno-l2tp", "label": "Vodafone Salerno L2TP VPN on your Mac",
+             "kind": "macos_vpn_shared_secret"},
+            {"id": "canary-vpn", "label": "Canary item (test)", "kind": "macos_vpn_shared_secret_canary"},
+        ]})
+    );
+    assert!(!v.to_string().contains("secret://"), "{v}");
+    let (status, _) = get_targets(Some(&rig.deliverer), "POST").await;
+    assert_eq!(status, 405);
+    let (status, v) = get_targets(None, "GET").await;
+    assert_eq!((status, v["code"].as_str()), (503, Some("secret_deliver_off")));
+}

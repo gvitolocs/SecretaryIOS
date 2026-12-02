@@ -265,14 +265,14 @@ impl Deliverer {
         }
     }
 
-    /// The target ids and labels, for `secret_targets`. No refs and no values.
+    /// The target ids, labels and kinds, for `secret_targets`. No refs and no values.
     pub fn targets(&self) -> Value {
         let list: Vec<Value> = self
             .deps
             .cfg
             .targets
             .iter()
-            .map(|t| json!({"id": t.id, "label": t.label}))
+            .map(|t| json!({"id": t.id, "label": t.label, "kind": t.kind}))
             .collect();
         json!({"targets": list})
     }
@@ -666,17 +666,19 @@ impl lucina_tools::tools::secret_deliver::SecretDeliverer for Deliverer {
     }
 }
 
+fn off() -> crate::api::ApiError {
+    crate::api::ApiError::new(
+        503,
+        "secret_deliver_off",
+        "secret delivery is not set up on this server",
+    )
+}
+
 /// `POST /api/secretary/secrets/deliver`, behind the same bearer as the other `/api/secretary/*` routes (checked by the
 /// caller of this). `None`: the feature is off.
 pub async fn route(deliverer: Option<&Deliverer>, body: axum::body::Body) -> crate::api::ApiResult {
     use crate::api::ApiError;
-    let Some(deliverer) = deliverer else {
-        return Err(ApiError::new(
-            503,
-            "secret_deliver_off",
-            "secret delivery is not set up on this server",
-        ));
-    };
+    let deliverer = deliverer.ok_or_else(off)?;
     let body = crate::api::read_json(body, 16 * 1024).await?;
     let mut v = deliverer
         .handle(&body)
@@ -684,4 +686,14 @@ pub async fn route(deliverer: Option<&Deliverer>, body: axum::body::Body) -> cra
         .map_err(|e| ApiError::new(400, "bad_request", e))?;
     lucina_secrets::redactor().redact_json(&mut v);
     Ok(crate::api::ok(v))
+}
+
+/// `GET /api/secretary/secrets/targets`, behind the same bearer as `deliver`: `{targets: [{id, label, kind}]}`, never a
+/// ref or a value. `None`: the feature is off.
+pub fn targets_route(deliverer: Option<&Deliverer>, method: &str) -> crate::api::ApiResult {
+    if method != "GET" {
+        return Err(crate::api::ApiError::method_not_allowed(&["GET"]));
+    }
+    let deliverer = deliverer.ok_or_else(off)?;
+    Ok(crate::api::ok(deliverer.targets()))
 }

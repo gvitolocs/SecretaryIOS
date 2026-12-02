@@ -16,7 +16,7 @@ use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
 pub trait SecretDeliverer: Send + Sync {
     /// A body of names (and the caller, set here, not by the model); the answer is names and a status.
     async fn deliver(&self, body: Value) -> Result<Value, String>;
-    /// The target ids and labels.
+    /// The target ids, labels and kinds.
     async fn targets(&self) -> Result<Value, String>;
 }
 
@@ -94,7 +94,7 @@ impl Tool for SecretTargetsTool {
         "secret_targets"
     }
     fn description(&self) -> &'static str {
-        "The places a secret can be delivered to (ids and labels), for secret_deliver. Names only."
+        "The places a secret can be delivered to (ids, labels and kinds), for secret_deliver. Names only."
     }
     fn parameters(&self) -> Value {
         schema_for::<NoArgs>()

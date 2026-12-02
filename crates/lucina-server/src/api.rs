@@ -644,6 +644,10 @@ async fn route(
             only(&["POST"])?;
             crate::secret_deliver::route(st.secret_deliver.as_deref(), body).await
         }
+        (Some("secrets"), Some("targets")) => {
+            // The owner's fixed delivery targets: ids, labels and kinds (never a ref or a value).
+            crate::secret_deliver::targets_route(st.secret_deliver.as_deref(), method.as_str())
+        }
         (Some("secrets"), Some("request")) => {
             // An agent asks the owner for a secret by name (a card in his chat; never a value).
             only(&["POST"])?;
