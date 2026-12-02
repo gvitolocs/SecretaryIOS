@@ -1115,7 +1115,16 @@
         }
       }
     },
-    "%lld need you" : {},
+    "%lld need you" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld har brug for dig"
+          }
+        }
+      }
+    },
     "%lld notes, %lld links, %lld unresolved" : {
       "localizations" : {
         "en" : {
@@ -1285,7 +1294,16 @@
         }
       }
     },
-    "%lld running" : {},
+    "%lld running" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld kører"
+          }
+        }
+      }
+    },
     "%lld seconds" : {
       "localizations" : {
         "da" : {
@@ -2334,7 +2352,16 @@
         }
       }
     },
-    "Agents" : {},
+    "Agents" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Agenter"
+          }
+        }
+      }
+    },
     "Ah! My face…" : {},
     "Alarm" : {
       "localizations" : {
@@ -3127,6 +3154,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Chiedi a Lucina"
+          }
+        }
+      }
+    },
+    "Ask Lucina about this" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Spørg Lucina om dette"
           }
         }
       }
@@ -4659,7 +4696,16 @@
         }
       }
     },
-    "Coding agents on nezopt" : {},
+    "Coding agents on nezopt" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kodeagenter på nezopt"
+          }
+        }
+      }
+    },
     "Collapsed" : {
       "localizations" : {
         "da" : {
@@ -6000,6 +6046,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Conto alla rovescia"
+          }
+        }
+      }
+    },
+    "Counts by state" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Antal efter tilstand"
           }
         }
       }
@@ -7863,6 +7919,16 @@
         }
       }
     },
+    "Ended with nothing left" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sluttede uden noget at vise"
+          }
+        }
+      }
+    },
     "English" : {
       "shouldTranslate" : false
     },
@@ -8371,7 +8437,26 @@
         }
       }
     },
-    "Failed" : {},
+    "Failed" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fejlede"
+          }
+        }
+      }
+    },
+    "Failed recently" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fejlede for nylig"
+          }
+        }
+      }
+    },
     "Failure" : {
       "localizations" : {
         "da" : {
@@ -8700,7 +8785,16 @@
         }
       }
     },
-    "Finished" : {},
+    "Finished" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Færdig"
+          }
+        }
+      }
+    },
     "Fit" : {
       "localizations" : {
         "da" : {
@@ -9946,6 +10040,16 @@
         }
       }
     },
+    "I cannot reach who runs this" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Jeg kan ikke finde frem til, der styrer dette"
+          }
+        }
+      }
+    },
     "I love head pats!" : {},
     "IN PROGRESS" : {
       "localizations" : {
@@ -10012,7 +10116,16 @@
         }
       }
     },
-    "Idle and closed" : {},
+    "Idle and closed" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tom og lukket"
+          }
+        }
+      }
+    },
     "If it goes down" : {
       "localizations" : {
         "da" : {
@@ -10142,6 +10255,16 @@
       }
     },
     "In the video" : {},
+    "In total" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "i alt"
+          }
+        }
+      }
+    },
     "Inbox" : {
       "localizations" : {
         "da" : {
@@ -10917,7 +11040,16 @@
         }
       }
     },
-    "Live updates on" : {},
+    "Live updates on" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Live-opdateringer slået til"
+          }
+        }
+      }
+    },
     "Live: new messages from every channel appear here" : {
       "extractionState" : "stale",
       "localizations" : {
@@ -10985,6 +11117,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Carica messaggi precedenti"
+          }
+        }
+      }
+    },
+    "Loading" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Indlæser"
           }
         }
       }
@@ -11298,6 +11440,26 @@
         }
       }
     },
+    "Loose" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Uden gruppe"
+          }
+        }
+      }
+    },
+    "Lost" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mistede kontakten"
+          }
+        }
+      }
+    },
     "Low" : {
       "localizations" : {
         "da" : {
@@ -11398,6 +11560,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Lucina può impostare ed eliminare le sveglie e i timer che ha creato (quelli dell'app Orologio restano fuori portata). Per eliminarli ti chiede prima."
+          }
+        }
+      }
+    },
+    "Lucina cannot merge, deploy or edit — that is your call" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lucina kan ikke flette, udgive eller rette – det er dit valg"
           }
         }
       }
@@ -12579,6 +12751,16 @@
       }
     },
     "Memos" : {},
+    "Merging" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fletter ind"
+          }
+        }
+      }
+    },
     "Message" : {
       "localizations" : {
         "da" : {
@@ -13179,7 +13361,26 @@
       }
     },
     "Needs iOS 27" : {},
-    "Needs permission" : {},
+    "Needs permission" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kræver tilladelse"
+          }
+        }
+      }
+    },
+    "Needs you" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Har brug for dig"
+          }
+        }
+      }
+    },
     "Network exam" : {
       "localizations" : {
         "da" : {
@@ -13539,7 +13740,26 @@
         }
       }
     },
-    "No agents yet" : {},
+    "No agents in the last 3 days" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ingen agenter i de sidste 3 dage"
+          }
+        }
+      }
+    },
+    "No agents yet" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ingen agenter endnu"
+          }
+        }
+      }
+    },
     "No answer in time." : {
       "localizations" : {
         "da" : {
@@ -13557,7 +13777,16 @@
       }
     },
     "No approvals waiting" : {},
-    "No archived agents" : {},
+    "No archived agents" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ingen arkiverede agenter"
+          }
+        }
+      }
+    },
     "No archived notebooks" : {},
     "No bike route found" : {
       "localizations" : {
@@ -15100,6 +15329,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "A piedi"
+          }
+        }
+      }
+    },
+    "On schedule" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Planlagt"
           }
         }
       }
@@ -16822,6 +17061,96 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Riproduci dall’inizio"
+          }
+        }
+      }
+    },
+    "Stop LA-R200?" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Standse LA-R200?"
+          }
+        }
+      }
+    },
+    "Stop this run" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Standset kørslen"
+          }
+        }
+      }
+    },
+    "Tell the lead …" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sig til den, der styrer …"
+          }
+        }
+      }
+    },
+    "Provider stopped" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Udbyder stoppet"
+          }
+        }
+      }
+    },
+    "Runs" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kørsler"
+          }
+        }
+      }
+    },
+    "Stopped" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Standset"
+          }
+        }
+      }
+    },
+    "Succeeded" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lykkedes"
+          }
+        }
+      }
+    },
+    "Verifying" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verificerer"
+          }
+        }
+      }
+    },
+    "Queued" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "I kø"
           }
         }
       }
@@ -18903,7 +19232,16 @@
         }
       }
     },
-    "Running" : {},
+    "Running" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kører"
+          }
+        }
+      }
+    },
     "Runs on the Mac" : {},
     "Sad" : {},
     "Safari websites" : {
@@ -20440,7 +20778,16 @@
         }
       }
     },
-    "Show archived" : {},
+    "Show archived" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vis arkiverede"
+          }
+        }
+      }
+    },
     "Show as" : {
       "localizations" : {
         "da" : {
@@ -21092,7 +21439,16 @@
         }
       }
     },
-    "Start one from Secretary Code or ask Lucina." : {},
+    "Start one from Secretary Code or ask Lucina." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start en fra Secretary Code eller spørg Lucina."
+          }
+        }
+      }
+    },
     "Start recording a voice memo in one tap. Lucina transcribes and summarises it." : {
       "localizations" : {
         "da" : {
@@ -23353,7 +23709,16 @@
     },
     "This request expired" : {},
     "This request is no longer there" : {},
-    "This server doesn't offer Agents yet." : {},
+    "This server doesn't offer Agents yet." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Denne server tilbyder ikke Agents endnu."
+          }
+        }
+      }
+    },
     "This server doesn't offer password sign-in yet. Use your access key." : {
       "localizations" : {
         "da" : {
@@ -24469,7 +24834,16 @@
         }
       }
     },
-    "Unarchive" : {},
+    "Unarchive" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fjern fra arkiv"
+          }
+        }
+      }
+    },
     "Unbookmark" : {
       "localizations" : {
         "da" : {
@@ -25290,6 +25664,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "In attesa di una rete"
+          }
+        }
+      }
+    },
+    "Waiting for permission" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Venter på tilladelse"
           }
         }
       }
@@ -26709,6 +27093,16 @@
         }
       }
     },
+    "Your words: “…”" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dine ord: “…”"
+          }
+        }
+      }
+    },
     "Zoomable page" : {
       "localizations" : {
         "da" : {
@@ -26778,6 +27172,16 @@
         }
       }
     },
+    "declared by" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "erklæret af"
+          }
+        }
+      }
+    },
     "deleted" : {},
     "e.g. 6, ripe" : {
       "localizations" : {
@@ -26824,6 +27228,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "hh:mm"
+          }
+        }
+      }
+    },
+    "host unknown" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "maskine ukendt"
           }
         }
       }
@@ -26881,7 +27295,67 @@
         }
       }
     },
+    "more groups hidden" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "flere grupper skjult"
+          }
+        }
+      }
+    },
+    "more agents hidden" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "flere agenter skjult"
+          }
+        }
+      }
+    },
+    "more runs hidden" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "flere kørsler skjult"
+          }
+        }
+      }
+    },
     "new" : {},
+    "next" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "næste"
+          }
+        }
+      }
+    },
+    "no lead, no session, no parent recorded" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ingen lead, ingen session, ingen forælder registreret"
+          }
+        }
+      }
+    },
+    "no orchestrator recorded" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ingen styrer registreret"
+          }
+        }
+      }
+    },
     "now" : {
       "localizations" : {
         "da" : {
@@ -26930,6 +27404,16 @@
         }
       }
     },
+    "orchestrated by" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "styret af"
+          }
+        }
+      }
+    },
     "p. %lld" : {},
     "paused" : {
       "localizations" : {
@@ -26964,10 +27448,40 @@
         }
       }
     },
+    "pull to widen" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "træk for at udvide"
+          }
+        }
+      }
+    },
     "recommended" : {},
     "reversible" : {},
     "sec_…" : {
       "shouldTranslate" : false
+    },
+    "started by" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "startet af"
+          }
+        }
+      }
+    },
+    "subagent of" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "underagent af"
+          }
+        }
+      }
     },
     "the secret" : {
       "localizations" : {
