@@ -160,6 +160,8 @@ final class AgentsOverviewStore {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var lastFetch: Date?
     @ObservationIgnored private var refetchTask: Task<Void, Never>?
+    /// A fetch was asked for while one was already running.
+    @ObservationIgnored private var refetchQueued = false
     @ObservationIgnored let debounce: Duration
     /// Seconds, not a `Duration`: what the floor still owes is measured against the clock.
     @ObservationIgnored let floorSeconds: TimeInterval
@@ -264,9 +266,20 @@ final class AgentsOverviewStore {
     }
 
     func refresh() async {
-        guard active, let api = api(), !refreshing else { return }
+        guard active, api() != nil else { return }
+        // An action that lands while a fetch is underway asks for one more round when it ends, so a
+        // stopped or archived row never waits for the next poll to show what just happened.
+        if refreshing { refetchQueued = true; return }
         refreshing = true
         defer { refreshing = false }
+        repeat {
+            refetchQueued = false
+            await fetchOnce()
+        } while refetchQueued && active
+    }
+
+    private func fetchOnce() async {
+        guard let api = api() else { return }
         generation += 1
         let mine = generation
         do {
@@ -383,6 +396,7 @@ final class AgentsOverviewStore {
     func reset() {
         refetchTask?.cancel()
         refetchTask = nil
+        refetchQueued = false
         active = false
         payload = nil
         fallbackItems = []

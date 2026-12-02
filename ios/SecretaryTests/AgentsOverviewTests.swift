@@ -365,6 +365,24 @@ final class AgentsOverviewTests: XCTestCase {
         XCTAssertEqual(s.pluginLine, "Coding agents on nezopt")
     }
 
+    func testAnActionRefetchesEvenWhileAFetchIsUnderway() async throws {
+        // The slow reply keeps the first fetch in flight across the swipe. This is the case where a
+        // plain refresh() returned at once and left the row stale until the next poll.
+        let s = store { request in
+            if request.url?.path.hasSuffix("/stop") == true { return StubURLProtocol.Reply(body: "{}") }
+            Thread.sleep(forTimeInterval: 0.3)
+            return StubURLProtocol.Reply(body: AgentsOverviewTests.overviewJSON)
+        }
+        let first = Task { await s.refresh() }
+        try? await Task.sleep(for: .milliseconds(80))
+        await s.stop("agt_a")
+        await first.value
+        let asked = paths()
+        XCTAssertEqual(asked.filter { $0.hasSuffix("/agents/overview") }.count, 2, "the action's fetch follows the one in flight")
+        XCTAssertEqual(asked.filter { $0.hasSuffix("/agents/agt_a/stop") }.count, 1)
+        XCTAssertTrue(asked.last?.hasSuffix("/agents/overview") ?? false, "and the last thing asked is the fresh list")
+    }
+
     // MARK: - The refresh policy (§4.5)
 
     func testTwoStateEventsInsideTheWindowAreOneFetch() async throws {
