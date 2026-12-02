@@ -184,3 +184,15 @@ async fn refused_pending_and_targets() {
     );
     assert_eq!(last.2["x-secretary-caller"], "mcp:grok-bot");
 }
+
+#[tokio::test]
+async fn the_session_scopes_travel_with_the_call_for_the_signed_capabilities() {
+    let (url, f) = fake(json!({"status": "done"})).await;
+    let h = start_with(|cfg, _| cfg.backend_url = url).await;
+    let tok = h.issue("grok-bot", "read,secrets");
+    let (err, text) = h.call(&tok, "secret_deliver", json!({"name": "K", "target": "t1"})).await;
+    assert!(!err, "{text}");
+    let seen = f.seen.lock().unwrap();
+    let scopes = seen[0].2["x-secretary-caller-scopes"].to_str().unwrap().to_owned();
+    assert_eq!(scopes, "read,secrets");
+}

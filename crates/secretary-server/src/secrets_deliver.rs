@@ -281,4 +281,105 @@ mod tests {
         );
         assert_eq!(pass_targets(Value::Null), json!({"targets": []}));
     }
+
+    // --- the delivery assertion (SDV-02) -------------------------------------------------------------------
+
+    use lucina_assertion::ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_key(dir: &std::path::Path, name: &str, bytes: &[u8], mode: u32) -> std::path::PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        p
+    }
+
+    #[test]
+    fn the_key_file_must_be_0600_a_seed_or_pkcs8_and_ours() {
+        let d = tempfile::tempdir().unwrap();
+        let seed = [9u8; 32];
+        let want: [u8; 32] = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap().public_key().as_ref().try_into().unwrap();
+        let ok = write_key(d.path(), "seed", &seed, 0o600);
+        let k = load_signing_key(&ok).unwrap();
+        assert_eq!(k.public_key().as_ref(), want);
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&lucina_assertion::ring::rand::SystemRandom::new()).unwrap();
+        assert!(load_signing_key(&write_key(d.path(), "p8", pkcs8.as_ref(), 0o600)).is_ok());
+        for (name, bytes, mode) in [("loose", &seed[..], 0o644), ("group", &seed[..], 0o640), ("short", &seed[..31], 0o600), ("empty", &[][..], 0o600)] {
+            let p = write_key(d.path(), name, bytes, mode);
+            assert!(load_signing_key(&p).is_err(), "{name}");
+        }
+        assert!(load_signing_key(&d.path().join("missing")).is_err());
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&ok, &link).unwrap();
+        assert!(load_signing_key(&link).is_err());
+        assert!(load_signing_key(d.path()).is_err());
+    }
+
+    #[test]
+    fn init_creates_0600_refuses_to_overwrite_and_returns_the_public_key() {
+        use base64::Engine;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("k.key");
+        let public = init_key(&p).unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        let k = load_signing_key(&p).unwrap();
+        assert_eq!(public, base64::engine::general_purpose::STANDARD.encode(k.public_key().as_ref()));
+        let before = std::fs::read(&p).unwrap();
+        assert!(init_key(&p).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), before);
+        assert!(!public.contains(&base64::engine::general_purpose::STANDARD.encode(&before)));
+    }
+
+    #[test]
+    fn capabilities_follow_the_session_scopes() {
+        let mut h = headers(Some("mcp:grok-bot"), Some("tok_1"));
+        assert!(!has_secrets(&h));
+        h.insert("x-secretary-caller-scopes", HeaderValue::from_static("read,chat,write"));
+        assert!(!has_secrets(&h));
+        h.insert("x-secretary-caller-scopes", HeaderValue::from_static("read,secrets"));
+        assert!(has_secrets(&h));
+        h.insert("x-secretary-caller-scopes", HeaderValue::from_static("read,secretsx"));
+        assert!(!has_secrets(&h));
+    }
+
+    #[test]
+    fn the_assertion_verifies_and_matches_the_forwarded_fields() {
+        let key = Ed25519KeyPair::from_seed_unchecked(&[3u8; 32]).unwrap();
+        let public: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let raw = json!({"name": "K", "target": "t1", "environment": "prod", "caller": {"name": "forged"}, "value": "x"});
+        for (secrets, caps) in [(true, vec!["secrets"]), (false, vec![])] {
+            let body = deliver_body_for(&raw, "grok-bot", "tok_1", secrets).unwrap();
+            let signed = sign_assertion(&key, &body, "grok-bot", "tok_1", secrets, 1_800_000_000);
+            let a = lucina_assertion::verify(&public, &signed, 1_800_000_010).unwrap();
+            assert_eq!((a.caller_name.as_str(), a.caller_id.as_str()), ("grok-bot", "tok_1"));
+            assert_eq!(a.capabilities, caps);
+            assert_eq!((a.name.as_str(), a.target.as_str()), ("K", "t1"));
+            assert_eq!((a.project, a.environment.as_deref(), a.path), (None, Some("prod"), None));
+            assert_eq!((a.iat, a.exp), (1_800_000_000, 1_800_000_120));
+            assert_eq!(body["caller"]["capabilities"], json!(caps));
+        }
+        let b = deliver_body_for(&raw, "grok-bot", "tok_1", true).unwrap();
+        let (x, y) = (
+            sign_assertion(&key, &b, "grok-bot", "tok_1", true, 1_800_000_000),
+            sign_assertion(&key, &b, "grok-bot", "tok_1", true, 1_800_000_000),
+        );
+        assert_ne!(x["nonce"], y["nonce"]);
+        assert_eq!(x["nonce"].as_str().unwrap().len(), 32);
+    }
+
+    #[test]
+    fn the_cli_prints_only_the_public_key() {
+        use clap::Parser;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("k.key");
+        let cli = crate::cli::Cli::try_parse_from(["secretary-server", "deliver-key", "init", p.to_str().unwrap()]).unwrap();
+        let Some(crate::cli::Command::DeliverKey { action }) = cli.command else { panic!("not parsed") };
+        let mut out = Vec::new();
+        crate::cli::run_deliver_key(action, &mut out).unwrap();
+        let printed = String::from_utf8(out).unwrap();
+        let k = load_signing_key(&p).unwrap();
+        use base64::Engine;
+        assert_eq!(printed, format!("{}\n", base64::engine::general_purpose::STANDARD.encode(k.public_key().as_ref())));
+        assert!(crate::cli::run_deliver_key(crate::cli::DeliverKeyAction::Init { path: p }, &mut Vec::new()).is_err());
+    }
 }
