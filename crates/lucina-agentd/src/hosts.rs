@@ -239,6 +239,10 @@ pub fn ssh_args(host: &Host) -> Vec<String> {
         "ControlMaster=no",
         "ControlPath=none",
         "StrictHostKeyChecking=yes",
+        // No variable of nezopt's goes with the connection, whatever the ssh config sends,
+        // and no tunnel device is opened.
+        "SendEnv=-*",
+        "Tunnel=no",
     ] {
         a.push("-o".to_string());
         a.push(o.to_string());
@@ -248,10 +252,11 @@ pub fn ssh_args(host: &Host) -> Vec<String> {
 }
 
 /// The line ssh runs on the host: the command under the host's shell prefix, quoted as one
-/// word after it; with no prefix, the command as it is.
+/// word after it; with no prefix, under `sh -c`, so a login shell that is not POSIX (fish,
+/// csh) never reads it.
 pub fn remote_line(host: &Host, cmd: &str) -> String {
     if host.shell.is_empty() {
-        cmd.to_string()
+        format!("sh -c {}", sq(cmd))
     } else {
         format!("{} {}", host.shell, sq(cmd))
     }
@@ -295,9 +300,12 @@ pub fn run_cmd(host: &Host, id: &str, model: &str, timeout: u64) -> String {
             }
         })
         .collect();
+    // GNU timeout (not --foreground) puts itself and the command in a process group of their
+    // own and signals that whole group: Qoder and every child it started get TERM at the
+    // timeout, and KILL 30 s later (-k 30) whatever is still there.
     format!(
         "d={d}; cd \"$d/ws\" || exit 97; rm -f \"$d/exit\"; echo $$ > \"$d/pid\"; \
-         CARGO_BUILD_JOBS={jobs} nice -n 10 timeout {timeout} qodercli {args} > \"$d/qoder.json\" 2> \"$d/qoder.err\"; \
+         CARGO_BUILD_JOBS={jobs} nice -n 10 timeout -k 30 {timeout} qodercli {args} > \"$d/qoder.json\" 2> \"$d/qoder.err\"; \
          rc=$?; if [ \"$rc\" -eq 0 ] && grep -Eq '\"is_error\"[[:space:]]*:[[:space:]]*true' \"$d/qoder.json\"; then rc=1; fi; \
          echo \"$rc\" > \"$d/exit\"; rm -f \"$d/pid\"; echo \"LUCINA-RC $rc\"",
         jobs = host.cargo_jobs,
@@ -323,11 +331,15 @@ pub fn info_cmd(host: &Host, id: &str, branch: &str) -> String {
     )
 }
 
-/// Writes a bundle of the pinned branch's commits after `base` to stdout.
+/// Writes a bundle of the pinned branch's commits after `base` to `<run dir>/back.bundle` on
+/// the host, and prints `LUCINA-BUNDLE <size> <sha256>` for it. Nothing that a login profile
+/// prints can get into a file, so the bundle comes back with [`stream_cmd`] and is checked
+/// against these two values.
 pub fn bundle_cmd(host: &Host, id: &str, base: &str, branch: &str) -> String {
     let d = run_dir_expr(host, id);
     format!(
-        "cd {d}/ws && git bundle create -q - {r} {not}",
+        "d={d}; b=\"$d/back.bundle\"; rm -f \"$b\"; cd \"$d/ws\" && git bundle create -q \"$b\" {r} {not} && \
+         printf 'LUCINA-BUNDLE %s %s\\n' \"$(wc -c < \"$b\" | tr -d ' ')\" \"$(sha256sum \"$b\" | cut -d ' ' -f 1)\"",
         r = sq(&format!("refs/heads/{branch}")),
         not = sq(&format!("^{base}"))
     )
@@ -339,21 +351,81 @@ pub const MAX_BUNDLE_BYTES: u64 = 2 << 30;
 pub const MAX_OUTPUT_BYTES: u64 = 16 << 20;
 
 /// Streams the bundle [`bundle_cmd`] wrote, after a `LUCINA-BEGIN` line.
-pub fn stream_cmd(_host: &Host, _id: &str) -> String {
-    String::new()
+pub fn stream_cmd(host: &Host, id: &str) -> String {
+    let d = run_dir_expr(host, id);
+    format!("d={d}; printf 'LUCINA-BEGIN\\n'; cat \"$d/back.bundle\"")
 }
+
+/// The line that opens the bundle in what [`stream_cmd`] prints.
+const BEGIN: &[u8] = b"LUCINA-BEGIN\n";
+/// How far into the stream the opening line may come: what a login profile prints before it.
+const MAX_PREAMBLE: usize = 1 << 20;
 
 /// The size and sha256 [`bundle_cmd`] printed; `None` without the line, or for a bundle over
 /// [`MAX_BUNDLE_BYTES`].
-pub fn parse_bundle_header(_text: &str) -> Option<(u64, String)> {
-    None
+pub fn parse_bundle_header(text: &str) -> Option<(u64, String)> {
+    let line = text
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("LUCINA-BUNDLE "))?;
+    let (size, sha) = line.split_once(' ')?;
+    let size: u64 = size.trim().parse().ok()?;
+    let sha = sha.trim();
+    (size <= MAX_BUNDLE_BYTES && !sha.is_empty() && !sha.contains(' '))
+        .then(|| (size, sha.to_string()))
 }
 
 /// Takes the bundle out of what [`stream_cmd`] printed (`raw`), whatever a login profile
 /// printed around it: the `size` bytes after the first `LUCINA-BEGIN` line, which must have the
-/// sha256 `sha`. They are written to `out`.
-pub fn unframe(_raw: &Path, _out: &Path, _size: u64, _sha: &str) -> Result<(), String> {
-    Ok(())
+/// sha256 `sha`. They are written to `out`; a stream that is cut, a wrong sum or no opening line
+/// is an error and leaves no `out`.
+pub fn unframe(raw: &Path, out: &Path, size: u64, sha: &str) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut f = std::fs::File::open(raw).map_err(|e| format!("{}: {e}", raw.display()))?;
+    let mut head = Vec::new();
+    (&mut f)
+        .take((MAX_PREAMBLE + BEGIN.len()) as u64)
+        .read_to_end(&mut head)
+        .map_err(|e| e.to_string())?;
+    let at = head
+        .windows(BEGIN.len())
+        .position(|w| w == BEGIN)
+        .ok_or("the stream has no LUCINA-BEGIN line")?;
+    f.seek(SeekFrom::Start((at + BEGIN.len()) as u64))
+        .map_err(|e| e.to_string())?;
+    let mut w = std::fs::File::create(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let mut hasher = Sha256::new();
+    let mut left = size;
+    let mut buf = vec![0u8; 1 << 16];
+    let res = (|| {
+        while left > 0 {
+            let want = buf.len().min(left as usize);
+            let n = f.read(&mut buf[..want]).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err(format!(
+                    "the stream was cut: {} of {size} bytes",
+                    size - left
+                ));
+            }
+            hasher.update(&buf[..n]);
+            w.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            left -= n as u64;
+        }
+        let got: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if got != sha {
+            return Err(format!("the bundle's sha256 is {got}, the host said {sha}"));
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(out);
+    }
+    res
 }
 
 /// Removes the run directory.
