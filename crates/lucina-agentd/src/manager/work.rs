@@ -1010,18 +1010,19 @@ impl Manager {
             None => Placement::Nezopt,
             Some(name) => {
                 placing = Some(self.work().place.lock().await);
-                self.place(name, lane.as_deref(), verify.as_deref()).await?
+                self.place(name, lane.as_deref(), verify.as_deref(), req.timeout_secs)
+                    .await?
             }
         };
-        let (host, place_note) = match placement {
-            Placement::Host(_) if facts.branch.is_none() => {
+        let (host, place_note, timeout_secs) = match placement {
+            Placement::Host(..) if facts.branch.is_none() => {
                 return Err(ManagerError::Invalid(
                     "a run on another host needs the workspace on a branch".into(),
                 ))
             }
-            Placement::Host(h) => (Some(h), None),
-            Placement::Fallback(note) => (None, Some(note)),
-            Placement::Nezopt => (None, None),
+            Placement::Host(h, secs) => (Some(h), None, Some(secs)),
+            Placement::Fallback(note) => (None, Some(note), None),
+            Placement::Nezopt => (None, None, None),
         };
         let host_name = host.as_ref().map(|h| h.name.clone());
         let run_title = title.clone().unwrap_or_else(|| first_line(&req.spec, 80));
@@ -1127,7 +1128,9 @@ impl Manager {
             host: host_name,
             wanted_host,
             note: place_note,
-            timeout_secs: req.timeout_secs,
+            timeout_secs,
+            // The branch a run on another host is sent from and the only one it lands on.
+            branch: host.as_ref().and(facts.branch.clone()),
             ..WorkJob::default()
         };
         self.work()

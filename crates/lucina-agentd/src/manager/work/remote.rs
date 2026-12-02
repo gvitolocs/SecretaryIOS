@@ -2,11 +2,12 @@
 //! start asks for the host by name and the host answers its probe and has room.
 //!
 //! nezopt connects out; the host gets no key and never pulls. What goes there is a git bundle
-//! of the run's branch that gitleaks scanned first (any finding, or a scanner that fails, and
-//! nothing is sent), and the spec over ssh's stdin. What comes back is a bundle of the new
-//! commits over ssh's stdout, fetched into the nezopt worktree. Verify, diffgate, review and
-//! merge stay on nezopt. A run that loses the host is `suspended`, never failed: `lagent work
-//! resume` picks it up on the host, or with `--here` on nezopt through `lane`.
+//! of the run's pinned branch and the spec (the shared guidelines first), each scanned by
+//! gitleaks before anything is sent (any finding, or a scanner that fails, and nothing goes).
+//! What comes back is a bundle of that branch's new commits over ssh's stdout, fetched into the
+//! nezopt worktree and landed only on the pinned branch. Verify, diffgate, review and merge
+//! stay on nezopt. A run that loses the host is `suspended`, never failed: `lagent work resume`
+//! picks it up on the host, or with `--here` on nezopt through `lane`.
 
 use super::*;
 use crate::hosts::{self, Host, RemoteExit, RemoteInfo};
@@ -15,9 +16,9 @@ use crate::hosts::{self, Host, RemoteExit, RemoteInfo};
 const PROBE_LIMIT: Duration = Duration::from_secs(2);
 /// How often the poller probes the hosts for the board.
 const PROBE_EVERY: Duration = Duration::from_secs(60);
-/// How long a short ssh call (info, bundle back, remove) may take.
+/// How long a short ssh call (info, remove) may take.
 const SSH_SHORT: Duration = Duration::from_secs(120);
-/// How long sending the bundle may take.
+/// How long sending or fetching a bundle may take.
 const SSH_SEND: Duration = Duration::from_secs(900);
 /// What a run call gets over the run's own timeout before it counts as a lost host.
 const SSH_GRACE: Duration = Duration::from_secs(300);
@@ -44,7 +45,7 @@ pub struct HostView {
     pub online: Option<bool>,
     /// When the last probe ran (RFC 3339).
     pub probed_at: Option<String>,
-    /// The runs the host holds now.
+    /// The runs the host holds now: unfinished and suspended ones.
     pub runs: u32,
     pub max_runs: u32,
 }
@@ -57,8 +58,7 @@ enum Stop {
     Fail(String),
 }
 
-/// What one ssh call gave: the exit code (`None` on a signal or a timeout), stdout and the
-/// tail of stderr.
+/// What one ssh call gave: the exit code (`None` on a signal), stdout and the tail of stderr.
 struct SshOut {
     code: Option<i32>,
     stdout: String,
@@ -76,10 +76,61 @@ enum Input {
 pub(in crate::manager) enum Placement {
     /// No host was asked for.
     Nezopt,
-    /// The host takes it.
-    Host(Host),
+    /// The host takes it, with the run's checked timeout.
+    Host(Host, u64),
     /// A host was asked for and cannot take it: the run goes to nezopt with this note.
     Fallback(String),
+}
+
+/// How the commits a run made came home.
+enum Landing {
+    /// Nothing to bring, or the pinned branch has them.
+    Landed,
+    /// They are on nezopt, but not on the pinned branch: kept at a ref of their own.
+    Kept(String),
+    /// They are not on nezopt.
+    Missing(String),
+}
+
+/// The runs that hold a place on a host: the unfinished ones, and the suspended ones, whose
+/// Qoder may still be running there (agentd cannot tell until it asks the host).
+fn holds_place(j: &WorkJob, host: &str) -> bool {
+    j.host.as_deref() == Some(host) && (!j.state.is_terminal() || j.state == WorkState::Suspended)
+}
+
+/// The compare-and-set of a resume: the job must still be suspended on `host` at the moment
+/// `next` changes it, under the one lock that guards the list.
+fn claim_suspended(
+    jobs: &mut [WorkJob],
+    id: &str,
+    host: &str,
+    next: impl FnOnce(&mut WorkJob),
+) -> Result<WorkJob, String> {
+    let j = jobs
+        .iter_mut()
+        .find(|j| j.id == id)
+        .ok_or_else(|| format!("no work job {id}"))?;
+    if j.state != WorkState::Suspended || j.host.as_deref() != Some(host) {
+        return Err(format!(
+            "{id} is {}: only a suspended run on another host is resumed",
+            j.state.as_str()
+        ));
+    }
+    next(j);
+    Ok(j.clone())
+}
+
+/// Lets go of the run's place in `launching` however the task that carries it ends, a panic
+/// included.
+struct Unlaunch {
+    manager: Manager,
+    id: String,
+}
+
+impl Drop for Unlaunch {
+    fn drop(&mut self) {
+        self.manager.work().unlaunch(&self.id);
+    }
 }
 
 impl Manager {
@@ -91,6 +142,7 @@ impl Manager {
         name: &str,
         lane: Option<&str>,
         verify: Option<&str>,
+        timeout: Option<u64>,
     ) -> Result<Placement, ManagerError> {
         let host = self.work().hosts.get(name).cloned().ok_or_else(|| {
             ManagerError::Invalid(format!(
@@ -103,6 +155,7 @@ impl Manager {
                 "a run on another host takes only the qoder lane (--lane qoder)".into(),
             ));
         }
+        let timeout = hosts::check_timeout(timeout, &host).map_err(ManagerError::Invalid)?;
         if verify.is_some() && self.work().hosts.verify_runner.is_empty() {
             return Err(ManagerError::Invalid(format!(
                 "the verify of a run on {name} runs on nezopt in the fence, and hosts.toml names no verify_runner: start it without --verify"
@@ -111,7 +164,7 @@ impl Manager {
         if self.work().cfg.ssh.is_none() {
             return Err(ManagerError::Invalid("no ssh on this host".into()));
         }
-        let held = self.host_runs(name);
+        let held = self.host_runs(name, None);
         if !self.probe_host(&host).await {
             return Ok(Placement::Fallback(format!(
                 "{name} offline: ran on nezopt"
@@ -123,15 +176,15 @@ impl Manager {
                 host.max_runs
             )));
         }
-        Ok(Placement::Host(host))
+        Ok(Placement::Host(host, timeout))
     }
 
-    /// The unfinished runs placed on the host.
-    fn host_runs(&self, name: &str) -> u32 {
+    /// The runs that hold a place on the host ([`holds_place`]), leaving `except` out.
+    fn host_runs(&self, name: &str, except: Option<&str>) -> u32 {
         self.work()
             .jobs()
             .iter()
-            .filter(|j| j.host.as_deref() == Some(name) && !j.state.is_terminal())
+            .filter(|j| holds_place(j, name) && Some(j.id.as_str()) != except)
             .count() as u32
     }
 
@@ -193,7 +246,7 @@ impl Manager {
                     ssh: h.ssh.clone(),
                     online: p.map(|p| p.online),
                     probed_at: p.map(|p| p.at.clone()),
-                    runs: self.host_runs(&h.name),
+                    runs: self.host_runs(&h.name, None),
                     max_runs: h.max_runs,
                 }
             })
@@ -201,11 +254,27 @@ impl Manager {
     }
 
     /// Starts the task that carries a placed run to its end. The id is in `launching` until
-    /// the task ends, so the poller never asks `lane` about it.
+    /// the task ends, so the poller never asks `lane` about it; the run itself goes on a task of
+    /// its own, so a panic in it is an end like any other (the run is suspended: its Qoder may
+    /// still be running on the host) and the id leaves `launching` whatever happens.
     pub(in crate::manager) fn spawn_remote(&self, id: String, host: Host, resume: bool) {
         let manager = self.clone();
         tokio::spawn(async move {
-            let out = manager.drive(&id, &host, resume).await;
+            let _unlaunch = Unlaunch {
+                manager: manager.clone(),
+                id: id.clone(),
+            };
+            let run = {
+                let (m, id, host) = (manager.clone(), id.clone(), host.clone());
+                async move { m.drive(&id, &host, resume).await }
+            };
+            let out = match caught(run).await {
+                Ok(out) => out,
+                Err(why) => Err(Stop::Suspend(format!(
+                    "the task that carried the run on {} failed ({why}): resume it",
+                    host.name
+                ))),
+            };
             match out {
                 Ok(()) => {}
                 Err(Stop::Suspend(note)) => {
@@ -227,7 +296,6 @@ impl Manager {
                     }
                 }
             }
-            manager.work().unlaunch(&id);
         });
     }
 
@@ -241,12 +309,25 @@ impl Manager {
         Some(out)
     }
 
+    /// [`claim_suspended`] on the stored list, saved when it took.
+    fn claim(
+        &self,
+        id: &str,
+        host: &str,
+        next: impl FnOnce(&mut WorkJob),
+    ) -> Result<WorkJob, ManagerError> {
+        let mut jobs = self.work().jobs();
+        let out = claim_suspended(&mut jobs, id, host, next).map_err(ManagerError::Invalid)?;
+        self.work().persist(&jobs);
+        Ok(out)
+    }
+
     async fn drive(&self, id: &str, host: &Host, resume: bool) -> Result<(), Stop> {
         let job = self
             .stored_job(id)
             .ok_or_else(|| Stop::Fail("the job is gone".into()))?;
         if resume {
-            let info = self.remote_info(host, id).await?;
+            let info = self.remote_info(host, &job).await?;
             if info.ws {
                 let rc = match info.exit {
                     RemoteExit::Code(rc) => rc,
@@ -256,18 +337,26 @@ impl Manager {
                             host.name
                         )))
                     }
-                    RemoteExit::Never => self.remote_run(host, &job).await?,
+                    RemoteExit::Never => {
+                        let spec = self.prepare_spec(host, &job).await?;
+                        self.remote_run(host, &job, spec).await?
+                    }
                 };
                 return self.collect(host, &job, rc).await;
             }
             // The clone never got there: start over from the send.
         }
+        // The spec is scanned before the bundle goes: nothing leaves when either has a secret.
+        let spec = self.prepare_spec(host, &job).await?;
         self.send_bundle(host, &job).await?;
-        let rc = self.remote_run(host, &job).await?;
+        let rc = self.remote_run(host, &job, spec).await?;
         self.collect(host, &job, rc).await
     }
 
-    /// One ssh call to the host: `cmd` under the host's shell prefix.
+    /// One ssh call to the host: `cmd` under the host's shell prefix. The child has the
+    /// cleared environment of every agentd child, and the agent socket is taken off it by name
+    /// too: with `-a` and `ForwardAgent=no` in [`hosts::ssh_args`], no key of nezopt's can be
+    /// used on the host's behalf.
     async fn ssh(
         &self,
         host: &Host,
@@ -278,11 +367,9 @@ impl Manager {
     ) -> Result<SshOut, String> {
         let bin = self.work().cfg.ssh.clone().ok_or("no ssh on this host")?;
         let mut c = clean_command(&bin);
-        c.args(hosts::ssh_args(host))
+        c.env_remove("SSH_AUTH_SOCK")
+            .args(hosts::ssh_args(host))
             .arg(hosts::remote_line(host, cmd));
-        if let Some(sock) = std::env::var_os("SSH_AUTH_SOCK") {
-            c.env("SSH_AUTH_SOCK", sock);
-        }
         let mut bytes = None;
         match input {
             Input::None => {
@@ -329,13 +416,14 @@ impl Manager {
         }
     }
 
-    /// What the run directory on the host holds; a call that does not end with the marker is
-    /// a lost host.
-    async fn remote_info(&self, host: &Host, id: &str) -> Result<RemoteInfo, Stop> {
+    /// What the run directory on the host holds, its pinned branch's head included; a call
+    /// that does not end with the marker is a lost host.
+    async fn remote_info(&self, host: &Host, job: &WorkJob) -> Result<RemoteInfo, Stop> {
+        let branch = job.branch.as_deref().unwrap_or_default();
         let out = self
             .ssh(
                 host,
-                &hosts::info_cmd(host, id, ""),
+                &hosts::info_cmd(host, &job.id, branch),
                 Input::None,
                 None,
                 SSH_SHORT,
@@ -351,13 +439,49 @@ impl Manager {
         })
     }
 
-    /// Bundles the branch, scans the bundle, and sends it to a fresh clone on the host.
+    /// The run's own directory on nezopt: the only place its files go. A job without one is
+    /// refused rather than written anywhere else.
+    fn run_dir(&self, job: &WorkJob) -> Result<PathBuf, Stop> {
+        let dir = self.work().cfg.dir.join(&job.id);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| Stop::Fail(format!("cannot make {}: {e}", dir.display())))?;
+        Ok(dir)
+    }
+
+    /// The exact bytes the host's Qoder gets on stdin (the shared guidelines, then the spec),
+    /// scanned by gitleaks as they are: a finding or a scanner that fails, and nothing goes.
+    async fn prepare_spec(&self, host: &Host, job: &WorkJob) -> Result<Vec<u8>, Stop> {
+        let spec = std::fs::read_to_string(&job.spec_path)
+            .map_err(|e| Stop::Fail(format!("cannot read the spec: {e}")))?;
+        let mut sent = match crate::guidelines::load(Path::new(&job.workspace)).await {
+            crate::guidelines::Found::Text(text) => crate::guidelines::wrap(&text),
+            _ => String::new(),
+        };
+        sent.push_str(&spec);
+        let bytes = sent.into_bytes();
+        let run_dir = self.run_dir(job)?;
+        let file = run_dir.join("sent-spec.md");
+        std::fs::write(&file, &bytes)
+            .map_err(|e| Stop::Fail(format!("cannot write {}: {e}", file.display())))?;
+        self.gitleaks(
+            "dir",
+            &file,
+            &run_dir.join("gitleaks-spec.json"),
+            "the spec",
+            &host.name,
+        )
+        .await
+        .map_err(Stop::Fail)?;
+        Ok(bytes)
+    }
+
+    /// Bundles the pinned branch, scans the bundle, and sends it to a fresh clone on the host.
     async fn send_bundle(&self, host: &Host, job: &WorkJob) -> Result<(), Stop> {
-        let facts = git_facts(&job.workspace).await;
-        let branch = facts.branch.ok_or_else(|| {
-            Stop::Fail("the workspace is not on a branch: nothing to send".into())
-        })?;
-        let run_dir = self.work().cfg.dir.join(&job.id);
+        let branch = job
+            .branch
+            .clone()
+            .ok_or_else(|| Stop::Fail("the run has no pinned branch: nothing to send".into()))?;
+        let run_dir = self.run_dir(job)?;
         let bundle = run_dir.join("send.bundle");
         let _ = std::fs::remove_file(&bundle);
         local(
@@ -374,7 +498,7 @@ impl Manager {
         )
         .await
         .map_err(|e| Stop::Fail(format!("cannot bundle {branch}: {e}")))?;
-        let scanned = self.scan(&bundle, &run_dir, &host.name).await;
+        let scanned = self.scan_bundle(&bundle, &run_dir, &host.name).await;
         if let Err(e) = scanned {
             let _ = std::fs::remove_file(&bundle);
             return Err(Stop::Fail(e));
@@ -406,11 +530,8 @@ impl Manager {
         Ok(())
     }
 
-    /// gitleaks over a bare clone of the bundle: a clean scan or the reason nothing is sent.
-    async fn scan(&self, bundle: &Path, run_dir: &Path, host: &str) -> Result<(), String> {
-        let gitleaks = self.work().cfg.gitleaks.clone().ok_or_else(|| {
-            format!("gitleaks was not found (LUCINA_AGENTD_GITLEAKS): not sent to {host}")
-        })?;
+    /// gitleaks over a bare clone of the bundle.
+    async fn scan_bundle(&self, bundle: &Path, run_dir: &Path, host: &str) -> Result<(), String> {
         let scan = run_dir.join("scan.git");
         let _ = std::fs::remove_dir_all(&scan);
         let cloned = local(
@@ -429,48 +550,70 @@ impl Manager {
                 "cannot open the bundle for gitleaks: {e}: not sent to {host}"
             ));
         }
-        let report = run_dir.join("gitleaks.json");
+        let res = self
+            .gitleaks(
+                "git",
+                &scan,
+                &run_dir.join("gitleaks.json"),
+                "the bundle",
+                host,
+            )
+            .await;
+        let _ = std::fs::remove_dir_all(&scan);
+        res
+    }
+
+    /// One gitleaks scan (`git` over a repository, `dir` over a file): a clean scan or the
+    /// reason nothing is sent. Every answer but a clean exit 0 refuses.
+    async fn gitleaks(
+        &self,
+        mode: &str,
+        target: &Path,
+        report: &Path,
+        what: &str,
+        host: &str,
+    ) -> Result<(), String> {
+        let gitleaks = self.work().cfg.gitleaks.clone().ok_or_else(|| {
+            format!(
+                "gitleaks was not found (LUCINA_AGENTD_GITLEAKS): {what} was not sent to {host}"
+            )
+        })?;
         let mut c = clean_command(&gitleaks);
-        c.args(["git", "--no-banner", "--redact", "--exit-code", "1"])
+        c.args([mode, "--no-banner", "--redact", "--exit-code", "1"])
             .arg("--report-path")
-            .arg(&report)
-            .arg(&scan)
+            .arg(report)
+            .arg(target)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        let res = tokio::time::timeout(LOCAL_LIMIT, c.output()).await;
-        let _ = std::fs::remove_dir_all(&scan);
-        match res {
+        match tokio::time::timeout(LOCAL_LIMIT, c.output()).await {
             Ok(Ok(o)) if o.status.success() => Ok(()),
             Ok(Ok(o)) if o.status.code() == Some(1) => Err(format!(
-                "gitleaks found a secret in the bundle or could not scan it (see {}): not sent to {host}",
+                "gitleaks found a secret in {what} or could not scan it (see {}): not sent to {host}",
                 report.display()
             )),
             Ok(Ok(o)) => Err(format!(
-                "gitleaks failed ({}): {}: not sent to {host}",
+                "gitleaks failed on {what} ({}): {}: not sent to {host}",
                 exit_text(o.status.code()),
                 tail_chars(String::from_utf8_lossy(&o.stderr).trim(), 200)
             )),
-            Ok(Err(e)) => Err(format!("cannot start gitleaks: {e}: not sent to {host}")),
-            Err(_) => Err(format!("gitleaks did not finish: not sent to {host}")),
+            Ok(Err(e)) => Err(format!(
+                "cannot start gitleaks on {what}: {e}: not sent to {host}"
+            )),
+            Err(_) => Err(format!(
+                "gitleaks did not finish on {what}: not sent to {host}"
+            )),
         }
     }
 
-    /// The Qoder call on the host, the spec (with the shared guidelines first) on stdin; its
-    /// exit code, or a lost host.
-    async fn remote_run(&self, host: &Host, job: &WorkJob) -> Result<i32, Stop> {
-        let spec = std::fs::read_to_string(&job.spec_path)
-            .map_err(|e| Stop::Fail(format!("cannot read the spec: {e}")))?;
-        let mut sent = match crate::guidelines::load(Path::new(&job.workspace)).await {
-            crate::guidelines::Found::Text(text) => crate::guidelines::wrap(&text),
-            _ => String::new(),
-        };
-        sent.push_str(&spec);
+    /// The Qoder call on the host with `spec` (the scanned bytes) on stdin; its exit code, or a
+    /// lost host.
+    async fn remote_run(&self, host: &Host, job: &WorkJob, spec: Vec<u8>) -> Result<i32, Stop> {
         let model = job
             .model
             .clone()
             .unwrap_or_else(|| hosts::qoder_model(None));
-        let timeout = job.timeout_secs.unwrap_or(host.timeout_secs);
+        let timeout = hosts::check_timeout(job.timeout_secs, host).map_err(Stop::Fail)?;
         self.update_job(&job.id, |j| {
             j.state = WorkState::Running;
             j.note = None;
@@ -479,9 +622,9 @@ impl Manager {
             .ssh(
                 host,
                 &hosts::run_cmd(host, &job.id, &model, timeout),
-                Input::Bytes(sent.into_bytes()),
+                Input::Bytes(spec),
                 None,
-                Duration::from_secs(timeout) + SSH_GRACE,
+                Duration::from_secs(timeout).saturating_add(SSH_GRACE),
             )
             .await
             .map_err(|e| Stop::Suspend(format!("lost {} mid-run: {e}", host.name)))?;
@@ -489,47 +632,60 @@ impl Manager {
             .ok_or_else(|| Stop::Suspend(format!("lost {} mid-run: {}", host.name, why(&out))))
     }
 
-    /// Fetches what the run committed, decides its end like `lane` does, runs the verify on
-    /// nezopt, and removes the run directory on the host after a clean fetch.
+    /// Fetches what the run committed on its pinned branch, decides its end like `lane` does,
+    /// runs the verify on nezopt only for commits that landed on that branch, and removes the
+    /// run directory on the host after a clean landing.
     async fn collect(&self, host: &Host, job: &WorkJob, rc: i32) -> Result<(), Stop> {
-        let info = self.remote_info(host, &job.id).await?;
+        let info = self.remote_info(host, job).await?;
+        let pinned = job.branch.clone().unwrap_or_default();
         let base = job.base_head.clone();
         let moved = info.head.as_ref().filter(|h| Some(*h) != base.as_ref());
+        // A clone that left the pinned branch may hold work nowhere this run brings back.
+        let left_branch = info.ws && info.branch.as_deref() != Some(pinned.as_str());
         let mut notes = Vec::new();
-        let mut fetched = true;
-        if let Some(head) = moved {
-            match self.fetch_back(host, job, head).await? {
-                Ok(note) => notes.extend(note),
-                Err(e) => {
-                    fetched = false;
-                    notes.push(e);
-                }
-            }
-        }
+        let landing = match moved {
+            Some(head) => self.fetch_back(host, job, head).await?,
+            None => Landing::Landed,
+        };
         let mut state = if rc != 0 {
-            notes.insert(0, format!("Qoder exited {rc} on {}", host.name));
+            notes.push(format!("Qoder exited {rc} on {}", host.name));
             WorkState::Failed
-        } else if info.dirty > 0 {
-            notes.insert(
-                0,
-                format!(
-                    "{} file(s) left uncommitted on {} in {}",
-                    info.dirty,
-                    host.name,
-                    job.remote_dir.as_deref().unwrap_or_default()
-                ),
-            );
+        } else if info.dirty > 0 || left_branch {
+            if info.dirty > 0 {
+                notes.push(format!(
+                    "{} file(s) left uncommitted on {}",
+                    info.dirty, host.name
+                ));
+            }
+            if left_branch {
+                notes.push(format!(
+                    "the clone on {} is not on {pinned} any more",
+                    host.name
+                ));
+            }
+            notes.push(format!(
+                "the remote directory stays: {}",
+                job.remote_dir.as_deref().unwrap_or_default()
+            ));
             WorkState::EndedDirty
         } else if moved.is_none() {
             WorkState::EndedEmpty
         } else {
             WorkState::Done
         };
-        if !fetched && state == WorkState::Done {
-            state = WorkState::Failed;
+        let landed = matches!(landing, Landing::Landed);
+        match landing {
+            Landing::Landed => {}
+            Landing::Kept(n) | Landing::Missing(n) => {
+                notes.push(n);
+                // Commits that are not on the pinned branch are never a finished run.
+                if state == WorkState::Done {
+                    state = WorkState::Failed;
+                }
+            }
         }
         let mut verify = None;
-        if state == WorkState::Done {
+        if state == WorkState::Done && landed {
             if let Some(cmd) = &job.verify {
                 let code = self.verify_here(job, cmd).await;
                 verify = Some(code);
@@ -540,7 +696,7 @@ impl Manager {
                 };
             }
         }
-        if fetched && info.dirty == 0 {
+        if landed && info.dirty == 0 && !left_branch {
             let removed = self
                 .ssh(
                     host,
@@ -578,23 +734,22 @@ impl Manager {
         Ok(())
     }
 
-    /// Brings the commits after the base home: a bundle over ssh's stdout, fetched into the
-    /// worktree and fast-forwarded onto its branch. The outer error is a lost host; the inner
-    /// one a fetch that did not land; the inner `Ok` a note to keep.
-    async fn fetch_back(
-        &self,
-        host: &Host,
-        job: &WorkJob,
-        head: &str,
-    ) -> Result<Result<Option<String>, String>, Stop> {
-        let Some(base) = &job.base_head else {
-            return Ok(Err("the run has no base commit to bundle from".into()));
+    /// Brings the pinned branch's commits after the base home: a bundle over ssh's stdout,
+    /// fetched with no tags and every object checked, then fast-forwarded onto the pinned branch
+    /// only when the worktree has that branch checked out. Anything else keeps the commits at
+    /// `refs/lucina/remote/<id>` and says so. The error is a lost host.
+    async fn fetch_back(&self, host: &Host, job: &WorkJob, head: &str) -> Result<Landing, Stop> {
+        let (Some(base), Some(branch)) = (&job.base_head, &job.branch) else {
+            return Ok(Landing::Missing(
+                "the run has no base commit or pinned branch to fetch on".into(),
+            ));
         };
-        let file = self.work().cfg.dir.join(&job.id).join("back.bundle");
+        let run_dir = self.run_dir(job)?;
+        let file = run_dir.join("back.bundle");
         let out = self
             .ssh(
                 host,
-                &hosts::bundle_cmd(host, &job.id, base, ""),
+                &hosts::bundle_cmd(host, &job.id, base, branch),
                 Input::None,
                 Some(file.as_path()),
                 SSH_SEND,
@@ -610,31 +765,55 @@ impl Manager {
         }
         let ws = job.workspace.as_str();
         let f = file.display().to_string();
-        let fetched = local("git", &["-C", ws, "fetch", "-q", &f, "HEAD"]).await;
-        let landed = match fetched {
-            Err(e) => {
-                return Ok(Err(format!(
-                    "cannot fetch the bundle from {}: {e}",
-                    host.name
-                )))
-            }
-            Ok(()) => git_output(ws, &["rev-parse", "FETCH_HEAD"]).await,
-        };
-        if landed.as_deref() != Some(head) {
-            return Ok(Err(format!(
+        let r = format!("refs/heads/{branch}");
+        let fetched = local(
+            "git",
+            &[
+                "-c",
+                "transfer.fsckObjects=true",
+                "-c",
+                "fetch.fsckObjects=true",
+                "-C",
+                ws,
+                "fetch",
+                "--no-tags",
+                "-q",
+                &f,
+                &r,
+            ],
+        )
+        .await;
+        let _ = std::fs::remove_file(&file);
+        if let Err(e) = fetched {
+            return Ok(Landing::Missing(format!(
+                "cannot fetch the bundle from {}: {e}",
+                host.name
+            )));
+        }
+        if git_output(ws, &["rev-parse", "FETCH_HEAD"])
+            .await
+            .as_deref()
+            != Some(head)
+        {
+            return Ok(Landing::Missing(format!(
                 "the bundle from {} did not hold {head}",
                 host.name
             )));
         }
-        let _ = std::fs::remove_file(&file);
-        if let Err(e) = local("git", &["-C", ws, "merge", "--ff-only", "-q", head]).await {
-            let r = format!("refs/lucina/remote/{}", job.id);
-            let _ = local("git", &["-C", ws, "update-ref", &r, head]).await;
-            return Ok(Ok(Some(format!(
-                "the worktree did not fast-forward to {head} ({e}): the commits are at {r}"
-            ))));
+        let keep = format!("refs/lucina/remote/{}", job.id);
+        let checked_out = git_output(ws, &["symbolic-ref", "-q", "--short", "HEAD"]).await;
+        if checked_out.as_deref() == Some(branch.as_str()) {
+            let merged = local("git", &["-C", ws, "merge", "--ff-only", "-q", head]).await;
+            let on_branch = git_output(ws, &["rev-parse", &r]).await;
+            if merged.is_ok() && on_branch.as_deref() == Some(head) {
+                return Ok(Landing::Landed);
+            }
         }
-        Ok(Ok(None))
+        let _ = local("git", &["-C", ws, "update-ref", &keep, head]).await;
+        Ok(Landing::Kept(format!(
+            "the commits did not land on {branch} (the worktree has {} checked out or cannot fast-forward): they are at {keep}",
+            checked_out.as_deref().unwrap_or("no branch")
+        )))
     }
 
     /// The verify of a remote run, on nezopt, under the fenced runner of the host table.
@@ -643,18 +822,20 @@ impl Manager {
         let Some((first, rest)) = runner.split_first() else {
             return -1;
         };
-        let out = |name: &str| {
-            std::fs::File::create(self.work().cfg.dir.join(&job.id).join(name))
-                .map(Stdio::from)
-                .unwrap_or_else(|_| Stdio::null())
+        let Ok(run_dir) = self.run_dir(job) else {
+            return -1;
+        };
+        let out = |name: &str| std::fs::File::create(run_dir.join(name)).map(Stdio::from);
+        let (Ok(stdout), Ok(stderr)) = (out("verify.out"), out("verify.err")) else {
+            return -1;
         };
         let mut c = clean_command(first);
         c.args(rest)
             .args(["sh", "-c", cmd])
             .current_dir(&job.workspace)
             .stdin(Stdio::null())
-            .stdout(out("verify.out"))
-            .stderr(out("verify.err"));
+            .stdout(stdout)
+            .stderr(stderr);
         match tokio::time::timeout(VERIFY_LIMIT, c.status()).await {
             Ok(Ok(s)) => s.code().unwrap_or(-1),
             _ => -1,
@@ -663,13 +844,15 @@ impl Manager {
 
     /// `lagent work resume`: a suspended run goes on, on its host (which must answer and have
     /// room) or, with `here`, on nezopt through `lane` from the head the worktree has after
-    /// whatever could still be fetched.
+    /// whatever could still be fetched. Everything happens under the placement lock, and the
+    /// change of state is one compare-and-set on the stored list: a run is taken up once.
     pub async fn work_resume(
         &self,
         id: &str,
         here: bool,
-        _force: bool,
+        force: bool,
     ) -> Result<WorkJob, ManagerError> {
+        let _placing = self.work().place.lock().await;
         let job = self.work_get(id)?;
         let name = match (&job.host, job.state) {
             (Some(h), WorkState::Suspended) => h.clone(),
@@ -684,15 +867,14 @@ impl Manager {
             ManagerError::Invalid(format!("no host \"{name}\" in the host table any more"))
         })?;
         if here {
-            return self.resume_here(job, &host).await;
+            return self.resume_here(job, &host, force).await;
         }
-        let _placing = self.work().place.lock().await;
         if !self.probe_host(&host).await {
             return Err(ManagerError::Invalid(format!(
                 "{name} offline: resume later, or resume --here to run it on nezopt"
             )));
         }
-        let held = self.host_runs(&name);
+        let held = self.host_runs(&name, Some(id));
         if held >= host.max_runs {
             return Err(ManagerError::Invalid(format!(
                 "{name} busy ({held} of {} runs): resume later",
@@ -704,41 +886,95 @@ impl Manager {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(id.to_string());
-        let out = self
-            .update_job(id, |j| {
-                j.state = WorkState::Running;
-                j.note = Some(format!("resumed on {name}"));
-                j.note_from_lane = false;
-            })
-            .ok_or_else(|| ManagerError::WorkNotFound(id.to_string()))?;
-        self.spawn_remote(id.to_string(), host, true);
-        Ok(out)
+        let claimed = self.claim(id, &name, |j| {
+            j.state = WorkState::Running;
+            j.note = Some(format!("resumed on {name}"));
+            j.note_from_lane = false;
+        });
+        match claimed {
+            Ok(out) => {
+                self.spawn_remote(id.to_string(), host, true);
+                Ok(out)
+            }
+            Err(e) => {
+                self.work().unlaunch(id);
+                Err(e)
+            }
+        }
     }
 
-    async fn resume_here(&self, job: WorkJob, host: &Host) -> Result<WorkJob, ManagerError> {
+    /// The `--here` half of [`Manager::work_resume`], under its placement lock. A host that says
+    /// its Qoder is still running refuses it unless `force`: two writers on one brief is what
+    /// a resume must not make.
+    async fn resume_here(
+        &self,
+        job: WorkJob,
+        host: &Host,
+        force: bool,
+    ) -> Result<WorkJob, ManagerError> {
         let lane_bin = self.work_lane()?.to_path_buf();
         let scoped = self.start_scope().await?;
         let id = job.id.clone();
-        // Whatever the run committed before it was cut off, when the host answers now.
-        let mut note = format!("{} lost: ran on nezopt", host.name);
-        if self.probe_host(host).await {
-            if let Ok(info) = self.remote_info(host, &id).await {
-                if let Some(head) = info
-                    .head
-                    .as_ref()
-                    .filter(|h| Some(*h) != job.base_head.as_ref())
-                {
-                    if let Ok(Ok(_)) = self.fetch_back(host, &job, head).await {
-                        note = format!("{} lost: ran on nezopt from {}", host.name, short(head));
-                    }
-                }
-            }
+        let info = if self.probe_host(host).await {
+            self.remote_info(host, &job).await.ok()
+        } else {
+            None
+        };
+        if info.as_ref().is_some_and(|i| i.exit == RemoteExit::Running) && !force {
+            return Err(ManagerError::Invalid(format!(
+                "Qoder is still running on {} for {id}: resume --here later, or with --force",
+                host.name
+            )));
         }
         let scope = if scoped {
             Some(scope_unit(&id).map_err(ManagerError::Invalid)?)
         } else {
             None
         };
+        self.work()
+            .launching
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.clone());
+        let mut note = match &info {
+            Some(_) => format!("{} lost: ran on nezopt", host.name),
+            None => format!(
+                "{} lost and unreachable: ran on nezopt; what it committed since stays there",
+                host.name
+            ),
+        };
+        let claimed = self.claim(&id, &host.name, |j| {
+            j.host = None;
+            j.state = WorkState::Starting;
+            j.note = Some(note.clone());
+            j.note_from_lane = false;
+            j.ended_at = None;
+            j.scope = scope.clone();
+        });
+        let mut job = match claimed {
+            Ok(j) => j,
+            Err(e) => {
+                self.work().unlaunch(&id);
+                return Err(e);
+            }
+        };
+        // Whatever the run committed before it was cut off, when the host answered.
+        if let Some(head) = info
+            .as_ref()
+            .and_then(|i| i.head.as_ref())
+            .filter(|h| Some(*h) != job.base_head.as_ref())
+        {
+            note = match self.fetch_back(host, &job, head).await {
+                Ok(Landing::Landed) => {
+                    format!("{} lost: ran on nezopt from {}", host.name, short(head))
+                }
+                Ok(Landing::Kept(n)) | Ok(Landing::Missing(n)) => format!("{note}; {n}"),
+                Err(Stop::Suspend(n)) | Err(Stop::Fail(n)) => format!("{note}; {n}"),
+            };
+            if let Some(j) = self.update_job(&id, |j| j.note = Some(note.clone())) {
+                job = j;
+            }
+        }
         if let Some(run_id) = &job.run_id {
             // The run moves: its row says where it goes on.
             if let Err(e) = self.append_run_row(
@@ -753,28 +989,19 @@ impl Manager {
                 tracing::error!(run = run_id, error = %e, "cannot write the run's id row");
             }
         }
-        self.work()
-            .launching
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(id.clone());
-        let job = self
-            .update_job(&id, |j| {
-                j.host = None;
-                j.state = WorkState::Starting;
-                j.note = Some(note.clone());
-                j.note_from_lane = false;
-                j.ended_at = None;
-                j.scope = scope.clone();
-            })
-            .ok_or_else(|| ManagerError::WorkNotFound(id.clone()))?;
         let run_dir = self.work().cfg.dir.join(&id);
         let manager = self.clone();
         let launched = job.clone();
         let handle = tokio::spawn(async move { manager.launch(lane_bin, launched, run_dir).await });
-        handle
-            .await
-            .map_err(|e| ManagerError::Invalid(format!("the start did not finish: {e}")))
+        match handle.await {
+            Ok(out) => Ok(out),
+            Err(e) => {
+                self.work().unlaunch(&id);
+                Err(ManagerError::Invalid(format!(
+                    "the start did not finish: {e}"
+                )))
+            }
+        }
     }
 }
 
@@ -821,7 +1048,18 @@ async fn local(program: &str, args: &[&str]) -> Result<(), String> {
 async fn caught<T: Send + 'static>(
     fut: impl std::future::Future<Output = T> + Send + 'static,
 ) -> Result<T, String> {
-    Ok(fut.await)
+    match tokio::spawn(fut).await {
+        Ok(v) => Ok(v),
+        Err(e) if e.is_panic() => {
+            let p = e.into_panic();
+            Err(p
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "a panic".into()))
+        }
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -840,5 +1078,49 @@ mod tests {
         .await
         .unwrap_err();
         assert!(e.contains("boom"), "{e}");
+    }
+
+    fn suspended(id: &str, host: &str) -> WorkJob {
+        WorkJob {
+            id: id.into(),
+            host: Some(host.into()),
+            state: WorkState::Suspended,
+            ..WorkJob::default()
+        }
+    }
+
+    #[test]
+    fn a_resume_takes_a_run_up_once() {
+        let mut jobs = vec![suspended("a", "s20")];
+        let first = claim_suspended(&mut jobs, "a", "s20", |j| j.state = WorkState::Running);
+        assert_eq!(first.unwrap().state, WorkState::Running);
+        // The second, on the same list, finds the run no longer suspended and changes nothing.
+        let second = claim_suspended(&mut jobs, "a", "s20", |j| j.state = WorkState::Starting);
+        assert!(second.unwrap_err().contains("running"));
+        assert_eq!(jobs[0].state, WorkState::Running);
+        // Nor is a run on another host, or one that is not there, taken.
+        let mut jobs = vec![suspended("a", "surya")];
+        assert!(claim_suspended(&mut jobs, "a", "s20", |_| {}).is_err());
+        assert!(claim_suspended(&mut jobs, "b", "surya", |_| {}).is_err());
+    }
+
+    #[test]
+    fn suspended_runs_hold_their_place_and_ended_ones_do_not() {
+        let mut j = suspended("a", "s20");
+        assert!(holds_place(&j, "s20"));
+        assert!(!holds_place(&j, "surya"));
+        for (state, holds) in [
+            (WorkState::Starting, true),
+            (WorkState::Running, true),
+            (WorkState::Done, false),
+            (WorkState::Failed, false),
+            (WorkState::EndedDirty, false),
+        ] {
+            j.state = state;
+            assert_eq!(holds_place(&j, "s20"), holds, "{state:?}");
+        }
+        j.host = None;
+        j.state = WorkState::Running;
+        assert!(!holds_place(&j, "s20"));
     }
 }
