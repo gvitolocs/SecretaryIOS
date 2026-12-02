@@ -3249,14 +3249,17 @@ mod fix1_tests {
     #[tokio::test]
     async fn a_device_error_echoing_the_url_query_and_the_value_is_scrubbed_on_every_op() {
         let url = "https://example.com/a?token=QUERYSECRET#fragsecret";
-        let echo = format!("failed on {url}: query token=QUERYSECRET, typed {CANARY}");
-        for (args, leaks) in [
+        let open_echo = format!("failed on {url}: query token=QUERYSECRET");
+        let type_echo = format!("device failed while typing {CANARY}");
+        for (args, echo, leaks) in [
             (
                 json!({"op": "open", "url": url}),
+                open_echo,
                 ["QUERYSECRET", "fragsecret"],
             ),
             (
                 json!({"op": "type", "id": "n1", "value": CANARY}),
+                type_echo,
                 [CANARY, CANARY],
             ),
         ] {
