@@ -1,9 +1,10 @@
 //! agent-lessons — the nightly learner of Lucina Agents (LA-C085).
 //!
-//! Every night it reads how the agents were used and writes two things: a report of the numbers,
-//! and for each number that crossed a stated threshold a proposal a human can read. It reports and
-//! proposes only. It never changes a rule, a gate, a config or a line of code, and it never applies
-//! a proposal.
+//! Every night it reads how the agents were used and writes three things: a report of the numbers,
+//! for each number that crossed a stated threshold a proposal package a human can read, and one
+//! short daily page — `package-<date>.md` — holding at most five of them, ranked by what they would
+//! save (LA-C087). It reports and proposes only. It never changes a rule, a gate, a config or a line
+//! of code, and it never applies a proposal.
 //!
 //! It reads three records and nothing else — `status.json` of each lane run directory, agentd's run
 //! store `work/jobs.json`, and the id store `ids/ids.jsonl` — and within them only metadata: states,
@@ -45,7 +46,8 @@ const USAGE: &str = "usage: agent-lessons [--lane-dir DIR] [--state-dir DIR] [--
 
 /// What the job is, in the lines `--help` prints after the usage.
 const SUMMARY: &str = "the nightly learner of Lucina Agents: it reads how the agents were used and writes a
-report of the numbers, and a proposal for each crossed threshold. It reports and proposes only:
+report of the numbers, a proposal for each crossed threshold, and one short page a day ranking the
+findings that would save the most. It reports and proposes only:
 it changes no rule, no gate, no config and no line of code, and it applies nothing.
 It reads metadata only: never a message, a prompt, a transcript or a diff.
 It writes only under --out.
@@ -53,7 +55,7 @@ It writes only under --out.
 What it reads, and where it writes, unless the flags say otherwise:
   --lane-dir   the lane run directories, each with a status.json  (/home/nez/scratch/offload/lane)
   --state-dir  agentd's state: work/jobs.json and ids/ids.jsonl  (/home/nez/.local/share/lucina-agentd)
-  --out        the report and the proposals  (/home/nez/scratch/agent-lessons)
+  --out        the report, the package page and the proposals  (/home/nez/scratch/agent-lessons)
   --date       the day to report for, else the newest timestamp in the records
   --window-days  how many days back to look, 1..=365  (14)";
 
@@ -145,8 +147,20 @@ fn parse(raw: impl Iterator<Item = String>) -> Result<Command, String> {
 /// What a run did, for the summary line and the exit code.
 struct Done {
     report: String,
+    package: String,
+    items: usize,
     proposals: Vec<String>,
     stale: Vec<String>,
+}
+
+/// The name the daily package is written under (LA-C087).
+fn package_name(date: &str) -> String {
+    format!("package-{date}.md")
+}
+
+/// A count with its noun, so the summary line never says `1 items`.
+fn said(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 fn run(args: &Args) -> Result<Done, String> {
@@ -154,6 +168,8 @@ fn run(args: &Args) -> Result<Done, String> {
     let m = metrics::compute(&corpus, args.date.as_deref(), args.window_days);
     let fired = proposals::thresholds(&m);
     let raised = proposals::raise(&m, &fired);
+    let items = proposals::package(&m, &fired);
+    let crossed = fired.iter().filter(|t| t.fired).count();
 
     let out = output::Out::new(&args.out);
     out.prepare()?;
@@ -162,12 +178,15 @@ fn run(args: &Args) -> Result<Done, String> {
         m: &m,
         thresholds: &fired,
         proposals: &raised,
+        items: &items,
         lane_dir: &args.lane_dir.to_string_lossy(),
         state_dir: &args.state_dir.to_string_lossy(),
         stale: &[],
     });
     let report_rel = format!("report-{}.md", m.date);
     out.write(&report_rel, &page)?;
+    let package_rel = package_name(&m.date);
+    out.write(&package_rel, &report::package_md(&m, &items, crossed))?;
 
     let mut names = Vec::new();
     for p in &raised {
@@ -193,6 +212,7 @@ fn run(args: &Args) -> Result<Done, String> {
             m: &m,
             thresholds: &fired,
             proposals: &raised,
+            items: &items,
             lane_dir: &args.lane_dir.to_string_lossy(),
             state_dir: &args.state_dir.to_string_lossy(),
             stale: &stale,
@@ -202,6 +222,8 @@ fn run(args: &Args) -> Result<Done, String> {
 
     Ok(Done {
         report: report_rel,
+        package: package_rel,
+        items: items.len(),
         proposals: names,
         stale,
     })
@@ -225,16 +247,22 @@ fn main() -> ExitCode {
     match run(&args) {
         Ok(done) => {
             println!(
-                "agent-lessons: {} in {}, {} proposals raised{}",
+                "agent-lessons: {} and {} ({}) in {}, raised {}{}",
                 done.report,
+                done.package,
+                said(done.items, "item", "items"),
                 args.out.display(),
-                done.proposals.len(),
+                said(done.proposals.len(), "proposal", "proposals"),
                 if done.stale.is_empty() {
                     String::new()
                 } else {
                     format!(
-                        ", {} proposal directories left from an earlier night",
-                        done.stale.len()
+                        ", {} left from an earlier night",
+                        said(
+                            done.stale.len(),
+                            "proposal directory",
+                            "proposal directories"
+                        )
                     )
                 }
             );
@@ -264,6 +292,21 @@ mod tests {
             Command::Run(a) => a,
             Command::Help => panic!("help answered where flags were given"),
         }
+    }
+
+    #[test]
+    fn the_package_is_named_for_the_night_it_pages() {
+        assert_eq!(package_name("2026-12-01"), "package-2026-12-01.md");
+        // And the design note names the same page, so the tool and its document agree.
+        let note = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/design/agent-lessons.md"
+        ))
+        .expect("the design note this tool is documented in");
+        assert!(
+            note.contains("package-<date>.md"),
+            "the note never names the page the nightly writes"
+        );
     }
 
     #[test]

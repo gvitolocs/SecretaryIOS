@@ -43,6 +43,21 @@ fn the_small_corpus_leaks_nothing_either() {
 }
 
 #[test]
+fn the_lane_only_corpus_and_its_package_leak_nothing() {
+    let v = world(LANE_ONLY_CORPUS);
+    let run = nightly(&v, &["--date", DATE]);
+    assert_clean("stdout", &run.stdout);
+    assert_clean("stderr", &run.stderr);
+    for f in list(&v.out) {
+        assert_clean(&f, &read(&v.out.join(&f)));
+    }
+    assert!(
+        !package(&v).is_empty(),
+        "the lane-only night wrote no package to leak from"
+    );
+}
+
+#[test]
 fn evidence_rows_hold_numbers_ids_and_names_and_no_paths() {
     let w = world("corpus");
     nightly(&w, &["--date", DATE]);

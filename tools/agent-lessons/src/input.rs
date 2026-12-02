@@ -542,6 +542,14 @@ fn read_file(path: &Path, record: &str, problems: &mut Vec<Problem>) -> Option<S
     }
 }
 
+/// Lane's own folders among the run directories. Everything under the lane root whose name starts
+/// with `_` is bookkeeping — `_alerts`, `_cooldown`, `_fence`, `_guard`, `_host`, `_locks`,
+/// `_prio`, `_probe`, `_scopes`, `_slots` — and never a run, so its lack of a `status.json` is not
+/// a record the nightly could not read.
+fn bookkeeping(name: &str) -> bool {
+    name.starts_with('_')
+}
+
 /// Read the corpus. A directory that is not there is an empty corpus, not an error: the first
 /// night after a fresh install has nothing to say, and the report has to be written anyway.
 pub fn read(lane_dir: &Path, state_dir: &Path) -> Corpus {
@@ -576,6 +584,9 @@ pub fn read(lane_dir: &Path, state_dir: &Path) -> Corpus {
 
     // the lane run directories, each with its own status
     for dir in subdirs(lane_dir) {
+        if bookkeeping(&dir) {
+            continue;
+        }
         let record = format!("lane/{dir}");
         let path = lane_dir.join(&dir).join(STATUS);
         let Some(text) = read_file(&path, &record, &mut corpus.problems) else {
@@ -650,6 +661,31 @@ pub fn read(lane_dir: &Path, state_dir: &Path) -> Corpus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lanes_own_bookkeeping_is_not_a_run() {
+        for name in [
+            "_alerts",
+            "_cooldown",
+            "_fence",
+            "_guard",
+            "_host",
+            "_locks",
+            "_prio",
+            "_probe",
+            "_scopes",
+            "_slots",
+        ] {
+            assert!(bookkeeping(name), "{name} was counted as a run");
+        }
+        for name in ["la-r116-rho", "la-r196-nightly", "corpus", "r196"] {
+            assert!(!bookkeeping(name), "{name} is a run directory");
+        }
+        assert!(
+            bookkeeping("_"),
+            "even a bare underscore is lane's, not a run"
+        );
+    }
 
     #[test]
     fn the_keys_it_reads_are_the_keys_the_design_note_lists() {

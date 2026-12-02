@@ -106,9 +106,11 @@ fn every_written_path_is_under_the_out_directory() {
             "the nightly wrote {p}, which is not under --out"
         );
     }
-    // And the out tree holds only what a report and a proposal package are made of.
+    // And the out tree holds only what a report, a package page and a proposal are made of.
     for f in list(&w.out) {
-        let allowed = f == format!("report-{DATE}.md") || f.starts_with("proposals/");
+        let allowed = f == format!("report-{DATE}.md")
+            || f == format!("package-{DATE}.md")
+            || f.starts_with("proposals/");
         assert!(allowed, "unexpected output file {f:?}");
         if f.starts_with("proposals/") {
             let tail = f.trim_start_matches("proposals/");
@@ -119,6 +121,11 @@ fn every_written_path_is_under_the_out_directory() {
             );
         }
     }
+    assert!(
+        w.out.join(format!("package-{DATE}.md")).is_file(),
+        "the daily package was written somewhere other than the root of --out: {:?}",
+        list(&w.out)
+    );
 }
 
 #[test]

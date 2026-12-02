@@ -1,0 +1,17 @@
+{
+  "id": "la-r214-qop",
+  "state": "verified",
+  "lead": "CO",
+  "run": "LA-R214",
+  "change": "LA-C094",
+  "final_lane": "deepseek-v3",
+  "model": "deepseek-v3.2",
+  "created": "2026-11-30T14:00:00Z",
+  "updated": "2026-11-30T18:00:00Z",
+  "attempts": [
+    { "lane": "deepseek-v3", "outcome": "ok", "reason": "CANARY" }
+  ],
+  "verify": { "ran": true, "exit_code": 0, "timed_out": false },
+  "dirty_files": [],
+  "cooldowns": []
+}

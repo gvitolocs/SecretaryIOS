@@ -11,7 +11,7 @@
 //! here applies it. A human reads it, and the owner's core rules change only through the
 //! coordinator.
 
-use crate::metrics::{dur, pct, share};
+use crate::metrics::{dur, pct};
 use crate::model::{Metrics, Proposal, Threshold};
 
 /// The smallest corpus that may raise anything. Below it every percentage is one run wide, and a
@@ -26,6 +26,71 @@ struct Rule {
     slug: &'static str,
     measure: fn(&Metrics) -> String,
     crosses: fn(&Metrics) -> bool,
+    /// What a change would save, and in what: the number the daily package is ranked by (LA-C087).
+    /// It is a count the night measured, never an estimate of hours.
+    saving: fn(&Metrics) -> (usize, &'static str),
+    /// The mechanical check: a comparison over the report's own metric lines that a later night
+    /// evaluates by reading two numbers, with no sentence to interpret.
+    check: &'static str,
+}
+
+/// The most items the daily package holds (LA-C087): the coordinator asked for one short page.
+pub const PACKAGE_MAX: usize = 5;
+
+/// What the package is ranked by, in the words the page itself prints.
+pub const RANKING: &str = "by the runs, attempts or records a change would save in this window, \
+                          most first, the threshold code breaking a tie";
+
+fn code_order(code: &str) -> usize {
+    code.trim_start_matches('T').parse().unwrap_or(usize::MAX)
+}
+
+/// The package's items: the findings that crossed a line, ranked by what they would save. The rule
+/// is the numbers themselves — the runs, attempts or records one change would take away in this
+/// window, biggest first, the threshold code breaking a tie — and never an estimate of hours.
+pub fn package(m: &Metrics, fired: &[Threshold]) -> Vec<PackageItem> {
+    let mut items: Vec<PackageItem> = fired
+        .iter()
+        .filter(|t| t.fired)
+        .filter_map(|t| {
+            let r = RULES.iter().find(|r| r.code == t.code)?;
+            let v = &VOICES.iter().find(|(slug, _)| *slug == t.slug)?.1;
+            let (saving, unit) = (r.saving)(m);
+            Some(PackageItem {
+                code: t.code,
+                title: v.title.to_string(),
+                measured: t.value.clone(),
+                limit: t.limit.clone(),
+                saving,
+                unit: unit.to_string(),
+                ask: v.ask.to_string(),
+                check: r.check.to_string(),
+                slug: t.slug.to_string(),
+            })
+        })
+        .collect();
+    items.sort_by(|a, b| {
+        b.saving
+            .cmp(&a.saving)
+            .then_with(|| code_order(a.code).cmp(&code_order(b.code)))
+    });
+    items.truncate(PACKAGE_MAX);
+    items
+}
+
+/// The one item of the daily package: a finding, the numbers it measured, the change it asks for,
+/// the check that would tell a human it worked, and where its full package is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageItem {
+    pub code: &'static str,
+    pub title: String,
+    pub measured: String,
+    pub limit: String,
+    pub saving: usize,
+    pub unit: String,
+    pub ask: String,
+    pub check: String,
+    pub slug: String,
 }
 
 /// A count said the way the report says it: `1 run`, `2 runs`.
@@ -45,6 +110,8 @@ const RULES: &[Rule] = &[
         slug: "runs-end-with-a-dirty-workspace",
         measure: |m| count(m.dirty_runs, "run"),
         crosses: |m| m.dirty_runs >= 2,
+        saving: |m| (m.dirty_runs, "run"),
+        check: "M7 dirty runs < 2",
     },
     Rule {
         code: "T2",
@@ -62,6 +129,8 @@ const RULES: &[Rule] = &[
         crosses: |m| {
             m.verify_ran >= 5 && m.verify_failed * 100 + m.verify_ran / 2 >= 15 * m.verify_ran
         },
+        saving: |m| (m.verify_failed, "run"),
+        check: "M10 failed < 15% of runs verified",
     },
     Rule {
         code: "T3",
@@ -77,6 +146,8 @@ const RULES: &[Rule] = &[
             )
         },
         crosses: |m| m.multi_attempt * 100 + m.runs / 2 >= 40 * m.runs,
+        saving: |m| (m.attempts_total - m.runs, "attempt"),
+        check: "M3 more than one < 40% of runs",
     },
     Rule {
         code: "T4",
@@ -85,6 +156,8 @@ const RULES: &[Rule] = &[
         slug: "runs-come-back-empty",
         measure: |m| count(m.empty_runs, "run"),
         crosses: |m| m.empty_runs >= 2,
+        saving: |m| (m.empty_runs, "run"),
+        check: "M4 empty runs < 2",
     },
     Rule {
         code: "T5",
@@ -93,6 +166,8 @@ const RULES: &[Rule] = &[
         slug: "nobody-answers-the-runs-that-say-done",
         measure: |m| count(m.unanswered, "run"),
         crosses: |m| m.unanswered >= 2,
+        saving: |m| (m.unanswered, "run"),
+        check: "M8 never answered < 2 runs",
     },
     Rule {
         code: "T6",
@@ -101,6 +176,8 @@ const RULES: &[Rule] = &[
         slug: "an-answer-takes-days",
         measure: |m| dur(m.settle_median),
         crosses: |m| m.settle_median.is_some_and(|s| s >= 3 * 86_400),
+        saving: |m| (m.settle_measured, "run"),
+        check: "M11 median settle < 3 days",
     },
     Rule {
         code: "T7",
@@ -115,6 +192,8 @@ const RULES: &[Rule] = &[
             )
         },
         crosses: |m| m.refused_runs >= 2,
+        saving: |m| (m.refusal_events, "event"),
+        check: "M6 refused runs < 2",
     },
     Rule {
         code: "T8",
@@ -129,6 +208,8 @@ const RULES: &[Rule] = &[
             )
         },
         crosses: |m| !m.problems.is_empty() || m.id_rows_unreadable > 0,
+        saving: |m| (m.problems.len() + m.id_rows_unreadable, "record"),
+        check: "M1 unusable = 0 and id unreadable = 0",
     },
     Rule {
         code: "T9",
@@ -137,6 +218,8 @@ const RULES: &[Rule] = &[
         slug: "quota-stops-runs-before-they-finish",
         measure: |m| count(m.quota_attempts, "attempt"),
         crosses: |m| m.quota_attempts >= 2,
+        saving: |m| (m.quota_attempts, "attempt"),
+        check: "M9 attempts stopped on quota < 2",
     },
     Rule {
         code: "T10",
@@ -145,22 +228,31 @@ const RULES: &[Rule] = &[
         slug: "a-lane-ran-out-of-quota",
         measure: |m| count(m.no_lane_left, "run"),
         crosses: |m| m.no_lane_left >= 1,
+        saving: |m| (m.no_lane_left, "run"),
+        check: "M9 no lane left = 0",
     },
     Rule {
         code: "T11",
-        what: "runs that carry the guideline version they read",
-        limit: "every run",
+        what: "the agent records carry the guideline version the agent worked from",
+        // A row of `work/jobs.json` is a lane run, and a lane run carries no version by design: the
+        // field belongs to the agent records this job does not read. The threshold stays, so the day
+        // those records are read it can be measured — and it crosses nothing until then (LA-C087).
+        limit: "every agent record of the night",
         slug: "the-guideline-version-is-not-recorded",
-        measure: |m| share(m.guideline_known, m.runs),
-        crosses: |m| m.guideline_known == 0,
+        measure: |_| "nothing, since no agent record is read by this job".to_string(),
+        crosses: |_| false,
+        saving: |_| (0, "run"),
+        check: "M15 measured = agent records read",
     },
     Rule {
         code: "T12",
         what: "numbers a night of runs cannot be measured by",
         limit: "none",
         slug: "numbers-the-records-do-not-hold",
-        measure: |m| count(m.not_recorded.len(), "number left unmeasured"),
+        measure: |m| format!("{} left unmeasured", count(m.not_recorded.len(), "number")),
         crosses: |m| !m.not_recorded.is_empty(),
+        saving: |m| (m.not_recorded.len(), "number"),
+        check: "M3 turns = recorded and M10 exit = recorded",
     },
 ];
 
@@ -185,6 +277,9 @@ pub fn thresholds(m: &Metrics) -> Vec<Threshold> {
 /// nightly suggests; it is a human who decides, and the coordinator who changes a rule.
 struct Voice {
     title: &'static str,
+    /// The change in one line, for the daily package: `what` is the same ask in the paragraphs a
+    /// human reads.
+    ask: &'static str,
     what: &'static [&'static str],
     alternative: &'static [&'static str],
     risk: &'static [&'static str],
@@ -196,6 +291,7 @@ const VOICES: &[(&str, Voice)] = &[
         "runs-end-with-a-dirty-workspace",
         Voice {
             title: "runs end with the workspace left dirty",
+            ask: "have a run write the files it leaves modified before it ends, so the next run does not inherit them by surprise.",
             what: &[
                 "Ask the coordinator to have a run report the files it leaves modified before it ends, so a dirty workspace is a named state rather than a surprise the next run inherits.",
                 "Nothing here changes a gate or a rule: the ask is that the lane write one more field, which is a change the owner decides through the coordinator.",
@@ -217,6 +313,7 @@ const VOICES: &[(&str, Voice)] = &[
         "verify-fails-on-a-fifth-of-the-runs",
         Voice {
             title: "the verify step fails on a fifth of the runs",
+            ask: "look at which runs fail verify and whether the step or the machine is what fails, starting with the timed-out ones.",
             what: &[
                 "Ask the coordinator to look at which runs fail verify and whether the step is failing on the work or on the machine: the report says how often, not why.",
                 "One candidate is the timeout: a verify step that runs out of time is counted as a failure of the run, and it may be a failure of the allowance.",
@@ -238,6 +335,7 @@ const VOICES: &[(&str, Voice)] = &[
         "most-runs-need-more-than-one-go",
         Voice {
             title: "most runs need more than one attempt",
+            ask: "set the first lane from what the lanes answer, not from the order they happen to be tried in.",
             what: &["Ask whether the lanes a run starts on are the ones likely to answer it."],
             alternative: &["Leave the retries: they are cheap, and the record shows the run landed in the end."],
             risk: &["Choosing a first lane from one night of runs reads noise as a pattern."],
@@ -248,6 +346,7 @@ const VOICES: &[(&str, Voice)] = &[
         "runs-come-back-empty",
         Voice {
             title: "runs come back with nothing in them",
+            ask: "count a run that ends with nothing in it as a state worth naming, and let a spec require one file it must leave behind.",
             what: &[
                 "Ask the coordinator to treat a run that ends with no commit and no expected file as a state worth counting: it costs a lane's whole allowance and produces nothing to read.",
                 "A second ask: the spec could name one file the run must leave behind, so an empty ending is visible at once instead of at the report.",
@@ -269,6 +368,7 @@ const VOICES: &[(&str, Voice)] = &[
         "nobody-answers-the-runs-that-say-done",
         Voice {
             title: "runs that say done are never answered",
+            ask: "get a short answer, accepted or dismissed, on every run that reports itself done.",
             what: &[
                 "Ask the coordinator for a short answer on every run that reports done: accepted or dismissed, either is an answer, and the record shows that a third of the runs get none.",
                 "The oldest wait in the corpus is eleven days; a rule about how long a done run may sit unanswered is the owner's to set, not this job's.",
@@ -289,6 +389,7 @@ const VOICES: &[(&str, Voice)] = &[
         "an-answer-takes-days",
         Voice {
             title: "an answer on a run takes days",
+            ask: "say how long a run may hold its lane record while it waits for an answer, and close it when that time is up.",
             what: &["Ask whether a run that waits for an answer should hold its lane record or release it."],
             alternative: &["Leave the lag: an answer comes when the owner reads, and no tool should press for it."],
             risk: &["A nag would train the owner to dismiss without reading."],
@@ -299,6 +400,7 @@ const VOICES: &[(&str, Voice)] = &[
         "the-diff-gate-refuses-repeatedly",
         Voice {
             title: "the diff gate refuses the same work repeatedly",
+            ask: "read which rules refused, and decide whether one of them refuses work the owner actually wants.",
             what: &[
                 "Ask the coordinator to read which rules refused: the report counts the refusals and the waivers, and it never repeats what was refused.",
                 "The question for a human is whether one rule is refusing work the owner actually wants, which no number can decide.",
@@ -320,6 +422,7 @@ const VOICES: &[(&str, Voice)] = &[
         "records-cannot-be-read",
         Voice {
             title: "records the nightly could not read",
+            ask: "find the writer of the record that came back as no JSON at all, and have that writer fixed.",
             what: &[
                 "Ask for the broken records to be repaired or removed: a store with unreadable rows in it makes every count in the report smaller than the night was.",
                 "One ask is cheap: the writer of the row that was not JSON at all could be found and fixed, which the coordinator can do as a change of its own.",
@@ -340,6 +443,7 @@ const VOICES: &[(&str, Voice)] = &[
         "quota-stops-runs-before-they-finish",
         Voice {
             title: "quota stops runs before they finish",
+            ask: "weigh the order the lanes are tried in against the allowance each one carries, and change the order if the cheap lanes are tried last.",
             what: &[
                 "Ask the coordinator to weigh the order lanes are tried in against the allowance each carries: the record shows attempts that ended on quota or an unreachable lane before any work failed.",
                 "A cheaper ask: a run that ends on quota could be requeued rather than closed, which is a decision about the queue and not about a lane.",
@@ -361,6 +465,7 @@ const VOICES: &[(&str, Voice)] = &[
         "a-lane-ran-out-of-quota",
         Voice {
             title: "a lane ran out with nothing left to try",
+            ask: "keep one lane held in reserve, or requeue a run that ends with nowhere left to go.",
             what: &[
                 "Ask whether the chain of lanes a run tries should hold one lane it has not exhausted: a run that ends having tried everywhere has nowhere to go but a report.",
                 "A reserve lane, a longer chain, or a requeue at a set hour are all the coordinator's to choose; this job only says the night had a run that ended that way.",
@@ -381,20 +486,21 @@ const VOICES: &[(&str, Voice)] = &[
     (
         "the-guideline-version-is-not-recorded",
         Voice {
-            title: "the guideline version a run saw is nowhere in its record",
+            title: "the guideline version an agent worked from is on records this job does not read",
+            ask: "give the nightly a way to the agent records the daemon writes, so a run can be joined to the version its agent worked from.",
             what: &[
-                "Ask the coordinator to have a run record which guideline version it worked from: the brief asks how many runs saw version X, and no record in the corpus carries one, so the metric can only say not recorded.",
-                "One field would make the question answerable: the version, as an identifier, never the text of the guidelines.",
+                "Ask for a reader, not a writer: the version is written already, as `guidelines_hash` on the agent record agentd starts, and this job opens only the run records — a row of `work/jobs.json` is a lane run, which carries none.",
+                "Until some change makes those records readable here, M15 says not measured and T11 crosses nothing: the nightly will not propose against a denominator it cannot see.",
             ],
             alternative: &[
-                "Leave the question unanswerable: the guidelines are read from the repository at the run's own commit, and a hash of them adds a row nobody checks.",
+                "Leave the question to another job: reading SQLite from the nightly would need a dependency and a fourth store, which its brief forbids.",
             ],
             risk: &[
-                "A recorded version is only as good as the writer: a run could carry a hash of the file as it stood when the record was written, not as it stood when the work started.",
+                "A version joined from an agent record is only as good as the join: an agent row reused across runs would attach one version to runs that worked from different ones.",
             ],
             check: &[
-                "M15 of agent-lessons: more than zero runs carrying a version is the whole of it.",
-                "If every run carries the same version on a night when the guidelines changed, the field is copied rather than read.",
+                "M15 of agent-lessons once agent records are read: a share with a denominator, where the line now says not measured.",
+                "It has not worked if the share rises while the same version appears on runs that started on different days.",
             ],
         },
     ),
@@ -402,6 +508,7 @@ const VOICES: &[(&str, Voice)] = &[
         "numbers-the-records-do-not-hold",
         Voice {
             title: "some of the numbers a night would be judged by are not in the records",
+            ask: "add the two fields the missing numbers need: turns taken in a run, and the exit code of a verify step that ran.",
             what: &[
                 "Ask for the fields that would make the missing numbers possible: how many turns a run took is nowhere, and a verify step that never ran leaves no exit code.",
                 "This is a proposal about the store, not about the runs: the report prints what is missing instead of guessing it, and the guess would be worth nothing anyway.",
@@ -511,15 +618,19 @@ fn evidence_for(code: &str, m: &Metrics) -> Vec<String> {
             rows.push(format!("M9,status_errors,{}", m.status_error_runs));
         }
         "T11" => {
-            rows.push(format!("M15,carrying,{}", m.guideline_known));
-            rows.push(format!("M15,runs,{}", m.runs));
+            // Dormant until agent records are read: the rows say what was and was not readable.
+            rows.push("M15,agent_records_read,0".to_string());
+            rows.push(format!(
+                "M15,versions_on_records_read,{}",
+                m.guideline_known
+            ));
             for (hash, n) in &m.guideline_versions {
                 rows.push(format!("M15,{hash},{n}"));
             }
         }
         "T12" => {
             rows.push(format!("M12,not_recorded,{}", m.unmeasured));
-            rows.push(format!("M15,not_recorded,{}", m.runs - m.guideline_known));
+            rows.push(format!("M15,not_measured,{}", m.runs));
             rows.push(format!("M1,conflicts,{}", m.conflicts));
             rows.push(format!("M1,annotations,{}", m.annotations));
             rows.push(format!("M9,attempts_quota,{}", m.quota_attempts));
@@ -599,6 +710,171 @@ mod tests {
             unique.len(),
             "two thresholds write one directory"
         );
+    }
+
+    #[test]
+    fn the_package_holds_the_findings_that_save_the_most() {
+        let m = Metrics {
+            date: "2026-12-01".into(),
+            runs: 17,
+            dirty_runs: 2,
+            empty_runs: 2,
+            verify_ran: 10,
+            verify_failed: 2,
+            refusal_events: 3,
+            refused_runs: 2,
+            problems: vec![
+                crate::model::Problem {
+                    record: "lane/la-r116-rho".into(),
+                    what: "no status.json",
+                },
+                crate::model::Problem {
+                    record: "lane/la-r117-sigma".into(),
+                    what: "not json",
+                },
+            ],
+            id_rows_unreadable: 1,
+            unanswered: 3,
+            quota_attempts: 4,
+            no_lane_left: 1,
+            guideline_known: 0,
+            not_recorded: vec!["turn counts", "exit code", "guideline"],
+            ..Default::default()
+        };
+        let fired = thresholds(&m);
+        let codes: Vec<&str> = fired.iter().filter(|t| t.fired).map(|t| t.code).collect();
+        assert_eq!(
+            codes,
+            vec!["T1", "T2", "T4", "T5", "T7", "T8", "T9", "T10", "T12"],
+            "the fixture night no longer crosses nine lines"
+        );
+        let items = package(&m, &fired);
+        let picked: Vec<&str> = items.iter().map(|i| i.code).collect();
+        assert_eq!(
+            picked,
+            vec!["T9", "T5", "T7", "T8", "T12"],
+            "the package is not the five biggest savings, in order"
+        );
+        assert_eq!(items.len(), PACKAGE_MAX);
+        let savings: Vec<usize> = items.iter().map(|i| i.saving).collect();
+        assert_eq!(savings, vec![4, 3, 3, 3, 3], "the savings are not counted");
+        for i in 1..items.len() {
+            assert!(
+                items[i - 1].saving >= items[i].saving,
+                "an item outranks the one above it"
+            );
+        }
+        // The items name packages that exist: every one of them fired.
+        for it in &items {
+            assert!(
+                codes.contains(&it.code),
+                "{} is on the page without having fired",
+                it.code
+            );
+            let row = fired.iter().find(|t| t.code == it.code).expect("a code");
+            assert_eq!(it.measured, row.value, "{} repeats no number", it.code);
+            assert_eq!(it.slug, row.slug, "{} names the wrong package", it.code);
+            assert_eq!(it.limit, row.limit, "{} names another line", it.code);
+            assert!(!it.ask.is_empty(), "{} asks nothing", it.code);
+        }
+        // The dropped ones keep their package: the page caps, the run does not.
+        assert_eq!(
+            raise(&m, &fired).len(),
+            codes.len(),
+            "the page's cap shrank the proposals the night wrote"
+        );
+    }
+
+    #[test]
+    fn t11_stays_a_threshold_and_crosses_nothing() {
+        // A row of work/jobs.json is a lane run: no number of them can carry an agent's version, so
+        // T11 fires on no night — big, small, with versions on the records or without (LA-C087).
+        for runs in [5, 17, 1082] {
+            for known in [0, 4] {
+                let m = Metrics {
+                    date: "2026-12-01".into(),
+                    runs,
+                    guideline_known: known,
+                    guideline_versions: if known > 0 {
+                        vec![("1a2b3c4d5e6f".into(), known)]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
+                };
+                let t = thresholds(&m)
+                    .into_iter()
+                    .find(|t| t.code == "T11")
+                    .expect("T11 is still stated");
+                assert!(
+                    !t.fired,
+                    "T11 fired over {runs} lane rows and {known} versions"
+                );
+                assert!(
+                    t.value.contains("agent record"),
+                    "T11 does not say what it waits for: {}",
+                    t.value
+                );
+                assert!(
+                    package(&m, &[t]).is_empty(),
+                    "a finding that never fired was put on the page"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_night_with_nothing_fired_has_an_empty_package() {
+        let m = Metrics {
+            date: "2026-12-01".into(),
+            runs: 17,
+            ..Default::default()
+        };
+        let fired = thresholds(&m);
+        assert!(
+            package(&m, &fired).is_empty(),
+            "a quiet night put items on the page"
+        );
+    }
+
+    #[test]
+    fn every_rule_names_a_saving_and_a_check_that_reads_as_a_predicate() {
+        for r in RULES {
+            assert!(
+                !r.check.is_empty() && (r.check.contains('<') || r.check.contains('=')),
+                "{} carries no comparison to read: {:?}",
+                r.code,
+                r.check
+            );
+            assert!(
+                !r.check.contains(',') && r.check.matches(' ').count() <= 10,
+                "{} checks a sentence, not a number: {:?}",
+                r.code,
+                r.check
+            );
+            assert!(
+                r.check.contains('M') || r.check.contains("Not recorded"),
+                "{} names no metric line: {:?}",
+                r.code,
+                r.check
+            );
+            let (n, unit) = (r.saving)(&Metrics::default());
+            assert!(!unit.is_empty(), "{} saves an unnamed thing", r.code);
+            assert_eq!(n, 0, "a night with no records at all saves {} {unit}s", n);
+        }
+        for (_, v) in VOICES {
+            assert!(!v.ask.is_empty(), "{} asks nothing", v.title);
+            assert!(
+                !v.ask.contains("save"),
+                "an ask states a saving the ranking already states: {:?}",
+                v.ask
+            );
+            assert!(
+                !v.ask.ends_with(". Check"),
+                "an ask runs into the check: {:?}",
+                v.ask
+            );
+        }
     }
 
     #[test]
