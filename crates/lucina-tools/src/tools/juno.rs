@@ -1363,6 +1363,13 @@ impl Tool for JunoEventsTool {
 /// LucinaNet's tool, in [`NAMES`].
 pub const BROWSER: &str = "juno_browser";
 
+/// The authority of a url's text after its scheme: up to the first of `/ \ ? #` (a browser reads a
+/// backslash like a slash). `web_url`, `url_for_log` and `private_host` all use this, so the host
+/// that is checked is the host that is logged.
+fn authority_of(rest: &str) -> &str {
+    rest.split(['/', '\\', '?', '#']).next().unwrap_or("")
+}
+
 /// `url` when it is an http or https page address: no spaces or control
 /// characters, a host, at most 2048 bytes.
 pub fn web_url(url: &str) -> Option<String> {
@@ -1374,8 +1381,7 @@ pub fn web_url(url: &str) -> Option<String> {
     let rest = lower
         .strip_prefix("https://")
         .or_else(|| lower.strip_prefix("http://"))?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority.rsplit('@').next().unwrap_or("");
+    let host = authority_of(rest).rsplit('@').next().unwrap_or("");
     (!host.is_empty()).then(|| u.to_owned())
 }
 
@@ -1385,10 +1391,8 @@ pub fn url_for_log(url: &str) -> String {
     let u = url.trim();
     let u = u.split_once("://").map_or(u, |(_, rest)| rest);
     let u = u.split(['?', '#']).next().unwrap_or("");
-    let (authority, path) = match u.find('/') {
-        Some(i) => u.split_at(i),
-        None => (u, ""),
-    };
+    let authority = authority_of(u);
+    let path = &u[authority.len()..];
     let host = authority.rsplit('@').next().unwrap_or("").to_lowercase();
     format!("{host}{path}").chars().take(120).collect()
 }
@@ -1428,13 +1432,29 @@ const SECRET_FIELD: &str = "That is a password or secret field: Lucina's own sec
 /// value says nothing a reader could use.
 const MIN_SCRUBBED: usize = 3;
 
-/// Is `url` an address LucinaNet may not open from an MCP turn? The host is loopback,
-/// link-local, private (RFC 1918, carrier-grade NAT, IPv6 ULA fc00::/7), unspecified, `localhost`,
-/// or a `.local` / `.internal` name; an IP literal is read the way a browser does (dotted, a single
-/// number, hex or octal parts, `[v6]`). Owner turns do not call this.
+/// Is `url` an address LucinaNet may not open from an MCP turn? A whitelist, not a URL parser:
+/// - Refused when the authority (the text between the scheme and the first of `/ ? #`) holds
+///   anything but ASCII letters, digits and `. - : [ ] @ _`: a backslash, `%`, any non-ASCII
+///   character (fullwidth digits, the ideographic full stop). An IDN host must come as punycode
+///   (`xn--`); a `\` later in the path is fine.
+/// - Refused when the host is `localhost`, or ends in `.localhost`, `.local` or `.internal`.
+/// - Refused for an IPv4 literal read the way `inet_aton` does (dotted, one number, hex or octal
+///   parts) in 0.0.0.0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12 or 192.168/16.
+/// - Refused for an IPv6 literal that is loopback, unspecified, ULA (fc00::/7) or link-local
+///   (fe80::/10), or whose `Ipv6Addr::to_ipv4` (IPv4-compatible and IPv4-mapped forms) is one of
+///   those IPv4 ranges.
+///
+/// Not covered: a name that resolves to a private address, a redirect to one, and a dotless name.
+/// Owner turns do not call this.
 pub fn private_host(url: &str) -> bool {
     let rest = url.trim().split_once("://").map_or(url.trim(), |(_, r)| r);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if !authority
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']' | '@' | '_'))
+    {
+        return true;
+    }
     let hostport = authority.rsplit('@').next().unwrap_or("");
     let host = match hostport.strip_prefix('[') {
         Some(v6) => v6.split(']').next().unwrap_or("").to_owned(),
@@ -1453,15 +1473,11 @@ pub fn private_host(url: &str) -> bool {
     }
     if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
         let seg = v6.segments();
-        let mapped = v6
-            .to_ipv4_mapped()
-            .is_some_and(|v4| private_v4(v4.octets()));
-        let blocked = v6.is_loopback()
+        return v6.is_loopback()
             || v6.is_unspecified()
             || seg[0] & 0xfe00 == 0xfc00
             || seg[0] & 0xffc0 == 0xfe80
-            || mapped;
-        return blocked;
+            || v6.to_ipv4().is_some_and(|v4| private_v4(v4.octets()));
     }
     inet_aton(&host).is_some_and(|n| private_v4(n.to_be_bytes()))
 }
@@ -1707,84 +1723,79 @@ impl Tool for JunoBrowserTool {
 /// `a`'s op as device calls, all through [`guarded`].
 async fn dispatch(a: &BrowserArgs, ctx: &Ctx, limit: Duration) -> ToolResult {
     let decision = a.decision_id.as_deref();
-    {
-        match a.op {
-            BrowserOp::Open => {
-                let url = web_url(needed(&a.url, "url")?).ok_or_else(|| {
-                    ToolError::new("`url` must be an http or https page address; nothing was sent")
-                })?;
-                // The MCP browser-only loop (origin Mcp) stays off the laptop's own and local
-                // networks; the owner's turns open any http or https host.
-                if ctx.origin == Origin::Mcp && private_host(&url) {
-                    return Err(ToolError::new(PRIVATE_HOST));
-                }
-                let go = json!({"url": url});
-                match guarded(
-                    ctx,
-                    "browser_navigate",
-                    go.clone(),
-                    decision,
-                    limit,
-                    "opened",
-                )
-                .await
-                {
-                    Err(e) if not_a_browser(&e.0) => {
-                        guarded(ctx, "open_app", json!({"id": "net"}), None, limit, "opened")
-                            .await?;
-                        guarded(ctx, "browser_navigate", go, decision, limit, "opened").await
-                    }
-                    r => r,
-                }
+    match a.op {
+        BrowserOp::Open => {
+            let url = web_url(needed(&a.url, "url")?).ok_or_else(|| {
+                ToolError::new("`url` must be an http or https page address; nothing was sent")
+            })?;
+            // The MCP browser-only loop (origin Mcp) stays off the laptop's own and local
+            // networks; the owner's turns open any http or https host.
+            if ctx.origin == Origin::Mcp && private_host(&url) {
+                return Err(ToolError::new(PRIVATE_HOST));
             }
-            BrowserOp::Read => {
-                guarded(ctx, "ui_tree", json!({}), decision, limit, "empty page").await
+            let go = json!({"url": url});
+            match guarded(
+                ctx,
+                "browser_navigate",
+                go.clone(),
+                decision,
+                limit,
+                "opened",
+            )
+            .await
+            {
+                Err(e) if not_a_browser(&e.0) => {
+                    guarded(ctx, "open_app", json!({"id": "net"}), None, limit, "opened").await?;
+                    guarded(ctx, "browser_navigate", go, decision, limit, "opened").await
+                }
+                r => r,
             }
-            BrowserOp::Find => {
-                let mut f = json!({"query": needed(&a.query, "query")?});
-                if let Some(role) = a.role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
-                    f["role"] = json!(role);
-                }
-                if let Some(n) = a.limit {
-                    f["limit"] = json!(n.clamp(1, 50));
-                }
-                guarded(ctx, "ui_find", f, decision, limit, "nothing found").await
+        }
+        BrowserOp::Read => guarded(ctx, "ui_tree", json!({}), decision, limit, "empty page").await,
+        BrowserOp::Find => {
+            let mut f = json!({"query": needed(&a.query, "query")?});
+            if let Some(role) = a.role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                f["role"] = json!(role);
             }
-            BrowserOp::Click => {
-                let act = json!({"id": needed(&a.id, "id")?, "action": "click"});
-                guarded(ctx, "ui_act", act, decision, limit, "done").await
+            if let Some(n) = a.limit {
+                f["limit"] = json!(n.clamp(1, 50));
             }
-            BrowserOp::Type => {
-                let id = needed(&a.id, "id")?;
-                let value = a
-                    .value
-                    .as_deref()
-                    .ok_or_else(|| ToolError::new("`value` is needed for this op"))?;
-                let act = json!({"id": id, "action": "set_value", "value": value});
-                let secret = || Ok(json!({"tool": BROWSER, "text": SECRET_FIELD}));
-                match guarded(ctx, "ui_act", act, decision, limit, "done").await {
-                    Err(e) if secret_refused(&e.0) => secret(),
-                    Err(e) => Err(e),
-                    Ok(r) if r["secret"] == json!(true) || r["node"]["secret"] == json!(true) => {
-                        secret()
-                    }
-                    Ok(r) => Ok(r),
+            guarded(ctx, "ui_find", f, decision, limit, "nothing found").await
+        }
+        BrowserOp::Click => {
+            let act = json!({"id": needed(&a.id, "id")?, "action": "click"});
+            guarded(ctx, "ui_act", act, decision, limit, "done").await
+        }
+        BrowserOp::Type => {
+            let id = needed(&a.id, "id")?;
+            let value = a
+                .value
+                .as_deref()
+                .ok_or_else(|| ToolError::new("`value` is needed for this op"))?;
+            let act = json!({"id": id, "action": "set_value", "value": value});
+            let secret = || Ok(json!({"tool": BROWSER, "text": SECRET_FIELD}));
+            match guarded(ctx, "ui_act", act, decision, limit, "done").await {
+                Err(e) if secret_refused(&e.0) => secret(),
+                Err(e) => Err(e),
+                Ok(r) if r["secret"] == json!(true) || r["node"]["secret"] == json!(true) => {
+                    secret()
                 }
+                Ok(r) => Ok(r),
             }
-            BrowserOp::Wait => {
-                let on = needed(&a.wait_for, "for")?;
-                if !matches!(on, "load" | "idle" | "text") {
-                    return Err(ToolError::new("`for` is load, idle or text"));
-                }
-                let mut w = json!({"for": on});
-                if on == "text" {
-                    w["value"] = json!(needed(&a.value, "value")?);
-                }
-                if let Some(ms) = a.timeout_ms {
-                    w["timeout_ms"] = json!(ms.min(WAIT_MAX_MS));
-                }
-                guarded(ctx, "browser_wait", w, decision, limit, "done").await
+        }
+        BrowserOp::Wait => {
+            let on = needed(&a.wait_for, "for")?;
+            if !matches!(on, "load" | "idle" | "text") {
+                return Err(ToolError::new("`for` is load, idle or text"));
             }
+            let mut w = json!({"for": on});
+            if on == "text" {
+                w["value"] = json!(needed(&a.value, "value")?);
+            }
+            if let Some(ms) = a.timeout_ms {
+                w["timeout_ms"] = json!(ms.min(WAIT_MAX_MS));
+            }
+            guarded(ctx, "browser_wait", w, decision, limit, "done").await
         }
     }
 }
@@ -1793,10 +1804,14 @@ async fn dispatch(a: &BrowserArgs, ctx: &Ctx, limit: Duration) -> ToolResult {
 /// url's query string and fragment are taken out of every string (a device may echo either).
 fn scrub_result(a: &BrowserArgs, r: ToolResult) -> ToolResult {
     let strip = |v: &mut Value| {
-        if a.op == BrowserOp::Type {
-            if let Some(value) = a.value.as_deref() {
-                scrub(v, value);
-            }
+        // The model's own text: a typed value, or the text it waits for.
+        let own = match a.op {
+            BrowserOp::Type => a.value.as_deref(),
+            BrowserOp::Wait if a.wait_for.as_deref() == Some("text") => a.value.as_deref(),
+            _ => None,
+        };
+        if let Some(value) = own {
+            scrub(v, value);
         }
         if let Some(url) = a.url.as_deref() {
             scrub_url(v, url);
@@ -3262,6 +3277,11 @@ mod fix1_tests {
                 type_echo,
                 [CANARY, CANARY],
             ),
+            (
+                json!({"op": "wait", "for": "text", "value": CANARY}),
+                format!("device timed out waiting for {CANARY}"),
+                [CANARY, CANARY],
+            ),
         ] {
             let l = failing(&echo);
             let e = JunoBrowserTool
@@ -3273,8 +3293,6 @@ mod fix1_tests {
             }
         }
         // And in a successful answer.
-        let l = failing("unused");
-        let _ = l;
         assert_eq!(
             scrub_result_text("a?b=SECRETQ", "https://x.org/p?b=SECRETQ"),
             "a"
@@ -3347,6 +3365,14 @@ mod fix1_tests {
             "http://[fe80::1]/",
             "http://[::ffff:10.0.0.1]/",
             "http://user@192.168.0.5/",
+            "http://１２７.０.０.１/",
+            "http://nas。local/",
+            "http://127.0.0.1\\@evil.com/",
+            "http://evil.com\\@127.0.0.1/",
+            "http://%31%32%37.0.0.1/",
+            "http://[::127.0.0.1]/",
+            "http://[::]/",
+            "http://[fe80::1]/",
         ] {
             assert!(private_host(private), "{private}");
         }
@@ -3364,6 +3390,8 @@ mod fix1_tests {
             "http://[2606:4700::1111]/",
             "http://[fe00::1]/",
             "https://example.com/?next=http://127.0.0.1/",
+            "https://xn--mnchen-3ya.de/",
+            "https://example.com/a\\b",
         ] {
             assert!(!private_host(public), "{public}");
         }
