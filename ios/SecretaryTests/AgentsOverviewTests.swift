@@ -85,10 +85,10 @@ final class AgentsOverviewTests: XCTestCase {
 
     private func store(_ replies: @escaping (URLRequest) -> StubURLProtocol.Reply,
                        debounce: Duration = .milliseconds(40),
-                       floor: Duration = .zero) -> AgentsOverviewStore {
+                       floorSeconds: TimeInterval = 0) -> AgentsOverviewStore {
         StubURLProtocol.handler = replies
         let client = StubURLProtocol.makeClient()
-        return AgentsOverviewStore(api: { AgentsAPI(client: client) }, debounce: debounce, floor: floor)
+        return AgentsOverviewStore(api: { AgentsAPI(client: client) }, debounce: debounce, floorSeconds: floorSeconds)
     }
 
     private func overviewStore(_ body: String = AgentsOverviewTests.overviewJSON) -> AgentsOverviewStore {

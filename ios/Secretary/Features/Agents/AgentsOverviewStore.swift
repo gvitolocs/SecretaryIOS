@@ -158,20 +158,21 @@ final class AgentsOverviewStore {
     @ObservationIgnored private var lastFetch: Date?
     @ObservationIgnored private var refetchTask: Task<Void, Never>?
     @ObservationIgnored let debounce: Duration
-    @ObservationIgnored let floor: Duration
+    /// Seconds, not a `Duration`: what the floor still owes is measured against the clock.
+    @ObservationIgnored let floorSeconds: TimeInterval
 
-    /// §4.5: one refetch per ten seconds of events, never two fetches inside twenty.
-    static let defaultDebounce: Duration = .seconds(10)
-    static let defaultFloor: Duration = .seconds(20)
-    /// A screen without the stream is a dashboard, not a chat.
+    /// §4.5: one refetch per ten seconds of events, never two fetches inside twenty. A screen
+    /// without the stream is a dashboard, not a chat: one look every thirty seconds.
     static let pollInterval: Duration = .seconds(30)
     static let horizonHours = 72
     static let archivedHorizonHours = 720
 
-    init(api: @escaping () -> AgentsAPI?, debounce: Duration = Self.defaultDebounce, floor: Duration = Self.defaultFloor) {
+    // The literals repeat §4.5: a default argument cannot name a static member of the class
+    // (`covariant 'Self' type cannot be referenced from a default argument expression`).
+    init(api: @escaping () -> AgentsAPI?, debounce: Duration = .seconds(10), floorSeconds: TimeInterval = 20) {
         self.api = api
         self.debounce = debounce
-        self.floor = floor
+        self.floorSeconds = floorSeconds
     }
 
     // MARK: - What the screen shows
@@ -362,10 +363,9 @@ final class AgentsOverviewStore {
     }
 
     private func floorRemaining() -> Duration {
-        guard let lastFetch, floor > .zero else { return .zero }
+        guard let lastFetch, floorSeconds > 0 else { return .zero }
         let elapsed = Date().timeIntervalSince(lastFetch)
-        let seconds = floor.seconds
-        return elapsed < seconds ? .seconds(seconds - elapsed) : .zero
+        return elapsed < floorSeconds ? .seconds(floorSeconds - elapsed) : .zero
     }
 
     func reset() {
