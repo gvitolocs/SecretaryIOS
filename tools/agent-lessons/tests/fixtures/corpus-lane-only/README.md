@@ -1,4 +1,4 @@
-# corpus-lane-only — a night of lane runs, and no daemon started any of them
+# corpus-lane-only — a night of lane runs, and no agentd row among them
 
 Six `status.json` files, `state/work/jobs.json` an empty array, no `state/ids/` at all. Everything
 ended clean and answered: one attempt, verify passed, nothing dirty, nothing empty, no refusal. So
@@ -7,11 +7,12 @@ the records do not hold.
 
 What it is for, after LA-C087:
 
-- **No guideline version anywhere, and nobody to blame for it.** `M15` counts over the runs agentd
-  knows, because only the daemon's row carries the version a worked from; a lane record carries none
-  by design. With no agentd run in the window the coverage is `0 of 0`, the report says so and says
-  why, and `T11` stays quiet — it does not raise a proposal about a field nothing in the night could
-  have written. `corpus-versioned` is the same metric with the runs present.
+- **No guideline version anywhere, and nobody to blame for it.** The version an agent worked from is on
+  the agent records, and this job reads no agent records — a night of lane runs is not a night whose
+  runs lost their version. `M15` says *not measured* and says what it waits for, and `T11` stays quiet
+  on this corpus and on every other one until agent records are read. `corpus-versioned` is the same
+  metric with a version field present on some records, where the line names it and still calls it a
+  field rather than a coverage.
 - **The package, in its smallest shape.** One item, the one that fired: `numbers-the-records-do-not-hold`.
 - **An agentd store that is empty rather than missing**: `[]` is a quiet night, not a broken one.
 

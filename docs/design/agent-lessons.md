@@ -4,8 +4,9 @@ Status (2026-12-02): the tool exists, is tested and has run for real once. `tool
 standalone like `tools/deploy-guard`, green under `cargo test --manifest-path
 tools/agent-lessons/Cargo.toml` and clean under clippy with `-D warnings`. LA-C087 followed the first
 live night (1082 runs, 9 proposals) and fixed what it showed: lane's own bookkeeping directories are
-no longer counted as unreadable runs, `M15` is measured over the daemon's runs instead of every run,
-and the night now also writes one short ranked page, `package-<date>.md` (§5). The unit files exist
+no longer counted as unreadable runs, the guideline coverage `M15` is said as *not measured* instead of
+as a zero read off records that cannot carry the version, and the night now also writes one short ranked
+page, `package-<date>.md` (§5). The unit files exist
 (`deploy/lucina-agent-lessons.{service,timer}`) and **nothing of it is installed**: no binary was
 copied to `~/.local/bin`, no `systemctl --user` call of any kind was made.
 The rules every session follows are in [`docs/repo-workflow.md`](../repo-workflow.md); the run
@@ -96,13 +97,14 @@ that came back with nothing · `M5` runs that landed on one attempt · `M6` diff
 `M7` workspaces left dirty, and ones that started dirty · `M8` runs that said done and were never
 accepted or dismissed · `M9` `all_exhausted` and `dirty_after_quota` · `M10` the verify-failure rate ·
 `M11` time from the ledger's `started` row to its `accepted`/`dismissed` row · `M12` how long a run
-took, from its own two timestamps · `M13` the same cut per lane · `M14` per lead · `M15` runs that saw
-guideline version X: x of y — over the runs agentd's store knows, because only a daemon row carries a
-version, with the lane runs of the night named separately as carrying none by design (§3).
+took, from its own two timestamps · `M13` the same cut per lane · `M14` per lead · `M15` which guideline
+version a run saw — *not measured*, because the version lives on the agent records and this job reads no
+part of them (§3).
 
-`M11` and `M12` are the two that the records do not hold as numbers. They are derived from timestamps
-and the report says so, and each prints how many runs it could measure — a median over 5 runs of a
-17-run night is not a fact about the system, and pretending it is would be the interesting failure.
+`M11`, `M12` and `M15` are the numbers the records do not hold as given. The first two are derived from
+timestamps and the report says so, and each prints how many runs it could measure — a median over 5 runs
+of a 17-run night is not a fact about the system, and pretending it is would be the interesting failure.
+`M15` is not derived at all: it has no denominator here, so it prints no number.
 
 The day the report speaks for is `--date` when one is given and otherwise the newest timestamp in the
 corpus; a run is in the window when the day it began — its ledger's `started` row, else its own
@@ -114,17 +116,30 @@ coordinator cannot check against a record is not a report.
 ## 3. The numbers it cannot have today
 
 `guidelines_hash` exists on an agent record (`AgentRecord`, the `agents.guidelines_hash` column of
-`agents.db`, added by LA-C082) and in no run record at all. So `M15` reads "not recorded: 0 of the
-daemon's runs", which is the honest answer and `T11`'s finding: to know whether a change in the
-guidelines improved the runs, the version has to be on the run. It is **not** a finding about lane
-runs — `lane` writes no version field and is not going to, so counting a night of lane runs against
-`M15` asked for a field no record in the night could have carried. That is what the first live night
-showed and what LA-C087 changed: the denominator is the runs whose `jobs.json` row exists (a run only
-`lane` describes is 0 of nothing, not 0 of one), `M15` says the lane runs carry none by design, and a
-night with no daemon run in it leaves `T11` quiet. Reading the version from SQLite would need a
-dependency and a fourth store, which this brief did not allow; the tool reads the key in both
-spellings and will count it the day a record carries it — `tests/fixtures/corpus-versioned` proves
-that half, and `tests/fixtures/corpus-lane-only` the night that must raise nothing.
+`agents.db`, added by LA-C082) and in no run record at all. So `M15` reads **"not measured: agent records
+are not read by this job"**, and `T11` — the threshold that would ask for the version to be on the record
+of every run — crosses nothing and raises no proposal: a finding about a denominator the tool cannot see
+would be a guess dressed as a count. To know whether a change in the guidelines improved the runs, the
+version has to be read where it is written, which is the agent record, and this job opens only the lane
+run directories, agentd's `work/jobs.json` and the id ledger.
+
+That is not what the first live night did, and the story of the correction is worth keeping. Its page
+ranked `T11` first on "0 of 330": the 330 were rows of `work/jobs.json`, and **a row of that file is a
+lane run** — the job agentd was asked to start, kept in agentd's own copy of the lane's fields — not an
+agent record. No lane run carries a version and none ever will, so the zero was certain before the night
+was read, and a threshold that fires on every night measures nothing. An earlier reading of the same
+metric (LA-C085) had divided by *every* run of the night, lane and agentd alike, and the first fix
+(LA-C087, mid-day) narrowed it to the daemon's rows; both denominators were the wrong kind of record.
+The line now names what it waits for.
+
+`T11` keeps its code, its row in the report and its place in `proposals::RULES`, so the day a change
+gives this job the agent records it only has to be given a measure. Reading the version out of
+`agents.db` would need a SQLite dependency and a fourth store, which the brief forbids, and no dependency
+was added. What the tool does with a version it happens to find on a record is still tested:
+`tests/fixtures/corpus-versioned` carries the field under both spellings, `M15` names each hash and how
+many records it was read off, and says in the same breath that it is a field and not a coverage;
+`tests/fixtures/corpus-lane-only` is a night of lane runs alone, which says the same thing about the
+version.
 
 Also printed as `not recorded`, not guessed: turns per run (no store counts them), the runner's exit
 code (`runner_pid` and `runner_lost` exist, an exit status does not), cost or tokens per run, and per
@@ -152,16 +167,17 @@ cannot argue with.
 | `T8` | ≥1 record it could not read, or ≥1 unreadable id row | `records-cannot-be-read` | a corrupt `status.json` is a hole in the night, and a signal in itself |
 | `T9` | ≥2 attempts stopped on quota or an unreachable lane | `quota-stops-runs-before-they-finish` | a lane that is not there is not the runner's failure |
 | `T10` | ≥1 run whose every attempt stopped that way | `a-lane-ran-out-of-quota` | a run with no lane left has nowhere to go but a report |
-| `T11` | ≥1 daemon run in the night, and 0 of them carry the guideline version they read | `the-guideline-version-is-not-recorded` | without it no rule change can ever be measured (§3) |
+| `T11` | the guideline version on every agent record of the night — a measure this job has no records for, so it crosses nothing (§3) | `the-guideline-version-is-not-recorded` | without it no rule change can ever be measured, and the code stays so the day agent records are read it can be |
 | `T12` | the report printed at least one number as not recorded | `numbers-the-records-do-not-hold` | a silent gap in the data is the thing a nightly should complain about |
 
-`T12` fires on every night until §3 is fixed, `T11` on every night that had a daemon run in it, which
-is the point of them: they are the two findings the corpus cannot answer for itself. The lines are deliberately blunt and the counts are
+`T12` fires on every night until §3 is fixed, which is the point of it: it is the finding the corpus
+cannot answer for itself. `T11` is the same question one level up — it waits for records this job does not
+open — and so it is quiet on every night until someone feeds it. The lines are deliberately blunt and the counts are
 absolute where a rate would need a denominator the data does not have yet. They are not tuned: the
 first real weeks will say whether 15% and 3 days are the right numbers, which is why they are one
 table in one file (`proposals::RULES`) rather than a config the unit could change. The fixture night
-fires ten of them and leaves `T3` (29% against a 40% line) and `T6` (2d 19h against 3 days) quiet, so
-both branches of every line are covered by a test.
+fires nine of them and leaves `T3` (29% against a 40% line), `T6` (2d 19h against 3 days) and `T11`
+quiet, so both branches of every line are covered by a test.
 
 ## 5. What it writes, and why a rerun is identical
 
@@ -185,7 +201,7 @@ the threshold code breaking a tie, which is the whole rule and it is printed on 
 a count the night measured, never an estimate of hours; a finding that saves nothing does not fire and
 does not appear. Each item is one paragraph with four parts: `Measured` (the number the threshold line
 read), `Would save`, `Asks` (the change in a line) and `Check` — a predicate over the metric lines of a
-later report, such as `M15 carrying = daemon runs`, so a human sees whether it worked by reading two
+later report, such as `M15 measured = agent records read` or `M12 unmeasured = 0`, so a human sees whether it worked by reading two
 numbers rather than interpreting a sentence — plus the path of its `proposals/<slug>/` directory. The
 page opens by stating that nothing here was applied and that the owner's core rules change only through
 the coordinator, and that rule is not only stated but shaped: the page names no file it could change,
@@ -240,11 +256,16 @@ the owner's call and is written out in the unit header.
 ## 9. What is not tested
 
 The nightly has read a live corpus exactly once, on 2026-12-02 (1082 runs, nine proposals), and that
-night is what LA-C087 was: the bookkeeping folders counted as broken runs, `T11` raised over lane runs
-that cannot carry a version, and nine packages where the coordinator had asked for one page. Every
-behavioural test still runs on fixtures — reading the live stores from a test is not what this tool is
-for — so `tests/fixtures/` holds `corpus` (the full night), `corpus-versioned` (a small one, under the
-floor, whose daemon rows do carry a version) and `corpus-lane-only` (a night with no daemon run in it).
+night is what LA-C087 was: the bookkeeping folders counted as broken runs, `T11` raised over records that
+cannot carry a version, and nine packages where the coordinator had asked for one page. The `T11` of that
+page — "0 of 330 daemon runs", ranked first — was wrong twice over: the 330 were lane runs, and no lane
+run holds a guideline version, so the finding measured a field nothing in the night could have (see §3).
+What the tool reads today, the fixture night of §4 crosses nine lines and pages five of them with `T11`
+quiet.
+Every behavioural test still runs on fixtures — reading the live stores from a test is not what this tool is
+for — so `tests/fixtures/` holds `corpus` (the full night), `corpus-versioned` (a small one under the
+floor, whose run records carry the version field under both spellings) and `corpus-lane-only` (a night of
+lane runs alone). None of them is an agent record, which is what the `M15` line is for.
 The schema knowledge in §1 comes from the code that writes it (`crates/lucina-agents/src/work.rs`,
 `src/ids.rs`, `crates/lucina-agentd/src/manager/{work,ids}.rs`) and from the captured lane fixtures in
 `crates/lucina-agents/tests/fixtures/lane/`, and the fixtures here are hand-written against both. What

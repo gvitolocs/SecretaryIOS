@@ -1,17 +1,16 @@
 # corpus-versioned — a small corpus, for what the big one cannot show
 
-Four lane runs and three agentd rows. Two lane records carry the guideline version of the rules the
-run worked under (`guidelines_hash` in one spelling, `guidelinesHash` in the other) and their rows
-join them; the third version is on the agentd row alone, which is where a live version comes from —
-`lane` writes no version field. That is what `M15` asks — *runs that saw guideline version X: x of y*
-— counted over the runs agentd knows (LA-C087); the live records of the big corpus hold no such
-field, so that one shows the "not recorded" half.
+Four lane runs and three agentd rows. Two lane records carry a `guidelines_hash` field (in one spelling,
+and in `guidelinesHash` in the other) and their rows join them; the third value is on an agentd row alone.
+None of them is an agent record: a row of `work/jobs.json` is a lane run, and the version an agent worked
+from lives on the record the daemon starts for that agent, which this job does not open. So the field is
+read and named, and `M15` still says *not measured* — that is the whole point of this corpus.
 
 Four things this corpus is for:
 
-- **A version count that is not zero.** `M15` reads `3 of 3` over the daemon's runs, takes the
-  version from both spellings of both stores, and names the versions it counted. `corpus-lane-only`
-  is the same metric with no daemon run in the night, where it reads `0 of 0` and raises nothing.
+- **A version read off a record, and still not a coverage.** `M15` names each hash and how many records it
+  was read off, in the same line that says the coverage is not measured; `corpus-lane-only`, a night with
+  no such field anywhere, says the same thing with nothing to name.
 - **Below the floor.** Four runs is under `MIN_RUNS` (5), so nothing is proposed:
   a corpus this small says nothing, and the tool must know it.
 - **A store with no id ledger.** `state/ids/` is absent — a missing id store is a quiet empty, not

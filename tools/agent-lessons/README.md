@@ -36,13 +36,15 @@ diff, a patch, a script or a unit.
 `package-<date>.md` is the one short page a day (LA-C087): at most five of the findings that crossed a
 line, ranked by the runs, attempts or records a change would save in the window — the threshold code
 breaking a tie, the rule printed on the page — each one paragraph with its measured numbers, its ask,
-its mechanical check (`M15 carrying = daemon runs`) and the path of its proposal directory. It states at
+its mechanical check (`M15 measured = agent records read`) and the path of its proposal directory. It states at
 the top that nothing was applied and that rules change only through the coordinator. Findings ranked out
 of the page keep their full packages, and a night that crossed nothing writes a page that says so.
 
-`M15` counts the guideline version over the runs agentd's store knows: `lane` writes no version field,
-so a lane run is not a run whose version went missing, and a night of lane runs alone raises nothing
-about it. Entries under `<lane-dir>` whose name starts with `_` are lane's own bookkeeping and are
+`M15` — which guideline version a run saw — is **not measured**: the version is written on the agent
+records the daemon starts (`agents.db`, `guidelines_hash`), and this job reads only the lane run records,
+agentd's `work/jobs.json` and the id ledger. A row of `jobs.json` is a lane run, so it carries none by
+design and is no evidence of a missing version; `T11` crosses nothing until some change gives this job the
+agent records. Entries under `<lane-dir>` whose name starts with `_` are lane's own bookkeeping and are
 skipped, not counted as records it could not read.
 
 ## Deploy

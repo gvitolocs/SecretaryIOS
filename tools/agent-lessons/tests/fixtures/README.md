@@ -2,9 +2,11 @@
 
 `corpus/` is one night's worth of records, written by hand in the shapes `lane` and `lucina-agentd`
 actually write — `status.json` per lane run directory, `work/jobs.json` as agentd's run store,
-`ids/ids.jsonl` as the id store. `corpus-versioned/` is a second, smaller one whose agentd rows *do*
-carry a guideline version, so the number that reads is tested as well as the one that does not.
-`corpus-lane-only/` is a third: a night of lane runs and no daemon row at all, which is the shape
+`ids/ids.jsonl` as the id store. `corpus-versioned/` is a second, smaller one whose records carry a
+`guidelines_hash` field under both spellings, so a version that arrives is named rather than dropped —
+and is still not a coverage, because the version belongs to the agent records and this job reads none of
+them (§"What it cannot say" in `docs/design/agent-lessons.md`).
+`corpus-lane-only/` is a third: a night of lane runs and no agentd row at all, which is the shape
 that must not raise the guideline proposal (LA-C087).
 
 It is invented, like `crates/lucina-agents/tests/fixtures/lane/README.md` says of its own samples,
@@ -34,9 +36,11 @@ allows (`paused_by_hand`) and `la-r110-lambda` is still `running`.
 
 `corpus-versioned/` holds four lane runs and three agentd rows for three of them, and no id store:
 two lane records carry the version under each of the two spellings (`guidelines_hash`,
-`guidelinesHash`), and the third version comes from the agentd row alone (`guidelinesHash`), which is
-where a live version actually comes from. Four runs is under `MIN_RUNS`, so it raises nothing.
+`guidelinesHash`), and the third is on the agentd row alone (`guidelinesHash`). Every one of those rows
+is still a lane run, and a lane run has no version of its own — so `M15` names what was read and says it
+is not a coverage. Four runs is under `MIN_RUNS`, so it raises nothing either way.
 
-The numbers the tests assert are the numbers these files say. They are listed in
-`tests/expected.rs`, so changing a fixture means changing the expectation in one place.
+The numbers the tests assert are the numbers these files say. The shared ones — which thresholds fire,
+which stay quiet, which packages get written — are listed in `tests/support/mod.rs`, so changing a
+fixture means changing the expectation in one place.
 
