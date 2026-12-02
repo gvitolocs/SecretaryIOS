@@ -13,6 +13,7 @@ verus/address_guard	secrets	verus	verification/verus/address_guard.rs	verificati
 verus/agent_handoff	agents	verus	verification/verus/agent_handoff.rs	verification/verus/agent_handoff.rs
 verus/agent_lifecycle	agents	verus	verification/verus/agent_lifecycle.rs	verification/verus/agent_lifecycle.rs
 verus/album_share	media	verus	verification/verus/album_share.rs	crates/lucina-media/,verification/verus/album_share.rs
+verus/assertion_verify	secrets	verus	verification/verus/assertion_verify.rs	verification/verus/assertion_verify.rs
 verus/attention_engine	notify	verus	verification/verus/attention_engine.rs	verification/verus/attention_engine.rs
 verus/avatar_validation	media	verus	verification/verus/avatar_validation.rs	verification/verus/avatar_validation.rs
 verus/body_kernel	media	verus	verification/verus/body_kernel.rs	crates/secretary-body/,verification/verus/body_kernel.rs
