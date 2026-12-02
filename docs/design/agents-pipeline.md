@@ -67,13 +67,20 @@ a coordinator that sequences merges (a merge queue), a FIFO queue for shared res
      `<build root>/landing/<Repo>-landing`, so builds stay warm. The build root (LA-C089) is
      `<passwd home>/mnt/mybook/cargo-target` on the mybook disk (home from the user database, never `$HOME`);
      a merge or deploy whose target lies under it checks that `<root>/.lucina-build-root` is a regular file
-     (written once by hand at install) at the start and again before every step (warm-up, gate, deploy build, install,
-     health): missing, a link or a directory fails the job at once with `BUILD_ROOT_NOT_MOUNTED`
-     ("the build root's volume is not mounted: …"), creating nothing, skipping the sweep, never falling back to `/`. agentd
-     writes the root into the job (`build_root`); the executor also guards any target under `<passwd home>/mnt/mybook` on
-     its own, and fails closed when it cannot read its passwd home. Only a host with the
+     (written once by hand at install) at the start, again before every step (warm-up, gate, deploy build, install,
+     health), and, for a gate that waits for a bq slot, again in its wrapper after the grant: missing, a link or a directory
+     (or the root, or a folder under it, being a link) fails the job with `BUILD_ROOT_NOT_MOUNTED` ("the build root's volume
+     is not mounted: …"), creating nothing, skipping the sweep, never falling back to `/`. A job that already did its work (a
+     merge pushed, a deploy installed and recorded) keeps its outcome and logs the line; a failed one keeps `landed` and its
+     own failure text after the line. `deploy-guard record` does not use the target and is not guarded. agentd writes the
+     root into the job (`build_root`) and logs it at start; the executor also guards any target under
+     `<passwd home>/mnt/mybook` on its own, and fails closed when it cannot read its passwd home and a build root is in play.
+     Only a host with the
      directory `<passwd home>/mnt/mybook` has the build root (nezopt, mounted or not); elsewhere (surya) the target root stays
      `~/.cache/cargo-target` and no marker is asked for.
+     Install (by hand, on nezopt): with the disk unmounted, `chmod 0555 <passwd home>/mnt/mybook`, so the empty mount point
+     cannot be written while nothing is mounted. The marker checks cannot close the window inside one long step (a gate or an
+     install that is already running when the disk goes away); the read-only mount point does.
      Rollback: set `LUCINA_AGENTD_TARGET_ROOT` back (`~/.cache/cargo-target`) and restart agentd; the old folders there were kept;
   4. push the result to the trunk (a fast-forward). If the trunk moved meanwhile, start over (three attempts).
 - After a merge agentd moves the workspace's branch to the merged commit (`reset --keep`, only if the workspace is
