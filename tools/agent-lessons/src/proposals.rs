@@ -11,7 +11,7 @@
 //! here applies it. A human reads it, and the owner's core rules change only through the
 //! coordinator.
 
-use crate::metrics::{dur, pct, share};
+use crate::metrics::{dur, pct};
 use crate::model::{Metrics, Proposal, Threshold};
 
 /// The smallest corpus that may raise anything. Below it every percentage is one run wide, and a
@@ -233,14 +233,16 @@ const RULES: &[Rule] = &[
     },
     Rule {
         code: "T11",
-        what: "runs the daemon started carry the guideline version they read",
-        // Lane writes no version field, so the line is drawn over the daemon's runs alone (LA-C087).
-        limit: "every daemon run",
+        what: "the agent records carry the guideline version the agent worked from",
+        // A row of `work/jobs.json` is a lane run, and a lane run carries no version by design: the
+        // field belongs to the agent records this job does not read. The threshold stays, so the day
+        // those records are read it can be measured — and it crosses nothing until then (LA-C087).
+        limit: "every agent record of the night",
         slug: "the-guideline-version-is-not-recorded",
-        measure: |m| share(m.guideline_known, m.daemon_runs),
-        crosses: |m| m.daemon_runs > 0 && m.guideline_known == 0,
-        saving: |m| (m.daemon_runs, "run"),
-        check: "M15 carrying = daemon runs",
+        measure: |_| "nothing, since no agent record is read by this job".to_string(),
+        crosses: |_| false,
+        saving: |_| (0, "run"),
+        check: "M15 measured = agent records read",
     },
     Rule {
         code: "T12",
@@ -484,21 +486,21 @@ const VOICES: &[(&str, Voice)] = &[
     (
         "the-guideline-version-is-not-recorded",
         Voice {
-            title: "the guideline version a run saw is nowhere in its record",
-            ask: "have the daemon write, on every run it starts, which guideline version the agent worked from.",
+            title: "the guideline version an agent worked from is on records this job does not read",
+            ask: "give the nightly a way to the agent records the daemon writes, so a run can be joined to the version its agent worked from.",
             what: &[
-                "Ask the coordinator to have a run record which guideline version it worked from: the brief asks how many runs saw version X, and no record in the corpus carries one, so the metric can only say not recorded.",
-                "One field would make the question answerable: the version, as an identifier, never the text of the guidelines.",
+                "Ask for a reader, not a writer: the version is written already, as `guidelines_hash` on the agent record agentd starts, and this job opens only the run records — a row of `work/jobs.json` is a lane run, which carries none.",
+                "Until some change makes those records readable here, M15 says not measured and T11 crosses nothing: the nightly will not propose against a denominator it cannot see.",
             ],
             alternative: &[
-                "Leave the question unanswerable: the guidelines are read from the repository at the run's own commit, and a hash of them adds a row nobody checks.",
+                "Leave the question to another job: reading SQLite from the nightly would need a dependency and a fourth store, which its brief forbids.",
             ],
             risk: &[
-                "A recorded version is only as good as the writer: a run could carry a hash of the file as it stood when the record was written, not as it stood when the work started.",
+                "A version joined from an agent record is only as good as the join: an agent row reused across runs would attach one version to runs that worked from different ones.",
             ],
             check: &[
-                "M15 of agent-lessons: more than zero runs carrying a version is the whole of it.",
-                "If every run carries the same version on a night when the guidelines changed, the field is copied rather than read.",
+                "M15 of agent-lessons once agent records are read: a share with a denominator, where the line now says not measured.",
+                "It has not worked if the share rises while the same version appears on runs that started on different days.",
             ],
         },
     ),
@@ -616,11 +618,11 @@ fn evidence_for(code: &str, m: &Metrics) -> Vec<String> {
             rows.push(format!("M9,status_errors,{}", m.status_error_runs));
         }
         "T11" => {
-            rows.push(format!("M15,carrying,{}", m.guideline_known));
-            rows.push(format!("M15,daemon_runs,{}", m.daemon_runs));
+            // Dormant until agent records are read: the rows say what was and was not readable.
+            rows.push("M15,agent_records_read,0".to_string());
             rows.push(format!(
-                "M15,lane_runs_no_version,{}",
-                m.runs - m.daemon_runs
+                "M15,versions_on_records_read,{}",
+                m.guideline_known
             ));
             for (hash, n) in &m.guideline_versions {
                 rows.push(format!("M15,{hash},{n}"));
@@ -628,7 +630,7 @@ fn evidence_for(code: &str, m: &Metrics) -> Vec<String> {
         }
         "T12" => {
             rows.push(format!("M12,not_recorded,{}", m.unmeasured));
-            rows.push(format!("M15,not_recorded,{}", m.runs - m.guideline_known));
+            rows.push(format!("M15,not_measured,{}", m.runs));
             rows.push(format!("M1,conflicts,{}", m.conflicts));
             rows.push(format!("M1,annotations,{}", m.annotations));
             rows.push(format!("M9,attempts_quota,{}", m.quota_attempts));
@@ -735,7 +737,6 @@ mod tests {
             unanswered: 3,
             quota_attempts: 4,
             no_lane_left: 1,
-            daemon_runs: 6,
             guideline_known: 0,
             not_recorded: vec!["turn counts", "exit code", "guideline"],
             ..Default::default()
@@ -744,19 +745,19 @@ mod tests {
         let codes: Vec<&str> = fired.iter().filter(|t| t.fired).map(|t| t.code).collect();
         assert_eq!(
             codes,
-            vec!["T1", "T2", "T4", "T5", "T7", "T8", "T9", "T10", "T11", "T12"],
-            "the fixture night no longer crosses ten lines"
+            vec!["T1", "T2", "T4", "T5", "T7", "T8", "T9", "T10", "T12"],
+            "the fixture night no longer crosses nine lines"
         );
         let items = package(&m, &fired);
         let picked: Vec<&str> = items.iter().map(|i| i.code).collect();
         assert_eq!(
             picked,
-            vec!["T11", "T9", "T5", "T7", "T8"],
+            vec!["T9", "T5", "T7", "T8", "T12"],
             "the package is not the five biggest savings, in order"
         );
         assert_eq!(items.len(), PACKAGE_MAX);
         let savings: Vec<usize> = items.iter().map(|i| i.saving).collect();
-        assert_eq!(savings, vec![6, 4, 3, 3, 3], "the savings are not counted");
+        assert_eq!(savings, vec![4, 3, 3, 3, 3], "the savings are not counted");
         for i in 1..items.len() {
             assert!(
                 items[i - 1].saving >= items[i].saving,
@@ -782,6 +783,44 @@ mod tests {
             codes.len(),
             "the page's cap shrank the proposals the night wrote"
         );
+    }
+
+    #[test]
+    fn t11_stays_a_threshold_and_crosses_nothing() {
+        // A row of work/jobs.json is a lane run: no number of them can carry an agent's version, so
+        // T11 fires on no night — big, small, with versions on the records or without (LA-C087).
+        for runs in [5, 17, 1082] {
+            for known in [0, 4] {
+                let m = Metrics {
+                    date: "2026-12-01".into(),
+                    runs,
+                    guideline_known: known,
+                    guideline_versions: if known > 0 {
+                        vec![("1a2b3c4d5e6f".into(), known)]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
+                };
+                let t = thresholds(&m)
+                    .into_iter()
+                    .find(|t| t.code == "T11")
+                    .expect("T11 is still stated");
+                assert!(
+                    !t.fired,
+                    "T11 fired over {runs} lane rows and {known} versions"
+                );
+                assert!(
+                    t.value.contains("agent record"),
+                    "T11 does not say what it waits for: {}",
+                    t.value
+                );
+                assert!(
+                    package(&m, &[t]).is_empty(),
+                    "a finding that never fired was put on the page"
+                );
+            }
+        }
     }
 
     #[test]

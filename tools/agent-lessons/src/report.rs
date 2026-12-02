@@ -8,7 +8,7 @@
 //! `x of y` wherever a rate appears, never as a percentage alone.
 
 use crate::input::READ;
-use crate::metrics::{dur, pct, share, NO_DATA};
+use crate::metrics::{dur, pct, GUIDELINE_NOT_MEASURED, NO_DATA};
 use crate::model::{Metrics, Proposal, RunRow, Threshold, NOT_RECORDED};
 use crate::proposals::{PackageItem, RANKING};
 use crate::time;
@@ -336,42 +336,29 @@ fn m14(m: &Metrics) -> String {
 }
 
 fn m15(m: &Metrics) -> String {
-    // Counted over the runs agentd started: `lane` writes no version field and never will, so a lane
-    // run is not a run whose version went missing (LA-C087).
-    let lane_runs = m.runs - m.daemon_runs;
-    let by_design =
-        format!("the other {lane_runs} are lane runs, which carry no version by design");
-    if m.guideline_versions.is_empty() {
-        let no_daemon_run = if m.daemon_runs == 0 {
-            " No daemon run was in the night, so the field is not missing: there is nothing to read."
-        } else {
-            ""
-        };
-        return metric(
-            "M15",
-            format!(
-                "which guideline version a run saw: {NOT_RECORDED} — {} of the runs the daemon \
-                 started; {by_design}.{no_daemon_run}",
-                share(m.guideline_known, m.daemon_runs),
-            ),
-        );
+    // The version an agent worked from is written on the agent records agentd starts, and this job
+    // reads no part of them: the coverage has no denominator, so it is not measured (LA-C087).
+    let mut body = format!(
+        "which guideline version a run saw: {GUIDELINE_NOT_MEASURED}. The field belongs to the \
+         agent record, not the run record: the {} run records this job reads are lane rows and \
+         carry none by design.",
+        m.runs
+    );
+    if !m.guideline_versions.is_empty() {
+        let versions = m
+            .guideline_versions
+            .iter()
+            .map(|(h, n)| format!("{h} {n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        body.push_str(&format!(
+            " {} carried a version as a field anyway: {} — a name read off a run record, never a \
+             coverage of the runs.",
+            one(m.guideline_known, "run record"),
+            versions
+        ));
     }
-    let versions = m
-        .guideline_versions
-        .iter()
-        .map(|(h, n)| format!("{h} {n}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    metric(
-        "M15",
-        format!(
-            "which guideline version a run saw: {} of the runs the daemon started; versions read: \
-             {}. Lane runs carry no version by design; {} of this night were lane runs.",
-            share(m.guideline_known, m.daemon_runs),
-            versions,
-            lane_runs
-        ),
-    )
+    metric("M15", body)
 }
 
 fn thresholds_block(rows: &[Threshold]) -> String {

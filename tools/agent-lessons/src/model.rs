@@ -88,8 +88,9 @@ pub struct Run {
     pub accepted_at: Option<Secs>,
     pub dismissed_at: Option<Secs>,
 
-    /// The guideline version the run carried, if any record carried one. Nothing does today:
-    /// see the design note, "What it cannot say".
+    /// A guideline version a record happened to carry. No live record does: the version an agent
+    /// worked from is written on the agent records, which this job does not read, so it is never a
+    /// coverage. See the design note, "What it cannot say".
     pub guideline: Option<String>,
 }
 
@@ -126,12 +127,6 @@ impl Run {
     /// From the ledger row that opened the run to the row that settled it.
     pub fn settle_lag(&self) -> Option<i64> {
         crate::time::elapsed(self.started_at, self.accepted_at.or(self.dismissed_at))
-    }
-
-    /// A run the daemon started. `lane` writes no guideline version and never will, so only these
-    /// are asked whether they carry one (M15, LA-C087).
-    pub fn daemon(&self) -> bool {
-        matches!(self.source, Some(Source::Agentd) | Some(Source::Both))
     }
 
     /// `reported_done` that nobody answered: a run that says it is finished, with no `accepted` and
@@ -258,12 +253,11 @@ pub struct Metrics {
 
     /// The newest timestamp any record carried: where the day the report speaks for came from.
     pub newest: Option<Secs>,
-    // M15 — guideline versions, counted over the runs the daemon started. `lane` writes no version
-    // field, so a lane-only run is not a run whose version is missing: its denominator is 0.
+    // M15 — the guideline versions read off the records this job reads, and how many of them
+    // carried one. Neither is a coverage: the version an agent worked from is on the agent record,
+    // which this job does not read (LA-C087).
     pub guideline_versions: Vec<(String, usize)>,
     pub guideline_known: usize,
-    /// The runs in the window that agentd's store knows: the only ones a version is written on.
-    pub daemon_runs: usize,
 
     /// The M-numbers the data cannot give today. Printed as such, and one of the proposals.
     pub not_recorded: Vec<&'static str>,
@@ -352,36 +346,6 @@ mod tests {
             state: state.map(str::to_string),
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn only_the_daemon_is_asked_for_a_guideline_version() {
-        for source in [Some(Source::Agentd), Some(Source::Both)] {
-            assert!(
-                Run {
-                    source,
-                    ..Default::default()
-                }
-                .daemon(),
-                "a run {source:?} is one the daemon started"
-            );
-        }
-        assert!(
-            !Run {
-                source: Some(Source::Lane),
-                ..Default::default()
-            }
-            .daemon(),
-            "a lane run carries no version by design, so it is not asked for one"
-        );
-        assert!(
-            !Run {
-                source: None,
-                ..Default::default()
-            }
-            .daemon(),
-            "a run with no store behind it is not a daemon run"
-        );
     }
 
     #[test]

@@ -112,13 +112,13 @@ fn a_package_holds_five_items_at_most_and_names_the_rest() {
 fn the_items_are_the_ones_that_save_the_most_in_that_order() {
     let (_w, text) = crossed();
     let codes: Vec<String> = package_items(&text).iter().map(|i| item_code(i)).collect();
-    // The fixture night saves, per finding: 6 runs whose version is unmeasurable (T11), 4 attempts
-    // stopped on quota (T9), then three each — 3 unanswered runs (T5), 3 refusal events (T7),
-    // 3 unusable records (T8) — before 3 numbers-not-recorded (T12) and the pairs (T1, T2, T4) and
-    // the single (T10). Ties break on the threshold code.
+    // The fixture night saves, per finding: 4 attempts stopped on quota (T9), then three each — 3
+    // unanswered runs (T5), 3 refusal events (T7), 3 unusable records (T8), 3 numbers not measured
+    // (T12) — before the pairs (T1, T2, T4) and the single (T10). Ties break on the threshold code.
+    // T11 is not among them: it measures nothing and never fires (LA-C087).
     assert_eq!(
         codes,
-        vec!["T11", "T9", "T5", "T7", "T8"],
+        vec!["T9", "T5", "T7", "T8", "T12"],
         "the package is not ranked by what a change would save"
     );
 }
@@ -254,8 +254,15 @@ fn a_night_that_crossed_nothing_writes_a_package_that_says_so() {
 }
 
 #[test]
-fn a_page_of_lane_runs_alone_has_no_guideline_item() {
-    // The finding belongs to the daemon's runs: a night of lane runs carries no version by design.
+fn the_guideline_finding_is_on_no_page_and_in_no_nights_packages() {
+    // T11 keeps its code and its line in the report; it is never an item, because the records this
+    // job reads hold no agent version (LA-C087).
+    let (_w, text) = crossed();
+    let ranked: Vec<String> = package_items(&text).iter().map(|i| item_code(i)).collect();
+    assert!(
+        !ranked.iter().any(|c| c == "T11"),
+        "the page ranked a finding that measures nothing: {ranked:?}"
+    );
     let v = world(LANE_ONLY_CORPUS);
     let run = nightly(&v, &["--date", DATE]);
     assert_eq!(run.code, 1, "stderr: {}", run.stderr);
@@ -266,7 +273,7 @@ fn a_page_of_lane_runs_alone_has_no_guideline_item() {
     assert_eq!(
         codes,
         vec!["T12"],
-        "a night with no daemon run in it was ranked on the guideline finding: {codes:?}"
+        "a night of lane runs alone was ranked on anything: {codes:?}"
     );
     assert!(
         !proposals(&v).contains(&"the-guideline-version-is-not-recorded".to_string()),

@@ -195,36 +195,62 @@ fn the_report_lists_what_it_raised() {
 }
 
 #[test]
-fn t11_is_measured_over_the_runs_the_daemon_started() {
-    // The big corpus: 6 of its 17 runs are agentd's, and none of them carries a version.
-    let (_w, r) = raised();
+fn t11_measures_nothing_real_and_raises_no_proposal() {
+    // A work job is a lane run: the 330 rows of a real night carry no version and never will, so
+    // the coverage cannot be read from them. T11 stays in the report and fires on no night.
+    let (w, r) = raised();
     let l = line(&r, "T11");
     assert!(
-        has(l, "fired"),
-        "daemon runs with no version went unremarked: {l}"
+        has(l, "quiet"),
+        "T11 fired on records that cannot carry a version: {l}"
     );
     assert!(
-        has(l, "0 of 6"),
-        "T11 is not measured over the daemon's runs: {l}"
+        has(l, "agent record"),
+        "T11 never says which records it waits for: {l}"
     );
     assert!(
-        has(l, "daemon"),
-        "T11 does not say which runs it counts: {l}"
+        !proposals(&w).contains(&"the-guideline-version-is-not-recorded".to_string()),
+        "the guideline package was written from rows that hold no version: {:?}",
+        proposals(&w)
+    );
+    assert!(
+        !has(&r, "the-guideline-version-is-not-recorded"),
+        "the report still points at a guideline package the night never raised"
+    );
+}
+
+#[test]
+fn a_night_that_read_a_version_raises_no_guideline_proposal_either() {
+    // The fixture rows that spell the field both ways are read and named, and are still not the
+    // agent records the metric would need.
+    let v = world("corpus-versioned");
+    let run = nightly(&v, &["--date", DATE]);
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    assert!(
+        proposals(&v).is_empty(),
+        "a night under the floor raised packages: {:?}",
+        proposals(&v)
+    );
+    let (_w, r) = raised();
+    assert!(
+        has(line(&r, "M15"), GUIDELINE_NOT_MEASURED),
+        "the metric line no longer admits it is not measured: {}",
+        line(&r, "M15")
     );
 }
 
 #[test]
 fn a_night_of_lane_runs_alone_raises_no_guideline_proposal() {
-    // Lane writes no version field, so a corpus of lane runs says nothing about the guideline
-    // version — it is not a finding, it is the shape of the store (LA-C087).
+    // Every run of this night is a lane run, and the version lives on agent records: nothing here
+    // is missing, nothing here is measured (LA-C087).
     let v = world(LANE_ONLY_CORPUS);
     let run = nightly(&v, &["--date", DATE]);
     let text = read(&v.out.join(format!("report-{DATE}.md")));
     assert_eq!(run.code, 1, "stderr: {}", run.stderr);
     let l = line(&text, "T11");
     assert!(
-        has(l, "quiet"),
-        "a night with no daemon run raised T11: {l}"
+        has(l, "quiet") && has(l, "agent record"),
+        "a night of lane runs was judged on a version it cannot hold: {l}"
     );
     assert_eq!(
         proposals(&v),

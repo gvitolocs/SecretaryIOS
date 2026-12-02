@@ -1,10 +1,10 @@
 //! The numbers of the nightly (LA-C085).
 //!
 //! Every M-number the brief names, computed from the records and from nothing else. A number the
-//! data cannot give — a turn count, a duration for a run that never wrote a timestamp, a guideline
-//! version no record carries — is left `None` and printed as `not recorded`. The module never
-//! receives a clock, a random source or an environment value, so the same corpus gives the same
-//! numbers every time it is read.
+//! data cannot give — a turn count, a duration for a run that never wrote a timestamp, the guideline
+//! version of a run, which is written on records this job does not read — is left `None` and printed
+//! as `not recorded`. The module never receives a clock, a random source or an environment value, so
+//! the same corpus gives the same numbers every time it is read.
 
 use std::collections::BTreeMap;
 
@@ -17,6 +17,15 @@ pub const NO_DATA: &str = "no data";
 
 /// The lane or lead a run has no record of.
 pub const NOTHING: &str = "(none)";
+
+/// What M15 reads, today and until something feeds it agent records: `agents.db`'s `guidelines_hash`
+/// is written on the agent record agentd starts, and a row of `work/jobs.json` — a lane run — never
+/// carries one (LA-C087).
+pub const GUIDELINE_NOT_MEASURED: &str = "not measured: agent records are not read by this job";
+
+/// The same thing in the words the not-recorded list uses.
+pub const GUIDELINE_NOT_RECORDED: &str = "guideline: not measured, because agent records are not \
+                                          read by this job";
 
 /// The median of a list of whole seconds, rounded to the second: the middle value, or the mean of
 /// the two middles. `None` for an empty list, which is a number the records do not hold.
@@ -41,12 +50,6 @@ pub fn pct(part: usize, whole: usize) -> Option<String> {
         return None;
     }
     Some(format!("{}%", (part * 100 + whole / 2) / whole))
-}
-
-/// `x of y`, the shape every rate in the report is given in: a count of runs, never a percentage
-/// alone.
-pub fn share(part: usize, whole: usize) -> String {
-    format!("{part} of {whole}")
 }
 
 /// A span of seconds as the report prints it, or `not recorded` when no two timestamps bound it.
@@ -211,11 +214,10 @@ pub fn compute(corpus: &Corpus, date: Option<&str>, window_days: i64) -> Metrics
         out
     };
 
-    // M15 is counted over the runs the daemon started: `lane` writes no version field, so a lane run
-    // missing one is the shape of the record and not a finding (LA-C087).
-    let daemon_runs = of(Run::daemon);
+    // A record that carries a version is named, and it is not a coverage: the version an agent
+    // worked from is written on the agent records, which this job reads no part of (LA-C087).
     let mut versions: BTreeMap<String, usize> = BTreeMap::new();
-    for run in in_window.iter().filter(|r| r.daemon()) {
+    for run in &in_window {
         if let Some(hash) = &run.guideline {
             *versions.entry(hash.clone()).or_insert(0) += 1;
         }
@@ -250,11 +252,7 @@ pub fn compute(corpus: &Corpus, date: Option<&str>, window_days: i64) -> Metrics
         "turn counts: no record says how many turns a run took, only how many attempts",
         "exit code: not recorded for a verify step that never ran",
     ];
-    if versions.is_empty() {
-        not_recorded.push(
-            "guideline: not recorded, because no run the daemon started carries the version it read",
-        );
-    }
+    not_recorded.push(GUIDELINE_NOT_RECORDED);
 
     Metrics {
         date: day,
@@ -316,8 +314,7 @@ pub fn compute(corpus: &Corpus, date: Option<&str>, window_days: i64) -> Metrics
         run_rows,
         newest,
         guideline_versions: versions.into_iter().collect(),
-        guideline_known: of(|r| r.daemon() && r.guideline.is_some()),
-        daemon_runs,
+        guideline_known: of(|r| r.guideline.is_some()),
         not_recorded,
     }
 }
@@ -363,50 +360,56 @@ mod tests {
     }
 
     #[test]
-    fn the_guideline_version_is_counted_over_the_daemons_runs_alone() {
-        // A run with no timestamp is a run of this night, and a lane run carries no version: the
-        // denominator of M15 is the daemon's, not the night's (LA-C087).
-        let lane = |n: &str| Run {
-            lane_run_id: n.into(),
-            source: Some(crate::model::Source::Lane),
-            ..Default::default()
-        };
+    fn a_version_on_a_run_record_is_a_field_read_and_never_a_measured_coverage() {
+        // A work job is a lane run, and `lane` rows are lane runs: the version an agent worked from
+        // is on the agent records this job does not read, so M15 has no denominator at all (LA-C087).
         let corpus = Corpus {
             runs: vec![
-                lane("la-r1-a"),
-                lane("la-r2-b"),
                 Run {
-                    lane_run_id: "la-r3-c".into(),
-                    source: Some(crate::model::Source::Both),
-                    guideline: Some("1a2b3c4d5e6f".into()),
+                    lane_run_id: "la-r1-a".into(),
                     ..Default::default()
                 },
                 Run {
-                    lane_run_id: "la-r4-d".into(),
-                    source: Some(crate::model::Source::Agentd),
+                    lane_run_id: "la-r2-b".into(),
+                    guideline: Some("1a2b3c4d5e6f".into()),
                     ..Default::default()
                 },
             ],
             ..Default::default()
         };
         let m = compute(&corpus, Some("2026-12-01"), 14);
-        assert_eq!(m.runs, 4, "the night held four runs");
-        assert_eq!(m.daemon_runs, 2, "two of them came from the daemon");
-        assert_eq!(m.guideline_known, 1);
         assert_eq!(m.guideline_versions, vec![("1a2b3c4d5e6f".into(), 1)]);
+        assert_eq!(
+            m.guideline_known, 1,
+            "the record that carried one was not counted"
+        );
         assert!(
-            !m.not_recorded.iter().any(|n| n.contains("guideline")),
-            "a night that read one version still says the number is nowhere: {:?}",
+            m.not_recorded
+                .iter()
+                .any(|n| n.contains("guideline") && n.contains("agent record")),
+            "a number this job cannot measure was not listed as such: {:?}",
             m.not_recorded
         );
-        // And a night of lane runs alone has no version to miss.
-        let only_lane = Corpus {
-            runs: vec![lane("la-r1-a"), lane("la-r2-b")],
-            ..Default::default()
-        };
-        let m = compute(&only_lane, Some("2026-12-01"), 14);
-        assert_eq!((m.daemon_runs, m.guideline_known), (0, 0));
-        assert!(m.guideline_versions.is_empty());
+        // And a night with no version on any record says the very same thing.
+        let bare = compute(
+            &Corpus {
+                runs: vec![Run {
+                    lane_run_id: "la-r3-c".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Some("2026-12-01"),
+            14,
+        );
+        assert!(bare.guideline_versions.is_empty() && bare.guideline_known == 0);
+        assert!(
+            bare.not_recorded
+                .iter()
+                .any(|n| n.contains("guideline") && n.contains("agent record")),
+            "the empty night guessed at a coverage: {:?}",
+            bare.not_recorded
+        );
     }
 
     #[test]
