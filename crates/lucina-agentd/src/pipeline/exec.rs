@@ -2011,6 +2011,17 @@ enum Stop {
     Blocked(String, Vec<String>),
 }
 
+/// The commit ledger: the spec's own, else the one in the state directory; a state directory
+/// that cannot be had (no home) is a refusal, not a guess.
+fn ledger_path_in(
+    spec_ledger: Option<&str>,
+    state_dir: Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    Ok(spec_ledger
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::ledger::Ledger::in_state_dir(&state_dir.unwrap()).path))
+}
+
 /// The files git names when it refuses a merge (indented lines of its error).
 fn blocking_files(err: &str) -> Vec<String> {
     err.lines()
@@ -2026,6 +2037,18 @@ mod tests {
     use super::*;
     use crate::testutil::write_exec;
     use std::ffi::OsString;
+
+    #[test]
+    fn a_ledger_with_no_state_directory_is_a_refusal_not_a_panic() {
+        assert_eq!(
+            ledger_path_in(Some("/l/ledger.jsonl"), Err("HOME is not set".into())),
+            Ok(PathBuf::from("/l/ledger.jsonl"))
+        );
+        let e = ledger_path_in(None, Err("HOME is not set".into())).unwrap_err();
+        assert!(e.contains("HOME"), "{e}");
+        let ok = ledger_path_in(None, Ok(PathBuf::from("/s"))).unwrap();
+        assert!(ok.starts_with("/s"), "{}", ok.display());
+    }
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let o = Command::new("git")

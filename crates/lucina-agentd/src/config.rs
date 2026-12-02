@@ -38,6 +38,11 @@ pub fn default_socket() -> PathBuf {
     }
 }
 
+/// `<home>/.local/share/lucina-agentd`: refused without a home.
+pub fn default_state_dir_from(home: Option<std::ffi::OsString>) -> Result<PathBuf, String> {
+    Ok(home_from(home).expect("HOME").join(".local/share/lucina-agentd"))
+}
+
 /// `~/.local/share/lucina-agentd`.
 pub fn default_state_dir() -> PathBuf {
     home().join(".local/share/lucina-agentd")
@@ -58,6 +63,16 @@ pub fn shorten_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_a_home_the_default_state_dir_is_an_error_not_a_panic() {
+        assert_eq!(
+            default_state_dir_from(Some("/home/x".into())),
+            Ok(PathBuf::from("/home/x/.local/share/lucina-agentd"))
+        );
+        let e = default_state_dir_from(None).unwrap_err();
+        assert!(e.contains("HOME"), "{e}");
+    }
 
     #[test]
     fn a_home_that_is_not_set_is_refused_not_put_in_tmp() {

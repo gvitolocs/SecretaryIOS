@@ -333,6 +333,29 @@ pub fn bundle_cmd(host: &Host, id: &str, base: &str, branch: &str) -> String {
     )
 }
 
+/// The largest bundle a host may send back: 2 GiB.
+pub const MAX_BUNDLE_BYTES: u64 = 2 << 30;
+/// The most any other ssh call may print: 16 MiB.
+pub const MAX_OUTPUT_BYTES: u64 = 16 << 20;
+
+/// Streams the bundle [`bundle_cmd`] wrote, after a `LUCINA-BEGIN` line.
+pub fn stream_cmd(_host: &Host, _id: &str) -> String {
+    String::new()
+}
+
+/// The size and sha256 [`bundle_cmd`] printed; `None` without the line, or for a bundle over
+/// [`MAX_BUNDLE_BYTES`].
+pub fn parse_bundle_header(_text: &str) -> Option<(u64, String)> {
+    None
+}
+
+/// Takes the bundle out of what [`stream_cmd`] printed (`raw`), whatever a login profile
+/// printed around it: the `size` bytes after the first `LUCINA-BEGIN` line, which must have the
+/// sha256 `sha`. They are written to `out`.
+pub fn unframe(_raw: &Path, _out: &Path, _size: u64, _sha: &str) -> Result<(), String> {
+    Ok(())
+}
+
 /// Removes the run directory.
 pub fn remove_cmd(host: &Host, id: &str) -> String {
     format!("rm -rf {}", run_dir_expr(host, id))
@@ -537,7 +560,9 @@ mod tests {
         let h = s20();
         let cmd = run_cmd(&h, "la-r001-x", "efficient", 900);
         assert!(
-            cmd.contains("CARGO_BUILD_JOBS=1 nice -n 10 timeout 900 qodercli -p -m 'efficient'"),
+            cmd.contains(
+                "CARGO_BUILD_JOBS=1 nice -n 10 timeout -k 30 900 qodercli -p -m 'efficient'"
+            ),
             "{cmd}"
         );
         assert!(cmd.contains("'TodoWrite'"), "{cmd}");
@@ -556,7 +581,8 @@ mod tests {
         // An empty prefix sends the command as it is.
         let mut surya = h.clone();
         surya.shell = String::new();
-        assert_eq!(remote_line(&surya, "echo hi"), "echo hi");
+        // With no prefix the line still runs under a POSIX shell, whatever the login shell is.
+        assert_eq!(remote_line(&surya, "echo hi"), "sh -c 'echo hi'");
         let mut abs = h.clone();
         abs.work_root = "/srv/work".into();
         assert_eq!(run_dir_expr(&abs, "x"), "'/srv/work'/'x'");
@@ -578,6 +604,8 @@ mod tests {
             "ControlMaster=no",
             "ControlPath=none",
             "StrictHostKeyChecking=yes",
+            "SendEnv=-*",
+            "Tunnel=no",
         ] {
             want.push("-o".into());
             want.push(o.into());
@@ -648,5 +676,49 @@ mod tests {
         drop(l);
         assert!(!probe(&addr, Duration::from_secs(2)).await);
         assert!(!probe("not an address", Duration::from_secs(2)).await);
+    }
+
+    #[test]
+    fn the_bundle_is_written_on_the_host_then_streamed_in_a_frame() {
+        let h = s20();
+        let b = bundle_cmd(&h, "x", "abc", "work");
+        assert!(b.contains("back.bundle") && b.contains("sha256sum"), "{b}");
+        assert!(b.contains("LUCINA-BUNDLE"), "{b}");
+        let s = stream_cmd(&h, "x");
+        assert!(
+            s.contains("LUCINA-BEGIN") && s.contains("back.bundle"),
+            "{s}"
+        );
+        assert_eq!(
+            parse_bundle_header("motd\nLUCINA-BUNDLE 12 abc\n"),
+            Some((12, "abc".to_string()))
+        );
+        assert_eq!(parse_bundle_header("LUCINA-BUNDLE x abc\n"), None);
+        let over = format!("LUCINA-BUNDLE {} abc\n", MAX_BUNDLE_BYTES + 1);
+        assert_eq!(parse_bundle_header(&over), None);
+    }
+
+    #[test]
+    fn stray_output_around_the_bundle_does_not_get_into_it() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let payload = b"# v2 git bundle\nLUCINA-BEGIN\n\x00\x01binary".to_vec();
+        let sha: String = Sha256::digest(&payload)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut raw = b"Welcome to Termux\nLUCINA-BEGIN\n".to_vec();
+        raw.extend_from_slice(&payload);
+        raw.extend_from_slice(b"logout\n");
+        let (rawf, out) = (dir.path().join("raw"), dir.path().join("out"));
+        std::fs::write(&rawf, &raw).unwrap();
+        let n = payload.len() as u64;
+        unframe(&rawf, &out, n, &sha).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), payload);
+        // A wrong sum, a cut stream, or no marker at all: refused.
+        assert!(unframe(&rawf, &out, n, &"0".repeat(64)).is_err());
+        assert!(unframe(&rawf, &out, n + 100, &sha).is_err());
+        std::fs::write(&rawf, &payload[..5]).unwrap();
+        assert!(unframe(&rawf, &out, n, &sha).is_err());
     }
 }

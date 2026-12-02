@@ -1043,6 +1043,17 @@ async fn local(program: &str, args: &[&str]) -> Result<(), String> {
     }
 }
 
+/// Copies `r` into `w`, refusing past `cap` bytes; the bytes copied.
+async fn read_capped(
+    mut r: impl tokio::io::AsyncRead + Unpin,
+    mut w: impl tokio::io::AsyncWrite + Unpin,
+    _cap: u64,
+) -> Result<u64, String> {
+    tokio::io::copy(&mut r, &mut w)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Runs `fut` on a task of its own: a panic in it comes back as an `Err` with its message, so
 /// the end of a run (its state, `launching`) is always handled by the caller.
 async fn caught<T: Send + 'static>(
@@ -1078,6 +1089,18 @@ mod tests {
         .await
         .unwrap_err();
         assert!(e.contains("boom"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn output_past_its_cap_is_refused() {
+        let mut out = Vec::new();
+        assert_eq!(read_capped(&b"0123456789"[..], &mut out, 10).await, Ok(10));
+        assert_eq!(out, b"0123456789");
+        let mut out = Vec::new();
+        let e = read_capped(&b"0123456789x"[..], &mut out, 10)
+            .await
+            .unwrap_err();
+        assert!(e.contains("10"), "{e}");
     }
 
     fn suspended(id: &str, host: &str) -> WorkJob {

@@ -33,6 +33,14 @@ printf '%s %s\n' "$alias" "$*" >> "$D/ssh.log"
 if [ -f "$D/ssh-drop" ]; then
   case "$*" in *qodercli*) cat > /dev/null; exit 255 ;; esac
 fi
+# A host that is slow to say what its run directory holds, until the test lets it go.
+case "$*" in *symbolic-ref*)
+  n=0
+  while [ -f "$D/ssh-slow-info" ] && [ "$n" -lt 150 ]; do sleep 0.1; n=$((n + 1)); done
+  ;;
+esac
+# A login profile that talks on stdout, before whatever the command prints.
+if [ -f "$D/ssh-motd" ]; then echo "Welcome to Termux"; fi
 exec sh -c "$*"
 "#;
 
@@ -376,6 +384,7 @@ fn a_run_on_an_online_host_comes_back_as_commits_on_nezopt() {
     let ssh_args = read(&f.bin().join("ssh.args"));
     assert!(ssh_args.starts_with("-a\n-x\n"), "{ssh_args}");
     assert!(ssh_args.contains("ForwardAgent=no\n"), "{ssh_args}");
+    assert!(ssh_args.contains("SendEnv=-*\nTunnel=no\n"), "{ssh_args}");
     let ssh_env = read(&f.bin().join("ssh.env"));
     assert!(!ssh_env.contains("SSH_AUTH_SOCK"), "{ssh_env}");
     // The branch the run was started on is pinned on the job.
@@ -490,6 +499,12 @@ fn a_dirty_end_is_ended_dirty_and_the_remote_directory_stays() {
     let id = job["id"].as_str().unwrap();
     let end = wait_state(&d, id, "ended_dirty");
     assert_eq!(end["dirtyFiles"], 1, "{end}");
+    // The note names the directory that stays, not an empty path.
+    let note = end["note"].as_str().unwrap_or_default();
+    assert!(
+        note.contains(&format!("stays: {}", f.remote_dir(id).display())),
+        "{end}"
+    );
     assert!(f.remote_dir(id).join("ws/dirty.txt").exists());
 }
 
@@ -694,6 +709,8 @@ fn commits_that_cannot_land_on_the_pinned_branch_fail_the_run() {
     let note = end["note"].as_str().unwrap_or_default();
     assert!(note.contains("work"), "{end}");
     assert!(end["verifyExit"].is_null(), "{end}");
+    // Nothing landed, so the run has no head of its own to show.
+    assert!(end["afterHead"].is_null(), "{end}");
     // Neither branch moved; the commits wait at their own ref.
     assert_eq!(git(Path::new(&ws), &["rev-parse", "other"]), base);
     assert_eq!(git(Path::new(&ws), &["rev-parse", "work"]), base);
@@ -702,4 +719,68 @@ fn commits_that_cannot_land_on_the_pinned_branch_fail_the_run() {
         &["rev-parse", &format!("refs/lucina/remote/{id}")],
     );
     assert_ne!(kept, base);
+}
+
+#[test]
+fn a_login_profile_that_talks_does_not_corrupt_the_bundle() {
+    let f = Fixture::new(2);
+    f.touch("ssh-motd");
+    let d = f.daemon();
+    let ws = f.repo();
+    let job = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    let id = job["id"].as_str().unwrap();
+    let done = wait_state(&d, id, "done");
+    let head = git(Path::new(&ws), &["rev-parse", "HEAD"]);
+    assert_eq!(done["afterHead"], head.as_str(), "{done}");
+    assert_eq!(read(&Path::new(&ws).join("report.md")), "done\n");
+}
+
+#[test]
+fn a_slow_resume_here_does_not_hold_up_a_start_on_the_host() {
+    let f = Fixture::new(2);
+    let d = f.daemon();
+    let ws = f.repo();
+    let id = suspended_run(&d, &f, &ws);
+    f.touch("ssh-slow-info");
+    let (started, took) = std::thread::scope(|s| {
+        let resume = s.spawn(|| lagent(&d, &["work", "resume", &id, "--here"]));
+        // The resume is asking the host what the run left.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !read(&f.bin().join("ssh.log"))
+            .lines()
+            .any(|l| l.contains("symbolic-ref"))
+        {
+            assert!(Instant::now() < deadline, "the resume never asked the host");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let t = Instant::now();
+        let started = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+        let took = t.elapsed();
+        std::fs::remove_file(f.bin().join("ssh-slow-info")).unwrap();
+        let r = resume.join().unwrap();
+        assert_eq!(r.code, 0, "{} {}", r.stdout, r.stderr);
+        (started, took)
+    });
+    assert!(took < Duration::from_secs(5), "the start waited {took:?}");
+    let second = started["id"].as_str().unwrap().to_string();
+    wait_state(&d, &second, "done");
+}
+
+#[test]
+fn resume_here_needs_no_host_table_entry() {
+    let f = Fixture::new(2);
+    let mut d = f.daemon();
+    let ws = f.repo();
+    let id = suspended_run(&d, &f, &ws);
+    // The host leaves the table, and agentd starts again without it.
+    std::fs::write(f.root.path().join("hosts.toml"), "").unwrap();
+    d.restart();
+    let r = lagent(&d, &["work", "resume", &id, "--here"]);
+    assert_eq!(r.code, 0, "{} {}", r.stdout, r.stderr);
+    assert!(f.bin().join(format!("{id}.lane-args")).exists());
+    let job = show(&d, &id);
+    assert!(job["host"].is_null(), "{job}");
+    let note = job["note"].as_str().unwrap_or_default();
+    assert!(note.contains("unreachable"), "{job}");
 }
