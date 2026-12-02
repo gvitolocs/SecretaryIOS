@@ -11,7 +11,9 @@
 //! an MCP turn that is allowed `juno_browser` gets that one tool alone
 //! (lucina-server's `chat/juno_turn.rs`). `juno_browser` is LucinaNet, Lucina's
 //! own browser on Juno: it runs through the same [`guarded`] path as `juno_call`,
-//! and its typed `value` never reaches a summary, the audit line or a store.
+//! and the typed `value` is kept out of its summary, the audit line, the timeline, the
+//! carried loop and the loop guard's text (the page itself may still show a non-secret
+//! field's value when it is read back).
 //!
 //! - Which laptop: the turn's session (`secretary_juno-<device>` from Juno's
 //!   Chat) names it, see [`device_of_session`]; any other turn gets the one
@@ -1391,19 +1393,14 @@ pub fn url_for_log(url: &str) -> String {
     format!("{host}{path}").chars().take(120).collect()
 }
 
-/// The device's refusal of `open`'s navigation because the app in front is not
-/// a browser (no socket, no tree, a bad request).
+/// The device's refusal of `open`'s navigation because the app in front is not a browser: only
+/// the specific answers (no socket, no tree, not a browser). A plain bad request is some other
+/// fault and does not open another app.
 fn not_a_browser(error: &str) -> bool {
     let e = error.to_lowercase();
-    [
-        "no socket",
-        "no tree",
-        "not a browser",
-        "bad request",
-        "no browser",
-    ]
-    .iter()
-    .any(|m| e.contains(m))
+    ["no socket", "no tree", "not a browser"]
+        .iter()
+        .any(|m| e.contains(m))
 }
 
 /// The device's refusal of `set_value` on a password, one-time-code or card field.
@@ -1426,8 +1423,145 @@ fn secret_refused(error: &str) -> bool {
 /// The answer to a `type` into a secret field.
 const SECRET_FIELD: &str = "That is a password or secret field: Lucina's own secrets are filled through her secret keeper, never typed by the model.";
 
-/// A typed value shorter than this stays in a device's echo.
+/// A typed value of fewer characters than this is NOT scrubbed from a device's echo: replacing a
+/// one- or two-character string would garble every text that happens to contain it, and such a
+/// value says nothing a reader could use.
 const MIN_SCRUBBED: usize = 3;
+
+/// Is `url` an address LucinaNet may not open from an MCP turn? The host is loopback,
+/// link-local, private (RFC 1918, carrier-grade NAT, IPv6 ULA fc00::/7), unspecified, `localhost`,
+/// or a `.local` / `.internal` name; an IP literal is read the way a browser does (dotted, a single
+/// number, hex or octal parts, `[v6]`). Owner turns do not call this.
+pub fn private_host(url: &str) -> bool {
+    let rest = url.trim().split_once("://").map_or(url.trim(), |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or("");
+    let host = match hostport.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or("").to_owned(),
+        None => hostport.split(':').next().unwrap_or("").to_owned(),
+    };
+    let host = host.trim_end_matches('.').to_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if host == "localhost"
+        || [".localhost", ".local", ".internal"]
+            .iter()
+            .any(|s| host.ends_with(s))
+    {
+        return true;
+    }
+    if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
+        let seg = v6.segments();
+        let mapped = v6
+            .to_ipv4_mapped()
+            .is_some_and(|v4| private_v4(v4.octets()));
+        let blocked = v6.is_loopback()
+            || v6.is_unspecified()
+            || seg[0] & 0xfe00 == 0xfc00
+            || seg[0] & 0xffc0 == 0xfe80
+            || mapped;
+        return blocked;
+    }
+    inet_aton(&host).is_some_and(|n| private_v4(n.to_be_bytes()))
+}
+
+fn private_v4(o: [u8; 4]) -> bool {
+    o[0] == 0
+        || o[0] == 10
+        || o[0] == 127
+        || (o[0] == 100 && (64..=127).contains(&o[1]))
+        || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 172 && (16..=31).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 168)
+}
+
+/// An IPv4 literal the way `inet_aton` (and so a browser) reads it: 1 to 4 parts, each decimal,
+/// `0x` hex or leading-zero octal, the last one filling the remaining bytes.
+fn inet_aton(host: &str) -> Option<u32> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut nums = Vec::new();
+    for p in &parts {
+        let n = if let Some(h) = p.strip_prefix("0x") {
+            u64::from_str_radix(h, 16).ok()?
+        } else if p.len() > 1 && p.starts_with('0') {
+            u64::from_str_radix(&p[1..], 8).ok()?
+        } else if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+            p.parse().ok()?
+        } else {
+            return None;
+        };
+        nums.push(n);
+    }
+    let (last, head) = nums.split_last()?;
+    let room = 1u64 << (8 * (5 - nums.len()));
+    if *last >= room || head.iter().any(|n| *n > 255) {
+        return None;
+    }
+    let mut ip = *last;
+    for (i, n) in head.iter().enumerate() {
+        ip |= n << (8 * (3 - i));
+    }
+    u32::try_from(ip).ok()
+}
+
+/// The refusal of an MCP `open` of a private address.
+const PRIVATE_HOST: &str = "LucinaNet does not open addresses on the laptop itself or on a local or private network (loopback, 10.x, 172.16-31.x, 192.168.x, link-local, .local, .internal) when asked through Lucina MCP; nothing was sent.";
+
+/// In `t`, a query string or fragment right after `base` (the url up to its `?`/`#`) is cut, up to
+/// the next space or quote: the text may have been redacted since it was echoed, so the whole url
+/// no longer matches.
+fn cut_query_after(t: &mut String, base: &str) {
+    if base.is_empty() {
+        return;
+    }
+    let mut from = 0;
+    while let Some(i) = t[from..].find(base) {
+        let end = from + i + base.len();
+        if t[end..].starts_with(['?', '#']) {
+            let stop = t[end..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>' | ','))
+                .map_or(t.len(), |s| end + s);
+            t.replace_range(end..stop, "");
+        }
+        from = end;
+    }
+}
+
+/// `url`'s query string and fragment, and `url` itself, in `v`'s strings become the url's host and
+/// path (a device error or a page title may echo what was loaded).
+fn scrub_url(v: &mut Value, url: &str) {
+    if url.trim().is_empty() {
+        return;
+    }
+    let shown = url_for_log(url);
+    let tail = url.find(['?', '#']).map(|i| &url[i..]);
+    match v {
+        Value::String(t) => {
+            if t.contains(url) {
+                *t = t.replace(url, &shown);
+            }
+            let base = url.split(['?', '#']).next().unwrap_or(url);
+            cut_query_after(t, base);
+            if let Some(tail) = tail.filter(|q| q.len() > 1) {
+                if t.contains(tail) {
+                    *t = t.replace(tail, "");
+                }
+                // The query without its `?`, as an error may quote it bare.
+                let bare = &tail[1..];
+                if bare.chars().count() >= MIN_SCRUBBED && t.contains(bare) {
+                    *t = t.replace(bare, "");
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| scrub_url(x, url)),
+        Value::Object(m) => m.values_mut().for_each(|x| scrub_url(x, url)),
+        _ => {}
+    }
+}
 
 /// Every occurrence of `value` in the strings of `v` becomes `(N chars)`.
 fn scrub(v: &mut Value, value: &str) {
@@ -1490,6 +1624,18 @@ struct BrowserArgs {
     decision_id: Option<String>,
 }
 
+/// LucinaNet, Lucina's own browser on Juno.
+///
+/// What is and is not kept out: a typed `value` is written as `(N chars)` in the summary, the audit
+/// line, the timeline record, the carried loop and the loop guard's repeat text, and is scrubbed
+/// from the call's own answer or error ([`MIN_SCRUBBED`]); a url shows as host and path. The
+/// page is not scrubbed: reading it back (`read`, `find`) may show a non-secret field's typed
+/// value (an email field, say). That is expected. Password, one-time-code and card fields come
+/// back from the device without a value and are never typed by the model.
+///
+/// Open points: on the MCP browser-only loop `open` checks only the literal host ([`private_host`]);
+/// a name that resolves to a private address (DNS rebinding), a redirect to one, and a dotless
+/// name such as `http://printer/` are not caught.
 pub struct JunoBrowserTool;
 
 fn needed<'a>(v: &'a Option<String>, what: &str) -> Result<&'a str, ToolError> {
@@ -1554,12 +1700,24 @@ impl Tool for JunoBrowserTool {
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let limit = self.time_limit(&args);
         let a: BrowserArgs = super::args(args)?;
-        let decision = a.decision_id.as_deref();
+        scrub_result(&a, dispatch(&a, ctx, limit).await)
+    }
+}
+
+/// `a`'s op as device calls, all through [`guarded`].
+async fn dispatch(a: &BrowserArgs, ctx: &Ctx, limit: Duration) -> ToolResult {
+    let decision = a.decision_id.as_deref();
+    {
         match a.op {
             BrowserOp::Open => {
                 let url = web_url(needed(&a.url, "url")?).ok_or_else(|| {
                     ToolError::new("`url` must be an http or https page address; nothing was sent")
                 })?;
+                // The MCP browser-only loop (origin Mcp) stays off the laptop's own and local
+                // networks; the owner's turns open any http or https host.
+                if ctx.origin == Origin::Mcp && private_host(&url) {
+                    return Err(ToolError::new(PRIVATE_HOST));
+                }
                 let go = json!({"url": url});
                 match guarded(
                     ctx,
@@ -1606,18 +1764,11 @@ impl Tool for JunoBrowserTool {
                 let secret = || Ok(json!({"tool": BROWSER, "text": SECRET_FIELD}));
                 match guarded(ctx, "ui_act", act, decision, limit, "done").await {
                     Err(e) if secret_refused(&e.0) => secret(),
-                    Err(e) => {
-                        let mut t = Value::String(e.0);
-                        scrub(&mut t, value);
-                        Err(ToolError::new(t.as_str().unwrap_or_default()))
-                    }
+                    Err(e) => Err(e),
                     Ok(r) if r["secret"] == json!(true) || r["node"]["secret"] == json!(true) => {
                         secret()
                     }
-                    Ok(mut r) => {
-                        scrub(&mut r, value);
-                        Ok(r)
-                    }
+                    Ok(r) => Ok(r),
                 }
             }
             BrowserOp::Wait => {
@@ -1634,6 +1785,32 @@ impl Tool for JunoBrowserTool {
                 }
                 guarded(ctx, "browser_wait", w, decision, limit, "done").await
             }
+        }
+    }
+}
+
+/// What the model gets of any op's outcome, error or answer: the call's own typed value and the
+/// url's query string and fragment are taken out of every string (a device may echo either).
+fn scrub_result(a: &BrowserArgs, r: ToolResult) -> ToolResult {
+    let strip = |v: &mut Value| {
+        if a.op == BrowserOp::Type {
+            if let Some(value) = a.value.as_deref() {
+                scrub(v, value);
+            }
+        }
+        if let Some(url) = a.url.as_deref() {
+            scrub_url(v, url);
+        }
+    };
+    match r {
+        Ok(mut v) => {
+            strip(&mut v);
+            Ok(v)
+        }
+        Err(e) => {
+            let mut t = Value::String(e.0);
+            strip(&mut t);
+            Err(ToolError::new(t.as_str().unwrap_or_default()))
         }
     }
 }
@@ -3014,5 +3191,210 @@ mod browser_tests {
         )]);
         let r = run_op(&l, json!({"op": "read"})).await.unwrap();
         assert!(!r["text"].as_str().unwrap().contains("482913"), "{r}");
+    }
+}
+
+#[cfg(test)]
+mod fix1_tests {
+    use super::*;
+
+    const CANARY: &str = "hunter2-CANARY-7731";
+
+    /// A device that fails every call with `error`, and records what it was sent.
+    struct Failing {
+        error: String,
+        sent: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl JunoLink for Failing {
+        async fn call(
+            &self,
+            _d: Option<String>,
+            tool: &str,
+            _a: Value,
+            _t: Duration,
+            _o: &CallOpts,
+        ) -> Result<Value, String> {
+            self.sent.lock().unwrap().push(tool.to_owned());
+            Err(self.error.clone())
+        }
+        fn status(&self) -> Value {
+            json!({"devices": []})
+        }
+        async fn ask(&self, _a: Ask) -> Result<String, String> {
+            Ok("dc-1".into())
+        }
+        fn decided(&self, _i: &str, _h: &str) -> Result<(), String> {
+            Err("no".into())
+        }
+        fn events(&self, _d: Option<&str>, _q: &EventQuery) -> Value {
+            json!({})
+        }
+    }
+
+    fn ctx(link: &Arc<Failing>, origin: Origin) -> Ctx {
+        let mut env = crate::ToolEnv::new(std::env::temp_dir(), chrono_tz::Europe::Copenhagen);
+        env.juno = Some(link.clone());
+        Ctx::new(Arc::new(env), "ios", "secretary_juno-fx1").with_origin(origin)
+    }
+
+    fn failing(error: &str) -> Arc<Failing> {
+        Arc::new(Failing {
+            error: error.to_owned(),
+            sent: Mutex::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_device_error_echoing_the_url_query_and_the_value_is_scrubbed_on_every_op() {
+        let url = "https://example.com/a?token=QUERYSECRET#fragsecret";
+        let echo = format!("failed on {url}: query token=QUERYSECRET, typed {CANARY}");
+        for (args, leaks) in [
+            (
+                json!({"op": "open", "url": url}),
+                ["QUERYSECRET", "fragsecret"],
+            ),
+            (
+                json!({"op": "type", "id": "n1", "value": CANARY}),
+                [CANARY, CANARY],
+            ),
+        ] {
+            let l = failing(&echo);
+            let e = JunoBrowserTool
+                .call(args.clone(), &ctx(&l, Origin::Owner))
+                .await
+                .unwrap_err();
+            for leak in leaks {
+                assert!(!e.0.contains(leak), "{leak} in {} for {args}", e.0);
+            }
+        }
+        // And in a successful answer.
+        let l = failing("unused");
+        let _ = l;
+        assert_eq!(
+            scrub_result_text("a?b=SECRETQ", "https://x.org/p?b=SECRETQ"),
+            "a"
+        );
+    }
+
+    /// `text` as an answer of an `open` of `url`, after the scrub.
+    fn scrub_result_text(text: &str, url: &str) -> String {
+        let a = BrowserArgs {
+            op: BrowserOp::Open,
+            url: Some(url.to_owned()),
+            query: None,
+            role: None,
+            limit: None,
+            id: None,
+            value: None,
+            wait_for: None,
+            timeout_ms: None,
+            decision_id: None,
+        };
+        let r = scrub_result(&a, Ok(json!({"text": text})));
+        r.unwrap()["text"].as_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_plain_bad_request_does_not_open_the_net_app() {
+        for err in ["bad request", "bad_request: missing field", "Bad Request"] {
+            let l = failing(err);
+            let e = JunoBrowserTool
+                .call(
+                    json!({"op": "open", "url": "https://example.com/"}),
+                    &ctx(&l, Origin::Owner),
+                )
+                .await;
+            assert!(e.is_err(), "{err}");
+            assert_eq!(*l.sent.lock().unwrap(), ["browser_navigate"], "{err}");
+        }
+        assert!(!not_a_browser("bad request"));
+        assert!(
+            not_a_browser("no socket")
+                && not_a_browser("No tree")
+                && not_a_browser("not a browser")
+        );
+    }
+
+    #[test]
+    fn private_hosts_are_told_from_public_ones() {
+        for private in [
+            "http://localhost/",
+            "http://app.localhost:8080/x",
+            "http://127.0.0.1/",
+            "http://127.1/",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://017700000001/",
+            "http://0.0.0.0/",
+            "http://10.1.2.3/a?b",
+            "http://172.16.0.1/",
+            "http://172.31.255.255/",
+            "http://192.168.1.1:3000/",
+            "http://169.254.169.254/latest/meta-data",
+            "http://100.64.0.1/",
+            "http://printer.local/",
+            "https://db.internal/",
+            "https://Db.Internal./",
+            "http://[::1]/",
+            "http://[::]/",
+            "http://[fc00::1]/",
+            "http://[fd12:3456::1]:80/",
+            "http://[fe80::1]/",
+            "http://[::ffff:10.0.0.1]/",
+            "http://user@192.168.0.5/",
+        ] {
+            assert!(private_host(private), "{private}");
+        }
+        for public in [
+            "https://example.com/",
+            "http://8.8.8.8/",
+            "http://172.15.0.1/",
+            "http://172.32.0.1/",
+            "http://192.169.0.1/",
+            "http://100.128.0.1/",
+            "http://11.0.0.1/",
+            "https://localhost.example.com/",
+            "https://notlocal.com/",
+            "https://internal.example.org/",
+            "http://[2606:4700::1111]/",
+            "http://[fe00::1]/",
+            "https://example.com/?next=http://127.0.0.1/",
+        ] {
+            assert!(!private_host(public), "{public}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_mcp_open_of_a_private_host_is_refused_and_the_owner_is_not() {
+        for url in [
+            "http://127.0.0.1/",
+            "http://192.168.1.2/x",
+            "http://nas.local/",
+        ] {
+            let l = failing("never reached");
+            let e = JunoBrowserTool
+                .call(json!({"op": "open", "url": url}), &ctx(&l, Origin::Mcp))
+                .await
+                .unwrap_err();
+            assert!(e.0.contains("does not open addresses"), "{e}");
+            assert!(l.sent.lock().unwrap().is_empty(), "{url} sent nothing");
+            // The owner's turn sends it.
+            let l = failing("timed out");
+            let _ = JunoBrowserTool
+                .call(json!({"op": "open", "url": url}), &ctx(&l, Origin::Owner))
+                .await;
+            assert_eq!(*l.sent.lock().unwrap(), ["browser_navigate"], "{url}");
+        }
+        // A public page from MCP goes out.
+        let l = failing("timed out");
+        let _ = JunoBrowserTool
+            .call(
+                json!({"op": "open", "url": "https://example.com/"}),
+                &ctx(&l, Origin::Mcp),
+            )
+            .await;
+        assert_eq!(*l.sent.lock().unwrap(), ["browser_navigate"]);
     }
 }
