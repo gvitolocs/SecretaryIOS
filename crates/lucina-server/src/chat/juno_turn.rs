@@ -251,18 +251,36 @@ fn loop_for(asker: &Asker) -> Option<LoopSet> {
 }
 
 fn asker_of(t: &Turn<'_>) -> Asker {
-    if t.share {
+    asker_for(
+        t.share,
+        t.mcp.as_ref().map(|m| m.allows(BROWSER)),
+        t.guarded,
+        t.consult,
+    )
+}
+
+/// Who is asking: `share`, a shared-content turn; `mcp`, an MCP caller (and whether its prefix
+/// allows `juno_browser`); `guarded` and `consult`, the turn's own flags. An MCP caller is trusted
+/// only when the turn is neither guarded nor a consultation (an owner-delegate client on a trusted relay).
+fn asker_for(share: bool, mcp: Option<bool>, guarded: bool, consult: bool) -> Asker {
+    if share {
         Asker::Shared
-    } else if let Some(m) = &t.mcp {
+    } else if let Some(allows_browser) = mcp {
         Asker::Mcp {
-            trusted: !t.guarded && !t.consult,
-            allows_browser: m.allows(BROWSER),
+            trusted: !guarded && !consult,
+            allows_browser,
         }
-    } else if t.guarded || t.consult {
+    } else if guarded || consult {
         Asker::Guarded
     } else {
         Asker::Owner
     }
+}
+
+/// A pending `juno_*` action is settled by this turn's yes or no only in the owner's own loop;
+/// an MCP caller never settles (or runs) one.
+fn settles_pending(set: LoopSet, tool: &str) -> bool {
+    set == LoopSet::All && NAMES.contains(&tool)
 }
 
 /// The Juno tools of `owner` for `set` (`None`: one is missing). A tool list from before
@@ -403,7 +421,7 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
     if let Some(p) = st
         .pending
         .current(&t.session, now)
-        .filter(|p| !browser_only && NAMES.contains(&p.tool.as_str()))
+        .filter(|p| settles_pending(set, &p.tool))
     {
         match classify_reply(&t.message) {
             Reply::Yes => {
@@ -1270,5 +1288,75 @@ mod browser_tests {
             NAMES.len() - 1
         );
         assert!(registry_for(&old, LoopSet::BrowserOnly).is_none());
+    }
+}
+
+#[cfg(test)]
+mod fix1_tests {
+    use super::*;
+
+    #[test]
+    fn asker_for_each_turn_flag_matters() {
+        // The owner's own turn.
+        assert_eq!(asker_for(false, None, false, false), Asker::Owner);
+        // A trusted owner-delegate MCP client, with and without the allow.
+        assert_eq!(
+            asker_for(false, Some(true), false, false),
+            Asker::Mcp {
+                trusted: true,
+                allows_browser: true
+            }
+        );
+        assert_eq!(
+            asker_for(false, Some(false), false, false),
+            Asker::Mcp {
+                trusted: true,
+                allows_browser: false
+            }
+        );
+        // An agent's consultation is never trusted, whatever it was allowed.
+        assert_eq!(
+            asker_for(false, Some(true), false, true),
+            Asker::Mcp {
+                trusted: false,
+                allows_browser: true
+            }
+        );
+        // A guarded relay is never trusted.
+        assert_eq!(
+            asker_for(false, Some(true), true, false),
+            Asker::Mcp {
+                trusted: false,
+                allows_browser: true
+            }
+        );
+        // Shared content wins over everything.
+        assert_eq!(asker_for(true, Some(true), false, false), Asker::Shared);
+        assert_eq!(asker_for(true, None, false, false), Asker::Shared);
+        // Guarded or consult turns that are not MCP.
+        assert_eq!(asker_for(false, None, true, false), Asker::Guarded);
+        assert_eq!(asker_for(false, None, false, true), Asker::Guarded);
+        // And what the loop gets for each.
+        for (a, want) in [
+            (asker_for(false, Some(true), false, true), None),
+            (asker_for(false, Some(true), true, false), None),
+            (asker_for(true, Some(true), false, false), None),
+            (
+                asker_for(false, Some(true), false, false),
+                Some(LoopSet::BrowserOnly),
+            ),
+            (asker_for(false, None, false, false), Some(LoopSet::All)),
+        ] {
+            assert_eq!(loop_for(&a), want, "{a:?}");
+        }
+    }
+
+    #[test]
+    fn a_pending_juno_action_is_settled_only_in_the_owners_loop() {
+        assert!(settles_pending(LoopSet::All, "juno_call"));
+        assert!(settles_pending(LoopSet::All, "juno_bash"));
+        assert!(!settles_pending(LoopSet::BrowserOnly, "juno_call"));
+        assert!(!settles_pending(LoopSet::BrowserOnly, "juno_browser"));
+        assert!(!settles_pending(LoopSet::All, "notes"));
     }
 }
