@@ -128,6 +128,8 @@ final class AppModel {
     let tasks: TasksStore
     /// Lucina Agents: the list and the live stream (/v1/agents).
     let agents: AgentsStore
+    /// The Agents screen (/v1/agents/overview): groups, counts, the filter and the refresh policy.
+    let agentsOverview: AgentsOverviewStore
     /// The homelab's status (/v1/system/overview), for the Server plugin and its widget.
     let server: ServerStore
     /// "Who called?": the Call Directory label list and the lookup (/v1/callers).
@@ -217,6 +219,8 @@ final class AppModel {
         notes = PerfLog.measure("notes") { NotesStore(api: { NotesAPI(client: client) }) }
         tasks = PerfLog.measure("tasks") { TasksStore(api: { TasksAPI(client: client) }) }
         agents = PerfLog.measure("agents") { AgentsStore(api: { client.accessKey?.isEmpty == false ? AgentsAPI(client: client) : nil }) }
+        let agentsStore = agents
+        agentsOverview = PerfLog.measure("agentsOverview") { AgentsOverviewStore(api: { agentsStore.apiOrNil }) }
         server = ServerStore(api: { client.accessKey?.isEmpty == false ? ServerAPI(client: client) : nil })
         callers = CallersStore(api: { client.accessKey?.isEmpty == false ? CallersAPI(client: client) : nil }, manager: SystemCallDirectory())
         parcels = ParcelsStore(api: { client.accessKey?.isEmpty == false ? ParcelsAPI(client: client) : nil })
@@ -399,6 +403,7 @@ final class AppModel {
         ApprovalActivities.shared.notifier = approvalNotifier
         ApprovalActivities.shared.start(client: client, status: { id in await approvalStore.status(of: id) })
         agents.onTransportError = onError
+        agentsOverview.onTransportError = onError
         server.onTransportError = onError
         callers.onTransportError = onError
         parcels.onTransportError = onError
@@ -525,6 +530,7 @@ final class AppModel {
         approvals.reset()
         ApprovalActivities.shared.reset()
         agents.reset()
+        agentsOverview.reset()
         showAgents = false
         server.reset()
         showServer = false
