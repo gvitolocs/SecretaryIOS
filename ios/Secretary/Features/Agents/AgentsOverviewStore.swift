@@ -78,6 +78,23 @@ enum AgentsRow: Identifiable {
 
     var agentTitle: String { headline }
 
+    /// The state as this row says it, queue position included: the VoiceOver sentence names it once.
+    var stateWord: String {
+        switch self {
+        case let .run(run): return run.stateWord ?? rowState.label
+        case .agent: return rowState.label
+        case let .legacy(item): return item.stateLabel
+        }
+    }
+
+    /// What belongs in NEEDS YOU (§4.1 (2)): a row that waits for the owner and can still be changed
+    /// by the answer. A finished run with a permission left counting against it is neither.
+    var waitsForOwner: Bool {
+        guard rowState == .needsInput else { return false }
+        if case let .run(run) = self, run.activityFinished { return false }
+        return true
+    }
+
     /// Runs and agents share one shape on the screen; only the sub-headers tell them apart (§4.1 (3)).
     var isRun: Bool {
         if case .run = self { return true }
@@ -90,13 +107,14 @@ enum AgentsRow: Identifiable {
         return title
     }
 
-    /// What VoiceOver reads (§4.6): the state word from the label table, never the glyph alone.
+    /// What VoiceOver reads (§4.6): the state word from the label table, never the glyph alone, and
+    /// said once — a queued run is "Queued · 2", not "Queued, Queued · 2".
     var accessibilityLabel: String {
         var parts: [String] = [headline]
         if let subtitleName { parts.append(subtitleName) }
-        parts.append(rowState.label)
+        parts.append(stateWord)
         if let chip { parts.append(chip) }
-        parts.append(contentsOf: detailParts.filter { $0 != rowState.label })
+        parts.append(contentsOf: detailParts.filter { $0 != stateWord })
         if let when = AgentDates.relative(timestamp) { parts.append(when) }
         return parts.joined(separator: ", ")
     }
@@ -217,7 +235,7 @@ final class AgentsOverviewStore {
             rows.append(contentsOf: loose.agents.map(AgentsRow.agent))
         }
         rows.append(contentsOf: fallbackItems.map(AgentsRow.legacy))
-        return rows.filter { $0.rowState == .needsInput }
+        return rows.filter { $0.waitsForOwner }
     }
 
     var legacyRows: [AgentsRow] { fallbackItems.filter { matches($0.overviewRowState) }.map(AgentsRow.legacy) }

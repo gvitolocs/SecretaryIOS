@@ -75,6 +75,19 @@ final class AgentsOverviewTests: XCTestCase {
      "loose":{"runs":[],"agents":[]},"notices":[],"failedRecently":[]}
     """
 
+    /// §4.1 (2) and §4.6 in one small payload: a finished run with a permission left counting against
+    /// it, a live run with a real question, and a queued row with no timestamps at all, so its
+    /// VoiceOver sentence can be asserted whole instead of against whatever the clock says.
+    nonisolated static let liftJSON = """
+    {"horizonHours":72,"counts":{"groups":1,"runs":3,"agents":0},
+     "groups":[{"key":"lead:LA","lead":"LA","kind":"lead","orchestrator":null,"runs":[
+       {"id":"wk-1","runId":"LA-R200","activity":"succeeded","waitingPermission":2,"lane":"qoder","host":"nezopt","direct":false,"agentIds":["agt_a"]},
+       {"id":"wk-2","runId":"LA-R201","activity":"running","waitingPermission":1,"lane":"codex","host":"nezopt","direct":false,"agentIds":["agt_b"]},
+       {"id":"wk-3","runId":"LA-R202","activity":"queued","queuePosition":2,"lane":"qoder","host":"nezopt","direct":false,"agentIds":[]}
+     ],"agents":[]}],
+     "loose":{"runs":[],"agents":[]},"notices":[],"failedRecently":[]}
+    """
+
     nonisolated static let notFoundJSON = """
     {"error":{"code":"not_found","message":"no route /agents/overview"}}
     """
@@ -221,6 +234,23 @@ final class AgentsOverviewTests: XCTestCase {
                       "the row stays in its group too")
         s.filter = .running
         XCTAssertTrue(s.needsYou.isEmpty, "a filtered screen shows the filter, not the lift")
+    }
+
+    func testAQuestionOnARunThatAlreadyFinishedIsNotLifted() async throws {
+        let s = try await loaded(Self.liftJSON)
+        let runs = try XCTUnwrap(s.payload?.groups.first?.runs)
+        XCTAssertEqual(runs.map(\.rowState), [.needsInput, .needsInput, .queued], "the ask is still what colours the row")
+        XCTAssertEqual(s.needsYou.map(\.headline), ["LA-R201"], "only a run that can still answer is lifted")
+        XCTAssertFalse(AgentsRow.run(runs[0]).waitsForOwner, "a succeeded run with a leftover permission is not a question")
+        XCTAssertTrue(AgentsRow.run(runs[1]).waitsForOwner)
+    }
+
+    func testTheVoiceOverSentenceSaysTheStateOnce() async throws {
+        let p = try Fixtures.decode(AgentsOverviewResponse.self, Self.liftJSON)
+        let queued = try XCTUnwrap(p.groups.first?.runs.first(where: { $0.id == "wk-3" }))
+        let row = AgentsRow.run(queued)
+        XCTAssertEqual(row.detailParts, ["Queued · 2", "nezopt"], "the queue position rides inside the state word")
+        XCTAssertEqual(row.accessibilityLabel, "LA-R202, Queued · 2, qoder, nezopt")
     }
 
     func testTheStatusStripCountsAndTheFilterNarrowsTheGroups() async throws {

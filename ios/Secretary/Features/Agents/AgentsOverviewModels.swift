@@ -404,6 +404,15 @@ struct OverviewRun: Decodable, Identifiable, Sendable {
     /// An unrecorded host says so (§2.2); it is never guessed from what the daemon has.
     var hostWord: String { host?.trimmedNonEmpty ?? String(localized: "host unknown") }
 
+    /// The work is over, so nothing the owner answers now changes it: a `waitingPermission` left
+    /// counting against a finished run is a leftover, not a question (§4.1 (2)).
+    var activityFinished: Bool {
+        switch activity {
+        case .succeeded, .ended, .failed, .lost, .stopped: return true
+        case .queued, .running, nil: return false
+        }
+    }
+
     /// A queued run shows where it waits; an unknown activity shows nothing rather than a wrong word.
     var stateWord: String? {
         guard rowState != .unknown else { return nil }
