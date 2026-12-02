@@ -58,9 +58,6 @@ enum Stop {
     Fail(String),
 }
 
-/// How far a streamed bundle may run: the largest bundle and what a login profile may print
-/// around it.
-const STREAM_CAP: u64 = hosts::MAX_BUNDLE_BYTES + (2 << 20);
 /// How much stderr one ssh call may print.
 const STDERR_CAP: u64 = 1 << 20;
 
@@ -150,6 +147,15 @@ fn claim_suspended(
     next(j);
     j.resumes = j.resumes.saturating_add(1);
     Ok(j.clone())
+}
+
+/// A file of the run's own directory that goes when this does, whatever path the code takes.
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Lets go of the run's place in `launching` however the task that carries it ends, a panic
@@ -411,14 +417,14 @@ impl Manager {
     /// cleared environment of every agentd child, and the agent socket is taken off it by name
     /// too: with `-a` and `ForwardAgent=no` in [`hosts::ssh_args`], no key of nezopt's can be
     /// used on the host's behalf. What the host prints is capped: a bundle written to
-    /// `stdout_to` at [`STREAM_CAP`], anything kept in memory at [`hosts::MAX_OUTPUT_BYTES`],
+    /// `stdout_to` at the cap given with it, anything kept in memory at [`hosts::MAX_OUTPUT_BYTES`],
     /// stderr at [`STDERR_CAP`]; past a cap the call ends with [`SshFail::TooMuch`].
     async fn ssh(
         &self,
         host: &Host,
         cmd: &str,
         input: Input,
-        stdout_to: Option<&Path>,
+        stdout_to: Option<(&Path, u64)>,
         limit: Duration,
     ) -> Result<SshOut, SshFail> {
         use tokio::io::AsyncWriteExt;
@@ -466,11 +472,11 @@ impl Manager {
         let work = async {
             let out = async {
                 match stdout_to {
-                    Some(p) => {
+                    Some((p, cap)) => {
                         let mut f = tokio::fs::File::create(p)
                             .await
                             .map_err(|e| lost(format!("cannot write {}: {e}", p.display())))?;
-                        read_capped(stdout, &mut f, STREAM_CAP)
+                        read_capped(stdout, &mut f, cap)
                             .await
                             .map_err(SshFail::TooMuch)?;
                         f.flush().await.map_err(|e| lost(e.to_string()))
@@ -847,38 +853,38 @@ impl Manager {
                 why(&made)
             )));
         };
-        let raw = run_dir.join("back.stream");
+        // The stream and the bundle taken out of it go on every path: a cut, a timeout, a stream
+        // that runs on past its announced size, a bad sum, a fetch that does not land.
+        let raw = RemoveOnDrop(run_dir.join("back.stream"));
+        let file = RemoveOnDrop(run_dir.join("back.bundle"));
         let streamed = self
             .ssh(
                 host,
                 &hosts::stream_cmd(host, &job.id),
                 Input::None,
-                Some(raw.as_path()),
+                Some((raw.0.as_path(), hosts::stream_cap(size))),
                 SSH_SEND,
             )
             .await;
         let out = match streamed {
             Ok(out) => out,
             Err(SshFail::TooMuch(e)) => {
-                let _ = std::fs::remove_file(&raw);
                 return Ok(Landing::Missing(format!(
-                    "the bundle from {} was too big: {e}",
+                    "the bundle from {} was too big (it said {size} bytes): {e}",
                     host.name
                 )));
             }
             Err(e) => return Err(e.stop(&host.name, "while fetching")),
         };
         if out.code != Some(0) {
-            let _ = std::fs::remove_file(&raw);
             return Err(Stop::Suspend(format!(
                 "lost {} while fetching: {}",
                 host.name,
                 why(&out)
             )));
         }
-        let file = run_dir.join("back.bundle");
-        let unframed = hosts::unframe(&raw, &file, size, &sha);
-        let _ = std::fs::remove_file(&raw);
+        let unframed = hosts::unframe(&raw.0, &file.0, size, &sha);
+        drop(raw);
         if let Err(e) = unframed {
             return Ok(Landing::Missing(format!(
                 "the bundle from {}: {e}",
@@ -886,7 +892,7 @@ impl Manager {
             )));
         }
         let ws = job.workspace.as_str();
-        let f = file.display().to_string();
+        let f = file.0.display().to_string();
         let r = format!("refs/heads/{branch}");
         let fetched = local(
             "git",
@@ -905,7 +911,7 @@ impl Manager {
             ],
         )
         .await;
-        let _ = std::fs::remove_file(&file);
+        drop(file);
         if let Err(e) = fetched {
             return Ok(Landing::Missing(format!(
                 "cannot fetch the bundle from {}: {e}",

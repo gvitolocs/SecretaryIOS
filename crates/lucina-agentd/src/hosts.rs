@@ -359,7 +359,8 @@ pub const MAX_OUTPUT_BYTES: u64 = 16 << 20;
 /// How much the stream of a bundle of `size` bytes may print: the bundle, its opening line,
 /// and 1 MiB for whatever a login profile prints around it.
 pub fn stream_cap(size: u64) -> u64 {
-    MAX_BUNDLE_BYTES + (2 << 20) + size * 0
+    size.saturating_add(BEGIN.len() as u64)
+        .saturating_add(1 << 20)
 }
 
 /// The tools every remote line needs: `timeout` (with `-k`), `sha256sum` and `wc`. Prints
