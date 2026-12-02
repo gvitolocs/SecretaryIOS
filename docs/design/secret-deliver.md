@@ -187,6 +187,12 @@ MCP client ──tool call──▶ secretary-mcp ──▶ secretary-server (p1
 - Authentication: the same as `/v1/computer/*`, an owner device token (the MCP service's), and an MCP
   session: `X-Secretary-Caller: mcp:<name>` and `X-Secretary-Caller-Id: <token or grant id>`. Without
   those headers (an app, a bare device token) the routes answer 403.
+- The caller headers are trusted only from the MCP service's own device: its device id is pinned in
+  `SECRETARY_MCP_DEVICE_ID`, and before any header is read the route checks the authenticated
+  identity against it — unset pin answers 503 `secrets_not_set_up`, any other owner device or a web
+  session answers 403 `forbidden`. Why: the headers are set by the client itself, but the route signs
+  an assertion with `capabilities: ["secrets"]` from them, so they must never be honored for a device
+  that is not the one holding the MCP service token.
 - The body secretary-server sends to lucina-rs is built, not copied:
   `{name, target, project?, environment?, path?, caller: {kind: "mcp", name, id, capabilities}, assertion}`.
   `caller` comes from the authenticated session only; a `caller` (or `value`, or any other field) in

@@ -54,9 +54,11 @@ async fn rig(key: Option<(&[u8], u32)>) -> Rig {
         std::fs::set_permissions(&cfg.deliver_key_file, std::fs::Permissions::from_mode(mode))
             .unwrap();
     }
-    let (_, token) = DeviceStore::new(&cfg.data_dir)
+    let (mcp_device, token) = DeviceStore::new(&cfg.data_dir)
         .issue("Secretary MCP")
         .unwrap();
+    // SD-R007: pin the route to this device's own id.
+    cfg.mcp_device_id = Some(mcp_device.id);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
     let state = AppState::new(&cfg).unwrap();

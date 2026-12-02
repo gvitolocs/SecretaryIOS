@@ -136,8 +136,8 @@ async fn rig_unpinned() -> Rig {
     Rig {
         mock,
         base,
-        token,
-        other_token: token.clone(),
+        token: token.clone(),
+        other_token: token,
         http: reqwest::Client::new(),
         _dir: dir,
     }

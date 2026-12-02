@@ -177,6 +177,8 @@ pub struct Inner {
     pub models: Arc<models::ModelStore>,
     pub catalog_dir: PathBuf,
     pub deliver_key_file: PathBuf,
+    /// `None` when `SECRETARY_MCP_DEVICE_ID` is unset: `/v1/secrets/*` answer 503.
+    pub mcp_device_id: Option<String>,
     /// Client-side Google Maps keys (`GET /v1/grocery/deals/map`).
     pub maps: config::MapsKeys,
     pub tts: tts::Tts,
@@ -273,6 +275,7 @@ impl AppState {
             models: models::store(&cfg.data_dir),
             catalog_dir: cfg.catalog_dir.clone(),
             deliver_key_file: cfg.deliver_key_file.clone(),
+            mcp_device_id: cfg.mcp_device_id.clone(),
             maps: cfg.maps.clone(),
             tts: tts::Tts::new(&cfg.tts_url, cfg.tts_voices.clone(), cfg.tts_timeout)?,
             voice: voice::Voice::new(cfg.voice_stt_url.clone(), cfg.voice_share_url.clone())?,

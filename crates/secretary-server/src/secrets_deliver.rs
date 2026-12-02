@@ -15,7 +15,7 @@
 
 use std::path::Path;
 
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -24,6 +24,7 @@ use lucina_assertion::Assertion;
 use secretary_core::Call;
 use serde_json::{json, Map, Value};
 
+use crate::auth::{Identity, Via};
 use crate::error::{ApiError, JsonBody};
 use crate::AppState;
 
@@ -300,6 +301,23 @@ fn not_set_up() -> ApiError {
     )
 }
 
+/// These routes trust the caller headers only from the MCP service's own device: they sign an
+/// assertion with `capabilities: ["secrets"]`, so any other owner device (or a web session) must
+/// be refused before anything else is read. Unset pin → 503, wrong device → 403.
+fn require_mcp_device(st: &AppState, ident: &Identity) -> Result<(), ApiError> {
+    let Some(pinned) = &st.mcp_device_id else {
+        return Err(not_set_up());
+    };
+    if ident.via == Via::Cookie || ident.device_id != *pinned {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "secrets are delivered for the MCP service only",
+        ));
+    }
+    Ok(())
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -343,9 +361,11 @@ pub(crate) fn pass_targets(reply: Value) -> Value {
 
 async fn deliver(
     State(st): State<AppState>,
+    Extension(ident): Extension<Identity>,
     headers: HeaderMap,
     JsonBody(body): JsonBody<Value>,
 ) -> ApiResult {
+    require_mcp_device(&st, &ident)?;
     let (name, id) = require_mcp(&headers)?;
     let secrets = has_secrets(&headers);
     let mut body = deliver_body_for(&body, &name, &id, secrets)?;
@@ -363,7 +383,12 @@ async fn deliver(
     ))
 }
 
-async fn targets(State(st): State<AppState>, headers: HeaderMap) -> ApiResult {
+async fn targets(
+    State(st): State<AppState>,
+    Extension(ident): Extension<Identity>,
+    headers: HeaderMap,
+) -> ApiResult {
+    require_mcp_device(&st, &ident)?;
     let (name, _) = require_mcp(&headers)?;
     let call = Call::secrets_targets().with_caller(&format!("mcp:{name}"));
     let (status, data) = st.lucina()?.call_with_status::<Value>(&call).await?;

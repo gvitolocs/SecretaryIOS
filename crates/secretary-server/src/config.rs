@@ -50,6 +50,7 @@
 //! | `SECRETARY_MCP_AGENTS_TOKEN_FILE` | — | the MCP's `svc_…` token for `/v1/agents/*` (origin `mcp:<tokenId>`, see `agents`) |
 //! | `SECRETARY_AGENTS_BROKER_TOKEN_FILE` | — | the Infisical broker's `svc_…` token: external permission requests only |
 //! | `SECRETARY_MCP_DEVICE_IDS` | — | comma-separated device ids whose token the MCP holds: always `mcp:` on `/v1/agents/*` |
+//! | `SECRETARY_MCP_DEVICE_ID` | — | the device id of the MCP service's own device token; only that device may call `/v1/secrets/*`; unset = the routes answer 503 |
 
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
@@ -116,6 +117,8 @@ pub struct Config {
     pub catalog_dir: PathBuf,
     /// The Ed25519 key that signs delivery assertions (`SECRETARY_DELIVER_ASSERTION_KEY_FILE`).
     pub deliver_key_file: PathBuf,
+    /// `None` when `SECRETARY_MCP_DEVICE_ID` is unset: `/v1/secrets/*` answer 503.
+    pub mcp_device_id: Option<String>,
     pub tts_url: String,
     /// Local speech-to-text for `POST /v1/voice` (`None` = Gemini only).
     pub voice_stt_url: Option<String>,
@@ -195,6 +198,7 @@ impl Config {
             private_assets_dir: PathBuf::from(DEFAULT_PRIVATE_ASSETS_DIR),
             catalog_dir: PathBuf::from(DEFAULT_CATALOG_DIR),
             deliver_key_file: PathBuf::from(DEFAULT_DELIVER_KEY_FILE),
+            mcp_device_id: None,
             tts_url: crate::tts::DEFAULT_URL.into(),
             voice_stt_url: Some(crate::voice::DEFAULT_STT_URL.into()),
             voice_share_url: Some(crate::voice_note::DEFAULT_SHARE_URL.into()),
@@ -256,6 +260,12 @@ impl Config {
         }
         if let Some(f) = get("SECRETARY_DELIVER_ASSERTION_KEY_FILE") {
             cfg.deliver_key_file = PathBuf::from(f);
+        }
+        if let Some(id) = get("SECRETARY_MCP_DEVICE_ID") {
+            let id = id.trim().to_owned();
+            if !id.is_empty() {
+                cfg.mcp_device_id = Some(id);
+            }
         }
         if let Some(d) = get("SECRETARY_CATALOG_DIR") {
             cfg.catalog_dir = PathBuf::from(d);
