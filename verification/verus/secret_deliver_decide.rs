@@ -397,10 +397,8 @@ proof fn lemma_first_from(devs: Seq<Obs>, i: int)
 /// P1.
 pub proof fn p1_returned_is_present(devs: Seq<Obs>)
     ensures
-        presence(devs) matches Some(k) ==> 0 <= k < devs.len() && devs[k].online && devs[k].proven && forall|
-            j: int,
-        |
-            0 <= j < k ==> !present(#[trigger] devs[j]),
+        presence(devs) matches Some(k) ==> 0 <= k < devs.len() && devs[k].online && devs[k].proven
+            && forall|j: int| 0 <= j < k ==> !present(#[trigger] devs[j]),
 {
     lemma_first_from(devs, 0);
 }
