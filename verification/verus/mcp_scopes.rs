@@ -2,14 +2,17 @@
 // login / registration / token request may be tried).
 //
 // Production (branch lucina-rs, crates/secretary-mcp/src/):
-//   Mask (bit 1 read, 2 chat, 4 write, 8 computer, 16 agents, 32 notebooks) <-> scope::Scopes (sorted, deduplicated Vec<Scope>)
+//   Mask (bit 1 read, 2 chat, 4 write, 8 computer, 16 agents, 32 notebooks, 64 photos,
+//   128 secrets: every u8 is a set)  <-> scope::Scopes (sorted, deduplicated Vec<Scope>)
 //   parse_lenient / parse_list         <-> Scopes::parse_lenient / Scopes::parse_list over
 //                                          the names split on ' ' and ',' (a name is a
 //                                          token id: 1 read, 2 chat, 3 write, 4 computer,
-//                                          5 agents, 6 notebooks, 0 unknown)
+//                                          5 agents, 6 notebooks, 7 photos, 8 secrets,
+//                                          0 unknown)
 //   intersect / subset / has           <-> Scopes::intersect / is_subset_of / contains
 //   authorize_scopes                   <-> oauth.rs `authorize`: requested = parse_lenient,
-//                                          absent or empty -> default_grant (no agents, notebooks)
+//                                          absent or empty -> default_grant (no agents,
+//                                          notebooks, photos, secrets: Scope::explicit_only)
 //   consent_scopes                     <-> oauth.rs consent: ticked boxes ∩ requested
 //   refresh_scopes                     <-> oauth.rs refresh: parse_lenient(scope) must be a
 //                                          non-empty subset of the grant, else invalid_scope;
@@ -22,7 +25,7 @@
 //
 // Proven:
 //   M1 unknown_names_add_nothing: parse_lenient ignores unknown names; parse_list refuses
-//      them; both only ever yield read/chat/write/computer/agents/notebooks.
+//      them; both only ever yield the eight scopes (a mask is a u8: no other bit exists).
 //   M2 consent_within_request: the scopes the owner grants are within what the client
 //      asked for and within the ticked boxes; an empty pick is refused.
 //   M3 refresh_never_widens: a refreshed token's scopes are within its grant, so along any
@@ -33,6 +36,16 @@
 //      accepted in any window (now - window, now] ending at a check are at most `max`;
 //      the stored hits are exactly the accepted attempts still inside the window (a
 //      suffix of all accepted attempts).
+//   M6 explicit-only scopes need a request: DEFAULT holds none of agents, notebooks, photos,
+//      secrets (default_has_no_explicit_scope); authorize grants one of them only when a name
+//      in the request is that scope, secrets only for the name `secrets` (id 8)
+//      (authorize_explicit_needs_a_request); consent only when the request and the ticked
+//      boxes both hold it (consent_explicit_needs_both); refresh only when the grant held it
+//      and, if a scope was named, the request named it (refresh_explicit_needs_the_grant); a
+//      chain of refreshes never brings back one the first grant lacked
+//      (refresh_chain_adds_no_explicit_scope).
+//   Non-vacuity: witness_third_refused; witness_secrets_on_request (`read secrets` grants
+//   secrets, no scope gives DEFAULT).
 // Not modelled: the `hits.len() > 10_000` sweep (it drops only keys whose newest hit has
 // expired, whose hits the next check of that key would drop anyway), and the Retry-After
 // value (whole seconds, truncated: up to one second early, see docs/verification-gaps.md).
@@ -49,13 +62,17 @@ pub const WRITE: u8 = 4;
 pub const COMPUTER: u8 = 8;
 pub const AGENTS: u8 = 16;
 pub const NOTEBOOKS: u8 = 32;
-/// `Scopes::default_grant()`: every scope except the explicit-only ones (agents, notebooks).
+pub const PHOTOS: u8 = 64;
+pub const SECRETS: u8 = 128;
+/// `Scopes::default_grant()`: every scope except the explicit-only ones (agents, notebooks,
+/// photos, secrets).
 pub const DEFAULT: u8 = 15;
 
 // ---------------------------------------------------------------- scopes
 
+/// Eight scopes, eight bits: every u8 is a scope set.
 pub open spec fn wf(m: u8) -> bool {
-    m <= 63
+    m <= 255
 }
 
 pub open spec fn bit(name: u8) -> u8 {
@@ -71,6 +88,10 @@ pub open spec fn bit(name: u8) -> u8 {
         AGENTS
     } else if name == 6 {
         NOTEBOOKS
+    } else if name == 7 {
+        PHOTOS
+    } else if name == 8 {
+        SECRETS
     } else {
         0
     }
@@ -95,7 +116,7 @@ pub open spec fn lenient(names: Seq<u8>) -> u8
 }
 
 pub open spec fn all_known(names: Seq<u8>) -> bool {
-    forall|i: int| 0 <= i < names.len() ==> 1 <= #[trigger] names[i] <= 6
+    forall|i: int| 0 <= i < names.len() ==> 1 <= #[trigger] names[i] <= 8
 }
 
 proof fn lemma_lenient_wf(names: Seq<u8>)
@@ -107,14 +128,15 @@ proof fn lemma_lenient_wf(names: Seq<u8>)
         lemma_lenient_wf(names.drop_last());
         let a = lenient(names.drop_last());
         let b = bit(names.last());
-        assert(a <= 63 && b <= 63 ==> a | b <= 63) by (bit_vector);
+        assert(a | b <= 255) by (bit_vector);
     }
 }
 
 /// M1: a scope is in the result exactly when one of its names is in the list.
 pub proof fn unknown_names_add_nothing(names: Seq<u8>, s: u8)
     requires
-        s == READ || s == CHAT || s == WRITE || s == COMPUTER || s == AGENTS || s == NOTEBOOKS,
+        s == READ || s == CHAT || s == WRITE || s == COMPUTER || s == AGENTS || s == NOTEBOOKS
+            || s == PHOTOS || s == SECRETS,
     ensures
         has(lenient(names), s) <==> exists|i: int| 0 <= i < names.len() && bit(#[trigger] names[i])
             == s,
@@ -125,7 +147,7 @@ pub proof fn unknown_names_add_nothing(names: Seq<u8>, s: u8)
     if names.len() == 0 {
         assert(0u8 & s != s) by (bit_vector)
             requires
-                s == 1 || s == 2 || s == 4 || s == 8 || s == 16 || s == 32,
+                s == 1 || s == 2 || s == 4 || s == 8 || s == 16 || s == 32 || s == 64 || s == 128,
         ;
     } else {
         let p = names.drop_last();
@@ -134,8 +156,9 @@ pub proof fn unknown_names_add_nothing(names: Seq<u8>, s: u8)
         let b = bit(names.last());
         assert((a | b) & s == s <==> (a & s == s || b == s)) by (bit_vector)
             requires
-                s == 1 || s == 2 || s == 4 || s == 8 || s == 16 || s == 32,
-                b == 0 || b == 1 || b == 2 || b == 4 || b == 8 || b == 16 || b == 32,
+                s == 1 || s == 2 || s == 4 || s == 8 || s == 16 || s == 32 || s == 64 || s == 128,
+                b == 0 || b == 1 || b == 2 || b == 4 || b == 8 || b == 16 || b == 32 || b == 64
+                    || b == 128,
         ;
         if exists|i: int| 0 <= i < p.len() && bit(#[trigger] p[i]) == s {
             let i = choose|i: int| 0 <= i < p.len() && bit(#[trigger] p[i]) == s;
@@ -258,6 +281,125 @@ pub proof fn refresh_chain(grant: u8, refreshes: Seq<Option<Seq<u8>>>)
     }
 }
 
+/// `Scope::explicit_only`: agents, notebooks, photos, secrets.
+pub open spec fn explicit_only(s: u8) -> bool {
+    s == AGENTS || s == NOTEBOOKS || s == PHOTOS || s == SECRETS
+}
+
+/// M6: the default grant holds no explicit-only scope.
+pub proof fn default_has_no_explicit_scope()
+    ensures
+        forall|s: u8| #![trigger has(DEFAULT, s)] explicit_only(s) ==> !has(DEFAULT, s),
+        !has(DEFAULT, AGENTS),
+        !has(DEFAULT, NOTEBOOKS),
+        !has(DEFAULT, PHOTOS),
+        !has(DEFAULT, SECRETS),
+{
+    assert forall|s: u8| #![trigger has(DEFAULT, s)] explicit_only(s) implies !has(DEFAULT, s) by {
+        let d = DEFAULT;
+        assert(d & s != s) by (bit_vector)
+            requires
+                d == 15u8,
+                s == 16u8 || s == 32u8 || s == 64u8 || s == 128u8,
+        ;
+    }
+    assert(explicit_only(AGENTS) && explicit_only(NOTEBOOKS) && explicit_only(PHOTOS)
+        && explicit_only(SECRETS));
+}
+
+/// M6, authorize: an explicit-only scope in the grant was named in the request; secrets
+/// only by the name `secrets` (id 8).
+pub proof fn authorize_explicit_needs_a_request(present: bool, names: Seq<u8>, s: u8)
+    requires
+        explicit_only(s),
+        has(authorize_scopes(present, names), s),
+    ensures
+        present,
+        exists|i: int| 0 <= i < names.len() && bit(#[trigger] names[i]) == s,
+        s == SECRETS ==> exists|i: int| 0 <= i < names.len() && #[trigger] names[i] == 8,
+{
+    default_has_no_explicit_scope();
+    if !present || lenient(names) == 0 {
+        assert(authorize_scopes(present, names) == DEFAULT);
+        assert(!has(DEFAULT, s));
+        assert(false);
+    }
+    assert(authorize_scopes(present, names) == lenient(names));
+    unknown_names_add_nothing(names, s);
+    let i = choose|i: int| 0 <= i < names.len() && bit(#[trigger] names[i]) == s;
+    if s == SECRETS {
+        assert(names[i] == 8);
+    }
+}
+
+/// M6, consent: a scope in the grant was both requested and ticked.
+pub proof fn consent_explicit_needs_both(ticked: u8, requested: u8, s: u8)
+    ensures
+        consent_scopes(ticked, requested) matches Some(g) ==> (has(g, s) ==> has(requested, s)
+            && has(ticked, s)),
+{
+    let g = ticked & requested;
+    assert(g & s == s ==> requested & s == s && ticked & s == s) by (bit_vector)
+        requires
+            g == ticked & requested,
+    ;
+}
+
+/// M6, refresh: a scope after a refresh was in the grant and, if scopes were named, among them.
+pub proof fn refresh_explicit_needs_the_grant(present: bool, names: Seq<u8>, grant: u8, s: u8)
+    requires
+        explicit_only(s),
+    ensures
+        refresh_scopes(present, names, grant) matches Some(g) ==> (has(g, s) ==> has(grant, s)),
+        present ==> (refresh_scopes(present, names, grant) matches Some(g) ==> (has(g, s)
+            ==> exists|i: int| 0 <= i < names.len() && bit(#[trigger] names[i]) == s)),
+{
+    refresh_never_widens(present, names, grant);
+    unknown_names_add_nothing(names, s);
+    match refresh_scopes(present, names, grant) {
+        Some(g) => {
+            assert(g & grant == g && g & s == s ==> grant & s == s) by (bit_vector);
+            if present {
+                assert(g == lenient(names));
+            }
+        },
+        None => {},
+    }
+}
+
+/// M6, along a chain of refreshes: an explicit-only scope the first grant lacked never appears.
+pub proof fn refresh_chain_adds_no_explicit_scope(
+    grant: u8,
+    refreshes: Seq<Option<Seq<u8>>>,
+    s: u8,
+)
+    requires
+        explicit_only(s),
+        !has(grant, s),
+    ensures
+        !has(chain(grant, refreshes), s),
+{
+    refresh_chain(grant, refreshes);
+    let h = chain(grant, refreshes);
+    assert(h & grant == h && h & s == s ==> grant & s == s) by (bit_vector);
+}
+
+/// Not vacuous: `read secrets` grants secrets; no scope at all gives DEFAULT, without secrets.
+pub proof fn witness_secrets_on_request() {
+    let names = seq![1u8, 8u8];
+    assert(names[1] == 8u8);
+    assert(bit(names[1]) == SECRETS);
+    unknown_names_add_nothing(names, SECRETS);
+    assert(has(lenient(names), SECRETS));
+    let z = lenient(names);
+    assert(z & 128u8 == 128u8 ==> z != 0u8) by (bit_vector);
+    assert(authorize_scopes(true, names) == lenient(names));
+    assert(has(authorize_scopes(true, names), SECRETS));
+    default_has_no_explicit_scope();
+    assert(authorize_scopes(false, names) == DEFAULT);
+    assert(!has(authorize_scopes(false, names), SECRETS));
+}
+
 // exec copies of the code's operations
 
 pub fn bit_exec(name: u8) -> (b: u8)
@@ -276,6 +418,10 @@ pub fn bit_exec(name: u8) -> (b: u8)
         AGENTS
     } else if name == 6 {
         NOTEBOOKS
+    } else if name == 7 {
+        PHOTOS
+    } else if name == 8 {
+        SECRETS
     } else {
         0
     }
@@ -313,10 +459,10 @@ pub fn parse_list(names: &Vec<u8>) -> (r: Option<u8>)
     while i < names.len()
         invariant
             i <= names.len(),
-            forall|j: int| 0 <= j < i ==> 1 <= #[trigger] names@[j] <= 6,
+            forall|j: int| 0 <= j < i ==> 1 <= #[trigger] names@[j] <= 8,
         decreases names.len() - i,
     {
-        if names[i] < 1 || names[i] > 6 {
+        if names[i] < 1 || names[i] > 8 {
             return None;
         }
         i += 1;
