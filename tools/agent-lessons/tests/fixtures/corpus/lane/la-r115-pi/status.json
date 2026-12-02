@@ -1,0 +1,30 @@
+{
+  "id": "la-r115-pi",
+  "state": "reported_done",
+  "lead": "LA",
+  "run": "LA-R115",
+  "change": "LA-C065",
+  "final_lane": "claude-sonnet",
+  "model": "claude-sonnet-4-5",
+  "created": "2026-11-26T14:00:00Z",
+  "updated": "2026-11-26T17:00:00Z",
+  "attempts": [
+    { "lane": "claude-sonnet", "outcome": "ok", "reason": "CANARY", "duration_s": 10500, "changed_files": ["crates/lucina-server/src/youtube_turn.rs"] }
+  ],
+  "verify": { "exit_code": 0, "timed_out": false, "ran": true, "head": "778899aabbcc" },
+  "diffgate": {
+    "exit_code": 1,
+    "refused": true,
+    "report": {
+      "ok": false,
+      "refusals": [
+        { "file": "CANARY/src/main.rs", "line": 12, "rule": "no-unwrap", "side": "added", "snippet": "CANARY a refused line", "why": "CANARY a refused sentence" }
+      ],
+      "waived": []
+    }
+  },
+  "dirty_files": [],
+  "cooldowns": [],
+  "note": "CANARY",
+  "result_excerpt": "CANARY"
+}

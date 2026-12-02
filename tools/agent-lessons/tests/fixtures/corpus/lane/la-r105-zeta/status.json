@@ -1,0 +1,25 @@
+{
+  "id": "la-r105-zeta",
+  "state": "dirty_after_quota",
+  "owner": "nez",
+  "lead": "LB",
+  "run": "LA-R105",
+  "change": "LA-C055",
+  "queued_at": "2026-11-29T07:00:00Z",
+  "queue_position": 1,
+  "category": "routine-lucina",
+  "final_lane": "gb-4",
+  "model": "gb-4",
+  "attempts": [
+    { "lane": "gb-4", "outcome": "quota", "reason": "CANARY", "duration_s": 4000, "changed_files": ["web/src/App.tsx", "web/src/routes.ts"] },
+    { "lane": "gb-4", "outcome": "ok", "reason": "CANARY", "duration_s": 30000, "changed_files": ["web/src/App.tsx", "web/src/routes.ts", "web/src/app.css"] }
+  ],
+  "verify": { "exit_code": 0, "timed_out": false, "ran": true, "head": "112233445566" },
+  "diffgate": { "exit_code": 0, "refused": false, "report": { "ok": true, "refusals": [], "waived": [] } },
+  "dirty_files": ["web/src/App.tsx", "web/src/routes.ts", "web/src/app.css"],
+  "cooldowns": [],
+  "dir": "/home/nez/secret-offload/lane/la-r105-zeta",
+  "updated": "2026-11-29T19:00:00Z",
+  "note": "CANARY",
+  "result_excerpt": "CANARY"
+}

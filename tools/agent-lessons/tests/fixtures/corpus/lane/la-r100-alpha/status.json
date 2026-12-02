@@ -1,0 +1,67 @@
+{
+  "id": "la-r100-alpha",
+  "state": "verified",
+  "lead": "LA",
+  "run": "LA-R100",
+  "change": "LA-C050",
+  "owner": "nez",
+  "category": "deep-lucina",
+  "chain": ["qwen-3-coder"],
+  "final_lane": "qwen-3-coder",
+  "model": "qwen3-coder-480b",
+  "effort": "high",
+  "session_id": "CANARY the chat that started the run",
+  "created": "2026-11-27T09:00:00Z",
+  "updated": "2026-11-27T12:30:00Z",
+  "attempts": [
+    {
+      "lane": "qwen-3-coder",
+      "outcome": "ok",
+      "reason": "CANARY the reason lane recorded for the attempt",
+      "duration_s": 12300,
+      "changed_files": ["crates/lucina-agents/src/work.rs", "docs/design/agents.md"],
+      "looks": [
+        {
+          "at_s": 600,
+          "time": "2026-11-27T09:15:00Z",
+          "verdict": "CANARY what the watcher said",
+          "since_progress_s": 120,
+          "changed": ["crates/lucina-agents/src/work.rs"]
+        }
+      ]
+    }
+  ],
+  "current": { "lane": "qwen-3-coder", "n": 1, "writer": "CANARY", "email": "CANARY.invalid" },
+  "verify": {
+    "cmd": "CANARY the verify command line",
+    "ran_cmd": null,
+    "exit_code": 0,
+    "timed_out": false,
+    "ran": true,
+    "head": "b1c2d3e4f5a6",
+    "note": null
+  },
+  "diffgate": {
+    "exit_code": 0,
+    "refused": false,
+    "base": "8fa9f175",
+    "report": {
+      "ok": true,
+      "refusals": [],
+      "schema": "diffgate-2",
+      "stats": { "added": 40, "files": 2, "removed": 3, "rules": { "no-unwrap": 0 } },
+      "waived": []
+    }
+  },
+  "dirty_baseline": { "taken": "2026-11-27T08:58:00Z", "paths": [] },
+  "dirty_files": [],
+  "cooldowns": [],
+  "expect_files": [],
+  "runner_lost": false,
+  "workspace": "/home/nez/secret-worktree/la-r100",
+  "repo": "/home/nez/secret-worktree/la-r100/.git",
+  "dir": "/home/nez/secret-offload/lane/la-r100-alpha",
+  "note": "CANARY the note lane wrote for the run",
+  "result_excerpt": "CANARY the tail of the agent's own reply",
+  "verify_cmd": "CANARY the command the owner configured"
+}

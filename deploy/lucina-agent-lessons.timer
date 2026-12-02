@@ -1,0 +1,20 @@
+# The nightly learner's clock (LA-C085). NOT INSTALLED — see the header of
+# lucina-agent-lessons.service for what that means and how it would be installed.
+#
+# 03:10 is picked because the host is idle then, because `lucina-memo-backup` runs at 04:30 and the
+# two should not be awake together, and because the nightly has the whole early morning to be slow:
+# Nice=19 and CPUWeight=10 in the service mean it yields to anything else the host decides to do.
+[Unit]
+Description=Lucina Agents nightly lessons at 03:10
+
+[Timer]
+# Local, named: the owner's rules are read in Copenhagen and a report "for last night" must mean
+# his night. Naming the zone, as the other timers in this directory do, keeps it his night on a host
+# that moves.
+OnCalendar=*-*-* 03:10:00 Europe/Copenhagen
+# A laptop that was asleep at 03:10 runs it when it wakes, rather than losing the night: the report
+# is derived from the records, not from when it happened to run, so a late run says the same thing.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

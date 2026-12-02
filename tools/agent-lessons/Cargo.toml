@@ -1,0 +1,12 @@
+[package]
+name = "agent-lessons"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "The nightly learner (LA-C085): reads how Lucina Agents were used and writes a report and proposals. Reports and proposes only."
+
+# Standalone: not a member of the Rust workspace (docs/repo-workflow.md, "Standalone crates"),
+# so it builds and tests with its own lockfile and none of the workspace's dependencies.
+# It has no dependencies at all: everything it reads is metadata, and a dependency the nightly
+# cannot fetch would leave the timer with no report at all.
+[workspace]

@@ -324,7 +324,8 @@ The workspace is the root `Cargo.toml`. These crates stay outside it on purpose,
 `[workspace]` and `Cargo.lock`, and the root lists them in `exclude`:
 - `crates/secretary-instagram` and `crates/secretary-pixiv`: plugin services with their own release cadence. Keeping
   them out keeps their dependency bumps off the shared `Cargo.lock`, which was the busiest conflict file.
-- `tools/*`: deploy-guard, catalog-check, design-tokens, icons, lan-cert and lucina-device.
+- `tools/*`: deploy-guard, catalog-check, design-tokens, icons, lan-cert, lucina-device and agent-lessons
+  (the nightly learner, `docs/design/agent-lessons.md`: no dependencies, so `--locked` needs no network).
 - `firmware/lucinavoice` and `firmware/lucinavoice-core`: the ESP32 speaker firmware (`esp` toolchain, Xtensa
   target) and its host-tested logic. See `firmware/README.md`.
 
