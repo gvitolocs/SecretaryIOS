@@ -218,7 +218,12 @@ pub struct Deliverer {
     seen: std::sync::Mutex<std::collections::HashMap<String, i64>>,
     /// [`RUN_DEADLINE`]; shorter in tests.
     deadline: Duration,
+    /// Unix seconds for the assertion checks: [`lucina_approvals::now_unix`] unless set.
+    clock: Clock,
 }
+
+/// The source of `now` (unix seconds) for the assertion checks.
+pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 /// What the timeline entry says about one attempt, besides the reply.
 #[derive(Default)]
@@ -280,7 +285,13 @@ impl Deliverer {
             deps,
             seen: Default::default(),
             deadline: RUN_DEADLINE,
+            clock: Arc::new(lucina_approvals::now_unix),
         }
+    }
+
+    /// Replace the clock the assertion checks read.
+    pub fn set_clock(&mut self, clock: Clock) {
+        self.clock = clock;
     }
 
     #[cfg(test)]
@@ -688,7 +699,7 @@ impl Deliverer {
             });
         };
         let key = self.deps.cfg.assertion_key.ok_or(())?;
-        let now = lucina_approvals::now_unix();
+        let now = (self.clock)();
         let a = lucina_assertion::verify(&key, signed, now).map_err(|_| ())?;
         let same = a.name == req.name
             && a.target == req.target

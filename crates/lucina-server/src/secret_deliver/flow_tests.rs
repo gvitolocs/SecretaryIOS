@@ -1331,6 +1331,76 @@ async fn an_assertion_for_other_fields_does_not_burn_its_nonce_and_a_missing_key
     );
 }
 
+// SDV-04: the nonce cache and `now` must agree across calls, whatever order the clock is read in.
+
+/// A keyed rig whose assertion clock is the returned cell.
+async fn keyed_at(t: i64) -> (Rig, Arc<std::sync::atomic::AtomicI64>) {
+    let mut rig = keyed().await;
+    let cell = Arc::new(std::sync::atomic::AtomicI64::new(t));
+    let c = cell.clone();
+    rig.deliverer
+        .set_clock(Arc::new(move || c.load(Ordering::SeqCst)));
+    (rig, cell)
+}
+
+/// The prover's `n4_out_of_order_replays`: A accepted at t, C evicts at t + 151, B (A again) read t + 150.
+#[tokio::test]
+async fn a_replay_that_read_the_clock_before_an_eviction_is_refused() {
+    let t = now();
+    let (rig, clock) = keyed_at(t).await;
+    let a = assertion(|a| (a.iat, a.exp) = (t, t + 120)).sign(&assertion_key());
+    let c = assertion(|a| (a.iat, a.exp) = (t + 130, t + 250)).sign(&assertion_key());
+    let r = handled(&rig, &body("mcp", &["secrets"], Some(a.clone()))).await;
+    assert_eq!(r["status"], "done", "A: {r}");
+    clock.store(t + 151, Ordering::SeqCst);
+    let r = handled(&rig, &body("mcp", &["secrets"], Some(c))).await;
+    assert_eq!(r["status"], "done", "C: {r}");
+    assert_eq!(rig.fetched(), 2);
+    clock.store(t + 150, Ordering::SeqCst);
+    let r = handled(&rig, &body("mcp", &["secrets"], Some(a))).await;
+    assert_eq!(
+        (r["status"].as_str(), r["reason"].as_str()),
+        (Some("refused"), Some(UNVERIFIED)),
+        "B: {r}"
+    );
+    assert_eq!(rig.fetched(), 2, "nothing fetched for B");
+    assert_eq!(rig.delivered().len(), 2);
+    assert!(rig.fx.mock.created().is_empty(), "no card asked");
+}
+
+#[tokio::test]
+async fn a_replay_after_the_clock_steps_back_is_refused() {
+    let t = now();
+    let (rig, clock) = keyed_at(t).await;
+    let a = assertion(|a| (a.iat, a.exp) = (t, t + 120)).sign(&assertion_key());
+    let r = handled(&rig, &body("mcp", &["secrets"], Some(a.clone()))).await;
+    assert_eq!(r["status"], "done", "{r}");
+    // Another call far ahead evicts A's nonce; then the wall clock steps back inside A's window.
+    clock.store(t + 200, Ordering::SeqCst);
+    let c = assertion(|a| (a.iat, a.exp) = (t + 190, t + 300)).sign(&assertion_key());
+    let r = handled(&rig, &body("mcp", &["secrets"], Some(c))).await;
+    assert_eq!(r["status"], "done", "{r}");
+    clock.store(t + 5, Ordering::SeqCst);
+    let r = handled(&rig, &body("mcp", &["secrets"], Some(a))).await;
+    assert_eq!(r["reason"], UNVERIFIED, "{r}");
+    assert_eq!((rig.fetched(), rig.delivered().len()), (2, 2));
+    assert!(rig.fx.mock.created().is_empty());
+}
+
+#[tokio::test]
+async fn an_in_order_replay_inside_the_window_is_refused() {
+    let t = now();
+    let (rig, clock) = keyed_at(t).await;
+    let a = assertion(|a| (a.iat, a.exp) = (t, t + 120)).sign(&assertion_key());
+    let r = handled(&rig, &body("mcp", &["secrets"], Some(a.clone()))).await;
+    assert_eq!(r["status"], "done", "{r}");
+    clock.store(t + 10, Ordering::SeqCst);
+    let r = handled(&rig, &body("mcp", &["secrets"], Some(a))).await;
+    assert_eq!(r["reason"], UNVERIFIED, "{r}");
+    assert_eq!((rig.fetched(), rig.delivered().len()), (1, 1));
+    assert!(rig.fx.mock.created().is_empty());
+}
+
 // --- the broker's exec reply is exactly {"env":{"V":…}} -------------------------------------------------------------
 
 #[tokio::test]
