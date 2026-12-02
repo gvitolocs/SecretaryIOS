@@ -251,6 +251,82 @@ prompt, if that comes within 24 h.
 }}
 ```
 
+## 7. Work on other hosts (LA-C088)
+
+The owner (2026-12-02): Lucina Agents may run Qoder work on the Samsung S20 when it is online on Tailscale; surya
+uses the same mechanism. Built: the host table, `lagent work start --host`, the remote flow, `suspended` and
+`lagent work resume`, and the hosts on the board.
+
+**The host table.** `<state dir>/hosts.toml` (or `$LUCINA_AGENTD_HOSTS`), read once at start. No file means no remote
+hosts, and agentd behaves exactly as before. A file it cannot read is logged and counts as no hosts. One table per host:
+
+```toml
+[hosts.s20]
+ssh = "s20"                                        # the ssh alias nezopt connects out with
+probe = "100.89.7.91:8022"                         # TCP connect, 2 s
+shell = "proot-distro login debian -- bash -lc"    # the command goes after it, quoted; empty for surya
+work_root = "~/lucina-work"                        # absolute or ~/..., no ..
+max_runs = 2                                       # default 2
+cargo_jobs = 1                                     # CARGO_BUILD_JOBS on the host, default 1
+timeout_secs = 3600                                # the run's timeout when the start gives none
+
+verify_runner = ["..."]                            # top level: the fenced command a remote run's verify runs under
+```
+
+Both real entries are in `crates/lucina-agentd/tests/fixtures/hosts/hosts.toml`.
+
+**Placement.** Opt-in per run. `lagent work start --host s20` (the `host` field of `POST /work`) takes only `--lane
+qoder`, and others are refused plainly. agentd probes the host (TCP, 2 s) and counts the unfinished runs placed there.
+A host that is down, or already at `max_runs`, does not get the run: it starts on nezopt through `lane` as before, and
+the note says so (`s20 offline: ran on nezopt`, `s20 busy (2 of 2 runs): ran on nezopt`). Nothing is queued on a host
+or waited for. There is no automatic placement.
+
+**The flow.** The run's ids row says `where=<host>` (a run on nezopt keeps its workspace there), and the job keeps
+`host`.
+1. `git bundle create` of `refs/heads/<branch>` from the nezopt worktree. The workspace must be on a branch.
+2. gitleaks (`$LUCINA_AGENTD_GITLEAKS`, default `~/.local/bin/gitleaks`) scans a bare clone of the bundle:
+   `gitleaks git --no-banner --redact --exit-code 1`. A finding, a scanner error, or no scanner at all: nothing is
+   sent and the run is `failed` with the reason.
+3. `ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 <alias> <line>`,
+   with the bundle on stdin: the host clones the branch into `<work_root>/<id>/ws`. nezopt always connects out.
+   The host gets no key and never pulls.
+4. In that clone, with the spec on stdin (the shared guidelines first, exactly as agentd gives its own agents):
+   `CARGO_BUILD_JOBS=<cargo_jobs> nice -n 10 timeout <s> qodercli -p -m <model> …`. This is the lane wrapper's own
+   call. The model is the qoder lane's, and `auto-free` means `efficient`. The host keeps the exit code
+   (non-zero when `qoder.json` says `"is_error": true`) in `<id>/exit`, and its pid while it runs.
+5. A bundle of the commits after the base comes back over ssh's stdout. It is fetched into the nezopt worktree and
+   fast-forwarded onto its branch. A worktree that cannot fast-forward keeps the commits at
+   `refs/lucina/remote/<id>`, with a note.
+6. The end is decided like lane's: `failed` (Qoder's code), `ended_dirty` (files left uncommitted: the remote
+   directory stays for them), `ended_empty`, or `done`. A verify runs on nezopt, never on the host, under
+   `verify_runner`. A start with `--verify` and no runner is refused. After a clean fetch the remote directory is
+   removed.
+
+Diffgate, review and `lagent merge` stay on nezopt, on the fetched commits.
+
+**Loss.** An ssh call that breaks, or a host that stops answering (ServerAlive), makes the run `suspended`. This is
+a new state: it is not failed, `lagent work wait` exits 11, and no end row is written. The job keeps `remoteDir`. A
+remote run that is underway when agentd restarts becomes `suspended` too. `lagent work resume ID` (`POST
+/work/{id}/resume`) needs the host online and with room. It asks the run directory what it holds: a finished run is
+collected, one that never ran is run again in the same clone, a clone that never arrived is sent again, and a Qoder
+that is still running leaves the run suspended. `--here` fetches whatever was committed if the host answers, then
+reruns the brief on nezopt through `lane` from that head, with a `started` row whose `where` is the workspace again.
+
+**The board.** `GET /work` (and so `lagent work ls` and the WORK part of `lagent board`) and `GET /pipeline/board`
+carry `hosts`: each configured host, the last probe (online or offline, and when), and the runs it holds against
+`max_runs`. The poller probes each host once a minute.
+
+**What nothing secret going there means.** Only the scanned bundle of the branch and the spec leave nezopt: no
+environment, no key, no lane home. The host's own Qoder sign-in is the host's. No fence runs on the host. The owner
+accepted that, as on surya. Risks the owner accepted: the host's own Qoder login and data stay on the host; a phone
+can be lost or taken, and with it the branch's history up to the run (scanned, never a secret by gitleaks' rules); a
+worker on the host can do anything the host's user can; a dropped ssh does not stop a remote Qoder, which runs on to
+its timeout (resume finds its end).
+
+Left for a second slice: incremental bundles (each run sends the branch's whole history, and gitleaks scans all of
+it); a stop for a remote run; resume refusing a reused pid; scanning the bundle that comes back; automatic placement;
+other lanes than Qoder on hosts.
+
 ## Files
 
 | What | Where |
@@ -264,4 +340,7 @@ prompt, if that comes within 24 h.
 | CLI | `crates/lucina-agentd/src/cli/pipe.rs` |
 | End-to-end test (adopt → queue → executor → archive; leases) | `crates/lucina-agentd/tests/pipeline.rs` |
 | Hook | `tools/pipeline-guard` |
+| Work on other hosts: the table, the probe, the shell lines | `crates/lucina-agentd/src/hosts.rs` |
+| The remote flow, suspend and resume | `crates/lucina-agentd/src/manager/work/remote.rs` |
+| End-to-end test (stand-in ssh, gitleaks, qodercli) | `crates/lucina-agentd/tests/remote_hosts.rs` |
 | Recipes and gates of this repo | `.lucina/pipeline.toml` |
