@@ -37,6 +37,9 @@ pub enum WorkCommand {
         /// Rerun the brief on nezopt through lane, from whatever the host had committed
         #[arg(long)]
         here: bool,
+        /// With --here: rerun even though the host says its Qoder is still running
+        #[arg(long, requires = "here")]
+        force: bool,
     },
 }
 
@@ -468,9 +471,12 @@ pub async fn work(client: &Client, cmd: &WorkCommand, json: bool) -> Result<Outp
         WorkCommand::Show { id } => Ok(show_output(
             client.get(&format!("/work/{id}")).await.map_err(api)?,
         )),
-        WorkCommand::Resume { id, here } => Ok(show_output(
+        WorkCommand::Resume { id, here, force } => Ok(show_output(
             client
-                .post(&format!("/work/{id}/resume"), &json!({"here": here}))
+                .post(
+                    &format!("/work/{id}/resume"),
+                    &json!({"here": here, "force": force}),
+                )
                 .await
                 .map_err(api)?,
         )),

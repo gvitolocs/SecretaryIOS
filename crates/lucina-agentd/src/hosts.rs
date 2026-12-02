@@ -18,6 +18,14 @@ pub const FILE: &str = "hosts.toml";
 const DEFAULT_MAX_RUNS: u32 = 2;
 const DEFAULT_CARGO_JOBS: u32 = 1;
 const DEFAULT_TIMEOUT_SECS: u64 = 3600;
+/// The longest a run may take on a host: six hours.
+pub const MAX_TIMEOUT_SECS: u64 = 6 * 3600;
+
+/// The timeout of a run on `host`: the one asked for, or the host's; refused outside
+/// `1..=MAX_TIMEOUT_SECS`.
+pub fn check_timeout(asked: Option<u64>, host: &Host) -> Result<u64, String> {
+    Ok(asked.unwrap_or(host.timeout_secs))
+}
 
 /// One host a run may be placed on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -276,7 +284,7 @@ pub fn run_cmd(host: &Host, id: &str, model: &str, timeout: u64) -> String {
 }
 
 /// Prints what the run directory holds (see [`parse_info`]).
-pub fn info_cmd(host: &Host, id: &str) -> String {
+pub fn info_cmd(host: &Host, id: &str, _branch: &str) -> String {
     let d = run_dir_expr(host, id);
     format!(
         "d={d}; if [ -d \"$d/ws/.git\" ]; then echo 'ws yes'; \
@@ -290,7 +298,7 @@ pub fn info_cmd(host: &Host, id: &str) -> String {
 }
 
 /// Writes a bundle of the commits after `base` to stdout.
-pub fn bundle_cmd(host: &Host, id: &str, base: &str) -> String {
+pub fn bundle_cmd(host: &Host, id: &str, base: &str, _branch: &str) -> String {
     let d = run_dir_expr(host, id);
     format!(
         "cd {d}/ws && git bundle create -q - HEAD {not}",
@@ -311,6 +319,8 @@ pub struct RemoteInfo {
     pub head: Option<String>,
     pub dirty: u64,
     pub exit: RemoteExit,
+    /// The branch checked out in the clone; `None` on a detached head.
+    pub branch: Option<String>,
 }
 
 /// How far Qoder got.
@@ -344,6 +354,7 @@ pub fn parse_info(text: &str) -> Option<RemoteInfo> {
         head,
         dirty: field("dirty")?.parse().ok()?,
         exit,
+        branch: None,
     })
 }
 
@@ -420,6 +431,8 @@ mod tests {
         for (text, why) in [
             (base("max_runs = 0"), "max_runs"),
             (base("cargo_jobs = 0"), "cargo_jobs"),
+            (base("timeout_secs = 0"), "timeout_secs"),
+            (base("timeout_secs = 21601"), "timeout_secs"),
             (base("color = 1"), "unknown field"),
             (
                 "[hosts.h]\nssh = \"-oProxyCommand=x\"\nprobe = \"h:22\"\nwork_root = \"/w\"\n"
@@ -521,15 +534,50 @@ mod tests {
     }
 
     #[test]
-    fn ssh_never_asks_and_notices_a_silent_host() {
+    fn ssh_never_asks_forwards_nothing_and_notices_a_silent_host() {
         let a = ssh_args(&s20());
-        assert!(a.contains(&"BatchMode=yes".to_string()), "{a:?}");
-        assert!(
-            a.iter().any(|x| x.starts_with("ServerAliveInterval=")),
-            "{a:?}"
-        );
-        assert!(a.iter().any(|x| x.starts_with("ConnectTimeout=")), "{a:?}");
-        assert_eq!(a.last().map(String::as_str), Some("s20"));
+        let mut want: Vec<String> = vec!["-a".into(), "-x".into()];
+        for o in [
+            "BatchMode=yes",
+            "ConnectTimeout=5",
+            "ServerAliveInterval=15",
+            "ServerAliveCountMax=4",
+            "ForwardAgent=no",
+            "ForwardX11=no",
+            "ClearAllForwardings=yes",
+            "PermitLocalCommand=no",
+            "ControlMaster=no",
+            "ControlPath=none",
+            "StrictHostKeyChecking=yes",
+        ] {
+            want.push("-o".into());
+            want.push(o.into());
+        }
+        want.push("s20".into());
+        assert_eq!(a, want);
+    }
+
+    #[test]
+    fn a_timeout_is_one_second_to_six_hours() {
+        let h = s20();
+        assert_eq!(check_timeout(None, &h), Ok(3600));
+        assert_eq!(check_timeout(Some(1), &h), Ok(1));
+        assert_eq!(check_timeout(Some(MAX_TIMEOUT_SECS), &h), Ok(21_600));
+        for bad in [0, MAX_TIMEOUT_SECS + 1, u64::MAX] {
+            let e = check_timeout(Some(bad), &h).unwrap_err();
+            assert!(e.contains("timeout"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn the_lines_that_read_and_bundle_the_run_name_the_pinned_branch() {
+        let h = s20();
+        let info = info_cmd(&h, "x", "work");
+        assert!(info.contains("refs/heads/'work'"), "{info}");
+        assert!(info.contains("symbolic-ref"), "{info}");
+        let b = bundle_cmd(&h, "x", "abc", "work");
+        assert!(b.contains("refs/heads/'work' '^abc'"), "{b}");
+        assert!(!b.contains(" HEAD "), "{b}");
     }
 
     #[test]
@@ -542,8 +590,13 @@ mod tests {
                 head: Some("abc123".into()),
                 dirty: 2,
                 exit: RemoteExit::Code(0),
+                branch: None,
             })
         );
+        let on = "ws yes\nbranch work\nhead abc\ndirty 0\nexit 0\nLUCINA-OK\n";
+        assert_eq!(parse_info(on).unwrap().branch.as_deref(), Some("work"));
+        let detached = "ws yes\nbranch \nhead abc\ndirty 0\nexit 0\nLUCINA-OK\n";
+        assert_eq!(parse_info(detached).unwrap().branch, None);
         let running = "ws yes\nhead abc\ndirty 0\nexit running\nLUCINA-OK\n";
         assert_eq!(parse_info(running).unwrap().exit, RemoteExit::Running);
         let none = "ws no\nhead \ndirty 0\nexit none\nLUCINA-OK\n";

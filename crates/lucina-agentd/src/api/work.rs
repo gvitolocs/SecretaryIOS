@@ -44,6 +44,8 @@ pub fn routes() -> Router<Manager> {
 struct ResumeBody {
     #[serde(default)]
     here: bool,
+    #[serde(default)]
+    force: bool,
 }
 
 async fn resume(
@@ -54,8 +56,8 @@ async fn resume(
     body: Option<Json<ResumeBody>>,
 ) -> ApiResult {
     allow(&m, &peer, &headers, false, "resume a work job")?;
-    let here = body.is_some_and(|Json(b)| b.here);
-    to_json(m.work_resume(&id, here).await?)
+    let (here, force) = body.map_or((false, false), |Json(b)| (b.here, b.force));
+    to_json(m.work_resume(&id, here, force).await?)
 }
 
 async fn start(

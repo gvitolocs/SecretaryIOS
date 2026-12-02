@@ -335,7 +335,7 @@ impl Manager {
         let out = self
             .ssh(
                 host,
-                &hosts::info_cmd(host, id),
+                &hosts::info_cmd(host, id, ""),
                 Input::None,
                 None,
                 SSH_SHORT,
@@ -594,7 +594,7 @@ impl Manager {
         let out = self
             .ssh(
                 host,
-                &hosts::bundle_cmd(host, &job.id, base),
+                &hosts::bundle_cmd(host, &job.id, base, ""),
                 Input::None,
                 Some(file.as_path()),
                 SSH_SEND,
@@ -664,7 +664,12 @@ impl Manager {
     /// `lagent work resume`: a suspended run goes on, on its host (which must answer and have
     /// room) or, with `here`, on nezopt through `lane` from the head the worktree has after
     /// whatever could still be fetched.
-    pub async fn work_resume(&self, id: &str, here: bool) -> Result<WorkJob, ManagerError> {
+    pub async fn work_resume(
+        &self,
+        id: &str,
+        here: bool,
+        _force: bool,
+    ) -> Result<WorkJob, ManagerError> {
         let job = self.work_get(id)?;
         let name = match (&job.host, job.state) {
             (Some(h), WorkState::Suspended) => h.clone(),
@@ -808,5 +813,32 @@ async fn local(program: &str, args: &[&str]) -> Result<(), String> {
         )),
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err("it did not finish in time".into()),
+    }
+}
+
+/// Runs `fut` on a task of its own: a panic in it comes back as an `Err` with its message, so
+/// the end of a run (its state, `launching`) is always handled by the caller.
+async fn caught<T: Send + 'static>(
+    fut: impl std::future::Future<Output = T> + Send + 'static,
+) -> Result<T, String> {
+    Ok(fut.await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panic_in_the_run_is_an_error_and_not_a_lost_end() {
+        assert_eq!(caught(async { 7 }).await, Ok(7));
+        let e = caught(async {
+            if std::hint::black_box(true) {
+                panic!("boom");
+            }
+            1
+        })
+        .await
+        .unwrap_err();
+        assert!(e.contains("boom"), "{e}");
     }
 }

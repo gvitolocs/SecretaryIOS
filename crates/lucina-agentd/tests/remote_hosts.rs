@@ -18,6 +18,8 @@ use serde_json::Value;
 
 const SSH: &str = r#"#!/bin/sh
 D="${0%/*}"
+printf '%s\n' "$@" > "$D/ssh.args"
+env > "$D/ssh.env"
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) shift 2 ;;
@@ -36,7 +38,13 @@ exec sh -c "$*"
 
 const GITLEAKS: &str = r#"#!/bin/sh
 D="${0%/*}"
-printf '%s\n' "$@" > "$D/gitleaks.args"
+printf '%s\n' "$@" > "$D/gitleaks.$1.args"
+if [ "$1" = dir ]; then
+  for last in "$@"; do :; done
+  cat "$last" > "$D/gitleaks.dir.content"
+  if [ -f "$D/gitleaks-find-spec" ]; then echo "1 leak found" >&2; exit 1; fi
+  exit 0
+fi
 if [ -f "$D/gitleaks-find" ]; then echo "1 leak found" >&2; exit 1; fi
 exit 0
 "#;
@@ -103,22 +111,38 @@ deep = ["qoder"]
 /// The daemon, stopped through its own child handle on drop: inside a lane the `kill` tool the
 /// shared guard uses is refused (HOST-08), and the guard would then wait for a daemon that
 /// never ends. Only this test's own daemon process is signalled.
-struct Agentd(Daemon);
+struct Agentd {
+    d: Daemon,
+    env: Vec<(&'static str, String)>,
+}
 
 impl std::ops::Deref for Agentd {
     type Target = Daemon;
 
     fn deref(&self) -> &Daemon {
-        &self.0
+        &self.d
+    }
+}
+
+impl Agentd {
+    fn stop(&mut self) {
+        if let Some(mut child) = self.d.guard.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// The daemon goes away without a word (SIGKILL) and comes back on the same state.
+    fn restart(&mut self) {
+        self.stop();
+        let _ = std::fs::remove_file(self.d.socket());
+        self.d.guard = common::spawn_daemon_env(self.d.dir.path(), &self.env);
     }
 }
 
 impl Drop for Agentd {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.guard.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.stop();
     }
 }
 
@@ -169,7 +193,9 @@ impl Fixture {
     fn daemon(&self) -> Agentd {
         let bin = self.bin();
         let p = |name: &str| bin.join(name).display().to_string();
-        Agentd(Daemon::start_with_env(&[
+        let env = vec![
+            // The owner's agent socket: it must never reach ssh.
+            ("SSH_AUTH_SOCK", "/nonexistent/agent.sock".to_string()),
             ("LUCINA_AGENTD_LANE", p("lane")),
             ("LUCINA_AGENTD_SSH", p("ssh")),
             ("LUCINA_AGENTD_GITLEAKS", p("gitleaks")),
@@ -184,7 +210,11 @@ impl Fixture {
                 self.root.path().join("chains.toml").display().to_string(),
             ),
             ("PATH", format!("{}:/usr/bin:/bin", bin.display())),
-        ]))
+        ];
+        Agentd {
+            d: Daemon::start_with_env(&env),
+            env,
+        }
     }
 
     /// A git repository on branch `work`, with one commit.
@@ -335,7 +365,20 @@ fn a_run_on_an_online_host_comes_back_as_commits_on_nezopt() {
     assert!(pwd.trim().ends_with(&format!("s20/{id}/ws")), "{pwd}");
     assert!(!f.remote_dir(&id).exists(), "the remote directory stays");
     // The bundle was scanned before it went.
-    assert!(f.bin().join("gitleaks.args").exists());
+    assert!(f.bin().join("gitleaks.git.args").exists());
+    // The spec was scanned as the exact bytes Qoder got, before anything went.
+    assert_eq!(
+        read(&f.bin().join("gitleaks.dir.content")),
+        read(&f.bin().join("qoder.stdin"))
+    );
+    // ssh forwards nothing and never sees the agent socket.
+    let ssh_args = read(&f.bin().join("ssh.args"));
+    assert!(ssh_args.starts_with("-a\n-x\n"), "{ssh_args}");
+    assert!(ssh_args.contains("ForwardAgent=no\n"), "{ssh_args}");
+    let ssh_env = read(&f.bin().join("ssh.env"));
+    assert!(!ssh_env.contains("SSH_AUTH_SOCK"), "{ssh_env}");
+    // The branch the run was started on is pinned on the job.
+    assert_eq!(done["branch"], "work", "{done}");
     // The run's ids row says where it ran.
     let run = job["runId"].as_str().unwrap();
     let row = json(&d, &["id", "show", run]);
@@ -499,4 +542,157 @@ fn resume_here_reruns_the_brief_on_nezopt_through_lane() {
         job["state"] == "starting" || job["state"] == "running",
         "{job}"
     );
+}
+
+#[test]
+fn a_secret_in_the_spec_stops_the_send() {
+    let f = Fixture::new(2);
+    f.touch("gitleaks-find-spec");
+    let d = f.daemon();
+    let ws = f.repo();
+    let job = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    let id = job["id"].as_str().unwrap();
+    let failed = wait_state(&d, id, "failed");
+    let note = failed["note"].as_str().unwrap_or_default();
+    assert!(
+        note.contains("gitleaks") && note.contains("spec"),
+        "{failed}"
+    );
+    // Neither the bundle nor the spec went anywhere.
+    assert!(!f.bin().join("ssh.log").exists(), "something was sent");
+}
+
+#[test]
+fn a_timeout_outside_one_second_to_six_hours_is_refused() {
+    let f = Fixture::new(2);
+    let d = f.daemon();
+    let ws = f.repo();
+    let c = change(&d);
+    let spec = f.root.path().join("spec.md").display().to_string();
+    for t in ["0", "21601", "18446744073709551615"] {
+        let mut a = start_args(&f, &ws, &c, &spec);
+        a.extend_from_slice(&["--lane", "qoder", "--host", "s20", "--timeout", t]);
+        let r = lagent(&d, &a);
+        assert_ne!(r.code, 0, "{t}: {}", r.stdout);
+        assert!(r.stderr.contains("timeout"), "{t}: {}", r.stderr);
+    }
+    assert!(!f.bin().join("ssh.log").exists());
+}
+
+/// A run that drops mid-run: suspended, with its clone on the host.
+fn suspended_run(d: &Agentd, f: &Fixture, ws: &str) -> String {
+    f.touch("ssh-drop");
+    let job = start(d, f, ws, &["--lane", "qoder", "--host", "s20"]);
+    let id = job["id"].as_str().unwrap().to_string();
+    wait_state(d, &id, "suspended");
+    std::fs::remove_file(f.bin().join("ssh-drop")).unwrap();
+    id
+}
+
+#[test]
+fn two_resumes_at_once_take_the_run_up_once() {
+    let f = Fixture::new(2);
+    let d = f.daemon();
+    let ws = f.repo();
+    let id = suspended_run(&d, &f, &ws);
+    f.touch("qoder-slow");
+    let runs: Vec<Run> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..2)
+            .map(|_| s.spawn(|| lagent(&d, &["work", "resume", &id])))
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let ok = runs.iter().filter(|r| r.code == 0).count();
+    assert_eq!(
+        ok,
+        1,
+        "{:?}",
+        runs.iter().map(|r| &r.stderr).collect::<Vec<_>>()
+    );
+    let refused = runs.iter().find(|r| r.code != 0).unwrap();
+    assert!(refused.stderr.contains("suspended"), "{}", refused.stderr);
+    f.touch("qoder-go");
+    wait_state(&d, &id, "done");
+}
+
+#[test]
+fn resume_here_waits_for_a_qoder_that_still_runs_unless_forced() {
+    let f = Fixture::new(2);
+    let d = f.daemon();
+    let ws = f.repo();
+    let id = suspended_run(&d, &f, &ws);
+    // The host says Qoder is still there: a live pid in the run directory.
+    std::fs::write(
+        f.remote_dir(&id).join("pid"),
+        std::process::id().to_string(),
+    )
+    .unwrap();
+    let r = lagent(&d, &["work", "resume", &id, "--here"]);
+    assert_ne!(r.code, 0, "{}", r.stdout);
+    assert!(r.stderr.contains("still running"), "{}", r.stderr);
+    assert_eq!(show(&d, &id)["state"], "suspended");
+    let r = lagent(&d, &["work", "resume", &id, "--here", "--force"]);
+    assert_eq!(r.code, 0, "{} {}", r.stdout, r.stderr);
+    assert!(f.bin().join(format!("{id}.lane-args")).exists());
+}
+
+#[test]
+fn a_suspended_run_still_holds_its_place_on_the_host() {
+    let f = Fixture::new(1);
+    let d = f.daemon();
+    let ws = f.repo();
+    suspended_run(&d, &f, &ws);
+    let second = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    assert!(second["host"].is_null(), "{second}");
+    assert_eq!(
+        second["note"], "s20 busy (1 of 1 runs): ran on nezopt",
+        "{second}"
+    );
+}
+
+#[test]
+fn a_run_underway_at_a_restart_still_holds_its_place_on_the_host() {
+    let f = Fixture::new(1);
+    f.touch("qoder-slow");
+    let mut d = f.daemon();
+    let ws = f.repo();
+    let first = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    let id = first["id"].as_str().unwrap().to_string();
+    wait_state(&d, &id, "running");
+    d.restart();
+    assert_eq!(show(&d, &id)["state"], "suspended");
+    let second = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    assert!(second["host"].is_null(), "{second}");
+    assert_eq!(
+        second["note"], "s20 busy (1 of 1 runs): ran on nezopt",
+        "{second}"
+    );
+    f.touch("qoder-go");
+}
+
+#[test]
+fn commits_that_cannot_land_on_the_pinned_branch_fail_the_run() {
+    let f = Fixture::new(2);
+    f.touch("qoder-slow");
+    let d = f.daemon();
+    let ws = f.repo();
+    let base = git(Path::new(&ws), &["rev-parse", "HEAD"]);
+    let job = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    let id = job["id"].as_str().unwrap().to_string();
+    wait_state(&d, &id, "running");
+    // The worktree moves to another branch while the run is out.
+    git(Path::new(&ws), &["checkout", "-q", "-b", "other"]);
+    f.touch("qoder-go");
+    let end = wait_state(&d, &id, "failed");
+    let note = end["note"].as_str().unwrap_or_default();
+    assert!(note.contains("work"), "{end}");
+    assert!(end["verifyExit"].is_null(), "{end}");
+    // Neither branch moved; the commits wait at their own ref.
+    assert_eq!(git(Path::new(&ws), &["rev-parse", "other"]), base);
+    assert_eq!(git(Path::new(&ws), &["rev-parse", "work"]), base);
+    let kept = git(
+        Path::new(&ws),
+        &["rev-parse", &format!("refs/lucina/remote/{id}")],
+    );
+    assert_ne!(kept, base);
 }

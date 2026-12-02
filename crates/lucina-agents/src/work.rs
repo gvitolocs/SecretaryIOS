@@ -292,6 +292,10 @@ pub struct WorkJob {
     /// The run's timeout on the host, when the start gave one.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// The branch a run on another host was started on: the one sent and the only one its
+    /// commits may land on.
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 /// What [`parse_ls`] read from `lane ls --json`.
@@ -807,6 +811,7 @@ mod tests {
     fn a_job_saved_before_hosts_existed_runs_on_nezopt() {
         let old = json!({"id": "la-r001-x", "lead": "LA", "state": "running"});
         let j: WorkJob = serde_json::from_value(old).unwrap();
+        assert_eq!(j.branch, None);
         assert_eq!(
             (j.host, j.wanted_host, j.remote_dir, j.timeout_secs),
             (None, None, None, None)
