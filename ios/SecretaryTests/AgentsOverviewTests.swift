@@ -489,4 +489,50 @@ final class AgentsOverviewTests: XCTestCase {
         XCTAssertTrue(s.needsYou.isEmpty)
         XCTAssertEqual(s.counts, OverviewCounts(), "the strip goes back to zeros")
     }
+
+    // MARK: - English and Danish (§4.8)
+
+    /// Every string this screen speaks, exactly as it is written in the source. A label composed at
+    /// runtime ("Queued · 2", the count in the failure header) is not a key and is not here, and
+    /// neither is "Claude session": beside the provider ids it sits among, it is a name.
+    private static let spoken = [
+        "Needs you", "Queued", "Running", "Verifying", "Merging", "Succeeded",
+        "Ended with nothing left", "Failed", "Lost", "Stopped", "Idle",
+        "Runs", "Agents", "Loose", "Failed recently",
+        "Show more", "Show less", "Show archived",
+        "No archived agents", "No agents in the last 3 days",
+        "Start one from Secretary Code or ask Lucina.",
+        "This server doesn't offer Agents yet.",
+        "host unknown", "no orchestrator recorded", "no lead, no session, no parent recorded",
+        "more runs hidden", "more agents hidden", "more groups hidden", "pull to widen",
+        "orchestrated by", "declared by", "subagent of", "started by",
+        "Coding agents on nezopt", "%lld need you", "%lld running",
+        "Stop", "Archive",
+        "Filter", "Live", "Loading", "Live updates on", "Counts by state",
+    ]
+
+    /// §4.8: the screen speaks English and Danish, never Italian. The catalog is a build input rather
+    /// than a bundle resource, so this reads it beside these sources and skips when it is not there.
+    func testEveryStringTheScreenSpeaksHasItsDanishInTheCatalog() throws {
+        let catalog = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()  // ios/SecretaryTests
+            .deletingLastPathComponent()  // ios
+            .appendingPathComponent("Secretary/Resources/Localizable.xcstrings")
+        guard let data = FileManager.default.contents(atPath: catalog.path),
+              let document = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let strings = document["strings"] as? [String: Any] else {
+            throw XCTSkip("no Localizable.xcstrings beside these sources")
+        }
+        XCTAssertEqual(document["sourceLanguage"] as? String, "en", "the screen is written in English")
+        for key in Self.spoken {
+            guard let entry = strings[key] as? [String: Any] else {
+                XCTFail("the screen says \"\(key)\" and the catalog has no entry for it")
+                continue
+            }
+            let localizations = entry["localizations"] as? [String: Any] ?? [:]
+            let unit = (localizations["da"] as? [String: Any])?["stringUnit"] as? [String: Any]
+            XCTAssertNotNil((unit?["value"] as? String)?.trimmedNonEmpty,
+                            "\"\(key)\" has no Danish translation (\(localizations.keys.sorted()))")
+        }
+    }
 }
