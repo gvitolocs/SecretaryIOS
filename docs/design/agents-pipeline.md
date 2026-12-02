@@ -268,7 +268,7 @@ shell = "proot-distro login debian -- bash -lc"    # the command goes after it, 
 work_root = "~/lucina-work"                        # absolute or ~/..., no ..
 max_runs = 2                                       # default 2
 cargo_jobs = 1                                     # CARGO_BUILD_JOBS on the host, default 1
-timeout_secs = 3600                                # the run's timeout when the start gives none
+timeout_secs = 3600                                # the run's timeout when the start gives none; 1 to 21600
 
 verify_runner = ["..."]                            # top level: the fenced command a remote run's verify runs under
 ```
@@ -276,52 +276,64 @@ verify_runner = ["..."]                            # top level: the fenced comma
 Both real entries are in `crates/lucina-agentd/tests/fixtures/hosts/hosts.toml`.
 
 **Placement.** Opt-in per run. `lagent work start --host s20` (the `host` field of `POST /work`) takes only `--lane
-qoder`, and others are refused plainly. agentd probes the host (TCP, 2 s) and counts the unfinished runs placed there.
-A host that is down, or already at `max_runs`, does not get the run: it starts on nezopt through `lane` as before, and
-the note says so (`s20 offline: ran on nezopt`, `s20 busy (2 of 2 runs): ran on nezopt`). Nothing is queued on a host
-or waited for. There is no automatic placement.
+qoder`, and others are refused plainly, as is a `--timeout` outside 1 to 21600 seconds (six hours). agentd probes the
+host (TCP, 2 s) and counts the runs that hold a place there: the unfinished ones and the suspended ones, whose Qoder
+may still be running (a run underway when agentd restarted is one of them). A host that is down, or already at
+`max_runs`, does not get the run: it starts on nezopt through `lane` as before, and the note says so (`s20 offline:
+ran on nezopt`, `s20 busy (2 of 2 runs): ran on nezopt`). Nothing is queued on a host or waited for. There is no
+automatic placement.
 
 **The flow.** The run's ids row says `where=<host>` (a run on nezopt keeps its workspace there), and the job keeps
-`host`.
-1. `git bundle create` of `refs/heads/<branch>` from the nezopt worktree. The workspace must be on a branch.
-2. gitleaks (`$LUCINA_AGENTD_GITLEAKS`, default `~/.local/bin/gitleaks`) scans a bare clone of the bundle:
-   `gitleaks git --no-banner --redact --exit-code 1`. A finding, a scanner error, or no scanner at all: nothing is
-   sent and the run is `failed` with the reason.
-3. `ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 <alias> <line>`,
-   with the bundle on stdin: the host clones the branch into `<work_root>/<id>/ws`. nezopt always connects out.
-   The host gets no key and never pulls.
-4. In that clone, with the spec on stdin (the shared guidelines first, exactly as agentd gives its own agents):
-   `CARGO_BUILD_JOBS=<cargo_jobs> nice -n 10 timeout <s> qodercli -p -m <model> …`. This is the lane wrapper's own
-   call. The model is the qoder lane's, and `auto-free` means `efficient`. The host keeps the exit code
-   (non-zero when `qoder.json` says `"is_error": true`) in `<id>/exit`, and its pid while it runs.
-5. A bundle of the commits after the base comes back over ssh's stdout. It is fetched into the nezopt worktree and
-   fast-forwarded onto its branch. A worktree that cannot fast-forward keeps the commits at
-   `refs/lucina/remote/<id>`, with a note.
-6. The end is decided like lane's: `failed` (Qoder's code), `ended_dirty` (files left uncommitted: the remote
-   directory stays for them), `ended_empty`, or `done`. A verify runs on nezopt, never on the host, under
-   `verify_runner`. A start with `--verify` and no runner is refused. After a clean fetch the remote directory is
-   removed.
+`host` and `branch`: the branch the worktree had at the start, pinned. It is the only branch sent, read and landed on.
+1. The exact bytes Qoder will get on stdin (the shared guidelines first, exactly as agentd gives its own agents, then
+   the spec) are written to the run's own directory on nezopt and scanned: `gitleaks dir --no-banner --redact
+   --exit-code 1`. Then `git bundle create` of `refs/heads/<pinned branch>`, and gitleaks (`$LUCINA_AGENTD_GITLEAKS`,
+   default `~/.local/bin/gitleaks`) scans a bare clone of the bundle: `gitleaks git …`. Both scans come before anything
+   is sent. A finding, a scanner error, or no scanner at all: nothing is sent and the run is `failed` with the reason.
+2. `ssh -a -x -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o
+   ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes -o PermitLocalCommand=no -o ControlMaster=no -o
+   ControlPath=none -o StrictHostKeyChecking=yes <alias> <line>`, with the bundle on stdin and no `SSH_AUTH_SOCK` in
+   its environment: the host clones the branch into `<work_root>/<id>/ws`. nezopt always connects out. The host gets no
+   key, no agent and no forwarding, and never pulls. Its host key must already be in nezopt's `known_hosts`.
+3. In that clone, with the scanned bytes on stdin: `CARGO_BUILD_JOBS=<cargo_jobs> nice -n 10 timeout <s> qodercli -p
+   -m <model> …`. This is the lane wrapper's own call. The model is the qoder lane's, and `auto-free` means
+   `efficient`. The host keeps the exit code (non-zero when `qoder.json` says `"is_error": true`) in `<id>/exit`, and
+   its pid while it runs.
+4. A bundle of the pinned branch's commits after the base comes back over ssh's stdout. It is fetched into the nezopt
+   worktree with `--no-tags` and every object checked (`transfer.fsckObjects`, `fetch.fsckObjects`). It is
+   fast-forwarded onto the pinned branch only when the worktree has that branch checked out. Otherwise (another branch
+   checked out, or no fast-forward) the commits stay at `refs/lucina/remote/<id>` and the run is `failed` with that
+   note.
+5. The end is decided like lane's: `failed` (Qoder's code, or commits that did not land on the pinned branch),
+   `ended_dirty` (files left uncommitted, or a clone that left the pinned branch: the remote directory stays for
+   them), `ended_empty`, or `done`. A verify runs only for commits that landed, on nezopt and never on the host,
+   under `verify_runner`. A start with `--verify` and no runner is refused. After a clean landing the remote directory
+   is removed.
 
 Diffgate, review and `lagent merge` stay on nezopt, on the fetched commits.
 
-**Loss.** An ssh call that breaks, or a host that stops answering (ServerAlive), makes the run `suspended`. This is
-a new state: it is not failed, `lagent work wait` exits 11, and no end row is written. The job keeps `remoteDir`. A
-remote run that is underway when agentd restarts becomes `suspended` too. `lagent work resume ID` (`POST
-/work/{id}/resume`) needs the host online and with room. It asks the run directory what it holds: a finished run is
-collected, one that never ran is run again in the same clone, a clone that never arrived is sent again, and a Qoder
-that is still running leaves the run suspended. `--here` fetches whatever was committed if the host answers, then
-reruns the brief on nezopt through `lane` from that head, with a `started` row whose `where` is the workspace again.
+**Loss.** An ssh call that breaks, or a host that stops answering (ServerAlive), makes the run `suspended`. So does a
+panic in the task that carries the run (its place in the launching set is let go of either way), and so does a run
+that is underway when agentd restarts. This is a new state: it is not failed, `lagent work wait` exits 11, and no end
+row is written. The job keeps `remoteDir`. `lagent work resume ID` (`POST /work/{id}/resume`) runs under the placement
+lock, and takes the run up with one compare-and-set that requires `suspended`: two resumes at once start it once. It
+needs the host online and with room. It asks the run directory what it holds: a finished run is collected, one that
+never ran is run again in the same clone (its spec scanned again), a clone that never arrived is sent again, and a
+Qoder that is still running leaves the run suspended. `--here` is refused while the host says its Qoder is still
+running, unless `--force`. Otherwise it fetches whatever was committed if the host answers, then reruns the brief on
+nezopt through `lane` from that head, with a `started` row whose `where` is the workspace again.
 
 **The board.** `GET /work` (and so `lagent work ls` and the WORK part of `lagent board`) and `GET /pipeline/board`
 carry `hosts`: each configured host, the last probe (online or offline, and when), and the runs it holds against
 `max_runs`. The poller probes each host once a minute.
 
-**What nothing secret going there means.** Only the scanned bundle of the branch and the spec leave nezopt: no
-environment, no key, no lane home. The host's own Qoder sign-in is the host's. No fence runs on the host. The owner
-accepted that, as on surya. Risks the owner accepted: the host's own Qoder login and data stay on the host; a phone
-can be lost or taken, and with it the branch's history up to the run (scanned, never a secret by gitleaks' rules); a
-worker on the host can do anything the host's user can; a dropped ssh does not stop a remote Qoder, which runs on to
-its timeout (resume finds its end).
+**What nothing secret going there means.** Only two things leave nezopt, each scanned before anything goes: the
+bundle of the pinned branch, and the exact spec bytes. No environment, no key, no agent, no forwarding, no lane home.
+The host's own Qoder sign-in is the host's. No fence runs on the host. The owner accepted that, as on surya. Risks the
+owner accepted: the host's own Qoder login and data stay on the host; a phone can be lost or taken, and with it the
+branch's history up to the run (scanned, but a scanner only finds what its rules know); a worker on the host can do
+anything the host's user can; a dropped ssh does not stop a remote Qoder, which runs on to its timeout (resume finds
+its end).
 
 Left for a second slice: incremental bundles (each run sends the branch's whole history, and gitleaks scans all of
 it); a stop for a remote run; resume refusing a reused pid; scanning the bundle that comes back; automatic placement;
