@@ -345,6 +345,37 @@ mod tests {
         );
     }
 
+    // SDV-05: times at the ends of i64 are refused, never wrapped and never a panic.
+    fn signed_at(iat: i64, exp: i64) -> Value {
+        Assertion {
+            iat,
+            exp,
+            ..sample()
+        }
+        .sign(&key())
+    }
+
+    #[test]
+    fn a_lifetime_that_overflows_is_too_long() {
+        assert_eq!(
+            verify(&pubkey(), &signed_at(i64::MIN, NOW + 1_000_000_000), NOW),
+            Err(AssertionError::TooLong)
+        );
+    }
+
+    #[test]
+    fn an_exp_at_the_end_of_i64_is_refused() {
+        let signed = signed_at(i64::MAX - 60, i64::MAX);
+        for now in [NOW, i64::MAX - 10] {
+            assert!(verify(&pubkey(), &signed, now).is_err(), "now = {now}");
+        }
+    }
+
+    #[test]
+    fn a_now_at_the_end_of_i64_is_refused() {
+        assert!(verify(&pubkey(), &sample().sign(&key()), i64::MAX).is_err());
+    }
+
     #[test]
     fn audience_version_extra_fields_and_bad_nonces_are_refused() {
         let resign = |edit: &dyn Fn(&mut Value)| {
