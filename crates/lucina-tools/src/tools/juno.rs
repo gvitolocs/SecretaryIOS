@@ -3050,6 +3050,7 @@ mod browser_tests {
         assert_eq!(l.tools().len(), 3);
     }
 
+    // LS-C007: click/type now carry the tree version (lead-authorised edit).
     #[tokio::test]
     async fn the_other_ops_map_to_their_device_tools() {
         let cases = [
@@ -3060,9 +3061,9 @@ mod browser_tests {
                 json!({"query": "sign up", "role": "button", "limit": 5}),
             ),
             (
-                json!({"op": "click", "id": "n7"}),
+                json!({"op": "click", "id": "n7", "version": "v1"}),
                 "ui_act",
-                json!({"id": "n7", "action": "click"}),
+                json!({"id": "n7", "action": "click", "version": "v1"}),
             ),
             (
                 json!({"op": "wait", "for": "text", "value": "Welcome", "timeout_ms": 5000}),
@@ -3091,21 +3092,26 @@ mod browser_tests {
         }
     }
 
+    // LS-C007: click/type now carry the tree version (lead-authorised edit).
     #[tokio::test]
     async fn type_sets_the_value_through_ui_act() {
         let l = Script::new(vec![]);
-        run_op(&l, json!({"op": "type", "id": "n3", "value": "Lucina"}))
-            .await
-            .unwrap();
+        run_op(
+            &l,
+            json!({"op": "type", "id": "n3", "value": "Lucina", "version": "v1"}),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             l.calls.lock().unwrap()[0],
             (
                 "ui_act".to_owned(),
-                json!({"id": "n3", "action": "set_value", "value": "Lucina"})
+                json!({"id": "n3", "action": "set_value", "value": "Lucina", "version": "v1"})
             )
         );
     }
 
+    // LS-C007: click/type now carry the tree version (lead-authorised edit).
     #[tokio::test]
     async fn a_secret_field_is_refused_in_plain_words_and_nothing_else_is_sent() {
         let plain = "That is a password or secret field: Lucina's own secrets are filled through her secret keeper, never typed by the model.";
@@ -3114,18 +3120,22 @@ mod browser_tests {
             Ok(json!({"secret": true, "text": "no value"})),
         ] {
             let l = Script::new(vec![answer]);
-            let r = run_op(&l, json!({"op": "type", "id": "n9", "value": CANARY}))
-                .await
-                .unwrap();
+            let r = run_op(
+                &l,
+                json!({"op": "type", "id": "n9", "value": CANARY, "version": "v1"}),
+            )
+            .await
+            .unwrap();
             assert_eq!(r["text"], plain);
             assert_eq!(l.tools(), ["ui_act"], "nothing else sent");
             assert!(!r.to_string().contains(CANARY));
         }
     }
 
+    // LS-C007: click/type now carry the tree version (lead-authorised edit).
     #[tokio::test]
     async fn the_canary_never_reaches_a_summary_an_audit_line_or_the_model_text() {
-        let args = json!({"op": "type", "id": "n3", "value": CANARY});
+        let args = json!({"op": "type", "id": "n3", "value": CANARY, "version": "v1"});
         let s = JunoBrowserTool.summarize(&args);
         assert!(!s.contains(CANARY), "{s}");
         assert!(s.contains(&format!("({} chars)", CANARY.len())), "{s}");
@@ -3191,12 +3201,13 @@ mod browser_tests {
         }
     }
 
+    // LS-C007: click/type now carry the tree version (lead-authorised edit).
     #[tokio::test]
     async fn a_guarded_control_waits_for_a_decision_like_juno_call() {
         let l = Script::new(vec![Ok(
             json!({"needs_decision": true, "effect": "external", "call_hash": "ab"}),
         )]);
-        let r = run_op(&l, json!({"op": "click", "id": "n5"}))
+        let r = run_op(&l, json!({"op": "click", "id": "n5", "version": "v1"}))
             .await
             .unwrap();
         assert!(
@@ -3208,7 +3219,7 @@ mod browser_tests {
         let l = Script::new(vec![]);
         let e = run_op(
             &l,
-            json!({"op": "click", "id": "n5", "decision_id": "dc-1"}),
+            json!({"op": "click", "id": "n5", "version": "v1", "decision_id": "dc-1"}),
         )
         .await
         .unwrap_err();
@@ -3216,12 +3227,13 @@ mod browser_tests {
         assert!(l.tools().is_empty());
     }
 
+    // LS-C007: click/type now carry the tree version (lead-authorised edit).
     #[tokio::test]
     async fn off_limits_arguments_are_never_sent() {
         let l = Script::new(vec![]);
         let e = run_op(
             &l,
-            json!({"op": "type", "id": "n1", "value": "cat /dev/ufs0lun1"}),
+            json!({"op": "type", "id": "n1", "value": "cat /dev/ufs0lun1", "version": "v1"}),
         )
         .await
         .unwrap_err();
