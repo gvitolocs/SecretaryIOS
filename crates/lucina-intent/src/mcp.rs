@@ -212,12 +212,19 @@ pub fn note_trusted(m: &McpTurn) -> String {
 
 /// The note for an agent's consult turn: answers only (no jobs, computer tasks, reminders, posts).
 pub fn note_consult(m: &McpTurn) -> String {
-    let allowed = if m.allow.is_empty() {
+    // `juno_browser` is for the owner's own trusted apps only: a consult turn never gets it.
+    let kinds: Vec<&str> = m
+        .allow
+        .iter()
+        .map(String::as_str)
+        .filter(|k| *k != "juno_browser")
+        .collect();
+    let allowed = if kinds.is_empty() {
         String::new()
     } else {
         format!(
             " For this message only, it may also act on: {}.",
-            m.allow.join(", ")
+            kinds.join(", ")
         )
     };
     format!(
@@ -388,5 +395,32 @@ mod juno_browser_allow_tests {
         assert!(!m.allows("juno_browser") && m.allow.is_empty());
         let m = turn_info("mcp-chatgpt", "[via Lucina MCP, from chatgpt] x").unwrap();
         assert!(!m.allows("juno_browser"));
+    }
+}
+
+#[cfg(test)]
+mod consult_note_tests {
+    use super::*;
+
+    #[test]
+    fn a_consult_note_never_offers_juno_browser() {
+        let m = turn_info(
+            "mcp-claude-code",
+            "[via Lucina MCP, from claude-code; allow=notes,juno_browser] x",
+        )
+        .unwrap();
+        let n = note_consult(&m);
+        assert!(n.contains("it may also act on: notes."), "{n}");
+        assert!(!n.contains("juno_browser"), "{n}");
+        let m = turn_info(
+            "mcp-claude-code",
+            "[via Lucina MCP, from claude-code; allow=juno_browser] x",
+        )
+        .unwrap();
+        let n = note_consult(&m);
+        assert!(
+            !n.contains("juno_browser") && !n.contains("may also act on"),
+            "{n}"
+        );
     }
 }
