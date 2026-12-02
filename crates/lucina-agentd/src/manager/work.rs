@@ -26,8 +26,13 @@ use serde_json::Value;
 use tokio::process::Command;
 
 use super::{Manager, ManagerError};
+use crate::hosts::HostTable;
 use crate::lane::{is_forbidden, LaneConfig};
 use crate::now_iso;
+
+mod remote;
+pub use remote::HostView;
+use remote::{Placement, Probe};
 
 /// How long `lane run` may take to detach.
 const RUN_LIMIT: Duration = Duration::from_secs(60);
@@ -67,6 +72,13 @@ pub struct WorkConfig {
     pub lost_after: Duration,
     /// `LUCINA_AGENTD_WORK_SCOPE` (`auto`, `on`, `off`; default `auto`).
     pub scope: ScopeMode,
+    /// The host table (LA-C088): `LUCINA_AGENTD_HOSTS`, default `<state dir>/hosts.toml`.
+    pub hosts_file: PathBuf,
+    /// `LUCINA_AGENTD_SSH` (default `ssh` on `PATH`).
+    pub ssh: Option<PathBuf>,
+    /// `LUCINA_AGENTD_GITLEAKS` (default `~/.local/bin/gitleaks`): the scanner every bundle
+    /// passes before it goes to a host.
+    pub gitleaks: Option<PathBuf>,
 }
 
 impl WorkConfig {
@@ -88,7 +100,21 @@ impl WorkConfig {
             poll: Duration::from_secs(secs("LUCINA_AGENTD_WORK_POLL_SECS", 20).max(1)),
             lost_after: Duration::from_secs(secs("LUCINA_AGENTD_WORK_LOST_AFTER_SECS", 120)),
             scope: parse_scope_mode(std::env::var("LUCINA_AGENTD_WORK_SCOPE").ok().as_deref()),
+            hosts_file: std::env::var_os("LUCINA_AGENTD_HOSTS")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| state_dir.join(crate::hosts::FILE)),
+            ssh: program_from_env("LUCINA_AGENTD_SSH", "ssh"),
+            gitleaks: program_from_env("LUCINA_AGENTD_GITLEAKS", "~/.local/bin/gitleaks"),
         }
+    }
+}
+
+/// A program named by `var`, or `default` when the variable is unset or empty.
+fn program_from_env(var: &str, default: &str) -> Option<PathBuf> {
+    match std::env::var(var) {
+        Ok(v) if !v.is_empty() => crate::process::resolve_program(&v),
+        _ => crate::process::resolve_program(default),
     }
 }
 
@@ -119,6 +145,13 @@ pub(super) struct Work {
     /// What the last look for `build.slice` found: `(loaded, when)`. A loaded answer stays; a
     /// "not loaded" one is looked up again once it is a minute old (WORK-25).
     slice: Mutex<Option<(bool, Instant)>>,
+    /// The hosts a run may be placed on (LA-C088); empty without a host table.
+    hosts: HostTable,
+    /// The last probe of each host, for the board.
+    probes: Mutex<HashMap<String, Probe>>,
+    /// Held from a host's probe and count to the saved job, so two starts cannot both take
+    /// the last place on a host.
+    place: tokio::sync::Mutex<()>,
 }
 
 /// One saved time as this daemon counts it: the age the clock gave at the first look, and the
@@ -159,7 +192,29 @@ fn stamp_is_later(a: &str, b: &str) -> bool {
 
 impl Work {
     pub(super) fn open(cfg: WorkConfig) -> Self {
-        let (jobs, blocked) = load_checked(&cfg.dir);
+        let (mut jobs, blocked) = load_checked(&cfg.dir);
+        let hosts = HostTable::load(&cfg.hosts_file).unwrap_or_else(|e| {
+            tracing::error!(error = %e, "the host table cannot be read: no remote hosts");
+            HostTable::default()
+        });
+        // A run on another host has nobody to carry it after a restart: it is suspended, and
+        // `lagent work resume` picks it up (LA-C088).
+        let mut orphaned = false;
+        for j in jobs.iter_mut() {
+            if let (Some(h), false) = (&j.host, j.state.is_terminal()) {
+                j.note = Some(format!(
+                    "agentd restarted while the run was on {h}: resume it"
+                ));
+                j.note_from_lane = false;
+                j.state = WorkState::Suspended;
+                orphaned = true;
+            }
+        }
+        if orphaned && !blocked {
+            if let Err(e) = write_jobs(&cfg.dir, &jobs) {
+                tracing::error!(error = %e, "cannot write work jobs");
+            }
+        }
         let status_secs = std::env::var("LUCINA_AGENTD_WORK_STATUS_SECS")
             .ok()
             .and_then(|s| s.parse().ok());
@@ -172,6 +227,9 @@ impl Work {
             status_limit: Duration::from_secs(status_secs.unwrap_or(QUERY_LIMIT.as_secs()).max(1)),
             seen: Mutex::new(HashMap::new()),
             slice: Mutex::new(None),
+            hosts,
+            probes: Mutex::new(HashMap::new()),
+            place: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -700,6 +758,13 @@ pub struct StartWork {
     /// The chat that starts the run.
     #[serde(default)]
     pub session: Option<String>,
+    /// The host to run on (LA-C088): only with the qoder lane. A host that is down or full
+    /// leaves the run on nezopt, and the note says so.
+    #[serde(default)]
+    pub host: Option<String>,
+    /// The run's timeout on the host (default: the host's `timeout_secs`).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 /// What `GET /work` answers.
@@ -711,6 +776,8 @@ pub struct WorkList {
     pub warning: Option<String>,
     /// `lane ls` rows that could not be read.
     pub unparsed: usize,
+    /// Every configured host, its last probe and the runs it holds (LA-C088).
+    pub hosts: Vec<HostView>,
 }
 
 /// The note of a status that lacks fields the reader relies on.
@@ -858,9 +925,8 @@ impl Manager {
         loaded
     }
 
-    /// Starts a work job: stores the spec, then `lane run` with it on stdin.
-    pub async fn work_start(&self, req: StartWork) -> Result<WorkJob, ManagerError> {
-        let lane_bin = self.work_lane()?.to_path_buf();
+    /// Whether a start on nezopt goes in its own systemd scope; Err: why a start is refused.
+    async fn start_scope(&self) -> Result<bool, ManagerError> {
         let (scoped, skipped) = scope_decision(
             self.work().cfg.scope,
             crate::process::resolve_program("systemd-run").is_some(),
@@ -876,6 +942,14 @@ impl Manager {
                 tracing::warn!("{w}");
             }
         }
+        Ok(scoped)
+    }
+
+    /// Starts a work job: stores the spec, then `lane run` with it on stdin. A start that names
+    /// a host the host can take goes there instead (LA-C088, `work/remote.rs`).
+    pub async fn work_start(&self, req: StartWork) -> Result<WorkJob, ManagerError> {
+        let lane_bin = self.work_lane()?.to_path_buf();
+        let scoped = self.start_scope().await?;
         let lead = req.lead.trim().to_string();
         if lead.is_empty() {
             return Err(ManagerError::Invalid("lead is required".into()));
@@ -927,6 +1001,29 @@ impl Manager {
         // in a commit is text the worker types; this row, written by the daemon, is what later
         // checks trust. When the store cannot be written the start is refused.
         let facts = git_facts(&workspace).await;
+        // A host named for the run (LA-C088): its refusals, then the probe and the count, under
+        // the placement lock that is held until the job is saved.
+        let verify = nonblank(req.verify);
+        let wanted_host = nonblank(req.host);
+        let mut placing = None;
+        let placement = match &wanted_host {
+            None => Placement::Nezopt,
+            Some(name) => {
+                placing = Some(self.work().place.lock().await);
+                self.place(name, lane.as_deref(), verify.as_deref()).await?
+            }
+        };
+        let (host, place_note) = match placement {
+            Placement::Host(_) if facts.branch.is_none() => {
+                return Err(ManagerError::Invalid(
+                    "a run on another host needs the workspace on a branch".into(),
+                ))
+            }
+            Placement::Host(h) => (Some(h), None),
+            Placement::Fallback(note) => (None, Some(note)),
+            Placement::Nezopt => (None, None),
+        };
+        let host_name = host.as_ref().map(|h| h.name.clone());
         let run_title = title.clone().unwrap_or_else(|| first_line(&req.spec, 80));
         let lane_model = lane
             .as_deref()
@@ -965,7 +1062,8 @@ impl Manager {
                     title: run_title.clone(),
                     by,
                     spec: spec_path,
-                    where_: workspace.clone(),
+                    // Where the run is: its host, or the workspace on nezopt.
+                    where_: host_name.clone().unwrap_or_else(|| workspace.clone()),
                     base: facts.head.clone().unwrap_or_default(),
                     refs: vec![change.clone()],
                     lane: lane.clone(),
@@ -979,7 +1077,7 @@ impl Manager {
             })?;
         let id = chosen;
         let run_id = run.id.clone();
-        let scope = if scoped {
+        let scope = if scoped && host.is_none() {
             Some(scope_unit(&id).map_err(ManagerError::Invalid)?)
         } else {
             None
@@ -1012,7 +1110,7 @@ impl Manager {
             lane: lane.clone(),
             chain: chain.clone(),
             workspace: workspace.clone(),
-            verify: nonblank(req.verify),
+            verify,
             expect,
             title,
             spec_path: spec_path.display().to_string(),
@@ -1023,6 +1121,13 @@ impl Manager {
             change: Some(change),
             session,
             scope,
+            model: host
+                .as_ref()
+                .map(|_| crate::hosts::qoder_model(lane_model.as_deref())),
+            host: host_name,
+            wanted_host,
+            note: place_note,
+            timeout_secs: req.timeout_secs,
             ..WorkJob::default()
         };
         self.work()
@@ -1044,6 +1149,12 @@ impl Manager {
             // start that could not be saved and whose row was refused too is still a job.
             self.end_a_start_that_was_not_saved(job, &e);
             return Err(ManagerError::Invalid(e));
+        }
+        // The job is saved: it counts on its host from here.
+        drop(placing);
+        if let Some(h) = host {
+            self.spawn_remote(id, h, false);
+            return Ok(job);
         }
 
         // The launch runs to its end even when the caller goes away.
@@ -1180,6 +1291,7 @@ impl Manager {
             leads,
             warning,
             unparsed,
+            hosts: self.work_hosts(),
         }
     }
 
@@ -1242,6 +1354,7 @@ impl Manager {
             loop {
                 tokio::time::sleep(manager.work().cfg.poll).await;
                 manager.work_poll().await;
+                manager.probe_hosts_if_due().await;
             }
         });
     }
@@ -1972,6 +2085,9 @@ deep-codex = ["qoder", "codex-a"]
             poll: Duration::from_secs(1),
             lost_after: Duration::from_secs(1),
             scope: ScopeMode::Off,
+            hosts_file: PathBuf::from("/nonexistent/hosts.toml"),
+            ssh: None,
+            gitleaks: None,
         };
         let work = Work::open(cfg);
         let job = WorkJob {
@@ -1998,6 +2114,9 @@ deep-codex = ["qoder", "codex-a"]
             poll: Duration::from_secs(1),
             lost_after: Duration::from_secs(1),
             scope: ScopeMode::Off,
+            hosts_file: PathBuf::from("/nonexistent/hosts.toml"),
+            ssh: None,
+            gitleaks: None,
         };
         let first = Work::open(cfg());
         let job = WorkJob {
@@ -2050,6 +2169,9 @@ deep-codex = ["qoder", "codex-a"]
             poll: Duration::from_secs(1),
             lost_after: Duration::from_secs(1),
             scope: ScopeMode::Off,
+            hosts_file: PathBuf::from("/nonexistent/hosts.toml"),
+            ssh: None,
+            gitleaks: None,
         });
         let at = |hours: i64| (chrono::Utc::now() + chrono::Duration::hours(hours)).to_rfc3339();
         let lost_at = |ended: Option<String>| WorkJob {
@@ -2094,6 +2216,9 @@ deep-codex = ["qoder", "codex-a"]
             poll: Duration::from_secs(1),
             lost_after: Duration::from_secs(1),
             scope: ScopeMode::Off,
+            hosts_file: PathBuf::from("/nonexistent/hosts.toml"),
+            ssh: None,
+            gitleaks: None,
         });
         let at = |secs: i64| (chrono::Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339();
         let mut job = WorkJob {
@@ -2132,6 +2257,9 @@ deep-codex = ["qoder", "codex-a"]
             poll: Duration::from_secs(1),
             lost_after: Duration::from_secs(1),
             scope: ScopeMode::Off,
+            hosts_file: PathBuf::from("/nonexistent/hosts.toml"),
+            ssh: None,
+            gitleaks: None,
         });
         let at = |hours: i64| (chrono::Utc::now() + chrono::Duration::hours(hours)).to_rfc3339();
         let failed = |stamp: String| WorkJob {
@@ -2176,6 +2304,9 @@ deep-codex = ["qoder", "codex-a"]
                 poll: Duration::from_secs(1),
                 lost_after: Duration::from_secs(1),
                 scope: ScopeMode::Off,
+                hosts_file: PathBuf::from("/nonexistent/hosts.toml"),
+                ssh: None,
+                gitleaks: None,
             },
             pipeline: crate::pipeline::Config::from_env(&state.join("pipeline")),
             ..Options::default()
@@ -2277,6 +2408,9 @@ deep-codex = ["qoder", "codex-a"]
             poll: Duration::from_secs(1),
             lost_after: Duration::from_secs(1),
             scope: ScopeMode::Off,
+            hosts_file: PathBuf::from("/nonexistent/hosts.toml"),
+            ssh: None,
+            gitleaks: None,
         });
         let at = |secs: i64| (chrono::Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339();
         let failed = |stamp: String| WorkJob {
@@ -2319,6 +2453,9 @@ deep-codex = ["qoder", "codex-a"]
                 poll: Duration::from_secs(1),
                 lost_after,
                 scope: ScopeMode::Off,
+                hosts_file: PathBuf::from("/nonexistent/hosts.toml"),
+                ssh: None,
+                gitleaks: None,
             },
             pipeline: crate::pipeline::Config::from_env(&state.join("pipeline")),
             ..Options::default()
@@ -2442,6 +2579,9 @@ deep-codex = ["qoder", "codex-a"]
             poll: Duration::from_secs(1),
             lost_after: Duration::from_secs(1),
             scope: ScopeMode::Off,
+            hosts_file: PathBuf::from("/nonexistent/hosts.toml"),
+            ssh: None,
+            gitleaks: None,
         });
         let at = |secs: i64| (chrono::Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339();
         let lost = WorkJob {

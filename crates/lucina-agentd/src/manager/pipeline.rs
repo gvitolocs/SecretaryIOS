@@ -1249,6 +1249,8 @@ impl Manager {
             "recentJobs": jobs.iter().filter(|j| j.state.done()).take(15).collect::<Vec<_>>(),
             "leases": self.leases(),
             "deploys": deploys,
+            // The hosts work may run on besides nezopt, with their last probe (LA-C088).
+            "hosts": self.work_hosts(),
         })
     }
 }

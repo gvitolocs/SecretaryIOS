@@ -48,7 +48,8 @@ cat > "$D/qoder.stdin"
 printf 'CARGO_BUILD_JOBS=%s\n' "$CARGO_BUILD_JOBS" > "$D/qoder.env"
 pwd > "$D/qoder.pwd"
 if [ -f "$D/qoder-slow" ]; then
-  while [ ! -f "$D/qoder-go" ]; do sleep 0.1; done
+  n=0
+  while [ ! -f "$D/qoder-go" ] && [ "$n" -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
 fi
 if [ -f "$D/qoder-dirty" ]; then
   echo half > dirty.txt
@@ -99,6 +100,28 @@ kind = "command"
 deep = ["qoder"]
 "#;
 
+/// The daemon, stopped through its own child handle on drop: inside a lane the `kill` tool the
+/// shared guard uses is refused (HOST-08), and the guard would then wait for a daemon that
+/// never ends. Only this test's own daemon process is signalled.
+struct Agentd(Daemon);
+
+impl std::ops::Deref for Agentd {
+    type Target = Daemon;
+
+    fn deref(&self) -> &Daemon {
+        &self.0
+    }
+}
+
+impl Drop for Agentd {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.guard.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 struct Fixture {
     root: tempfile::TempDir,
     /// Held while the host is online.
@@ -143,10 +166,10 @@ impl Fixture {
         self.listener = None;
     }
 
-    fn daemon(&self) -> Daemon {
+    fn daemon(&self) -> Agentd {
         let bin = self.bin();
         let p = |name: &str| bin.join(name).display().to_string();
-        Daemon::start_with_env(&[
+        Agentd(Daemon::start_with_env(&[
             ("LUCINA_AGENTD_LANE", p("lane")),
             ("LUCINA_AGENTD_SSH", p("ssh")),
             ("LUCINA_AGENTD_GITLEAKS", p("gitleaks")),
@@ -161,7 +184,7 @@ impl Fixture {
                 self.root.path().join("chains.toml").display().to_string(),
             ),
             ("PATH", format!("{}:/usr/bin:/bin", bin.display())),
-        ])
+        ]))
     }
 
     /// A git repository on branch `work`, with one commit.
@@ -316,7 +339,7 @@ fn a_run_on_an_online_host_comes_back_as_commits_on_nezopt() {
     // The run's ids row says where it ran.
     let run = job["runId"].as_str().unwrap();
     let row = json(&d, &["id", "show", run]);
-    assert_eq!(row["where"], "s20", "{row}");
+    assert_eq!(row["view"]["where"], "s20", "{row}");
     // ls prints the host of the run and the host's own line.
     let ls = lagent(&d, &["work", "ls"]);
     assert_eq!(ls.code, 0, "{}", ls.stderr);

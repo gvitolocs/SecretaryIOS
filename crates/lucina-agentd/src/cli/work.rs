@@ -27,8 +27,17 @@ pub enum WorkCommand {
     },
     /// Wait for a run to end; the exit code says how it ended: 0 done or verified, 1 failed,
     /// 3 all lanes exhausted, 4 dirty after quota, 5 still going at the timeout, 6 ended with
-    /// jobs queued, 7 ended dirty, 8 ended empty, 9 lost, 10 stopped (`lane stop`)
+    /// jobs queued, 7 ended dirty, 8 ended empty, 9 lost, 10 stopped (`lane stop`), 11 suspended
+    /// (it lost its host: `lagent work resume`)
     Wait(WaitArgs),
+    /// Take up a run that lost its host: on the host again when it is back, or on nezopt
+    Resume {
+        /// The work id
+        id: String,
+        /// Rerun the brief on nezopt through lane, from whatever the host had committed
+        #[arg(long)]
+        here: bool,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -74,6 +83,13 @@ pub struct StartArgs {
     /// The spec file (default: read the spec from stdin)
     #[arg(long)]
     pub spec: Option<String>,
+    /// Run it on this host of the host table (only with --lane qoder); a host that is offline
+    /// or full leaves the run on nezopt, and the note says so
+    #[arg(long)]
+    pub host: Option<String>,
+    /// The run's timeout on the host, in seconds (default: the host's)
+    #[arg(long)]
+    pub timeout: Option<u64>,
 }
 
 #[derive(Args, Debug)]
@@ -140,6 +156,44 @@ pub(super) fn lead_header(l: &Value) -> String {
     )
 }
 
+/// One line per configured host (LA-C088): `host s20: online (probed 12s ago), 1/2 runs`.
+pub(super) fn host_line(h: &Value) -> String {
+    let probe = match (h["online"].as_bool(), h["probedAt"].as_str()) {
+        (Some(on), Some(at)) => format!(
+            "{} (probed {} ago)",
+            if on { "online" } else { "offline" },
+            age(at)
+        ),
+        _ => "not probed yet".to_string(),
+    };
+    format!(
+        "host {}: {probe}, {}/{} runs",
+        s(&h["name"]),
+        h["runs"].as_u64().unwrap_or(0),
+        h["maxRuns"].as_u64().unwrap_or(0)
+    )
+}
+
+/// The host lines of a `GET /work` answer; none without a host table.
+fn host_lines(v: &Value) -> Vec<String> {
+    v["hosts"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(host_line)
+        .collect()
+}
+
+/// Where a run is: its host, or nezopt.
+fn where_of(j: &Value) -> String {
+    j["host"]
+        .as_str()
+        .filter(|h| !h.is_empty())
+        .unwrap_or("nezopt")
+        .to_string()
+}
+
 /// An unfinished job whose runner is gone.
 fn runner_lost(j: &Value) -> bool {
     j["runnerLost"] == true
@@ -170,9 +224,10 @@ fn text(v: &Value) -> &str {
 
 /// A finished job that agentd started, whose `empty` could not be decided.
 fn emptiness_unknown(j: &Value) -> bool {
+    // A suspended run has not ended: it is resumable (LA-C088).
     let finished = j["state"]
         .as_str()
-        .is_some_and(|s| !matches!(s, "starting" | "queued" | "running"));
+        .is_some_and(|s| !matches!(s, "starting" | "queued" | "running" | "suspended"));
     finished && j["empty"].is_null() && j["direct"] != true
 }
 
@@ -236,7 +291,7 @@ fn list_text(leads: &[Value]) -> String {
                 .iter()
                 .map(|j| {
                     // The run and the change come first; the rest is the old row.
-                    let mut row = vec![ident(&j["runId"]), ident(&j["change"])];
+                    let mut row = vec![ident(&j["runId"]), ident(&j["change"]), where_of(j)];
                     row.extend(job_row(j));
                     row
                 })
@@ -245,6 +300,7 @@ fn list_text(leads: &[Value]) -> String {
                 &[
                     "RUN",
                     "CHANGE",
+                    "WHERE",
                     "ID",
                     "STATE",
                     "PRI",
@@ -370,7 +426,7 @@ pub async fn work(client: &Client, cmd: &WorkCommand, json: bool) -> Result<Outp
                 "session": session,
                 "priority": priority, "cost": cost, "lane": a.lane, "chain": a.chain,
                 "workspace": pipe::host_path(&workspace), "verify": a.verify, "expect": a.expect,
-                "title": a.title, "spec": spec,
+                "title": a.title, "spec": spec, "host": a.host, "timeoutSecs": a.timeout,
             });
             let job = client.post("/work", &body).await.map_err(api)?;
             let code = start_exit_code(job["state"].as_str().unwrap_or_default());
@@ -398,8 +454,10 @@ pub async fn work(client: &Client, cmd: &WorkCommand, json: bool) -> Result<Outp
                 eprintln!("{p}");
             }
             let leads = v["leads"].as_array().cloned().unwrap_or_default();
+            let mut text = host_lines(&v);
+            text.push(list_text(&leads));
             let out = Output {
-                text: list_text(&leads),
+                text: text.join("\n\n"),
                 json: Some(v),
             };
             match code {
@@ -409,6 +467,12 @@ pub async fn work(client: &Client, cmd: &WorkCommand, json: bool) -> Result<Outp
         }
         WorkCommand::Show { id } => Ok(show_output(
             client.get(&format!("/work/{id}")).await.map_err(api)?,
+        )),
+        WorkCommand::Resume { id, here } => Ok(show_output(
+            client
+                .post(&format!("/work/{id}/resume"), &json!({"here": here}))
+                .await
+                .map_err(api)?,
         )),
         WorkCommand::Wait(a) => {
             let deadline = Instant::now() + Duration::from_secs(capped_timeout(a.timeout));
@@ -466,7 +530,8 @@ fn ls_problems(v: &Value) -> (Vec<String>, i32) {
 pub async fn board_section(client: &Client) -> Option<String> {
     let v = client.get("/work").await.ok()?;
     let leads = v["leads"].as_array()?;
-    let mut lines: Vec<String> = leads.iter().map(lead_header).collect();
+    let mut lines: Vec<String> = host_lines(&v);
+    lines.extend(leads.iter().map(lead_header));
     if let Some(w) = v["warning"].as_str() {
         lines.push(format!("warning: {w}"));
     }
@@ -702,5 +767,51 @@ mod tests {
         );
         let second = lines.next().unwrap();
         assert!(second.starts_with("-"), "{second}");
+    }
+
+    #[test]
+    fn a_host_line_says_the_probe_and_the_runs() {
+        let at = chrono::Utc::now().to_rfc3339();
+        let on = json!({"name": "s20", "online": true, "probedAt": at, "runs": 1, "maxRuns": 2});
+        assert!(
+            host_line(&on).starts_with("host s20: online (probed "),
+            "{}",
+            host_line(&on)
+        );
+        assert!(
+            host_line(&on).ends_with("ago), 1/2 runs"),
+            "{}",
+            host_line(&on)
+        );
+        let off =
+            json!({"name": "surya", "online": false, "probedAt": at, "runs": 0, "maxRuns": 2});
+        assert!(host_line(&off).starts_with("host surya: offline (probed "));
+        let never =
+            json!({"name": "s20", "online": null, "probedAt": null, "runs": 0, "maxRuns": 2});
+        assert_eq!(host_line(&never), "host s20: not probed yet, 0/2 runs");
+        // No host table: no lines, and `lagent work ls` reads as it always did.
+        assert!(host_lines(&json!({"leads": []})).is_empty());
+    }
+
+    #[test]
+    fn the_list_says_where_each_run_is() {
+        let leads = vec![json!({
+            "lead": "LA", "running": 1, "queued": 0, "ended": 1, "empty": 0,
+            "jobs": [
+                {"id": "la-r001-x", "runId": "LA-R001", "change": "LA-C001", "state": "running", "host": "s20"},
+                {"id": "la-r002-y", "runId": "LA-R002", "change": "LA-C001", "state": "suspended", "host": "s20", "empty": null},
+                {"id": "la-r003-z", "runId": "LA-R003", "change": "LA-C001", "state": "done", "host": null}
+            ]
+        })];
+        let t = list_text(&leads);
+        let lines: Vec<&str> = t.lines().collect();
+        assert!(lines[1].contains("WHERE"), "{t}");
+        assert!(lines[2].contains(" s20 "), "{t}");
+        assert!(
+            lines[3].contains("suspended") && !lines[3].contains('?'),
+            "{t}"
+        );
+        assert!(lines[4].contains(" nezopt "), "{t}");
+        assert_eq!(WorkState::Suspended.wait_exit_code(), 11);
     }
 }
