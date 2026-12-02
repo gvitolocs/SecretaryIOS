@@ -483,6 +483,387 @@ pub open spec fn run(o: ObsS) -> Outcome {
     Outcome { fetched: stop_at(o) >= 5, sent: stop_at(o) >= 7, reply: end_reply(o, stop_at(o)) }
 }
 
+// ------------------------------------------------------------------ what the run means
+
+/// G3.
+pub proof fn g3_no_step_after_a_stop(o: ObsS)
+    ensures
+        0 <= stop_at(o) <= 8,
+        ends(o, stop_at(o)),
+        forall|j: int| #![trigger ends(o, j)] 0 <= j < stop_at(o) ==> !ends(o, j),
+        forall|j: int| #![trigger passes(o, j)] 0 <= j < stop_at(o) ==> passes(o, j) && !fires(o, j),
+        run(o).fetched <==> stop_at(o) >= 5,
+        run(o).sent <==> stop_at(o) >= 7,
+        run(o).reply == end_reply(o, stop_at(o)),
+{
+    assert(!passes(o, 8));
+    assert forall|j: int| #![trigger ends(o, j)] 0 <= j < stop_at(o) implies !ends(o, j) by {
+        if j == 0 {
+        } else if j == 1 {
+        } else if j == 2 {
+        } else if j == 3 {
+        } else if j == 4 {
+        } else if j == 5 {
+        } else if j == 6 {
+        } else {
+        }
+    }
+    assert forall|j: int| #![trigger passes(o, j)] 0 <= j < stop_at(o) implies passes(o, j) && !fires(o, j) by {
+        assert(!ends(o, j));
+    }
+}
+
+/// G1: the broker is asked only after every gate passed.
+pub proof fn g1_fetch_needs_every_gate(o: ObsS)
+    requires
+        run(o).fetched,
+    ensures
+        o.target_listed,
+        o.resolved == Resolved::One,
+        !o.needs_card || o.approvals,
+        approval(o.needs_card, card_seen(o)) == Approval::Go,
+        o.needs_card ==> o.card == CardState::Approved,
+        o.tailnet,
+        presence(o.devices) is Some,
+        o.mac_on,
+        o.hello == Hello::Answered(Console::Unlocked),
+{
+    g3_no_step_after_a_stop(o);
+    assert(!ends(o, 0));
+    assert(!ends(o, 1));
+    assert(!ends(o, 2));
+    assert(!ends(o, 3));
+    assert(!ends(o, 4));
+    assert(hello_unlocked(o.hello));
+}
+
+/// G2: a deliver is sent only with a fetched value that fits.
+pub proof fn g2_send_needs_a_fitting_value(o: ObsS)
+    requires
+        run(o).sent,
+    ensures
+        run(o).fetched,
+        o.fetched_ok,
+        0 < o.value_len <= MAX_VALUE_BYTES,
+{
+    g3_no_step_after_a_stop(o);
+    assert(!ends(o, 5));
+    assert(!ends(o, 6));
+}
+
+/// G4: the deadline's reply says whether the deliver had started.
+pub proof fn g4_deadline_reply(o: ObsS)
+    ensures
+        run(o).reply == Reply::Refused(Why::TooSlow) ==> !run(o).sent && fires(o, stop_at(o)),
+        run(o).reply == Reply::Refused(Why::Late) ==> run(o).sent && fires(o, stop_at(o)),
+        fires(o, stop_at(o)) && !run(o).sent ==> run(o).reply == Reply::Refused(Why::TooSlow),
+        fires(o, stop_at(o)) && run(o).sent ==> run(o).reply == Reply::Refused(Why::Late),
+{
+    g3_no_step_after_a_stop(o);
+}
+
+/// G4: a deadline in presence, the Mac's hello or the fetch, once reached: nothing sent, and the reply says so.
+pub proof fn g4_early_deadline(o: ObsS, p: Phase)
+    requires
+        o.deadline == Some(p),
+        phase_step(p) < 7,
+        phase_step(p) <= stop_at(o),
+    ensures
+        stop_at(o) == phase_step(p),
+        !run(o).sent,
+        run(o).reply == Reply::Refused(Why::TooSlow),
+{
+    g3_no_step_after_a_stop(o);
+    assert(fires(o, phase_step(p)));
+    assert(ends(o, phase_step(p)));
+}
+
+/// G4: a deadline in the deliver or the check, once reached: sent, and the reply is "may or may not have".
+pub proof fn g4_late_deadline(o: ObsS, p: Phase)
+    requires
+        o.deadline == Some(p),
+        phase_step(p) >= 7,
+        phase_step(p) <= stop_at(o),
+    ensures
+        stop_at(o) == phase_step(p),
+        run(o).sent,
+        run(o).reply == Reply::Refused(Why::Late),
+{
+    g3_no_step_after_a_stop(o);
+    assert(fires(o, phase_step(p)));
+    assert(ends(o, phase_step(p)));
+}
+
+/// G5.
+pub proof fn g5_done_and_pending(o: ObsS)
+    ensures
+        run(o).reply is Done ==> run(o).sent && stop_at(o) == 8 && !fires(o, 8) && o.checked && (o.wrote
+            == Wrote::Verified || (o.wrote == Wrote::Unverified && o.unreadable)) && run(o).reply == Reply::Done(
+            o.wrote == Wrote::Verified,
+        ),
+        run(o).reply == Reply::Pending ==> !run(o).fetched && stop_at(o) == 2 && o.needs_card && o.approvals
+            && o.card == CardState::Waiting,
+{
+    g3_no_step_after_a_stop(o);
+    if run(o).reply is Done {
+        assert(stop_at(o) == 8);
+        assert(!ends(o, 7));
+    }
+}
+
+// ------------------------------------------------------------------ the run, as the code does it
+
+pub struct Obs {
+    pub target_listed: bool,
+    pub resolved: Resolved,
+    pub needs_card: bool,
+    pub approvals: bool,
+    pub card: CardState,
+    pub tailnet: bool,
+    pub devices: Vec<Dev>,
+    pub mac_on: bool,
+    pub hello: Hello,
+    pub fetched_ok: bool,
+    pub value_len: usize,
+    pub unreadable: bool,
+    pub wrote: Wrote,
+    pub checked: bool,
+    pub deadline: Option<Phase>,
+}
+
+pub open spec fn obs_view(o: Obs) -> ObsS {
+    ObsS {
+        target_listed: o.target_listed,
+        resolved: o.resolved,
+        needs_card: o.needs_card,
+        approvals: o.approvals,
+        card: o.card,
+        tailnet: o.tailnet,
+        devices: o.devices@,
+        mac_on: o.mac_on,
+        hello: o.hello,
+        fetched_ok: o.fetched_ok,
+        value_len: o.value_len as nat,
+        unreadable: o.unreadable,
+        wrote: o.wrote,
+        checked: o.checked,
+        deadline: o.deadline,
+    }
+}
+
+/// `decide::approval_decision`.
+fn approval_exec(needs_card: bool, card: CardState) -> (r: Approval)
+    ensures
+        r == approval(needs_card, card),
+{
+    match card {
+        CardState::Approved => Approval::Go,
+        CardState::None => {
+            if needs_card {
+                Approval::Stop(CardWhy::CardNeeded)
+            } else {
+                Approval::Go
+            }
+        },
+        CardState::Waiting => Approval::Wait,
+        CardState::WrongRequest => Approval::Stop(CardWhy::WrongRequest),
+        CardState::Expired => Approval::Stop(CardWhy::Expired),
+        CardState::Replayed => Approval::Stop(CardWhy::Replayed),
+        CardState::Denied => Approval::Stop(CardWhy::Denied),
+        CardState::Unavailable => Approval::Stop(CardWhy::Unavailable),
+    }
+}
+
+/// `decide::presence_decision(..).is_ok()`.
+fn presence_exec(devs: &Vec<Dev>) -> (r: bool)
+    ensures
+        r == (presence(devs@) is Some),
+{
+    let mut i: usize = 0;
+    while i < devs.len()
+        invariant
+            i <= devs@.len(),
+            first_from(devs@, 0) == first_from(devs@, i as int),
+        decreases devs.len() - i,
+    {
+        if devs[i].online && devs[i].proven {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `decide::console_decision`.
+fn console_exec(c: Console) -> (r: ConsoleVerdict)
+    ensures
+        r == console(c),
+{
+    match c {
+        Console::Unlocked => ConsoleVerdict::Go,
+        Console::Locked => ConsoleVerdict::Locked,
+        Console::NoUser => ConsoleVerdict::NoUser,
+    }
+}
+
+fn phase_step_exec(p: Phase) -> (r: u8)
+    ensures
+        r as int == phase_step(p),
+{
+    match p {
+        Phase::Presence => 3,
+        Phase::MacHello => 4,
+        Phase::Fetch => 5,
+        Phase::Deliver => 7,
+        Phase::Check => 8,
+    }
+}
+
+/// The deadline interrupts phase p.
+fn fires_exec(o: &Obs, p: Phase) -> (b: bool)
+    ensures
+        b == fires(obs_view(*o), phase_step(p)),
+{
+    match o.deadline {
+        Some(q) => phase_step_exec(q) == phase_step_exec(p),
+        None => false,
+    }
+}
+
+fn ended(fetched: bool, sent: bool, why: Why) -> (r: Outcome)
+    ensures
+        r == (Outcome { fetched, sent, reply: Reply::Refused(why) }),
+{
+    Outcome { fetched, sent, reply: Reply::Refused(why) }
+}
+
+/// `run` then `go`, statement for statement: the order of the gates, the deadline and `trail.sent`.
+pub fn gate_exec(o: &Obs) -> (r: Outcome)
+    ensures
+        r == run(obs_view(*o)),
+{
+    let ghost v = obs_view(*o);
+    // 0, 1: the list and the ref.
+    if !o.target_listed {
+        return ended(false, false, Why::NotListed);
+    }
+    match o.resolved {
+        Resolved::One => {},
+        Resolved::NotAllowed => {
+            return ended(false, false, Why::NotAllowed);
+        },
+        Resolved::Ambiguous => {
+            return ended(false, false, Why::Ambiguous);
+        },
+    }
+    // 2: the approval.
+    if o.needs_card && !o.approvals {
+        return ended(false, false, Why::NoApprovals);
+    }
+    let card = if o.needs_card {
+        o.card
+    } else {
+        CardState::None
+    };
+    match approval_exec(o.needs_card, card) {
+        Approval::Go => {},
+        Approval::Wait => {
+            return Outcome { fetched: false, sent: false, reply: Reply::Pending };
+        },
+        Approval::Stop(w) => {
+            return ended(false, false, Why::Card(w));
+        },
+    }
+    proof {
+        assert(!ends(v, 0) && !ends(v, 1) && !ends(v, 2));
+    }
+    // `go`, under the deadline. 3: presence.
+    if fires_exec(o, Phase::Presence) {
+        return ended(false, false, Why::TooSlow);
+    }
+    if !o.tailnet {
+        return ended(false, false, Why::TailnetDown);
+    }
+    if !presence_exec(&o.devices) {
+        return ended(false, false, Why::Absent);
+    }
+    // 4: the Mac is on the tailnet and unlocked.
+    if fires_exec(o, Phase::MacHello) {
+        return ended(false, false, Why::TooSlow);
+    }
+    if !o.mac_on {
+        return ended(false, false, Why::MacOff);
+    }
+    match o.hello {
+        Hello::Failed => {
+            return ended(false, false, Why::MacHello);
+        },
+        Hello::Answered(c) => {
+            match console_exec(c) {
+                ConsoleVerdict::Go => {},
+                ConsoleVerdict::Locked => {
+                    return ended(false, false, Why::Locked);
+                },
+                ConsoleVerdict::NoUser => {
+                    return ended(false, false, Why::NoUser);
+                },
+            }
+        },
+    }
+    proof {
+        assert(!ends(v, 3) && !ends(v, 4));
+    }
+    // 5: the fetch.
+    if fires_exec(o, Phase::Fetch) {
+        return ended(true, false, Why::TooSlow);
+    }
+    if !o.fetched_ok {
+        return ended(true, false, Why::FetchFailed);
+    }
+    // 6: the size.
+    if o.value_len == 0 {
+        return ended(true, false, Why::Empty);
+    }
+    if o.value_len > MAX_VALUE_BYTES {
+        return ended(true, false, Why::TooLong);
+    }
+    proof {
+        assert(!ends(v, 5) && !ends(v, 6));
+    }
+    // 7: the deliver; `trail.sent` is set before it.
+    if fires_exec(o, Phase::Deliver) {
+        return ended(true, true, Why::Late);
+    }
+    match o.wrote {
+        Wrote::Verified => {},
+        Wrote::Unverified => {
+            if !o.unreadable {
+                return ended(true, true, Why::NotVerified);
+            }
+        },
+        Wrote::Failed => {
+            return ended(true, true, Why::WriteFailed);
+        },
+    }
+    let verified = match o.wrote {
+        Wrote::Verified => true,
+        _ => false,
+    };
+    proof {
+        assert(!ends(v, 7));
+        assert(verified == (o.wrote == Wrote::Verified));
+    }
+    // 8: the check.
+    if fires_exec(o, Phase::Check) {
+        return ended(true, true, Why::Late);
+    }
+    if o.checked {
+        Outcome { fetched: true, sent: true, reply: Reply::Done(verified) }
+    } else {
+        ended(true, true, Why::Unchecked)
+    }
+}
+
 // ------------------------------------------------------------------ authenticate and its nonce cache
 
 /// What `lucina_assertion::verify` returned, as far as authenticate reads it.
@@ -647,6 +1028,649 @@ pub open spec fn auth(q: AskS, seen: Seq<Entry>) -> (Authd, Seq<Entry>) {
             },
         }
     }
+}
+
+// ------------------------------------------------------------------ the cache's lemmas
+
+proof fn lemma_push_parts(r: Seq<Entry>, e: Entry)
+    ensures
+        r.push(e).len() > 0,
+        r.push(e).drop_last() == r,
+        r.push(e).last() == e,
+{
+    assert(r.push(e).drop_last() =~= r);
+}
+
+/// N1: retain keeps a nonce exactly when one of its entries has until >= now.
+pub proof fn n1_keep_exactly(s: Seq<Entry>, now: int, n: u128)
+    ensures
+        holds(keep(s, now), n) == live(s, n, now),
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        n1_keep_exactly(s.drop_last(), now, n);
+        if s.last().until >= now {
+            lemma_push_parts(keep(s.drop_last(), now), s.last());
+        }
+    }
+}
+
+/// An entry live at t, with now <= t, survives retain at now.
+proof fn lemma_keep_live(s: Seq<Entry>, now: int, n: u128, t: int)
+    requires
+        live(s, n, t),
+        now <= t,
+    ensures
+        live(keep(s, now), n, t),
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        let r = keep(s.drop_last(), now);
+        if s.last().nonce == n && s.last().until >= t {
+            lemma_push_parts(r, s.last());
+        } else {
+            lemma_keep_live(s.drop_last(), now, n, t);
+            if s.last().until >= now {
+                lemma_push_parts(r, s.last());
+            }
+        }
+    }
+}
+
+proof fn lemma_live_push(r: Seq<Entry>, e: Entry, n: u128, t: int)
+    requires
+        live(r, n, t) || (e.nonce == n && e.until >= t),
+    ensures
+        live(r.push(e), n, t),
+{
+    lemma_push_parts(r, e);
+}
+
+proof fn lemma_live_holds(s: Seq<Entry>, n: u128, t: int)
+    requires
+        live(s, n, t),
+    ensures
+        holds(s, n),
+    decreases s.len(),
+{
+    if s.len() > 0 && !(s.last().nonce == n && s.last().until >= t) {
+        lemma_live_holds(s.drop_last(), n, t);
+    }
+}
+
+/// One call that took the cache's lock: its nonce, exp + 30, and the `now` it read.
+pub struct Op {
+    pub nonce: u128,
+    pub until: i128,
+    pub now: int,
+}
+
+/// The cache before call k, starting empty (a process start).
+pub open spec fn state(ops: Seq<Op>, k: nat) -> Seq<Entry>
+    decreases k,
+{
+    if k == 0 {
+        Seq::empty()
+    } else {
+        let prev = (k - 1) as nat;
+        cache_step(state(ops, prev), ops[prev as int].nonce, ops[prev as int].until, ops[prev as int].now).1
+    }
+}
+
+pub open spec fn accepted(ops: Seq<Op>, k: nat) -> bool {
+    cache_step(state(ops, k), ops[k as int].nonce, ops[k as int].until, ops[k as int].now).0
+}
+
+/// After call i accepted its nonce, the entry is live at t up to call k, if no call in between read a now past t.
+proof fn lemma_stays(ops: Seq<Op>, i: nat, k: nat, t: int)
+    requires
+        i < k <= ops.len(),
+        accepted(ops, i),
+        t <= ops[i as int].until,
+        forall|m: int| #![trigger ops[m]] i < m < k ==> ops[m].now <= t,
+    ensures
+        live(state(ops, k), ops[i as int].nonce, t),
+    decreases k,
+{
+    let n = ops[i as int].nonce;
+    let prev = (k - 1) as nat;
+    let o = ops[prev as int];
+    let kept = keep(state(ops, prev), o.now);
+    assert(state(ops, k) == cache_step(state(ops, prev), o.nonce, o.until, o.now).1);
+    if k == i + 1 {
+        assert(prev == i);
+        assert(state(ops, k) == kept.push(Entry { nonce: n, until: o.until }));
+        lemma_live_push(kept, Entry { nonce: n, until: o.until }, n, t);
+    } else {
+        lemma_stays(ops, i, prev, t);
+        assert(ops[prev as int].now <= t);
+        lemma_keep_live(state(ops, prev), o.now, n, t);
+        if !holds(kept, o.nonce) {
+            lemma_live_push(kept, Entry { nonce: o.nonce, until: o.until }, n, t);
+        }
+    }
+}
+
+/// N3: with `now` non-decreasing in lock order, a nonce is accepted at most once in the window verify accepts it.
+pub proof fn n3_at_most_once(ops: Seq<Op>, i: nat, j: nat)
+    requires
+        i < j < ops.len(),
+        accepted(ops, i),
+        ops[j as int].nonce == ops[i as int].nonce,
+        ops[j as int].now <= ops[i as int].until,
+        forall|a: int, b: int| #![trigger ops[a], ops[b]] 0 <= a <= b < ops.len() ==> ops[a].now <= ops[b].now,
+    ensures
+        !accepted(ops, j),
+{
+    let t = ops[j as int].now;
+    assert forall|m: int| #![trigger ops[m]] i < m < j implies ops[m].now <= t by {
+        assert(ops[m].now <= ops[j as int].now);
+    }
+    lemma_stays(ops, i, j, t);
+    lemma_keep_live(state(ops, j), t, ops[i as int].nonce, t);
+    lemma_live_holds(keep(state(ops, j), t), ops[i as int].nonce, t);
+}
+
+/// N4: without that order the same nonce is accepted twice inside its window. Call 0 (now 100) accepts nonce 1 with
+/// exp + 30 = 150; call 1 read now 151 and takes the lock first, so retain drops that entry; call 2 read now 150,
+/// before call 1 did, and verify accepted the assertion at 150: it is accepted again.
+pub proof fn n4_out_of_order_replays() {
+    let o0 = Op { nonce: 1, until: 150, now: 100 };
+    let o1 = Op { nonce: 2, until: 1000, now: 151 };
+    let o2 = Op { nonce: 1, until: 150, now: 150 };
+    let ops = seq![o0, o1, o2];
+    let empty = Seq::<Entry>::empty();
+    let e1 = Entry { nonce: 1, until: 150 };
+    let e2 = Entry { nonce: 2, until: 1000 };
+    assert(ops[0] == o0 && ops[1] == o1 && ops[2] == o2);
+    assert(keep(empty, 100) == empty);
+    assert(!holds(empty, 1));
+    assert(state(ops, 0) == empty);
+    assert(accepted(ops, 0));
+    assert(state(ops, 1) == empty.push(e1));
+    let s1 = empty.push(e1);
+    lemma_push_parts(empty, e1);
+    assert(keep(empty, 151) == empty);
+    assert(keep(s1, 151) == empty);
+    assert(!holds(empty, 2));
+    assert(accepted(ops, 1));
+    assert(state(ops, 2) == empty.push(e2));
+    let s2 = empty.push(e2);
+    lemma_push_parts(empty, e2);
+    assert(keep(empty, 150) == empty);
+    assert(keep(s2, 150) == s2);
+    assert(!holds(empty, 1));
+    assert(!holds(s2, 1));
+    assert(accepted(ops, 2));
+    // Accepted twice, and the second time inside the first one's window.
+    assert(ops[2].nonce == ops[0].nonce && ops[2].now <= ops[0].until);
+}
+
+// ------------------------------------------------------------------ what authenticate means
+
+/// A8: no card only for a verified assertion of this request, with a fresh nonce and `secrets`.
+pub proof fn a8_no_card_only_verified(q: AskS, seen: Seq<Entry>, flag: bool)
+    requires
+        auth(q, seen).0.ok,
+        !card_needed(who_bytes(auth(q, seen).0.who), auth(q, seen).0.caps, flag),
+    ensures
+        q.assertion,
+        q.key,
+        q.verified is Some,
+        same_fields(q.verified.unwrap(), q),
+        !live(seen, q.verified.unwrap().nonce, q.now),
+        member(secrets_cap(), q.verified.unwrap().caps),
+        !flag,
+        auth(q, seen).0.who == Who::Mcp,
+        auth(q, seen).1 == keep(seen, q.now).push(
+            Entry { nonce: q.verified.unwrap().nonce, until: until_of(q.verified.unwrap().exp) },
+        ),
+{
+    if !q.assertion {
+        assert(!member(secrets_cap(), Seq::<Seq<u8>>::empty()));
+    } else {
+        let a = q.verified.unwrap();
+        n1_keep_exactly(seen, q.now, a.nonce);
+    }
+}
+
+/// A8: a body without an assertion is only a claim.
+pub proof fn a8_body_alone(q: AskS, seen: Seq<Entry>, flag: bool)
+    requires
+        !q.assertion,
+    ensures
+        q.kind =~= mcp() ==> !auth(q, seen).0.ok,
+        auth(q, seen).0.caps.len() == 0,
+        card_needed(who_bytes(auth(q, seen).0.who), auth(q, seen).0.caps, flag),
+        auth(q, seen).1 == seen,
+{
+    assert(!member(secrets_cap(), Seq::<Seq<u8>>::empty()));
+}
+
+// ------------------------------------------------------------------ authenticate, as the code does it
+
+pub struct Signed {
+    pub caps: Vec<Vec<u8>>,
+    pub name: Vec<u8>,
+    pub target: Vec<u8>,
+    pub project: Option<Vec<u8>>,
+    pub environment: Option<Vec<u8>>,
+    pub path: Option<Vec<u8>>,
+    pub nonce: u128,
+    pub exp: i64,
+}
+
+pub struct Ask {
+    pub kind: Vec<u8>,
+    pub name: Vec<u8>,
+    pub target: Vec<u8>,
+    pub project: Option<Vec<u8>>,
+    pub environment: Option<Vec<u8>>,
+    pub path: Option<Vec<u8>>,
+    pub assertion: bool,
+    pub key: bool,
+    pub verified: Option<Signed>,
+    pub now: i64,
+}
+
+pub open spec fn opt_view(o: Option<Vec<u8>>) -> Option<Seq<u8>> {
+    match o {
+        Some(v) => Some(v@),
+        None => None,
+    }
+}
+
+pub open spec fn signed_view(s: Signed) -> SignedS {
+    SignedS {
+        caps: views(s.caps@),
+        name: s.name@,
+        target: s.target@,
+        project: opt_view(s.project),
+        environment: opt_view(s.environment),
+        path: opt_view(s.path),
+        nonce: s.nonce,
+        exp: s.exp as int,
+    }
+}
+
+pub open spec fn ask_view(q: Ask) -> AskS {
+    AskS {
+        kind: q.kind@,
+        name: q.name@,
+        target: q.target@,
+        project: opt_view(q.project),
+        environment: opt_view(q.environment),
+        path: opt_view(q.path),
+        assertion: q.assertion,
+        key: q.key,
+        verified: match q.verified {
+            Some(s) => Some(signed_view(s)),
+            None => None,
+        },
+        now: q.now as int,
+    }
+}
+
+fn eq_exec(a: &Vec<u8>, b: &Vec<u8>) -> (r: bool)
+    ensures
+        r == (a@ =~= b@),
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len()
+        invariant
+            a@.len() == b@.len(),
+            i <= a@.len(),
+            forall|j: int| 0 <= j < i ==> a@[j] == b@[j],
+        decreases a.len() - i,
+    {
+        if a[i] != b[i] {
+            proof {
+                assert(a@[i as int] != b@[i as int]);
+            }
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn opt_eq_exec(a: &Option<Vec<u8>>, b: &Option<Vec<u8>>) -> (r: bool)
+    ensures
+        r == (opt_view(*a) == opt_view(*b)),
+{
+    match a {
+        Some(x) => match b {
+            Some(y) => eq_exec(x, y),
+            None => false,
+        },
+        None => match b {
+            Some(_) => false,
+            None => true,
+        },
+    }
+}
+
+fn mcp_exec() -> (v: Vec<u8>)
+    ensures
+        v@ == mcp(),
+{
+    let mut v: Vec<u8> = Vec::new();
+    v.push(109);
+    v.push(99);
+    v.push(112);
+    proof {
+        assert(v@ =~= mcp());
+    }
+    v
+}
+
+fn chat_exec() -> (v: Vec<u8>)
+    ensures
+        v@ == chat(),
+{
+    let mut v: Vec<u8> = Vec::new();
+    v.push(99);
+    v.push(104);
+    v.push(97);
+    v.push(116);
+    proof {
+        assert(v@ =~= chat());
+    }
+    v
+}
+
+fn telegram_exec() -> (v: Vec<u8>)
+    ensures
+        v@ == telegram(),
+{
+    let mut v: Vec<u8> = Vec::new();
+    v.push(116);
+    v.push(101);
+    v.push(108);
+    v.push(101);
+    v.push(103);
+    v.push(114);
+    v.push(97);
+    v.push(109);
+    proof {
+        assert(v@ =~= telegram());
+    }
+    v
+}
+
+fn web_exec() -> (v: Vec<u8>)
+    ensures
+        v@ == web(),
+{
+    let mut v: Vec<u8> = Vec::new();
+    v.push(119);
+    v.push(101);
+    v.push(98);
+    proof {
+        assert(v@ =~= web());
+    }
+    v
+}
+
+/// `seen.retain(|_, until| *until >= now)`.
+fn keep_exec(s: &Vec<Entry>, now: i64) -> (r: Vec<Entry>)
+    ensures
+        r@ == keep(s@, now as int),
+{
+    let mut kept: Vec<Entry> = Vec::new();
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant
+            i <= s@.len(),
+            kept@ == keep(s@.subrange(0, i as int), now as int),
+        decreases s.len() - i,
+    {
+        proof {
+            let s1 = s@.subrange(0, i + 1);
+            assert(s1.drop_last() =~= s@.subrange(0, i as int));
+            assert(s1.last() == s@[i as int]);
+        }
+        if s[i].until >= now as i128 {
+            kept.push(s[i]);
+        }
+        i += 1;
+    }
+    proof {
+        assert(s@.subrange(0, s@.len() as int) =~= s@);
+    }
+    kept
+}
+
+/// `seen.contains_key(&nonce)`.
+fn holds_exec(s: &Vec<Entry>, n: u128) -> (b: bool)
+    ensures
+        b == holds(s@, n),
+{
+    let mut found = false;
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant
+            i <= s@.len(),
+            found == holds(s@.subrange(0, i as int), n),
+        decreases s.len() - i,
+    {
+        proof {
+            let s1 = s@.subrange(0, i + 1);
+            assert(s1.drop_last() =~= s@.subrange(0, i as int));
+            assert(s1.last() == s@[i as int]);
+        }
+        if s[i].nonce == n {
+            found = true;
+        }
+        i += 1;
+    }
+    proof {
+        assert(s@.subrange(0, s@.len() as int) =~= s@);
+    }
+    found
+}
+
+/// `Ok(caller)` / `Err(())`: whether it is ok and the caller's kind (the capabilities are the assertion's for `mcp`,
+/// none otherwise).
+pub struct AuthdV {
+    pub ok: bool,
+    pub who: Who,
+}
+
+fn no() -> (r: AuthdV)
+    ensures
+        r.ok == refused().ok && r.who == refused().who,
+{
+    AuthdV { ok: false, who: Who::Service }
+}
+
+/// `Deliverer::authenticate`, statement for statement. The cache after the call is `r.1` when the call reached the
+/// cache (retain, then maybe insert), and `seen` unchanged when it did not (None).
+pub fn auth_exec(q: &Ask, seen: &Vec<Entry>) -> (r: (AuthdV, Option<Vec<Entry>>))
+    ensures
+        r.0.ok == auth(ask_view(*q), seen@).0.ok,
+        r.0.who == auth(ask_view(*q), seen@).0.who,
+        r.1 is None ==> auth(ask_view(*q), seen@).1 == seen@,
+        r.1 is Some ==> auth(ask_view(*q), seen@).1 == r.1.unwrap()@,
+{
+    if !q.assertion {
+        let m = mcp_exec();
+        if eq_exec(&q.kind, &m) {
+            return (no(), None);
+        }
+        let c = chat_exec();
+        let t = telegram_exec();
+        let w = web_exec();
+        let who = if eq_exec(&q.kind, &c) {
+            Who::Chat
+        } else if eq_exec(&q.kind, &t) {
+            Who::Telegram
+        } else if eq_exec(&q.kind, &w) {
+            Who::Web
+        } else {
+            Who::Service
+        };
+        return (AuthdV { ok: true, who }, None);
+    }
+    if !q.key {
+        return (no(), None);
+    }
+    match &q.verified {
+        None => (no(), None),
+        Some(a) => {
+            let same = eq_exec(&a.name, &q.name) && eq_exec(&a.target, &q.target) && opt_eq_exec(
+                &a.project,
+                &q.project,
+            ) && opt_eq_exec(&a.environment, &q.environment) && opt_eq_exec(&a.path, &q.path);
+            if !same {
+                return (no(), None);
+            }
+            let mut kept = keep_exec(seen, q.now);
+            if holds_exec(&kept, a.nonce) {
+                (no(), Some(kept))
+            } else {
+                kept.push(Entry { nonce: a.nonce, until: a.exp as i128 + 30 });
+                (AuthdV { ok: true, who: Who::Mcp }, Some(kept))
+            }
+        },
+    }
+}
+
+// ------------------------------------------------------------------ not vacuous
+
+pub open spec fn one_device(online: bool, proven: bool) -> Seq<Dev> {
+    seq![Dev { online, proven }]
+}
+
+/// A request that passes every gate, but for what the arguments change.
+pub open spec fn obs(needs_card: bool, card: CardState, hello: Hello, deadline: Option<Phase>) -> ObsS {
+    ObsS {
+        target_listed: true,
+        resolved: Resolved::One,
+        needs_card,
+        approvals: true,
+        card,
+        tailnet: true,
+        devices: one_device(true, true),
+        mac_on: true,
+        hello,
+        fetched_ok: true,
+        value_len: 32,
+        unreadable: false,
+        wrote: Wrote::Verified,
+        checked: true,
+        deadline,
+    }
+}
+
+pub proof fn witness_gate() {
+    let unlocked = Hello::Answered(Console::Unlocked);
+    assert(present(one_device(true, true)[0]));
+    assert(presence(one_device(true, true)) == Some(0int)) by {
+        reveal_with_fuel(first_from, 2);
+    }
+    // Done, verified: fetched and sent.
+    let ok = obs(false, CardState::None, unlocked, None);
+    assert(stop_at(ok) == 8);
+    assert(run(ok) == Outcome { fetched: true, sent: true, reply: Reply::Done(true) });
+    // A locked Mac: refused at step 4, nothing fetched.
+    let locked = obs(false, CardState::None, Hello::Answered(Console::Locked), None);
+    assert(stop_at(locked) == 4);
+    assert(run(locked) == Outcome { fetched: false, sent: false, reply: Reply::Refused(Why::Locked) });
+    // An open card: pending, nothing fetched.
+    let open = obs(true, CardState::Waiting, unlocked, None);
+    assert(stop_at(open) == 2);
+    assert(run(open) == Outcome { fetched: false, sent: false, reply: Reply::Pending });
+    // The deadline in the fetch: fetched, nothing sent, and the reply says so.
+    let slow = obs(false, CardState::None, unlocked, Some(Phase::Fetch));
+    assert(stop_at(slow) == 5);
+    assert(run(slow) == Outcome { fetched: true, sent: false, reply: Reply::Refused(Why::TooSlow) });
+    // The deadline in the deliver: sent, "may or may not have".
+    let late = obs(false, CardState::None, unlocked, Some(Phase::Deliver));
+    assert(stop_at(late) == 7);
+    assert(run(late) == Outcome { fetched: true, sent: true, reply: Reply::Refused(Why::Late) });
+}
+
+pub proof fn witness_auth() {
+    let n = seq![78u8];
+    let t = seq![84u8];
+    let caps = seq![secrets_cap()];
+    let a = SignedS {
+        caps,
+        name: n,
+        target: t,
+        project: None,
+        environment: None,
+        path: None,
+        nonce: 7,
+        exp: 1000,
+    };
+    let q = AskS {
+        kind: mcp(),
+        name: n,
+        target: t,
+        project: None,
+        environment: None,
+        path: None,
+        assertion: true,
+        key: true,
+        verified: Some(a),
+        now: 900,
+    };
+    let empty = Seq::<Entry>::empty();
+    // Accepted, no card.
+    assert(keep(empty, 900) == empty);
+    assert(!holds(empty, 7));
+    assert(same_fields(a, q));
+    assert(auth(q, empty).0.ok);
+    assert(auth(q, empty).0.who == Who::Mcp);
+    assert(caps[0] == secrets_cap());
+    assert(member(secrets_cap(), caps));
+    assert(!card_needed(who_bytes(auth(q, empty).0.who), auth(q, empty).0.caps, false));
+    // The same assertion again: refused.
+    let e = Entry { nonce: 7, until: 1030 };
+    assert(until_of(1000) == 1030);
+    let s1 = empty.push(e);
+    assert(auth(q, empty).1 == s1);
+    lemma_push_parts(empty, e);
+    assert(keep(s1, 900) == s1);
+    assert(holds(s1, 7));
+    assert(!auth(q, s1).0.ok);
+    // The body alone, claiming mcp: refused.
+    let bare = AskS {
+        kind: mcp(),
+        name: n,
+        target: t,
+        project: None,
+        environment: None,
+        path: None,
+        assertion: false,
+        key: true,
+        verified: None,
+        now: 900,
+    };
+    assert(!auth(bare, empty).0.ok);
+    // A service claiming `secrets` with no assertion: a caller, with a card.
+    let svc = AskS {
+        kind: service(),
+        name: n,
+        target: t,
+        project: None,
+        environment: None,
+        path: None,
+        assertion: false,
+        key: true,
+        verified: None,
+        now: 900,
+    };
+    assert(service()[0] != mcp()[0]);
+    assert(!(service() =~= mcp()));
+    assert(auth(svc, empty).0.ok);
+    a8_body_alone(svc, empty, false);
+    assert(card_needed(who_bytes(auth(svc, empty).0.who), auth(svc, empty).0.caps, false));
 }
 
 fn main() {

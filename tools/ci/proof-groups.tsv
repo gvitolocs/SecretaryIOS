@@ -3,7 +3,7 @@
 # (lucina-ci inventory) until it gets a group. Groups only label jobs; every unit still runs on its own runner.
 agents	acp_turn_watch agent_handoff agent_lifecycle delegate_limits run_gate worktree_guard deploy_guard permission_gate confirmation_gate mcp_scopes
 notify	reply_route delivery_monitor quiet_hours attention_engine dial_number voice-frames secretary-server
-secrets	secrets_policy secrets_redactor secret_source_path secret_deliver_decide login_lockout otp_expiry otp_extract otp_owner otp_redact address_guard link_policy
+secrets	secrets_policy secrets_redactor secret_source_path secret_deliver_decide secret_deliver_gate login_lockout otp_expiry otp_extract otp_owner otp_redact address_guard link_policy
 media	media_stream_kernels media_upload album_share share_kernels share_reconcile drive_kernels avatar_validation body_kernel player_kernels
 memory	memory_surfaces memo_kernel notes_kernel meeting_kernel chat_merge library_merge timeline_ids sync_kernel vault-sync lucina-vault protocol_kernels retirement_kernels
 shopping	shopping_ops shopping_text deals_kernel

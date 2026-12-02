@@ -52,6 +52,7 @@ verus/reply_route	notify	verus	verification/verus/reply_route.rs	verification/ve
 verus/retirement_kernels	memory	verus	verification/verus/retirement_kernels.rs	verification/verus/retirement_kernels.rs
 verus/run_gate	agents	verus	verification/verus/run_gate.rs	verification/verus/run_gate.rs
 verus/secret_deliver_decide	secrets	verus	verification/verus/secret_deliver_decide.rs	verification/verus/secret_deliver_decide.rs
+verus/secret_deliver_gate	secrets	verus	verification/verus/secret_deliver_gate.rs	verification/verus/secret_deliver_gate.rs
 verus/secret_source_path	secrets	verus	verification/verus/secret_source_path.rs	verification/verus/secret_source_path.rs
 verus/secrets_policy	secrets	verus	verification/verus/secrets_policy.rs	verification/verus/secrets_policy.rs
 verus/secrets_redactor	secrets	verus	verification/verus/secrets_redactor.rs	verification/verus/secrets_redactor.rs
