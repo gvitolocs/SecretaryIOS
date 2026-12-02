@@ -2492,6 +2492,46 @@ deep-codex = ["qoder", "codex-a"]
             .unwrap()
     }
 
+    /// A resume that loses the race to another one must not take the winner's run out of
+    /// `launching`: the poller would follow it through `lane`, call it lost, and its place on the
+    /// host would go to a third run (LA-C088, N1).
+    #[tokio::test]
+    async fn a_resume_that_loses_the_race_leaves_the_winner_in_launching() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = manager_at(
+            dir.path(),
+            Path::new("/bin/false"),
+            Duration::from_secs(3600),
+        );
+        // The winner took the run up: it runs on s20, and its id is in `launching`.
+        m.work().jobs().push(WorkJob {
+            id: "wk-1".into(),
+            lead: "LA".into(),
+            host: Some("s20".into()),
+            state: WorkState::Running,
+            resumes: 1,
+            ..WorkJob::default()
+        });
+        m.work().launching.lock().unwrap().insert("wk-1".into());
+        // The loser read `suspended` before the winner claimed: its own claim fails.
+        let lost = m.claim_launch("wk-1", "s20", Some(0), |j| j.state = WorkState::Running);
+        assert!(lost.is_err());
+        assert!(
+            m.work().launching.lock().unwrap().contains("wk-1"),
+            "the loser took the winner's run out of launching"
+        );
+        // A claim that fails for a run nobody holds leaves nothing behind either.
+        m.work().jobs().push(WorkJob {
+            id: "wk-2".into(),
+            lead: "LA".into(),
+            host: Some("s20".into()),
+            state: WorkState::Done,
+            ..WorkJob::default()
+        });
+        assert!(m.claim_launch("wk-2", "s20", None, |_| {}).is_err());
+        assert!(!m.work().launching.lock().unwrap().contains("wk-2"));
+    }
+
     /// The end of a start that was never saved asks the store with the job already out of the
     /// way: a poll pass that runs while that answer is waited for has no `starting` job to ask
     /// `lane status` about. `lane` here is a program that only fails, so every call it does get

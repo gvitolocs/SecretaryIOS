@@ -1173,11 +1173,17 @@ impl Exec {
         PathBuf::from(&self.spec.repo)
     }
 
-    /// The commit ledger the gates are pointed at (`LAGENT_COMMIT_LEDGER`).
+    /// The commit ledger the gates are pointed at (`LAGENT_COMMIT_LEDGER`): the spec's, else the
+    /// one in the state directory under the executor's own `HOME` ([`Exec::source_env`]).
     fn ledger_path(&self) -> Result<PathBuf, String> {
+        let home = self
+            .source_env
+            .iter()
+            .find(|(k, _)| k == "HOME")
+            .map(|(_, v)| v.clone());
         ledger_path_in(
             self.spec.ledger.as_deref(),
-            crate::config::default_state_dir(),
+            crate::config::default_state_dir_from(home),
         )
     }
 
@@ -2041,6 +2047,36 @@ mod tests {
     use super::*;
     use crate::testutil::write_exec;
     use std::ffi::OsString;
+
+    #[test]
+    fn a_gate_with_no_commit_ledger_fails_and_says_why() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (_origin, repo) = setup(root);
+        std::fs::create_dir_all(repo.join(".lucina")).unwrap();
+        std::fs::write(
+            repo.join(".lucina/pipeline.toml"),
+            "[merge]\ndiffgate = false\n[[gate]]\nname = \"plain\"\nrun = \"true\"\n",
+        )
+        .unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "rules"]);
+        git(&repo, &["push", "-q", "origin", "main"]);
+        git(&repo, &["checkout", "-q", "-b", "topic"]);
+        let head = commit(&repo, "b.txt", "b\n", "add b");
+        let dir = root.join("job-no-home");
+        std::fs::create_dir_all(&dir).unwrap();
+        // No ledger in the spec and no HOME to find the default one in.
+        let mut x = Exec::open(&dir, spec(root, &repo, "topic", &head)).unwrap();
+        x.source_env.retain(|(k, _)| k != "HOME");
+        let out = x.merge();
+        assert_eq!(out.code, "GATE_FAILED", "{out:?}");
+        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
+        assert!(
+            log.contains("commit ledger") && log.contains("HOME"),
+            "{log}"
+        );
+    }
 
     #[test]
     fn a_ledger_with_no_state_directory_is_a_refusal_not_a_panic() {

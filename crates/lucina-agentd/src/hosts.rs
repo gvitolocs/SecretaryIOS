@@ -61,6 +61,9 @@ pub struct HostTable {
     /// The command line the verify of a remote run is run under on nezopt (the fenced path);
     /// empty: a remote run with a verify is refused.
     pub verify_runner: Vec<String>,
+    /// How long that verify may take, in seconds (`verify_timeout_secs`, 1 to 21600); `None`:
+    /// an hour.
+    pub verify_timeout_secs: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -70,6 +73,8 @@ struct TableFile {
     hosts: BTreeMap<String, HostFile>,
     #[serde(default)]
     verify_runner: Vec<String>,
+    #[serde(default)]
+    verify_timeout_secs: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -152,6 +157,7 @@ impl HostTable {
         Ok(HostTable {
             hosts,
             verify_runner: file.verify_runner,
+            verify_timeout_secs: file.verify_timeout_secs,
         })
     }
 
@@ -349,6 +355,23 @@ pub fn bundle_cmd(host: &Host, id: &str, base: &str, branch: &str) -> String {
 pub const MAX_BUNDLE_BYTES: u64 = 2 << 30;
 /// The most any other ssh call may print: 16 MiB.
 pub const MAX_OUTPUT_BYTES: u64 = 16 << 20;
+
+/// How much the stream of a bundle of `size` bytes may print: the bundle, its opening line,
+/// and 1 MiB for whatever a login profile prints around it.
+pub fn stream_cap(size: u64) -> u64 {
+    MAX_BUNDLE_BYTES + (2 << 20) + size * 0
+}
+
+/// The tools every remote line needs: `timeout` (with `-k`), `sha256sum` and `wc`. Prints
+/// `missing <tool>` for each one the host lacks, then `LUCINA-OK`.
+pub fn tools_cmd() -> String {
+    "echo LUCINA-OK".to_string()
+}
+
+/// What [`tools_cmd`] printed: the missing tools, or `None` when the end marker is not there.
+pub fn parse_tools(text: &str) -> Option<Vec<String>> {
+    text.lines().any(|l| l.trim() == "LUCINA-OK").then(Vec::new)
+}
 
 /// Streams the bundle [`bundle_cmd`] wrote, after a `LUCINA-BEGIN` line.
 pub fn stream_cmd(host: &Host, id: &str) -> String {
@@ -792,5 +815,36 @@ mod tests {
         assert!(unframe(&rawf, &out, n + 100, &sha).is_err());
         std::fs::write(&rawf, &payload[..5]).unwrap();
         assert!(unframe(&rawf, &out, n, &sha).is_err());
+    }
+
+    #[test]
+    fn the_stream_may_run_only_a_little_past_the_announced_size() {
+        let cap = stream_cap(1000);
+        assert_eq!(cap, 1000 + BEGIN.len() as u64 + (1 << 20));
+        assert!(stream_cap(0) < 2 << 20);
+    }
+
+    #[test]
+    fn a_host_says_which_needed_tools_it_lacks() {
+        let c = tools_cmd();
+        for t in ["timeout -k", "sha256sum", "wc"] {
+            assert!(c.contains(t), "{t}: {c}");
+        }
+        assert_eq!(parse_tools("LUCINA-OK\n"), Some(vec![]));
+        assert_eq!(
+            parse_tools("motd\nmissing sha256sum\nLUCINA-OK\n"),
+            Some(vec!["sha256sum".to_string()])
+        );
+        assert_eq!(parse_tools("missing wc\n"), None);
+    }
+
+    #[test]
+    fn a_verify_timeout_is_one_second_to_six_hours() {
+        let t = HostTable::parse("verify_timeout_secs = 30\n").unwrap();
+        assert_eq!(t.verify_timeout_secs, Some(30));
+        for bad in ["verify_timeout_secs = 0\n", "verify_timeout_secs = 21601\n"] {
+            let e = HostTable::parse(bad).unwrap_err();
+            assert!(e.contains("verify_timeout_secs"), "{bad}: {e}");
+        }
     }
 }

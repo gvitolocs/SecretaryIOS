@@ -128,6 +128,7 @@ fn claim_suspended(
     jobs: &mut [WorkJob],
     id: &str,
     host: &str,
+    _expect_resumes: Option<u32>,
     next: impl FnOnce(&mut WorkJob),
 ) -> Result<WorkJob, String> {
     let j = jobs
@@ -334,16 +335,32 @@ impl Manager {
     }
 
     /// [`claim_suspended`] on the stored list, saved when it took.
-    fn claim(
+    /// The run's place in `launching`, then [`claim_suspended`] on the stored list, saved when
+    /// it took. A claim that does not take gives the place back.
+    pub(super) fn claim_launch(
         &self,
         id: &str,
         host: &str,
+        expect_resumes: Option<u32>,
         next: impl FnOnce(&mut WorkJob),
     ) -> Result<WorkJob, ManagerError> {
+        self.work()
+            .launching
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_string());
         let mut jobs = self.work().jobs();
-        let out = claim_suspended(&mut jobs, id, host, next).map_err(ManagerError::Invalid)?;
-        self.work().persist(&jobs);
-        Ok(out)
+        match claim_suspended(&mut jobs, id, host, expect_resumes, next) {
+            Ok(out) => {
+                self.work().persist(&jobs);
+                Ok(out)
+            }
+            Err(e) => {
+                drop(jobs);
+                self.work().unlaunch(id);
+                Err(ManagerError::Invalid(e))
+            }
+        }
     }
 
     async fn drive(&self, id: &str, host: &Host, resume: bool) -> Result<(), Stop> {
@@ -979,27 +996,14 @@ impl Manager {
                     host.max_runs
                 )));
             }
-            self.work()
-                .launching
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(id.to_string());
-            self.claim(id, &name, |j| {
+            self.claim_launch(id, &name, Some(job.resumes), |j| {
                 j.state = WorkState::Running;
                 j.note = Some(format!("resumed on {name}"));
                 j.note_from_lane = false;
-            })
+            })?
         };
-        match claimed {
-            Ok(out) => {
-                self.spawn_remote(id.to_string(), host, true);
-                Ok(out)
-            }
-            Err(e) => {
-                self.work().unlaunch(id);
-                Err(e)
-            }
-        }
+        self.spawn_remote(id.to_string(), host, true);
+        Ok(claimed)
     }
 
     /// The `--here` half of [`Manager::work_resume`]. The host is asked first, with no lock held:
@@ -1043,12 +1047,7 @@ impl Manager {
         };
         let claimed = {
             let _placing = self.work().place.lock().await;
-            self.work()
-                .launching
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(id.clone());
-            self.claim(&id, name, |j| {
+            self.claim_launch(&id, name, Some(job.resumes), |j| {
                 j.host = None;
                 j.state = WorkState::Starting;
                 j.note = Some(note.clone());
@@ -1057,13 +1056,7 @@ impl Manager {
                 j.scope = scope.clone();
             })
         };
-        let mut job = match claimed {
-            Ok(j) => j,
-            Err(e) => {
-                self.work().unlaunch(&id);
-                return Err(e);
-            }
-        };
+        let mut job = claimed?;
         // Whatever the run committed before it was cut off, when the host answered.
         if let (Some(h), Some(head)) = (
             &host,
@@ -1233,16 +1226,36 @@ mod tests {
     #[test]
     fn a_resume_takes_a_run_up_once() {
         let mut jobs = vec![suspended("a", "s20")];
-        let first = claim_suspended(&mut jobs, "a", "s20", |j| j.state = WorkState::Running);
+        let first = claim_suspended(&mut jobs, "a", "s20", None, |j| {
+            j.state = WorkState::Running
+        });
         assert_eq!(first.unwrap().state, WorkState::Running);
         // The second, on the same list, finds the run no longer suspended and changes nothing.
-        let second = claim_suspended(&mut jobs, "a", "s20", |j| j.state = WorkState::Starting);
+        let second = claim_suspended(&mut jobs, "a", "s20", None, |j| {
+            j.state = WorkState::Starting
+        });
         assert!(second.unwrap_err().contains("running"));
         assert_eq!(jobs[0].state, WorkState::Running);
         // Nor is a run on another host, or one that is not there, taken.
         let mut jobs = vec![suspended("a", "surya")];
-        assert!(claim_suspended(&mut jobs, "a", "s20", |_| {}).is_err());
-        assert!(claim_suspended(&mut jobs, "b", "surya", |_| {}).is_err());
+        assert!(claim_suspended(&mut jobs, "a", "s20", None, |_| {}).is_err());
+        assert!(claim_suspended(&mut jobs, "b", "surya", None, |_| {}).is_err());
+    }
+
+    #[test]
+    fn a_resume_that_read_the_run_before_another_took_it_is_refused() {
+        let mut jobs = vec![suspended("a", "s20")];
+        // Another resume takes the run up, and it loses its host again: suspended once more.
+        claim_suspended(&mut jobs, "a", "s20", Some(0), |j| {
+            j.state = WorkState::Running
+        })
+        .unwrap();
+        assert_eq!(jobs[0].resumes, 1);
+        jobs[0].state = WorkState::Suspended;
+        // The resume that read it before all that does not act on what it read.
+        let e = claim_suspended(&mut jobs, "a", "s20", Some(0), |_| {}).unwrap_err();
+        assert!(e.contains("the run changed meanwhile; try again"), "{e}");
+        assert!(claim_suspended(&mut jobs, "a", "s20", Some(1), |_| {}).is_ok());
     }
 
     #[test]

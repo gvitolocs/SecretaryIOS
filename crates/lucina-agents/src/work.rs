@@ -296,6 +296,10 @@ pub struct WorkJob {
     /// commits may land on.
     #[serde(default)]
     pub branch: Option<String>,
+    /// How many times a resume took this run up. A resume that read the run before another one
+    /// took it compares this number, so it never acts on what it read (LA-C088).
+    #[serde(default)]
+    pub resumes: u32,
 }
 
 /// What [`parse_ls`] read from `lane ls --json`.

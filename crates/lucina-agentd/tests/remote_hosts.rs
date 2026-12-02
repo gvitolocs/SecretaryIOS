@@ -33,14 +33,27 @@ printf '%s %s\n' "$alias" "$*" >> "$D/ssh.log"
 if [ -f "$D/ssh-drop" ]; then
   case "$*" in *qodercli*) cat > /dev/null; exit 255 ;; esac
 fi
-# A host that is slow to say what its run directory holds, until the test lets it go.
+# A host that is slow to say what its run directory holds, until the test lets it go; with
+# ssh-slow-info-once only for the first call that asks.
 case "$*" in *symbolic-ref*)
+  if mv "$D/ssh-slow-info-once" "$D/ssh-slow-info-taken" 2>/dev/null; then
+    n=0
+    while [ -f "$D/ssh-slow-info-taken" ] && [ -d "$D" ] && [ "$n" -lt 150 ]; do sleep 0.1; n=$((n + 1)); done
+  fi
   n=0
   while [ -f "$D/ssh-slow-info" ] && [ "$n" -lt 150 ]; do sleep 0.1; n=$((n + 1)); done
   ;;
 esac
 # A login profile that talks on stdout, before whatever the command prints.
 if [ -f "$D/ssh-motd" ]; then echo "Welcome to Termux"; fi
+case "$*" in *LUCINA-BEGIN*)
+  # A stream that breaks half way, or one that goes on past the bundle.
+  if [ -f "$D/ssh-drop-stream" ]; then printf 'LUCINA-BEGIN\npartial'; exit 255; fi
+  if [ -f "$D/ssh-fat-stream" ]; then sh -c "$*"; head -c 2200000 /dev/zero; exit 0; fi
+  ;;
+esac
+# A host with only sh, timeout and wc: no sha256sum.
+if [ -f "$D/ssh-no-sha256sum" ]; then exec env PATH="$D/nosha" /bin/sh -c "$*"; fi
 exec sh -c "$*"
 "#;
 
@@ -171,6 +184,17 @@ impl Fixture {
         common::write_exec(&bin.join("gitleaks"), GITLEAKS);
         common::write_exec(&bin.join("qodercli"), QODER);
         common::write_exec(&bin.join("lane"), LANE);
+        // What a host without sha256sum has on its PATH.
+        let nosha = bin.join("nosha");
+        std::fs::create_dir_all(&nosha).unwrap();
+        for tool in ["sh", "timeout", "wc"] {
+            let real = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|d| Path::new(d).join(tool))
+                .find(|p| p.is_file())
+                .unwrap_or_else(|| panic!("no {tool} on this host"));
+            std::os::unix::fs::symlink(real, nosha.join(tool)).unwrap();
+        }
         std::fs::write(root.path().join("chains.toml"), LANES).unwrap();
         std::fs::write(root.path().join("spec.md"), "Write the report.\n").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -199,10 +223,21 @@ impl Fixture {
         self.listener = None;
     }
 
+    /// Top-level keys of the host table, ahead of the host's own table.
+    fn with_top(&self, top: &str) {
+        let p = self.root.path().join("hosts.toml");
+        let rest = read(&p);
+        std::fs::write(p, format!("{top}\n{rest}")).unwrap();
+    }
+
     fn daemon(&self) -> Agentd {
+        self.daemon_with(&[])
+    }
+
+    fn daemon_with(&self, extra: &[(&'static str, String)]) -> Agentd {
         let bin = self.bin();
         let p = |name: &str| bin.join(name).display().to_string();
-        let env = vec![
+        let mut env = vec![
             // The owner's agent socket: it must never reach ssh.
             ("SSH_AUTH_SOCK", "/nonexistent/agent.sock".to_string()),
             ("LUCINA_AGENTD_LANE", p("lane")),
@@ -220,6 +255,7 @@ impl Fixture {
             ),
             ("PATH", format!("{}:/usr/bin:/bin", bin.display())),
         ];
+        env.extend(extra.iter().cloned());
         Agentd {
             d: Daemon::start_with_env(&env),
             env,
@@ -786,4 +822,144 @@ fn resume_here_needs_no_host_table_entry() {
     assert!(job["host"].is_null(), "{job}");
     let note = job["note"].as_str().unwrap_or_default();
     assert!(note.contains("unreachable"), "{job}");
+}
+
+#[test]
+fn many_resumes_at_once_never_lose_the_winner_or_overfill_the_host() {
+    let f = Fixture::new(2);
+    // A run that answers no `lane status` is lost after three polls a second apart.
+    let d = f.daemon_with(&[("LUCINA_AGENTD_WORK_LOST_AFTER_SECS", "1".to_string())]);
+    let ws = f.repo();
+    let id = suspended_run(&d, &f, &ws);
+    f.touch("qoder-slow");
+    let runs: Vec<Run> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..8)
+            .map(|_| s.spawn(|| lagent(&d, &["work", "resume", &id])))
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(runs.iter().filter(|r| r.code == 0).count(), 1);
+    // Long enough to be called lost twice over: the winner's run never is, and the host
+    // never holds more than its two runs.
+    let deadline = Instant::now() + Duration::from_secs(7);
+    while Instant::now() < deadline {
+        let job = show(&d, &id);
+        assert_ne!(job["state"], "lost", "{job}");
+        let list = json(&d, &["work", "ls"]);
+        let held = list["hosts"][0]["runs"].as_u64().unwrap_or(0);
+        assert!(held <= 2, "{list}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    f.touch("qoder-go");
+    wait_state(&d, &id, "done");
+}
+
+#[test]
+fn resume_here_refuses_a_run_that_changed_while_it_asked_the_host() {
+    let f = Fixture::new(2);
+    let d = f.daemon();
+    let ws = f.repo();
+    let id = suspended_run(&d, &f, &ws);
+    f.touch("ssh-slow-info-once");
+    std::thread::scope(|s| {
+        let here = s.spawn(|| lagent(&d, &["work", "resume", &id, "--here"]));
+        let taken = f.bin().join("ssh-slow-info-taken");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !taken.exists() {
+            assert!(Instant::now() < deadline, "--here never asked the host");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // While --here waits for its answer, a plain resume takes the run up and it loses the
+        // host again: suspended once more, but not the run --here read.
+        f.touch("ssh-drop");
+        let r = lagent(&d, &["work", "resume", &id]);
+        assert_eq!(r.code, 0, "{} {}", r.stdout, r.stderr);
+        wait_state(&d, &id, "suspended");
+        std::fs::remove_file(&taken).unwrap();
+        let r = here.join().unwrap();
+        assert_ne!(r.code, 0, "{}", r.stdout);
+        assert!(
+            r.stderr.contains("the run changed meanwhile; try again"),
+            "{}",
+            r.stderr
+        );
+    });
+    assert!(!f.bin().join(format!("{id}.lane-args")).exists());
+}
+
+#[test]
+fn a_stream_that_runs_past_the_bundle_is_refused_and_leaves_nothing() {
+    let f = Fixture::new(2);
+    f.touch("ssh-fat-stream");
+    let d = f.daemon();
+    let ws = f.repo();
+    let base = git(Path::new(&ws), &["rev-parse", "HEAD"]);
+    let job = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    let id = job["id"].as_str().unwrap().to_string();
+    let end = wait_state(&d, &id, "failed");
+    let note = end["note"].as_str().unwrap_or_default();
+    assert!(note.contains("too big"), "{end}");
+    assert_eq!(git(Path::new(&ws), &["rev-parse", "HEAD"]), base);
+    let run_dir = d.state().join("work").join(&id);
+    assert!(!run_dir.join("back.stream").exists());
+    assert!(!run_dir.join("back.bundle").exists());
+}
+
+#[test]
+fn a_stream_cut_off_leaves_no_partial_bundle_behind() {
+    let f = Fixture::new(2);
+    f.touch("ssh-drop-stream");
+    let d = f.daemon();
+    let ws = f.repo();
+    let job = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    let id = job["id"].as_str().unwrap().to_string();
+    wait_state(&d, &id, "suspended");
+    assert!(!d
+        .state()
+        .join("work")
+        .join(&id)
+        .join("back.stream")
+        .exists());
+}
+
+#[test]
+fn a_host_without_sha256sum_does_not_get_the_run() {
+    let f = Fixture::new(2);
+    f.touch("ssh-no-sha256sum");
+    let d = f.daemon();
+    let ws = f.repo();
+    let job = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    let id = job["id"].as_str().unwrap();
+    assert!(job["host"].is_null(), "{job}");
+    assert_eq!(job["note"], "s20 lacks sha256sum: ran on nezopt", "{job}");
+    assert!(f.bin().join(format!("{id}.lane-args")).exists());
+}
+
+#[test]
+fn a_verify_that_times_out_takes_its_whole_process_group_with_it() {
+    let f = Fixture::new(2);
+    f.with_top("verify_runner = [\"env\"]\nverify_timeout_secs = 2");
+    let d = f.daemon();
+    let ws = f.repo();
+    let pidfile = f.root.path().join("verify.pid");
+    let cmd = format!("sleep 20 & echo $! > {}; wait", pidfile.display());
+    let job = start(
+        &d,
+        &f,
+        &ws,
+        &["--lane", "qoder", "--host", "s20", "--verify", &cmd],
+    );
+    let id = job["id"].as_str().unwrap().to_string();
+    let end = wait_state(&d, &id, "verify_failed");
+    assert_ne!(end["verifyExit"], 0, "{end}");
+    // The command's own child went with it.
+    let pid = read(&pidfile).trim().to_string();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Path::new(&format!("/proc/{pid}")).exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the verify's sleep {pid} outlived it"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
