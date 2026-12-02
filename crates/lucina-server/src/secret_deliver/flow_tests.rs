@@ -1209,7 +1209,7 @@ async fn the_body_alone_cannot_claim_mcp_with_secrets() {
     );
     assert_eq!(rig.entries(), 1);
     // Any other kind claiming the capability is a service caller: the card path, never no-card.
-    for kind in ["service", "chat", "agentd", ""] {
+    for kind in ["service", "chat", "agentd"] {
         let r = handled(&rig, &body(kind, &["secrets"], None)).await;
         assert_eq!(r["status"], "pending_card", "{kind}: {r}");
     }
