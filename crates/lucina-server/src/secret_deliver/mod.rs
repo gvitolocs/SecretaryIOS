@@ -665,3 +665,10 @@ impl lucina_tools::tools::secret_deliver::SecretDeliverer for Deliverer {
         Ok(Deliverer::targets(self))
     }
 }
+
+/// `POST /api/secretary/secrets/deliver`, behind the same bearer as the other `/api/secretary/*` routes (checked by the
+/// caller of this). `None`: the feature is off.
+pub async fn route(deliverer: Option<&Deliverer>, body: axum::body::Body) -> crate::api::ApiResult {
+    let _ = (deliverer, body);
+    Err(crate::api::ApiError::new(503, "secret_deliver_off", "secret delivery is not set up on this server"))
+}

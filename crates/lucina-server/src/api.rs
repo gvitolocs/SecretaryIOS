@@ -124,7 +124,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-type ApiResult = Result<Response, ApiError>;
+pub(crate) type ApiResult = Result<Response, ApiError>;
 
 /// The local lucina-pokemon server (`LUCINA_GAME_URL`, default `127.0.0.1:18767`): `state` (JSON), `screenshot`
 /// (PNG) and `control` (`{"running": bool, "reason"?}`). Read-only callers are told apart upstream: secretary-server
