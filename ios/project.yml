@@ -419,6 +419,9 @@ schemes:
     test:
       config: Debug
       gatherCoverageData: false
+      # The suite asserts English strings and the owner's phone runs Danish.
+      language: en
+      region: US
       targets:
         - SecretaryTests
         - SecretaryUITests
@@ -429,6 +432,8 @@ schemes:
         SecretaryTests: [test]
     test:
       config: Debug
+      language: en
+      region: US
       targets:
         - SecretaryTests
   # UI tests against the Release build (what the owner runs), e.g. scripts/chat-scroll-perf.sh.

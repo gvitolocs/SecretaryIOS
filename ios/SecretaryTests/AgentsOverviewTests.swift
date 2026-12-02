@@ -513,6 +513,8 @@ final class AgentsOverviewTests: XCTestCase {
 
     /// §4.8: the screen speaks English and Danish, never Italian. The catalog is a build input rather
     /// than a bundle resource, so this reads it beside these sources and skips when it is not there.
+    /// Nothing here goes through `String(localized:)`: the keys are the literals from the source, and
+    /// the file is read as JSON, so the result is the same in whatever language a run happens to use.
     func testEveryStringTheScreenSpeaksHasItsDanishInTheCatalog() throws {
         let catalog = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()  // ios/SecretaryTests
