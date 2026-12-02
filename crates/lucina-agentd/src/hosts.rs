@@ -98,6 +98,12 @@ impl HostTable {
     /// rules below allow, so nothing in the file can add an ssh option or leave the work root.
     pub fn parse(text: &str) -> Result<HostTable, String> {
         let file: TableFile = toml::from_str(text).map_err(|e| e.to_string())?;
+        if file
+            .verify_timeout_secs
+            .is_some_and(|s| !(1..=MAX_TIMEOUT_SECS).contains(&s))
+        {
+            return Err("verify_timeout_secs must be 1 to 21600 (six hours)".into());
+        }
         let mut hosts = Vec::new();
         for (name, h) in file.hosts {
             let bad = |what: &str| format!("host \"{name}\": {what}");

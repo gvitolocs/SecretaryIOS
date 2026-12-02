@@ -22,7 +22,8 @@ const SSH_SHORT: Duration = Duration::from_secs(120);
 const SSH_SEND: Duration = Duration::from_secs(900);
 /// What a run call gets over the run's own timeout before it counts as a lost host.
 const SSH_GRACE: Duration = Duration::from_secs(300);
-/// How long the verify of a remote run may take on nezopt.
+/// How long the verify of a remote run may take on nezopt when the host table names no
+/// `verify_timeout_secs`.
 const VERIFY_LIMIT: Duration = Duration::from_secs(3600);
 /// How long `git bundle`, `git clone` and gitleaks may take on nezopt.
 const LOCAL_LIMIT: Duration = Duration::from_secs(900);
@@ -1002,14 +1003,23 @@ impl Manager {
         let (Ok(stdout), Ok(stderr)) = (out("verify.out"), out("verify.err")) else {
             return -1;
         };
+        // GNU timeout gives the command a process group of its own and signals all of it: at
+        // the limit `sh -c` and everything it started get TERM, and KILL 10 s later. The wait
+        // here is only the backstop for a runner that never ends.
+        let secs = self
+            .work()
+            .hosts
+            .verify_timeout_secs
+            .unwrap_or(VERIFY_LIMIT.as_secs());
         let mut c = clean_command(first);
         c.args(rest)
-            .args(["sh", "-c", cmd])
+            .args(["timeout", "-k", "10", &secs.to_string(), "sh", "-c", cmd])
             .current_dir(&job.workspace)
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr);
-        match tokio::time::timeout(VERIFY_LIMIT, c.status()).await {
+        let backstop = Duration::from_secs(secs).saturating_add(Duration::from_secs(60));
+        match tokio::time::timeout(backstop, c.status()).await {
             Ok(Ok(s)) => s.code().unwrap_or(-1),
             _ => -1,
         }
