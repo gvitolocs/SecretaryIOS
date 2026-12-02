@@ -74,7 +74,7 @@ fn the_environment_changes_nothing_about_the_night() {
     for (key, value) in [
         ("TZ", "Asia/Tokyo"),
         ("LC_ALL", "da_DK.UTF-8"),
-        ("LUCINA_AGENT_LESSONS_OUT", "/tmp/elsewhere"),
+        ("LUCINA_AGENT_LESSONS_OUT", "/nonexistent/elsewhere"),
         ("LANG", "C"),
     ] {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_agent-lessons"));
