@@ -271,6 +271,7 @@ cargo_jobs = 1                                     # CARGO_BUILD_JOBS on the hos
 timeout_secs = 3600                                # the run's timeout when the start gives none; 1 to 21600
 
 verify_runner = ["..."]                            # top level: the fenced command a remote run's verify runs under
+verify_timeout_secs = 3600                         # top level: that verify's limit, 1 to 21600 (timeout -k 10)
 ```
 
 Both real entries are in `crates/lucina-agentd/tests/fixtures/hosts/hosts.toml`.
@@ -280,7 +281,9 @@ qoder`, and others are refused plainly, as is a `--timeout` outside 1 to 21600 s
 host (TCP, 2 s) and counts the runs that hold a place there: the unfinished ones and the suspended ones, whose Qoder
 may still be running (a run underway when agentd restarted is one of them). A host that is down, or already at
 `max_runs`, does not get the run: it starts on nezopt through `lane` as before, and the note says so (`s20 offline:
-ran on nezopt`, `s20 busy (2 of 2 runs): ran on nezopt`). Nothing is queued on a host or waited for. There is no
+ran on nezopt`, `s20 busy (2 of 2 runs): ran on nezopt`). Before its first run a host is asked, outside the
+lock, whether it has `timeout` (with `-k`), `sha256sum` and `wc`; one that lacks any does not get the run either (`s20
+lacks sha256sum: ran on nezopt`). Nothing is queued on a host or waited for. There is no
 automatic placement.
 
 **The flow.** The run's ids row says `where=<host>` (a run on nezopt keeps its workspace there), and the job keeps
@@ -305,7 +308,8 @@ automatic placement.
 4. The pinned branch's commits after the base come back in two calls. The host writes a bundle of them to
    `<id>/back.bundle` and prints its size and sha256. A second call streams the file after a `LUCINA-BEGIN` line, and
    nezopt takes exactly that many bytes after the line and checks the sum. A login profile that prints to stdout (the
-   S20's `bash -lc`) cannot get into the bundle. A bundle over 2 GiB is refused, and so is any other ssh output over
+   S20's `bash -lc`) cannot get into the bundle. The stream may print only the announced size, the opening line and
+   1 MiB more, and its files go on every path. A bundle over 2 GiB is refused, and so is any other ssh output over
    16 MiB (a host that floods a call fails the run). The bundle is fetched into the nezopt worktree with `--no-tags`
    and every object checked (`transfer.fsckObjects`, `fetch.fsckObjects`). It is fast-forwarded onto the pinned branch
    only when the worktree has that branch checked out, and the run's `afterHead` is then the fetched sha. Otherwise
@@ -326,7 +330,9 @@ commits and no hooks.
 panic in the task that carries the run (its place in the launching set is let go of either way), and so does a run
 that is underway when agentd restarts. This is a new state: it is not failed, `lagent work wait` exits 11, and no end
 row is written. The job keeps `remoteDir`. `lagent work resume ID` (`POST /work/{id}/resume`) takes the run up with
-one compare-and-set that requires `suspended`: two resumes at once start it once. The placement lock is held only
+one compare-and-set that requires `suspended` and the resume count the caller read (`resumes`): two resumes at once
+start it once, a resume never acts on a run another took up in between ("the run changed meanwhile; try again"), and
+a resume that loses gives back only its own place in the launching set. The placement lock is held only
 around the count and that compare-and-set, never across a slow ssh call, so a resume never holds up a `start --host`.
 A plain resume needs the host in the table, online, and with room. It asks the run directory what it holds: a
 finished run is collected, one that never ran is run again in the same clone (its spec scanned again), a clone that
