@@ -281,13 +281,25 @@ pub const DEVICES: &[(&str, &str)] = &[
 pub const BUILD_ROOT_MARKER: &str = ".lucina-build-root";
 
 /// The build root on the mybook disk (LA-C089): `<passwd home>/mnt/mybook/cargo-target`, the home
-/// read from the user database and never `$HOME`. A uid without a passwd home gets
-/// `/mnt/mybook/cargo-target`, which has no marker, so its jobs fail at the guard instead of
-/// building on `/`.
-pub fn build_root() -> PathBuf {
-    exec::passwd_home()
-        .unwrap_or_else(|| PathBuf::from("/"))
-        .join("mnt/mybook/cargo-target")
+/// read from the user database and never `$HOME`. Only a host with the directory
+/// `<passwd home>/mnt/mybook` has one (nezopt, mounted or not); elsewhere (surya, a uid without a
+/// passwd home) there is none, and nothing asks for its marker.
+pub fn build_root() -> Option<PathBuf> {
+    build_root_of(exec::passwd_home().as_deref())
+}
+
+/// [`build_root`] for the passwd home `home`.
+fn build_root_of(home: Option<&Path>) -> Option<PathBuf> {
+    let mybook = home?.join("mnt/mybook");
+    mybook.is_dir().then(|| mybook.join("cargo-target"))
+}
+
+/// The default target root: `<build root>/landing` on a host with a build root, with no fallback;
+/// on a host without one, `<home>/.cache/cargo-target` as before LA-C089.
+fn default_target_root(build_root: Option<PathBuf>, home: &Path) -> PathBuf {
+    build_root
+        .map(|r| r.join("landing"))
+        .unwrap_or_else(|| home.join(".cache/cargo-target"))
 }
 
 /// Where jobs live and how they are started.
@@ -299,7 +311,8 @@ pub struct Config {
     pub lagent: PathBuf,
     /// Run jobs as transient systemd user units (`LUCINA_AGENTD_PIPELINE_SPAWN=direct` turns it off).
     pub systemd: bool,
-    /// `CARGO_TARGET_DIR`s go under it (`<build root>/landing`, [`build_root`]).
+    /// `CARGO_TARGET_DIR`s go under it (`<build root>/landing`, [`build_root`]; on a host without
+    /// one, `~/.cache/cargo-target`).
     pub target_root: PathBuf,
     /// `$WT_ROOT` (`~/Projects/.worktrees`).
     pub work_root: PathBuf,
@@ -333,7 +346,7 @@ impl Config {
             systemd,
             target_root: std::env::var_os("LUCINA_AGENTD_TARGET_ROOT")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| build_root().join("landing")),
+                .unwrap_or_else(|| default_target_root(build_root(), &home)),
             work_root: std::env::var_os("WT_ROOT")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| projects.join(".worktrees")),
@@ -672,6 +685,32 @@ mod tests {
         );
     }
 
+    /// LA-C089 item 8: a host has the build root exactly when `<passwd home>/mnt/mybook` is there,
+    /// mounted or not; elsewhere the target root stays `<home>/.cache/cargo-target`.
+    #[test]
+    fn only_a_host_with_mnt_mybook_has_the_build_root() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().join("surya");
+        std::fs::create_dir_all(&home).unwrap();
+        assert_eq!(build_root_of(Some(&home)), None);
+        assert_eq!(
+            default_target_root(build_root_of(Some(&home)), &home),
+            home.join(".cache/cargo-target")
+        );
+        assert_eq!(build_root_of(None), None);
+        assert!(!home.join("mnt").exists(), "asking created the mount point");
+
+        let home = scratch.path().join("nezopt");
+        std::fs::create_dir_all(home.join("mnt/mybook")).unwrap();
+        let root = home.join("mnt/mybook/cargo-target");
+        assert_eq!(build_root_of(Some(&home)), Some(root.clone()));
+        assert_eq!(
+            default_target_root(build_root_of(Some(&home)), &home),
+            root.join("landing")
+        );
+        assert!(!root.exists(), "asking created the build root");
+    }
+
     /// LA-C089: `Config::from_env` in a child of this test binary, with `HOME` at `home` and
     /// `LUCINA_AGENTD_TARGET_ROOT` as `root`; the child prints its `target_root`.
     fn target_root_in_child(home: &Path, root: Option<&Path>) -> PathBuf {
@@ -717,11 +756,16 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let fake_home = scratch.path().join("not-the-passwd-home");
         let got = target_root_in_child(&fake_home, None);
-        assert_eq!(got, passwd_home.join("mnt/mybook/cargo-target/landing"));
-        assert!(
-            !got.starts_with(&fake_home),
-            "the default followed $HOME: {got:?}"
-        );
+        // Item 8: only a host with `<passwd home>/mnt/mybook` has the build root (only looked at here).
+        if passwd_home.join("mnt/mybook").is_dir() {
+            assert_eq!(got, passwd_home.join("mnt/mybook/cargo-target/landing"));
+            assert!(
+                !got.starts_with(&fake_home),
+                "the default followed $HOME: {got:?}"
+            );
+        } else {
+            assert_eq!(got, fake_home.join(".cache/cargo-target"));
+        }
         // The override still wins, as the tests use it.
         let over = scratch.path().join("override");
         assert_eq!(target_root_in_child(&fake_home, Some(&over)), over);

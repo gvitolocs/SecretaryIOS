@@ -381,7 +381,8 @@ struct Exec {
     /// unit (a test, a child-process fallback), and every step says so.
     executor_unit: Option<String>,
     /// The build root on the mybook disk (LA-C089): a target under it is used only while the root
-    /// carries its marker ([`super::BUILD_ROOT_MARKER`]). `None` in a test unless the test sets one.
+    /// carries its marker ([`super::BUILD_ROOT_MARKER`]). `None` on a host without one
+    /// ([`super::build_root`]), and in a test unless the test sets one.
     build_root: Option<PathBuf>,
 }
 
@@ -443,7 +444,7 @@ impl Exec {
             build_root: if cfg!(test) {
                 None
             } else {
-                Some(super::build_root())
+                super::build_root()
             },
             spec,
             log,
@@ -2209,6 +2210,55 @@ mod tests {
             let (out, _) = job_under_build_root(root.path(), kind, "file");
             assert_eq!(out.code, "INVALID", "{kind:?}: {out:?}");
         }
+    }
+
+    /// LA-C089 item 8: a merge on a host whose passwd home is `<scratch>/home`, with or without
+    /// `mnt/mybook` and the marker, its root and target as the daemon would set them.
+    fn merge_on_host(scratch: &Path, mybook: bool, marker: bool) -> (Outcome, PathBuf) {
+        let home = scratch.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        if mybook {
+            std::fs::create_dir_all(home.join("mnt/mybook")).unwrap();
+        }
+        if marker {
+            let root = home.join("mnt/mybook/cargo-target");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join(crate::pipeline::BUILD_ROOT_MARKER), "").unwrap();
+        }
+        let build = crate::pipeline::build_root_of(Some(&home));
+        let target_root = crate::pipeline::default_target_root(build.clone(), &home);
+        let mut s = spec(scratch, scratch, "b", "h");
+        s.branch = None;
+        s.target_dir = target_root.join("R-landing").display().to_string();
+        s.target_root = Some(target_root);
+        let dir = scratch.join("job");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut x = Exec::open(&dir, s).unwrap();
+        x.build_root = build;
+        (x.job(), home)
+    }
+
+    #[test]
+    fn a_host_with_mnt_mybook_demands_the_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let (out, home) = merge_on_host(root.path(), true, false);
+        assert_eq!(out.code, "BUILD_ROOT_NOT_MOUNTED", "{out:?}");
+        assert!(!home.join("mnt/mybook/cargo-target").exists());
+        assert!(
+            !home.join(".cache").exists(),
+            "it fell back to the old root"
+        );
+        let root = tempfile::tempdir().unwrap();
+        let (out, _) = merge_on_host(root.path(), true, true);
+        assert_eq!(out.code, "INVALID", "{out:?}");
+    }
+
+    #[test]
+    fn a_host_without_mnt_mybook_keeps_the_old_root_and_never_asks_for_the_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let (out, home) = merge_on_host(root.path(), false, false);
+        assert_eq!(out.code, "INVALID", "{out:?}");
+        assert!(!home.join("mnt").exists(), "it made the mount point");
     }
 
     #[test]
