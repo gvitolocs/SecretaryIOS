@@ -244,6 +244,26 @@ terminal output is SSE and input is a POST. A WebSocket would need upgrade suppo
   `detach_agent`, `create_heartbeat`, `create_schedule`, `list_schedules`, `delete_schedule`, `delete_heartbeat`,
   `search_agents`) to Claude (`--mcp-config`) and ACP agents (`mcpServers`), and preapproves them: the daemon
   enforces the rules above. Codex isn't attached yet. `LUCINA_AGENTD_MCP=0` turns it off.
+- **Agents' MCP, the pipeline reads (LA-C086):** `LUCINA_AGENTD_MCP_PIPELINE=1` adds ten **read-only** tools to
+  that same server — `pipeline_board`, `job_list`, `job_show`, `job_log`, `task_list`, `work_list`, `work_show`,
+  `id_list`, `id_show`, `id_trace` — so another lead's own agent can follow the pipeline over MCP with no LLM in
+  the loop. Each one is a single `GET` on a route the daemon already serves (`/pipeline/board`,
+  `/pipeline/jobs?limit=`, `/pipeline/jobs/{id}`, `/pipeline/jobs/{id}/log`, `/pipeline/tasks`, `/work?lead=`,
+  `/work/{id}`, `/ids?lead=&kind=&state=`, `/ids/{id}`, `/ids/{id}/trace`) and nothing else; `job_list`'s `repo`
+  and `work_list`'s `state` are filtered here, because the daemon has no filter for them. Arguments are validated
+  before the socket is touched (a job id is `job_` and 12 hex characters, a work job id lower-case letters,
+  digits and `-`, a ledger id one of the forms `lucina-agents::ids` issues or a lead/area code, a limit
+  1..=100), and every answer is capped at the server's 12,000 characters — a log at its last 200 lines, keeping
+  the newest ones. Nothing here writes, merges, deploys, accepts, attests or touches a token. **The switch is
+  off by default:** unset, `0` or anything but `1` leaves the tool list exactly as it was. It stays off until the
+  authentication and scope layer that gates these reads for a caller other than the owner's own agent lands,
+  which is a later change by another writer. `work wait` is not among them: the daemon serves `/work/{id}/wait`
+  as a `POST` with a body only, so a GET-only tool for it needs a route of its own first.
+- **Agents' MCP, its instructions:** `initialize` answers with the shared guidelines too — when
+  `docs/agent-guidelines.md` is on the trunk of the repo of the server's working directory, its text is appended
+  after the one-line instructions, read exactly as `crate::guidelines` reads it for agents (from the trunk, the
+  4096-byte cap, nothing at all on any error), so a client agent that agentd never starts still gets the rules
+  (LA-C086).
 - **Juno shell tool:** an agent labelled `codecor.juno=bash` (a Claude agent in a mode that asks before each call)
   also gets `lagent juno-mcp` (server `juno`, one tool `juno_bash`) in its `--mcp-config`, next to `lucina-agents`.
   Its tools are **never preapproved**: no tool policy and no "allow always" (`updatedPermissions` is dropped for
