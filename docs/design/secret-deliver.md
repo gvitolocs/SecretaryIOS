@@ -87,7 +87,10 @@ answering right now, not that he is looking at it.
   - lucina-rs checks signature, audience, version and time, that name, target, project, environment and path equal the
     request's (an assertion for another request is worthless), and that the nonce was not used before (kept in memory
     until the assertion could no longer verify). A restart inside those two minutes forgets the nonces, so one assertion
-    could then be used once more; accepted, since it still only reaches the listed targets.
+    could then be used once more; accepted, since it still only reaches the listed targets. The verify, the field check
+    and the nonce check run under one lock with one `now` that never goes below the largest one used before (a floor),
+    so neither two calls racing nor a clock stepping back can evict a nonce and let its assertion through again (SDV-04).
+    The time checks use checked arithmetic: a sum or difference outside i64 is a refusal, never a wrap (SDV-05).
   - only a VALID assertion carrying `secrets` makes the caller `mcp+secrets` (no card). A valid assertion without
     `secrets` is an MCP caller that needs a card. A body with no assertion is a `service` caller (or `chat`, `telegram`,
     `web` as named) with no capabilities: a card. A body that says `kind: "mcp"`, or that carries an assertion, but whose
