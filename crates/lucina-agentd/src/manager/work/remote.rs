@@ -123,12 +123,14 @@ fn holds_place(j: &WorkJob, host: &str) -> bool {
 }
 
 /// The compare-and-set of a resume: the job must still be suspended on `host` at the moment
-/// `next` changes it, under the one lock that guards the list.
+/// `next` changes it, under the one lock that guards the list, and, with `expect_resumes`, it
+/// must be the run the caller read: no other resume took it up since (its `resumes` counts
+/// them). A claim that takes counts one more.
 fn claim_suspended(
     jobs: &mut [WorkJob],
     id: &str,
     host: &str,
-    _expect_resumes: Option<u32>,
+    expect_resumes: Option<u32>,
     next: impl FnOnce(&mut WorkJob),
 ) -> Result<WorkJob, String> {
     let j = jobs
@@ -141,7 +143,12 @@ fn claim_suspended(
             j.state.as_str()
         ));
     }
+    // Suspended again, but not the run the caller read: another resume took it in between.
+    if expect_resumes.is_some_and(|n| n != j.resumes) {
+        return Err(format!("{id}: the run changed meanwhile; try again"));
+    }
     next(j);
+    j.resumes = j.resumes.saturating_add(1);
     Ok(j.clone())
 }
 
