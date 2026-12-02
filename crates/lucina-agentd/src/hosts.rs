@@ -1,18 +1,23 @@
 //! The hosts agentd may run Qoder work on besides nezopt (LA-C088): the table, the probe, and
 //! the shell lines a remote run sends over ssh. The flow that uses them is in
-//! [`crate::manager`] (`remote.rs`); the design note is `docs/design/agents-pipeline.md`.
+//! [`crate::manager`] (`work/remote.rs`); the design note is `docs/design/agents-pipeline.md`.
 //!
 //! The table is `<state dir>/hosts.toml`, read once at start. No file is no remote hosts, and
 //! agentd behaves exactly as it did before the table existed.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 /// The file name in the state directory.
 pub const FILE: &str = "hosts.toml";
+
+/// The coordinator's limits: at most two runs at once on a host, one cargo job.
+const DEFAULT_MAX_RUNS: u32 = 2;
+const DEFAULT_CARGO_JOBS: u32 = 1;
+const DEFAULT_TIMEOUT_SECS: u64 = 3600;
 
 /// One host a run may be placed on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -42,13 +47,101 @@ pub struct HostTable {
     pub verify_runner: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TableFile {
+    #[serde(default)]
+    hosts: BTreeMap<String, HostFile>,
+    #[serde(default)]
+    verify_runner: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostFile {
+    ssh: String,
+    probe: String,
+    #[serde(default)]
+    shell: String,
+    work_root: String,
+    #[serde(default)]
+    max_runs: Option<u32>,
+    #[serde(default)]
+    cargo_jobs: Option<u32>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
 impl HostTable {
-    pub fn parse(_text: &str) -> Result<HostTable, String> {
-        Err("not yet".into())
+    /// Reads and checks the table: every value that ends up on a command line is one the
+    /// rules below allow, so nothing in the file can add an ssh option or leave the work root.
+    pub fn parse(text: &str) -> Result<HostTable, String> {
+        let file: TableFile = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut hosts = Vec::new();
+        for (name, h) in file.hosts {
+            let bad = |what: &str| format!("host \"{name}\": {what}");
+            let plain = |s: &str| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            };
+            if !plain(&name) || name.bytes().any(|b| b.is_ascii_uppercase()) {
+                return Err(bad("the name must be lower-case letters, digits, - _ ."));
+            }
+            if !plain(&h.ssh) || h.ssh.starts_with('-') {
+                return Err(bad("ssh must be a plain alias (letters, digits, - _ .)"));
+            }
+            let port_ok = h
+                .probe
+                .rsplit_once(':')
+                .is_some_and(|(addr, port)| !addr.is_empty() && port.parse::<u16>().is_ok());
+            if !port_ok {
+                return Err(bad("probe must be address:port"));
+            }
+            let rel = h.work_root.strip_prefix("~/").unwrap_or(&h.work_root);
+            let root_ok = (h.work_root.starts_with('/') || h.work_root.starts_with("~/"))
+                && !rel.trim_matches('/').is_empty()
+                && Path::new(rel)
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_) | Component::RootDir))
+                && !h.work_root.contains(['\n', '\0']);
+            if !root_ok {
+                return Err(bad(
+                    "work_root must be absolute or ~/..., not / or ~ itself, with no .. in it",
+                ));
+            }
+            let max_runs = h.max_runs.unwrap_or(DEFAULT_MAX_RUNS);
+            if max_runs == 0 {
+                return Err(bad("max_runs must be at least 1"));
+            }
+            let cargo_jobs = h.cargo_jobs.unwrap_or(DEFAULT_CARGO_JOBS);
+            if cargo_jobs == 0 {
+                return Err(bad("cargo_jobs must be at least 1"));
+            }
+            hosts.push(Host {
+                name,
+                ssh: h.ssh,
+                probe: h.probe,
+                shell: h.shell.trim().to_string(),
+                work_root: h.work_root.trim_end_matches('/').to_string(),
+                max_runs,
+                cargo_jobs,
+                timeout_secs: h.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).max(1),
+            });
+        }
+        Ok(HostTable {
+            hosts,
+            verify_runner: file.verify_runner,
+        })
     }
 
-    pub fn load(_path: &Path) -> Result<HostTable, String> {
-        Ok(HostTable::default())
+    /// The table at `path`; a missing file is an empty table.
+    pub fn load(path: &Path) -> Result<HostTable, String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text).map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HostTable::default()),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<&Host> {
@@ -57,63 +150,157 @@ impl HostTable {
 }
 
 /// Whether a TCP connection to `addr` opens within `limit`.
-pub async fn probe(_addr: &str, _limit: Duration) -> bool {
-    false
+pub async fn probe(addr: &str, limit: Duration) -> bool {
+    matches!(
+        tokio::time::timeout(limit, tokio::net::TcpStream::connect(addr)).await,
+        Ok(Ok(_))
+    )
 }
 
 /// `s` as one shell word.
 pub fn sq(s: &str) -> String {
-    s.to_string()
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// The model Qoder is called with for a lane model.
-pub fn qoder_model(_lane_model: Option<&str>) -> String {
-    String::new()
+/// The model Qoder is called with for a lane model: the wrapper's `auto-free` is `efficient`
+/// today, and so is no model at all.
+pub fn qoder_model(lane_model: Option<&str>) -> String {
+    match lane_model.map(str::trim) {
+        None | Some("") | Some("auto-free") => "efficient".into(),
+        Some(m) => m.to_string(),
+    }
 }
 
-/// The arguments of the Qoder call, after `qodercli`.
-pub fn qoder_args(_model: &str) -> Vec<String> {
-    Vec::new()
+/// The arguments of the Qoder call after `qodercli`: the lane wrapper's own call.
+pub fn qoder_args(model: &str) -> Vec<String> {
+    let mut a: Vec<String> = ["-p", "-m", model, "--output-format", "json"]
+        .map(String::from)
+        .to_vec();
+    a.push("--dangerously-skip-permissions".into());
+    for tool in [
+        "TaskCreate",
+        "TaskUpdate",
+        "TaskList",
+        "TaskGet",
+        "TodoWrite",
+    ] {
+        a.push("--disallowed-tools".into());
+        a.push(tool.into());
+    }
+    a.extend(
+        [
+            "--settings",
+            r#"{"autoMemoryEnabled":false,"autoMemoryUserScopeEnabled":false,"dream":{"enabled":false}}"#,
+            "--strict-mcp-config",
+            "--mcp-config",
+            r#"{"mcpServers":{}}"#,
+        ]
+        .map(String::from),
+    );
+    a
 }
 
-/// The arguments of `ssh` before the remote line.
-pub fn ssh_args(_host: &Host) -> Vec<String> {
-    Vec::new()
+/// The arguments of `ssh` before the remote line: never a prompt, a short connect, and a
+/// host that stops answering ends the call within a minute.
+pub fn ssh_args(host: &Host) -> Vec<String> {
+    let mut a = Vec::new();
+    for o in [
+        "BatchMode=yes",
+        "ConnectTimeout=5",
+        "ServerAliveInterval=15",
+        "ServerAliveCountMax=4",
+    ] {
+        a.push("-o".to_string());
+        a.push(o.to_string());
+    }
+    a.push(host.ssh.clone());
+    a
 }
 
-/// The line ssh runs on the host: the command under the host's shell prefix.
-pub fn remote_line(_host: &Host, _cmd: &str) -> String {
-    String::new()
+/// The line ssh runs on the host: the command under the host's shell prefix, quoted as one
+/// word after it; with no prefix, the command as it is.
+pub fn remote_line(host: &Host, cmd: &str) -> String {
+    if host.shell.is_empty() {
+        cmd.to_string()
+    } else {
+        format!("{} {}", host.shell, sq(cmd))
+    }
 }
 
-/// The run directory of job `id` on the host, as a shell expression.
-pub fn run_dir_expr(_host: &Host, _id: &str) -> String {
-    String::new()
+/// The run directory of job `id` on the host, as a shell expression: a `~/` root is spelled
+/// with `"$HOME"` so the shell expands it, every name is quoted.
+pub fn run_dir_expr(host: &Host, id: &str) -> String {
+    match host.work_root.strip_prefix("~/") {
+        Some(rest) => format!("\"$HOME\"/{}/{}", sq(rest), sq(id)),
+        None => format!("{}/{}", sq(&host.work_root), sq(id)),
+    }
 }
 
-/// Takes the bundle on stdin and clones `branch` of it into `<run dir>/ws`.
-pub fn receive_cmd(_host: &Host, _id: &str, _branch: &str) -> String {
-    String::new()
+/// Takes the bundle on stdin and clones `branch` of it into `<run dir>/ws`, in a directory
+/// that must not be there yet; prints `LUCINA-OK` when the clone is in place.
+pub fn receive_cmd(host: &Host, id: &str, branch: &str) -> String {
+    let d = run_dir_expr(host, id);
+    format!(
+        "set -e; d={d}; rm -rf \"$d\"; mkdir -p \"$d\"; cat > \"$d/in.bundle\"; \
+         git clone -q --branch {b} \"$d/in.bundle\" \"$d/ws\"; rm -f \"$d/in.bundle\"; echo LUCINA-OK",
+        b = sq(branch)
+    )
 }
 
-/// Runs Qoder in `<run dir>/ws` with the spec on stdin; prints `LUCINA-RC <code>` at the end.
-pub fn run_cmd(_host: &Host, _id: &str, _model: &str, _timeout: u64) -> String {
-    String::new()
+/// Runs Qoder in `<run dir>/ws` with the spec on stdin; keeps its pid while it runs and its
+/// code after (non-zero also when the answer says `"is_error": true`), and prints
+/// `LUCINA-RC <code>` at the end.
+pub fn run_cmd(host: &Host, id: &str, model: &str, timeout: u64) -> String {
+    let d = run_dir_expr(host, id);
+    // The flags as they are (they are plain words), every value quoted.
+    let args: Vec<String> = qoder_args(model)
+        .iter()
+        .map(|a| {
+            let flag =
+                a.starts_with('-') && a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+            if flag {
+                a.clone()
+            } else {
+                sq(a)
+            }
+        })
+        .collect();
+    format!(
+        "d={d}; cd \"$d/ws\" || exit 97; rm -f \"$d/exit\"; echo $$ > \"$d/pid\"; \
+         CARGO_BUILD_JOBS={jobs} nice -n 10 timeout {timeout} qodercli {args} > \"$d/qoder.json\" 2> \"$d/qoder.err\"; \
+         rc=$?; if [ \"$rc\" -eq 0 ] && grep -Eq '\"is_error\"[[:space:]]*:[[:space:]]*true' \"$d/qoder.json\"; then rc=1; fi; \
+         echo \"$rc\" > \"$d/exit\"; rm -f \"$d/pid\"; echo \"LUCINA-RC $rc\"",
+        jobs = host.cargo_jobs,
+        args = args.join(" ")
+    )
 }
 
 /// Prints what the run directory holds (see [`parse_info`]).
-pub fn info_cmd(_host: &Host, _id: &str) -> String {
-    String::new()
+pub fn info_cmd(host: &Host, id: &str) -> String {
+    let d = run_dir_expr(host, id);
+    format!(
+        "d={d}; if [ -d \"$d/ws/.git\" ]; then echo 'ws yes'; \
+         echo \"head $(git -C \"$d/ws\" rev-parse HEAD 2>/dev/null)\"; \
+         echo \"dirty $(git -C \"$d/ws\" status --porcelain | wc -l)\"; \
+         else echo 'ws no'; echo 'head '; echo 'dirty 0'; fi; \
+         if [ -f \"$d/exit\" ]; then echo \"exit $(cat \"$d/exit\")\"; \
+         elif [ -f \"$d/pid\" ] && kill -0 \"$(cat \"$d/pid\")\" 2>/dev/null; then echo 'exit running'; \
+         else echo 'exit none'; fi; echo LUCINA-OK"
+    )
 }
 
 /// Writes a bundle of the commits after `base` to stdout.
-pub fn bundle_cmd(_host: &Host, _id: &str, _base: &str) -> String {
-    String::new()
+pub fn bundle_cmd(host: &Host, id: &str, base: &str) -> String {
+    let d = run_dir_expr(host, id);
+    format!(
+        "cd {d}/ws && git bundle create -q - HEAD {not}",
+        not = sq(&format!("^{base}"))
+    )
 }
 
 /// Removes the run directory.
-pub fn remove_cmd(_host: &Host, _id: &str) -> String {
-    String::new()
+pub fn remove_cmd(host: &Host, id: &str) -> String {
+    format!("rm -rf {}", run_dir_expr(host, id))
 }
 
 /// What the run directory on the host holds.
@@ -138,14 +325,34 @@ pub enum RemoteExit {
 }
 
 /// Reads what [`info_cmd`] printed; `None` when the end marker is missing.
-pub fn parse_info(_text: &str) -> Option<RemoteInfo> {
-    None
+pub fn parse_info(text: &str) -> Option<RemoteInfo> {
+    if !text.lines().any(|l| l.trim() == "LUCINA-OK") {
+        return None;
+    }
+    let field = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(' ').map(str::trim))
+    };
+    let head = field("head").filter(|h| !h.is_empty()).map(str::to_string);
+    let exit = match field("exit")? {
+        "running" => RemoteExit::Running,
+        "none" | "" => RemoteExit::Never,
+        n => n.parse().map(RemoteExit::Code).ok()?,
+    };
+    Some(RemoteInfo {
+        ws: field("ws")? == "yes",
+        head,
+        dirty: field("dirty")?.parse().ok()?,
+        exit,
+    })
 }
 
 /// The code of a finished run call: `LUCINA-RC <n>` in its output, `None` without it (the
 /// connection went before the end).
-pub fn parse_rc(_text: &str) -> Option<i32> {
-    None
+pub fn parse_rc(text: &str) -> Option<i32> {
+    text.lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("LUCINA-RC ")?.trim().parse().ok())
 }
 
 #[cfg(test)]
