@@ -391,15 +391,25 @@ impl Config {
         }
         for (var, slot) in [
             ("SECRETARY_MCP_AGENTS_TOKEN_FILE", &mut cfg.agents.mcp_token),
-            ("SECRETARY_AGENTS_BROKER_TOKEN_FILE", &mut cfg.agents.broker_token),
+            (
+                "SECRETARY_AGENTS_BROKER_TOKEN_FILE",
+                &mut cfg.agents.broker_token,
+            ),
         ] {
             if let Some(path) = get(var) {
                 let token = read_secret_file(&path, var)?;
-                *slot = Some(crate::service::ServiceToken::from_secret(&token).with_context(|| var.to_owned())?);
+                *slot = Some(
+                    crate::service::ServiceToken::from_secret(&token)
+                        .with_context(|| var.to_owned())?,
+                );
             }
         }
         if let Some(ids) = get("SECRETARY_MCP_DEVICE_IDS") {
-            cfg.agents.mcp_devices = ids.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
+            cfg.agents.mcp_devices = ids
+                .split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
         }
         if let Some(v) = get("SECRETARY_TODOIST_SYNC_SECS") {
             let n: u64 = v
