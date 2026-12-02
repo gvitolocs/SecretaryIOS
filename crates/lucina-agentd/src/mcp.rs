@@ -386,7 +386,7 @@ fn raw(a: &Value, k: &str) -> Result<Option<String>, String> {
 /// A pipeline job id: `job_` and 12 lower-case hex characters, as `pipeline::new_id("job")` makes
 /// them. The daemon looks a job up by this exact id, and its log directory is named by it.
 fn job_id(a: &Value) -> Result<String, String> {
-    let bad = || format!("`id` is not a pipeline job id (job_ and 12 hex characters)");
+    let bad = || "`id` is not a pipeline job id (job_ and 12 hex characters)".to_string();
     let s = seg(a, "id").map_err(|_| bad())?;
     let hex = s.strip_prefix("job_").ok_or_else(bad)?;
     if hex.len() == 12 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
@@ -399,7 +399,7 @@ fn job_id(a: &Value) -> Result<String, String> {
 /// A work job id: lower-case letters, digits and `-` — what `lane_run_id` makes and what
 /// `manager::work::scope_unit` accepts for the job it runs.
 fn work_id(a: &Value) -> Result<String, String> {
-    let bad = || format!("`id` is not a work job id (lower-case letters, digits and - only)");
+    let bad = || "`id` is not a work job id (lower-case letters, digits and - only)".to_string();
     let s = raw(a, "id").map_err(|_| bad())?.ok_or_else(bad)?;
     if s.bytes()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -414,9 +414,8 @@ fn work_id(a: &Value) -> Result<String, String> {
 /// are rows of the ledger too).
 fn ledger_id(a: &Value) -> Result<String, String> {
     let bad = || {
-        format!(
-            "`id` is not a ledger id (LA-R001, LA-C086, LA-V003, HOST-11, or a lead or area code)"
-        )
+        "`id` is not a ledger id (LA-R001, LA-C086, LA-V003, HOST-11, or a lead or area code)"
+            .to_string()
     };
     let s = seg(a, "id").map_err(|_| bad())?;
     if lucina_agents::ids::parse_id(&s).is_some()
@@ -448,7 +447,7 @@ fn work_state(a: &Value) -> Result<Option<String>, String> {
     };
     serde_json::from_value::<lucina_agents::work::WorkState>(Value::String(state.clone()))
         .map_err(|_| {
-            format!("`state` is not a work state (e.g. queued, running, verified, ended_empty)")
+            "`state` is not a work state (e.g. queued, running, verified, ended_empty)".to_string()
         })?;
     Ok(Some(state))
 }
@@ -458,9 +457,8 @@ fn id_kind(a: &Value) -> Result<Option<String>, String> {
     let Some(kind) = slug(a, "kind")? else {
         return Ok(None);
     };
-    lucina_agents::ids::Kind::parse(&kind).ok_or(format!(
-        "`kind` is not an id kind (run, change, version, finding, lead, area)"
-    ))?;
+    lucina_agents::ids::Kind::parse(&kind)
+        .ok_or("`kind` is not an id kind (run, change, version, finding, lead, area)")?;
     Ok(Some(kind))
 }
 
@@ -514,13 +512,15 @@ fn job_row(j: &Value) -> String {
         Value::Number(n) => n.to_string(),
         _ => "-".into(),
     };
+    let repo = text(j, "repo");
+    let repo = repo.rsplit('/').next().unwrap_or("");
     format!(
         "- {} · {} · {} · {} · {} · {}",
         text(j, "jobId"),
         what,
         text(j, "state"),
         result,
-        text(j, "repo").rsplit('/').next().unwrap_or("").to_string(),
+        repo,
         text(j, "createdAt")
     )
 }
