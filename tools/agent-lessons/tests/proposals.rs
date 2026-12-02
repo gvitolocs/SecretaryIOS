@@ -195,6 +195,45 @@ fn the_report_lists_what_it_raised() {
 }
 
 #[test]
+fn t11_is_measured_over_the_runs_the_daemon_started() {
+    // The big corpus: 6 of its 17 runs are agentd's, and none of them carries a version.
+    let (_w, r) = raised();
+    let l = line(&r, "T11");
+    assert!(
+        has(l, "fired"),
+        "daemon runs with no version went unremarked: {l}"
+    );
+    assert!(
+        has(l, "0 of 6"),
+        "T11 is not measured over the daemon's runs: {l}"
+    );
+    assert!(
+        has(l, "daemon"),
+        "T11 does not say which runs it counts: {l}"
+    );
+}
+
+#[test]
+fn a_night_of_lane_runs_alone_raises_no_guideline_proposal() {
+    // Lane writes no version field, so a corpus of lane runs says nothing about the guideline
+    // version — it is not a finding, it is the shape of the store (LA-C087).
+    let v = world(LANE_ONLY_CORPUS);
+    let run = nightly(&v, &["--date", DATE]);
+    let text = read(&v.out.join(format!("report-{DATE}.md")));
+    assert_eq!(run.code, 1, "stderr: {}", run.stderr);
+    let l = line(&text, "T11");
+    assert!(
+        has(l, "quiet"),
+        "a night with no daemon run raised T11: {l}"
+    );
+    assert_eq!(
+        proposals(&v),
+        vec!["numbers-the-records-do-not-hold".to_string()],
+        "a lane-only night wrote packages beyond the one it crossed"
+    );
+}
+
+#[test]
 fn a_corpus_too_small_to_say_anything_raises_nothing() {
     let v = world("corpus-versioned");
     let run = nightly(&v, &["--date", DATE]);

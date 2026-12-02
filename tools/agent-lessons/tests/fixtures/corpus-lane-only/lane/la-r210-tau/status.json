@@ -1,0 +1,19 @@
+{
+  "id": "la-r210-tau",
+  "state": "verified",
+  "lead": "LA",
+  "run": "LA-R210",
+  "change": "LA-C090",
+  "final_lane": "qwen-3-coder",
+  "model": "qwen3-coder-480b",
+  "created": "2026-11-27T09:00:00Z",
+  "updated": "2026-11-27T13:00:00Z",
+  "attempts": [
+    { "lane": "qwen-3-coder", "outcome": "ok", "reason": "CANARY" }
+  ],
+  "verify": { "ran": true, "exit_code": 0, "timed_out": false },
+  "dirty_files": [],
+  "cooldowns": [],
+  "accepted": { "at": "2026-11-28T09:00:00Z" },
+  "note": "CANARY"
+}

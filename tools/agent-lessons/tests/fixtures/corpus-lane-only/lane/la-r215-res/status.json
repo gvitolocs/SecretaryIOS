@@ -1,0 +1,18 @@
+{
+  "id": "la-r215-res",
+  "state": "reported_done",
+  "lead": "LA",
+  "run": "LA-R215",
+  "change": "LA-C095",
+  "final_lane": "deepseek-v3",
+  "model": "deepseek-v3.2",
+  "created": "2026-12-01T07:00:00Z",
+  "updated": "2026-12-01T09:00:00Z",
+  "attempts": [
+    { "lane": "deepseek-v3", "outcome": "ok", "reason": "CANARY" }
+  ],
+  "verify": { "ran": true, "exit_code": 0, "timed_out": false },
+  "dirty_files": [],
+  "cooldowns": [],
+  "accepted": { "at": "2026-12-01T10:00:00Z" }
+}

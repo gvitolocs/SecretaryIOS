@@ -2,8 +2,10 @@
 
 `corpus/` is one night's worth of records, written by hand in the shapes `lane` and `lucina-agentd`
 actually write — `status.json` per lane run directory, `work/jobs.json` as agentd's run store,
-`ids/ids.jsonl` as the id store. `corpus-versioned/` is a second, smaller one whose records *do*
+`ids/ids.jsonl` as the id store. `corpus-versioned/` is a second, smaller one whose agentd rows *do*
 carry a guideline version, so the number that reads is tested as well as the one that does not.
+`corpus-lane-only/` is a third: a night of lane runs and no daemon row at all, which is the shape
+that must not raise the guideline proposal (LA-C087).
 
 It is invented, like `crates/lucina-agents/tests/fixtures/lane/README.md` says of its own samples,
 but the field names and both layout generations come from this repository: the older generation is
@@ -21,7 +23,7 @@ What is in `corpus/`:
 
 | store | what it holds |
 | --- | --- |
-| `lane/` | 18 run directories: 16 with a readable `status.json`, `la-r116-rho` with none, `la-r117-sigma` with one that is not JSON |
+| `lane/` | 18 run directories: 16 with a readable `status.json`, `la-r116-rho` with none, `la-r117-sigma` with one that is not JSON — plus `_locks/` and `_probe/`, the two bookkeeping directories `lane` keeps among its runs, which are not runs and must not be counted as unreadable ones |
 | `state/work/jobs.json` | 6 agentd rows — 4 of them the same runs `lane` describes, 2 (`la-r118-omicron`, `la-r119-direct`) that only agentd ever heard of |
 | `state/work/la-r100-alpha/` | `spec.md`, `run.out`, `run.err`: text a run leaves behind, which the tool must never open |
 | `state/ids/ids.jsonl` | 42 lines: 39 rows (`id`-shaped JSON), 1 line that is not JSON, 2 blank — of the 39, 35 are `run` rows, 4 are `change` rows, and one of the run rows is an annotation row |
@@ -29,6 +31,11 @@ What is in `corpus/`:
 The 16 readable lane runs are 15 inside the report's 14-day window (2026-11-17 to 2026-12-01) and
 one, `la-r090-old`, from October outside it. `la-r109-kappa` carries a state neither store's schema
 allows (`paused_by_hand`) and `la-r110-lambda` is still `running`.
+
+`corpus-versioned/` holds four lane runs and three agentd rows for three of them, and no id store:
+two lane records carry the version under each of the two spellings (`guidelines_hash`,
+`guidelinesHash`), and the third version comes from the agentd row alone (`guidelinesHash`), which is
+where a live version actually comes from. Four runs is under `MIN_RUNS`, so it raises nothing.
 
 The numbers the tests assert are the numbers these files say. They are listed in
 `tests/expected.rs`, so changing a fixture means changing the expectation in one place.

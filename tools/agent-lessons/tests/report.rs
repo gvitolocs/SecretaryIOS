@@ -197,14 +197,76 @@ fn m14_cuts_the_same_numbers_by_lead() {
 #[test]
 fn m15_says_which_guideline_version_a_run_saw_and_admits_it_is_nowhere() {
     let r = nightly_report();
-    line_says(&r, "M15", &["not recorded", "0 of 17"]);
+    // Counted over the runs the daemon started — the only ones a version is written on — and the
+    // lane runs of the night are named as carrying none by design.
+    line_says(&r, "M15", &["not recorded", "0 of 6", "by design"]);
+    assert!(
+        has(line(&r, "M15"), "11"),
+        "M15 does not say how many lane-only runs the night held: {}",
+        line(&r, "M15")
+    );
 
-    // The same metric, when a record does carry one: 2 of 4, in either spelling.
+    // The same metric, when a record does carry one: 3 of 3, from both spellings of both stores.
     let v = world("corpus-versioned");
     let run = nightly(&v, &["--date", DATE]);
     assert_eq!(run.code, 0, "stderr was: {}", run.stderr);
     let text = read(&v.out.join(format!("report-{DATE}.md")));
-    line_says(&text, "M15", &["2 of 4", "1a2b3c4d5e6f"]);
+    line_says(&text, "M15", &["3 of 3", "1a2b3c4d5e6f", "9f8e7d6c5b4a"]);
+}
+
+#[test]
+fn m15_counts_nothing_when_no_daemon_run_was_in_the_night() {
+    // A lane run carries no version field: the metric says so instead of blaming the corpus.
+    let v = world(LANE_ONLY_CORPUS);
+    let run = nightly(&v, &["--date", DATE]);
+    assert_eq!(run.code, 1, "stderr was: {}", run.stderr);
+    let text = read(&v.out.join(format!("report-{DATE}.md")));
+    line_says(&text, "M15", &["0 of 0", "by design", LANE_ONLY_RUNS]);
+    assert!(
+        has(line(&text, "M15"), "daemon"),
+        "M15 does not name the store a version comes from: {}",
+        line(&text, "M15")
+    );
+}
+
+#[test]
+fn the_lanes_own_bookkeeping_is_not_counted_as_a_run_that_could_not_be_read() {
+    // `_locks`, `_probe` and their like are `lane`'s own folders among the run directories. A real
+    // run directory with no status.json is still named, and neither of these is a record at all.
+    let r = nightly_report();
+    for dir in ["_locks", "_probe"] {
+        assert!(
+            !has(&r, dir),
+            "the report counted the bookkeeping directory {dir:?} as a record it could not read"
+        );
+    }
+    line_says(&r, "M1", &["2 records unusable", "16 lane records"]);
+    let unreadable: Vec<&str> = r.lines().filter(|l| l.starts_with("- lane/")).collect();
+    assert!(
+        unreadable
+            .iter()
+            .any(|l| has(l, "la-r116-rho") && has(l, "no status.json")),
+        "a run directory with no status.json went unremarked: {unreadable:?}"
+    );
+    assert!(
+        unreadable.iter().any(|l| has(l, "la-r117-sigma")),
+        "a status.json that is not JSON went unremarked: {unreadable:?}"
+    );
+    for l in &unreadable {
+        assert!(
+            !l.contains('_'),
+            "a bookkeeping directory was listed among the unusable records: {l}"
+        );
+    }
+}
+
+#[test]
+fn the_report_points_at_the_one_page_the_coordinator_reads() {
+    let r = nightly_report();
+    assert!(
+        has(&r, &format!("package-{DATE}.md")),
+        "the report never names the daily package"
+    );
 }
 
 #[test]

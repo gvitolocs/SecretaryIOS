@@ -298,6 +298,57 @@ pub fn proposal_files(w: &World, slug: &str) -> Vec<String> {
     list(&w.out.join("proposals").join(slug))
 }
 
+/// The one page the coordinator is meant to read: `package-<date>.md`.
+pub fn package(w: &World) -> String {
+    let path = w.out.join(format!("package-{DATE}.md"));
+    assert!(
+        path.is_file(),
+        "no package at {}; out holds {:?}",
+        path.display(),
+        list(&w.out)
+    );
+    read(&path)
+}
+
+/// The numbered items of a package, each one paragraph.
+pub fn package_items(text: &str) -> Vec<String> {
+    text.split("\n\n")
+        .filter(|block| {
+            let head = block.lines().next().unwrap_or_default();
+            match head.split_once(". ") {
+                Some((num, rest)) => {
+                    !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty()
+                }
+                None => false,
+            }
+        })
+        .map(|block| block.trim().to_string())
+        .collect()
+}
+
+/// The threshold code an item leads with (`**T11 — …**`).
+pub fn item_code(item: &str) -> String {
+    let from = item.find('T').unwrap_or(0);
+    item[from..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+/// The part of an item after `Check:`, which must be a mechanical predicate.
+pub fn item_check(item: &str) -> String {
+    match item.split_once("Check:") {
+        Some((_, rest)) => rest
+            .split_once(" Package:")
+            .map(|(c, _)| c)
+            .unwrap_or(rest)
+            .trim()
+            .trim_end_matches('.')
+            .to_string(),
+        None => String::new(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The numbers the fixtures say. Each one is a fact about the JSON under
 // tests/fixtures, listed here so a test reads as a sentence.
@@ -364,8 +415,12 @@ pub const DURATION_MEASURED: &str = "15";
 pub const DURATION_MEDIAN: &str = "4h 00m";
 pub const DURATION_MAX: &str = "14h 00m";
 
-/// M15: no live record carries a guideline version.
-pub const GUIDELINE_OF: (&str, &str) = ("0", "17");
+/// M15: the daemon's runs in the big corpus, none of them carrying a version.
+pub const GUIDELINE_OF: (&str, &str) = ("0", "6");
+
+/// The night of `corpus-lane-only`: six lane runs, no agentd row, so no run that could carry one.
+pub const LANE_ONLY_CORPUS: &str = "corpus-lane-only";
+pub const LANE_ONLY_RUNS: &str = "6";
 
 /// Which thresholds fired, which did not, and the packages that came of it. Each fired threshold
 /// writes its own directory; the two quiet ones are the retry rate (29%, limit 40%) and the answer
