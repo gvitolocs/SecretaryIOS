@@ -83,12 +83,15 @@ final class AgentsOverviewTests: XCTestCase {
     {"error":{"code":"unauthorized","message":"missing access key"}}
     """
 
+    /// The store the screen has: the view says it is up before it asks for anything, so these do too.
     private func store(_ replies: @escaping (URLRequest) -> StubURLProtocol.Reply,
                        debounce: Duration = .milliseconds(40),
                        floorSeconds: TimeInterval = 0) -> AgentsOverviewStore {
         StubURLProtocol.handler = replies
         let client = StubURLProtocol.makeClient()
-        return AgentsOverviewStore(api: { AgentsAPI(client: client) }, debounce: debounce, floorSeconds: floorSeconds)
+        let s = AgentsOverviewStore(api: { AgentsAPI(client: client) }, debounce: debounce, floorSeconds: floorSeconds)
+        s.setActive(true)
+        return s
     }
 
     private func overviewStore(_ body: String = AgentsOverviewTests.overviewJSON) -> AgentsOverviewStore {
@@ -398,12 +401,27 @@ final class AgentsOverviewTests: XCTestCase {
     }
 
     func testTheFloorHoldsTwoFetchesApart() async throws {
-        let s = store({ _ in StubURLProtocol.Reply(body: Self.overviewJSON) }, debounce: .milliseconds(20), floor: .seconds(6))
+        let s = store({ _ in StubURLProtocol.Reply(body: Self.overviewJSON) }, debounce: .milliseconds(20), floorSeconds: 6)
         await s.refresh()
         let before = StubURLProtocol.requests.count
         s.noteStreamEvent(.reset)
         try? await Task.sleep(for: .milliseconds(400))
-        XCTAssertEqual(StubURLProtocol.requests.count, before, "the 20 s floor is still counting")
+        XCTAssertEqual(StubURLProtocol.requests.count, before, "the floor is still counting")
+    }
+
+    func testAScreenThatIsGoneAsksForNothing() async throws {
+        let s = store { _ in StubURLProtocol.Reply(body: Self.overviewJSON) }
+        s.setActive(false)
+        await s.refresh()
+        XCTAssertEqual(StubURLProtocol.requests.count, 0, "nothing is asked for while the screen is down")
+    }
+
+    func testAScheduledRefetchDiesWithTheScreen() async throws {
+        let s = store { _ in StubURLProtocol.Reply(body: Self.overviewJSON) }
+        s.noteStreamEvent(.reset)
+        s.setActive(false)
+        try? await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(StubURLProtocol.requests.count, 0, "the debounced fetch must not outlive the screen that armed it")
     }
 
     func testResetClearsEverything() async throws {
@@ -411,6 +429,7 @@ final class AgentsOverviewTests: XCTestCase {
         s.filter = .failed
         s.actionError = "nope"
         s.reset()
+        XCTAssertFalse(s.active, "signing out is not a screen looking at data")
         XCTAssertNil(s.payload)
         XCTAssertTrue(s.fallbackItems.isEmpty)
         XCTAssertFalse(s.loaded)

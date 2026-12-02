@@ -151,6 +151,9 @@ final class AgentsOverviewStore {
     var filter: OverviewFilter?
     /// The archived tail asks with a wider horizon (§4.1 (6)).
     var showArchived = false
+    /// The screen is up and the app is active. Nothing fetches without it: a debounced refetch armed
+    /// by a stream frame would otherwise outlive the screen and keep asking for data nobody looks at.
+    private(set) var active = false
 
     @ObservationIgnored var onTransportError: ((APIError) -> Void)?
     @ObservationIgnored private let api: () -> AgentsAPI?
@@ -251,8 +254,17 @@ final class AgentsOverviewStore {
 
     // MARK: - Fetch
 
+    /// The view says when it is on screen and when the app is in the foreground. Leaving either one
+    /// kills the refetch the stream armed: a screen nobody sees asks for nothing.
+    func setActive(_ on: Bool) {
+        active = on
+        guard !on else { return }
+        refetchTask?.cancel()
+        refetchTask = nil
+    }
+
     func refresh() async {
-        guard let api = api(), !refreshing else { return }
+        guard active, let api = api(), !refreshing else { return }
         refreshing = true
         defer { refreshing = false }
         generation += 1
@@ -352,11 +364,11 @@ final class AgentsOverviewStore {
     }
 
     private func schedule() {
-        guard refetchTask == nil else { return }
+        guard active, refetchTask == nil else { return }
         let wait = max(debounce, floorRemaining())
         refetchTask = Task { [weak self] in
             try? await Task.sleep(for: wait)
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, self.active else { return }
             self.refetchTask = nil
             await self.refresh()
         }
@@ -371,6 +383,7 @@ final class AgentsOverviewStore {
     func reset() {
         refetchTask?.cancel()
         refetchTask = nil
+        active = false
         payload = nil
         fallbackItems = []
         loaded = false

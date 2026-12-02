@@ -77,6 +77,7 @@ extension View {
 struct AgentsView: View {
     @Environment(AgentsStore.self) private var store
     @Environment(AgentsOverviewStore.self) private var overview
+    @Environment(\.scenePhase) private var phase
     @State private var showAllFailures = false
 
     private static let watchKey = "agentsOverview"
@@ -96,7 +97,11 @@ struct AgentsView: View {
         .navigationTitle(Text("Agents"))
         .toolbar { toolbar }
         .refreshable { await overview.refresh() }
-        .task { await overview.refresh() }
+        .task {
+            // The store fetches only while this screen is up and the app is front (§4.5).
+            overview.setActive(true)
+            await overview.refresh()
+        }
         .task {
             // Without the stream the screen is a dashboard, not a chat: one look every 30 s (§4.5).
             while !Task.isCancelled {
@@ -105,7 +110,14 @@ struct AgentsView: View {
             }
         }
         .onAppear { store.watch(Self.watchKey) { overview.noteStreamEvent($0) } }
-        .onDisappear { store.stopWatching(Self.watchKey) }
+        .onDisappear {
+            store.stopWatching(Self.watchKey)
+            overview.setActive(false)
+        }
+        .onChange(of: phase) { _, new in
+            overview.setActive(new == .active)
+            if new == .active { Task { await overview.refresh() } }
+        }
         .onChange(of: store.isLive) { _, live in
             if live { Task { await overview.refresh() } }
         }
