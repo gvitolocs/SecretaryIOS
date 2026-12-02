@@ -1,0 +1,479 @@
+//! `lagent work start --host` end to end (LA-C088): a real daemon, a host table, and stand-ins
+//! for everything that would leave this machine. `ssh` runs the remote line here with `sh -c`
+//! (and drops a Qoder call when `ssh-drop` exists); `gitleaks` exits 1 when `gitleaks-find`
+//! exists; `qodercli` records its arguments, stdin and `CARGO_BUILD_JOBS` and makes one commit
+//! (or a dirty file with `qoder-dirty`, or waits for `qoder-go` with `qoder-slow`); `lane`
+//! records `run` and answers `status` with a running status. The host is "online" while the
+//! test holds a listener on its probe port.
+
+mod common;
+
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use common::{Daemon, Run};
+use serde_json::Value;
+
+const SSH: &str = r#"#!/bin/sh
+D="${0%/*}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) shift 2 ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+alias="$1"
+shift
+printf '%s %s\n' "$alias" "$*" >> "$D/ssh.log"
+if [ -f "$D/ssh-drop" ]; then
+  case "$*" in *qodercli*) cat > /dev/null; exit 255 ;; esac
+fi
+exec sh -c "$*"
+"#;
+
+const GITLEAKS: &str = r#"#!/bin/sh
+D="${0%/*}"
+printf '%s\n' "$@" > "$D/gitleaks.args"
+if [ -f "$D/gitleaks-find" ]; then echo "1 leak found" >&2; exit 1; fi
+exit 0
+"#;
+
+const QODER: &str = r#"#!/bin/sh
+D="${0%/*}"
+printf '%s\n' "$@" > "$D/qoder.args"
+cat > "$D/qoder.stdin"
+printf 'CARGO_BUILD_JOBS=%s\n' "$CARGO_BUILD_JOBS" > "$D/qoder.env"
+pwd > "$D/qoder.pwd"
+if [ -f "$D/qoder-slow" ]; then
+  while [ ! -f "$D/qoder-go" ]; do sleep 0.1; done
+fi
+if [ -f "$D/qoder-dirty" ]; then
+  echo half > dirty.txt
+  echo '{"is_error":false,"result":"half"}'
+  exit 0
+fi
+echo done > report.md
+git add report.md
+git -c user.name=q -c user.email=q@q commit -q -m "remote work"
+echo '{"is_error":false,"result":"ok"}'
+"#;
+
+const LANE: &str = r#"#!/bin/sh
+D="${0%/*}"
+cmd="$1"
+shift
+case "$cmd" in
+run)
+  id=""
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = "--id" ]; then id="$a"; fi
+    prev="$a"
+  done
+  printf '%s\n' "$@" > "$D/$id.lane-args"
+  cat > "$D/$id.lane-stdin"
+  echo "$id"
+  ;;
+status)
+  if [ -f "$D/$1.lane-args" ]; then
+    printf '{"id":"%s","state":"running","owner":"LA","queue_position":null,"workspace":"/w","final_lane":"qoder","model":null,"attempts":[],"verify":null,"dirty_files":[],"note":null,"updated":"2026-12-02T10:00:00Z"}\n' "$1"
+  else
+    exit 2
+  fi
+  ;;
+ls) ;;
+*) exit 64 ;;
+esac
+"#;
+
+const LANES: &str = r#"
+[lanes.qoder]
+kind = "command"
+model = "auto-free"
+[lanes.zen]
+kind = "command"
+[categories]
+deep = ["qoder"]
+"#;
+
+struct Fixture {
+    root: tempfile::TempDir,
+    /// Held while the host is online.
+    listener: Option<TcpListener>,
+    port: u16,
+}
+
+impl Fixture {
+    fn new(max_runs: u32) -> Fixture {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        common::write_exec(&bin.join("ssh"), SSH);
+        common::write_exec(&bin.join("gitleaks"), GITLEAKS);
+        common::write_exec(&bin.join("qodercli"), QODER);
+        common::write_exec(&bin.join("lane"), LANE);
+        std::fs::write(root.path().join("chains.toml"), LANES).unwrap();
+        std::fs::write(root.path().join("spec.md"), "Write the report.\n").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hosts = format!(
+            "[hosts.s20]\nssh = \"s20\"\nprobe = \"127.0.0.1:{port}\"\nshell = \"\"\nwork_root = \"{}\"\nmax_runs = {max_runs}\n",
+            root.path().join("s20").display()
+        );
+        std::fs::write(root.path().join("hosts.toml"), hosts).unwrap();
+        Fixture {
+            root,
+            listener: Some(listener),
+            port,
+        }
+    }
+
+    fn bin(&self) -> PathBuf {
+        self.root.path().join("bin")
+    }
+
+    fn touch(&self, name: &str) {
+        std::fs::write(self.bin().join(name), "").unwrap();
+    }
+
+    fn offline(&mut self) {
+        self.listener = None;
+    }
+
+    fn daemon(&self) -> Daemon {
+        let bin = self.bin();
+        let p = |name: &str| bin.join(name).display().to_string();
+        Daemon::start_with_env(&[
+            ("LUCINA_AGENTD_LANE", p("lane")),
+            ("LUCINA_AGENTD_SSH", p("ssh")),
+            ("LUCINA_AGENTD_GITLEAKS", p("gitleaks")),
+            (
+                "LUCINA_AGENTD_HOSTS",
+                self.root.path().join("hosts.toml").display().to_string(),
+            ),
+            ("LUCINA_AGENTD_WORK_POLL_SECS", "1".to_string()),
+            ("LUCINA_AGENTD_WORK_SCOPE", "off".to_string()),
+            (
+                "LANE_CONFIG",
+                self.root.path().join("chains.toml").display().to_string(),
+            ),
+            ("PATH", format!("{}:/usr/bin:/bin", bin.display())),
+        ])
+    }
+
+    /// A git repository on branch `work`, with one commit.
+    fn repo(&self) -> String {
+        let dir = self.root.path().join("ws");
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "work"]);
+        std::fs::write(dir.join("README"), "repo\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(
+            &dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        );
+        dir.display().to_string()
+    }
+
+    fn remote_dir(&self, id: &str) -> PathBuf {
+        self.root.path().join("s20").join(id)
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn lagent(d: &Daemon, args: &[&str]) -> Run {
+    common::run(
+        Command::new(common::LAGENT)
+            .args(args)
+            .env("LUCINA_AGENTD_SOCKET", d.socket())
+            .env_remove("LAGENT_SESSION")
+            .env_remove("CLAUDE_CODE_HOST_SESSION_ID")
+            .env_remove("CLAUDE_CODE_SESSION_ID"),
+    )
+}
+
+fn json(d: &Daemon, args: &[&str]) -> Value {
+    let mut a = args.to_vec();
+    a.push("--json");
+    let r = lagent(d, &a);
+    assert_eq!(r.code, 0, "lagent {args:?}: {} {}", r.stdout, r.stderr);
+    serde_json::from_str(&r.stdout).unwrap_or_else(|e| panic!("lagent {args:?}: {e}: {}", r.stdout))
+}
+
+fn change(d: &Daemon) -> String {
+    let _ = lagent(d, &["id", "lead", "add", "LA", "a test lead"]);
+    json(
+        d,
+        &["id", "new", "change", "--lead", "LA", "--title", "a change"],
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn start_args<'a>(f: &'a Fixture, ws: &'a str, change: &'a str, spec: &'a str) -> Vec<&'a str> {
+    let _ = f;
+    vec![
+        "work",
+        "start",
+        "--lead",
+        "LA",
+        "--change",
+        change,
+        "--workspace",
+        ws,
+        "--spec",
+        spec,
+        "--cost",
+        "build",
+    ]
+}
+
+fn start(d: &Daemon, f: &Fixture, ws: &str, extra: &[&str]) -> Value {
+    let c = change(d);
+    let spec = f.root.path().join("spec.md").display().to_string();
+    let mut a = start_args(f, ws, &c, &spec);
+    a.extend_from_slice(extra);
+    json(d, &a)
+}
+
+fn show(d: &Daemon, id: &str) -> Value {
+    json(d, &["work", "show", id])
+}
+
+fn wait_state(d: &Daemon, id: &str, state: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let job = show(d, id);
+        if job["state"] == state {
+            return job;
+        }
+        assert!(Instant::now() < deadline, "waiting for {state}: {job}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn read(p: &Path) -> String {
+    std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+#[test]
+fn a_run_on_an_online_host_comes_back_as_commits_on_nezopt() {
+    let f = Fixture::new(2);
+    let d = f.daemon();
+    let ws = f.repo();
+    let base = git(Path::new(&ws), &["rev-parse", "HEAD"]);
+    let job = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    let id = job["id"].as_str().unwrap().to_string();
+    assert_eq!(job["host"], "s20", "{job}");
+    let done = wait_state(&d, &id, "done");
+    assert_eq!(done["empty"], false, "{done}");
+    // The commit came back into the nezopt worktree, on its branch.
+    let head = git(Path::new(&ws), &["rev-parse", "HEAD"]);
+    assert_ne!(head, base);
+    assert_eq!(done["afterHead"], head.as_str(), "{done}");
+    assert_eq!(read(&Path::new(&ws).join("report.md")), "done\n");
+    assert_eq!(
+        git(Path::new(&ws), &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "work"
+    );
+    // The Qoder call is the wrapper's, with the lane's model resolved, the jobs cap and the spec.
+    let args = read(&f.bin().join("qoder.args"));
+    assert!(
+        args.starts_with("-p\n-m\nefficient\n--output-format\njson\n"),
+        "{args}"
+    );
+    assert_eq!(read(&f.bin().join("qoder.env")), "CARGO_BUILD_JOBS=1\n");
+    assert!(read(&f.bin().join("qoder.stdin")).ends_with("Write the report.\n"));
+    // It ran in a fresh clone under the host's work root, which is gone after the fetch.
+    let pwd = read(&f.bin().join("qoder.pwd"));
+    assert!(pwd.trim().ends_with(&format!("s20/{id}/ws")), "{pwd}");
+    assert!(!f.remote_dir(&id).exists(), "the remote directory stays");
+    // The bundle was scanned before it went.
+    assert!(f.bin().join("gitleaks.args").exists());
+    // The run's ids row says where it ran.
+    let run = job["runId"].as_str().unwrap();
+    let row = json(&d, &["id", "show", run]);
+    assert_eq!(row["where"], "s20", "{row}");
+    // ls prints the host of the run and the host's own line.
+    let ls = lagent(&d, &["work", "ls"]);
+    assert_eq!(ls.code, 0, "{}", ls.stderr);
+    assert!(ls.stdout.contains("WHERE"), "{}", ls.stdout);
+    assert!(ls.stdout.contains("host s20: online"), "{}", ls.stdout);
+    let list = json(&d, &["work", "ls"]);
+    assert_eq!(list["hosts"][0]["name"], "s20", "{list}");
+    assert_eq!(list["hosts"][0]["online"], true, "{list}");
+    assert!(list["hosts"][0]["probedAt"].is_string(), "{list}");
+}
+
+#[test]
+fn an_offline_host_runs_the_work_on_nezopt_through_lane() {
+    let mut f = Fixture::new(2);
+    f.offline();
+    let d = f.daemon();
+    let ws = f.repo();
+    let job = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    let id = job["id"].as_str().unwrap();
+    assert!(job["host"].is_null(), "{job}");
+    assert_eq!(job["note"], "s20 offline: ran on nezopt", "{job}");
+    assert!(f.bin().join(format!("{id}.lane-args")).exists());
+    assert!(!f.bin().join("ssh.log").exists(), "nothing was sent");
+    let list = json(&d, &["work", "ls"]);
+    assert_eq!(list["hosts"][0]["online"], false, "{list}");
+    let _ = f.port;
+}
+
+#[test]
+fn a_full_host_runs_the_next_work_on_nezopt() {
+    let f = Fixture::new(1);
+    f.touch("qoder-slow");
+    let d = f.daemon();
+    let ws = f.repo();
+    let first = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    let first_id = first["id"].as_str().unwrap().to_string();
+    wait_state(&d, &first_id, "running");
+    let second = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    assert!(second["host"].is_null(), "{second}");
+    assert_eq!(
+        second["note"], "s20 busy (1 of 1 runs): ran on nezopt",
+        "{second}"
+    );
+    let ls = lagent(&d, &["work", "ls"]);
+    assert!(ls.stdout.contains("1/1 runs"), "{}", ls.stdout);
+    f.touch("qoder-go");
+    wait_state(&d, &first_id, "done");
+}
+
+#[test]
+fn only_qoder_goes_to_a_known_host() {
+    let f = Fixture::new(2);
+    let d = f.daemon();
+    let ws = f.repo();
+    let c = change(&d);
+    let spec = f.root.path().join("spec.md").display().to_string();
+    for (extra, want) in [
+        (
+            vec!["--lane", "zen", "--host", "s20"],
+            "only the qoder lane",
+        ),
+        (
+            vec!["--chain", "deep", "--host", "s20"],
+            "only the qoder lane",
+        ),
+        (
+            vec!["--lane", "qoder", "--host", "mars"],
+            "no host \"mars\"",
+        ),
+        (
+            vec!["--lane", "qoder", "--host", "s20", "--verify", "true"],
+            "verify",
+        ),
+    ] {
+        let mut a = start_args(&f, &ws, &c, &spec);
+        a.extend_from_slice(&extra);
+        let r = lagent(&d, &a);
+        assert_ne!(r.code, 0, "{extra:?}: {}", r.stdout);
+        assert!(r.stderr.contains(want), "{extra:?}: {}", r.stderr);
+    }
+}
+
+#[test]
+fn a_finding_in_the_bundle_stops_the_send() {
+    let f = Fixture::new(2);
+    f.touch("gitleaks-find");
+    let d = f.daemon();
+    let ws = f.repo();
+    let job = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    let id = job["id"].as_str().unwrap();
+    let failed = wait_state(&d, id, "failed");
+    let note = failed["note"].as_str().unwrap_or_default();
+    assert!(note.contains("gitleaks"), "{failed}");
+    assert!(!f.bin().join("ssh.log").exists(), "the bundle was sent");
+}
+
+#[test]
+fn a_dirty_end_is_ended_dirty_and_the_remote_directory_stays() {
+    let f = Fixture::new(2);
+    f.touch("qoder-dirty");
+    let d = f.daemon();
+    let ws = f.repo();
+    let job = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    let id = job["id"].as_str().unwrap();
+    let end = wait_state(&d, id, "ended_dirty");
+    assert_eq!(end["dirtyFiles"], 1, "{end}");
+    assert!(f.remote_dir(id).join("ws/dirty.txt").exists());
+}
+
+#[test]
+fn a_host_that_drops_mid_run_suspends_the_run_and_resume_finishes_it() {
+    let f = Fixture::new(2);
+    f.touch("ssh-drop");
+    let d = f.daemon();
+    let ws = f.repo();
+    let job = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    let id = job["id"].as_str().unwrap().to_string();
+    let sus = wait_state(&d, &id, "suspended");
+    assert_eq!(sus["host"], "s20", "{sus}");
+    assert!(
+        sus["remoteDir"].as_str().unwrap_or_default().ends_with(&id),
+        "{sus}"
+    );
+    // Resumable, not failed: wait ends with its own code.
+    let w = lagent(&d, &["work", "wait", &id, "--timeout", "1"]);
+    assert_eq!(w.code, 11, "{}", w.stdout);
+    std::fs::remove_file(f.bin().join("ssh-drop")).unwrap();
+    let r = lagent(&d, &["work", "resume", &id]);
+    assert_eq!(r.code, 0, "{} {}", r.stdout, r.stderr);
+    let done = wait_state(&d, &id, "done");
+    assert_eq!(done["host"], "s20", "{done}");
+    assert!(Path::new(&ws).join("report.md").exists());
+}
+
+#[test]
+fn resume_here_reruns_the_brief_on_nezopt_through_lane() {
+    let mut f = Fixture::new(2);
+    f.touch("ssh-drop");
+    let d = f.daemon();
+    let ws = f.repo();
+    let job = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    let id = job["id"].as_str().unwrap().to_string();
+    wait_state(&d, &id, "suspended");
+    // The host is gone too: a plain resume is refused, --here is not.
+    f.offline();
+    let r = lagent(&d, &["work", "resume", &id]);
+    assert_ne!(r.code, 0);
+    assert!(r.stderr.contains("s20 offline"), "{}", r.stderr);
+    let r = lagent(&d, &["work", "resume", &id, "--here"]);
+    assert_eq!(r.code, 0, "{} {}", r.stdout, r.stderr);
+    let args = read(&f.bin().join(format!("{id}.lane-args")));
+    assert!(args.contains("--lane\nqoder\n"), "{args}");
+    assert!(read(&f.bin().join(format!("{id}.lane-stdin"))).contains("Write the report."));
+    let job = show(&d, &id);
+    assert!(job["host"].is_null(), "{job}");
+    assert!(
+        job["state"] == "starting" || job["state"] == "running",
+        "{job}"
+    );
+}

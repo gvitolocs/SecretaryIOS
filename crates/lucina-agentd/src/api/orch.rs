@@ -59,7 +59,13 @@ async fn create(
     if input.agent_id.as_deref() == Some("self") {
         input.agent_id = match &caller {
             Caller::Agent(id) => Some(id.clone()),
-            _ => return Err(ApiError(StatusCode::BAD_REQUEST, "INVALID_REQUEST".into(), "`agentId: self` works only from inside an agent".into())),
+            _ => {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_REQUEST".into(),
+                    "`agentId: self` works only from inside an agent".into(),
+                ))
+            }
         };
     }
     let s = m.create_schedule(&caller, input)?;
@@ -70,11 +76,22 @@ async fn inspect(State(m): State<Manager>, Path(id): Path<String>) -> ApiResult 
     to_json(m.schedule(&id)?)
 }
 
-async fn update(State(m): State<Manager>, ConnectInfo(peer): ConnectInfo<Peer>, headers: HeaderMap, Path(id): Path<String>, Json(patch): Json<Value>) -> ApiResult {
+async fn update(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(patch): Json<Value>,
+) -> ApiResult {
     to_json(m.update_schedule_with(&who(&m, &peer, &headers), &id, &patch)?)
 }
 
-async fn delete(State(m): State<Manager>, ConnectInfo(peer): ConnectInfo<Peer>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+async fn delete(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
     m.delete_schedule(&who(&m, &peer, &headers), &id)?;
     to_json(json!({"scheduleId": id, "deleted": true}))
 }
@@ -85,15 +102,30 @@ async fn logs(State(m): State<Manager>, Path(id): Path<String>) -> ApiResult {
     to_json(json!({"runs": runs}))
 }
 
-async fn pause(State(m): State<Manager>, ConnectInfo(peer): ConnectInfo<Peer>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+async fn pause(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
     to_json(m.pause_schedule(&who(&m, &peer, &headers), &id)?)
 }
 
-async fn resume(State(m): State<Manager>, ConnectInfo(peer): ConnectInfo<Peer>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+async fn resume(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
     to_json(m.resume_schedule(&who(&m, &peer, &headers), &id)?)
 }
 
-async fn run_once(State(m): State<Manager>, ConnectInfo(peer): ConnectInfo<Peer>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+async fn run_once(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
     to_json(m.run_schedule_once(&who(&m, &peer, &headers), &id).await?)
 }
 
@@ -118,7 +150,12 @@ async fn prompts(State(m): State<Manager>, Path(id): Path<String>) -> ApiResult 
     to_json(json!({"epoch": epoch, "prompts": prompts}))
 }
 
-async fn detach(State(m): State<Manager>, ConnectInfo(peer): ConnectInfo<Peer>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+async fn detach(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
     let id = m.resolve(&id)?;
     m.may_touch(&who(&m, &peer, &headers), &id)?;
     to_json(m.detach(&id)?)
@@ -145,7 +182,8 @@ async fn usage(State(m): State<Manager>) -> ApiResult {
             t.running += 1;
         }
         if let Some(u) = &a.last_usage {
-            let f = |n: &Option<serde_json::Number>| n.as_ref().and_then(|n| n.as_f64()).unwrap_or(0.0);
+            let f =
+                |n: &Option<serde_json::Number>| n.as_ref().and_then(|n| n.as_f64()).unwrap_or(0.0);
             t.input += f(&u.input_tokens);
             t.cached += f(&u.cached_input_tokens);
             t.output += f(&u.output_tokens);

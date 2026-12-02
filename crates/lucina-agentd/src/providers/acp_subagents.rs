@@ -38,7 +38,10 @@ pub(super) enum Ended {
 /// The agent's `task` call: OpenCode names the tool `task`, with the child's brief as input.
 pub(super) fn is_task_call(update: &Value) -> bool {
     let raw = &update["rawInput"];
-    update["title"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("task")) || (raw["subagent_type"].is_string() && raw["prompt"].is_string())
+    update["title"]
+        .as_str()
+        .is_some_and(|t| t.eq_ignore_ascii_case("task"))
+        || (raw["subagent_type"].is_string() && raw["prompt"].is_string())
 }
 
 struct Call {
@@ -61,20 +64,44 @@ pub(super) struct Children {
 }
 
 fn event(provider: &str, e: SubagentEvent) -> StreamEvent {
-    StreamEvent::ProviderSubagent { provider: provider.into(), event: e }
+    StreamEvent::ProviderSubagent {
+        provider: provider.into(),
+        event: e,
+    }
 }
 
 impl Children {
     fn flush(&mut self, provider: &str, id: &str, out: &mut Vec<StreamEvent>) {
-        let Some((thought, text)) = self.children.get_mut(id).and_then(|c| c.buffer.take()) else { return };
+        let Some((thought, text)) = self.children.get_mut(id).and_then(|c| c.buffer.take()) else {
+            return;
+        };
         let text = text.trim().to_string();
         if !text.is_empty() {
-            let item = if thought { TimelineItem::Reasoning { text } } else { TimelineItem::AssistantMessage { text, message_id: None } };
-            out.push(event(provider, SubagentEvent::Timeline { id: id.into(), item }));
+            let item = if thought {
+                TimelineItem::Reasoning { text }
+            } else {
+                TimelineItem::AssistantMessage {
+                    text,
+                    message_id: None,
+                }
+            };
+            out.push(event(
+                provider,
+                SubagentEvent::Timeline {
+                    id: id.into(),
+                    item,
+                },
+            ));
         }
     }
 
-    fn finish(&mut self, provider: &str, id: &str, status: SubagentStatus, out: &mut Vec<StreamEvent>) {
+    fn finish(
+        &mut self,
+        provider: &str,
+        id: &str,
+        status: SubagentStatus,
+        out: &mut Vec<StreamEvent>,
+    ) {
         self.flush(provider, id, out);
         if let Some(c) = self.children.get_mut(id) {
             if c.status != Some(status) {
@@ -85,8 +112,17 @@ impl Children {
     }
 
     /// Declare child `id`, linked to `call_id` (its brief opens the timeline).
-    fn declare(&mut self, provider: &str, id: &str, call_id: Option<&str>, out: &mut Vec<StreamEvent>) {
-        let input = call_id.and_then(|c| self.calls.get(c)).map(|c| c.input.clone()).unwrap_or(Value::Null);
+    fn declare(
+        &mut self,
+        provider: &str,
+        id: &str,
+        call_id: Option<&str>,
+        out: &mut Vec<StreamEvent>,
+    ) {
+        let input = call_id
+            .and_then(|c| self.calls.get(c))
+            .map(|c| c.input.clone())
+            .unwrap_or(Value::Null);
         let title = s(&input["subagent_type"]).filter(|t| !t.is_empty());
         let description = s(&input["description"]).filter(|t| !t.is_empty());
         let child = self.children.entry(id.to_string()).or_default();
@@ -108,38 +144,72 @@ impl Children {
             },
         ));
         if let Some(prompt) = s(&input["prompt"]).filter(|p| !p.trim().is_empty()) {
-            out.push(event(provider, SubagentEvent::Timeline { id: id.into(), item: TimelineItem::UserMessage { text: prompt, message_id: None, client_message_id: None } }));
+            out.push(event(
+                provider,
+                SubagentEvent::Timeline {
+                    id: id.into(),
+                    item: TimelineItem::UserMessage {
+                        text: prompt,
+                        message_id: None,
+                        client_message_id: None,
+                    },
+                },
+            ));
         }
     }
 
     /// The agent's own `task` call changed (`update` is its `tool_call` / `tool_call_update`).
-    pub(super) fn note_call(&mut self, provider: &str, call_id: &str, update: &Value) -> Vec<StreamEvent> {
+    pub(super) fn note_call(
+        &mut self,
+        provider: &str,
+        call_id: &str,
+        update: &Value,
+    ) -> Vec<StreamEvent> {
         let mut out = Vec::new();
-        let entry = self.calls.entry(call_id.to_string()).or_insert(Call { input: Value::Null, child: None });
+        let entry = self.calls.entry(call_id.to_string()).or_insert(Call {
+            input: Value::Null,
+            child: None,
+        });
         if update["rawInput"].is_object() {
             entry.input = update["rawInput"].clone();
         }
         let linked = entry.child.clone();
         if linked.is_none() {
-            if let Some(id) = s(&update["rawOutput"]["metadata"]["sessionId"]).or_else(|| s(&update["_meta"]["sessionId"])).filter(|i| !i.is_empty()) {
+            if let Some(id) = s(&update["rawOutput"]["metadata"]["sessionId"])
+                .or_else(|| s(&update["_meta"]["sessionId"]))
+                .filter(|i| !i.is_empty())
+            {
                 self.declare(provider, &id, Some(call_id), &mut out);
             }
         }
         let child = self.calls.get(call_id).and_then(|c| c.child.clone());
         match (child, tool_status(&update["status"])) {
-            (Some(id), Some(ToolCallStatus::Completed)) => self.finish(provider, &id, SubagentStatus::Completed, &mut out),
-            (Some(id), Some(ToolCallStatus::Failed)) => self.finish(provider, &id, SubagentStatus::Failed, &mut out),
+            (Some(id), Some(ToolCallStatus::Completed)) => {
+                self.finish(provider, &id, SubagentStatus::Completed, &mut out)
+            }
+            (Some(id), Some(ToolCallStatus::Failed)) => {
+                self.finish(provider, &id, SubagentStatus::Failed, &mut out)
+            }
             _ => {}
         }
         out
     }
 
     /// A `session/update` from child session `id`.
-    pub(super) fn child_update(&mut self, provider: &str, id: &str, update: &Value, running_calls: &[String]) -> Vec<StreamEvent> {
+    pub(super) fn child_update(
+        &mut self,
+        provider: &str,
+        id: &str,
+        update: &Value,
+        running_calls: &[String],
+    ) -> Vec<StreamEvent> {
         let mut out = Vec::new();
         if !self.children.contains_key(id) {
             // Paseo: a child that appears while exactly one task call waits for one belongs to it.
-            let waiting: Vec<&String> = running_calls.iter().filter(|c| self.calls.get(*c).is_some_and(|k| k.child.is_none())).collect();
+            let waiting: Vec<&String> = running_calls
+                .iter()
+                .filter(|c| self.calls.get(*c).is_some_and(|k| k.child.is_none()))
+                .collect();
             let call = (waiting.len() == 1).then(|| waiting[0].clone());
             self.declare(provider, id, call.as_deref(), &mut out);
         }
@@ -152,29 +222,55 @@ impl Children {
                     self.flush(provider, id, &mut out);
                 }
                 let child = self.children.entry(id.to_string()).or_default();
-                child.buffer.get_or_insert((thought, String::new())).1.push_str(&text);
+                child
+                    .buffer
+                    .get_or_insert((thought, String::new()))
+                    .1
+                    .push_str(&text);
             }
             Some("tool_call") | Some("tool_call_update") => {
                 self.flush(provider, id, &mut out);
                 let call_id = s(&update["toolCallId"]).unwrap_or_default();
                 let child = self.children.entry(id.to_string()).or_default();
                 let prev = child.tools.get(&call_id);
-                let name = s(&update["title"]).or_else(|| prev.map(|p| p.0.clone())).unwrap_or_else(|| "tool".into());
+                let name = s(&update["title"])
+                    .or_else(|| prev.map(|p| p.0.clone()))
+                    .unwrap_or_else(|| "tool".into());
                 let detail = acp_detail(update, prev.map(|p| &p.1));
                 let status = tool_status(&update["status"]).unwrap_or(ToolCallStatus::Running);
                 let error = if status == ToolCallStatus::Failed {
                     let t = content_text(&update["content"]);
-                    serde_json::json!(if t.is_empty() { "failed".to_string() } else { t })
+                    serde_json::json!(if t.is_empty() {
+                        "failed".to_string()
+                    } else {
+                        t
+                    })
                 } else {
                     Value::Null
                 };
                 if matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed) {
                     child.tools.remove(&call_id);
                 } else {
-                    child.tools.insert(call_id.clone(), (name.clone(), detail.clone()));
+                    child
+                        .tools
+                        .insert(call_id.clone(), (name.clone(), detail.clone()));
                 }
-                let item = TimelineItem::ToolCall(Box::new(ToolCall { agent_message: None, call_id, name, detail, metadata: None, status, error }));
-                out.push(event(provider, SubagentEvent::Timeline { id: id.into(), item }));
+                let item = TimelineItem::ToolCall(Box::new(ToolCall {
+                    agent_message: None,
+                    call_id,
+                    name,
+                    detail,
+                    metadata: None,
+                    status,
+                    error,
+                }));
+                out.push(event(
+                    provider,
+                    SubagentEvent::Timeline {
+                        id: id.into(),
+                        item,
+                    },
+                ));
             }
             Some("plan") => {
                 self.flush(provider, id, &mut out);
@@ -188,12 +284,24 @@ impl Children {
                                     Some("in_progress") => TodoStatus::InProgress,
                                     _ => TodoStatus::Pending,
                                 };
-                                TodoEntry { text: s(&x["content"]).unwrap_or_default(), completed: status == TodoStatus::Completed, id: None, status: Some(status), active_form: None }
+                                TodoEntry {
+                                    text: s(&x["content"]).unwrap_or_default(),
+                                    completed: status == TodoStatus::Completed,
+                                    id: None,
+                                    status: Some(status),
+                                    active_form: None,
+                                }
                             })
                             .collect()
                     })
                     .unwrap_or_default();
-                out.push(event(provider, SubagentEvent::Timeline { id: id.into(), item: TimelineItem::Todo { items } }));
+                out.push(event(
+                    provider,
+                    SubagentEvent::Timeline {
+                        id: id.into(),
+                        item: TimelineItem::Todo { items },
+                    },
+                ));
             }
             _ => {}
         }
@@ -207,13 +315,23 @@ impl Children {
             Ended::Failed => SubagentStatus::Failed,
             Ended::Canceled => SubagentStatus::Canceled,
         };
-        let ids: Vec<String> = self.children.iter().filter(|(_, c)| c.status == Some(SubagentStatus::Running)).map(|(i, _)| i.clone()).collect();
+        let ids: Vec<String> = self
+            .children
+            .iter()
+            .filter(|(_, c)| c.status == Some(SubagentStatus::Running))
+            .map(|(i, _)| i.clone())
+            .collect();
         let mut out = Vec::new();
         for id in ids {
             self.finish(provider, &id, status, &mut out);
         }
         // Chunks of a child that had already ended.
-        let rest: Vec<String> = self.children.iter().filter(|(_, c)| c.buffer.is_some()).map(|(i, _)| i.clone()).collect();
+        let rest: Vec<String> = self
+            .children
+            .iter()
+            .filter(|(_, c)| c.buffer.is_some())
+            .map(|(i, _)| i.clone())
+            .collect();
         for id in rest {
             self.flush(provider, &id, &mut out);
         }
@@ -231,11 +349,18 @@ mod tests {
         events
             .iter()
             .filter_map(|e| match e {
-                StreamEvent::ProviderSubagent { event: SubagentEvent::Timeline { id, item }, .. } => Some(match item {
+                StreamEvent::ProviderSubagent {
+                    event: SubagentEvent::Timeline { id, item },
+                    ..
+                } => Some(match item {
                     TimelineItem::UserMessage { text, .. } => format!("{id} user: {text}"),
-                    TimelineItem::AssistantMessage { text, .. } => format!("{id} assistant: {text}"),
+                    TimelineItem::AssistantMessage { text, .. } => {
+                        format!("{id} assistant: {text}")
+                    }
                     TimelineItem::Reasoning { text } => format!("{id} reasoning: {text}"),
-                    TimelineItem::ToolCall(c) => format!("{id} tool {} {}", c.name, c.status.as_str()),
+                    TimelineItem::ToolCall(c) => {
+                        format!("{id} tool {} {}", c.name, c.status.as_str())
+                    }
                     other => format!("{id} {}", other.kind()),
                 }),
                 _ => None,
@@ -247,7 +372,10 @@ mod tests {
         events
             .iter()
             .filter_map(|e| match e {
-                StreamEvent::ProviderSubagent { event: ev @ SubagentEvent::Upsert { .. }, .. } => Some(serde_json::to_value(ev).unwrap()),
+                StreamEvent::ProviderSubagent {
+                    event: ev @ SubagentEvent::Upsert { .. },
+                    ..
+                } => Some(serde_json::to_value(ev).unwrap()),
                 _ => None,
             })
             .collect()
@@ -263,16 +391,53 @@ mod tests {
         let task = json!({"toolCallId":"c1","title":"task","kind":"other","status":"in_progress","rawInput":{"subagent_type":"explore","description":"find it","prompt":"look in src"}});
         assert!(is_task_call(&task));
         assert!(c.note_call("opencode", "c1", &task).is_empty());
-        let mut ev = c.child_update("opencode", "ses_child", &chunk("agent_thought_chunk", "hmm "), &["c1".into()]);
-        ev.extend(c.child_update("opencode", "ses_child", &chunk("agent_thought_chunk", "ok"), &["c1".into()]));
-        ev.extend(c.child_update("opencode", "ses_child", &chunk("agent_message_chunk", "Searching "), &["c1".into()]));
-        ev.extend(c.child_update("opencode", "ses_child", &chunk("agent_message_chunk", "now."), &["c1".into()]));
+        let mut ev = c.child_update(
+            "opencode",
+            "ses_child",
+            &chunk("agent_thought_chunk", "hmm "),
+            &["c1".into()],
+        );
+        ev.extend(c.child_update(
+            "opencode",
+            "ses_child",
+            &chunk("agent_thought_chunk", "ok"),
+            &["c1".into()],
+        ));
+        ev.extend(c.child_update(
+            "opencode",
+            "ses_child",
+            &chunk("agent_message_chunk", "Searching "),
+            &["c1".into()],
+        ));
+        ev.extend(c.child_update(
+            "opencode",
+            "ses_child",
+            &chunk("agent_message_chunk", "now."),
+            &["c1".into()],
+        ));
         ev.extend(c.child_update("opencode", "ses_child", &json!({"sessionUpdate":"tool_call","toolCallId":"g1","title":"grep","kind":"search","status":"in_progress","rawInput":{"pattern":"foo"}}), &["c1".into()]));
-        ev.extend(c.child_update("opencode", "ses_child", &json!({"sessionUpdate":"tool_call_update","toolCallId":"g1","status":"completed"}), &["c1".into()]));
-        ev.extend(c.child_update("opencode", "ses_child", &chunk("agent_message_chunk", "Found it."), &["c1".into()]));
+        ev.extend(c.child_update(
+            "opencode",
+            "ses_child",
+            &json!({"sessionUpdate":"tool_call_update","toolCallId":"g1","status":"completed"}),
+            &["c1".into()],
+        ));
+        ev.extend(c.child_update(
+            "opencode",
+            "ses_child",
+            &chunk("agent_message_chunk", "Found it."),
+            &["c1".into()],
+        ));
         let up = &upserts(&ev)[0];
         assert_eq!(up["id"], "ses_child");
-        assert_eq!((up["title"].as_str(), up["description"].as_str(), up["toolCallId"].as_str()), (Some("explore"), Some("find it"), Some("c1")));
+        assert_eq!(
+            (
+                up["title"].as_str(),
+                up["description"].as_str(),
+                up["toolCallId"].as_str()
+            ),
+            (Some("explore"), Some("find it"), Some("c1"))
+        );
         // The call completes: the child is done, its last chunks are an item.
         let done = c.note_call("opencode", "c1", &json!({"toolCallId":"c1","status":"completed","rawOutput":{"output":"Found it.","metadata":{"sessionId":"ses_child"}}}));
         ev.extend(done);
@@ -298,12 +463,24 @@ mod tests {
         for id in ["c1", "c2"] {
             c.note_call("opencode", id, &json!({"toolCallId":id,"title":"task","status":"in_progress","rawInput":{"subagent_type":"explore","description":id,"prompt":"p"}}));
         }
-        let ev = c.child_update("opencode", "s1", &chunk("agent_message_chunk", "x"), &["c1".into(), "c2".into()]);
+        let ev = c.child_update(
+            "opencode",
+            "s1",
+            &chunk("agent_message_chunk", "x"),
+            &["c1".into(), "c2".into()],
+        );
         assert_eq!(upserts(&ev)[0]["toolCallId"], Value::Null);
         // The result names its child: c2 declares s2 with its brief.
         let ev = c.note_call("opencode", "c2", &json!({"toolCallId":"c2","status":"completed","rawOutput":{"output":"r","metadata":{"sessionId":"s2"}}}));
         let ups = upserts(&ev);
-        assert_eq!((ups[0]["id"].as_str(), ups[0]["toolCallId"].as_str(), ups[0]["description"].as_str()), (Some("s2"), Some("c2"), Some("c2")));
+        assert_eq!(
+            (
+                ups[0]["id"].as_str(),
+                ups[0]["toolCallId"].as_str(),
+                ups[0]["description"].as_str()
+            ),
+            (Some("s2"), Some("c2"), Some("c2"))
+        );
         assert_eq!(ups.last().unwrap()["status"], "completed");
         // The unlinked child ends with the turn, flushing what it said.
         let end = c.turn_ended("opencode", Ended::Canceled);

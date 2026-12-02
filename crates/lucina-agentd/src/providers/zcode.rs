@@ -61,12 +61,26 @@ impl Provider for ZcodeProvider {
         }
     }
 
-    async fn create_session(&self, config: SessionConfig, events: EventSink) -> Result<Arc<dyn Session>, ProviderError> {
+    async fn create_session(
+        &self,
+        config: SessionConfig,
+        events: EventSink,
+    ) -> Result<Arc<dyn Session>, ProviderError> {
         Ok(Arc::new(ZcodeSession::new(self, config, events, None)))
     }
 
-    async fn resume_session(&self, handle: &PersistenceHandle, config: SessionConfig, events: EventSink) -> Result<Arc<dyn Session>, ProviderError> {
-        Ok(Arc::new(ZcodeSession::new(self, config, events, Some(handle.session_id.clone()))))
+    async fn resume_session(
+        &self,
+        handle: &PersistenceHandle,
+        config: SessionConfig,
+        events: EventSink,
+    ) -> Result<Arc<dyn Session>, ProviderError> {
+        Ok(Arc::new(ZcodeSession::new(
+            self,
+            config,
+            events,
+            Some(handle.session_id.clone()),
+        )))
     }
 }
 
@@ -93,11 +107,20 @@ pub fn last_json(stdout: &str) -> Option<Value> {
         .rev()
         .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
         .find(Value::is_object)
-        .or_else(|| serde_json::from_str::<Value>(stdout.trim()).ok().filter(Value::is_object))
+        .or_else(|| {
+            serde_json::from_str::<Value>(stdout.trim())
+                .ok()
+                .filter(Value::is_object)
+        })
 }
 
 impl ZcodeSession {
-    fn new(p: &ZcodeProvider, config: SessionConfig, events: EventSink, session_id: Option<String>) -> Self {
+    fn new(
+        p: &ZcodeProvider,
+        config: SessionConfig,
+        events: EventSink,
+        session_id: Option<String>,
+    ) -> Self {
         ZcodeSession {
             node: p.node.clone(),
             dir: p.dir.clone(),
@@ -105,7 +128,11 @@ impl ZcodeSession {
             env: config.env,
             registry: p.registry.clone(),
             events,
-            state: Arc::new(Mutex::new(State { session_id, turn: None, canceled: false })),
+            state: Arc::new(Mutex::new(State {
+                session_id,
+                turn: None,
+                canceled: false,
+            })),
         }
     }
 
@@ -120,13 +147,32 @@ impl Session for ZcodeSession {
         self.lock().session_id.clone().unwrap_or_default()
     }
 
-    async fn start_turn(&self, prompt: &str, _client_message_id: Option<String>) -> Result<String, ProviderError> {
-        let mut args = vec!["zcode.cjs".to_string(), "--cwd".into(), self.cwd.clone(), "--json".into(), "--no-color".into(), "-p".into(), prompt.to_string()];
+    async fn start_turn(
+        &self,
+        prompt: &str,
+        _client_message_id: Option<String>,
+    ) -> Result<String, ProviderError> {
+        let mut args = vec![
+            "zcode.cjs".to_string(),
+            "--cwd".into(),
+            self.cwd.clone(),
+            "--json".into(),
+            "--no-color".into(),
+            "-p".into(),
+            prompt.to_string(),
+        ];
         if let Some(sid) = self.lock().session_id.clone() {
             args.extend(["--resume".into(), sid]);
         }
-        let spec = Spec { program: self.node.clone(), args, cwd: self.dir.display().to_string(), env: self.env.clone(), env_remove: Vec::new() };
-        let (proc_, stdin, mut stdout) = Proc::spawn(&spec, self.registry.as_ref()).map_err(|e| ProviderError::new(format!("cannot start zcode: {e}")))?;
+        let spec = Spec {
+            program: self.node.clone(),
+            args,
+            cwd: self.dir.display().to_string(),
+            env: self.env.clone(),
+            env_remove: Vec::new(),
+        };
+        let (proc_, stdin, mut stdout) = Proc::spawn(&spec, self.registry.as_ref())
+            .map_err(|e| ProviderError::new(format!("cannot start zcode: {e}")))?;
         drop(stdin);
         let turn = uuid::Uuid::new_v4().to_string();
         let slot = Arc::new(tokio::sync::Mutex::new(Some(proc_)));
@@ -138,7 +184,10 @@ impl Session for ZcodeSession {
             st.turn = Some((turn.clone(), slot.clone()));
             st.canceled = false;
         }
-        let _ = self.events.send(StreamEvent::TurnStarted { provider: ID.into(), turn_id: Some(turn.clone()) });
+        let _ = self.events.send(StreamEvent::TurnStarted {
+            provider: ID.into(),
+            turn_id: Some(turn.clone()),
+        });
         let events = self.events.clone();
         let state = self.state.clone();
         let turn_id = turn.clone();
@@ -170,17 +219,45 @@ impl Session for ZcodeSession {
             let v = last_json(&out).unwrap_or(Value::Null);
             if let Some(sid) = v["sessionId"].as_str() {
                 state.lock().unwrap_or_else(|p| p.into_inner()).session_id = Some(sid.to_string());
-                let _ = events.send(StreamEvent::ThreadStarted { session_id: sid.to_string(), provider: ID.into() });
+                let _ = events.send(StreamEvent::ThreadStarted {
+                    session_id: sid.to_string(),
+                    provider: ID.into(),
+                });
             }
             let response = v["response"].as_str().map(str::to_string);
             let ev = if canceled {
-                StreamEvent::TurnCanceled { provider: ID.into(), turn_id: Some(turn_id), reason: "Interrupted".into() }
+                StreamEvent::TurnCanceled {
+                    provider: ID.into(),
+                    turn_id: Some(turn_id),
+                    reason: "Interrupted".into(),
+                }
             } else if let (Some(text), true) = (response, v["error"].is_null()) {
-                let _ = events.send(StreamEvent::Timeline { provider: ID.into(), item: TimelineItem::AssistantMessage { text, message_id: None }, turn_id: Some(turn_id.clone()) });
-                StreamEvent::TurnCompleted { provider: ID.into(), turn_id: Some(turn_id), usage: None }
+                let _ = events.send(StreamEvent::Timeline {
+                    provider: ID.into(),
+                    item: TimelineItem::AssistantMessage {
+                        text,
+                        message_id: None,
+                    },
+                    turn_id: Some(turn_id.clone()),
+                });
+                StreamEvent::TurnCompleted {
+                    provider: ID.into(),
+                    turn_id: Some(turn_id),
+                    usage: None,
+                }
             } else {
-                let error = v["error"].as_str().map(str::to_string).or_else(|| (!v["error"].is_null()).then(|| v["error"].to_string())).unwrap_or_else(|| format!("zcode exited with {code:?}"));
-                StreamEvent::TurnFailed { provider: ID.into(), turn_id: Some(turn_id), error, code: code.map(|c| c.to_string()), diagnostic: (!tail.is_empty()).then_some(tail) }
+                let error = v["error"]
+                    .as_str()
+                    .map(str::to_string)
+                    .or_else(|| (!v["error"].is_null()).then(|| v["error"].to_string()))
+                    .unwrap_or_else(|| format!("zcode exited with {code:?}"));
+                StreamEvent::TurnFailed {
+                    provider: ID.into(),
+                    turn_id: Some(turn_id),
+                    error,
+                    code: code.map(|c| c.to_string()),
+                    diagnostic: (!tail.is_empty()).then_some(tail),
+                }
             };
             let _ = events.send(ev);
         });
@@ -205,7 +282,11 @@ impl Session for ZcodeSession {
         Ok(())
     }
 
-    async fn respond_permission(&self, _request_id: &str, _response: PermissionResponse) -> Result<(), ProviderError> {
+    async fn respond_permission(
+        &self,
+        _request_id: &str,
+        _response: PermissionResponse,
+    ) -> Result<(), ProviderError> {
         Ok(())
     }
 
@@ -214,11 +295,23 @@ impl Session for ZcodeSession {
     }
 
     fn runtime_info(&self) -> RuntimeInfo {
-        RuntimeInfo { provider: ID.into(), session_id: self.lock().session_id.clone(), model: Some("glm-5.3-flash".into()), thinking_option_id: None, mode_id: None, extra: None }
+        RuntimeInfo {
+            provider: ID.into(),
+            session_id: self.lock().session_id.clone(),
+            model: Some("glm-5.3-flash".into()),
+            thinking_option_id: None,
+            mode_id: None,
+            extra: None,
+        }
     }
 
     fn persistence(&self) -> PersistenceHandle {
-        PersistenceHandle { provider: ID.into(), session_id: self.lock().session_id.clone().unwrap_or_default(), native_handle: None, metadata: None }
+        PersistenceHandle {
+            provider: ID.into(),
+            session_id: self.lock().session_id.clone().unwrap_or_default(),
+            native_handle: None,
+            metadata: None,
+        }
     }
 
     fn current_mode(&self) -> Option<String> {

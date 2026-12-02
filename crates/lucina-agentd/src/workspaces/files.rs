@@ -25,7 +25,11 @@ fn iso(t: SystemTime) -> String {
 pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
     let rel = Path::new(rel);
-    if rel.is_absolute() || rel.components().any(|c| matches!(c, Component::ParentDir | Component::Prefix(_))) {
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+    {
         return Err(OUTSIDE.into());
     }
     let joined = root.join(rel);
@@ -53,7 +57,9 @@ pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
 
 fn relative(root: &Path, p: &Path) -> String {
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    p.strip_prefix(&root).map(|r| r.display().to_string()).unwrap_or_default()
+    p.strip_prefix(&root)
+        .map(|r| r.display().to_string())
+        .unwrap_or_default()
 }
 
 pub fn list(root: &Path, rel: &str) -> Result<(String, Vec<FileEntry>), String> {
@@ -63,7 +69,9 @@ pub fn list(root: &Path, rel: &str) -> Result<(String, Vec<FileEntry>), String> 
     for e in read.flatten() {
         let path = e.path();
         // Follow symlinks for the kind and size; drop dangling ones and links out.
-        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
         if resolve(root, &relative(root, &path)).is_err() {
             continue;
         }
@@ -76,7 +84,11 @@ pub fn list(root: &Path, rel: &str) -> Result<(String, Vec<FileEntry>), String> 
         });
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
-    let shown = if rel.is_empty() { ".".to_string() } else { rel.to_string() };
+    let shown = if rel.is_empty() {
+        ".".to_string()
+    } else {
+        rel.to_string()
+    };
     Ok((shown, entries))
 }
 
@@ -93,7 +105,9 @@ fn mime(path: &Path) -> Option<&'static str> {
         "html" => "text/html",
         "css" => "text/css",
         "js" | "mjs" => "text/javascript",
-        "ts" | "tsx" | "rs" | "toml" | "txt" | "yml" | "yaml" | "sh" | "py" | "swift" | "kt" => "text/plain",
+        "ts" | "tsx" | "rs" | "toml" | "txt" | "yml" | "yaml" | "sh" | "py" | "swift" | "kt" => {
+            "text/plain"
+        }
         "pdf" => "application/pdf",
         _ => return None,
     })
@@ -104,7 +118,12 @@ pub fn revision(meta: &std::fs::Metadata) -> String {
     format!("{}:{}:{}:{}", meta.dev(), meta.ino(), meta.len(), mtime_ns)
 }
 
-pub fn read(root: &Path, rel: &str, max_bytes: Option<u64>, accept_binary: bool) -> Result<FileContent, String> {
+pub fn read(
+    root: &Path,
+    rel: &str,
+    max_bytes: Option<u64>,
+    accept_binary: bool,
+) -> Result<FileContent, String> {
     let path = resolve(root, rel)?;
     let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
     if meta.is_dir() {
@@ -112,7 +131,10 @@ pub fn read(root: &Path, rel: &str, max_bytes: Option<u64>, accept_binary: bool)
     }
     let limit = max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
     if meta.len() > limit {
-        return Err(format!("File is too large ({} bytes, limit {limit})", meta.len()));
+        return Err(format!(
+            "File is too large ({} bytes, limit {limit})",
+            meta.len()
+        ));
     }
     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
     let mime = mime(&path);
@@ -120,7 +142,11 @@ pub fn read(root: &Path, rel: &str, max_bytes: Option<u64>, accept_binary: bool)
     let text = !image && !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok();
     let b64 = || base64::engine::general_purpose::STANDARD.encode(&bytes);
     let (kind, encoding, content) = if text {
-        ("text", "utf-8", Some(String::from_utf8_lossy(&bytes).to_string()))
+        (
+            "text",
+            "utf-8",
+            Some(String::from_utf8_lossy(&bytes).to_string()),
+        )
     } else if image {
         ("image", "base64", Some(b64()))
     } else if accept_binary {
@@ -133,7 +159,14 @@ pub fn read(root: &Path, rel: &str, max_bytes: Option<u64>, accept_binary: bool)
         kind: kind.into(),
         encoding: encoding.into(),
         content,
-        mime_type: Some(mime.unwrap_or(if text { "text/plain" } else { "application/octet-stream" }).into()),
+        mime_type: Some(
+            mime.unwrap_or(if text {
+                "text/plain"
+            } else {
+                "application/octet-stream"
+            })
+            .into(),
+        ),
         size: meta.len(),
         modified_at: meta.modified().map(iso).unwrap_or_default(),
         revision: Some(revision(&meta)),
@@ -141,7 +174,12 @@ pub fn read(root: &Path, rel: &str, max_bytes: Option<u64>, accept_binary: bool)
 }
 
 /// Write a text file; with `expected_revision`, refuse when it changed since it was read.
-pub fn write(root: &Path, rel: &str, content: &str, expected_revision: Option<&str>) -> Result<FileContent, String> {
+pub fn write(
+    root: &Path,
+    rel: &str,
+    content: &str,
+    expected_revision: Option<&str>,
+) -> Result<FileContent, String> {
     let path = resolve(root, rel)?;
     if let Some(expected) = expected_revision {
         let current = std::fs::metadata(&path).map(|m| revision(&m)).ok();
@@ -152,7 +190,12 @@ pub fn write(root: &Path, rel: &str, content: &str, expected_revision: Option<&s
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let tmp = path.with_file_name(format!(".{}.lucina-tmp", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()));
+    let tmp = path.with_file_name(format!(
+        ".{}.lucina-tmp",
+        path.file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default()
+    ));
     std::fs::write(&tmp, content).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
     read(root, &relative(root, &path), None, false)
@@ -170,7 +213,11 @@ impl Tokens {
         if !path.is_file() {
             return Err(format!("Not a file: {rel}"));
         }
-        let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        let token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
         let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
         map.retain(|_, (_, at)| at.elapsed() < TOKEN_TTL);
         map.insert(token.clone(), (path, Instant::now()));
@@ -197,14 +244,30 @@ mod tests {
         assert_eq!(resolve(d.path(), "../x").unwrap_err(), OUTSIDE);
         assert_eq!(resolve(d.path(), "/etc/passwd").unwrap_err(), OUTSIDE);
         assert_eq!(resolve(d.path(), "out/passwd").unwrap_err(), OUTSIDE);
-        assert!(resolve(d.path(), "sub/new/file.txt").is_ok(), "a path to create");
+        assert!(
+            resolve(d.path(), "sub/new/file.txt").is_ok(),
+            "a path to create"
+        );
         let (_, entries) = list(d.path(), "").unwrap();
-        assert_eq!(entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["sub"], "the link out is hidden");
+        assert_eq!(
+            entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["sub"],
+            "the link out is hidden"
+        );
         let f = read(d.path(), "sub/a.txt", None, false).unwrap();
-        assert_eq!((f.kind.as_str(), f.content.as_deref()), ("text", Some("hi")));
+        assert_eq!(
+            (f.kind.as_str(), f.content.as_deref()),
+            ("text", Some("hi"))
+        );
         let rev = f.revision.clone().unwrap();
         assert!(write(d.path(), "sub/a.txt", "x", Some("0:0:0:0")).is_err());
-        assert_eq!(write(d.path(), "sub/a.txt", "new", Some(&rev)).unwrap().content.as_deref(), Some("new"));
+        assert_eq!(
+            write(d.path(), "sub/a.txt", "new", Some(&rev))
+                .unwrap()
+                .content
+                .as_deref(),
+            Some("new")
+        );
         let t = Tokens::default();
         let tok = t.create(d.path(), "sub/a.txt").unwrap();
         assert!(t.take(&tok).is_some());

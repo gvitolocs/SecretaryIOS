@@ -8,7 +8,9 @@ pub const SOCKET_ENV: &str = "LUCINA_AGENTD_SOCKET";
 pub const DEV_ENV: &str = "LUCINA_AGENTD_DEV";
 
 fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"))
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
 /// `$LUCINA_AGENTD_SOCKET`, else `$XDG_RUNTIME_DIR/lucina-agentd/agentd.sock`, else
@@ -29,7 +31,9 @@ pub fn default_state_dir() -> PathBuf {
 }
 
 pub fn dev_enabled() -> bool {
-    std::env::var(DEV_ENV).map(|v| v == "1" || v == "true").unwrap_or(false)
+    std::env::var(DEV_ENV)
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false)
 }
 
 /// Replace a leading `$HOME` with `~` (Paseo `shortenPath`).

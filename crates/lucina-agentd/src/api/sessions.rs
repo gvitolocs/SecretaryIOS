@@ -30,7 +30,11 @@ pub fn routes() -> Router<Manager> {
 fn local_only(m: &Manager, peer: &Peer, headers: &HeaderMap) -> Result<(), ApiError> {
     match origin(peer, headers, &m.provider_pids()) {
         Origin::Local => Ok(()),
-        _ => Err(ApiError(StatusCode::FORBIDDEN, "LOCAL_ONLY".into(), "Only lagent on the host reports for a Claude session".into())),
+        _ => Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "LOCAL_ONLY".into(),
+            "Only lagent on the host reports for a Claude session".into(),
+        )),
     }
 }
 
@@ -38,12 +42,23 @@ async fn sessions(State(m): State<Manager>) -> ApiResult {
     to_json(json!({"sessions": m.sessions_view()}))
 }
 
-async fn beat(State(m): State<Manager>, ConnectInfo(peer): ConnectInfo<Peer>, headers: HeaderMap, Json(beat): Json<SessionBeat>) -> ApiResult {
+async fn beat(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Json(beat): Json<SessionBeat>,
+) -> ApiResult {
     local_only(&m, &peer, &headers)?;
     to_json(m.session_beat(beat).await?)
 }
 
-async fn ack(State(m): State<Manager>, ConnectInfo(peer): ConnectInfo<Peer>, headers: HeaderMap, Path(id): Path<String>, Json(body): Json<SessionAck>) -> ApiResult {
+async fn ack(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<SessionAck>,
+) -> ApiResult {
     local_only(&m, &peer, &headers)?;
     to_json(json!({"acked": m.session_ack(&id, &body.command_ids)?}))
 }

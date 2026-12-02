@@ -14,7 +14,9 @@ const MAX_CWD: usize = 4096;
 
 fn refusal(r: Refusal) -> ManagerError {
     match r {
-        Refusal::NotExternal => ManagerError::Invalid("Not an external agent: its events come from its provider".into()),
+        Refusal::NotExternal => {
+            ManagerError::Invalid("Not an external agent: its events come from its provider".into())
+        }
         Refusal::NotADevice | Refusal::NotTheOwner => {
             ManagerError::NotOwner("Only the device that registered this agent can do this".into())
         }
@@ -23,7 +25,10 @@ fn refusal(r: Refusal) -> ManagerError {
 
 impl Manager {
     /// Validate an external registration (`provider: "secretary-code"`, `external: true`).
-    pub(super) fn check_external(req: &mut CreateRequest, provider_id: &str) -> Result<(), ManagerError> {
+    pub(super) fn check_external(
+        req: &mut CreateRequest,
+        provider_id: &str,
+    ) -> Result<(), ManagerError> {
         if provider_id != ext::PROVIDER || !req.external {
             return Err(ManagerError::Invalid(format!(
                 "external agents use provider \"{}\" with external: true",
@@ -32,21 +37,38 @@ impl Manager {
         }
         match req.owner_device_id.as_deref() {
             Some(d) if ext::valid_device_id(d) => {}
-            _ => return Err(ManagerError::NotOwner("Only one of the owner's devices can register an external agent".into())),
+            _ => {
+                return Err(ManagerError::NotOwner(
+                    "Only one of the owner's devices can register an external agent".into(),
+                ))
+            }
         }
         let host = req.host.as_deref().unwrap_or("");
         if !ext::HOSTS.contains(&host) {
-            return Err(ManagerError::Invalid(format!("host: must be one of {}", ext::HOSTS.join(", "))));
+            return Err(ManagerError::Invalid(format!(
+                "host: must be one of {}",
+                ext::HOSTS.join(", ")
+            )));
         }
         if req.prompt.as_deref().is_some_and(|p| !p.trim().is_empty()) {
-            return Err(ManagerError::Invalid("An external agent takes no prompt: send one after it is registered".into()));
+            return Err(ManagerError::Invalid(
+                "An external agent takes no prompt: send one after it is registered".into(),
+            ));
         }
-        if req.chain.is_some() || req.workspace_id.is_some() || req.verify.is_some() || req.auto_fix > 0 {
-            return Err(ManagerError::Invalid("chain, workspaceId, verify and autoFix are for agents that run here".into()));
+        if req.chain.is_some()
+            || req.workspace_id.is_some()
+            || req.verify.is_some()
+            || req.auto_fix > 0
+        {
+            return Err(ManagerError::Invalid(
+                "chain, workspaceId, verify and autoFix are for agents that run here".into(),
+            ));
         }
         let cwd = req.cwd.trim();
         if cwd.is_empty() || cwd.len() > MAX_CWD || cwd.chars().any(char::is_control) {
-            return Err(ManagerError::Invalid("cwd: the session's folder on its host, one line".into()));
+            return Err(ManagerError::Invalid(
+                "cwd: the session's folder on its host, one line".into(),
+            ));
         }
         req.cwd = cwd.to_string();
         req.allow_main_checkout = false;
@@ -58,8 +80,15 @@ impl Manager {
     /// `Some((owner device, running))` for an external agent.
     pub(super) fn external_of(&self, id: &str) -> Result<Option<(String, bool)>, ManagerError> {
         let agents = self.lock();
-        let a = agents.get(id).ok_or_else(|| ManagerError::NotFound(id.to_string()))?;
-        Ok(a.record.external.then(|| (a.record.owner_device_id.clone().unwrap_or_default(), a.k.status == AgentStatus::Running)))
+        let a = agents
+            .get(id)
+            .ok_or_else(|| ManagerError::NotFound(id.to_string()))?;
+        Ok(a.record.external.then(|| {
+            (
+                a.record.owner_device_id.clone().unwrap_or_default(),
+                a.k.status == AgentStatus::Running,
+            )
+        }))
     }
 
     pub fn is_external(&self, id: &str) -> bool {
@@ -70,11 +99,15 @@ impl Manager {
     pub fn rename(&self, id: &str, title: &str) -> Result<AgentSnapshot, ManagerError> {
         let title = title.trim();
         if title.is_empty() || title.chars().count() > MAX_TITLE || title.contains(['\n', '\r']) {
-            return Err(ManagerError::Invalid(format!("title: one line, 1 to {MAX_TITLE} characters")));
+            return Err(ManagerError::Invalid(format!(
+                "title: one line, 1 to {MAX_TITLE} characters"
+            )));
         }
         let snap = {
             let mut agents = self.lock();
-            let agent = agents.get_mut(id).ok_or_else(|| ManagerError::NotFound(id.to_string()))?;
+            let agent = agents
+                .get_mut(id)
+                .ok_or_else(|| ManagerError::NotFound(id.to_string()))?;
             agent.record.title = Some(title.to_string());
             self.persist(agent);
             self.publish_state(agent);
@@ -86,17 +119,34 @@ impl Manager {
 
     /// The owner device posts its session's events; they drive the agent as a
     /// provider's would. Returns how many were applied.
-    pub async fn post_events(&self, id: &str, device: Option<&str>, events: Vec<StreamEvent>) -> Result<usize, ManagerError> {
+    pub async fn post_events(
+        &self,
+        id: &str,
+        device: Option<&str>,
+        events: Vec<StreamEvent>,
+    ) -> Result<usize, ManagerError> {
         {
             let agents = self.lock();
-            let a = agents.get(id).ok_or_else(|| ManagerError::NotFound(id.to_string()))?;
-            ext::owner_check(a.record.external, a.record.owner_device_id.as_deref(), device).map_err(refusal)?;
+            let a = agents
+                .get(id)
+                .ok_or_else(|| ManagerError::NotFound(id.to_string()))?;
+            ext::owner_check(
+                a.record.external,
+                a.record.owner_device_id.as_deref(),
+                device,
+            )
+            .map_err(refusal)?;
         }
         if events.len() > ext::MAX_EVENTS_PER_POST {
-            return Err(ManagerError::Invalid(format!("events: at most {} per post", ext::MAX_EVENTS_PER_POST)));
+            return Err(ManagerError::Invalid(format!(
+                "events: at most {} per post",
+                ext::MAX_EVENTS_PER_POST
+            )));
         }
         if events.iter().any(|e| !ext::postable(e)) {
-            return Err(ManagerError::Invalid("events: attention_required is the daemon's own".into()));
+            return Err(ManagerError::Invalid(
+                "events: attention_required is the daemon's own".into(),
+            ));
         }
         if events.is_empty() {
             return Ok(0);
@@ -110,20 +160,37 @@ impl Manager {
     }
 
     /// The owner device confirms a command. `Ok(false)`: it had already.
-    pub fn ack_command(&self, agent_id: &str, command_id: &str, device: Option<&str>) -> Result<bool, ManagerError> {
-        let device = device.ok_or_else(|| ManagerError::NotOwner("Only the owner device acknowledges its commands".into()))?;
+    pub fn ack_command(
+        &self,
+        agent_id: &str,
+        command_id: &str,
+        device: Option<&str>,
+    ) -> Result<bool, ManagerError> {
+        let device = device.ok_or_else(|| {
+            ManagerError::NotOwner("Only the owner device acknowledges its commands".into())
+        })?;
         match self.inner.commands.ack(agent_id, command_id, device)? {
             Ack::Acked => Ok(true),
             Ack::Already => Ok(false),
-            Ack::NotFound => Err(ManagerError::CommandNotFound(format!("Command not found: {command_id}"))),
-            Ack::NotOwner => Err(ManagerError::NotOwner("This command is for another device".into())),
-            Ack::Expired => Err(ManagerError::CommandExpired(format!("Command {command_id} expired"))),
+            Ack::NotFound => Err(ManagerError::CommandNotFound(format!(
+                "Command not found: {command_id}"
+            ))),
+            Ack::NotOwner => Err(ManagerError::NotOwner(
+                "This command is for another device".into(),
+            )),
+            Ack::Expired => Err(ManagerError::CommandExpired(format!(
+                "Command {command_id} expired"
+            ))),
         }
     }
 
     /// The commands waiting for this device (`GET /commands`).
-    pub fn pending_commands(&self, device: Option<&str>) -> Result<Vec<AgentCommand>, ManagerError> {
-        let device = device.ok_or_else(|| ManagerError::NotOwner("Only a device has commands".into()))?;
+    pub fn pending_commands(
+        &self,
+        device: Option<&str>,
+    ) -> Result<Vec<AgentCommand>, ManagerError> {
+        let device =
+            device.ok_or_else(|| ManagerError::NotOwner("Only a device has commands".into()))?;
         Ok(self.inner.commands.pending(device)?)
     }
 
@@ -138,10 +205,16 @@ impl Manager {
             }
         };
         for c in expired {
-            let CommandBody::PermissionResponse { request_id, .. } = &c.command else { continue };
-            let pending = self.lock().get(&c.agent_id).is_some_and(|a| a.pending.iter().any(|p| &p.id == request_id));
+            let CommandBody::PermissionResponse { request_id, .. } = &c.command else {
+                continue;
+            };
+            let pending = self
+                .lock()
+                .get(&c.agent_id)
+                .is_some_and(|a| a.pending.iter().any(|p| &p.id == request_id));
             if pending {
-                let message = "The owner device did not get this answer in time; it counts as denied";
+                let message =
+                    "The owner device did not get this answer in time; it counts as denied";
                 self.on_event(
                     &c.agent_id,
                     StreamEvent::PermissionResolved {

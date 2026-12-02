@@ -42,7 +42,10 @@ use std::time::Duration;
 
 use lucina_agents::external::valid_device_id;
 use lucina_agents::permission_gate::{RequestKind, Status, Verdict};
-use lucina_approvals::client::{clip, Client, NewApproval, RequesterInfo, Status as ApprovalStatus, WaitReply, MAX_DETAILS, MAX_SUMMARY};
+use lucina_approvals::client::{
+    clip, Client, NewApproval, RequesterInfo, Status as ApprovalStatus, WaitReply, MAX_DETAILS,
+    MAX_SUMMARY,
+};
 use lucina_approvals::grant::{self, Expect, GrantError, PubKey};
 use lucina_approvals::used::UsedRegistry;
 use lucina_approvals::{payload_hash, ApprovalError};
@@ -81,7 +84,10 @@ pub struct BridgeConfig {
 
 impl std::fmt::Debug for BridgeConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BridgeConfig").field("url", &self.url).field("pubkey_file", &self.pubkey_file).finish_non_exhaustive()
+        f.debug_struct("BridgeConfig")
+            .field("url", &self.url)
+            .field("pubkey_file", &self.pubkey_file)
+            .finish_non_exhaustive()
     }
 }
 
@@ -100,16 +106,29 @@ impl BridgeConfig {
 
     /// `Err(why)` when the bridge stays off.
     pub fn from_lookup(get: &impl Fn(&str) -> Option<String>) -> Result<Self, String> {
-        let text = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-        if matches!(text(OFF_ENV).map(|v| v.to_ascii_lowercase()).as_deref(), Some("off" | "0" | "false" | "no")) {
+        let text = |k: &str| {
+            get(k)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        if matches!(
+            text(OFF_ENV).map(|v| v.to_ascii_lowercase()).as_deref(),
+            Some("off" | "0" | "false" | "no")
+        ) {
             return Err(format!("{OFF_ENV} is off"));
         }
         let (Some(url), Some(token)) = (text(URL_ENV), text(TOKEN_ENV)) else {
             return Err(format!("{URL_ENV} and {TOKEN_ENV} are not both set"));
         };
-        let home = text("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
-        let pubkey = text(PUBKEY_ENV).map(PathBuf::from).unwrap_or_else(|| home.join(".config/lucina-rs/approval-grant.pub"));
-        let used = text(USED_ENV).map(PathBuf::from).unwrap_or_else(|| home.join(".local/state/lucina-agentd/approvals-used.jsonl"));
+        let home = text("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let pubkey = text(PUBKEY_ENV)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config/lucina-rs/approval-grant.pub"));
+        let used = text(USED_ENV)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/state/lucina-agentd/approvals-used.jsonl"));
         PubKey::load(&pubkey).map_err(|e| format!("no pinned approval key ({e})"))?;
         Ok(Self::new(&url, &token, pubkey, used))
     }
@@ -204,13 +223,18 @@ pub fn redact(text: &str) -> String {
     static PREFIXED: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     static BEARER: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     static ASSIGNED: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let t = re(&PEM, r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)").replace_all(text, "[redacted private key]");
+    let t = re(
+        &PEM,
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)",
+    )
+    .replace_all(text, "[redacted private key]");
     let t = re(
         &PREFIXED,
         r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|svc_[A-Za-z0-9_-]{16,}|sec_[A-Za-z0-9_-]{16,}|xox[abpr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})",
     )
     .replace_all(&t, "[redacted]");
-    let t = re(&BEARER, r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}").replace_all(&t, "Bearer [redacted]");
+    let t =
+        re(&BEARER, r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}").replace_all(&t, "Bearer [redacted]");
     re(
         &ASSIGNED,
         r#"(?i)\b([A-Za-z0-9_.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|authorization|credential)[A-Za-z0-9_.-]*)(["']?\s*[:=]\s*["']?)[^\s"',;&)\]}]{4,}"#,
@@ -225,29 +249,43 @@ fn one_line(s: &str) -> String {
 
 fn capitalised(s: &str) -> String {
     let mut c = s.chars();
-    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+    c.next()
+        .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+        .unwrap_or_default()
 }
 
 fn str_of<'a>(input: &'a Option<Map<String, Value>>, key: &str) -> Option<&'a str> {
-    input.as_ref()?.get(key)?.as_str().filter(|s| !s.trim().is_empty())
+    input
+        .as_ref()?
+        .get(key)?
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
 }
 
 /// `mcp__server__tool` as `server: tool`; any other name as it is.
 fn tool_label(name: &str) -> String {
-    name.strip_prefix("mcp__").map_or_else(|| name.to_string(), |rest| rest.replacen("__", ": ", 1))
+    name.strip_prefix("mcp__")
+        .map_or_else(|| name.to_string(), |rest| rest.replacen("__", ": ", 1))
 }
 
 /// One line for the prompt's title ("Claude wants to run: …").
 pub fn summary(c: &ApprovalCandidate) -> String {
     let v = &c.view;
     let line = match v.kind {
-        RequestKind::External => format!("{} asks: {}", v.source.as_deref().unwrap_or("a service"), v.title),
+        RequestKind::External => format!(
+            "{} asks: {}",
+            v.source.as_deref().unwrap_or("a service"),
+            v.title
+        ),
         RequestKind::Agent => {
             let who = capitalised(c.provider.as_deref().unwrap_or("An agent"));
             let name = v.name.as_deref().unwrap_or("a tool");
             let what = if let Some(cmd) = str_of(&v.details, "command") {
                 cmd.to_string()
-            } else if let Some(target) = ["file_path", "path", "url", "pattern", "query"].iter().find_map(|k| str_of(&v.details, k)) {
+            } else if let Some(target) = ["file_path", "path", "url", "pattern", "query"]
+                .iter()
+                .find_map(|k| str_of(&v.details, k))
+            {
                 format!("{} {target}", tool_label(name))
             } else {
                 tool_label(name)
@@ -270,7 +308,11 @@ pub fn details(c: &ApprovalCandidate) -> (String, bool) {
             }
         }
         RequestKind::External => {
-            out.push_str(&format!("From: {}\nRequest: {}\n", v.source.as_deref().unwrap_or("?"), v.title));
+            out.push_str(&format!(
+                "From: {}\nRequest: {}\n",
+                v.source.as_deref().unwrap_or("?"),
+                v.title
+            ));
             if let Some(d) = &v.description {
                 out.push_str(&format!("{d}\n"));
             }
@@ -291,7 +333,10 @@ pub fn details(c: &ApprovalCandidate) -> (String, bool) {
     if total <= MAX_DETAILS {
         return (text, false);
     }
-    let note = format!("\n... (cut: first {} of {total} characters)", MAX_DETAILS - 60);
+    let note = format!(
+        "\n... (cut: first {} of {total} characters)",
+        MAX_DETAILS - 60
+    );
     let mut cut: String = text.chars().take(MAX_DETAILS - 60).collect();
     cut.push_str(&note);
     (cut, true)
@@ -299,7 +344,9 @@ pub fn details(c: &ApprovalCandidate) -> (String, bool) {
 
 /// Seconds the approval should live: what the request has left, within 30..=900.
 pub fn ttl_secs(v: &PermissionView, now_unix: i64) -> u64 {
-    let end = chrono::DateTime::parse_from_rfc3339(&v.expires_at).map(|d| d.timestamp()).unwrap_or(now_unix + 900);
+    let end = chrono::DateTime::parse_from_rfc3339(&v.expires_at)
+        .map(|d| d.timestamp())
+        .unwrap_or(now_unix + 900);
     (end - now_unix).clamp(30, 900) as u64
 }
 
@@ -309,11 +356,19 @@ pub fn build_request(c: &ApprovalCandidate, now_unix: i64) -> NewApproval {
     let (details, cut) = details(c);
     let sensitive = is_sensitive(v);
     let detail = match v.kind {
-        RequestKind::Agent => format!("{} · {}", c.agent_title.as_deref().unwrap_or("agent"), c.provider.as_deref().unwrap_or("?")),
+        RequestKind::Agent => format!(
+            "{} · {}",
+            c.agent_title.as_deref().unwrap_or("agent"),
+            c.provider.as_deref().unwrap_or("?")
+        ),
         RequestKind::External => v.source.clone().unwrap_or_default(),
     };
     NewApproval {
-        requester: RequesterInfo { kind: REQUESTER_KIND.into(), name: REQUESTER_NAME.into(), detail: clip(&one_line(&detail), 120) },
+        requester: RequesterInfo {
+            kind: REQUESTER_KIND.into(),
+            name: REQUESTER_NAME.into(),
+            detail: clip(&one_line(&detail), 120),
+        },
         action: ACTION.into(),
         summary: summary(c),
         details,
@@ -336,7 +391,10 @@ pub struct PermKey {
 
 impl PermKey {
     pub fn of(v: &PermissionView) -> Self {
-        PermKey { agent_id: v.agent_id.clone(), id: v.id.clone() }
+        PermKey {
+            agent_id: v.agent_id.clone(),
+            id: v.id.clone(),
+        }
     }
 }
 
@@ -352,7 +410,9 @@ pub struct Filed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Applied {
     /// A verified grant answered the request: allowed, by this device.
-    Allowed { device_id: String },
+    Allowed {
+        device_id: String,
+    },
     Denied,
     /// Still waiting for the owner.
     Waiting,
@@ -383,7 +443,11 @@ struct ActiveGuard {
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        self.bridge.active.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.key);
+        self.bridge
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.key);
     }
 }
 
@@ -470,10 +534,15 @@ impl Bridge {
     fn start_new(self: &Arc<Self>, tasks: &mut JoinSet<()>) {
         for c in self.manager.approval_candidates() {
             let key = PermKey::of(&c.view);
-            if Self::lock(&self.gave_up).contains(&key) || !Self::lock(&self.active).insert(key.clone()) {
+            if Self::lock(&self.gave_up).contains(&key)
+                || !Self::lock(&self.active).insert(key.clone())
+            {
                 continue;
             }
-            let guard = ActiveGuard { bridge: self.clone(), key: key.clone() };
+            let guard = ActiveGuard {
+                bridge: self.clone(),
+                key: key.clone(),
+            };
             let me = self.clone();
             tasks.spawn(async move {
                 let _guard = guard;
@@ -483,10 +552,18 @@ impl Bridge {
     }
 
     fn pending(&self, key: &PermKey) -> bool {
-        self.manager.permission_view(key.agent_id.as_deref(), &key.id).is_some_and(|v| v.status == Status::Pending)
+        self.manager
+            .permission_view(key.agent_id.as_deref(), &key.id)
+            .is_some_and(|v| v.status == Status::Pending)
     }
 
-    async fn pause(&self, rx: &mut broadcast::Receiver<Arc<Sequenced>>, closing: &mut watch::Receiver<bool>, key: &PermKey, d: Duration) -> Pause {
+    async fn pause(
+        &self,
+        rx: &mut broadcast::Receiver<Arc<Sequenced>>,
+        closing: &mut watch::Receiver<bool>,
+        key: &PermKey,
+        d: Duration,
+    ) -> Pause {
         let sleep = tokio::time::sleep(d);
         tokio::pin!(sleep);
         loop {
@@ -518,14 +595,22 @@ impl Bridge {
                 if *closing.borrow() {
                     return;
                 }
-                let Some(c) = self.manager.approval_candidate(key.agent_id.as_deref(), &key.id) else { return };
+                let Some(c) = self
+                    .manager
+                    .approval_candidate(key.agent_id.as_deref(), &key.id)
+                else {
+                    return;
+                };
                 let req = build_request(&c, lucina_approvals::now_unix());
                 match self.client.create(&req).await {
                     Ok(created) => {
                         if warned {
                             tracing::info!(request = %key.id, "approvals server answers again");
                         }
-                        break Filed { approval_id: created.id, sensitive: req.sensitive };
+                        break Filed {
+                            approval_id: created.id,
+                            sensitive: req.sensitive,
+                        };
                     }
                     Err(e) if retryable(&e) => {
                         if warned {
@@ -547,7 +632,10 @@ impl Bridge {
                 }
             };
             delay = self.cfg.retry_base;
-            if !self.manager.attach_approval(key.agent_id.as_deref(), &key.id, &filed.approval_id) {
+            if !self
+                .manager
+                .attach_approval(key.agent_id.as_deref(), &key.id, &filed.approval_id)
+            {
                 // Answered while the approval was being filed.
                 self.withdraw(&filed.approval_id, 1).await;
                 return;
@@ -645,7 +733,9 @@ impl Bridge {
     async fn withdraw(&self, approval_id: &str, attempts: u32) {
         let mut delay = self.cfg.retry_base;
         for attempt in 1..=attempts {
-            match tokio::time::timeout(Duration::from_secs(3), self.client.withdraw(approval_id)).await {
+            match tokio::time::timeout(Duration::from_secs(3), self.client.withdraw(approval_id))
+                .await
+            {
                 Ok(Ok(status)) => {
                     tracing::debug!(approval = approval_id, ?status, "approval withdrawn");
                     return;
@@ -655,7 +745,10 @@ impl Bridge {
                     tracing::warn!(approval = approval_id, error = %e, "could not withdraw the owner approval");
                 }
                 Err(_) if attempt == attempts => {
-                    tracing::warn!(approval = approval_id, "withdrawing the owner approval timed out");
+                    tracing::warn!(
+                        approval = approval_id,
+                        "withdrawing the owner approval timed out"
+                    );
                 }
                 _ => tokio::time::sleep(delay).await,
             }
@@ -683,7 +776,10 @@ impl Bridge {
                     return Applied::Refused("approved without a grant".into());
                 };
                 // Bind the grant to the request as it is now, and to this approval.
-                let Some(view) = self.manager.permission_view(key.agent_id.as_deref(), &key.id) else {
+                let Some(view) = self
+                    .manager
+                    .permission_view(key.agent_id.as_deref(), &key.id)
+                else {
                     return Applied::NoOp("the request is gone");
                 };
                 if view.status != Status::Pending {
@@ -697,11 +793,18 @@ impl Bridge {
                     let pubkey_file = self.cfg.pubkey_file.clone();
                     let (approval_id, sensitive) = (filed.approval_id.clone(), filed.sensitive);
                     tokio::task::spawn_blocking(move || -> Result<grant::Claims, String> {
-                        let key = PubKey::load(&pubkey_file).map_err(|e| format!("pinned key: {e}"))?;
+                        let key =
+                            PubKey::load(&pubkey_file).map_err(|e| format!("pinned key: {e}"))?;
                         grant::verify(
                             &key,
                             &grant_text,
-                            &Expect { action: ACTION, payload_hash: &expected_hash, id: Some(&approval_id), require_biometric: sensitive, now: lucina_approvals::now_unix() },
+                            &Expect {
+                                action: ACTION,
+                                payload_hash: &expected_hash,
+                                id: Some(&approval_id),
+                                require_biometric: sensitive,
+                                now: lucina_approvals::now_unix(),
+                            },
                         )
                         .map_err(|e: GrantError| e.to_string())
                     })
@@ -713,35 +816,66 @@ impl Bridge {
                     Err(_) => return Applied::Refused("grant check failed".into()),
                 };
                 if claims.requester.kind != REQUESTER_KIND {
-                    return Applied::Refused(format!("the grant is for a request made by {:?}, not agentd", claims.requester.kind));
+                    return Applied::Refused(format!(
+                        "the grant is for a request made by {:?}, not agentd",
+                        claims.requester.kind
+                    ));
                 }
                 if !is_owner_device(&claims.decided_by) {
                     return Applied::Refused("the grant was not decided by an owner device".into());
                 }
                 let used = self.used.clone();
                 let (id, exp) = (claims.id.clone(), claims.exp);
-                let spent = tokio::task::spawn_blocking(move || used.consume(&id, exp, lucina_approvals::now_unix())).await;
+                let spent = tokio::task::spawn_blocking(move || {
+                    used.consume(&id, exp, lucina_approvals::now_unix())
+                })
+                .await;
                 match spent {
                     Ok(Ok(())) => {}
-                    Ok(Err(ApprovalError::Grant(GrantError::Replay))) => return Applied::Refused("the grant was already used".into()),
-                    Ok(Err(e)) => return Applied::Refused(format!("could not record the grant as used: {e}")),
+                    Ok(Err(ApprovalError::Grant(GrantError::Replay))) => {
+                        return Applied::Refused("the grant was already used".into())
+                    }
+                    Ok(Err(e)) => {
+                        return Applied::Refused(format!("could not record the grant as used: {e}"))
+                    }
                     Err(_) => return Applied::Refused("could not record the grant as used".into()),
                 }
-                self.answer(key, filed, Verdict::Allow, Some(&claims.decided_by)).await
+                self.answer(key, filed, Verdict::Allow, Some(&claims.decided_by))
+                    .await
             }
         }
     }
 
-    async fn answer(&self, key: &PermKey, filed: &Filed, verdict: Verdict, device_id: Option<&str>) -> Applied {
-        match self.manager.answer_from_approval(key.agent_id.as_deref(), &key.id, &filed.approval_id, verdict, device_id).await {
+    async fn answer(
+        &self,
+        key: &PermKey,
+        filed: &Filed,
+        verdict: Verdict,
+        device_id: Option<&str>,
+    ) -> Applied {
+        match self
+            .manager
+            .answer_from_approval(
+                key.agent_id.as_deref(),
+                &key.id,
+                &filed.approval_id,
+                verdict,
+                device_id,
+            )
+            .await
+        {
             Ok(()) => match verdict {
-                Verdict::Allow => Applied::Allowed { device_id: device_id.unwrap_or_default().to_string() },
+                Verdict::Allow => Applied::Allowed {
+                    device_id: device_id.unwrap_or_default().to_string(),
+                },
                 Verdict::Deny => Applied::Denied,
             },
             // Answered, expired or gone in the meantime: nothing to do, and nothing to log loudly.
-            Err(ManagerError::AlreadyAnswered(_) | ManagerError::Expired(_) | ManagerError::PermissionNotFound(_)) => {
-                Applied::NoOp("the request was answered or has expired already")
-            }
+            Err(
+                ManagerError::AlreadyAnswered(_)
+                | ManagerError::Expired(_)
+                | ManagerError::PermissionNotFound(_),
+            ) => Applied::NoOp("the request was answered or has expired already"),
             Err(e) => Applied::Refused(e.to_string()),
         }
     }
@@ -771,7 +905,11 @@ mod tests {
     }
 
     fn cand(v: PermissionView) -> ApprovalCandidate {
-        ApprovalCandidate { view: v, agent_title: Some("Fix the tests".into()), provider: Some("claude".into()) }
+        ApprovalCandidate {
+            view: v,
+            agent_title: Some("Fix the tests".into()),
+            provider: Some("claude".into()),
+        }
     }
 
     fn tool(name: &str, input: Value) -> PermissionView {
@@ -793,17 +931,27 @@ mod tests {
         let mut other = a.clone();
         other.name = Some("Edit".into());
         assert_ne!(payload_hash_of(&other), h, "tool");
-        assert_ne!(payload_hash_of(&tool("Bash", json!({"command": "ls -la"}))), h, "input");
+        assert_ne!(
+            payload_hash_of(&tool("Bash", json!({"command": "ls -la"}))),
+            h,
+            "input"
+        );
         // The titles and the status do not matter, the content does.
         let mut same = a.clone();
         same.title = "other".into();
         same.approval_id = Some("apr_x".into());
         assert_eq!(payload_hash_of(&same), h);
         // The canonical form: key order in the input is irrelevant.
-        assert_eq!(payload_hash_of(&tool("T", json!({"a": 1, "b": 2}))), payload_hash_of(&tool("T", json!({"b": 2, "a": 1}))));
+        assert_eq!(
+            payload_hash_of(&tool("T", json!({"a": 1, "b": 2}))),
+            payload_hash_of(&tool("T", json!({"b": 2, "a": 1})))
+        );
         // The documented shape.
         let v = payload_value(&a);
-        assert_eq!(v, json!({"agentId": "agent_1", "requestId": "req_1", "kind": "agent", "name": "Bash", "input": {"command": "ls"}}));
+        assert_eq!(
+            v,
+            json!({"agentId": "agent_1", "requestId": "req_1", "kind": "agent", "name": "Bash", "input": {"command": "ls"}})
+        );
         let ext = view(RequestKind::External, None, json!({}));
         assert_eq!(payload_value(&ext)["agentId"], Value::Null);
         assert_eq!(payload_value(&ext)["kind"], "external");
@@ -827,7 +975,10 @@ mod tests {
             ("mcp__lucina__secret_reveal", json!({})),
             ("mcp__lucina__root_exec", json!({"plan": []})),
             ("Read", json!({"file_path": "/home/nez/.ssh/id_ed25519"})),
-            ("Write", json!({"file_path": "/x", "content": "show the secrets"})),
+            (
+                "Write",
+                json!({"file_path": "/x", "content": "show the secrets"}),
+            ),
         ] {
             assert!(is_sensitive(&tool(name, input.clone())), "{name} {input}");
         }
@@ -835,8 +986,14 @@ mod tests {
             ("Bash", json!({"command": "ls -la"})),
             ("Bash", json!({"command": "cargo test -p lucina-agentd"})),
             ("Bash", json!({"command": "git status"})),
-            ("Edit", json!({"file_path": "crates/lucina-approvals/src/root.rs"})),
-            ("Read", json!({"file_path": "crates/secretary-server/src/lib.rs"})),
+            (
+                "Edit",
+                json!({"file_path": "crates/lucina-approvals/src/root.rs"}),
+            ),
+            (
+                "Read",
+                json!({"file_path": "crates/secretary-server/src/lib.rs"}),
+            ),
             ("Bash", json!({"command": "grep -rn tokenizer src"})),
             ("Bash", json!({"command": "echo pseudo environment"})),
             ("mcp__lucina__notes_search", json!({"query": "groceries"})),
@@ -845,15 +1002,30 @@ mod tests {
             assert!(!is_sensitive(&tool(name, input.clone())), "{name} {input}");
         }
         // Every external request is sensitive.
-        assert!(is_sensitive(&view(RequestKind::External, None, json!({"name": "x"}))));
+        assert!(is_sensitive(&view(
+            RequestKind::External,
+            None,
+            json!({"name": "x"})
+        )));
     }
 
     #[test]
     fn secret_looking_values_are_masked_but_names_stay() {
-        let t = redact("curl -H 'Authorization: Bearer abcdef1234567890' https://x --data token=abcd1234efgh");
-        assert!(!t.contains("abcdef1234567890") && !t.contains("abcd1234efgh"), "{t}");
-        assert!(t.contains("Authorization: [redacted]") && t.contains("token=[redacted]"), "{t}");
-        assert_eq!(redact("send Bearer abcdef1234567890 now"), "send Bearer [redacted] now");
+        let t = redact(
+            "curl -H 'Authorization: Bearer abcdef1234567890' https://x --data token=abcd1234efgh",
+        );
+        assert!(
+            !t.contains("abcdef1234567890") && !t.contains("abcd1234efgh"),
+            "{t}"
+        );
+        assert!(
+            t.contains("Authorization: [redacted]") && t.contains("token=[redacted]"),
+            "{t}"
+        );
+        assert_eq!(
+            redact("send Bearer abcdef1234567890 now"),
+            "send Bearer [redacted] now"
+        );
         let t = redact("export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123 && echo svc_abcdefghijklmnop1234 sk-abcdefghijklmnopqrstu");
         for leaked in ["ghp_abcdef", "svc_abcdefgh", "sk-abcdefgh"] {
             assert!(!t.contains(leaked), "{t}");
@@ -869,17 +1041,35 @@ mod tests {
 
     #[test]
     fn the_summary_is_one_line_and_names_the_provider_and_the_thing() {
-        let c = cand(tool("Bash", json!({"command": "cargo test -p x\ncargo clippy"})));
-        assert_eq!(summary(&c), "Claude wants to run: cargo test -p x cargo clippy");
-        let c = cand(tool("Edit", json!({"file_path": "/repo/src/lib.rs", "old_string": "a"})));
+        let c = cand(tool(
+            "Bash",
+            json!({"command": "cargo test -p x\ncargo clippy"}),
+        ));
+        assert_eq!(
+            summary(&c),
+            "Claude wants to run: cargo test -p x cargo clippy"
+        );
+        let c = cand(tool(
+            "Edit",
+            json!({"file_path": "/repo/src/lib.rs", "old_string": "a"}),
+        ));
         assert_eq!(summary(&c), "Claude wants to run: Edit /repo/src/lib.rs");
         let c = cand(tool("mcp__lucina__notes_search", json!({"q": 1})));
         assert_eq!(summary(&c), "Claude wants to run: lucina: notes_search");
-        let c = cand(tool("mcp__lucina__notes_search", json!({"query": "groceries"})));
-        assert_eq!(summary(&c), "Claude wants to run: lucina: notes_search groceries");
+        let c = cand(tool(
+            "mcp__lucina__notes_search",
+            json!({"query": "groceries"}),
+        ));
+        assert_eq!(
+            summary(&c),
+            "Claude wants to run: lucina: notes_search groceries"
+        );
         let c = cand(tool("Bash", json!({"command": "x".repeat(500)})));
         assert!(summary(&c).chars().count() <= MAX_SUMMARY);
-        let c = cand(tool("Bash", json!({"command": "curl -H 'Authorization: Bearer abcdef1234567890' x"})));
+        let c = cand(tool(
+            "Bash",
+            json!({"command": "curl -H 'Authorization: Bearer abcdef1234567890' x"}),
+        ));
         assert!(!summary(&c).contains("abcdef1234567890"));
         let c = cand(view(RequestKind::External, None, json!({})));
         assert_eq!(summary(&c), "infisical-brokerd asks: Reveal a secret");
@@ -887,14 +1077,27 @@ mod tests {
 
     #[test]
     fn details_show_the_tool_and_the_input_and_say_when_they_are_cut() {
-        let c = cand(tool("Bash", json!({"command": "echo hi\necho there", "timeout": 5})));
+        let c = cand(tool(
+            "Bash",
+            json!({"command": "echo hi\necho there", "timeout": 5}),
+        ));
         let (d, cut) = details(&c);
         assert!(!cut);
-        assert!(d.starts_with("Tool: Bash\nAgent: Fix the tests\nInput:\n"), "{d}");
-        assert!(d.contains("command:\necho hi\necho there\n") && d.contains("timeout: 5"), "{d}");
+        assert!(
+            d.starts_with("Tool: Bash\nAgent: Fix the tests\nInput:\n"),
+            "{d}"
+        );
+        assert!(
+            d.contains("command:\necho hi\necho there\n") && d.contains("timeout: 5"),
+            "{d}"
+        );
         let long = cand(tool("Write", json!({"content": "y".repeat(9000)})));
         let (d, cut) = details(&long);
-        assert!(cut && d.chars().count() <= MAX_DETAILS && d.contains("cut: first"), "{}", d.len());
+        assert!(
+            cut && d.chars().count() <= MAX_DETAILS && d.contains("cut: first"),
+            "{}",
+            d.len()
+        );
         // A cut text cannot be read in full: it is asked as a sensitive one.
         let req = build_request(&long, 0);
         assert!(req.sensitive && req.risk == "high");
@@ -904,9 +1107,18 @@ mod tests {
     #[test]
     fn the_request_follows_the_plan() {
         let c = cand(tool("Bash", json!({"command": "ls"})));
-        let now = chrono::DateTime::parse_from_rfc3339("2026-10-28T10:30:00Z").unwrap().timestamp();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-10-28T10:30:00Z")
+            .unwrap()
+            .timestamp();
         let r = build_request(&c, now);
-        assert_eq!((r.action.as_str(), r.requester.kind.as_str(), r.requester.name.as_str()), ("agent.permission", "agentd", "Lucina Agents"));
+        assert_eq!(
+            (
+                r.action.as_str(),
+                r.requester.kind.as_str(),
+                r.requester.name.as_str()
+            ),
+            ("agent.permission", "agentd", "Lucina Agents")
+        );
         assert_eq!(r.requester.detail, "Fix the tests · claude");
         assert!(!r.sensitive && r.risk == "medium");
         assert_eq!(r.payload_hash, payload_hash_of(&c.view));
@@ -926,7 +1138,16 @@ mod tests {
     #[test]
     fn only_owner_devices_count_as_deciders() {
         assert!(is_owner_device("dev_abc-123"));
-        for bad in ["", "svc", "mcp:hermes", "service:infisical", "agent_1", "device:dev_x", "dev_a/b", "xdev_1"] {
+        for bad in [
+            "",
+            "svc",
+            "mcp:hermes",
+            "service:infisical",
+            "agent_1",
+            "device:dev_x",
+            "dev_a/b",
+            "xdev_1",
+        ] {
             assert!(!is_owner_device(bad), "{bad}");
         }
     }
@@ -936,15 +1157,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("k.pub");
         let no = |_: &str| None::<String>;
-        assert!(BridgeConfig::from_lookup(&no).unwrap_err().contains("not both set"));
+        assert!(BridgeConfig::from_lookup(&no)
+            .unwrap_err()
+            .contains("not both set"));
         let env = |extra: &'static [(&'static str, &str)], key: String| {
-            let extra: Vec<(String, String)> = extra.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let extra: Vec<(String, String)> = extra
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
             move |k: &str| match k {
                 URL_ENV => Some("http://127.0.0.1:1/".to_string()),
                 TOKEN_ENV => Some("svc_x".to_string()),
                 PUBKEY_ENV => Some(key.clone()),
                 "HOME" => Some("/home/x".to_string()),
-                other => extra.iter().find(|(n, _)| n == other).map(|(_, v)| v.clone()),
+                other => extra
+                    .iter()
+                    .find(|(n, _)| n == other)
+                    .map(|(_, v)| v.clone()),
             }
         };
         // No key file: off.
@@ -953,13 +1182,22 @@ mod tests {
         std::fs::write(&key, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n").unwrap();
         let c = BridgeConfig::from_lookup(&env(&[], key.display().to_string())).unwrap();
         assert_eq!(c.url, "http://127.0.0.1:1");
-        assert_eq!(c.used_file, PathBuf::from("/home/x/.local/state/lucina-agentd/approvals-used.jsonl"));
-        assert!(!format!("{c:?}").contains("svc_x"), "the token never shows in Debug");
+        assert_eq!(
+            c.used_file,
+            PathBuf::from("/home/x/.local/state/lucina-agentd/approvals-used.jsonl")
+        );
+        assert!(
+            !format!("{c:?}").contains("svc_x"),
+            "the token never shows in Debug"
+        );
         // Switched off.
-        let err = BridgeConfig::from_lookup(&env(&[(OFF_ENV, "off")], key.display().to_string())).unwrap_err();
+        let err = BridgeConfig::from_lookup(&env(&[(OFF_ENV, "off")], key.display().to_string()))
+            .unwrap_err();
         assert!(err.contains("off"), "{err}");
         // Token missing.
-        let err = BridgeConfig::from_lookup(&|k: &str| (k == URL_ENV).then(|| "http://x".to_string())).unwrap_err();
+        let err =
+            BridgeConfig::from_lookup(&|k: &str| (k == URL_ENV).then(|| "http://x".to_string()))
+                .unwrap_err();
         assert!(err.contains("not both set"));
         // The default key path.
         let err = BridgeConfig::from_lookup(&|k: &str| match k {

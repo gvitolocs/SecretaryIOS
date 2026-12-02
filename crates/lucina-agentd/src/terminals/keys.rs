@@ -65,7 +65,11 @@ fn ctrl_char(c: char, m: Mods) -> String {
 
 fn printable(key: &str, m: Mods) -> String {
     let c = key.chars().next().unwrap_or(' ');
-    let c = if m.shift { c.to_uppercase().next().unwrap_or(c) } else { c };
+    let c = if m.shift {
+        c.to_uppercase().next().unwrap_or(c)
+    } else {
+        c
+    };
     if m.ctrl {
         return ctrl_char(c, m);
     }
@@ -95,7 +99,13 @@ fn tilde(base: u8, m: Mods) -> String {
 }
 
 fn navigation(key: &str, m: Mods, mode: InputMode) -> Option<String> {
-    let arrow = |b: char| if mode.application_cursor { ss3(b, m) } else { csi(b, m) };
+    let arrow = |b: char| {
+        if mode.application_cursor {
+            ss3(b, m)
+        } else {
+            csi(b, m)
+        }
+    };
     Some(match key {
         "ArrowUp" => arrow('A'),
         "ArrowDown" => arrow('B'),
@@ -151,7 +161,9 @@ fn encode(key: &str, m: Mods, mode: InputMode) -> String {
         "Escape" => return "\x1b".into(),
         _ => {}
     }
-    navigation(key, m, mode).or_else(|| function(key, m)).unwrap_or_default()
+    navigation(key, m, mode)
+        .or_else(|| function(key, m))
+        .unwrap_or_default()
 }
 
 /// One token into the bytes to type (`literal`: the text unchanged).
@@ -222,7 +234,16 @@ mod tests {
     #[test]
     fn modifiers_and_navigation() {
         assert_eq!(r("Up"), "\x1b[A");
-        assert_eq!(resolve("Up", false, InputMode { application_cursor: true }), "\x1bOA");
+        assert_eq!(
+            resolve(
+                "Up",
+                false,
+                InputMode {
+                    application_cursor: true
+                }
+            ),
+            "\x1bOA"
+        );
         assert_eq!(r("C-M-Left"), "\x1b[1;7D");
         assert_eq!(r("S-Tab"), "\x1b[Z");
         assert_eq!(r("M-b"), "\x1bb");

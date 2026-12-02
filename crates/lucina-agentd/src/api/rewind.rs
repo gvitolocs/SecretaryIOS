@@ -29,7 +29,13 @@ pub fn routes() -> Router<Manager> {
         .route("/agents/{id}/fork", post(fork))
 }
 
-async fn rewind(State(m): State<Manager>, ConnectInfo(peer): ConnectInfo<Peer>, headers: HeaderMap, Path(id): Path<String>, Json(mut body): Json<RewindRequest>) -> ApiResult {
+async fn rewind(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(mut body): Json<RewindRequest>,
+) -> ApiResult {
     let id = m.resolve(&id)?;
     let caller = who(&m, &peer, &headers);
     // Only the owner may rewind files in a main checkout.
@@ -46,9 +52,20 @@ struct BoundaryBody {
     boundary_message_id: Option<String>,
 }
 
-async fn fork_context(State(m): State<Manager>, ConnectInfo(peer): ConnectInfo<Peer>, headers: HeaderMap, Path(id): Path<String>, Json(body): Json<BoundaryBody>) -> ApiResult {
+async fn fork_context(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<BoundaryBody>,
+) -> ApiResult {
     let id = m.resolve(&id)?;
-    let ctx = m.fork_context(&who(&m, &peer, &headers), &id, body.boundary_cursor.as_ref(), body.boundary_message_id.as_deref())?;
+    let ctx = m.fork_context(
+        &who(&m, &peer, &headers),
+        &id,
+        body.boundary_cursor.as_ref(),
+        body.boundary_message_id.as_deref(),
+    )?;
     to_json(json!({
         "agentId": id,
         "attachment": ctx.attachment,
@@ -59,7 +76,13 @@ async fn fork_context(State(m): State<Manager>, ConnectInfo(peer): ConnectInfo<P
     }))
 }
 
-async fn fork(State(m): State<Manager>, ConnectInfo(peer): ConnectInfo<Peer>, headers: HeaderMap, Path(id): Path<String>, Json(mut body): Json<ForkRequest>) -> ApiResult {
+async fn fork(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(mut body): Json<ForkRequest>,
+) -> ApiResult {
     let id = m.resolve(&id)?;
     let caller = who(&m, &peer, &headers);
     // The owner's text that looks like an agent envelope is quoted as theirs, as in `send`.

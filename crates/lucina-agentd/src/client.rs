@@ -17,7 +17,11 @@ pub enum ClientError {
     BadResponse(String),
     /// The daemon answered with an error object.
     #[error("{message}")]
-    Api { status: u16, code: String, message: String },
+    Api {
+        status: u16,
+        code: String,
+        message: String,
+    },
 }
 
 pub struct Client {
@@ -47,7 +51,8 @@ fn dechunk(body: &[u8]) -> Result<Vec<u8>, ClientError> {
             .windows(2)
             .position(|w| w == b"\r\n")
             .ok_or_else(|| ClientError::BadResponse("truncated chunk".into()))?;
-        let size_str = std::str::from_utf8(&rest[..pos]).map_err(|e| ClientError::BadResponse(e.to_string()))?;
+        let size_str = std::str::from_utf8(&rest[..pos])
+            .map_err(|e| ClientError::BadResponse(e.to_string()))?;
         let size = usize::from_str_radix(size_str.split(';').next().unwrap_or("").trim(), 16)
             .map_err(|e| ClientError::BadResponse(e.to_string()))?;
         rest = &rest[pos + 2..];
@@ -64,7 +69,9 @@ fn dechunk(body: &[u8]) -> Result<Vec<u8>, ClientError> {
 
 impl Client {
     pub fn new(socket: impl AsRef<Path>) -> Self {
-        Client { socket: socket.as_ref().to_path_buf() }
+        Client {
+            socket: socket.as_ref().to_path_buf(),
+        }
     }
 
     async fn connect(&self) -> Result<UnixStream, ClientError> {
@@ -86,9 +93,16 @@ impl Client {
     }
 
     /// One JSON request; an error status becomes [`ClientError::Api`].
-    pub async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, ClientError> {
+    pub async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, ClientError> {
         let mut stream = self.connect().await?;
-        stream.write_all(&Self::request_bytes(method, path, body)).await?;
+        stream
+            .write_all(&Self::request_bytes(method, path, body))
+            .await?;
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).await?;
         let split = raw
@@ -98,7 +112,11 @@ impl Client {
         let head = String::from_utf8_lossy(&raw[..split]).to_string();
         let (status, chunked) = parse_head(&head)?;
         let body = &raw[split + 4..];
-        let body = if chunked { dechunk(body)? } else { body.to_vec() };
+        let body = if chunked {
+            dechunk(body)?
+        } else {
+            body.to_vec()
+        };
         let value: Value = if body.is_empty() {
             Value::Null
         } else {
@@ -109,7 +127,10 @@ impl Client {
             return Err(ClientError::Api {
                 status,
                 code: err["code"].as_str().unwrap_or("ERROR").to_string(),
-                message: err["message"].as_str().unwrap_or("request failed").to_string(),
+                message: err["message"]
+                    .as_str()
+                    .unwrap_or("request failed")
+                    .to_string(),
             });
         }
         Ok(value)
@@ -126,7 +147,9 @@ impl Client {
     /// Follow `/stream`; `on_event` gets each event's JSON and returns `false` to stop.
     pub async fn stream(&self, mut on_event: impl FnMut(Value) -> bool) -> Result<(), ClientError> {
         let mut stream = self.connect().await?;
-        stream.write_all(&Self::request_bytes("GET", "/stream", None)).await?;
+        stream
+            .write_all(&Self::request_bytes("GET", "/stream", None))
+            .await?;
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         loop {
