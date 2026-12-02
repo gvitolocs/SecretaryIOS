@@ -1398,13 +1398,21 @@ pub fn url_for_log(url: &str) -> String {
 }
 
 /// The device's refusal of `open`'s navigation because the app in front is not a browser: only
-/// the specific answers (no socket, no tree, not a browser). A plain bad request is some other
-/// fault and does not open another app.
+/// the specific answers (no socket, no tree, not a browser), and the shell's answer that it has no
+/// page ops (its request type does not know `navigate`, `wait` or `tabs`). A plain bad request is
+/// some other fault and does not open another app.
 fn not_a_browser(error: &str) -> bool {
     let e = error.to_lowercase();
-    ["no socket", "no tree", "not a browser"]
-        .iter()
-        .any(|m| e.contains(m))
+    [
+        "no socket",
+        "no tree",
+        "not a browser",
+        "unknown variant `navigate`",
+        "unknown variant `wait`",
+        "unknown variant `tabs`",
+    ]
+    .iter()
+    .any(|m| e.contains(m))
 }
 
 /// The device's refusal of `set_value` on a password, one-time-code or card field.
@@ -1629,6 +1637,9 @@ struct BrowserArgs {
     /// type: the text for the field. wait with `for` text: the text to wait for.
     #[serde(default)]
     value: Option<String>,
+    /// click, type: the `version` of the tree the id came from; when absent, the tool reads the tree first and uses its version.
+    #[serde(default)]
+    version: Option<String>,
     /// wait: `load`, `idle` or `text`.
     #[serde(default, rename = "for")]
     wait_for: Option<String>,
@@ -1763,7 +1774,9 @@ async fn dispatch(a: &BrowserArgs, ctx: &Ctx, limit: Duration) -> ToolResult {
             guarded(ctx, "ui_find", f, decision, limit, "nothing found").await
         }
         BrowserOp::Click => {
-            let act = json!({"id": needed(&a.id, "id")?, "action": "click"});
+            let id = needed(&a.id, "id")?;
+            let version = tree_version(a, ctx, limit).await?;
+            let act = json!({"id": id, "action": "click", "version": version});
             guarded(ctx, "ui_act", act, decision, limit, "done").await
         }
         BrowserOp::Type => {
@@ -1772,7 +1785,8 @@ async fn dispatch(a: &BrowserArgs, ctx: &Ctx, limit: Duration) -> ToolResult {
                 .value
                 .as_deref()
                 .ok_or_else(|| ToolError::new("`value` is needed for this op"))?;
-            let act = json!({"id": id, "action": "set_value", "value": value});
+            let version = tree_version(a, ctx, limit).await?;
+            let act = json!({"id": id, "action": "set_value", "value": value, "version": version});
             let secret = || Ok(json!({"tool": BROWSER, "text": SECRET_FIELD}));
             match guarded(ctx, "ui_act", act, decision, limit, "done").await {
                 Err(e) if secret_refused(&e.0) => secret(),
@@ -1797,6 +1811,27 @@ async fn dispatch(a: &BrowserArgs, ctx: &Ctx, limit: Duration) -> ToolResult {
             }
             guarded(ctx, "browser_wait", w, decision, limit, "done").await
         }
+    }
+}
+
+/// The tree version for a click or type: the given one, else the version of a fresh `ui_tree`
+/// (its answer is not returned). Without one, nothing is sent. The read carries no decision id:
+/// a decision is for the exact act, not for the read before it.
+async fn tree_version(a: &BrowserArgs, ctx: &Ctx, limit: Duration) -> Result<String, ToolError> {
+    if let Some(v) = a
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        return Ok(v.to_owned());
+    }
+    let tree = guarded(ctx, "ui_tree", json!({}), None, limit, "empty page").await?;
+    match tree["version"].as_str().filter(|v| !v.is_empty()) {
+        Some(v) => Ok(v.to_owned()),
+        None => Err(ToolError::new(
+            "the page's tree came back without a version, so nothing was sent; read the page and pass its `version`",
+        )),
     }
 }
 
@@ -3015,6 +3050,7 @@ mod browser_tests {
         assert_eq!(l.tools().len(), 3);
     }
 
+    // LS-C007: click/type now carry the tree version (lead-authorised edit).
     #[tokio::test]
     async fn the_other_ops_map_to_their_device_tools() {
         let cases = [
@@ -3025,9 +3061,9 @@ mod browser_tests {
                 json!({"query": "sign up", "role": "button", "limit": 5}),
             ),
             (
-                json!({"op": "click", "id": "n7"}),
+                json!({"op": "click", "id": "n7", "version": "v1"}),
                 "ui_act",
-                json!({"id": "n7", "action": "click"}),
+                json!({"id": "n7", "action": "click", "version": "v1"}),
             ),
             (
                 json!({"op": "wait", "for": "text", "value": "Welcome", "timeout_ms": 5000}),
@@ -3056,21 +3092,26 @@ mod browser_tests {
         }
     }
 
+    // LS-C007: click/type now carry the tree version (lead-authorised edit).
     #[tokio::test]
     async fn type_sets_the_value_through_ui_act() {
         let l = Script::new(vec![]);
-        run_op(&l, json!({"op": "type", "id": "n3", "value": "Lucina"}))
-            .await
-            .unwrap();
+        run_op(
+            &l,
+            json!({"op": "type", "id": "n3", "value": "Lucina", "version": "v1"}),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             l.calls.lock().unwrap()[0],
             (
                 "ui_act".to_owned(),
-                json!({"id": "n3", "action": "set_value", "value": "Lucina"})
+                json!({"id": "n3", "action": "set_value", "value": "Lucina", "version": "v1"})
             )
         );
     }
 
+    // LS-C007: click/type now carry the tree version (lead-authorised edit).
     #[tokio::test]
     async fn a_secret_field_is_refused_in_plain_words_and_nothing_else_is_sent() {
         let plain = "That is a password or secret field: Lucina's own secrets are filled through her secret keeper, never typed by the model.";
@@ -3079,18 +3120,22 @@ mod browser_tests {
             Ok(json!({"secret": true, "text": "no value"})),
         ] {
             let l = Script::new(vec![answer]);
-            let r = run_op(&l, json!({"op": "type", "id": "n9", "value": CANARY}))
-                .await
-                .unwrap();
+            let r = run_op(
+                &l,
+                json!({"op": "type", "id": "n9", "value": CANARY, "version": "v1"}),
+            )
+            .await
+            .unwrap();
             assert_eq!(r["text"], plain);
             assert_eq!(l.tools(), ["ui_act"], "nothing else sent");
             assert!(!r.to_string().contains(CANARY));
         }
     }
 
+    // LS-C007: click/type now carry the tree version (lead-authorised edit).
     #[tokio::test]
     async fn the_canary_never_reaches_a_summary_an_audit_line_or_the_model_text() {
-        let args = json!({"op": "type", "id": "n3", "value": CANARY});
+        let args = json!({"op": "type", "id": "n3", "value": CANARY, "version": "v1"});
         let s = JunoBrowserTool.summarize(&args);
         assert!(!s.contains(CANARY), "{s}");
         assert!(s.contains(&format!("({} chars)", CANARY.len())), "{s}");
@@ -3156,12 +3201,13 @@ mod browser_tests {
         }
     }
 
+    // LS-C007: click/type now carry the tree version (lead-authorised edit).
     #[tokio::test]
     async fn a_guarded_control_waits_for_a_decision_like_juno_call() {
         let l = Script::new(vec![Ok(
             json!({"needs_decision": true, "effect": "external", "call_hash": "ab"}),
         )]);
-        let r = run_op(&l, json!({"op": "click", "id": "n5"}))
+        let r = run_op(&l, json!({"op": "click", "id": "n5", "version": "v1"}))
             .await
             .unwrap();
         assert!(
@@ -3173,7 +3219,7 @@ mod browser_tests {
         let l = Script::new(vec![]);
         let e = run_op(
             &l,
-            json!({"op": "click", "id": "n5", "decision_id": "dc-1"}),
+            json!({"op": "click", "id": "n5", "version": "v1", "decision_id": "dc-1"}),
         )
         .await
         .unwrap_err();
@@ -3181,12 +3227,13 @@ mod browser_tests {
         assert!(l.tools().is_empty());
     }
 
+    // LS-C007: click/type now carry the tree version (lead-authorised edit).
     #[tokio::test]
     async fn off_limits_arguments_are_never_sent() {
         let l = Script::new(vec![]);
         let e = run_op(
             &l,
-            json!({"op": "type", "id": "n1", "value": "cat /dev/ufs0lun1"}),
+            json!({"op": "type", "id": "n1", "value": "cat /dev/ufs0lun1", "version": "v1"}),
         )
         .await
         .unwrap_err();
@@ -3309,6 +3356,7 @@ mod fix1_tests {
             limit: None,
             id: None,
             value: None,
+            version: None,
             wait_for: None,
             timeout_ms: None,
             decision_id: None,
@@ -3427,5 +3475,162 @@ mod fix1_tests {
             )
             .await;
         assert_eq!(*l.sent.lock().unwrap(), ["browser_navigate"]);
+    }
+}
+
+#[cfg(test)]
+mod fix2_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// A device that answers from a script (then `{"text": "ok"}`) and records every call.
+    #[derive(Default)]
+    struct Dev {
+        calls: Mutex<Vec<(String, Value)>>,
+        answers: Mutex<VecDeque<Result<Value, String>>>,
+    }
+
+    impl Dev {
+        fn new(answers: Vec<Result<Value, String>>) -> Arc<Self> {
+            let d = Self::default();
+            *d.answers.lock().unwrap() = answers.into();
+            Arc::new(d)
+        }
+        fn tools(&self) -> Vec<String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|c| c.0.clone())
+                .collect()
+        }
+        fn args(&self, i: usize) -> Value {
+            self.calls.lock().unwrap()[i].1.clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl JunoLink for Dev {
+        async fn call(
+            &self,
+            _d: Option<String>,
+            tool: &str,
+            args: Value,
+            _t: Duration,
+            _o: &CallOpts,
+        ) -> Result<Value, String> {
+            self.calls.lock().unwrap().push((tool.to_owned(), args));
+            self.answers
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Ok(json!({"text": "ok"})))
+        }
+        fn status(&self) -> Value {
+            json!({"devices": []})
+        }
+        async fn ask(&self, _a: Ask) -> Result<String, String> {
+            Ok("dc-1".into())
+        }
+        fn decided(&self, _i: &str, _h: &str) -> Result<(), String> {
+            Err("no".into())
+        }
+        fn events(&self, _d: Option<&str>, _q: &EventQuery) -> Value {
+            json!({})
+        }
+    }
+
+    async fn run_op(link: &Arc<Dev>, args: Value) -> ToolResult {
+        let mut env = crate::ToolEnv::new(std::env::temp_dir(), chrono_tz::Europe::Copenhagen);
+        env.juno = Some(link.clone());
+        let ctx = Ctx::new(Arc::new(env), "ios", "secretary_juno-fx2");
+        JunoBrowserTool.call(args, &ctx).await
+    }
+
+    #[tokio::test]
+    async fn a_shell_without_page_ops_opens_the_net_app_once_and_navigates_again() {
+        for word in ["navigate", "wait", "tabs"] {
+            let l = Dev::new(vec![
+                Err(format!(
+                    "bad_request: unknown variant `{word}`, expected one of `tree`, `act`"
+                )),
+                Ok(json!({"text": "net open"})),
+                Ok(json!({"text": "second navigate"})),
+            ]);
+            let r = run_op(&l, json!({"op": "open", "url": "https://example.com/"}))
+                .await
+                .unwrap();
+            assert_eq!(
+                l.tools(),
+                ["browser_navigate", "open_app", "browser_navigate"],
+                "{word}"
+            );
+            assert_eq!(l.args(1), json!({"id": "net"}));
+            assert_eq!(r["text"], "second navigate", "{word}");
+        }
+        assert!(not_a_browser(
+            "bad_request: unknown variant `navigate`, expected one of `tree`, `act`"
+        ));
+    }
+
+    #[tokio::test]
+    async fn click_and_type_send_the_tree_version() {
+        let tree = || Ok(json!({"text": "page", "version": "v42"}));
+        let cases = [
+            (
+                json!({"op": "click", "id": "n7"}),
+                json!({"id": "n7", "action": "click", "version": "v42"}),
+            ),
+            (
+                json!({"op": "type", "id": "n3", "value": "Lucina"}),
+                json!({"id": "n3", "action": "set_value", "value": "Lucina", "version": "v42"}),
+            ),
+        ];
+        for (args, act) in cases {
+            // Without a version: the tree is read first and its version used; the act's answer returns.
+            let l = Dev::new(vec![tree(), Ok(json!({"text": "acted"}))]);
+            let r = run_op(&l, args.clone()).await.unwrap();
+            assert_eq!(l.tools(), ["ui_tree", "ui_act"], "{args}");
+            assert_eq!(l.args(1), act, "{args}");
+            assert_eq!(r["text"], "acted");
+            // With one: no read, and the given version goes out.
+            let mut given = args.clone();
+            given["version"] = json!("v9");
+            let l = Dev::new(vec![]);
+            run_op(&l, given.clone()).await.unwrap();
+            assert_eq!(l.tools(), ["ui_act"], "{given}");
+            let mut want = act.clone();
+            want["version"] = json!("v9");
+            assert_eq!(l.args(0), want, "{given}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tree_without_a_version_sends_no_act() {
+        for args in [
+            json!({"op": "click", "id": "n7"}),
+            json!({"op": "type", "id": "n3", "value": "Lucina"}),
+        ] {
+            let l = Dev::new(vec![Ok(json!({"text": "page"}))]);
+            assert!(run_op(&l, args.clone()).await.is_err(), "{args}");
+            assert_eq!(l.tools(), ["ui_tree"], "{args}");
+        }
+    }
+
+    #[tokio::test]
+    async fn type_still_refuses_a_secret_field_with_the_tree_version() {
+        let l = Dev::new(vec![
+            Ok(json!({"text": "page", "version": "v1"})),
+            Err("secret field: set_value refused".to_owned()),
+        ]);
+        let r = run_op(
+            &l,
+            json!({"op": "type", "id": "n9", "value": "hunter2-CANARY"}),
+        )
+        .await
+        .unwrap();
+        assert!(r["text"].as_str().unwrap().contains("secret"), "{r}");
+        assert_eq!(l.tools(), ["ui_tree", "ui_act"]);
+        assert!(!r.to_string().contains("hunter2-CANARY"));
     }
 }
