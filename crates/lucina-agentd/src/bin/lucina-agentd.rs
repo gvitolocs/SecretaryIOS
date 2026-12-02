@@ -54,8 +54,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_writer(std::io::stderr)
         .init();
     let args = Args::parse();
-    let state_dir = args.state_dir.unwrap_or_else(default_state_dir);
-    let socket = args.socket.unwrap_or_else(default_socket);
+    // No home and no flag: a plain error, never a guessed directory.
+    let state_dir = match args.state_dir {
+        Some(d) => d,
+        None => default_state_dir()?,
+    };
+    let socket = match args.socket {
+        Some(s) => s,
+        None => default_socket()?,
+    };
 
     // `lagent mcp`, which agents run, finds this socket through the environment.
     std::env::set_var(lucina_agentd::config::SOCKET_ENV, &socket);

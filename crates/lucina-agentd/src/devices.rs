@@ -565,7 +565,8 @@ impl Devices {
         let logs = self.cfg.dir.join("logs");
         std::fs::create_dir_all(&logs).map_err(|e| DevError::Failed(e.to_string()))?;
         let log = logs.join(format!("{}-{}-{}.log", chrono::Utc::now().format("%Y%m%dT%H%M%SZ"), short(&g.commit), g.kind.as_str()));
-        let socket = crate::config::default_socket().display().to_string();
+        // No socket to give the executor: a plain refusal, never a guessed path.
+        let socket = crate::config::default_socket().map_err(DevError::Failed)?.display().to_string();
         // The executor checks its grant with the `lagent` next to this daemon (a dev build
         // answers for a dev daemon).
         let lagent = std::env::current_exe()

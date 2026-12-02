@@ -69,29 +69,42 @@ pub fn lagent_path() -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
-/// The daemon socket the server talks to.
-fn socket() -> String {
-    crate::config::default_socket().display().to_string()
+/// The daemon socket the server talks to. Without one (no socket variable, runtime directory
+/// or home) the server is not offered: an agent gets no server rather than a guessed socket.
+fn socket() -> Option<String> {
+    match crate::config::default_socket() {
+        Ok(p) => Some(p.display().to_string()),
+        Err(e) => {
+            tracing::warn!("the lucina-agents MCP server is not offered: {e}");
+            None
+        }
+    }
 }
 
 /// The server as a Claude `mcpServers` entry.
 pub fn attach() -> Option<Value> {
     let p = lagent_path()?;
+    socket()?;
     Some(attach_with(&p))
 }
 
 /// The server entry for a given `lagent` path.
 pub fn attach_with(lagent: &Path) -> Value {
-    json!({"type": "stdio", "command": lagent.display().to_string(), "args": ["mcp"], "env": {crate::config::SOCKET_ENV: socket()}})
+    // No socket: no variable, and `lagent mcp` refuses on its own with the reason.
+    let env = match socket() {
+        Some(s) => json!({crate::config::SOCKET_ENV: s}),
+        None => json!({}),
+    };
+    json!({"type": "stdio", "command": lagent.display().to_string(), "args": ["mcp"], "env": env})
 }
 
 /// ACP `session/new` `mcpServers` (stdio servers, which every ACP agent supports).
 pub fn acp_servers(for_agent: bool) -> Value {
-    match lagent_path().filter(|_| for_agent) {
-        Some(p) => {
-            json!([{"name": SERVER, "command": p.display().to_string(), "args": ["mcp"], "env": [{"name": crate::config::SOCKET_ENV, "value": socket()}]}])
+    match (lagent_path().filter(|_| for_agent), socket()) {
+        (Some(p), Some(s)) => {
+            json!([{"name": SERVER, "command": p.display().to_string(), "args": ["mcp"], "env": [{"name": crate::config::SOCKET_ENV, "value": s}]}])
         }
-        None => json!([]),
+        _ => json!([]),
     }
 }
 
@@ -102,7 +115,7 @@ pub fn acp_servers(for_agent: bool) -> Value {
 /// server only a small environment, so the agent id goes in explicitly.
 pub fn codex_config(agent_id: Option<&str>) -> Option<Value> {
     let id = agent_id?;
-    Some(codex_config_for(&lagent_path()?, &socket(), id))
+    Some(codex_config_for(&lagent_path()?, &socket()?, id))
 }
 
 #[cfg(test)]

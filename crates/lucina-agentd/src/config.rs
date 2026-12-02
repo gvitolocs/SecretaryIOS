@@ -18,34 +18,46 @@ pub fn home_from(value: Option<std::ffi::OsString>) -> Result<PathBuf, String> {
     }
 }
 
-/// `$HOME`. Without one the daemon and `lagent` stop here, saying what to pass instead, rather
-/// than keep their socket and state in a directory every user can write to.
-fn home() -> PathBuf {
-    home_from(std::env::var_os("HOME")).unwrap_or_else(|e| {
-        panic!("{e}: set HOME, or pass --state-dir and --socket (or LUCINA_AGENTD_SOCKET)")
-    })
-}
+/// What to do when there is no home: said with every refusal of a default path.
+const NO_HOME_HINT: &str = "set HOME, or pass --state-dir and --socket (or LUCINA_AGENTD_SOCKET)";
 
 /// `$LUCINA_AGENTD_SOCKET`, else `$XDG_RUNTIME_DIR/lucina-agentd/agentd.sock`, else
-/// `~/.local/state/lucina-agentd/agentd.sock`.
-pub fn default_socket() -> PathBuf {
-    if let Some(p) = std::env::var_os(SOCKET_ENV) {
-        return PathBuf::from(p);
+/// `~/.local/state/lucina-agentd/agentd.sock`; refused, never guessed, when none of them is had.
+pub fn default_socket() -> Result<PathBuf, String> {
+    default_socket_from(
+        std::env::var_os(SOCKET_ENV),
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// [`default_socket`] from the three values it reads.
+pub fn default_socket_from(
+    socket: Option<std::ffi::OsString>,
+    xdg_runtime_dir: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Result<PathBuf, String> {
+    if let Some(p) = socket.filter(|p| !p.is_empty()) {
+        return Ok(PathBuf::from(p));
     }
-    match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(dir) => PathBuf::from(dir).join("lucina-agentd").join("agentd.sock"),
-        None => home().join(".local/state/lucina-agentd/agentd.sock"),
+    match xdg_runtime_dir.filter(|d| !d.is_empty()) {
+        Some(dir) => Ok(PathBuf::from(dir).join("lucina-agentd").join("agentd.sock")),
+        None => home_from(home)
+            .map(|h| h.join(".local/state/lucina-agentd/agentd.sock"))
+            .map_err(|e| format!("{e}: no daemon socket: {NO_HOME_HINT}")),
     }
 }
 
 /// `<home>/.local/share/lucina-agentd`: refused without a home.
 pub fn default_state_dir_from(home: Option<std::ffi::OsString>) -> Result<PathBuf, String> {
-    Ok(home_from(home).expect("HOME").join(".local/share/lucina-agentd"))
+    home_from(home)
+        .map(|h| h.join(".local/share/lucina-agentd"))
+        .map_err(|e| format!("{e}: no state directory: {NO_HOME_HINT}"))
 }
 
-/// `~/.local/share/lucina-agentd`.
-pub fn default_state_dir() -> PathBuf {
-    home().join(".local/share/lucina-agentd")
+/// `~/.local/share/lucina-agentd`; refused, never guessed, without a home.
+pub fn default_state_dir() -> Result<PathBuf, String> {
+    default_state_dir_from(std::env::var_os("HOME"))
 }
 
 pub fn dev_enabled() -> bool {
@@ -72,6 +84,18 @@ mod tests {
         );
         let e = default_state_dir_from(None).unwrap_err();
         assert!(e.contains("HOME"), "{e}");
+        // The socket: the variable, the runtime directory, the home, or a plain refusal.
+        let s = |v: Option<&str>, x: Option<&str>, h: Option<&str>| {
+            default_socket_from(v.map(Into::into), x.map(Into::into), h.map(Into::into))
+        };
+        assert_eq!(s(Some("/s.sock"), None, None), Ok(PathBuf::from("/s.sock")));
+        assert_eq!(s(None, Some("/run/u"), None), Ok(PathBuf::from("/run/u/lucina-agentd/agentd.sock")));
+        assert_eq!(
+            s(None, None, Some("/home/x")),
+            Ok(PathBuf::from("/home/x/.local/state/lucina-agentd/agentd.sock"))
+        );
+        let e = s(None, None, None).unwrap_err();
+        assert!(e.contains("HOME") && e.contains("--socket"), "{e}");
     }
 
     #[test]

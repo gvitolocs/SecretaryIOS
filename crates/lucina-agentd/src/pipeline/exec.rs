@@ -1174,11 +1174,11 @@ impl Exec {
     }
 
     /// The commit ledger the gates are pointed at (`LAGENT_COMMIT_LEDGER`).
-    fn ledger_path(&self) -> PathBuf {
-        match &self.spec.ledger {
-            Some(p) => PathBuf::from(p),
-            None => crate::ledger::Ledger::in_state_dir(&crate::config::default_state_dir()).path,
-        }
+    fn ledger_path(&self) -> Result<PathBuf, String> {
+        ledger_path_in(
+            self.spec.ledger.as_deref(),
+            crate::config::default_state_dir(),
+        )
     }
 
     /// Fetch, then the trunk's commit. A remote repo's trunk is the remote's: once the fetch is
@@ -1331,10 +1331,11 @@ impl Exec {
                 if let Some(w) = &waivers {
                     env.push((repo::WAIVERS_ENV.to_string(), w.clone()));
                 }
-                env.push((
-                    repo::LEDGER_ENV.to_string(),
-                    self.ledger_path().display().to_string(),
-                ));
+                // A ledger that cannot be found is said, and the gate runs without one.
+                match self.ledger_path() {
+                    Ok(p) => env.push((repo::LEDGER_ENV.to_string(), p.display().to_string())),
+                    Err(e) => self.say(&format!("commit ledger: {e}")),
+                }
                 env
             };
             let t = Instant::now();
@@ -1605,13 +1606,15 @@ impl Exec {
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default();
-                let ledger = self.ledger_path();
-                let line = match crate::ledger::count_attested(&ledger, &repo, &name, &base, &head) {
+                let line = match self.ledger_path() {
+                    Err(e) => format!("commit ledger: {e}"),
+                    Ok(ledger) => match crate::ledger::count_attested(&ledger, &repo, &name, &base, &head) {
                     Some((total, have)) => format!(
                         "commit ledger: {have} of {total} non-merge commit(s) of the branch have a ledger entry ({})",
                         ledger.display()
                     ),
                     None => format!("commit ledger: could not list the branch's commits ({})", ledger.display()),
+                    },
                 };
                 self.say(&line);
             }
@@ -2017,9 +2020,10 @@ fn ledger_path_in(
     spec_ledger: Option<&str>,
     state_dir: Result<PathBuf, String>,
 ) -> Result<PathBuf, String> {
-    Ok(spec_ledger
-        .map(PathBuf::from)
-        .unwrap_or_else(|| crate::ledger::Ledger::in_state_dir(&state_dir.unwrap()).path))
+    match spec_ledger {
+        Some(p) => Ok(PathBuf::from(p)),
+        None => state_dir.map(|d| crate::ledger::Ledger::in_state_dir(&d).path),
+    }
 }
 
 /// The files git names when it refuses a merge (indented lines of its error).
