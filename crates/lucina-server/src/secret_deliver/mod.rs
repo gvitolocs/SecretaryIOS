@@ -224,8 +224,8 @@ struct Trail {
 
 /// A card lives ten minutes.
 const CARD_TTL_SECS: u64 = 600;
-/// The receiver reads lines of 64 KiB; base64 of the value must fit with the framing.
-const MAX_VALUE_BYTES: usize = 40_000;
+/// The Mac receiver's own limit for a value; a longer one is refused here, before it leaves lucina-rs.
+const MAX_VALUE_BYTES: usize = 4096;
 
 fn card_state(r: &Result<Outcome, ApprovalError>) -> CardState {
     match r {
@@ -445,8 +445,11 @@ impl Deliverer {
             Ok(v) => v,
             Err(why) => return refuse(&why),
         };
-        if value.is_empty() || value.len() > MAX_VALUE_BYTES {
+        if value.is_empty() {
             return refuse("the secret store returned a value the Mac receiver cannot take");
+        }
+        if value.len() > MAX_VALUE_BYTES {
+            return refuse("the secret is too long for the Mac receiver");
         }
 
         // Deliver and check. The value is dropped (zeroized) when this function ends.

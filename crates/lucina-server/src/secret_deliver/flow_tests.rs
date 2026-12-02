@@ -1487,3 +1487,18 @@ async fn the_targets_route_lists_ids_labels_and_kinds_and_only_for_get() {
     let (status, v) = get_targets(None, "GET").await;
     assert_eq!((status, v["code"].as_str()), (503, Some("secret_deliver_off")));
 }
+
+#[tokio::test]
+async fn a_value_over_the_receivers_4096_bytes_never_leaves_lucina() {
+    let rig = Rig::new().await;
+    *rig.broker.mode.lock().unwrap() = BrokerMode::Value("v".repeat(4097));
+    let r = rig.deliverer.deliver(&request(mcp_secrets())).await;
+    assert_eq!(r.status, Status::Refused, "{r:?}");
+    assert_eq!(reason(&r), "the secret is too long for the Mac receiver");
+    assert!(rig.delivered().is_empty(), "the receiver saw no deliver");
+    // The limit itself is fine.
+    *rig.broker.mode.lock().unwrap() = BrokerMode::Value("v".repeat(4096));
+    let r = rig.deliverer.deliver(&request(mcp_secrets())).await;
+    assert_eq!(r.status, Status::Done, "{r:?}");
+    assert_eq!(rig.delivered().len(), 1);
+}
