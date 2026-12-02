@@ -64,7 +64,12 @@ a coordinator that sequences merges (a merge queue), a FIFO queue for shared res
      `cargo test -p` for each touched workspace crate, `cargo check --workspace`, `cargo test --manifest-path` for each
      touched standalone crate (not in `[merge] skip`), declared `[[gate]]`s whose `paths` match, then
      `diffgate --range <trunk>..<candidate>` with the job's `--allow` waivers. Shared `CARGO_TARGET_DIR`
-     `~/.cache/cargo-target/<Repo>-landing`, so builds stay warm;
+     `<build root>/landing/<Repo>-landing`, so builds stay warm. The build root (LA-C089) is
+     `<passwd home>/mnt/mybook/cargo-target` on the mybook disk (home from the user database, never `$HOME`);
+     a merge or deploy whose target lies under it first checks that `<root>/.lucina-build-root` is a regular file
+     (written once by hand at install): missing, a link or a directory fails the job at once with `BUILD_ROOT_NOT_MOUNTED`
+     ("the build root's volume is not mounted: …"), creating nothing, never falling back to `/`.
+     Rollback: set `LUCINA_AGENTD_TARGET_ROOT` back (`~/.cache/cargo-target`) and restart agentd; the old folders there were kept;
   4. push the result to the trunk (a fast-forward). If the trunk moved meanwhile, start over (three attempts).
 - After a merge agentd moves the workspace's branch to the merged commit (`reset --keep`, only if the workspace is
   clean and still at the queued commit) and archives it: worktree and branch removed. `--keep` keeps it, starting
