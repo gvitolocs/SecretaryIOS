@@ -276,6 +276,20 @@ pub const DEVICES: &[(&str, &str)] = &[
     ("poco", "POCO X3 (surya): LucinaOS Diana"),
 ];
 
+/// The build root's marker (LA-C089): the regular file `<root>/.lucina-build-root`, written once by
+/// hand at install; it is there exactly when the root's volume is mounted.
+pub const BUILD_ROOT_MARKER: &str = ".lucina-build-root";
+
+/// The build root on the mybook disk (LA-C089): `<passwd home>/mnt/mybook/cargo-target`, the home
+/// read from the user database and never `$HOME`. A uid without a passwd home gets
+/// `/mnt/mybook/cargo-target`, which has no marker, so its jobs fail at the guard instead of
+/// building on `/`.
+pub fn build_root() -> PathBuf {
+    exec::passwd_home()
+        .unwrap_or_else(|| PathBuf::from("/"))
+        .join("mnt/mybook/cargo-target")
+}
+
 /// Where jobs live and how they are started.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -285,7 +299,7 @@ pub struct Config {
     pub lagent: PathBuf,
     /// Run jobs as transient systemd user units (`LUCINA_AGENTD_PIPELINE_SPAWN=direct` turns it off).
     pub systemd: bool,
-    /// `CARGO_TARGET_DIR`s go under it (`~/.cache/cargo-target`).
+    /// `CARGO_TARGET_DIR`s go under it (`<build root>/landing`, [`build_root`]).
     pub target_root: PathBuf,
     /// `$WT_ROOT` (`~/Projects/.worktrees`).
     pub work_root: PathBuf,
@@ -319,7 +333,7 @@ impl Config {
             systemd,
             target_root: std::env::var_os("LUCINA_AGENTD_TARGET_ROOT")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".cache/cargo-target")),
+                .unwrap_or_else(|| build_root().join("landing")),
             work_root: std::env::var_os("WT_ROOT")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| projects.join(".worktrees")),
@@ -656,5 +670,60 @@ mod tests {
             c.lock_for("/p/Lucina/LucinaOS", JobKind::Deploy),
             PathBuf::from(MERGE_LOCK)
         );
+    }
+
+    /// LA-C089: `Config::from_env` in a child of this test binary, with `HOME` at `home` and
+    /// `LUCINA_AGENTD_TARGET_ROOT` as `root`; the child prints its `target_root`.
+    fn target_root_in_child(home: &Path, root: Option<&Path>) -> PathBuf {
+        let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+        c.args([
+            "pipeline::tests::the_default_landing_root_is_on_the_mybook_root_of_the_passwd_home",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("HOME", home)
+        .env("LA_C089_PRINT_TARGET_ROOT", "1");
+        match root {
+            Some(r) => c.env("LUCINA_AGENTD_TARGET_ROOT", r),
+            None => c.env_remove("LUCINA_AGENTD_TARGET_ROOT"),
+        };
+        let out = c.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        text.lines()
+            .find_map(|l| l.split_once("target_root="))
+            .map(|(_, p)| PathBuf::from(p))
+            .unwrap_or_else(|| panic!("the child printed no target_root: {text}"))
+    }
+
+    #[test]
+    fn the_default_landing_root_is_on_the_mybook_root_of_the_passwd_home() {
+        if std::env::var_os("LA_C089_PRINT_TARGET_ROOT").is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            println!(
+                "target_root={}",
+                Config::from_env(dir.path()).target_root.display()
+            );
+            return;
+        }
+        // The passwd home, asked of the user database here and not through the code under test.
+        let uid = rustix::process::getuid().as_raw().to_string();
+        let entry = std::process::Command::new("getent")
+            .args(["passwd", &uid])
+            .output()
+            .unwrap();
+        let entry = String::from_utf8_lossy(&entry.stdout).to_string();
+        let passwd_home = PathBuf::from(entry.trim().split(':').nth(5).unwrap());
+        let scratch = tempfile::tempdir().unwrap();
+        let fake_home = scratch.path().join("not-the-passwd-home");
+        let got = target_root_in_child(&fake_home, None);
+        assert_eq!(got, passwd_home.join("mnt/mybook/cargo-target/landing"));
+        assert!(
+            !got.starts_with(&fake_home),
+            "the default followed $HOME: {got:?}"
+        );
+        // The override still wins, as the tests use it.
+        let over = scratch.path().join("override");
+        assert_eq!(target_root_in_child(&fake_home, Some(&over)), over);
     }
 }

@@ -239,7 +239,7 @@ fn queue_failure(code: Option<i32>, bq_says: &str, waited_secs: u64) -> String {
 
 /// The home directory of this uid from the passwd entry, as `scripts/check-fast` reads it: never
 /// `$HOME`.
-fn passwd_home() -> Option<PathBuf> {
+pub(super) fn passwd_home() -> Option<PathBuf> {
     let uid = rustix::process::getuid().as_raw();
     let from_line = |l: &str| {
         let f: Vec<&str> = l.split(':').collect();
@@ -380,6 +380,9 @@ struct Exec {
     /// this unit does. A field of the executor, not a name a step could set. `None`: not run as that
     /// unit (a test, a child-process fallback), and every step says so.
     executor_unit: Option<String>,
+    /// The build root on the mybook disk (LA-C089): a target under it is used only while the root
+    /// carries its marker ([`super::BUILD_ROOT_MARKER`]). `None` in a test unless the test sets one.
+    build_root: Option<PathBuf>,
 }
 
 /// The unit this process runs in, when it is the runner unit of `job_id`: the last component of its
@@ -437,6 +440,11 @@ impl Exec {
             queue_slack: QUEUE_SLACK,
             grants: 0,
             queue_failed: false,
+            build_root: if cfg!(test) {
+                None
+            } else {
+                Some(super::build_root())
+            },
             spec,
             log,
             path,
@@ -498,8 +506,31 @@ impl Exec {
         }
     }
 
+    /// LA-C089: a target under the build root is used only while `<root>/.lucina-build-root` is a
+    /// regular file (not a link, not a directory): without it the volume is not mounted, and the job
+    /// fails before anything (cargo included) creates the root on `/`. `Err` is the one line it says.
+    fn build_root_mounted(&self) -> Result<(), String> {
+        let Some(root) = &self.build_root else {
+            return Ok(());
+        };
+        if !Path::new(&self.spec.target_dir).starts_with(root) {
+            return Ok(());
+        }
+        match std::fs::symlink_metadata(root.join(super::BUILD_ROOT_MARKER)) {
+            Ok(m) if m.file_type().is_file() => Ok(()),
+            _ => Err(format!(
+                "the build root's volume is not mounted: {} has no {}",
+                root.display(),
+                super::BUILD_ROOT_MARKER
+            )),
+        }
+    }
+
     /// Finish cleanup while the executor still holds the job's flock, regardless of outcome.
     fn job(&mut self) -> Outcome {
+        if let Err(line) = self.build_root_mounted() {
+            return fail("BUILD_ROOT_NOT_MOUNTED", line);
+        }
         let outcome = match self.spec.kind {
             JobKind::Merge => self.merge(),
             JobKind::Deploy => self.deploy(),
@@ -2103,6 +2134,93 @@ mod tests {
         // No cargo or diffgate gates in a repo without crates and with diffgate off.
         let mut x = Exec::open(&dir, spec).unwrap();
         x.merge()
+    }
+
+    /// LA-C089: a `kind` job whose landing target lies under the build root `<scratch>/mybook/cargo-target`,
+    /// with the root's marker `missing`, a regular `file`, a `dir` or a `link` to a file. The job has
+    /// no branch and no runtime, so past the guard it ends `INVALID` without touching anything.
+    fn job_under_build_root(scratch: &Path, kind: JobKind, marker: &str) -> (Outcome, PathBuf) {
+        let build = scratch.join("mybook/cargo-target");
+        let m = build.join(crate::pipeline::BUILD_ROOT_MARKER);
+        match marker {
+            "missing" => {}
+            "file" => {
+                std::fs::create_dir_all(&build).unwrap();
+                std::fs::write(&m, "").unwrap();
+            }
+            "dir" => std::fs::create_dir_all(&m).unwrap(),
+            "link" => {
+                std::fs::create_dir_all(&build).unwrap();
+                std::fs::write(scratch.join("elsewhere"), "").unwrap();
+                std::os::unix::fs::symlink(scratch.join("elsewhere"), &m).unwrap();
+            }
+            other => panic!("no marker case {other}"),
+        }
+        let mut s = spec(scratch, scratch, "b", "h");
+        s.kind = kind;
+        s.branch = None;
+        s.target_root = Some(build.join("landing"));
+        s.target_dir = build.join("landing/R-landing").display().to_string();
+        let dir = scratch.join(format!("job-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut x = Exec::open(&dir, s).unwrap();
+        x.build_root = Some(build.clone());
+        (x.job(), build)
+    }
+
+    #[test]
+    fn a_job_under_a_build_root_without_its_marker_fails_at_once_and_creates_nothing() {
+        for kind in [JobKind::Merge, JobKind::Deploy] {
+            let root = tempfile::tempdir().unwrap();
+            let (out, build) = job_under_build_root(root.path(), kind, "missing");
+            assert!(!out.ok);
+            assert_eq!(out.code, "BUILD_ROOT_NOT_MOUNTED", "{kind:?}: {out:?}");
+            assert_eq!(
+                out.message,
+                format!(
+                    "the build root's volume is not mounted: {} has no .lucina-build-root",
+                    build.display()
+                )
+            );
+            assert!(
+                !root.path().join("mybook").exists(),
+                "{kind:?} created something of the root"
+            );
+        }
+    }
+
+    #[test]
+    fn a_marker_that_is_a_link_or_a_directory_is_not_the_marker() {
+        for marker in ["link", "dir"] {
+            let root = tempfile::tempdir().unwrap();
+            let (out, build) = job_under_build_root(root.path(), JobKind::Merge, marker);
+            assert_eq!(out.code, "BUILD_ROOT_NOT_MOUNTED", "{marker}: {out:?}");
+            assert!(
+                !build.join("landing").exists(),
+                "{marker}: the landing folder was made"
+            );
+        }
+    }
+
+    #[test]
+    fn a_job_under_a_build_root_with_its_marker_goes_past_the_guard() {
+        for kind in [JobKind::Merge, JobKind::Deploy] {
+            let root = tempfile::tempdir().unwrap();
+            let (out, _) = job_under_build_root(root.path(), kind, "file");
+            assert_eq!(out.code, "INVALID", "{kind:?}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn a_target_outside_the_build_root_is_not_guarded() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = spec(root.path(), root.path(), "b", "h");
+        s.branch = None;
+        let dir = root.path().join("job");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut x = Exec::open(&dir, s).unwrap();
+        x.build_root = Some(root.path().join("mybook/cargo-target"));
+        assert_eq!(x.job().code, "INVALID");
     }
 
     #[test]
