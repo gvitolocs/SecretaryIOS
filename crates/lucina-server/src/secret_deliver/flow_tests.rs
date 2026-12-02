@@ -1412,3 +1412,43 @@ async fn the_route_delivers_with_a_valid_assertion_and_the_reply_has_no_value() 
         "{v}"
     );
 }
+
+// --- SD-R008: verdict SD-R006 findings -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_empty_caller_kind_is_refused_before_anything_happens() {
+    let rig = Rig::new().await;
+    for kind in ["", "  "] {
+        let (status, v) = post(Some(&rig.deliverer), body(kind, &["secrets"], None)).await;
+        assert_eq!(status, 400, "{kind:?}: {v}");
+        assert!(
+            rig.deliverer
+                .handle(&body(kind, &["secrets"], None))
+                .await
+                .is_err(),
+            "{kind:?}"
+        );
+    }
+    assert_eq!(rig.fetched(), 0);
+    assert!(rig.fx.mock.created().is_empty(), "no card was made");
+    assert!(rig.delivered().is_empty());
+}
+
+#[tokio::test]
+async fn an_unknown_target_reads_nothing_and_makes_no_card() {
+    let rig = Rig::new().await;
+    for caller in [mcp_secrets(), chat()] {
+        let r = rig
+            .deliverer
+            .deliver(&Request {
+                target: "clipboard".into(),
+                ..request(caller)
+            })
+            .await;
+        assert_eq!(r.status, Status::Refused, "{r:?}");
+        assert!(reason(&r).contains("target"), "{}", reason(&r));
+    }
+    assert_eq!(rig.fetched(), 0);
+    assert!(rig.fx.mock.created().is_empty(), "no card was made");
+    assert!(rig.delivered().is_empty());
+}
