@@ -844,15 +844,16 @@ impl Manager {
 
     /// `lagent work resume`: a suspended run goes on, on its host (which must answer and have
     /// room) or, with `here`, on nezopt through `lane` from the head the worktree has after
-    /// whatever could still be fetched. Everything happens under the placement lock, and the
-    /// change of state is one compare-and-set on the stored list: a run is taken up once.
+    /// whatever could still be fetched. The change of state is one compare-and-set on the stored
+    /// list ([`claim_suspended`]): a run is taken up once. The placement lock is held only around
+    /// the count and that compare-and-set, never across an ssh call that is not a probe, so a
+    /// slow host never holds up a start on another run.
     pub async fn work_resume(
         &self,
         id: &str,
         here: bool,
         force: bool,
     ) -> Result<WorkJob, ManagerError> {
-        let _placing = self.work().place.lock().await;
         let job = self.work_get(id)?;
         let name = match (&job.host, job.state) {
             (Some(h), WorkState::Suspended) => h.clone(),
@@ -863,34 +864,41 @@ impl Manager {
                 )))
             }
         };
-        let host = self.work().hosts.get(&name).cloned().ok_or_else(|| {
-            ManagerError::Invalid(format!("no host \"{name}\" in the host table any more"))
-        })?;
+        // A host that left the table can still give its run back to nezopt.
+        let host = self.work().hosts.get(&name).cloned();
         if here {
-            return self.resume_here(job, &host, force).await;
+            return self.resume_here(job, &name, host, force).await;
         }
-        if !self.probe_host(&host).await {
-            return Err(ManagerError::Invalid(format!(
-                "{name} offline: resume later, or resume --here to run it on nezopt"
-            )));
-        }
-        let held = self.host_runs(&name, Some(id));
-        if held >= host.max_runs {
-            return Err(ManagerError::Invalid(format!(
-                "{name} busy ({held} of {} runs): resume later",
-                host.max_runs
-            )));
-        }
-        self.work()
-            .launching
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(id.to_string());
-        let claimed = self.claim(id, &name, |j| {
-            j.state = WorkState::Running;
-            j.note = Some(format!("resumed on {name}"));
-            j.note_from_lane = false;
-        });
+        let host = host.ok_or_else(|| {
+            ManagerError::Invalid(format!(
+                "no host \"{name}\" in the host table any more: resume --here to run it on nezopt"
+            ))
+        })?;
+        let claimed = {
+            let _placing = self.work().place.lock().await;
+            if !self.probe_host(&host).await {
+                return Err(ManagerError::Invalid(format!(
+                    "{name} offline: resume later, or resume --here to run it on nezopt"
+                )));
+            }
+            let held = self.host_runs(&name, Some(id));
+            if held >= host.max_runs {
+                return Err(ManagerError::Invalid(format!(
+                    "{name} busy ({held} of {} runs): resume later",
+                    host.max_runs
+                )));
+            }
+            self.work()
+                .launching
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(id.to_string());
+            self.claim(id, &name, |j| {
+                j.state = WorkState::Running;
+                j.note = Some(format!("resumed on {name}"));
+                j.note_from_lane = false;
+            })
+        };
         match claimed {
             Ok(out) => {
                 self.spawn_remote(id.to_string(), host, true);
@@ -903,27 +911,32 @@ impl Manager {
         }
     }
 
-    /// The `--here` half of [`Manager::work_resume`], under its placement lock. A host that says
-    /// its Qoder is still running refuses it unless `force`: two writers on one brief is what
-    /// a resume must not make.
+    /// The `--here` half of [`Manager::work_resume`]. The host is asked first, with no lock held:
+    /// one that says its Qoder is still running refuses it unless `force` (two writers on one
+    /// brief is what a resume must not make). A host that is not in the table, or does not
+    /// answer, is not asked at all: the run goes on as lost and unreachable. Then the
+    /// compare-and-set under the placement lock, which is let go of before anything slow.
     async fn resume_here(
         &self,
         job: WorkJob,
-        host: &Host,
+        name: &str,
+        host: Option<Host>,
         force: bool,
     ) -> Result<WorkJob, ManagerError> {
         let lane_bin = self.work_lane()?.to_path_buf();
         let scoped = self.start_scope().await?;
         let id = job.id.clone();
-        let info = if self.probe_host(host).await {
-            self.remote_info(host, &job).await.ok()
-        } else {
-            None
+        let host = match host {
+            Some(h) if self.probe_host(&h).await => Some(h),
+            _ => None,
+        };
+        let info = match &host {
+            Some(h) => self.remote_info(h, &job).await.ok(),
+            None => None,
         };
         if info.as_ref().is_some_and(|i| i.exit == RemoteExit::Running) && !force {
             return Err(ManagerError::Invalid(format!(
-                "Qoder is still running on {} for {id}: resume --here later, or with --force",
-                host.name
+                "Qoder is still running on {name} for {id}: resume --here later, or with --force"
             )));
         }
         let scope = if scoped {
@@ -931,26 +944,28 @@ impl Manager {
         } else {
             None
         };
-        self.work()
-            .launching
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(id.clone());
         let mut note = match &info {
-            Some(_) => format!("{} lost: ran on nezopt", host.name),
+            Some(_) => format!("{name} lost: ran on nezopt"),
             None => format!(
-                "{} lost and unreachable: ran on nezopt; what it committed since stays there",
-                host.name
+                "{name} lost and unreachable: ran on nezopt; what it committed since stays there"
             ),
         };
-        let claimed = self.claim(&id, &host.name, |j| {
-            j.host = None;
-            j.state = WorkState::Starting;
-            j.note = Some(note.clone());
-            j.note_from_lane = false;
-            j.ended_at = None;
-            j.scope = scope.clone();
-        });
+        let claimed = {
+            let _placing = self.work().place.lock().await;
+            self.work()
+                .launching
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(id.clone());
+            self.claim(&id, name, |j| {
+                j.host = None;
+                j.state = WorkState::Starting;
+                j.note = Some(note.clone());
+                j.note_from_lane = false;
+                j.ended_at = None;
+                j.scope = scope.clone();
+            })
+        };
         let mut job = match claimed {
             Ok(j) => j,
             Err(e) => {
@@ -959,14 +974,15 @@ impl Manager {
             }
         };
         // Whatever the run committed before it was cut off, when the host answered.
-        if let Some(head) = info
-            .as_ref()
-            .and_then(|i| i.head.as_ref())
-            .filter(|h| Some(*h) != job.base_head.as_ref())
-        {
-            note = match self.fetch_back(host, &job, head).await {
+        if let (Some(h), Some(head)) = (
+            &host,
+            info.as_ref()
+                .and_then(|i| i.head.as_ref())
+                .filter(|h| Some(*h) != job.base_head.as_ref()),
+        ) {
+            note = match self.fetch_back(h, &job, head).await {
                 Ok(Landing::Landed) => {
-                    format!("{} lost: ran on nezopt from {}", host.name, short(head))
+                    format!("{name} lost: ran on nezopt from {}", short(head))
                 }
                 Ok(Landing::Kept(n)) | Ok(Landing::Missing(n)) => format!("{note}; {n}"),
                 Err(Stop::Suspend(n)) | Err(Stop::Fail(n)) => format!("{note}; {n}"),
