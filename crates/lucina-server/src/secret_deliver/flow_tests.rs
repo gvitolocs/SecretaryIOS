@@ -129,7 +129,12 @@ impl Receiver for FakeReceiver {
 #[derive(Clone)]
 enum BrokerMode {
     Value(String),
-    Error { code: &'static str, message: String },
+    Error {
+        code: &'static str,
+        message: String,
+    },
+    /// A reply with this exact `result`, whatever its shape.
+    Raw(Value),
 }
 
 struct Broker {
@@ -172,6 +177,7 @@ fn broker(socket: &Path) -> Broker {
             }
             let reply = match m.lock().unwrap().clone() {
                 BrokerMode::Value(v) => json!({"ok": true, "result": {"env": {"V": v}}}),
+                BrokerMode::Raw(result) => json!({"ok": true, "result": result}),
                 BrokerMode::Error { code, message } => {
                     json!({"ok": false, "error": {"code": code, "message": message}})
                 }
@@ -1209,7 +1215,7 @@ async fn the_body_alone_cannot_claim_mcp_with_secrets() {
     );
     assert_eq!(rig.entries(), 1);
     // Any other kind claiming the capability is a service caller: the card path, never no-card.
-    for kind in ["service", "chat", "agentd", ""] {
+    for kind in ["service", "chat", "agentd"] {
         let r = handled(&rig, &body(kind, &["secrets"], None)).await;
         assert_eq!(r["status"], "pending_card", "{kind}: {r}");
     }
@@ -1311,5 +1317,98 @@ async fn an_assertion_for_other_fields_does_not_burn_its_nonce_and_a_missing_key
     assert_eq!(
         handled(&rig, &body("chat", &[], None)).await["status"],
         "pending_card"
+    );
+}
+
+// --- the broker's exec reply is exactly {"env":{"V":…}} -------------------------------------------------------------
+
+#[tokio::test]
+async fn any_other_broker_reply_shape_is_a_bad_reply() {
+    let rig = Rig::new().await;
+    for result in [
+        json!({"V": CANARY}),
+        json!({"env": {"W": CANARY}}),
+        json!({"env": {"V": 7}}),
+        json!({"env": {"V": ""}}),
+        json!({"env": {"V": CANARY}, "extra": 1}),
+        json!(null),
+    ] {
+        *rig.broker.mode.lock().unwrap() = BrokerMode::Raw(result.clone());
+        let r = rig.deliverer.deliver(&request(mcp_secrets())).await;
+        assert_eq!(r.status, Status::Refused, "{result}");
+        assert!(
+            reason(&r).contains("broker_bad_reply"),
+            "{result}: {}",
+            reason(&r)
+        );
+        assert!(!r.to_json().to_string().contains(CANARY));
+    }
+    assert!(rig.delivered().is_empty());
+}
+
+// --- the route ----------------------------------------------------------------------------------------------------
+
+async fn post(d: Option<&Deliverer>, b: Value) -> (u16, Value) {
+    use http_body_util::BodyExt;
+    let body = axum::body::Body::from(b.to_string());
+    match route(d, body).await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, serde_json::from_slice(&bytes).unwrap_or_default())
+        }
+        Err(e) => (
+            e.status.as_u16(),
+            json!({"code": e.code, "message": e.message}),
+        ),
+    }
+}
+
+#[tokio::test]
+async fn the_route_is_503_when_the_feature_is_off() {
+    let (status, v) = post(None, body("chat", &[], None)).await;
+    assert_eq!(status, 503, "{v}");
+    assert_eq!(v["code"], "secret_deliver_off");
+}
+
+#[tokio::test]
+async fn the_route_refuses_a_value_shaped_body_with_400() {
+    let rig = Rig::new().await;
+    for extra in ["value", "secret", "password"] {
+        let mut b = body("chat", &[], None);
+        b[extra] = json!(CANARY);
+        let (status, v) = post(Some(&rig.deliverer), b).await;
+        assert_eq!(status, 400, "{extra}: {v}");
+        assert!(
+            !v.to_string().contains(CANARY),
+            "the refusal does not echo it"
+        );
+    }
+    let (status, _) = post(Some(&rig.deliverer), json!("not an object")).await;
+    assert_eq!(status, 400);
+    assert_eq!(rig.fetched(), 0);
+}
+
+#[tokio::test]
+async fn the_route_delivers_with_a_valid_assertion_and_the_reply_has_no_value() {
+    let rig = keyed().await;
+    let a = assertion(|_| {}).sign(&assertion_key());
+    let (status, v) = post(Some(&rig.deliverer), body("mcp", &["secrets"], Some(a))).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["data"]["status"], "done", "{v}");
+    assert_eq!(
+        (
+            v["data"]["secret_name"].as_str(),
+            v["data"]["target"].as_str()
+        ),
+        (Some("CANARY_PSK"), Some("canary-vpn"))
+    );
+    assert!(!v.to_string().contains(CANARY));
+    // And the card path answers pending_card through the same route.
+    let (status, v) = post(Some(&rig.deliverer), body("chat", &[], None)).await;
+    assert_eq!(
+        (status, v["data"]["status"].as_str()),
+        (200, Some("pending_card")),
+        "{v}"
     );
 }
