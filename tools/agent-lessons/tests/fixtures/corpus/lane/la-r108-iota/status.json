@@ -1,0 +1,23 @@
+{
+  "id": "la-r108-iota",
+  "state": "verify_failed",
+  "lead": "LA",
+  "run": "LA-R108",
+  "change": "LA-C058",
+  "final_lane": "deepseek-v3",
+  "model": "deepseek-v3.1",
+  "created": "2026-11-29T08:00:00Z",
+  "updated": "2026-11-29T13:00:00Z",
+  "attempts": [
+    { "lane": "deepseek-v3", "outcome": "failed", "reason": "CANARY the turn ended without a commit", "duration_s": 1200, "changed_files": [] },
+    { "lane": "deepseek-v3", "outcome": "ok", "reason": "CANARY", "duration_s": 16500, "changed_files": ["crates/lucina-agentd/src/manager/work.rs"] }
+  ],
+  "current": { "lane": "deepseek-v3", "n": 2 },
+  "verify": { "exit_code": 1, "timed_out": false, "ran": true, "head": "998877665544" },
+  "diffgate": { "exit_code": 0, "refused": false, "report": { "ok": true, "refusals": [], "waived": [] } },
+  "dirty_files": [],
+  "dirty_baseline": { "taken": "2026-11-29T07:55:00Z", "paths": [] },
+  "cooldowns": [],
+  "note": "CANARY",
+  "result_excerpt": "CANARY"
+}

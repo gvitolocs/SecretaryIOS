@@ -1,0 +1,1 @@
+CANARY run.err: the stderr of the runner, with a path and a stack.

@@ -1,0 +1,42 @@
+{"id":"LA-R100","utc":"2026-11-27T09:00:05.113Z","kind":"run","state":"started","refs":["LA-C050"],"lane":"qwen-3-coder","model":"qwen3-coder-480b","declaredBy":"daemon","title":"CANARY the run title","by":"CANARY","spec":"CANARY/scratch/lane-specs/la-r100-alpha.md","where":"CANARY the ledger line","base":"c9c0b2a1d4e5","result":"CANARY the result sentence","repo":"CANARY","workspace":"CANARY /home/nez/Projects/.worktrees/SecretaryIOS/la-r100-alpha","branch":"CANARY-la-r100","agent":"CANARY","prev":"0000000000000000000000000000000000000000000000000000000000000000"}
+{"id":"LA-R100","utc":"2026-11-27T12:30:44.119Z","kind":"run","state":"verified","refs":["LA-C050"],"lane":"qwen-3-coder","prev":"0f0e0d0c0b0a09080706050403020100f0e0d0c0b0a09080706050403020100"}
+{"id":"LA-R100","utc":"2026-11-30T04:55:00.512Z","kind":"run","state":"accepted","refs":["LA-C050"],"prev":"1a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30313233343536373839"}
+{"id":"LA-R101","utc":"2026-11-26T08:00:00.402Z","kind":"run","state":"started","refs":["LA-C051"],"lane":"gb-4","model":"glm-4.6","declaredBy":"daemon","title":"CANARY the run title","prev":"393837363534333231302f2e2d2c2b2a292827262524232221201f1e1d1c1b1a"}
+{"id":"LA-R101","utc":"2026-11-26T11:00:20.774Z","kind":"run","state":"note","refs":["LA-C051"],"annotation":{"file":"CANARY/scratch/ledgers/runs.tsv","line":41,"raw":"CANARY the ledger line the rules of the kind did not allow"},"prev":"4a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60616263646566676869"}
+
+{"id":"LA-R102","utc":"2026-11-25T10:00:00.210Z","kind":"run","state":"started","refs":["LA-C052"],"lane":"claude-sonnet","model":"claude-sonnet-4-5","declaredBy":"daemon","prev":"5a5b5c5d5e5f606162636465666768696a6b6c6d6e6f70717273747576777879"}
+{"id":"LA-R102","utc":"2026-11-25T16:00:00.870Z","kind":"run","state":"verified","refs":["LA-C052"],"prev":"6a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80818283848586878889"}
+{"id":"LA-R102","utc":"2026-11-28T04:10:00.000Z","kind":"run","state":"accepted","refs":["LA-C052"],"prev":"7a7b7c7d7e7f808182838485868788897a7b7c7d7e7f80818283848586878889"}
+{"id":"LA-R103","utc":"2026-11-24T09:00:00.000Z","kind":"run","state":"started","refs":["LA-C053"],"lane":"qwen-3-coder","model":"qwen3-coder-480b","declaredBy":"daemon","prev":"8a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9"}
+{"id":"LA-R103","utc":"2026-11-24T15:00:00.000Z","kind":"run","state":"failed","refs":["LA-C053"],"prev":"9a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a99a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9"}
+{"id":"LA-R103","utc":"2026-11-27T09:00:00.000Z","kind":"run","state":"accepted","refs":["LA-C053"],"prev":"a0a1a2a3a4a5a6a7a8a90a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}
+{"id":"LA-R104","utc":"2026-11-28T06:00:00.000Z","kind":"run","state":"started","refs":["LA-C054"],"lane":"deepseek-v3","declaredBy":"daemon","prev":"b0b1b2b3b4b5b6b7b8b90a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}
+{"id":"LA-R104","utc":"2026-11-28T20:00:09.552Z","kind":"run","state":"failed","refs":["LA-C054"],"prev":"c0c1c2c3c4c5c6c7c8c90a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}
+{"id":"LA-R105","utc":"2026-11-29T07:00:00.000Z","kind":"run","state":"started","refs":["LA-C055"],"lane":"gb-4","declaredBy":"daemon","prev":"d0d1d2d3d4d5d6d7d8d90a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}
+{"id":"LA-R105","utc":"2026-11-29T19:00:00.000Z","kind":"run","state":"failed","refs":["LA-C055"],"prev":"e0e1e2e3e4e5e6e7e8e90a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}
+{"id":"LA-R106","utc":"2026-11-30T08:00:00.000Z","kind":"run","state":"started","refs":["LA-C056"],"lane":"qwen-3-coder","declaredBy":"daemon","prev":"f0f1f2f3f4f5f6f7f8f90a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}
+{"id":"LA-R106","utc":"2026-11-30T09:30:02.001Z","kind":"run","state":"empty","refs":["LA-C056"],"prev":"01112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"}
+
+{"id":"LA-R107","utc":"2026-11-30T14:00:00.000Z","kind":"run","state":"started","refs":["LA-C057"],"lane":"mistral-large","declaredBy":"daemon","prev":"11112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f0"}
+{"id":"LA-R107","utc":"2026-11-30T18:00:00.000Z","kind":"run","state":"failed","refs":["LA-C057"],"prev":"21112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f01"}
+{"id":"LA-R108","utc":"2026-11-29T08:00:00.000Z","kind":"run","state":"started","refs":["LA-C058"],"lane":"deepseek-v3","declaredBy":"daemon","prev":"31112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f01"}
+{"id":"LA-R108","utc":"2026-11-29T13:00:00.000Z","kind":"run","state":"failed","refs":["LA-C058"],"prev":"41112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f01"}
+{"id":"LA-R109","utc":"2026-11-23T13:00:00.000Z","kind":"run","state":"started","refs":["LA-C059"],"declaredBy":"daemon","prev":"51112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f01"}
+{"id":"LA-R110","utc":"2026-12-01T05:00:00.000Z","kind":"run","state":"started","refs":["LA-C060"],"declaredBy":"daemon","prev":"61112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f01"}
+{"id":"LA-R111","utc":"2026-11-27T07:00:00.000Z","kind":"run","state":"started","refs":["LA-C061"],"lane":"qwen-3-coder","declaredBy":"daemon","prev":"71112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f01"}
+{"id":"LA-R111","utc":"2026-11-27T11:00:00.000Z","kind":"run","state":"verified","refs":["LA-C061"],"prev":"81112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f01"}
+{"id":"LA-R111","utc":"2026-11-30T10:00:00.000Z","kind":"run","state":"accepted","refs":["LA-C061"],"prev":"91112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f01"}
+{"id":"LA-R112","utc":"2026-11-22T09:00:00.000Z","kind":"run","state":"started","refs":["LA-C062"],"lane":"gb-4","declaredBy":"daemon","prev":"a1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f01"}
+{"id":"LA-R112","utc":"2026-11-22T12:00:00.000Z","kind":"run","state":"verified","refs":["LA-C062"],"prev":"b1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f01"}
+{"id":"LA-R112","utc":"2026-11-23T09:05:00.000Z","kind":"run","state":"dismissed","refs":["LA-C062"],"prev":"c1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f01"}
+{"id":"LA-R113","utc":"2026-11-20T08:00:00.000Z","kind":"run","state":"started","refs":["LA-C063"],"lane":"qwen-3-coder","declaredBy":"daemon","prev":"d1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f01"}
+{"id":"LA-R115","utc":"2026-11-26T14:00:00.000Z","kind":"run","state":"started","refs":["LA-C065"],"lane":"claude-sonnet","declaredBy":"daemon","prev":"e1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f01"}
+{"id":"LA-R118","utc":"2026-11-25T07:00:00.311Z","kind":"run","state":"started","refs":["LA-C068"],"lane":"qwen-3-coder","declaredBy":"daemon","prev":"f1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f01"}
+{"id":"LA-R118","utc":"2026-11-25T18:30:41.772Z","kind":"run","state":"failed","refs":["LA-C068"],"prev":"02112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f01"}
+{"id":"LA-R119","utc":"2026-11-29T06:00:00.000Z","kind":"run","state":"started","refs":[],"declaredBy":"import","prev":"12112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f01"}
+{"id":"LA-C050","utc":"2026-11-27T13:00:00.000Z","kind":"change","state":"merged","refs":["LA-R100"],"title":"CANARY the change title","by":"CANARY","prev":"22112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f01"}
+{"id":"LA-C051","utc":"2026-11-26T11:05:00.000Z","kind":"change","state":"open","refs":["LA-R101"],"title":"CANARY the change title","prev":"32112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f01"}
+{"id":"LA-C063","utc":"2026-11-20T12:30:00.000Z","kind":"change","state":"reviewed","refs":["LA-R113"],"prev":"42112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f01"}
+{"id":"LA-C068","utc":"2026-11-25T19:00:00.000Z","kind":"change","state":"reverted","refs":["LA-R118"],"prev":"52112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f01"}
+{"id":"LA-R114","utc":"not-a-time","kind":"run","state":"started","refs":["LA-C064"],"prev":"62112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f01"}
+this line is not json at all: CANARY a ledger line the import could not read

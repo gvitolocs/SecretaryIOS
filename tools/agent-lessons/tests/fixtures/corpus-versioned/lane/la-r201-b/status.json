@@ -1,0 +1,19 @@
+{
+  "id": "la-r201-b",
+  "state": "reported_done",
+  "lead": "LA",
+  "run": "LA-R201",
+  "change": "LA-C081",
+  "final_lane": "gb-4",
+  "model": "glm-4.6",
+  "guidelinesHash": "1a2b3c4d5e6f",
+  "created": "2026-11-26T08:00:00Z",
+  "updated": "2026-11-26T11:00:00Z",
+  "attempts": [
+    { "lane": "gb-4", "outcome": "ok", "reason": "CANARY", "duration_s": 10500 }
+  ],
+  "verify": { "exit_code": 0, "timed_out": false, "ran": true },
+  "dirty_files": [],
+  "cooldowns": [],
+  "note": "CANARY"
+}

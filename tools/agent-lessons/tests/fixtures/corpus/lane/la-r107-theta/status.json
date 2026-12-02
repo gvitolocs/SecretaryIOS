@@ -1,0 +1,24 @@
+{
+  "id": "la-r107-theta",
+  "state": "ended_dirty",
+  "lead": "CO",
+  "run": "LA-R107",
+  "change": "LA-C057",
+  "final_lane": "mistral-large",
+  "model": "mistral-large-latest",
+  "created": "2026-11-30T14:00:00Z",
+  "updated": "2026-11-30T18:00:00Z",
+  "attempts": [
+    { "lane": "mistral-large", "outcome": "ok", "reason": "CANARY", "duration_s": 14400, "changed_files": ["crates/lucina-tools/src/tools/reach.rs"] }
+  ],
+  "current": { "lane": "mistral-large", "n": 1 },
+  "verify": null,
+  "diffgate": { "exit_code": 0, "refused": false, "report": { "ok": true, "refusals": [], "waived": [] } },
+  "dirty_baseline": {
+    "taken": "2026-11-30T13:55:00Z",
+    "paths": ["Cargo.lock", "web/dist/index.html"]
+  },
+  "cooldowns": [],
+  "note": "CANARY",
+  "result_excerpt": "CANARY"
+}

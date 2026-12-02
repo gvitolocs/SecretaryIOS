@@ -1,0 +1,20 @@
+{
+  "id": "la-r200-a",
+  "state": "verified",
+  "lead": "LA",
+  "run": "LA-R200",
+  "change": "LA-C080",
+  "final_lane": "qwen-3-coder",
+  "model": "qwen3-coder-480b",
+  "created": "2026-11-27T09:00:00Z",
+  "updated": "2026-11-27T12:30:00Z",
+  "guidelines_hash": "1a2b3c4d5e6f",
+  "attempts": [
+    { "lane": "qwen-3-coder", "outcome": "ok", "reason": "CANARY", "duration_s": 12300 }
+  ],
+  "verify": { "exit_code": 0, "timed_out": false, "ran": true },
+  "dirty_files": [],
+  "cooldowns": [],
+  "accepted": { "at": "2026-11-29T09:00:00Z" },
+  "note": "CANARY"
+}

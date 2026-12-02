@@ -1,0 +1,20 @@
+{
+  "id": "la-r090-old",
+  "state": "verified",
+  "lead": "LA",
+  "run": "LA-R090",
+  "change": "LA-C040",
+  "final_lane": "qwen-3-coder",
+  "model": "qwen3-coder-480b",
+  "created": "2026-10-01T08:00:00Z",
+  "updated": "2026-10-01T11:00:00Z",
+  "attempts": [
+    { "lane": "qwen-3-coder", "outcome": "ok", "reason": "CANARY", "duration_s": 10800 }
+  ],
+  "verify": { "exit_code": 0, "timed_out": false, "ran": true },
+  "dirty_files": [],
+  "cooldowns": [],
+  "accepted": { "at": "2026-10-02T09:00:00Z" },
+  "note": "CANARY",
+  "result_excerpt": "CANARY"
+}

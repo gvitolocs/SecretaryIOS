@@ -1,0 +1,24 @@
+{
+  "id": "la-r101-beta",
+  "state": "reported_done",
+  "lead": "LA",
+  "run": "LA-R101",
+  "change": "LA-C051",
+  "category": "routine-lucina",
+  "final_lane": "gb-4",
+  "model": "gb-4",
+  "created": "2026-11-26T08:00:00Z",
+  "updated": "2026-11-26T11:00:00Z",
+  "attempts": [
+    { "lane": "gb-4", "outcome": "ok", "reason": "CANARY", "duration_s": 10500, "changed_files": ["crates/lucina-agentd/src/manager.rs"] }
+  ],
+  "current": { "lane": "gb-4", "n": 1 },
+  "verify": { "exit_code": 0, "timed_out": false, "ran": true, "head": "aa11bb22cc33" },
+  "diffgate": { "exit_code": 0, "refused": false, "base": "8fa9f175", "report": { "ok": true, "refusals": [], "waived": [] } },
+  "dirty_baseline": { "taken": "2026-11-26T07:55:00Z", "paths": [] },
+  "dirty_files": [],
+  "cooldowns": [],
+  "runner_lost": false,
+  "note": "CANARY the note that says what the agent did",
+  "result_excerpt": "CANARY the reply the agent gave"
+}

@@ -1,0 +1,21 @@
+{
+  "id": "la-r109-kappa",
+  "state": "paused_by_hand",
+  "lead": "LA",
+  "run": "LA-R109",
+  "change": "LA-C059",
+  "final_lane": null,
+  "model": null,
+  "created": null,
+  "updated": null,
+  "attempts": [
+    { "lane": "qwen-3-coder", "outcome": "ok", "reason": "CANARY", "duration_s": 2400, "changed_files": ["crates/lucina-server/src/share/mod.rs"] }
+  ],
+  "verify": null,
+  "diffgate": null,
+  "dirty_files": [],
+  "cooldowns": [],
+  "waiting_for": "CANARY what the owner was asked",
+  "note": "CANARY the note that says a hand paused it",
+  "result_excerpt": "CANARY"
+}
