@@ -160,6 +160,17 @@ enum BqSource {
     Fixed(Option<PathBuf>),
 }
 
+/// The executor's own reading of its passwd home, for the build-root guard (LA-R201 S1): a target
+/// under `<home>/mnt/mybook` is guarded whatever the job's spec says, and a home that cannot be read
+/// fails the job closed. A field of the executor so that a test stands one in.
+#[derive(Clone, Debug)]
+enum PasswdHome {
+    /// A test that does not give one: only the spec's build root guards.
+    Unasked,
+    Found(PathBuf),
+    Unreadable,
+}
+
 /// What looking for `bq` found.
 #[derive(Debug, PartialEq, Eq)]
 enum BqFind {
@@ -380,10 +391,9 @@ struct Exec {
     /// this unit does. A field of the executor, not a name a step could set. `None`: not run as that
     /// unit (a test, a child-process fallback), and every step says so.
     executor_unit: Option<String>,
-    /// The build root on the mybook disk (LA-C089): a target under it is used only while the root
-    /// carries its marker ([`super::BUILD_ROOT_MARKER`]). `None` on a host without one
-    /// ([`super::build_root`]), and in a test unless the test sets one.
-    build_root: Option<PathBuf>,
+    /// The passwd home the executor read itself ([`PasswdHome`]); with [`Spec::build_root`], what
+    /// says which build root's marker guards the target ([`Exec::build_root_mounted`]).
+    home: PasswdHome,
     /// The line a failed build-root check said (LA-R201 M1): once a step finds the root unmounted,
     /// every later step is refused with it and the job ends with it.
     not_mounted: Option<String>,
@@ -444,10 +454,10 @@ impl Exec {
             queue_slack: QUEUE_SLACK,
             grants: 0,
             queue_failed: false,
-            build_root: if cfg!(test) {
-                None
+            home: if cfg!(test) {
+                PasswdHome::Unasked
             } else {
-                super::build_root()
+                passwd_home().map_or(PasswdHome::Unreadable, PasswdHome::Found)
             },
             not_mounted: None,
             spec,
@@ -514,21 +524,46 @@ impl Exec {
     /// LA-C089: a target under the build root is used only while `<root>/.lucina-build-root` is a
     /// regular file (not a link, not a directory): without it the volume is not mounted, and the job
     /// fails before anything (cargo included) creates the root on `/`. `Err` is the one line it says.
+    /// The roots guarding a target (LA-R201 S1): the one the daemon queued the job with, when the
+    /// target is under it, and, from the executor's own passwd home, `<home>/mnt/mybook/cargo-target`
+    /// for any target under `<home>/mnt/mybook`, whether or not that directory is there now. A home
+    /// that cannot be read fails closed.
     fn build_root_mounted(&self) -> Result<(), String> {
-        let Some(root) = &self.build_root else {
-            return Ok(());
-        };
-        if !Path::new(&self.spec.target_dir).starts_with(root) {
-            return Ok(());
+        let target = Path::new(&self.spec.target_dir);
+        let mut roots = Vec::new();
+        if let Some(root) = self
+            .spec
+            .build_root
+            .as_ref()
+            .filter(|r| target.starts_with(r))
+        {
+            roots.push(root.clone());
         }
-        match std::fs::symlink_metadata(root.join(super::BUILD_ROOT_MARKER)) {
-            Ok(m) if m.file_type().is_file() => Ok(()),
-            _ => Err(format!(
-                "the build root's volume is not mounted: {} has no {}",
-                root.display(),
-                super::BUILD_ROOT_MARKER
-            )),
+        match &self.home {
+            PasswdHome::Unasked => {}
+            PasswdHome::Unreadable => {
+                return Err("the build root cannot be checked: the home directory of this uid cannot be read from the passwd entry".into());
+            }
+            PasswdHome::Found(home) => {
+                let mybook = home.join(super::MYBOOK_DIR);
+                if target.starts_with(&mybook) {
+                    roots.push(mybook.join("cargo-target"));
+                }
+            }
         }
+        for root in roots {
+            match std::fs::symlink_metadata(root.join(super::BUILD_ROOT_MARKER)) {
+                Ok(m) if m.file_type().is_file() => {}
+                _ => {
+                    return Err(format!(
+                        "the build root's volume is not mounted: {} has no {}",
+                        root.display(),
+                        super::BUILD_ROOT_MARKER
+                    ))
+                }
+            }
+        }
+        Ok(())
     }
 
     /// [`Exec::build_root_mounted`], asked again before every step that can use the target (LA-R201
@@ -2139,6 +2174,7 @@ mod tests {
             work_root: root.join("wt").display().to_string(),
             target_dir: root.join("target").display().to_string(),
             target_root: Some(root.to_path_buf()),
+            build_root: None,
             branch: Some(branch.into()),
             head: Some(head.into()),
             title: Some("t".into()),
@@ -2187,10 +2223,10 @@ mod tests {
         s.branch = None;
         s.target_root = Some(build.join("landing"));
         s.target_dir = build.join("landing/R-landing").display().to_string();
+        s.build_root = Some(build.clone());
         let dir = scratch.join(format!("job-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut x = Exec::open(&dir, s).unwrap();
-        x.build_root = Some(build.clone());
         (x.job(), build)
     }
 
@@ -2256,10 +2292,10 @@ mod tests {
         s.branch = None;
         s.target_dir = target_root.join("R-landing").display().to_string();
         s.target_root = Some(target_root);
+        s.build_root = build;
         let dir = scratch.join("job");
         std::fs::create_dir_all(&dir).unwrap();
         let mut x = Exec::open(&dir, s).unwrap();
-        x.build_root = build;
         (x.job(), home)
     }
 
@@ -2306,10 +2342,10 @@ mod tests {
     ) -> (Outcome, String) {
         s.target_root = Some(build.join("landing"));
         s.target_dir = build.join("landing/R-landing").display().to_string();
+        s.build_root = Some(build.to_path_buf());
         let dir = root.join(format!("job-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut x = Exec::open(&dir, s).unwrap();
-        x.build_root = Some(build.to_path_buf());
         if let Some(bin) = bin {
             x.path = format!("{}:{}", bin.display(), x.path);
         }
@@ -2452,15 +2488,108 @@ mod tests {
         assert_ended_not_mounted(&out, &log, &build);
     }
 
+    /// LA-R201 S1: a merge (no branch, so `INVALID` past the guard) with `target`, the daemon's
+    /// `spec_root` in its spec and the executor's own passwd `home`; nothing else stands in.
+    fn guarded_merge(
+        scratch: &Path,
+        spec_root: Option<PathBuf>,
+        home: PasswdHome,
+        target: &Path,
+    ) -> Outcome {
+        let mut s = spec(scratch, scratch, "b", "h");
+        s.branch = None;
+        s.build_root = spec_root;
+        s.target_root = target.parent().map(Path::to_path_buf);
+        s.target_dir = target.display().to_string();
+        let dir = scratch.join(format!("job-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut x = Exec::open(&dir, s).unwrap();
+        x.home = home;
+        x.job()
+    }
+
+    #[test]
+    fn the_build_root_the_daemon_put_in_the_spec_is_guarded() {
+        let root = tempfile::tempdir().unwrap();
+        let build = root.path().join("mybook/cargo-target");
+        let out = guarded_merge(
+            root.path(),
+            Some(build.clone()),
+            PasswdHome::Unasked,
+            &build.join("landing/R-landing"),
+        );
+        assert_eq!(out.code, "BUILD_ROOT_NOT_MOUNTED", "{out:?}");
+        assert!(!root.path().join("mybook").exists());
+        // Rolled back (`LUCINA_AGENTD_TARGET_ROOT` to the old root): a target elsewhere is not guarded.
+        let out = guarded_merge(
+            root.path(),
+            Some(build),
+            PasswdHome::Unasked,
+            &root.path().join(".cache/cargo-target/R-landing"),
+        );
+        assert_eq!(out.code, "INVALID", "{out:?}");
+    }
+
+    #[test]
+    fn a_target_under_mnt_mybook_is_guarded_even_when_the_spec_names_no_root() {
+        let root = tempfile::tempdir().unwrap();
+        // The home has no `mnt/mybook` at all: the lookup found no build root, the target says otherwise.
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        for target in [
+            "mnt/mybook/cargo-target/landing/R-landing",
+            "mnt/mybook/elsewhere/R-landing",
+        ] {
+            let out = guarded_merge(
+                root.path(),
+                None,
+                PasswdHome::Found(home.clone()),
+                &home.join(target),
+            );
+            assert_eq!(out.code, "BUILD_ROOT_NOT_MOUNTED", "{target}: {out:?}");
+            assert_eq!(
+                out.message,
+                format!(
+                    "the build root's volume is not mounted: {} has no .lucina-build-root",
+                    home.join("mnt/mybook/cargo-target").display()
+                )
+            );
+        }
+        assert!(!home.join("mnt").exists(), "the guard created something");
+        // surya: the old root, no marker asked for.
+        let out = guarded_merge(
+            root.path(),
+            None,
+            PasswdHome::Found(home.clone()),
+            &home.join(".cache/cargo-target/R-landing"),
+        );
+        assert_eq!(out.code, "INVALID", "{out:?}");
+    }
+
+    #[test]
+    fn a_passwd_home_that_cannot_be_read_fails_the_job_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root
+            .path()
+            .join("home/mnt/mybook/cargo-target/landing/R-landing");
+        let out = guarded_merge(root.path(), None, PasswdHome::Unreadable, &target);
+        assert_eq!(out.code, "BUILD_ROOT_NOT_MOUNTED", "{out:?}");
+        assert_eq!(
+            out.message,
+            "the build root cannot be checked: the home directory of this uid cannot be read from the passwd entry"
+        );
+        assert!(!root.path().join("home").exists());
+    }
+
     #[test]
     fn a_target_outside_the_build_root_is_not_guarded() {
         let root = tempfile::tempdir().unwrap();
         let mut s = spec(root.path(), root.path(), "b", "h");
         s.branch = None;
+        s.build_root = Some(root.path().join("mybook/cargo-target"));
         let dir = root.path().join("job");
         std::fs::create_dir_all(&dir).unwrap();
         let mut x = Exec::open(&dir, s).unwrap();
-        x.build_root = Some(root.path().join("mybook/cargo-target"));
         assert_eq!(x.job().code, "INVALID");
     }
 

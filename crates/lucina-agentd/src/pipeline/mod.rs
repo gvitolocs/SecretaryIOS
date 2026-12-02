@@ -135,6 +135,10 @@ pub struct Spec {
     /// The configured boundary for cache cleanup; absent in jobs queued by older daemons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_root: Option<PathBuf>,
+    /// The host's build root as the daemon saw it when it queued the job (LA-R201 S1): the executor
+    /// guards a target under it with its marker. Absent on a host without one, and in older jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_root: Option<PathBuf>,
     /// Merge: the branch and the commit queued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -282,15 +286,19 @@ pub const BUILD_ROOT_MARKER: &str = ".lucina-build-root";
 
 /// The build root on the mybook disk (LA-C089): `<passwd home>/mnt/mybook/cargo-target`, the home
 /// read from the user database and never `$HOME`. Only a host with the directory
-/// `<passwd home>/mnt/mybook` has one (nezopt, mounted or not); elsewhere (surya, a uid without a
-/// passwd home) there is none, and nothing asks for its marker.
+/// `<passwd home>/mnt/mybook` has one (nezopt, mounted or not); elsewhere (surya) there is none, and
+/// nothing asks for its marker. A uid without a passwd home has none here either, but its executor
+/// fails its jobs closed (LA-R201 S1).
 pub fn build_root() -> Option<PathBuf> {
     build_root_of(exec::passwd_home().as_deref())
 }
 
+/// The directory whose presence under the passwd home says the host has a build root.
+const MYBOOK_DIR: &str = "mnt/mybook";
+
 /// [`build_root`] for the passwd home `home`.
 fn build_root_of(home: Option<&Path>) -> Option<PathBuf> {
-    let mybook = home?.join("mnt/mybook");
+    let mybook = home?.join(MYBOOK_DIR);
     mybook.is_dir().then(|| mybook.join("cargo-target"))
 }
 
@@ -314,6 +322,8 @@ pub struct Config {
     /// `CARGO_TARGET_DIR`s go under it (`<build root>/landing`, [`build_root`]; on a host without
     /// one, `~/.cache/cargo-target`).
     pub target_root: PathBuf,
+    /// This host's build root ([`build_root`]), put into every job queued ([`Spec::build_root`]).
+    pub build_root: Option<PathBuf>,
     /// `$WT_ROOT` (`~/Projects/.worktrees`).
     pub work_root: PathBuf,
     /// SecretaryIOS's merge lock, which deploys also hold ([`MERGE_LOCK`]; `LUCINA_AGENTD_MERGE_LOCK` for tests).
@@ -340,13 +350,15 @@ impl Config {
         let projects = std::env::var_os("WT_PROJECTS")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join("Projects"));
+        let build_root = build_root();
         Config {
             dir: state_dir.join("pipeline"),
             lagent,
             systemd,
             target_root: std::env::var_os("LUCINA_AGENTD_TARGET_ROOT")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| default_target_root(build_root(), &home)),
+                .unwrap_or_else(|| default_target_root(build_root.clone(), &home)),
+            build_root,
             work_root: std::env::var_os("WT_ROOT")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| projects.join(".worktrees")),
@@ -606,6 +618,7 @@ mod tests {
             work_root: "/w".into(),
             target_dir: "/t".into(),
             target_root: None,
+            build_root: None,
             branch: Some("b".into()),
             head: Some("abc".into()),
             title: None,
