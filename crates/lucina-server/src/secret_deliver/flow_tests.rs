@@ -1504,3 +1504,14 @@ async fn a_value_over_the_receivers_4096_bytes_never_leaves_lucina() {
     assert_eq!(r.status, Status::Done, "{r:?}");
     assert_eq!(rig.delivered().len(), 1);
 }
+
+#[tokio::test]
+async fn a_mac_that_does_not_answer_hello_is_refused_before_anything_is_read() {
+    let rig = Rig::new().await;
+    *rig.receiver.hello_error.lock().unwrap() = Some(RecvError::Timeout);
+    let r = rig.deliverer.deliver(&request(mcp_secrets())).await;
+    assert_eq!(r.status, Status::Refused, "{r:?}");
+    assert_eq!(reason(&r), "the Mac did not answer");
+    assert_eq!(rig.fetched(), 0);
+    assert!(rig.delivered().is_empty());
+}
