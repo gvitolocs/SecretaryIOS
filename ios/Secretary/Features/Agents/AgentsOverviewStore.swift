@@ -1,0 +1,338 @@
+import Foundation
+import Observation
+
+/// One row of the Agents screen: a run, an agent, or — on a server without the overview route —
+/// today's list item, drawn in the same style (§4.4).
+enum AgentsRow: Identifiable {
+    case run(OverviewRun)
+    case agent(OverviewAgent)
+    case legacy(AgentListItem)
+
+    var id: String {
+        switch self {
+        case let .run(run): return "run:\(run.id)"
+        case let .agent(agent): return "agent:\(agent.id)"
+        case let .legacy(item): return "item:\(item.id)"
+        }
+    }
+
+    var rowState: AgentRowState {
+        switch self {
+        case let .run(run): return run.rowState
+        case let .agent(agent): return agent.rowState
+        case let .legacy(item): return AgentRowState(bucket: item.bucket, status: item.status)
+        }
+    }
+
+    var headline: String {
+        switch self {
+        case let .run(run): return run.headline
+        case let .agent(agent): return agent.headline
+        case let .legacy(item): return item.displayTitle
+        }
+    }
+
+    var chip: String? {
+        switch self {
+        case let .run(run): return run.chip
+        case let .agent(agent): return agent.chip
+        case let .legacy(item): return item.providerLine.isEmpty ? nil : item.providerLine
+        }
+    }
+
+    var detailParts: [String] {
+        switch self {
+        case let .run(run): return run.detailParts
+        case let .agent(agent): return agent.detailParts
+        case let .legacy(item):
+            var parts = [item.stateLabel]
+            if item.external { parts.append(item.host ?? "mac") }
+            return parts
+        }
+    }
+
+    var activityLine: String? {
+        switch self {
+        case let .run(run): return run.activityLine
+        case let .agent(agent): return agent.activityLine
+        case .legacy: return nil
+        }
+    }
+
+    var timestamp: String? {
+        switch self {
+        case let .run(run): return run.timestamp
+        case let .agent(agent): return agent.updatedAt
+        case let .legacy(item): return item.updatedAt
+        }
+    }
+
+    /// Where the tap goes (§4.6): always an agent, and a run only when one is tied to it.
+    var agentId: String? {
+        switch self {
+        case let .run(run): return run.agentId
+        case let .agent(agent): return agent.id
+        case let .legacy(item): return item.id
+        }
+    }
+
+    var agentTitle: String { headline }
+
+    /// The name beside the id: a run's title, when the row leads with its run id.
+    var subtitleName: String? {
+        guard case let .run(run) = self, let title = run.title?.trimmedNonEmpty, title != run.headline else { return nil }
+        return title
+    }
+
+    /// What VoiceOver reads (§4.6): the state word from the label table, never the glyph alone.
+    var accessibilityLabel: String {
+        var parts: [String] = [headline]
+        if let subtitleName { parts.append(subtitleName) }
+        parts.append(rowState.label)
+        if let chip { parts.append(chip) }
+        parts.append(contentsOf: detailParts.filter { $0 != rowState.label })
+        if let when = AgentDates.relative(timestamp) { parts.append(when) }
+        return parts.joined(separator: ", ")
+    }
+}
+
+/// A group as the screen draws it: its header, its caption, and the rows the filter leaves.
+struct OverviewGroupSection: Identifiable {
+    let group: OverviewGroup?
+    let runs: [OverviewRun]
+    let agents: [OverviewAgent]
+
+    var id: String { group?.id ?? "loose" }
+    var isLoose: Bool { group == nil }
+    var isEmpty: Bool { runs.isEmpty && agents.isEmpty }
+
+    var title: String {
+        if isLoose { return String(localized: "Loose") }
+        return group?.lead?.trimmedNonEmpty ?? group?.key ?? ""
+    }
+
+    var summary: String {
+        "\(runs.count) \(String(localized: "Runs")) · \(agents.count) \(String(localized: "Agents"))"
+    }
+
+    /// nil for a `direct:` group, whose caption says what its rows already say (§4.1 (4)).
+    var caption: String? {
+        guard let group, group.kind != "direct" else { return nil }
+        guard let orchestrator = group.orchestrator else { return String(localized: "no orchestrator recorded") }
+        return orchestrator.caption()
+    }
+}
+
+/// The Agents screen's store: `GET /v1/agents/overview`, the counts the status strip shows, the filter
+/// a tap on a number sets, and the refresh policy of §4.5. A server that answers 404 keeps today's
+/// `GET /v1/agents/items` and the screen draws those rows in the same style.
+@Observable
+@MainActor
+final class AgentsOverviewStore {
+    private(set) var payload: AgentsOverviewResponse?
+    /// The list this server has instead of an overview.
+    private(set) var fallbackItems: [AgentListItem] = []
+    private(set) var loaded = false
+    private(set) var refreshing = false
+    /// The server has no `/v1/agents/overview` (404).
+    private(set) var unavailable = false
+    var loadError: String?
+    /// The status-strip filter; nil shows everything.
+    var filter: OverviewFilter?
+    /// The archived tail asks with a wider horizon (§4.1 (6)).
+    var showArchived = false
+
+    @ObservationIgnored var onTransportError: ((APIError) -> Void)?
+    @ObservationIgnored private let api: () -> AgentsAPI?
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var lastFetch: Date?
+    @ObservationIgnored private var refetchTask: Task<Void, Never>?
+    @ObservationIgnored let debounce: Duration
+    @ObservationIgnored let floor: Duration
+
+    /// §4.5: one refetch per ten seconds of events, never two fetches inside twenty.
+    static let defaultDebounce: Duration = .seconds(10)
+    static let defaultFloor: Duration = .seconds(20)
+    /// A screen without the stream is a dashboard, not a chat.
+    static let pollInterval: Duration = .seconds(30)
+    static let horizonHours = 72
+    static let archivedHorizonHours = 720
+
+    init(api: @escaping () -> AgentsAPI?, debounce: Duration = Self.defaultDebounce, floor: Duration = Self.defaultFloor) {
+        self.api = api
+        self.debounce = debounce
+        self.floor = floor
+    }
+
+    // MARK: - What the screen shows
+
+    var counts: OverviewCounts {
+        if let payload { return payload.counts }
+        guard unavailable else { return OverviewCounts() }
+        var counts = OverviewCounts()
+        counts.agents = fallbackItems.count
+        counts.needsInput = fallbackItems.filter { $0.bucket == .needsInput }.count
+        counts.running = fallbackItems.filter { $0.bucket == .running }.count
+        counts.failed = fallbackItems.filter { $0.bucket == .failed }.count
+        return counts
+    }
+
+    var visibleGroups: [OverviewGroupSection] {
+        (payload?.groups ?? []).map(section(for:)).filter { !$0.isEmpty }
+    }
+
+    var looseSection: OverviewGroupSection? {
+        guard let loose = payload?.loose, !loose.isEmpty else { return nil }
+        let runs = loose.runs.filter { matches($0.rowState) }
+        let agents = loose.agents.filter { matches($0.rowState) }
+        return runs.isEmpty && agents.isEmpty ? nil : OverviewGroupSection(group: nil, runs: runs, agents: agents)
+    }
+
+    /// Everything the groups hold that needs the owner, lifted out so nothing waits silently (§4.1 (2)).
+    var needsYou: [AgentsRow] {
+        guard filter == nil else { return [] }
+        var rows: [AgentsRow] = []
+        for group in payload?.groups ?? [] {
+            rows.append(contentsOf: group.runs.map(AgentsRow.run))
+            rows.append(contentsOf: group.agents.map(AgentsRow.agent))
+        }
+        if let loose = payload?.loose {
+            rows.append(contentsOf: loose.runs.map(AgentsRow.run))
+            rows.append(contentsOf: loose.agents.map(AgentsRow.agent))
+        }
+        rows.append(contentsOf: fallbackItems.map(AgentsRow.legacy))
+        return rows.filter { $0.rowState == .needsInput }
+    }
+
+    var legacyRows: [AgentsRow] { fallbackItems.filter { matches($0.overviewRowState) }.map(AgentsRow.legacy) }
+
+    var notices: [OverviewNotice] { payload?.notices ?? [] }
+    var truncated: OverviewTruncated { payload?.truncated ?? OverviewTruncated() }
+    var failedRecently: [OverviewFailure] { payload?.failedRecently ?? [] }
+    var hasAnything: Bool { payload != nil || !fallbackItems.isEmpty }
+
+    private func matches(_ state: AgentRowState) -> Bool {
+        guard let filter else { return true }
+        return filter.matches(state)
+    }
+
+    private func section(for group: OverviewGroup) -> OverviewGroupSection {
+        OverviewGroupSection(group: group,
+                             runs: group.runs.filter { matches($0.rowState) },
+                             agents: group.agents.filter { matches($0.rowState) })
+    }
+
+    // MARK: - Fetch
+
+    func refresh() async {
+        guard let api = api(), !refreshing else { return }
+        refreshing = true
+        defer { refreshing = false }
+        generation += 1
+        let mine = generation
+        do {
+            let next = try await api.overview(horizon: showArchived ? Self.archivedHorizonHours : Self.horizonHours)
+            guard mine == generation else { return }
+            payload = next
+            fallbackItems = []
+            unavailable = false
+            loaded = true
+            loadError = nil
+            lastFetch = Date()
+        } catch {
+            guard mine == generation else { return }
+            let e = APIError.wrap(error)
+            if e.endsSession { onTransportError?(e) }
+            lastFetch = Date()
+            guard e.status == 404 else {
+                // The screen keeps the payload it has and says what went wrong (§4.4).
+                loadError = e.userMessage
+                return
+            }
+            unavailable = true
+            await loadFallback(api)
+        }
+    }
+
+    /// A new app against an old daemon still shows something (§4.4).
+    private func loadFallback(_ api: AgentsAPI) async {
+        do {
+            let list = try await api.list(archived: showArchived)
+            fallbackItems = list
+            loaded = true
+            loadError = nil
+        } catch {
+            let e = APIError.wrap(error)
+            if e.status == 404 { loadError = nil } else { loadError = e.userMessage }
+        }
+    }
+
+    func setArchived(_ on: Bool) async {
+        guard on != showArchived else { return }
+        showArchived = on
+        payload = nil
+        fallbackItems = []
+        loaded = false
+        await refresh()
+    }
+
+    func toggle(_ next: OverviewFilter) {
+        filter = filter == next ? nil : next
+    }
+
+    // MARK: - Refresh policy (§4.5)
+
+    /// A frame off the stream. Only `stream.reset` and an `agent_state` for an agent the payload
+    /// already holds are worth a fetch, and two of them are still one fetch.
+    func noteStreamEvent(_ event: AgentBusEvent) {
+        switch event {
+        case .reset:
+            schedule()
+        case let .state(snapshot):
+            if knows(snapshot.id) || !loaded { schedule() }
+        default:
+            break
+        }
+    }
+
+    private func knows(_ agentId: String) -> Bool {
+        payload?.agentIds.contains(agentId) ?? fallbackItems.contains { $0.id == agentId }
+    }
+
+    private func schedule() {
+        guard refetchTask == nil else { return }
+        let wait = max(debounce, floorRemaining())
+        refetchTask = Task { [weak self] in
+            try? await Task.sleep(for: wait)
+            guard !Task.isCancelled, let self else { return }
+            self.refetchTask = nil
+            await self.refresh()
+        }
+    }
+
+    private func floorRemaining() -> Duration {
+        guard let lastFetch, floor > .zero else { return .zero }
+        let elapsed = Date().timeIntervalSince(lastFetch)
+        let seconds = floor.seconds
+        return elapsed < seconds ? .seconds(seconds - elapsed) : .zero
+    }
+
+    func reset() {
+        refetchTask?.cancel()
+        refetchTask = nil
+        payload = nil
+        fallbackItems = []
+        loaded = false
+        refreshing = false
+        unavailable = false
+        loadError = nil
+        filter = nil
+        showArchived = false
+        lastFetch = nil
+        generation += 1
+    }
+}
+
+private extension AgentListItem {
+    var overviewRowState: AgentRowState { AgentRowState(bucket: bucket, status: status) }
+}

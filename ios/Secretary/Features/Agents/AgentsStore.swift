@@ -27,6 +27,7 @@ final class AgentsStore {
     @ObservationIgnored private let api: () -> AgentsAPI?
     @ObservationIgnored private(set) var lastEventId: String?
     @ObservationIgnored private var observers: [String: (AgentBusEvent) -> Void] = [:]
+    @ObservationIgnored private var watchers: [String: (AgentBusEvent) -> Void] = [:]
     @ObservationIgnored private var users = 0
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var stopTask: Task<Void, Never>?
@@ -100,6 +101,7 @@ final class AgentsStore {
         showArchived = false
         unavailable = false
         observers = [:]
+        watchers = [:]
     }
 
     // MARK: - Events
@@ -107,8 +109,14 @@ final class AgentsStore {
     func observe(_ agentId: String, _ handler: @escaping (AgentBusEvent) -> Void) { observers[agentId] = handler }
     func stopObserving(_ agentId: String) { observers[agentId] = nil }
 
+    /// Every frame, for a screen that reacts to the whole feed instead of one agent: the overview's
+    /// debounced refetch (§4.5).
+    func watch(_ key: String, _ handler: @escaping (AgentBusEvent) -> Void) { watchers[key] = handler }
+    func stopWatching(_ key: String) { watchers[key] = nil }
+
     /// One frame of the stream (also what the tests feed).
     func apply(_ event: AgentBusEvent) {
+        for handler in watchers.values { handler(event) }
         switch event {
         case let .state(snapshot):
             let item = snapshot.item

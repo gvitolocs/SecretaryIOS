@@ -17,6 +17,14 @@ struct AgentsAPI: Sendable {
         return r.agents
     }
 
+    /// The whole Agents screen in one read: agents and runs grouped by who orchestrates them.
+    /// A server without the route answers 404, and the screen falls back to `list` (`AgentsOverviewStore`).
+    func overview(horizon: Int, lead: String? = nil) async throws -> AgentsOverviewResponse {
+        var query = [URLQueryItem(name: "horizon", value: String(horizon))]
+        if let lead { query.append(URLQueryItem(name: "lead", value: lead)) }
+        return try await client.get("/v1/agents/overview", query: query)
+    }
+
     func snapshot(_ id: String) async throws -> AgentSnapshot {
         try await client.get(path(id))
     }
