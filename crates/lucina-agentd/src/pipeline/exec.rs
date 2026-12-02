@@ -1330,6 +1330,7 @@ impl Exec {
         let waivers = self.waivers_file();
         for g in gates {
             self.say(&format!("gate: {}", g.name));
+            let t = Instant::now();
             self.gate_env = if g.name == "diffgate" {
                 Vec::new()
             } else {
@@ -1337,14 +1338,25 @@ impl Exec {
                 if let Some(w) = &waivers {
                     env.push((repo::WAIVERS_ENV.to_string(), w.clone()));
                 }
-                // A ledger that cannot be found is said, and the gate runs without one.
+                // A gate is never run without the ledger it is pointed at: one that cannot be
+                // found fails the gate, with the reason (fail closed).
                 match self.ledger_path() {
                     Ok(p) => env.push((repo::LEDGER_ENV.to_string(), p.display().to_string())),
-                    Err(e) => self.say(&format!("commit ledger: {e}")),
+                    Err(e) => {
+                        self.say(&format!("gate failed: {}: commit ledger: {e}", g.name));
+                        results.push(GateResult {
+                            name: g.name.clone(),
+                            command: g.run.clone(),
+                            ok: false,
+                            seconds: t.elapsed().as_secs(),
+                            flaky: false,
+                        });
+                        self.gate_env = Vec::new();
+                        return (results, Some(g.name.clone()));
+                    }
                 }
                 env
             };
-            let t = Instant::now();
             let mut ok = self.gate_sh(dir, g);
             let mut flaky = false;
             // Some tests time things or bind ports and fail when nezopt is loaded: a failed cargo
