@@ -231,7 +231,8 @@ struct Trail {
 /// secretary-server before its 120 s chat timeout (the card wait, at most 20 s, comes before it).
 pub const RUN_DEADLINE: Duration = Duration::from_secs(90);
 /// A deadline hit once the deliver had started.
-const LATE_AFTER_SEND: &str = "the Mac did not answer in time; it may or may not have the new secret";
+const LATE_AFTER_SEND: &str =
+    "the Mac did not answer in time; it may or may not have the new secret";
 
 /// A card lives ten minutes.
 const CARD_TTL_SECS: u64 = 600;

@@ -1496,7 +1496,10 @@ async fn the_targets_route_lists_ids_labels_and_kinds_and_only_for_get() {
     let (status, _) = get_targets(Some(&rig.deliverer), "POST").await;
     assert_eq!(status, 405);
     let (status, v) = get_targets(None, "GET").await;
-    assert_eq!((status, v["code"].as_str()), (503, Some("secret_deliver_off")));
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (503, Some("secret_deliver_off"))
+    );
 }
 
 #[tokio::test]

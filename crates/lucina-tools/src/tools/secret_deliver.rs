@@ -132,25 +132,39 @@ mod tests {
 
     fn ctx() -> Ctx {
         let dir = std::env::temp_dir();
-        Ctx::new(Arc::new(ToolEnv::new(&dir, "Europe/Rome".parse().unwrap())), "web", "sess-9")
+        Ctx::new(
+            Arc::new(ToolEnv::new(&dir, "Europe/Rome".parse().unwrap())),
+            "web",
+            "sess-9",
+        )
     }
 
     #[tokio::test]
     async fn the_caller_is_chat_with_no_capabilities_whatever_the_model_says() {
         let fake = Arc::new(Fake::default());
-        let tool = SecretDeliverTool { deliverer: fake.clone() };
-        let out = tool.call(json!({"name": "A", "target": "t", "project": "p"}), &ctx()).await.unwrap();
+        let tool = SecretDeliverTool {
+            deliverer: fake.clone(),
+        };
+        let out = tool
+            .call(json!({"name": "A", "target": "t", "project": "p"}), &ctx())
+            .await
+            .unwrap();
         assert_eq!(out["status"], "pending_card");
         let body = fake.bodies.lock().unwrap()[0].clone();
         assert_eq!(body["name"], "A");
         assert_eq!(body["project"], "p");
-        assert_eq!(body["caller"], json!({"kind": "chat", "name": "lucina", "id": "sess-9", "capabilities": []}));
+        assert_eq!(
+            body["caller"],
+            json!({"kind": "chat", "name": "lucina", "id": "sess-9", "capabilities": []})
+        );
     }
 
     #[tokio::test]
     async fn a_caller_a_value_or_a_capability_in_the_arguments_is_refused() {
         let fake = Arc::new(Fake::default());
-        let tool = SecretDeliverTool { deliverer: fake.clone() };
+        let tool = SecretDeliverTool {
+            deliverer: fake.clone(),
+        };
         for extra in ["caller", "value", "capabilities", "kind"] {
             let mut a = json!({"name": "A", "target": "t"});
             a[extra] = json!("x");
@@ -161,7 +175,9 @@ mod tests {
 
     #[tokio::test]
     async fn targets_are_ids_and_labels() {
-        let tool = SecretTargetsTool { deliverer: Arc::new(Fake::default()) };
+        let tool = SecretTargetsTool {
+            deliverer: Arc::new(Fake::default()),
+        };
         let out = tool.call(json!({}), &ctx()).await.unwrap();
         assert_eq!(out["targets"][0]["id"], "t");
         assert!(tool.call(json!({"x": 1}), &ctx()).await.is_err());
@@ -169,7 +185,9 @@ mod tests {
 
     #[test]
     fn the_schema_has_no_value_field() {
-        let tool = SecretDeliverTool { deliverer: Arc::new(Fake::default()) };
+        let tool = SecretDeliverTool {
+            deliverer: Arc::new(Fake::default()),
+        };
         let s = tool.parameters().to_string();
         assert!(!s.contains("\"value\"") && !s.contains("caller"), "{s}");
     }
