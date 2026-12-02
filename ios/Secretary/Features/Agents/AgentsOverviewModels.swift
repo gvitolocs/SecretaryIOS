@@ -407,8 +407,8 @@ struct OverviewRun: Decodable, Identifiable, Sendable {
     /// A queued run shows where it waits; an unknown activity shows nothing rather than a wrong word.
     var stateWord: String? {
         guard rowState != .unknown else { return nil }
-        guard rowState == .queued, let queuePosition else { return rowState.label }
-        return "\(rowState.label) · \(queuePosition)"
+        if rowState == .queued, let queuePosition { return "\(rowState.label) · \(queuePosition)" }
+        return rowState.label
     }
 
     /// Line 3: the lane's own sentence, else the agent's last activity. Never a body.
@@ -631,11 +631,6 @@ struct OverviewGroup: Decodable, Identifiable, Sendable {
     var hasUnfinished: Bool {
         runs.contains { $0.rowState.isUnfinished } || agents.contains { $0.rowState.isUnfinished }
     }
-
-    /// The right of the header: "3 runs · 5 agents".
-    var summary: String {
-        "\(runs.count) \(String(localized: "Runs")) · \(agents.count) \(String(localized: "Agents"))"
-    }
 }
 
 struct OverviewLoose: Decodable, Sendable {
@@ -691,6 +686,10 @@ struct OverviewFailure: Decodable, Identifiable, Sendable {
     }
 
     var headline: String { title?.trimmedNonEmpty ?? id }
+
+    /// A failure of kind `agent` is an agent row and opens the detail; a run has no agent to open
+    /// until S11's `RunDetailView` exists (§4.6).
+    var agentRef: String? { kind == "agent" ? id.trimmedNonEmpty : nil }
 
     var chip: String? {
         let line = [lane ?? provider, model].compactMap { $0?.trimmedNonEmpty }.joined(separator: " · ")
