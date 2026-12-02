@@ -58,6 +58,30 @@ enum Stop {
     Fail(String),
 }
 
+/// How far a streamed bundle may run: the largest bundle and what a login profile may print
+/// around it.
+const STREAM_CAP: u64 = hosts::MAX_BUNDLE_BYTES + (2 << 20);
+/// How much stderr one ssh call may print.
+const STDERR_CAP: u64 = 1 << 20;
+
+/// Why an ssh call gave no answer.
+enum SshFail {
+    /// The connection, or ssh itself, failed: the host is lost for now.
+    Lost(String),
+    /// The host printed more than a cap: nothing it says is taken.
+    TooMuch(String),
+}
+
+impl SshFail {
+    /// The stop it makes: a lost host suspends the run, a host that floods it fails it.
+    fn stop(self, host: &str, what: &str) -> Stop {
+        match self {
+            SshFail::Lost(e) => Stop::Suspend(format!("lost {host} {what}: {e}")),
+            SshFail::TooMuch(e) => Stop::Fail(format!("{host} printed too much {what}: {e}")),
+        }
+    }
+}
+
 /// What one ssh call gave: the exit code (`None` on a signal), stdout and the tail of stderr.
 struct SshOut {
     code: Option<i32>,
@@ -84,8 +108,8 @@ pub(in crate::manager) enum Placement {
 
 /// How the commits a run made came home.
 enum Landing {
-    /// Nothing to bring, or the pinned branch has them.
-    Landed,
+    /// The pinned branch has them, at this head (the fetched sha); `None`: nothing to bring.
+    Landed(Option<String>),
     /// They are on nezopt, but not on the pinned branch: kept at a ref of their own.
     Kept(String),
     /// They are not on nezopt.
@@ -356,7 +380,9 @@ impl Manager {
     /// One ssh call to the host: `cmd` under the host's shell prefix. The child has the
     /// cleared environment of every agentd child, and the agent socket is taken off it by name
     /// too: with `-a` and `ForwardAgent=no` in [`hosts::ssh_args`], no key of nezopt's can be
-    /// used on the host's behalf.
+    /// used on the host's behalf. What the host prints is capped: a bundle written to
+    /// `stdout_to` at [`STREAM_CAP`], anything kept in memory at [`hosts::MAX_OUTPUT_BYTES`],
+    /// stderr at [`STDERR_CAP`]; past a cap the call ends with [`SshFail::TooMuch`].
     async fn ssh(
         &self,
         host: &Host,
@@ -364,8 +390,15 @@ impl Manager {
         input: Input,
         stdout_to: Option<&Path>,
         limit: Duration,
-    ) -> Result<SshOut, String> {
-        let bin = self.work().cfg.ssh.clone().ok_or("no ssh on this host")?;
+    ) -> Result<SshOut, SshFail> {
+        use tokio::io::AsyncWriteExt;
+        let lost = SshFail::Lost;
+        let bin = self
+            .work()
+            .cfg
+            .ssh
+            .clone()
+            .ok_or_else(|| lost("no ssh on this host".into()))?;
         let mut c = clean_command(&bin);
         c.env_remove("SSH_AUTH_SOCK")
             .args(hosts::ssh_args(host))
@@ -377,7 +410,7 @@ impl Manager {
             }
             Input::File(p) => {
                 let f = std::fs::File::open(&p)
-                    .map_err(|e| format!("cannot open {}: {e}", p.display()))?;
+                    .map_err(|e| lost(format!("cannot open {}: {e}", p.display())))?;
                 c.stdin(Stdio::from(f));
             }
             Input::Bytes(b) => {
@@ -385,35 +418,58 @@ impl Manager {
                 bytes = Some(b);
             }
         }
-        match stdout_to {
-            Some(p) => {
-                let f = std::fs::File::create(p)
-                    .map_err(|e| format!("cannot write {}: {e}", p.display()))?;
-                c.stdout(Stdio::from(f));
-            }
-            None => {
-                c.stdout(Stdio::piped());
-            }
-        }
-        c.stderr(Stdio::piped());
-        let mut child = c.spawn().map_err(|e| format!("cannot start ssh: {e}"))?;
+        c.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = c
+            .spawn()
+            .map_err(|e| lost(format!("cannot start ssh: {e}")))?;
         if let (Some(b), Some(mut stdin)) = (bytes, child.stdin.take()) {
             tokio::spawn(async move {
-                use tokio::io::AsyncWriteExt;
                 let _ = stdin.write_all(&b).await;
                 let _ = stdin.shutdown().await;
             });
         }
-        match tokio::time::timeout(limit, child.wait_with_output()).await {
-            Ok(Ok(out)) => Ok(SshOut {
-                code: out.status.code(),
-                stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-                stderr: tail_chars(String::from_utf8_lossy(&out.stderr).trim(), 300),
-            }),
-            Ok(Err(e)) => Err(format!("ssh: {e}")),
-            // The child is killed when the future that owns it is dropped.
-            Err(_) => Err(format!("ssh to {} did not answer in time", host.name)),
-        }
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            return Err(lost("ssh gave no output pipes".into()));
+        };
+        let mut kept = Vec::new();
+        let mut errs = Vec::new();
+        let work = async {
+            let out = async {
+                match stdout_to {
+                    Some(p) => {
+                        let mut f = tokio::fs::File::create(p)
+                            .await
+                            .map_err(|e| lost(format!("cannot write {}: {e}", p.display())))?;
+                        read_capped(stdout, &mut f, STREAM_CAP)
+                            .await
+                            .map_err(SshFail::TooMuch)?;
+                        f.flush().await.map_err(|e| lost(e.to_string()))
+                    }
+                    None => read_capped(stdout, &mut kept, hosts::MAX_OUTPUT_BYTES)
+                        .await
+                        .map(|_| ())
+                        .map_err(SshFail::TooMuch),
+                }
+            };
+            let err = async {
+                read_capped(stderr, &mut errs, STDERR_CAP)
+                    .await
+                    .map_err(SshFail::TooMuch)
+            };
+            let (o, e) = tokio::join!(out, err);
+            o?;
+            e?;
+            child.wait().await.map_err(|e| lost(format!("ssh: {e}")))
+        };
+        // On an error or the timeout the child is dropped, and killed with it.
+        let status = tokio::time::timeout(limit, work)
+            .await
+            .map_err(|_| lost(format!("ssh to {} did not answer in time", host.name)))??;
+        Ok(SshOut {
+            code: status.code(),
+            stdout: String::from_utf8_lossy(&kept).to_string(),
+            stderr: tail_chars(String::from_utf8_lossy(&errs).trim(), 300),
+        })
     }
 
     /// What the run directory on the host holds, its pinned branch's head included; a call
@@ -429,7 +485,7 @@ impl Manager {
                 SSH_SHORT,
             )
             .await
-            .map_err(|e| Stop::Suspend(format!("lost {}: {e}", host.name)))?;
+            .map_err(|e| e.stop(&host.name, "while asking for the run"))?;
         hosts::parse_info(&out.stdout).ok_or_else(|| {
             Stop::Suspend(format!(
                 "lost {} while asking for the run: {}",
@@ -513,8 +569,7 @@ impl Manager {
             )
             .await;
         let _ = std::fs::remove_file(&bundle);
-        let out =
-            out.map_err(|e| Stop::Suspend(format!("lost {} while sending: {e}", host.name)))?;
+        let out = out.map_err(|e| e.stop(&host.name, "while sending"))?;
         if !out.stdout.lines().any(|l| l.trim() == "LUCINA-OK") {
             return Err(Stop::Suspend(format!(
                 "lost {} while sending: {}",
@@ -627,25 +682,28 @@ impl Manager {
                 Duration::from_secs(timeout).saturating_add(SSH_GRACE),
             )
             .await
-            .map_err(|e| Stop::Suspend(format!("lost {} mid-run: {e}", host.name)))?;
+            .map_err(|e| e.stop(&host.name, "mid-run"))?;
         hosts::parse_rc(&out.stdout)
             .ok_or_else(|| Stop::Suspend(format!("lost {} mid-run: {}", host.name, why(&out))))
     }
 
     /// Fetches what the run committed on its pinned branch, decides its end like `lane` does,
     /// runs the verify on nezopt only for commits that landed on that branch, and removes the
-    /// run directory on the host after a clean landing.
+    /// run directory on the host after a clean landing. The job is read again first: what the
+    /// send wrote on it (the remote directory) is part of what the end says.
     async fn collect(&self, host: &Host, job: &WorkJob, rc: i32) -> Result<(), Stop> {
+        let job = &self.stored_job(&job.id).unwrap_or_else(|| job.clone());
         let info = self.remote_info(host, job).await?;
         let pinned = job.branch.clone().unwrap_or_default();
         let base = job.base_head.clone();
         let moved = info.head.as_ref().filter(|h| Some(*h) != base.as_ref());
         // A clone that left the pinned branch may hold work nowhere this run brings back.
         let left_branch = info.ws && info.branch.as_deref() != Some(pinned.as_str());
+        let remote_dir = job.remote_dir.clone().unwrap_or_default();
         let mut notes = Vec::new();
         let landing = match moved {
             Some(head) => self.fetch_back(host, job, head).await?,
-            None => Landing::Landed,
+            None => Landing::Landed(None),
         };
         let mut state = if rc != 0 {
             notes.push(format!("Qoder exited {rc} on {}", host.name));
@@ -663,27 +721,24 @@ impl Manager {
                     host.name
                 ));
             }
-            notes.push(format!(
-                "the remote directory stays: {}",
-                job.remote_dir.as_deref().unwrap_or_default()
-            ));
             WorkState::EndedDirty
         } else if moved.is_none() {
             WorkState::EndedEmpty
         } else {
             WorkState::Done
         };
-        let landed = matches!(landing, Landing::Landed);
-        match landing {
-            Landing::Landed => {}
+        // The head the run ends at: only one that is on the pinned branch on nezopt.
+        let (landed, after) = match landing {
+            Landing::Landed(sha) => (true, sha),
             Landing::Kept(n) | Landing::Missing(n) => {
                 notes.push(n);
                 // Commits that are not on the pinned branch are never a finished run.
                 if state == WorkState::Done {
                     state = WorkState::Failed;
                 }
+                (false, None)
             }
-        }
+        };
         let mut verify = None;
         if state == WorkState::Done && landed {
             if let Some(cmd) = &job.verify {
@@ -707,14 +762,11 @@ impl Manager {
                 )
                 .await;
             if !removed.is_ok_and(|o| o.code == Some(0)) {
-                notes.push(format!(
-                    "could not remove {} on {}",
-                    job.remote_dir.as_deref().unwrap_or_default(),
-                    host.name
-                ));
+                notes.push(format!("could not remove {remote_dir} on {}", host.name));
             }
+        } else {
+            notes.push(format!("the remote directory stays: {remote_dir}"));
         }
-        let after = moved.cloned();
         let Some(out) = self.update_job(&job.id, |j| {
             j.state = state;
             j.final_lane = Some("qoder".into());
@@ -734,10 +786,13 @@ impl Manager {
         Ok(())
     }
 
-    /// Brings the pinned branch's commits after the base home: a bundle over ssh's stdout,
-    /// fetched with no tags and every object checked, then fast-forwarded onto the pinned branch
-    /// only when the worktree has that branch checked out. Anything else keeps the commits at
-    /// `refs/lucina/remote/<id>` and says so. The error is a lost host.
+    /// Brings the pinned branch's commits after the base home. The host writes the bundle to a
+    /// file and says its size and sha256; a second call streams it after a `LUCINA-BEGIN` line,
+    /// and nezopt takes exactly those bytes and checks the sum, so nothing a login profile prints
+    /// gets into it. A bundle over 2 GiB is refused. It is fetched with no tags and every
+    /// object checked, then fast-forwarded onto the pinned branch only when the worktree has
+    /// that branch checked out. Anything else keeps the commits at `refs/lucina/remote/<id>`
+    /// and says so. The error is a lost host (or one that flooded a call).
     async fn fetch_back(&self, host: &Host, job: &WorkJob, head: &str) -> Result<Landing, Stop> {
         let (Some(base), Some(branch)) = (&job.base_head, &job.branch) else {
             return Ok(Landing::Missing(
@@ -745,22 +800,59 @@ impl Manager {
             ));
         };
         let run_dir = self.run_dir(job)?;
-        let file = run_dir.join("back.bundle");
-        let out = self
+        let made = self
             .ssh(
                 host,
                 &hosts::bundle_cmd(host, &job.id, base, branch),
                 Input::None,
-                Some(file.as_path()),
+                None,
                 SSH_SEND,
             )
             .await
-            .map_err(|e| Stop::Suspend(format!("lost {} while fetching: {e}", host.name)))?;
+            .map_err(|e| e.stop(&host.name, "while bundling"))?;
+        let Some((size, sha)) = hosts::parse_bundle_header(&made.stdout) else {
+            return Ok(Landing::Missing(format!(
+                "{} did not bundle the commits, or the bundle is over 2 GiB ({})",
+                host.name,
+                why(&made)
+            )));
+        };
+        let raw = run_dir.join("back.stream");
+        let streamed = self
+            .ssh(
+                host,
+                &hosts::stream_cmd(host, &job.id),
+                Input::None,
+                Some(raw.as_path()),
+                SSH_SEND,
+            )
+            .await;
+        let out = match streamed {
+            Ok(out) => out,
+            Err(SshFail::TooMuch(e)) => {
+                let _ = std::fs::remove_file(&raw);
+                return Ok(Landing::Missing(format!(
+                    "the bundle from {} was too big: {e}",
+                    host.name
+                )));
+            }
+            Err(e) => return Err(e.stop(&host.name, "while fetching")),
+        };
         if out.code != Some(0) {
+            let _ = std::fs::remove_file(&raw);
             return Err(Stop::Suspend(format!(
                 "lost {} while fetching: {}",
                 host.name,
                 why(&out)
+            )));
+        }
+        let file = run_dir.join("back.bundle");
+        let unframed = hosts::unframe(&raw, &file, size, &sha);
+        let _ = std::fs::remove_file(&raw);
+        if let Err(e) = unframed {
+            return Ok(Landing::Missing(format!(
+                "the bundle from {}: {e}",
+                host.name
             )));
         }
         let ws = job.workspace.as_str();
@@ -790,26 +882,25 @@ impl Manager {
                 host.name
             )));
         }
-        if git_output(ws, &["rev-parse", "FETCH_HEAD"])
+        let Some(sha) = git_output(ws, &["rev-parse", "FETCH_HEAD"])
             .await
-            .as_deref()
-            != Some(head)
-        {
+            .filter(|s| s == head)
+        else {
             return Ok(Landing::Missing(format!(
                 "the bundle from {} did not hold {head}",
                 host.name
             )));
-        }
+        };
         let keep = format!("refs/lucina/remote/{}", job.id);
         let checked_out = git_output(ws, &["symbolic-ref", "-q", "--short", "HEAD"]).await;
         if checked_out.as_deref() == Some(branch.as_str()) {
-            let merged = local("git", &["-C", ws, "merge", "--ff-only", "-q", head]).await;
+            let merged = local("git", &["-C", ws, "merge", "--ff-only", "-q", &sha]).await;
             let on_branch = git_output(ws, &["rev-parse", &r]).await;
-            if merged.is_ok() && on_branch.as_deref() == Some(head) {
-                return Ok(Landing::Landed);
+            if merged.is_ok() && on_branch.as_deref() == Some(sha.as_str()) {
+                return Ok(Landing::Landed(Some(sha)));
             }
         }
-        let _ = local("git", &["-C", ws, "update-ref", &keep, head]).await;
+        let _ = local("git", &["-C", ws, "update-ref", &keep, &sha]).await;
         Ok(Landing::Kept(format!(
             "the commits did not land on {branch} (the worktree has {} checked out or cannot fast-forward): they are at {keep}",
             checked_out.as_deref().unwrap_or("no branch")
@@ -981,7 +1072,7 @@ impl Manager {
                 .filter(|h| Some(*h) != job.base_head.as_ref()),
         ) {
             note = match self.fetch_back(h, &job, head).await {
-                Ok(Landing::Landed) => {
+                Ok(Landing::Landed(_)) => {
                     format!("{name} lost: ran on nezopt from {}", short(head))
                 }
                 Ok(Landing::Kept(n)) | Ok(Landing::Missing(n)) => format!("{note}; {n}"),
@@ -1063,11 +1154,22 @@ async fn local(program: &str, args: &[&str]) -> Result<(), String> {
 async fn read_capped(
     mut r: impl tokio::io::AsyncRead + Unpin,
     mut w: impl tokio::io::AsyncWrite + Unpin,
-    _cap: u64,
+    cap: u64,
 ) -> Result<u64, String> {
-    tokio::io::copy(&mut r, &mut w)
-        .await
-        .map_err(|e| e.to_string())
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = vec![0u8; 1 << 16];
+    let mut total = 0u64;
+    loop {
+        let n = r.read(&mut buf).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(total);
+        }
+        total = total.saturating_add(n as u64);
+        if total > cap {
+            return Err(format!("more than {cap} bytes"));
+        }
+        w.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
+    }
 }
 
 /// Runs `fut` on a task of its own: a panic in it comes back as an `Err` with its message, so

@@ -384,7 +384,10 @@ fn a_run_on_an_online_host_comes_back_as_commits_on_nezopt() {
     let ssh_args = read(&f.bin().join("ssh.args"));
     assert!(ssh_args.starts_with("-a\n-x\n"), "{ssh_args}");
     assert!(ssh_args.contains("ForwardAgent=no\n"), "{ssh_args}");
-    assert!(ssh_args.contains("SendEnv=-*\nTunnel=no\n"), "{ssh_args}");
+    assert!(
+        ssh_args.contains("-o\nSendEnv=-*\n-o\nTunnel=no\n"),
+        "{ssh_args}"
+    );
     let ssh_env = read(&f.bin().join("ssh.env"));
     assert!(!ssh_env.contains("SSH_AUTH_SOCK"), "{ssh_env}");
     // The branch the run was started on is pinned on the job.
