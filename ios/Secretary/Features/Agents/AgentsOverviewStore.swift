@@ -78,6 +78,12 @@ enum AgentsRow: Identifiable {
 
     var agentTitle: String { headline }
 
+    /// Runs and agents share one shape on the screen; only the sub-headers tell them apart (§4.1 (3)).
+    var isRun: Bool {
+        if case .run = self { return true }
+        return false
+    }
+
     /// The name beside the id: a run's title, when the row leads with its run id.
     var subtitleName: String? {
         guard case let .run(run) = self, let title = run.title?.trimmedNonEmpty, title != run.headline else { return nil }
@@ -105,12 +111,14 @@ struct OverviewGroupSection: Identifiable {
     var id: String { group?.id ?? "loose" }
     var isLoose: Bool { group == nil }
     var isEmpty: Bool { runs.isEmpty && agents.isEmpty }
+    var rows: [AgentsRow] { runs.map(AgentsRow.run) + agents.map(AgentsRow.agent) }
 
     var title: String {
         if isLoose { return String(localized: "Loose") }
         return group?.lead?.trimmedNonEmpty ?? group?.key ?? ""
     }
 
+    /// The right of the header: "3 runs · 5 agents", counting what the filter leaves.
     var summary: String {
         "\(runs.count) \(String(localized: "Runs")) · \(agents.count) \(String(localized: "Agents"))"
     }
@@ -137,6 +145,8 @@ final class AgentsOverviewStore {
     /// The server has no `/v1/agents/overview` (404).
     private(set) var unavailable = false
     var loadError: String?
+    /// What a failed swipe says (§4.4): the row keeps its state, the action says it did not happen.
+    var actionError: String?
     /// The status-strip filter; nil shows everything.
     var filter: OverviewFilter?
     /// The archived tail asks with a wider horizon (§4.1 (6)).
@@ -206,10 +216,26 @@ final class AgentsOverviewStore {
 
     var legacyRows: [AgentsRow] { fallbackItems.filter { matches($0.overviewRowState) }.map(AgentsRow.legacy) }
 
-    var notices: [OverviewNotice] { payload?.notices ?? [] }
+    /// The Plugins card line: the same counts the status strip shows, or nil when this screen has
+    /// never loaded — then the card reads the list it has, as it does today.
+    var pluginLine: String? {
+        guard hasAnything else { return nil }
+        let needs = OverviewFilter.needsInput.count(in: counts)
+        if needs > 0 { return String(localized: "\(needs) need you") }
+        return counts.running > 0 ? String(localized: "\(counts.running) running") : String(localized: "Coding agents on nezopt")
+    }
+
+    /// A notice with no sentence is not a footnote (§4.4).
+    var notices: [OverviewNotice] { payload?.notices.filter { $0.message.trimmedNonEmpty != nil } ?? [] }
     var truncated: OverviewTruncated { payload?.truncated ?? OverviewTruncated() }
     var failedRecently: [OverviewFailure] { payload?.failedRecently ?? [] }
     var hasAnything: Bool { payload != nil || !fallbackItems.isEmpty }
+
+    /// §4.4: the screen has an answer but nothing to draw — the empty state speaks instead of a blank
+    /// list. A failed run is something to draw, so the strip below counts here too.
+    var showsNothing: Bool {
+        visibleGroups.isEmpty && looseSection == nil && legacyRows.isEmpty && failedRecently.isEmpty
+    }
 
     private func matches(_ state: AgentRowState) -> Bool {
         guard let filter else { return true }
@@ -280,6 +306,31 @@ final class AgentsOverviewStore {
         filter = filter == next ? nil : next
     }
 
+    // MARK: - Row actions (§4.6)
+
+    /// The swipe stops an agent, never a run: stopping a run is S8's confirmed action.
+    func stop(_ agentId: String) async {
+        guard let api = api() else { return }
+        do {
+            try await api.stop(agentId)
+            actionError = nil
+            await refresh()
+        } catch {
+            actionError = APIError.wrap(error).userMessage
+        }
+    }
+
+    func setArchived(_ agentId: String, _ archive: Bool) async {
+        guard let api = api() else { return }
+        do {
+            if archive { try await api.archive(agentId) } else { try await api.unarchive(agentId) }
+            actionError = nil
+            await refresh()
+        } catch {
+            actionError = APIError.wrap(error).userMessage
+        }
+    }
+
     // MARK: - Refresh policy (§4.5)
 
     /// A frame off the stream. Only `stream.reset` and an `agent_state` for an agent the payload
@@ -326,6 +377,7 @@ final class AgentsOverviewStore {
         refreshing = false
         unavailable = false
         loadError = nil
+        actionError = nil
         filter = nil
         showArchived = false
         lastFetch = nil
