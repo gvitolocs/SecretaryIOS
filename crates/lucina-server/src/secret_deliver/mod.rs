@@ -522,16 +522,16 @@ impl Deliverer {
                 Ok(r) => r,
                 Err((code, _message)) => return Err(broker_reason(&code).to_owned()),
             };
-        let taken = match result["env"]["V"].take() {
-            Value::String(s) => s,
-            _ => match result["V"].take() {
-                Value::String(s) => s,
-                _ => String::new(),
-            },
+        // Exactly `{"env":{"V":"…"}}` (the broker's exec reply); anything else is a bad reply.
+        let exact = result.as_object().is_some_and(|o| o.len() == 1)
+            && result["env"].as_object().is_some_and(|e| e.len() == 1);
+        let taken = match (exact, result["env"]["V"].take()) {
+            (true, Value::String(s)) if !s.is_empty() => s,
+            _ => String::new(),
         };
         crate::owner_secrets::wipe_value(&mut result);
         if taken.is_empty() {
-            return Err("the secret store returned nothing for that secret".into());
+            return Err("the secret store gave a bad reply (broker_bad_reply)".into());
         }
         let value = SecretValue::new(taken);
         lucina_secrets::redactor().register(&secret.key, value.expose_secret());
@@ -669,6 +669,19 @@ impl lucina_tools::tools::secret_deliver::SecretDeliverer for Deliverer {
 /// `POST /api/secretary/secrets/deliver`, behind the same bearer as the other `/api/secretary/*` routes (checked by the
 /// caller of this). `None`: the feature is off.
 pub async fn route(deliverer: Option<&Deliverer>, body: axum::body::Body) -> crate::api::ApiResult {
-    let _ = (deliverer, body);
-    Err(crate::api::ApiError::new(503, "secret_deliver_off", "secret delivery is not set up on this server"))
+    use crate::api::ApiError;
+    let Some(deliverer) = deliverer else {
+        return Err(ApiError::new(
+            503,
+            "secret_deliver_off",
+            "secret delivery is not set up on this server",
+        ));
+    };
+    let body = crate::api::read_json(body, 16 * 1024).await?;
+    let mut v = deliverer
+        .handle(&body)
+        .await
+        .map_err(|e| ApiError::new(400, "bad_request", e))?;
+    lucina_secrets::redactor().redact_json(&mut v);
+    Ok(crate::api::ok(v))
 }

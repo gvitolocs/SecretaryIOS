@@ -640,18 +640,9 @@ async fn route(
         }
         (Some("secrets"), Some("deliver")) => {
             // Lucina puts a secret where the owner needs it (names and a target in, a status out; never a value).
-            // The caller fields are set by the forwarding server from the authenticated session.
+            // Who is asking is proven by a delivery assertion from secretary-server, not by the body's caller fields.
             only(&["POST"])?;
-            let body = read_json(body, 16 * 1024).await?;
-            let Some(deliverer) = st.secret_deliver.as_ref() else {
-                return Err(ApiError::new(503, "secret_deliver_off", "secret delivery is not set up on this server"));
-            };
-            let mut v = deliverer
-                .handle(&body)
-                .await
-                .map_err(|e| ApiError::new(400, "bad_request", e))?;
-            lucina_secrets::redactor().redact_json(&mut v);
-            Ok(ok(v))
+            crate::secret_deliver::route(st.secret_deliver.as_deref(), body).await
         }
         (Some("secrets"), Some("request")) => {
             // An agent asks the owner for a secret by name (a card in his chat; never a value).
