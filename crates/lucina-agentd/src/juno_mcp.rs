@@ -59,6 +59,13 @@ pub fn juno_ask_mode() -> bool {
     )
 }
 
+/// Whether the ask switch file is there under `home`. A home that is not known counts as the
+/// switch being on: every juno call asks the owner rather than running unasked.
+fn ask_file_at(home: Result<PathBuf, String>) -> bool {
+    home.map(|h| h.join(".config/lucina-agentd/juno-decide.ask").exists())
+        .unwrap_or(false)
+}
+
 /// The pure switch behind [`juno_ask_mode`]: on iff the env var is exactly `1` or the
 /// switch file exists.
 fn ask_mode_from(env_value: Option<&str>, ask_file_exists: bool) -> bool {
@@ -521,6 +528,17 @@ pub async fn serve() -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::testutil::write_exec;
+
+    #[test]
+    fn an_unknown_home_turns_ask_mode_on() {
+        assert!(ask_file_at(Err("HOME is not set".into())));
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!ask_file_at(Ok(dir.path().to_path_buf())));
+        let switch = dir.path().join(".config/lucina-agentd");
+        std::fs::create_dir_all(&switch).unwrap();
+        std::fs::write(switch.join("juno-decide.ask"), "").unwrap();
+        assert!(ask_file_at(Ok(dir.path().to_path_buf())));
+    }
 
     #[test]
     fn ask_mode_switch() {

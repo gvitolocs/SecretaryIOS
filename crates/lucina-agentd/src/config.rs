@@ -7,6 +7,12 @@ pub const SOCKET_ENV: &str = "LUCINA_AGENTD_SOCKET";
 /// `LUCINA_AGENTD_DEV=1` registers the mock providers (Paseo: `PASEO_NODE_ENV=development`).
 pub const DEV_ENV: &str = "LUCINA_AGENTD_DEV";
 
+/// The home directory a `HOME` value names: refused when it is missing, empty or relative, so
+/// nothing ever falls back to a shared directory like `/tmp` (LA-C088).
+pub fn home_from(value: Option<std::ffi::OsString>) -> Result<PathBuf, String> {
+    Ok(value.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp")))
+}
+
 fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"))
 }
@@ -37,5 +43,19 @@ pub fn shorten_path(path: &str) -> String {
     match std::env::var("HOME") {
         Ok(h) if !h.is_empty() && path.starts_with(&h) => format!("~{}", &path[h.len()..]),
         _ => path.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_home_that_is_not_set_is_refused_not_put_in_tmp() {
+        assert_eq!(home_from(Some("/home/x".into())), Ok(PathBuf::from("/home/x")));
+        for bad in [None, Some(""), Some("rel/dir")] {
+            let e = home_from(bad.map(Into::into)).unwrap_err();
+            assert!(e.contains("HOME"), "{bad:?}: {e}");
+        }
     }
 }

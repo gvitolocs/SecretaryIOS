@@ -971,4 +971,16 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("approval-grant.pub"), "{err}");
     }
+
+    #[test]
+    fn without_home_the_default_paths_are_refused_not_put_in_tmp() {
+        let err = BridgeConfig::from_lookup(&|k: &str| match k {
+            URL_ENV => Some("http://x".into()),
+            TOKEN_ENV => Some("svc_x".into()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(err.contains("HOME"), "{err}");
+        assert!(!err.contains("/tmp"), "{err}");
+    }
 }
