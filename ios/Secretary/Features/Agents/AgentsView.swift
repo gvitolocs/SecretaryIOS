@@ -307,7 +307,7 @@ struct AgentsView: View {
 
     private func failureLines(_ failure: OverviewFailure) -> some View {
         HStack(alignment: .top, spacing: 12) {
-            Image(systemName: AgentColors.symbol(.failed))
+            Image(systemName: AgentColors.symbol(AgentRowState.failed))
                 .font(.body)
                 .foregroundStyle(Theme.negative)
                 .frame(minWidth: 26, alignment: .leading)
@@ -389,8 +389,9 @@ struct AgentsRowCard: View {
     @Environment(AgentsOverviewStore.self) private var overview
     @Environment(\.dynamicTypeSize) private var typeSize
 
-    /// Line 3 is the first thing to go when the type gets big (§4.6).
-    private var showsNoteLine: Bool { typeSize < .accessibilityLarge }
+    /// Line 3 is the first thing to go when the type gets big (§4.6). `DynamicTypeSize` has no
+    /// `.accessibilityLarge` — that name belongs to `ContentSizeCategory`.
+    private var showsNoteLine: Bool { !typeSize.isAccessibilitySize }
 
     var body: some View {
         Group {
