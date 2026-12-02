@@ -47,6 +47,9 @@ pub struct Ssh {
     pub user: String,
     pub deliver_key: PathBuf,
     pub known_hosts: PathBuf,
+    /// The Mac receiver's id: ssh's `HostKeyAlias`, so the pinned `known_hosts` line is keyed by it, not by the
+    /// tailnet IP of the moment.
+    pub receiver_id: String,
     pub connect_timeout_secs: u64,
 }
 
@@ -115,6 +118,7 @@ struct RawSsh {
     user: String,
     deliver_key: PathBuf,
     known_hosts: PathBuf,
+    receiver_id: String,
     connect_timeout_secs: Option<u64>,
 }
 
@@ -260,6 +264,12 @@ pub fn parse(text: &str) -> Result<DeliverConfig, String> {
     if ssh.user.trim().is_empty() || ssh.user.contains(|c: char| c.is_whitespace() || c == '@') {
         return Err("ssh: user is empty or has a space or @".into());
     }
+    if !id_ok(&ssh.receiver_id) {
+        return Err(
+            "ssh: receiver_id (the known_hosts alias) must be lowercase letters, digits and -"
+                .into(),
+        );
+    }
     Ok(DeliverConfig {
         tailscale: raw
             .tailscale
@@ -269,6 +279,7 @@ pub fn parse(text: &str) -> Result<DeliverConfig, String> {
             user: ssh.user,
             deliver_key: ssh.deliver_key,
             known_hosts: ssh.known_hosts,
+            receiver_id: ssh.receiver_id,
             connect_timeout_secs: ssh.connect_timeout_secs.unwrap_or(8).clamp(1, 30),
         },
         devices,
@@ -287,6 +298,7 @@ binary = "/usr/bin/ssh"
 user = "giuseppe"
 deliver_key = "/home/nez/.config/lucina/deliver_ed25519"
 known_hosts = "/home/nez/.config/lucina/deliver_known_hosts"
+receiver_id = "mac-receiver"
 
 [cards]
 "mcp+secrets" = false
@@ -505,5 +517,20 @@ mod tests {
             config_path(&set, Path::new("/d")),
             PathBuf::from("/x/y.toml")
         );
+    }
+}
+
+#[cfg(test)]
+mod receiver_id_tests {
+    use super::*;
+
+    #[test]
+    fn the_receiver_id_is_required_and_is_a_plain_alias() {
+        assert_eq!(parse(EXAMPLE).unwrap().ssh.receiver_id, "mac-receiver");
+        assert!(parse(&EXAMPLE.replacen("receiver_id = \"mac-receiver\"\n", "", 1)).is_err());
+        for bad in ["", "100.64.0.7", "Mac Receiver", "mac@x"] {
+            let text = EXAMPLE.replacen("\"mac-receiver\"", &format!("{bad:?}"), 1);
+            assert!(parse(&text).is_err(), "{bad:?}");
+        }
     }
 }

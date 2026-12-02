@@ -86,10 +86,13 @@ pub fn deliver_line(target: &str, value: &SecretValue) -> Zeroizing<Vec<u8>> {
     buf
 }
 
-/// The ssh argv of the contract, for the Mac at `ip`. No remote command.
+/// The ssh argv of the contract, for the Mac at `ip`. No remote command. `-F /dev/null`: no user or system ssh config
+/// can add options; `HostKeyAlias`: the pinned `known_hosts` line is keyed by the receiver id, not the tailnet IP.
 pub fn ssh_args(cfg: &Ssh, ip: &str) -> Vec<OsString> {
     let mut a: Vec<OsString> = Vec::new();
     let mut push = |s: &str| a.push(OsString::from(s));
+    push("-F");
+    push("/dev/null");
     push("-T");
     push("-o");
     push("BatchMode=yes");
@@ -102,6 +105,8 @@ pub fn ssh_args(cfg: &Ssh, ip: &str) -> Vec<OsString> {
     push("StrictHostKeyChecking=yes".into());
     push("-o".into());
     push(format!("UserKnownHostsFile={}", cfg.known_hosts.display()));
+    push("-o".into());
+    push(format!("HostKeyAlias={}", cfg.receiver_id));
     push("-o".into());
     push(format!("ConnectTimeout={}", cfg.connect_timeout_secs));
     push(format!("{}@{}", cfg.user, ip));
@@ -319,6 +324,7 @@ mod tests {
             user: "giuseppe".into(),
             deliver_key: "/keys/deliver".into(),
             known_hosts: "/keys/known".into(),
+            receiver_id: "mac-receiver".into(),
             connect_timeout_secs: 8,
         }
     }
@@ -336,6 +342,8 @@ mod tests {
         assert_eq!(
             args,
             [
+                "-F",
+                "/dev/null",
                 "-T",
                 "-o",
                 "BatchMode=yes",
@@ -347,6 +355,8 @@ mod tests {
                 "StrictHostKeyChecking=yes",
                 "-o",
                 "UserKnownHostsFile=/keys/known",
+                "-o",
+                "HostKeyAlias=mac-receiver",
                 "-o",
                 "ConnectTimeout=8",
                 "giuseppe@100.64.0.7"

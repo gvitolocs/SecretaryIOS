@@ -631,6 +631,7 @@ async fn a_mac_with_the_wrong_host_key_is_not_proven_over_the_real_ssh_client() 
         user: "giuseppe".into(),
         deliver_key: "/k".into(),
         known_hosts: "/h".into(),
+        receiver_id: "mac-test".into(),
         connect_timeout_secs: 8,
     };
     let rig = Rig::with(|_| {}, Some(Arc::new(SshReceiver { cfg }))).await;
@@ -914,6 +915,7 @@ async fn harness() -> Harness {
         user: "giuseppe".into(),
         deliver_key: "/k".into(),
         known_hosts: "/h".into(),
+        receiver_id: "mac-test".into(),
         connect_timeout_secs: 8,
     };
     let rig = Rig::with(|_| {}, Some(Arc::new(SshReceiver { cfg }))).await;

@@ -116,9 +116,13 @@ socket buffers and the Mac side are outside this process; `SecretValue` uses `se
 
 ## Protocol v1 (server to Mac receiver, fixed by the lead)
 
-SSH only: `ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -i <deliver_key> -o StrictHostKeyChecking=yes -o
-UserKnownHostsFile=<pinned_known_hosts> -o ConnectTimeout=8 <user>@<ip>`, no remote command; `<ip>` is the Mac's tailnet
-IPv4 from `tailscale status --json` for its pinned node ID at that moment. One JSON line per request and reply (at most
+SSH only: `ssh -F /dev/null -T -o BatchMode=yes -o IdentitiesOnly=yes -i <deliver_key> -o StrictHostKeyChecking=yes -o
+UserKnownHostsFile=<pinned_known_hosts> -o HostKeyAlias=<receiver_id> -o ConnectTimeout=8 <user>@<ip>`, no remote
+command; `<ip>` is the Mac's tailnet IPv4 from `tailscale status --json` for its pinned node ID at that moment.
+`-F /dev/null`: no user or system ssh config adds options (a `ProxyCommand`, another identity, another known_hosts).
+`HostKeyAlias`: the host key is looked up under `[ssh] receiver_id` (required in the config, e.g. `mac-receiver`), so the
+pinned known_hosts line MUST use that alias, not an IP: `mac-receiver ssh-ed25519 AAAA…`. A line keyed by the tailnet IP
+no longer matches (exit 255, "receiver identity check failed"), and the pin does not move when the Mac's IP does. One JSON line per request and reply (at most
 64 KiB); `hello` (nonce, receiver id, console), `deliver` (target id, `value_b64`), `check` (present). The server uses one ssh
 session per request. Exit 255 maps to "receiver identity check failed". Replies carry no value, length or digest.
 
