@@ -57,7 +57,8 @@ printf 'CARGO_BUILD_JOBS=%s\n' "$CARGO_BUILD_JOBS" > "$D/qoder.env"
 pwd > "$D/qoder.pwd"
 if [ -f "$D/qoder-slow" ]; then
   n=0
-  while [ ! -f "$D/qoder-go" ] && [ "$n" -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
+  while [ ! -f "$D/qoder-go" ] && [ -d "$D" ] && [ "$n" -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
+  [ -d "$D" ] || exit 1
 fi
 if [ -f "$D/qoder-dirty" ]; then
   echo half > dirty.txt
@@ -667,7 +668,13 @@ fn a_run_underway_at_a_restart_still_holds_its_place_on_the_host() {
         second["note"], "s20 busy (1 of 1 runs): ran on nezopt",
         "{second}"
     );
+    // The first run's Qoder outlived the daemon: let it end before the test does.
     f.touch("qoder-go");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !f.remote_dir(&id).join("exit").exists() {
+        assert!(Instant::now() < deadline, "the stand-in Qoder did not end");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]
