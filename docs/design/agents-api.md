@@ -250,7 +250,9 @@ terminal output is SSE and input is a POST. A WebSocket would need upgrade suppo
   the loop. Each one is a single `GET` on a route the daemon already serves (`/pipeline/board`,
   `/pipeline/jobs?limit=`, `/pipeline/jobs/{id}`, `/pipeline/jobs/{id}/log`, `/pipeline/tasks`, `/work?lead=`,
   `/work/{id}`, `/ids?lead=&kind=&state=`, `/ids/{id}`, `/ids/{id}/trace`) and nothing else; `job_list`'s `repo`
-  and `work_list`'s `state` are filtered here, because the daemon has no filter for them. Arguments are validated
+  and `work_list`'s `state` are filtered here, because the daemon has no filter for them. The server process reads
+  the switch for itself (`LUCINA_AGENTD_MCP_PIPELINE=1 lagent mcp`), which is how a caller outside the daemon turns
+  these reads on. Arguments are validated
   before the socket is touched (a job id is `job_` and 12 hex characters, a work job id lower-case letters,
   digits and `-`, a ledger id one of the forms `lucina-agents::ids` issues or a lead/area code, a limit
   1..=100), and every answer is capped at the server's 12,000 characters — a log at its last 200 lines, keeping
