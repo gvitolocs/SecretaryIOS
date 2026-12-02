@@ -67,8 +67,11 @@ struct Plugin: Identifiable {
         ]
     }
 
-    /// "2 need you" / "1 running" once the list has been loaded.
+    /// "2 need you" / "1 running" once the Agents screen has been loaded (§4.1 (1) counts). The
+    /// overview payload answers for runs as well as agents; a screen that has never loaded still
+    /// reads the list.
     @MainActor private static func agentsDetail(_ app: AppModel) -> String? {
+        if let line = app.agentsOverview.pluginLine { return line }
         let needs = app.agents.items.filter { $0.bucket == .needsInput }.count
         if needs > 0 { return String(localized: "\(needs) need you") }
         let running = app.agents.items.filter { $0.bucket == .running }.count
