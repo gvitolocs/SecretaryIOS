@@ -33,6 +33,11 @@ caller -> POST /secrets/deliver {name, project?, environment?, path?, target, ca
 Order matters: nothing is read from the broker until the card (if any), the presence gate and the Mac's console state have
 passed. A refusal before step 5 means the value was never fetched.
 
+Steps 3 to 7 run under one deadline of 90 s, so the reply reaches secretary-server before its 120 s chat timeout (the card
+wait, at most 20 s, comes before). Hit before the deliver started: refused "it took too long; nothing was sent to your
+Mac". Hit during or after the deliver: refused "the Mac did not answer in time; it may or may not have the new secret",
+and the timeline says so.
+
 ## The card
 
 Reused: `lucina_approvals::Approvals`, the same mechanism as `secret.reveal` (the owner answers on his main device with

@@ -214,13 +214,24 @@ pub struct Deliverer {
     /// Assertion nonces already used, until they would no longer verify anyway. In memory: a restart inside the two
     /// minutes of an assertion forgets them, so one assertion could be used once more across a restart (accepted).
     seen: std::sync::Mutex<std::collections::HashMap<String, i64>>,
+    /// [`RUN_DEADLINE`]; shorter in tests.
+    deadline: Duration,
 }
 
 /// What the timeline entry says about one attempt, besides the reply.
+#[derive(Default)]
 struct Trail {
     approval: String,
     device: Option<String>,
+    /// The deliver to the Mac has started: from here a deadline cannot say nothing was sent.
+    sent: bool,
 }
+
+/// From the approval to the end (presence, the Mac's state, fetch, deliver, check): one deadline, so the reply reaches
+/// secretary-server before its 120 s chat timeout (the card wait, at most 20 s, comes before it).
+pub const RUN_DEADLINE: Duration = Duration::from_secs(90);
+/// A deadline hit once the deliver had started.
+const LATE_AFTER_SEND: &str = "the Mac did not answer in time; it may or may not have the new secret";
 
 /// A card lives ten minutes.
 const CARD_TTL_SECS: u64 = 600;
@@ -265,7 +276,13 @@ impl Deliverer {
         Self {
             deps,
             seen: Default::default(),
+            deadline: RUN_DEADLINE,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_deadline(&mut self, deadline: Duration) {
+        self.deadline = deadline;
     }
 
     /// The target ids, labels and kinds, for `secret_targets`. No refs and no values.
@@ -284,7 +301,7 @@ impl Deliverer {
     pub async fn deliver(&self, req: &Request) -> Reply {
         let mut trail = Trail {
             approval: "none".into(),
-            device: None,
+            ..Trail::default()
         };
         let reply = self.run(req, &mut trail).await;
         self.record(req, &reply, &trail);
@@ -397,6 +414,27 @@ impl Deliverer {
             Approval::Stop(why) => return refuse(why),
         }
 
+        // The rest, from presence to the end, under one deadline. A deadline hit before the deliver started sent
+        // nothing; after that, the Mac may or may not have the new value.
+        let rest = self.go(target, &secret, card_id, trail);
+        match tokio::time::timeout(self.deadline, rest).await {
+            Ok(reply) => reply,
+            Err(_) if trail.sent => refuse(LATE_AFTER_SEND),
+            Err(_) => refuse("it took too long; nothing was sent to your Mac"),
+        }
+    }
+
+    /// Presence, the Mac's state, fetch, deliver and check, once the approval has passed.
+    async fn go(
+        &self,
+        target: &config::Target,
+        secret: &lucina_secrets::SecretRef,
+        card_id: Option<String>,
+        trail: &mut Trail,
+    ) -> Reply {
+        let cfg = &self.deps.cfg;
+        let refuse = |why: &str| Reply::refused(&target.id, &secret.key, why);
+
         // Presence: one of his daily devices is online and proves itself right now.
         let peers = match self.deps.tailnet.peers().await {
             Ok(p) => p,
@@ -447,7 +485,7 @@ impl Deliverer {
         }
 
         // Fetch: the broker, straight into a SecretValue.
-        let value = match self.fetch(&secret).await {
+        let value = match self.fetch(secret).await {
             Ok(v) => v,
             Err(why) => return refuse(&why),
         };
@@ -458,7 +496,8 @@ impl Deliverer {
             return refuse("the secret is too long for the Mac receiver");
         }
 
-        // Deliver and check. The value is dropped (zeroized) when this function ends.
+        // Deliver and check. The value is dropped (zeroized) when this function ends, or when the deadline drops it.
+        trail.sent = true;
         let verified = match self
             .deps
             .receiver
@@ -614,7 +653,7 @@ impl Deliverer {
                     &reply,
                     &Trail {
                         approval: "none (unverified)".into(),
-                        device: None,
+                        ..Trail::default()
                     },
                 );
                 return Ok(reply.to_json());

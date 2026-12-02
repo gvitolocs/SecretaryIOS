@@ -81,6 +81,9 @@ struct FakeReceiver {
     present: Mutex<bool>,
     delivered: Mutex<Vec<(String, String, String)>>,
     hellos: AtomicUsize,
+    /// A Mac that is slow to answer: each hello, or each deliver, takes this long.
+    hello_delay: Mutex<Duration>,
+    deliver_delay: Mutex<Duration>,
 }
 
 impl FakeReceiver {
@@ -92,6 +95,8 @@ impl FakeReceiver {
             present: Mutex::new(true),
             delivered: Mutex::default(),
             hellos: AtomicUsize::new(0),
+            hello_delay: Mutex::default(),
+            deliver_delay: Mutex::default(),
         }
     }
 }
@@ -100,6 +105,8 @@ impl FakeReceiver {
 impl Receiver for FakeReceiver {
     async fn hello(&self, _ip: &str) -> Result<Hello, RecvError> {
         self.hellos.fetch_add(1, Ordering::SeqCst);
+        let delay = *self.hello_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         if let Some(e) = self.hello_error.lock().unwrap().clone() {
             return Err(e);
         }
@@ -119,6 +126,8 @@ impl Receiver for FakeReceiver {
             target.into(),
             value.expose_secret().into(),
         ));
+        let delay = *self.deliver_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         self.deliver_result.lock().unwrap().clone()
     }
     async fn check(&self, _ip: &str, _target: &str) -> Result<bool, RecvError> {
@@ -1554,4 +1563,37 @@ async fn the_canary_target_still_needs_its_verification() {
     assert_eq!(r.status, Status::Refused, "{r:?}");
     assert_eq!(reason(&r), "the Mac could not verify what it wrote");
     assert_eq!(r.verified, None);
+}
+
+#[tokio::test]
+async fn a_deadline_hit_before_the_deliver_sends_nothing() {
+    let mut rig = Rig::new().await;
+    rig.deliverer.set_deadline(Duration::from_millis(300));
+    *rig.receiver.hello_delay.lock().unwrap() = Duration::from_secs(5);
+    let r = rig.deliverer.deliver(&request(mcp_secrets())).await;
+    assert_eq!(r.status, Status::Refused, "{r:?}");
+    assert!(reason(&r).contains("took too long"), "{}", reason(&r));
+    assert_eq!(rig.fetched(), 0);
+    assert!(rig.delivered().is_empty());
+    assert_eq!(rig.entries(), 1);
+}
+
+#[tokio::test]
+async fn a_deadline_hit_during_the_deliver_says_the_mac_may_or_may_not_have_it() {
+    let mut rig = Rig::new().await;
+    rig.deliverer.set_deadline(Duration::from_millis(300));
+    *rig.receiver.deliver_delay.lock().unwrap() = Duration::from_secs(5);
+    let r = rig.deliverer.deliver(&request(mcp_secrets())).await;
+    let late = "the Mac did not answer in time; it may or may not have the new secret";
+    assert_eq!((r.status, reason(&r).as_str()), (Status::Refused, late));
+    assert_eq!(r.verified, None);
+    assert_eq!(rig.delivered().len(), 1, "the deliver had started");
+    let t = rig.timeline_text();
+    assert!(t.contains(late), "{t}");
+    assert!(!t.contains(CANARY));
+}
+
+#[test]
+fn the_whole_run_has_a_90_second_deadline_under_the_chat_timeout() {
+    assert_eq!(RUN_DEADLINE, Duration::from_secs(90));
 }
