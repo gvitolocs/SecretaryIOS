@@ -62,6 +62,26 @@ fn without_budget_note(content: &str) -> &str {
     }
 }
 
+/// `juno_browser` call arguments as carried: the typed `value` only as its
+/// length and a url as host and path (a model's typed text never outlives the loop).
+fn browser_args(arguments: &str) -> String {
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return r#"{"_clipped":true}"#.to_owned();
+    };
+    let Some(o) = v.as_object_mut() else {
+        return r#"{"_clipped":true}"#.to_owned();
+    };
+    if let Some(value) = o.get("value").and_then(|x| x.as_str()) {
+        let n = value.chars().count();
+        o.insert("value".into(), format!("({n} chars)").into());
+    }
+    if let Some(url) = o.get("url").and_then(|x| x.as_str()) {
+        let shown = crate::tools::juno::url_for_log(url);
+        o.insert("url".into(), shown.into());
+    }
+    v.to_string()
+}
+
 /// One assistant message with its tool calls, and their results.
 fn groups(loop_messages: &[Message]) -> (Vec<Vec<Message>>, Option<Message>) {
     let mut groups: Vec<Vec<Message>> = Vec::new();
@@ -73,6 +93,9 @@ fn groups(loop_messages: &[Message]) -> (Vec<Vec<Message>>, Option<Message>) {
                 let mut a = m.clone();
                 a.reasoning_content = None;
                 for call in a.tool_calls.iter_mut().flatten() {
+                    if call.function.name == crate::tools::juno::BROWSER {
+                        call.function.arguments = browser_args(&call.function.arguments);
+                    }
                     if call.function.arguments.chars().count() > ARGS_CHARS {
                         call.function.arguments = r#"{"_clipped":true}"#.to_owned();
                     }
@@ -302,5 +325,50 @@ mod tests {
         remember(s, "u", &l);
         let p = previous(s);
         assert_eq!(p[2].text(), "result");
+    }
+}
+
+#[cfg(test)]
+mod browser_canary_tests {
+    use super::*;
+    use lucina_llm::{FunctionCall, ToolCall};
+
+    const CANARY: &str = "hunter2-CANARY-7731";
+
+    #[test]
+    fn a_typed_value_is_not_carried_into_the_next_loop() {
+        let mut calls = Message::assistant("");
+        calls.content = None;
+        calls.tool_calls = Some(vec![ToolCall {
+            id: "c1".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "juno_browser".into(),
+                arguments: format!(
+                    r#"{{"op":"type","id":"n3","value":"{CANARY}","url":"https://a.com/x?t=SECRETQ"}}"#
+                ),
+            },
+        }]);
+        let loop_messages = vec![
+            Message::system("sys"),
+            Message::user("fill in the form"),
+            calls,
+            Message::tool_result("c1", "typed"),
+            Message::assistant("Done."),
+        ];
+        let s = "carry-canary";
+        remember(s, "fill in the form", &loop_messages);
+        let carried = format!("{:?}", previous(s));
+        forget(s);
+        assert!(!carried.contains(CANARY), "{carried}");
+        assert!(!carried.contains("SECRETQ"), "{carried}");
+        assert!(
+            carried.contains("juno_browser") && carried.contains("n3"),
+            "{carried}"
+        );
+        assert!(
+            carried.contains(&format!("({} chars)", CANARY.len())),
+            "{carried}"
+        );
     }
 }

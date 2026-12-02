@@ -87,6 +87,9 @@ pub enum AllowArg {
     Notes,
     Tasks,
     Shopping,
+    /// LucinaNet, Lucina's own browser on Juno (only for the owner's own trusted apps).
+    #[serde(rename = "juno_browser")]
+    JunoBrowser,
 }
 impl AllowArg {
     fn as_str(self) -> &'static str {
@@ -95,6 +98,7 @@ impl AllowArg {
             Self::Notes => "notes",
             Self::Tasks => "tasks",
             Self::Shopping => "shopping",
+            Self::JunoBrowser => "juno_browser",
         }
     }
 }
@@ -748,7 +752,7 @@ macro_rules! spec {
 pub fn specs() -> Vec<ToolSpec> {
     vec![
         spec!("ask_lucina", "Ask Lucina", Scope::Chat, ro = false, destructive = false, idempotent = false, AskArgs,
-            "Send a message to Lucina, the owner's personal AI assistant, and get her reply. Lucina knows the owner (long-term memory), their reminders, shopping list, notes and recent conversations on every channel, and recent context. For agent clients this is consult-only: answers, no jobs, computer tasks, reminders, posts or list writes. This chat never alerts the owner's phone, so asking her to tell him does not reach him: if he has to know or decide, use lucina_decide. For a go-ahead use lucina_decide. For actions use reminder_create, shopping_add, note_save, task_add, computer_task or agent_run. The optional allow array lets this one message act on that kind of request. She is told which client is asking. Actions with consequences (purchases, posts, messages to other people) go through Lucina's own confirmation flow. Messages are limited to 12000 characters: do NOT paste long documents, briefings or context here; save them with note_save (and note_append) and then tell Lucina the note's slug. She answers within wait_seconds (default 25), or you get a turn id for lucina_job_status while she goes on working; long jobs finish in the background and show up in lucina_timeline."),
+            "Send a message to Lucina, the owner's personal AI assistant, and get her reply. Lucina knows the owner (long-term memory), their reminders, shopping list, notes and recent conversations on every channel, and recent context. For agent clients this is consult-only: answers, no jobs, computer tasks, reminders, posts or list writes. This chat never alerts the owner's phone, so asking her to tell him does not reach him: if he has to know or decide, use lucina_decide. For a go-ahead use lucina_decide. For actions use reminder_create, shopping_add, note_save, task_add, computer_task or agent_run. The optional allow array lets this one message act on that kind of request: reminders, notes, tasks, shopping, or juno_browser (Lucina uses her own browser, LucinaNet, on Juno; only the owner's own trusted apps, never an agent). She is told which client is asking. Actions with consequences (purchases, posts, messages to other people) go through Lucina's own confirmation flow. Messages are limited to 12000 characters: do NOT paste long documents, briefings or context here; save them with note_save (and note_append) and then tell Lucina the note's slug. She answers within wait_seconds (default 25), or you get a turn id for lucina_job_status while she goes on working; long jobs finish in the background and show up in lucina_timeline."),
         spec!("lucina_decide", "Ask Lucina for a decision", Scope::Chat, ro = false, destructive = false, idempotent = false, DecideArgs,
             "THE way for agents to get a go-ahead: use this instead of asking the owner or using ask_lucina. Lucina decides from the owner's memory, messages and earlier decisions with JEV. She asks the owner on his phone for high impact, irreversible or owner-only requests, conflicting evidence or low confidence. A pending answer means do not act yet; follow it with lucina_decision_status. Optionally wait and poll for up to 100 seconds."),
         spec!("lucina_decision_status", "Lucina decision status", Scope::Chat, ro = true, destructive = false, idempotent = true, DecisionStatusArgs,
@@ -2950,5 +2954,36 @@ mod shopping_add_tests {
         assert_eq!(got[4].2, Some(4.0));
         assert_eq!(got[5].1.as_deref(), Some("fino"));
         assert!(got.iter().all(|g| !g.0.contains("shopping list")));
+    }
+}
+
+#[cfg(test)]
+mod juno_browser_allow_tests {
+    use super::*;
+
+    #[test]
+    fn juno_browser_is_an_allow_kind_serialised_with_its_underscore() {
+        let a: AllowArg = serde_json::from_value(json!("juno_browser")).unwrap();
+        assert!(matches!(a, AllowArg::JunoBrowser));
+        assert!(serde_json::from_value::<AllowArg>(json!("junobrowser")).is_err());
+        assert_eq!(
+            ask_prefix_allow("chatgpt", &[AllowArg::JunoBrowser, AllowArg::Notes]),
+            "[via Lucina MCP, from chatgpt; allow=juno_browser,notes] "
+        );
+    }
+
+    #[test]
+    fn ask_lucina_names_juno_browser_in_its_allow_argument() {
+        let ask = specs()
+            .into_iter()
+            .find(|s| s.name == "ask_lucina")
+            .unwrap();
+        assert!(
+            ask.description.contains("juno_browser"),
+            "{}",
+            ask.description
+        );
+        let schema = serde_json::to_string(&(ask.schema)().input_schema).unwrap();
+        assert!(schema.contains("juno_browser"), "{schema}");
     }
 }
