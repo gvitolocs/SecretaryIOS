@@ -292,36 +292,51 @@ automatic placement.
    is sent. A finding, a scanner error, or no scanner at all: nothing is sent and the run is `failed` with the reason.
 2. `ssh -a -x -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o
    ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes -o PermitLocalCommand=no -o ControlMaster=no -o
-   ControlPath=none -o StrictHostKeyChecking=yes <alias> <line>`, with the bundle on stdin and no `SSH_AUTH_SOCK` in
-   its environment: the host clones the branch into `<work_root>/<id>/ws`. nezopt always connects out. The host gets no
-   key, no agent and no forwarding, and never pulls. Its host key must already be in nezopt's `known_hosts`.
-3. In that clone, with the scanned bytes on stdin: `CARGO_BUILD_JOBS=<cargo_jobs> nice -n 10 timeout <s> qodercli -p
-   -m <model> …`. This is the lane wrapper's own call. The model is the qoder lane's, and `auto-free` means
-   `efficient`. The host keeps the exit code (non-zero when `qoder.json` says `"is_error": true`) in `<id>/exit`, and
-   its pid while it runs.
-4. A bundle of the pinned branch's commits after the base comes back over ssh's stdout. It is fetched into the nezopt
-   worktree with `--no-tags` and every object checked (`transfer.fsckObjects`, `fetch.fsckObjects`). It is
-   fast-forwarded onto the pinned branch only when the worktree has that branch checked out. Otherwise (another branch
-   checked out, or no fast-forward) the commits stay at `refs/lucina/remote/<id>` and the run is `failed` with that
-   note.
+   ControlPath=none -o StrictHostKeyChecking=yes -o SendEnv=-* -o Tunnel=no <alias> <line>`, with the bundle on stdin
+   and no `SSH_AUTH_SOCK` in its environment: the host clones the branch into `<work_root>/<id>/ws`. nezopt always
+   connects out. The host gets no key, no agent, no variable, no tunnel and no forwarding, and never pulls. Its host
+   key must already be in nezopt's `known_hosts`. The line runs under the host's shell prefix, or under `sh -c` when
+   the prefix is empty, so a login shell that is not POSIX never reads it.
+3. In that clone, with the scanned bytes on stdin: `CARGO_BUILD_JOBS=<cargo_jobs> nice -n 10 timeout -k 30 <s> qodercli
+   -p -m <model> …`. This is the lane wrapper's own call. GNU `timeout` signals its whole process group, so Qoder and
+   everything it started get TERM at the timeout and KILL 30 s later. The model is the qoder lane's, and `auto-free`
+   means `efficient`. The host keeps the exit code (non-zero when `qoder.json` says `"is_error": true`) in
+   `<id>/exit`, and its pid while it runs.
+4. The pinned branch's commits after the base come back in two calls. The host writes a bundle of them to
+   `<id>/back.bundle` and prints its size and sha256. A second call streams the file after a `LUCINA-BEGIN` line, and
+   nezopt takes exactly that many bytes after the line and checks the sum. A login profile that prints to stdout (the
+   S20's `bash -lc`) cannot get into the bundle. A bundle over 2 GiB is refused, and so is any other ssh output over
+   16 MiB (a host that floods a call fails the run). The bundle is fetched into the nezopt worktree with `--no-tags`
+   and every object checked (`transfer.fsckObjects`, `fetch.fsckObjects`). It is fast-forwarded onto the pinned branch
+   only when the worktree has that branch checked out, and the run's `afterHead` is then the fetched sha. Otherwise
+   (another branch checked out, or no fast-forward) the commits stay at `refs/lucina/remote/<id>`, the run is `failed`
+   with that note, and it has no `afterHead`.
 5. The end is decided like lane's: `failed` (Qoder's code, or commits that did not land on the pinned branch),
-   `ended_dirty` (files left uncommitted, or a clone that left the pinned branch: the remote directory stays for
-   them), `ended_empty`, or `done`. A verify runs only for commits that landed, on nezopt and never on the host,
-   under `verify_runner`. A start with `--verify` and no runner is refused. After a clean landing the remote directory
-   is removed.
+   `ended_dirty` (files left uncommitted, or a clone that left the pinned branch), `ended_empty`, or `done`. A verify
+   runs only for commits that landed, on nezopt and never on the host, under `verify_runner`. A start with `--verify`
+   and no runner is refused. After a clean landing the remote directory is removed. In every other end it stays, and
+   the note names it: a dirty clone, one that left the branch, and commits that were kept at their own ref or could
+   not be fetched.
 
-Diffgate, review and `lagent merge` stay on nezopt, on the fetched commits.
+Diffgate, review and `lagent merge` stay on nezopt, on the fetched commits. Git hooks that run there are nezopt's own:
+the worktree's `core.hooksPath` (or `.git/hooks`) on nezopt, never anything that came in the bundle, which carries
+commits and no hooks.
 
 **Loss.** An ssh call that breaks, or a host that stops answering (ServerAlive), makes the run `suspended`. So does a
 panic in the task that carries the run (its place in the launching set is let go of either way), and so does a run
 that is underway when agentd restarts. This is a new state: it is not failed, `lagent work wait` exits 11, and no end
-row is written. The job keeps `remoteDir`. `lagent work resume ID` (`POST /work/{id}/resume`) runs under the placement
-lock, and takes the run up with one compare-and-set that requires `suspended`: two resumes at once start it once. It
-needs the host online and with room. It asks the run directory what it holds: a finished run is collected, one that
-never ran is run again in the same clone (its spec scanned again), a clone that never arrived is sent again, and a
-Qoder that is still running leaves the run suspended. `--here` is refused while the host says its Qoder is still
-running, unless `--force`. Otherwise it fetches whatever was committed if the host answers, then reruns the brief on
-nezopt through `lane` from that head, with a `started` row whose `where` is the workspace again.
+row is written. The job keeps `remoteDir`. `lagent work resume ID` (`POST /work/{id}/resume`) takes the run up with
+one compare-and-set that requires `suspended`: two resumes at once start it once. The placement lock is held only
+around the count and that compare-and-set, never across a slow ssh call, so a resume never holds up a `start --host`.
+A plain resume needs the host in the table, online, and with room. It asks the run directory what it holds: a
+finished run is collected, one that never ran is run again in the same clone (its spec scanned again), a clone that
+never arrived is sent again, and a Qoder that is still running leaves the run suspended. `--here` asks the host first,
+with no lock held, and is refused while the host says its Qoder is still running, unless `--force`. Otherwise it
+fetches whatever was committed if the host answers, then reruns the brief on nezopt through `lane` from that head, with
+a `started` row whose `where` is the workspace again. `--here` does not need the host: one that is offline, or no
+longer in the host table, is not asked, and the run goes on as "lost and unreachable". Its remote directory is then
+orphaned on the host: nothing on nezopt points at it any more but the job's `remoteDir`, and removing it is the
+owner's. After any `--here` the remote directory stays on the host.
 
 **The board.** `GET /work` (and so `lagent work ls` and the WORK part of `lagent board`) and `GET /pipeline/board`
 carry `hosts`: each configured host, the last probe (online or offline, and when), and the runs it holds against
