@@ -39,6 +39,8 @@ const JOB_PAGE: u64 = 500;
 /// The longest a filter may be. They never reach a URL as they come, but a megabyte of them
 /// reaching a renderer is worth refusing too.
 const MAX_FILTER: usize = 300;
+/// The initialize line, before the trunk's guidelines ([`instructions_at`]).
+const INSTRUCTIONS: &str = "Lucina Agents: start and steer subagents, give yourself heartbeats, and search past agent runs. Only the owner answers permission requests.";
 
 /// Whether the read-only pipeline tools are on.
 pub fn pipeline_on() -> bool {
@@ -944,6 +946,22 @@ pub fn urlencode(s: &str) -> String {
     out
 }
 
+/// The `initialize` instructions for a server whose working directory is `cwd`: the one line,
+/// then — when the trunk of the repo there carries them — the shared agent guidelines.
+///
+/// An agent agentd starts is handed that text in its prompt ([`crate::guidelines`]); a client that
+/// talks to `lagent mcp` itself is not, so it reads them here. The same read and the same rules:
+/// from the trunk, under [`crate::guidelines::CAP`], and nothing at all on any error.
+async fn instructions_at(cwd: &Path) -> String {
+    match crate::guidelines::load(cwd).await {
+        crate::guidelines::Found::Text(text) => format!(
+            "{INSTRUCTIONS}\n\nThe shared agent guidelines, read from `{}` on the trunk of the repo of this server's directory:\n{text}",
+            crate::guidelines::FILE
+        ),
+        _ => INSTRUCTIONS.to_string(),
+    }
+}
+
 /// One JSON-RPC message in, at most one out.
 pub async fn handle(client: &Client, me: Option<&str>, msg: Value) -> Option<Value> {
     let id = msg.get("id").cloned()?;
@@ -953,7 +971,7 @@ pub async fn handle(client: &Client, me: Option<&str>, msg: Value) -> Option<Val
             "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": SERVER, "version": env!("CARGO_PKG_VERSION")},
-            "instructions": "Lucina Agents: start and steer subagents, give yourself heartbeats, and search past agent runs. Only the owner answers permission requests.",
+            "instructions": instructions_at(&std::env::current_dir().unwrap_or_default()).await,
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tools()})),
@@ -1396,6 +1414,82 @@ mod tests {
         assert!(
             t.contains("[truncated]"),
             "an answer past MAX_TEXT is not clipped"
+        );
+    }
+
+    /// A checkout of its own with `docs/agent-guidelines.md` committed on its trunk.
+    fn fixture_repo(dir: &Path, guidelines: Option<&str>) -> PathBuf {
+        let git = |args: &[&str]| {
+            let o = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        };
+        std::fs::create_dir_all(dir).unwrap();
+        git(&["init", "-q", "-b", "main", &dir.display().to_string()]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["config", "user.name", "t"]);
+        match guidelines {
+            Some(text) => {
+                let docs = dir.join("docs");
+                std::fs::create_dir_all(&docs).unwrap();
+                std::fs::write(docs.join("agent-guidelines.md"), text).unwrap();
+            }
+            None => {
+                std::fs::write(dir.join("a.txt"), "1\n").unwrap();
+            }
+        }
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "trunk"]);
+        dir.to_path_buf()
+    }
+
+    #[tokio::test]
+    async fn initialize_carries_the_guidelines_of_the_trunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let with = fixture_repo(&dir.path().join("with"), Some("Be concise.\n"));
+        let i = instructions_at(&with).await;
+        assert!(
+            i.starts_with(INSTRUCTIONS),
+            "the one-line instructions stay first: {i}"
+        );
+        assert!(
+            i.contains("Be concise."),
+            "the trunk text is not appended: {i}"
+        );
+        assert!(
+            i.contains(crate::guidelines::FILE),
+            "it does not say where the text came from: {i}"
+        );
+
+        let without = fixture_repo(&dir.path().join("without"), None);
+        assert_eq!(
+            instructions_at(&without).await,
+            INSTRUCTIONS,
+            "a trunk without the file says nothing more"
+        );
+        let oversized = fixture_repo(
+            &dir.path().join("big"),
+            Some(&"x".repeat(crate::guidelines::CAP + 1)),
+        );
+        assert_eq!(
+            instructions_at(&oversized).await,
+            INSTRUCTIONS,
+            "past the cap nothing is injected"
+        );
+        assert_eq!(
+            instructions_at(dir.path()).await,
+            INSTRUCTIONS,
+            "not a repo: nothing is injected"
         );
     }
 }
