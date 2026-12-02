@@ -24,7 +24,15 @@ pub const MAX_TIMEOUT_SECS: u64 = 6 * 3600;
 /// The timeout of a run on `host`: the one asked for, or the host's; refused outside
 /// `1..=MAX_TIMEOUT_SECS`.
 pub fn check_timeout(asked: Option<u64>, host: &Host) -> Result<u64, String> {
-    Ok(asked.unwrap_or(host.timeout_secs))
+    let secs = asked.unwrap_or(host.timeout_secs);
+    if (1..=MAX_TIMEOUT_SECS).contains(&secs) {
+        Ok(secs)
+    } else {
+        Err(format!(
+            "the timeout of a run on {} must be 1 to {MAX_TIMEOUT_SECS} seconds, not {secs}",
+            host.name
+        ))
+    }
 }
 
 /// One host a run may be placed on.
@@ -122,6 +130,10 @@ impl HostTable {
             if max_runs == 0 {
                 return Err(bad("max_runs must be at least 1"));
             }
+            let timeout_secs = h.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS);
+            if !(1..=MAX_TIMEOUT_SECS).contains(&timeout_secs) {
+                return Err(bad("timeout_secs must be 1 to 21600 (six hours)"));
+            }
             let cargo_jobs = h.cargo_jobs.unwrap_or(DEFAULT_CARGO_JOBS);
             if cargo_jobs == 0 {
                 return Err(bad("cargo_jobs must be at least 1"));
@@ -134,7 +146,7 @@ impl HostTable {
                 work_root: h.work_root.trim_end_matches('/').to_string(),
                 max_runs,
                 cargo_jobs,
-                timeout_secs: h.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).max(1),
+                timeout_secs,
             });
         }
         Ok(HostTable {
@@ -208,15 +220,25 @@ pub fn qoder_args(model: &str) -> Vec<String> {
     a
 }
 
-/// The arguments of `ssh` before the remote line: never a prompt, a short connect, and a
-/// host that stops answering ends the call within a minute.
+/// The arguments of `ssh` before the remote line: never a prompt, a short connect, a host
+/// that stops answering ends the call within a minute, and nothing is forwarded.
 pub fn ssh_args(host: &Host) -> Vec<String> {
-    let mut a = Vec::new();
+    // No agent, no X11, no forwarding of any kind, no shared master connection, no local
+    // command, and a host key that must already be known: nothing of nezopt reaches the host
+    // but the bytes on stdin, whatever the ssh config says.
+    let mut a = vec!["-a".to_string(), "-x".to_string()];
     for o in [
         "BatchMode=yes",
         "ConnectTimeout=5",
         "ServerAliveInterval=15",
         "ServerAliveCountMax=4",
+        "ForwardAgent=no",
+        "ForwardX11=no",
+        "ClearAllForwardings=yes",
+        "PermitLocalCommand=no",
+        "ControlMaster=no",
+        "ControlPath=none",
+        "StrictHostKeyChecking=yes",
     ] {
         a.push("-o".to_string());
         a.push(o.to_string());
@@ -284,11 +306,15 @@ pub fn run_cmd(host: &Host, id: &str, model: &str, timeout: u64) -> String {
 }
 
 /// Prints what the run directory holds (see [`parse_info`]).
-pub fn info_cmd(host: &Host, id: &str, _branch: &str) -> String {
+/// The head is the pinned branch's, never whatever the clone has checked out: only that
+/// branch is ever brought back.
+pub fn info_cmd(host: &Host, id: &str, branch: &str) -> String {
     let d = run_dir_expr(host, id);
+    let r = sq(&format!("refs/heads/{branch}"));
     format!(
         "d={d}; if [ -d \"$d/ws/.git\" ]; then echo 'ws yes'; \
-         echo \"head $(git -C \"$d/ws\" rev-parse HEAD 2>/dev/null)\"; \
+         echo \"branch $(git -C \"$d/ws\" symbolic-ref -q --short HEAD)\"; \
+         echo \"head $(git -C \"$d/ws\" rev-parse -q --verify {r} 2>/dev/null)\"; \
          echo \"dirty $(git -C \"$d/ws\" status --porcelain | wc -l)\"; \
          else echo 'ws no'; echo 'head '; echo 'dirty 0'; fi; \
          if [ -f \"$d/exit\" ]; then echo \"exit $(cat \"$d/exit\")\"; \
@@ -297,11 +323,12 @@ pub fn info_cmd(host: &Host, id: &str, _branch: &str) -> String {
     )
 }
 
-/// Writes a bundle of the commits after `base` to stdout.
-pub fn bundle_cmd(host: &Host, id: &str, base: &str, _branch: &str) -> String {
+/// Writes a bundle of the pinned branch's commits after `base` to stdout.
+pub fn bundle_cmd(host: &Host, id: &str, base: &str, branch: &str) -> String {
     let d = run_dir_expr(host, id);
     format!(
-        "cd {d}/ws && git bundle create -q - HEAD {not}",
+        "cd {d}/ws && git bundle create -q - {r} {not}",
+        r = sq(&format!("refs/heads/{branch}")),
         not = sq(&format!("^{base}"))
     )
 }
@@ -354,7 +381,9 @@ pub fn parse_info(text: &str) -> Option<RemoteInfo> {
         head,
         dirty: field("dirty")?.parse().ok()?,
         exit,
-        branch: None,
+        branch: field("branch")
+            .filter(|b| !b.is_empty())
+            .map(str::to_string),
     })
 }
 
@@ -573,10 +602,10 @@ mod tests {
     fn the_lines_that_read_and_bundle_the_run_name_the_pinned_branch() {
         let h = s20();
         let info = info_cmd(&h, "x", "work");
-        assert!(info.contains("refs/heads/'work'"), "{info}");
+        assert!(info.contains("'refs/heads/work'"), "{info}");
         assert!(info.contains("symbolic-ref"), "{info}");
         let b = bundle_cmd(&h, "x", "abc", "work");
-        assert!(b.contains("refs/heads/'work' '^abc'"), "{b}");
+        assert!(b.contains("'refs/heads/work' '^abc'"), "{b}");
         assert!(!b.contains(" HEAD "), "{b}");
     }
 
