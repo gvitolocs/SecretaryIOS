@@ -1515,3 +1515,43 @@ async fn a_mac_that_does_not_answer_hello_is_refused_before_anything_is_read() {
     assert_eq!(rig.fetched(), 0);
     assert!(rig.delivered().is_empty());
 }
+
+const VPN_UNVERIFIABLE: &str =
+    "written; macOS lets only its VPN tools read it, so connecting the VPN is the proof";
+
+fn vpn_request() -> Request {
+    Request {
+        name: "VODAFONE_SALERNO_L2TP_PSK".into(),
+        target: "vpn-vodafone-salerno-l2tp".into(),
+        ..request(mcp_secrets())
+    }
+}
+
+#[tokio::test]
+async fn the_real_vpn_target_is_done_written_but_not_verified() {
+    let rig = Rig::new().await;
+    *rig.receiver.deliver_result.lock().unwrap() = Ok(false);
+    let r = rig.deliverer.deliver(&vpn_request()).await;
+    assert_eq!(r.status, Status::Done, "{r:?}");
+    assert_eq!(r.verified, Some(false));
+    assert_eq!(reason(&r), VPN_UNVERIFIABLE);
+    assert_eq!(rig.delivered().len(), 1);
+    let t = rig.timeline_text();
+    assert!(t.contains("written, not verified"), "{t}");
+    assert!(!t.contains(CANARY), "{t}");
+    // A verified write to it is still plain done and verified.
+    *rig.receiver.deliver_result.lock().unwrap() = Ok(true);
+    let r = rig.deliverer.deliver(&vpn_request()).await;
+    assert_eq!((r.status, r.verified), (Status::Done, Some(true)), "{r:?}");
+    assert!(rig.timeline_text().contains("done, verified"));
+}
+
+#[tokio::test]
+async fn the_canary_target_still_needs_its_verification() {
+    let rig = Rig::new().await;
+    *rig.receiver.deliver_result.lock().unwrap() = Ok(false);
+    let r = rig.deliverer.deliver(&request(mcp_secrets())).await;
+    assert_eq!(r.status, Status::Refused, "{r:?}");
+    assert_eq!(reason(&r), "the Mac could not verify what it wrote");
+    assert_eq!(r.verified, None);
+}

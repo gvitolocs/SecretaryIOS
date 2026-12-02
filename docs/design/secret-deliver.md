@@ -25,7 +25,8 @@ caller -> POST /secrets/deliver {name, project?, environment?, path?, target, ca
  4. target precondition: the Mac receiver says console == unlocked
  5. broker op exec with the dedicated token: the value arrives in a SecretValue, registered with the redactor
  6. ssh to the Mac receiver; the value goes on the child's stdin only, base64 in the deliver line
- 7. receiver replies verified; `check` confirms the keychain item exists
+ 7. receiver replies verified; `check` confirms the keychain item exists (for kind `macos_vpn_shared_secret` the
+    receiver answers `verified: false`: see "The real VPN item cannot be read back" below)
  8. reply {status, secret_name, target, reason?, card_id?, verified?}; one timeline entry for the attempt, whatever it was
 ```
 
@@ -125,6 +126,15 @@ pinned known_hosts line MUST use that alias, not an IP: `mac-receiver ssh-ed2551
 no longer matches (exit 255, "receiver identity check failed"), and the pin does not move when the Mac's IP does. One JSON line per request and reply (at most
 64 KiB); `hello` (nonce, receiver id, console), `deliver` (target id, `value_b64`), `check` (present). The server uses one ssh
 session per request. Exit 255 maps to "receiver identity check failed". Replies carry no value, length or digest.
+
+### The real VPN item cannot be read back
+
+Measured by the Mac lead, 2026-12-02: the VPN's System-Settings keychain item lets ONLY Apple's VPN tools decrypt it, so
+the Mac helper can overwrite it but never read it back. For kind `macos_vpn_shared_secret` the receiver's deliver reply is
+`{"ok":true,"verified":false,"written":<n items>}` and `check` answers `present` from the item's attributes only. lucina-rs
+takes that as done, unverified: `status: "done"`, `verified: false`, reason "written; macOS lets only its VPN tools read
+it, so connecting the VPN is the proof", and the timeline says "written, not verified". For
+`macos_vpn_shared_secret_canary` (and any other kind) `verified: false` stays a refusal.
 
 The broker's `exec` reply is exactly `{"env":{"V":"…"}}` (infisical-mcp `src/broker/mod.rs`); `broker_call` returns it as
 `result`. Anything else is a `broker_bad_reply` refusal.

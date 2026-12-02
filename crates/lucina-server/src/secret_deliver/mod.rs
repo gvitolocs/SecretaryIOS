@@ -224,6 +224,9 @@ struct Trail {
 
 /// A card lives ten minutes.
 const CARD_TTL_SECS: u64 = 600;
+/// The target kind the Mac can write but never read back (only Apple's VPN tools can decrypt the item): its deliver
+/// answers `verified: false`, which is done, unverified. Every other kind must verify.
+const UNREADABLE_KIND: &str = "macos_vpn_shared_secret";
 /// The Mac receiver's own limit for a value; a longer one is refused here, before it leaves lucina-rs.
 const MAX_VALUE_BYTES: usize = 4096;
 
@@ -296,7 +299,10 @@ impl Deliverer {
             reply.secret_name.as_str()
         };
         let result = match reply.status {
-            Status::Done => "done".to_owned(),
+            Status::Done if reply.verified == Some(false) => {
+                "done, written, not verified (connecting the VPN is the proof)".to_owned()
+            }
+            Status::Done => "done, verified".to_owned(),
             Status::PendingCard => "waiting for the card".to_owned(),
             Status::Refused => format!("refused: {}", reply.reason.as_deref().unwrap_or("")),
         };
@@ -453,25 +459,31 @@ impl Deliverer {
         }
 
         // Deliver and check. The value is dropped (zeroized) when this function ends.
-        match self
+        let verified = match self
             .deps
             .receiver
             .deliver(&mac_ip, &target.id, &value)
             .await
         {
-            Ok(true) => {}
+            Ok(true) => true,
+            // The real VPN item: macOS lets only its own VPN tools decrypt it, so the Mac writes it but cannot read it
+            // back (measured 2026-12-02). Any other kind, the canary included, must verify.
+            Ok(false) if target.kind == UNREADABLE_KIND => false,
             Ok(false) => return refuse("the Mac could not verify what it wrote"),
             Err(e) => return refuse(&e.reason()),
-        }
+        };
         drop(value);
         match self.deps.receiver.check(&mac_ip, &target.id).await {
             Ok(true) => Reply {
                 status: Status::Done,
                 secret_name: secret.key.clone(),
                 target: target.id.clone(),
-                reason: None,
+                reason: (!verified).then(|| {
+                    "written; macOS lets only its VPN tools read it, so connecting the VPN is the proof"
+                        .to_owned()
+                }),
                 card_id,
-                verified: Some(true),
+                verified: Some(verified),
             },
             _ => refuse("the secret was sent but could not be checked on the Mac"),
         }
