@@ -1,6 +1,29 @@
 import Foundation
 import Security
 
+/// The identity of this build, from Info.plist. project.yml gives the Debug build a bundle id, an app
+/// group and a keychain group of its own ("Secretary Dev"), so a test run on the phone shares nothing
+/// with the owner's app; every Swift place that needs one of these reads it here.
+enum SecretaryIdentity {
+    /// An Info.plist string Xcode filled from a build setting. nil when the key is missing or still
+    /// holds the unexpanded `$(...)`: an unsigned build has no AppIdentifierPrefix, and a test may
+    /// read the plist from the source tree.
+    private static func expanded(_ key: String) -> String? {
+        guard let value = Bundle.main.object(forInfoDictionaryKey: key) as? String,
+              !value.isEmpty, !value.hasPrefix("$(") else { return nil }
+        return value
+    }
+
+    /// `group.tech.getsecretary.shared`, `…shared.dev` in Debug.
+    static var appGroup: String { expanded("SecretaryAppGroup") ?? "group.tech.getsecretary.shared" }
+
+    /// `tech.getsecretary.app`, `tech.getsecretary.app.dev` in Debug.
+    static var bundleIdBase: String { expanded("SecretaryBundleIdBase") ?? "tech.getsecretary.app" }
+
+    /// `$(AppIdentifierPrefix)tech.getsecretary.shared`, the `.dev` twin in Debug.
+    static var sharedKeychainGroup: String? { expanded("SecretaryKeychainGroup") }
+}
+
 /// Stores the device access key as a generic password, readable after the first
 /// unlock and never migrated to other devices or backups.
 struct KeychainStore: Sendable {
@@ -90,12 +113,8 @@ struct BridgeCredentials: Codable, Equatable, Sendable {
     var endpoints: [String]
     var sources: [String]
 
-    /// `$(AppIdentifierPrefix)tech.getsecretary.shared`, from Info.plist.
-    static var accessGroup: String? {
-        guard let group = Bundle.main.object(forInfoDictionaryKey: "SecretaryKeychainGroup") as? String,
-              !group.hasPrefix("$(") else { return nil }
-        return group
-    }
+    /// `$(AppIdentifierPrefix)tech.getsecretary.shared`, from Info.plist (`.dev` in Debug).
+    static var accessGroup: String? { SecretaryIdentity.sharedKeychainGroup }
 
     static var store: KeychainStore? {
         accessGroup.map { KeychainStore(service: "tech.getsecretary.shared", account: "bridge", accessGroup: $0) }

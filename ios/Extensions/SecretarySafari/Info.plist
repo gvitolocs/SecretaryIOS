@@ -28,6 +28,6 @@
 		<string>$(PRODUCT_MODULE_NAME).SafariWebExtensionHandler</string>
 	</dict>
 	<key>SecretaryKeychainGroup</key>
-	<string>$(AppIdentifierPrefix)tech.getsecretary.shared</string>
+	<string>$(AppIdentifierPrefix)$(SECRETARY_SHARED_KEYCHAIN_GROUP)</string>
 </dict>
 </plist>

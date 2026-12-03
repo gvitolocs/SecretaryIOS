@@ -20,8 +20,13 @@ settings:
     LOCALIZATION_PREFERS_STRING_CATALOGS: YES
     # LA-C093: a Debug build is a separate app ("Secretary Dev") installed beside the owner's, so a
     # test run (xcodebuild test, scheme Secretary, config Debug) can no longer replace it. "" here is
-    # the Release value, so the shipped ids, groups and name stay exactly as they were.
+    # the Release value, so the shipped ids, groups and name stay exactly as they were. SECRETARY_ID_SUFFIX
+    # is the single knob: everything below (and every id in every target) is derived from it, and the
+    # .dev names still have to be registered on the team before a Debug build signs (see the README).
     SECRETARY_ID_SUFFIX: ""
+    SECRETARY_BUNDLE_ID: tech.getsecretary.app$(SECRETARY_ID_SUFFIX)
+    SECRETARY_APP_GROUP: group.tech.getsecretary.shared$(SECRETARY_ID_SUFFIX)
+    SECRETARY_SHARED_KEYCHAIN_GROUP: tech.getsecretary.shared$(SECRETARY_ID_SUFFIX)
   configs:
     Debug:
       # tech.getsecretary.app.dev and, below it, every extension: an App ID of its own.
@@ -78,7 +83,10 @@ targets:
         NSFaceIDUsageDescription: "Secretary asks for Face ID before it approves a sensitive request for you, like revealing a secret or running a command as root."
         NSAlarmKitUsageDescription: "Lucina sets alarms and timers for you when you ask."
         NSSupportsLiveActivities: true
-        SecretaryKeychainGroup: "$(AppIdentifierPrefix)tech.getsecretary.shared"
+        SecretaryKeychainGroup: "$(AppIdentifierPrefix)$(SECRETARY_SHARED_KEYCHAIN_GROUP)"
+        # Core/Keychain.swift (SecretaryIdentity) reads these instead of spelling an id out in Swift.
+        SecretaryAppGroup: "$(SECRETARY_APP_GROUP)"
+        SecretaryBundleIdBase: "$(SECRETARY_BUNDLE_ID)"
         NSPhotoLibraryAddUsageDescription: "Photos Lucina's chat shows you are saved to your library when you tap Save."
         NSPhotoLibraryUsageDescription: "Secretary backs up your photos and videos to your own server and shows them in the Gallery. Nothing is deleted from this iPhone."
         NSMicrophoneUsageDescription: "Lucina listens when you tap the microphone, so you can talk to her instead of typing, and records your voice memos."
@@ -90,7 +98,7 @@ targets:
           NSAllowsLocalNetworking: true
         # secretary://open/<route>: the widgets' and controls' links into the app (Shared/Widgets/WidgetRoutes.swift).
         CFBundleURLTypes:
-          - CFBundleURLName: tech.getsecretary.app.widgets
+          - CFBundleURLName: $(SECRETARY_BUNDLE_ID).widgets
             CFBundleURLSchemes: [secretary]
         # Notifications (docs/notifications.md): background refresh syncs the inbox and the
         # local schedules; `audio` keeps the media player (and Picture in Picture) playing and voice
@@ -121,7 +129,7 @@ targets:
         product: GoogleMaps
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app$(SECRETARY_ID_SUFFIX)
+        PRODUCT_BUNDLE_IDENTIFIER: $(SECRETARY_BUNDLE_ID)
         PRODUCT_NAME: Secretary
         CODE_SIGN_ENTITLEMENTS: Secretary/Secretary.entitlements
         TARGETED_DEVICE_FAMILY: "1,2"
@@ -174,7 +182,9 @@ targets:
         CFBundleLocalizations: [en, it, da]
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
-        SecretaryKeychainGroup: "$(AppIdentifierPrefix)tech.getsecretary.shared"
+        SecretaryKeychainGroup: "$(AppIdentifierPrefix)$(SECRETARY_SHARED_KEYCHAIN_GROUP)"
+        SecretaryAppGroup: "$(SECRETARY_APP_GROUP)"
+        SecretaryBundleIdBase: "$(SECRETARY_BUNDLE_ID)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.share-services
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).ShareViewController"
@@ -183,7 +193,7 @@ targets:
             NSExtensionActivationRule: 'SUBQUERY(extensionItems, $extensionItem, SUBQUERY($extensionItem.attachments, $attachment, ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.item" || ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.content" || ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.data" || ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.url" || ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.plain-text").@count >= 1).@count >= 1'
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app$(SECRETARY_ID_SUFFIX).share
+        PRODUCT_BUNDLE_IDENTIFIER: $(SECRETARY_BUNDLE_ID).share
         PRODUCT_NAME: SecretaryShare
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
@@ -208,7 +218,9 @@ targets:
         CFBundleDisplayName: Secretary Photo Backup
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
-        SecretaryKeychainGroup: "$(AppIdentifierPrefix)tech.getsecretary.shared"
+        SecretaryKeychainGroup: "$(AppIdentifierPrefix)$(SECRETARY_SHARED_KEYCHAIN_GROUP)"
+        SecretaryAppGroup: "$(SECRETARY_APP_GROUP)"
+        SecretaryBundleIdBase: "$(SECRETARY_BUNDLE_ID)"
         # The server iOS sends the uploads to (ServerConfig.production).
         BackgroundUploadURLBase: https://getsecretary.tech
         EXAppExtensionAttributes:
@@ -216,7 +228,7 @@ targets:
           BackgroundUploadURLBase: https://getsecretary.tech
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app$(SECRETARY_ID_SUFFIX).photoupload
+        PRODUCT_BUNDLE_IDENTIFIER: $(SECRETARY_BUNDLE_ID).photoupload
         PRODUCT_NAME: SecretaryPhotoUpload
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
@@ -248,13 +260,13 @@ targets:
         CFBundleDisplayName: Secretary
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
-        SecretaryKeychainGroup: "$(AppIdentifierPrefix)tech.getsecretary.shared"
+        SecretaryKeychainGroup: "$(AppIdentifierPrefix)$(SECRETARY_SHARED_KEYCHAIN_GROUP)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.Safari.web-extension
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).SafariWebExtensionHandler"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app$(SECRETARY_ID_SUFFIX).safari
+        PRODUCT_BUNDLE_IDENTIFIER: $(SECRETARY_BUNDLE_ID).safari
         PRODUCT_NAME: SecretarySafari
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
@@ -278,7 +290,7 @@ targets:
           NSExtensionPointIdentifier: com.apple.deviceactivityui.report-extension
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app$(SECRETARY_ID_SUFFIX).screentime-report
+        PRODUCT_BUNDLE_IDENTIFIER: $(SECRETARY_BUNDLE_ID).screentime-report
         PRODUCT_NAME: SecretaryScreenTimeReport
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
@@ -299,13 +311,13 @@ targets:
         CFBundleDisplayName: Secretary Screen Time Monitor
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
-        SecretaryKeychainGroup: "$(AppIdentifierPrefix)tech.getsecretary.shared"
+        SecretaryKeychainGroup: "$(AppIdentifierPrefix)$(SECRETARY_SHARED_KEYCHAIN_GROUP)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.deviceactivity.monitor-extension
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).SecretaryScreenTimeMonitor"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app$(SECRETARY_ID_SUFFIX).screentime-monitor
+        PRODUCT_BUNDLE_IDENTIFIER: $(SECRETARY_BUNDLE_ID).screentime-monitor
         PRODUCT_NAME: SecretaryScreenTimeMonitor
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
@@ -342,14 +354,16 @@ targets:
       properties:
         CFBundleDisplayName: Secretary
         CFBundleLocalizations: [en, it, da]
-        SecretaryKeychainGroup: "$(AppIdentifierPrefix)tech.getsecretary.shared"
+        SecretaryKeychainGroup: "$(AppIdentifierPrefix)$(SECRETARY_SHARED_KEYCHAIN_GROUP)"
+        SecretaryAppGroup: "$(SECRETARY_APP_GROUP)"
+        SecretaryBundleIdBase: "$(SECRETARY_BUNDLE_ID)"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app$(SECRETARY_ID_SUFFIX).widgets
+        PRODUCT_BUNDLE_IDENTIFIER: $(SECRETARY_BUNDLE_ID).widgets
         PRODUCT_NAME: SecretaryWidgets
         CODE_SIGN_ENTITLEMENTS: Extensions/SecretaryWidgets/SecretaryWidgets.entitlements
         APPLICATION_EXTENSION_API_ONLY: YES
@@ -375,13 +389,14 @@ targets:
         CFBundleDisplayName: Secretary Caller Labels
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
-        SecretaryKeychainGroup: "$(AppIdentifierPrefix)tech.getsecretary.shared"
+        SecretaryKeychainGroup: "$(AppIdentifierPrefix)$(SECRETARY_SHARED_KEYCHAIN_GROUP)"
+        SecretaryAppGroup: "$(SECRETARY_APP_GROUP)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.callkit.call-directory
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).CallDirectoryHandler"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app$(SECRETARY_ID_SUFFIX).calldirectory
+        PRODUCT_BUNDLE_IDENTIFIER: $(SECRETARY_BUNDLE_ID).calldirectory
         PRODUCT_NAME: SecretaryCallerDirectory
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
@@ -401,7 +416,7 @@ targets:
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
-        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app$(SECRETARY_ID_SUFFIX).tests
+        PRODUCT_BUNDLE_IDENTIFIER: $(SECRETARY_BUNDLE_ID).tests
   SecretaryUITests:
     type: bundle.ui-testing
     platform: iOS
@@ -411,7 +426,7 @@ targets:
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
-        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app$(SECRETARY_ID_SUFFIX).uitests
+        PRODUCT_BUNDLE_IDENTIFIER: $(SECRETARY_BUNDLE_ID).uitests
         TEST_TARGET_NAME: Secretary
 schemes:
   Secretary:
