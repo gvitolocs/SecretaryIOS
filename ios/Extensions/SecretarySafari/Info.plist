@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Secretary</string>
+	<string>$(SECRETARY_DISPLAY_NAME)</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -27,7 +27,11 @@
 		<key>NSExtensionPrincipalClass</key>
 		<string>$(PRODUCT_MODULE_NAME).SafariWebExtensionHandler</string>
 	</dict>
+	<key>SecretaryAppGroup</key>
+	<string>$(SECRETARY_APP_GROUP)</string>
+	<key>SecretaryBundleIdBase</key>
+	<string>$(SECRETARY_BUNDLE_ID)</string>
 	<key>SecretaryKeychainGroup</key>
-	<string>$(AppIdentifierPrefix)tech.getsecretary.shared</string>
+	<string>$(AppIdentifierPrefix)$(SECRETARY_SHARED_KEYCHAIN_GROUP)</string>
 </dict>
 </plist>

@@ -112,7 +112,7 @@ struct ShareMeta: Codable, Equatable, Sendable {
 }
 
 enum ShareRequestBuilder {
-    static let group = "group.tech.getsecretary.shared"
+    static let group = SecretaryIdentity.appGroup
     static let prefix = "tech.getsecretary.share."
     static let maxBytes: Int64 = 2_000_000_000
 
