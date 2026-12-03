@@ -27,10 +27,13 @@ settings:
     SECRETARY_BUNDLE_ID: tech.getsecretary.app$(SECRETARY_ID_SUFFIX)
     SECRETARY_APP_GROUP: group.tech.getsecretary.shared$(SECRETARY_ID_SUFFIX)
     SECRETARY_SHARED_KEYCHAIN_GROUP: tech.getsecretary.shared$(SECRETARY_ID_SUFFIX)
+    # The name on the Home Screen, in the widget gallery and under Settings > Safari > Extensions.
+    SECRETARY_DISPLAY_NAME: Secretary
   configs:
     Debug:
       # tech.getsecretary.app.dev and, below it, every extension: an App ID of its own.
       SECRETARY_ID_SUFFIX: .dev
+      SECRETARY_DISPLAY_NAME: Secretary Dev
 targets:
   Secretary:
     type: application
@@ -46,7 +49,7 @@ targets:
     info:
       path: Secretary/Info.plist
       properties:
-        CFBundleDisplayName: Secretary
+        CFBundleDisplayName: "$(SECRETARY_DISPLAY_NAME)"
         # Siri and App Shortcuts also take "Lucina" for the app name ("Registra memo con Lucina").
         INAlternativeAppNames:
           - INAlternativeAppName: Lucina
@@ -257,7 +260,7 @@ targets:
     info:
       path: Extensions/SecretarySafari/Info.plist
       properties:
-        CFBundleDisplayName: Secretary
+        CFBundleDisplayName: "$(SECRETARY_DISPLAY_NAME)"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         SecretaryKeychainGroup: "$(AppIdentifierPrefix)$(SECRETARY_SHARED_KEYCHAIN_GROUP)"
@@ -352,7 +355,7 @@ targets:
     info:
       path: Extensions/SecretaryWidgets/Info.plist
       properties:
-        CFBundleDisplayName: Secretary
+        CFBundleDisplayName: "$(SECRETARY_DISPLAY_NAME)"
         CFBundleLocalizations: [en, it, da]
         SecretaryKeychainGroup: "$(AppIdentifierPrefix)$(SECRETARY_SHARED_KEYCHAIN_GROUP)"
         SecretaryAppGroup: "$(SECRETARY_APP_GROUP)"
