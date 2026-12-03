@@ -18,6 +18,14 @@ settings:
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: YES
     LOCALIZATION_PREFERS_STRING_CATALOGS: YES
+    # LA-C093: a Debug build is a separate app ("Secretary Dev") installed beside the owner's, so a
+    # test run (xcodebuild test, scheme Secretary, config Debug) can no longer replace it. "" here is
+    # the Release value, so the shipped ids, groups and name stay exactly as they were.
+    SECRETARY_ID_SUFFIX: ""
+  configs:
+    Debug:
+      # tech.getsecretary.app.dev and, below it, every extension: an App ID of its own.
+      SECRETARY_ID_SUFFIX: .dev
 targets:
   Secretary:
     type: application
@@ -113,7 +121,7 @@ targets:
         product: GoogleMaps
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app
+        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app$(SECRETARY_ID_SUFFIX)
         PRODUCT_NAME: Secretary
         CODE_SIGN_ENTITLEMENTS: Secretary/Secretary.entitlements
         TARGETED_DEVICE_FAMILY: "1,2"
@@ -175,7 +183,7 @@ targets:
             NSExtensionActivationRule: 'SUBQUERY(extensionItems, $extensionItem, SUBQUERY($extensionItem.attachments, $attachment, ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.item" || ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.content" || ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.data" || ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.url" || ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.plain-text").@count >= 1).@count >= 1'
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app.share
+        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app$(SECRETARY_ID_SUFFIX).share
         PRODUCT_NAME: SecretaryShare
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
@@ -208,7 +216,7 @@ targets:
           BackgroundUploadURLBase: https://getsecretary.tech
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app.photoupload
+        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app$(SECRETARY_ID_SUFFIX).photoupload
         PRODUCT_NAME: SecretaryPhotoUpload
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
@@ -246,7 +254,7 @@ targets:
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).SafariWebExtensionHandler"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app.safari
+        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app$(SECRETARY_ID_SUFFIX).safari
         PRODUCT_NAME: SecretarySafari
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
@@ -270,7 +278,7 @@ targets:
           NSExtensionPointIdentifier: com.apple.deviceactivityui.report-extension
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app.screentime-report
+        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app$(SECRETARY_ID_SUFFIX).screentime-report
         PRODUCT_NAME: SecretaryScreenTimeReport
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
@@ -297,7 +305,7 @@ targets:
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).SecretaryScreenTimeMonitor"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app.screentime-monitor
+        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app$(SECRETARY_ID_SUFFIX).screentime-monitor
         PRODUCT_NAME: SecretaryScreenTimeMonitor
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
@@ -341,7 +349,7 @@ targets:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app.widgets
+        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app$(SECRETARY_ID_SUFFIX).widgets
         PRODUCT_NAME: SecretaryWidgets
         CODE_SIGN_ENTITLEMENTS: Extensions/SecretaryWidgets/SecretaryWidgets.entitlements
         APPLICATION_EXTENSION_API_ONLY: YES
@@ -373,7 +381,7 @@ targets:
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).CallDirectoryHandler"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app.calldirectory
+        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app$(SECRETARY_ID_SUFFIX).calldirectory
         PRODUCT_NAME: SecretaryCallerDirectory
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
@@ -393,7 +401,7 @@ targets:
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
-        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app.tests
+        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app$(SECRETARY_ID_SUFFIX).tests
   SecretaryUITests:
     type: bundle.ui-testing
     platform: iOS
@@ -403,7 +411,7 @@ targets:
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
-        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app.uitests
+        PRODUCT_BUNDLE_IDENTIFIER: tech.getsecretary.app$(SECRETARY_ID_SUFFIX).uitests
         TEST_TARGET_NAME: Secretary
 schemes:
   Secretary:
