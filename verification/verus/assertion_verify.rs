@@ -17,15 +17,21 @@
 // Trusted, not modelled: ring's Ed25519 verify (a predicate `ed` on the message bytes, for one public key and
 //   signature; the proofs hold for every such predicate); the base64 decode of `sig` (an observation: it is a string
 //   that decodes to 64 bytes); std's sort (keys.sort() returns the keys in increasing order); serde_json's parser (the
-//   differential test reads its values). Not modelled: i64 overflow in `a.exp - a.iat` and `a.exp + SKEW_SECS` (the
-//   arithmetic here is mathematical; the code panics in debug and wraps in release on such an exp or iat, which only
-//   the holder of the signing key can produce: see the report).
+//   differential test reads its values).
+// Also modelled: iat, exp, now and every number as i64 (`as_i64`); the time checks as the code does them since SDV-05, with
+//   checked_sub / checked_add: a difference or sum outside i64 is a refusal by the check it belongs to, never a wrap
+//   (the exec mirror computes each exactly in i128 and refuses outside i64, which is checked_*'s result).
 //
 // Proven:
 //   V1 verify Ok means: an object with exactly the 14 fields; `sig` decodes to 64 bytes; ed holds on msg(o), which is
 //      canonical_json of o minus `sig` (its entries in key order, every value in the class); aud == AUD and v == 1;
-//      0 < exp - iat <= 120, iat <= now + 30, now <= exp + 30; the nonce is 32 lowercase hex characters; each field
-//      of the returned assertion is the signed field (v1_accepted_means).
+//      over i64 and in mathematical integers, 0 < exp - iat <= 120, iat <= now + 30, now <= exp + 30, with now + 30 and
+//      exp + 30 inside i64; the nonce is 32 lowercase hex characters; each field of the returned assertion is the
+//      signed field (v1_accepted_means).
+//   T1 for every i64 iat, exp, now (the ends included) the three checked time checks pass exactly when the lifetime is
+//      in (0, 120], iat <= now + 30 and now <= exp + 30 with both sums inside i64: no input overflows them, none
+//      accepts a lifetime outside (0, 120] (t1_time_checks; witness_verify refuses iat = i64::MIN, exp = i64::MAX,
+//      now = i64::MAX).
 //   V2 hence an accepted now lies within [iat - 30, iat + 150] (in V1).
 //   V3 the signature binds every field: two accepted objects with the same message carry the same 13 values, and
 //      return the same assertion (v3_the_signature_binds_the_fields).
@@ -124,7 +130,8 @@ pub open spec fn int_text(n: int) -> Seq<u8> {
 
 pub enum Js {
     Null,
-    Int(int),
+    /// A number that `as_i64` reads (an i64, or a u64 up to i64::MAX).
+    Int(i64),
     Str(Seq<u8>),
     Strs(Seq<Seq<u8>>),
     /// Outside the class: serde_json's text for it.
@@ -157,7 +164,7 @@ pub open spec fn arr(l: Seq<Seq<u8>>) -> Seq<u8> {
 pub open spec fn val(v: Js) -> Seq<u8> {
     match v {
         Js::Null => seq![110u8, 117u8, 108u8, 108u8],
-        Js::Int(n) => int_text(n),
+        Js::Int(n) => int_text(n as int),
         Js::Str(s) => esc(s),
         Js::Strs(l) => arr(l),
         Js::Other(t) => t,
@@ -433,7 +440,7 @@ pub open spec fn opt_of(v: Option<Js>) -> Option<Seq<u8>> {
     }
 }
 
-pub open spec fn int_of(v: Option<Js>) -> int {
+pub open spec fn int_of(v: Option<Js>) -> i64 {
     match v {
         Some(Js::Int(n)) => n,
         _ => 0,
@@ -481,8 +488,42 @@ pub enum Verdict {
     TooLong,
 }
 
-/// verify, given the base64 observation (`sig` is a string of 64 bytes) and ring's answer on the message.
-pub open spec fn verdict(o: SlotsS, sig64: bool, ring: bool, now: int) -> Verdict {
+/// `i64::checked_add` / `checked_sub` of two i64: the result, or None outside i64.
+pub open spec fn checked(x: int) -> Option<i64> {
+    if i64::MIN <= x <= i64::MAX {
+        Some(x as i64)
+    } else {
+        None
+    }
+}
+
+/// `a.exp <= a.iat || a.exp.checked_sub(a.iat).is_none_or(|life| life > MAX_LIFETIME_SECS)`.
+pub open spec fn too_long(iat: i64, exp: i64) -> bool {
+    exp <= iat || match checked(exp - iat) {
+        Some(life) => life > 120,
+        None => true,
+    }
+}
+
+/// `now.checked_add(SKEW_SECS).is_none_or(|latest| a.iat > latest)`.
+pub open spec fn not_yet(iat: i64, now: i64) -> bool {
+    match checked(now + 30) {
+        Some(latest) => iat > latest,
+        None => true,
+    }
+}
+
+/// `a.exp.checked_add(SKEW_SECS).is_none_or(|last| now > last)`.
+pub open spec fn expired(exp: i64, now: i64) -> bool {
+    match checked(exp + 30) {
+        Some(last) => now > last,
+        None => true,
+    }
+}
+
+/// verify, given the base64 observation (`sig` is a string of 64 bytes) and ring's answer on the message. The time
+/// checks are checked i64 arithmetic: a sum or difference outside i64 is a refusal by its check (SDV-05).
+pub open spec fn verdict(o: SlotsS, sig64: bool, ring: bool, now: i64) -> Verdict {
     if !(o.obj && o.extra == 0 && present14(o)) {
         Verdict::Malformed
     } else if !sig64 {
@@ -495,11 +536,11 @@ pub open spec fn verdict(o: SlotsS, sig64: bool, ring: bool, now: int) -> Verdic
         Verdict::BadSignature
     } else if o.aud != Some(Js::Str(aud())) {
         Verdict::WrongAudience
-    } else if int_of(o.exp) <= int_of(o.iat) || int_of(o.exp) - int_of(o.iat) > 120 {
+    } else if too_long(int_of(o.iat), int_of(o.exp)) {
         Verdict::TooLong
-    } else if int_of(o.iat) > now + 30 {
+    } else if not_yet(int_of(o.iat), now) {
         Verdict::NotYetValid
-    } else if now > int_of(o.exp) + 30 {
+    } else if expired(int_of(o.exp), now) {
         Verdict::Expired
     } else {
         Verdict::Ok
@@ -507,7 +548,7 @@ pub open spec fn verdict(o: SlotsS, sig64: bool, ring: bool, now: int) -> Verdic
 }
 
 /// `verify(pk, signed, now)`, ring's Ed25519 for that key and signature being `ed`.
-pub open spec fn verify(ed: spec_fn(Seq<u8>) -> bool, o: SlotsS, sig64: bool, now: int) -> Verdict {
+pub open spec fn verify(ed: spec_fn(Seq<u8>) -> bool, o: SlotsS, sig64: bool, now: i64) -> Verdict {
     verdict(o, sig64, ed(msg(o)), now)
 }
 
@@ -521,8 +562,8 @@ pub struct AssertionS {
     pub environment: Option<Seq<u8>>,
     pub path: Option<Seq<u8>>,
     pub nonce: Seq<u8>,
-    pub iat: int,
-    pub exp: int,
+    pub iat: i64,
+    pub exp: i64,
 }
 
 /// The assertion verify returns.
@@ -942,7 +983,7 @@ proof fn lemma_val_first(v: Js)
 {
     match v {
         Js::Int(n) => {
-            lemma_int_text_shape(n);
+            lemma_int_text_shape(n as int);
         },
         Js::Str(s) => {
             lemma_esc_first(s);
@@ -985,7 +1026,7 @@ pub proof fn c1_value(v1: Js, v2: Js, x: Seq<u8>, y: Seq<u8>)
         Js::Int(n) => {
             match v2 {
                 Js::Int(m) => {
-                    c1_int(n, m, x, y);
+                    c1_int(n as int, m as int, x, y);
                 },
                 _ => {},
             }
@@ -1475,8 +1516,19 @@ proof fn lemma_kfields_in_class(o: SlotsS)
     }
 }
 
+/// T1: the three time checks, over every i64 (the ends included), are exactly: a lifetime in (0, 120], iat no more
+/// than 30 s ahead, now no more than 30 s past exp, and each sum they take inside i64. No input overflows them (an
+/// out-of-range sum is a refusal) and none accepts a lifetime outside (0, 120].
+pub proof fn t1_time_checks(iat: i64, exp: i64, now: i64)
+    ensures
+        !too_long(iat, exp) <==> 0 < exp - iat <= 120,
+        !not_yet(iat, now) <==> (iat <= now + 30 && now + 30 <= i64::MAX),
+        !expired(exp, now) <==> (now <= exp + 30 && exp + 30 <= i64::MAX),
+{
+}
+
 /// V1 and V2.
-pub proof fn v1_accepted_means(ed: spec_fn(Seq<u8>) -> bool, o: SlotsS, sig64: bool, now: int)
+pub proof fn v1_accepted_means(ed: spec_fn(Seq<u8>) -> bool, o: SlotsS, sig64: bool, now: i64)
     requires
         verify(ed, o, sig64, now) == Verdict::Ok,
     ensures
@@ -1489,6 +1541,7 @@ pub proof fn v1_accepted_means(ed: spec_fn(Seq<u8>) -> bool, o: SlotsS, sig64: b
         0 < fields_of(o).exp - fields_of(o).iat <= 120,
         fields_of(o).iat <= now + 30,
         now <= fields_of(o).exp + 30,
+        now + 30 <= i64::MAX && fields_of(o).exp + 30 <= i64::MAX,
         fields_of(o).iat - 30 <= now <= fields_of(o).iat + 150,
         hex_nonce(fields_of(o).nonce),
         o.caller_name == Some(Js::Str(fields_of(o).caller_name)),
@@ -1505,6 +1558,7 @@ pub proof fn v1_accepted_means(ed: spec_fn(Seq<u8>) -> bool, o: SlotsS, sig64: b
 {
     lemma_kfields_sorted(o);
     lemma_kfields_in_class(o);
+    t1_time_checks(fields_of(o).iat, fields_of(o).exp, now);
 }
 
 /// V3: one message, one assertion.
@@ -1514,8 +1568,8 @@ pub proof fn v3_the_signature_binds_the_fields(
     o2: SlotsS,
     s1: bool,
     s2: bool,
-    now1: int,
-    now2: int,
+    now1: i64,
+    now2: i64,
 )
     requires
         verify(ed, o1, s1, now1) == Verdict::Ok,
@@ -1565,7 +1619,7 @@ pub open spec fn views(v: Seq<Vec<u8>>) -> Seq<Seq<u8>> {
 pub open spec fn js(v: Val) -> Js {
     match v {
         Val::Null => Js::Null,
-        Val::Int(n) => Js::Int(n as int),
+        Val::Int(n) => Js::Int(n),
         Val::Str(s) => Js::Str(s@),
         Val::Strs(l) => Js::Strs(views(l@)),
         Val::Other(t) => Js::Other(t@),
@@ -1674,7 +1728,7 @@ fn int_exec(v: &Option<Val>) -> (n: i64)
     requires
         is_int(ojs(*v)),
     ensures
-        n as int == int_of(ojs(*v)),
+        n == int_of(ojs(*v)),
 {
     match v {
         Some(Val::Int(n)) => *n,
@@ -1823,11 +1877,23 @@ fn typed_exec(o: &Slots) -> (b: bool)
         && str_or_null_exec(&o.path) && is_str_exec(&o.nonce) && is_int_exec(&o.iat) && is_int_exec(&o.exp)
 }
 
+/// `i64::checked_add` / `checked_sub` on two i64 (their exact sum or difference fits an i128).
+fn checked_exec(x: i128) -> (r: Option<i64>)
+    ensures
+        r == checked(x as int),
+{
+    if x < i64::MIN as i128 || x > i64::MAX as i128 {
+        None
+    } else {
+        Some(x as i64)
+    }
+}
+
 /// `verify`, statement for statement: `sig64` is the base64 decode of `sig` (a string, 64 bytes), `ring` ring's
 /// answer on the canonical bytes of the object without `sig`.
 pub fn verify_exec(o: &Slots, sig64: bool, ring: bool, now: i64) -> (r: Verdict)
     ensures
-        r == verdict(slots_view(*o), sig64, ring, now as int),
+        r == verdict(slots_view(*o), sig64, ring, now),
 {
     if !shape_exec(o) {
         return Verdict::Malformed;
@@ -1847,16 +1913,31 @@ pub fn verify_exec(o: &Slots, sig64: bool, ring: bool, now: i64) -> (r: Verdict)
     if !aud_ok_exec(&o.aud) {
         return Verdict::WrongAudience;
     }
-    let iat = int_exec(&o.iat) as i128;
-    let exp = int_exec(&o.exp) as i128;
-    let t = now as i128;
-    if exp <= iat || exp - iat > 120 {
+    let iat = int_exec(&o.iat);
+    let exp = int_exec(&o.exp);
+    // Checked, as the code: an out-of-range result is a refusal by its check, never a wrap.
+    let life = checked_exec(exp as i128 - iat as i128);
+    let too_long = exp <= iat || match life {
+        Some(l) => l > 120,
+        None => true,
+    };
+    if too_long {
         return Verdict::TooLong;
     }
-    if iat > t + 30 {
+    let latest = checked_exec(now as i128 + 30);
+    let ahead = match latest {
+        Some(l) => iat > l,
+        None => true,
+    };
+    if ahead {
         return Verdict::NotYetValid;
     }
-    if t > exp + 30 {
+    let last = checked_exec(exp as i128 + 30);
+    let late = match last {
+        Some(l) => now > l,
+        None => true,
+    };
+    if late {
         return Verdict::Expired;
     }
     Verdict::Ok
@@ -2192,7 +2273,7 @@ pub fn canonical_exec(fs: &Vec<FieldV>) -> (out: Vec<u8>)
 
 // ------------------------------------------------------------------ not vacuous
 
-pub open spec fn good(iat: int, exp: int, aud_value: Js) -> SlotsS {
+pub open spec fn good(iat: i64, exp: i64, aud_value: Js) -> SlotsS {
     SlotsS {
         obj: true,
         extra: 0,
@@ -2216,7 +2297,7 @@ pub open spec fn good(iat: int, exp: int, aud_value: Js) -> SlotsS {
 pub proof fn witness_verify() {
     let yes = |_m: Seq<u8>| true;
     let no = |_m: Seq<u8>| false;
-    let now = 1000;
+    let now: i64 = 1000;
     let ok = good(1000, 1120, Js::Str(aud()));
     assert(hex_nonce(str_of(ok.nonce)));
     assert(typed(ok));
@@ -2235,6 +2316,12 @@ pub proof fn witness_verify() {
         assert(seq![97u8].len() != aud().len());
     }
     assert(verify(yes, good(1000, 1120, other_aud), true, now) == Verdict::WrongAudience);
+    // The ends of i64 (SDV-05): a lifetime whose difference overflows is too long, not wrapped to a small one; an exp
+    // whose exp + 30 overflows is expired; a now whose now + 30 overflows is refused.
+    assert(verify(yes, good(i64::MIN, 2000, Js::Str(aud())), true, now) == Verdict::TooLong);
+    let end = good(i64::MAX - 60, i64::MAX, Js::Str(aud()));
+    assert(verify(yes, end, true, (i64::MAX - 40) as i64) == Verdict::Expired);
+    assert(verify(yes, ok, true, i64::MAX) == Verdict::NotYetValid);
 }
 
 pub proof fn witness_text() {
