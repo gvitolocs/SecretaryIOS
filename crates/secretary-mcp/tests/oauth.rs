@@ -791,6 +791,9 @@ async fn authorize_page_shows_qr_markup_and_keeps_the_password_form() {
     assert!(html.contains("id=\"qr-img\""), "{html}");
     assert!(html.contains("/oauth/authorize/qr.js"));
     assert!(html.contains("name=\"password\""));
+    assert!(html.contains("@media (min-width: 860px)"), "{html}");
+    assert!(html.contains("class=\"or\""), "{html}");
+    assert!(html.contains("class=\"creds\""), "{html}");
     let r = h
         .http
         .get(format!("{}/oauth/authorize/qr.js", h.base))
