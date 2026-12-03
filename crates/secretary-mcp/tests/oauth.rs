@@ -748,3 +748,110 @@ async fn agents_scope_is_never_implied() {
     let names = h.tool_names(tok["access_token"].as_str().unwrap()).await;
     assert!(names.contains(&"agent_run".into()) && !names.contains(&"note_save".into()));
 }
+
+// -- QR sign-in on the authorize page ------------------------------------------------
+
+async fn qr_post(h: &Harness, path: &str, form: &[(&str, &str)]) -> (u16, Value) {
+    let r = h
+        .http
+        .post(format!("{}{path}", h.base))
+        .form(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers()["cache-control"], "no-store");
+    (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+}
+
+async fn qr_page(h: &Harness, state: &str) -> (String, String) {
+    let client_id = public_client(h).await;
+    let ch = challenge(VERIFIER);
+    let (s, html, _) = authorize(
+        h,
+        &[
+            ("response_type", "code"),
+            ("client_id", &client_id),
+            ("redirect_uri", REDIRECT),
+            ("state", state),
+            ("scope", "read chat write"),
+            ("code_challenge", &ch),
+            ("code_challenge_method", "S256"),
+            ("resource", RESOURCE),
+        ],
+    )
+    .await;
+    assert_eq!(s, 200, "{html}");
+    (request_id(&html), html)
+}
+
+#[tokio::test]
+async fn authorize_page_shows_qr_markup_and_keeps_the_password_form() {
+    let h = start().await;
+    let (_, html) = qr_page(&h, "q1").await;
+    assert!(html.contains("id=\"qr-img\""), "{html}");
+    assert!(html.contains("/oauth/authorize/qr.js"));
+    assert!(html.contains("name=\"password\""));
+    let r = h
+        .http
+        .get(format!("{}/oauth/authorize/qr.js", h.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.text().await.unwrap().contains("/oauth/authorize/qr/poll"));
+}
+
+#[tokio::test]
+async fn qr_approval_issues_one_single_use_code() {
+    let h = start().await;
+    let (rid, _) = qr_page(&h, "q2").await;
+    // unknown page id: nothing happens
+    let (s, _) = qr_post(&h, "/oauth/authorize/qr", &[("request_id", "nope")]).await;
+    assert_eq!(s, 404);
+    let (s, v) = qr_post(&h, "/oauth/authorize/qr", &[("request_id", &rid)]).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(v["image"].as_str().unwrap().starts_with("data:image/svg+xml;base64,"));
+    assert_eq!(v["shortCode"], "123456");
+    // pending until the phone approves
+    let form = [("request_id", rid.as_str()), ("scope_read", "1"), ("scope_chat", "1")];
+    let (_, v) = qr_post(&h, "/oauth/authorize/qr/poll", &form).await;
+    assert_eq!(v["status"], "pending");
+    // no scope checked: reported, and the approval is not consumed
+    h.mock.set_qr("approved");
+    let (_, v) = qr_post(&h, "/oauth/authorize/qr/poll", &[("request_id", &rid)]).await;
+    assert_eq!(v["status"], "scopes");
+    let (_, v) = qr_post(&h, "/oauth/authorize/qr/poll", &form).await;
+    assert_eq!(v["status"], "approved", "{v}");
+    let loc = v["redirect"].as_str().unwrap();
+    assert!(loc.starts_with(REDIRECT), "{loc}");
+    assert_eq!(query_param(loc, "state").as_deref(), Some("q2"));
+    assert_eq!(query_param(loc, "iss").as_deref(), Some("https://getsecretary.tech"));
+    let code = query_param(loc, "code").unwrap();
+    // the session cookie the server minted for the poll was ended at once
+    assert_eq!(h.mock.requests("/v1/session").iter().filter(|r| r.method == "DELETE").count(), 1);
+    // single use: the request is gone
+    let (s, v) = qr_post(&h, "/oauth/authorize/qr/poll", &form).await;
+    assert_eq!((s, v["status"].as_str()), (404, Some("gone")));
+    assert!(!code.is_empty());
+}
+
+#[tokio::test]
+async fn qr_denied_and_expired() {
+    let h = start().await;
+    let (rid, _) = qr_page(&h, "q3").await;
+    let (_, _) = qr_post(&h, "/oauth/authorize/qr", &[("request_id", &rid)]).await;
+    let form = [("request_id", rid.as_str()), ("scope_read", "1")];
+    h.mock.set_qr("expired");
+    let (_, v) = qr_post(&h, "/oauth/authorize/qr/poll", &form).await;
+    assert_eq!(v["status"], "expired");
+    // after expiry the page asks for a fresh one
+    h.mock.set_qr("");
+    let (s, _) = qr_post(&h, "/oauth/authorize/qr", &[("request_id", &rid)]).await;
+    assert_eq!(s, 200);
+    h.mock.set_qr("denied");
+    let (_, v) = qr_post(&h, "/oauth/authorize/qr/poll", &form).await;
+    assert_eq!(v["status"], "denied");
+    let loc = v["redirect"].as_str().unwrap();
+    assert_eq!(query_param(loc, "error").as_deref(), Some("access_denied"));
+    assert_eq!(query_param(loc, "code"), None);
+}

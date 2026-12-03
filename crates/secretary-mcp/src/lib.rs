@@ -139,6 +139,12 @@ pub fn router(app: AppState, ct: CancellationToken) -> Router {
             "/oauth/authorize",
             get(oauth::authorize_get).post(oauth::authorize_post),
         )
+        .route("/oauth/authorize/qr", post(oauth::qr_start))
+        .route("/oauth/authorize/qr/poll", post(oauth::qr_poll))
+        .route(
+            "/oauth/authorize/qr.js",
+            get(|| async { login::qr_script() }),
+        )
         .route("/oauth/token", post(oauth::token))
         .route("/oauth/revoke", post(oauth::revoke))
         .route("/healthz", get(|| async { "ok" }))

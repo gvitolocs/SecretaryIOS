@@ -70,6 +70,24 @@ enum Cred {
     None,
 }
 
+/// A QR sign-in request opened on secretary-server (`POST /v1/session/qr`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QrRequest {
+    pub code: String,
+    pub short_code: String,
+    pub poll_token: String,
+    pub expires_in: u64,
+}
+
+/// Where a QR sign-in request stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QrPoll {
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+}
+
 /// Result of the owner password check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OwnerCheck {
@@ -504,6 +522,113 @@ impl Backend {
         Ok(v.get("authenticated")
             .and_then(Value::as_bool)
             .unwrap_or(false))
+    }
+
+    /// Opens a QR sign-in request on secretary-server for the browser at
+    /// `client_ip` (sent as `X-Forwarded-For`, so the server's per-IP limit and
+    /// the approving app's "where from" screen see the real client).
+    pub async fn qr_create(&self, client_ip: &str, user_agent: &str) -> BResult<QrRequest> {
+        let mut h = HeaderMap::new();
+        if let Ok(v) = HeaderValue::from_str(client_ip) {
+            h.insert("x-forwarded-for", v);
+        }
+        if let Ok(v) = HeaderValue::from_str(user_agent) {
+            h.insert(reqwest::header::USER_AGENT, v);
+        }
+        let (_, _, v) = self
+            .send(
+                Method::POST,
+                "/v1/session/qr",
+                &[],
+                None,
+                Cred::None,
+                DEFAULT_TIMEOUT,
+                h,
+            )
+            .await?;
+        let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+        match (s("code"), s("shortCode"), s("pollToken")) {
+            (Some(code), Some(short_code), Some(poll_token)) => Ok(QrRequest {
+                code,
+                short_code,
+                poll_token,
+                expires_in: v.get("expiresIn").and_then(Value::as_u64).unwrap_or(120),
+            }),
+            _ => Err(BackendError::local(
+                "backend_bad_response",
+                "QR sign-in answer without codes",
+            )),
+        }
+    }
+
+    /// The SVG of the QR code of a live request's approve link.
+    pub async fn qr_image(&self, code: &str, client_ip: &str) -> BResult<String> {
+        let resp = self
+            .http
+            .get(format!("{}/v1/session/qr/image", self.base))
+            .query(&[("c", code)])
+            .header("x-forwarded-for", client_ip)
+            .timeout(DEFAULT_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| BackendError::local("backend_unreachable", e.without_url().to_string()))?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| BackendError::local("backend_unreachable", e.without_url().to_string()))?;
+        if !status.is_success() || !body.trim_start().starts_with("<?xml") && !body.trim_start().starts_with("<svg") {
+            return Err(BackendError {
+                status: status.as_u16(),
+                code: "qr_image".into(),
+                message: "no QR image".into(),
+                retry_after: None,
+            });
+        }
+        Ok(body)
+    }
+
+    /// Polls a QR request with its poll token. An approval is consumed by the
+    /// server (single use) and answers with a browser session cookie that this
+    /// service never keeps: it is ended at once, like in [`Self::check_owner`].
+    pub async fn qr_poll(&self, poll_token: &str, client_ip: &str) -> BResult<QrPoll> {
+        let mut h = HeaderMap::new();
+        if let Ok(v) = HeaderValue::from_str(client_ip) {
+            h.insert("x-forwarded-for", v);
+        }
+        let (_, headers, v) = self
+            .send(
+                Method::GET,
+                "/v1/session/qr/poll",
+                &[("t", poll_token.to_owned())],
+                None,
+                Cred::None,
+                DEFAULT_TIMEOUT,
+                h.clone(),
+            )
+            .await?;
+        match v.get("status").and_then(Value::as_str) {
+            Some("pending") => Ok(QrPoll::Pending),
+            Some("denied") => Ok(QrPoll::Denied),
+            Some("approved") => {
+                if let Some(cookie) = session_cookie(&headers) {
+                    let mut del = h;
+                    if let Ok(c) = HeaderValue::from_str(&cookie) {
+                        del.insert(COOKIE, c);
+                    }
+                    del.insert("x-secretary-csrf", HeaderValue::from_static("1"));
+                    del.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                    if let Err(e) = self
+                        .send(Method::DELETE, "/v1/session", &[], None, Cred::None, DEFAULT_TIMEOUT, del)
+                        .await
+                    {
+                        tracing::warn!(code = %e.code, "could not end the QR login check session");
+                    }
+                }
+                Ok(QrPoll::Approved)
+            }
+            _ => Ok(QrPoll::Expired),
+        }
     }
 
     /// Check the owner's email + password with secretary-server's own login

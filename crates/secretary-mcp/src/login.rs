@@ -6,7 +6,7 @@ use axum::response::{Html, IntoResponse, Response};
 use crate::scope::{Scope, Scopes};
 
 /// No script, no remote anything, never framed.
-const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'";
+const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 pub fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -42,6 +42,10 @@ legend { font-size:.85rem; color:var(--muted); padding:0 4px; }
 button { flex:1; padding:11px; border-radius:10px; border:1px solid var(--line); background:transparent; color:var(--fg); font-size:1rem; cursor:pointer; }
 button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
 .err { color:var(--err); margin:12px 0 0; font-size:.95rem; }
+.qr { text-align:center; margin:20px 0 4px; padding-bottom:18px; border-bottom:1px solid var(--line); }
+.qr img { width:200px; height:200px; border-radius:10px; background:#fff; padding:6px; }
+.qr p { margin:6px 0 0; }
+.qr button { flex:none; margin-top:8px; padding:6px 14px; font-size:.9rem; }
 .note { color:var(--muted); font-size:.8rem; margin-top:16px; }
 code { font-size:.85em; word-break:break-all; }
 "#;
@@ -113,6 +117,11 @@ pub fn consent_page(
         r#"<div class="card">
 <h1>Connect {client} to Lucina</h1>
 <p class="sub">Sign in with your Secretary account to let <b>{client}</b> ({host}) use Lucina. Only continue if you just started this connection yourself, in your own account.</p>
+<div class="qr" id="qr" data-rid="{rid}" hidden>
+<img id="qr-img" alt="QR code to approve this connection in the Secretary app" width="200" height="200">
+<p class="note" id="qr-msg">Scan with the Secretary app (Account, Scan QR code) to approve without a password.</p>
+<button type="button" id="qr-new" hidden>New QR code</button>
+</div>
 <form method="post" action="/oauth/authorize" autocomplete="on">
 <input type="hidden" name="request_id" value="{rid}">
 <label for="email">Email</label>
@@ -124,6 +133,7 @@ pub fn consent_page(
 <div class="row"><button type="submit" name="decision" value="deny" formnovalidate>Deny</button><button class="primary" type="submit" name="decision" value="approve">Allow</button></div>
 </form>
 <p class="note">This connection has no tools that buy things, message other people or delete data; requests like that go to Lucina and her own confirmation flow. Revoke it any time with <code>secretary-mcp oauth revoke</code>.</p>
+<script src="/oauth/authorize/qr.js" defer></script>
 </div>"#,
         client = esc(client_name),
         host = esc(&host),
@@ -152,3 +162,76 @@ mod tests {
         );
     }
 }
+
+/// The page's QR script (served from our own origin, so the CSP stays free of `unsafe-inline`).
+pub fn qr_script() -> Response {
+    let mut r = (StatusCode::OK, QR_JS).into_response();
+    let h = r.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/javascript; charset=utf-8"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    r
+}
+
+const QR_JS: &str = r#"(function () {
+  var box = document.getElementById('qr');
+  if (!box) return;
+  var rid = box.getAttribute('data-rid');
+  var img = document.getElementById('qr-img');
+  var msg = document.getElementById('qr-msg');
+  var again = document.getElementById('qr-new');
+  var form = box.parentNode.querySelector('form');
+  var renewals = 0, timer = null, busy = false, done = false;
+  function body() {
+    var p = 'request_id=' + encodeURIComponent(rid);
+    var boxes = form.querySelectorAll('input[type=checkbox]');
+    for (var i = 0; i < boxes.length; i++) {
+      if (boxes[i].checked) p += '&' + encodeURIComponent(boxes[i].name) + '=1';
+    }
+    return p;
+  }
+  function post(path) {
+    return fetch(path, {
+      method: 'POST', credentials: 'same-origin', cache: 'no-store',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body()
+    }).then(function (r) { return r.json(); });
+  }
+  function stop() { if (timer) { clearInterval(timer); timer = null; } }
+  function expired() {
+    stop(); box.hidden = false;
+    if (renewals >= 5) { msg.textContent = 'This QR code expired.'; again.hidden = false; return; }
+    renewals++; start();
+  }
+  function start() {
+    stop(); again.hidden = true;
+    post('/oauth/authorize/qr').then(function (j) {
+      if (!j || !j.image) { box.hidden = true; return; }
+      img.src = j.image; box.hidden = false;
+      msg.textContent = 'Scan with the Secretary app (Account, Scan QR code), or type ' + j.shortCode + ' there, to approve without a password.';
+      timer = setInterval(poll, 2000);
+    }).catch(function () { box.hidden = true; });
+  }
+  function poll() {
+    if (busy || done) return;
+    busy = true;
+    post('/oauth/authorize/qr/poll').then(function (j) {
+      busy = false;
+      if (!j) return;
+      if (j.status === 'approved' || j.status === 'denied') {
+        done = true; stop(); msg.textContent = 'Approved, continuing...';
+        window.location.href = j.redirect;
+      } else if (j.status === 'expired') { expired(); }
+      else if (j.status === 'scopes') { msg.textContent = 'Pick at least one permission, then approve in the app.'; }
+      else if (j.status === 'gone') { done = true; stop(); msg.textContent = 'This sign-in request expired. Start again from your app.'; }
+    }).catch(function () { busy = false; });
+  }
+  again.addEventListener('click', function () { renewals = 0; msg.textContent = ''; start(); });
+  start();
+})();
+"#;
