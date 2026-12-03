@@ -88,6 +88,7 @@ targets:
         NSSupportsLiveActivities: true
         SecretaryKeychainGroup: "$(AppIdentifierPrefix)$(SECRETARY_SHARED_KEYCHAIN_GROUP)"
         # Core/Keychain.swift (SecretaryIdentity) reads these instead of spelling an id out in Swift.
+        # Every target that compiles Keychain.swift carries both: a Debug build asserts on a missing one.
         SecretaryAppGroup: "$(SECRETARY_APP_GROUP)"
         SecretaryBundleIdBase: "$(SECRETARY_BUNDLE_ID)"
         NSPhotoLibraryAddUsageDescription: "Photos Lucina's chat shows you are saved to your library when you tap Save."
@@ -264,6 +265,8 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         SecretaryKeychainGroup: "$(AppIdentifierPrefix)$(SECRETARY_SHARED_KEYCHAIN_GROUP)"
+        SecretaryAppGroup: "$(SECRETARY_APP_GROUP)"
+        SecretaryBundleIdBase: "$(SECRETARY_BUNDLE_ID)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.Safari.web-extension
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).SafariWebExtensionHandler"
@@ -315,6 +318,8 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         SecretaryKeychainGroup: "$(AppIdentifierPrefix)$(SECRETARY_SHARED_KEYCHAIN_GROUP)"
+        SecretaryAppGroup: "$(SECRETARY_APP_GROUP)"
+        SecretaryBundleIdBase: "$(SECRETARY_BUNDLE_ID)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.deviceactivity.monitor-extension
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).SecretaryScreenTimeMonitor"
@@ -394,6 +399,7 @@ targets:
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         SecretaryKeychainGroup: "$(AppIdentifierPrefix)$(SECRETARY_SHARED_KEYCHAIN_GROUP)"
         SecretaryAppGroup: "$(SECRETARY_APP_GROUP)"
+        SecretaryBundleIdBase: "$(SECRETARY_BUNDLE_ID)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.callkit.call-directory
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).CallDirectoryHandler"

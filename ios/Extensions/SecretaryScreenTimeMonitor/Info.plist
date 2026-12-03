@@ -27,6 +27,10 @@
 		<key>NSExtensionPrincipalClass</key>
 		<string>$(PRODUCT_MODULE_NAME).SecretaryScreenTimeMonitor</string>
 	</dict>
+	<key>SecretaryAppGroup</key>
+	<string>$(SECRETARY_APP_GROUP)</string>
+	<key>SecretaryBundleIdBase</key>
+	<string>$(SECRETARY_BUNDLE_ID)</string>
 	<key>SecretaryKeychainGroup</key>
 	<string>$(AppIdentifierPrefix)$(SECRETARY_SHARED_KEYCHAIN_GROUP)</string>
 </dict>
