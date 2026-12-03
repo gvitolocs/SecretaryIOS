@@ -4,8 +4,9 @@ The native SwiftUI app for Secretary: a thin client of `secretary-server`'s
 `/v1` API (`../docs/server-api.md`). Product logic stays in the Rust engines and
 in Lucina; the app sends requests and renders the views it gets back.
 
-- iOS 17+, bundle id `tech.getsecretary.app`. No Swift packages: the maps (the deals map, places
-  in the chat) are MapKit (`Shared/LucinaMap.swift`, `Features/Places/`), with no keys.
+- iOS 17+, bundle id `tech.getsecretary.app` (`tech.getsecretary.app.dev` in Debug). No Swift
+  packages: the maps (the deals map, places in the chat) are MapKit (`Shared/LucinaMap.swift`,
+  `Features/Places/`), with no keys.
 - Tabs (2026-10-26): **Chat** (the conversation with Lucina, job cards; no avatar),
   **Lucina** (her 3D stage, AR, wardrobe and voice; loaded only when the tab first opens),
   **Shopping**, **Training** (the LucinaGym screens and the weight), **Plugins** (notes, tasks,
@@ -58,6 +59,20 @@ xcodebuild -project Secretary.xcodeproj -scheme Secretary -destination "id=$SIM"
 
 `SecretaryUnit` runs only the unit tests. UI tests sign in to the mock as
 `owner@example.test` / `dev-password-123` (or with the access key `dev`).
+
+## Secretary Dev
+
+A test run on the phone (`xcodebuild -scheme Secretary` with the default Debug configuration)
+installs **Secretary Dev** next to the owner's app instead of replacing it: `SECRETARY_ID_SUFFIX`
+in `project.yml` gives the Debug build the bundle ids `tech.getsecretary.app.dev` and
+`…app.dev.<extension>`, the app group `group.tech.getsecretary.shared.dev`, the keychain group
+`tech.getsecretary.shared.dev` and the name "Secretary Dev", all through the Info.plist keys
+`SecretaryBundleIdBase` / `SecretaryAppGroup` / `SecretaryKeychainGroup` that
+`Core/Keychain.swift` (`SecretaryIdentity`) is the only Swift reader of. Release keeps the
+shipped ids and name exactly, so `ios-install` still updates the owner's app; the Debug app signs
+out on first launch and shares no keychain item, container or widget state with it. The `.dev`
+App ID, the `.dev` keychain groups and the capabilities Apple grants per App ID (family controls,
+HealthKit, push) have to be registered for it once, under the same team.
 
 ## On a device
 
