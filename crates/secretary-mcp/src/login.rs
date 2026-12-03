@@ -68,6 +68,17 @@ code { font-size:.85em; word-break:break-all; }
   .row { grid-area:actions; margin-top:18px; }
   .foot { grid-area:foot; }
 }
+@media (min-width: 860px) and (max-height: 800px) {
+  main { margin: 2vh auto; }
+  .card { padding: 22px 32px 16px; row-gap: 0; }
+  .qr img { width: 160px; height: 160px; }
+  .qr .short { font-size: 1.15rem; margin-top: 6px; }
+  .or { margin: 8px 0 0; }
+  p.sub { margin-bottom: 6px; }
+  fieldset { margin-top: 4px; }
+  .row { margin-top: 12px; }
+  .foot { margin-top: 12px; }
+}
 "#;
 
 fn page(title: &str, body: &str, status: StatusCode) -> Response {
