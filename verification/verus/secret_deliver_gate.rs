@@ -21,13 +21,17 @@
 //   the specs of secret_deliver_decide.rs, where they are proven equal to decide.rs.
 //   authenticate: the claimed caller kind as bytes, whether the body carries an `assertion`, whether the key is
 //   configured, what lucina_assertion::verify returned (Ok(fields) or an error; what Ok means is assertion_verify.rs),
-//   the request's fields, now. The nonce cache as a list of (nonce, until) entries; a nonce as the 128-bit number its
-//   32 lowercase hex characters spell (verify admits no other nonce); until = exp + 30 in mathematical integers.
+//   the request's fields, the clock's reading. `Seen` (since SDV-04) as its entries, a list of (nonce, until), and its
+//   floor; the check takes the lock first, its `now` is max(clock, floor) and becomes the floor, and verify (at that
+//   now), the field check, retain, the nonce check and the insert all run under the lock with it. A nonce as the
+//   128-bit number its 32 lowercase hex characters spell (verify admits no other nonce); until =
+//   exp.saturating_add(30). The calls that take the lock, in lock order, as Ops (N2-N4), each with verify's expiry check
+//   (now <= exp + 30, assertion_verify.rs V1) explicit.
 // Not modelled: the reasons' texts (one variant each; the differential test maps them to the code's texts); the I/O
 // (Tailscale, ssh, the broker, the approvals service), whose answers are the observations; the timeline entry; the
 // device loop's early exit (only whether a device is present matters: secret_deliver_decide.rs P1/P2); the HashMap (a
 // list here, with at most one entry per nonce); concurrency, except as the order in which calls take the cache's lock
-// (N3, N4); `a.exp + SKEW_SECS` overflowing i64 (verify refuses such an exp first in release builds; see the report).
+// (N2-N4); the clock itself (any reading, stepping back included).
 //
 // Proven:
 //   G1 the broker is asked only if the target is listed, resolve_ref named exactly one ref, the approval is Go (a
@@ -43,17 +47,18 @@
 //      `verified` saying which; pending only for an open card, nothing fetched (g5_done_and_pending).
 //   A8 no card (card_needed false for the caller authenticate returns) only with an assertion, the key configured,
 //      verify Ok, its name, target, project, environment and path equal to the request's, its nonce with no live
-//      entry in the cache, `secrets` among its capabilities and the config's mcp+secrets flag false; the entry
-//      (nonce, exp + 30) is then in the cache (a8_no_card_only_verified). A body without an assertion gets no
+//      entry at the check's now, `secrets` among its capabilities and the config's mcp+secrets flag false; the floor is
+//      that now and the entry (nonce, exp + 30) is then in the cache (a8_no_card_only_verified). A body without an assertion gets no
 //      capability, and one that claims `mcp` is refused (a8_body_alone).
 //   N1 retain keeps a nonce exactly when one of its entries has until >= now (n1_keep_exactly).
-//   N3 if the `now` of the calls is non-decreasing in the order they take the cache's lock, a nonce accepted once is
-//      refused by every later call whose now <= its exp + 30: the whole window in which verify could accept the same
-//      assertion again (n3_at_most_once).
-//   N4 the code does NOT guarantee that order: `now` is read from the wall clock before the lock is taken, so a call
-//      that read 151 can take the lock before one that read 150, drop the entry, and the same nonce is accepted a
-//      second time inside its window (n4_out_of_order_replays). "At most once" holds only under N3's premise.
-//   X  gate_exec == run and auth_exec == auth (with the cache) on every input.
+//   N0 the cache part of authenticate is one op_step (n0_auth_is_op_step).
+//   N2 the floor makes the checks' `now` non-decreasing in lock order, whatever the clock does (n2_now_never_goes_back).
+//   N3 at most once, with no condition on the clock: an assertion accepted once is refused by every later call that
+//      carries it, either by the nonce check (its entry is still there) or by verify's expiry (n3_at_most_once).
+//   N4 the floor closes SDV-04: the replay that read the clock before another call's eviction, and the replay after the
+//      clock stepped back, are both refused (n4_the_floor_closes_the_race). Before SDV-04 (now read before the lock, no
+//      floor) the first was accepted a second time: that shape is no longer in the code and no longer modelled.
+//   X  gate_exec == run and auth_exec == auth (the cache's entries and floor) on every input.
 //   Non-vacuity: witness_gate (done, refused before the fetch, pending, both deadlines), witness_auth (accepted, a
 //   replay refused, the body alone refused, a service caller with a card).
 use vstd::prelude::*;
@@ -878,7 +883,7 @@ pub struct SignedS {
     pub exp: int,
 }
 
-/// One call: the body's claim and fields, the config's key, verify's answer, now.
+/// One call: the body's claim and fields, the config's key, verify's answer, the clock's reading.
 pub struct AskS {
     pub kind: Seq<u8>,
     pub name: Seq<u8>,
@@ -890,9 +895,10 @@ pub struct AskS {
     pub assertion: bool,
     /// `[mcp] assertion_public_key` is configured.
     pub key: bool,
-    /// `verify(key, assertion, now)`: Ok(fields), or None for any error.
+    /// `verify(key, assertion, now)` at the check's `now` = max(clock, floor): Ok(fields), or None for any error.
     pub verified: Option<SignedS>,
-    pub now: int,
+    /// `(self.clock)()`.
+    pub clock: int,
 }
 
 /// The caller kind authenticate returns.
@@ -973,9 +979,28 @@ pub open spec fn cache_step(s: Seq<Entry>, n: u128, until: i128, now: int) -> (b
     }
 }
 
-/// `a.exp + lucina_assertion::SKEW_SECS`.
+/// `a.exp.saturating_add(lucina_assertion::SKEW_SECS)`.
 pub open spec fn until_of(exp: int) -> i128 {
-    (exp + 30) as i128
+    (if exp + 30 > i64::MAX {
+        i64::MAX as int
+    } else {
+        exp + 30
+    }) as i128
+}
+
+/// `Seen`: the nonce entries, and the largest `now` any check has used.
+pub struct Cache {
+    pub entries: Seq<Entry>,
+    pub floor: int,
+}
+
+/// `(self.clock)().max(seen.floor)`: the one `now` of a check, never below an earlier one.
+pub open spec fn eff_now(clock: int, floor: int) -> int {
+    if clock > floor {
+        clock
+    } else {
+        floor
+    }
 }
 
 pub open spec fn plain_who(kind: Seq<u8>) -> Who {
@@ -1003,27 +1028,30 @@ pub open spec fn refused() -> Authd {
     Authd { ok: false, who: Who::Service, caps: Seq::empty() }
 }
 
-/// `Deliverer::authenticate`: the caller, and the cache after the call.
-pub open spec fn auth(q: AskS, seen: Seq<Entry>) -> (Authd, Seq<Entry>) {
+/// `Deliverer::authenticate`: the caller, and the cache after the call. With an assertion and a key the lock is
+/// taken first, `now` = max(clock, floor) becomes the floor, and verify, the field check, retain, the nonce check and
+/// the insert all use that `now` (SDV-04).
+pub open spec fn auth(q: AskS, c: Cache) -> (Authd, Cache) {
     if !q.assertion {
         if q.kind =~= mcp() {
-            (refused(), seen)
+            (refused(), c)
         } else {
-            (Authd { ok: true, who: plain_who(q.kind), caps: Seq::empty() }, seen)
+            (Authd { ok: true, who: plain_who(q.kind), caps: Seq::empty() }, c)
         }
     } else if !q.key {
-        (refused(), seen)
+        (refused(), c)
     } else {
+        let now = eff_now(q.clock, c.floor);
         match q.verified {
-            None => (refused(), seen),
+            None => (refused(), Cache { entries: c.entries, floor: now }),
             Some(a) => if !same_fields(a, q) {
-                (refused(), seen)
+                (refused(), Cache { entries: c.entries, floor: now })
             } else {
-                let st = cache_step(seen, a.nonce, until_of(a.exp), q.now);
+                let st = cache_step(c.entries, a.nonce, until_of(a.exp), now);
                 if st.0 {
-                    (Authd { ok: true, who: Who::Mcp, caps: a.caps }, st.1)
+                    (Authd { ok: true, who: Who::Mcp, caps: a.caps }, Cache { entries: st.1, floor: now })
                 } else {
-                    (refused(), st.1)
+                    (refused(), Cache { entries: st.1, floor: now })
                 }
             },
         }
@@ -1098,151 +1126,221 @@ proof fn lemma_live_holds(s: Seq<Entry>, n: u128, t: int)
     }
 }
 
-/// One call that took the cache's lock: its nonce, exp + 30, and the `now` it read.
+/// One call that takes the cache's lock (an assertion, and the key configured): its nonce, exp + 30 (until_of), the
+/// clock's reading, and whether verify's other checks and the field check pass at the `now` it gets.
 pub struct Op {
     pub nonce: u128,
     pub until: i128,
-    pub now: int,
+    pub clock: int,
+    pub valid: bool,
 }
 
-/// The cache before call k, starting empty (a process start).
-pub open spec fn state(ops: Seq<Op>, k: nat) -> Seq<Entry>
-    decreases k,
-{
-    if k == 0 {
-        Seq::empty()
+/// One call under the lock: `now` = max(clock, floor) becomes the floor; verify refuses past exp + 30 = until (its
+/// expiry check, assertion_verify.rs V1); a call that passes goes on to retain, the nonce check and the insert.
+pub open spec fn op_step(c: Cache, o: Op) -> (bool, Cache) {
+    let now = eff_now(o.clock, c.floor);
+    if o.valid && now <= o.until {
+        let st = cache_step(c.entries, o.nonce, o.until, now);
+        (st.0, Cache { entries: st.1, floor: now })
     } else {
-        let prev = (k - 1) as nat;
-        cache_step(state(ops, prev), ops[prev as int].nonce, ops[prev as int].until, ops[prev as int].now).1
+        (false, Cache { entries: c.entries, floor: now })
     }
 }
 
-pub open spec fn accepted(ops: Seq<Op>, k: nat) -> bool {
-    cache_step(state(ops, k), ops[k as int].nonce, ops[k as int].until, ops[k as int].now).0
+/// `Seen::default()`, at a process start.
+pub open spec fn start() -> Cache {
+    Cache { entries: Seq::empty(), floor: 0 }
 }
 
-/// After call i accepted its nonce, the entry is live at t up to call k, if no call in between read a now past t.
+/// The cache before call k, in lock order.
+pub open spec fn state(ops: Seq<Op>, k: nat) -> Cache
+    decreases k,
+{
+    if k == 0 {
+        start()
+    } else {
+        let prev = (k - 1) as nat;
+        op_step(state(ops, prev), ops[prev as int]).1
+    }
+}
+
+/// The `now` call k checks with.
+pub open spec fn now_of(ops: Seq<Op>, k: nat) -> int {
+    eff_now(ops[k as int].clock, state(ops, k).floor)
+}
+
+pub open spec fn accepted(ops: Seq<Op>, k: nat) -> bool {
+    op_step(state(ops, k), ops[k as int]).0
+}
+
+/// The Op of an authenticate call that verify accepted.
+pub open spec fn op_of(q: AskS, a: SignedS) -> Op {
+    Op { nonce: a.nonce, until: until_of(a.exp), clock: q.clock, valid: true }
+}
+
+/// op_step is authenticate's part under the lock, for an assertion of this request that verify accepted at the
+/// check's `now`.
+pub proof fn n0_auth_is_op_step(q: AskS, c: Cache, a: SignedS)
+    requires
+        q.assertion,
+        q.key,
+        q.verified == Some(a),
+        same_fields(a, q),
+        eff_now(q.clock, c.floor) <= until_of(a.exp),
+    ensures
+        auth(q, c).0.ok == op_step(c, op_of(q, a)).0,
+        auth(q, c).1 == op_step(c, op_of(q, a)).1,
+{
+}
+
+proof fn lemma_now_rises(ops: Seq<Op>, k: nat)
+    ensures
+        state(ops, (k + 1) as nat).floor == now_of(ops, k),
+        now_of(ops, k) >= state(ops, k).floor,
+{
+    assert(state(ops, (k + 1) as nat) == op_step(state(ops, k), ops[k as int]).1);
+}
+
+/// N2: the floor makes the checks' `now` non-decreasing in lock order, whatever the clock does.
+pub proof fn n2_now_never_goes_back(ops: Seq<Op>, a: nat, b: nat)
+    requires
+        a <= b,
+    ensures
+        now_of(ops, a) <= now_of(ops, b),
+    decreases b - a,
+{
+    if a < b {
+        let p = (b - 1) as nat;
+        n2_now_never_goes_back(ops, a, p);
+        lemma_now_rises(ops, p);
+        assert((p + 1) as nat == b);
+        lemma_now_rises(ops, b);
+    }
+}
+
+/// After call i accepted its nonce, the entry is live at t up to call k, if no call in between checked past t.
 proof fn lemma_stays(ops: Seq<Op>, i: nat, k: nat, t: int)
     requires
-        i < k <= ops.len(),
+        i < k,
         accepted(ops, i),
         t <= ops[i as int].until,
-        forall|m: int| #![trigger ops[m]] i < m < k ==> ops[m].now <= t,
+        forall|m: nat| i < m < k ==> #[trigger] now_of(ops, m) <= t,
     ensures
-        live(state(ops, k), ops[i as int].nonce, t),
+        live(state(ops, k).entries, ops[i as int].nonce, t),
     decreases k,
 {
     let n = ops[i as int].nonce;
     let prev = (k - 1) as nat;
     let o = ops[prev as int];
-    let kept = keep(state(ops, prev), o.now);
-    assert(state(ops, k) == cache_step(state(ops, prev), o.nonce, o.until, o.now).1);
+    let c = state(ops, prev);
+    let now = eff_now(o.clock, c.floor);
+    let kept = keep(c.entries, now);
+    assert(state(ops, k) == op_step(c, o).1);
     if k == i + 1 {
         assert(prev == i);
-        assert(state(ops, k) == kept.push(Entry { nonce: n, until: o.until }));
+        assert(state(ops, k).entries == kept.push(Entry { nonce: n, until: o.until }));
         lemma_live_push(kept, Entry { nonce: n, until: o.until }, n, t);
     } else {
         lemma_stays(ops, i, prev, t);
-        assert(ops[prev as int].now <= t);
-        lemma_keep_live(state(ops, prev), o.now, n, t);
-        if !holds(kept, o.nonce) {
-            lemma_live_push(kept, Entry { nonce: o.nonce, until: o.until }, n, t);
+        assert(now_of(ops, prev) <= t);
+        if o.valid && now <= o.until {
+            lemma_keep_live(c.entries, now, n, t);
+            if !holds(kept, o.nonce) {
+                lemma_live_push(kept, Entry { nonce: o.nonce, until: o.until }, n, t);
+            }
         }
     }
 }
 
-/// N3: with `now` non-decreasing in lock order, a nonce is accepted at most once in the window verify accepts it.
+/// N3: an assertion accepted once is refused by every later call that carries it, with no condition on the clock: a
+/// later call checks at a `now` no earlier (N2), so either its entry is still there, or now > exp + 30 and verify
+/// refuses.
 pub proof fn n3_at_most_once(ops: Seq<Op>, i: nat, j: nat)
     requires
         i < j < ops.len(),
         accepted(ops, i),
         ops[j as int].nonce == ops[i as int].nonce,
-        ops[j as int].now <= ops[i as int].until,
-        forall|a: int, b: int| #![trigger ops[a], ops[b]] 0 <= a <= b < ops.len() ==> ops[a].now <= ops[b].now,
+        ops[j as int].until == ops[i as int].until,
     ensures
         !accepted(ops, j),
 {
-    let t = ops[j as int].now;
-    assert forall|m: int| #![trigger ops[m]] i < m < j implies ops[m].now <= t by {
-        assert(ops[m].now <= ops[j as int].now);
+    let t = now_of(ops, j);
+    if t <= ops[i as int].until {
+        assert forall|m: nat| i < m < j implies #[trigger] now_of(ops, m) <= t by {
+            n2_now_never_goes_back(ops, m, j);
+        }
+        lemma_stays(ops, i, j, t);
+        lemma_keep_live(state(ops, j).entries, t, ops[i as int].nonce, t);
+        lemma_live_holds(keep(state(ops, j).entries, t), ops[i as int].nonce, t);
     }
-    lemma_stays(ops, i, j, t);
-    lemma_keep_live(state(ops, j), t, ops[i as int].nonce, t);
-    lemma_live_holds(keep(state(ops, j), t), ops[i as int].nonce, t);
 }
 
-/// N4: without that order the same nonce is accepted twice inside its window. Call 0 (now 100) accepts nonce 1 with
-/// exp + 30 = 150; call 1 read now 151 and takes the lock first, so retain drops that entry; call 2 read now 150,
-/// before call 1 did, and verify accepted the assertion at 150: it is accepted again.
-pub proof fn n4_out_of_order_replays() {
-    let o0 = Op { nonce: 1, until: 150, now: 100 };
-    let o1 = Op { nonce: 2, until: 1000, now: 151 };
-    let o2 = Op { nonce: 1, until: 150, now: 150 };
-    let ops = seq![o0, o1, o2];
+/// N4: the floor closes SDV-04. Call 0 (clock 100) accepts nonce 1 with exp + 30 = 150; call 1 read 151 and took the
+/// lock first, raising the floor; call 2 read 150 before it and replays: it checks at 151, past 150, and is refused.
+/// A clock stepping back (100, then 90) does not let the same assertion through either.
+pub proof fn n4_the_floor_closes_the_race() {
     let empty = Seq::<Entry>::empty();
-    let e1 = Entry { nonce: 1, until: 150 };
-    let e2 = Entry { nonce: 2, until: 1000 };
-    assert(ops[0] == o0 && ops[1] == o1 && ops[2] == o2);
     assert(keep(empty, 100) == empty);
     assert(!holds(empty, 1));
-    assert(state(ops, 0) == empty);
+    let o0 = Op { nonce: 1, until: 150, clock: 100, valid: true };
+    let o1 = Op { nonce: 2, until: 1000, clock: 151, valid: true };
+    let o2 = Op { nonce: 1, until: 150, clock: 150, valid: true };
+    let ops = seq![o0, o1, o2];
+    assert(ops[0] == o0 && ops[1] == o1 && ops[2] == o2);
+    assert(state(ops, 0) == start());
     assert(accepted(ops, 0));
-    assert(state(ops, 1) == empty.push(e1));
-    let s1 = empty.push(e1);
-    lemma_push_parts(empty, e1);
-    assert(keep(empty, 151) == empty);
-    assert(keep(s1, 151) == empty);
-    assert(!holds(empty, 2));
-    assert(accepted(ops, 1));
-    assert(state(ops, 2) == empty.push(e2));
-    let s2 = empty.push(e2);
-    lemma_push_parts(empty, e2);
-    assert(keep(empty, 150) == empty);
-    assert(keep(s2, 150) == s2);
-    assert(!holds(empty, 1));
-    assert(!holds(s2, 1));
-    assert(accepted(ops, 2));
-    // Accepted twice, and the second time inside the first one's window.
-    assert(ops[2].nonce == ops[0].nonce && ops[2].now <= ops[0].until);
+    n3_at_most_once(ops, 0, 2);
+    assert(!accepted(ops, 2));
+    let o3 = Op { nonce: 1, until: 150, clock: 90, valid: true };
+    let back = seq![o0, o3];
+    assert(back[0] == o0 && back[1] == o3);
+    assert(state(back, 0) == start());
+    assert(accepted(back, 0));
+    n3_at_most_once(back, 0, 1);
+    assert(!accepted(back, 1));
 }
 
 // ------------------------------------------------------------------ what authenticate means
 
-/// A8: no card only for a verified assertion of this request, with a fresh nonce and `secrets`.
-pub proof fn a8_no_card_only_verified(q: AskS, seen: Seq<Entry>, flag: bool)
+/// A8: no card only for a verified assertion of this request, with a nonce not live at the check's `now`, and
+/// `secrets`; the floor is then that `now` and the entry (nonce, exp + 30) is in the cache.
+pub proof fn a8_no_card_only_verified(q: AskS, c: Cache, flag: bool)
     requires
-        auth(q, seen).0.ok,
-        !card_needed(who_bytes(auth(q, seen).0.who), auth(q, seen).0.caps, flag),
+        auth(q, c).0.ok,
+        !card_needed(who_bytes(auth(q, c).0.who), auth(q, c).0.caps, flag),
     ensures
         q.assertion,
         q.key,
         q.verified is Some,
         same_fields(q.verified.unwrap(), q),
-        !live(seen, q.verified.unwrap().nonce, q.now),
+        !live(c.entries, q.verified.unwrap().nonce, eff_now(q.clock, c.floor)),
         member(secrets_cap(), q.verified.unwrap().caps),
         !flag,
-        auth(q, seen).0.who == Who::Mcp,
-        auth(q, seen).1 == keep(seen, q.now).push(
-            Entry { nonce: q.verified.unwrap().nonce, until: until_of(q.verified.unwrap().exp) },
-        ),
+        auth(q, c).0.who == Who::Mcp,
+        auth(q, c).1 == (Cache {
+            entries: keep(c.entries, eff_now(q.clock, c.floor)).push(
+                Entry { nonce: q.verified.unwrap().nonce, until: until_of(q.verified.unwrap().exp) },
+            ),
+            floor: eff_now(q.clock, c.floor),
+        }),
 {
     if !q.assertion {
         assert(!member(secrets_cap(), Seq::<Seq<u8>>::empty()));
     } else {
         let a = q.verified.unwrap();
-        n1_keep_exactly(seen, q.now, a.nonce);
+        n1_keep_exactly(c.entries, eff_now(q.clock, c.floor), a.nonce);
     }
 }
 
-/// A8: a body without an assertion is only a claim.
-pub proof fn a8_body_alone(q: AskS, seen: Seq<Entry>, flag: bool)
+/// A8: a body without an assertion is only a claim; it does not touch the cache or its floor.
+pub proof fn a8_body_alone(q: AskS, c: Cache, flag: bool)
     requires
         !q.assertion,
     ensures
-        q.kind =~= mcp() ==> !auth(q, seen).0.ok,
-        auth(q, seen).0.caps.len() == 0,
-        card_needed(who_bytes(auth(q, seen).0.who), auth(q, seen).0.caps, flag),
-        auth(q, seen).1 == seen,
+        q.kind =~= mcp() ==> !auth(q, c).0.ok,
+        auth(q, c).0.caps.len() == 0,
+        card_needed(who_bytes(auth(q, c).0.who), auth(q, c).0.caps, flag),
+        auth(q, c).1 == c,
 {
     assert(!member(secrets_cap(), Seq::<Seq<u8>>::empty()));
 }
@@ -1270,7 +1368,7 @@ pub struct Ask {
     pub assertion: bool,
     pub key: bool,
     pub verified: Option<Signed>,
-    pub now: i64,
+    pub clock: i64,
 }
 
 pub open spec fn opt_view(o: Option<Vec<u8>>) -> Option<Seq<u8>> {
@@ -1307,7 +1405,7 @@ pub open spec fn ask_view(q: Ask) -> AskS {
             Some(s) => Some(signed_view(s)),
             None => None,
         },
-        now: q.now as int,
+        clock: q.clock as int,
     }
 }
 
@@ -1489,17 +1587,19 @@ fn no() -> (r: AuthdV)
 
 /// `Deliverer::authenticate`, statement for statement. The cache after the call is `r.1` when the call reached the
 /// cache (retain, then maybe insert), and `seen` unchanged when it did not (None).
-pub fn auth_exec(q: &Ask, seen: &Vec<Entry>) -> (r: (AuthdV, Option<Vec<Entry>>))
+pub fn auth_exec(q: &Ask, seen: &Vec<Entry>, floor: i64) -> (r: (AuthdV, Option<i64>, Option<Vec<Entry>>))
     ensures
-        r.0.ok == auth(ask_view(*q), seen@).0.ok,
-        r.0.who == auth(ask_view(*q), seen@).0.who,
-        r.1 is None ==> auth(ask_view(*q), seen@).1 == seen@,
-        r.1 is Some ==> auth(ask_view(*q), seen@).1 == r.1.unwrap()@,
+        r.0.ok == auth(ask_view(*q), Cache { entries: seen@, floor: floor as int }).0.ok,
+        r.0.who == auth(ask_view(*q), Cache { entries: seen@, floor: floor as int }).0.who,
+        r.1 is None ==> auth(ask_view(*q), Cache { entries: seen@, floor: floor as int }).1.floor == floor as int,
+        r.1 is Some ==> auth(ask_view(*q), Cache { entries: seen@, floor: floor as int }).1.floor == r.1.unwrap() as int,
+        r.2 is None ==> auth(ask_view(*q), Cache { entries: seen@, floor: floor as int }).1.entries == seen@,
+        r.2 is Some ==> auth(ask_view(*q), Cache { entries: seen@, floor: floor as int }).1.entries == r.2.unwrap()@,
 {
     if !q.assertion {
         let m = mcp_exec();
         if eq_exec(&q.kind, &m) {
-            return (no(), None);
+            return (no(), None, None);
         }
         let c = chat_exec();
         let t = telegram_exec();
@@ -1513,27 +1613,39 @@ pub fn auth_exec(q: &Ask, seen: &Vec<Entry>) -> (r: (AuthdV, Option<Vec<Entry>>)
         } else {
             Who::Service
         };
-        return (AuthdV { ok: true, who }, None);
+        return (AuthdV { ok: true, who }, None, None);
     }
     if !q.key {
-        return (no(), None);
+        return (no(), None, None);
     }
+    // The lock is taken here: one `now`, never below the floor, which it becomes.
+    let now: i64 = if q.clock > floor {
+        q.clock
+    } else {
+        floor
+    };
     match &q.verified {
-        None => (no(), None),
+        None => (no(), Some(now), None),
         Some(a) => {
             let same = eq_exec(&a.name, &q.name) && eq_exec(&a.target, &q.target) && opt_eq_exec(
                 &a.project,
                 &q.project,
             ) && opt_eq_exec(&a.environment, &q.environment) && opt_eq_exec(&a.path, &q.path);
             if !same {
-                return (no(), None);
+                return (no(), Some(now), None);
             }
-            let mut kept = keep_exec(seen, q.now);
+            let mut kept = keep_exec(seen, now);
             if holds_exec(&kept, a.nonce) {
-                (no(), Some(kept))
+                (no(), Some(now), Some(kept))
             } else {
-                kept.push(Entry { nonce: a.nonce, until: a.exp as i128 + 30 });
-                (AuthdV { ok: true, who: Who::Mcp }, Some(kept))
+                // `a.exp.saturating_add(SKEW_SECS)`.
+                let until: i128 = if a.exp > i64::MAX - 30 {
+                    i64::MAX as i128
+                } else {
+                    a.exp as i128 + 30
+                };
+                kept.push(Entry { nonce: a.nonce, until });
+                (AuthdV { ok: true, who: Who::Mcp }, Some(now), Some(kept))
             }
         },
     }
@@ -1618,27 +1730,30 @@ pub proof fn witness_auth() {
         assertion: true,
         key: true,
         verified: Some(a),
-        now: 900,
+        clock: 900,
     };
     let empty = Seq::<Entry>::empty();
-    // Accepted, no card.
+    let c0 = Cache { entries: empty, floor: 0 };
+    // Accepted, no card; the floor becomes 900.
+    assert(eff_now(900, 0) == 900);
     assert(keep(empty, 900) == empty);
     assert(!holds(empty, 7));
     assert(same_fields(a, q));
-    assert(auth(q, empty).0.ok);
-    assert(auth(q, empty).0.who == Who::Mcp);
+    assert(auth(q, c0).0.ok);
+    assert(auth(q, c0).0.who == Who::Mcp);
     assert(caps[0] == secrets_cap());
     assert(member(secrets_cap(), caps));
-    assert(!card_needed(who_bytes(auth(q, empty).0.who), auth(q, empty).0.caps, false));
+    assert(!card_needed(who_bytes(auth(q, c0).0.who), auth(q, c0).0.caps, false));
     // The same assertion again: refused.
     let e = Entry { nonce: 7, until: 1030 };
     assert(until_of(1000) == 1030);
     let s1 = empty.push(e);
-    assert(auth(q, empty).1 == s1);
+    let c1 = Cache { entries: s1, floor: 900 };
+    assert(auth(q, c0).1 == c1);
     lemma_push_parts(empty, e);
     assert(keep(s1, 900) == s1);
     assert(holds(s1, 7));
-    assert(!auth(q, s1).0.ok);
+    assert(!auth(q, c1).0.ok);
     // The body alone, claiming mcp: refused.
     let bare = AskS {
         kind: mcp(),
@@ -1650,9 +1765,9 @@ pub proof fn witness_auth() {
         assertion: false,
         key: true,
         verified: None,
-        now: 900,
+        clock: 900,
     };
-    assert(!auth(bare, empty).0.ok);
+    assert(!auth(bare, c0).0.ok);
     // A service claiming `secrets` with no assertion: a caller, with a card.
     let svc = AskS {
         kind: service(),
@@ -1664,13 +1779,13 @@ pub proof fn witness_auth() {
         assertion: false,
         key: true,
         verified: None,
-        now: 900,
+        clock: 900,
     };
     assert(service()[0] != mcp()[0]);
     assert(!(service() =~= mcp()));
-    assert(auth(svc, empty).0.ok);
-    a8_body_alone(svc, empty, false);
-    assert(card_needed(who_bytes(auth(svc, empty).0.who), auth(svc, empty).0.caps, false));
+    assert(auth(svc, c0).0.ok);
+    a8_body_alone(svc, c0, false);
+    assert(card_needed(who_bytes(auth(svc, c0).0.who), auth(svc, c0).0.caps, false));
 }
 
 fn main() {
