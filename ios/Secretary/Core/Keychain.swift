@@ -6,19 +6,29 @@ import Security
 /// with the owner's app; every Swift place that needs one of these reads it here.
 enum SecretaryIdentity {
     /// An Info.plist string Xcode filled from a build setting. nil when the key is missing or still
-    /// holds the unexpanded `$(...)`: an unsigned build has no AppIdentifierPrefix, and a test may
-    /// read the plist from the source tree.
+    /// holds a `$(...)`: an unsigned build has no AppIdentifierPrefix, and a test may read the plist
+    /// from the source tree.
     private static func expanded(_ key: String) -> String? {
         guard let value = Bundle.main.object(forInfoDictionaryKey: key) as? String,
-              !value.isEmpty, !value.hasPrefix("$(") else { return nil }
+              !value.isEmpty, !value.contains("$(") else { return nil }
         return value
     }
 
+    /// The value, or `releaseValue` when the plist has none. A Debug build may not have none: the
+    /// fallback would put Secretary Dev back on the owner's group and app id, so it asserts first.
+    private static func configured(_ key: String, _ releaseValue: String) -> String {
+        if let value = expanded(key) { return value }
+        #if DEBUG
+        assertionFailure("\(key) is missing or unexpanded: a Debug build must carry its own identity")
+        #endif
+        return releaseValue
+    }
+
     /// `group.tech.getsecretary.shared`, `…shared.dev` in Debug.
-    static var appGroup: String { expanded("SecretaryAppGroup") ?? "group.tech.getsecretary.shared" }
+    static var appGroup: String { configured("SecretaryAppGroup", "group.tech.getsecretary.shared") }
 
     /// `tech.getsecretary.app`, `tech.getsecretary.app.dev` in Debug.
-    static var bundleIdBase: String { expanded("SecretaryBundleIdBase") ?? "tech.getsecretary.app" }
+    static var bundleIdBase: String { configured("SecretaryBundleIdBase", "tech.getsecretary.app") }
 
     /// `$(AppIdentifierPrefix)tech.getsecretary.shared`, the `.dev` twin in Debug.
     static var sharedKeychainGroup: String? { expanded("SecretaryKeychainGroup") }

@@ -62,17 +62,19 @@ xcodebuild -project Secretary.xcodeproj -scheme Secretary -destination "id=$SIM"
 
 ## Secretary Dev
 
-A test run on the phone (`xcodebuild -scheme Secretary` with the default Debug configuration)
-installs **Secretary Dev** next to the owner's app instead of replacing it: `SECRETARY_ID_SUFFIX`
-in `project.yml` gives the Debug build the bundle ids `tech.getsecretary.app.dev` and
-`…app.dev.<extension>`, the app group `group.tech.getsecretary.shared.dev`, the keychain group
-`tech.getsecretary.shared.dev` and the name "Secretary Dev", all through the Info.plist keys
-`SecretaryBundleIdBase` / `SecretaryAppGroup` / `SecretaryKeychainGroup` that
-`Core/Keychain.swift` (`SecretaryIdentity`) is the only Swift reader of. Release keeps the
-shipped ids and name exactly, so `ios-install` still updates the owner's app; the Debug app signs
-out on first launch and shares no keychain item, container or widget state with it. The `.dev`
-App ID, the `.dev` keychain groups and the capabilities Apple grants per App ID (family controls,
-HealthKit, push) have to be registered for it once, under the same team.
+A phone test run installs **Secretary Dev** next to the owner's app instead of replacing it:
+`xcodebuild test -scheme Secretary …` (the test action builds the Debug configuration), or any
+build with an explicit `-configuration Debug`. A plain `xcodebuild build -scheme Secretary` builds
+Release, which is the owner's app id. `SECRETARY_ID_SUFFIX` in `project.yml` gives the Debug build
+the bundle ids `tech.getsecretary.app.dev` and `…app.dev.<extension>`, the app group
+`group.tech.getsecretary.shared.dev`, the keychain group `tech.getsecretary.shared.dev` and the
+name "Secretary Dev", all through the Info.plist keys `SecretaryBundleIdBase` /
+`SecretaryAppGroup` / `SecretaryKeychainGroup` that `Core/Keychain.swift` (`SecretaryIdentity`) is
+the only Swift reader of. Release keeps the shipped ids and name exactly, so `ios-install` still
+updates the owner's app; the Debug app starts signed out and shares no keychain item, container or
+widget state with it. The `.dev` App ID, the `.dev` keychain groups and the capabilities Apple
+grants per App ID (family controls, HealthKit, push) have to be registered for it once, under the
+same team.
 
 ## On a device
 
