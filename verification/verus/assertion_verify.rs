@@ -1883,7 +1883,7 @@ proof fn lemma_body_snoc(a: Seq<u8>, c: u8)
 
 fn push_all(out: &mut Vec<u8>, t: &Vec<u8>)
     ensures
-        out@ == old(out)@ + t@,
+        final(out)@ == old(out)@ + t@,
 {
     let ghost o0 = out@;
     let mut i: usize = 0;
@@ -1906,8 +1906,9 @@ fn push_all(out: &mut Vec<u8>, t: &Vec<u8>)
 
 fn esc_byte_exec(c: u8, out: &mut Vec<u8>)
     ensures
-        out@ == old(out)@ + esc_byte(c),
+        final(out)@ == old(out)@ + esc_byte(c),
 {
+    let ghost o0 = out@;
     if c == 34 {
         out.push(92);
         out.push(34);
@@ -1955,13 +1956,13 @@ fn esc_byte_exec(c: u8, out: &mut Vec<u8>)
         out.push(c);
     }
     proof {
-        assert(out@ =~= old(out)@ + esc_byte(c));
+        assert(out@ =~= o0 + esc_byte(c));
     }
 }
 
 fn esc_exec(s: &Vec<u8>, out: &mut Vec<u8>)
     ensures
-        out@ == old(out)@ + esc(s@),
+        final(out)@ == old(out)@ + esc(s@),
 {
     let ghost o0 = out@;
     out.push(34);
@@ -1995,27 +1996,28 @@ fn esc_exec(s: &Vec<u8>, out: &mut Vec<u8>)
 
 fn udigits_exec(u: u64, out: &mut Vec<u8>)
     ensures
-        out@ == old(out)@ + udigits(u as nat),
+        final(out)@ == old(out)@ + udigits(u as nat),
     decreases u,
 {
+    let ghost o0 = out@;
     if u < 10 {
         out.push(48 + u as u8);
         proof {
-            assert(out@ =~= old(out)@ + udigits(u as nat));
+            assert(out@ =~= o0 + udigits(u as nat));
         }
     } else {
         udigits_exec(u / 10, out);
         out.push(48 + (u % 10) as u8);
         proof {
             assert(((u as nat) / 10) as nat == (u / 10) as nat);
-            assert(out@ =~= old(out)@ + udigits(u as nat));
+            assert(out@ =~= o0 + udigits(u as nat));
         }
     }
 }
 
 fn int_text_exec(n: i64, out: &mut Vec<u8>)
     ensures
-        out@ == old(out)@ + int_text(n as int),
+        final(out)@ == old(out)@ + int_text(n as int),
 {
     let ghost o0 = out@;
     if n < 0 {
@@ -2041,7 +2043,7 @@ fn more_exec(l: &Vec<Vec<u8>>, i: usize, out: &mut Vec<u8>)
     requires
         i <= l@.len(),
     ensures
-        out@ == old(out)@ + more(views(l@).subrange(i as int, l@.len() as int)),
+        final(out)@ == old(out)@ + more(views(l@).subrange(i as int, l@.len() as int)),
     decreases l@.len() - i,
 {
     let ghost o0 = out@;
@@ -2066,7 +2068,7 @@ fn more_exec(l: &Vec<Vec<u8>>, i: usize, out: &mut Vec<u8>)
 
 fn arr_exec(l: &Vec<Vec<u8>>, out: &mut Vec<u8>)
     ensures
-        out@ == old(out)@ + arr(views(l@)),
+        final(out)@ == old(out)@ + arr(views(l@)),
 {
     let ghost o0 = out@;
     let ghost vs = views(l@);
@@ -2089,8 +2091,9 @@ fn arr_exec(l: &Vec<Vec<u8>>, out: &mut Vec<u8>)
 
 fn val_exec(v: &Val, out: &mut Vec<u8>)
     ensures
-        out@ == old(out)@ + val(js(*v)),
+        final(out)@ == old(out)@ + val(js(*v)),
 {
+    let ghost o0 = out@;
     match v {
         Val::Null => {
             out.push(110);
@@ -2098,7 +2101,7 @@ fn val_exec(v: &Val, out: &mut Vec<u8>)
             out.push(108);
             out.push(108);
             proof {
-                assert(out@ =~= old(out)@ + val(js(*v)));
+                assert(out@ =~= o0 + val(js(*v)));
             }
         },
         Val::Int(n) => int_text_exec(*n, out),
@@ -2123,7 +2126,7 @@ pub open spec fn fviews(fs: Seq<FieldV>) -> Seq<Field> {
 
 fn field_exec(f: &FieldV, out: &mut Vec<u8>)
     ensures
-        out@ == old(out)@ + field(fview(*f)),
+        final(out)@ == old(out)@ + field(fview(*f)),
 {
     let ghost o0 = out@;
     esc_exec(&f.key, out);
@@ -2139,7 +2142,7 @@ fn rest_exec(fs: &Vec<FieldV>, i: usize, out: &mut Vec<u8>)
     requires
         i <= fs@.len(),
     ensures
-        out@ == old(out)@ + rest(fviews(fs@).subrange(i as int, fs@.len() as int)),
+        final(out)@ == old(out)@ + rest(fviews(fs@).subrange(i as int, fs@.len() as int)),
     decreases fs@.len() - i,
 {
     let ghost o0 = out@;
