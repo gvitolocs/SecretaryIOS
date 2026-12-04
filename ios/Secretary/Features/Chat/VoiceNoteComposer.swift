@@ -112,14 +112,16 @@ final class VoiceNoteController {
     /// The scene's last phase, and when it went inactive (nil: it is not inactive).
     @ObservationIgnored private var scene: ScenePhase = .active
     @ObservationIgnored private var resignedAt: Date?
+    /// Wall clock of the recording's start: the recorder's own clock stops while it is paused (a call).
+    @ObservationIgnored private var recordingStartedAt: Date?
     /// Bumped by every start and every reset: a start that finishes late sees it changed and does nothing.
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var watchdog: Task<Void, Never>?
     @ObservationIgnored private var tipTask: Task<Void, Never>?
     @ObservationIgnored private(set) var startTask: Task<Void, Never>?
 
-    init(backend: (any VoiceNoteBackend)? = nil) {
-        self.backend = backend ?? StoreVoiceBackend()
+    init(backend: any VoiceNoteBackend) {
+        self.backend = backend
     }
 
     var isRecording: Bool { phase != .idle }
@@ -269,8 +271,13 @@ final class VoiceNoteController {
         lockWhenStarted = locked
         generation += 1
         let token = generation
+        let earlier = startTask
         Haptics.light()
         startTask = Task {
+            // A take that was cancelled while it was starting finishes first (and throws its recording away):
+            // every take owns its own recording, so the new one can never adopt the old one.
+            await earlier?.value
+            guard token == generation, phase == .starting else { return }
             let started = await backend.start { [weak self] in self?.error = $0 }
             guard token == generation, phase == .starting else {
                 // Discarded (signed out, left the foreground) while starting; a newer recording is not touched.
@@ -282,6 +289,7 @@ final class VoiceNoteController {
                 return
             }
             phase = .holding
+            recordingStartedAt = now()
             startWatchdog()
             log("voice.start", [:])
             if let reason = lockWhenStarted {
@@ -375,7 +383,8 @@ final class VoiceNoteController {
     /// Throws the recording away (slide left, or the trash when locked).
     func cancel(reason: CancelReason = .trash) {
         guard phase != .idle else { return }
-        if phase != .starting { backend.discard() }
+        // Also while starting: the recorder may be coming up right now, and that take must not survive.
+        backend.discard()
         reset()
         // Sliding left keeps the finger down: its moves must not start a new recording.
         if reason != .slideLeft { touching = false }
@@ -391,6 +400,7 @@ final class VoiceNoteController {
         translation = .zero
         releasedWhileStarting = nil
         lockWhenStarted = nil
+        recordingStartedAt = nil
         watchdog?.cancel()
         watchdog = nil
     }
@@ -425,7 +435,10 @@ final class VoiceNoteController {
             reset()
             return true
         }
-        if recorder.elapsed >= VoiceNote.maxDuration - Self.capMargin {
+        let limit = VoiceNote.maxDuration - Self.capMargin
+        // A paused recording (an interruption) does not advance `elapsed` but still holds the microphone session.
+        let wall = recordingStartedAt.map { now().timeIntervalSince($0) } ?? 0
+        if recorder.elapsed >= limit || wall >= limit {
             stopToDraft(.cap)
             return true
         }
@@ -433,13 +446,49 @@ final class VoiceNoteController {
     }
 }
 
-/// The real thing: the chat store's AAC recorder (a local file) and the store's upload.
+/// The recorder the real backend drives (`MemoRecorder`; tests use a fake that needs no microphone).
+@MainActor
+protocol VoiceNoteRecording: VoiceMeter {
+    func start() async
+    func stop() -> FinishedRecording?
+    func discard()
+}
+
+extension MemoRecorder: VoiceNoteRecording {}
+
+/// What the real backend needs from the chat store. There is deliberately no voice socket in it: audio leaves the
+/// phone only through `uploadVoiceNote`.
+@MainActor
+protocol VoiceNoteChat: AnyObject {
+    var voiceRecorder: any VoiceNoteRecording { get }
+    func takeReply() -> TimelineItem?
+    @discardableResult func beginReply(_ item: TimelineItem) -> Bool
+    func uploadVoiceNote(_ note: VoiceNote, replyTo: String?) async -> Bool
+}
+
+extension ChatStore: VoiceNoteChat {
+    var voiceRecorder: any VoiceNoteRecording { noteRecorder }
+    func uploadVoiceNote(_ note: VoiceNote, replyTo: String?) async -> Bool {
+        await sendVoiceNote(note, replyTo: replyTo)
+    }
+}
+
+/// The real thing: the chat's AAC recorder (a local file) and its upload.
+///
+/// Every take owns its own recording. `takes` counts them: `start` notes its number, and when `discard` (or a newer
+/// take) has moved the counter on by the time the recorder is up, that recording is thrown away, file and all. A
+/// recorder that is already running at `start` belongs to an abandoned take and is never adopted.
 @MainActor
 final class StoreVoiceBackend: VoiceNoteBackend {
-    weak var store: ChatStore?
+    private weak var chat: (any VoiceNoteChat)?
+    private var takes = 0
 
-    var isReady: Bool { store != nil }
-    var meter: (any VoiceMeter)? { store?.noteRecorder }
+    init(chat: any VoiceNoteChat) {
+        self.chat = chat
+    }
+
+    var isReady: Bool { chat != nil }
+    var meter: (any VoiceMeter)? { chat?.voiceRecorder }
 
     var micPermission: VoiceMicPermission {
         switch AVAudioApplication.shared.recordPermission {
@@ -459,31 +508,42 @@ final class StoreVoiceBackend: VoiceNoteBackend {
 
     /// Records AAC to a file. The voice socket is not opened here: audio leaves only in `deliver`.
     func start(onProblem: @escaping (String) -> Void) async -> Bool {
-        guard let recorder = store?.noteRecorder else { return false }
+        guard let recorder = chat?.voiceRecorder else { return false }
+        // Whatever is running now is an earlier take's: never the new note's audio.
+        if recorder.isActive { recorder.discard() }
+        takes += 1
+        let take = takes
         await recorder.start()
+        guard take == takes else {
+            // Cancelled (or replaced) while the recorder was coming up: this take's recording must not live on.
+            if recorder.isActive { recorder.discard() }
+            return false
+        }
         if !recorder.isActive, let problem = recorder.error { onProblem(problem) }
         return recorder.isActive
     }
 
     func finish() -> VoiceNote? {
-        guard let recorder = store?.noteRecorder else { return nil }
+        guard let recorder = chat?.voiceRecorder else { return nil }
         let levels = recorder.levelHistory
         guard let finished = recorder.stop() else { return nil }
         return VoiceNote(url: finished.url, duration: finished.duration, levels: levels, recordedAt: finished.startedAt)
     }
 
+    /// Ends the current take, started or still starting.
     func discard() {
-        if store?.noteRecorder.isActive == true { store?.noteRecorder.discard() }
+        takes += 1
+        if let recorder = chat?.voiceRecorder, recorder.isActive { recorder.discard() }
     }
 
     func deliver(_ note: VoiceNote, onFailure: @escaping (String) -> Void) -> Bool {
-        guard let store else { return false }
+        guard let chat else { return false }
         // A reply when the quote bar is up (swipe left before recording).
-        let reply = store.takeReply()
+        let reply = chat.takeReply()
         Task {
-            if !(await store.sendVoiceNote(note, replyTo: reply?.id)) {
+            if !(await chat.uploadVoiceNote(note, replyTo: reply?.id)) {
                 try? FileManager.default.removeItem(at: note.url)
-                if let reply { store.beginReply(reply) }
+                if let reply { chat.beginReply(reply) }
                 onFailure(String(localized: "Couldn't send this. Try again."))
             }
         }

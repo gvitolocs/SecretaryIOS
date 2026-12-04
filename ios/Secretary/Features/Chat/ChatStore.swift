@@ -109,9 +109,7 @@ final class ChatStore {
     /// The mic button's state machine and the draft it may leave. Owned here, not by the composer view, so a draft
     /// survives a tab change and the app's scene observer reaches it (`RootView`).
     @ObservationIgnored lazy var voiceNote: VoiceNoteController = {
-        let backend = StoreVoiceBackend()
-        backend.store = self
-        return VoiceNoteController(backend: backend)
+        VoiceNoteController(backend: StoreVoiceBackend(chat: self))
     }()
     var secretsAPI: SecretaryAPI { api() }
     let database: ChatDatabase

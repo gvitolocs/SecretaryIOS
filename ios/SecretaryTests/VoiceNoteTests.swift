@@ -258,7 +258,9 @@ private final class FakeMeter: VoiceMeter {
     var error: String?
 }
 
-/// A fake recorder and chat. `leftThePhone` counts every moment audio could leave: only `deliver` may raise it.
+/// A fake recorder and chat that models takes like the real backend: every `start` is a take with its own file; a
+/// take that is discarded (or replaced) before its recorder comes up deletes its file and reports false.
+/// `leftThePhone` counts every moment audio could leave: only `deliver` may raise it.
 @MainActor
 private final class FakeBackend: VoiceNoteBackend {
     let fakeMeter = FakeMeter()
@@ -266,28 +268,51 @@ private final class FakeBackend: VoiceNoteBackend {
     var micPermission = VoiceMicPermission.granted
     var meter: (any VoiceMeter)? { fakeMeter }
     var accepts = true
-    /// `start` waits until `releaseStart()` (the recorder is slow to start).
-    var holdStart = false
+    /// The next `start` waits until `releaseStart()` (the recorder is slow to start).
+    var holdNextStart = false
     private var gate: CheckedContinuation<Void, Never>?
     private var released = false
-    private(set) var started = 0
+    private var counter = 0
+    private var activeURL: URL?
+    private(set) var startedURLs: [URL] = []
+    private(set) var deletedURLs: [URL] = []
     private(set) var discarded = 0
     private(set) var leftThePhone = 0
     private(set) var delivered: [VoiceNote] = []
-    private let note = VoiceNote(url: URL(fileURLWithPath: "voice-test.aac"), duration: 3)
 
     func requestPermission() {}
     func silenceAudio() {}
     func start(onProblem: @escaping (String) -> Void) async -> Bool {
-        started += 1
-        if holdStart, !released { await withCheckedContinuation { gate = $0 } }
+        counter += 1
+        let mine = counter
+        let url = URL(fileURLWithPath: "take-\(mine).aac")
+        startedURLs.append(url)
+        if holdNextStart, !released {
+            holdNextStart = false
+            await withCheckedContinuation { gate = $0 }
+        }
+        guard mine == counter else {
+            deletedURLs.append(url)
+            return false
+        }
+        activeURL = url
         fakeMeter.isActive = true
         return true
     }
     /// Works before or after `start` is waiting.
     func releaseStart() { released = true; gate?.resume(); gate = nil }
-    func finish() -> VoiceNote? { fakeMeter.isActive = false; return note }
-    func discard() { fakeMeter.isActive = false; discarded += 1 }
+    func finish() -> VoiceNote? {
+        fakeMeter.isActive = false
+        defer { activeURL = nil }
+        return activeURL.map { VoiceNote(url: $0, duration: 3) }
+    }
+    func discard() {
+        counter += 1
+        fakeMeter.isActive = false
+        if let activeURL { deletedURLs.append(activeURL) }
+        activeURL = nil
+        discarded += 1
+    }
     func deliver(_ note: VoiceNote, onFailure: @escaping (String) -> Void) -> Bool {
         guard accepts else { return false }
         leftThePhone += 1
@@ -296,7 +321,99 @@ private final class FakeBackend: VoiceNoteBackend {
     }
 }
 
+/// A recorder that needs no microphone; `gate` models the permission prompt that holds `start` up.
 @MainActor
+private final class FakeRecorder: VoiceNoteRecording {
+    var state: MemoRecorder.State = .idle
+    var elapsed: TimeInterval = 0
+    var levels: [Float] = []
+    var levelHistory: [Float] = []
+    var error: String?
+    var isActive: Bool { state != .idle }
+    var holdStart = false
+    private var gate: CheckedContinuation<Void, Never>?
+    private var released = false
+    private(set) var started = 0
+    private(set) var discarded = 0
+    private(set) var stopped = 0
+
+    func start() async {
+        started += 1
+        if holdStart, !released {
+            holdStart = false
+            await withCheckedContinuation { gate = $0 }
+        }
+        state = .recording
+    }
+    func release() { released = true; gate?.resume(); gate = nil }
+    func stop() -> FinishedRecording? {
+        stopped += 1
+        state = .idle
+        return FinishedRecording(clientId: "c\(started)", url: URL(fileURLWithPath: "rec-\(started).aac"), startedAt: Date(), duration: 3)
+    }
+    func discard() { discarded += 1; state = .idle }
+}
+
+@MainActor
+private final class FakeChat: VoiceNoteChat {
+    let recorder = FakeRecorder()
+    var voiceRecorder: any VoiceNoteRecording { recorder }
+    private(set) var uploads: [VoiceNote] = []
+    func takeReply() -> TimelineItem? { nil }
+    func beginReply(_ item: TimelineItem) -> Bool { true }
+    func uploadVoiceNote(_ note: VoiceNote, replyTo: String?) async -> Bool {
+        uploads.append(note)
+        return true
+    }
+}
+
+@MainActor
+final class StoreVoiceBackendTests: XCTestCase {
+    private var chat: FakeChat!
+    private var backend: StoreVoiceBackend!
+
+    override func setUp() {
+        super.setUp()
+        chat = FakeChat()
+        backend = StoreVoiceBackend(chat: chat)
+    }
+
+    func testRecordingNeverUploadsAndOnlyDeliverDoes() async throws {
+        XCTAssertTrue(await backend.start { _ in })
+        let note = try XCTUnwrap(backend.finish())
+        XCTAssertTrue(chat.uploads.isEmpty, "start and finish upload nothing (and the chat seam has no voice socket)")
+        XCTAssertTrue(backend.deliver(note) { _ in })
+        await Task.yield()
+        XCTAssertEqual(chat.uploads.count, 1)
+    }
+
+    func testATakeCancelledWhileStartingIsDiscardedWhenItLandsLate() async {
+        chat.recorder.holdStart = true
+        let start = Task { await backend.start { _ in } }
+        await Task.yield()
+        backend.discard()
+        chat.recorder.release()
+        let started = await start.value
+        XCTAssertFalse(started)
+        XCTAssertFalse(chat.recorder.isActive, "the late recording did not survive its cancel")
+        XCTAssertEqual(chat.recorder.discarded, 1)
+    }
+
+    func testARunningRecorderIsNeverAdopted() async {
+        chat.recorder.state = .recording
+        XCTAssertTrue(await backend.start { _ in })
+        XCTAssertEqual(chat.recorder.discarded, 1, "the leftover was thrown away, not handed to the new note")
+        XCTAssertEqual(chat.recorder.started, 1)
+    }
+
+    func testWithoutAChatNothingIsReady() {
+        let none = StoreVoiceBackend(chat: FakeChat())
+        // The chat is held weakly: once it is gone the backend is not ready and takes nothing.
+        XCTAssertFalse(none.isReady)
+        XCTAssertFalse(none.deliver(VoiceNote(url: URL(fileURLWithPath: "x.aac"), duration: 1)) { _ in })
+    }
+}
+
 final class VoiceNotePrivacyTests: XCTestCase {
     private var backend: FakeBackend!
     private var voice: VoiceNoteController!
@@ -318,6 +435,11 @@ final class VoiceNotePrivacyTests: XCTestCase {
     }
 
     private func later(_ seconds: TimeInterval) { clock = clock.addingTimeInterval(seconds) }
+
+    /// Lets the start task run up to where it waits for the recorder.
+    private func settle() async {
+        for _ in 0..<5 { await Task.yield() }
+    }
 
     /// Finger down, recorder running (holding).
     private func hold() async {
@@ -408,23 +530,25 @@ final class VoiceNotePrivacyTests: XCTestCase {
     }
 
     func testBackgroundWhileStartingDiscardsWhenTheRecorderComesUp() async {
-        backend.holdStart = true
+        backend.holdNextStart = true
         voice.touchChanged(.zero)
+        await settle()
         XCTAssertEqual(voice.phase, .starting)
         voice.sceneChanged(.background)
         XCTAssertEqual(voice.phase, .idle)
         backend.releaseStart()
         await voice.startTask?.value
         XCTAssertEqual(voice.phase, .idle)
-        XCTAssertEqual(backend.discarded, 1, "the recorder that came up late is thrown away")
+        XCTAssertEqual(backend.deletedURLs, backend.startedURLs, "the take that came up late is thrown away, file and all")
         XCTAssertNil(voice.draft)
         assertNothingSent()
         XCTAssertEqual(reasons("voice.cancel"), ["background"])
     }
 
     func testCancelWhileStartingThenLeavingNeverLocks() async {
-        backend.holdStart = true
+        backend.holdNextStart = true
         voice.touchChanged(.zero)
+        await settle()
         voice.sceneChanged(.inactive)
         voice.touchCancelled()
         voice.sceneChanged(.background)
@@ -437,8 +561,9 @@ final class VoiceNotePrivacyTests: XCTestCase {
     }
 
     func testSystemCancelWhileStartingLocksWhenTheRecorderIsUpInTheForeground() async {
-        backend.holdStart = true
+        backend.holdNextStart = true
         voice.touchChanged(.zero)
+        await settle()
         voice.touchCancelled()
         backend.releaseStart()
         await voice.startTask?.value
@@ -522,8 +647,9 @@ final class VoiceNotePrivacyTests: XCTestCase {
     }
 
     func testReleaseWhileStartingSendsWhenTheRecorderComesUp() async {
-        backend.holdStart = true
+        backend.holdNextStart = true
         voice.touchChanged(.zero)
+        await settle()
         voice.touchEnded(.zero)
         XCTAssertEqual(backend.leftThePhone, 0)
         backend.releaseStart()
@@ -631,17 +757,42 @@ final class VoiceNotePrivacyTests: XCTestCase {
         assertNothingSent()
     }
 
-    // MARK: Stale starts
+    // MARK: Every take owns its recording
 
-    func testALateStartNeverTouchesTheNextRecording() async {
-        backend.holdStart = true
+    func testADiscardedTakeNeverBecomesTheNextNote() async {
+        backend.holdNextStart = true
         voice.touchChanged(.zero)
-        let stale = voice.startTask
-        voice.cancel()
+        await settle()
+        let first = backend.startedURLs[0]
+        voice.sceneChanged(.background)          // cancelled while the recorder is still coming up
         XCTAssertEqual(voice.phase, .idle)
-        backend.releaseStart()
-        await stale?.value
-        XCTAssertEqual(voice.phase, .idle, "the old start did not turn into a recording")
-        XCTAssertEqual(backend.discarded, 1)
+        voice.touchChanged(.zero)                // the owner presses again
+        XCTAssertEqual(voice.phase, .starting)
+        let second = voice.startTask
+        await settle()
+        XCTAssertEqual(backend.startedURLs, [first], "the new take waits for the old one to finish")
+        backend.releaseStart()                   // the first take lands late
+        await second?.value
+        XCTAssertEqual(voice.phase, .holding)
+        XCTAssertEqual(backend.deletedURLs, [first], "the first take's file is deleted")
+        voice.touchEnded(.zero)
+        XCTAssertEqual(backend.delivered.map(\.url), [backend.startedURLs[1]], "the note is the second take's audio")
+        XCTAssertNotEqual(backend.delivered.first?.url, first)
+    }
+
+    // MARK: A paused recording
+
+    func testAPausedRecordingStopsToADraftOnTheWallClock() async {
+        await lockBySlidingUp()
+        backend.fakeMeter.state = .paused        // an interruption: `elapsed` stands still
+        backend.fakeMeter.elapsed = 12
+        later(cap - 1)
+        XCTAssertFalse(voice.watchdogTick())
+        later(2)
+        XCTAssertTrue(voice.watchdogTick())
+        XCTAssertEqual(voice.phase, .idle)
+        XCTAssertNotNil(voice.draft)
+        assertNothingSent()
+        XCTAssertEqual(reasons("voice.stop_to_draft"), ["cap"])
     }
 }
