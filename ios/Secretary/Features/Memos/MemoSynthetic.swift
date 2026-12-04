@@ -86,20 +86,20 @@ enum MemoRecordSelfTest {
             }
             return
         }
-        // `-SecretaryMemoQualityTest YES`: start through the Lock Screen control's intent, record
+        // `-SecretaryMemoQualityTest YES`: start the recorder (a launch argument, no lifecycle callback), record
         // ten seconds, and keep the file as Caches/memo-quality-test.aac (never uploaded) with
         // its format in the log.
         if defaults.bool(forKey: "SecretaryMemoQualityTest") {
             Task { @MainActor in
                 let rec = store.recorder
                 do {
-                    _ = try await StartMemoRecordingIntent().perform()
+                    try await MemoRecordingCenter.start()
                 } catch {
-                    MemoLog.write("quality: intent failed: \(error)")
+                    MemoLog.write("quality: start failed: \(error)")
                     return
                 }
                 try? await Task.sleep(for: .seconds(1))
-                MemoLog.write("quality: started by intent state=\(rec.state) live=\(rec.activityReport)")
+                MemoLog.write("quality: started state=\(rec.state) live=\(rec.activityReport)")
                 try? await Task.sleep(for: .seconds(9))
                 MemoRecordingCenter.logCost()
                 guard let r = rec.stop() else { return MemoLog.write("quality: nothing recorded") }
@@ -114,24 +114,7 @@ enum MemoRecordSelfTest {
             }
             return
         }
-        // `-SecretaryMemoBackgroundStartTest YES`: once the app is in the background (open
-        // another app), start through the intent as the Lock Screen control does, then discard.
-        if defaults.bool(forKey: "SecretaryMemoBackgroundStartTest") {
-            var token: NSObjectProtocol?
-            token = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
-                if let token { NotificationCenter.default.removeObserver(token) }
-                Task { @MainActor in
-                    let rec = store.recorder
-                    try? await Task.sleep(for: .seconds(3))
-                    do { _ = try await StartMemoRecordingIntent().perform() } catch { MemoLog.write("background start: intent failed: \(error)") }
-                    try? await Task.sleep(for: .seconds(4))
-                    MemoLog.write("background start: state=\(rec.state) elapsed=\(String(format: "%.1f", rec.elapsed)) live=\(rec.activityReport)")
-                    rec.discard()
-                }
-            }
-            MemoLog.write("background start: waiting for the app to go to the background")
-            return
-        }
+        // No self-test starts the microphone from a lifecycle callback (didEnterBackground, willResignActive, scene changes).
         guard defaults.bool(forKey: "SecretaryMemoRecordTest") else { return }
         Task { @MainActor in
             let rec = store.recorder
@@ -151,7 +134,7 @@ enum MemoRecordSelfTest {
     }
 }
 /// Debug builds only: `-SecretaryMemoMinimalTest YES` opens a blank window without AppModel and
-/// starts a memo through the Lock Screen control's intent, as a background launch for it does;
+/// starts a memo at launch (a launch argument);
 /// it records eight seconds, logs the cost (memo-log.txt) and discards the recording. Compare with
 /// `-SecretaryMemoQualityTest`, which runs with the whole app.
 @MainActor
@@ -165,7 +148,7 @@ enum MemoMinimalLaunchTest {
     }
 
     static func run() async {
-        do { _ = try await StartMemoRecordingIntent().perform() } catch {
+        do { try await MemoRecordingCenter.start() } catch {
             return MemoLog.write("minimal test: intent failed: \(error)")
         }
         try? await Task.sleep(for: .seconds(8))
