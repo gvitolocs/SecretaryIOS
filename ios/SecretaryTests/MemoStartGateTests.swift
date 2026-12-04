@@ -1,3 +1,4 @@
+import AppIntents
 import UIKit
 import XCTest
 @testable import Secretary
