@@ -365,7 +365,8 @@ final class AppModel {
         // sending) and old share copies: directory walks nobody waits for.
         Task.detached(priority: .utility) {
             AttachmentStore.purgePending()
-            VoiceNoteFiles.purge()
+            // Nothing records at launch and a draft lives only in memory: whatever is here is an orphan.
+            VoiceNoteFiles.purge(olderThan: 0)
             ChatShareResolver.purgeScratch()
         }
         let device = device

@@ -48,7 +48,8 @@ enum VoiceNoteFiles {
         return "voice-\(formatter.string(from: date)).\(ext)"
     }
 
-    /// Leftovers of notes that never left (the app was killed while recording or before sending).
+    /// Leftovers of notes that never left (the app was killed while recording or before sending). `olderThan: 0`
+    /// at launch, when no recording or draft exists yet.
     static func purge(olderThan age: TimeInterval = 24 * 60 * 60, now: Date = Date(), in directory: URL = VoiceNoteFiles.directory) {
         guard let entries = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey])
         else { return }
