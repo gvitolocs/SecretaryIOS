@@ -2912,7 +2912,7 @@ posts one card to the owner's chat (`meta.kind: secret_request`): who asks and w
 `tl:<item>`) goes with it. Answer `{status: asked | already_asked, itemId, name, project,
 environment, path, projectKnown: bool | null, createProject}`; the same request within 10 minutes
 is `already_asked` with the first card. The owner then saves through `POST /v1/secrets` as usual,
-so the value never passes through the agent, the timeline or a log. `POST /v1/secrets/run` (`secretary-mcp` `secret_run`) finds a secret that is already stored and starts `run` with the value only in one environment variable. The answer is `{name, project, environment, path, command, exit, output}` and `output` has the value removed. The sheet matches `project`
+so the value never passes through the agent, the timeline or a log. `POST /v1/secrets/run` (`secretary-mcp` `secret_run`) finds a secret that is already stored and starts `run` with the value only in one environment variable. The answer is `{name, project, environment, path, command, exit, output}` and `output` has the value removed. The run is not written to the owner's chat and does not push: a "Ran …" line was a phone notification for every command. The journal still records the name, the command and the exit code. The sheet matches `project`
 by id, alias, slug or name, never picks another project for it, and puts the cursor in the value.
 
 **The queue and its cards.** A request names a secret, never a value, and waits in Lucina's queue
