@@ -442,8 +442,8 @@ struct Exec {
     /// The line a failed build-root check said (LA-R201 M1): once a step finds the root unmounted,
     /// every later step is refused with it and the job ends with it.
     not_mounted: Option<String>,
-    /// The step being run does not use the target and is not guarded (LA-R205b 2:
-    /// `deploy-guard record`, which must record an install that happened).
+    /// The step being run does not use the target and is not guarded ([`Exec::sh_unguarded`]: a
+    /// deploy's health and `deploy-guard record`, which must check and record an install that happened).
     unguarded: bool,
 }
 
@@ -679,9 +679,11 @@ impl Exec {
 
     /// Finish cleanup while the executor still holds the job's flock, regardless of outcome. A job
     /// that found its build root unmounted sweeps nothing. At the start it ends with that line; later
-    /// (LA-R205b 2) a job that did its work (a merge pushed, a deploy recorded) keeps its outcome and
-    /// logs the line, and a failed one becomes `BUILD_ROOT_NOT_MOUNTED` with the line before its own
-    /// failure text, `landed` and the rest kept.
+    /// (LA-R205b 2) a job that did its work (a merge pushed, a deploy recorded) keeps its outcome,
+    /// `ok` and `landed`, with the line logged and added to its message (LA-R210 s2), and a failed
+    /// one becomes `BUILD_ROOT_NOT_MOUNTED` with the line before its own failure text, `landed` and
+    /// the rest kept. The root is checked once more after the work (LA-R210 s1): a step that does
+    /// not check (an install, health, record) may have run while the disk went away.
     fn job(&mut self) -> Outcome {
         if let Err(line) = self.check_build_root() {
             return fail("BUILD_ROOT_NOT_MOUNTED", line);
@@ -690,12 +692,14 @@ impl Exec {
             JobKind::Merge => self.merge(),
             JobKind::Deploy => self.deploy(),
         };
+        let _ = self.check_build_root();
         if let Some(line) = self.not_mounted.clone() {
             if outcome.ok {
                 self.say(&format!(
                     "{line} (after the job's work: {} stands; no sweep)",
                     outcome.code
                 ));
+                outcome.message = format!("{}; {line}", outcome.message);
             } else {
                 outcome.message = format!("{line}; {}", outcome.message);
                 outcome.code = "BUILD_ROOT_NOT_MOUNTED".into();
@@ -755,6 +759,15 @@ impl Exec {
             let _ = writeln!(self.log, "{e}");
         }
         r
+    }
+
+    /// [`Exec::sh`] for a step that does not use the target (`deploy-guard record`, a deploy's
+    /// health): not refused when the build root went away (LA-R205b 2, LA-R210 s4).
+    fn sh_unguarded(&mut self, cwd: &Path, cmd: &str, timeout_min: u64) -> bool {
+        self.unguarded = true;
+        let ok = self.sh(cwd, cmd, timeout_min);
+        self.unguarded = false;
+        ok
     }
 
     /// `bash -c cmd` in `cwd` with output into the log, under `timeout_min` minutes. Returns its
@@ -2178,8 +2191,10 @@ impl Exec {
                 ..Outcome::default()
             };
         }
+        // Health asks the installed runtime, not the target: not guarded (LA-R210 s4), so an
+        // install the disk outlived is still checked and recorded.
         if let Some(health) = &recipe.health {
-            if !self.sh(&dir, health, 5) {
+            if !self.sh_unguarded(&dir, health, 5) {
                 return Outcome {
                     ok: false,
                     code: "UNHEALTHY".into(),
@@ -2202,17 +2217,14 @@ impl Exec {
         );
         // The install happened: record it even if the build root went away meanwhile. The record
         // does not use the target, so it is not guarded (LA-R205b 2).
-        self.unguarded = true;
-        let recorded = self.sh(
+        if !self.sh_unguarded(
             &dir,
             &format!(
                 "deploy-guard record --runtime {rq} --repo {dq} --note {}",
                 repo::shell_quote(&note)
             ),
             5,
-        );
-        self.unguarded = false;
-        if !recorded {
+        ) {
             return Outcome {
                 ok: false,
                 code: "RECORD_FAILED".into(),
