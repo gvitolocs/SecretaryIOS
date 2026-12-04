@@ -11,9 +11,9 @@ use axum::body::Body;
 use axum::http::Method;
 use axum::response::Response;
 use lucina_tools::mail::Mailbox;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
-use crate::api::{ApiError, ok, read_json};
+use crate::api::{ok, read_json, ApiError};
 
 const BODY_BYTES: usize = 64 * 1024;
 

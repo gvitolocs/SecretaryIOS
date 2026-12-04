@@ -5,10 +5,10 @@
 
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::mail::{self, Mailbox};
-use crate::{Ctx, SideEffect, Tool, ToolError, ToolResult, schema_for};
+use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
 #[derive(Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

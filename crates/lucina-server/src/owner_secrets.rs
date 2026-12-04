@@ -1020,7 +1020,10 @@ fn request_run(body: &Value) -> Result<Vec<String>, ApiError> {
         return Ok(Vec::new());
     };
     let Value::Array(items) = v else {
-        return Err(request_error("bad_request", "run must be a list of strings"));
+        return Err(request_error(
+            "bad_request",
+            "run must be a list of strings",
+        ));
     };
     if items.is_empty() {
         return Ok(Vec::new());
@@ -1028,7 +1031,10 @@ fn request_run(body: &Value) -> Result<Vec<String>, ApiError> {
     let mut argv = Vec::new();
     for item in items {
         let Some(s) = item.as_str() else {
-            return Err(request_error("bad_request", "run must be a list of strings"));
+            return Err(request_error(
+                "bad_request",
+                "run must be a list of strings",
+            ));
         };
         argv.push(s.to_owned());
     }
@@ -1066,7 +1072,10 @@ pub fn parse_run(body: &Value) -> Result<lucina_secrets::plan::Job, ApiError> {
         ));
     };
     if let Some(k) = m.keys().find(|k| !FIELDS.contains(&k.as_str())) {
-        return Err(request_error("bad_request", &format!("unknown field {k:?}")));
+        return Err(request_error(
+            "bad_request",
+            &format!("unknown field {k:?}"),
+        ));
     }
     let slug = |key: &str, max: usize| -> Result<String, ApiError> {
         body[key]
@@ -1145,8 +1154,7 @@ pub async fn run(st: &crate::AppState, body: &Value) -> Result<Value, ApiError> 
             "Lucina secrets is not configured",
         )
     })?;
-    let reference = lucina_secrets::SecretRef::parse(&job.reference())
-        .map_err(secret_run_error)?;
+    let reference = lucina_secrets::SecretRef::parse(&job.reference()).map_err(secret_run_error)?;
     let value = store
         .resolve(&reference, "secret_run")
         .await
@@ -1216,7 +1224,9 @@ pub(crate) fn request_card(r: &SecretRequest, known: Option<bool>) -> (String, V
     if !r.run.is_empty() {
         text.push_str("\nAfter Lucina secrets has it, the agent can ask her to run `");
         text.push_str(&r.run.join(" "));
-        text.push_str("`. Lucina secrets supplies the value to that program. It does not come back.");
+        text.push_str(
+            "`. Lucina secrets supplies the value to that program. It does not come back.",
+        );
     }
     // `target` too: sheets bundled before 2026-11-01 (the Mac app's) match `project` by id only,
     // but resolve a target by slug or name; newer sheets ignore it when `project` is set.
@@ -2110,14 +2120,18 @@ mod tests {
     #[test]
     fn a_plan_names_the_secret_and_the_tool() {
         let mut body = wifi_request();
-        body["plan"] = json!("1. Find GBGO_WIFI_PSK in Lucina secrets.\n2. Run lucinamail once it is saved.");
+        body["plan"] =
+            json!("1. Find GBGO_WIFI_PSK in Lucina secrets.\n2. Run lucinamail once it is saved.");
         body["run"] = json!(["lucinamail", "list"]);
         body["env"] = json!("LUCINAMAIL_PASSWORD");
         let r = parse_request(&body).unwrap();
         assert_eq!(r.run, vec!["lucinamail".to_string(), "list".to_string()]);
         assert_eq!(r.env_var, "LUCINAMAIL_PASSWORD");
         let (text, _, _) = request_card(&r, Some(true));
-        assert!(text.contains("Plan:\n1. Find GBGO_WIFI_PSK in Lucina secrets"), "{text}");
+        assert!(
+            text.contains("Plan:\n1. Find GBGO_WIFI_PSK in Lucina secrets"),
+            "{text}"
+        );
         assert!(text.contains("lucinamail list"), "{text}");
         assert!(text.contains("Lucina secrets supplies the value"), "{text}");
 
