@@ -71,8 +71,9 @@ a coordinator that sequences merges (a merge queue), a FIFO queue for shared res
      health), and, for a gate that waits for a bq slot, again in its wrapper after the grant: missing, a link or a directory
      (or the root, or a folder under it, being a link) fails the job with `BUILD_ROOT_NOT_MOUNTED` ("the build root's volume
      is not mounted: …"), creating nothing, skipping the sweep, never falling back to `/`. A job that already did its work (a
-     merge pushed, a deploy installed and recorded) keeps its outcome and logs the line; a failed one keeps `landed` and its
-     own failure text after the line. `deploy-guard record` does not use the target and is not guarded. agentd writes the
+     merge pushed, a deploy installed and recorded) keeps its outcome, logs the line and adds it to its message; a failed one
+     keeps `landed` and its own failure text after the line. The root is checked once more after the job's work, before the
+     sweep. A deploy's `health` and `deploy-guard record` do not use the target and are not guarded. agentd writes the
      root into the job (`build_root`) and logs it at start; the executor also guards any target under
      `<passwd home>/mnt/mybook` on its own, and fails closed when it cannot read its passwd home and a build root is in play.
      Only a host with the
@@ -108,6 +109,10 @@ outputs while reusing stable dependencies.
 
 `lagent deploy <runtime> [--note <text>] [--force] [--no-wait]`
 
+- Its `CARGO_TARGET_DIR` is `<target root>/<Repo>-deploy`, beside `<Repo>-landing`: on a host with the build root that
+  is `<build root>/landing/<Repo>-deploy`, under the same marker guard. `health` and `deploy-guard record` do not use the
+  target and are not guarded; after the job the root is checked once more, and a deploy the disk outlived keeps
+  `DEPLOYED` with the not-mounted line in its message and no sweep.
 - A job like a merge (same queue, same lock). In `~/Projects/.worktrees/<Repo>/.deploy` at the trunk's tip:
   `deploy-guard plan` (up to date: `NOTHING_TO_DEPLOY` unless `--force`), the recipe's `build`,
   `deploy-guard check` (refused: `REFUSED`; it already refuses anything but main's tip and anything that drops a
