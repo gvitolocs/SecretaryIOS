@@ -379,7 +379,8 @@ final class StoreVoiceBackendTests: XCTestCase {
     }
 
     func testRecordingNeverUploadsAndOnlyDeliverDoes() async throws {
-        XCTAssertTrue(await backend.start { _ in })
+        let started = await backend.start { _ in }
+        XCTAssertTrue(started)
         let note = try XCTUnwrap(backend.finish())
         XCTAssertTrue(chat.uploads.isEmpty, "start and finish upload nothing (and the chat seam has no voice socket)")
         XCTAssertTrue(backend.deliver(note) { _ in })
@@ -389,7 +390,7 @@ final class StoreVoiceBackendTests: XCTestCase {
 
     func testATakeCancelledWhileStartingIsDiscardedWhenItLandsLate() async {
         chat.recorder.holdStart = true
-        let start = Task { await backend.start { _ in } }
+        let start = Task { await self.backend.start { _ in } }
         await Task.yield()
         backend.discard()
         chat.recorder.release()
@@ -401,7 +402,8 @@ final class StoreVoiceBackendTests: XCTestCase {
 
     func testARunningRecorderIsNeverAdopted() async {
         chat.recorder.state = .recording
-        XCTAssertTrue(await backend.start { _ in })
+        let started = await backend.start { _ in }
+        XCTAssertTrue(started)
         XCTAssertEqual(chat.recorder.discarded, 1, "the leftover was thrown away, not handed to the new note")
         XCTAssertEqual(chat.recorder.started, 1)
     }
@@ -414,6 +416,7 @@ final class StoreVoiceBackendTests: XCTestCase {
     }
 }
 
+@MainActor
 final class VoiceNotePrivacyTests: XCTestCase {
     private var backend: FakeBackend!
     private var voice: VoiceNoteController!
