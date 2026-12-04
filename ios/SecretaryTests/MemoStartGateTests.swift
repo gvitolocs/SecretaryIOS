@@ -67,7 +67,7 @@ final class MemoStartGateTests: XCTestCase {
 
         let start: Any = StartMemoRecordingIntent()
         XCTAssertFalse(start is any LiveActivityIntent)
-        XCTAssertFalse(start is any AudioRecordingIntent)
+        if #available(iOS 18, *) { XCTAssertFalse(start is any AudioRecordingIntent) }
     }
 
     /// The start intent only hands the app a route (opened with the app, gated); it never touches the recorder itself.
