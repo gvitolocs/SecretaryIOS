@@ -77,8 +77,8 @@ final class ChatStore {
     /// The mic button's recorder: voice notes go to Caches/ChatNotes, without a Live Activity. Separate from
     /// the memos' recorder; only one of the two may hold the microphone.
     let noteRecorder = MemoRecorder(directory: VoiceNoteFiles.directory, liveActivity: false)
-    /// The streaming microphone for voice notes (used while the voice socket is open), and the socket itself
-    /// (set by AppModel; nil in tests).
+    /// The streaming microphone, and the voice socket itself (set by AppModel; nil in tests). The mic button does not
+    /// use them: a voice note is a local file until the owner sends it (`VoiceNoteBackend`).
     let noteCapture = VoiceCapture()
     @ObservationIgnored var voiceSocket: VoiceSocket?
     /// Lucina's spoken answers to voice notes (`meta.voiceReply`).
@@ -106,6 +106,13 @@ final class ChatStore {
     @ObservationIgnored private let api: () -> SecretaryAPI
     /// The owner's queue of secret requests, as the chat's cards draw it (SecretCard.swift).
     @ObservationIgnored lazy var secretQueue = SecretQueueStore(api: api)
+    /// The mic button's state machine and the draft it may leave. Owned here, not by the composer view, so a draft
+    /// survives a tab change and the app's scene observer reaches it (`RootView`).
+    @ObservationIgnored lazy var voiceNote: VoiceNoteController = {
+        let backend = StoreVoiceBackend()
+        backend.store = self
+        return VoiceNoteController(backend: backend)
+    }()
     var secretsAPI: SecretaryAPI { api() }
     let database: ChatDatabase
     nonisolated static let deviceIdKey = "secretary.chat.deviceId"
@@ -797,6 +804,7 @@ final class ChatStore {
         messageSource = "cache"
         if noteRecorder.isActive { noteRecorder.discard() }
         if noteCapture.isActive { noteCapture.discard() }
+        voiceNote.discardAll()
         voiceReplies.stop()
         readAloud.stop()
         replyingTo = nil

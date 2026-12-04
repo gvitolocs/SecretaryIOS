@@ -258,17 +258,21 @@ private final class FakeMeter: VoiceMeter {
     var error: String?
 }
 
+/// A fake recorder and chat. `leftThePhone` counts every moment audio could leave: only `deliver` may raise it.
 @MainActor
 private final class FakeBackend: VoiceNoteBackend {
-    let meter = FakeMeter()
+    let fakeMeter = FakeMeter()
     var isReady = true
     var micPermission = VoiceMicPermission.granted
-    var streaming = false
-    var streamMeter: (any VoiceMeter)? { meter }
-    var fileMeter: (any VoiceMeter)? { meter }
+    var meter: (any VoiceMeter)? { fakeMeter }
+    var accepts = true
+    /// `start` waits until `releaseStart()` (the recorder is slow to start).
+    var holdStart = false
+    private var gate: CheckedContinuation<Void, Never>?
+    private var released = false
     private(set) var started = 0
     private(set) var discarded = 0
-    private(set) var drafted = 0
+    private(set) var leftThePhone = 0
     private(set) var delivered: [VoiceNote] = []
     private let note = VoiceNote(url: URL(fileURLWithPath: "voice-test.aac"), duration: 3)
 
@@ -276,13 +280,20 @@ private final class FakeBackend: VoiceNoteBackend {
     func silenceAudio() {}
     func start(onProblem: @escaping (String) -> Void) async -> Bool {
         started += 1
-        meter.isActive = true
+        if holdStart, !released { await withCheckedContinuation { gate = $0 } }
+        fakeMeter.isActive = true
         return true
     }
-    func finish() -> VoiceNote? { meter.isActive = false; return note }
-    func finishAsDraft() -> VoiceNote? { meter.isActive = false; drafted += 1; return note }
-    func discard() { meter.isActive = false; discarded += 1 }
-    func deliver(_ note: VoiceNote, onFailure: @escaping (String) -> Void) { delivered.append(note) }
+    /// Works before or after `start` is waiting.
+    func releaseStart() { released = true; gate?.resume(); gate = nil }
+    func finish() -> VoiceNote? { fakeMeter.isActive = false; return note }
+    func discard() { fakeMeter.isActive = false; discarded += 1 }
+    func deliver(_ note: VoiceNote, onFailure: @escaping (String) -> Void) -> Bool {
+        guard accepts else { return false }
+        leftThePhone += 1
+        delivered.append(note)
+        return true
+    }
 }
 
 @MainActor
@@ -291,6 +302,7 @@ final class VoiceNotePrivacyTests: XCTestCase {
     private var voice: VoiceNoteController!
     private var events: [(String, [String: Any])] = []
     private var clock = Date(timeIntervalSince1970: 1_800_000_000)
+    private let cap = VoiceNote.maxDuration - VoiceNoteController.capMargin
 
     override func setUp() {
         super.setUp()
@@ -304,6 +316,8 @@ final class VoiceNotePrivacyTests: XCTestCase {
     private func reasons(_ type: String) -> [String] {
         events.filter { $0.0 == type }.compactMap { $0.1["reason"] as? String }
     }
+
+    private func later(_ seconds: TimeInterval) { clock = clock.addingTimeInterval(seconds) }
 
     /// Finger down, recorder running (holding).
     private func hold() async {
@@ -321,7 +335,7 @@ final class VoiceNotePrivacyTests: XCTestCase {
         voice.touchEnded(CGSize(width: 0, height: -90))
     }
 
-    /// Holding, then the system cancels the touch while the scene stays in the foreground.
+    /// Holding, then the system cancels the touch while the app stays in the foreground.
     private func lockBySystemCancel() async {
         await hold()
         voice.touchCancelled()
@@ -331,31 +345,51 @@ final class VoiceNotePrivacyTests: XCTestCase {
 
     private func assertNothingSent(file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertTrue(backend.delivered.isEmpty, "nothing was sent", file: file, line: line)
+        XCTAssertEqual(backend.leftThePhone, 0, "no audio left the phone", file: file, line: line)
     }
 
-    func testCancelWhileLeavingTheForegroundDiscards() async {
+    // MARK: Leaving the foreground
+
+    func testCancelAfterGoingToTheBackgroundDiscards() async {
         await hold()
-        voice.sceneChanged(.inactive)
+        voice.sceneChanged(.background)
         voice.touchCancelled()
         XCTAssertEqual(voice.phase, .idle)
         XCTAssertNil(voice.draft, "nothing kept")
         XCTAssertEqual(backend.discarded, 1)
         assertNothingSent()
-        XCTAssertEqual(reasons("voice.cancel"), ["system_cancel_leaving"])
+        XCTAssertEqual(reasons("voice.cancel"), ["background"])
     }
 
-    func testLockedByCancelThenLeavingInTheSameMomentDiscards() async {
-        await lockBySystemCancel()
-        clock = clock.addingTimeInterval(0.05)
+    func testCancelThenBackgroundInTheSameMomentDiscards() async {
+        await hold()
         voice.sceneChanged(.inactive)
+        voice.touchCancelled()
+        XCTAssertEqual(voice.lockReason, .systemCancel, "inactive alone is not leaving")
+        later(0.046)
+        voice.sceneChanged(.background)
         XCTAssertEqual(voice.phase, .idle)
         XCTAssertNil(voice.draft)
         assertNothingSent()
         XCTAssertEqual(reasons("voice.cancel"), ["system_cancel_leaving"])
     }
 
+    func testBackgroundLongAfterTheCancelStopsToDraft() async {
+        await hold()
+        voice.sceneChanged(.inactive)
+        voice.touchCancelled()
+        later(30)
+        voice.sceneChanged(.background)
+        XCTAssertEqual(voice.phase, .idle)
+        XCTAssertNotNil(voice.draft)
+        assertNothingSent()
+        XCTAssertEqual(reasons("voice.stop_to_draft"), ["background"])
+    }
+
     func testCancelInTheForegroundLocksAsSystemCancel() async {
         await lockBySystemCancel()
+        voice.sceneChanged(.inactive)
+        XCTAssertEqual(voice.phase, .locked, "Control Center: still locked")
         XCTAssertEqual(backend.discarded, 0)
         assertNothingSent()
         XCTAssertEqual(reasons("voice.lock"), ["system_cancel"])
@@ -364,6 +398,7 @@ final class VoiceNotePrivacyTests: XCTestCase {
 
     func testBackgroundWhileHoldingDiscards() async {
         await hold()
+        voice.sceneChanged(.inactive)
         voice.sceneChanged(.background)
         XCTAssertEqual(voice.phase, .idle)
         XCTAssertNil(voice.draft)
@@ -372,13 +407,52 @@ final class VoiceNotePrivacyTests: XCTestCase {
         XCTAssertEqual(reasons("voice.cancel"), ["background"])
     }
 
+    func testBackgroundWhileStartingDiscardsWhenTheRecorderComesUp() async {
+        backend.holdStart = true
+        voice.touchChanged(.zero)
+        XCTAssertEqual(voice.phase, .starting)
+        voice.sceneChanged(.background)
+        XCTAssertEqual(voice.phase, .idle)
+        backend.releaseStart()
+        await voice.startTask?.value
+        XCTAssertEqual(voice.phase, .idle)
+        XCTAssertEqual(backend.discarded, 1, "the recorder that came up late is thrown away")
+        XCTAssertNil(voice.draft)
+        assertNothingSent()
+        XCTAssertEqual(reasons("voice.cancel"), ["background"])
+    }
+
+    func testCancelWhileStartingThenLeavingNeverLocks() async {
+        backend.holdStart = true
+        voice.touchChanged(.zero)
+        voice.sceneChanged(.inactive)
+        voice.touchCancelled()
+        voice.sceneChanged(.background)
+        backend.releaseStart()
+        await voice.startTask?.value
+        XCTAssertEqual(voice.phase, .idle)
+        XCTAssertEqual(backend.discarded, 1)
+        XCTAssertNil(voice.draft)
+        assertNothingSent()
+    }
+
+    func testSystemCancelWhileStartingLocksWhenTheRecorderIsUpInTheForeground() async {
+        backend.holdStart = true
+        voice.touchChanged(.zero)
+        voice.touchCancelled()
+        backend.releaseStart()
+        await voice.startTask?.value
+        XCTAssertEqual(voice.lockReason, .systemCancel, "in the foreground it locks when the recorder is up")
+        XCTAssertNil(voice.draft)
+        assertNothingSent()
+    }
+
     func testBackgroundWhileSystemCancelLockedStopsToDraft() async {
         await lockBySystemCancel()
-        clock = clock.addingTimeInterval(30)
+        later(30)
         voice.sceneChanged(.background)
         XCTAssertEqual(voice.phase, .idle)
         XCTAssertNotNil(voice.draft)
-        XCTAssertEqual(backend.drafted, 1)
         assertNothingSent()
         XCTAssertEqual(reasons("voice.stop_to_draft"), ["background"])
     }
@@ -394,9 +468,11 @@ final class VoiceNotePrivacyTests: XCTestCase {
         assertNothingSent()
     }
 
+    // MARK: The cap
+
     func testCapWhileSlideUpLockedStopsToDraftNotSent() async {
         await lockBySlidingUp()
-        backend.meter.elapsed = VoiceNote.maxDuration
+        backend.fakeMeter.elapsed = cap
         XCTAssertTrue(voice.watchdogTick())
         XCTAssertEqual(voice.phase, .idle)
         XCTAssertNotNil(voice.draft)
@@ -406,23 +482,52 @@ final class VoiceNotePrivacyTests: XCTestCase {
 
     func testCapWhileSystemCancelLockedStopsToDraft() async {
         await lockBySystemCancel()
-        backend.meter.elapsed = VoiceNote.maxDuration
+        backend.fakeMeter.elapsed = cap
         XCTAssertTrue(voice.watchdogTick())
         XCTAssertNotNil(voice.draft)
         assertNothingSent()
         XCTAssertEqual(reasons("voice.stop_to_draft"), ["cap"])
     }
 
+    func testTheCapIsTenSecondsBeforeTheServersLimit() {
+        XCTAssertEqual(cap, 590)
+    }
+
     func testBelowTheCapTheWatchdogLeavesItAlone() async {
         await lockBySlidingUp()
-        backend.meter.elapsed = VoiceNote.maxDuration - 1
+        backend.fakeMeter.elapsed = cap - 1
         XCTAssertFalse(voice.watchdogTick())
         XCTAssertEqual(voice.phase, .locked)
     }
 
+    func testRecorderThatDiedByItselfIsDroppedNotSent() async {
+        await lockBySlidingUp()
+        backend.fakeMeter.isActive = false
+        backend.fakeMeter.error = "audio reset"
+        XCTAssertTrue(voice.watchdogTick())
+        XCTAssertEqual(voice.phase, .idle)
+        XCTAssertEqual(voice.error, "audio reset")
+        XCTAssertNil(voice.draft)
+        assertNothingSent()
+    }
+
+    // MARK: Sending
+
     func testReleaseWhileHoldingSends() async {
         await hold()
         voice.touchEnded(.zero)
+        XCTAssertEqual(voice.phase, .idle)
+        XCTAssertEqual(backend.delivered.count, 1)
+        XCTAssertEqual(reasons("voice.send"), ["release"])
+    }
+
+    func testReleaseWhileStartingSendsWhenTheRecorderComesUp() async {
+        backend.holdStart = true
+        voice.touchChanged(.zero)
+        voice.touchEnded(.zero)
+        XCTAssertEqual(backend.leftThePhone, 0)
+        backend.releaseStart()
+        await voice.startTask?.value
         XCTAssertEqual(voice.phase, .idle)
         XCTAssertEqual(backend.delivered.count, 1)
         XCTAssertEqual(reasons("voice.send"), ["release"])
@@ -448,9 +553,31 @@ final class VoiceNotePrivacyTests: XCTestCase {
         XCTAssertEqual(reasons("voice.send"), ["voiceover"])
     }
 
+    // MARK: Nothing leaves the phone before an owner's send
+
+    func testAudioLeavesOnlyOnAnOwnersSend() async {
+        // Recording, locking, cancelling, drafting and the background send nothing.
+        await lockBySlidingUp()
+        XCTAssertEqual(backend.leftThePhone, 0)
+        voice.cancel()
+        await hold()
+        voice.touchEnded(CGSize(width: -150, height: 0))
+        await lockBySystemCancel()
+        later(30)
+        voice.sceneChanged(.background)
+        XCTAssertNotNil(voice.draft)
+        XCTAssertEqual(backend.leftThePhone, 0)
+        // The owner sends the draft: that is the one moment.
+        voice.sendDraft()
+        XCTAssertEqual(backend.leftThePhone, 1)
+        XCTAssertNil(voice.draft)
+    }
+
+    // MARK: Drafts
+
     func testDraftIsSentOrDiscardedOnlyByTheOwner() async {
         await lockBySystemCancel()
-        clock = clock.addingTimeInterval(30)
+        later(30)
         voice.sceneChanged(.background)
         XCTAssertNotNil(voice.draft)
         voice.sendDraft()
@@ -458,11 +585,63 @@ final class VoiceNotePrivacyTests: XCTestCase {
         XCTAssertEqual(backend.delivered.count, 1)
 
         await lockBySystemCancel()
-        clock = clock.addingTimeInterval(30)
+        later(30)
         voice.sceneChanged(.background)
         voice.discardDraft()
         XCTAssertNil(voice.draft)
         XCTAssertEqual(backend.delivered.count, 1)
         XCTAssertEqual(reasons("voice.cancel"), ["trash"])
+    }
+
+    func testDraftStaysWhenTheChatDidNotTakeIt() async {
+        await lockBySystemCancel()
+        later(30)
+        voice.sceneChanged(.background)
+        backend.accepts = false
+        voice.sendDraft()
+        XCTAssertNotNil(voice.draft, "kept until the chat accepted it")
+        XCTAssertNotNil(voice.error)
+        XCTAssertTrue(reasons("voice.send").isEmpty)
+        backend.accepts = true
+        voice.sendDraft()
+        XCTAssertNil(voice.draft)
+        XCTAssertEqual(backend.delivered.count, 1)
+    }
+
+    func testSendWithNoChatKeepsTheNoteAsDraft() async {
+        await hold()
+        backend.accepts = false
+        voice.touchEnded(.zero)
+        XCTAssertNotNil(voice.draft)
+        XCTAssertNotNil(voice.error)
+        XCTAssertTrue(reasons("voice.send").isEmpty)
+    }
+
+    func testSignOutDiscardsARecordingAndTheDraft() async {
+        await lockBySlidingUp()
+        voice.discardAll()
+        XCTAssertEqual(voice.phase, .idle)
+        XCTAssertEqual(backend.discarded, 1)
+        await lockBySystemCancel()
+        later(30)
+        voice.sceneChanged(.background)
+        XCTAssertNotNil(voice.draft)
+        voice.discardAll()
+        XCTAssertNil(voice.draft)
+        assertNothingSent()
+    }
+
+    // MARK: Stale starts
+
+    func testALateStartNeverTouchesTheNextRecording() async {
+        backend.holdStart = true
+        voice.touchChanged(.zero)
+        let stale = voice.startTask
+        voice.cancel()
+        XCTAssertEqual(voice.phase, .idle)
+        backend.releaseStart()
+        await stale?.value
+        XCTAssertEqual(voice.phase, .idle, "the old start did not turn into a recording")
+        XCTAssertEqual(backend.discarded, 1)
     }
 }

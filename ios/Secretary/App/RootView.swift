@@ -165,6 +165,8 @@ struct MainTabs: View {
         // The timeline stream runs only in the foreground; it pauses in the background.
         .onChange(of: scenePhase, initial: true) { _, phase in
             app.approvals.sceneActiveChanged(phase == .active)
+            // Every phase, before the passcode exception below: a recording must not outlive the foreground.
+            app.chat.voiceNote.sceneChanged(phase)
             if phase == .inactive, app.approvals.working != nil { return } // an approval's passcode prompt (above)
             if phase == .active {
                 PerfLog.foregrounded()

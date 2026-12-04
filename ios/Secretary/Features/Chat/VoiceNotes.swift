@@ -24,7 +24,8 @@ struct VoiceNote: Sendable {
     static let transcribeLimit: TimeInterval = 0
     /// The on-device transcription gives up after this.
     static let transcribeTimeout: Duration = .seconds(30)
-    /// Recording stops and sends at this length.
+    /// The longest a note can be. The composer stops a few seconds short of it (`VoiceNoteController.capMargin`) and
+    /// keeps the note as a draft: nothing sends by itself.
     static let maxDuration: TimeInterval = 10 * 60
 }
 

@@ -133,7 +133,7 @@ struct ChatComposer: View {
     @State private var showFiles = false
     @State private var showCamera = false
     @State private var pickerItems: [PhotosPickerItem] = []
-    @State private var voice = VoiceNoteController()
+    private var voice: VoiceNoteController { store.voiceNote }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -217,7 +217,6 @@ struct ChatComposer: View {
             }
         }
         .onAppear {
-            voice.attach(store)
             store.voiceSocket?.retain("chat")
         }
         .onDisappear { store.voiceSocket?.release("chat") }

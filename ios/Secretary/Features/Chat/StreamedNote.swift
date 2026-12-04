@@ -2,7 +2,9 @@ import Foundation
 import os
 
 /// One voice note streamed over the voice socket (protocol section 10.4): the audio goes out while the owner talks,
-/// `end` on release, and the server posts the note. The same audio is written to a local WAV, which is the pending
+/// `end` on release, and the server posts the note. NOT USED by the mic button since LA-C097: audio must not leave the
+/// phone before the owner sends, so a note records to a local file and is uploaded on send. Kept for a send-time
+/// stream; whoever revives it must open the turn only from an owner's send. The same audio is written to a local WAV, which is the pending
 /// bubble and the fallback: when the socket is down, drops before `note`, or the server is old, the file goes
 /// through the ordinary share upload (with the same `shareId`, so a note the server did get is not doubled).
 @MainActor
