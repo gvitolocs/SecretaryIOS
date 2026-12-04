@@ -2,19 +2,76 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
+enum VoiceMicPermission { case undetermined, denied, granted }
+
+/// What the controller needs from the audio and the chat: a seam so the state machine runs without a
+/// microphone (tests use a fake; `StoreVoiceBackend` is the real one).
+@MainActor
+protocol VoiceNoteBackend: AnyObject {
+    var isReady: Bool { get }
+    var micPermission: VoiceMicPermission { get }
+    /// The streamed capture is the one recording (false: the AAC recorder).
+    var streaming: Bool { get }
+    var streamMeter: (any VoiceMeter)? { get }
+    var fileMeter: (any VoiceMeter)? { get }
+
+    func requestPermission()
+    /// Nothing may play while recording (voice notes, Lucina's voice, a message read aloud).
+    func silenceAudio()
+    /// Starts capturing; false: it did not start (`onProblem` got the reason, if there is one).
+    func start(onProblem: @escaping (String) -> Void) async -> Bool
+    /// Stops capturing; the note is ready for `deliver` (a streamed one keeps its socket turn open). Nil: too short.
+    func finish() -> VoiceNote?
+    /// Stops capturing and closes the socket turn without sending: the note is only a file.
+    func finishAsDraft() -> VoiceNote?
+    /// Stops and throws the capture away (and the socket turn). Safe when nothing records.
+    func discard()
+    /// Sends the note: through its open socket turn when it has one, else as an upload.
+    func deliver(_ note: VoiceNote, onFailure: @escaping (String) -> Void)
+}
+
 /// The mic button's state machine, Telegram style:
 /// - press and hold: records (`holding`); let go: sends;
 /// - slide left past 100 pt: cancels; slide up past 80 pt: locks (`locked`, hands-free);
 /// - locked: a tap on the send button sends, the trash discards;
 /// - under half a second: thrown away with a "Hold to record" tip;
-/// - VoiceOver: double-tap starts a locked recording, double-tap again sends;
-/// - ten minutes: sends by itself.
+/// - VoiceOver: double-tap starts a locked recording, double-tap again sends.
+///
+/// Nothing sends itself and nothing records unattended:
+/// - a touch the system cancels while the scene leaves the foreground discards the note; in the foreground
+///   (a call banner) it locks the recording (`LockReason.systemCancel`);
+/// - going to the background discards a recording that is held or starting and stops one the system locked
+///   into a draft; one the owner locked (slide up, VoiceOver) goes on;
+/// - ten minutes: stops into a draft, which the owner sends or discards.
 @Observable
 @MainActor
 final class VoiceNoteController {
     enum Phase: Equatable { case idle, starting, holding, locked }
 
+    /// How a recording came to be locked. Only the owner's own gestures count as deliberate.
+    enum LockReason: String, Equatable {
+        case slideUp = "slide_up"
+        case voiceover
+        case systemCancel = "system_cancel"
+    }
+
+    enum SendReason: String { case release, tap, voiceover }
+    enum DraftReason: String { case cap, background }
+    enum CancelReason: String {
+        case slideLeft = "slide_left"
+        case trash
+        case background
+        case systemCancelLeaving = "system_cancel_leaving"
+    }
+
+    /// A system-cancelled lock this soon before the scene left the foreground was the departure itself.
+    static let leavingGrace: TimeInterval = 1
+
     private(set) var phase: Phase = .idle
+    /// Why the locked recording is locked (nil when it is not).
+    private(set) var lockReason: LockReason?
+    /// A recording that stopped by itself (the cap, the background): kept as a file, never sent until the owner says so.
+    private(set) var draft: VoiceNote?
     /// The finger's offset from where it went down (global points).
     private(set) var translation: CGSize = .zero
     /// "Hold to record" after a tap that was too short.
@@ -32,7 +89,10 @@ final class VoiceNoteController {
     }
     @ObservationIgnored private var errorTask: Task<Void, Never>?
 
-    @ObservationIgnored private weak var store: ChatStore?
+    @ObservationIgnored private let backend: any VoiceNoteBackend
+    /// DebugEvents in the app; tests collect them.
+    @ObservationIgnored var log: (String, [String: Any]) -> Void = { DebugEvents.record($0, $1) }
+    @ObservationIgnored var now: () -> Date = { Date() }
     /// The finger is down on the button (the current touch began).
     @ObservationIgnored private var touching = false
     /// This touch locked the recording: lifting it must not send.
@@ -41,22 +101,28 @@ final class VoiceNoteController {
     @ObservationIgnored private var touchOnLocked = false
     /// The finger lifted while the recorder was still starting.
     @ObservationIgnored private var releasedWhileStarting: VoiceGesture.Release?
-    /// VoiceOver started it: lock as soon as the recorder runs.
-    @ObservationIgnored private var lockWhenStarted = false
+    /// Lock as soon as the recorder runs (VoiceOver started it, or the system cancelled the touch meanwhile).
+    @ObservationIgnored private var lockWhenStarted: LockReason?
+    @ObservationIgnored private var lockedAt: Date?
+    /// The scene is in the foreground and active.
+    @ObservationIgnored private var sceneActive = true
     @ObservationIgnored private var watchdog: Task<Void, Never>?
     @ObservationIgnored private var tipTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var startTask: Task<Void, Never>?
 
     /// This recording streams over the voice socket (a WAV is kept beside it); false: the AAC recorder.
     private(set) var streaming = false
-    @ObservationIgnored private var streamSession: StreamedNoteSession?
+
+    init(backend: any VoiceNoteBackend = StoreVoiceBackend()) {
+        self.backend = backend
+    }
 
     var isRecording: Bool { phase != .idle }
-    var recorder: MemoRecorder? { store?.noteRecorder }
     /// What the recording bar reads.
-    var meter: (any VoiceMeter)? { streaming ? store?.noteCapture : store?.noteRecorder }
+    var meter: (any VoiceMeter)? { streaming ? backend.streamMeter : backend.fileMeter }
 
     func attach(_ store: ChatStore) {
-        self.store = store
+        (backend as? StoreVoiceBackend)?.store = store
     }
 
     // MARK: Touches
@@ -67,15 +133,15 @@ final class VoiceNoteController {
             lockedThisTouch = false
             touchOnLocked = phase == .locked
             translation = .zero
-            if phase == .idle { begin(locked: false) }
+            if phase == .idle { begin(locked: nil) }
             return
         }
         guard !touchOnLocked else { return }
         translation = value
         guard phase == .holding else { return }
         switch VoiceGesture.outcome(value) {
-        case .cancel: cancel()
-        case .lock: lock()
+        case .cancel: cancel(reason: .slideLeft)
+        case .lock: lock(.slideUp)
         case .keep: break
         }
     }
@@ -88,7 +154,7 @@ final class VoiceNoteController {
             translation = .zero
         }
         if touchOnLocked {
-            if phase == .locked, VoiceGesture.isTap(value) { send() }
+            if phase == .locked, VoiceGesture.isTap(value) { send(reason: .tap) }
             return
         }
         if lockedThisTouch { return }
@@ -97,23 +163,52 @@ final class VoiceNoteController {
             releasedWhileStarting = VoiceGesture.release(value)
         case .holding:
             switch VoiceGesture.release(value) {
-            case .send: send()
-            case .cancel: cancel()
-            case .lock: lock()
+            case .send: send(reason: .release)
+            case .cancel: cancel(reason: .slideLeft)
+            case .lock: lock(.slideUp)
             }
         case .idle, .locked:
             break
         }
     }
 
-    /// The system took the touch away (a call, Control Center) without an end: keep the note, locked.
+    /// The system took the touch away without an end. While the scene leaves the foreground that is the app
+    /// going away: the note is discarded. In the foreground (a call banner) the recording is kept, locked by
+    /// the system, which is not the owner's lock (it never sends itself).
     func touchCancelled() {
         guard touching else { return }
         touching = false
         touchOnLocked = false
         translation = .zero
-        if phase == .holding { lock() }
-        if phase == .starting { lockWhenStarted = true }
+        if !sceneActive {
+            if phase == .holding || phase == .starting { cancel(reason: .systemCancelLeaving) }
+            return
+        }
+        if phase == .holding { lock(.systemCancel) }
+        if phase == .starting { lockWhenStarted = .systemCancel }
+    }
+
+    // MARK: Scene
+
+    /// The scene's phase changed (the composer view passes `scenePhase` in). Leaving the foreground ends what
+    /// the owner is not holding on to; nothing records, or sends, behind their back.
+    func sceneChanged(_ scene: ScenePhase) {
+        sceneActive = scene == .active
+        guard scene != .active else { return }
+        // The cancelled touch that locked the recording a moment ago was this departure.
+        if phase == .locked, lockReason == .systemCancel, let lockedAt, now().timeIntervalSince(lockedAt) < Self.leavingGrace {
+            cancel(reason: .systemCancelLeaving)
+            return
+        }
+        guard scene == .background else { return }
+        switch phase {
+        case .idle:
+            break
+        case .starting, .holding:
+            cancel(reason: .background)
+        case .locked:
+            if lockReason == .systemCancel { stopToDraft(.background) }
+        }
     }
 
     // MARK: VoiceOver
@@ -121,39 +216,38 @@ final class VoiceNoteController {
     /// Double-tap: starts a locked recording; again: sends it.
     func accessibilityToggle() {
         switch phase {
-        case .idle: begin(locked: true)
-        case .holding, .locked: send()
+        case .idle: begin(locked: .voiceover)
+        case .holding, .locked: send(reason: .voiceover)
         case .starting: break
         }
     }
 
     // MARK: Actions
 
-    private func begin(locked: Bool) {
-        guard store != nil, let recorder = recorder else { return }
+    private func begin(locked: LockReason?) {
+        guard draft == nil, backend.isReady else { return }
         error = nil
         tip = nil
-        switch AVAudioApplication.shared.recordPermission {
+        switch backend.micPermission {
         case .undetermined:
             // First use: the system prompt takes the touch; the next press records.
-            Task { _ = await AVAudioApplication.requestRecordPermission() }
+            backend.requestPermission()
             return
         case .denied:
             error = String(localized: "Secretary can't use the microphone. Allow it in Settings › Privacy › Microphone.")
             return
-        default:
+        case .granted:
             break
         }
-        // Nothing may play while recording (voice notes, Lucina's voice, a message read aloud).
-        ChatAudio.shared.stopAll()
+        backend.silenceAudio()
         phase = .starting
         releasedWhileStarting = nil
         lockWhenStarted = locked
         Haptics.light()
-        Task {
-            let started = await startRecording(recorder)
+        startTask = Task {
+            let started = await backend.start { [weak self] in self?.error = $0 }
             guard phase == .starting else {
-                // Discarded (signed out) while starting.
+                // Discarded (signed out, left the foreground) while starting.
                 if started { discardActive() }
                 return
             }
@@ -161,136 +255,111 @@ final class VoiceNoteController {
                 phase = .idle
                 return
             }
+            streaming = backend.streaming
             phase = .holding
             startWatchdog()
-            if lockWhenStarted {
-                lock()
+            log("voice.start", ["streaming": streaming])
+            if let reason = lockWhenStarted {
+                if reason == .systemCancel, !sceneActive {
+                    cancel(reason: .systemCancelLeaving)
+                    return
+                }
+                lock(reason)
                 lockedThisTouch = touching
-                UIAccessibility.post(notification: .announcement, argument: String(localized: "Recording. Double-tap to send."))
+                if reason == .voiceover {
+                    UIAccessibility.post(notification: .announcement, argument: String(localized: "Recording. Double-tap to send."))
+                }
             } else if let release = releasedWhileStarting {
                 switch release {
-                case .send: send()
-                case .cancel: cancel()
-                case .lock: lock()
+                case .send: send(reason: .release)
+                case .cancel: cancel(reason: .slideLeft)
+                case .lock: lock(.slideUp)
                 }
             } else {
                 switch VoiceGesture.outcome(translation) {
-                case .cancel: cancel()
-                case .lock: lock()
+                case .cancel: cancel(reason: .slideLeft)
+                case .lock: lock(.slideUp)
                 case .keep: break
                 }
             }
         }
     }
 
-    /// Streams when the voice socket is open (and the server understands it, see `StreamedNoteSession`), else records AAC.
-    private func startRecording(_ recorder: MemoRecorder) async -> Bool {
-        if let store, let socket = store.voiceSocket {
-            let session = StreamedNoteSession(store: store, socket: socket)
-            session.onProblem = { [weak self] in self?.error = $0 }
-            session.onStageFailed = { [weak self] in self?.error = String(localized: "Couldn't send this. Try again.") }
-            let target = store.replyingTo.flatMap { $0.isLocal ? nil : $0.id }
-            if session.begin(replyTo: target) {
-                streaming = true
-                streamSession = session
-                let pipe = socket.pipe
-                if await store.noteCapture.start(category: .record, onFrame: { pipe.send($0) }) { return true }
-                error = store.noteCapture.error
-                session.abort()
-                streamSession = nil
-                streaming = false
-                return false
-            }
-        }
-        streaming = false
-        await recorder.start()
-        error = recorder.isActive ? nil : recorder.error
-        return recorder.isActive
-    }
-
     private func discardActive() {
-        if streaming {
-            store?.noteCapture.discard()
-            streamSession?.abort()
-        } else {
-            recorder?.discard()
-        }
-        streamSession = nil
+        backend.discard()
         streaming = false
     }
 
-    private func lock() {
+    private func lock(_ reason: LockReason) {
         guard phase == .holding else { return }
         phase = .locked
+        lockReason = reason
+        lockedAt = now()
         lockedThisTouch = touching
         translation = .zero
         Haptics.light()
+        log("voice.lock", ["reason": reason.rawValue])
     }
 
     /// Stops and sends; a note under half a second is dropped with the tip.
-    func send() {
-        guard phase == .holding || phase == .locked, let store, let recorder = recorder else { return }
-        if streaming {
-            sendStreamed(store)
-            return
-        }
-        let levels = recorder.levelHistory
-        let finished = recorder.stop()
+    func send(reason: SendReason = .tap) {
+        guard phase == .holding || phase == .locked, backend.isReady else { return }
+        let note = backend.finish()
         reset()
-        guard let finished else {
+        guard let note else {
             showTip()
             return
         }
         Haptics.light()
-        let note = VoiceNote(url: finished.url, duration: finished.duration, levels: levels, recordedAt: finished.startedAt)
-        // A reply when the quote bar is up (swipe left before recording).
-        let reply = store.takeReply()
-        Task {
-            if !(await store.sendVoiceNote(note, replyTo: reply?.id)) {
-                try? FileManager.default.removeItem(at: note.url)
-                if let reply { store.beginReply(reply) }
-                error = String(localized: "Couldn't send this. Try again.")
-            }
-        }
+        log("voice.send", ["reason": reason.rawValue])
+        backend.deliver(note) { [weak self] in self?.error = $0 }
     }
 
-    /// Streamed: the last frames go out, `end` follows, and the WAV becomes the pending bubble.
-    private func sendStreamed(_ store: ChatStore) {
-        let levels = store.noteCapture.levelHistory
-        let finished = store.noteCapture.stop()
-        let session = streamSession
+    /// Stops a recording the owner did not ask to send (the cap, the background) and keeps it as a draft.
+    private func stopToDraft(_ reason: DraftReason) {
+        guard phase == .holding || phase == .locked else { return }
+        let note = backend.finishAsDraft()
         reset()
-        guard let finished, let session else {
-            session?.abort()
-            showTip()
-            return
-        }
+        guard let note else { return }
+        draft = note
+        log("voice.stop_to_draft", ["reason": reason.rawValue])
+    }
+
+    /// Sends the draft the owner reviewed.
+    func sendDraft() {
+        guard let note = draft else { return }
+        draft = nil
         Haptics.light()
-        let note = VoiceNote(url: finished.url, duration: finished.duration, levels: levels, recordedAt: finished.startedAt, mime: "audio/wav")
-        // A reply when the quote bar is up (swipe left before recording).
-        let reply = store.takeReply()
-        session.onStageFailed = { [weak self] in
-            if let reply { store.beginReply(reply) }
-            self?.error = String(localized: "Couldn't send this. Try again.")
-        }
-        session.release(note: note, replyTo: reply?.id)
+        log("voice.send", ["reason": SendReason.tap.rawValue])
+        backend.deliver(note) { [weak self] in self?.error = $0 }
+    }
+
+    /// Throws the draft away (its file too).
+    func discardDraft() {
+        guard let note = draft else { return }
+        draft = nil
+        try? FileManager.default.removeItem(at: note.url)
+        Haptics.light()
+        log("voice.cancel", ["reason": CancelReason.trash.rawValue])
     }
 
     /// Throws the recording away (slide left, or the trash when locked).
-    func cancel() {
+    func cancel(reason: CancelReason = .trash) {
         guard phase != .idle else { return }
         if phase != .starting { discardActive() }
         reset()
         Haptics.light()
+        log("voice.cancel", ["reason": reason.rawValue])
     }
 
     private func reset() {
-        streamSession = nil
         streaming = false
         phase = .idle
+        lockReason = nil
+        lockedAt = nil
         translation = .zero
         releasedWhileStarting = nil
-        lockWhenStarted = false
+        lockWhenStarted = nil
         watchdog?.cancel()
         watchdog = nil
     }
@@ -304,23 +373,146 @@ final class VoiceNoteController {
         }
     }
 
-    /// Sends at the ten-minute cap; notices a recorder that stopped by itself (audio system reset).
+    /// Stops into a draft at the ten-minute cap; notices a recorder that stopped by itself (audio system reset).
     private func startWatchdog() {
         watchdog?.cancel()
         watchdog = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(250))
-                guard let self, !Task.isCancelled, let recorder = self.meter else { return }
-                if !recorder.isActive, self.phase == .holding || self.phase == .locked {
-                    self.error = recorder.error
-                    self.streamSession?.abort()
-                    self.reset()
-                    return
-                }
-                if recorder.elapsed >= VoiceNote.maxDuration {
-                    self.send()
-                    return
-                }
+                guard let self, !Task.isCancelled, self.watchdogTick() else { continue }
+                return
+            }
+        }
+    }
+
+    /// One look at the recorder; true: the watchdog is done.
+    func watchdogTick() -> Bool {
+        guard phase == .holding || phase == .locked, let recorder = meter else { return true }
+        if !recorder.isActive {
+            error = recorder.error
+            backend.discard()
+            reset()
+            return true
+        }
+        if recorder.elapsed >= VoiceNote.maxDuration {
+            stopToDraft(.cap)
+            return true
+        }
+        return false
+    }
+}
+
+/// The real thing: the chat store's recorder, or the voice socket's capture, and the store's send.
+@MainActor
+final class StoreVoiceBackend: VoiceNoteBackend {
+    fileprivate(set) weak var store: ChatStore?
+    private var session: StreamedNoteSession?
+    private(set) var streaming = false
+
+    var isReady: Bool { store != nil }
+    var streamMeter: (any VoiceMeter)? { store?.noteCapture }
+    var fileMeter: (any VoiceMeter)? { store?.noteRecorder }
+
+    var micPermission: VoiceMicPermission {
+        switch AVAudioApplication.shared.recordPermission {
+        case .undetermined: .undetermined
+        case .denied: .denied
+        default: .granted
+        }
+    }
+
+    func requestPermission() {
+        Task { _ = await AVAudioApplication.requestRecordPermission() }
+    }
+
+    func silenceAudio() {
+        ChatAudio.shared.stopAll()
+    }
+
+    /// Streams when the voice socket is open (and the server understands it, see `StreamedNoteSession`), else records AAC.
+    func start(onProblem: @escaping (String) -> Void) async -> Bool {
+        guard let store else { return false }
+        if let socket = store.voiceSocket {
+            let session = StreamedNoteSession(store: store, socket: socket)
+            session.onProblem = onProblem
+            session.onStageFailed = { onProblem(String(localized: "Couldn't send this. Try again.")) }
+            let target = store.replyingTo.flatMap { $0.isLocal ? nil : $0.id }
+            if session.begin(replyTo: target) {
+                streaming = true
+                self.session = session
+                let pipe = socket.pipe
+                if await store.noteCapture.start(category: .record, onFrame: { pipe.send($0) }) { return true }
+                if let problem = store.noteCapture.error { onProblem(problem) }
+                session.abort()
+                self.session = nil
+                streaming = false
+                return false
+            }
+        }
+        streaming = false
+        await store.noteRecorder.start()
+        if !store.noteRecorder.isActive, let problem = store.noteRecorder.error { onProblem(problem) }
+        return store.noteRecorder.isActive
+    }
+
+    func finish() -> VoiceNote? {
+        let note = capture()
+        if note == nil { session?.abort() }
+        streaming = false
+        if note == nil { session = nil }
+        return note
+    }
+
+    func finishAsDraft() -> VoiceNote? {
+        let note = capture()
+        session?.abort()
+        session = nil
+        streaming = false
+        return note
+    }
+
+    func discard() {
+        if streaming {
+            store?.noteCapture.discard()
+        } else if store?.noteRecorder.isActive == true {
+            store?.noteRecorder.discard()
+        }
+        session?.abort()
+        session = nil
+        streaming = false
+    }
+
+    private func capture() -> VoiceNote? {
+        guard let store else { return nil }
+        if streaming {
+            let levels = store.noteCapture.levelHistory
+            guard let finished = store.noteCapture.stop() else { return nil }
+            return VoiceNote(url: finished.url, duration: finished.duration, levels: levels, recordedAt: finished.startedAt, mime: "audio/wav")
+        }
+        let levels = store.noteRecorder.levelHistory
+        guard let finished = store.noteRecorder.stop() else { return nil }
+        return VoiceNote(url: finished.url, duration: finished.duration, levels: levels, recordedAt: finished.startedAt)
+    }
+
+    func deliver(_ note: VoiceNote, onFailure: @escaping (String) -> Void) {
+        guard let store else { return }
+        // A reply when the quote bar is up (swipe left before recording).
+        let reply = store.takeReply()
+        if let session {
+            self.session = nil
+            // Streamed: the last frames go out, `end` follows, and the WAV becomes the pending bubble.
+            session.onStageFailed = {
+                if let reply { store.beginReply(reply) }
+                onFailure(String(localized: "Couldn't send this. Try again."))
+            }
+            session.release(note: note, replyTo: reply?.id)
+            return
+        }
+        Task {
+            if !(await store.sendVoiceNote(note, replyTo: reply?.id)) {
+                try? FileManager.default.removeItem(at: note.url)
+                if let reply { store.beginReply(reply) }
+                onFailure(String(localized: "Couldn't send this. Try again."))
             }
         }
     }
@@ -337,6 +529,7 @@ enum Haptics {
 struct VoiceMicButton: View {
     @Bindable var voice: VoiceNoteController
     @GestureState private var pressing = false
+    @Environment(\.scenePhase) private var scenePhase
 
     private var holding: Bool { voice.phase == .holding || voice.phase == .starting }
     private var locked: Bool { voice.phase == .locked }
@@ -388,6 +581,9 @@ struct VoiceMicButton: View {
             guard !down else { return }
             Task { @MainActor in voice.touchCancelled() }
         }
+        // Leaving the foreground ends a recording the owner is not holding on to (see `sceneChanged`).
+        .onChange(of: scenePhase) { _, phase in voice.sceneChanged(phase) }
+        .onAppear { voice.sceneChanged(scenePhase) }
         .accessibilityElement()
         .accessibilityAddTraits(.isButton)
         .accessibilityLabel(Text(voice.isRecording ? "Send voice note" : "Record voice note"))
@@ -476,5 +672,58 @@ private struct SlideHintLabelStyle: LabelStyle {
             configuration.icon.font(.caption.weight(.semibold))
             configuration.title
         }
+    }
+}
+
+/// A recording that stopped by itself (the ten-minute cap, the app going to the background) waits here: play it,
+/// send it or discard it. Nothing leaves the phone until the owner taps send.
+struct VoiceDraftBar: View {
+    @Bindable var voice: VoiceNoteController
+    let note: VoiceNote
+    @State private var audio = ChatAudio.shared
+    private let key = "voice-draft"
+
+    private var playing: Bool { audio.currentKey == key && audio.isPlaying }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button {
+                audio.stop()
+                voice.discardDraft()
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 19))
+                    .foregroundStyle(Theme.negative)
+                    .frame(width: 34, height: 38)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text("Discard voice note"))
+            .accessibilityIdentifier("voiceDraftDiscard")
+            Button {
+                audio.toggle(key, spoken: true) { note.url }
+            } label: {
+                Image(systemName: playing ? "pause.fill" : "play.fill")
+                    .font(.system(size: 17))
+                    .foregroundStyle(Theme.accent)
+                    .frame(width: 30, height: 38)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(playing ? "Pause" : "Play"))
+            .accessibilityIdentifier("voiceDraftPlay")
+            VStack(alignment: .leading, spacing: 1) {
+                Text(MemoTime.clock(note.duration))
+                    .font(.body.monospacedDigit())
+                Text("Recording stopped. Not sent yet.")
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .frame(minHeight: 40)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("voiceDraftBar")
     }
 }

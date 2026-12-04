@@ -165,15 +165,30 @@ struct ChatComposer: View {
                             .padding(.vertical, 10)
                             .background(Theme.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                     }
-                    .opacity(voice.isRecording ? 0 : 1)
-                    .allowsHitTesting(!voice.isRecording)
-                    .accessibilityHidden(voice.isRecording)
+                    .opacity(barShown ? 0 : 1)
+                    .allowsHitTesting(!barShown)
+                    .accessibilityHidden(barShown)
                     if voice.isRecording {
                         VoiceRecordingBar(voice: voice, recorder: voice.meter ?? store.noteRecorder)
                             .transition(.opacity)
+                    } else if let draft = voice.draft {
+                        VoiceDraftBar(voice: voice, note: draft)
+                            .transition(.opacity)
                     }
                 }
-                if showsMic {
+                if voice.draft != nil, !voice.isRecording {
+                    Button {
+                        ChatAudio.shared.stop()
+                        voice.sendDraft()
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 34))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(Theme.accent)
+                    }
+                    .accessibilityLabel(Text("Send voice note"))
+                    .accessibilityIdentifier("voiceDraftSend")
+                } else if showsMic {
                     VoiceMicButton(voice: voice)
                 } else {
                     Button(action: send) {
@@ -186,7 +201,7 @@ struct ChatComposer: View {
                     .accessibilityIdentifier("chatSend")
                 }
             }
-            .animation(.easeOut(duration: 0.15), value: voice.isRecording)
+            .animation(.easeOut(duration: 0.15), value: barShown)
         }
         .animation(.easeOut(duration: 0.2), value: store.replyingTo?.id)
         .padding(.horizontal, 12)
@@ -273,6 +288,9 @@ struct ChatComposer: View {
         .padding(.vertical, 6)
         .background(Theme.card, in: Capsule())
     }
+
+    /// A recording or a draft takes the place of the field.
+    private var barShown: Bool { voice.isRecording || voice.draft != nil }
 
     /// An empty field and an empty tray: the send button is the mic (and stays it while a note records).
     private var showsMic: Bool {

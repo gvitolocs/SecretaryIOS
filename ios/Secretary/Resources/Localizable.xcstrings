@@ -17879,6 +17879,22 @@
         }
       }
     },
+    "Recording stopped. Not sent yet." : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optagelsen er stoppet. Ikke sendt endnu."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Recording stopped. Not sent yet."
+          }
+        }
+      }
+    },
     "Reels" : {
       "localizations" : {
         "da" : {
