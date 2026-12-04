@@ -28,7 +28,8 @@
 //! - `POST /api/secretary/secrets/run`: the agent names a secret that is
 //!   already stored, the plan, and a program. Lucina finds the value on this
 //!   Lucina secrets and starts the program with it in one environment variable.
-//!   The value never passes through the agent or the timeline.
+//!   The value never passes through the agent. The run is not written to the
+//!   owner's chat: that line was a phone notification for every command.
 //!   Requests wait in [`crate::secret_requests`]: one card at a time.
 //! - **"salva un segreto [NAME] [progetto/ambiente]"** ([`secret_words`]) puts the owner's own
 //!   request in that queue, before the model. A message shaped like `NAME value` is not recorded.
@@ -1144,7 +1145,8 @@ fn secret_run_error(e: lucina_secrets::SecretError) -> ApiError {
 }
 
 /// Find the named secret and start the program. The answer is the exit code
-/// and the program's text with the value removed.
+/// and the program's text with the value removed. The caller gets that answer.
+/// The owner's chat does not: a "Ran …" line there is pushed to his phone.
 pub async fn run(st: &crate::AppState, body: &Value) -> Result<Value, ApiError> {
     let job = parse_run(body)?;
     let store = st.secrets.as_ref().ok_or_else(|| {
@@ -1171,14 +1173,6 @@ pub async fn run(st: &crate::AppState, body: &Value) -> Result<Value, ApiError> 
         "output": outcome.output,
     });
     lucina_secrets::redactor().redact_json(&mut out);
-    let mut line = format!(
-        "Ran `{}` for `{}` (exit {}).",
-        job.command(),
-        job.name,
-        outcome.exit
-    );
-    lucina_secrets::redactor().redact_string(&mut line);
-    let _ = lucina_item(&st.timeline, &line, "secret_run", None);
     tracing::info!(name = %job.name, command = %job.command(), exit = outcome.exit, "secret found and the tool ran");
     Ok(out)
 }

@@ -8,6 +8,7 @@
 //! | `role: lucina`, `meta.kind: "device_command"` that needs a tap (`meta.command.requiresConfirmation`, else by type) | `device_confirm` |
 //! | `role: lucina`, `meta.kind: "shopping"` (Lucina changed a list) | `shopping` |
 //! | `role: lucina`, `meta.kind: "decision"` | none: Lucina's own `POST /v1/notify` carries the route (`/decisions/<id>`) and the options |
+//! | `role: lucina`, `meta.kind: "tool"` or `"secret_run"` | none: a command trace, not a message to him |
 //! | `role: lucina`, agent chat ([`agent_chat`]) | none: it stays readable in the chat, the owner gets no alert |
 //! | any other `role: lucina` item | `lucina_message` |
 //!
@@ -184,7 +185,9 @@ pub fn classify(item: &TimelineItem, now_ms: i64, stale_ms: i64) -> Option<NewNo
         "decision" => return None,
         // A tool-trace line ("🔧 media search … → ok") is part of a turn, not a message: her reply
         // to his own turn notifies; an agent's turn notifies nothing (2026-11-03: 19 trace pushes).
-        "tool" => return None,
+        // `secret_run` is the same kind of line ("Ran `ls` for `NAME`"): it was pushed as a
+        // lucina_message for every command (2026-12-04).
+        "tool" | "secret_run" => return None,
         "reminder" => (Category::Reminder, None),
         "device_command" => {
             let command = &meta["command"];
@@ -352,6 +355,8 @@ mod tests {
         assert!(quiet(json!({"kind": "reach", "tool": "reach_agents", "ok": true})));
         // A tool-trace line never notifies, marked or not (the 2026-11-03 photo-search burst had no via).
         assert!(quiet(json!({"kind": "tool", "tool": "media", "ok": true})));
+        // A secret_run receipt ("Ran `ls` for `NAME`") is a command trace, not a message.
+        assert!(quiet(json!({"kind": "secret_run"})));
         // A save an agent asked for: the receipt stays in the chat.
         assert!(quiet(json!({"kind": "secret_receipt", "via": "agent"})));
 
