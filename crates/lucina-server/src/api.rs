@@ -500,6 +500,10 @@ async fn route(
     if resource == Some("ops") && parts.len() <= 3 {
         return crate::ops::route(st, method, uri, headers, &parts[1..], body).await;
     }
+    // LucinaMail (crate::mail): her own mailbox, list, read and send.
+    if resource == Some("mail") && parts.len() <= 2 {
+        return crate::mail::route(st, method, &parts[1..], body).await;
+    }
     // The parcels Lucina follows (crate::parcels): the Parcels API of the apps.
     if resource == Some("parcels") && parts.len() <= 3 {
         return crate::parcels::route(st, method, &parts[1..], body).await;
@@ -643,6 +647,14 @@ async fn route(
             only(&["POST"])?;
             let body = read_json(body, 16 * 1024).await?;
             Ok(ok(crate::owner_secrets::request(st, &body).await?))
+        }
+        (Some("secrets"), Some("run")) => {
+            // Use a Lucina secret: resolve it in the store and start the named tool.
+            only(&["POST"])?;
+            let body = read_json(body, 16 * 1024).await?;
+            let mut v = crate::owner_secrets::run(st, &body).await?;
+            lucina_secrets::redactor().redact_json(&mut v);
+            Ok(ok(v))
         }
         (Some("selftest"), Some("reset")) => {
             // A self-test starts clean: its recent turns and its own about-you facts go.

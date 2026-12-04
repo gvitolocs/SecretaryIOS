@@ -45,6 +45,7 @@ pub mod jev_yesno;
 pub mod jobs;
 pub mod juno;
 pub mod lan;
+pub mod mail;
 pub mod model_try;
 pub mod notebooks;
 pub mod ops;
