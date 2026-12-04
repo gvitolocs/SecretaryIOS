@@ -40,7 +40,15 @@ pub enum Scope {
 }
 
 impl Scope {
-    pub const ALL: [Scope; 7] = [Scope::Read, Scope::Chat, Scope::Write, Scope::Computer, Scope::Agents, Scope::Notebooks, Scope::Photos];
+    pub const ALL: [Scope; 7] = [
+        Scope::Read,
+        Scope::Chat,
+        Scope::Write,
+        Scope::Computer,
+        Scope::Agents,
+        Scope::Notebooks,
+        Scope::Photos,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -230,9 +238,14 @@ mod tests {
         let s = Scopes::parse_list("read,agents").unwrap();
         assert!(s.contains(Scope::Agents) && !s.contains(Scope::Write));
         assert_eq!(s.to_string(), "read,agents");
-        assert!(!Scopes::parse_list("read,write,chat,computer").unwrap().contains(Scope::Agents));
+        assert!(!Scopes::parse_list("read,write,chat,computer")
+            .unwrap()
+            .contains(Scope::Agents));
         assert!(!Scopes::default_grant().contains(Scope::Agents));
-        assert_eq!(Scopes::default_grant().to_oauth(), "read chat write computer");
+        assert_eq!(
+            Scopes::default_grant().to_oauth(),
+            "read chat write computer"
+        );
         assert!(Scopes::all().contains(Scope::Agents));
         assert_eq!(Scopes::parse_lenient("openid agents").to_oauth(), "agents");
     }
@@ -240,13 +253,23 @@ mod tests {
     #[test]
     fn notebooks_is_its_own_explicit_scope() {
         let s = Scopes::parse_list("read,notebooks").unwrap();
-        assert!(s.contains(Scope::Notebooks) && !s.contains(Scope::Write) && !s.contains(Scope::Agents));
+        assert!(
+            s.contains(Scope::Notebooks) && !s.contains(Scope::Write) && !s.contains(Scope::Agents)
+        );
         assert_eq!(s.to_string(), "read,notebooks");
-        assert!(!Scopes::parse_list("read,write,chat,computer,agents").unwrap().contains(Scope::Notebooks));
+        assert!(!Scopes::parse_list("read,write,chat,computer,agents")
+            .unwrap()
+            .contains(Scope::Notebooks));
         assert!(!Scopes::default_grant().contains(Scope::Notebooks));
         assert!(Scopes::all().contains(Scope::Notebooks));
-        assert_eq!(Scopes::all().to_string(), "read,chat,write,computer,agents,notebooks,photos");
-        assert_eq!(Scopes::parse_lenient("openid notebooks agents").to_oauth(), "agents notebooks");
+        assert_eq!(
+            Scopes::all().to_string(),
+            "read,chat,write,computer,agents,notebooks,photos"
+        );
+        assert_eq!(
+            Scopes::parse_lenient("openid notebooks agents").to_oauth(),
+            "agents notebooks"
+        );
     }
 
     #[test]

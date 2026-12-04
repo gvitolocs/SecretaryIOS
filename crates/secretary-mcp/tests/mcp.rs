@@ -1813,14 +1813,23 @@ async fn au_find_tools() {
     let r = h.rpc(&read, "tools/list", json!({})).await;
     let tools = r["tools"].as_array().unwrap();
     for name in ["au_people_search", "au_building", "au_campus_map"] {
-        let t = tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("{name}"));
+        let t = tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("{name}"));
         assert_eq!(t["annotations"]["readOnlyHint"], true, "{t}");
         assert_eq!(t["annotations"]["destructiveHint"], false, "{t}");
         assert_eq!(t["inputSchema"]["additionalProperties"], false, "{t}");
     }
-    let people = tools.iter().find(|t| t["name"] == "au_people_search").unwrap();
+    let people = tools
+        .iter()
+        .find(|t| t["name"] == "au_people_search")
+        .unwrap();
     assert_eq!(people["inputSchema"]["required"], json!(["query"]));
-    assert!(people["description"].as_str().unwrap().contains("never pick one"));
+    assert!(people["description"]
+        .as_str()
+        .unwrap()
+        .contains("never pick one"));
     let init = h
         .rpc(
             &read,
@@ -1828,14 +1837,19 @@ async fn au_find_tools() {
             json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
         )
         .await;
-    assert!(init["instructions"].as_str().unwrap().contains("au_campus_map"));
+    assert!(init["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("au_campus_map"));
     // a coding agent may look things up too
     let agent = h.issue("agent-x", "agents");
     let names = h.tool_names(&agent).await;
     for t in ["au_people_search", "au_building", "au_campus_map"] {
         assert!(names.contains(&t.to_owned()), "{t} missing");
     }
-    let (err, _) = h.call(&agent, "au_building", json!({"query": "1532"})).await;
+    let (err, _) = h
+        .call(&agent, "au_building", json!({"query": "1532"}))
+        .await;
     assert!(!err);
 
     let r = h
@@ -1851,15 +1865,23 @@ async fn au_find_tools() {
         text.contains("1. Jens Hansen — Lektor — Datalogi — room 1532-123 — jh@cs.au.dk — +45 8715 0000 — https://www.au.dk/en/jh@cs"),
         "{text}"
     );
-    assert!(text.ends_with("Raw fields only; nothing inferred."), "{text}");
+    assert!(
+        text.ends_with("Raw fields only; nothing inferred."),
+        "{text}"
+    );
     let raw: Value = serde_json::from_str(r["content"][1]["text"].as_str().unwrap()).unwrap();
     assert_eq!(raw["people"][0]["uuid"], "u1");
     let sent = h.mock.requests("/v1/au/people");
     assert_eq!(sent[0].query, "q=Jens+Hansen&lang=da");
     assert_eq!(sent[0].headers["x-secretary-caller"], "mcp:claude");
 
-    let (err, text) = h.call(&read, "au_people_search", json!({"query": "down"})).await;
-    assert!(err && text.contains("unreachable") && text.contains("pure.au.dk"), "{text}");
+    let (err, text) = h
+        .call(&read, "au_people_search", json!({"query": "down"}))
+        .await;
+    assert!(
+        err && text.contains("unreachable") && text.contains("pure.au.dk"),
+        "{text}"
+    );
 
     // arguments are checked before the round trip
     for (tool, args) in [
@@ -1870,7 +1892,10 @@ async fn au_find_tools() {
         ("au_campus_map", json!({"zoom": 19})),
         ("au_campus_map", json!({"building": "../etc"})),
         ("au_campus_map", json!({"latitude": 56.1})),
-        ("au_campus_map", json!({"latitude": 40.0, "longitude": 10.0})),
+        (
+            "au_campus_map",
+            json!({"latitude": 40.0, "longitude": 10.0}),
+        ),
     ] {
         let (err, text) = h.call(&read, tool, args.clone()).await;
         assert!(err, "{tool} {args}: {text}");
@@ -1891,9 +1916,15 @@ async fn au_find_tools() {
     assert_eq!(r["content"][0]["data"], "iVBORw0KGgo=");
     let caption = r["content"][1]["text"].as_str().unwrap();
     assert!(caption.contains("building 1532, zoom 17"), "{caption}");
-    assert!(caption.contains("© OpenStreetMap contributors"), "{caption}");
+    assert!(
+        caption.contains("© OpenStreetMap contributors"),
+        "{caption}"
+    );
     let (err, caption) = h.call(&read, "au_campus_map", json!({})).await;
-    assert!(!err && caption.contains("AU park") && caption.contains("zoom 15"), "{caption}");
+    assert!(
+        !err && caption.contains("AU park") && caption.contains("zoom 15"),
+        "{caption}"
+    );
     let maps = h.mock.requests("/v1/au/map.png");
     assert_eq!(maps[0].query, "building=1532&z=17");
     assert_eq!(maps[1].query, "lat=56.1697&lng=10.2039&z=15");
@@ -1905,14 +1936,29 @@ async fn secret_requests_send_names_and_never_a_value() {
     let t = h.issue("claude-code", "chat");
     let r = h.rpc(&t, "tools/list", json!({})).await;
     let tools = r["tools"].as_array().unwrap();
-    let tool = tools.iter().find(|t| t["name"] == "secret_request").unwrap();
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == "secret_request")
+        .unwrap();
     assert_eq!(tool["inputSchema"]["additionalProperties"], false);
-    assert_eq!(tool["inputSchema"]["required"], json!(["name", "project", "environment", "reason", "plan"]));
+    assert_eq!(
+        tool["inputSchema"]["required"],
+        json!(["name", "project", "environment", "reason", "plan"])
+    );
     assert!(tool["inputSchema"]["properties"].get("value").is_none());
-    assert!(tool["inputSchema"]["properties"].get("asking_client").is_none());
-    assert!(tool["description"].as_str().unwrap().contains("never takes a value"));
-    assert!(!tool["description"].as_str().unwrap().contains("own broker caller"));
-    let plan = "1. Find GBGO_WIFI_PSK in Lucina's secrets.\n2. Run the join tool after it is saved.";
+    assert!(tool["inputSchema"]["properties"]
+        .get("asking_client")
+        .is_none());
+    assert!(tool["description"]
+        .as_str()
+        .unwrap()
+        .contains("never takes a value"));
+    assert!(!tool["description"]
+        .as_str()
+        .unwrap()
+        .contains("own broker caller"));
+    let plan =
+        "1. Find GBGO_WIFI_PSK in Lucina's secrets.\n2. Run the join tool after it is saved.";
     let base = json!({"name":"GBGO_WIFI_PSK","project":"lucinaos","environment":"prod",
                       "reason":"The laptop image joins the home Wi-Fi","from":"gbgo-wifi","plan": plan});
     for (field, value) in [
@@ -1926,7 +1972,10 @@ async fn secret_requests_send_names_and_never_a_value() {
         ("reason", json!("x".repeat(501))),
         ("from", json!("x".repeat(121))),
         ("plan", json!("1. Find it.")),
-        ("plan", json!("1. Find it.\n2. Use ghp_abcdefghijklmnopqrstuvwxyz0123456789")),
+        (
+            "plan",
+            json!("1. Find it.\n2. Use ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+        ),
     ] {
         let mut args = base.clone();
         args[field] = value;
@@ -1935,14 +1984,23 @@ async fn secret_requests_send_names_and_never_a_value() {
     assert!(h.mock.requests("/v1/secrets/request").is_empty());
     let (err, text) = h.call(&t, "secret_request", base.clone()).await;
     assert!(!err, "{text}");
-    assert!(text.starts_with("Asked the owner for `GBGO_WIFI_PSK` in lucinaos / prod / /"), "{text}");
+    assert!(
+        text.starts_with("Asked the owner for `GBGO_WIFI_PSK` in lucinaos / prod / /"),
+        "{text}"
+    );
     assert!(text.contains("never comes back here"), "{text}");
     let sent = &h.mock.requests("/v1/secrets/request")[0];
     assert_eq!(sent.body["asking_client"], "claude-code");
     assert_eq!(sent.body["from"], "gbgo-wifi");
-    assert!(sent.body["plan"].as_str().unwrap().contains("Find GBGO_WIFI_PSK"));
+    assert!(sent.body["plan"]
+        .as_str()
+        .unwrap()
+        .contains("Find GBGO_WIFI_PSK"));
     assert!(sent.body.get("path").is_none() && sent.body.get("new_project").is_none());
-    assert_eq!(sent.headers["authorization"], format!("Bearer {DEVICE_TOKEN}"));
+    assert_eq!(
+        sent.headers["authorization"],
+        format!("Bearer {DEVICE_TOKEN}")
+    );
     let mut args = base.clone();
     args["new_project"] = json!(true);
     let (err, text) = h.call(&t, "secret_request", args).await;
@@ -1958,9 +2016,17 @@ async fn secret_run_uses_lucina_secrets_and_never_a_value() {
     let h = start().await;
     let t = h.issue("claude-code", "chat");
     let r = h.rpc(&t, "tools/list", json!({})).await;
-    let tool = r["tools"].as_array().unwrap().iter().find(|t| t["name"] == "secret_run").unwrap();
+    let tool = r["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "secret_run")
+        .unwrap();
     assert!(tool["inputSchema"]["properties"].get("value").is_none());
-    assert!(tool["description"].as_str().unwrap().contains("Lucina secrets"));
+    assert!(tool["description"]
+        .as_str()
+        .unwrap()
+        .contains("Lucina secrets"));
     let plan = "1. Find GBGO_WIFI_PSK in Lucina secrets.\n2. Run lucinamail list.";
     let base = json!({"name":"GBGO_WIFI_PSK","project":"lucinaos","environment":"prod","plan": plan, "run": ["lucinamail", "list"]});
     let mut shell = base.clone();
@@ -1969,7 +2035,10 @@ async fn secret_run_uses_lucina_secrets_and_never_a_value() {
     assert!(h.mock.requests("/v1/secrets/run").is_empty());
     let (err, text) = h.call(&t, "secret_run", base).await;
     assert!(!err, "{text}");
-    assert!(text.contains("Ran `lucinamail list` for `GBGO_WIFI_PSK`"), "{text}");
+    assert!(
+        text.contains("Ran `lucinamail list` for `GBGO_WIFI_PSK`"),
+        "{text}"
+    );
     assert!(text.contains("Lucina secrets supplied the value"), "{text}");
     assert!(text.contains("exit 0"), "{text}");
     let sent = &h.mock.requests("/v1/secrets/run")[0];
@@ -2102,15 +2171,36 @@ async fn debug_events_lists_the_phone_steps_with_filters() {
     let h = start().await;
     let t = h.issue("claude-code", "read");
     let (err, text) = h
-        .call(&t, "debug_events", json!({"device": "iphone", "since": "1h", "type": "net", "limit": 50}))
+        .call(
+            &t,
+            "debug_events",
+            json!({"device": "iphone", "since": "1h", "type": "net", "limit": 50}),
+        )
         .await;
     assert!(!err, "{text}");
-    assert!(text.starts_with("2 debug event(s) (device iphone, type net*, since 1h)"), "{text}");
+    assert!(
+        text.starts_with("2 debug event(s) (device iphone, type net*, since 1h)"),
+        "{text}"
+    );
     assert!(text.contains("[Giuseppe's iPhone/app] notification.action action=approve id=ap_1  (seq 41, build adfd5fe)"), "{text}");
-    assert!(text.contains("net.request duration_ms=210 method=POST path=/v1/approvals/{id}/decide status=409"), "{text}");
+    assert!(
+        text.contains(
+            "net.request duration_ms=210 method=POST path=/v1/approvals/{id}/decide status=409"
+        ),
+        "{text}"
+    );
     let q = &h.mock.requests("/v1/debug/events")[0].query;
-    for (k, v) in [("device", "iphone"), ("since", "1h"), ("type", "net"), ("limit", "50")] {
-        assert_eq!(query_param(&format!("http://x/?{q}"), k).as_deref(), Some(v), "{q}");
+    for (k, v) in [
+        ("device", "iphone"),
+        ("since", "1h"),
+        ("type", "net"),
+        ("limit", "50"),
+    ] {
+        assert_eq!(
+            query_param(&format!("http://x/?{q}"), k).as_deref(),
+            Some(v),
+            "{q}"
+        );
     }
     let (err, text) = h.call(&t, "debug_events", json!({"limit": 0})).await;
     assert!(err && text.contains("limit"), "{text}");

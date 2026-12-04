@@ -2274,7 +2274,10 @@ impl Tools<'_> {
             .backend
             .post("/v1/mail/list", &json!({"count": count}))
             .await?;
-        let account = v.get("account").and_then(Value::as_str).unwrap_or("mailbox");
+        let account = v
+            .get("account")
+            .and_then(Value::as_str)
+            .unwrap_or("mailbox");
         let Some(messages) = v.get("messages").and_then(Value::as_array) else {
             return Ok(format!("{account}: no messages"));
         };
