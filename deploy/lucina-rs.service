@@ -47,7 +47,8 @@ OOMScoreAdjust=100
 UMask=0077
 MemoryHigh=384M
 MemoryMax=768M
-NoNewPrivileges=yes
+# Lucina uses sudo. NoNewPrivileges would block it.
+NoNewPrivileges=no
 
 [Install]
 WantedBy=default.target
