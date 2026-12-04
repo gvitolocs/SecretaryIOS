@@ -1,8 +1,8 @@
 import SwiftUI
 import WidgetKit
 
-/// One tap to record a voice memo: the memos feature's StartMemoRecordingIntent (an
-/// AudioRecordingIntent) records in the background with its Live Activity, without opening the app.
+/// One tap to record a voice memo: the memos feature's StartMemoRecordingIntent opens the app at the
+/// recorder, which records when it is active and the tap is fresh (MemoStartGate).
 struct MemoWidget: Widget {
     struct Provider: TimelineProvider {
         struct Entry: TimelineEntry { let date: Date }

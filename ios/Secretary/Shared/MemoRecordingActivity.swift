@@ -5,12 +5,12 @@ import Foundation
 // The voice-memo recording on the Lock Screen and in the Dynamic Island, like Voice Memos:
 // timer, and pause/resume/stop buttons. Compiled into the app and the SecretaryWidgets
 // extension. The buttons are LiveActivityIntents, which iOS runs in the app's process (the
-// app is alive while it records); the app installs `MemoRecordingCommands.handle`.
-// `StartMemoRecordingIntent` (the Control Center / Lock Screen control, the Action button,
-// Shortcuts) is an AudioRecordingIntent and a LiveActivityIntent. The second is what makes iOS
-// run it in the app's process (launched in the background, also with the phone locked): an
-// AudioRecordingIntent alone runs in the widget extension, where there is no recorder and the
-// control did nothing (2026-10-26). The recording must show its Live Activity.
+// app is alive while it records); the app installs `MemoRecordingCommands.handle`. They pause,
+// resume and stop a recording that exists; none can start one (RICH-06: the microphone starts
+// only from a fresh owner gesture, see MemoStartGate). `StartMemoRecordingIntent` (the control,
+// the widget, Shortcuts) is a plain AppIntent that opens the app at the recorder; it records
+// only when the app is active and the tap is under 5 s old. It was an AudioRecordingIntent and
+// a LiveActivityIntent that started the mic backgrounded, also with the phone locked.
 
 struct MemoRecordingAttributes: ActivityAttributes {
     struct ContentState: Codable, Hashable {
@@ -36,35 +36,26 @@ enum MemoRecordingCommand: String, Sendable {
 enum MemoRecordingCommands {
     /// Set by the app at launch; nil in the widget extension (never runs the intents).
     @MainActor static var handle: ((MemoRecordingCommand) -> Void)?
-    /// Starts a recording (nil in the widget extension). Throws a message for the owner.
-    @MainActor static var start: (() async throws -> Void)?
 }
 
-struct StartMemoRecordingIntent: LiveActivityIntent {
+/// Not a LiveActivityIntent or an AudioRecordingIntent: those run backgrounded and could start the
+/// microphone with nobody looking. This opens the app (the phone must be unlocked) and the route is gated.
+struct StartMemoRecordingIntent: AppIntent {
     static let title: LocalizedStringResource = "Record a memo with Lucina"
-    static let description = IntentDescription("Starts recording a voice memo at once, also from the Lock Screen. Lucina transcribes and summarises it.")
-    /// Like Voice Memos: no unlock needed to start a recording.
-    static let authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
+    static let description = IntentDescription("Opens Secretary at the voice memo recorder and records when the app is active. Lucina transcribes and summarises it.")
+    static let openAppWhenRun = true
 
     @MainActor
     func perform() async throws -> some IntentResult {
         let trace = DebugEvents.intent("start_memo_recording"); defer { trace.end() }
-        guard let start = MemoRecordingCommands.start else {
-            throw MemoRecordingCommandError.notInApp
+        if let open = WidgetRouter.open {
+            open("memos/record", .intent)
+        } else {
+            WidgetRouter.pending = PendingRoute(route: "memos/record", via: .intent, at: Date())
         }
-        try await start()
         return .result()
     }
 }
-
-enum MemoRecordingCommandError: Error, CustomLocalizedStringResourceConvertible {
-    case notInApp
-
-    var localizedStringResource: LocalizedStringResource { "Open Secretary once, then try again." }
-}
-
-@available(iOS 18.0, *)
-extension StartMemoRecordingIntent: AudioRecordingIntent {}
 
 struct PauseMemoRecordingIntent: LiveActivityIntent {
     static let title: LocalizedStringResource = "Pause recording"

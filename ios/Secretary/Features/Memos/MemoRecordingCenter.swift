@@ -2,11 +2,10 @@ import Darwin
 import Foundation
 import QuartzCore
 
-/// The memo recorder, outside AppModel. When the Lock Screen control or the Action button
-/// starts a memo, iOS launches the app in the background just for `StartMemoRecordingIntent`;
-/// that launch sets up only the audio session, the recorder and the Live Activity. AppModel
-/// (chat, the avatar stage, sync, the Rust core, photo backup, the upload queue) is built when a
-/// window opens, or when the recording stops and has to be queued.
+/// The memo recorder, outside AppModel. The Live Activity's pause/resume/stop buttons run in the
+/// app's process and reach it here; none of them starts a recording (see MemoStartGate).
+/// AppModel (chat, the avatar stage, sync, the Rust core, photo backup, the upload queue) is built
+/// when a window opens, or when the recording stops and has to be queued.
 @MainActor
 enum MemoRecordingCenter {
     static let recorder = MemoRecorder()
@@ -20,9 +19,10 @@ enum MemoRecordingCenter {
             case .stop: stop()
             }
         }
-        MemoRecordingCommands.start = { try await start() }
     }
 
+    #if DEBUG
+    /// Debug self-tests only (a launch argument): no intent reaches it, the mic starts from the owner's gesture elsewhere.
     static func start() async throws {
         let perform = CACurrentMediaTime()
         let processAge = ProcessCost.age()
@@ -48,6 +48,7 @@ enum MemoRecordingCenter {
                              launch, processAge * 1000, first.map { String(format: "%.0f ms", $0) } ?? "not within 1 s",
                              cost.map { Double($0.footprint) / 1_048_576 } ?? 0, recorder.activityReport))
     }
+    #endif
 
     /// The process's CPU and memory when the intent's recording started (the cost line at stop).
     private static var cost: ProcessCost?

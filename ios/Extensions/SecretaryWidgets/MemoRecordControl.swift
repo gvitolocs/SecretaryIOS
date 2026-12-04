@@ -2,8 +2,8 @@ import AppIntents
 import SwiftUI
 import WidgetKit
 
-/// The Control Center / Lock Screen / Action button control: one tap starts a memo, like
-/// Voice Memos' own control. The intent runs in the app's process (see MemoRecordingActivity).
+/// The Control Center / Lock Screen / Action button control: one tap opens the memo
+/// recorder, which records when the app is active (see MemoRecordingActivity, MemoStartGate).
 @available(iOS 18.0, *)
 struct MemoRecordControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
