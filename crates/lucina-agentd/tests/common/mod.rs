@@ -114,14 +114,19 @@ pub fn spawn_daemon(dir: &Path) -> Guard {
     spawn_daemon_env(dir, &[])
 }
 
-pub fn spawn_daemon_env(dir: &Path, env: &[(&str, String)]) -> Guard {
+/// The command a test's daemon is started with, on `dir`, with `env` added.
+pub fn daemon_command(dir: &Path, env: &[(&str, String)]) -> Command {
     let socket = dir.join("agentd.sock");
-    let child = Command::new(AGENTD)
+    let mut cmd = Command::new(AGENTD);
+    cmd
         // The caps are the defaults, whatever the developer's shell exports.
         .env_remove("LUCINA_AGENTD_MAX_AGENTS_PER_CALLER")
         .env_remove("LUCINA_AGENTD_MAX_CREATES_PER_MINUTE")
         .env_remove("LUCINA_AGENTD_MAX_AGENTS_HOST")
         .envs(env.iter().map(|(k, v)| (k.to_string(), v.clone())))
+        // LA-R210 t: never the target root of the shell or of a test (on nezopt the real one is
+        // the mybook disk): its own, in the test's temp dir.
+        .env("LUCINA_AGENTD_TARGET_ROOT", dir.join("targets"))
         .args([
             "--state-dir",
             &dir.join("state").display().to_string(),
@@ -139,7 +144,13 @@ pub fn spawn_daemon_env(dir: &Path, env: &[(&str, String)]) -> Guard {
                 .map(Stdio::from)
                 .unwrap_or_else(|_| Stdio::null()),
         )
-        .process_group(0)
+        .process_group(0);
+    cmd
+}
+
+pub fn spawn_daemon_env(dir: &Path, env: &[(&str, String)]) -> Guard {
+    let socket = dir.join("agentd.sock");
+    let child = daemon_command(dir, env)
         .spawn()
         .expect("spawn lucina-agentd");
     let guard = Guard { child: Some(child) };
