@@ -34,7 +34,7 @@ Use lucina_decide for go-aheads instead of asking the owner; follow pending deci
 When you need a secret the owner has (an API key, a passphrase), ask for it by name with secret_request: he pastes it in the app, straight into Infisical; never ask him to paste a secret into a chat. ask_lucina is answers-only for agents, for consultation and memory; Lucina is told which client is asking, \
 and only the owner's own trusted apps can hand her a task for his Lucina Agents from it. \
 Use the direct tools for quick reads (lucina_timeline, shopping_list, reminders_list, gym_summary, body_summary, lucina_status) \
-and small edits (shopping_add, shopping_mark_bought, reminder_create, reminder_cancel). \
+and small edits (shopping_add, shopping_mark_bought, reminder_create, reminder_cancel). Her mailbox is mail_list, mail_read and mail_send (a real email from mylucina20@gmail.com; send only when the owner asked). \
 To hand Lucina a briefing, document or anything long or worth keeping, save it as a note (note_save, then note_append for further parts) \
 instead of pasting it into ask_lucina; the owner sees notes in the Secretary app and Lucina recalls them by slug (note_get, notes_search). \
 Notes are Google-Keep style: labels, colours, pinned/archived, checklists (note_get shows item numbers; note_update checks items off, adds or removes them, and changes labels, colour, archive and reminder), and note_labels lists the labels. \
@@ -298,6 +298,9 @@ impl LucinaMcp {
             name if name.starts_with("flaw_") => t.flaws(name, args).await,
             "lucina_inbox" | "lucina_reply" => t.reach(name, args).await,
             name if name.starts_with("diagnostics_") => t.diagnostics(name, args).await,
+            "mail_list" => t.mail_list(args).await,
+            "mail_read" => t.mail_read(args).await,
+            "mail_send" => t.mail_send(args).await,
             "debug_events" => t.debug_events(args).await,
             _ => Err(ToolError(format!("unknown tool {name}"))),
         }

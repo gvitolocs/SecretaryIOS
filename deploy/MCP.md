@@ -48,6 +48,9 @@ client ──HTTPS──▶ Caddy (getsecretary.tech) ──▶ secretary-mcp 12
 | `notes_search {q?, tag?, label?, color?, type?, archived?, limit?}` | `read` | `GET /v1/notes?q=&tag=&color=&type=&archived=`: slug, title, source, labels, colour, checklist progress, reminder and an excerpt per hit; without `q`, the latest notes. `archived` is `include` (default), `exclude` or `only`. |
 | `note_labels` | `read` | `GET /v1/notes/labels`: label display names with note counts. |
 | `lucina_status` | `read` | Server and Lucina health, whether the backend token is accepted, owner time zone and local time, this caller's scopes. |
+| `mail_list {count?}` | `read` | `POST /v1/mail/list`: the newest messages in Lucina's mailbox (mylucina20@gmail.com) via LucinaMail. count is 1-50, default 15. |
+| `mail_read {uid}` | `read` | `POST /v1/mail/read`: one message by the uid from mail_list. Nothing is marked read. |
+| `mail_send {to, subject, text}` | `write` | `POST /v1/mail/send`: a real email from Lucina's mailbox. Only when the owner asked to send it. |
 | `diagnostics_recent {app?, kind?, since?, limit?, before?}` | `read` | lucina-diagnostics `GET /v1/diagnostics/reports`: crash reports from every Lucina client, newest first, with repeat counts and the top frame. Listed only with `SECRETARY_MCP_DIAGNOSTICS_URL`. |
 | `diagnostics_get {id, log_tail?}` | `read` | `GET /v1/diagnostics/reports/{id}`: message, stack, context, attachments, plus the end of its main log (6 000 characters by default). |
 | `diagnostics_file {id, name, from_end?, max_chars?}` | `read` | A text attachment (`…/files/{name}?tail=` or `head=`), up to 60 000 characters. Minidumps are refused. |
@@ -84,7 +87,7 @@ with its service token: set `SECRETARY_MCP_DIAGNOSTICS_URL=http://<nezopt tailne
 
 **Safety.**
 
-- No tool buys anything, messages third parties, or deletes data. There are no shopping `remove`, list
+- No tool buys anything or deletes data. `mail_send` is the one tool that emails someone, and only from Lucina's own mailbox when the caller asks it to. There are no shopping `remove`, list
   delete, note delete, gym/body delete or post tools. `note_save` only overwrites a note with an explicit
   `replace: true`.
 - Go-aheads go through `lucina_decide`, so Lucina can decide or ask the owner on his phone.

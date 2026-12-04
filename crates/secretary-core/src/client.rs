@@ -328,6 +328,34 @@ impl Call {
         Self::new(Method::POST, &["ops", "records"]).with_body(body)
     }
 
+    /// `POST /mail/list`: the newest messages in Lucina's inbox.
+    pub fn mail_list(count: u32) -> Result<Self> {
+        if !(1..=50).contains(&count) {
+            return Err(Error::Invalid {
+                field: "count",
+                message: "must be 1..=50".into(),
+            });
+        }
+        Ok(Self::new(Method::POST, &["mail", "list"])
+            .with_body(serde_json::json!({"count": count})))
+    }
+
+    /// `POST /mail/read`: one message by IMAP uid.
+    pub fn mail_read(uid: u64) -> Result<Self> {
+        if uid == 0 {
+            return Err(Error::Invalid {
+                field: "uid",
+                message: "must be at least 1".into(),
+            });
+        }
+        Ok(Self::new(Method::POST, &["mail", "read"]).with_body(serde_json::json!({"uid": uid})))
+    }
+
+    /// `POST /mail/send`: send from Lucina's mailbox. The server checks the address.
+    pub fn mail_send(body: Value) -> Self {
+        Self::new(Method::POST, &["mail", "send"]).with_body(body)
+    }
+
     /// `GET /flaws?q=&state=&platform=&status=&limit=`: Lucina's flaw tracker, worst first.
     pub fn flaws_list(
         q: Option<&str>,

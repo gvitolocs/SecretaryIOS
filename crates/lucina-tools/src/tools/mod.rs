@@ -12,6 +12,7 @@ pub mod diagnostics;
 pub mod drive;
 pub mod flaw;
 pub mod juno;
+pub mod mail;
 pub mod media;
 pub mod memos;
 pub mod meshy;
@@ -53,6 +54,7 @@ pub fn builtin() -> Vec<Arc<dyn Tool>> {
         Arc::new(au::AuCampusMapTool),
         Arc::new(callers::CallerScreenTool),
         Arc::new(notes::NotesTool),
+        Arc::new(mail::MailTool),
         Arc::new(reminders::RemindersTool),
         Arc::new(calendar::CalendarTool),
         Arc::new(tasks::TasksTool),

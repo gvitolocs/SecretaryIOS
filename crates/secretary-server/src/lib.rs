@@ -35,6 +35,7 @@ pub mod models;
 pub mod notebooks;
 pub mod notes;
 pub mod notify;
+pub mod mail;
 pub mod ops;
 pub mod owner;
 pub mod owner_secrets;
@@ -370,6 +371,7 @@ pub fn app(state: AppState) -> Router {
         .merge(system_health::routes())
         .merge(system_overview::routes())
         .merge(computer::routes())
+        .merge(mail::routes())
         .merge(ops::routes())
         .merge(flaws::routes())
         .merge(reach::routes())

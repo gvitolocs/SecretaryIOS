@@ -689,6 +689,35 @@ pub struct TaskCompleteArgs {
 
 // -- definitions ------------------------------------------------------------------
 
+/// Arguments of `mail_list`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MailListArgs {
+    /// How many of the newest inbox messages (1-50, default 15).
+    #[serde(default)]
+    pub count: Option<u32>,
+}
+
+/// Arguments of `mail_read`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MailReadArgs {
+    /// The uid from mail_list.
+    pub uid: u64,
+}
+
+/// Arguments of `mail_send`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MailSendArgs {
+    /// The recipient's email address.
+    pub to: String,
+    /// The subject, one line.
+    pub subject: String,
+    /// The message.
+    pub text: String,
+}
+
 pub struct ToolSpec {
     pub name: &'static str,
     pub title: &'static str,
@@ -752,7 +781,7 @@ macro_rules! spec {
 pub fn specs() -> Vec<ToolSpec> {
     vec![
         spec!("ask_lucina", "Ask Lucina", Scope::Chat, ro = false, destructive = false, idempotent = false, AskArgs,
-            "Send a message to Lucina, the owner's personal AI assistant, and get her reply. Lucina knows the owner (long-term memory), their reminders, shopping list, notes and recent conversations on every channel, and recent context. For agent clients this is consult-only: answers, no jobs, computer tasks, reminders, posts or list writes. This chat never alerts the owner's phone, so asking her to tell him does not reach him: if he has to know or decide, use lucina_decide. For a go-ahead use lucina_decide. For actions use reminder_create, shopping_add, note_save, task_add, computer_task or agent_run. The optional allow array lets this one message act on that kind of request: reminders, notes, tasks, shopping, or juno_browser (Lucina uses her own browser, LucinaNet, on Juno; only the owner's own trusted apps, never an agent). She is told which client is asking. Actions with consequences (purchases, posts, messages to other people) go through Lucina's own confirmation flow. Messages are limited to 12000 characters: do NOT paste long documents, briefings or context here; save them with note_save (and note_append) and then tell Lucina the note's slug. She answers within wait_seconds (default 25), or you get a turn id for lucina_job_status while she goes on working; long jobs finish in the background and show up in lucina_timeline."),
+            "Send a message to Lucina, the owner's personal AI assistant, and get her reply. Lucina knows the owner (long-term memory), their reminders, shopping list, notes and recent conversations on every channel, and recent context. For agent clients this is consult-only: answers, no jobs, computer tasks, reminders, posts or list writes. This chat never alerts the owner's phone, so asking her to tell him does not reach him: if he has to know or decide, use lucina_decide. For a go-ahead use lucina_decide. For actions use reminder_create, shopping_add, note_save, task_add, computer_task or agent_run. The optional allow array lets this one message act on that kind of request: reminders, notes, tasks, shopping, or juno_browser (Lucina uses her own browser, LucinaNet, on Juno; only the owner's own trusted apps, never an agent). She is told which client is asking. Actions with consequences (purchases, posts, messages to other people) go through Lucina's own confirmation flow. Messages are limited to 12000 characters: do NOT paste long documents, briefings or context here; save them with note_save (and note_append) and then tell Lucina the note's slug. She answers within wait_seconds (default 25), or you get a turn id for lucina_job_status while she goes on working; long jobs finish in the background and show up in lucina_timeline. Her mailbox is mail_list, mail_read and mail_send."),
         spec!("lucina_decide", "Ask Lucina for a decision", Scope::Chat, ro = false, destructive = false, idempotent = false, DecideArgs,
             "THE way for agents to get a go-ahead: use this instead of asking the owner or using ask_lucina. Lucina decides from the owner's memory, messages and earlier decisions with JEV. She asks the owner on his phone for high impact, irreversible or owner-only requests, conflicting evidence or low confidence. A pending answer means do not act yet; follow it with lucina_decision_status. Optionally wait and poll for up to 100 seconds."),
         spec!("lucina_decision_status", "Lucina decision status", Scope::Chat, ro = true, destructive = false, idempotent = true, DecisionStatusArgs,
@@ -854,6 +883,12 @@ pub fn specs() -> Vec<ToolSpec> {
         spec!("library_find_related_notes", "Library find related notes", Scope::Read, ro = true, destructive = false, idempotent = true, LibraryBookArgs, "Read Obsidian notes indexed as referring to a book, cited as [obsidian:<vault>/<path>#L<line>]. Mentions are relations, not reading evidence."),
         spec!("library_sync_status", "Library sync status", Scope::Read, ro = true, destructive = false, idempotent = true, NoArgs, "Show the last imports and library counts."),
         spec!("library_generate_brief", "Library generate brief", Scope::Write, ro = false, destructive = false, idempotent = true, LibraryBookArgs, "Generate an extractive brief from highlights, with citations. Model briefs are not implemented."),
+        spec!("mail_list", "LucinaMail inbox", Scope::Read, ro = true, destructive = false, idempotent = true, MailListArgs,
+            "The newest messages in Lucina's mailbox (mylucina20@gmail.com), from LucinaMail: uid, date, from and subject. count is 1-50, default 15."),
+        spec!("mail_read", "Read LucinaMail message", Scope::Read, ro = true, destructive = false, idempotent = true, MailReadArgs,
+            "Read one message from Lucina's mailbox by the uid mail_list showed. The text is the message; nothing is marked read."),
+        spec!("mail_send", "Send from LucinaMail", Scope::Write, ro = false, destructive = false, idempotent = false, MailSendArgs,
+            "Send a real email from Lucina's mailbox (mylucina20@gmail.com) through LucinaMail. Only when the owner asked to send it. to is the address, subject one line, text the message."),
         spec!("computer_task", "Computer task", Scope::Computer, ro = false, destructive = false, idempotent = false, crate::computer::TaskArgs,
             "Give Lucina's own Linux desktop (an isolated sandbox with Chromium, a terminal and files; no access to the owner's machines) a whole job in words; her computer-use engine does it and reports what it observed. Tasks run up to 200 s: this waits up to wait_seconds (default 45) and otherwise returns a job id for computer_task_status. One task at a time. Lucina's computer is an isolated Linux desktop sandbox (container `lucina-workspace` on nezopt; not nezopt's host, not the owner's Mac). Its only browser is Chromium: one window, already open and signed in to the owner's accounts (Outlook, Google). Use the Lucina MCP tools: `computer_screenshot` to see it (it lists each window's pid and window_id), `computer_call` with `get_window_state` {pid, window_id} to read that Chromium window and `click`, `type_text`, `press_key` to act in it (reuse its tabs; ctrl+t opens a new tab there), `computer_bash` for shell work, or `computer_task` to have Lucina do the whole job. The driver's browser_* tools cannot attach to that window; never open a second browser window or an isolated profile, and never install or launch Firefox. Those signed-in sessions are the owner's: read and navigate freely, but never send email or messages, buy anything, accept terms or change account settings without the owner's explicit OK."),
         spec!("computer_task_status", "Computer task status", Scope::Computer, ro = true, destructive = false, idempotent = true, crate::computer::JobArgs,
@@ -2133,6 +2168,71 @@ impl Tools<'_> {
             })
             .collect();
         n["labels"] = json!(names);
+    }
+
+    pub async fn mail_list(&self, args: &JsonObject) -> ToolResult {
+        let a: MailListArgs = parse(args)?;
+        let count = a.count.unwrap_or(15);
+        if !(1..=50).contains(&count) {
+            return Err(bad("count must be 1..=50"));
+        }
+        let v = self
+            .app
+            .backend
+            .post("/v1/mail/list", &json!({"count": count}))
+            .await?;
+        let account = v.get("account").and_then(Value::as_str).unwrap_or("mailbox");
+        let Some(messages) = v.get("messages").and_then(Value::as_array) else {
+            return Ok(format!("{account}: no messages"));
+        };
+        if messages.is_empty() {
+            return Ok(format!("{account}: the inbox is empty"));
+        }
+        let mut out = format!("{account}: {} shown", messages.len());
+        for m in messages {
+            out.push_str(&format!(
+                "\n{}\t{}\t{}\t{}",
+                m.get("uid").and_then(Value::as_u64).unwrap_or(0),
+                m.get("date").and_then(Value::as_str).unwrap_or(""),
+                m.get("from").and_then(Value::as_str).unwrap_or(""),
+                m.get("subject").and_then(Value::as_str).unwrap_or(""),
+            ));
+        }
+        Ok(out)
+    }
+
+    pub async fn mail_read(&self, args: &JsonObject) -> ToolResult {
+        let a: MailReadArgs = parse(args)?;
+        if a.uid == 0 {
+            return Err(bad("uid must be at least 1"));
+        }
+        let v = self
+            .app
+            .backend
+            .post("/v1/mail/read", &json!({"uid": a.uid}))
+            .await?;
+        let text = v.get("text").and_then(Value::as_str).unwrap_or("");
+        Ok(format!("uid {}\n{text}", a.uid))
+    }
+
+    pub async fn mail_send(&self, args: &JsonObject) -> ToolResult {
+        let a: MailSendArgs = parse(args)?;
+        let to = check_text("to", &a.to, 200)?;
+        let subject = check_text("subject", &a.subject, 200)?;
+        if subject.contains('\n') {
+            return Err(bad("subject must be one line"));
+        }
+        let text = check_text("text", &a.text, 20_000)?;
+        let v = self
+            .app
+            .backend
+            .post(
+                "/v1/mail/send",
+                &json!({"to": to, "subject": subject, "text": text}),
+            )
+            .await?;
+        let sent = v.get("to").and_then(Value::as_str).unwrap_or(&to);
+        Ok(format!("sent to {sent}"))
     }
 
     pub async fn note_get(&self, args: &JsonObject) -> ToolResult {

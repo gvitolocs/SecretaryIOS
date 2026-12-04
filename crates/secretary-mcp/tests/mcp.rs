@@ -5,7 +5,7 @@ mod common;
 use common::*;
 use serde_json::{json, Value};
 
-const ALL_TOOLS: [&str; 55] = [
+const ALL_TOOLS: [&str; 58] = [
     "ask_lucina",
     "lucina_decide",
     "lucina_decision_status",
@@ -60,6 +60,9 @@ const ALL_TOOLS: [&str; 55] = [
     "library_find_related_notes",
     "library_sync_status",
     "library_generate_brief",
+    "mail_list",
+    "mail_read",
+    "mail_send",
     "debug_events",
 ];
 
