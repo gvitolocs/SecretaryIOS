@@ -91,8 +91,8 @@ final class VoiceNoteController {
 
     @ObservationIgnored private let backend: any VoiceNoteBackend
     /// DebugEvents in the app; tests collect them.
-    @ObservationIgnored var log: (String, [String: Any]) -> Void = { DebugEvents.record($0, $1) }
-    @ObservationIgnored var now: () -> Date = { Date() }
+    @ObservationIgnored var log: @MainActor (String, [String: Any]) -> Void = { DebugEvents.record($0, $1) }
+    @ObservationIgnored var now: @MainActor () -> Date = { Date() }
     /// The finger is down on the button (the current touch began).
     @ObservationIgnored private var touching = false
     /// This touch locked the recording: lifting it must not send.
@@ -113,8 +113,8 @@ final class VoiceNoteController {
     /// This recording streams over the voice socket (a WAV is kept beside it); false: the AAC recorder.
     private(set) var streaming = false
 
-    init(backend: any VoiceNoteBackend = StoreVoiceBackend()) {
-        self.backend = backend
+    init(backend: (any VoiceNoteBackend)? = nil) {
+        self.backend = backend ?? StoreVoiceBackend()
     }
 
     var isRecording: Bool { phase != .idle }
@@ -680,7 +680,7 @@ private struct SlideHintLabelStyle: LabelStyle {
 struct VoiceDraftBar: View {
     @Bindable var voice: VoiceNoteController
     let note: VoiceNote
-    @State private var audio = ChatAudio.shared
+    private var audio: ChatAudio { .shared }
     private let key = "voice-draft"
 
     private var playing: Bool { audio.currentKey == key && audio.isPlaying }
