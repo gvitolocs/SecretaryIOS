@@ -17,21 +17,21 @@
 
 pub mod agents;
 pub mod au;
-pub mod callers;
 pub mod auth;
 pub mod backend;
+pub mod callers;
 pub mod cli;
 pub mod computer;
 pub mod config;
 pub mod debug_events;
 pub mod diagnostics;
+pub mod flaws;
 pub mod format;
 pub mod keep;
 pub mod login;
 pub mod mcp;
 pub mod notebooks;
 pub mod oauth;
-pub mod flaws;
 pub mod ops;
 pub mod photos;
 pub mod ratelimit;

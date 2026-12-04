@@ -758,7 +758,13 @@ pub async fn register(
         .find(|u| !redirect_allowed(u, &st.cfg.redirect_allow))
     {
         // The address only, without its query, cut short: it comes from an unauthenticated client.
-        let refused: String = bad.split('?').next().unwrap_or_default().chars().take(200).collect();
+        let refused: String = bad
+            .split('?')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(200)
+            .collect();
         tracing::warn!(target: "secretary_mcp::audit", event = "oauth_register_refused", redirect = ?refused, "redirect_uri not allowed");
         return Err(OAuthError::bad(
             "invalid_redirect_uri",
@@ -1809,8 +1815,13 @@ mod tests {
         let mut g = grant("grant_a");
         g.caller = "mistral".into();
         let scopes = Scopes::of([Scope::Read, Scope::Chat, Scope::Write, Scope::Computer]);
-        let pair = o.redeem_code(&cfg, "code-hash", g, &scopes).expect("tokens");
-        let caller = o.authenticate(&pair.access, "res").unwrap().expect("a caller");
+        let pair = o
+            .redeem_code(&cfg, "code-hash", g, &scopes)
+            .expect("tokens");
+        let caller = o
+            .authenticate(&pair.access, "res")
+            .unwrap()
+            .expect("a caller");
         assert_eq!(caller.name, "mistral");
         assert_eq!(caller.scopes, scopes);
     }

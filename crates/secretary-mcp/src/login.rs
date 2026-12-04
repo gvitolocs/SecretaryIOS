@@ -187,19 +187,6 @@ pub fn consent_page(
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn escapes() {
-        assert_eq!(
-            esc("<a href=\"x\">'&"),
-            "&lt;a href=&quot;x&quot;&gt;&#39;&amp;"
-        );
-    }
-}
-
 /// The page's QR script (served from our own origin, so the CSP stays free of `unsafe-inline`).
 pub fn qr_script() -> Response {
     let mut r = (StatusCode::OK, QR_JS).into_response();
@@ -274,3 +261,16 @@ const QR_JS: &str = r#"(function () {
   start();
 })();
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes() {
+        assert_eq!(
+            esc("<a href=\"x\">'&"),
+            "&lt;a href=&quot;x&quot;&gt;&#39;&amp;"
+        );
+    }
+}

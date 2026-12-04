@@ -316,9 +316,17 @@ impl Backend {
         body: Option<&Value>,
         extra: HeaderMap,
     ) -> BResult<Value> {
-        self.send(method, path, query, body, Cred::Device, DEFAULT_TIMEOUT, extra)
-            .await
-            .map(|(_, _, v)| v)
+        self.send(
+            method,
+            path,
+            query,
+            body,
+            Cred::Device,
+            DEFAULT_TIMEOUT,
+            extra,
+        )
+        .await
+        .map(|(_, _, v)| v)
     }
 
     /// A device-token GET whose answer is not JSON (the AU campus map PNG):
@@ -368,7 +376,10 @@ impl Backend {
         if status.is_success() {
             return Ok((content_type, bytes.to_vec()));
         }
-        let mut err = error_from(status, &serde_json::from_slice(&bytes).unwrap_or(Value::Null));
+        let mut err = error_from(
+            status,
+            &serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        );
         err.retry_after = retry_after;
         Err(err)
     }
@@ -391,7 +402,10 @@ impl Backend {
             .ok_or_else(|| BackendError::local("backend_not_configured", "no device token"))?;
         let transport = |e: reqwest::Error| {
             if e.is_timeout() {
-                BackendError::local("backend_timeout", "the media library did not answer in time")
+                BackendError::local(
+                    "backend_timeout",
+                    "the media library did not answer in time",
+                )
             } else {
                 BackendError::local("backend_unreachable", e.without_url().to_string())
             }
@@ -422,7 +436,10 @@ impl Backend {
             .to_owned();
         let bytes = resp.bytes().await.map_err(transport)?;
         if bytes.len() > max_bytes {
-            return Err(BackendError::local("backend_bad_response", "the picture is too large"));
+            return Err(BackendError::local(
+                "backend_bad_response",
+                "the picture is too large",
+            ));
         }
         Ok((bytes.to_vec(), content_type))
     }
@@ -577,7 +594,9 @@ impl Backend {
             .text()
             .await
             .map_err(|e| BackendError::local("backend_unreachable", e.without_url().to_string()))?;
-        if !status.is_success() || !body.trim_start().starts_with("<?xml") && !body.trim_start().starts_with("<svg") {
+        if !status.is_success()
+            || !body.trim_start().starts_with("<?xml") && !body.trim_start().starts_with("<svg")
+        {
             return Err(BackendError {
                 status: status.as_u16(),
                 code: "qr_image".into(),
@@ -619,7 +638,15 @@ impl Backend {
                     del.insert("x-secretary-csrf", HeaderValue::from_static("1"));
                     del.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
                     if let Err(e) = self
-                        .send(Method::DELETE, "/v1/session", &[], None, Cred::None, DEFAULT_TIMEOUT, del)
+                        .send(
+                            Method::DELETE,
+                            "/v1/session",
+                            &[],
+                            None,
+                            Cred::None,
+                            DEFAULT_TIMEOUT,
+                            del,
+                        )
                         .await
                     {
                         tracing::warn!(code = %e.code, "could not end the QR login check session");

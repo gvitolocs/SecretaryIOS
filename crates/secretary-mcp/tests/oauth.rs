@@ -157,7 +157,15 @@ async fn discovery_metadata() {
         );
         assert_eq!(
             v["scopes_supported"],
-            json!(["read", "chat", "write", "computer", "agents", "notebooks", "photos"])
+            json!([
+                "read",
+                "chat",
+                "write",
+                "computer",
+                "agents",
+                "notebooks",
+                "photos"
+            ])
         );
     }
     let v: Value = h
@@ -712,11 +720,20 @@ async fn agents_scope_is_never_implied() {
     // Asked for: offered, but not ticked.
     let (s, html, _) = authorize(&h, &page(Some("read agents"))).await;
     assert_eq!(s, 200, "{html}");
-    assert!(html.contains("name=\"scope_agents\" value=\"1\">"), "{html}");
-    assert!(html.contains("name=\"scope_read\" value=\"1\" checked>"), "{html}");
+    assert!(
+        html.contains("name=\"scope_agents\" value=\"1\">"),
+        "{html}"
+    );
+    assert!(
+        html.contains("name=\"scope_read\" value=\"1\" checked>"),
+        "{html}"
+    );
     // Not asked for: not offered at all.
     let (_, html, _) = authorize(&h, &page(None)).await;
-    assert!(!html.contains("scope_agents") && html.contains("scope_computer"), "{html}");
+    assert!(
+        !html.contains("scope_agents") && html.contains("scope_computer"),
+        "{html}"
+    );
     // The owner ticks it: the grant has it and the tools appear.
     let (_, html, _) = authorize(&h, &page(Some("read agents"))).await;
     let rid = request_id(&html);
@@ -813,10 +830,17 @@ async fn qr_approval_issues_one_single_use_code() {
     assert_eq!(s, 404);
     let (s, v) = qr_post(&h, "/oauth/authorize/qr", &[("request_id", &rid)]).await;
     assert_eq!(s, 200, "{v}");
-    assert!(v["image"].as_str().unwrap().starts_with("data:image/svg+xml;base64,"));
+    assert!(v["image"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/svg+xml;base64,"));
     assert_eq!(v["shortCode"], "123456");
     // pending until the phone approves
-    let form = [("request_id", rid.as_str()), ("scope_read", "1"), ("scope_chat", "1")];
+    let form = [
+        ("request_id", rid.as_str()),
+        ("scope_read", "1"),
+        ("scope_chat", "1"),
+    ];
     let (_, v) = qr_post(&h, "/oauth/authorize/qr/poll", &form).await;
     assert_eq!(v["status"], "pending");
     // no scope checked: reported, and the approval is not consumed
@@ -828,10 +852,20 @@ async fn qr_approval_issues_one_single_use_code() {
     let loc = v["redirect"].as_str().unwrap();
     assert!(loc.starts_with(REDIRECT), "{loc}");
     assert_eq!(query_param(loc, "state").as_deref(), Some("q2"));
-    assert_eq!(query_param(loc, "iss").as_deref(), Some("https://getsecretary.tech"));
+    assert_eq!(
+        query_param(loc, "iss").as_deref(),
+        Some("https://getsecretary.tech")
+    );
     let code = query_param(loc, "code").unwrap();
     // the session cookie the server minted for the poll was ended at once
-    assert_eq!(h.mock.requests("/v1/session").iter().filter(|r| r.method == "DELETE").count(), 1);
+    assert_eq!(
+        h.mock
+            .requests("/v1/session")
+            .iter()
+            .filter(|r| r.method == "DELETE")
+            .count(),
+        1
+    );
     // single use: the request is gone
     let (s, v) = qr_post(&h, "/oauth/authorize/qr/poll", &form).await;
     assert_eq!((s, v["status"].as_str()), (404, Some("gone")));
