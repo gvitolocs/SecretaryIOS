@@ -105,7 +105,7 @@ final class AppModel {
     /// The Shopping tab's add field (Add to shopping control, widget "+").
     var showShoppingAdd = false
     /// A widget link that arrived before sign-in finished; opened once the tabs show.
-    @ObservationIgnored var pendingWidgetRoute: String?
+    @ObservationIgnored var pendingWidgetRoute: PendingRoute?
 
     @ObservationIgnored let client: APIClient
     /// /v1/media/* (Gallery, photo backup, player) lives in p1's Caddy, not in secretary-server, so it
@@ -306,7 +306,7 @@ final class AppModel {
             #endif
         }
         // Widget and control taps (OpenSecretaryIntent runs in this process).
-        WidgetRouter.open = { route in AppModel.shared.openWidgetRoute(route) }
+        WidgetRouter.open = { route, via in AppModel.shared.openWidgetRoute(route, via: via) }
         pendingWidgetRoute = WidgetRouter.pending
         WidgetRouter.pending = nil
         if launch.openSettings { showSettings = true }

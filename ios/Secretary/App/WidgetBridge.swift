@@ -5,9 +5,10 @@ import Foundation
 
 extension AppModel {
     /// A `secretary://open/<route>` link or an `OpenSecretaryIntent` from a widget or control.
-    func openWidgetRoute(_ route: String) {
+    /// `via` and `receivedAt` matter to `memos/record` only: it records when the tap is fresh (MemoStartGate).
+    func openWidgetRoute(_ route: String, via: MemoStartReason = .widget, receivedAt: Date = Date()) {
         guard phase == .signedIn else {
-            pendingWidgetRoute = route
+            pendingWidgetRoute = PendingRoute(route: route, via: via, at: receivedAt)
             return
         }
         switch route {
@@ -35,7 +36,8 @@ extension AppModel {
             }
         case "memos/record":
             openMemo(nil)
-            Task { if !memos.recorder.isActive { await memos.record() } }
+            // The Memos screen opens either way; the mic starts only for a fresh tap while the app is active.
+            Task { await MemoStartGate.request(via: via, tappedAt: receivedAt, target: memos) }
         case "approvals":
             Task { await approvals.poll() }
         case let r where r.hasPrefix("approvals/"):
@@ -71,9 +73,9 @@ extension AppModel {
 
     /// Called when the tabs appear: the link that launched the app before sign-in was checked.
     func openPendingWidgetRoute() {
-        guard let route = pendingWidgetRoute else { return }
+        guard let pending = pendingWidgetRoute else { return }
         pendingWidgetRoute = nil
-        openWidgetRoute(route)
+        openWidgetRoute(pending.route, via: pending.via, receivedAt: pending.at)
     }
 
     /// Hands the widgets what the app knows, then asks WidgetKit to redraw them (free while the

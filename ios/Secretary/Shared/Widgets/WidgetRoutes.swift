@@ -8,7 +8,7 @@ import Foundation
 //   shopping/add      the Shopping tab's add field
 //   weight/log        the quick weight entry sheet
 //   gym/start         start (or resume) a workout
-//   memos/record      start recording a voice memo
+//   memos/record      the Memos screen; records only when the tap is fresh and the app active (MemoStartGate)
 //   map/place?title=&address=&when=&end=&eventId=   the in-app place map for an event
 //   films/play/<id>   play a film where it stopped
 //   calendar?event=<id>&at=<ms>   the merged calendar event (id is percent-encoded)
@@ -42,10 +42,23 @@ enum WidgetRoute {
 /// Set by the app model when it is built; nil in the widget extension, which never runs
 /// `OpenSecretaryIntent` itself (`openAppWhenRun` runs it in the app).
 enum WidgetRouter {
-    @MainActor static var open: ((String) -> Void)?
+    @MainActor static var open: ((String, MemoStartReason) -> Void)?
     /// A route that arrived before the app model existed (the app is launched with only the memo
     /// recorder set up; the model is built with the first window). The model takes it when built.
-    @MainActor static var pending: String?
+    @MainActor static var pending: PendingRoute?
+}
+
+/// Who asked for a memo recording (`memos/record`): the `reason` of the debug events `memo.start` and `memo.start_refused`.
+enum MemoStartReason: String, Sendable {
+    case widget, control, intent
+    case inAppButton = "in_app_button"
+}
+
+/// A route that waits for the app, with when it was received: a record route is fresh only for a few seconds.
+struct PendingRoute: Sendable {
+    let route: String
+    let via: MemoStartReason
+    let at: Date
 }
 
 /// Opens Secretary at a route. Used by the Control Center / Lock Screen controls and by widget
@@ -65,7 +78,7 @@ struct OpenSecretaryIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult {
         let trace = DebugEvents.intent("open_secretary", ["route": route]); defer { trace.end() }
-        if let open = WidgetRouter.open { open(route) } else { WidgetRouter.pending = route }
+        if let open = WidgetRouter.open { open(route, .control) } else { WidgetRouter.pending = PendingRoute(route: route, via: .control, at: Date()) }
         return .result()
     }
 }

@@ -220,7 +220,7 @@ private struct RecordPanel: View {
                     .accessibilityIdentifier("memoPauseButton")
                 }
             } else {
-                Button { Task { await store.record() } } label: {
+                Button { Task { await MemoStartGate.request(via: .inAppButton, tappedAt: Date(), target: store) } } label: {
                     ZStack {
                         Circle().strokeBorder(Theme.textSecondary.opacity(0.6), lineWidth: 3).frame(width: 72, height: 72)
                         Circle().fill(Theme.negative).frame(width: 58, height: 58)
