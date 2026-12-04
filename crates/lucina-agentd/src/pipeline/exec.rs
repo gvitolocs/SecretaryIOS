@@ -2677,14 +2677,40 @@ mod tests {
         assert!(out.landed.is_some(), "{out:?}");
         assert!(root.join("recorded").exists(), "not recorded\n{log}");
         assert!(!build.join("landing").exists());
+        // LA-R210 s1, s2: the check after the work says the disk went away, in the outcome and the
+        // log, and the sweep did not run.
+        let line = format!(
+            "the build root's volume is not mounted: {} has no .lucina-build-root",
+            build.display()
+        );
+        assert!(out.message.contains(&line), "{out:?}");
+        assert!(log.contains(&line), "{log}");
+        assert!(!log.contains("target sweep:"), "{log}");
+    }
+
+    /// LA-R210 s4: health does not use the target, so it runs, and the install is recorded.
+    #[test]
+    fn a_deploy_with_health_whose_disk_goes_away_during_install_is_still_recorded() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (out, log, build) = deploy_losing_the_disk_in_install(root, Some("true"));
+        assert!(out.ok, "{out:?}\nLOG:\n{log}");
+        assert_eq!(out.code, "DEPLOYED", "{log}");
+        assert!(out.landed.is_some(), "{out:?}");
+        assert!(root.join("recorded").exists(), "not recorded\n{log}");
+        assert!(
+            out.message
+                .contains("the build root's volume is not mounted"),
+            "{out:?}"
+        );
+        assert!(!build.join("landing").exists());
     }
 
     #[test]
-    fn a_deploy_refused_its_health_check_keeps_landed_and_its_own_failure() {
+    fn a_deploy_whose_health_fails_after_an_unmount_keeps_landed_and_its_own_failure() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
-        let (out, log, build) =
-            deploy_losing_the_disk_in_install(root, Some("mkdir -p \"$CARGO_TARGET_DIR\""));
+        let (out, log, build) = deploy_losing_the_disk_in_install(root, Some("exit 1"));
         assert_eq!(out.code, "BUILD_ROOT_NOT_MOUNTED", "{out:?}\nLOG:\n{log}");
         assert!(out.landed.is_some(), "{out:?}");
         assert!(
@@ -2727,10 +2753,19 @@ mod tests {
             job_on_build_root(root, &build, spec(root, &repo, "topic", &head), Some(&bin));
         assert!(out.ok, "{out:?}\nLOG:\n{log}");
         assert_eq!(out.code, "MERGED", "{log}");
-        assert_eq!(git(&origin, &["rev-parse", "main"]), out.landed.unwrap());
+        assert_eq!(
+            git(&origin, &["rev-parse", "main"]),
+            out.landed.clone().unwrap()
+        );
         assert!(
             log.contains("the build root's volume is not mounted"),
             "{log}"
+        );
+        // LA-R210 s2: the outcome says it too.
+        assert!(
+            out.message
+                .contains("the build root's volume is not mounted"),
+            "{out:?}"
         );
         assert!(!log.contains("target sweep:"), "{log}");
     }
