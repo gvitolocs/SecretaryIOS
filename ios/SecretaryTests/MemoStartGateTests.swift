@@ -5,7 +5,7 @@ import XCTest
 /// RICH-06: the memo microphone starts only from a fresh owner gesture. No audio hardware: a fake target counts starts.
 @MainActor
 final class MemoStartGateTests: XCTestCase {
-    private final class FakeTarget: MemoStartTarget {
+    @MainActor private final class FakeTarget: MemoStartTarget {
         var isRecording = false
         var starts = 0
         func startRecording() async { starts += 1; isRecording = true }

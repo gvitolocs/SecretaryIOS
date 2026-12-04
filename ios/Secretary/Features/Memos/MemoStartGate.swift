@@ -32,9 +32,9 @@ enum MemoStartGate {
 
     /// Starts the recording when the gesture is fresh; true when it did. Logs `memo.start` or `memo.start_refused`.
     @discardableResult
-    static func request(via reason: MemoStartReason, tappedAt: Date, now: Date = Date(), sceneActive: Bool = MemoStartGate.sceneIsActive(),
+    static func request(via reason: MemoStartReason, tappedAt: Date, now: Date = Date(), sceneActive: Bool? = nil,
                         target: some MemoStartTarget) async -> Bool {
-        switch decide(tappedAt: tappedAt, now: now, sceneActive: sceneActive) {
+        switch decide(tappedAt: tappedAt, now: now, sceneActive: sceneActive ?? sceneIsActive()) {
         case let .refuse(why):
             DebugEvents.record("memo.start_refused", ["reason": why, "via": reason.rawValue,
                                                       "age_ms": Int(now.timeIntervalSince(tappedAt) * 1000)])
