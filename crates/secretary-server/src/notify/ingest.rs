@@ -348,11 +348,17 @@ mod tests {
         };
         // Any caller, any link, with or without a conversation; naming him changes nothing.
         assert!(quiet(json!({"via": "mcp", "caller": "claude-code"})));
-        assert!(quiet(json!({"via": "mcp", "caller": "some-new-provider", "conversation": "report"})));
+        assert!(quiet(
+            json!({"via": "mcp", "caller": "some-new-provider", "conversation": "report"})
+        ));
         assert!(quiet(json!({"via": "mcp"})));
         assert!(quiet(json!({"via": "another-link", "caller": "x"})));
-        assert!(quiet(json!({"kind": "tool", "via": "mcp", "caller": "claude"})));
-        assert!(quiet(json!({"kind": "reach", "tool": "reach_agents", "ok": true})));
+        assert!(quiet(
+            json!({"kind": "tool", "via": "mcp", "caller": "claude"})
+        ));
+        assert!(quiet(
+            json!({"kind": "reach", "tool": "reach_agents", "ok": true})
+        ));
         // A tool-trace line never notifies, marked or not (the 2026-11-03 photo-search burst had no via).
         assert!(quiet(json!({"kind": "tool", "tool": "media", "ok": true})));
         // A secret_run receipt ("Ran `ls` for `NAME`") is a command trace, not a message.
@@ -367,8 +373,12 @@ mod tests {
         assert!(!quiet(json!({"via": ""})));
         // An agent's turn can still make something that is his: a reminder, a tap, a list change.
         assert!(!quiet(json!({"kind": "reminder", "via": "mcp"})));
-        assert!(!quiet(json!({"kind": "shopping", "via": "mcp", "listId": "L1"})));
-        assert!(!quiet(json!({"kind": "device_command", "via": "mcp", "command": {"id": "c1", "type": "alarm.delete"}})));
+        assert!(!quiet(
+            json!({"kind": "shopping", "via": "mcp", "listId": "L1"})
+        ));
+        assert!(!quiet(
+            json!({"kind": "device_command", "via": "mcp", "command": {"id": "c1", "type": "alarm.delete"}})
+        ));
     }
 
     #[test]
@@ -391,7 +401,10 @@ mod tests {
 
         let mut v = base.clone();
         v["meta"] = json!({"kind": "decision", "decisionId": "dc-0123456789ab"});
-        assert!(classify(&item(v), now, 3_600_000).is_none(), "Lucina pushes decisions herself");
+        assert!(
+            classify(&item(v), now, 3_600_000).is_none(),
+            "Lucina pushes decisions herself"
+        );
 
         let mut v = base.clone();
         v["meta"] = json!({"kind": "shopping", "listId": "L1"});
