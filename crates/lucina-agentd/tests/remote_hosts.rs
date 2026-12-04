@@ -33,6 +33,16 @@ printf '%s %s\n' "$alias" "$*" >> "$D/ssh.log"
 if [ -f "$D/ssh-drop" ]; then
   case "$*" in *qodercli*) cat > /dev/null; exit 255 ;; esac
 fi
+# A run call that floods stdout past what agentd keeps (16 MiB).
+if [ -f "$D/ssh-flood-run" ]; then
+  case "$*" in *qodercli*) cat > /dev/null; head -c 17000000 /dev/zero; exit 0 ;; esac
+fi
+# A host whose shell hangs on the question about its tools.
+case "$*" in *"command -v"*)
+  n=0
+  while [ -f "$D/ssh-slow-tools" ] && [ -d "$D" ] && [ "$n" -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
+  ;;
+esac
 # A host that is slow to say what its run directory holds, until the test lets it go; with
 # ssh-slow-info-once only for the first call that asks.
 case "$*" in *symbolic-ref*)
@@ -159,6 +169,28 @@ impl Agentd {
         self.stop();
         let _ = std::fs::remove_file(self.d.socket());
         self.d.guard = common::spawn_daemon_env(self.d.dir.path(), &self.env);
+        self.wait_hosts_known();
+    }
+
+    /// Waits until agentd knows, for every host, whether it has the tools a run needs, or that
+    /// it is offline: a start only reads that answer, it never asks the host itself.
+    fn wait_hosts_known(&self) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let list = json(self, &["work", "ls"]);
+            let hosts = list["hosts"].as_array().cloned().unwrap_or_default();
+            if hosts
+                .iter()
+                .all(|h| h["online"] == false || !h["tools"].is_null())
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the hosts never got known: {list}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 
@@ -234,7 +266,8 @@ impl Fixture {
         self.daemon_with(&[])
     }
 
-    fn daemon_with(&self, extra: &[(&'static str, String)]) -> Agentd {
+    /// A daemon a test talks to before it knows its hosts' tools.
+    fn daemon_unwaited_with(&self, extra: &[(&'static str, String)]) -> Agentd {
         let bin = self.bin();
         let p = |name: &str| bin.join(name).display().to_string();
         let mut env = vec![
@@ -260,6 +293,12 @@ impl Fixture {
             d: Daemon::start_with_env(&env),
             env,
         }
+    }
+
+    fn daemon_with(&self, extra: &[(&'static str, String)]) -> Agentd {
+        let d = self.daemon_unwaited_with(extra);
+        d.wait_hosts_known();
+        d
     }
 
     /// A git repository on branch `work`, with one commit.
@@ -638,7 +677,7 @@ fn a_timeout_outside_one_second_to_six_hours_is_refused() {
         assert_ne!(r.code, 0, "{t}: {}", r.stdout);
         assert!(r.stderr.contains("timeout"), "{t}: {}", r.stderr);
     }
-    assert!(!f.bin().join("ssh.log").exists());
+    assert_nothing_sent(&f);
 }
 
 /// A run that drops mid-run: suspended, with its clone on the host.
@@ -969,4 +1008,55 @@ fn a_verify_that_times_out_takes_its_whole_process_group_with_it() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+#[test]
+fn a_host_that_hangs_on_the_tool_check_does_not_hold_up_a_start() {
+    let f = Fixture::new(2);
+    f.touch("ssh-slow-tools");
+    let d = f.daemon_unwaited_with(&[]);
+    let ws = f.repo();
+    let t = Instant::now();
+    let job = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    let took = t.elapsed();
+    assert!(took < Duration::from_secs(5), "the start waited {took:?}");
+    assert!(job["host"].is_null(), "{job}");
+    let note = job["note"].as_str().unwrap_or_default();
+    assert!(
+        note.starts_with("s20 ") && note.ends_with(": ran on nezopt"),
+        "{job}"
+    );
+    std::fs::remove_file(f.bin().join("ssh-slow-tools")).unwrap();
+}
+
+#[test]
+fn a_host_that_loses_a_tool_is_noticed_when_its_answer_expires() {
+    let f = Fixture::new(2);
+    let d = f.daemon_with(&[("LUCINA_AGENTD_TOOLS_OK_SECS", "2".to_string())]);
+    let ws = f.repo();
+    let host_tools = || json(&d, &["work", "ls"])["hosts"][0]["tools"].clone();
+    assert_eq!(host_tools(), "ok");
+    // The host loses sha256sum; once the answer is old, the poller asks again.
+    f.touch("ssh-no-sha256sum");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while host_tools() != "lacks sha256sum" {
+        assert!(Instant::now() < deadline, "never noticed: {}", host_tools());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let job = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    assert_eq!(job["note"], "s20 lacks sha256sum: ran on nezopt", "{job}");
+}
+
+#[test]
+fn a_host_that_floods_the_run_call_suspends_the_run() {
+    let f = Fixture::new(2);
+    f.touch("ssh-flood-run");
+    let d = f.daemon();
+    let ws = f.repo();
+    let job = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    let id = job["id"].as_str().unwrap();
+    // Its Qoder may still be running there: resumable, not failed.
+    let sus = wait_state(&d, id, "suspended");
+    let note = sus["note"].as_str().unwrap_or_default();
+    assert!(note.contains("too much"), "{sus}");
 }

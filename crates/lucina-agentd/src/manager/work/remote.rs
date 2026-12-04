@@ -49,6 +49,9 @@ pub struct HostView {
     /// The runs the host holds now: unfinished and suspended ones.
     pub runs: u32,
     pub max_runs: u32,
+    /// The host's last answer about its tools: `ok`, `lacks <tool>`, or why it gave none;
+    /// `None` before it was asked.
+    pub tools: Option<String>,
 }
 
 /// Why a remote run stopped before its end.
@@ -310,6 +313,12 @@ impl Manager {
         for h in due {
             self.probe_host(&h).await;
         }
+        for h in self.work().hosts.hosts.clone() {
+            let m = self.clone();
+            tokio::spawn(async move {
+                let _ = m.check_tools(&h).await;
+            });
+        }
     }
 
     /// Every configured host with its last probe and the runs it holds.
@@ -333,6 +342,13 @@ impl Manager {
                     probed_at: p.map(|p| p.at.clone()),
                     runs: self.host_runs(&h.name, None),
                     max_runs: h.max_runs,
+                    tools: self
+                        .work()
+                        .tools_ok
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .contains(&h.name)
+                        .then(|| "ok".to_string()),
                 }
             })
             .collect()
