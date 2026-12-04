@@ -142,6 +142,19 @@ impl Call {
         Ok(Self::new(Method::POST, &["secrets", "request"]).with_body(body))
     }
 
+    /// `POST /secrets/run {name, project, environment, plan, run, path?, env?}`:
+    /// find a stored secret and start a program. The body is names and the
+    /// program, never a value. A JSON object up to 8 KiB.
+    pub fn secret_run(body: Value) -> Result<Self> {
+        if !body.is_object() || body.to_string().len() > 8 * 1024 {
+            return Err(Error::Invalid {
+                field: "body",
+                message: "must be a JSON object up to 8 KB".into(),
+            });
+        }
+        Ok(Self::new(Method::POST, &["secrets", "run"]).with_body(body))
+    }
+
     /// `GET /secrets/requests`: the owner's queue of secret requests, names only.
     pub fn secret_requests() -> Self {
         Self::new(Method::GET, &["secrets", "requests"])
@@ -326,6 +339,34 @@ impl Call {
     /// send it with [`LucinaClient::call_with_status`].
     pub fn ops_record(body: Value) -> Self {
         Self::new(Method::POST, &["ops", "records"]).with_body(body)
+    }
+
+    /// `POST /mail/list`: the newest messages in Lucina's inbox.
+    pub fn mail_list(count: u32) -> Result<Self> {
+        if !(1..=50).contains(&count) {
+            return Err(Error::Invalid {
+                field: "count",
+                message: "must be 1..=50".into(),
+            });
+        }
+        Ok(Self::new(Method::POST, &["mail", "list"])
+            .with_body(serde_json::json!({"count": count})))
+    }
+
+    /// `POST /mail/read`: one message by IMAP uid.
+    pub fn mail_read(uid: u64) -> Result<Self> {
+        if uid == 0 {
+            return Err(Error::Invalid {
+                field: "uid",
+                message: "must be at least 1".into(),
+            });
+        }
+        Ok(Self::new(Method::POST, &["mail", "read"]).with_body(serde_json::json!({"uid": uid})))
+    }
+
+    /// `POST /mail/send`: send from Lucina's mailbox. The server checks the address.
+    pub fn mail_send(body: Value) -> Self {
+        Self::new(Method::POST, &["mail", "send"]).with_body(body)
     }
 
     /// `GET /flaws?q=&state=&platform=&status=&limit=`: Lucina's flaw tracker, worst first.

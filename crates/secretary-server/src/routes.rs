@@ -141,6 +141,10 @@ async fn secret_request(State(st): State<AppState>, JsonBody(body): JsonBody<Val
     forward(&st, Call::secret_request(body)?).await
 }
 
+async fn secret_run(State(st): State<AppState>, JsonBody(body): JsonBody<Value>) -> ApiResult {
+    forward(&st, Call::secret_run(body)?).await
+}
+
 async fn decision(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
     forward(&st, Call::decision(&id)?).await
 }
@@ -361,6 +365,10 @@ pub fn protected() -> Router<AppState> {
         .route(
             "/v1/secrets/request",
             axum::routing::post(secret_request).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/v1/secrets/run",
+            axum::routing::post(secret_run).layer(DefaultBodyLimit::max(8 * 1024)),
         )
         .route("/v1/reminders", get(reminders).post(create_reminder))
         .route("/v1/reminders/{id}", delete(cancel_reminder))

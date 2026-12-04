@@ -54,6 +54,10 @@ pub struct MockState {
     pub schedules: Option<Vec<Value>>,
     /// agentd's `/agents/search` answer (phase 6); `None` answers as an older agentd.
     pub search: Option<Value>,
+    /// What `GET /v1/session/qr/poll` answers: "" (pending), "approved", "denied", "expired".
+    pub qr_status: String,
+    /// QR poll tokens already collected (an approval is single use).
+    pub qr_polls: u32,
 }
 
 #[derive(Clone)]
@@ -72,6 +76,9 @@ impl Mock {
             .filter(|r| r.path == path)
             .cloned()
             .collect()
+    }
+    pub fn set_qr(&self, status: &str) {
+        self.state.lock().unwrap().qr_status = status.into();
     }
     pub fn set_v2(&self, on: bool) {
         self.state.lock().unwrap().v2 = on;
@@ -349,6 +356,30 @@ async fn handle(
                 err(StatusCode::UNAUTHORIZED, "invalid_credentials")
             }
         }
+        ("POST", ["v1", "session", "qr"]) => {
+            st.qr_polls += 1;
+            Json(json!({"approveUrl": "https://getsecretary.tech/approve?c=qrcode123", "code": "qrcode123",
+                "shortCode": "123456", "pollToken": format!("poll-token-{}", st.qr_polls), "expiresIn": 120}))
+            .into_response()
+        }
+        ("GET", ["v1", "session", "qr", "image"]) => (
+            [(axum::http::header::CONTENT_TYPE, "image/svg+xml")],
+            "<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"></svg>",
+        )
+            .into_response(),
+        ("GET", ["v1", "session", "qr", "poll"]) => match st.qr_status.clone().as_str() {
+            "approved" => {
+                // single use, like the real server: the next poll finds nothing
+                st.qr_status = "expired".into();
+                (
+                    [("set-cookie", "sec_session=qrsess; HttpOnly; Secure; SameSite=Strict; Path=/")],
+                    Json(json!({"status": "approved", "authenticated": true})),
+                )
+                    .into_response()
+            }
+            "" => Json(json!({"status": "pending"})).into_response(),
+            other => Json(json!({"status": other})).into_response(),
+        },
         ("DELETE", ["v1", "session"]) => Json(json!({"authenticated": false, "deviceName": null})).into_response(),
         ("GET", ["v1", "insights", "summary"]) => {
             if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&format!("Bearer {SERVICE_TOKEN}")) {
@@ -381,7 +412,13 @@ async fn handle(
         ("GET", ["v1", "decisions", id]) => Json(json!({"decision_id":id, "status":"decided", "decision":"go", "chosen_option":"Ship", "reason":"Small fix", "decided_by":"lucina", "confidence":0.86})).into_response(),
         ("DELETE", ["v1", "decisions", id]) => Json(json!({"decision_id":id, "status":"withdrawn", "reason":"Withdrawn by the asker: settled elsewhere"})).into_response(),
         ("POST", ["v1", "secrets", "request"]) => Json(json!({"status":"asked", "itemId":"tl_1", "name": body["name"], "project": body["project"],
-            "environment": body["environment"], "path": "/", "projectKnown": null, "createProject": body["new_project"] == json!(true)})).into_response(),
+            "environment": body["environment"], "path": "/", "projectKnown": null, "createProject": body["new_project"] == json!(true),
+            "plan": body["plan"], "command": body["run"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" "))})).into_response(),
+        ("POST", ["v1", "secrets", "run"]) => {
+            let command = body["run"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+            Json(json!({"name": body["name"], "project": body["project"], "environment": body["environment"], "path": body["path"].as_str().unwrap_or("/"),
+                "command": command, "exit": 0, "output": "ok"})).into_response()
+        }
         ("GET", ["v1", "jobs", id]) => Json(json!({"id":id,"status":"done","action":"research","result":"Found it","error":null,"createdAt":"t0","startedAt":"t1","finishedAt":"t2"})).into_response(),
         ("POST", ["v1", "chat"]) => {
             let msg = body["message"].as_str().unwrap_or("");

@@ -42,6 +42,10 @@
 .ig-head__name { display: flex; align-items: center; gap: 6px; margin: 0; font-size: var(--lu-type-title-3); font-weight: var(--lu-type-title-3-weight); min-width: 0; }
 .ig-head__name > span:first-child { overflow-wrap: anywhere; }
 .ig-head__user { margin: 2px 0 0; color: var(--lu-text-secondary); font-size: var(--lu-type-subheadline); overflow-wrap: anywhere; }
+/* The @name opens the profile on Instagram in a new tab: it keeps the color and type of the text it replaced, and says it is a link only when hovered or reached with the keyboard. */
+.ig-head__user-link { color: inherit; text-decoration: none; }
+.ig-head__user-link:hover { color: var(--lu-accent); text-decoration: underline; }
+.ig-head__user-link:focus-visible { outline: 2px solid var(--lu-accent); outline-offset: 2px; border-radius: 3px; }
 .ig-stats { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--lu-space-sm); list-style: none; margin: 0; padding: var(--lu-space-sm) 0; border-block: 1px solid var(--lu-separator); text-align: center; }
 .ig-stats li { display: grid; min-width: 0; }
 .ig-stats strong { font-size: var(--lu-type-headline); }
