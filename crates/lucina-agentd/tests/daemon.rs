@@ -15,28 +15,32 @@ fn id_of(v: &Value) -> String {
     v["agentId"].as_str().expect("agentId").to_string()
 }
 
-/// The daemon's `LUCINA_AGENTD_TARGET_ROOT`, read from its own environment.
-fn target_root_of(d: &Daemon) -> Option<String> {
-    let environ = std::fs::read(format!("/proc/{}/environ", d.guard.pid())).unwrap();
-    environ
-        .split(|b| *b == 0)
-        .filter_map(|e| std::str::from_utf8(e).ok())
-        .find_map(|e| e.strip_prefix("LUCINA_AGENTD_TARGET_ROOT="))
-        .map(str::to_string)
+/// The `LUCINA_AGENTD_TARGET_ROOT` a test's daemon would be started with on `dir` (`None`: the
+/// command leaves it as inherited).
+fn target_root_of(dir: &std::path::Path, env: &[(&str, String)]) -> Option<String> {
+    common::daemon_command(dir, env)
+        .get_envs()
+        .find(|(k, _)| *k == "LUCINA_AGENTD_TARGET_ROOT")
+        .and_then(|(_, v)| v)
+        .map(|v| v.to_string_lossy().to_string())
 }
 
 /// LA-R210 t: a daemon a test starts never inherits a target root (the real one would be the mybook
-/// disk): it gets one in its own temp dir, whatever the shell or the test passed.
+/// disk): it gets one in its own temp dir, whatever the shell or the test passed. Read from the
+/// command, so no daemon is started.
 #[test]
 fn a_test_daemon_gets_a_temp_target_root() {
-    let d = Daemon::start();
-    let own = d.dir.path().join("targets").display().to_string();
-    assert_eq!(target_root_of(&d).as_deref(), Some(own.as_str()));
-    let scratch = tempfile::tempdir().unwrap();
-    let inherited = scratch.path().join("inherited").display().to_string();
-    let d = Daemon::start_with_env(&[("LUCINA_AGENTD_TARGET_ROOT", inherited)]);
-    let own = d.dir.path().join("targets").display().to_string();
-    assert_eq!(target_root_of(&d).as_deref(), Some(own.as_str()));
+    let dir = tempfile::tempdir().unwrap();
+    let own = dir.path().join("targets").display().to_string();
+    assert_eq!(
+        target_root_of(dir.path(), &[]).as_deref(),
+        Some(own.as_str())
+    );
+    let inherited = dir.path().join("inherited").display().to_string();
+    assert_eq!(
+        target_root_of(dir.path(), &[("LUCINA_AGENTD_TARGET_ROOT", inherited)]).as_deref(),
+        Some(own.as_str())
+    );
 }
 
 #[test]
