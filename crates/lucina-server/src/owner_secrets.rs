@@ -19,11 +19,16 @@
 //! - **"crea un progetto Infisical per X"** gets a card that opens the
 //!   sheet's new-project step; nothing is created without the owner's tap.
 //! - `POST /api/secretary/secrets/request {name, project, environment, path?,
-//!   reason, from?, new_project?}`: an agent (secretary-mcp `secret_request`)
-//!   asks the owner for a secret **by name**. Lucina posts a card that opens
-//!   the sheet prefilled; he pastes the value and saves it the usual way (a
-//!   grant). A request that carries a value, or a reason that looks like one,
-//!   is refused: the value never passes through the agent or the timeline.
+//!   reason, from?, new_project?, plan?, run?, env?}`: an agent
+//!   (secretary-mcp `secret_request`) asks the owner for a secret **by name**
+//!   and sends a plan (the steps, and the tool to run). Lucina posts a card
+//!   that opens the sheet prefilled; he pastes the value and saves it the
+//!   usual way (a grant). A request that carries a value, or a plan that
+//!   looks like one, is refused.
+//! - `POST /api/secretary/secrets/run`: the agent names a secret that is
+//!   already stored, the plan, and a program. Lucina finds the value on this
+//!   Lucina secrets and starts the program with it in one environment variable.
+//!   The value never passes through the agent or the timeline.
 //!   Requests wait in [`crate::secret_requests`]: one card at a time.
 //! - **"salva un segreto [NAME] [progetto/ambiente]"** ([`secret_words`]) puts the owner's own
 //!   request in that queue, before the model. A message shaped like `NAME value` is not recorded.
@@ -787,7 +792,7 @@ pub fn answer_project_request(
 static KNOWN_PROJECTS: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
 /// The fields a request may carry. Anything else is refused, above all a value.
-const REQUEST_FIELDS: [&str; 8] = [
+const REQUEST_FIELDS: [&str; 11] = [
     "name",
     "project",
     "environment",
@@ -796,6 +801,9 @@ const REQUEST_FIELDS: [&str; 8] = [
     "from",
     "asking_client",
     "new_project",
+    "plan",
+    "run",
+    "env",
 ];
 
 /// `catalog`: the whole list (replaces what was known); else one project to add.
@@ -853,6 +861,12 @@ pub struct SecretRequest {
     /// Who asks: the MCP client, with the session it named.
     pub who: String,
     pub new_project: bool,
+    /// Steps for Lucina. Empty when the owner asked in words, or an older card.
+    pub plan: String,
+    /// Program and arguments to run after the secret exists. Empty when there is no tool.
+    pub run: Vec<String>,
+    /// Environment variable for that program. Empty means `LUCINA_SECRET`.
+    pub env_var: String,
 }
 
 fn request_error(code: &str, message: &str) -> ApiError {
@@ -961,6 +975,15 @@ pub fn parse_request(body: &Value) -> Result<SecretRequest, ApiError> {
             ))
         }
     };
+    let plan = request_plan(body)?;
+    let run = request_run(body)?;
+    if !run.is_empty() && plan.is_empty() {
+        return Err(request_error(
+            "bad_plan",
+            "run needs a plan: the steps, then the tool",
+        ));
+    }
+    let env_var = request_env(body)?;
     Ok(SecretRequest {
         name,
         project,
@@ -969,7 +992,187 @@ pub fn parse_request(body: &Value) -> Result<SecretRequest, ApiError> {
         reason,
         who,
         new_project,
+        plan,
+        run,
+        env_var,
     })
+}
+
+/// The steps, with their line breaks. Empty when the agent sent none.
+fn request_plan(body: &Value) -> Result<String, ApiError> {
+    let Some(v) = body.get("plan").filter(|v| !v.is_null()) else {
+        return Ok(String::new());
+    };
+    let s = v
+        .as_str()
+        .ok_or_else(|| request_error("bad_request", "plan must be a string"))?;
+    if s.trim().is_empty() {
+        return Ok(String::new());
+    }
+    lucina_secrets::plan::check(s)
+        .map(|p| p.steps)
+        .map_err(|e| request_error("bad_plan", &e.0))
+}
+
+/// The program and its arguments. Empty when the agent named no tool.
+fn request_run(body: &Value) -> Result<Vec<String>, ApiError> {
+    let Some(v) = body.get("run").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Value::Array(items) = v else {
+        return Err(request_error("bad_request", "run must be a list of strings"));
+    };
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut argv = Vec::new();
+    for item in items {
+        let Some(s) = item.as_str() else {
+            return Err(request_error("bad_request", "run must be a list of strings"));
+        };
+        argv.push(s.to_owned());
+    }
+    lucina_secrets::plan::check_run(&argv).map_err(|e| request_error("bad_plan", &e.0))?;
+    Ok(argv)
+}
+
+fn request_env(body: &Value) -> Result<String, ApiError> {
+    match request_text(body, "env", 40)? {
+        None => Ok(String::new()),
+        Some(s) => {
+            lucina_secrets::plan::check_env(&s).map_err(|e| request_error("bad_plan", &e.0))?;
+            Ok(s)
+        }
+    }
+}
+
+/// Names, a plan, and a program. The value is not in the body.
+pub fn parse_run(body: &Value) -> Result<lucina_secrets::plan::Job, ApiError> {
+    const FIELDS: [&str; 9] = [
+        "name",
+        "project",
+        "environment",
+        "path",
+        "plan",
+        "run",
+        "env",
+        "from",
+        "asking_client",
+    ];
+    let Value::Object(m) = body else {
+        return Err(request_error(
+            "bad_request",
+            "the body must be a JSON object",
+        ));
+    };
+    if let Some(k) = m.keys().find(|k| !FIELDS.contains(&k.as_str())) {
+        return Err(request_error("bad_request", &format!("unknown field {k:?}")));
+    }
+    let slug = |key: &str, max: usize| -> Result<String, ApiError> {
+        body[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| slug_ok(s, max))
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                request_error(
+                    "bad_request",
+                    &format!("{key}: required, 1-{max} of letters, digits, _ . @ -"),
+                )
+            })
+    };
+    let name = slug("name", 256)?;
+    let project = slug("project", 128)?;
+    let environment = slug("environment", 128)?;
+    let path = match body.get("path").filter(|v| !v.is_null()) {
+        None => "/".to_owned(),
+        Some(v) => v.as_str().and_then(request_folder).ok_or_else(|| {
+            request_error("bad_request", "path: folders of letters, digits, _ . @ -")
+        })?,
+    };
+    let plan = request_plan(body)?;
+    if plan.is_empty() {
+        return Err(request_error(
+            "bad_plan",
+            "plan: required, the steps Lucina follows",
+        ));
+    }
+    let argv = request_run(body)?;
+    if argv.is_empty() {
+        return Err(request_error(
+            "bad_plan",
+            "run: the program and its arguments",
+        ));
+    }
+    let env_var = request_env(body)?;
+    let env_var = if env_var.is_empty() {
+        "LUCINA_SECRET".to_owned()
+    } else {
+        env_var
+    };
+    Ok(lucina_secrets::plan::Job {
+        name,
+        project,
+        environment,
+        path,
+        env_var,
+        argv,
+    })
+}
+
+fn secret_run_error(e: lucina_secrets::SecretError) -> ApiError {
+    let mut message = e.to_string();
+    lucina_secrets::redactor().redact_string(&mut message);
+    let (status, code) = match &e {
+        lucina_secrets::SecretError::NotFound(_) => (404, "not_found"),
+        lucina_secrets::SecretError::Denied(..) => (403, "denied"),
+        lucina_secrets::SecretError::OutOfScope(_) => (403, "denied"),
+        lucina_secrets::SecretError::Unauthorized(_) => (401, "unauthorized"),
+        lucina_secrets::SecretError::BadRef(_) => (400, "bad_request"),
+        _ => (502, "run_failed"),
+    };
+    ApiError::new(status, code, &message)
+}
+
+/// Find the named secret and start the program. The answer is the exit code
+/// and the program's text with the value removed.
+pub async fn run(st: &crate::AppState, body: &Value) -> Result<Value, ApiError> {
+    let job = parse_run(body)?;
+    let store = st.secrets.as_ref().ok_or_else(|| {
+        ApiError::new(
+            503,
+            "secrets_unconfigured",
+            "Lucina secrets is not configured",
+        )
+    })?;
+    let reference = lucina_secrets::SecretRef::parse(&job.reference())
+        .map_err(secret_run_error)?;
+    let value = store
+        .resolve(&reference, "secret_run")
+        .await
+        .map_err(secret_run_error)?;
+    let outcome = lucina_secrets::plan::run_command(&job.name, &value, &job.env_var, &job.argv)
+        .map_err(|e| ApiError::new(400, "bad_plan", &e.0))?;
+    let mut out = json!({
+        "name": job.name,
+        "project": job.project,
+        "environment": job.environment,
+        "path": job.path,
+        "command": job.command(),
+        "exit": outcome.exit,
+        "output": outcome.output,
+    });
+    lucina_secrets::redactor().redact_json(&mut out);
+    let mut line = format!(
+        "Ran `{}` for `{}` (exit {}).",
+        job.command(),
+        job.name,
+        outcome.exit
+    );
+    lucina_secrets::redactor().redact_string(&mut line);
+    let _ = lucina_item(&st.timeline, &line, "secret_run", None);
+    tracing::info!(name = %job.name, command = %job.command(), exit = outcome.exit, "secret found and the tool ran");
+    Ok(out)
 }
 
 /// The card: Lucina's text and its buttons. `missing`: offer "Create project".
@@ -1005,6 +1208,15 @@ pub(crate) fn request_card(r: &SecretRequest, known: Option<bool>) -> (String, V
         ));
     } else if missing {
         text.push_str(&format!("\nThe project {} may not exist yet.", r.project));
+    }
+    if !r.plan.is_empty() {
+        text.push_str("\nPlan:\n");
+        text.push_str(&r.plan);
+    }
+    if !r.run.is_empty() {
+        text.push_str("\nAfter Lucina secrets has it, the agent can ask her to run `");
+        text.push_str(&r.run.join(" "));
+        text.push_str("`. Lucina secrets supplies the value to that program. It does not come back.");
     }
     // `target` too: sheets bundled before 2026-11-01 (the Mac app's) match `project` by id only,
     // but resolve a target by slug or name; newer sheets ignore it when `project` is set.
@@ -1437,6 +1649,9 @@ pub async fn answer_secret_words(
             reason: String::new(),
             who: String::new(),
             new_project: false,
+            plan: String::new(),
+            run: Vec::new(),
+            env_var: String::new(),
         };
         match st
             .secret_requests
@@ -1890,6 +2105,47 @@ mod tests {
         remember_projects(&[json!({"id": "c3", "name": "Poko"})], false);
         assert_eq!(project_known("poko"), Some(true));
         assert_eq!(project_known("lucinaos"), Some(true));
+    }
+
+    #[test]
+    fn a_plan_names_the_secret_and_the_tool() {
+        let mut body = wifi_request();
+        body["plan"] = json!("1. Find GBGO_WIFI_PSK in Lucina secrets.\n2. Run lucinamail once it is saved.");
+        body["run"] = json!(["lucinamail", "list"]);
+        body["env"] = json!("LUCINAMAIL_PASSWORD");
+        let r = parse_request(&body).unwrap();
+        assert_eq!(r.run, vec!["lucinamail".to_string(), "list".to_string()]);
+        assert_eq!(r.env_var, "LUCINAMAIL_PASSWORD");
+        let (text, _, _) = request_card(&r, Some(true));
+        assert!(text.contains("Plan:\n1. Find GBGO_WIFI_PSK in Lucina secrets"), "{text}");
+        assert!(text.contains("lucinamail list"), "{text}");
+        assert!(text.contains("Lucina secrets supplies the value"), "{text}");
+
+        let job = parse_run(&json!({
+            "name": "GBGO_WIFI_PSK",
+            "project": "lucinaos",
+            "environment": "prod",
+            "plan": "1. Find GBGO_WIFI_PSK in Lucina secrets.\n2. Run lucinamail.",
+            "run": ["lucinamail", "list"],
+        }))
+        .unwrap();
+        assert_eq!(job.reference(), "secret://lucinaos/prod#GBGO_WIFI_PSK");
+        assert_eq!(job.env_var, "LUCINA_SECRET");
+        let brief = job.brief("1. Find it in Lucina secrets.\n2. Run lucinamail.");
+        assert!(brief.contains("secret://lucinaos/prod#GBGO_WIFI_PSK"));
+        assert!(brief.contains("Lucina secrets"));
+        assert!(!brief.contains("hunter2"));
+
+        let mut bad = body.clone();
+        bad["plan"] = json!("1. Find it.\n2. Use sk-abcdefghijklmnop0123456789 now");
+        let err = parse_request(&bad).unwrap_err();
+        assert_eq!(err.code, "bad_plan");
+        assert!(!err.message.contains("sk-abc"));
+        bad["plan"] = json!("1. Find it.");
+        assert_eq!(parse_request(&bad).unwrap_err().code, "bad_plan");
+        bad["plan"] = json!("1. Find GBGO_WIFI_PSK in Lucina secrets.\n2. Run lucinamail.");
+        bad["run"] = json!(["bash", "-c"]);
+        assert_eq!(parse_request(&bad).unwrap_err().code, "bad_plan");
     }
 
     #[test]

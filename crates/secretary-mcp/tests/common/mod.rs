@@ -381,7 +381,13 @@ async fn handle(
         ("GET", ["v1", "decisions", id]) => Json(json!({"decision_id":id, "status":"decided", "decision":"go", "chosen_option":"Ship", "reason":"Small fix", "decided_by":"lucina", "confidence":0.86})).into_response(),
         ("DELETE", ["v1", "decisions", id]) => Json(json!({"decision_id":id, "status":"withdrawn", "reason":"Withdrawn by the asker: settled elsewhere"})).into_response(),
         ("POST", ["v1", "secrets", "request"]) => Json(json!({"status":"asked", "itemId":"tl_1", "name": body["name"], "project": body["project"],
-            "environment": body["environment"], "path": "/", "projectKnown": null, "createProject": body["new_project"] == json!(true)})).into_response(),
+            "environment": body["environment"], "path": "/", "projectKnown": null, "createProject": body["new_project"] == json!(true),
+            "plan": body["plan"], "command": body["run"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" "))})).into_response(),
+        ("POST", ["v1", "secrets", "run"]) => {
+            let command = body["run"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+            Json(json!({"name": body["name"], "project": body["project"], "environment": body["environment"], "path": body["path"].as_str().unwrap_or("/"),
+                "command": command, "exit": 0, "output": "ok"})).into_response()
+        }
         ("GET", ["v1", "jobs", id]) => Json(json!({"id":id,"status":"done","action":"research","result":"Found it","error":null,"createdAt":"t0","startedAt":"t1","finishedAt":"t2"})).into_response(),
         ("POST", ["v1", "chat"]) => {
             let msg = body["message"].as_str().unwrap_or("");

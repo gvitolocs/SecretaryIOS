@@ -648,6 +648,14 @@ async fn route(
             let body = read_json(body, 16 * 1024).await?;
             Ok(ok(crate::owner_secrets::request(st, &body).await?))
         }
+        (Some("secrets"), Some("run")) => {
+            // Use a Lucina secret: resolve it in the store and start the named tool.
+            only(&["POST"])?;
+            let body = read_json(body, 16 * 1024).await?;
+            let mut v = crate::owner_secrets::run(st, &body).await?;
+            lucina_secrets::redactor().redact_json(&mut v);
+            Ok(ok(v))
+        }
         (Some("selftest"), Some("reset")) => {
             // A self-test starts clean: its recent turns and its own about-you facts go.
             only(&["POST"])?;

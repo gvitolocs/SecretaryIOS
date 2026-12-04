@@ -142,6 +142,19 @@ impl Call {
         Ok(Self::new(Method::POST, &["secrets", "request"]).with_body(body))
     }
 
+    /// `POST /secrets/run {name, project, environment, plan, run, path?, env?}`:
+    /// find a stored secret and start a program. The body is names and the
+    /// program, never a value. A JSON object up to 8 KiB.
+    pub fn secret_run(body: Value) -> Result<Self> {
+        if !body.is_object() || body.to_string().len() > 8 * 1024 {
+            return Err(Error::Invalid {
+                field: "body",
+                message: "must be a JSON object up to 8 KB".into(),
+            });
+        }
+        Ok(Self::new(Method::POST, &["secrets", "run"]).with_body(body))
+    }
+
     /// `GET /secrets/requests`: the owner's queue of secret requests, names only.
     pub fn secret_requests() -> Self {
         Self::new(Method::GET, &["secrets", "requests"])

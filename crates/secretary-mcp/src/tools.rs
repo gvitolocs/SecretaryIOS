@@ -188,6 +188,14 @@ pub struct SecretRequestArgs {
     /// True when the project may not exist yet: the card then also offers "Create project".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_project: Option<bool>,
+    /// Steps for Lucina, at least two, one per line (`1.` or `-`). What the secret is for and what happens after it exists. No value.
+    pub plan: String,
+    /// Program and arguments to run with the secret once Lucina secrets has it. No shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<Vec<String>>,
+    /// Environment variable that receives the value for that program. Default LUCINA_SECRET.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
 }
 impl SecretRequestArgs {
     fn validate(&self) -> Result<(), ToolError> {
@@ -207,6 +215,70 @@ impl SecretRequestArgs {
         slug("project", &self.project, 128)?;
         slug("environment", &self.environment, 128)?;
         check_text("reason", &self.reason, 500)?;
+        if let Some(f) = &self.from {
+            if f.chars().count() > 120 {
+                return Err(bad("`from` must be at most 120 characters"));
+            }
+        }
+        lucina_secrets::plan::check(&self.plan).map_err(|e| bad(e.0))?;
+        if let Some(run) = &self.run {
+            if !run.is_empty() {
+                lucina_secrets::plan::check_run(run).map_err(|e| bad(e.0))?;
+            }
+        }
+        if let Some(env) = &self.env {
+            lucina_secrets::plan::check_env(env).map_err(|e| bad(e.0))?;
+        }
+        Ok(())
+    }
+}
+
+/// Find a secret Lucina already has and run one program with it.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretRunArgs {
+    /// Secret name (the Infisical key): letters, digits, _ . @ -, 1-256 characters.
+    pub name: String,
+    /// Infisical project slug or name.
+    pub project: String,
+    /// Environment slug, e.g. prod.
+    pub environment: String,
+    /// Folder in the environment; default "/".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Steps for Lucina, at least two. Say which secret to find and which tool to run. No value.
+    pub plan: String,
+    /// The program and its arguments. No shell.
+    pub run: Vec<String>,
+    /// Environment variable that receives the value. Default LUCINA_SECRET.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+    /// Your session or task name, up to 120 characters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+impl SecretRunArgs {
+    fn validate(&self) -> Result<(), ToolError> {
+        let slug = |field: &str, v: &str, max: usize| {
+            let ok = (1..=max).contains(&v.len())
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'@' | b'-'));
+            if ok {
+                Ok(())
+            } else {
+                Err(bad(format!(
+                    "`{field}` must be 1-{max} letters, digits, _ . @ or -"
+                )))
+            }
+        };
+        slug("name", &self.name, 256)?;
+        slug("project", &self.project, 128)?;
+        slug("environment", &self.environment, 128)?;
+        lucina_secrets::plan::check(&self.plan).map_err(|e| bad(e.0))?;
+        lucina_secrets::plan::check_run(&self.run).map_err(|e| bad(e.0))?;
+        if let Some(env) = &self.env {
+            lucina_secrets::plan::check_env(env).map_err(|e| bad(e.0))?;
+        }
         if let Some(f) = &self.from {
             if f.chars().count() > 120 {
                 return Err(bad("`from` must be at most 120 characters"));
@@ -789,7 +861,9 @@ pub fn specs() -> Vec<ToolSpec> {
         spec!("lucina_decision_withdraw", "Withdraw a Lucina decision", Scope::Chat, ro = false, destructive = false, idempotent = true, DecisionWithdrawArgs,
             "Take back a decision you asked with lucina_decide that is still pending (asked by mistake, settled elsewhere). The owner's buttons then answer that it was withdrawn."),
         spec!("secret_request", "Ask the owner for a secret", Scope::Chat, ro = false, destructive = false, idempotent = true, SecretRequestArgs,
-            "Ask the owner for a secret you need (an API key, a Wi-Fi passphrase…) BY NAME. This tool never takes a value and never returns one. Lucina posts a card in his chat (web app, Mac app) and pushes it to his phone; his tap opens \"Add secret\" with the name, project, environment and folder filled in, he pastes the value and it goes straight to Infisical (an owner grant to the broker), never through you, the timeline or a log. Read it afterwards the usual way, with your own broker caller (infisical-broker exec, or the infisical MCP) once the owner has given that caller access. A receipt \"Saved `NAME` in …\" appears in lucina_timeline when he saved it. Never ask the owner to paste a secret into a chat or into ask_lucina; never put a value in reason. The same request repeated within 10 minutes answers with the first card."),
+            "Ask the owner for a secret you need (an API key, a Wi-Fi passphrase…) BY NAME, and send a plan: at least two steps (`1.` or `-`) saying what it is for and what happens after it exists. This tool never takes a value and never returns one. Lucina posts a card in his chat (web app, Mac app) and pushes it to his phone; his tap opens \"Add secret\" with the name, project, environment and folder filled in, he pastes the value and it goes straight to Infisical (an owner grant into Lucina secrets), never through you, the timeline or a log. Optional `run` is the program and its arguments to run with the secret once it is saved in Lucina secrets; the value goes only into that program's environment. To use a secret Lucina secrets already has, call secret_run. Do not read the secret with your own broker. A receipt \"Saved `NAME` in …\" appears in lucina_timeline when he saved it. Never ask the owner to paste a secret into a chat or into ask_lucina; never put a value in reason or in the plan. The same request repeated within 10 minutes answers with the first card."),
+        spec!("secret_run", "Use a Lucina secret", Scope::Chat, ro = false, destructive = false, idempotent = false, SecretRunArgs,
+            "Use a secret Lucina secrets already has, and run one program with it. Send a plan (at least two steps) and `run` (the program and its arguments, no shell). Lucina secrets resolves the secret and puts the value only in the program's environment (`LUCINA_SECRET`, or `env`, for example LUCINAMAIL_PASSWORD). You get the exit code and the program's output with the value removed. This tool never takes a value and never returns one. If the secret is not in Lucina secrets yet, use secret_request with the same plan so it can be saved there."),
         spec!("lucina_job_status", "Lucina job status", Scope::Chat, ro = true, destructive = false, idempotent = true, JobStatusArgs,
             "Follow a background job started by Lucina, or pick up the answer to an ask_lucina that gave you a turn id: status, action, result or error, and created, started and finished times. For go-aheads use lucina_decide; ask_lucina is answers-only for agents."),
         spec!("lucina_timeline", "Lucina timeline", Scope::Read, ro = true, destructive = false, idempotent = true, TimelineArgs,
@@ -1362,6 +1436,25 @@ impl Tools<'_> {
             )
             .await?;
         Ok(format::secret_request(&response))
+    }
+
+    pub async fn secret_run(&self, args: &JsonObject) -> ToolResult {
+        let a: SecretRunArgs = parse(args)?;
+        a.validate()?;
+        let mut body = serde_json::to_value(&a).map_err(|e| bad(e.to_string()))?;
+        body["asking_client"] = json!(self.caller.name);
+        let response = self
+            .app
+            .backend
+            .send_device(
+                reqwest::Method::POST,
+                "/v1/secrets/run",
+                Some(&body),
+                std::time::Duration::from_secs(40),
+                reqwest::header::HeaderMap::new(),
+            )
+            .await?;
+        Ok(format::secret_run(&response))
     }
 
     pub async fn job_status(&self, args: &JsonObject) -> ToolResult {

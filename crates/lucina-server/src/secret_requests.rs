@@ -88,6 +88,15 @@ pub struct Entry {
     pub fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
+    /// The agent's steps. Empty on cards from before plans, and on the owner's own cards.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan: String,
+    /// The tool to run once the secret exists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run: Vec<String>,
+    /// Environment variable that receives the value. Empty means `LUCINA_SECRET`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub env_var: String,
 }
 
 impl Entry {
@@ -100,6 +109,9 @@ impl Entry {
             reason: self.reason.clone(),
             who: self.who.clone(),
             new_project: self.new_project,
+            plan: self.plan.clone(),
+            run: self.run.clone(),
+            env_var: self.env_var.clone(),
         }
     }
 
@@ -140,9 +152,16 @@ pub struct Asked {
 impl Asked {
     pub fn to_json(&self) -> Value {
         let e = &self.entry;
-        json!({"status": self.status, "requestId": e.id, "itemId": e.item_id, "name": e.name, "project": e.project,
+        let mut v = json!({"status": self.status, "requestId": e.id, "itemId": e.item_id, "name": e.name, "project": e.project,
                "environment": e.environment, "path": e.path, "projectKnown": self.project_known,
-               "createProject": self.create_project, "ahead": self.ahead})
+               "createProject": self.create_project, "ahead": self.ahead});
+        if !e.plan.is_empty() {
+            v["plan"] = json!(e.plan);
+        }
+        if !e.run.is_empty() {
+            v["command"] = json!(e.run.join(" "));
+        }
+        v
     }
 }
 
@@ -343,6 +362,9 @@ impl SecretRequests {
                 bubble,
                 fingerprint: None,
                 action: None,
+                plan: r.plan.clone(),
+                run: r.run.clone(),
+                env_var: r.env_var.clone(),
             };
             let free = !entries.iter().any(|x| x.status == Status::Active) && !entries.iter().any(|x| x.status == Status::Queued);
             let rich = free.then(|| self.post_card(&mut e)).flatten();
@@ -399,6 +421,9 @@ impl SecretRequests {
                         bubble: Some(bubble.clone()),
                         fingerprint: None,
                         action: None,
+                        plan: r.plan.clone(),
+                        run: r.run.clone(),
+                        env_var: r.env_var.clone(),
                     });
                     (entries.len() - 1, "asked")
                 }
@@ -628,7 +653,13 @@ async fn notify_card(secretary: &Secretary, e: &Entry) {
         return;
     }
     let title = format!("Secret requested: {}", e.name);
-    let body = format!("{} asks for {} in {}/{}: {}", e.who, e.name, e.project, e.environment, e.reason);
+    let mut body = format!("{} asks for {} in {}/{}: {}", e.who, e.name, e.project, e.environment, e.reason);
+    if !e.plan.is_empty() {
+        let first = e.plan.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        let first: String = first.chars().take(80).collect();
+        body.push_str(" Plan: ");
+        body.push_str(&first);
+    }
     let mut push = json!({
         "category": "lucina_message",
         "title": title,
@@ -761,6 +792,9 @@ impl lucina_tools::tools::secret_tile::SecretCardOpener for OwnerCards {
             reason: String::new(),
             who: String::new(),
             new_project: false,
+            plan: String::new(),
+            run: Vec::new(),
+            env_var: String::new(),
         };
         let a = q.show_now(r, card_bubble(&name, &place, danish)).map_err(|e| e.message)?;
         let e = &a.entry;
@@ -804,7 +838,17 @@ mod tests {
             reason: "the image needs it".into(),
             who: "claude-code".into(),
             new_project: false,
+            plan: String::new(),
+            run: Vec::new(),
+            env_var: String::new(),
         }
+    }
+
+    #[test]
+    fn an_old_card_without_a_plan_still_loads() {
+        let old = r#"{"id":"sr-1","name":"A","project":"p","environment":"prod","path":"/","reason":"r","who":"c","status":"queued","askedAt":1}"#;
+        let e: Entry = serde_json::from_str(old).unwrap();
+        assert!(e.plan.is_empty() && e.run.is_empty() && e.env_var.is_empty());
     }
 
     fn receipt(key: &str) -> Value {

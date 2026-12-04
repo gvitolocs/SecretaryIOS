@@ -146,8 +146,29 @@ pub fn secret_request(r: &Value) -> String {
     } else {
         ""
     };
+    let command = match s(r, "command") {
+        Some(c) => format!(" When he saves it in Lucina secrets, she can run `{c}` with that secret."),
+        None => String::new(),
+    };
     format!(
-        "{head}{project} The value never comes back here: once he saves it, lucina_timeline shows a receipt \"Saved `{name}` in …\"; read it with your own broker caller after he gives that caller access."
+        "{head}{project}{command} The value never comes back here: once he saves it, lucina_timeline shows a receipt \"Saved `{name}` in …\". To use the secret, call secret_run with a plan and the tool; do not read it with your own broker."
+    )
+}
+
+/// The answer to `secret_run`: the exit code and the program's text, with the value removed.
+pub fn secret_run(r: &Value) -> String {
+    let name = s(r, "name").unwrap_or("?");
+    let place = format!(
+        "{} / {} / {}",
+        s(r, "project").unwrap_or("?"),
+        s(r, "environment").unwrap_or("?"),
+        s(r, "path").unwrap_or("/")
+    );
+    let command = s(r, "command").unwrap_or("?");
+    let exit = r.get("exit").and_then(Value::as_i64).unwrap_or(1);
+    let output = s(r, "output").unwrap_or("");
+    format!(
+        "Ran `{command}` for `{name}` in {place} (exit {exit}). Lucina secrets supplied the value; it is not in this reply.\n{output}"
     )
 }
 

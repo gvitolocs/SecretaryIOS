@@ -39,6 +39,7 @@ pub mod cache;
 pub mod envfile;
 pub mod labelled;
 pub mod otp;
+pub mod plan;
 pub mod policy;
 pub mod redact;
 pub mod reference;

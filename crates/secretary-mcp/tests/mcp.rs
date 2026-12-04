@@ -5,12 +5,13 @@ mod common;
 use common::*;
 use serde_json::{json, Value};
 
-const ALL_TOOLS: [&str; 58] = [
+const ALL_TOOLS: [&str; 59] = [
     "ask_lucina",
     "lucina_decide",
     "lucina_decision_status",
     "lucina_decision_withdraw",
     "secret_request",
+    "secret_run",
     "lucina_job_status",
     "lucina_timeline",
     "shopping_list",
@@ -1906,12 +1907,14 @@ async fn secret_requests_send_names_and_never_a_value() {
     let tools = r["tools"].as_array().unwrap();
     let tool = tools.iter().find(|t| t["name"] == "secret_request").unwrap();
     assert_eq!(tool["inputSchema"]["additionalProperties"], false);
-    assert_eq!(tool["inputSchema"]["required"], json!(["name", "project", "environment", "reason"]));
+    assert_eq!(tool["inputSchema"]["required"], json!(["name", "project", "environment", "reason", "plan"]));
     assert!(tool["inputSchema"]["properties"].get("value").is_none());
     assert!(tool["inputSchema"]["properties"].get("asking_client").is_none());
     assert!(tool["description"].as_str().unwrap().contains("never takes a value"));
+    assert!(!tool["description"].as_str().unwrap().contains("own broker caller"));
+    let plan = "1. Find GBGO_WIFI_PSK in Lucina's secrets.\n2. Run the join tool after it is saved.";
     let base = json!({"name":"GBGO_WIFI_PSK","project":"lucinaos","environment":"prod",
-                      "reason":"The laptop image joins the home Wi-Fi","from":"gbgo-wifi"});
+                      "reason":"The laptop image joins the home Wi-Fi","from":"gbgo-wifi","plan": plan});
     for (field, value) in [
         ("value", json!("hunter2-hunter2")),
         ("secret", json!("x")),
@@ -1922,6 +1925,8 @@ async fn secret_requests_send_names_and_never_a_value() {
         ("reason", json!(" ")),
         ("reason", json!("x".repeat(501))),
         ("from", json!("x".repeat(121))),
+        ("plan", json!("1. Find it.")),
+        ("plan", json!("1. Find it.\n2. Use ghp_abcdefghijklmnopqrstuvwxyz0123456789")),
     ] {
         let mut args = base.clone();
         args[field] = value;
@@ -1935,6 +1940,7 @@ async fn secret_requests_send_names_and_never_a_value() {
     let sent = &h.mock.requests("/v1/secrets/request")[0];
     assert_eq!(sent.body["asking_client"], "claude-code");
     assert_eq!(sent.body["from"], "gbgo-wifi");
+    assert!(sent.body["plan"].as_str().unwrap().contains("Find GBGO_WIFI_PSK"));
     assert!(sent.body.get("path").is_none() && sent.body.get("new_project").is_none());
     assert_eq!(sent.headers["authorization"], format!("Bearer {DEVICE_TOKEN}"));
     let mut args = base.clone();
@@ -1945,6 +1951,31 @@ async fn secret_requests_send_names_and_never_a_value() {
     let read = h.issue("reader", "read");
     let (err, text) = h.call(&read, "secret_request", base).await;
     assert!(err && text.contains("`chat` scope"), "{text}");
+}
+
+#[tokio::test]
+async fn secret_run_uses_lucina_secrets_and_never_a_value() {
+    let h = start().await;
+    let t = h.issue("claude-code", "chat");
+    let r = h.rpc(&t, "tools/list", json!({})).await;
+    let tool = r["tools"].as_array().unwrap().iter().find(|t| t["name"] == "secret_run").unwrap();
+    assert!(tool["inputSchema"]["properties"].get("value").is_none());
+    assert!(tool["description"].as_str().unwrap().contains("Lucina secrets"));
+    let plan = "1. Find GBGO_WIFI_PSK in Lucina secrets.\n2. Run lucinamail list.";
+    let base = json!({"name":"GBGO_WIFI_PSK","project":"lucinaos","environment":"prod","plan": plan, "run": ["lucinamail", "list"]});
+    let mut shell = base.clone();
+    shell["run"] = json!(["bash", "-c"]);
+    assert!(h.call(&t, "secret_run", shell).await.0);
+    assert!(h.mock.requests("/v1/secrets/run").is_empty());
+    let (err, text) = h.call(&t, "secret_run", base).await;
+    assert!(!err, "{text}");
+    assert!(text.contains("Ran `lucinamail list` for `GBGO_WIFI_PSK`"), "{text}");
+    assert!(text.contains("Lucina secrets supplied the value"), "{text}");
+    assert!(text.contains("exit 0"), "{text}");
+    let sent = &h.mock.requests("/v1/secrets/run")[0];
+    assert!(sent.body.get("value").is_none());
+    assert_eq!(sent.body["run"], json!(["lucinamail", "list"]));
+    assert_eq!(sent.body["asking_client"], "claude-code");
 }
 
 #[tokio::test]

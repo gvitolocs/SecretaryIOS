@@ -2900,9 +2900,11 @@ or replay cache, and token-shaped text is masked before the turn and offered as 
 **Secret requests (agents).** `POST /v1/secrets/request` is a device-token route like
 `/v1/decisions` (secretary-mcp `secret_request`), not one of the device-login routes above: it
 asks, it never writes. Body `{name, project, environment, path?, reason, from?, new_project?,
-asking_client}` (≤ 8 KiB) → Lucina `POST /api/secretary/secrets/request`. She refuses any other
+asking_client, plan?, run?, env?}` (≤ 8 KiB) → Lucina `POST /api/secretary/secrets/request`.
+`plan` is the steps (at least two when present). `run` is the program and its arguments; it
+needs a plan. She refuses any other
 field with 400 (`value_refused` for value-like names: `value`, `secret`, `psk`, `password`,
-`token`, `held`, `…key`) and a `reason`/`from` that holds a token shape or a value she knows. She
+`token`, `held`, `…key`) and a `reason`/`from`/`plan` that holds a token shape or a value she knows. She
 posts one card to the owner's chat (`meta.kind: secret_request`): who asks and why, the button
 "Add NAME" (`kind: secret`, `{mode: save, name, project, environment, path}`) and "Not now"; plus
 "Create project" (`mode: project`) when the last catalog the owner's sheet loaded doesn't list
@@ -2910,7 +2912,7 @@ posts one card to the owner's chat (`meta.kind: secret_request`): who asks and w
 `tl:<item>`) goes with it. Answer `{status: asked | already_asked, itemId, name, project,
 environment, path, projectKnown: bool | null, createProject}`; the same request within 10 minutes
 is `already_asked` with the first card. The owner then saves through `POST /v1/secrets` as usual,
-so the value never passes through the agent, the timeline or a log. The sheet matches `project`
+so the value never passes through the agent, the timeline or a log. `POST /v1/secrets/run` (`secretary-mcp` `secret_run`) finds a secret that is already stored and starts `run` with the value only in one environment variable. The answer is `{name, project, environment, path, command, exit, output}` and `output` has the value removed. The sheet matches `project`
 by id, alias, slug or name, never picks another project for it, and puts the cursor in the value.
 
 **The queue and its cards.** A request names a secret, never a value, and waits in Lucina's queue
