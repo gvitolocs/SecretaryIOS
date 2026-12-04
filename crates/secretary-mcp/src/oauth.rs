@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 
-use crate::backend::OwnerCheck;
+use crate::backend::{OwnerCheck, QrPoll};
 use crate::config::Config;
 use crate::login;
 use crate::ratelimit::Limiter;
@@ -132,6 +132,8 @@ struct Pending {
     scopes: Scopes,
     resource: String,
     created: Instant,
+    /// Poll token of the QR sign-in request opened for this page (one at a time).
+    qr_poll: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +158,7 @@ pub struct OAuth {
     http: reqwest::Client,
     login_ip: Limiter,
     login_global: Limiter,
+    qr_ip: Limiter,
     register_ip: Limiter,
     token_ip: Limiter,
 }
@@ -217,6 +220,7 @@ impl OAuth {
                 .build()
                 .expect("reqwest client"),
             login_ip: Limiter::new(5, Duration::from_secs(300)),
+            qr_ip: Limiter::new(30, Duration::from_secs(300)),
             login_global: Limiter::new(20, Duration::from_secs(900)),
             register_ip: Limiter::new(10, Duration::from_secs(3600)),
             token_ip: Limiter::new(60, Duration::from_secs(60)),
@@ -754,7 +758,13 @@ pub async fn register(
         .find(|u| !redirect_allowed(u, &st.cfg.redirect_allow))
     {
         // The address only, without its query, cut short: it comes from an unauthenticated client.
-        let refused: String = bad.split('?').next().unwrap_or_default().chars().take(200).collect();
+        let refused: String = bad
+            .split('?')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(200)
+            .collect();
         tracing::warn!(target: "secretary_mcp::audit", event = "oauth_register_refused", redirect = ?refused, "redirect_uri not allowed");
         return Err(OAuthError::bad(
             "invalid_redirect_uri",
@@ -895,17 +905,14 @@ pub struct AuthorizeQuery {
     resource: Option<String>,
 }
 
-/// Redirect back to the client with `params` plus `state` and `iss`.
-fn redirect_back(
+/// The client's redirect URL with `params` plus `state` and `iss`.
+fn redirect_url(
     cfg: &Config,
     redirect_uri: &str,
     state: Option<&str>,
     params: &[(&str, &str)],
-) -> Response {
-    let mut u = match Url::parse(redirect_uri) {
-        Ok(u) => u,
-        Err(_) => return login::error_page("Invalid redirect URI.").into_response(),
-    };
+) -> Option<String> {
+    let mut u = Url::parse(redirect_uri).ok()?;
     {
         let mut q = u.query_pairs_mut();
         for (k, v) in params {
@@ -916,7 +923,20 @@ fn redirect_back(
         }
         q.append_pair("iss", &cfg.public_url);
     }
-    let mut r = Redirect::to(u.as_str()).into_response();
+    Some(u.into())
+}
+
+/// Redirect back to the client with `params` plus `state` and `iss`.
+fn redirect_back(
+    cfg: &Config,
+    redirect_uri: &str,
+    state: Option<&str>,
+    params: &[(&str, &str)],
+) -> Response {
+    let Some(url) = redirect_url(cfg, redirect_uri, state, params) else {
+        return login::error_page("Invalid redirect URI.").into_response();
+    };
+    let mut r = Redirect::to(&url).into_response();
     no_store(r.headers_mut());
     r
 }
@@ -1011,6 +1031,7 @@ pub async fn authorize_get(
         scopes,
         resource: cfg.resource(),
         created: Instant::now(),
+        qr_poll: None,
     };
     let page = login::consent_page(
         &request_id,
@@ -1062,6 +1083,221 @@ pub struct AuthorizeForm {
     scope_notebooks: Option<String>,
     #[serde(default)]
     scope_photos: Option<String>,
+}
+
+/// Mints the one-time authorization code for a consented request.
+fn issue_code(st: &AppState, pending: &Pending, picked: &Scopes) -> Option<String> {
+    let code = random_secret().ok()?;
+    {
+        let mut codes = st.oauth.codes.lock().unwrap_or_else(|p| p.into_inner());
+        codes.retain(|_, c| c.created.elapsed() < CODE_TTL * 2);
+        codes.insert(
+            sha256_hex(&code),
+            CodeRec {
+                client_id: pending.client.client_id.clone(),
+                client_name: pending.client.name.clone(),
+                caller: pending.client.caller.clone(),
+                redirect_uri: pending.redirect_uri.clone(),
+                code_challenge: pending.code_challenge.clone(),
+                scopes: picked.clone(),
+                resource: pending.resource.clone(),
+                created: Instant::now(),
+                redeemed: None,
+            },
+        );
+    }
+    tracing::info!(target: "secretary_mcp::audit", event = "oauth_consent", client = %pending.client.client_id, caller = %pending.client.caller, scopes = %picked);
+    Some(code)
+}
+
+// -- QR sign-in on the authorize page -----------------------------------------------
+//
+// The page asks for a QR sign-in request on secretary-server (the same one the
+// web login uses: `/v1/session/qr`), shows its QR code and polls. Only an
+// already signed-in Secretary device can approve it (scan or short code).
+// The request id of the page binds the QR to this authorization request
+// (client, redirect_uri, PKCE challenge, scopes, state); the server consumes
+// an approval on the first poll that sees it, and the pending request is
+// removed before the code is issued, so one approval yields at most one code.
+
+#[derive(Debug, Deserialize)]
+pub struct QrForm {
+    request_id: String,
+    #[serde(default)]
+    scope_read: Option<String>,
+    #[serde(default)]
+    scope_chat: Option<String>,
+    #[serde(default)]
+    scope_write: Option<String>,
+    #[serde(default)]
+    scope_computer: Option<String>,
+    #[serde(default)]
+    scope_agents: Option<String>,
+    #[serde(default)]
+    scope_notebooks: Option<String>,
+    #[serde(default)]
+    scope_photos: Option<String>,
+}
+
+fn qr_json(status: StatusCode, v: Value) -> Response {
+    let mut r = (status, Json(v)).into_response();
+    no_store(r.headers_mut());
+    r
+}
+
+fn live_pending(st: &AppState, rid: &str) -> Option<Pending> {
+    let p = st.oauth.pending.lock().unwrap_or_else(|p| p.into_inner());
+    p.get(rid)
+        .filter(|v| v.created.elapsed() < PENDING_TTL)
+        .cloned()
+}
+
+/// `POST /oauth/authorize/qr`: opens (or renews) the QR request of this page.
+pub async fn qr_start(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    connect: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
+    Form(f): Form<QrForm>,
+) -> Response {
+    if live_pending(&st, &f.request_id).is_none() {
+        return qr_json(StatusCode::NOT_FOUND, json!({"status": "gone"}));
+    }
+    let ip = crate::auth::client_ip(st.cfg.trust_proxy, &headers, connect.map(|c| c.0 .0));
+    if st.oauth.qr_ip.check(&ip).is_err() {
+        return qr_json(StatusCode::TOO_MANY_REQUESTS, json!({"status": "limited"}));
+    }
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let made = async {
+        let q = st.backend.qr_create(&ip, ua).await?;
+        let svg = st.backend.qr_image(&q.code, &ip).await?;
+        Ok::<_, crate::backend::BackendError>((q, svg))
+    }
+    .await;
+    let (q, svg) = match made {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(target: "secretary_mcp::audit", event = "oauth_qr_backend_error", code = %e.code, status = e.status);
+            return qr_json(StatusCode::BAD_GATEWAY, json!({"status": "unavailable"}));
+        }
+    };
+    {
+        let mut p = st.oauth.pending.lock().unwrap_or_else(|p| p.into_inner());
+        match p.get_mut(&f.request_id) {
+            Some(v) => v.qr_poll = Some(q.poll_token.clone()),
+            None => return qr_json(StatusCode::NOT_FOUND, json!({"status": "gone"})),
+        }
+    }
+    qr_json(
+        StatusCode::OK,
+        json!({
+            "image": format!("data:image/svg+xml;base64,{}", STANDARD.encode(svg)),
+            "shortCode": q.short_code,
+            "expiresIn": q.expires_in,
+        }),
+    )
+}
+
+/// `POST /oauth/authorize/qr/poll`: `pending`, `expired`, `scopes`, `gone`,
+/// or `approved` / `denied` with the `redirect` the page should follow.
+pub async fn qr_poll(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    connect: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
+    Form(f): Form<QrForm>,
+) -> Response {
+    let cfg = &st.cfg;
+    let Some(pending) = live_pending(&st, &f.request_id) else {
+        return qr_json(StatusCode::NOT_FOUND, json!({"status": "gone"}));
+    };
+    let Some(poll_token) = pending.qr_poll.clone() else {
+        return qr_json(StatusCode::OK, json!({"status": "expired"}));
+    };
+    let picked = Scopes::of(
+        [
+            (Scope::Read, &f.scope_read),
+            (Scope::Chat, &f.scope_chat),
+            (Scope::Write, &f.scope_write),
+            (Scope::Computer, &f.scope_computer),
+            (Scope::Agents, &f.scope_agents),
+            (Scope::Notebooks, &f.scope_notebooks),
+            (Scope::Photos, &f.scope_photos),
+        ]
+        .into_iter()
+        .filter(|(_, v)| v.is_some())
+        .map(|(s, _)| s),
+    )
+    .intersect(&pending.scopes);
+    // Checked before polling: an approval is consumed by the first poll that sees it.
+    if picked.is_empty() {
+        return qr_json(StatusCode::OK, json!({"status": "scopes"}));
+    }
+    let ip = crate::auth::client_ip(cfg.trust_proxy, &headers, connect.map(|c| c.0 .0));
+    let outcome = match st.backend.qr_poll(&poll_token, &ip).await {
+        Ok(o) => o,
+        Err(e) if e.status == 429 => {
+            return qr_json(StatusCode::OK, json!({"status": "pending"}));
+        }
+        Err(e) => {
+            tracing::warn!(target: "secretary_mcp::audit", event = "oauth_qr_backend_error", code = %e.code, status = e.status);
+            return qr_json(StatusCode::OK, json!({"status": "pending"}));
+        }
+    };
+    let take = || {
+        st.oauth
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&f.request_id)
+    };
+    match outcome {
+        QrPoll::Pending => qr_json(StatusCode::OK, json!({"status": "pending"})),
+        QrPoll::Expired => {
+            let mut p = st.oauth.pending.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(v) = p.get_mut(&f.request_id) {
+                v.qr_poll = None;
+            }
+            qr_json(StatusCode::OK, json!({"status": "expired"}))
+        }
+        QrPoll::Denied => {
+            let Some(pending) = take() else {
+                return qr_json(StatusCode::NOT_FOUND, json!({"status": "gone"}));
+            };
+            tracing::info!(target: "secretary_mcp::audit", event = "oauth_denied", client = %pending.client.client_id);
+            match redirect_url(
+                cfg,
+                &pending.redirect_uri,
+                pending.state.as_deref(),
+                &[
+                    ("error", "access_denied"),
+                    ("error_description", "the owner declined"),
+                ],
+            ) {
+                Some(u) => qr_json(StatusCode::OK, json!({"status": "denied", "redirect": u})),
+                None => qr_json(StatusCode::OK, json!({"status": "gone"})),
+            }
+        }
+        QrPoll::Approved => {
+            let Some(pending) = take() else {
+                return qr_json(StatusCode::NOT_FOUND, json!({"status": "gone"}));
+            };
+            tracing::info!(target: "secretary_mcp::audit", event = "oauth_qr_approved", client = %pending.client.client_id);
+            let Some(code) = issue_code(&st, &pending, &picked) else {
+                return qr_json(StatusCode::INTERNAL_SERVER_ERROR, json!({"status": "gone"}));
+            };
+            match redirect_url(
+                cfg,
+                &pending.redirect_uri,
+                pending.state.as_deref(),
+                &[("code", &code)],
+            ) {
+                Some(u) => qr_json(StatusCode::OK, json!({"status": "approved", "redirect": u})),
+                None => qr_json(StatusCode::OK, json!({"status": "gone"})),
+            }
+        }
+    }
 }
 
 pub async fn authorize_post(
@@ -1170,29 +1406,9 @@ pub async fn authorize_post(
     let Some(pending) = take() else {
         return login::error_page("This sign-in request was already used.").into_response();
     };
-    let code = match random_secret() {
-        Ok(c) => c,
-        Err(_) => return login::error_page("Server error.").into_response(),
+    let Some(code) = issue_code(&st, &pending, &picked) else {
+        return login::error_page("Server error.").into_response();
     };
-    {
-        let mut codes = st.oauth.codes.lock().unwrap_or_else(|p| p.into_inner());
-        codes.retain(|_, c| c.created.elapsed() < CODE_TTL * 2);
-        codes.insert(
-            sha256_hex(&code),
-            CodeRec {
-                client_id: pending.client.client_id.clone(),
-                client_name: pending.client.name.clone(),
-                caller: pending.client.caller.clone(),
-                redirect_uri: pending.redirect_uri.clone(),
-                code_challenge: pending.code_challenge.clone(),
-                scopes: picked.clone(),
-                resource: pending.resource.clone(),
-                created: Instant::now(),
-                redeemed: None,
-            },
-        );
-    }
-    tracing::info!(target: "secretary_mcp::audit", event = "oauth_consent", client = %pending.client.client_id, caller = %pending.client.caller, scopes = %picked);
     redirect_back(
         cfg,
         &pending.redirect_uri,
@@ -1599,8 +1815,13 @@ mod tests {
         let mut g = grant("grant_a");
         g.caller = "mistral".into();
         let scopes = Scopes::of([Scope::Read, Scope::Chat, Scope::Write, Scope::Computer]);
-        let pair = o.redeem_code(&cfg, "code-hash", g, &scopes).expect("tokens");
-        let caller = o.authenticate(&pair.access, "res").unwrap().expect("a caller");
+        let pair = o
+            .redeem_code(&cfg, "code-hash", g, &scopes)
+            .expect("tokens");
+        let caller = o
+            .authenticate(&pair.access, "res")
+            .unwrap()
+            .expect("a caller");
         assert_eq!(caller.name, "mistral");
         assert_eq!(caller.scopes, scopes);
     }
