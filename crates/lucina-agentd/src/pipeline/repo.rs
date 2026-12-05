@@ -254,7 +254,8 @@ pub struct Gate {
 /// The gates a change needs, cheapest first, so a refusal costs seconds, not a test run:
 /// diffgate over `range`, the workspace check, then (`cargo = "touched"`) the tests of the
 /// touched workspace crates, each touched standalone crate (checked, or tested), and the
-/// declared gates whose paths it touches.
+/// declared gates whose paths it touches. A repo with crates but no root `Cargo.toml` is
+/// planned by [`plan_in`] over its candidate tree (CRCI-08).
 pub fn plan(
     rules: &Rules,
     changed: &[String],
@@ -266,6 +267,9 @@ pub fn plan(
     plan_with(rules, changed, crates, has_workspace, range, allow, false).0
 }
 
+/// A file of the candidate tree, by its repo-relative path: its text, or `None` when it is not there.
+pub type Tree<'a> = &'a dyn Fn(&str) -> Option<String>;
+
 /// [`plan`] with `--full` (`full`: run the tests of touched crates whatever `cargo` says), and
 /// the log lines saying which cargo gate runs or is skipped and which setting decided it.
 pub fn plan_with(
@@ -276,6 +280,228 @@ pub fn plan_with(
     range: &str,
     allow: &[String],
     full: bool,
+) -> (Vec<Gate>, Vec<String>) {
+    plan_in(
+        rules,
+        changed,
+        crates,
+        has_workspace,
+        range,
+        allow,
+        full,
+        None,
+    )
+}
+
+/// Where a changed path of a repo without a root `Cargo.toml` is built (CRCI-08).
+#[derive(Debug)]
+struct Home {
+    /// The directory of the manifest the cargo call names with `--manifest-path`.
+    manifest: String,
+    /// The crate's directory (the workspace root, for the workspace's own files): what
+    /// `test_skip` matches.
+    dir: String,
+    /// The member to name with `-p`; `None`: the whole manifest.
+    package: Option<String>,
+    /// `manifest` is a workspace root.
+    workspace: bool,
+}
+
+/// What the cargo calls of one manifest name: some members, or the whole of it.
+#[derive(Debug, Default)]
+struct Target {
+    workspace: bool,
+    whole: bool,
+    packages: BTreeSet<String>,
+}
+
+fn join(dir: &str, file: &str) -> String {
+    if dir.is_empty() {
+        file.to_string()
+    } else {
+        format!("{dir}/{file}")
+    }
+}
+
+fn parent(dir: &str) -> &str {
+    dir.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
+/// `a/./b/../c` as `a/c`; `None` when it climbs out of the repo.
+fn normalize(path: &str) -> Option<String> {
+    let mut out: Vec<&str> = Vec::new();
+    for s in path.split('/') {
+        match s {
+            "" | "." => {}
+            ".." => {
+                out.pop()?;
+            }
+            s => out.push(s),
+        }
+    }
+    Some(out.join("/"))
+}
+
+/// A `[workspace]` `members` glob against a relative directory: `*` and `?` within one path
+/// segment, `**` for any number of segments (character classes are not read).
+fn glob(pattern: &str, path: &str) -> bool {
+    fn segments(p: &[&str], s: &[&str]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some(&"**"), _) => segments(&p[1..], s) || (!s.is_empty() && segments(p, &s[1..])),
+            (Some(a), Some(b)) => chars(a.as_bytes(), b.as_bytes()) && segments(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+    fn chars(p: &[u8], s: &[u8]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => chars(&p[1..], s) || (!s.is_empty() && chars(p, &s[1..])),
+            (Some(b'?'), Some(_)) => chars(&p[1..], &s[1..]),
+            (Some(a), Some(b)) => a == b && chars(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+    let p: Vec<&str> = pattern.split('/').collect();
+    let s: Vec<&str> = path.split('/').collect();
+    segments(&p, &s)
+}
+
+/// Is `rel` (relative to the workspace root) a member of `[workspace]` `ws`? Listed by name, or
+/// matched by a glob and not excluded.
+fn member_of(ws: &toml::Value, rel: &str) -> bool {
+    let entries = |key: &str| -> Vec<String> {
+        ws.get(key)
+            .and_then(|m| m.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m.as_str())
+            .map(|m| m.trim_start_matches("./").trim_end_matches('/').to_string())
+            .collect()
+    };
+    let members = entries("members");
+    members.iter().any(|m| m == rel)
+        || (members.iter().any(|m| glob(m, rel))
+            && !entries("exclude")
+                .iter()
+                .any(|e| rel == e || rel.starts_with(&format!("{e}/"))))
+}
+
+/// The workspace root above the package in `dir`, as cargo finds it: the nearest manifest above
+/// with a `[workspace]`, if it lists the package as a member.
+fn workspace_above(dir: &str, tree: Tree) -> Option<String> {
+    let mut up = dir;
+    while !up.is_empty() {
+        up = parent(up);
+        let Some(text) = tree(&join(up, "Cargo.toml")) else {
+            continue;
+        };
+        let Ok(v) = toml::from_str::<toml::Value>(&text) else {
+            continue;
+        };
+        if let Some(ws) = v.get("workspace") {
+            let rel = if up.is_empty() {
+                dir
+            } else {
+                &dir[up.len() + 1..]
+            };
+            return member_of(ws, rel).then(|| up.to_string());
+        }
+    }
+    None
+}
+
+/// The home of `path` in the candidate `tree`: the nearest `Cargo.toml` above it (manifests with
+/// no `[package]` included). A package's path is built through the workspace it is a member of
+/// (`-p`), else by the package's own manifest; a workspace root's own `Cargo.toml` or
+/// `Cargo.lock` is the whole workspace. `None`: in no package (a path of a virtual workspace's
+/// directory outside its members, or nothing above it).
+fn home(path: &str, tree: Tree) -> Option<Home> {
+    let mut dir = parent(path);
+    loop {
+        if let Some(text) = tree(&join(dir, "Cargo.toml")) {
+            let v: toml::Value = toml::from_str(&text).ok()?;
+            let own = path == join(dir, "Cargo.toml") || path == join(dir, "Cargo.lock");
+            let ws = v.get("workspace").is_some();
+            let package = v.get("package");
+            let Some(name) = package.and_then(|p| p.get("name")).and_then(|n| n.as_str()) else {
+                return (ws && own).then(|| Home {
+                    manifest: dir.to_string(),
+                    dir: dir.to_string(),
+                    package: None,
+                    workspace: true,
+                });
+            };
+            if ws {
+                return Some(Home {
+                    manifest: dir.to_string(),
+                    dir: dir.to_string(),
+                    package: (!own).then(|| name.to_string()),
+                    workspace: true,
+                });
+            }
+            let root = match package
+                .and_then(|p| p.get("workspace"))
+                .and_then(|w| w.as_str())
+            {
+                Some(w) => normalize(&join(dir, w)),
+                None => workspace_above(dir, tree),
+            };
+            return Some(match root {
+                Some(root) => Home {
+                    manifest: root,
+                    dir: dir.to_string(),
+                    package: Some(name.to_string()),
+                    workspace: true,
+                },
+                None => Home {
+                    manifest: dir.to_string(),
+                    dir: dir.to_string(),
+                    package: None,
+                    workspace: false,
+                },
+            });
+        }
+        if dir.is_empty() {
+            return None;
+        }
+        dir = parent(dir);
+    }
+}
+
+/// One cargo call over `dir`'s manifest.
+fn cargo_at(verb: &str, dir: &str, t: &Target) -> String {
+    let mut run = format!(
+        "cargo {verb} --quiet --manifest-path {}",
+        shell_word(&join(dir, "Cargo.toml"))
+    );
+    if t.workspace && t.whole {
+        run.push_str(" --workspace");
+    } else if t.workspace {
+        for p in &t.packages {
+            run.push_str(&format!(" -p {}", shell_word(p)));
+        }
+    }
+    run
+}
+
+/// [`plan_with`] over the candidate `tree`, which a repo without a root `Cargo.toml` needs
+/// (CRCI-08): each changed path is built from its [`home`], one cargo call per manifest; a
+/// changed `.rs`, `Cargo.toml` or `Cargo.lock` that is still in the candidate and in no package
+/// is refused; a deleted one is gone with its crate (a deleted file of a crate that stays is
+/// still that crate's). In such a repo `skip` drops every path under a skipped directory, crate
+/// or not; with a root manifest it drops the crates whose directory it names. Without a `tree`
+/// the plan is the root-manifest one.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_in(
+    rules: &Rules,
+    changed: &[String],
+    crates: &[Crate],
+    has_workspace: bool,
+    range: &str,
+    allow: &[String],
+    full: bool,
+    tree: Option<Tree>,
 ) -> (Vec<Gate>, Vec<String>) {
     let t = rules.merge.timeout_min;
     let mode = cargo_mode(&rules.merge.cargo).unwrap_or(CargoMode::Touched);
@@ -301,9 +527,52 @@ pub fn plan_with(
     let mut test_members = BTreeSet::new();
     let mut test_standalone = BTreeSet::new();
     let mut root_manifest = false;
+    // CRCI-08: crates but no root Cargo.toml, so nothing to run `-p` from: see plan_in.
+    let no_root = !has_workspace && !crates.is_empty() && !crates.iter().any(|c| c.dir.is_empty());
+    let mut refused = Vec::new();
+    let mut test_homes: BTreeMap<String, Target> = BTreeMap::new();
+    let mut check_homes: BTreeMap<String, Target> = BTreeMap::new();
+    let mut homes_touched = false;
     for p in changed {
         if p == "Cargo.toml" || p == "Cargo.lock" {
             root_manifest = true;
+        }
+        if let (true, Some(tree)) = (no_root, tree) {
+            if rules
+                .merge
+                .skip
+                .iter()
+                .any(|s| p.starts_with(&format!("{}/", s.trim_end_matches('/'))))
+            {
+                continue;
+            }
+            let Some(h) = home(p, tree) else {
+                let rust = p.ends_with(".rs")
+                    || matches!(p.rsplit('/').next(), Some("Cargo.toml" | "Cargo.lock"));
+                if (run_check || tests) && rust && tree(p).is_some() {
+                    refused.push(format!(
+                        "REFUSED: {p} is in no crate (no package's Cargo.toml above it, and the repo has no root Cargo.toml)"
+                    ));
+                }
+                continue;
+            };
+            homes_touched = true;
+            let homes = if tests && !under(&rules.merge.test_skip, &h.dir) {
+                &mut test_homes
+            } else if run_check {
+                &mut check_homes
+            } else {
+                continue;
+            };
+            let target = homes.entry(h.manifest).or_default();
+            target.workspace = h.workspace;
+            match h.package {
+                Some(name) => {
+                    target.packages.insert(name);
+                }
+                None => target.whole = true,
+            }
+            continue;
         }
         if let Some(c) = owner(p, crates) {
             if under(&rules.merge.skip, &c.dir) {
@@ -322,6 +591,19 @@ pub fn plan_with(
                 }
             }
         }
+    }
+    if !refused.is_empty() {
+        let echoes: Vec<String> = refused
+            .iter()
+            .map(|l| format!("echo {} >&2", shell_quote(l)))
+            .collect();
+        gates.push(Gate {
+            name: "cargo (file in no crate)".into(),
+            run: format!("{}; exit 1", echoes.join("; ")),
+            timeout_min: 1,
+            slot: false,
+        });
+        notes.extend(refused);
     }
     let cargo_setting = format!("cargo = {:?}", rules.merge.cargo);
     // Checks.
@@ -354,7 +636,18 @@ pub fn plan_with(
         {
             gates.push(Gate {
                 name: format!("cargo check ({dir})"),
-                run: format!("cargo check --quiet --manifest-path {dir}/Cargo.toml"),
+                run: format!(
+                    "cargo check --quiet --manifest-path {}",
+                    shell_word(&format!("{dir}/Cargo.toml"))
+                ),
+                timeout_min: t,
+                slot: true,
+            });
+        }
+        for (dir, target) in &check_homes {
+            gates.push(Gate {
+                name: format!("cargo check ({dir})"),
+                run: cargo_at("check", dir, target),
                 timeout_min: t,
                 slot: true,
             });
@@ -374,7 +667,18 @@ pub fn plan_with(
         for dir in &test_standalone {
             gates.push(Gate {
                 name: format!("cargo test ({dir})"),
-                run: format!("cargo test --quiet --manifest-path {dir}/Cargo.toml"),
+                run: format!(
+                    "cargo test --quiet --manifest-path {}",
+                    shell_word(&format!("{dir}/Cargo.toml"))
+                ),
+                timeout_min: t,
+                slot: true,
+            });
+        }
+        for (dir, target) in &test_homes {
+            gates.push(Gate {
+                name: format!("cargo test ({dir})"),
+                run: cargo_at("test", dir, target),
                 timeout_min: t,
                 slot: true,
             });
@@ -396,7 +700,7 @@ pub fn plan_with(
         }
     } else if !tests {
         format!("cargo test: skipped ({cargo_setting}; --full runs the tests of touched crates)")
-    } else if !members.is_empty() || !standalone.is_empty() {
+    } else if !members.is_empty() || !standalone.is_empty() || homes_touched {
         "cargo test: skipped (every touched crate is in test_skip)".to_string()
     } else {
         format!("cargo test: nothing to test ({cargo_setting}; no touched crate)")
@@ -596,6 +900,17 @@ pub fn gate_files_changed(
 /// `'…'` for a POSIX shell.
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// `s` as one shell word: as it is when it needs no quoting (so the commands of ordinary paths
+/// stay as they were), else [`shell_quote`]d.
+fn shell_word(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./+@%:,=".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        s.to_string()
+    } else {
+        shell_quote(s)
+    }
 }
 
 #[cfg(test)]
@@ -1463,5 +1778,383 @@ mod tests {
         assert_eq!(by_name[0], ("diffgate", false));
         assert!(by_name[1..].iter().all(|(_, s)| *s), "{by_name:?}");
         assert!(by_name.len() > 1);
+    }
+
+    /// The scanner's layout (CRCI-08): no root `Cargo.toml`, a standalone crate, and a virtual
+    /// workspace `training/` with one member.
+    const SCANNER: &[(&str, &str)] = &[
+        (
+            "native/mobile_core/Cargo.toml",
+            "[package]\nname = \"pokoin-mobile-core\"\n",
+        ),
+        ("native/mobile_core/src/lib.rs", ""),
+        (
+            "training/Cargo.toml",
+            "[workspace]\nmembers = [\"pairs\"]\n",
+        ),
+        ("training/Cargo.lock", "version = 3\n"),
+        (
+            "training/pairs/Cargo.toml",
+            "[package]\nname = \"stamp-pairs\"\n",
+        ),
+        ("training/pairs/src/lib.rs", ""),
+    ];
+
+    /// A candidate tree on disk holding `files`, with its crates read the way the merge job reads
+    /// them (each `Cargo.toml` through [`crate_of`]). The scratch is next to the test binary,
+    /// never `/tmp`.
+    fn disk(files: &[(&str, &str)]) -> (tempfile::TempDir, Vec<Crate>, bool) {
+        let scratch = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let dir = tempfile::Builder::new()
+            .prefix("crci08-")
+            .tempdir_in(scratch)
+            .unwrap();
+        let (mut crates, mut has_workspace) = (Vec::new(), false);
+        for (f, text) in files {
+            let path = dir.path().join(f);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            let Some(d) = f.strip_suffix("Cargo.toml") else {
+                continue;
+            };
+            let d = d.trim_end_matches('/');
+            if d.is_empty() && text.contains("[workspace]") {
+                has_workspace = true;
+            }
+            crates.extend(crate_of(d, text));
+        }
+        (dir, crates, has_workspace)
+    }
+
+    /// [`plan_in`] over the tree of [`disk`].
+    fn plan_on(
+        rules: &Rules,
+        tree: &(tempfile::TempDir, Vec<Crate>, bool),
+        changed: &[&str],
+    ) -> (Vec<Gate>, Vec<String>) {
+        let root = tree.0.path().to_path_buf();
+        let read = move |p: &str| std::fs::read_to_string(root.join(p)).ok();
+        plan_in(
+            rules,
+            &files(changed),
+            &tree.1,
+            tree.2,
+            "A..B",
+            &[],
+            false,
+            Some(&read),
+        )
+    }
+
+    fn runs(g: &[Gate]) -> Vec<&str> {
+        g.iter().map(|g| g.run.as_str()).collect()
+    }
+
+    #[test]
+    fn without_a_root_manifest_each_touched_crate_runs_by_its_manifest_path() {
+        let t = disk(SCANNER);
+        let (g, notes) = plan_on(&Rules::default(), &t, &["native/mobile_core/src/lib.rs"]);
+        assert_eq!(names(&g), ["diffgate", "cargo test (native/mobile_core)"]);
+        assert_eq!(
+            g[1].run,
+            "cargo test --quiet --manifest-path native/mobile_core/Cargo.toml"
+        );
+        assert_eq!(notes[1], "cargo test: runs (cargo = \"touched\")");
+        // cargo = "check": one check per crate, by its manifest.
+        let (g, _) = plan_on(&with("check", &[]), &t, &["native/mobile_core/src/lib.rs"]);
+        assert_eq!(
+            runs(&g)[1..],
+            ["cargo check --quiet --manifest-path native/mobile_core/Cargo.toml"]
+        );
+    }
+
+    #[test]
+    fn without_a_root_manifest_a_change_in_both_crates_runs_both() {
+        let t = disk(SCANNER);
+        let (g, _) = plan_on(
+            &Rules::default(),
+            &t,
+            &["native/mobile_core/src/lib.rs", "training/pairs/src/lib.rs"],
+        );
+        assert_eq!(
+            runs(&g)[1..],
+            [
+                "cargo test --quiet --manifest-path native/mobile_core/Cargo.toml",
+                "cargo test --quiet --manifest-path training/Cargo.toml -p stamp-pairs",
+            ]
+        );
+        assert_eq!(names(&g)[2], "cargo test (training)");
+    }
+
+    #[test]
+    fn without_a_root_manifest_a_rust_file_in_no_crate_is_refused() {
+        let mut layout = SCANNER.to_vec();
+        layout.extend([
+            ("tools/stray.rs", ""),
+            ("training/build.rs", ""),
+            ("Cargo.lock", ""),
+        ]);
+        let t = disk(&layout);
+        let (g, notes) = plan_on(
+            &Rules::default(),
+            &t,
+            &[
+                "native/mobile_core/src/lib.rs",
+                "tools/stray.rs",
+                "training/build.rs",
+                "docs/x.md",
+            ],
+        );
+        let line = |f: &str| {
+            format!("REFUSED: {f} is in no crate (no package's Cargo.toml above it, and the repo has no root Cargo.toml)")
+        };
+        assert_eq!(
+            names(&g),
+            [
+                "diffgate",
+                "cargo (file in no crate)",
+                "cargo test (native/mobile_core)"
+            ]
+        );
+        assert_eq!(
+            g[1].run,
+            format!(
+                "echo {} >&2; echo {} >&2; exit 1",
+                shell_quote(&line("tools/stray.rs")),
+                shell_quote(&line("training/build.rs"))
+            )
+        );
+        assert!(!g[1].slot);
+        assert!(notes.contains(&line("tools/stray.rs")), "{notes:?}");
+        assert!(notes.contains(&line("training/build.rs")), "{notes:?}");
+        // A lock file at the root of such a repo is refused the same way.
+        let (g, _) = plan_on(&Rules::default(), &t, &["Cargo.lock"]);
+        assert_eq!(names(&g), ["diffgate", "cargo (file in no crate)"]);
+        // The refusing gate fails, and says the line.
+        let out = std::process::Command::new("sh")
+            .args(["-c", &g[1].run])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!("{}\n", line("Cargo.lock"))
+        );
+    }
+
+    #[test]
+    fn without_a_root_manifest_deleted_paths_are_not_refused() {
+        let t = disk(SCANNER);
+        // A whole crate deleted: its paths are gone from the candidate, and so is its manifest.
+        let (g, notes) = plan_on(
+            &Rules::default(),
+            &t,
+            &["b/Cargo.toml", "b/Cargo.lock", "b/src/lib.rs"],
+        );
+        assert_eq!(names(&g), ["diffgate"], "{notes:?}");
+        assert!(notes.iter().all(|n| !n.contains("REFUSED")), "{notes:?}");
+        // A stale root lock deleted.
+        let (g, _) = plan_on(&Rules::default(), &t, &["Cargo.lock"]);
+        assert_eq!(names(&g), ["diffgate"]);
+        // A member deleted from a workspace: its paths need no gate; the workspace manifest
+        // that drops it plans the workspace.
+        let (g, _) = plan_on(
+            &Rules::default(),
+            &t,
+            &["training/old/Cargo.toml", "training/old/src/lib.rs"],
+        );
+        assert_eq!(names(&g), ["diffgate"]);
+        // One file deleted in a crate that stays: the crate still runs.
+        let (g, _) = plan_on(&Rules::default(), &t, &["native/mobile_core/src/old.rs"]);
+        assert_eq!(
+            runs(&g)[1..],
+            ["cargo test --quiet --manifest-path native/mobile_core/Cargo.toml"]
+        );
+    }
+
+    #[test]
+    fn without_a_root_manifest_a_nested_workspace_runs_through_its_root() {
+        let t = disk(SCANNER);
+        // `cargo update` in training/: the whole workspace.
+        let (g, _) = plan_on(&Rules::default(), &t, &["training/Cargo.lock"]);
+        assert_eq!(
+            runs(&g)[1..],
+            ["cargo test --quiet --manifest-path training/Cargo.toml --workspace"]
+        );
+        // A member's own manifest: that member.
+        let (g, _) = plan_on(&Rules::default(), &t, &["training/pairs/Cargo.toml"]);
+        assert_eq!(
+            runs(&g)[1..],
+            ["cargo test --quiet --manifest-path training/Cargo.toml -p stamp-pairs"]
+        );
+        // Adding a member: one call, the whole workspace.
+        let mut layout = SCANNER.to_vec();
+        layout[2] = (
+            "training/Cargo.toml",
+            "[workspace]\nmembers = [\"pairs\", \"hooks\"]\n",
+        );
+        layout.extend([
+            ("training/hooks/Cargo.toml", "[package]\nname = \"hooks\"\n"),
+            ("training/hooks/src/lib.rs", ""),
+        ]);
+        let t = disk(&layout);
+        let (g, _) = plan_on(
+            &Rules::default(),
+            &t,
+            &[
+                "training/Cargo.toml",
+                "training/hooks/Cargo.toml",
+                "training/hooks/src/lib.rs",
+            ],
+        );
+        assert_eq!(
+            runs(&g)[1..],
+            ["cargo test --quiet --manifest-path training/Cargo.toml --workspace"]
+        );
+        // Two members touched: one call naming both.
+        let (g, _) = plan_on(
+            &Rules::default(),
+            &t,
+            &["training/hooks/src/lib.rs", "training/pairs/src/lib.rs"],
+        );
+        assert_eq!(
+            runs(&g)[1..],
+            ["cargo test --quiet --manifest-path training/Cargo.toml -p hooks -p stamp-pairs"]
+        );
+    }
+
+    #[test]
+    fn without_a_root_manifest_a_package_workspace_root_names_its_members() {
+        let mut layout = SCANNER.to_vec();
+        layout.extend([
+            (
+                "tools/Cargo.toml",
+                "[package]\nname = \"tool\"\n[workspace]\nmembers = [\"sub/*\"]\nexclude = [\"sub/x\"]\n",
+            ),
+            ("tools/src/main.rs", ""),
+            ("tools/sub/a/Cargo.toml", "[package]\nname = \"tool-a\"\n"),
+            ("tools/sub/a/src/lib.rs", ""),
+            ("tools/sub/x/Cargo.toml", "[package]\nname = \"tool-x\"\n"),
+            ("tools/sub/x/src/lib.rs", ""),
+        ]);
+        let t = disk(&layout);
+        let (g, _) = plan_on(
+            &Rules::default(),
+            &t,
+            &[
+                "tools/src/main.rs",
+                "tools/sub/a/src/lib.rs",
+                "tools/sub/x/src/lib.rs",
+            ],
+        );
+        assert_eq!(
+            runs(&g)[1..],
+            [
+                "cargo test --quiet --manifest-path tools/Cargo.toml -p tool -p tool-a",
+                "cargo test --quiet --manifest-path tools/sub/x/Cargo.toml",
+            ]
+        );
+    }
+
+    #[test]
+    fn without_a_root_manifest_skip_covers_crates_and_refusals_alike() {
+        let mut layout = SCANNER.to_vec();
+        layout.push(("native/stray.rs", ""));
+        let t = disk(&layout);
+        let mut r = Rules::default();
+        r.merge.skip = vec!["native/".into()];
+        let (g, notes) = plan_on(
+            &r,
+            &t,
+            &["native/mobile_core/src/lib.rs", "native/stray.rs"],
+        );
+        assert_eq!(names(&g), ["diffgate"], "{notes:?}");
+    }
+
+    #[test]
+    fn a_manifest_path_with_a_space_is_quoted() {
+        let mut layout = SCANNER.to_vec();
+        layout.extend([
+            ("my crate/Cargo.toml", "[package]\nname = \"spaced\"\n"),
+            ("my crate/src/lib.rs", ""),
+        ]);
+        let t = disk(&layout);
+        let (g, _) = plan_on(&Rules::default(), &t, &["my crate/src/lib.rs"]);
+        assert_eq!(
+            runs(&g)[1..],
+            ["cargo test --quiet --manifest-path 'my crate/Cargo.toml'"]
+        );
+        // The standalone crates of a repo with a root workspace too.
+        let crates = vec![
+            Crate {
+                dir: "".into(),
+                name: "root".into(),
+                standalone: false,
+            },
+            Crate {
+                dir: "a b".into(),
+                name: "ab".into(),
+                standalone: true,
+            },
+        ];
+        let (g, _) = plan_with(
+            &with("check", &[]),
+            &files(&["a b/src/lib.rs"]),
+            &crates,
+            true,
+            "A..B",
+            &[],
+            false,
+        );
+        assert_eq!(
+            runs(&g)[1..],
+            ["cargo check --quiet --manifest-path 'a b/Cargo.toml'"]
+        );
+        let (g, _) = plan_with(
+            &Rules::default(),
+            &files(&["a b/src/lib.rs"]),
+            &crates,
+            true,
+            "A..B",
+            &[],
+            false,
+        );
+        assert_eq!(
+            runs(&g)[1..],
+            ["cargo test --quiet --manifest-path 'a b/Cargo.toml'"]
+        );
+    }
+
+    #[test]
+    fn a_root_workspace_keeps_the_p_command_byte_for_byte() {
+        let mut layout = SCANNER.to_vec();
+        layout.push((
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"native/mobile_core\", \"training/pairs\"]\n",
+        ));
+        layout.push(("tools/stray.rs", ""));
+        let t = disk(&layout);
+        assert!(t.2);
+        let (g, _) = plan_on(
+            &Rules::default(),
+            &t,
+            &[
+                "native/mobile_core/src/lib.rs",
+                "training/pairs/src/lib.rs",
+                "tools/stray.rs",
+            ],
+        );
+        assert_eq!(
+            runs(&g),
+            [
+                "diffgate --repo . --range A..B",
+                "cargo check --quiet --workspace",
+                "cargo test --quiet -p pokoin-mobile-core -p stamp-pairs",
+            ]
+        );
     }
 }
