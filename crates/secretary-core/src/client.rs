@@ -341,30 +341,45 @@ impl Call {
         Self::new(Method::POST, &["ops", "records"]).with_body(body)
     }
 
-    /// `POST /mail/list`: the newest messages in Lucina's inbox.
-    pub fn mail_list(count: u32) -> Result<Self> {
+    /// `POST /mail/accounts`: the addresses and the tools each one allows.
+    pub fn mail_accounts() -> Self {
+        Self::new(Method::POST, &["mail", "accounts"]).with_body(serde_json::json!({}))
+    }
+
+    /// `POST /mail/list`: the newest messages in one mailbox.
+    ///
+    /// `account` is the address. Leave it out when only one address can list.
+    pub fn mail_list(count: u32, account: Option<&str>) -> Result<Self> {
         if !(1..=50).contains(&count) {
             return Err(Error::Invalid {
                 field: "count",
                 message: "must be 1..=50".into(),
             });
         }
-        Ok(Self::new(Method::POST, &["mail", "list"])
-            .with_body(serde_json::json!({"count": count})))
+        let mut body = serde_json::json!({"count": count});
+        if let Some(account) = account.map(str::trim).filter(|s| !s.is_empty()) {
+            body["account"] = serde_json::json!(account);
+        }
+        Ok(Self::new(Method::POST, &["mail", "list"]).with_body(body))
     }
 
     /// `POST /mail/read`: one message by IMAP uid.
-    pub fn mail_read(uid: u64) -> Result<Self> {
+    pub fn mail_read(uid: u64, account: Option<&str>) -> Result<Self> {
         if uid == 0 {
             return Err(Error::Invalid {
                 field: "uid",
                 message: "must be at least 1".into(),
             });
         }
-        Ok(Self::new(Method::POST, &["mail", "read"]).with_body(serde_json::json!({"uid": uid})))
+        let mut body = serde_json::json!({"uid": uid});
+        if let Some(account) = account.map(str::trim).filter(|s| !s.is_empty()) {
+            body["account"] = serde_json::json!(account);
+        }
+        Ok(Self::new(Method::POST, &["mail", "read"]).with_body(body))
     }
 
-    /// `POST /mail/send`: send from Lucina's mailbox. The server checks the address.
+    /// `POST /mail/send`: send from one mailbox. The server checks the address
+    /// is one that may send.
     pub fn mail_send(body: Value) -> Self {
         Self::new(Method::POST, &["mail", "send"]).with_body(body)
     }

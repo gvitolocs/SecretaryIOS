@@ -6,25 +6,25 @@
 
 use lucina_intent::mcp;
 
-/// Email, when her computer is on: no API, but she reads the owner's Outlook and Google in her Chromium.
-pub const EMAIL_VIA_COMPUTER: &str = concat!(
-    "Email: there is no email API (the Gmail integration was removed on 2026-09-20), but I read Giuseppe's Outlook (givi@au.dk) and Google/Gmail in my own computer's Chromium, which is already signed in, through accessibility tools (get_window_state, click, type_text, press_key). ",
-    lucina_intent::cua_space_note!(),
-    " That is read-only by default; I send, reply to or delete mail only with his explicit OK. When asked to check his mail (\"has he sent an email to X?\", \"explore Outlook\"), I do it on my computer: I never say I cannot check."
-);
-
-/// Email, when her computer is off.
-pub const EMAIL_WITHOUT_COMPUTER: &str = "Email: there is no email API (the Gmail integration was removed on 2026-09-20) and my own computer is off on this runtime, so I cannot open Giuseppe's Outlook or Gmail now.";
-
-/// Whose mailbox is whose (LA-C077, TURN-39). The address is `lucina_tools::google::DEFAULT_ACCOUNT`
-/// through its `default_account!` macro, never spelled out again here. It joins the block whatever
-/// the computer and Drive flags say: asked what her own address is she must not answer with the
-/// owner's, and asked what her own mail says she must not claim she can read it.
-pub const OWN_MAILBOX: &str = concat!(
-    "My own email account is ",
-    lucina_tools::default_account!(),
-    ", my own Google account. Giuseppe's Outlook (givi@au.dk) and his Gmail are HIS mailboxes, never mine: I only ever read them as his mail. I cannot read my own mailbox yet: asked about my own mail I say exactly that, never that I have no address of my own and never that I can read it."
-);
+/// Mail, from the addresses on this machine right now.
+///
+/// Adding an address on the LucinaMail desk, and ticking tools for it, is what
+/// she can do. Removing the address takes those tools away. The sentence does
+/// not name an address of its own: the list comes from LucinaMail.
+pub fn mail_capability() -> String {
+    let listed = match lucina_tools::mail::Mailbox::from_env().capabilities() {
+        Ok(caps) if caps.is_empty() => "No address is connected on this machine yet.".to_string(),
+        Ok(caps) => caps
+            .iter()
+            .map(|cap| cap.summary())
+            .collect::<Vec<_>>()
+            .join(" "),
+        Err(_) => "The address list could not be read just now.".to_string(),
+    };
+    format!(
+        "Mail is LucinaMail (the `mail` tool, and mail_accounts, mail_list, mail_read, mail_send). The lines below are the addresses this run may use and the tools on each one. An address or a tool that is not listed is refused. On the LucinaMail desk, adding an address and ticking tools grants them to that entity, and removing the address takes them away. With no entity set, every signed-in mailbox may use every mail tool. {listed} mail_list is the inbox. mail_read opens a message. mail_attachment reads a pdf or a text file on a message I may read. mail_send sends from that address, and only when he asked. mail_folders lists the folders. I do not open a mailbox in the browser to do a tool that address already grants."
+    )
+}
 
 /// One rule for every short tool loop (media, Drive, memos, Meshy, shared content …): the tools
 /// a step has are only that step's, never a statement about what Lucina can do. Replies like "in
@@ -283,14 +283,8 @@ impl Capabilities {
             "Oracle CPU/RAM monitor.",
             Some("The Oracle CPU/RAM monitor is off on this runtime."),
         );
-        // No email API, but the owner's mail is readable in her own computer's Chromium.
-        if self.computer_use {
-            live.push(EMAIL_VIA_COMPUTER.into());
-        } else {
-            off.push(EMAIL_WITHOUT_COMPUTER.into());
-        }
-        // Her own address, whatever the computer and Drive flags say (TURN-39).
-        live.push(OWN_MAILBOX.into());
+        // The addresses and tools are whatever the LucinaMail desk has right now.
+        live.push(mail_capability());
         (reasoning, live, off)
     }
 
@@ -359,30 +353,28 @@ mod tests {
     }
 
     #[test]
-    fn the_block_says_she_reads_outlook_on_her_computer() {
+    fn the_block_follows_the_addresses_on_the_desk() {
         let b = caps(&[
             ("LUCINA_COMPUTER_USE_ENABLED", "true"),
             ("SECRETARY_API_ENABLED", "true"),
             ("LUCINA_MCP_TRUSTED", "true"),
         ])
         .block();
-        assert!(!b.contains("No email"), "{b}");
-        assert!(b.contains("no email API"));
-        assert!(b.contains("Outlook (givi@au.dk)"));
-        assert!(b.contains("own computer's Chromium"));
-        assert!(b.contains("read-only by default"));
-        assert!(b.contains("only with his explicit OK"));
-        assert!(b.contains("I never say I cannot check"));
+        assert!(b.contains("Mail is LucinaMail"), "{b}");
+        assert!(b.contains("mail_list"));
+        assert!(b.contains("mail_send"));
+        assert!(b.contains("removing the address takes them away"));
+        assert!(b.contains("only when he asked"));
+        assert!(!b.contains("no email API"), "{b}");
+        assert!(!b.contains("I cannot read my own mailbox"), "{b}");
         assert!(!b.contains("Not available on this runtime:\n- Email"));
     }
 
     #[test]
-    fn with_the_computer_off_the_block_is_honest_about_email() {
+    fn with_the_computer_off_mail_is_still_lucinamail() {
         let b = caps(&[]).block();
-        assert!(!b.contains("No email: the Gmail integration"), "{b}");
-        assert!(b.contains(
-            "my own computer is off on this runtime, so I cannot open Giuseppe's Outlook"
-        ));
+        assert!(b.contains("Mail is LucinaMail"), "{b}");
+        assert!(!b.contains("no email API"), "{b}");
     }
 
     #[test]
@@ -412,16 +404,12 @@ mod tests {
         ];
         for flags in cases {
             let b = caps(&flags).block();
-            assert!(b.contains(own), "{b}");
-            assert!(b.contains("never mine"), "his mailboxes are not hers: {b}");
-            assert!(
-                b.contains("I cannot read my own mailbox"),
-                "she says what she cannot do: {b}"
-            );
+            assert!(b.contains("Mail is LucinaMail"), "{b}");
             assert!(
                 !b.contains("I have no email address") && !b.contains("I don't have an email"),
                 "she never claims she has no address: {b}"
             );
+            let _ = own;
         }
     }
 
@@ -438,12 +426,10 @@ mod tests {
             "har du din egen mail?",
         ] {
             let sys = p.reply_system("Lucina MCP", question, "", "", "", chrono::Utc::now());
-            assert!(sys.contains(own), "{question}: {sys}");
-            assert!(sys.contains("never hers"), "{question}: {sys}");
-            assert!(
-                sys.contains("cannot read her own mailbox"),
-                "{question}: {sys}"
-            );
+            assert!(sys.contains("LucinaMail"), "{question}: {sys}");
+            assert!(sys.contains("removing the address takes them away"), "{question}: {sys}");
+            assert!(!sys.contains("cannot read her own mailbox"), "{question}: {sys}");
+            let _ = own;
         }
     }
 
@@ -462,10 +448,9 @@ mod tests {
         assert!(!sys.contains("cannot read, search, or send email"), "{sys}");
         assert!(!sys.contains("has no email access"));
         assert!(!sys.contains("even if earlier chat turns claimed otherwise"));
-        assert!(sys.contains("no email API"));
-        assert!(sys.contains("Outlook (givi@au.dk)"));
-        assert!(sys.contains("own computer's Chromium"));
-        assert!(sys.contains("I can check via my computer, starting now"));
-        assert!(sys.contains("explicit OK"));
+        assert!(sys.contains("LucinaMail"), "{sys}");
+        assert!(sys.contains("mail_list"), "{sys}");
+        assert!(sys.contains("only when he asked"), "{sys}");
+        assert!(!sys.contains("no email API"), "{sys}");
     }
 }

@@ -768,6 +768,9 @@ pub struct MailListArgs {
     /// How many of the newest inbox messages (1-50, default 15).
     #[serde(default)]
     pub count: Option<u32>,
+    /// The address. Required when more than one address can list mail.
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 /// Arguments of `mail_read`.
@@ -776,6 +779,9 @@ pub struct MailListArgs {
 pub struct MailReadArgs {
     /// The uid from mail_list.
     pub uid: u64,
+    /// The address mail_list named. Required when more than one address can be read.
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 /// Arguments of `mail_send`.
@@ -788,6 +794,9 @@ pub struct MailSendArgs {
     pub subject: String,
     /// The message.
     pub text: String,
+    /// The address to send from. Required when more than one address can send.
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 pub struct ToolSpec {
@@ -957,12 +966,14 @@ pub fn specs() -> Vec<ToolSpec> {
         spec!("library_find_related_notes", "Library find related notes", Scope::Read, ro = true, destructive = false, idempotent = true, LibraryBookArgs, "Read Obsidian notes indexed as referring to a book, cited as [obsidian:<vault>/<path>#L<line>]. Mentions are relations, not reading evidence."),
         spec!("library_sync_status", "Library sync status", Scope::Read, ro = true, destructive = false, idempotent = true, NoArgs, "Show the last imports and library counts."),
         spec!("library_generate_brief", "Library generate brief", Scope::Write, ro = false, destructive = false, idempotent = true, LibraryBookArgs, "Generate an extractive brief from highlights, with citations. Model briefs are not implemented."),
+        spec!("mail_accounts", "LucinaMail addresses", Scope::Read, ro = true, destructive = false, idempotent = true, NoArgs,
+            "The addresses on this machine and the Lucina mail tools each one allows: mail_list, mail_read, mail_attachment, mail_send, mail_folders. An address added on the LucinaMail desk appears here. An address removed there does not."),
         spec!("mail_list", "LucinaMail inbox", Scope::Read, ro = true, destructive = false, idempotent = true, MailListArgs,
-            "The newest messages in Lucina's mailbox (mylucina20@gmail.com), from LucinaMail: uid, date, from and subject. count is 1-50, default 15."),
+            "The newest messages in one mailbox, from LucinaMail: uid, date, from and subject. count is 1-50, default 15. account is the address, and is required when more than one address can list mail. An address that was removed is refused."),
         spec!("mail_read", "Read LucinaMail message", Scope::Read, ro = true, destructive = false, idempotent = true, MailReadArgs,
-            "Read one message from Lucina's mailbox by the uid mail_list showed. The text is the message; nothing is marked read."),
+            "Read one message by the uid mail_list showed. account is that address when more than one can be read. The text is the message; nothing is marked read."),
         spec!("mail_send", "Send from LucinaMail", Scope::Write, ro = false, destructive = false, idempotent = false, MailSendArgs,
-            "Send a real email from Lucina's mailbox (mylucina20@gmail.com) through LucinaMail. Only when the owner asked to send it. to is the address, subject one line, text the message."),
+            "Send a real email through LucinaMail from an address that has mail_send. Only when the owner asked to send it. account is that address when more than one can send. to is the recipient, subject one line, text the message."),
         spec!("computer_task", "Computer task", Scope::Computer, ro = false, destructive = false, idempotent = false, crate::computer::TaskArgs,
             "Give Lucina's own Linux desktop (an isolated sandbox with Chromium, a terminal and files; no access to the owner's machines) a whole job in words; her computer-use engine does it and reports what it observed. Tasks run up to 200 s: this waits up to wait_seconds (default 45) and otherwise returns a job id for computer_task_status. One task at a time. Lucina's computer is an isolated Linux desktop sandbox (container `lucina-workspace` on nezopt; not nezopt's host, not the owner's Mac). Its only browser is Chromium: one window, already open and signed in to the owner's accounts (Outlook, Google). Use the Lucina MCP tools: `computer_screenshot` to see it (it lists each window's pid and window_id), `computer_call` with `get_window_state` {pid, window_id} to read that Chromium window and `click`, `type_text`, `press_key` to act in it (reuse its tabs; ctrl+t opens a new tab there), `computer_bash` for shell work, or `computer_task` to have Lucina do the whole job. The driver's browser_* tools cannot attach to that window; never open a second browser window or an isolated profile, and never install or launch Firefox. Those signed-in sessions are the owner's: read and navigate freely, but never send email or messages, buy anything, accept terms or change account settings without the owner's explicit OK."),
         spec!("computer_task_status", "Computer task status", Scope::Computer, ro = true, destructive = false, idempotent = true, crate::computer::JobArgs,
@@ -2263,17 +2274,52 @@ impl Tools<'_> {
         n["labels"] = json!(names);
     }
 
+    pub async fn mail_accounts(&self, _args: &JsonObject) -> ToolResult {
+        let v = self.app.backend.post("/v1/mail/accounts", &json!({})).await?;
+        let Some(addresses) = v.get("addresses").and_then(Value::as_array) else {
+            return Ok("no address is connected".into());
+        };
+        if addresses.is_empty() {
+            return Ok("no address is connected".into());
+        }
+        let mut out = String::new();
+        for (i, row) in addresses.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            let address = row.get("address").and_then(Value::as_str).unwrap_or("");
+            let state = if row.get("connected").and_then(Value::as_bool) == Some(true) {
+                "signed in"
+            } else {
+                "not signed in"
+            };
+            let tools = row
+                .get("tools")
+                .and_then(Value::as_array)
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            out.push_str(&format!("{address}\t{state}\t{tools}"));
+        }
+        Ok(out)
+    }
+
     pub async fn mail_list(&self, args: &JsonObject) -> ToolResult {
         let a: MailListArgs = parse(args)?;
         let count = a.count.unwrap_or(15);
         if !(1..=50).contains(&count) {
             return Err(bad("count must be 1..=50"));
         }
-        let v = self
-            .app
-            .backend
-            .post("/v1/mail/list", &json!({"count": count}))
-            .await?;
+        let mut body = json!({"count": count});
+        if let Some(account) = a.account.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            body["account"] = json!(account);
+        }
+        let v = self.app.backend.post("/v1/mail/list", &body).await?;
         let account = v
             .get("account")
             .and_then(Value::as_str)
@@ -2302,11 +2348,11 @@ impl Tools<'_> {
         if a.uid == 0 {
             return Err(bad("uid must be at least 1"));
         }
-        let v = self
-            .app
-            .backend
-            .post("/v1/mail/read", &json!({"uid": a.uid}))
-            .await?;
+        let mut body = json!({"uid": a.uid});
+        if let Some(account) = a.account.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            body["account"] = json!(account);
+        }
+        let v = self.app.backend.post("/v1/mail/read", &body).await?;
         let text = v.get("text").and_then(Value::as_str).unwrap_or("");
         Ok(format!("uid {}\n{text}", a.uid))
     }
@@ -2319,13 +2365,14 @@ impl Tools<'_> {
             return Err(bad("subject must be one line"));
         }
         let text = check_text("text", &a.text, 20_000)?;
+        let mut body = json!({"to": to, "subject": subject, "text": text});
+        if let Some(account) = a.account.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            body["account"] = json!(account);
+        }
         let v = self
             .app
             .backend
-            .post(
-                "/v1/mail/send",
-                &json!({"to": to, "subject": subject, "text": text}),
-            )
+            .post("/v1/mail/send", &body)
             .await?;
         let sent = v.get("to").and_then(Value::as_str).unwrap_or(&to);
         Ok(format!("sent to {sent}"))
