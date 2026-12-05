@@ -106,6 +106,8 @@ final class AppModel {
     var showShoppingAdd = false
     /// A widget link that arrived before sign-in finished; opened once the tabs show.
     @ObservationIgnored var pendingWidgetRoute: PendingRoute?
+    /// The start the last `memos/record` route asked the gate for (tests wait on it).
+    @ObservationIgnored var memoStartTask: Task<Void, Never>?
 
     @ObservationIgnored let client: APIClient
     /// /v1/media/* (Gallery, photo backup, player) lives in p1's Caddy, not in secretary-server, so it
@@ -423,6 +425,11 @@ final class AppModel {
     /// Hosted unit tests load the app; it stays off the network and off the tabs.
     nonisolated static var isUnitTestHost: Bool { ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil }
 
+    #if DEBUG
+    /// Unit tests only: the signed-in state a hosted test cannot reach (the host never signs in).
+    func signInForTests() { phase = .signedIn }
+    #endif
+
     // MARK: - Session
 
     /// On launch: with a stored token go straight in and confirm it in the background.
@@ -582,6 +589,7 @@ final class AppModel {
     }
 
     func openMemo(_ id: String?) {
+        memos.startNotice = nil
         selectedTab = .plugins
         showMemos = true
         if let id { memos.openMemoId = id }

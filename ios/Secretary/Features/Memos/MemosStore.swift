@@ -253,6 +253,7 @@ final class MemosStore {
     }
 
     func reset() {
+        startNotice = nil
         if recorder.isActive { recorder.discard() }
         player.stop()
         memos = []

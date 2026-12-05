@@ -237,6 +237,8 @@ private struct RecordPanel: View {
         .buttonStyle(.plain)
         .padding(.top, 14)
         .padding(.bottom, 8)
+        // An old refusal ("Tap Record to start") never shows up on an unrelated visit.
+        .onDisappear { store.startNotice = nil }
         .frame(maxWidth: .infinity)
         .background(.bar)
         .confirmationDialog("Discard this recording?", isPresented: $confirmDiscard, titleVisibility: .visible) {

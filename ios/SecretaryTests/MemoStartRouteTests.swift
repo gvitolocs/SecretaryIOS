@@ -121,18 +121,11 @@ final class MemoStartRouteTests: XCTestCase {
 
     func testStoreWiringIsConservative() async {
         let store = MemosStore(api: { nil })
-        let gate = store.startGate!
-        XCTAssertFalse(gate.isRecording(), "an idle recorder")
-        var tap: MemoTap { .selfTest }
-        weak var weakStore = store
-        _ = weakStore
-        var holder: MemosStore? = store
-        holder = nil
-        _ = holder
+        XCTAssertFalse(store.startGate.isRecording(), "an idle recorder")
         // Once the store is gone the gate must neither claim to be idle nor start anything.
         let orphan = await Self.orphanGate()
         XCTAssertTrue(orphan.isRecording(), "?? true: a gone store counts as recording")
-        let outcome = await orphan.start(tap)
+        let outcome = await orphan.start(.selfTest)
         XCTAssertEqual(outcome, .busy)
     }
 

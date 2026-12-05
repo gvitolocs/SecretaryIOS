@@ -38,7 +38,7 @@ extension AppModel {
         case "memos/record":
             openMemo(nil)
             // The Memos screen opens either way; the mic starts only for a fresh tap while the app is active.
-            Task { await memos.startGate.request(via, at: tappedAt) }
+            memoStartTask = Task { await memos.startGate.request(via, at: tappedAt) }
         case "approvals":
             Task { await approvals.poll() }
         case let r where r.hasPrefix("approvals/"):

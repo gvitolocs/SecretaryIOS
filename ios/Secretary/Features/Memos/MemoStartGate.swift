@@ -62,13 +62,28 @@ final class MemoStartGate {
 
     private var held: (surface: MemoStartSurface, at: TimeInterval?)?
     private var starting = false
+    /// Waits out the 5 s of a held tap and refuses it with the notice if nothing released it (nil when nothing is held).
+    private(set) var holdTask: Task<Void, Never>?
+    private let sleep: (TimeInterval) async -> Void
+    private var observers: [NSObjectProtocol] = []
 
+    /// `center` is where the app's lifecycle notifications come from: the gate releases (or drops) a held tap on
+    /// `didBecomeActive` / `didEnterBackground` itself, so it never depends on a SwiftUI onChange having fired.
     init(scene: @escaping @MainActor () -> MemoSceneState, clock: @escaping () -> TimeInterval = MemoClock.now,
+         center: NotificationCenter = .default,
+         sleep: @escaping (TimeInterval) async -> Void = { try? await Task.sleep(for: .seconds($0)) },
          isRecording: @escaping @MainActor () -> Bool, start: @escaping @MainActor (MemoTap) async -> MemoStartOutcome) {
         self.scene = scene
         self.clock = clock
+        self.sleep = sleep
         self.isRecording = isRecording
         self.start = start
+        observers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in await self?.sceneChanged(.active) }
+        })
+        observers.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in await self?.sceneChanged(.background) }
+        })
     }
 
     /// A record route from `surface`, tapped at `at` (`MemoClock`). True when it started a recording.
@@ -79,7 +94,7 @@ final class MemoStartGate {
         switch scene() {
         case .background: return refuse("not_active", surface, at)
         case .inactive:
-            held = (surface, at)
+            hold(surface, at)
             return false
         case .active: return await begin(surface, at)
         }
@@ -90,14 +105,32 @@ final class MemoStartGate {
         guard let tap = held else { return }
         switch state {
         case .active:
-            held = nil
+            release()
             if !starting, !isRecording() { await begin(tap.surface, tap.at) }
         case .background:
-            held = nil
+            release()
             refuse("not_active", tap.surface, tap.at)
         case .inactive:
             break
         }
+    }
+
+    private func hold(_ surface: MemoStartSurface, _ at: TimeInterval?) {
+        holdTask?.cancel()
+        held = (surface, at)
+        let remaining = max(0, Self.maxAge - (at.map { clock() - $0 } ?? Self.maxAge))
+        holdTask = Task { [weak self] in
+            await self?.sleep(remaining)
+            guard !Task.isCancelled, let self, let tap = self.held else { return }
+            self.release()
+            self.refuse("stale_route", tap.surface, tap.at)
+        }
+    }
+
+    private func release() {
+        held = nil
+        holdTask?.cancel()
+        holdTask = nil
     }
 
     @discardableResult
