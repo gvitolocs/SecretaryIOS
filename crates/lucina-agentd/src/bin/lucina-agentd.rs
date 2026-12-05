@@ -91,13 +91,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(3600);
-    let pipeline = lucina_agentd::pipeline::Config::from_env(&state_dir);
-    // LA-C089: which build root this host has, and where the merge queue's targets go.
-    tracing::info!(
-        build_root = %pipeline.build_root.as_deref().map_or("none (no <passwd home>/mnt/mybook)".into(), |r| r.display().to_string()),
-        target_root = %pipeline.target_root.display(),
-        "pipeline build root"
-    );
     let options = Options {
         registry: Some(registry.clone()),
         notifier,
@@ -105,7 +98,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         gate: GateConfig::from_env(),
         workspaces: lucina_agentd::workspaces::Config::from_env(),
         terminals: lucina_agentd::terminals::Config::from_env(&state_dir),
-        pipeline,
+        pipeline: lucina_agentd::pipeline::Config::from_env(&state_dir),
         devices: lucina_agentd::devices::Config::from_env(&state_dir),
         work: lucina_agentd::manager::WorkConfig::from_env(&state_dir),
         caps: lucina_agentd::manager::CapsConfig::from_env(),
