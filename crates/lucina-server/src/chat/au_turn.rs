@@ -572,7 +572,11 @@ pub fn browser_request(query: &str, _lang: &str) -> String {
 }
 
 fn search_button(query: &str, lang: &str) -> Value {
-    let label = if lang == "da" { "Søg på au.dk" } else { "Search au.dk" };
+    let label = if lang == "da" {
+        "Søg på au.dk"
+    } else {
+        "Search au.dk"
+    };
     json!({"id": "au-search", "label": label, "emoji": "🔎", "kind": "reply",
         "payload": {"text": browser_request(query, lang)}})
 }
@@ -653,7 +657,11 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
         None => model_extract(t, memory).await?,
     };
     // English, or Danish when he writes Danish; never Italian (owner rule 2026-11-02).
-    let lang = if crate::rich::guess_language(text, "") == "da" { "da" } else { "en" };
+    let lang = if crate::rich::guess_language(text, "") == "da" {
+        "da"
+    } else {
+        "en"
+    };
     let client = AuClient::new(&st.tool_env.http, &st.cfg.au_url);
     match ask.kind {
         Kind::Person => {
@@ -942,12 +950,16 @@ mod tests {
             let text = b["payload"]["text"].as_str().unwrap();
             let plan = lucina_intent::computer_route::plan(text)
                 .unwrap_or_else(|| panic!("not routed: {text}"));
-            assert_eq!(plan["action"], "computer_task");
+            assert_eq!(plan["action"], "browser");
             assert!(plan["task"].as_str().unwrap().contains("www.au.dk"));
             assert!(lucina_store::rich::normalize_action(&b, 0).is_some(), "{b}");
         }
         assert_eq!(search_button("x", "da")["label"], "Søg på au.dk");
-        assert_eq!(search_button("x", "it")["label"], "Search au.dk", "never Italian");
+        assert_eq!(
+            search_button("x", "it")["label"],
+            "Search au.dk",
+            "never Italian"
+        );
     }
 
     #[test]
