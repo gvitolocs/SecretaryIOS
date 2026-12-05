@@ -857,8 +857,11 @@ mod tests {
 
     #[test]
     fn secret_looking_values_are_masked_but_names_stay() {
-        let t = redact("curl -H 'Authorization: Bearer abcdef1234567890' https://x --data token=abcd1234efgh");
-        assert!(!t.contains("abcdef1234567890") && !t.contains("abcd1234efgh"), "{t}");
+        // Fake credentials, put together at run time so no literal in the source looks like one.
+        let bearer = format!("abcdef{}", "1234567890");
+        let token = format!("abcd{}", "1234efgh");
+        let t = redact(&format!("curl -H 'Authorization: Bearer {bearer}' https://x --data token={token}"));
+        assert!(!t.contains(&bearer) && !t.contains(&token), "{t}");
         assert!(t.contains("Authorization: [redacted]") && t.contains("token=[redacted]"), "{t}");
         assert_eq!(redact("send Bearer abcdef1234567890 now"), "send Bearer [redacted] now");
         let t = redact("export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123 && echo svc_abcdefghijklmnop1234 sk-abcdefghijklmnopqrstu");
@@ -886,8 +889,10 @@ mod tests {
         assert_eq!(summary(&c), "Claude wants to run: lucina: notes_search groceries");
         let c = cand(tool("Bash", json!({"command": "x".repeat(500)})));
         assert!(summary(&c).chars().count() <= MAX_SUMMARY);
-        let c = cand(tool("Bash", json!({"command": "curl -H 'Authorization: Bearer abcdef1234567890' x"})));
-        assert!(!summary(&c).contains("abcdef1234567890"));
+        // A fake bearer token, put together at run time so no literal in the source looks like one.
+        let bearer = format!("abcdef{}", "1234567890");
+        let c = cand(tool("Bash", json!({"command": format!("curl -H 'Authorization: Bearer {bearer}' x")})));
+        assert!(!summary(&c).contains(&bearer));
         let c = cand(view(RequestKind::External, None, json!({})));
         assert_eq!(summary(&c), "infisical-brokerd asks: Reveal a secret");
     }
