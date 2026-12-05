@@ -15,7 +15,7 @@ All of these live in the `SecretaryWidgets` extension (`Extensions/SecretaryWidg
 | Today (tasks + reminders) | small, medium, large | circular, rectangular, inline | **complete in place** (Todoist task, or dismisses Lucina's reminder) |
 | Weight | small, medium (30-day trend) | circular, rectangular, inline | "+" opens the quick weight sheet |
 | Training | small, medium (this week's sessions) | circular gauge, rectangular, inline | Start / Resume a workout |
-| Voice memo | small | circular, inline | opens the recorder recording |
+| Voice memo | small | circular, inline | the record Button opens the recorder and records (a fresh tap, app active); the inline body only opens it |
 | Lucina plays Pokémon | small, medium, large (live screen) | rectangular, inline | the Pokémon plugin |
 | Continue watching | small, medium (3 films) | rectangular | plays the film where it stopped |
 | Server | small, medium (top 2 attention items) | rectangular | the Server plugin (`server-health`) |

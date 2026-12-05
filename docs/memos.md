@@ -26,10 +26,14 @@ iPhone / web ──HTTPS──► p1 Caddy /v1/memos* ──tailnet──► luc
 
 ## Recording
 
-- **iPhone**: the Plugins tab → Voice memos, or one tap without opening the app: the Lock Screen / Control Center
-  control, the Voice memo widget, the Action button or Siri ("Registra memo con Lucina"). Those run
-  `StartMemoRecordingIntent` (an `AudioRecordingIntent` and `LiveActivityIntent`) in the app's process, launched in
-  the background with only the recorder (`MemoRecordingCenter`; AppModel waits for a window or the stop).
+- **iPhone**: the Plugins tab → Voice memos, or the Record button of the Voice memo widget or the Lock Screen /
+  Control Center control. The microphone starts only from a TAP on a record button on screen (the in-app button, the
+  widget's button, the control's button), at most 5 s old and with the app active (a tap that reaches the app
+  while its scene is still inactive waits for it to become active); `MemoStartGate`. Anything else that names
+  "record" (the link `secretary://open/memos/record`, the widget's body, Siri "Registra memo con Lucina", an
+  App Shortcut, a Shortcuts automation, the Action button through a Shortcut) only opens the Memos screen with
+  Record ready ("Tap Record to start") and never starts the mic. The Live Activity's buttons can pause, resume and
+  stop a recording, never start one. Why: a recording must never begin that the owner did not mean (RICH-06).
   ADTS AAC (`.aac`) 48 kHz, stereo from the built-in mics where they have a stereo pattern, 128 kbit/s per channel, so a recording cut off when iOS kills the app still decodes; the next
   launch recovers and queues it (`MemoUploadQueue.recoverOrphans`). The server rewraps it as `.m4a` (step 0). live level meter, pause/resume, keeps recording with the screen locked
   (`UIBackgroundModes: audio`); a call or Siri pauses it and it resumes when iOS allows.

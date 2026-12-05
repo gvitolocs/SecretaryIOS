@@ -4,7 +4,8 @@ import WidgetKit
 
 // Control Center, Lock Screen and Action button controls (iOS 18): each opens Secretary where the
 // action happens (the compose field, the add field, the weight sheet). Recording a memo is the
-// memos feature's own control (MemoRecordControl), which records without opening the app.
+// memos feature's own control (MemoRecordControl): its button opens the recorder, which starts only for a fresh tap
+// with the app active (MemoStartGate).
 
 struct AskLucinaControl: ControlWidget {
     var body: some ControlWidgetConfiguration {

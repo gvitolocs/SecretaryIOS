@@ -6,8 +6,8 @@ struct SecretaryApp: App {
 
     init() {
         PerfLog.appInit()
-        // A Lock Screen / Action button recording may be all this launch is for: only the
-        // recorder is set up here; AppModel waits for a window (AppWindow) or the stop.
+        // Only the recorder is set up here (the Live Activity's pause/resume/stop buttons); AppModel waits for a window
+        // (AppWindow) or the stop. Nothing here starts the microphone.
         MemoRecordingCenter.install()
         // The approval Live Activity's buttons run in this process too (Deny, Approve).
         ApprovalActivities.install()
