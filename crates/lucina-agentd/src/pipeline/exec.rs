@@ -1930,7 +1930,9 @@ impl Exec {
             }
             let (crates, has_workspace) = self.crates(&dir);
             let range = format!("{base}..{candidate}");
-            let (gates, notes) = repo::plan_with(
+            // The candidate checkout: a repo without a root manifest plans from it (CRCI-08).
+            let tree = |p: &str| std::fs::read_to_string(dir.join(p)).ok();
+            let (gates, notes) = repo::plan_in(
                 &rules,
                 &changed,
                 &crates,
@@ -1938,6 +1940,7 @@ impl Exec {
                 &range,
                 &self.spec.allow,
                 self.spec.full,
+                Some(&tree),
             );
             // PIPE-09: the plan log always says whether `--full` was set, not only when it changes a gate.
             self.say(if self.spec.full {
