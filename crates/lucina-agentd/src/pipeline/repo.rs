@@ -254,7 +254,9 @@ pub struct Gate {
 /// The gates a change needs, cheapest first, so a refusal costs seconds, not a test run:
 /// diffgate over `range`, the workspace check, then (`cargo = "touched"`) the tests of the
 /// touched workspace crates, each touched standalone crate (checked, or tested), and the
-/// declared gates whose paths it touches.
+/// declared gates whose paths it touches. A repo with crates but no root `Cargo.toml` runs
+/// every touched crate by its `--manifest-path`, and refuses a changed `.rs`, `Cargo.toml` or
+/// `Cargo.lock` that is in no crate (CRCI-08).
 pub fn plan(
     rules: &Rules,
     changed: &[String],
@@ -301,16 +303,32 @@ pub fn plan_with(
     let mut test_members = BTreeSet::new();
     let mut test_standalone = BTreeSet::new();
     let mut root_manifest = false;
+    // CRCI-08: crates but no root Cargo.toml. There is nothing to run `-p` from, so every crate
+    // runs by its own manifest, and a Rust file or manifest that is in no crate is refused.
+    let no_root = !has_workspace && !crates.is_empty() && !crates.iter().any(|c| c.dir.is_empty());
+    let mut refused = Vec::new();
     for p in changed {
         if p == "Cargo.toml" || p == "Cargo.lock" {
             root_manifest = true;
+        }
+        let rust =
+            p.ends_with(".rs") || matches!(p.rsplit('/').next(), Some("Cargo.toml" | "Cargo.lock"));
+        let skipped = rules
+            .merge
+            .skip
+            .iter()
+            .any(|s| p.starts_with(&format!("{}/", s.trim_end_matches('/'))));
+        if no_root && (run_check || tests) && rust && !skipped && owner(p, crates).is_none() {
+            refused.push(format!(
+                "REFUSED: {p} is in no crate (no Cargo.toml above it, and the repo has no root Cargo.toml)"
+            ));
         }
         if let Some(c) = owner(p, crates) {
             if under(&rules.merge.skip, &c.dir) {
                 continue;
             }
             let tested = !under(&rules.merge.test_skip, &c.dir);
-            if c.standalone {
+            if c.standalone || no_root {
                 standalone.insert(c.dir.clone());
                 if tested {
                     test_standalone.insert(c.dir.clone());
@@ -322,6 +340,19 @@ pub fn plan_with(
                 }
             }
         }
+    }
+    if !refused.is_empty() {
+        let echoes: Vec<String> = refused
+            .iter()
+            .map(|l| format!("echo {} >&2", shell_quote(l)))
+            .collect();
+        gates.push(Gate {
+            name: "cargo (file in no crate)".into(),
+            run: format!("{}; exit 1", echoes.join("; ")),
+            timeout_min: 1,
+            slot: false,
+        });
+        notes.extend(refused);
     }
     let cargo_setting = format!("cargo = {:?}", rules.merge.cargo);
     // Checks.
