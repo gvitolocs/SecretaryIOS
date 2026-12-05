@@ -1,0 +1,70 @@
+# LA-C108: no session data on GitHub. Fixes AGENT-18.
+#
+# The repository is public, and an agent committed the owner's account details, Keep
+# secret names and approval ids to a branch of it. GitHub cannot refuse a push, so this
+# job is the loud answer: every branch, every push, the lines that push added, scanned
+# by `crates/session-data-guard`. A hit fails the job.
+#
+# No secrets: the check reads the diff and prints `rule path:line` only, never what
+# matched. The owner's phone is reached separately, by the timer in
+# deploy/session-data-guard/ (see REPORT.md).
+name: session-data
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: session-data-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Both ends of the range have to be here.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build the guard
+        run: cargo build --release --locked -p session-data-guard
+      - name: Scan what this change adds
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          GUARD=target/release/session-data-guard
+          case "$EVENT" in
+            pull_request) BASE="$PR_BASE"; HEAD="$PR_HEAD" ;;
+            *)            BASE="$BEFORE"; HEAD="$AFTER" ;;
+          esac
+          if [ -z "$HEAD" ]; then echo "nothing to scan ($EVENT named no head commit)"; exit 0; fi
+          # A deleted branch has an all-zero after: nothing landed.
+          case "$HEAD" in *[!0]*) ;; *) echo "nothing to scan: the branch was deleted"; exit 0 ;; esac
+          # A created branch has an all-zero before, so there is no range: scan the tree.
+          # The same when git cannot resolve the base (a force-push past what was fetched).
+          if ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            echo "base ${BASE} is not a commit here: scanning the whole tree"
+            BASE=""
+          fi
+          code=0
+          if [ -z "$BASE" ]; then
+            "$GUARD" tree "$HEAD" || code=$?
+          else
+            "$GUARD" diff "$BASE" "$HEAD" || code=$?
+          fi
+          # 1 is a hit, 2 means the check itself could not run: both stop the change.
+          if [ "$code" != 0 ]; then
+            echo "::error::session-data-guard exited $code (LA-C108). A hit is listed above as rule path:line, never as the matched text; remove it from the branch."
+          fi
+          exit "$code"
