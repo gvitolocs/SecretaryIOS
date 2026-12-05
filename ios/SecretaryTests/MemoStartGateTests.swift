@@ -1,97 +1,233 @@
 import AppIntents
-import UIKit
 import XCTest
 @testable import Secretary
 
-/// RICH-06: the memo microphone starts only from a fresh owner gesture. No audio hardware: a fake target counts starts.
+/// RICH-06: the memo microphone starts only from a TAP on a record button on screen (the in-app Record button, the
+/// memo widget's button, the control's button), fresh (at most 5 s), with the scene active (an inactive scene holds the
+/// tap until it is). A link, Siri, a Shortcut, a lifecycle callback or a Live Activity button start nothing.
+/// No audio hardware: the gate's `start` is a counter.
 @MainActor
 final class MemoStartGateTests: XCTestCase {
-    @MainActor private final class FakeTarget: MemoStartTarget {
-        var isRecording = false
+    private final class Harness {
         var starts = 0
-        func startRecording() async { starts += 1; isRecording = true }
+        var recording = false
+        var scene: MemoSceneState = .active
+        var time: TimeInterval = 1_000
+        var notices: [String?] = []
+        var outcome: MemoStartOutcome = .started
+        var gate: MemoStartGate!
+
+        @MainActor init() {
+            gate = MemoStartGate(scene: { [unowned self] in scene }, clock: { [unowned self] in time },
+                                 isRecording: { [unowned self] in recording },
+                                 start: { [unowned self] _ in
+                                     starts += 1
+                                     await Task.yield()
+                                     if outcome == .started { recording = true }
+                                     return outcome
+                                 })
+            gate.onNotice = { [unowned self] in notices.append($0) }
+        }
     }
 
-    private let now = Date(timeIntervalSince1970: 1_800_000_000)
-
-    func testFreshTapWhileActiveStarts() async {
-        let target = FakeTarget()
-        let started = await MemoStartGate.request(via: .widget, tappedAt: now.addingTimeInterval(-1), now: now, sceneActive: true, target: target)
-        XCTAssertTrue(started)
-        XCTAssertEqual(target.starts, 1)
+    func testFreshButtonTapStartsOnce() async {
+        for surface in [MemoStartSurface.inAppButton, .widgetButton, .controlButton] {
+            let h = Harness()
+            let started = await h.gate.request(surface, at: h.time - 1)
+            XCTAssertTrue(started, surface.rawValue)
+            XCTAssertEqual(h.starts, 1, surface.rawValue)
+            let again = await h.gate.request(surface, at: h.time)
+            XCTAssertFalse(again, "already recording")
+            XCTAssertEqual(h.starts, 1)
+        }
     }
 
-    func testStaleRouteIsRefused() async {
-        let target = FakeTarget()
-        let started = await MemoStartGate.request(via: .widget, tappedAt: now.addingTimeInterval(-5.5), now: now, sceneActive: true, target: target)
+    func testStaleTapIsRefusedAndShowsTheNotice() async {
+        let h = Harness()
+        let started = await h.gate.request(.widgetButton, at: h.time - 5.5)
         XCTAssertFalse(started)
-        XCTAssertEqual(target.starts, 0)
-        XCTAssertEqual(MemoStartGate.decide(tappedAt: now.addingTimeInterval(-60), now: now, sceneActive: true), .refuse(reason: "stale_route"))
-        XCTAssertEqual(MemoStartGate.decide(tappedAt: now.addingTimeInterval(-5), now: now, sceneActive: true), .start, "5 s is the limit, inclusive")
+        XCTAssertEqual(h.starts, 0)
+        XCTAssertEqual(h.notices.compactMap { $0 }.count, 1, "the Memos screen says to tap Record")
+        let edge = await h.gate.request(.widgetButton, at: h.time - 5)
+        XCTAssertTrue(edge, "5 s is inside the window")
     }
 
-    func testRouteWhileNotActiveIsRefused() async {
-        let target = FakeTarget()
-        let started = await MemoStartGate.request(via: .control, tappedAt: now, now: now, sceneActive: false, target: target)
+    func testTapWithoutATimeIsStale() async {
+        let h = Harness()
+        let started = await h.gate.request(.controlButton, at: nil)
         XCTAssertFalse(started)
-        XCTAssertEqual(target.starts, 0)
-        XCTAssertEqual(MemoStartGate.decide(tappedAt: now, now: now, sceneActive: false), .refuse(reason: "not_active"))
+        XCTAssertEqual(h.starts, 0)
     }
 
-    func testAlreadyRecordingDoesNotStartAgain() async {
-        let target = FakeTarget()
-        target.isRecording = true
-        let started = await MemoStartGate.request(via: .inAppButton, tappedAt: now, now: now, sceneActive: true, target: target)
+    func testLinkAndSiriNeverStart() async {
+        for surface in [MemoStartSurface.link, .siriOrShortcut] {
+            let h = Harness()
+            let started = await h.gate.request(surface, at: h.time)
+            XCTAssertFalse(started, surface.rawValue)
+            await h.gate.sceneChanged(.active)
+            XCTAssertEqual(h.starts, 0, surface.rawValue)
+            XCTAssertEqual(h.notices.compactMap { $0 }.count, 1, "it opens Memos with Record ready")
+        }
+    }
+
+    func testBackgroundSceneRefusesAndDoesNotHold() async {
+        let h = Harness()
+        h.scene = .background
+        let started = await h.gate.request(.widgetButton, at: h.time)
         XCTAssertFalse(started)
-        XCTAssertEqual(target.starts, 0)
+        h.scene = .active
+        await h.gate.sceneChanged(.active)
+        XCTAssertEqual(h.starts, 0, "a refused tap does not start later")
     }
 
-    func testReasonsAreTheDocumentedOnes() {
-        XCTAssertEqual([MemoStartReason.widget, .control, .intent, .inAppButton].map(\.rawValue), ["widget", "control", "intent", "in_app_button"])
+    func testInactiveSceneHoldsTheTapUntilActive() async {
+        let h = Harness()
+        h.scene = .inactive
+        let held = await h.gate.request(.controlButton, at: h.time)
+        XCTAssertFalse(held)
+        XCTAssertEqual(h.starts, 0)
+        h.time += 2
+        h.scene = .active
+        await h.gate.sceneChanged(.active)
+        XCTAssertEqual(h.starts, 1, "2 s later, still inside the window")
+        await h.gate.sceneChanged(.active)
+        XCTAssertEqual(h.starts, 1, "a held tap is used once")
     }
 
-    /// The Live Activity's buttons pause, resume and stop; the commands they send have no start, and the start
-    /// intent is neither a LiveActivityIntent nor an AudioRecordingIntent (both run backgrounded).
-    func testLiveActivityIntentsCannotStart() async throws {
-        let target = FakeTarget()
+    func testHeldTapThatGetsStaleIsRefused() async {
+        let h = Harness()
+        h.scene = .inactive
+        _ = await h.gate.request(.controlButton, at: h.time)
+        h.time += 6
+        h.scene = .active
+        await h.gate.sceneChanged(.active)
+        XCTAssertEqual(h.starts, 0)
+        XCTAssertEqual(h.notices.compactMap { $0 }.count, 1)
+    }
+
+    func testHeldTapDropsWhenTheAppGoesToTheBackground() async {
+        let h = Harness()
+        h.scene = .inactive
+        _ = await h.gate.request(.widgetButton, at: h.time)
+        await h.gate.sceneChanged(.background)
+        h.scene = .active
+        await h.gate.sceneChanged(.active)
+        XCTAssertEqual(h.starts, 0)
+    }
+
+    /// The scene moving through every state with no tap starts nothing (what didEnterBackground, willResignActive and
+    /// the scene notifications turn into: only `sceneChanged`).
+    func testSceneChangesWithoutATapStartNothing() async {
+        let h = Harness()
+        for state in [MemoSceneState.inactive, .background, .inactive, .active, .inactive, .active] {
+            await h.gate.sceneChanged(state)
+        }
+        XCTAssertEqual(h.starts, 0)
+        XCTAssertFalse(h.recording)
+    }
+
+    func testTwoTapsAtOnceStartOnce() async {
+        let h = Harness()
+        async let a = h.gate.request(.inAppButton, at: h.time)
+        async let b = h.gate.request(.inAppButton, at: h.time)
+        let results = await [a, b]
+        XCTAssertEqual(h.starts, 1)
+        XCTAssertEqual(results.filter { $0 }.count, 1)
+    }
+
+    func testRefusedStartDoesNotLeaveItHeld() async {
+        let h = Harness()
+        h.outcome = .refusedPermission
+        let started = await h.gate.request(.inAppButton, at: h.time)
+        XCTAssertFalse(started)
+        XCTAssertEqual(h.starts, 1)
+        await h.gate.sceneChanged(.active)
+        XCTAssertEqual(h.starts, 1)
+    }
+
+    // MARK: Intents and the route the app handles
+
+    /// What AppModel installs in `WidgetRouter.open`: the route goes to the gate with its surface and tap time.
+    private func wire(_ h: Harness) -> (restore: () -> Void, done: () async -> Void) {
+        var tasks: [Task<Void, Never>] = []
+        let saved = WidgetRouter.open
+        WidgetRouter.open = { route, surface, at in
+            XCTAssertEqual(route, "memos/record")
+            tasks.append(Task { _ = await h.gate.request(surface, at: at) })
+        }
+        return ({ WidgetRouter.open = saved }, { for t in tasks { await t.value } })
+    }
+
+    func testWidgetAndControlButtonsStartOnce() async throws {
+        let h = Harness()
+        let w = wire(h)
+        defer { w.restore() }
+        _ = try await RecordMemoButtonIntent().perform()
+        await w.done()
+        XCTAssertEqual(h.starts, 1)
+
+        let c = Harness()
+        let w2 = wire(c)
+        defer { w2.restore() }
+        _ = try await RecordMemoControlIntent().perform()
+        await w2.done()
+        XCTAssertEqual(c.starts, 1)
+    }
+
+    func testSiriShortcutIntentsOpenMemosOnly() async throws {
+        let h = Harness()
+        let w = wire(h)
+        defer { w.restore() }
+        _ = try await StartMemoRecordingIntent().perform()
+        _ = try await RecordMemoIntent().perform()
+        await w.done()
+        XCTAssertEqual(h.starts, 0)
+        XCTAssertEqual(h.notices.compactMap { $0 }.count, 1)
+    }
+
+    func testIntentKindsAndDiscoverability() {
+        let start: Any = StartMemoRecordingIntent()
+        XCTAssertFalse(start is any LiveActivityIntent)
+        if #available(iOS 18, *) { XCTAssertFalse(start is any AudioRecordingIntent) }
+        XCTAssertFalse(RecordMemoButtonIntent.isDiscoverable, "Shortcuts cannot run the widget's button")
+        XCTAssertFalse(RecordMemoControlIntent.isDiscoverable, "Shortcuts cannot run the control's button")
+    }
+
+    func testWidgetBodyLinkIsALink() {
+        let route = WidgetRoute.route(from: WidgetRoute.url("memos/record"))
+        XCTAssertEqual(route, "memos/record")
+        XCTAssertEqual(MemoStartSurface.link.isTap, false)
+        XCTAssertEqual([MemoStartSurface.inAppButton, .widgetButton, .controlButton].allSatisfy(\.isTap), true)
+    }
+
+    func testSurfaceNames() {
+        XCTAssertEqual([MemoStartSurface.inAppButton, .widgetButton, .controlButton, .link, .siriOrShortcut].map(\.rawValue),
+                       ["in_app_button", "widget_button", "control_button", "link", "siri_or_shortcut"])
+    }
+
+    // MARK: The Live Activity
+
+    /// The Live Activity's real handler (installed by the app) on the app's own recorder: idle stays idle.
+    func testLiveActivityCommandsNeverStartTheRealRecorder() async throws {
+        let saved = MemoRecordingCommands.handle
+        defer { MemoRecordingCommands.handle = saved }
+        MemoRecordingCenter.install()
+        _ = try await PauseMemoRecordingIntent().perform()
+        _ = try await ResumeMemoRecordingIntent().perform()
+        _ = try await StopMemoRecordingIntent().perform()
+        MemoRecordingCommands.handle?(.resume)
+        XCTAssertFalse(MemoRecordingCenter.recorder.isActive)
+        XCTAssertEqual(MemoRecordingCenter.recorder.state, .idle)
+    }
+
+    func testLiveActivityIntentsSendOnlyTheirCommands() async throws {
         var sent: [MemoRecordingCommand] = []
         let saved = MemoRecordingCommands.handle
         MemoRecordingCommands.handle = { sent.append($0) }
         defer { MemoRecordingCommands.handle = saved }
-
         _ = try await PauseMemoRecordingIntent().perform()
         _ = try await ResumeMemoRecordingIntent().perform()
         _ = try await StopMemoRecordingIntent().perform()
         XCTAssertEqual(sent, [.pause, .resume, .stop])
-        XCTAssertEqual(target.starts, 0)
-
-        let start: Any = StartMemoRecordingIntent()
-        XCTAssertFalse(start is any LiveActivityIntent)
-        if #available(iOS 18, *) { XCTAssertFalse(start is any AudioRecordingIntent) }
-    }
-
-    /// The start intent only hands the app a route (opened with the app, gated); it never touches the recorder itself.
-    func testStartIntentOnlyRoutes() async throws {
-        var routed: [(String, MemoStartReason)] = []
-        let saved = WidgetRouter.open
-        WidgetRouter.open = { routed.append(($0, $1)) }
-        defer { WidgetRouter.open = saved }
-        _ = try await StartMemoRecordingIntent().perform()
-        XCTAssertEqual(routed.map(\.0), ["memos/record"])
-        XCTAssertEqual(routed.map(\.1), [.intent])
-    }
-
-    func testLifecycleNotificationsNeverStart() async {
-        let target = FakeTarget()
-        let center = NotificationCenter.default
-        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willResignActiveNotification,
-                     UIApplication.didBecomeActiveNotification, UIApplication.willEnterForegroundNotification,
-                     UIScene.didEnterBackgroundNotification, UIScene.willDeactivateNotification] {
-            center.post(name: name, object: nil)
-        }
-        try? await Task.sleep(for: .milliseconds(200))
-        XCTAssertEqual(target.starts, 0)
-        XCTAssertFalse(target.isRecording)
-        XCTAssertFalse(MemoRecordingCenter.recorder.isActive, "the app's own recorder stays idle too")
     }
 }
