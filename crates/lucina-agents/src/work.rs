@@ -100,7 +100,8 @@ pub enum WorkState {
     EndedEmpty,
     /// The run is gone: `lane` ended it as `lost`, or it stopped answering for a run old enough.
     Lost,
-    /// The owner ended the run on purpose: `lane stop` says `stopped`.
+    /// The owner ended the run on purpose: `lane stop` says `stopped`, `lane dismiss` says
+    /// `dismissed`.
     Stopped,
     /// A run on another host lost the host mid-way: it is not failed, and `lagent work resume`
     /// takes it up again (LA-C088). `lane` never gives this state.
@@ -125,6 +126,10 @@ impl WorkState {
             "ended_with_jobs_queued" => WorkState::EndedJobsQueued,
             "lost" => WorkState::Lost,
             "stopped" => WorkState::Stopped,
+            // `lane dismiss` closes a finished run that needs nothing further: a person ended it
+            // and its work is not taken. `Stopped` is the state that says that here, and it is the
+            // one the rest of the code already treats as an end that is not a success.
+            "dismissed" => WorkState::Stopped,
             _ => return None,
         })
     }
