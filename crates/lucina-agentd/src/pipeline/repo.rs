@@ -254,9 +254,8 @@ pub struct Gate {
 /// The gates a change needs, cheapest first, so a refusal costs seconds, not a test run:
 /// diffgate over `range`, the workspace check, then (`cargo = "touched"`) the tests of the
 /// touched workspace crates, each touched standalone crate (checked, or tested), and the
-/// declared gates whose paths it touches. A repo with crates but no root `Cargo.toml` runs
-/// every touched crate by its `--manifest-path`, and refuses a changed `.rs`, `Cargo.toml` or
-/// `Cargo.lock` that is in no crate (CRCI-08).
+/// declared gates whose paths it touches. A repo with crates but no root `Cargo.toml` is
+/// planned by [`plan_in`] over its candidate tree (CRCI-08).
 pub fn plan(
     rules: &Rules,
     changed: &[String],
@@ -271,21 +270,6 @@ pub fn plan(
 /// A file of the candidate tree, by its repo-relative path: its text, or `None` when it is not there.
 pub type Tree<'a> = &'a dyn Fn(&str) -> Option<String>;
 
-#[allow(clippy::too_many_arguments)]
-pub fn plan_in(
-    rules: &Rules,
-    changed: &[String],
-    crates: &[Crate],
-    has_workspace: bool,
-    range: &str,
-    allow: &[String],
-    full: bool,
-    tree: Option<Tree>,
-) -> (Vec<Gate>, Vec<String>) {
-    let _ = tree;
-    plan_with(rules, changed, crates, has_workspace, range, allow, full)
-}
-
 /// [`plan`] with `--full` (`full`: run the tests of touched crates whatever `cargo` says), and
 /// the log lines saying which cargo gate runs or is skipped and which setting decided it.
 pub fn plan_with(
@@ -296,6 +280,228 @@ pub fn plan_with(
     range: &str,
     allow: &[String],
     full: bool,
+) -> (Vec<Gate>, Vec<String>) {
+    plan_in(
+        rules,
+        changed,
+        crates,
+        has_workspace,
+        range,
+        allow,
+        full,
+        None,
+    )
+}
+
+/// Where a changed path of a repo without a root `Cargo.toml` is built (CRCI-08).
+#[derive(Debug)]
+struct Home {
+    /// The directory of the manifest the cargo call names with `--manifest-path`.
+    manifest: String,
+    /// The crate's directory (the workspace root, for the workspace's own files): what
+    /// `test_skip` matches.
+    dir: String,
+    /// The member to name with `-p`; `None`: the whole manifest.
+    package: Option<String>,
+    /// `manifest` is a workspace root.
+    workspace: bool,
+}
+
+/// What the cargo calls of one manifest name: some members, or the whole of it.
+#[derive(Debug, Default)]
+struct Target {
+    workspace: bool,
+    whole: bool,
+    packages: BTreeSet<String>,
+}
+
+fn join(dir: &str, file: &str) -> String {
+    if dir.is_empty() {
+        file.to_string()
+    } else {
+        format!("{dir}/{file}")
+    }
+}
+
+fn parent(dir: &str) -> &str {
+    dir.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
+/// `a/./b/../c` as `a/c`; `None` when it climbs out of the repo.
+fn normalize(path: &str) -> Option<String> {
+    let mut out: Vec<&str> = Vec::new();
+    for s in path.split('/') {
+        match s {
+            "" | "." => {}
+            ".." => {
+                out.pop()?;
+            }
+            s => out.push(s),
+        }
+    }
+    Some(out.join("/"))
+}
+
+/// A `[workspace]` `members` glob against a relative directory: `*` and `?` within one path
+/// segment, `**` for any number of segments (character classes are not read).
+fn glob(pattern: &str, path: &str) -> bool {
+    fn segments(p: &[&str], s: &[&str]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some(&"**"), _) => segments(&p[1..], s) || (!s.is_empty() && segments(p, &s[1..])),
+            (Some(a), Some(b)) => chars(a.as_bytes(), b.as_bytes()) && segments(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+    fn chars(p: &[u8], s: &[u8]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => chars(&p[1..], s) || (!s.is_empty() && chars(p, &s[1..])),
+            (Some(b'?'), Some(_)) => chars(&p[1..], &s[1..]),
+            (Some(a), Some(b)) => a == b && chars(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+    let p: Vec<&str> = pattern.split('/').collect();
+    let s: Vec<&str> = path.split('/').collect();
+    segments(&p, &s)
+}
+
+/// Is `rel` (relative to the workspace root) a member of `[workspace]` `ws`? Listed by name, or
+/// matched by a glob and not excluded.
+fn member_of(ws: &toml::Value, rel: &str) -> bool {
+    let entries = |key: &str| -> Vec<String> {
+        ws.get(key)
+            .and_then(|m| m.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m.as_str())
+            .map(|m| m.trim_start_matches("./").trim_end_matches('/').to_string())
+            .collect()
+    };
+    let members = entries("members");
+    members.iter().any(|m| m == rel)
+        || (members.iter().any(|m| glob(m, rel))
+            && !entries("exclude")
+                .iter()
+                .any(|e| rel == e || rel.starts_with(&format!("{e}/"))))
+}
+
+/// The workspace root above the package in `dir`, as cargo finds it: the nearest manifest above
+/// with a `[workspace]`, if it lists the package as a member.
+fn workspace_above(dir: &str, tree: Tree) -> Option<String> {
+    let mut up = dir;
+    while !up.is_empty() {
+        up = parent(up);
+        let Some(text) = tree(&join(up, "Cargo.toml")) else {
+            continue;
+        };
+        let Ok(v) = toml::from_str::<toml::Value>(&text) else {
+            continue;
+        };
+        if let Some(ws) = v.get("workspace") {
+            let rel = if up.is_empty() {
+                dir
+            } else {
+                &dir[up.len() + 1..]
+            };
+            return member_of(ws, rel).then(|| up.to_string());
+        }
+    }
+    None
+}
+
+/// The home of `path` in the candidate `tree`: the nearest `Cargo.toml` above it (manifests with
+/// no `[package]` included). A package's path is built through the workspace it is a member of
+/// (`-p`), else by the package's own manifest; a workspace root's own `Cargo.toml` or
+/// `Cargo.lock` is the whole workspace. `None`: in no package (a path of a virtual workspace's
+/// directory outside its members, or nothing above it).
+fn home(path: &str, tree: Tree) -> Option<Home> {
+    let mut dir = parent(path);
+    loop {
+        if let Some(text) = tree(&join(dir, "Cargo.toml")) {
+            let v: toml::Value = toml::from_str(&text).ok()?;
+            let own = path == join(dir, "Cargo.toml") || path == join(dir, "Cargo.lock");
+            let ws = v.get("workspace").is_some();
+            let package = v.get("package");
+            let Some(name) = package.and_then(|p| p.get("name")).and_then(|n| n.as_str()) else {
+                return (ws && own).then(|| Home {
+                    manifest: dir.to_string(),
+                    dir: dir.to_string(),
+                    package: None,
+                    workspace: true,
+                });
+            };
+            if ws {
+                return Some(Home {
+                    manifest: dir.to_string(),
+                    dir: dir.to_string(),
+                    package: (!own).then(|| name.to_string()),
+                    workspace: true,
+                });
+            }
+            let root = match package
+                .and_then(|p| p.get("workspace"))
+                .and_then(|w| w.as_str())
+            {
+                Some(w) => normalize(&join(dir, w)),
+                None => workspace_above(dir, tree),
+            };
+            return Some(match root {
+                Some(root) => Home {
+                    manifest: root,
+                    dir: dir.to_string(),
+                    package: Some(name.to_string()),
+                    workspace: true,
+                },
+                None => Home {
+                    manifest: dir.to_string(),
+                    dir: dir.to_string(),
+                    package: None,
+                    workspace: false,
+                },
+            });
+        }
+        if dir.is_empty() {
+            return None;
+        }
+        dir = parent(dir);
+    }
+}
+
+/// One cargo call over `dir`'s manifest.
+fn cargo_at(verb: &str, dir: &str, t: &Target) -> String {
+    let mut run = format!(
+        "cargo {verb} --quiet --manifest-path {}",
+        shell_word(&join(dir, "Cargo.toml"))
+    );
+    if t.workspace && t.whole {
+        run.push_str(" --workspace");
+    } else if t.workspace {
+        for p in &t.packages {
+            run.push_str(&format!(" -p {}", shell_word(p)));
+        }
+    }
+    run
+}
+
+/// [`plan_with`] over the candidate `tree`, which a repo without a root `Cargo.toml` needs
+/// (CRCI-08): each changed path is built from its [`home`], one cargo call per manifest; a
+/// changed `.rs`, `Cargo.toml` or `Cargo.lock` that is still in the candidate and in no package
+/// is refused; a deleted one is gone with its crate (a deleted file of a crate that stays is
+/// still that crate's). In such a repo `skip` drops every path under a skipped directory, crate
+/// or not; with a root manifest it drops the crates whose directory it names. Without a `tree`
+/// the plan is the root-manifest one.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_in(
+    rules: &Rules,
+    changed: &[String],
+    crates: &[Crate],
+    has_workspace: bool,
+    range: &str,
+    allow: &[String],
+    full: bool,
+    tree: Option<Tree>,
 ) -> (Vec<Gate>, Vec<String>) {
     let t = rules.merge.timeout_min;
     let mode = cargo_mode(&rules.merge.cargo).unwrap_or(CargoMode::Touched);
@@ -321,32 +527,59 @@ pub fn plan_with(
     let mut test_members = BTreeSet::new();
     let mut test_standalone = BTreeSet::new();
     let mut root_manifest = false;
-    // CRCI-08: crates but no root Cargo.toml. There is nothing to run `-p` from, so every crate
-    // runs by its own manifest, and a Rust file or manifest that is in no crate is refused.
+    // CRCI-08: crates but no root Cargo.toml, so nothing to run `-p` from: see plan_in.
     let no_root = !has_workspace && !crates.is_empty() && !crates.iter().any(|c| c.dir.is_empty());
     let mut refused = Vec::new();
+    let mut test_homes: BTreeMap<String, Target> = BTreeMap::new();
+    let mut check_homes: BTreeMap<String, Target> = BTreeMap::new();
+    let mut homes_touched = false;
     for p in changed {
         if p == "Cargo.toml" || p == "Cargo.lock" {
             root_manifest = true;
         }
-        let rust =
-            p.ends_with(".rs") || matches!(p.rsplit('/').next(), Some("Cargo.toml" | "Cargo.lock"));
-        let skipped = rules
-            .merge
-            .skip
-            .iter()
-            .any(|s| p.starts_with(&format!("{}/", s.trim_end_matches('/'))));
-        if no_root && (run_check || tests) && rust && !skipped && owner(p, crates).is_none() {
-            refused.push(format!(
-                "REFUSED: {p} is in no crate (no Cargo.toml above it, and the repo has no root Cargo.toml)"
-            ));
+        if let (true, Some(tree)) = (no_root, tree) {
+            if rules
+                .merge
+                .skip
+                .iter()
+                .any(|s| p.starts_with(&format!("{}/", s.trim_end_matches('/'))))
+            {
+                continue;
+            }
+            let Some(h) = home(p, tree) else {
+                let rust = p.ends_with(".rs")
+                    || matches!(p.rsplit('/').next(), Some("Cargo.toml" | "Cargo.lock"));
+                if (run_check || tests) && rust && tree(p).is_some() {
+                    refused.push(format!(
+                        "REFUSED: {p} is in no crate (no package's Cargo.toml above it, and the repo has no root Cargo.toml)"
+                    ));
+                }
+                continue;
+            };
+            homes_touched = true;
+            let homes = if tests && !under(&rules.merge.test_skip, &h.dir) {
+                &mut test_homes
+            } else if run_check {
+                &mut check_homes
+            } else {
+                continue;
+            };
+            let target = homes.entry(h.manifest).or_default();
+            target.workspace = h.workspace;
+            match h.package {
+                Some(name) => {
+                    target.packages.insert(name);
+                }
+                None => target.whole = true,
+            }
+            continue;
         }
         if let Some(c) = owner(p, crates) {
             if under(&rules.merge.skip, &c.dir) {
                 continue;
             }
             let tested = !under(&rules.merge.test_skip, &c.dir);
-            if c.standalone || no_root {
+            if c.standalone {
                 standalone.insert(c.dir.clone());
                 if tested {
                     test_standalone.insert(c.dir.clone());
@@ -403,7 +636,18 @@ pub fn plan_with(
         {
             gates.push(Gate {
                 name: format!("cargo check ({dir})"),
-                run: format!("cargo check --quiet --manifest-path {dir}/Cargo.toml"),
+                run: format!(
+                    "cargo check --quiet --manifest-path {}",
+                    shell_word(&format!("{dir}/Cargo.toml"))
+                ),
+                timeout_min: t,
+                slot: true,
+            });
+        }
+        for (dir, target) in &check_homes {
+            gates.push(Gate {
+                name: format!("cargo check ({dir})"),
+                run: cargo_at("check", dir, target),
                 timeout_min: t,
                 slot: true,
             });
@@ -423,7 +667,18 @@ pub fn plan_with(
         for dir in &test_standalone {
             gates.push(Gate {
                 name: format!("cargo test ({dir})"),
-                run: format!("cargo test --quiet --manifest-path {dir}/Cargo.toml"),
+                run: format!(
+                    "cargo test --quiet --manifest-path {}",
+                    shell_word(&format!("{dir}/Cargo.toml"))
+                ),
+                timeout_min: t,
+                slot: true,
+            });
+        }
+        for (dir, target) in &test_homes {
+            gates.push(Gate {
+                name: format!("cargo test ({dir})"),
+                run: cargo_at("test", dir, target),
                 timeout_min: t,
                 slot: true,
             });
@@ -445,7 +700,7 @@ pub fn plan_with(
         }
     } else if !tests {
         format!("cargo test: skipped ({cargo_setting}; --full runs the tests of touched crates)")
-    } else if !members.is_empty() || !standalone.is_empty() {
+    } else if !members.is_empty() || !standalone.is_empty() || homes_touched {
         "cargo test: skipped (every touched crate is in test_skip)".to_string()
     } else {
         format!("cargo test: nothing to test ({cargo_setting}; no touched crate)")
@@ -645,6 +900,17 @@ pub fn gate_files_changed(
 /// `'…'` for a POSIX shell.
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// `s` as one shell word: as it is when it needs no quoting (so the commands of ordinary paths
+/// stay as they were), else [`shell_quote`]d.
+fn shell_word(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./+@%:,=".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        s.to_string()
+    } else {
+        shell_quote(s)
+    }
 }
 
 #[cfg(test)]
