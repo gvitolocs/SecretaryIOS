@@ -225,9 +225,10 @@ enum BubbleTextUI {
                                                attributes: [.font: base, .foregroundColor: color])
         let length = result.length
         for run in source.runs {
-            guard let range = NSRange(run.range, in: source), range.upperBound <= length else { continue }
+            let range = NSRange(run.range, in: source)
+            guard range.upperBound <= length else { continue }
             var attributes: [NSAttributedString.Key: Any] = [.foregroundColor: color]
-            let intent: AttributedStringInlinePresentationIntent? = run.inlinePresentationIntent
+            let intent: InlinePresentationIntent? = run.inlinePresentationIntent
             let plain = base.fontDescriptor.symbolicTraits
             var traits = plain
             var font = base

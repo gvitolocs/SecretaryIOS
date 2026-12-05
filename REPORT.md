@@ -118,6 +118,15 @@ of anything else. No existing test was edited.
 
 ## 6. What could not be done, and what to watch on the Mac
 
+- **Round 2: the Mac build found two errors here, and both were the shape of mistake nezopt cannot see.**
+  `SelectableBubbleText.swift` bound `NSRange(run.range, in: source)` with `guard let` — that initialiser for an
+  `AttributedString` range is not optional, only the `String` one is — and named the intent type
+  `AttributedStringInlinePresentationIntent` instead of Foundation's `InlinePresentationIntent` (which
+  `VaultView.swift:360` already spells correctly, in this tree, one screen away). Fixed in the round-2 commit;
+  `run.range` is now a plain `let` with the `upperBound <= length` check kept as its own guard. Nothing else in
+  the file or in either test used either pattern: the tests only build `NSRange(location:length:)` over the
+  `NSAttributedString` and look at `UIFont` traits, and no other file in `ios/` converts an
+  `AttributedString` run range.
 - **Nothing was compiled or run.** No build, no unit test, no UI test: nezopt has no iOS toolchain. The code
   is written against the APIs' documented availability and against precedent in this tree (`ComposerTextView`
   for the representable, its sizing and its coordinator; `PixivReaderZoom` for a `@MainActor` coordinator with
