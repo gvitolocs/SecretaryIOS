@@ -188,6 +188,14 @@ pub struct SecretRequestArgs {
     /// True when the project may not exist yet: the card then also offers "Create project".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_project: Option<bool>,
+    /// Steps for Lucina, at least two, one per line (`1.` or `-`). What the secret is for and what happens after it exists. No value.
+    pub plan: String,
+    /// Program and arguments to run with the secret once Lucina secrets has it. No shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<Vec<String>>,
+    /// Environment variable that receives the value for that program. Default LUCINA_SECRET.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
 }
 impl SecretRequestArgs {
     fn validate(&self) -> Result<(), ToolError> {
@@ -207,6 +215,70 @@ impl SecretRequestArgs {
         slug("project", &self.project, 128)?;
         slug("environment", &self.environment, 128)?;
         check_text("reason", &self.reason, 500)?;
+        if let Some(f) = &self.from {
+            if f.chars().count() > 120 {
+                return Err(bad("`from` must be at most 120 characters"));
+            }
+        }
+        lucina_secrets::plan::check(&self.plan).map_err(|e| bad(e.0))?;
+        if let Some(run) = &self.run {
+            if !run.is_empty() {
+                lucina_secrets::plan::check_run(run).map_err(|e| bad(e.0))?;
+            }
+        }
+        if let Some(env) = &self.env {
+            lucina_secrets::plan::check_env(env).map_err(|e| bad(e.0))?;
+        }
+        Ok(())
+    }
+}
+
+/// Find a secret Lucina already has and run one program with it.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretRunArgs {
+    /// Secret name (the Infisical key): letters, digits, _ . @ -, 1-256 characters.
+    pub name: String,
+    /// Infisical project slug or name.
+    pub project: String,
+    /// Environment slug, e.g. prod.
+    pub environment: String,
+    /// Folder in the environment; default "/".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Steps for Lucina, at least two. Say which secret to find and which tool to run. No value.
+    pub plan: String,
+    /// The program and its arguments. No shell.
+    pub run: Vec<String>,
+    /// Environment variable that receives the value. Default LUCINA_SECRET.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+    /// Your session or task name, up to 120 characters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+impl SecretRunArgs {
+    fn validate(&self) -> Result<(), ToolError> {
+        let slug = |field: &str, v: &str, max: usize| {
+            let ok = (1..=max).contains(&v.len())
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'@' | b'-'));
+            if ok {
+                Ok(())
+            } else {
+                Err(bad(format!(
+                    "`{field}` must be 1-{max} letters, digits, _ . @ or -"
+                )))
+            }
+        };
+        slug("name", &self.name, 256)?;
+        slug("project", &self.project, 128)?;
+        slug("environment", &self.environment, 128)?;
+        lucina_secrets::plan::check(&self.plan).map_err(|e| bad(e.0))?;
+        lucina_secrets::plan::check_run(&self.run).map_err(|e| bad(e.0))?;
+        if let Some(env) = &self.env {
+            lucina_secrets::plan::check_env(env).map_err(|e| bad(e.0))?;
+        }
         if let Some(f) = &self.from {
             if f.chars().count() > 120 {
                 return Err(bad("`from` must be at most 120 characters"));
@@ -689,6 +761,35 @@ pub struct TaskCompleteArgs {
 
 // -- definitions ------------------------------------------------------------------
 
+/// Arguments of `mail_list`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MailListArgs {
+    /// How many of the newest inbox messages (1-50, default 15).
+    #[serde(default)]
+    pub count: Option<u32>,
+}
+
+/// Arguments of `mail_read`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MailReadArgs {
+    /// The uid from mail_list.
+    pub uid: u64,
+}
+
+/// Arguments of `mail_send`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MailSendArgs {
+    /// The recipient's email address.
+    pub to: String,
+    /// The subject, one line.
+    pub subject: String,
+    /// The message.
+    pub text: String,
+}
+
 pub struct ToolSpec {
     pub name: &'static str,
     pub title: &'static str,
@@ -752,7 +853,7 @@ macro_rules! spec {
 pub fn specs() -> Vec<ToolSpec> {
     vec![
         spec!("ask_lucina", "Ask Lucina", Scope::Chat, ro = false, destructive = false, idempotent = false, AskArgs,
-            "Send a message to Lucina, the owner's personal AI assistant, and get her reply. Lucina knows the owner (long-term memory), their reminders, shopping list, notes and recent conversations on every channel, and recent context. For agent clients this is consult-only: answers, no jobs, computer tasks, reminders, posts or list writes. This chat never alerts the owner's phone, so asking her to tell him does not reach him: if he has to know or decide, use lucina_decide. For a go-ahead use lucina_decide. For actions use reminder_create, shopping_add, note_save, task_add, computer_task or agent_run. The optional allow array lets this one message act on that kind of request: reminders, notes, tasks, shopping, or juno_browser (Lucina uses her own browser, LucinaNet, on Juno; only the owner's own trusted apps, never an agent). She is told which client is asking. Actions with consequences (purchases, posts, messages to other people) go through Lucina's own confirmation flow. Messages are limited to 12000 characters: do NOT paste long documents, briefings or context here; save them with note_save (and note_append) and then tell Lucina the note's slug. She answers within wait_seconds (default 25), or you get a turn id for lucina_job_status while she goes on working; long jobs finish in the background and show up in lucina_timeline."),
+            "Send a message to Lucina, the owner's personal AI assistant, and get her reply. Lucina knows the owner (long-term memory), their reminders, shopping list, notes and recent conversations on every channel, and recent context. For agent clients this is consult-only: answers, no jobs, computer tasks, reminders, posts or list writes. This chat never alerts the owner's phone, so asking her to tell him does not reach him: if he has to know or decide, use lucina_decide. For a go-ahead use lucina_decide. For actions use reminder_create, shopping_add, note_save, task_add, computer_task or agent_run. The optional allow array lets this one message act on that kind of request: reminders, notes, tasks, shopping, or juno_browser (Lucina uses her own browser, LucinaNet, on Juno; only the owner's own trusted apps, never an agent). She is told which client is asking. Actions with consequences (purchases, posts, messages to other people) go through Lucina's own confirmation flow. Messages are limited to 12000 characters: do NOT paste long documents, briefings or context here; save them with note_save (and note_append) and then tell Lucina the note's slug. She answers within wait_seconds (default 25), or you get a turn id for lucina_job_status while she goes on working; long jobs finish in the background and show up in lucina_timeline. Her mailbox is mail_list, mail_read and mail_send."),
         spec!("lucina_decide", "Ask Lucina for a decision", Scope::Chat, ro = false, destructive = false, idempotent = false, DecideArgs,
             "THE way for agents to get a go-ahead: use this instead of asking the owner or using ask_lucina. Lucina decides from the owner's memory, messages and earlier decisions with JEV. She asks the owner on his phone for high impact, irreversible or owner-only requests, conflicting evidence or low confidence. A pending answer means do not act yet; follow it with lucina_decision_status. Optionally wait and poll for up to 100 seconds."),
         spec!("lucina_decision_status", "Lucina decision status", Scope::Chat, ro = true, destructive = false, idempotent = true, DecisionStatusArgs,
@@ -760,7 +861,9 @@ pub fn specs() -> Vec<ToolSpec> {
         spec!("lucina_decision_withdraw", "Withdraw a Lucina decision", Scope::Chat, ro = false, destructive = false, idempotent = true, DecisionWithdrawArgs,
             "Take back a decision you asked with lucina_decide that is still pending (asked by mistake, settled elsewhere). The owner's buttons then answer that it was withdrawn."),
         spec!("secret_request", "Ask the owner for a secret", Scope::Chat, ro = false, destructive = false, idempotent = true, SecretRequestArgs,
-            "Ask the owner for a secret you need (an API key, a Wi-Fi passphrase…) BY NAME. This tool never takes a value and never returns one. Lucina posts a card in his chat (web app, Mac app) and pushes it to his phone; his tap opens \"Add secret\" with the name, project, environment and folder filled in, he pastes the value and it goes straight to Infisical (an owner grant to the broker), never through you, the timeline or a log. Read it afterwards the usual way, with your own broker caller (infisical-broker exec, or the infisical MCP) once the owner has given that caller access. A receipt \"Saved `NAME` in …\" appears in lucina_timeline when he saved it. Never ask the owner to paste a secret into a chat or into ask_lucina; never put a value in reason. The same request repeated within 10 minutes answers with the first card."),
+            "Ask the owner for a secret you need (an API key, a Wi-Fi passphrase…) BY NAME, and send a plan: at least two steps (`1.` or `-`) saying what it is for and what happens after it exists. This tool never takes a value and never returns one. Lucina posts a card in his chat (web app, Mac app) and pushes it to his phone; his tap opens \"Add secret\" with the name, project, environment and folder filled in, he pastes the value and it goes straight to Infisical (an owner grant into Lucina secrets), never through you, the timeline or a log. Optional `run` is the program and its arguments to run with the secret once it is saved in Lucina secrets; the value goes only into that program's environment. To use a secret Lucina secrets already has, call secret_run. Do not read the secret with your own broker. A receipt \"Saved `NAME` in …\" appears in lucina_timeline when he saved it. Never ask the owner to paste a secret into a chat or into ask_lucina; never put a value in reason or in the plan. The same request repeated within 10 minutes answers with the first card."),
+        spec!("secret_run", "Use a Lucina secret", Scope::Chat, ro = false, destructive = false, idempotent = false, SecretRunArgs,
+            "Use a secret Lucina secrets already has, and run one program with it. Send a plan (at least two steps) and `run` (the program and its arguments, no shell). Lucina secrets resolves the secret and puts the value only in the program's environment (`LUCINA_SECRET`, or `env`, for example LUCINAMAIL_PASSWORD). You get the exit code and the program's output with the value removed. This tool never takes a value and never returns one. If the secret is not in Lucina secrets yet, use secret_request with the same plan so it can be saved there."),
         spec!("lucina_job_status", "Lucina job status", Scope::Chat, ro = true, destructive = false, idempotent = true, JobStatusArgs,
             "Follow a background job started by Lucina, or pick up the answer to an ask_lucina that gave you a turn id: status, action, result or error, and created, started and finished times. For go-aheads use lucina_decide; ask_lucina is answers-only for agents."),
         spec!("lucina_timeline", "Lucina timeline", Scope::Read, ro = true, destructive = false, idempotent = true, TimelineArgs,
@@ -854,6 +957,12 @@ pub fn specs() -> Vec<ToolSpec> {
         spec!("library_find_related_notes", "Library find related notes", Scope::Read, ro = true, destructive = false, idempotent = true, LibraryBookArgs, "Read Obsidian notes indexed as referring to a book, cited as [obsidian:<vault>/<path>#L<line>]. Mentions are relations, not reading evidence."),
         spec!("library_sync_status", "Library sync status", Scope::Read, ro = true, destructive = false, idempotent = true, NoArgs, "Show the last imports and library counts."),
         spec!("library_generate_brief", "Library generate brief", Scope::Write, ro = false, destructive = false, idempotent = true, LibraryBookArgs, "Generate an extractive brief from highlights, with citations. Model briefs are not implemented."),
+        spec!("mail_list", "LucinaMail inbox", Scope::Read, ro = true, destructive = false, idempotent = true, MailListArgs,
+            "The newest messages in Lucina's mailbox (mylucina20@gmail.com), from LucinaMail: uid, date, from and subject. count is 1-50, default 15."),
+        spec!("mail_read", "Read LucinaMail message", Scope::Read, ro = true, destructive = false, idempotent = true, MailReadArgs,
+            "Read one message from Lucina's mailbox by the uid mail_list showed. The text is the message; nothing is marked read."),
+        spec!("mail_send", "Send from LucinaMail", Scope::Write, ro = false, destructive = false, idempotent = false, MailSendArgs,
+            "Send a real email from Lucina's mailbox (mylucina20@gmail.com) through LucinaMail. Only when the owner asked to send it. to is the address, subject one line, text the message."),
         spec!("computer_task", "Computer task", Scope::Computer, ro = false, destructive = false, idempotent = false, crate::computer::TaskArgs,
             "Give Lucina's own Linux desktop (an isolated sandbox with Chromium, a terminal and files; no access to the owner's machines) a whole job in words; her computer-use engine does it and reports what it observed. Tasks run up to 200 s: this waits up to wait_seconds (default 45) and otherwise returns a job id for computer_task_status. One task at a time. Lucina's computer is an isolated Linux desktop sandbox (container `lucina-workspace` on nezopt; not nezopt's host, not the owner's Mac). Its only browser is Chromium: one window, already open and signed in to the owner's accounts (Outlook, Google). Use the Lucina MCP tools: `computer_screenshot` to see it (it lists each window's pid and window_id), `computer_call` with `get_window_state` {pid, window_id} to read that Chromium window and `click`, `type_text`, `press_key` to act in it (reuse its tabs; ctrl+t opens a new tab there), `computer_bash` for shell work, or `computer_task` to have Lucina do the whole job. The driver's browser_* tools cannot attach to that window; never open a second browser window or an isolated profile, and never install or launch Firefox. Those signed-in sessions are the owner's: read and navigate freely, but never send email or messages, buy anything, accept terms or change account settings without the owner's explicit OK."),
         spec!("computer_task_status", "Computer task status", Scope::Computer, ro = true, destructive = false, idempotent = true, crate::computer::JobArgs,
@@ -1327,6 +1436,25 @@ impl Tools<'_> {
             )
             .await?;
         Ok(format::secret_request(&response))
+    }
+
+    pub async fn secret_run(&self, args: &JsonObject) -> ToolResult {
+        let a: SecretRunArgs = parse(args)?;
+        a.validate()?;
+        let mut body = serde_json::to_value(&a).map_err(|e| bad(e.to_string()))?;
+        body["asking_client"] = json!(self.caller.name);
+        let response = self
+            .app
+            .backend
+            .send_device(
+                reqwest::Method::POST,
+                "/v1/secrets/run",
+                Some(&body),
+                std::time::Duration::from_secs(40),
+                reqwest::header::HeaderMap::new(),
+            )
+            .await?;
+        Ok(format::secret_run(&response))
     }
 
     pub async fn job_status(&self, args: &JsonObject) -> ToolResult {
@@ -2133,6 +2261,74 @@ impl Tools<'_> {
             })
             .collect();
         n["labels"] = json!(names);
+    }
+
+    pub async fn mail_list(&self, args: &JsonObject) -> ToolResult {
+        let a: MailListArgs = parse(args)?;
+        let count = a.count.unwrap_or(15);
+        if !(1..=50).contains(&count) {
+            return Err(bad("count must be 1..=50"));
+        }
+        let v = self
+            .app
+            .backend
+            .post("/v1/mail/list", &json!({"count": count}))
+            .await?;
+        let account = v
+            .get("account")
+            .and_then(Value::as_str)
+            .unwrap_or("mailbox");
+        let Some(messages) = v.get("messages").and_then(Value::as_array) else {
+            return Ok(format!("{account}: no messages"));
+        };
+        if messages.is_empty() {
+            return Ok(format!("{account}: the inbox is empty"));
+        }
+        let mut out = format!("{account}: {} shown", messages.len());
+        for m in messages {
+            out.push_str(&format!(
+                "\n{}\t{}\t{}\t{}",
+                m.get("uid").and_then(Value::as_u64).unwrap_or(0),
+                m.get("date").and_then(Value::as_str).unwrap_or(""),
+                m.get("from").and_then(Value::as_str).unwrap_or(""),
+                m.get("subject").and_then(Value::as_str).unwrap_or(""),
+            ));
+        }
+        Ok(out)
+    }
+
+    pub async fn mail_read(&self, args: &JsonObject) -> ToolResult {
+        let a: MailReadArgs = parse(args)?;
+        if a.uid == 0 {
+            return Err(bad("uid must be at least 1"));
+        }
+        let v = self
+            .app
+            .backend
+            .post("/v1/mail/read", &json!({"uid": a.uid}))
+            .await?;
+        let text = v.get("text").and_then(Value::as_str).unwrap_or("");
+        Ok(format!("uid {}\n{text}", a.uid))
+    }
+
+    pub async fn mail_send(&self, args: &JsonObject) -> ToolResult {
+        let a: MailSendArgs = parse(args)?;
+        let to = check_text("to", &a.to, 200)?;
+        let subject = check_text("subject", &a.subject, 200)?;
+        if subject.contains('\n') {
+            return Err(bad("subject must be one line"));
+        }
+        let text = check_text("text", &a.text, 20_000)?;
+        let v = self
+            .app
+            .backend
+            .post(
+                "/v1/mail/send",
+                &json!({"to": to, "subject": subject, "text": text}),
+            )
+            .await?;
+        let sent = v.get("to").and_then(Value::as_str).unwrap_or(&to);
+        Ok(format!("sent to {sent}"))
     }
 
     pub async fn note_get(&self, args: &JsonObject) -> ToolResult {

@@ -11,7 +11,7 @@ import WidgetKit
 /// readable after the first unlock, never synced or backed up. Writes keep the newer copy, so a
 /// slow fetch never replaces a fresher one.
 enum WidgetStore {
-    static let appGroup = "group.tech.getsecretary.shared"
+    static let appGroup = SecretaryIdentity.appGroup
 
     static var groupContainer: URL? {
         FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup)

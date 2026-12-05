@@ -6,7 +6,7 @@ import Foundation
 /// that group is registered on the team and in every entitlement, until then one item in the shared keychain
 /// group the extensions already use (readable after the first unlock, never synced or backed up).
 struct CallerSharedItem: Sendable {
-    static let appGroup = "group.tech.getsecretary.shared"
+    static let appGroup = SecretaryIdentity.appGroup
     static let keychainService = "tech.getsecretary.shared.callers"
 
     let fileName: String

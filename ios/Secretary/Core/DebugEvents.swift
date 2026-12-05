@@ -217,7 +217,7 @@ enum DebugEvents {
     /// `app`, `widgets`, `share`, `photoupload`, … from the bundle id.
     static let process: String = {
         let id = Bundle.main.bundleIdentifier ?? ""
-        let base = "tech.getsecretary.app"
+        let base = SecretaryIdentity.bundleIdBase
         guard id.hasPrefix(base + ".") else { return id == base ? "app" : "unknown" }
         let suffix = id.dropFirst(base.count + 1).replacingOccurrences(of: ".", with: "_")
         return suffix.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }.lowercased()
@@ -242,7 +242,7 @@ enum DebugEvents {
     static let log = Logger(subsystem: "tech.getsecretary.app", category: "DebugEvents")
 
     static var defaultDirectory: URL {
-        let root = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.tech.getsecretary.shared")
+        let root = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: SecretaryIdentity.appGroup)
             ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return root.appendingPathComponent("DebugEvents", isDirectory: true)
     }
