@@ -77,7 +77,11 @@ pub const INTENT_OPTIONS: &[(&str, &str)] = &[
     ("graph_task", "The user asks for a graph or chart."),
     ("spreadsheet_update", "Log weight, a receipt or patrimony to the Google Sheet or Drive."),
     ("web_crawl", "A supplied URL or web page must be read to answer or act: bare links, this page, summarise or compare a page, or look something up on the web."),
-    ("computer_task", "The user wants Lucina to do something on her own computer (Linux desktop with Chromium) or her Android phone: open a site or app, check the owner's Outlook or Gmail, click through pages, use an Android app, find flights or trains on a booking site, or order food on Wolt or Just Eat (she stops at the checkout)."),
+    ("email.list", "List the newest messages in a mailbox through LucinaMail (mail_list). The addresses are the ones on the LucinaMail desk. Not the browser, and not her computer."),
+    ("email.read", "Open one message, or see whether a message was sent, through LucinaMail (mail_read). Not the browser."),
+    ("email.send", "Send a real email through LucinaMail (mail_send) from an address that has that tool. Only when the owner asked to send it. Not a draft in chat, and not the browser."),
+    ("browser", "Open a page in Lucina's own Chromium: he named the browser, a public site, or a who-called lookup. Not a mailbox (that is email.list, email.read or email.send) and not a terminal, install or Android job (computer_task)."),
+    ("computer_task", "The user wants Lucina to do something on her own computer or her Android phone that is not mail and not only a browser page: a terminal command, an install, an Android app, flights or trains on a booking site, or food on Wolt or Just Eat (she stops at the checkout). Mail is email.list, email.read or email.send. A page in the browser is browser."),
     ("oracle_monitor", "CPU, RAM or status of the Oracle peer server (SSH)."),
     ("model_status", "The user asks which model or LLM Lucina is using."),
     ("revive_qwen", "The user asks to load or wake Qwen back onto the GPU."),
@@ -195,6 +199,10 @@ pub fn checks_tier0(c: &lucina_intent::tier0::Classification) -> bool {
         && !matches!(
             c.intent.as_str(),
             "computer_task"
+                | "browser"
+                | "email.list"
+                | "email.read"
+                | "email.send"
                 | "agent_message"
                 | "flaw_report"
                 | "lucina_log_inspect"
@@ -247,6 +255,8 @@ pub const SIDE_EFFECT_INTENTS: &[&str] = &[
     "flaw_report",
     "parcel_track",
     "computer_task",
+    "browser",
+    "email.send",
     "agent_task",
     "schedule_reminder",
     "calendar_event",
@@ -389,7 +399,14 @@ pub fn deterministic_intent(intent: &str) -> bool {
     intent.starts_with("grocery.")
         || matches!(
             intent,
-            "computer_task" | "agent_message" | "lucina_log_inspect" | "study_focus_reminders"
+            "computer_task"
+                | "browser"
+                | "email.list"
+                | "email.read"
+                | "email.send"
+                | "agent_message"
+                | "lucina_log_inspect"
+                | "study_focus_reminders"
         )
 }
 

@@ -25,7 +25,7 @@ pub const OWNER_PASSWORD: &str = "correct horse battery";
 /// Every tool a `read,chat,write` token is served, in listing order.
 /// `tests/mcp.rs` matches `tools/list` against it name by name, and `tests/cli.rs`
 /// holds the CLI-issued token to the same list.
-pub const ALL_TOOLS: [&str; 59] = [
+pub const ALL_TOOLS: [&str; 60] = [
     "ask_lucina",
     "lucina_decide",
     "lucina_decision_status",
@@ -81,6 +81,7 @@ pub const ALL_TOOLS: [&str; 59] = [
     "library_find_related_notes",
     "library_sync_status",
     "library_generate_brief",
+    "mail_accounts",
     "mail_list",
     "mail_read",
     "mail_send",
@@ -90,7 +91,7 @@ pub const ALL_TOOLS: [&str; 59] = [
 /// The tools of a `read,chat` token: `ALL_TOOLS` without the eighteen that need
 /// `write` — the only tools the default scopes miss, since none of them is
 /// `computer`, `agents`, `notebooks` or `photos`.
-pub const READ_CHAT_TOOLS: [&str; 41] = [
+pub const READ_CHAT_TOOLS: [&str; 42] = [
     "ask_lucina",
     "lucina_decide",
     "lucina_decision_status",
@@ -129,6 +130,7 @@ pub const READ_CHAT_TOOLS: [&str; 41] = [
     "library_get_brief",
     "library_find_related_notes",
     "library_sync_status",
+    "mail_accounts",
     "mail_list",
     "mail_read",
     "debug_events",

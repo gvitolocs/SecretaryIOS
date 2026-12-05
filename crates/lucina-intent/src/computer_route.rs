@@ -1,12 +1,12 @@
-//! The owner's mail on Lucina's own computer: a deterministic route that does
-//! not depend on the planner LLM.
+//! The owner's mail, her browser, and her computer: three routes, so Jev does
+//! not treat them as one job.
 //!
-//! Lucina has no email API (the Gmail integration was removed on 2026-09-20),
-//! but her isolated Cua Linux sandbox (`lucina-workspace`) has one Chromium
-//! window with the owner's Outlook (givi@au.dk) and Google signed in. A
-//! message that names a mail app or mailbox together with her computer, or
-//! that asks her to check, explore, open or read the owner's Outlook or Gmail,
-//! goes straight to the `computer_task` action (read-only by default).
+//! Mail he asks for without naming the computer or the browser is an email
+//! action: `email.list` (`mail_list`), `email.read` (`mail_read`) or
+//! `email.send` (`mail_send`). Those are LucinaMail, the addresses on the desk.
+//! Naming the browser ("in your browser", a public page) is `browser`. Naming
+//! the computer or the sandbox, or a terminal, Android or checkout job, stays
+//! `computer_task`.
 //!
 //! Asking her to read an Aarhus University site in her browser ("use your
 //! browser on www.au.dk to find …", the AU Find fallback button) goes there
@@ -317,6 +317,11 @@ pub fn classify(text: &str) -> Option<Mode> {
     if about_her_own_mail(t) {
         return None;
     }
+    // A plugin question that forbids the send ("feasibility check only; do not send") is not a
+    // job on the computer. The coding agent hears it instead.
+    if declines_the_computer(t) {
+        return None;
+    }
     // The route fires on a request for HIS mail, not on the word "mail": a mail word the turn
     // rules out ("the desktop, not a mailbox", "do not open any mail") is no mail word at all,
     // and a mail word that nothing asks about is not a job on the mailbox either (LA-C080).
@@ -343,9 +348,103 @@ pub fn classify(text: &str) -> Option<Mode> {
     })
 }
 
-/// True when [`classify`] routes the message to her computer.
+/// True when [`classify`] routes the message to her computer, and it is not mail
+/// and not a browser page.
 pub fn wants_computer(text: &str) -> bool {
-    classify(text).is_some()
+    email_action(text).is_none() && !wants_browser(text) && classify(text).is_some()
+}
+
+/// Mail through LucinaMail, when he did not ask for the computer or the browser.
+/// `email.list` is `mail_list`, `email.read` is `mail_read`, `email.send` is `mail_send`.
+pub fn email_action(text: &str) -> Option<&'static str> {
+    if declines_the_computer(text) {
+        return None;
+    }
+    let t = fix_stt(text);
+    if re!(REMINDER, "i").test(&t)
+        || names_computer(&t)
+        || names_browser(&t)
+        || about_her_own_mail(&t)
+    {
+        return None;
+    }
+    if send_order(&t) {
+        return Some("email.send");
+    }
+    // The same mail looks the computer route used to take, when he did not name a machine.
+    if classify(&t).is_none() {
+        return None;
+    }
+    if list_request(&t) {
+        Some("email.list")
+    } else {
+        Some("email.read")
+    }
+}
+
+/// A page in her Chromium, not a mailbox tool and not a terminal job.
+pub fn wants_browser(text: &str) -> bool {
+    if declines_the_computer(text) || email_action(text).is_some() {
+        return false;
+    }
+    let t = fix_stt(text);
+    if !names_browser(&t) {
+        return false;
+    }
+    !matches!(classify(&t), None | Some(Mode::DesktopJob))
+}
+
+fn names_computer(text: &str) -> bool {
+    re!(
+        r"\b(?:sandbox|lucina-workspace|(?:your|ur|tuo|tua|din|dit)\s+(?:own\s+)?(?:computer|pc|desktop|machine|workspace|laptop)|på din computer|nel tuo computer|sul tuo (?:pc|computer))\b",
+        "i"
+    )
+    .test(text)
+}
+
+fn names_browser(text: &str) -> bool {
+    re!(r"\b(?:browser|chromium)\b", "i").test(text)
+}
+
+fn mail_request(text: &str) -> bool {
+    let strong = re!(MAIL_STRONG, "i").test(text);
+    let weak = re!(MAIL_WEAK, "i").test(text);
+    let look = re!(LOOK, "i").test(text);
+    let sent = re!(OWNER_SENT, "i").test(text);
+    let mine = re!(MY_MAIL, "i").test(text) && look;
+    (strong && (look || sent)) || mine || (weak && (look || sent)) || send_order(text)
+}
+
+fn list_request(text: &str) -> bool {
+    re!(
+        r"\b(?:inbox|indbakke|posta in arrivo|newest|latest messages|list)\b",
+        "i"
+    )
+    .test(text)
+        && !re!(r"\b(?:sent|inviata|sendt)\b", "i").test(text)
+}
+
+fn send_order(text: &str) -> bool {
+    re!(
+        r"\b(?:send|invia|manda|reply|rispondi|forward|inoltra)\b",
+        "i"
+    )
+    .test(text)
+        && (re!(MAIL_STRONG, "i").test(text) || re!(MAIL_WEAK, "i").test(text))
+        && !re!(
+            r"\b(?:has|have|had|did|does|ho|ha|già|already)\b",
+            "i"
+        )
+        .test(text)
+}
+
+/// The caller forbids the action, or is only asking whether it exists. That is not a computer job.
+pub fn declines_the_computer(text: &str) -> bool {
+    re!(
+        r"\b(?:do not send|don't send|dont send|do not make changes|don't make changes|dont make changes|feasibility check|consult only)\b",
+        "i"
+    )
+    .test(text)
 }
 
 /// "What tools do you have?", "its cua check all the tools": a question for her real list, not for chat.
@@ -435,8 +534,17 @@ fn lang_of(text: &str) -> ReplyLang {
         .unwrap_or_else(|| ReplyLang::from_code(crate::tasks::guess_lang(text)))
 }
 
-/// The `computer_task` plan for a message, or `None` when it is not routed.
+/// The plan for a message: an email action, a browser page, or `computer_task`.
 pub fn plan(text: &str) -> Option<Value> {
+    if let Some(action) = email_action(text) {
+        let tool = match action {
+            "email.list" => "mail_list",
+            "email.read" => "mail_read",
+            "email.send" => "mail_send",
+            _ => "mail_list",
+        };
+        return Some(json!({ "action": action, "tool": tool }));
+    }
     let mode = classify(text)?;
     let fixed = fix_stt(text);
     let lang = lang_of(&fixed);
@@ -462,7 +570,7 @@ pub fn plan(text: &str) -> Option<Value> {
         None => ack(lang, app_of(&fixed), mode),
     };
     Some(json!({
-        "action": "computer_task",
+        "action": if wants_browser(text) { "browser" } else { "computer_task" },
         "task": task_text(text, mode),
         "ack": ack,
     }))
@@ -476,6 +584,16 @@ mod tests {
     const EXPLODE: &str = "Explode outlook in your sandbox";
     /// 07:32, mcp:www.
     const MCP_CHECK: &str = "Quick check only: has Giuseppe already SENT an email this morning (28 Oct 2026) from givi@au.dk to Marianne/Arkaitz about CRAFT self-assessment / \"Ecosystem self assessment-tool for replication\"? If you can see Outlook Sent or notes, say yes/no. If you cannot check, say cannot check. One short answer.";
+
+    #[test]
+    fn a_question_that_forbids_the_send_is_not_a_computer_job() {
+        let q = "He approved the draft and said to send it. This is a feasibility check only; do not send. Is there a supported action, or must he open Lucina himself?";
+        assert!(declines_the_computer(q));
+        assert!(classify(q).is_none(), "{q}");
+        assert_eq!(email_action(MCP_CHECK), Some("email.read"));
+        assert!(!wants_computer(MCP_CHECK));
+        assert!(!declines_the_computer(MCP_CHECK));
+    }
 
     /// 2 Nov 2026, web: she answered from casual chat that she had no terminal, and no way to list her tools.
     #[test]
@@ -560,21 +678,41 @@ mod tests {
         assert_eq!(classify(MCP_CHECK), Some(Mode::ReadOnly));
         for t in [
             "Explore Outlook in your sandbox",
-            "check Outlook",
-            "explore my outlook",
-            "can you see Outlook Sent",
-            "has Giuseppe sent an email to Marianne?",
-            "did I send an email to Arkaitz today?",
-            "ho già mandato la mail a Marianne?",
-            "controlla Outlook nel tuo browser",
             "apri la mia posta nel tuo computer",
-            "guarda la posta inviata in outlook",
-            "open Gmail in your own browser",
             "look at the inbox in your sandbox",
-            "kig i min indbakke",
             "tjek Outlook på din computer",
         ] {
             assert!(wants_computer(t), "{t}");
+            assert!(email_action(t).is_none(), "{t}");
+        }
+    }
+
+    #[test]
+    fn mail_without_the_computer_is_an_email_action() {
+        assert_eq!(email_action("check Outlook"), Some("email.read"));
+        assert_eq!(email_action("can you see Outlook Sent"), Some("email.read"));
+        assert_eq!(
+            email_action("has Giuseppe sent an email to Marianne?"),
+            Some("email.read")
+        );
+        assert_eq!(email_action("kig i min indbakke"), Some("email.list"));
+        assert_eq!(
+            email_action("send an email to Marianne from Outlook"),
+            Some("email.send")
+        );
+        assert_eq!(plan("check Outlook").unwrap()["tool"], "mail_read");
+        assert!(email_action("write a good email to my boss").is_none());
+    }
+
+    #[test]
+    fn a_named_browser_is_the_browser_action() {
+        for t in [
+            "controlla Outlook nel tuo browser",
+            "open Gmail in your own browser",
+        ] {
+            assert!(wants_browser(t), "{t}");
+            assert!(!wants_computer(t), "{t}");
+            assert_eq!(plan(t).unwrap()["action"], "browser");
         }
     }
 
@@ -636,10 +774,8 @@ mod tests {
         );
 
         let p = plan(MCP_CHECK).unwrap();
-        let task = p["task"].as_str().unwrap();
-        assert!(task.starts_with("Quick check only: has Giuseppe already SENT an email"));
-        assert!(task.contains(READ_ONLY_SUFFIX));
-        assert!(task.contains("open the Sent folder"));
+        assert_eq!(p["action"], "email.read");
+        assert_eq!(p["tool"], "mail_read");
 
         // An Italian message gets an English ack (one deterministic template).
         let p = plan("controlla Outlook nel tuo browser").unwrap();
@@ -749,33 +885,42 @@ mod tests {
             classify("open Outlook on your desktop, never send anything"),
             Some(Mode::NeedsConfirmation)
         );
-        // A "no" that is not attached to the mail word, a contrast, and a question about the mail:
-        // all three still ask for his mail.
+        // A "no" that is not attached to the mail word, and a contrast, still ask for his mail
+        // on the computer he named. A question that does not name a machine is an email action.
         for t in [
             "no I mean check my inbox on your computer",
             "not the inbox but my mail, look at it on your computer",
-            "can you not check his inbox?",
         ] {
             assert!(wants_computer(t), "{t}");
         }
+        assert_eq!(
+            email_action("can you not check his inbox?"),
+            Some("email.list")
+        );
     }
 
-    /// TURN-43 changed nothing about HIS mail: every request that routed before still routes.
+    /// His mail still routes: the computer when he names it, the browser when he names that,
+    /// otherwise an email action.
     #[test]
     fn a_request_for_his_mail_still_routes() {
+        for t in [
+            "check my emails on your computer",
+            "kontroller Outlook pa din computer",
+            "tjek min indbakke på din computer",
+        ] {
+            assert!(wants_computer(t), "{t}");
+        }
+        assert!(wants_browser("controlla la mia posta nel tuo browser"));
         for t in [
             "has he sent an email to Marianne?",
             "has Giuseppe already sent an email to Arkaitz?",
             "explore Outlook",
             "check my mail",
-            "check my emails on your computer",
             "EXPLORE OUTLOOK",
-            "kontroller Outlook pa din computer",
-            "tjek min indbakke på din computer",
-            "controlla la mia posta nel tuo browser",
             "guarda se ci sono mail nella mia inbox",
         ] {
-            assert!(wants_computer(t), "{t}");
+            assert!(email_action(t).is_some(), "{t}");
+            assert!(!wants_computer(t), "{t}");
         }
         let p = plan(LA_SCREENSHOT);
         assert!(p.is_none(), "{p:?}");
@@ -804,25 +949,30 @@ mod tests {
         }
     }
 
-    /// TURN-39 changed nothing about HIS mail: the same requests route exactly as before.
+    /// His mail still routes, on the action that matches how he asked.
     #[test]
     fn his_mail_still_routes_exactly_as_before() {
         for t in [
             EXPLODE,
-            MCP_CHECK,
             "check my outlook on your computer",
-            "has Giuseppe sent an email to Marianne?",
-            "open Gmail in your own browser",
-            "kig i min indbakke",
             "tjek Outlook på din computer",
-            "guarda la posta inviata in outlook",
             "apri la mia posta nel tuo computer",
             "look at the inbox in your sandbox",
             "send an email to Marianne from Outlook in your sandbox",
-            "check Outlook and reply to Marianne",
         ] {
             assert!(wants_computer(t), "{t}");
         }
+        assert!(wants_browser("open Gmail in your own browser"));
+        assert_eq!(email_action(MCP_CHECK), Some("email.read"));
+        assert_eq!(email_action("kig i min indbakke"), Some("email.list"));
+        assert_eq!(
+            email_action("guarda la posta inviata in outlook"),
+            Some("email.read")
+        );
+        assert_eq!(
+            email_action("check Outlook and reply to Marianne"),
+            Some("email.send")
+        );
     }
 
     /// TURN-40: the accessibility tools are not their own MCP tools. Every instruction she

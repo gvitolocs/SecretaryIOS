@@ -30,6 +30,10 @@ pub const INTENTS: &[&str] = &[
     "social_post",
     "cursor_task",
     "computer_task",
+    "browser",
+    "email.list",
+    "email.read",
+    "email.send",
     "agent_task",
     "agent_message",
     "flaw_report",
@@ -141,7 +145,11 @@ pub fn default_reply_mode(intent: &str) -> &'static str {
         | "calendar_event"
         | "spreadsheet_update"
         | "agent_task"
-        | "agent_message" => "direct",
+        | "agent_message"
+        | "browser"
+        | "email.list"
+        | "email.read"
+        | "email.send" => "direct",
         _ => "full_plan",
     }
 }
@@ -263,6 +271,12 @@ pub fn classify_tier0(text: &str, memory: &str, s: &Settings) -> Option<Classifi
     // The owner's mail on her own computer ("Explore Outlook in your sandbox", "has Giuseppe
     // sent an email …"): first, so no shortcut or earlier turn (a voice note about errands)
     // can take it. Each message is its own intent; `memory` is not consulted.
+    if let Some(action) = crate::computer_route::email_action(text) {
+        return Some(C::t0(action, 0.97, false, true, "direct"));
+    }
+    if crate::computer_route::wants_browser(text) {
+        return Some(C::t0("browser", 0.97, false, true, "direct"));
+    }
     if crate::computer_route::wants_computer(text) {
         return Some(C::t0("computer_task", 0.97, false, true, "direct"));
     }
@@ -399,6 +413,10 @@ pub fn is_misrouted(c: &Classification, text: &str, memory: &str) -> bool {
         "revive_qwen" => !looks_like_revive_qwen(text),
         "spreadsheet_update" => !looks_like_spreadsheet_write(text),
         "computer_task" => !crate::computer_route::wants_computer(text),
+        "browser" => !crate::computer_route::wants_browser(text),
+        "email.list" | "email.read" | "email.send" => {
+            crate::computer_route::email_action(text) != Some(c.intent.as_str())
+        }
         "social_post" => !looks_like_social_post(text),
         "poko_news_scout_retry" => {
             !(looks_like_poko_news_scout_retry(text)
@@ -501,7 +519,9 @@ pub fn direct_plan(c: &Classification, text: &str, memory: &str, s: &Settings) -
             .join("\n\n");
             json!({"action": "cursor_task", "prompt": prompt, "ack": "Starting Harness with local Qwen on nezopt for this task now."})
         }
-        "computer_task" => return crate::computer_route::plan(text),
+        "computer_task" | "browser" | "email.list" | "email.read" | "email.send" => {
+            return crate::computer_route::plan(text)
+        }
         "study_focus_reminders" => {
             json!({"action": "study_focus_reminders", "ack": "Scheduling the study reminders (focus/dopamine) for today's session."})
         }
@@ -660,16 +680,13 @@ mod tests {
     }
 
     #[test]
-    fn the_mcp_sent_mail_check_goes_to_the_computer() {
+    fn the_mcp_sent_mail_check_is_email_read() {
         let c = classify_tier0(MCP_CHECK, "", &s()).expect("routed");
-        assert_eq!(c.intent, "computer_task");
+        assert_eq!(c.intent, "email.read");
         assert!(!should_use_full_plan(&c, MCP_CHECK, &s()));
         let p = direct_plan(&c, MCP_CHECK, "", &s()).unwrap();
-        assert_eq!(p["action"], "computer_task");
-        let task = p["task"].as_str().unwrap();
-        assert!(task.contains("Marianne/Arkaitz"));
-        assert!(task.contains("Sent folder"));
-        assert!(task.contains("Read only"));
+        assert_eq!(p["action"], "email.read");
+        assert_eq!(p["tool"], "mail_read");
     }
 
     #[test]

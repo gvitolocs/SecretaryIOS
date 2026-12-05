@@ -19,7 +19,7 @@ Jev (crate `lucina_jev`) picks an intent for each turn. Two switches in
 ## JEV-first
 
 When `LUCINA_JEV_FIRST` is on, a turn Jev answers at or above its threshold is routed as that
-intent. A deterministic route still wins (`computer_task`, `grocery.*`, `lucina_log_inspect`,
+intent. A deterministic route still wins (`computer_task`, `browser`, `email.list`, `email.read`, `email.send`, `grocery.*`, `lucina_log_inspect`,
 `study_focus_reminders`): those parse their own arguments. A side-effect intent that no rule agreed
 with does not run directly (an MCP turn becomes chat; otherwise the planner).
 

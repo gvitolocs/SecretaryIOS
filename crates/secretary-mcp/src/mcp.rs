@@ -31,10 +31,10 @@ const LIST_TTL_MS: u64 = 60_000;
 
 const INSTRUCTIONS: &str = "Lucina is the owner's personal AI assistant (memory, reminders, shopping, gym and body tracking). \
 Use lucina_decide for go-aheads instead of asking the owner; follow pending decisions with lucina_decision_status, or take them back with lucina_decision_withdraw when no answer is needed. \
-When you need a secret the owner has (an API key, a passphrase), ask for it by name with secret_request and send a plan (the steps, and the tool to run); he pastes the value in the app and Lucina secrets saves it. To use a secret Lucina secrets already has, call secret_run with the same plan and the tool: Lucina secrets resolves it and runs the tool, and the value never comes back to you. Never ask him to paste a secret into a chat, and never read it with your own broker. ask_lucina is answers-only for agents, for consultation and memory; Lucina is told which client is asking, \
-and only the owner's own trusted apps can hand her a task for his Lucina Agents from it. \
+When you need a secret the owner has (an API key, a passphrase), ask for it by name with secret_request and send a plan (the steps, and the tool to run); he pastes the value in the app and Lucina secrets saves it. To use a secret Lucina secrets already has, call secret_run with the same plan and the tool: Lucina secrets resolves it and runs the tool, and the value never comes back to you. Never ask him to paste a secret into a chat, and never read it with your own broker. ask_lucina is answers-only for agents, for consultation and memory; Lucina is told which client is asking, and that chat does not reach a coding agent. \
+The plugin and the coding agent must share one story: tell the coding agent with agent_send (or lucina_agents, action send). Do not ask Lucina in prose to open the computer or to send mail. Mail is mail_accounts, mail_list, mail_read and mail_send. A line that says not to send is a question, not a job. \
 Use the direct tools for quick reads (lucina_timeline, shopping_list, reminders_list, gym_summary, body_summary, lucina_status) \
-and small edits (shopping_add, shopping_mark_bought, reminder_create, reminder_cancel). Her mailbox is mail_list, mail_read and mail_send (a real email from mylucina20@gmail.com; send only when the owner asked). \
+and small edits (shopping_add, shopping_mark_bought, reminder_create, reminder_cancel). Mail is mail_accounts, mail_list, mail_read and mail_send: the addresses on the LucinaMail desk, and the tools each one allows. An address that was removed is not there. Send only when the owner asked. \
 To hand Lucina a briefing, document or anything long or worth keeping, save it as a note (note_save, then note_append for further parts) \
 instead of pasting it into ask_lucina; the owner sees notes in the Secretary app and Lucina recalls them by slug (note_get, notes_search). \
 Notes are Google-Keep style: labels, colours, pinned/archived, checklists (note_get shows item numbers; note_update checks items off, adds or removes them, and changes labels, colour, archive and reminder), and note_labels lists the labels. \
@@ -299,6 +299,7 @@ impl LucinaMcp {
             name if name.starts_with("flaw_") => t.flaws(name, args).await,
             "lucina_inbox" | "lucina_reply" => t.reach(name, args).await,
             name if name.starts_with("diagnostics_") => t.diagnostics(name, args).await,
+            "mail_accounts" => t.mail_accounts(args).await,
             "mail_list" => t.mail_list(args).await,
             "mail_read" => t.mail_read(args).await,
             "mail_send" => t.mail_send(args).await,

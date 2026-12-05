@@ -1,7 +1,10 @@
-//! `mail`: LucinaMail, Lucina's own mailbox (`mylucina20@gmail.com`).
+//! `mail`: LucinaMail. The addresses and the tools are whatever the desk has
+//! now. Adding an address grants the tools ticked there. Removing it takes
+//! them away.
 //!
-//! `list` and `read` just look. `send` leaves the machine, so the turn that
-//! asks for it stores a pending action and runs only after Giuseppe says yes.
+//! `list`, `read`, `folders` and `attachment` just look. `send` leaves the
+//! machine, so the turn that asks for it stores a pending action and runs
+//! only after the owner says yes.
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -13,11 +16,19 @@ use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
 #[derive(Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Action {
+    /// Which addresses exist, and which tools each one allows.
+    Accounts,
     /// The newest messages in the inbox.
     List,
     /// One message, by the uid from `list`.
     Read,
-    /// Send a real email from her mailbox. She asks Giuseppe first.
+    /// The files on one message.
+    Attachments,
+    /// One pdf or text file on a message. Junk and Deleted stay closed.
+    Attachment,
+    /// The folders of one address.
+    Folders,
+    /// Send a real email from that address. She asks the owner first.
     Send,
 }
 
@@ -25,12 +36,21 @@ enum Action {
 #[serde(deny_unknown_fields)]
 struct Args {
     action: Action,
+    /// The address, or its account name. Needed when more than one address can do this.
+    #[serde(default)]
+    account: Option<String>,
     /// list: how many of the newest messages (1-50, default 15).
     #[serde(default)]
     count: Option<u32>,
     /// read: the uid from `list`.
     #[serde(default)]
     uid: Option<u64>,
+    /// read, attachments, attachment: the message id when it is not a uid.
+    #[serde(default)]
+    id: Option<String>,
+    /// attachment: the file name.
+    #[serde(default)]
+    file: Option<String>,
     /// send: the recipient.
     #[serde(default)]
     to: Option<String>,
@@ -43,6 +63,19 @@ struct Args {
 }
 
 pub struct MailTool;
+
+fn message_id(uid: Option<u64>, id: Option<&str>) -> Result<String, String> {
+    if let Some(id) = id.map(str::trim).filter(|s| !s.is_empty()) {
+        if id.chars().any(|c| c.is_control()) {
+            return Err("the message id is not valid".into());
+        }
+        return Ok(id.to_string());
+    }
+    match uid {
+        Some(uid) if uid > 0 => Ok(uid.to_string()),
+        _ => Err("this action needs uid or id".into()),
+    }
+}
 
 fn need<'a>(v: &'a Option<String>, what: &str) -> Result<&'a str, ToolError> {
     v.as_deref()
@@ -57,12 +90,12 @@ impl Tool for MailTool {
         "mail"
     }
     fn description(&self) -> &'static str {
-        concat!(
-            "LucinaMail, her own mailbox ",
-            crate::default_account!(),
-            ". list: the newest inbox messages (uid, date, from, subject). read: one message by uid. \
-send: a real email from that mailbox. Sending asks Giuseppe before it goes out."
-        )
+        "LucinaMail. accounts: the addresses on this machine and the tools each one allows. \
+list: the newest inbox messages (uid, date, from, subject). read: one message by uid or id. \
+attachments: the files on one message. attachment: one pdf or text file; Junk and Deleted stay closed. \
+folders: the folders. send: a real email from that address. \
+account is the address, and is required when more than one address can do the action. \
+An address that was removed, or a tool that was taken off it, is refused. Sending asks the owner before it goes out."
     }
     fn parameters(&self) -> Value {
         schema_for::<Args>()
@@ -77,9 +110,22 @@ send: a real email from that mailbox. Sending asks Giuseppe before it goes out."
         mail::RUN_LIMIT
     }
     fn summarize(&self, args: &Value) -> String {
+        let account = args
+            .get("account")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .chars()
+            .take(80)
+            .collect::<String>();
+        let where_ = if account.is_empty() {
+            String::new()
+        } else {
+            format!(" {account}")
+        };
         match args.get("action").and_then(Value::as_str).unwrap_or("") {
+            "accounts" => "mail accounts".into(),
             "send" => format!(
-                "mail send to {}",
+                "mail send{where_} to {}",
                 args.get("to")
                     .and_then(Value::as_str)
                     .unwrap_or("")
@@ -88,25 +134,40 @@ send: a real email from that mailbox. Sending asks Giuseppe before it goes out."
                     .collect::<String>()
             ),
             "read" => format!(
-                "mail read {}",
+                "mail read{where_} {}",
                 args.get("uid").and_then(Value::as_u64).unwrap_or(0)
             ),
-            _ => "mail list".into(),
+            "folders" => format!("mail folders{where_}"),
+            "attachments" | "attachment" => format!("mail attachment{where_}"),
+            _ => format!("mail list{where_}"),
         }
     }
     async fn call(&self, args: Value, _ctx: &Ctx) -> ToolResult {
         let a: Args = super::args(args)?;
         let box_ = Mailbox::from_env();
         let result = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+            let account = a.account.as_deref();
             match a.action {
+                Action::Accounts => {
+                    let caps = box_.capabilities()?;
+                    Ok(json!({
+                        "addresses": caps.iter().map(|c| json!({
+                            "address": c.address,
+                            "account": c.name,
+                            "connected": c.connected,
+                            "tools": c.tools,
+                        })).collect::<Vec<_>>(),
+                    }))
+                }
                 Action::List => {
                     let count = a.count.unwrap_or(15);
                     if !(1..=50).contains(&count) {
                         return Err("count must be 1..=50".into());
                     }
-                    let rows = box_.list(count)?;
+                    let name = box_.resolve(account, "mail_list")?;
+                    let rows = box_.list(&name, count)?;
                     Ok(json!({
-                        "account": box_.account,
+                        "account": name,
                         "messages": rows.into_iter().map(|r| json!({
                             "uid": r.uid,
                             "date": r.date,
@@ -116,16 +177,38 @@ send: a real email from that mailbox. Sending asks Giuseppe before it goes out."
                     }))
                 }
                 Action::Read => {
-                    let uid = a.uid.ok_or_else(|| "this action needs uid".to_string())?;
-                    let text = box_.read(uid)?;
-                    Ok(json!({ "uid": uid, "text": text }))
+                    let name = box_.resolve(account, "mail_read")?;
+                    let id = message_id(a.uid, a.id.as_deref())?;
+                    let text = box_.read_id(&name, &id)?;
+                    Ok(json!({ "account": name, "id": id, "text": text }))
+                }
+                Action::Attachments => {
+                    let name = box_.resolve(account, "mail_attachment")?;
+                    let id = message_id(a.uid, a.id.as_deref())?;
+                    Ok(json!({ "account": name, "id": id, "text": box_.attachments(&name, &id)? }))
+                }
+                Action::Attachment => {
+                    let name = box_.resolve(account, "mail_attachment")?;
+                    let id = message_id(a.uid, a.id.as_deref())?;
+                    let file = need(&a.file, "file").map_err(|e| e.0)?;
+                    Ok(json!({
+                        "account": name,
+                        "id": id,
+                        "file": file,
+                        "text": box_.attachment(&name, &id, file)?,
+                    }))
+                }
+                Action::Folders => {
+                    let name = box_.resolve(account, "mail_folders")?;
+                    Ok(json!({ "account": name, "text": box_.folders(&name)? }))
                 }
                 Action::Send => {
+                    let name = box_.resolve(account, "mail_send")?;
                     let to = need(&a.to, "to").map_err(|e| e.0)?;
                     let subject = need(&a.subject, "subject").map_err(|e| e.0)?;
                     let text = need(&a.text, "text").map_err(|e| e.0)?;
-                    box_.send(to, subject, text)?;
-                    Ok(json!({ "sent": true, "to": to }))
+                    box_.send(&name, to, subject, text)?;
+                    Ok(json!({ "sent": true, "account": name, "to": to }))
                 }
             }
         })
