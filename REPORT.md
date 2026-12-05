@@ -201,6 +201,10 @@ is `computer`/`agents`/`notebooks`/`photos`, so no explicit-only gate is
 involved, and `diagnostics_*` stays out of both sets (`offered`,
 `src/mcp.rs:106`, needs a diagnostics store the harness has not).
 
+The same `secret_run` was missing from a third place, `tests/mcp.rs`
+`scopes_are_enforced` (`:205`), a hand-written list for a `chat`-only token:
+fixed by name in `5e3680af`, allowed by the lead under this same SVTEST-04 rule.
+
 ## 3. The fix — option (a): one shared list, names instead of numbers
 
 Chosen because it is strictly stronger than a count and is not weaker anywhere:
@@ -220,8 +224,8 @@ Chosen because it is strictly stronger than a count and is not weaker anywhere:
   (`token_add_scope_gives_the_computer_tools`) already asks for
   `computer_task` by name and was left alone.
 
-One commit, three test files, `rustfmt --edition 2021 --check` clean on all
-three.
+That is `0e357d84`: one commit, three test files, `rustfmt --edition 2021
+--check` clean on all three.
 
 ## 4. The green run
 
@@ -238,9 +242,9 @@ $ bq run --class long -- cargo test -p secretary-mcp --test mcp
 test result: FAILED. 34 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.53s
 ```
 
-`--test cli` is green. `--test mcp` has **one failure that predates this
-change and is not the same defect** — it needs the coordinator's word before it
-is touched, so it is reported and not fixed:
+`--test cli` is green. `--test mcp` had **one failure that predates this change
+and is not the same defect**; the lead allowed the one-name fix under the same
+SVTEST-04 rule, so it is in `5e3680af` (see the last paragraph of this section):
 
 `scopes_are_enforced`, `crates/secretary-mcp/tests/mcp.rs:205`:
 
@@ -264,22 +268,24 @@ checkable, not argued:
 - The test that *does* use the moved list, `initialize_and_tools_list`, is in
   the 34 that pass. So the move is sound and the remaining red is independent.
 
-Fixing it is a one-name addition (`"secret_run".to_string()` after
-`"secret_request"`); say the word and it goes in as its own commit. `--test
-mcp` cannot be green before that, and SVTEST-04 as written only authorises
-`cli.rs`.
+`5e3680af` adds that one name, `"secret_run".to_string()`, after
+`"secret_request"` — the position the server serves it, straight off the `left`
+line above — and nothing else: no other name, no assertion removed or loosened,
+`rustfmt --check` clean on the file. **Not run**: the lead runs the check, so
+the `FAILED. 34 passed; 1 failed` line above stays as it was observed before
+that commit, and the green of `--test mcp` is the lead's to record.
 
-Also found, not changed, for the same reason: `tests/oauth.rs` carries the same
-staleness — `:267` asserts 55 for a `read chat write` grant (real: 59) and
-`:338` asserts 32 for a `read`-only grant (real: 34, since `mail_list` and
-`mail_read` are `Scope::Read`). Not run here; read off `tools::specs()`.
+Still found and not changed, because nothing authorised it: `tests/oauth.rs`
+carries the same staleness — `:267` asserts 55 for a `read chat write` grant
+(real: 59) and `:338` asserts 32 for a `read`-only grant (real: 34, since
+`mail_list` and `mail_read` are `Scope::Read`). Not run here; read off
+`tools::specs()`.
 
 ## Commits
 
 - `0e357d84` LA-C117: `tests/cli.rs` counts what the server really serves (SVTEST-04)
-- this report
+- `5e3680af` LA-C117: `scopes_are_enforced` knows `secret_run` exists too
+- `2d72e928` LA-C117: the report, plus one more report commit for `5e3680af`
 
 Trailers on each: `Lead: LA`, `Run: LA-R253`, `Change: LA-C117`,
 `Fixes: SVTEST-04`.
-
----
