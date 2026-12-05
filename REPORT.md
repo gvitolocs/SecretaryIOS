@@ -1,143 +1,197 @@
-# CO-C018 — a share turn is never offered Juno's tools
+# LA-C108 — the owner's session data never lands on GitHub
 
-Change: CO-C018. Lead: CO. Run: CO-R077. Refs: LA-R172 (review, security).
-Branch `co-juno-shared-guard`, base `fe85e8c4` (live `lucina-rs`). Host nezopt.
-Everything below ran through `bq` (`--class long`), crate `lucina-server` only, `TMPDIR=$HOME/scratch/tmp`.
+Change: LA-C108. Lead: LA. Run: LA-R243. Refs: AGENT-18 (fixes).
+Branch `la-r243-session-data-guard`, base `1ccfad13` (`origin/main` as of 2026-12-05). Host nezopt.
+Rust only: one crate, one workflow, two systemd user units. Everything ran through `bq`
+with `TMPDIR=$HOME/scratch/tmp`.
 
-## The hole
+## 1. The hole
 
-`chat/share_turn.rs` builds the tools of a share turn in `tools_for` and dropped only
-`NOT_WITH_SHARED_CONTENT` — the six `secret*` names and `root_exec` — from the owner's own
-registry (`share_turn.rs:25`, used at `:244`). The owner registry is the one the server builds
-with the laptop in it: `lib.rs:675` adds `lucina_tools::tools::juno::all()` (`juno_tools`,
-`juno_call`, `juno_screenshot`, `juno_bash`, `juno_events` — `lucina-tools/src/tools/juno.rs:1354`)
-whenever `cfg.juno_tools` is on, and `Registry::builtin` never had them.
+An agent committed helper scripts to a branch of this **public** repository holding the owner's
+account details, his Keep secret names (`secret://personal/prod#<NAME>` in a word — his project, not
+the app's) and approval ids (`apr_` + 22 characters). It is not part of the app — it is his session.
+GitHub cannot refuse a push, so the answer has to be a check that fails loudly and reaches him
+anyway:
 
-So a share carrying a note — his words, and a picture/file whose text is untrusted and may itself
-carry an instruction — ran its tool loop with `Ctx::…with_origin(Origin::Owner).owner_turn()`
-(`share_turn.rs:276`) and the laptop's five tools listed to the model. `juno_call` and
-`juno_bash` are exactly the tools that act on his machine.
+- `crates/session-data-guard` — four rules over the lines a change **adds**, and a CLI.
+- `.github/workflows/session-data.yml` — every branch, every push, every pull request.
+- `deploy/session-data-guard/{service,timer}` — nezopt asks the remote every five minutes,
+  whether anyone pushed or not. **Not installed**: LA-R243 says the lead does, and the recipe is
+  in the service file's header.
 
-## 1. The red run
+One promise runs through all three: **the matched text is never carried and never printed**. A
+`Hit` is `{rule, path, line}` with no fourth field, and the report line is
+`approval_id tools/deploy-helper.sh:4`. The check can therefore be as loud as it needs to be
+without becoming a second copy of the leak.
 
-`chat::share_turn::tests::a_share_turn_gets_no_juno_tool` (in the existing test module, nothing
-else touched): his registry as `lib.rs` builds it — `Registry::builtin(&ToolSelection::All)` plus
-the real `juno::all()` — plus one invented `juno_clipboard` standing for the juno tool named after
-this fix, so the test asks for a prefix and not for five names. Both branches of the share are
-asked: a note ("what is this?", "check my university email for the 6th", the secret-save note) and
-the bare file, whose focused set is handed a `juno_screenshot` to prove the filter reaches it.
+## 2. The four rules, and the narrowing that came from main
 
-```
-$ bq run --class long --who CO-C018-red -- cargo test -p lucina-server --lib share_turn
-running 8 tests
-test chat::share_turn::tests::a_share_turn_gets_no_juno_tool ... FAILED
-test chat::share_turn::tests::an_asking_note_is_seen_and_a_mentioning_note_is_not ... ok
-test chat::share_turn::tests::the_busy_share_says_the_card_and_that_the_note_did_not_run ... ok
-test chat::share_turn::tests::the_secret_sentence_is_one_plain_line_in_the_reply_language ... ok
-test chat::share_turn::tests::the_share_reply_begins_with_the_secret_sentence_once ... ok
-test chat::share_turn::tests::a_bare_file_keeps_the_focused_set_and_secrets_stay_out ... ok
-test chat::share_turn::tests::a_request_with_an_image_gets_her_full_tools ... ok
-test chat::share_turn::tests::an_asking_note_still_gets_no_secret_tool ... ok
+`rules::scan(path, line)` is pure. The task said to narrow with a test rather than with an
+allow-list of files, and that is what happened — measured on main first, then written down.
 
-thread 'chat::share_turn::tests::a_share_turn_gets_no_juno_tool' (12838) panicked at crates/lucina-server/src/chat/share_turn.rs:419:17:
-what is this?: juno_tools offered next to shared content
-note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+| rule | hits | voids, and why it is legitimate |
+|---|---|---|
+| `keep_secret_name` | a word starting `KEEP_` carrying `PASSWORD`/`PSW`/`PIN`/`TOKEN`/`SECRET`/`KEY` as a `_`-separated segment | the Google Keep notes code (`KEEP_COLORS`, `KEEP_ROTATED`, `KEEP_BACKUP_DIR`), a keyword reached through a longer identifier (`LUCINA_SECRET_KEEP_QWEN_KEY_FILE`), a keyword that is only part of a word (`KEEP_KEYWORDS`), test material, and a name printed in prose to document it |
+| `secret_ref` | `secret://` followed by a reference | a placeholder (`secret://<project>/…`, `secret://{}/…`, `…#NAME`, the scheme alone, a regex for the format), the repository's own service projects [`APP_PROJECTS`] — `lucina`, `lucinaos`, `apis`, `agents`, `pokoin` — and test material |
+| `approval_id` | `apr_` + 20 or more of `[A-Za-z0-9_-]`, as its own word | test material: a path containing `test`/`fixture`, **or** a line inside a `#[cfg(test)]` module of a `.rs` file |
+| `email_in_tools` | any e-mail address under `tools/` | only domains IANA reserves for documentation (`example.com`, `.test`, `.invalid`, …) — nothing else voids an address |
 
-test result: FAILED. 7 passed; 1 failed; 0 ignored; 0 measured; 693 filtered out; finished in 0.11s
-```
+The voids are three, and none of them is a list of files: test material, doc prose (for the names)
+and the app's own projects (for references). Documentation never voids the address rule: the
+owner's e-mail in a helper script has no reading where it documents anything.
 
-Committed as the red commit before the fix (`ea528a27`), so the failure is in the branch history.
+`#[cfg(test)]` is the one thing a single line cannot say, so `git.rs` walks the file's braces —
+blind to comments, strings, raw strings, char literals and lifetimes — to learn which lines sit in a
+test module. `secretary-server/src/approvals.rs` and `src/notify/live.rs` hold ids of exactly the
+leaked shape inside such modules, and they are not hits.
 
-## 2. The fix
-
-`share_turn.rs:38` — one prefix rule, applied to both branches of `tools_for`:
-
-```rust
-const JUNO_PREFIX: &str = "juno_";
-
-/// `reg` without every `juno_*` tool.
-fn without_juno(reg: Registry) -> Registry {
-    let blocked: Vec<&str> = reg
-        .names()
-        .into_iter()
-        .filter(|name| name.starts_with(JUNO_PREFIX))
-        .collect();
-    reg.without(&blocked)
-}
-```
-
-`tools_for` now returns `without_juno(focused())` for a bare file and
-`without_juno(full.without(NOT_WITH_SHARED_CONTENT))` for a note. `Registry::without` matches names
-exactly, so the names to drop are read from the registry itself: the rule covers whatever the
-registry holds, including a juno tool added tomorrow. `NOT_WITH_SHARED_CONTENT` keeps its seven
-names; nothing else changed, and no other test was touched. Committed as `7742c797`.
-
-## 3. Can a share turn reach Juno another way? No.
-
-Checked, in order:
-
-- **Routing to a Juno turn.** `juno_turn::try_turn` has exactly one call site — `chat.rs:2286`,
-  inside `json_turn_rest`. A share leaves `json_turn` at `chat.rs:2099` (`return
-  share_turn::run(t, memory).await;`), and `json_turn` itself is called from one place
-  (`chat.rs:1385`). `juno_turn::wants_juno` (`juno_turn.rs:223`) is reached from `runs`, which is
-  reached from `route`, which is reached from that same `try_turn`. A message that carries shared
-  content therefore never runs a Juno loop, never settles a pending `juno_*` action
-  (`juno_turn.rs:244-308`) and never gets `JUNO_SYSTEM`/`NO_TOOL_RULE` from `planner_system`
-  through the Juno window. Nothing to block there: the early return is the block, and it predates
-  this change.
-- **A tool loop that skips the filter.** `tools_turn` (`chat.rs:3636`) runs `st.registry`
-  unfiltered, so it *would* offer the laptop next to shared content — but its only call site is
-  gated by `!normal_share` (`chat.rs:1131`), and the only share left out is a voice-only one, whose
-  message is his own transcript with no `<Shared content>` block (`share/mod.rs:1769-1776`,
-  `normal_share` at `chat.rs:1100`). Not a path to the laptop, and tools mode is not the live
-  planner. Left as it is.
-- **Before the share branch.** `decide::owner_answer` (`chat.rs:2055`) does run first, but it only
-  parses a `dc-…` answer, records it and files an ops line (`decide.rs:1524`, `record_ops` at
-  `decide.rs:882`); it executes no tool. `decide::status_answer` reads the log. `youtube_turn`
-  starts a background job of its own.
-- **The share's own tools.** `crate::share::tools::all` is `attachments_search` and
-  `attachments_get` (`share/tools.rs:14`) over the attachment memory. `grep -rn juno
-  crates/lucina-server/src/share/` returns nothing.
-- **The tools a note still gets.** `lucina_agents`, the delegate tools and the reach tools are in
-  the request set; neither `lucina-tools/src/tools/reach.rs` nor `delegate.rs` mentions juno, and
-  `crates/lucina-delegate` has no juno reference either — they speak to other services, not to the
-  laptop's bridge.
-
-One thing found and not changed, since it is a wording question rather than a door: a share that
-comes from Juno's Chat (`source: "juno-chat"`) still gets `JUNO_SYSTEM` in its system text through
-`juno_fact` (`chat.rs:1170`). Those tools are now absent from the offer, so the text describes
-laptop work she cannot do in this turn — and that same sentence tells her to act on the laptop
-*only* through `juno_*` calls made in the turn and never to claim one that did not happen
-(`chat.rs:78`), so it errs toward saying so rather than pretending. Worth a look in a change of its
-own; not guessed at here.
-
-## 4. Checks
+## 3. `tree` on today's main: clean, and here is what it looked at
 
 ```
-$ bq run --class long --who CO-C018-green-share -- cargo test -p lucina-server --lib share_turn
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 693 filtered out; finished in 0.17s
+$ ./target/release/session-data-guard tree 1ccfad13
+(exit 0, no output)
+```
+
+This worktree has no `origin` configured (`git remote -v` is empty — the lane setup points the
+common dir at `/home/nez/scratch/offload/lane/…`), so the rev scanned is `1ccfad13`, the commit
+`origin/main` was stated to be at when LA-R243 was written. On nezopt proper, `tree origin/main`
+is the same object.
+
+The scan is not vacuously clean. Measured at `1ccfad13`:
+
+- **776 candidate lines** are read: 686 in 96 files carry `KEEP_`, `secret://` or `apr_`, plus 90
+  `@`-bearing lines under `tools/`.
+- **140 `secret://` references.** 88 of them name `lucina` (80), `apis` (4), `lucinaos` (2),
+  `agents` (1), `pokoin` (1) — the application's own vaults, voided by the project rule. 11 lines
+  carry `secret://personal/prod#…`, all in `crates/lucina-server/tests/secret_keep.rs`, voided as
+  test material — **see §6, that one is the lead's call, not mine.**
+- **7 lines** hold an `apr_` id of the leaked shape: two in `secretary-server/src/approvals.rs`, two
+  in `src/notify/live.rs` (all four inside `#[cfg(test)]` modules), one in
+  `secretary-server/tests/notifications.rs` and two in `ios/SecretaryTests/ApprovalsTests.swift`
+  (test paths). Every one is a fixture: mixed case, twenty to twenty-two characters. The
+  guard caught this report spelling one out in full, which is why it is not spelled out here.
+- **19 lines** hold a `KEEP_…` name carrying one of the six words; 7 of them sit outside a test
+  path, and those are one `///` line, one `docs/design/secret-keep.md` example, one longer
+  identifier and four `#[test]` bodies.
+- **5 lines** under `tools/` hold an address: 4 on `example.test`, 1 on `lane.invalid`. Zero real
+  addresses.
+
+**Main is clean and stayed clean, so no rule needed widening.** The two narrowings that came out of
+this work were made because *the guard's own source* tripped it — `KEEP_KEYWORDS` containing `KEY`,
+and the `secret://|apr_` alternation in its own grep pattern — see the commit `7e21a41c`. Both are
+now matched on segment and cut at `|`, with a test each way and one test that scans the guard's own
+pattern lines.
+
+## 4. The CI gate
+
+`.github/workflows/session-data.yml`: `push` on `branches: ['**']` and `pull_request`,
+`permissions: contents: read`, no secret anywhere.
+
+- a normal push scans `github.event.before..github.event.after` — the lines *this push added*;
+- a created branch has an all-zero base, so there is no range: its whole tree is scanned;
+- a force-push past what was fetched cannot resolve the base: the same;
+- a deleted branch has an all-zero head: nothing landed, nothing to say;
+- exit 1 (a hit) and exit 2 (the check could not run) both stop the change. An unrunnable check is
+  never a pass.
+
+## 5. The timer, and the decision card I chose
+
+`session-data-guard watch --repo … --state …` is a oneshot unit on a 5-minute user timer:
+`git fetch --prune origin`, then for every remote branch and tag whose head the state file has not
+seen, the commits that are new to it — and for each, the lines that commit added on top of its first
+parent (a merge adds none: its lines came from the ref that was scanned).
+
+**The alert.** One line appended to the owner's Lucina timeline
+(`$LUCINA_DATA_DIR/timeline.jsonl`), with `meta: {kind: "watch", via: "session-data-guard"}`. That
+is the existing quiet route: `crates/secretary-server/src/notify/ingest.rs:162` — `agent_chat()`,
+which classify consults — returns true for any item with a non-empty `meta.via`, so the item is
+machine-written and **no notification is raised**. Nothing reaches the phone, and nothing new had to
+be added to get that.
+
+**The decision card, and what I chose.** Yes, a service-facing route exists:
+`POST /api/secretary/decisions` on lucina-rs loopback (`127.0.0.1:8790`), the same handler Lucina's
+own decisions go to; `/v1/decisions` is device-token-only and therefore wrong for a unit. So for
+`keep_secret_name` and `approval_id` — the two rules that say his *own* data is public, in
+`watch::ESCALATING` — one card is raised: `impact: high`, `reversible: false`, `urgency: high`,
+`topic: session-data-guard`, two options (revoke and rewrite the branch out / not mine, leave it).
+`secret_ref` and `email_in_tools` only tell, they do not ask: a reference is a name, not yet a
+value, and an address in a script is for him to read on the timeline. A card that cannot be raised
+is said about on stderr and never loses the timeline record, because the line is already written.
+
+**No new credential.** `SECRETARY_API_TOKEN_FILE` (falling back to `SECRETARY_API_TOKEN`) is the
+name `lucina-server/src/config.rs:485`, `decide.rs:1700` and `lucina-memo/src/prompter/mod.rs:57`
+already read, delivered by `%h/.config/lucina-rs/lucina.env`. The file is opened at the moment the
+card is posted and its content is never printed. `LUCINA_DATA_DIR` is the existing owner-data name
+from `deploy/lucina-presence.env.example`.
+
+**Once per `(branch, commit)`.** `~/.local/share/session-data-guard/state.json` holds each ref's
+last-scanned head and the commits reported for it; it is written as `<name>.json.tmp` and renamed,
+so a tick killed halfway leaves the old state readable. A ref the fetch pruned is dropped — which is
+correct and not a loss: a branch that comes back under the same name is a leak on GitHub again, and
+is reported again. A state file of another version stops the tick (exit 2) rather than being
+silently reset, because a reset re-reports everything. A commit that several refs hold is scanned
+under the first of them: the others are excluded from the search, being already covered.
+
+## 6. Found and not changed
+
+`crates/lucina-server/tests/secret_keep.rs` holds 11 `secret://personal/prod#KEEP_…` strings as
+test fixtures — `KEEP_TELEGRAM_BOT_TOKEN`, `KEEP_FLAREON_LIST_LOGIN`, `KEEP_JUNO_APP` alongside
+`KEEP_A`, `KEEP_B`. If any of those is the name of a real entry in his `personal` vault, then the
+name is public even though the value is not, and this repository's own test file is the leak. I
+kept the test-material void — the task voids test material explicitly for `approval_id`, and a rule
+that reports fixtures teaches everyone to ignore it — and **the lead should decide the other half**:
+let `secret_ref` ignore [`is_test_material`] too (one term in one `if` in `scan_with`) and
+`tree 1ccfad13` reports those 11 lines — each is `secret://personal/prod#…`, which is neither a
+placeholder nor an app project. Not guessed at here.
+
+## 7. Checks
+
+```
+$ bq run --class long --who LA-C108 -- cargo test -p session-data-guard
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; finished in 0.06s   (src/, lib)
+test result: ok. 0 passed; 0 failed; …                                          (bin)
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; finished in 2.54s    (tests/cli.rs)
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; finished in 4.91s   (tests/watch.rs)
+test result: ok. 0 passed; 0 failed; …                                           (doc-tests)
 (exit 0)
 
-$ bq run --class long --who CO-C018-green-juno -- cargo test -p lucina-server --lib juno_turn
-running 16 tests … all ok
-test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 685 filtered out; finished in 0.13s
-(exit 0)
-
-$ bq run --class long --who CO-C018-clippy -- cargo clippy -p lucina-server --lib
-    Checking lucina-server v0.1.0 (…/crates/lucina-server)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 19s
+$ bq run --class long --who LA-C108 -- cargo clippy -p session-data-guard --all-targets -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.34s
 (exit 0, no warning emitted)
 ```
 
-`rustfmt --edition 2021` on the one file changed (`share_turn.rs`), and `--check` on it is clean.
-The existing `tests/share.rs` case `a_request_with_an_image_has_her_full_tools` asks for calendar,
-notes, tasks and reminders in the offer and forbids `secrets_status` — read, not run: the fix
-removes only `juno_*` names, so it holds. No other test mentions the share's tool list.
+56 tests, and the ones that matter were red first: a root commit (`<sha>^` does not exist) failed
+until `commit_hits` diffed against the empty tree `4b825dc6`; a commit sitting on a branch and its
+tag was reported **zero** times until the tick stopped excluding refs it had never scanned; a branch
+deleted and re-pushed failed on `checkout -b` until the fixture used `-B`; and the guard reported
+three lines of its own source until both rules were narrowed.
+
+`cargo fmt -p session-data-guard -- --check` is clean (only this crate's files were touched),
+`Cargo.lock` carries the new package, and the branch scans itself clean:
+
+```
+$ ./target/release/session-data-guard diff 1ccfad13 HEAD   → exit 0
+$ ./target/release/session-data-guard tree HEAD            → exit 0
+```
+
+Nothing outside `tempfile` is written by a test, no test opens a socket beyond 127.0.0.1, no
+`.env`/token file is read by anything here, nothing was killed and no sudo was used.
+
+## 8. The enforcement line
+
+For `~/.claude/reference/enforcement.md` — rule, check, where it runs (the lead adds it):
+
+```
+- **Session data never on GitHub** (owner's account details, `secret://…#KEEP_…` names, `apr_…` ids, his address under `tools/`): `session-data-guard diff|tree` in `.github/workflows/session-data.yml` on every push and PR of every branch, and `session-data-guard watch` as the nezopt user timer `session-data-guard.timer` every 5 min → quiet timeline line, plus a decision card for `keep_secret_name`/`approval_id`. LA-C108 / LA-R243 / AGENT-18.
+```
 
 ## Commits
 
-- `ea528a27` CO-C018: red test — a share turn is offered the laptop's tools
-- `7742c797` CO-C018: a share turn never gets a juno_* tool
+- `31df5b90` LA-C108: the session-data guard crate, four rules over added lines
+- `0a439120` LA-C108: the CI gate that scans every branch for session data
+- `7e21a41c` LA-C108: the keyword is a segment, and an alternation is not a name
+- `c36db396` LA-C108: the nezopt timer that watches the remote, not installed
+- `e70bc3de` LA-C108: the gate and the timer, tested against a real repository
 - this report
 
-Trailers on each: `Lead: CO`, `Run: CO-R077`, `Change: CO-C018`, `Refs: LA-R172`.
+Trailers on each: `Lead: LA`, `Run: LA-R243`, `Change: LA-C108`, `Fixes: AGENT-18`.
