@@ -61,7 +61,9 @@ pub fn default_state_dir() -> Result<PathBuf, String> {
 }
 
 pub fn dev_enabled() -> bool {
-    std::env::var(DEV_ENV).map(|v| v == "1" || v == "true").unwrap_or(false)
+    std::env::var(DEV_ENV)
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false)
 }
 
 /// Replace a leading `$HOME` with `~` (Paseo `shortenPath`).
@@ -89,10 +91,15 @@ mod tests {
             default_socket_from(v.map(Into::into), x.map(Into::into), h.map(Into::into))
         };
         assert_eq!(s(Some("/s.sock"), None, None), Ok(PathBuf::from("/s.sock")));
-        assert_eq!(s(None, Some("/run/u"), None), Ok(PathBuf::from("/run/u/lucina-agentd/agentd.sock")));
+        assert_eq!(
+            s(None, Some("/run/u"), None),
+            Ok(PathBuf::from("/run/u/lucina-agentd/agentd.sock"))
+        );
         assert_eq!(
             s(None, None, Some("/home/x")),
-            Ok(PathBuf::from("/home/x/.local/state/lucina-agentd/agentd.sock"))
+            Ok(PathBuf::from(
+                "/home/x/.local/state/lucina-agentd/agentd.sock"
+            ))
         );
         let e = s(None, None, None).unwrap_err();
         assert!(e.contains("HOME") && e.contains("--socket"), "{e}");
@@ -100,7 +107,10 @@ mod tests {
 
     #[test]
     fn a_home_that_is_not_set_is_refused_not_put_in_tmp() {
-        assert_eq!(home_from(Some("/home/x".into())), Ok(PathBuf::from("/home/x")));
+        assert_eq!(
+            home_from(Some("/home/x".into())),
+            Ok(PathBuf::from("/home/x"))
+        );
         for bad in [None, Some(""), Some("rel/dir")] {
             let e = home_from(bad.map(Into::into)).unwrap_err();
             assert!(e.contains("HOME"), "{bad:?}: {e}");
