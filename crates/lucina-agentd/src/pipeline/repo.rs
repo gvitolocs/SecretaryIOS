@@ -1464,4 +1464,181 @@ mod tests {
         assert!(by_name[1..].iter().all(|(_, s)| *s), "{by_name:?}");
         assert!(by_name.len() > 1);
     }
+
+    /// A repo on disk with the scanner's layout (CRCI-08): two crates, each with its own
+    /// `Cargo.toml`, and `root` (if any) as the root manifest. Its crates are read the way the
+    /// merge job reads them (each manifest through [`crate_of`]). The scratch is next to the
+    /// test binary, never `/tmp`.
+    fn scanner_repo(root: Option<&str>) -> (tempfile::TempDir, Vec<Crate>, bool) {
+        let scratch = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let dir = tempfile::Builder::new()
+            .prefix("crci08-")
+            .tempdir_in(scratch)
+            .unwrap();
+        let mut manifests = vec![
+            (
+                "native/mobile_core/Cargo.toml",
+                "[package]\nname = \"pokoin-mobile-core\"\n",
+            ),
+            (
+                "training/stamps/overlay/pairs/Cargo.toml",
+                "[package]\nname = \"stamp-pairs\"\n",
+            ),
+        ];
+        if let Some(r) = root {
+            manifests.push(("Cargo.toml", r));
+        }
+        let (mut crates, mut has_workspace) = (Vec::new(), false);
+        for (f, text) in manifests {
+            let path = dir.path().join(f);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            let read = std::fs::read_to_string(&path).unwrap();
+            let d = f.strip_suffix("Cargo.toml").unwrap().trim_end_matches('/');
+            if d.is_empty() && read.contains("[workspace]") {
+                has_workspace = true;
+            }
+            crates.extend(crate_of(d, &read));
+        }
+        (dir, crates, has_workspace)
+    }
+
+    #[test]
+    fn without_a_root_manifest_each_touched_crate_runs_by_its_manifest_path() {
+        let (_dir, crates, ws) = scanner_repo(None);
+        let (g, notes) = plan_with(
+            &Rules::default(),
+            &files(&["native/mobile_core/src/lib.rs"]),
+            &crates,
+            ws,
+            "A..B",
+            &[],
+            false,
+        );
+        assert_eq!(names(&g), ["diffgate", "cargo test (native/mobile_core)"]);
+        assert_eq!(
+            g[1].run,
+            "cargo test --quiet --manifest-path native/mobile_core/Cargo.toml"
+        );
+        assert_eq!(notes[1], "cargo test: runs (cargo = \"touched\")");
+        // cargo = "check": one check per crate, by its manifest.
+        let (g, _) = plan_with(
+            &with("check", &[]),
+            &files(&["native/mobile_core/src/lib.rs"]),
+            &crates,
+            ws,
+            "A..B",
+            &[],
+            false,
+        );
+        assert_eq!(
+            g[1].run,
+            "cargo check --quiet --manifest-path native/mobile_core/Cargo.toml"
+        );
+        assert!(g.iter().all(|g| !g.run.contains(" -p ")), "{g:?}");
+    }
+
+    #[test]
+    fn without_a_root_manifest_a_change_in_both_crates_runs_both() {
+        let (_dir, crates, ws) = scanner_repo(None);
+        let (g, _) = plan_with(
+            &Rules::default(),
+            &files(&[
+                "native/mobile_core/src/lib.rs",
+                "training/stamps/overlay/pairs/src/main.rs",
+                "training/stamps/overlay/pairs/Cargo.lock",
+            ]),
+            &crates,
+            ws,
+            "A..B",
+            &[],
+            false,
+        );
+        let runs: Vec<&str> = g.iter().map(|g| g.run.as_str()).collect();
+        assert_eq!(
+            runs[1..],
+            [
+                "cargo test --quiet --manifest-path native/mobile_core/Cargo.toml",
+                "cargo test --quiet --manifest-path training/stamps/overlay/pairs/Cargo.toml",
+            ]
+        );
+    }
+
+    #[test]
+    fn without_a_root_manifest_a_rust_file_in_no_crate_is_refused() {
+        let (_dir, crates, ws) = scanner_repo(None);
+        let (g, notes) = plan_with(
+            &Rules::default(),
+            &files(&[
+                "native/mobile_core/src/lib.rs",
+                "tools/stray.rs",
+                "docs/x.md",
+            ]),
+            &crates,
+            ws,
+            "A..B",
+            &[],
+            false,
+        );
+        let line = "REFUSED: tools/stray.rs is in no crate (no Cargo.toml above it, and the repo has no root Cargo.toml)";
+        assert_eq!(names(&g)[..2], ["diffgate", "cargo (file in no crate)"]);
+        assert_eq!(g[1].run, format!("echo '{line}' >&2; exit 1"));
+        assert!(!g[1].slot);
+        assert!(notes.iter().any(|n| n == line), "{notes:?}");
+        // A lock file at the root of such a repo is refused the same way.
+        let (g, _) = plan_with(
+            &Rules::default(),
+            &files(&["Cargo.lock"]),
+            &crates,
+            ws,
+            "A..B",
+            &[],
+            false,
+        );
+        assert!(
+            g[1].run.contains("REFUSED: Cargo.lock is in no crate"),
+            "{g:?}"
+        );
+        // The refusing gate fails, and says the line.
+        let out = std::process::Command::new("sh")
+            .args(["-c", &g[1].run])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).starts_with("REFUSED: Cargo.lock"));
+    }
+
+    #[test]
+    fn a_root_workspace_keeps_the_p_command_byte_for_byte() {
+        let (_dir, crates, ws) = scanner_repo(Some(
+            "[workspace]\nmembers = [\"native/mobile_core\", \"training/stamps/overlay/pairs\"]\n",
+        ));
+        assert!(ws);
+        let (g, _) = plan_with(
+            &Rules::default(),
+            &files(&[
+                "native/mobile_core/src/lib.rs",
+                "training/stamps/overlay/pairs/src/main.rs",
+                "tools/stray.rs",
+            ]),
+            &crates,
+            ws,
+            "A..B",
+            &[],
+            false,
+        );
+        let runs: Vec<&str> = g.iter().map(|g| g.run.as_str()).collect();
+        assert_eq!(
+            runs,
+            [
+                "diffgate --repo . --range A..B",
+                "cargo check --quiet --workspace",
+                "cargo test --quiet -p pokoin-mobile-core -p stamp-pairs",
+            ]
+        );
+    }
 }
