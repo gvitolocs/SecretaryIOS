@@ -453,7 +453,7 @@ impl Manager {
     pub(in crate::manager) fn spawn_remote(&self, id: String, host: Host, resume: bool) {
         let manager = self.clone();
         tokio::spawn(async move {
-            let _unlaunch = Unlaunch {
+            let unlaunch = Unlaunch {
                 manager: manager.clone(),
                 id: id.clone(),
             };
@@ -472,6 +472,9 @@ impl Manager {
                 Ok(()) => {}
                 Err(Stop::Suspend(note)) => {
                     tracing::warn!(job = %id, host = %host.name, "{note}");
+                    // Out of `launching` before the run is suspended: a resume can claim it only
+                    // once its id is free for the resume's own place there.
+                    drop(unlaunch);
                     manager.update_job(&id, |j| {
                         j.state = WorkState::Suspended;
                         j.note = Some(note);
