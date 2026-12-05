@@ -44,7 +44,11 @@ final class ChatBubbleSelectionTests: XCTestCase {
     func testCodeStaysMonospaced() {
         let (result, words) = ui("run `swift build` now")
         let code = font(result, words, "swift")
-        XCTAssertTrue(code?.fontDescriptor.design == .monospaced, "a code span keeps the monospaced face")
+        // `UIFontDescriptor` has no `design`, so the face is compared to the one the conversion builds for a
+        // code span, and to the body face it must not be.
+        let monospaced = UIFont.monospacedSystemFont(ofSize: base.pointSize, weight: .regular)
+        XCTAssertEqual(code?.fontName, monospaced.fontName, "a code span keeps the monospaced face")
+        XCTAssertNotEqual(code?.fontName, base.fontName, "never the proportional body face")
         XCTAssertEqual(code?.pointSize, base.pointSize, "at the size the Text shows")
     }
 

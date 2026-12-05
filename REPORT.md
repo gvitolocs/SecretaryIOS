@@ -118,6 +118,16 @@ of anything else. No existing test was edited.
 
 ## 6. What could not be done, and what to watch on the Mac
 
+- **Round 3: the Mac build found one more, in the unit test — `UIFontDescriptor` has no `design`.** The
+  monospaced-code assertion read `fontDescriptor.design == .monospaced`, a SwiftUI notion (`Font.Design`)
+  rather than a UIKit one. It now compares the face the conversion produced against the face it builds for a
+  code span (`UIFont.monospacedSystemFont(ofSize:weight:)`, the same call) by `fontName`, and additionally
+  against the body font, so a code span that came out in the proportional body face fails on both counts. The
+  size assertion stays. `symbolicTraits` was not used instead because whether `monospacedSystemFont` carries
+  `.traitMonoSpace` is not known from nezopt, and a test that guesses at a trait would fail for the wrong
+  reason. Nothing else in either test file reads a property UIKit does not have: the rest is `symbolicTraits`,
+  `pointSize`, `fontName`, `attribute(_:at:effectiveRange:)`, `enumerateAttribute(_:in:using:)` and
+  `String(source.characters)` on the app side, and plain XCUITest queries on the UI side.
 - **Round 2: the Mac build found two errors here, and both were the shape of mistake nezopt cannot see.**
   `SelectableBubbleText.swift` bound `NSRange(run.range, in: source)` with `guard let` — that initialiser for an
   `AttributedString` range is not optional, only the `String` one is — and named the intent type
@@ -125,10 +135,13 @@ of anything else. No existing test was edited.
   `VaultView.swift:360` already spells correctly, in this tree, one screen away). Fixed in the round-2 commit;
   `run.range` is now a plain `let` with the `upperBound <= length` check kept as its own guard. Nothing else in
   the file or in either test used either pattern: the tests only build `NSRange(location:length:)` over the
-  `NSAttributedString` and look at `UIFont` traits, and no other file in `ios/` converts an
+  `NSAttributedString`, and no other file in `ios/` converts an
   `AttributedString` run range.
-- **Nothing was compiled or run.** No build, no unit test, no UI test: nezopt has no iOS toolchain. The code
-  is written against the APIs' documented availability and against precedent in this tree (`ComposerTextView`
+- **Nothing was compiled or run here.** nezopt has no iOS toolchain, so every claim below is the lead's Mac
+  build's, not this host's: as of round 3 the app target compiles, and the unit tests and the UI tests have
+  still never been executed — the six unit assertions and the four UI checks are unproven, and the first run of
+  either suite on the Mac is where they will be learned. The code is written against the APIs' documented
+  availability and against precedent in this tree (`ComposerTextView`
   for the representable, its sizing and its coordinator; `PixivReaderZoom` for a `@MainActor` coordinator with
   an `@objc` recognizer action; `NoteText` reading `run.link` off markdown's runs; `DrivePreviews` writing
   `inlinePresentationIntent`).
