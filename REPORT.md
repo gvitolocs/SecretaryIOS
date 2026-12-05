@@ -141,3 +141,145 @@ removes only `juno_*` names, so it holds. No other test mentions the share's too
 - this report
 
 Trailers on each: `Lead: CO`, `Run: CO-R077`, `Change: CO-C018`, `Refs: LA-R172`.
+
+---
+
+# LA-R253 — `tests/cli.rs` counts the tools the server really serves (SVTEST-04)
+
+Change: LA-C117. Lead: LA. Run: LA-R253. Fixes: SVTEST-04.
+Branch `la-r253-svtest04-cli-count`, base `3fd382fe` (`origin/main`). Host nezopt.
+Test-only, allowed by the coordinator for VALUES ONLY. Both runs through `bq
+run --class long`, `TMPDIR=$HOME/scratch/tmp`. No `src/` file touched.
+
+## The defect
+
+`tests/cli.rs::token_issue_list_revoke` hardcoded the tool count of a fresh
+token: 55 for a `read,chat,write` token (`:49`) and 38 for the default
+`read,chat` one (`:54`, `:85`). `tests/mcp.rs` kept its list current and
+`cli.rs` was never told, so `--test cli` is red on main.
+
+## 1. The red run
+
+`bq run --class long -- cargo test -p secretary-mcp --test cli`, on the
+untouched tree (`3fd382fe`):
+
+```
+running 2 tests
+test token_add_scope_gives_the_computer_tools ... ok
+test token_issue_list_revoke ... FAILED
+
+---- token_issue_list_revoke stdout ----
+
+thread 'token_issue_list_revoke' (6615) panicked at crates/secretary-mcp/tests/cli.rs:49:5:
+assertion `left == right` failed
+  left: 59
+ right: 55
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+```
+
+Red as reported: the server serves 59, the test asked for 55.
+
+## 2. What was added since 55, and who sees it
+
+`tools/list` filters `tools::specs()` by `ToolSpec::allowed` (`src/mcp.rs:403`,
+`src/tools.rs:821`): a tool is listed when its own `scope` is granted, or the
+`also_allowed` alternative is. The four names that arrived after `cli.rs` was
+written (`git show 360a7085 -- …/tests/mcp.rs`, `git show b7387111 -- …/tests/mcp.rs`):
+
+| tool | commit | scope (`src/tools.rs`) | the `read,chat,write` token | the `grok` token, `read,chat` |
+|---|---|---|---|---|
+| `mail_list` | `360a7085` | `Scope::Read` (`:960`) | yes | yes |
+| `mail_read` | `360a7085` | `Scope::Read` (`:962`) | yes | yes |
+| `mail_send` | `360a7085` | `Scope::Write` (`:964`) | yes | **no** |
+| `secret_run` | `b7387111` | `Scope::Chat` (`:865`) | yes | yes |
+
+`token issue --scopes` defaults to `read,chat` (`src/cli.rs:63`), which is why
+the second token is the `grok` column. So 55 → **59** and 38 → **41**;
+`mail_send` is the only one of the four the default scopes miss. None of them
+is `computer`/`agents`/`notebooks`/`photos`, so no explicit-only gate is
+involved, and `diagnostics_*` stays out of both sets (`offered`,
+`src/mcp.rs:106`, needs a diagnostics store the harness has not).
+
+## 3. The fix — option (a): one shared list, names instead of numbers
+
+Chosen because it is strictly stronger than a count and is not weaker anywhere:
+
+- `ALL_TOOLS` moved from `tests/mcp.rs` to `tests/common/mod.rs`, byte-identical
+  (same 59 names, same order, `[&str; 59]`), verified with `diff` against the
+  block taken out of `3fd382fe`. `tests/mcp.rs` still gets it through
+  `use common::*;`, so its `assert_eq!(names, ALL_TOOLS)` is unchanged.
+- `cli.rs:49` is now `assert_eq!(h.tool_names(&token).await, ALL_TOOLS)` — the
+  exact names, in listing order, for the `read,chat,write` token. `mcp.rs`
+  applies no filter of its own, so there is no filter to carry over.
+- `READ_CHAT_TOOLS: [&str; 41]` joins it in `common/mod.rs`: `ALL_TOOLS` minus
+  the eighteen `Scope::Write` names, derived from `tools::specs()` and checked
+  with `grep`/`diff` rather than by hand. Both `grok` assertions (`:54`, `:85`)
+  compare against it by name.
+- No `>=`, no `contains`, no count left in the test. The third `cli.rs` case
+  (`token_add_scope_gives_the_computer_tools`) already asks for
+  `computer_task` by name and was left alone.
+
+One commit, three test files, `rustfmt --edition 2021 --check` clean on all
+three.
+
+## 4. The green run
+
+```
+$ bq run --class long -- cargo test -p secretary-mcp --test cli
+running 2 tests
+test token_add_scope_gives_the_computer_tools ... ok
+test token_issue_list_revoke ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+(exit 0)
+
+$ bq run --class long -- cargo test -p secretary-mcp --test mcp
+test result: FAILED. 34 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.53s
+```
+
+`--test cli` is green. `--test mcp` has **one failure that predates this
+change and is not the same defect** — it needs the coordinator's word before it
+is touched, so it is reported and not fixed:
+
+`scopes_are_enforced`, `crates/secretary-mcp/tests/mcp.rs:205`:
+
+```
+assertion `left == right` failed
+  left: ["ask_lucina", "lucina_decide", "lucina_decision_status", "lucina_decision_withdraw", "secret_request", "secret_run", "lucina_job_status"]
+ right: ["ask_lucina", "lucina_decide", "lucina_decision_status", "lucina_decision_withdraw", "secret_request", "lucina_job_status"]
+```
+
+That `vec![…]` is a hand-written expectation of a `chat`-only token, and
+`b7387111` put `secret_run` in as `Scope::Chat` without adding it there — the
+same third place, one file over. That it is not this change's doing is
+checkable, not argued:
+
+- `git diff --stat 3fd382fe HEAD` → `cli.rs`, `common/mod.rs`, `mcp.rs` only.
+  **No `src/` file changed**, so nothing that produces the list changed.
+- The failing block is byte-identical between base and HEAD: `diff` of
+  `git show 3fd382fe:…/mcp.rs` lines 266-278 against HEAD lines 204-216 is
+  empty (the 62-line shift is the moved `ALL_TOOLS`). The moved `const` is not
+  referenced anywhere in `scopes_are_enforced`.
+- The test that *does* use the moved list, `initialize_and_tools_list`, is in
+  the 34 that pass. So the move is sound and the remaining red is independent.
+
+Fixing it is a one-name addition (`"secret_run".to_string()` after
+`"secret_request"`); say the word and it goes in as its own commit. `--test
+mcp` cannot be green before that, and SVTEST-04 as written only authorises
+`cli.rs`.
+
+Also found, not changed, for the same reason: `tests/oauth.rs` carries the same
+staleness — `:267` asserts 55 for a `read chat write` grant (real: 59) and
+`:338` asserts 32 for a `read`-only grant (real: 34, since `mail_list` and
+`mail_read` are `Scope::Read`). Not run here; read off `tools::specs()`.
+
+## Commits
+
+- `0e357d84` LA-C117: `tests/cli.rs` counts what the server really serves (SVTEST-04)
+- this report
+
+Trailers on each: `Lead: LA`, `Run: LA-R253`, `Change: LA-C117`,
+`Fixes: SVTEST-04`.
+
+---
