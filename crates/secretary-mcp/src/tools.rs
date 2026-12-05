@@ -2275,7 +2275,11 @@ impl Tools<'_> {
     }
 
     pub async fn mail_accounts(&self, _args: &JsonObject) -> ToolResult {
-        let v = self.app.backend.post("/v1/mail/accounts", &json!({})).await?;
+        let v = self
+            .app
+            .backend
+            .post("/v1/mail/accounts", &json!({}))
+            .await?;
         let Some(addresses) = v.get("addresses").and_then(Value::as_array) else {
             return Ok("no address is connected".into());
         };
@@ -2316,7 +2320,12 @@ impl Tools<'_> {
             return Err(bad("count must be 1..=50"));
         }
         let mut body = json!({"count": count});
-        if let Some(account) = a.account.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(account) = a
+            .account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             body["account"] = json!(account);
         }
         let v = self.app.backend.post("/v1/mail/list", &body).await?;
@@ -2349,7 +2358,12 @@ impl Tools<'_> {
             return Err(bad("uid must be at least 1"));
         }
         let mut body = json!({"uid": a.uid});
-        if let Some(account) = a.account.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(account) = a
+            .account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             body["account"] = json!(account);
         }
         let v = self.app.backend.post("/v1/mail/read", &body).await?;
@@ -2366,14 +2380,15 @@ impl Tools<'_> {
         }
         let text = check_text("text", &a.text, 20_000)?;
         let mut body = json!({"to": to, "subject": subject, "text": text});
-        if let Some(account) = a.account.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(account) = a
+            .account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             body["account"] = json!(account);
         }
-        let v = self
-            .app
-            .backend
-            .post("/v1/mail/send", &body)
-            .await?;
+        let v = self.app.backend.post("/v1/mail/send", &body).await?;
         let sent = v.get("to").and_then(Value::as_str).unwrap_or(&to);
         Ok(format!("sent to {sent}"))
     }

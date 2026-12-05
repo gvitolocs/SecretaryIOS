@@ -366,8 +366,14 @@ pub struct ComposedSend {
 /// A send the caller wrote out in full. "Do not send anything else" and "do not start a browser"
 /// in the same message do not cancel it: those forbid a second letter and the computer.
 pub fn composed_send(text: &str) -> Option<ComposedSend> {
-    let from = capture(text, r"(?i)\bfrom\s+([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})")?;
-    let to = capture(text, r"(?i)\bto\s+([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})")?;
+    let from = capture(
+        text,
+        r"(?i)\bfrom\s+([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})",
+    )?;
+    let to = capture(
+        text,
+        r"(?i)\bto\s+([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})",
+    )?;
     let subject = capture(text, r"(?i)\bsubject:\s*(.+?)(?:\.\s*body:|\s+body:)")?;
     let body = capture(
         text,
@@ -421,9 +427,7 @@ pub fn email_action(text: &str) -> Option<&'static str> {
         return Some("email.send");
     }
     // The same mail looks the computer route used to take, when he did not name a machine.
-    if classify(&t).is_none() {
-        return None;
-    }
+    classify(&t)?;
     if list_request(&t) {
         Some("email.list")
     } else {
@@ -455,6 +459,7 @@ fn names_browser(text: &str) -> bool {
     re!(r"\b(?:browser|chromium)\b", "i").test(text)
 }
 
+#[allow(dead_code)] // kept for the mail-word check the computer route used to call
 fn mail_request(text: &str) -> bool {
     let strong = re!(MAIL_STRONG, "i").test(text);
     let weak = re!(MAIL_WEAK, "i").test(text);
@@ -480,11 +485,7 @@ fn send_order(text: &str) -> bool {
     )
     .test(text)
         && (re!(MAIL_STRONG, "i").test(text) || re!(MAIL_WEAK, "i").test(text))
-        && !re!(
-            r"\b(?:has|have|had|did|does|ho|ha|già|already)\b",
-            "i"
-        )
-        .test(text)
+        && !re!(r"\b(?:has|have|had|did|does|ho|ha|già|already)\b", "i").test(text)
 }
 
 /// The caller forbids the action, or is only asking whether it exists. That is not a computer job.

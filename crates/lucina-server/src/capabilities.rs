@@ -427,8 +427,14 @@ mod tests {
         ] {
             let sys = p.reply_system("Lucina MCP", question, "", "", "", chrono::Utc::now());
             assert!(sys.contains("LucinaMail"), "{question}: {sys}");
-            assert!(sys.contains("removing the address takes them away"), "{question}: {sys}");
-            assert!(!sys.contains("cannot read her own mailbox"), "{question}: {sys}");
+            assert!(
+                sys.contains("removing the address takes them away"),
+                "{question}: {sys}"
+            );
+            assert!(
+                !sys.contains("cannot read her own mailbox"),
+                "{question}: {sys}"
+            );
             let _ = own;
         }
     }

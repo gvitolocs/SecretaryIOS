@@ -88,7 +88,9 @@ impl Mailbox {
             Err(e) if unknown_command(&e) || e.contains("not understood") => {
                 match self.capabilities_from_status() {
                     Ok(caps) => Ok(caps),
-                    Err(status) if unknown_command(&status) || status.contains("not understood") => {
+                    Err(status)
+                        if unknown_command(&status) || status.contains("not understood") =>
+                    {
                         Err(e)
                     }
                     Err(status) => Err(status),
@@ -198,7 +200,8 @@ impl Mailbox {
             Some(host) => {
                 let host = ssh_host(host)?;
                 let remote = remote_command(&self.dir, &self.bin, args);
-                let ssh_bin = std::env::var_os("LUCINAMAIL_SSH_BIN").unwrap_or_else(|| "ssh".into());
+                let ssh_bin =
+                    std::env::var_os("LUCINAMAIL_SSH_BIN").unwrap_or_else(|| "ssh".into());
                 let mut cmd = Command::new(ssh_bin);
                 cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"])
                     .arg(host)
@@ -281,7 +284,10 @@ pub fn ssh_host(host: &str) -> Result<String, String> {
 /// cannot become a second command on Juno.
 pub fn remote_command(dir: &std::path::Path, bin: &std::path::Path, args: &[&str]) -> String {
     let mut parts = Vec::with_capacity(args.len() + 2);
-    parts.push(format!("LUCINAMAIL_DIR={}", sh_quote(&dir.to_string_lossy())));
+    parts.push(format!(
+        "LUCINAMAIL_DIR={}",
+        sh_quote(&dir.to_string_lossy())
+    ));
     parts.push(sh_quote(&bin.to_string_lossy()));
     for arg in args {
         parts.push(sh_quote(arg));
@@ -331,7 +337,7 @@ pub fn parse_entity_names(stdout: &str) -> Vec<String> {
     stdout
         .lines()
         .filter_map(|line| {
-            let name = line.trim().split_whitespace().next().unwrap_or("");
+            let name = line.split_whitespace().next().unwrap_or("");
             if name.is_empty() || name.starts_with('#') || name.starts_with("LucinaMail") {
                 None
             } else {
@@ -427,10 +433,16 @@ pub fn merge_accounts_and_grants(
 }
 
 fn all_tools() -> Vec<String> {
-    ["mail_list", "mail_read", "mail_attachment", "mail_send", "mail_folders"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
+    [
+        "mail_list",
+        "mail_read",
+        "mail_attachment",
+        "mail_send",
+        "mail_folders",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 pub fn pick(caps: &[Cap], requested: Option<&str>, tool: &str) -> Result<String, String> {
@@ -625,11 +637,17 @@ mod tests {
             "ada@example.com\tada\tconnected\tmail_list mail_read mail_attachment\nbea@example.com\t\tmissing\tmail_send\n",
         )
         .unwrap();
-        assert_eq!(caps[0].summary(), "ada@example.com (signed in): mail_list mail_read mail_attachment");
+        assert_eq!(
+            caps[0].summary(),
+            "ada@example.com (signed in): mail_list mail_read mail_attachment"
+        );
         assert!(caps[0].allows("mail_read"));
         assert!(!caps[0].allows("mail_send"));
         assert!(!caps[1].connected);
-        assert_eq!(caps[1].summary(), "bea@example.com (not signed in): mail_send");
+        assert_eq!(
+            caps[1].summary(),
+            "bea@example.com (not signed in): mail_send"
+        );
         assert!(parse_capabilities("not a line\n").is_err());
     }
 
@@ -650,7 +668,10 @@ mod tests {
             },
         ];
         assert_eq!(pick(&caps, None, "mail_send").unwrap(), "bea");
-        assert_eq!(pick(&caps, Some("Ada@Example.com"), "mail_list").unwrap(), "ada");
+        assert_eq!(
+            pick(&caps, Some("Ada@Example.com"), "mail_list").unwrap(),
+            "ada"
+        );
         assert!(pick(&caps, Some("ada@example.com"), "mail_send")
             .unwrap_err()
             .contains("may not"));
@@ -665,7 +686,9 @@ mod tests {
                 tools: vec!["mail_list".into()],
             },
         ];
-        assert!(pick(&both, None, "mail_list").unwrap_err().contains("which address"));
+        assert!(pick(&both, None, "mail_list")
+            .unwrap_err()
+            .contains("which address"));
     }
 
     #[test]
@@ -732,16 +755,27 @@ mod tests {
         let grants = parse_grants("gvitolocs@gmail.com\tlist read send folders\n").unwrap();
         assert_eq!(
             grants[0].1,
-            vec!["mail_list", "mail_read", "mail_attachment", "mail_send", "mail_folders"]
+            vec![
+                "mail_list",
+                "mail_read",
+                "mail_attachment",
+                "mail_send",
+                "mail_folders"
+            ]
         );
         let caps = merge_accounts_and_grants(&accounts, &grants);
         assert!(!caps[0].connected);
         assert_eq!(caps[0].address, "gvitolocs@gmail.com");
         assert!(caps[1].connected && caps[1].name == "au810677");
         assert!(caps[2].allows("mail_send"));
-        assert!(parse_account_list("No account in /data/lucina/mail.\n").unwrap().is_empty());
+        assert!(parse_account_list("No account in /data/lucina/mail.\n")
+            .unwrap()
+            .is_empty());
         assert!(parse_account_list("usage: lucinamail\n").is_err());
-        assert_eq!(parse_entity_names("Personal  5\n"), vec!["Personal".to_string()]);
+        assert_eq!(
+            parse_entity_names("Personal  5\n"),
+            vec!["Personal".to_string()]
+        );
     }
 
     #[test]
@@ -793,7 +827,10 @@ mod tests {
         assert!(seen.contains("BatchMode=yes"), "{seen}");
         assert!(seen.contains("juno"), "{seen}");
         assert!(seen.contains("/data/lucina/apps/lucinamail"), "{seen}");
-        assert!(seen.contains("LUCINAMAIL_DIR='/data/lucina/mail'"), "{seen}");
+        assert!(
+            seen.contains("LUCINAMAIL_DIR='/data/lucina/mail'"),
+            "{seen}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
