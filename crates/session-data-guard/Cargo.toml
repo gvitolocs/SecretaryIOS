@@ -1,0 +1,24 @@
+[package]
+name = "session-data-guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "LA-C108: the check that the owner's session data (Keep secret names, secret:// refs, approval ids, e-mail in tools/) never lands on GitHub"
+
+[lib]
+name = "session_data_guard"
+path = "src/lib.rs"
+
+[[bin]]
+name = "session-data-guard"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { workspace = true, features = ["blocking"] }
+
+[dev-dependencies]
+tempfile = "3"

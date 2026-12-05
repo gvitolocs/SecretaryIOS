@@ -1,0 +1,23 @@
+# The clock for LA-C108's watch (see session-data-guard.service for what a tick does and how it
+# is installed — this unit is NOT installed either).
+#
+# Five minutes is the task's number, and it is the right one for what this is: a notice about
+# something that is already public. It is not a race against the leak, it is a race against the
+# index — the sooner the owner knows, the fewer places the address has been read. A tick is a
+# fetch and a scan of a handful of commits, so the interval costs the host almost nothing
+# (Nice=19, CPUWeight=10 and MemoryMax=256M in the service keep it behind everything else).
+[Unit]
+Description=session-data-guard: scan the SecretaryIOS remote every 5 minutes
+
+[Timer]
+# A host that boots after a push must not wait five minutes to notice.
+OnBootSec=1min
+OnUnitActiveSec=5min
+# The tick is cheap and the accuracy does not matter to anything else, so no tighter wakeups.
+AccuracySec=30s
+# Deliberately no Persistent=true: a host that was off for a day does not need thirty missed
+# ticks at startup — the next one fetches and scans everything the remote has that the state
+# file has not seen, which is the same set. Catching up would only be a burst of fetches.
+
+[Install]
+WantedBy=timers.target
