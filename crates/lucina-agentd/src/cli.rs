@@ -1109,13 +1109,29 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
                     .collect()
                 })
                 .collect();
+            // One line the list cannot say: the runs that go through `lane` are not in it.
+            // `--json` keeps Paseo's shape, so the count only ever goes on the text.
+            let counts = client.get("/agents/summary").await.ok();
+            let running = counts.as_ref().and_then(|c| c["running"].as_u64());
+            let queued = counts.as_ref().and_then(|c| c["queued"].as_u64());
+            let partial = counts
+                .as_ref()
+                .and_then(|c| c["partial"].as_bool())
+                .unwrap_or(false);
+            let text = table(
+                &[
+                    "AGENT ID", "NAME", "PROVIDER", "THINKING", "STATUS", "CWD", "CREATED",
+                ],
+                &rows,
+            );
             Ok(Output {
-                text: table(
-                    &[
-                        "AGENT ID", "NAME", "PROVIDER", "THINKING", "STATUS", "CWD", "CREATED",
-                    ],
-                    &rows,
-                ),
+                text: match (running, queued) {
+                    (Some(r), Some(q)) => {
+                        let part = if partial { " (partial)" } else { "" };
+                        format!("{r} running · {q} queued{part}\n{text}")
+                    }
+                    _ => text,
+                },
                 json: Some(Value::Array(items)),
             })
         }
