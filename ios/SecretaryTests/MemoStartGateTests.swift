@@ -16,9 +16,13 @@ final class MemoStartGateTests: XCTestCase {
         var notices: [String?] = []
         var outcome: MemoStartOutcome = .started
         var gate: MemoStartGate!
+        let center = NotificationCenter()
+        /// The hold's expiry sleep: forever, unless a test lets the 5 s pass at once.
+        var expiresAtOnce = false
 
         @MainActor init() {
-            gate = MemoStartGate(scene: { [unowned self] in scene }, clock: { [unowned self] in time },
+            gate = MemoStartGate(scene: { [unowned self] in scene }, clock: { [unowned self] in time }, center: center,
+                                 sleep: { [unowned self] _ in if !expiresAtOnce { try? await Task.sleep(for: .seconds(3600)) } },
                                  isRecording: { [unowned self] in recording },
                                  start: { [unowned self] _ in
                                      starts += 1
@@ -143,6 +147,56 @@ final class MemoStartGateTests: XCTestCase {
         XCTAssertEqual(h.starts, 1)
         await h.gate.sceneChanged(.active)
         XCTAssertEqual(h.starts, 1)
+    }
+
+    // MARK: A held tap is never dropped silently
+
+    /// The release does not depend on MainTabs' onChange having fired: the app becoming active is enough.
+    func testHeldTapIsReleasedByDidBecomeActive() async {
+        let h = Harness()
+        h.scene = .inactive
+        _ = await h.gate.request(.widgetButton, at: h.time)
+        XCTAssertEqual(h.starts, 0)
+        h.time += 1
+        h.scene = .active
+        h.center.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        for _ in 0..<50 where h.starts == 0 { await Task.yield() }
+        XCTAssertEqual(h.starts, 1)
+        XCTAssertNil(h.gate.holdTask, "released, so nothing is left to expire")
+    }
+
+    func testHeldTapThatExpiresShowsTheNotice() async {
+        let h = Harness()
+        h.expiresAtOnce = true
+        h.scene = .inactive
+        _ = await h.gate.request(.controlButton, at: h.time)
+        h.time += 6
+        await h.gate.holdTask?.value
+        XCTAssertEqual(h.starts, 0)
+        XCTAssertEqual(h.notices.compactMap { $0 }.count, 1, "the button is never unexplained")
+        h.scene = .active
+        await h.gate.sceneChanged(.active)
+        XCTAssertEqual(h.starts, 0, "an expired hold is gone")
+    }
+
+    func testDidEnterBackgroundDropsTheHold() async {
+        let h = Harness()
+        h.scene = .inactive
+        _ = await h.gate.request(.widgetButton, at: h.time)
+        h.center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        for _ in 0..<20 { await Task.yield() }
+        h.scene = .active
+        h.center.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertEqual(h.starts, 0)
+    }
+
+    func testFutureStampIsRefused() async {
+        let h = Harness()
+        let ahead = await h.gate.request(.widgetButton, at: h.time + 2)
+        XCTAssertFalse(ahead, "a stamp from the future is not a fresh tap")
+        let slightly = await h.gate.request(.widgetButton, at: h.time + 0.5)
+        XCTAssertTrue(slightly, "half a second of clock skew is fine")
     }
 
     // MARK: Intents and the route the app handles
