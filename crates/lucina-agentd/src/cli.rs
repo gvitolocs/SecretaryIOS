@@ -1224,7 +1224,10 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
             let mut stopped = Vec::new();
             for agent in agents {
                 let id = agent["id"].as_str().unwrap_or_default().to_string();
-                if agent["status"] != "running" || agent["provider"] == SESSION_PROVIDER {
+                // `Manager::stop` interrupts the turn and kills the agent's terminals "also when it
+                // was idle", so every supervised agent is asked; only a running turn is counted as
+                // stopped, so an idle one leaves the output as it was.
+                if agent["provider"] == SESSION_PROVIDER {
                     continue;
                 }
                 match client.post(&format!("/agents/{id}/stop"), &json!({})).await {

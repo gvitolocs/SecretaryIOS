@@ -15,9 +15,38 @@ fn id_of(v: &Value) -> String {
     v["agentId"].as_str().expect("agentId").to_string()
 }
 
+/// The `LUCINA_AGENTD_TARGET_ROOT` a test's daemon would be started with on `dir` (`None`: the
+/// command leaves it as inherited).
+fn target_root_of(dir: &std::path::Path, env: &[(&str, String)]) -> Option<String> {
+    common::daemon_command(dir, env)
+        .get_envs()
+        .find(|(k, _)| *k == "LUCINA_AGENTD_TARGET_ROOT")
+        .and_then(|(_, v)| v)
+        .map(|v| v.to_string_lossy().to_string())
+}
+
+/// LA-R210 t: a daemon a test starts never inherits a target root (the real one would be the mybook
+/// disk): it gets one in its own temp dir, whatever the shell or the test passed. Read from the
+/// command, so no daemon is started.
+#[test]
+fn a_test_daemon_gets_a_temp_target_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let own = dir.path().join("targets").display().to_string();
+    assert_eq!(
+        target_root_of(dir.path(), &[]).as_deref(),
+        Some(own.as_str())
+    );
+    let inherited = dir.path().join("inherited").display().to_string();
+    assert_eq!(
+        target_root_of(dir.path(), &[("LUCINA_AGENTD_TARGET_ROOT", inherited)]).as_deref(),
+        Some(own.as_str())
+    );
+}
+
 #[test]
 fn run_logs_inspect() {
     let d = Daemon::start();
+    let cwd = d.dir.path().display().to_string();
     let run = d.json(&[
         "run",
         "--provider",
@@ -25,7 +54,7 @@ fn run_logs_inspect() {
         "--title",
         "t1",
         "--cwd",
-        "/tmp",
+        cwd.as_str(),
         "hello",
     ]);
     assert_eq!(run["status"], "completed");
@@ -60,12 +89,13 @@ fn run_logs_inspect() {
 #[test]
 fn turn_failure() {
     let d = Daemon::start();
+    let cwd = d.dir.path().display().to_string();
     let run = d.json(&[
         "run",
         "--provider",
         "mock/e2e-fast-stream",
         "--cwd",
-        "/tmp",
+        cwd.as_str(),
         "emit synthetic turn failure",
     ]);
     assert_eq!(run["status"], "error");
@@ -81,12 +111,13 @@ fn turn_failure() {
 #[test]
 fn plan_approval_then_stop() {
     let d = Daemon::start();
+    let cwd = d.dir.path().display().to_string();
     let run = d.json(&[
         "run",
         "--provider",
         "mock/e2e-fast-stream",
         "--cwd",
-        "/tmp",
+        cwd.as_str(),
         "emit synthetic plan approval",
     ]);
     assert_eq!(run["status"], "permission");
@@ -106,15 +137,80 @@ fn plan_approval_then_stop() {
     );
 }
 
+/// SVTEST-02: stopping an agent whose turn already ended still kills the terminal it owns.
+/// `lagent stop` asked only a running agent, so an idle one kept its terminals: the cleanup of
+/// `terminals.rs` won that race only while the host was fast enough.
+#[test]
+fn stopping_an_idle_agent_kills_its_terminals() {
+    let d = Daemon::start_with_env(&[("SHELL", "/bin/sh".into())]);
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let path = root.display().to_string();
+    let w = d.json(&[
+        "workspace",
+        "create",
+        "--isolation",
+        "local",
+        "--path",
+        &path,
+    ]);
+    let ws = w["workspace"]["workspaceId"]
+        .as_str()
+        .or(w["workspaceId"].as_str())
+        .expect("workspace id")
+        .to_string();
+    let created = http(
+        &d,
+        "POST",
+        "/agents",
+        &json!({"provider": "mock/e2e-fast-stream", "cwd": root, "workspaceId": ws, "prompt": "hello"}),
+    );
+    let id = created["id"].as_str().unwrap().to_string();
+    let term = http(
+        &d,
+        "POST",
+        "/terminals",
+        &json!({"workspaceId": ws, "agentId": id, "name": "of-mine"}),
+    );
+    let tid = term["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no terminal: {term}"))
+        .to_string();
+    let t = Instant::now();
+    while d.json(&["inspect", &id])["Status"] != "idle" {
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "the agent never went idle"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // An idle agent is not a stopped turn, so the answer stays as it was; only the terminal goes.
+    assert_eq!(
+        d.json(&["stop", &id]),
+        json!({"stoppedCount": 0, "agentIds": []})
+    );
+    let left: Vec<String> = http(&d, "GET", "/terminals", &json!({}))["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        !left.contains(&tid),
+        "the terminal of the stopped agent is still listed: {left:?}"
+    );
+}
+
 #[test]
 fn send_interrupts_and_wait() {
     let d = Daemon::start();
+    let cwd = d.dir.path().display().to_string();
     let run = d.json(&[
         "run",
         "--provider",
         "mock/ten-second-stream",
         "--cwd",
-        "/tmp",
+        cwd.as_str(),
         "--no-wait",
         "first task",
     ]);
@@ -138,12 +234,13 @@ fn send_interrupts_and_wait() {
 #[test]
 fn archive_ls_delete() {
     let d = Daemon::start();
+    let cwd = d.dir.path().display().to_string();
     let run = d.json(&[
         "run",
         "--provider",
         "mock/e2e-fast-stream",
         "--cwd",
-        "/tmp",
+        cwd.as_str(),
         "hello",
     ]);
     let id = id_of(&run);
@@ -167,12 +264,13 @@ fn archive_ls_delete() {
 #[test]
 fn restart_keeps_timeline_and_closes_agents() {
     let mut d = Daemon::start();
+    let cwd = d.dir.path().display().to_string();
     let run = d.json(&[
         "run",
         "--provider",
         "mock/e2e-fast-stream",
         "--cwd",
-        "/tmp",
+        cwd.as_str(),
         "hello",
     ]);
     let id = id_of(&run);
@@ -182,7 +280,7 @@ fn restart_keeps_timeline_and_closes_agents() {
         "--provider",
         "mock/ten-second-stream",
         "--cwd",
-        "/tmp",
+        cwd.as_str(),
         "--no-wait",
         "long",
     ]);
@@ -225,7 +323,8 @@ fn http(d: &Daemon, method: &str, path: &str, body: &Value) -> Value {
 #[test]
 fn idempotent_create() {
     let d = Daemon::start();
-    let req = json!({"provider": "mock/e2e-fast-stream", "cwd": "/tmp", "idempotencyKey": "k-1"});
+    let cwd = d.dir.path().display().to_string();
+    let req = json!({"provider": "mock/e2e-fast-stream", "cwd": cwd, "idempotencyKey": "k-1"});
     let a = http(&d, "POST", "/agents", &req);
     let b = http(&d, "POST", "/agents", &req);
     assert!(a["id"].is_string());
@@ -236,12 +335,13 @@ fn idempotent_create() {
 #[test]
 fn sigterm_exits_cleanly_with_open_stream_and_running_agent() {
     let mut d = Daemon::start();
+    let cwd = d.dir.path().display().to_string();
     d.json(&[
         "run",
         "--provider",
         "mock/ten-second-stream",
         "--cwd",
-        "/tmp",
+        cwd.as_str(),
         "--no-wait",
         "busy",
     ]);
