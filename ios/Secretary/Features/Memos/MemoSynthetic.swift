@@ -57,6 +57,7 @@ enum MemoSynthetic {
     /// Reads the launch arguments and queues the memo once per launch.
     static func runIfRequested(into store: MemosStore, defaults: UserDefaults = .standard) {
         guard let text = defaults.string(forKey: "SecretaryMemoSynthetic"), !text.isEmpty else { return }
+        defer { for key in ["SecretaryMemoSynthetic", "SecretaryMemoSyntheticLang", "SecretaryMemoSyntheticTitle"] { defaults.removeObject(forKey: key) } }
         let lang = defaults.string(forKey: "SecretaryMemoSyntheticLang") ?? "it-IT"
         let title = defaults.object(forKey: "SecretaryMemoSyntheticTitle").map { ($0 as? String) ?? "\($0)" }
         MemoLog.write("synthetic: requested (\(text.count) chars, \(lang), title=\(title ?? "nil"))")
@@ -77,11 +78,18 @@ enum MemoSynthetic {
 /// DISCARDS the recording. Every step goes to Memos/memo-log.txt.
 @MainActor
 enum MemoRecordSelfTest {
+    /// A debug launch argument is read once: if it was also written to the app's defaults it does not repeat on the next launch.
+    nonisolated static func consumeFlag(_ defaults: UserDefaults, _ key: String) -> Bool {
+        let on = defaults.bool(forKey: key)
+        defaults.removeObject(forKey: key)
+        return on
+    }
+
     static func runIfRequested(store: MemosStore, defaults: UserDefaults = .standard) {
         // `-SecretaryMemoRecordOnly YES`: start recording and keep going (the kill test).
-        if defaults.bool(forKey: "SecretaryMemoRecordOnly") {
+        if consumeFlag(defaults, "SecretaryMemoRecordOnly") {
             Task { @MainActor in
-                await store.record()
+                _ = await store.record(.selfTest)
                 MemoLog.write("record-only: started, file \(store.recorder.currentFileName ?? "?")")
             }
             return
@@ -89,7 +97,7 @@ enum MemoRecordSelfTest {
         // `-SecretaryMemoQualityTest YES`: start the recorder (a launch argument, no lifecycle callback), record
         // ten seconds, and keep the file as Caches/memo-quality-test.aac (never uploaded) with
         // its format in the log.
-        if defaults.bool(forKey: "SecretaryMemoQualityTest") {
+        if consumeFlag(defaults, "SecretaryMemoQualityTest") {
             Task { @MainActor in
                 let rec = store.recorder
                 do {
@@ -115,10 +123,10 @@ enum MemoRecordSelfTest {
             return
         }
         // No self-test starts the microphone from a lifecycle callback (didEnterBackground, willResignActive, scene changes).
-        guard defaults.bool(forKey: "SecretaryMemoRecordTest") else { return }
+        guard consumeFlag(defaults, "SecretaryMemoRecordTest") else { return }
         Task { @MainActor in
             let rec = store.recorder
-            await store.record()
+            _ = await store.record(.selfTest)
             try? await Task.sleep(for: .seconds(1))
             MemoLog.write("selftest: started state=\(rec.state) activities=\(Activity<MemoRecordingAttributes>.activities.count) live=\(rec.activityReport)")
             MemoRecordingCommands.handle?(.pause)
@@ -139,7 +147,7 @@ enum MemoRecordSelfTest {
 /// `-SecretaryMemoQualityTest`, which runs with the whole app.
 @MainActor
 enum MemoMinimalLaunchTest {
-    static var requested: Bool { UserDefaults.standard.bool(forKey: "SecretaryMemoMinimalTest") }
+    static let requested = MemoRecordSelfTest.consumeFlag(.standard, "SecretaryMemoMinimalTest")
 
     struct Screen: View {
         var body: some View {
