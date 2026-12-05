@@ -1862,22 +1862,16 @@ mod tests {
     /// word `from_lane` knows, so a state that arrives is never left standing as the state before
     /// it.
     ///
-    /// The list is `lane`'s own words, from its help on this host (`~/.local/bin/lane`): the ends
-    /// `lane wait --help` names as a run's answer (`verified`, `reported_done`, `failed`,
+    /// The list is `lane`'s own words, from its help on this host (`~/.local/bin/lane`): the thirteen
+    /// answers `lane wait --help` names by exit code (`verified`, `reported_done`, `failed`,
     /// `verify_failed`, `all_exhausted`, `dirty_after_quota`, `ended_with_jobs_queued`,
-    /// `ended_dirty`, `ended_empty`, `lost`, `stopped`), the unfinished ones `lane ls` prints
-    /// (`prepared`, `queued`, `running`) and `dismissed`, the word `lane dismiss` leaves behind
-    /// (`lane dismiss --help`: "say a finished run needs nothing further"). It is the list
-    /// `summary::count` copies in its doc comment, with `dismissed` added.
-    ///
-    /// `lane wait --help` names two ends this code still does not know, `injection_reported` and
-    /// `lane_busy`. Mapping them is another change's call (each owes a decision on the id row it
-    /// writes); here they stay out of the list, and the rule that covers them is the one WORK-29
-    /// asked for: an unknown word leaves the job uncounted and the answer partial
-    /// (`summary::count`, `crates/lucina-agentd/src/summary.rs`).
+    /// `ended_dirty`, `ended_empty`, `lost`, `injection_reported`, `stopped`, `lane_busy`), the
+    /// unfinished ones `lane ls` prints (`prepared`, `queued`, `running`) and `dismissed`, the word
+    /// `lane dismiss` leaves behind (`lane dismiss --help`: "say a finished run needs nothing
+    /// further"). It is the list `summary::count` copies in its doc comment.
     #[test]
     fn every_state_word_lane_can_print_is_one_from_lane_knows() {
-        const LANE_STATES: [&str; 15] = [
+        const LANE_STATES: [&str; 17] = [
             "prepared",
             "queued",
             "running",
@@ -1893,6 +1887,8 @@ mod tests {
             "lost",
             "stopped",
             "dismissed",
+            "injection_reported",
+            "lane_busy",
         ];
         for raw in LANE_STATES {
             let mapped = WorkState::from_lane(raw);
@@ -1903,6 +1899,36 @@ mod tests {
             // A word `lane` prints is never one that only agentd gives: the state carries it back.
             assert_ne!(mapped.unwrap().as_str(), "suspended", "{raw}");
         }
+
+        // The two the coordinator decided, said out loud and not left to the loop.
+        // `lane wait --help`, 10: "the worker reported instructions in its input that did not come
+        // from the brief (read `injection` with `lane status`, then accept it with --reviewed or
+        // dismiss it)": an end, no success, and the lead owns what happens next.
+        let injection = WorkState::from_lane("injection_reported").expect("lane prints it");
+        assert!(injection.is_terminal(), "an injection is not work going on");
+        assert_ne!(injection, WorkState::Verified, "it is no success");
+        assert_ne!(injection, WorkState::Done, "it is no success");
+        assert_eq!(
+            crate::ids::run_state_for(injection, None),
+            Some("failed"),
+            "an end that is not a success writes the end row of one: {injection:?}"
+        );
+        assert_ne!(injection.wait_exit_code(), 0, "{injection:?}");
+        // `lane wait --help`, 12: "the lane was busy for a short hold and nothing was done or
+        // failed (the note says until when; run it again)": it waits, and nothing says the run is
+        // over or at fault.
+        let busy = WorkState::from_lane("lane_busy").expect("lane prints it");
+        assert!(!busy.is_terminal(), "a short hold ends nothing");
+        assert_eq!(
+            busy,
+            WorkState::Queued,
+            "the state `summary::count` takes as queued"
+        );
+        assert_eq!(
+            crate::ids::run_state_for(busy, None),
+            None,
+            "a hold that failed nothing owes no id row: {busy:?}"
+        );
     }
 
     /// `lane stop` ends a run on purpose and calls it `stopped`: the word is known, the run is
