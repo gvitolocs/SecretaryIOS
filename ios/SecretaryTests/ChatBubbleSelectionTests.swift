@@ -7,7 +7,8 @@ import UIKit
 /// the chat's state.
 @MainActor
 final class ChatBubbleSelectionTests: XCTestCase {
-    private let base = UIFont.systemFont(ofSize: 17)
+    /// Computed, so no `UIFont` is built from a stored property's initialiser (which runs off the main actor).
+    private var base: UIFont { UIFont.systemFont(ofSize: 17) }
 
     /// The converted string, and the words the `Text` shows (markdown's markers gone, list bullets drawn).
     private func ui(_ text: String) -> (result: NSAttributedString, words: String) {
