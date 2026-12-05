@@ -2099,6 +2099,14 @@ async fn json_turn(
         return share_turn::run(t, memory).await;
     }
 
+    // A letter written out in the message (from, to, subject, body) goes through LucinaMail
+    // before a plugin note can hand it to a coding agent. "Do not start a browser" and
+    // "do not send anything else" are in that letter; they are not a refusal of this send.
+    if let Some(action) = lucina_intent::computer_route::email_action(&t.message) {
+        let text = crate::mail::from_message(action, &t.message).await;
+        return Finish::reply(text, action);
+    }
+
     // A message for Claude, Grok or Lucina Agents ("tell Claude that…", "use Lucina agents"): before
     // her computer, the plugins and delegation, so a link or a plugin word in it cannot take it.
     if let Some(f) = reach_turn::try_turn(
@@ -2149,12 +2157,6 @@ async fn json_turn(
     if !t.guarded && lucina_intent::computer_route::asks_for_her_tools(&t.message) {
         return Finish::reply(crate::computer::her_tools(&st.registry).await, "reply")
             .with("[her tools listed]", None);
-    }
-
-    // Mail he asked for without naming the computer or the browser: LucinaMail, not Chromium.
-    if let Some(action) = lucina_intent::computer_route::email_action(&t.message) {
-        let text = crate::mail::from_intent(action).await;
-        return Finish::reply(text, action);
     }
 
     // Her own computer or browser ("explore Outlook in your sandbox", "open the page in your browser"):
