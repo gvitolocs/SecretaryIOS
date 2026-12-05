@@ -306,7 +306,7 @@ final class AppModel {
             #endif
         }
         // Widget and control taps (OpenSecretaryIntent runs in this process).
-        WidgetRouter.open = { route, via in AppModel.shared.openWidgetRoute(route, via: via) }
+        WidgetRouter.open = { route, via, at in AppModel.shared.openWidgetRoute(route, via: via, tappedAt: at) }
         pendingWidgetRoute = WidgetRouter.pending
         WidgetRouter.pending = nil
         if launch.openSettings { showSettings = true }

@@ -22,7 +22,8 @@ enum MemoRecordingCenter {
     }
 
     #if DEBUG
-    /// Debug self-tests only (a launch argument): no intent reaches it, the mic starts from the owner's gesture elsewhere.
+    /// DEBUG self-tests only, started by a launch argument (never by a route, an intent or a lifecycle callback): it
+    /// starts the recorder without the gate, which no Release build can do.
     static func start() async throws {
         let perform = CACurrentMediaTime()
         let processAge = ProcessCost.age()
@@ -43,12 +44,15 @@ enum MemoRecordingCenter {
         for _ in 0..<200 where first == nil {
             if recorder.recordedTime > 0 { first = (CACurrentMediaTime() - perform) * 1000 } else { try? await Task.sleep(for: .milliseconds(5)) }
         }
-        cost = ProcessCost.now()
+        recordingStarted()
         MemoLog.write(String(format: "start intent (%@): process age %.0f ms at perform, first audio %@ after perform, footprint %.1f MB, live=%@",
                              launch, processAge * 1000, first.map { String(format: "%.0f ms", $0) } ?? "not within 1 s",
                              cost.map { Double($0.footprint) / 1_048_576 } ?? 0, recorder.activityReport))
     }
     #endif
+
+    /// Called when a recording has started (Release too): `logCost()` at the stop measures from here.
+    static func recordingStarted() { cost = ProcessCost.now() }
 
     /// The process's CPU and memory when the intent's recording started (the cost line at stop).
     private static var cost: ProcessCost?

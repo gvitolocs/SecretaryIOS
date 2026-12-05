@@ -192,16 +192,13 @@ enum IntentFailure: Error, CustomLocalizedStringResourceConvertible {
 
 struct RecordMemoIntent: AppIntent {
     static let title: LocalizedStringResource = "Open the memo recorder"
-    static let description = IntentDescription("Opens Secretary at the voice memo recorder, and records when the app is active. Lucina transcribes and summarises it.")
+    static let description = IntentDescription("Opens Secretary at the voice memo recorder. Tap Record there: Siri and Shortcuts never start the microphone.")
     static let openAppWhenRun = true
 
     @MainActor
     func perform() async throws -> some IntentResult {
         let trace = DebugEvents.intent("record_memo"); defer { trace.end() }
-        let app = AppModel.shared
-        guard app.client.accessKey?.isEmpty == false else { throw IntentFailure.message(String(localized: "Open Secretary and sign in first.")) }
-        app.openMemo(nil)
-        await MemoStartGate.request(via: .intent, tappedAt: Date(), target: app.memos)
+        WidgetRouter.openRecorder(.siriOrShortcut)
         return .result()
     }
 }

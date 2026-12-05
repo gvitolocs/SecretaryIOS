@@ -45,6 +45,8 @@ struct MainTabs: View {
         let _ = PerfLog.count("MainTabs.body")
         return tabs
         .onChange(of: scenePhase, initial: true) { _, phase in
+            // A record tap that reached an inactive scene starts once it is active (MemoStartGate); nothing else does.
+            Task { await app.memos.startGate.sceneChanged(MemoSceneState(phase)) }
             // The passcode prompt of an approval makes the app inactive for a moment: keep everything as it is,
             // or Lucina's stage, the chat and the prompt behind it redraw while the owner types.
             if phase == .inactive, app.approvals.working != nil { return }
@@ -164,6 +166,8 @@ struct MainTabs: View {
         }
         // The timeline stream runs only in the foreground; it pauses in the background.
         .onChange(of: scenePhase, initial: true) { _, phase in
+            // A record tap that reached an inactive scene starts once it is active (MemoStartGate); nothing else does.
+            Task { await app.memos.startGate.sceneChanged(MemoSceneState(phase)) }
             app.approvals.sceneActiveChanged(phase == .active)
             if phase == .inactive, app.approvals.working != nil { return } // an approval's passcode prompt (above)
             if phase == .active {

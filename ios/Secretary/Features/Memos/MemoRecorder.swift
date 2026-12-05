@@ -76,6 +76,9 @@ final class MemoRecorder: NSObject, AVAudioRecorderDelegate {
     /// Recent levels, 0...1, about 20 per second (the live waveform).
     private(set) var levels: [Float] = []
     private(set) var error: String?
+    /// Why the last `start()` did not record (read when the recorder is idle after it).
+    enum StartFailure { case permission, busy }
+    private(set) var startFailure: StartFailure?
     /// Paused by an interruption (call, Siri, another app's audio), not by the owner.
     private(set) var interrupted = false
 
@@ -168,8 +171,10 @@ final class MemoRecorder: NSObject, AVAudioRecorderDelegate {
     func start() async {
         guard state == .idle else { return }
         error = nil
+        startFailure = .busy
         guard micIsFree() else { return }
         guard await AVAudioApplication.requestRecordPermission() else {
+            startFailure = .permission
             error = String(localized: "Secretary can't use the microphone. Allow it in Settings › Privacy › Microphone.")
             return
         }

@@ -187,6 +187,10 @@ private struct RecordPanel: View {
     var body: some View {
         let rec = store.recorder
         VStack(spacing: 12) {
+            if let notice = store.startNotice, !rec.isActive {
+                Text(notice).font(.footnote).foregroundStyle(Theme.textSecondary).multilineTextAlignment(.center)
+                    .accessibilityIdentifier("memoStartNotice")
+            }
             if let error = rec.error {
                 Text(error).font(.footnote).foregroundStyle(Theme.negative).multilineTextAlignment(.center)
             }
@@ -220,7 +224,7 @@ private struct RecordPanel: View {
                     .accessibilityIdentifier("memoPauseButton")
                 }
             } else {
-                Button { Task { await MemoStartGate.request(via: .inAppButton, tappedAt: Date(), target: store) } } label: {
+                Button { let at = MemoClock.now(); Task { await store.startGate.request(.inAppButton, at: at) } } label: {
                     ZStack {
                         Circle().strokeBorder(Theme.textSecondary.opacity(0.6), lineWidth: 3).frame(width: 72, height: 72)
                         Circle().fill(Theme.negative).frame(width: 58, height: 58)

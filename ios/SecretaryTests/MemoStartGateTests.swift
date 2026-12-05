@@ -182,7 +182,7 @@ final class MemoStartGateTests: XCTestCase {
         _ = try await RecordMemoIntent().perform()
         await w.done()
         XCTAssertEqual(h.starts, 0)
-        XCTAssertEqual(h.notices.compactMap { $0 }.count, 1)
+        XCTAssertEqual(h.notices.compactMap { $0 }.count, 2, "one line per run")
     }
 
     func testIntentKindsAndDiscoverability() {

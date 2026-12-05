@@ -8,11 +8,11 @@ import WidgetKit
 struct MemoRecordControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: "tech.getsecretary.app.memo-record") {
-            ControlWidgetButton(action: StartMemoRecordingIntent()) {
+            ControlWidgetButton(action: RecordMemoControlIntent()) {
                 Label("Lucina memo", systemImage: "waveform")
             }
         }
         .displayName("Record a memo with Lucina")
-        .description("Starts a voice memo at once. Lucina transcribes and summarises it.")
+        .description("Opens the voice memo recorder with Record under your thumb. Lucina transcribes and summarises it.")
     }
 }

@@ -1,7 +1,7 @@
 import SwiftUI
 import WidgetKit
 
-/// One tap to record a voice memo: the memos feature's StartMemoRecordingIntent opens the app at the
+/// One tap to record a voice memo: the button's RecordMemoButtonIntent opens the app at the
 /// recorder, which records when it is active and the tap is fresh (MemoStartGate).
 struct MemoWidget: Widget {
     struct Provider: TimelineProvider {
@@ -34,7 +34,7 @@ struct MemoWidgetView: View {
     var body: some View {
         switch family {
         case .accessoryCircular:
-            Button(intent: StartMemoRecordingIntent()) {
+            Button(intent: RecordMemoButtonIntent()) {
                 ZStack {
                     AccessoryWidgetBackground()
                     Image(systemName: "mic.fill").font(.title3)
@@ -48,7 +48,7 @@ struct MemoWidgetView: View {
             VStack(alignment: .leading, spacing: LucinaTokens.Space.sm) {
                 WidgetHeader(title: "Voice memo", symbol: "waveform", tint: LucinaTokens.Colors.negative)
                 Spacer(minLength: 0)
-                Button(intent: StartMemoRecordingIntent()) {
+                Button(intent: RecordMemoButtonIntent()) {
                 HStack {
                     Spacer()
                     ZStack {

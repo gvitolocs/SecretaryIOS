@@ -1,4 +1,5 @@
 import AppIntents
+import Darwin
 import Foundation
 
 // Where a widget or control tap lands in the app. Widgets link to `secretary://open/<route>`;
@@ -42,23 +43,48 @@ enum WidgetRoute {
 /// Set by the app model when it is built; nil in the widget extension, which never runs
 /// `OpenSecretaryIntent` itself (`openAppWhenRun` runs it in the app).
 enum WidgetRouter {
-    @MainActor static var open: ((String, MemoStartReason) -> Void)?
+    /// route, who asked (surface) and when the tap happened (`MemoClock`).
+    @MainActor static var open: ((String, MemoStartSurface, TimeInterval) -> Void)?
     /// A route that arrived before the app model existed (the app is launched with only the memo
     /// recorder set up; the model is built with the first window). The model takes it when built.
     @MainActor static var pending: PendingRoute?
+
+    /// Hands the app a `memos/record` route from `surface`, stamped with the tap's own time. Only the three
+    /// button surfaces can start the microphone, and only if the stamp is fresh (MemoStartGate).
+    @MainActor static func openRecorder(_ surface: MemoStartSurface) {
+        let at = MemoClock.now()
+        if let open { open("memos/record", surface, at) } else { pending = PendingRoute(route: "memos/record", via: surface, at: at) }
+    }
 }
 
-/// Who asked for a memo recording (`memos/record`): the `reason` of the debug events `memo.start` and `memo.start_refused`.
-enum MemoStartReason: String, Sendable {
-    case widget, control, intent
+/// What a memo-record route came from. Only a TAP on a record button on screen can start the microphone
+/// (`isTap`); a link or an automation cannot prove one, so it opens the Memos screen with Record ready.
+/// The raw value is the `via` of the debug events `memo.start` and `memo.start_refused`.
+enum MemoStartSurface: String, Sendable {
     case inAppButton = "in_app_button"
+    case widgetButton = "widget_button"
+    case controlButton = "control_button"
+    case link
+    case siriOrShortcut = "siri_or_shortcut"
+
+    var isTap: Bool {
+        switch self {
+        case .inAppButton, .widgetButton, .controlButton: return true
+        case .link, .siriOrShortcut: return false
+        }
+    }
 }
 
-/// A route that waits for the app, with when it was received: a record route is fresh only for a few seconds.
+/// A monotonic clock (counts through sleep, unaffected by the owner or the network changing the date) for the age of a tap.
+enum MemoClock {
+    static func now() -> TimeInterval { TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1e9 }
+}
+
+/// A route that waits for the app, with when its tap happened: a record route is fresh only for a few seconds.
 struct PendingRoute: Sendable {
     let route: String
-    let via: MemoStartReason
-    let at: Date
+    let via: MemoStartSurface
+    let at: TimeInterval?
 }
 
 /// Opens Secretary at a route. Used by the Control Center / Lock Screen controls and by widget
@@ -78,7 +104,7 @@ struct OpenSecretaryIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult {
         let trace = DebugEvents.intent("open_secretary", ["route": route]); defer { trace.end() }
-        if let open = WidgetRouter.open { open(route, .control) } else { WidgetRouter.pending = PendingRoute(route: route, via: .control, at: Date()) }
+        if let open = WidgetRouter.open { open(route, .siriOrShortcut, MemoClock.now()) } else { WidgetRouter.pending = PendingRoute(route: route, via: .siriOrShortcut, at: MemoClock.now()) }
         return .result()
     }
 }

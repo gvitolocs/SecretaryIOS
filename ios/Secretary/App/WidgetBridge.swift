@@ -5,10 +5,11 @@ import Foundation
 
 extension AppModel {
     /// A `secretary://open/<route>` link or an `OpenSecretaryIntent` from a widget or control.
-    /// `via` and `receivedAt` matter to `memos/record` only: it records when the tap is fresh (MemoStartGate).
-    func openWidgetRoute(_ route: String, via: MemoStartReason = .widget, receivedAt: Date = Date()) {
+    /// `via` and `tappedAt` matter to `memos/record` only: it opens the Memos screen, and records only for a fresh tap on a
+    /// record button (MemoStartGate). A link or an automation (the default) never records. No `tappedAt` is a stale tap.
+    func openWidgetRoute(_ route: String, via: MemoStartSurface = .link, tappedAt: TimeInterval? = nil) {
         guard phase == .signedIn else {
-            pendingWidgetRoute = PendingRoute(route: route, via: via, at: receivedAt)
+            pendingWidgetRoute = PendingRoute(route: route, via: via, at: tappedAt)
             return
         }
         switch route {
@@ -37,7 +38,7 @@ extension AppModel {
         case "memos/record":
             openMemo(nil)
             // The Memos screen opens either way; the mic starts only for a fresh tap while the app is active.
-            Task { await MemoStartGate.request(via: via, tappedAt: receivedAt, target: memos) }
+            Task { await memos.startGate.request(via, at: tappedAt) }
         case "approvals":
             Task { await approvals.poll() }
         case let r where r.hasPrefix("approvals/"):
@@ -75,7 +76,7 @@ extension AppModel {
     func openPendingWidgetRoute() {
         guard let pending = pendingWidgetRoute else { return }
         pendingWidgetRoute = nil
-        openWidgetRoute(pending.route, via: pending.via, receivedAt: pending.at)
+        openWidgetRoute(pending.route, via: pending.via, tappedAt: pending.at)
     }
 
     /// Hands the widgets what the app knows, then asks WidgetKit to redraw them (free while the

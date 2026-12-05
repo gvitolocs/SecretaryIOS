@@ -7,10 +7,11 @@ import Foundation
 // extension. The buttons are LiveActivityIntents, which iOS runs in the app's process (the
 // app is alive while it records); the app installs `MemoRecordingCommands.handle`. They pause,
 // resume and stop a recording that exists; none can start one (RICH-06: the microphone starts
-// only from a fresh owner gesture, see MemoStartGate). `StartMemoRecordingIntent` (the control,
-// the widget, Shortcuts) is a plain AppIntent that opens the app at the recorder; it records
-// only when the app is active and the tap is under 5 s old. It was an AudioRecordingIntent and
-// a LiveActivityIntent that started the mic backgrounded, also with the phone locked.
+// only from a fresh tap on a record button, see MemoStartGate). The widget's and the control's buttons are
+// `RecordMemoButtonIntent` and `RecordMemoControlIntent` (plain AppIntents, not offered to Shortcuts, opening the app);
+// `StartMemoRecordingIntent` (Siri, App Shortcuts) only opens the Memos screen. A recording starts only when the
+// app is active and the tap is under 5 s old. These used to be an AudioRecordingIntent and a LiveActivityIntent
+// that started the mic backgrounded, also with the phone locked.
 
 struct MemoRecordingAttributes: ActivityAttributes {
     struct ContentState: Codable, Hashable {
@@ -38,21 +39,46 @@ enum MemoRecordingCommands {
     @MainActor static var handle: ((MemoRecordingCommand) -> Void)?
 }
 
-/// Not a LiveActivityIntent or an AudioRecordingIntent: those run backgrounded and could start the
-/// microphone with nobody looking. This opens the app (the phone must be unlocked) and the route is gated.
+/// Siri, an AppShortcut or a Shortcuts automation: opens Secretary at the recorder and never starts the microphone
+/// (they cannot prove a tap). Not a LiveActivityIntent or an AudioRecordingIntent (both run backgrounded).
 struct StartMemoRecordingIntent: AppIntent {
     static let title: LocalizedStringResource = "Record a memo with Lucina"
-    static let description = IntentDescription("Opens Secretary at the voice memo recorder and records when the app is active. Lucina transcribes and summarises it.")
+    static let description = IntentDescription("Opens Secretary at the voice memo recorder. Tap Record there. Lucina transcribes and summarises it.")
     static let openAppWhenRun = true
 
     @MainActor
     func perform() async throws -> some IntentResult {
         let trace = DebugEvents.intent("start_memo_recording"); defer { trace.end() }
-        if let open = WidgetRouter.open {
-            open("memos/record", .intent)
-        } else {
-            WidgetRouter.pending = PendingRoute(route: "memos/record", via: .intent, at: Date())
-        }
+        WidgetRouter.openRecorder(.siriOrShortcut)
+        return .result()
+    }
+}
+
+/// The button on the Voice memo widget: a tap on a record button on screen. Not offered to Shortcuts, so only the
+/// widget can run it.
+struct RecordMemoButtonIntent: AppIntent {
+    static let title: LocalizedStringResource = "Record a memo"
+    static let isDiscoverable = false
+    static let openAppWhenRun = true
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        let trace = DebugEvents.intent("record_memo_widget_button"); defer { trace.end() }
+        WidgetRouter.openRecorder(.widgetButton)
+        return .result()
+    }
+}
+
+/// The button of the Control Center / Lock Screen control. Not offered to Shortcuts either.
+struct RecordMemoControlIntent: AppIntent {
+    static let title: LocalizedStringResource = "Record a memo"
+    static let isDiscoverable = false
+    static let openAppWhenRun = true
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        let trace = DebugEvents.intent("record_memo_control_button"); defer { trace.end() }
+        WidgetRouter.openRecorder(.controlButton)
         return .result()
     }
 }

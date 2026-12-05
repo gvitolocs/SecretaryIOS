@@ -1,3 +1,4 @@
+import UIKit
 import Foundation
 import Observation
 
@@ -35,6 +36,10 @@ final class MemosStore {
     private(set) var loaded = false
     var loadError: String?
     var actionError: String?
+    /// Why Record did not start by itself ("Tap Record to start"): shown above the button.
+    var startNotice: String?
+    /// Every start of the memo microphone goes through this (a tap that is fresh, the scene active).
+    @ObservationIgnored private(set) var startGate: MemoStartGate!
     /// The memo whose detail screen is open (`/memos/<id>` routes here).
     var openMemoId: String?
     /// On-device transcripts by client id (shown until the server's summary is there).
@@ -47,6 +52,10 @@ final class MemosStore {
     init(api: @escaping () -> MemosAPI?) {
         self.api = api
         queue = MemoUploadQueue(api: api)
+        startGate = MemoStartGate(scene: { MemoSceneState(UIApplication.shared.applicationState) },
+                                  isRecording: { [weak self] in self?.recorder.isActive ?? true },
+                                  start: { [weak self] tap in await self?.record(tap) ?? .busy })
+        startGate.onNotice = { [weak self] in self?.startNotice = $0 }
         queue.onUploaded = { [weak self] _ in Task { await self?.refresh() } }
         for m in queue.items {
             if let t = MemoOnDeviceTranscriber.saved(m.clientId) { localTranscripts[m.clientId] = t }
@@ -113,9 +122,15 @@ final class MemosStore {
 
     // MARK: Recording
 
-    func record() async {
+    /// The only way to start the microphone here: it takes the gate's proof of a fresh tap (MemoStartGate).
+    func record(_ tap: MemoTap) async -> MemoStartOutcome {
         player.pause()
         await recorder.start()
+        if recorder.isActive {
+            MemoRecordingCenter.recordingStarted()
+            return .started
+        }
+        return recorder.startFailure == .permission ? .refusedPermission : .busy
     }
 
     func finishRecording() {
