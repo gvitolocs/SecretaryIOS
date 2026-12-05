@@ -86,6 +86,8 @@ impl FromStr for CostClass {
 pub enum WorkState {
     #[default]
     Starting,
+    /// The run waits its turn: `lane queued` in the lane's queue, and the `lane_busy` hold that
+    /// says run it again — nothing done, nothing failed, nothing owed (WORK-29).
     Queued,
     Running,
     Done,
@@ -94,13 +96,16 @@ pub enum WorkState {
     Failed,
     Exhausted,
     DirtyAfterQuota,
+    /// The run ended and left the lead something to act on: `lane ended_dirty` an uncommitted
+    /// patch, `lane injection_reported` a report to read and then accept or dismiss (WORK-29).
     EndedDirty,
     EndedJobsQueued,
     /// The attempt ended ok but left nothing: no commit, no change, no expected file.
     EndedEmpty,
     /// The run is gone: `lane` ended it as `lost`, or it stopped answering for a run old enough.
     Lost,
-    /// The owner ended the run on purpose: `lane stop` says `stopped`.
+    /// The owner ended the run on purpose: `lane stop` says `stopped`, `lane dismiss` says
+    /// `dismissed`.
     Stopped,
     /// A run on another host lost the host mid-way: it is not failed, and `lagent work resume`
     /// takes it up again (LA-C088). `lane` never gives this state.
@@ -113,6 +118,8 @@ impl WorkState {
         Some(match state {
             "prepared" => WorkState::Starting,
             "queued" => WorkState::Queued,
+            // `lane wait` 12: "the lane was busy for a short hold and nothing was done or failed".
+            "lane_busy" => WorkState::Queued,
             "running" => WorkState::Running,
             "reported_done" => WorkState::Done,
             "verified" => WorkState::Verified,
@@ -121,10 +128,16 @@ impl WorkState {
             "all_exhausted" => WorkState::Exhausted,
             "dirty_after_quota" => WorkState::DirtyAfterQuota,
             "ended_dirty" => WorkState::EndedDirty,
+            // `lane wait` 10: "instructions in its input that did not come from the brief".
+            "injection_reported" => WorkState::EndedDirty,
             "ended_empty" => WorkState::EndedEmpty,
             "ended_with_jobs_queued" => WorkState::EndedJobsQueued,
             "lost" => WorkState::Lost,
             "stopped" => WorkState::Stopped,
+            // `lane dismiss` closes a finished run that needs nothing further: a person ended it
+            // and its work is not taken. `Stopped` is the state that says that here, and it is the
+            // one the rest of the code already treats as an end that is not a success.
+            "dismissed" => WorkState::Stopped,
             _ => return None,
         })
     }
@@ -586,6 +599,15 @@ pub fn apply_status(job: &mut WorkJob, status: &Value) -> bool {
         }
     }
     *job != before
+}
+
+/// Whether the last `lane` state word this job read is one [`WorkState::from_lane`] does not
+/// know. Such a job wears the state it had before that answer, which is `lane`'s word no longer:
+/// a count of what runs may not take it for the truth (WORK-29).
+pub fn lane_state_unknown(job: &WorkJob) -> bool {
+    job.lane_state
+        .as_deref()
+        .is_some_and(|raw| WorkState::from_lane(raw).is_none())
 }
 
 /// Whether a finished run produced nothing. With an expected file the file decides.
@@ -1844,6 +1866,79 @@ mod tests {
         assert_eq!(j.note, None);
     }
 
+    /// The check that would have caught WORK-29: every state word `lane` can print for a run is a
+    /// word `from_lane` knows, so a state that arrives is never left standing as the state before
+    /// it.
+    ///
+    /// The list is `lane`'s own words, from its help on this host (`~/.local/bin/lane`): the thirteen
+    /// answers `lane wait --help` names by exit code (`verified`, `reported_done`, `failed`,
+    /// `verify_failed`, `all_exhausted`, `dirty_after_quota`, `ended_with_jobs_queued`,
+    /// `ended_dirty`, `ended_empty`, `lost`, `injection_reported`, `stopped`, `lane_busy`), the
+    /// unfinished ones `lane ls` prints (`prepared`, `queued`, `running`) and `dismissed`, the word
+    /// `lane dismiss` leaves behind (`lane dismiss --help`: "say a finished run needs nothing
+    /// further"). It is the list `summary::count` copies in its doc comment.
+    #[test]
+    fn every_state_word_lane_can_print_is_one_from_lane_knows() {
+        const LANE_STATES: [&str; 17] = [
+            "prepared",
+            "queued",
+            "running",
+            "reported_done",
+            "verified",
+            "verify_failed",
+            "failed",
+            "all_exhausted",
+            "dirty_after_quota",
+            "ended_dirty",
+            "ended_empty",
+            "ended_with_jobs_queued",
+            "lost",
+            "stopped",
+            "dismissed",
+            "injection_reported",
+            "lane_busy",
+        ];
+        for raw in LANE_STATES {
+            let mapped = WorkState::from_lane(raw);
+            assert!(
+                mapped.is_some(),
+                "lane can print \"{raw}\", from_lane does not know it"
+            );
+            // A word `lane` prints is never one that only agentd gives: the state carries it back.
+            assert_ne!(mapped.unwrap().as_str(), "suspended", "{raw}");
+        }
+
+        // The two the coordinator decided, said out loud and not left to the loop.
+        // `lane wait --help`, 10: "the worker reported instructions in its input that did not come
+        // from the brief (read `injection` with `lane status`, then accept it with --reviewed or
+        // dismiss it)": an end, no success, and the lead owns what happens next.
+        let injection = WorkState::from_lane("injection_reported").expect("lane prints it");
+        assert!(injection.is_terminal(), "an injection is not work going on");
+        assert_ne!(injection, WorkState::Verified, "it is no success");
+        assert_ne!(injection, WorkState::Done, "it is no success");
+        assert_eq!(
+            crate::ids::run_state_for(injection, None),
+            Some("failed"),
+            "an end that is not a success writes the end row of one: {injection:?}"
+        );
+        assert_ne!(injection.wait_exit_code(), 0, "{injection:?}");
+        // `lane wait --help`, 12: "the lane was busy for a short hold and nothing was done or
+        // failed (the note says until when; run it again)": it waits, and nothing says the run is
+        // over or at fault.
+        let busy = WorkState::from_lane("lane_busy").expect("lane prints it");
+        assert!(!busy.is_terminal(), "a short hold ends nothing");
+        assert_eq!(
+            busy,
+            WorkState::Queued,
+            "the state `summary::count` takes as queued"
+        );
+        assert_eq!(
+            crate::ids::run_state_for(busy, None),
+            None,
+            "a hold that failed nothing owes no id row: {busy:?}"
+        );
+    }
+
     /// `lane stop` ends a run on purpose and calls it `stopped`: the word is known, the run is
     /// over at once, and the wait has a code of its own.
     #[test]
@@ -1877,6 +1972,29 @@ mod tests {
             serde_json::to_value(j.state).unwrap(),
             json!("stopped"),
             "the board and the JSON say it too"
+        );
+    }
+
+    /// `lane dismiss` ends a run the way `lane stop` does and calls it `dismissed`: a person ended
+    /// it, it did not finish. The word is known and gives one of the ends, never a state that
+    /// says the run still works.
+    #[test]
+    fn a_dismissed_lane_run_is_an_end_and_not_a_running_one() {
+        let s = WorkState::from_lane("dismissed");
+        assert_eq!(
+            s,
+            Some(WorkState::Stopped),
+            "dismissed is an end, not a new state"
+        );
+        let s = s.unwrap();
+        assert!(s.is_terminal(), "a dismissed run is over");
+        assert_ne!(s, WorkState::Running);
+        assert_ne!(s, WorkState::Queued);
+        assert_ne!(s, WorkState::Starting);
+        assert_eq!(
+            WorkState::Stopped.wait_exit_code(),
+            10,
+            "the wait code of an end"
         );
     }
 

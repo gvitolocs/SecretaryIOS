@@ -3137,4 +3137,120 @@ deep-codex = ["qoder", "codex-a"]
             "the end row of a run `lane` stopped"
         );
     }
+
+    /// A run the owner dismissed on the lane is over on the very poll that reads the answer: the
+    /// job takes an end and the `unknown lane state` note it carried goes with it, and a later
+    /// pass leaves the ended job alone (WORK-29).
+    #[tokio::test]
+    async fn a_dismissed_lane_run_ends_the_job_on_the_poll_that_reads_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // A stand-in `lane` that only ever answers the status of a dismissed run.
+        let lane = dir.path().join("lane");
+        std::fs::write(
+            &lane,
+            "#!/bin/sh\ncat <<'EOF'\n{\"id\":\"wk-1\",\"state\":\"dismissed\",\"owner\":\"LA\",\"queue_position\":null,\"workspace\":\"/w\",\"final_lane\":null,\"model\":null,\"attempts\":[],\"verify\":null,\"dirty_files\":[],\"note\":\"the owner dismissed the run\",\"updated\":\"2026-12-05T11:00:00Z\",\"runner_lost\":false}\nEOF\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&lane, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The run is a minute old and `lost_after` is an hour: this end may not wait for it.
+        let m = manager_at(dir.path(), &lane, Duration::from_secs(3600));
+        let run = issued_run(&m);
+        let at = |secs: i64| (chrono::Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339();
+        m.work().jobs().push(WorkJob {
+            id: "wk-1".into(),
+            lead: "LA".into(),
+            state: WorkState::Running,
+            run_id: Some(run.id.clone()),
+            created_at: at(-60),
+            note: Some("unknown lane state: dismissed".into()),
+            ..WorkJob::default()
+        });
+        m.work_poll().await;
+        let kept = m.work_get("wk-1").expect("the job is gone");
+        assert!(kept.state.is_terminal(), "{kept:?}");
+        assert_ne!(kept.state, WorkState::Running, "{kept:?}");
+        assert_eq!(kept.lane_state.as_deref(), Some("dismissed"));
+        assert!(
+            !kept
+                .note
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("unknown lane state:"),
+            "the word is known now: {kept:?}"
+        );
+        assert_eq!(kept.note.as_deref(), Some("the owner dismissed the run"));
+        assert!(kept.note_from_lane, "{kept:?}");
+        assert!(kept.ended_at.is_some(), "{kept:?}");
+        assert!(!pollable(&kept), "a dismissed run is asked about no more");
+        assert_eq!(
+            m.inner.ids.latest_state(&run.id).as_deref(),
+            Some("failed"),
+            "the end row of a run `lane` dismissed"
+        );
+        // A second pass does not move the ended job back: no state, no ending, no second row.
+        m.work_poll().await;
+        let again = m.work_get("wk-1").expect("the job is gone");
+        assert_eq!(again.state, kept.state, "{again:?}");
+        assert_eq!(again.ended_at, kept.ended_at, "{again:?}");
+        assert_eq!(again.note, kept.note, "{again:?}");
+    }
+
+    /// `lane busy for a short hold` (lane wait exit 12) is neither an end nor a fault: the poll
+    /// that reads it leaves the job alive and queued, keeps lane's own note because that note says
+    /// until when, writes no end row and asks again on the next pass (WORK-29, the word list of
+    /// `lane wait --help`).
+    #[tokio::test]
+    async fn a_lane_busy_hold_leaves_the_job_queued_and_asked_about_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // A stand-in `lane` that only ever answers the status of a run the lane is holding.
+        let lane = dir.path().join("lane");
+        std::fs::write(
+            &lane,
+            "#!/bin/sh\ncat <<'EOF'\n{\"id\":\"wk-1\",\"state\":\"lane_busy\",\"owner\":\"LA\",\"queue_position\":null,\"workspace\":\"/w\",\"final_lane\":null,\"model\":null,\"attempts\":[],\"verify\":null,\"dirty_files\":[],\"note\":\"the lane is busy until 2026-12-05T12:30:00Z\",\"updated\":\"2026-12-05T12:00:00Z\",\"runner_lost\":false}\nEOF\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&lane, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let m = manager_at(dir.path(), &lane, Duration::from_secs(3600));
+        let run = issued_run(&m);
+        let at = |secs: i64| (chrono::Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339();
+        m.work().jobs().push(WorkJob {
+            id: "wk-1".into(),
+            lead: "LA".into(),
+            state: WorkState::Running,
+            run_id: Some(run.id.clone()),
+            created_at: at(-60),
+            ..WorkJob::default()
+        });
+        m.work_poll().await;
+        let kept = m.work_get("wk-1").expect("the job is gone");
+        assert_eq!(kept.state, WorkState::Queued, "{kept:?}");
+        assert!(!kept.state.is_terminal(), "a hold ends nothing: {kept:?}");
+        assert_eq!(kept.lane_state.as_deref(), Some("lane_busy"));
+        assert!(kept.ended_at.is_none(), "nothing ended: {kept:?}");
+        assert!(pollable(&kept), "a held run is asked about again");
+        assert_eq!(
+            kept.note.as_deref(),
+            Some("the lane is busy until 2026-12-05T12:30:00Z"),
+            "the note says until when, so it stays lane's: {kept:?}"
+        );
+        assert!(kept.note_from_lane, "{kept:?}");
+        assert_eq!(
+            m.inner.ids.latest_state(&run.id).as_deref(),
+            Some("started"),
+            "a hold that failed nothing writes no end row"
+        );
+        // The next pass finds the same hold: still alive, still unended, still one row.
+        m.work_poll().await;
+        let again = m.work_get("wk-1").expect("the job is gone");
+        assert_eq!(again.state, kept.state, "{again:?}");
+        assert!(again.ended_at.is_none(), "{again:?}");
+        assert!(pollable(&again), "{again:?}");
+        assert_eq!(
+            m.inner.ids.latest_state(&run.id).as_deref(),
+            Some("started"),
+            "and still no end row"
+        );
+    }
 }
