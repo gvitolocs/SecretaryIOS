@@ -99,7 +99,8 @@ Unit (`ChatBubbleSelectionTests`): `testWordsAreUnchanged`, `testBoldStaysBold`,
 is the part that can be wrong quietly — a UIKit attribute whose SwiftUI spelling is not what was assumed
 simply renders plain — so each of the four things `Text` shows from those strings is checked in the result,
 plus the words being identical to what the `Text` showed. None of it calls `@MainActor` code from a default
-argument or a static stored property: the base font is an instance property of the `@MainActor` test case.
+argument or a static stored property: the base font is a computed property of the `@MainActor` test case, so
+no `UIFont` is built in an initialiser that runs off the actor.
 
 UI (`ChatSelectionTests`, on the mock, `ios/scripts/run-mock.sh start`, with `SecretaryFlowTests`' launch
 arguments):
