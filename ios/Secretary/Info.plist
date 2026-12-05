@@ -10,7 +10,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>Secretary</string>
+	<string>$(SECRETARY_DISPLAY_NAME)</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -33,7 +33,7 @@
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>tech.getsecretary.app.widgets</string>
+			<string>$(SECRETARY_BUNDLE_ID).widgets</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>secretary</string>
@@ -94,8 +94,12 @@
 	</array>
 	<key>SecretaryAPNsEnabled</key>
 	<true/>
+	<key>SecretaryAppGroup</key>
+	<string>$(SECRETARY_APP_GROUP)</string>
+	<key>SecretaryBundleIdBase</key>
+	<string>$(SECRETARY_BUNDLE_ID)</string>
 	<key>SecretaryKeychainGroup</key>
-	<string>$(AppIdentifierPrefix)tech.getsecretary.shared</string>
+	<string>$(AppIdentifierPrefix)$(SECRETARY_SHARED_KEYCHAIN_GROUP)</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

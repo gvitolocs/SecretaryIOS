@@ -1,1 +1,73 @@
-[]
+[
+  {
+    "id": "la-r200-a",
+    "lead": "LA",
+    "runId": "LA-R200",
+    "change": "LA-C080",
+    "state": "verified",
+    "laneState": "verified",
+    "lane": "qwen-3-coder",
+    "finalLane": "qwen-3-coder",
+    "queuePosition": null,
+    "createdAt": "2026-11-27T09:00:00Z",
+    "endedAt": "2026-11-27T12:30:00Z",
+    "verifyExit": 0,
+    "dirtyFiles": 0,
+    "empty": false,
+    "attempts": [
+      { "lane": "qwen-3-coder", "outcome": "ok", "reason": "CANARY" }
+    ],
+    "runnerLost": false,
+    "laneLost": false,
+    "statusErrors": 0,
+    "direct": false,
+    "note": "CANARY the note agentd was shown"
+  },
+  {
+    "id": "la-r201-b",
+    "lead": "LA",
+    "runId": "LA-R201",
+    "change": "LA-C081",
+    "state": "done",
+    "laneState": "reported_done",
+    "lane": "gb-4",
+    "finalLane": "gb-4",
+    "createdAt": "2026-11-26T08:00:00Z",
+    "endedAt": "2026-11-26T11:00:00Z",
+    "verifyExit": 0,
+    "dirtyFiles": 0,
+    "empty": false,
+    "attempts": [
+      { "lane": "gb-4", "outcome": "ok", "reason": "CANARY" }
+    ],
+    "runnerLost": false,
+    "laneLost": false,
+    "statusErrors": 0,
+    "direct": false
+  },
+  {
+    "id": "la-r202-c",
+    "lead": "CO",
+    "runId": "LA-R202",
+    "change": "LA-C082",
+    "state": "exhausted",
+    "laneState": "all_exhausted",
+    "lane": "deepseek-v3",
+    "finalLane": "deepseek-v3",
+    "createdAt": "2026-11-28T06:00:00Z",
+    "endedAt": "2026-11-28T20:00:00Z",
+    "verifyExit": null,
+    "dirtyFiles": 0,
+    "empty": false,
+    "attempts": [
+      { "lane": "deepseek-v3", "outcome": "quota", "reason": "CANARY" },
+      { "lane": "deepseek-v3", "outcome": "quota", "reason": "CANARY" },
+      { "lane": "deepseek-v3", "outcome": "unavailable", "reason": "CANARY" }
+    ],
+    "runnerLost": false,
+    "laneLost": false,
+    "statusErrors": 0,
+    "direct": false,
+    "guidelinesHash": "9f8e7d6c5b4a"
+  }
+]

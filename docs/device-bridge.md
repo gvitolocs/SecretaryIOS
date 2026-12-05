@@ -47,7 +47,8 @@ and more. Everything stays private: device data goes only to the owner's own ser
      poll in the last 40 s, fails as "Juno is offline". A Juno Chat turn (session `juno-<device id>`) targets that
      laptop, any other turn the one that polled last. `juno_call` asks the owner first for `delete_file`, `write_file`
      with `overwrite` and `wifi_connect`, and never sends reloads, installs, power or disk tools. The tools are in the
-     owner's registry only (never MCP turns); `LUCINA_JUNO_TOOLS=false` turns them off. Each call is logged as
+     owner's registry only; an MCP turn gets only `juno_browser`, and only with `allow=juno_browser` from a trusted
+     owner-delegate client; `LUCINA_JUNO_TOOLS=false` turns them off. Each call is logged as
      `juno_audit` (device, tool, a summary without payloads, ok, ms).
 
 ## Multi-language

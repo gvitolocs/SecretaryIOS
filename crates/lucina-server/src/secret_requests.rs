@@ -30,7 +30,9 @@ use serde_json::{json, Value};
 
 use crate::api::ApiError;
 use crate::bridges::Secretary;
-use crate::owner_secrets::{lucina_item, parse_request, project_known, request_card, rich_meta, SecretRequest};
+use crate::owner_secrets::{
+    lucina_item, parse_request, project_known, request_card, rich_meta, SecretRequest,
+};
 
 /// A repeat of a request closed this recently answers with the first card.
 pub const REQUEST_REPEAT: Duration = Duration::from_secs(600);
@@ -88,6 +90,15 @@ pub struct Entry {
     pub fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
+    /// The agent's steps. Empty on cards from before plans, and on the owner's own cards.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan: String,
+    /// The tool to run once the secret exists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run: Vec<String>,
+    /// Environment variable that receives the value. Empty means `LUCINA_SECRET`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub env_var: String,
 }
 
 impl Entry {
@@ -100,6 +111,9 @@ impl Entry {
             reason: self.reason.clone(),
             who: self.who.clone(),
             new_project: self.new_project,
+            plan: self.plan.clone(),
+            run: self.run.clone(),
+            env_var: self.env_var.clone(),
         }
     }
 
@@ -109,7 +123,13 @@ impl Entry {
 }
 
 fn request_key(r: &SecretRequest) -> String {
-    format!("{}\n{}\n{}\n{}", r.name, r.project.to_lowercase(), r.environment, r.path)
+    format!(
+        "{}\n{}\n{}\n{}",
+        r.name,
+        r.project.to_lowercase(),
+        r.environment,
+        r.path
+    )
 }
 
 fn now() -> i64 {
@@ -140,9 +160,16 @@ pub struct Asked {
 impl Asked {
     pub fn to_json(&self) -> Value {
         let e = &self.entry;
-        json!({"status": self.status, "requestId": e.id, "itemId": e.item_id, "name": e.name, "project": e.project,
+        let mut v = json!({"status": self.status, "requestId": e.id, "itemId": e.item_id, "name": e.name, "project": e.project,
                "environment": e.environment, "path": e.path, "projectKnown": self.project_known,
-               "createProject": self.create_project, "ahead": self.ahead})
+               "createProject": self.create_project, "ahead": self.ahead});
+        if !e.plan.is_empty() {
+            v["plan"] = json!(e.plan);
+        }
+        if !e.run.is_empty() {
+            v["command"] = json!(e.run.join(" "));
+        }
+        v
     }
 }
 
@@ -158,7 +185,9 @@ pub struct SecretRequests {
 
 impl std::fmt::Debug for SecretRequests {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SecretRequests").field("file", &self.file).finish_non_exhaustive()
+        f.debug_struct("SecretRequests")
+            .field("file", &self.file)
+            .finish_non_exhaustive()
     }
 }
 
@@ -248,10 +277,20 @@ impl SecretRequests {
         }
         let meta = rich_meta(vec![text.clone()], actions);
         // The chat response carries the message at its top level, like any rich reply.
-        let rich = meta.as_ref().and_then(|m| serde_json::to_value(m).ok()).map(|v| {
-            let keep = ["format", "bubbles", "lang", "blocks", "actions"];
-            Value::Object(v.as_object().into_iter().flatten().filter(|(k, _)| keep.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect())
-        });
+        let rich = meta
+            .as_ref()
+            .and_then(|m| serde_json::to_value(m).ok())
+            .map(|v| {
+                let keep = ["format", "bubbles", "lang", "blocks", "actions"];
+                Value::Object(
+                    v.as_object()
+                        .into_iter()
+                        .flatten()
+                        .filter(|(k, _)| keep.contains(&k.as_str()))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                )
+            });
         e.item_id = lucina_item(&self.timeline, &text, "secret_request", meta);
         e.status = Status::Active;
         e.shown_at = Some(now());
@@ -299,8 +338,17 @@ impl SecretRequests {
 
     /// Ask the owner: a card now, or a place in the queue. `owner`: his own request, which may
     /// repeat one he closed a moment ago.
-    pub async fn ask(&self, r: SecretRequest, bubble: Option<String>, owner: bool) -> Result<Asked, ApiError> {
-        let known = if r.project.is_empty() { None } else { project_known(&r.project) };
+    pub async fn ask(
+        &self,
+        r: SecretRequest,
+        bubble: Option<String>,
+        owner: bool,
+    ) -> Result<Asked, ApiError> {
+        let known = if r.project.is_empty() {
+            None
+        } else {
+            project_known(&r.project)
+        };
         let missing = known == Some(false) || (known.is_none() && r.new_project);
         let key = request_key(&r);
         let mut next = Next::default();
@@ -310,11 +358,19 @@ impl SecretRequests {
             let repeat = entries.iter().rev().find(|e| {
                 e.key() == key
                     && (e.status.open()
-                        || (!owner && t - e.closed_at.unwrap_or(0) < REQUEST_REPEAT.as_secs() as i64))
+                        || (!owner
+                            && t - e.closed_at.unwrap_or(0) < REQUEST_REPEAT.as_secs() as i64))
             });
             if let Some(e) = repeat {
                 let ahead = ahead_of(entries, &e.id);
-                let a = Asked { entry: e.clone(), status: "already_asked", project_known: known, create_project: false, ahead, rich: None };
+                let a = Asked {
+                    entry: e.clone(),
+                    status: "already_asked",
+                    project_known: known,
+                    create_project: false,
+                    ahead,
+                    rich: None,
+                };
                 if swept {
                     self.persist(entries);
                 }
@@ -324,7 +380,14 @@ impl SecretRequests {
                 if swept {
                     self.persist(entries);
                 }
-                return (Err(ApiError::new(429, "too_many_requests", "the owner already has too many secret requests open")), false);
+                return (
+                    Err(ApiError::new(
+                        429,
+                        "too_many_requests",
+                        "the owner already has too many secret requests open",
+                    )),
+                    false,
+                );
             }
             let mut e = Entry {
                 id: random_id(),
@@ -343,14 +406,28 @@ impl SecretRequests {
                 bubble,
                 fingerprint: None,
                 action: None,
+                plan: r.plan.clone(),
+                run: r.run.clone(),
+                env_var: r.env_var.clone(),
             };
-            let free = !entries.iter().any(|x| x.status == Status::Active) && !entries.iter().any(|x| x.status == Status::Queued);
+            let free = !entries.iter().any(|x| x.status == Status::Active)
+                && !entries.iter().any(|x| x.status == Status::Queued);
             let rich = free.then(|| self.post_card(&mut e)).flatten();
             let ahead = entries.iter().filter(|x| x.status.open()).count();
             entries.push(e.clone());
             self.persist(entries);
             let status = if free { "asked" } else { "queued" };
-            (Ok(Asked { entry: e, status, project_known: known, create_project: missing, ahead, rich }), free)
+            (
+                Ok(Asked {
+                    entry: e,
+                    status,
+                    project_known: known,
+                    create_project: missing,
+                    ahead,
+                    rich,
+                }),
+                free,
+            )
         });
         self.notify_later(next);
         let out = out?;
@@ -399,6 +476,9 @@ impl SecretRequests {
                         bubble: Some(bubble.clone()),
                         fingerprint: None,
                         action: None,
+                        plan: r.plan.clone(),
+                        run: r.run.clone(),
+                        env_var: r.env_var.clone(),
                     });
                     (entries.len() - 1, "asked")
                 }
@@ -424,15 +504,27 @@ impl SecretRequests {
     pub fn places(&self) -> Vec<(String, String, String, Vec<String>)> {
         self.with(|entries| {
             let mut out: Vec<(String, String, String, Vec<String>)> = Vec::new();
-            for e in entries.iter().rev().filter(|e| !e.project.is_empty() && !e.environment.is_empty()) {
+            for e in entries
+                .iter()
+                .rev()
+                .filter(|e| !e.project.is_empty() && !e.environment.is_empty())
+            {
                 let project = e.project.to_lowercase();
-                match out.iter_mut().find(|p| p.0 == project && p.1 == e.environment && p.2 == e.path) {
+                match out
+                    .iter_mut()
+                    .find(|p| p.0 == project && p.1 == e.environment && p.2 == e.path)
+                {
                     Some(p) => {
                         if p.3.len() < 6 && !p.3.contains(&e.name) {
                             p.3.push(e.name.clone());
                         }
                     }
-                    None => out.push((project, e.environment.clone(), e.path.clone(), vec![e.name.clone()])),
+                    None => out.push((
+                        project,
+                        e.environment.clone(),
+                        e.path.clone(),
+                        vec![e.name.clone()],
+                    )),
                 }
             }
             out
@@ -446,8 +538,19 @@ impl SecretRequests {
                 .iter()
                 .filter(|e| e.status.open())
                 .map(|e| {
-                    let s = if e.status == Status::Active { "active" } else { "queued" };
-                    (e.name.clone(), e.project.clone(), e.environment.clone(), e.path.clone(), s, e.who.clone())
+                    let s = if e.status == Status::Active {
+                        "active"
+                    } else {
+                        "queued"
+                    };
+                    (
+                        e.name.clone(),
+                        e.project.clone(),
+                        e.environment.clone(),
+                        e.path.clone(),
+                        s,
+                        e.who.clone(),
+                    )
                 })
                 .collect()
         })
@@ -461,7 +564,12 @@ impl SecretRequests {
                 entries
                     .iter()
                     .rev()
-                    .find(|e| e.status.open() == open && e.name.to_lowercase() == n && !e.project.is_empty() && !e.environment.is_empty())
+                    .find(|e| {
+                        e.status.open() == open
+                            && e.name.to_lowercase() == n
+                            && !e.project.is_empty()
+                            && !e.environment.is_empty()
+                    })
                     .map(|e| (e.project.clone(), e.environment.clone(), e.path.clone()))
             };
             found(true).or_else(|| found(false))
@@ -471,23 +579,36 @@ impl SecretRequests {
     /// Every request, oldest first: what the cards draw.
     /// Open requests whose secret has a receipt in the timeline since they were asked.
     fn close_from_receipts(&self, entries: &mut [Entry]) -> bool {
-        if !entries.iter().any(|e| e.status.open() && !e.name.is_empty()) {
+        if !entries
+            .iter()
+            .any(|e| e.status.open() && !e.name.is_empty())
+        {
             return false;
         }
-        let Ok(items) = self.timeline.read_all() else { return false };
+        let Ok(items) = self.timeline.read_all() else {
+            return false;
+        };
         let receipts: Vec<(i64, String)> = items
             .iter()
             .filter_map(|i| serde_json::from_str::<Value>(i.raw_value().get()).ok())
             .filter(|i| i["meta"]["kind"] == "secret_receipt")
             .filter_map(|i| {
-                let at = chrono::DateTime::parse_from_rfc3339(i["ts"].as_str()?).ok()?.timestamp();
+                let at = chrono::DateTime::parse_from_rfc3339(i["ts"].as_str()?)
+                    .ok()?
+                    .timestamp();
                 Some((at, i["text"].as_str()?.to_owned()))
             })
             .collect();
         let mut changed = false;
-        for e in entries.iter_mut().filter(|e| e.status.open() && !e.name.is_empty()) {
+        for e in entries
+            .iter_mut()
+            .filter(|e| e.status.open() && !e.name.is_empty())
+        {
             let quoted = format!("`{}`", e.name);
-            let Some((at, text)) = receipts.iter().find(|(at, text)| *at >= e.asked_at && text.contains(&quoted)) else {
+            let Some((at, text)) = receipts
+                .iter()
+                .find(|(at, text)| *at >= e.asked_at && text.contains(&quoted))
+            else {
                 continue;
             };
             e.status = Status::Saved;
@@ -496,7 +617,14 @@ impl SecretRequests {
                 .rsplit_once("(fingerprint ")
                 .and_then(|(_, f)| f.split(')').next())
                 .map(str::to_owned);
-            e.action = Some(if text.contains("Updated `") { "updated" } else { "created" }.to_owned());
+            e.action = Some(
+                if text.contains("Updated `") {
+                    "updated"
+                } else {
+                    "created"
+                }
+                .to_owned(),
+            );
             tracing::info!(request = %e.id, name = %e.name, "secret request closed by a receipt in the timeline");
             changed = true;
         }
@@ -506,7 +634,9 @@ impl SecretRequests {
     pub fn list(&self) -> Value {
         let mut next = Next::default();
         let out = self.with(|entries| {
-            let healed = !self.receipts_checked.swap(true, std::sync::atomic::Ordering::Relaxed)
+            let healed = !self
+                .receipts_checked
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
                 && self.close_from_receipts(entries);
             if healed {
                 self.advance(entries, &mut next);
@@ -514,8 +644,14 @@ impl SecretRequests {
             if self.sweep(entries, &mut next) || healed {
                 self.persist(entries);
             }
-            let queued = entries.iter().filter(|e| e.status == Status::Queued).count();
-            let active = entries.iter().find(|e| e.status == Status::Active).map(|e| e.id.clone());
+            let queued = entries
+                .iter()
+                .filter(|e| e.status == Status::Queued)
+                .count();
+            let active = entries
+                .iter()
+                .find(|e| e.status == Status::Active)
+                .map(|e| e.id.clone());
             json!({"requests": entries, "active": active, "queued": queued})
         });
         self.notify_later(next);
@@ -618,7 +754,11 @@ impl SecretRequests {
 }
 
 fn ahead_of(entries: &[Entry], id: &str) -> usize {
-    entries.iter().take_while(|e| e.id != id).filter(|e| e.status.open()).count()
+    entries
+        .iter()
+        .take_while(|e| e.id != id)
+        .filter(|e| e.status.open())
+        .count()
 }
 
 /// The push for a card: names and the reason.
@@ -628,7 +768,16 @@ async fn notify_card(secretary: &Secretary, e: &Entry) {
         return;
     }
     let title = format!("Secret requested: {}", e.name);
-    let body = format!("{} asks for {} in {}/{}: {}", e.who, e.name, e.project, e.environment, e.reason);
+    let mut body = format!(
+        "{} asks for {} in {}/{}: {}",
+        e.who, e.name, e.project, e.environment, e.reason
+    );
+    if !e.plan.is_empty() {
+        let first = e.plan.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        let first: String = first.chars().take(80).collect();
+        body.push_str(" Plan: ");
+        body.push_str(&first);
+    }
     let mut push = json!({
         "category": "lucina_message",
         "title": title,
@@ -679,8 +828,15 @@ impl OwnerCards {
                 .iter()
                 .take(10)
                 .map(|(n, p, e, f, s, who)| {
-                    let by = if who.is_empty() { "him".to_owned() } else { who.clone() };
-                    format!("{n} in {p}/{e}{} ({s}, asked by {by})", if f == "/" { "" } else { f })
+                    let by = if who.is_empty() {
+                        "him".to_owned()
+                    } else {
+                        who.clone()
+                    };
+                    format!(
+                        "{n} in {p}/{e}{} ({s}, asked by {by})",
+                        if f == "/" { "" } else { f }
+                    )
                 })
                 .collect();
             out.push_str(&list.join("; "));
@@ -692,7 +848,11 @@ impl OwnerCards {
             self.default_project, self.default_environment
         ));
         for (p, e, f, names) in places.iter().take(8) {
-            out.push_str(&format!("; {p}/{e}{}: {}", if f == "/" { "" } else { f }, names.join(", ")));
+            out.push_str(&format!(
+                "; {p}/{e}{}: {}",
+                if f == "/" { "" } else { f },
+                names.join(", ")
+            ));
         }
         out.push('.');
         out
@@ -717,7 +877,11 @@ impl lucina_tools::tools::secret_tile::SecretCardOpener for OwnerCards {
             return Err("name: letters, digits, _ . @ -, e.g. GOOGLE_MAPS_SERVER_KEY".into());
         }
         let q = self.queue(session_id);
-        let (mut project, mut environment, mut path) = (text("project").to_lowercase(), text("environment"), text("path"));
+        let (mut project, mut environment, mut path) = (
+            text("project").to_lowercase(),
+            text("environment"),
+            text("path"),
+        );
         for (what, v) in [("project", &project), ("environment", &environment)] {
             if !v.is_empty() && !crate::owner_secrets::slug_ok(v, 128) {
                 return Err(format!("{what}: letters, digits, _ . @ -"));
@@ -748,7 +912,8 @@ impl lucina_tools::tools::secret_tile::SecretCardOpener for OwnerCards {
         let path = if path.is_empty() {
             "/".to_owned()
         } else {
-            crate::owner_secrets::request_folder(&path).ok_or("path: folders of letters, digits, _ . @ -")?
+            crate::owner_secrets::request_folder(&path)
+                .ok_or("path: folders of letters, digits, _ . @ -")?
         };
         let place = format!("{project} / {environment} / {path}");
         let danish = body["lang"] == "da";
@@ -761,11 +926,18 @@ impl lucina_tools::tools::secret_tile::SecretCardOpener for OwnerCards {
             reason: String::new(),
             who: String::new(),
             new_project: false,
+            plan: String::new(),
+            run: Vec::new(),
+            env_var: String::new(),
         };
-        let a = q.show_now(r, card_bubble(&name, &place, danish)).map_err(|e| e.message)?;
+        let a = q
+            .show_now(r, card_bubble(&name, &place, danish))
+            .map_err(|e| e.message)?;
         let e = &a.entry;
-        Ok(json!({"status": a.status, "name": e.name, "project": e.project, "environment": e.environment,
-                  "path": e.path, "itemId": e.item_id, "othersWaiting": a.ahead}))
+        Ok(
+            json!({"status": a.status, "name": e.name, "project": e.project, "environment": e.environment,
+                  "path": e.path, "itemId": e.item_id, "othersWaiting": a.ahead}),
+        )
     }
 }
 
@@ -790,8 +962,16 @@ mod tests {
     use super::*;
 
     fn queue(dir: &Path) -> SecretRequests {
-        let timeline = Arc::new(TimelineStore::new(dir.join("timeline.jsonl"), 1 << 20, true));
-        let secretary = Secretary { http: reqwest::Client::new(), url: None, token_file: None };
+        let timeline = Arc::new(TimelineStore::new(
+            dir.join("timeline.jsonl"),
+            1 << 20,
+            true,
+        ));
+        let secretary = Secretary {
+            http: reqwest::Client::new(),
+            url: None,
+            token_file: None,
+        };
         SecretRequests::new(dir, timeline, secretary)
     }
 
@@ -804,7 +984,17 @@ mod tests {
             reason: "the image needs it".into(),
             who: "claude-code".into(),
             new_project: false,
+            plan: String::new(),
+            run: Vec::new(),
+            env_var: String::new(),
         }
+    }
+
+    #[test]
+    fn an_old_card_without_a_plan_still_loads() {
+        let old = r#"{"id":"sr-1","name":"A","project":"p","environment":"prod","path":"/","reason":"r","who":"c","status":"queued","askedAt":1}"#;
+        let e: Entry = serde_json::from_str(old).unwrap();
+        assert!(e.plan.is_empty() && e.run.is_empty() && e.env_var.is_empty());
     }
 
     fn receipt(key: &str) -> Value {
@@ -829,11 +1019,17 @@ mod tests {
         let a = q.ask(req("A"), None, false).await.unwrap();
         let b = q.ask(req("B"), None, false).await.unwrap();
         let c = q.ask(req("C"), None, false).await.unwrap();
-        assert_eq!((a.status, b.status, c.status), ("asked", "queued", "queued"));
+        assert_eq!(
+            (a.status, b.status, c.status),
+            ("asked", "queued", "queued")
+        );
         assert_eq!((a.ahead, b.ahead, c.ahead), (0, 1, 2));
         assert_eq!(cards(&q).len(), 1, "only the active one has a card");
         assert!(a.rich.is_some() && b.rich.is_none());
-        assert_eq!(cards(&q)[0]["meta"]["actions"][0]["payload"]["request"], json!(a.entry.id));
+        assert_eq!(
+            cards(&q)[0]["meta"]["actions"][0]["payload"]["request"],
+            json!(a.entry.id)
+        );
 
         // Saved by id: the next card appears. Dismissed: the one after it.
         let next = q.saved(Some(&a.entry.id), &receipt("A")).expect("B's card");
@@ -845,13 +1041,20 @@ mod tests {
         assert_eq!(d["status"], "dismissed");
         assert!(d["nextItemId"].is_string());
         assert_eq!(q.list()["active"], json!(c.entry.id));
-        assert_eq!(q.dismiss(&b.entry.id).unwrap()["status"], "dismissed", "twice is fine");
+        assert_eq!(
+            q.dismiss(&b.entry.id).unwrap()["status"],
+            "dismissed",
+            "twice is fine"
+        );
         assert_eq!(cards(&q).len(), 3, "and posts nothing more");
         assert_eq!(q.dismiss("sr-nope").unwrap_err().code, "not_found");
 
         let list = q.list();
         let saved = &list["requests"][0];
-        assert_eq!((saved["status"].as_str(), saved["fingerprint"].as_str()), (Some("saved"), Some("ab12cd34")));
+        assert_eq!(
+            (saved["status"].as_str(), saved["fingerprint"].as_str()),
+            (Some("saved"), Some("ab12cd34"))
+        );
         assert_eq!(saved["project"], "LucinaOS");
     }
 
@@ -868,11 +1071,17 @@ mod tests {
         assert_eq!(list["queued"], 1);
         assert_eq!(cards(&q).len(), 1, "a restart posts nothing");
         // Repeat protection survives too.
-        assert_eq!(q.ask(req("B"), None, false).await.unwrap().status, "already_asked");
+        assert_eq!(
+            q.ask(req("B"), None, false).await.unwrap().status,
+            "already_asked"
+        );
         q.saved(Some(&a.entry.id), &receipt("A")).expect("B's card");
         assert_eq!(q.list()["active"], json!(b.entry.id));
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(dir.path().join(FILE)).unwrap().permissions().mode();
+        let mode = std::fs::metadata(dir.path().join(FILE))
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o600);
         // A broken file says so in the log and starts empty; the save path still works.
         std::fs::write(dir.path().join(FILE), "not json").unwrap();
@@ -890,7 +1099,10 @@ mod tests {
         assert_eq!(again.entry.item_id, a.entry.item_id);
         // Closed a moment ago: an agent can't re-ask at once, the owner can.
         q.dismiss(&a.entry.id).unwrap();
-        assert_eq!(q.ask(req("A"), None, false).await.unwrap().status, "already_asked");
+        assert_eq!(
+            q.ask(req("A"), None, false).await.unwrap().status,
+            "already_asked"
+        );
         assert_eq!(q.ask(req("A"), None, true).await.unwrap().status, "asked");
         assert_eq!(cards(&q).len(), 2);
     }
@@ -923,8 +1135,17 @@ mod tests {
         elsewhere["path"] = json!("/other");
         q.saved(None, &elsewhere);
         let list = q.list();
-        let a = list["requests"].as_array().unwrap().iter().find(|e| e["name"] == "A").unwrap().clone();
-        assert_eq!((a["status"].as_str(), a["project"].as_str()), (Some("saved"), Some("Lucina")));
+        let a = list["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "A")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            (a["status"].as_str(), a["project"].as_str()),
+            (Some("saved"), Some("Lucina"))
+        );
         // The next card follows, and a save of another name leaves it open.
         assert_eq!(list["active"], json!(b.entry.id));
         q.saved(None, &elsewhere);
@@ -944,7 +1165,13 @@ mod tests {
         elsewhere["project"] = json!({"id": "p-9", "name": "Lucina"});
         q.saved(Some(&a.entry.id), &elsewhere);
         let list = q.list();
-        let found = list["requests"].as_array().unwrap().iter().find(|e| e["id"] == json!(same_name.entry.id)).unwrap().clone();
+        let found = list["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == json!(same_name.entry.id))
+            .unwrap()
+            .clone();
         assert_eq!(found["status"].as_str(), Some("saved"));
         assert_eq!(list["active"], json!(b.entry.id));
     }
@@ -969,14 +1196,45 @@ mod tests {
         let q = queue(dir.path());
         let a = q.ask(req("A"), None, false).await.unwrap();
         let b = q.ask(req("B"), None, false).await.unwrap();
-        lucina_item(&q.timeline, "✅ Saved `OTHER` in X / prod / / (fingerprint 00000000)", "secret_receipt", None);
-        lucina_item(&q.timeline, "✅ Saved `A` in Lucina / prod / / (fingerprint 53e709e8)", "secret_receipt", None);
+        lucina_item(
+            &q.timeline,
+            "✅ Saved `OTHER` in X / prod / / (fingerprint 00000000)",
+            "secret_receipt",
+            None,
+        );
+        lucina_item(
+            &q.timeline,
+            "✅ Saved `A` in Lucina / prod / / (fingerprint 53e709e8)",
+            "secret_receipt",
+            None,
+        );
         // A later process, with the same files.
-        let timeline = Arc::new(TimelineStore::new(dir.path().join("timeline.jsonl"), 1 << 20, true));
-        let again = SecretRequests::new(dir.path(), timeline, Secretary { http: reqwest::Client::new(), url: None, token_file: None });
+        let timeline = Arc::new(TimelineStore::new(
+            dir.path().join("timeline.jsonl"),
+            1 << 20,
+            true,
+        ));
+        let again = SecretRequests::new(
+            dir.path(),
+            timeline,
+            Secretary {
+                http: reqwest::Client::new(),
+                url: None,
+                token_file: None,
+            },
+        );
         let list = again.list();
-        let found = list["requests"].as_array().unwrap().iter().find(|e| e["id"] == json!(a.entry.id)).unwrap().clone();
-        assert_eq!((found["status"].as_str(), found["fingerprint"].as_str()), (Some("saved"), Some("53e709e8")));
+        let found = list["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == json!(a.entry.id))
+            .unwrap()
+            .clone();
+        assert_eq!(
+            (found["status"].as_str(), found["fingerprint"].as_str()),
+            (Some("saved"), Some("53e709e8"))
+        );
         assert_eq!(list["active"], json!(b.entry.id));
         // It stays closed on disk.
         let third = queue(dir.path());
@@ -1003,6 +1261,9 @@ mod tests {
         for i in 0..MAX_OPEN {
             q.ask(req(&format!("N{i}")), None, false).await.unwrap();
         }
-        assert_eq!(q.ask(req("ONE_MORE"), None, false).await.unwrap_err().code, "too_many_requests");
+        assert_eq!(
+            q.ask(req("ONE_MORE"), None, false).await.unwrap_err().code,
+            "too_many_requests"
+        );
     }
 }

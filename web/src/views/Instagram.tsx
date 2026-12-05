@@ -697,7 +697,7 @@ function ProfilePage(props: { username: string; open: (o: Opened) => void }) {
                   <Show when={b().profile.isVerified}><Verified /></Show>
                 </h2>
                 <p class="ig-head__user">
-                  <span>@{b().profile.username}</span>
+                  <a class="ig-head__user-link" href={`https://www.instagram.com/${encodeURIComponent(b().profile.username)}/`} target="_blank" rel="noopener noreferrer">@{b().profile.username}</a>
                   <Show when={b().profile.isPrivate}><PrivateMark chip /></Show>
                 </p>
               </div>

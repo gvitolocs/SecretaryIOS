@@ -104,11 +104,17 @@ impl T {
     }
 }
 
+/// `min_ago` minutes before now as RFC 3339 (`Z`, whole seconds): the view keeps only the last `KEEP_EVENTS`, 30 days, of events.
+fn at(min_ago: i64) -> String {
+    (chrono::Utc::now() - chrono::Duration::minutes(min_ago))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
 fn check(id: &str, state: &str, detail: &str) -> Value {
     json!({
         "id": id, "kind": "unit", "name": id.trim_start_matches("unit:").trim_end_matches(".service"),
         "group": "Lucina", "state": state, "detail": detail,
-        "since": "2026-10-27T09:00:00Z", "restarts_1h": 0
+        "since": at(90), "restarts_1h": 0
     })
 }
 
@@ -136,10 +142,7 @@ fn snap(at: &str, checks: Vec<Value>) -> Value {
 #[tokio::test]
 async fn auth_is_required_on_both_routes() {
     let t = T::new().await;
-    let body = snap(
-        "2026-10-27T10:00:00Z",
-        vec![check("unit:a.service", "ok", "active")],
-    );
+    let body = snap(&at(30), vec![check("unit:a.service", "ok", "active")]);
     assert_eq!(t.post(None, &body).await.0, 401);
     // A device token cannot post snapshots…
     assert_eq!(t.post(Some(&t.token), &body).await.0, 401);
@@ -164,10 +167,7 @@ async fn auth_is_required_on_both_routes() {
 #[tokio::test]
 async fn body_validation_and_size_cap() {
     let t = T::new().await;
-    let good = snap(
-        "2026-10-27T10:00:00Z",
-        vec![check("unit:a.service", "ok", "active")],
-    );
+    let good = snap(&at(30), vec![check("unit:a.service", "ok", "active")]);
     let mut bad = Vec::new();
     for (path, value) in [
         ("/host", json!("bad host")),
@@ -204,7 +204,7 @@ async fn body_validation_and_size_cap() {
 
     // Over 512 KB → 413; just under the cap is fine.
     let pad = |n: usize| {
-        let mut b = snap("2026-10-27T10:10:00Z", vec![]);
+        let mut b = snap(&at(20), vec![]);
         b["checks"] = json!((0..n)
             .map(|i| check(&format!("unit:svc-{i:05}.service"), "ok", &"x".repeat(200)))
             .collect::<Vec<_>>());
@@ -224,14 +224,17 @@ async fn events_follow_state_changes() {
     let t = T::new().await;
     let a = "unit:lucina-rs.service";
     let b = "unit:kokoro.service";
+    let t1000 = at(30);
+    let t1005 = at(25);
+    let t1010 = at(20);
     let s1 = snap(
-        "2026-10-27T10:00:00Z",
+        &t1000,
         vec![check(a, "ok", "active"), check(b, "ok", "active")],
     );
     let (s, v) = t.snapshot(&s1).await;
     assert_eq!((s, v["events"].as_u64()), (200, Some(0)));
     let s2 = snap(
-        "2026-10-27T10:05:00Z",
+        &t1005,
         vec![
             check(a, "crit", "restarted 12 times in 1 h"),
             check(b, "ok", "active"),
@@ -243,7 +246,7 @@ async fn events_follow_state_changes() {
     assert_eq!(t.snapshot(&s2).await.1["stored"], false);
     assert_eq!(t.snapshot(&s1).await.1["stored"], false);
     let s3 = snap(
-        "2026-10-27T10:10:00Z",
+        &t1010,
         vec![check(a, "ok", "active"), check(b, "warn", "slow")],
     );
     assert_eq!(t.snapshot(&s3).await.1["events"], 2);
@@ -260,7 +263,7 @@ async fn events_follow_state_changes() {
     );
     assert_eq!(events[2]["detail"], "restarted 12 times in 1 h");
     assert_eq!(events[2]["host"], "nezopt");
-    assert_eq!(events[2]["at"], "2026-10-27T10:05:00Z");
+    assert_eq!(events[2]["at"], t1005.as_str());
     let recovered = events[..2]
         .iter()
         .find(|e| e["check_id"] == a)
@@ -281,10 +284,7 @@ async fn stale_after_fifteen_minutes() {
     let fresh = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
     let t = T::with(|dir| {
         let entry = |host: &str, received: &str| {
-            let mut s = snap(
-                "2026-10-27T10:00:00Z",
-                vec![check("unit:a", "ok", "active")],
-            );
+            let mut s = snap(&at(30), vec![check("unit:a", "ok", "active")]);
             s["host"] = json!(host);
             json!({"received_at": received, "snapshot": s})
         };
@@ -302,12 +302,9 @@ async fn stale_after_fifteen_minutes() {
     assert_eq!(stale("p1"), false);
     // A new snapshot makes it fresh again.
     assert_eq!(
-        t.snapshot(&snap(
-            "2026-10-27T10:30:00Z",
-            vec![check("unit:a", "ok", "active")]
-        ))
-        .await
-        .0,
+        t.snapshot(&snap(&at(0), vec![check("unit:a", "ok", "active")]))
+            .await
+            .0,
         200
     );
     let v = t.view().await;

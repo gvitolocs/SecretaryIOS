@@ -40,7 +40,15 @@ pub enum Scope {
 }
 
 impl Scope {
-    pub const ALL: [Scope; 7] = [Scope::Read, Scope::Chat, Scope::Write, Scope::Computer, Scope::Agents, Scope::Notebooks, Scope::Photos];
+    pub const ALL: [Scope; 7] = [
+        Scope::Read,
+        Scope::Chat,
+        Scope::Write,
+        Scope::Computer,
+        Scope::Agents,
+        Scope::Notebooks,
+        Scope::Photos,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -75,11 +83,11 @@ impl Scope {
     pub fn describe(self) -> &'static str {
         match self {
             Scope::Read => {
-                "Read your timeline, shopping list, reminders, calendar, tasks, notes, library and gym/body summaries"
+                "Read your timeline, shopping list, reminders, calendar, tasks, notes, mail, library and gym/body summaries"
             }
             Scope::Chat => "Talk to Lucina (she may act through her own confirmation flow)",
             Scope::Computer => "Use Lucina's own sandboxed computers (her Linux desktop and Android sandbox): run tasks and commands, click and type, take screenshots",
-            Scope::Write => "Add to / tick off the shopping list, create and cancel reminders, propose calendar events (you confirm them in the app), save notes, generate library briefs, add and complete tasks",
+            Scope::Write => "Add to / tick off the shopping list, create and cancel reminders, propose calendar events (you confirm them in the app), save notes, send mail from LucinaMail, generate library briefs, add and complete tasks",
             Scope::Agents => "Run and steer your coding agents (Lucina Agents on nezopt) in worktrees: start runs, send follow-ups, read logs, diffs and files, stop and archive. It can never answer their permission requests, push or open PRs",
             Scope::Notebooks => "Use your Lucina Notebooks: read notebooks and their sources, add sources (links, text, files from Lucina's desktop, notes), ask questions answered only from the sources with citations, run transformations and make podcasts. It cannot delete anything",
             Scope::Photos => "See your photos: search the Gallery and fetch the pictures themselves",
@@ -230,9 +238,14 @@ mod tests {
         let s = Scopes::parse_list("read,agents").unwrap();
         assert!(s.contains(Scope::Agents) && !s.contains(Scope::Write));
         assert_eq!(s.to_string(), "read,agents");
-        assert!(!Scopes::parse_list("read,write,chat,computer").unwrap().contains(Scope::Agents));
+        assert!(!Scopes::parse_list("read,write,chat,computer")
+            .unwrap()
+            .contains(Scope::Agents));
         assert!(!Scopes::default_grant().contains(Scope::Agents));
-        assert_eq!(Scopes::default_grant().to_oauth(), "read chat write computer");
+        assert_eq!(
+            Scopes::default_grant().to_oauth(),
+            "read chat write computer"
+        );
         assert!(Scopes::all().contains(Scope::Agents));
         assert_eq!(Scopes::parse_lenient("openid agents").to_oauth(), "agents");
     }
@@ -240,13 +253,23 @@ mod tests {
     #[test]
     fn notebooks_is_its_own_explicit_scope() {
         let s = Scopes::parse_list("read,notebooks").unwrap();
-        assert!(s.contains(Scope::Notebooks) && !s.contains(Scope::Write) && !s.contains(Scope::Agents));
+        assert!(
+            s.contains(Scope::Notebooks) && !s.contains(Scope::Write) && !s.contains(Scope::Agents)
+        );
         assert_eq!(s.to_string(), "read,notebooks");
-        assert!(!Scopes::parse_list("read,write,chat,computer,agents").unwrap().contains(Scope::Notebooks));
+        assert!(!Scopes::parse_list("read,write,chat,computer,agents")
+            .unwrap()
+            .contains(Scope::Notebooks));
         assert!(!Scopes::default_grant().contains(Scope::Notebooks));
         assert!(Scopes::all().contains(Scope::Notebooks));
-        assert_eq!(Scopes::all().to_string(), "read,chat,write,computer,agents,notebooks,photos");
-        assert_eq!(Scopes::parse_lenient("openid notebooks agents").to_oauth(), "agents notebooks");
+        assert_eq!(
+            Scopes::all().to_string(),
+            "read,chat,write,computer,agents,notebooks,photos"
+        );
+        assert_eq!(
+            Scopes::parse_lenient("openid notebooks agents").to_oauth(),
+            "agents notebooks"
+        );
     }
 
     #[test]

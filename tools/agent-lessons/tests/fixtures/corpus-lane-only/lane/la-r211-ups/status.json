@@ -1,0 +1,18 @@
+{
+  "id": "la-r211-ups",
+  "state": "reported_done",
+  "lead": "LA",
+  "run": "LA-R211",
+  "change": "LA-C091",
+  "final_lane": "gb-4",
+  "model": "glm-4.6",
+  "created": "2026-11-28T08:00:00Z",
+  "updated": "2026-11-28T12:00:00Z",
+  "attempts": [
+    { "lane": "gb-4", "outcome": "ok", "reason": "CANARY" }
+  ],
+  "verify": { "ran": true, "exit_code": 0, "timed_out": false },
+  "dirty_files": [],
+  "cooldowns": [],
+  "accepted": { "at": "2026-11-29T10:00:00Z" }
+}

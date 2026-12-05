@@ -29,7 +29,8 @@ client ──HTTPS──▶ Caddy (getsecretary.tech) ──▶ secretary-mcp 12
 | `lucina_decide {question, options, reversible, impact, recommendation?, context?, urgency?, topic?, asking_session?, wait_seconds?}` | `chat` | Ask for a go-ahead; pending means wait for the owner's answer. |
 | `lucina_decision_status {decision_id, wait_seconds?}` | `chat` | Check a decision, optionally polling for up to 100 seconds. |
 | `lucina_decision_withdraw {decision_id, reason?}` | `chat` | Take back a pending decision; the owner's buttons then say it was withdrawn. The optional reason is trimmed and limited to 500 characters. |
-| `secret_request {name, project, environment, reason, path?, from?, new_project?}` | `chat` | Ask the owner for a secret **by name** (`POST /v1/secrets/request`). There is no value field: Lucina posts a card that opens "Add secret" prefilled, he pastes the value and it goes to Infisical by an owner grant, never through the agent. Repeats within 10 minutes answer with the first card. Read the secret afterwards with your own broker caller. |
+| `secret_request {name, project, environment, reason, plan, path?, from?, new_project?, run?, env?}` | `chat` | Ask the owner to save a secret in Lucina secrets **by name**, and send a plan (`POST /v1/secrets/request`). There is no value field: he pastes it in the app and Lucina secrets stores it. `plan` is at least two steps. `run` is the program that will use it afterwards. Repeats within 10 minutes answer with the first card. |
+| `secret_run {name, project, environment, plan, run, path?, env?, from?}` | `chat` | Use a secret Lucina secrets already has and run one program (`POST /v1/secrets/run`). Lucina secrets resolves it. The value goes only into the program's environment. The answer is the exit code and the output with the value removed. |
 | `lucina_timeline {limit?, before?, channel?}` | `read` | Recent messages on all channels, newest first; paginate with `before`. |
 | `shopping_list {list?}` | `read` | v2 list state: needed items with ids, recently bought, other lists. Falls back to legacy `/v1/shopping` when v2 answers 404/502. |
 | `shopping_add {items: [name \| {name, spec?, quantity?, unit?}], list?}` | `write` | v2 `add` ops (new UUID `opId`s); legacy `POST /v1/shopping` as fallback. |
@@ -48,6 +49,9 @@ client ──HTTPS──▶ Caddy (getsecretary.tech) ──▶ secretary-mcp 12
 | `notes_search {q?, tag?, label?, color?, type?, archived?, limit?}` | `read` | `GET /v1/notes?q=&tag=&color=&type=&archived=`: slug, title, source, labels, colour, checklist progress, reminder and an excerpt per hit; without `q`, the latest notes. `archived` is `include` (default), `exclude` or `only`. |
 | `note_labels` | `read` | `GET /v1/notes/labels`: label display names with note counts. |
 | `lucina_status` | `read` | Server and Lucina health, whether the backend token is accepted, owner time zone and local time, this caller's scopes. |
+| `mail_list {count?}` | `read` | `POST /v1/mail/list`: the newest messages in Lucina's mailbox (mylucina20@gmail.com) via LucinaMail. count is 1-50, default 15. |
+| `mail_read {uid}` | `read` | `POST /v1/mail/read`: one message by the uid from mail_list. Nothing is marked read. |
+| `mail_send {to, subject, text}` | `write` | `POST /v1/mail/send`: a real email from Lucina's mailbox. Only when the owner asked to send it. |
 | `diagnostics_recent {app?, kind?, since?, limit?, before?}` | `read` | lucina-diagnostics `GET /v1/diagnostics/reports`: crash reports from every Lucina client, newest first, with repeat counts and the top frame. Listed only with `SECRETARY_MCP_DIAGNOSTICS_URL`. |
 | `diagnostics_get {id, log_tail?}` | `read` | `GET /v1/diagnostics/reports/{id}`: message, stack, context, attachments, plus the end of its main log (6 000 characters by default). |
 | `diagnostics_file {id, name, from_end?, max_chars?}` | `read` | A text attachment (`…/files/{name}?tail=` or `head=`), up to 60 000 characters. Minidumps are refused. |
@@ -84,7 +88,7 @@ with its service token: set `SECRETARY_MCP_DIAGNOSTICS_URL=http://<nezopt tailne
 
 **Safety.**
 
-- No tool buys anything, messages third parties, or deletes data. There are no shopping `remove`, list
+- No tool buys anything or deletes data. `mail_send` is the one tool that emails someone, and only from Lucina's own mailbox when the caller asks it to. There are no shopping `remove`, list
   delete, note delete, gym/body delete or post tools. `note_save` only overwrites a note with an explicit
   `replace: true`.
 - Go-aheads go through `lucina_decide`, so Lucina can decide or ask the owner on his phone.

@@ -42,6 +42,8 @@ time runs beside (but never ahead of) a viewer's job:
 
 ## The Drive (2026-10-26)
 
+For configured storage paths and the verified copy/index/delete procedure, see [LucinaDrive storage and imports](lucina-drive-operations.md).
+
 Nextcloud is gone; its files live in Drive folders on mybook (`Lezioni`: university lectures, `Tracer`: a code and
 data project, …), listed in `LUCINA_MEDIA_FOLDERS` like the film folders. Every folder that is not a film folder is
 the Drive, and **every regular file** in it is indexed in place (`drive.rs`): documents, code, archives and anything

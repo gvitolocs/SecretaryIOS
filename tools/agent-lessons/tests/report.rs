@@ -195,16 +195,101 @@ fn m14_cuts_the_same_numbers_by_lead() {
 }
 
 #[test]
-fn m15_says_which_guideline_version_a_run_saw_and_admits_it_is_nowhere() {
+fn m15_is_not_measured_because_the_version_is_on_a_record_this_job_never_reads() {
     let r = nightly_report();
-    line_says(&r, "M15", &["not recorded", "0 of 17"]);
+    let l = line(&r, "M15");
+    // The version lives on the agent records agentd starts. A work job is a lane run and carries
+    // none, so the coverage has no denominator here: the line says it is not measured and why.
+    line_says(&r, "M15", &[GUIDELINE_NOT_MEASURED, "by design"]);
+    for never in [
+        "0 of 6",
+        "0 of 17",
+        "0 of 330",
+        "of the runs the daemon started",
+    ] {
+        assert!(
+            !has(l, never),
+            "M15 measured the version against rows that cannot carry it ({never:?}): {l}"
+        );
+    }
 
-    // The same metric, when a record does carry one: 2 of 4, in either spelling.
+    // A record that does carry a version is named as a field read, not as coverage: the small
+    // corpus has three of them and still says the number is not measured.
     let v = world("corpus-versioned");
     let run = nightly(&v, &["--date", DATE]);
     assert_eq!(run.code, 0, "stderr was: {}", run.stderr);
     let text = read(&v.out.join(format!("report-{DATE}.md")));
-    line_says(&text, "M15", &["2 of 4", "1a2b3c4d5e6f"]);
+    line_says(
+        &text,
+        "M15",
+        &[GUIDELINE_NOT_MEASURED, "1a2b3c4d5e6f", "9f8e7d6c5b4a"],
+    );
+    assert!(
+        !has(line(&text, "M15"), "3 of 3"),
+        "M15 called the versions it happened to read a measured coverage: {}",
+        line(&text, "M15")
+    );
+}
+
+#[test]
+fn a_night_of_lane_runs_alone_says_the_same_thing_about_the_version() {
+    // Nothing about the corpus changes the answer: no run record holds an agent's version.
+    let v = world(LANE_ONLY_CORPUS);
+    let run = nightly(&v, &["--date", DATE]);
+    assert_eq!(run.code, 1, "stderr was: {}", run.stderr);
+    let text = read(&v.out.join(format!("report-{DATE}.md")));
+    line_says(&text, "M15", &[GUIDELINE_NOT_MEASURED, "agent record"]);
+    line_says(
+        &text,
+        "M1",
+        &[&format!("{LANE_ONLY_RUNS} runs in the window")],
+    );
+    assert_eq!(
+        proposals(&v),
+        vec!["numbers-the-records-do-not-hold".to_string()],
+        "a lane-only night raised more than the numbers it cannot measure: {:?}",
+        proposals(&v)
+    );
+}
+
+#[test]
+fn the_lanes_own_bookkeeping_is_not_counted_as_a_run_that_could_not_be_read() {
+    // `_locks`, `_probe` and their like are `lane`'s own folders among the run directories. A real
+    // run directory with no status.json is still named, and neither of these is a record at all.
+    let r = nightly_report();
+    for dir in ["_locks", "_probe"] {
+        assert!(
+            !has(&r, dir),
+            "the report counted the bookkeeping directory {dir:?} as a record it could not read"
+        );
+    }
+    line_says(&r, "M1", &["2 records unusable", "16 lane records"]);
+    let unreadable: Vec<&str> = r.lines().filter(|l| l.starts_with("- lane/")).collect();
+    assert!(
+        unreadable
+            .iter()
+            .any(|l| has(l, "la-r116-rho") && has(l, "no status.json")),
+        "a run directory with no status.json went unremarked: {unreadable:?}"
+    );
+    assert!(
+        unreadable.iter().any(|l| has(l, "la-r117-sigma")),
+        "a status.json that is not JSON went unremarked: {unreadable:?}"
+    );
+    for l in &unreadable {
+        assert!(
+            !l.contains('_'),
+            "a bookkeeping directory was listed among the unusable records: {l}"
+        );
+    }
+}
+
+#[test]
+fn the_report_points_at_the_one_page_the_coordinator_reads() {
+    let r = nightly_report();
+    assert!(
+        has(&r, &format!("package-{DATE}.md")),
+        "the report never names the daily package"
+    );
 }
 
 #[test]

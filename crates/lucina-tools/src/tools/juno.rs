@@ -7,7 +7,13 @@
 //! A call travels through [`JunoLink`] (lucina-server's `JunoBridge`): it is
 //! queued for the laptop, which long-polls for work through secretary-server
 //! and posts the result back. Registered by the server in the owner's
-//! registry only (`LUCINA_JUNO_TOOLS`, default on), never on MCP turns.
+//! registry only (`LUCINA_JUNO_TOOLS`, default on), never in an MCP registry;
+//! an MCP turn that is allowed `juno_browser` gets that one tool alone
+//! (lucina-server's `chat/juno_turn.rs`). `juno_browser` is LucinaNet, Lucina's
+//! own browser on Juno: it runs through the same [`guarded`] path as `juno_call`,
+//! and the typed `value` is kept out of its summary, the audit line, the timeline, the
+//! carried loop and the loop guard's text (the page itself may still show a non-secret
+//! field's value when it is read back).
 //!
 //! - Which laptop: the turn's session (`secretary_juno-<device>` from Juno's
 //!   Chat) names it, see [`device_of_session`]; any other turn gets the one
@@ -668,6 +674,21 @@ pub fn driver_summary(tool: &str, a: &Value) -> String {
             chars(&a["title"]) + chars(&a["body"])
         )),
         "click" | "move_pointer" => Some(format!(" {},{}", a["x"], a["y"])),
+        "browser_navigate" => Some(format!(" {}", url_for_log(s(a, "url")))),
+        "ui_act" => {
+            let id = a["id"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| a["id"].as_u64().map(|n| n.to_string()))
+                .map(|i| format!(" {}", i.chars().take(120).collect::<String>()));
+            let typed = a.get("value").map(|v| format!(" ({} chars)", chars(v)));
+            Some(format!(
+                "{}{}{}",
+                id.unwrap_or_default(),
+                named("action").unwrap_or_default(),
+                typed.unwrap_or_default()
+            ))
+        }
         "bash" => {
             let cmd = s(a, "command").trim();
             let program: String = cmd
@@ -1339,7 +1360,512 @@ impl Tool for JunoEventsTool {
     }
 }
 
-/// The five tools, for the server's owner registry.
+/// LucinaNet's tool, in [`NAMES`].
+pub const BROWSER: &str = "juno_browser";
+
+/// The authority of a url's text after its scheme: up to the first of `/ \ ? #` (a browser reads a
+/// backslash like a slash). `web_url`, `url_for_log` and `private_host` all use this, so the host
+/// that is checked is the host that is logged.
+fn authority_of(rest: &str) -> &str {
+    rest.split(['/', '\\', '?', '#']).next().unwrap_or("")
+}
+
+/// `url` when it is an http or https page address: no spaces or control
+/// characters, a host, at most 2048 bytes.
+pub fn web_url(url: &str) -> Option<String> {
+    let u = url.trim();
+    if u.is_empty() || u.len() > 2048 || u.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let lower = u.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))?;
+    let host = authority_of(rest).rsplit('@').next().unwrap_or("");
+    (!host.is_empty()).then(|| u.to_owned())
+}
+
+/// A page address as it may be logged: host and path, without the scheme,
+/// credentials, query string and fragment.
+pub fn url_for_log(url: &str) -> String {
+    let u = url.trim();
+    let u = u.split_once("://").map_or(u, |(_, rest)| rest);
+    let u = u.split(['?', '#']).next().unwrap_or("");
+    let authority = authority_of(u);
+    let path = &u[authority.len()..];
+    let host = authority.rsplit('@').next().unwrap_or("").to_lowercase();
+    format!("{host}{path}").chars().take(120).collect()
+}
+
+/// The device's refusal of `open`'s navigation because the app in front is not a browser: only
+/// the specific answers (no socket, no tree, not a browser), and the shell's answer that it has no
+/// page ops (its request type does not know `navigate`, `wait` or `tabs`). A plain bad request is
+/// some other fault and does not open another app.
+fn not_a_browser(error: &str) -> bool {
+    let e = error.to_lowercase();
+    [
+        "no socket",
+        "no tree",
+        "not a browser",
+        "unknown variant `navigate`",
+        "unknown variant `wait`",
+        "unknown variant `tabs`",
+    ]
+    .iter()
+    .any(|m| e.contains(m))
+}
+
+/// The device's refusal of `set_value` on a password, one-time-code or card field.
+fn secret_refused(error: &str) -> bool {
+    let e = error.to_lowercase();
+    // Not "set_value": the guard's own errors name the call as `ui_act <id> set_value (N chars)`.
+    [
+        "secret",
+        "password",
+        "one-time",
+        "card field",
+        "setvalue",
+        "cannot set",
+        "not settable",
+    ]
+    .iter()
+    .any(|m| e.contains(m))
+}
+
+/// The answer to a `type` into a secret field.
+const SECRET_FIELD: &str = "That is a password or secret field: Lucina's own secrets are filled through her secret keeper, never typed by the model.";
+
+/// A typed value of fewer characters than this is NOT scrubbed from a device's echo: replacing a
+/// one- or two-character string would garble every text that happens to contain it, and such a
+/// value says nothing a reader could use.
+const MIN_SCRUBBED: usize = 3;
+
+/// Is `url` an address LucinaNet may not open from an MCP turn? A whitelist, not a URL parser:
+/// - Refused when the authority (the text between the scheme and the first of `/ ? #`) holds
+///   anything but ASCII letters, digits and `. - : [ ] @ _`: a backslash, `%`, any non-ASCII
+///   character (fullwidth digits, the ideographic full stop). An IDN host must come as punycode
+///   (`xn--`); a `\` later in the path is fine.
+/// - Refused when the host is `localhost`, or ends in `.localhost`, `.local` or `.internal`.
+/// - Refused for an IPv4 literal read the way `inet_aton` does (dotted, one number, hex or octal
+///   parts) in 0.0.0.0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12 or 192.168/16.
+/// - Refused for an IPv6 literal that is loopback, unspecified, ULA (fc00::/7) or link-local
+///   (fe80::/10), or whose `Ipv6Addr::to_ipv4` (IPv4-compatible and IPv4-mapped forms) is one of
+///   those IPv4 ranges.
+///
+/// Not covered: a name that resolves to a private address, a redirect to one, and a dotless name.
+/// Owner turns do not call this.
+pub fn private_host(url: &str) -> bool {
+    let rest = url.trim().split_once("://").map_or(url.trim(), |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if !authority
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']' | '@' | '_'))
+    {
+        return true;
+    }
+    let hostport = authority.rsplit('@').next().unwrap_or("");
+    let host = match hostport.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or("").to_owned(),
+        None => hostport.split(':').next().unwrap_or("").to_owned(),
+    };
+    let host = host.trim_end_matches('.').to_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if host == "localhost"
+        || [".localhost", ".local", ".internal"]
+            .iter()
+            .any(|s| host.ends_with(s))
+    {
+        return true;
+    }
+    if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
+        let seg = v6.segments();
+        return v6.is_loopback()
+            || v6.is_unspecified()
+            || seg[0] & 0xfe00 == 0xfc00
+            || seg[0] & 0xffc0 == 0xfe80
+            || v6.to_ipv4().is_some_and(|v4| private_v4(v4.octets()));
+    }
+    inet_aton(&host).is_some_and(|n| private_v4(n.to_be_bytes()))
+}
+
+fn private_v4(o: [u8; 4]) -> bool {
+    o[0] == 0
+        || o[0] == 10
+        || o[0] == 127
+        || (o[0] == 100 && (64..=127).contains(&o[1]))
+        || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 172 && (16..=31).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 168)
+}
+
+/// An IPv4 literal the way `inet_aton` (and so a browser) reads it: 1 to 4 parts, each decimal,
+/// `0x` hex or leading-zero octal, the last one filling the remaining bytes.
+fn inet_aton(host: &str) -> Option<u32> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut nums = Vec::new();
+    for p in &parts {
+        let n = if let Some(h) = p.strip_prefix("0x") {
+            u64::from_str_radix(h, 16).ok()?
+        } else if p.len() > 1 && p.starts_with('0') {
+            u64::from_str_radix(&p[1..], 8).ok()?
+        } else if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+            p.parse().ok()?
+        } else {
+            return None;
+        };
+        nums.push(n);
+    }
+    let (last, head) = nums.split_last()?;
+    let room = 1u64 << (8 * (5 - nums.len()));
+    if *last >= room || head.iter().any(|n| *n > 255) {
+        return None;
+    }
+    let mut ip = *last;
+    for (i, n) in head.iter().enumerate() {
+        ip |= n << (8 * (3 - i));
+    }
+    u32::try_from(ip).ok()
+}
+
+/// The refusal of an MCP `open` of a private address.
+const PRIVATE_HOST: &str = "LucinaNet does not open addresses on the laptop itself or on a local or private network (loopback, 10.x, 172.16-31.x, 192.168.x, link-local, .local, .internal) when asked through Lucina MCP; nothing was sent.";
+
+/// In `t`, a query string or fragment right after `base` (the url up to its `?`/`#`) is cut, up to
+/// the next space or quote: the text may have been redacted since it was echoed, so the whole url
+/// no longer matches.
+fn cut_query_after(t: &mut String, base: &str) {
+    if base.is_empty() {
+        return;
+    }
+    let mut from = 0;
+    while let Some(i) = t[from..].find(base) {
+        let end = from + i + base.len();
+        if t[end..].starts_with(['?', '#']) {
+            let stop = t[end..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>' | ','))
+                .map_or(t.len(), |s| end + s);
+            t.replace_range(end..stop, "");
+        }
+        from = end;
+    }
+}
+
+/// `url`'s query string and fragment, and `url` itself, in `v`'s strings become the url's host and
+/// path (a device error or a page title may echo what was loaded).
+fn scrub_url(v: &mut Value, url: &str) {
+    if url.trim().is_empty() {
+        return;
+    }
+    let shown = url_for_log(url);
+    let tail = url.find(['?', '#']).map(|i| &url[i..]);
+    match v {
+        Value::String(t) => {
+            if t.contains(url) {
+                *t = t.replace(url, &shown);
+            }
+            let base = url.split(['?', '#']).next().unwrap_or(url);
+            cut_query_after(t, base);
+            if let Some(tail) = tail.filter(|q| q.len() > 1) {
+                if t.contains(tail) {
+                    *t = t.replace(tail, "");
+                }
+                // The query without its `?`, as an error may quote it bare.
+                let bare = &tail[1..];
+                if bare.chars().count() >= MIN_SCRUBBED && t.contains(bare) {
+                    *t = t.replace(bare, "");
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| scrub_url(x, url)),
+        Value::Object(m) => m.values_mut().for_each(|x| scrub_url(x, url)),
+        _ => {}
+    }
+}
+
+/// Every occurrence of `value` in the strings of `v` becomes `(N chars)`.
+fn scrub(v: &mut Value, value: &str) {
+    if value.chars().count() < MIN_SCRUBBED {
+        return;
+    }
+    match v {
+        Value::String(t) => {
+            if t.contains(value) {
+                *t = t.replace(value, &format!("({} chars)", value.chars().count()));
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| scrub(x, value)),
+        Value::Object(m) => m.values_mut().for_each(|x| scrub(x, value)),
+        _ => {}
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum BrowserOp {
+    Open,
+    Read,
+    Find,
+    Click,
+    Type,
+    Wait,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct BrowserArgs {
+    /// open: load `url` (opens LucinaNet first when it is not in front); read: the page's accessibility tree; find: nodes of the page matching `query`; click: click element `id`; type: put `value` into the field `id`; wait: until `for`.
+    op: BrowserOp,
+    /// open: the page address, http or https.
+    #[serde(default)]
+    url: Option<String>,
+    /// find: the words to look for in names and labels.
+    #[serde(default)]
+    query: Option<String>,
+    /// find: only nodes with this role (button, link, textbox, …).
+    #[serde(default)]
+    role: Option<String>,
+    /// find: at most this many nodes (1-50).
+    #[serde(default)]
+    limit: Option<u32>,
+    /// click, type: the element id from read or find.
+    #[serde(default)]
+    id: Option<String>,
+    /// type: the text for the field. wait with `for` text: the text to wait for.
+    #[serde(default)]
+    value: Option<String>,
+    /// click, type: the `version` of the tree the id came from; when absent, the tool reads the tree first and uses its version.
+    #[serde(default)]
+    version: Option<String>,
+    /// wait: `load`, `idle` or `text`.
+    #[serde(default, rename = "for")]
+    wait_for: Option<String>,
+    /// wait: at most this many milliseconds (default and cap 60000).
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    /// The decision that lets this exact call run (from an earlier "waiting on decision" answer).
+    #[serde(default)]
+    decision_id: Option<String>,
+}
+
+/// LucinaNet, Lucina's own browser on Juno.
+///
+/// What is and is not kept out: a typed `value` is written as `(N chars)` in the summary, the audit
+/// line, the timeline record, the carried loop and the loop guard's repeat text, and is scrubbed
+/// from the call's own answer or error ([`MIN_SCRUBBED`]); a url shows as host and path. The
+/// page is not scrubbed: reading it back (`read`, `find`) may show a non-secret field's typed
+/// value (an email field, say). That is expected. Password, one-time-code and card fields come
+/// back from the device without a value and are never typed by the model.
+///
+/// Open points: on the MCP browser-only loop `open` checks only the literal host ([`private_host`]);
+/// a name that resolves to a private address (DNS rebinding), a redirect to one, and a dotless
+/// name such as `http://printer/` are not caught.
+pub struct JunoBrowserTool;
+
+fn needed<'a>(v: &'a Option<String>, what: &str) -> Result<&'a str, ToolError> {
+    v.as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| ToolError::new(format!("`{what}` is needed for this op")))
+}
+
+#[async_trait::async_trait]
+impl Tool for JunoBrowserTool {
+    fn name(&self) -> &'static str {
+        BROWSER
+    }
+
+    fn description(&self) -> &'static str {
+        "LucinaNet is Lucina's OWN browser on Juno (the laptop), signed in to HER accounts, not Giuseppe's. Use it when asked to open, read or use a web page \"on Juno\", \"in LucinaNet\" or \"in your browser\". Open the page first (op open, url), then read it (op read: the page's elements) or find an element (op find, query), then click or type by element id from the tree (op click; op type with id and value); op wait waits for load, idle or some text. A password, one-time-code or card field is never typed by you. A control that sends, pays, deletes or signs out answers \"waiting on decision <id>\": once it is decided, repeat the same call with that decision_id."
+    }
+
+    fn parameters(&self) -> Value {
+        schema_for::<BrowserArgs>()
+    }
+
+    fn side_effect(&self) -> SideEffect {
+        SideEffect::Device
+    }
+
+    fn time_limit(&self, args: &Value) -> Duration {
+        if s(args, "op") == "wait" {
+            let ms = args["timeout_ms"]
+                .as_u64()
+                .unwrap_or(WAIT_MAX_MS)
+                .min(WAIT_MAX_MS);
+            return Duration::from_millis(ms) + Duration::from_secs(10);
+        }
+        DEFAULT_LIMIT
+    }
+
+    /// Never the typed `value` (only its length) and never a url's query string.
+    fn summarize(&self, args: &Value) -> String {
+        let short = |k: &str| s(args, k).trim().chars().take(60).collect::<String>();
+        let with = |op: &str, k: &str| {
+            format!("juno_browser {op} {}", short(k))
+                .trim_end()
+                .to_owned()
+        };
+        match s(args, "op") {
+            "open" => format!("juno_browser open {}", url_for_log(s(args, "url"))),
+            "read" => "juno_browser read".into(),
+            "find" => with("find", "query"),
+            "click" => with("click", "id"),
+            "type" => format!(
+                "juno_browser type {} ({} chars)",
+                short("id"),
+                chars(&args["value"])
+            ),
+            "wait" => with("wait", "for"),
+            _ => "juno_browser".into(),
+        }
+    }
+
+    async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
+        let limit = self.time_limit(&args);
+        let a: BrowserArgs = super::args(args)?;
+        scrub_result(&a, dispatch(&a, ctx, limit).await)
+    }
+}
+
+/// `a`'s op as device calls, all through [`guarded`].
+async fn dispatch(a: &BrowserArgs, ctx: &Ctx, limit: Duration) -> ToolResult {
+    let decision = a.decision_id.as_deref();
+    match a.op {
+        BrowserOp::Open => {
+            let url = web_url(needed(&a.url, "url")?).ok_or_else(|| {
+                ToolError::new("`url` must be an http or https page address; nothing was sent")
+            })?;
+            // The MCP browser-only loop (origin Mcp) stays off the laptop's own and local
+            // networks; the owner's turns open any http or https host.
+            if ctx.origin == Origin::Mcp && private_host(&url) {
+                return Err(ToolError::new(PRIVATE_HOST));
+            }
+            let go = json!({"url": url});
+            match guarded(
+                ctx,
+                "browser_navigate",
+                go.clone(),
+                decision,
+                limit,
+                "opened",
+            )
+            .await
+            {
+                Err(e) if not_a_browser(&e.0) => {
+                    guarded(ctx, "open_app", json!({"id": "net"}), None, limit, "opened").await?;
+                    guarded(ctx, "browser_navigate", go, decision, limit, "opened").await
+                }
+                r => r,
+            }
+        }
+        BrowserOp::Read => guarded(ctx, "ui_tree", json!({}), decision, limit, "empty page").await,
+        BrowserOp::Find => {
+            let mut f = json!({"query": needed(&a.query, "query")?});
+            if let Some(role) = a.role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                f["role"] = json!(role);
+            }
+            if let Some(n) = a.limit {
+                f["limit"] = json!(n.clamp(1, 50));
+            }
+            guarded(ctx, "ui_find", f, decision, limit, "nothing found").await
+        }
+        BrowserOp::Click => {
+            let id = needed(&a.id, "id")?;
+            let version = tree_version(a, ctx, limit).await?;
+            let act = json!({"id": id, "action": "click", "version": version});
+            guarded(ctx, "ui_act", act, decision, limit, "done").await
+        }
+        BrowserOp::Type => {
+            let id = needed(&a.id, "id")?;
+            let value = a
+                .value
+                .as_deref()
+                .ok_or_else(|| ToolError::new("`value` is needed for this op"))?;
+            let version = tree_version(a, ctx, limit).await?;
+            let act = json!({"id": id, "action": "set_value", "value": value, "version": version});
+            let secret = || Ok(json!({"tool": BROWSER, "text": SECRET_FIELD}));
+            match guarded(ctx, "ui_act", act, decision, limit, "done").await {
+                Err(e) if secret_refused(&e.0) => secret(),
+                Err(e) => Err(e),
+                Ok(r) if r["secret"] == json!(true) || r["node"]["secret"] == json!(true) => {
+                    secret()
+                }
+                Ok(r) => Ok(r),
+            }
+        }
+        BrowserOp::Wait => {
+            let on = needed(&a.wait_for, "for")?;
+            if !matches!(on, "load" | "idle" | "text") {
+                return Err(ToolError::new("`for` is load, idle or text"));
+            }
+            let mut w = json!({"for": on});
+            if on == "text" {
+                w["value"] = json!(needed(&a.value, "value")?);
+            }
+            if let Some(ms) = a.timeout_ms {
+                w["timeout_ms"] = json!(ms.min(WAIT_MAX_MS));
+            }
+            guarded(ctx, "browser_wait", w, decision, limit, "done").await
+        }
+    }
+}
+
+/// The tree version for a click or type: the given one, else the version of a fresh `ui_tree`
+/// (its answer is not returned). Without one, nothing is sent. The read carries no decision id:
+/// a decision is for the exact act, not for the read before it.
+async fn tree_version(a: &BrowserArgs, ctx: &Ctx, limit: Duration) -> Result<String, ToolError> {
+    if let Some(v) = a
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        return Ok(v.to_owned());
+    }
+    let tree = guarded(ctx, "ui_tree", json!({}), None, limit, "empty page").await?;
+    match tree["version"].as_str().filter(|v| !v.is_empty()) {
+        Some(v) => Ok(v.to_owned()),
+        None => Err(ToolError::new(
+            "the page's tree came back without a version, so nothing was sent; read the page and pass its `version`",
+        )),
+    }
+}
+
+/// What the model gets of any op's outcome, error or answer: the call's own typed value and the
+/// url's query string and fragment are taken out of every string (a device may echo either).
+fn scrub_result(a: &BrowserArgs, r: ToolResult) -> ToolResult {
+    let strip = |v: &mut Value| {
+        // The model's own text: a typed value, or the text it waits for.
+        let own = match a.op {
+            BrowserOp::Type => a.value.as_deref(),
+            BrowserOp::Wait if a.wait_for.as_deref() == Some("text") => a.value.as_deref(),
+            _ => None,
+        };
+        if let Some(value) = own {
+            scrub(v, value);
+        }
+        if let Some(url) = a.url.as_deref() {
+            scrub_url(v, url);
+        }
+    };
+    match r {
+        Ok(mut v) => {
+            strip(&mut v);
+            Ok(v)
+        }
+        Err(e) => {
+            let mut t = Value::String(e.0);
+            strip(&mut t);
+            Err(ToolError::new(t.as_str().unwrap_or_default()))
+        }
+    }
+}
+
+/// The six tools, for the server's owner registry.
 pub fn all() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(JunoToolsTool),
@@ -1347,6 +1873,7 @@ pub fn all() -> Vec<Arc<dyn Tool>> {
         Arc::new(JunoScreenshotTool),
         Arc::new(JunoBashTool),
         Arc::new(JunoEventsTool),
+        Arc::new(JunoBrowserTool),
     ]
 }
 
@@ -1357,6 +1884,7 @@ pub const NAMES: &[&str] = &[
     "juno_screenshot",
     "juno_bash",
     "juno_events",
+    "juno_browser",
 ];
 
 #[cfg(test)]
@@ -2361,5 +2889,748 @@ mod tests {
         let takes = e.0.split("It takes: ").nth(1).unwrap_or("");
         assert!(takes.ends_with("…. Call juno_call again with them."), "{e}");
         assert!(e.0.chars().count() < 2000, "{}", e.0.chars().count());
+    }
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// A planted value no output may ever carry.
+    const CANARY: &str = "hunter2-CANARY-7731";
+
+    /// One recorded call: tool and arguments.
+    type Seen = (String, Value);
+
+    /// Answers each call from a script (then `{"text": "ok"}`) and records it.
+    #[derive(Default)]
+    struct Script {
+        calls: Mutex<Vec<Seen>>,
+        answers: Mutex<VecDeque<Result<Value, String>>>,
+        asked: Mutex<Vec<Ask>>,
+    }
+
+    impl Script {
+        fn new(answers: Vec<Result<Value, String>>) -> Arc<Self> {
+            let s = Self::default();
+            *s.answers.lock().unwrap() = answers.into();
+            Arc::new(s)
+        }
+        fn tools(&self) -> Vec<String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|c| c.0.clone())
+                .collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl JunoLink for Script {
+        async fn call(
+            &self,
+            _device: Option<String>,
+            tool: &str,
+            args: Value,
+            _timeout: Duration,
+            _opts: &CallOpts,
+        ) -> Result<Value, String> {
+            self.calls.lock().unwrap().push((tool.to_owned(), args));
+            self.answers
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Ok(json!({"text": "ok"})))
+        }
+        fn status(&self) -> Value {
+            json!({"devices": []})
+        }
+        async fn ask(&self, ask: Ask) -> Result<String, String> {
+            let mut a = self.asked.lock().unwrap();
+            a.push(ask);
+            Ok(format!("dc-{:012}", a.len()))
+        }
+        fn decided(&self, _id: &str, _hash: &str) -> Result<(), String> {
+            Err("not decided".into())
+        }
+        fn events(&self, _device: Option<&str>, _q: &EventQuery) -> Value {
+            json!({"events": [], "lost": 0})
+        }
+    }
+
+    fn ctx(link: &Arc<Script>) -> Ctx {
+        let mut env = crate::ToolEnv::new(std::env::temp_dir(), chrono_tz::Europe::Copenhagen);
+        env.juno = Some(link.clone());
+        Ctx::new(Arc::new(env), "ios", "secretary_juno-br1")
+    }
+
+    async fn run_op(link: &Arc<Script>, args: Value) -> ToolResult {
+        JunoBrowserTool.call(args, &ctx(link)).await
+    }
+
+    #[test]
+    fn the_browser_tool_is_registered_and_described_for_the_router() {
+        assert!(NAMES.contains(&"juno_browser"));
+        assert!(all().iter().any(|t| t.name() == "juno_browser"));
+        let d = JunoBrowserTool.description();
+        for word in ["LucinaNet", "OWN", "Juno", "open", "element id"] {
+            assert!(d.contains(word), "description names {word}: {d}");
+        }
+    }
+
+    #[tokio::test]
+    async fn open_navigates_and_only_http_and_https_go_out() {
+        let l = Script::new(vec![]);
+        run_op(
+            &l,
+            json!({"op": "open", "url": "https://example.com/a?q=1"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(l.tools(), ["browser_navigate"]);
+        assert_eq!(
+            l.calls.lock().unwrap()[0].1,
+            json!({"url": "https://example.com/a?q=1"})
+        );
+        for bad in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ftp://x.org/a",
+            "example.com",
+            "",
+            "https://",
+            "https://a b.com",
+        ] {
+            let l = Script::new(vec![]);
+            let e = run_op(&l, json!({"op": "open", "url": bad}))
+                .await
+                .unwrap_err();
+            assert!(l.tools().is_empty(), "{bad} sent nothing: {e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn open_falls_back_to_the_net_app_once_when_the_front_app_is_no_browser() {
+        for err in [
+            "the app in front has no socket",
+            "no tree",
+            "bad request: not a browser",
+        ] {
+            let l = Script::new(vec![Err(err.into())]);
+            run_op(&l, json!({"op": "open", "url": "https://example.com/"}))
+                .await
+                .unwrap();
+            assert_eq!(
+                l.tools(),
+                ["browser_navigate", "open_app", "browser_navigate"],
+                "{err}"
+            );
+            assert_eq!(l.calls.lock().unwrap()[1].1, json!({"id": "net"}));
+        }
+        // Another failure is not retried, and a second failure ends it.
+        let l = Script::new(vec![Err("timed out".into())]);
+        assert!(
+            run_op(&l, json!({"op": "open", "url": "https://example.com/"}))
+                .await
+                .is_err()
+        );
+        assert_eq!(l.tools(), ["browser_navigate"]);
+        let l = Script::new(vec![
+            Err("no socket".into()),
+            Ok(json!({})),
+            Err("no socket".into()),
+        ]);
+        assert!(
+            run_op(&l, json!({"op": "open", "url": "https://example.com/"}))
+                .await
+                .is_err()
+        );
+        assert_eq!(l.tools().len(), 3);
+    }
+
+    // LS-C007: click/type now carry the tree version (lead-authorised edit).
+    #[tokio::test]
+    async fn the_other_ops_map_to_their_device_tools() {
+        let cases = [
+            (json!({"op": "read"}), "ui_tree", json!({})),
+            (
+                json!({"op": "find", "query": "sign up", "role": "button", "limit": 5}),
+                "ui_find",
+                json!({"query": "sign up", "role": "button", "limit": 5}),
+            ),
+            (
+                json!({"op": "click", "id": "n7", "version": "v1"}),
+                "ui_act",
+                json!({"id": "n7", "action": "click", "version": "v1"}),
+            ),
+            (
+                json!({"op": "wait", "for": "text", "value": "Welcome", "timeout_ms": 5000}),
+                "browser_wait",
+                json!({"for": "text", "value": "Welcome", "timeout_ms": 5000}),
+            ),
+        ];
+        for (args, tool, sent) in cases {
+            let l = Script::new(vec![]);
+            run_op(&l, args.clone()).await.unwrap();
+            let calls = l.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1, "{args}");
+            assert_eq!(calls[0].0, tool);
+            assert_eq!(calls[0].1, sent, "{args}");
+        }
+        // Missing arguments send nothing.
+        for args in [
+            json!({"op": "click"}),
+            json!({"op": "type", "id": "n1"}),
+            json!({"op": "find"}),
+            json!({"op": "open"}),
+        ] {
+            let l = Script::new(vec![]);
+            assert!(run_op(&l, args.clone()).await.is_err(), "{args}");
+            assert!(l.tools().is_empty(), "{args}");
+        }
+    }
+
+    // LS-C007: click/type now carry the tree version (lead-authorised edit).
+    #[tokio::test]
+    async fn type_sets_the_value_through_ui_act() {
+        let l = Script::new(vec![]);
+        run_op(
+            &l,
+            json!({"op": "type", "id": "n3", "value": "Lucina", "version": "v1"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            l.calls.lock().unwrap()[0],
+            (
+                "ui_act".to_owned(),
+                json!({"id": "n3", "action": "set_value", "value": "Lucina", "version": "v1"})
+            )
+        );
+    }
+
+    // LS-C007: click/type now carry the tree version (lead-authorised edit).
+    #[tokio::test]
+    async fn a_secret_field_is_refused_in_plain_words_and_nothing_else_is_sent() {
+        let plain = "That is a password or secret field: Lucina's own secrets are filled through her secret keeper, never typed by the model.";
+        for answer in [
+            Err("secret field: set_value refused".to_owned()),
+            Ok(json!({"secret": true, "text": "no value"})),
+        ] {
+            let l = Script::new(vec![answer]);
+            let r = run_op(
+                &l,
+                json!({"op": "type", "id": "n9", "value": CANARY, "version": "v1"}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(r["text"], plain);
+            assert_eq!(l.tools(), ["ui_act"], "nothing else sent");
+            assert!(!r.to_string().contains(CANARY));
+        }
+    }
+
+    // LS-C007: click/type now carry the tree version (lead-authorised edit).
+    #[tokio::test]
+    async fn the_canary_never_reaches_a_summary_an_audit_line_or_the_model_text() {
+        let args = json!({"op": "type", "id": "n3", "value": CANARY, "version": "v1"});
+        let s = JunoBrowserTool.summarize(&args);
+        assert!(!s.contains(CANARY), "{s}");
+        assert!(s.contains(&format!("({} chars)", CANARY.len())), "{s}");
+        // The device call's audit line (the bridge logs `driver_summary`).
+        let audit = driver_summary(
+            "ui_act",
+            &json!({"id": "n3", "action": "set_value", "value": CANARY}),
+        );
+        assert!(!audit.contains(CANARY), "{audit}");
+        assert!(audit.contains("chars"), "{audit}");
+        // A device that echoes the value back.
+        let l = Script::new(vec![Ok(json!({
+            "text": format!("set value to {CANARY}"),
+            "value": CANARY,
+            "node": {"label": format!("Name: {CANARY}")},
+        }))]);
+        let r = run_op(&l, args.clone()).await.unwrap();
+        assert!(!r.to_string().contains(CANARY), "{r}");
+        // The decision asked for a device-guarded control carries no value either.
+        let l = Script::new(vec![Ok(
+            json!({"needs_decision": true, "effect": "external"}),
+        )]);
+        let r = run_op(&l, args.clone()).await.unwrap();
+        assert!(!r.to_string().contains(CANARY), "{r}");
+        for a in l.asked.lock().unwrap().iter() {
+            assert!(!format!("{a:?}").contains(CANARY), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn urls_are_logged_as_host_and_path_only() {
+        let args =
+            json!({"op": "open", "url": "https://user:pw@Example.com/a/b?token=SECRET#frag"});
+        let s = JunoBrowserTool.summarize(&args);
+        assert!(s.contains("example.com/a/b"), "{s}");
+        for leak in ["token", "SECRET", "frag", "user", "pw@"] {
+            assert!(!s.contains(leak), "{leak} in {s}");
+        }
+        let audit = driver_summary(
+            "browser_navigate",
+            &json!({"url": "https://example.com/a?token=SECRET"}),
+        );
+        assert!(
+            audit.contains("example.com/a") && !audit.contains("SECRET"),
+            "{audit}"
+        );
+        assert_eq!(url_for_log("https://example.com"), "example.com");
+    }
+
+    #[test]
+    fn the_url_check_accepts_web_pages_only() {
+        assert!(web_url("https://example.com/a?b=c").is_some());
+        assert!(web_url("HTTP://example.com").is_some());
+        assert!(web_url("  https://example.com  ").is_some());
+        for bad in [
+            "ftp://a.b",
+            "javascript:1",
+            "data:text/html,x",
+            "//a.b",
+            "https:///x",
+        ] {
+            assert!(web_url(bad).is_none(), "{bad}");
+        }
+    }
+
+    // LS-C007: click/type now carry the tree version (lead-authorised edit).
+    #[tokio::test]
+    async fn a_guarded_control_waits_for_a_decision_like_juno_call() {
+        let l = Script::new(vec![Ok(
+            json!({"needs_decision": true, "effect": "external", "call_hash": "ab"}),
+        )]);
+        let r = run_op(&l, json!({"op": "click", "id": "n5", "version": "v1"}))
+            .await
+            .unwrap();
+        assert!(
+            r["text"].as_str().unwrap().contains("waiting on decision"),
+            "{r}"
+        );
+        assert_eq!(l.asked.lock().unwrap().len(), 1);
+        // A decision id that was not decided Go does not run it.
+        let l = Script::new(vec![]);
+        let e = run_op(
+            &l,
+            json!({"op": "click", "id": "n5", "version": "v1", "decision_id": "dc-1"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.0.contains("does not let this run"), "{e}");
+        assert!(l.tools().is_empty());
+    }
+
+    // LS-C007: click/type now carry the tree version (lead-authorised edit).
+    #[tokio::test]
+    async fn off_limits_arguments_are_never_sent() {
+        let l = Script::new(vec![]);
+        let e = run_op(
+            &l,
+            json!({"op": "type", "id": "n1", "value": "cat /dev/ufs0lun1", "version": "v1"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.0.contains("off limits"), "{e}");
+        assert!(l.tools().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_long_page_is_clipped_and_redacted_like_juno_call() {
+        let l = Script::new(vec![Ok(json!({
+            "text": format!("{} code 482913", "x".repeat(MAX_TEXT + 500)),
+        }))]);
+        let r = run_op(&l, json!({"op": "read"})).await.unwrap();
+        assert!(r["text"].as_str().unwrap().chars().count() <= MAX_TEXT + 20);
+        let l = Script::new(vec![Ok(
+            json!({"text": "Your verification code is 482913"}),
+        )]);
+        let r = run_op(&l, json!({"op": "read"})).await.unwrap();
+        assert!(!r["text"].as_str().unwrap().contains("482913"), "{r}");
+    }
+}
+
+#[cfg(test)]
+mod fix1_tests {
+    use super::*;
+
+    const CANARY: &str = "hunter2-CANARY-7731";
+
+    /// A device that fails every call with `error`, and records what it was sent.
+    struct Failing {
+        error: String,
+        sent: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl JunoLink for Failing {
+        async fn call(
+            &self,
+            _d: Option<String>,
+            tool: &str,
+            _a: Value,
+            _t: Duration,
+            _o: &CallOpts,
+        ) -> Result<Value, String> {
+            self.sent.lock().unwrap().push(tool.to_owned());
+            Err(self.error.clone())
+        }
+        fn status(&self) -> Value {
+            json!({"devices": []})
+        }
+        async fn ask(&self, _a: Ask) -> Result<String, String> {
+            Ok("dc-1".into())
+        }
+        fn decided(&self, _i: &str, _h: &str) -> Result<(), String> {
+            Err("no".into())
+        }
+        fn events(&self, _d: Option<&str>, _q: &EventQuery) -> Value {
+            json!({})
+        }
+    }
+
+    fn ctx(link: &Arc<Failing>, origin: Origin) -> Ctx {
+        let mut env = crate::ToolEnv::new(std::env::temp_dir(), chrono_tz::Europe::Copenhagen);
+        env.juno = Some(link.clone());
+        Ctx::new(Arc::new(env), "ios", "secretary_juno-fx1").with_origin(origin)
+    }
+
+    fn failing(error: &str) -> Arc<Failing> {
+        Arc::new(Failing {
+            error: error.to_owned(),
+            sent: Mutex::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_device_error_echoing_the_url_query_and_the_value_is_scrubbed_on_every_op() {
+        let url = "https://example.com/a?token=QUERYSECRET#fragsecret";
+        let open_echo = format!("failed on {url}: query token=QUERYSECRET");
+        let type_echo = format!("device failed while typing {CANARY}");
+        for (args, echo, leaks) in [
+            (
+                json!({"op": "open", "url": url}),
+                open_echo,
+                ["QUERYSECRET", "fragsecret"],
+            ),
+            (
+                json!({"op": "type", "id": "n1", "value": CANARY}),
+                type_echo,
+                [CANARY, CANARY],
+            ),
+            (
+                json!({"op": "wait", "for": "text", "value": CANARY}),
+                format!("device timed out waiting for {CANARY}"),
+                [CANARY, CANARY],
+            ),
+        ] {
+            let l = failing(&echo);
+            let e = JunoBrowserTool
+                .call(args.clone(), &ctx(&l, Origin::Owner))
+                .await
+                .unwrap_err();
+            for leak in leaks {
+                assert!(!e.0.contains(leak), "{leak} in {} for {args}", e.0);
+            }
+        }
+        // And in a successful answer.
+        assert_eq!(
+            scrub_result_text("a?b=SECRETQ", "https://x.org/p?b=SECRETQ"),
+            "a"
+        );
+    }
+
+    /// `text` as an answer of an `open` of `url`, after the scrub.
+    fn scrub_result_text(text: &str, url: &str) -> String {
+        let a = BrowserArgs {
+            op: BrowserOp::Open,
+            url: Some(url.to_owned()),
+            query: None,
+            role: None,
+            limit: None,
+            id: None,
+            value: None,
+            version: None,
+            wait_for: None,
+            timeout_ms: None,
+            decision_id: None,
+        };
+        let r = scrub_result(&a, Ok(json!({"text": text})));
+        r.unwrap()["text"].as_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_plain_bad_request_does_not_open_the_net_app() {
+        for err in ["bad request", "bad_request: missing field", "Bad Request"] {
+            let l = failing(err);
+            let e = JunoBrowserTool
+                .call(
+                    json!({"op": "open", "url": "https://example.com/"}),
+                    &ctx(&l, Origin::Owner),
+                )
+                .await;
+            assert!(e.is_err(), "{err}");
+            assert_eq!(*l.sent.lock().unwrap(), ["browser_navigate"], "{err}");
+        }
+        assert!(!not_a_browser("bad request"));
+        assert!(
+            not_a_browser("no socket")
+                && not_a_browser("No tree")
+                && not_a_browser("not a browser")
+        );
+    }
+
+    #[test]
+    fn private_hosts_are_told_from_public_ones() {
+        for private in [
+            "http://localhost/",
+            "http://app.localhost:8080/x",
+            "http://127.0.0.1/",
+            "http://127.1/",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://017700000001/",
+            "http://0.0.0.0/",
+            "http://10.1.2.3/a?b",
+            "http://172.16.0.1/",
+            "http://172.31.255.255/",
+            "http://192.168.1.1:3000/",
+            "http://169.254.169.254/latest/meta-data",
+            "http://100.64.0.1/",
+            "http://printer.local/",
+            "https://db.internal/",
+            "https://Db.Internal./",
+            "http://[::1]/",
+            "http://[::]/",
+            "http://[fc00::1]/",
+            "http://[fd12:3456::1]:80/",
+            "http://[fe80::1]/",
+            "http://[::ffff:10.0.0.1]/",
+            "http://user@192.168.0.5/",
+            "http://１２７.０.０.１/",
+            "http://nas。local/",
+            "http://127.0.0.1\\@evil.com/",
+            "http://evil.com\\@127.0.0.1/",
+            "http://%31%32%37.0.0.1/",
+            "http://[::127.0.0.1]/",
+            "http://[::]/",
+            "http://[fe80::1]/",
+        ] {
+            assert!(private_host(private), "{private}");
+        }
+        for public in [
+            "https://example.com/",
+            "http://8.8.8.8/",
+            "http://172.15.0.1/",
+            "http://172.32.0.1/",
+            "http://192.169.0.1/",
+            "http://100.128.0.1/",
+            "http://11.0.0.1/",
+            "https://localhost.example.com/",
+            "https://notlocal.com/",
+            "https://internal.example.org/",
+            "http://[2606:4700::1111]/",
+            "http://[fe00::1]/",
+            "https://example.com/?next=http://127.0.0.1/",
+            "https://xn--mnchen-3ya.de/",
+            "https://example.com/a\\b",
+        ] {
+            assert!(!private_host(public), "{public}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_mcp_open_of_a_private_host_is_refused_and_the_owner_is_not() {
+        for url in [
+            "http://127.0.0.1/",
+            "http://192.168.1.2/x",
+            "http://nas.local/",
+        ] {
+            let l = failing("never reached");
+            let e = JunoBrowserTool
+                .call(json!({"op": "open", "url": url}), &ctx(&l, Origin::Mcp))
+                .await
+                .unwrap_err();
+            assert!(e.0.contains("does not open addresses"), "{e}");
+            assert!(l.sent.lock().unwrap().is_empty(), "{url} sent nothing");
+            // The owner's turn sends it.
+            let l = failing("timed out");
+            let _ = JunoBrowserTool
+                .call(json!({"op": "open", "url": url}), &ctx(&l, Origin::Owner))
+                .await;
+            assert_eq!(*l.sent.lock().unwrap(), ["browser_navigate"], "{url}");
+        }
+        // A public page from MCP goes out.
+        let l = failing("timed out");
+        let _ = JunoBrowserTool
+            .call(
+                json!({"op": "open", "url": "https://example.com/"}),
+                &ctx(&l, Origin::Mcp),
+            )
+            .await;
+        assert_eq!(*l.sent.lock().unwrap(), ["browser_navigate"]);
+    }
+}
+
+#[cfg(test)]
+mod fix2_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// A device that answers from a script (then `{"text": "ok"}`) and records every call.
+    #[derive(Default)]
+    struct Dev {
+        calls: Mutex<Vec<(String, Value)>>,
+        answers: Mutex<VecDeque<Result<Value, String>>>,
+    }
+
+    impl Dev {
+        fn new(answers: Vec<Result<Value, String>>) -> Arc<Self> {
+            let d = Self::default();
+            *d.answers.lock().unwrap() = answers.into();
+            Arc::new(d)
+        }
+        fn tools(&self) -> Vec<String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|c| c.0.clone())
+                .collect()
+        }
+        fn args(&self, i: usize) -> Value {
+            self.calls.lock().unwrap()[i].1.clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl JunoLink for Dev {
+        async fn call(
+            &self,
+            _d: Option<String>,
+            tool: &str,
+            args: Value,
+            _t: Duration,
+            _o: &CallOpts,
+        ) -> Result<Value, String> {
+            self.calls.lock().unwrap().push((tool.to_owned(), args));
+            self.answers
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Ok(json!({"text": "ok"})))
+        }
+        fn status(&self) -> Value {
+            json!({"devices": []})
+        }
+        async fn ask(&self, _a: Ask) -> Result<String, String> {
+            Ok("dc-1".into())
+        }
+        fn decided(&self, _i: &str, _h: &str) -> Result<(), String> {
+            Err("no".into())
+        }
+        fn events(&self, _d: Option<&str>, _q: &EventQuery) -> Value {
+            json!({})
+        }
+    }
+
+    async fn run_op(link: &Arc<Dev>, args: Value) -> ToolResult {
+        let mut env = crate::ToolEnv::new(std::env::temp_dir(), chrono_tz::Europe::Copenhagen);
+        env.juno = Some(link.clone());
+        let ctx = Ctx::new(Arc::new(env), "ios", "secretary_juno-fx2");
+        JunoBrowserTool.call(args, &ctx).await
+    }
+
+    #[tokio::test]
+    async fn a_shell_without_page_ops_opens_the_net_app_once_and_navigates_again() {
+        for word in ["navigate", "wait", "tabs"] {
+            let l = Dev::new(vec![
+                Err(format!(
+                    "bad_request: unknown variant `{word}`, expected one of `tree`, `act`"
+                )),
+                Ok(json!({"text": "net open"})),
+                Ok(json!({"text": "second navigate"})),
+            ]);
+            let r = run_op(&l, json!({"op": "open", "url": "https://example.com/"}))
+                .await
+                .unwrap();
+            assert_eq!(
+                l.tools(),
+                ["browser_navigate", "open_app", "browser_navigate"],
+                "{word}"
+            );
+            assert_eq!(l.args(1), json!({"id": "net"}));
+            assert_eq!(r["text"], "second navigate", "{word}");
+        }
+        assert!(not_a_browser(
+            "bad_request: unknown variant `navigate`, expected one of `tree`, `act`"
+        ));
+    }
+
+    #[tokio::test]
+    async fn click_and_type_send_the_tree_version() {
+        let tree = || Ok(json!({"text": "page", "version": "v42"}));
+        let cases = [
+            (
+                json!({"op": "click", "id": "n7"}),
+                json!({"id": "n7", "action": "click", "version": "v42"}),
+            ),
+            (
+                json!({"op": "type", "id": "n3", "value": "Lucina"}),
+                json!({"id": "n3", "action": "set_value", "value": "Lucina", "version": "v42"}),
+            ),
+        ];
+        for (args, act) in cases {
+            // Without a version: the tree is read first and its version used; the act's answer returns.
+            let l = Dev::new(vec![tree(), Ok(json!({"text": "acted"}))]);
+            let r = run_op(&l, args.clone()).await.unwrap();
+            assert_eq!(l.tools(), ["ui_tree", "ui_act"], "{args}");
+            assert_eq!(l.args(1), act, "{args}");
+            assert_eq!(r["text"], "acted");
+            // With one: no read, and the given version goes out.
+            let mut given = args.clone();
+            given["version"] = json!("v9");
+            let l = Dev::new(vec![]);
+            run_op(&l, given.clone()).await.unwrap();
+            assert_eq!(l.tools(), ["ui_act"], "{given}");
+            let mut want = act.clone();
+            want["version"] = json!("v9");
+            assert_eq!(l.args(0), want, "{given}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tree_without_a_version_sends_no_act() {
+        for args in [
+            json!({"op": "click", "id": "n7"}),
+            json!({"op": "type", "id": "n3", "value": "Lucina"}),
+        ] {
+            let l = Dev::new(vec![Ok(json!({"text": "page"}))]);
+            assert!(run_op(&l, args.clone()).await.is_err(), "{args}");
+            assert_eq!(l.tools(), ["ui_tree"], "{args}");
+        }
+    }
+
+    #[tokio::test]
+    async fn type_still_refuses_a_secret_field_with_the_tree_version() {
+        let l = Dev::new(vec![
+            Ok(json!({"text": "page", "version": "v1"})),
+            Err("secret field: set_value refused".to_owned()),
+        ]);
+        let r = run_op(
+            &l,
+            json!({"op": "type", "id": "n9", "value": "hunter2-CANARY"}),
+        )
+        .await
+        .unwrap();
+        assert!(r["text"].as_str().unwrap().contains("secret"), "{r}");
+        assert_eq!(l.tools(), ["ui_tree", "ui_act"]);
+        assert!(!r.to_string().contains("hunter2-CANARY"));
     }
 }

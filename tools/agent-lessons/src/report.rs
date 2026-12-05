@@ -8,8 +8,9 @@
 //! `x of y` wherever a rate appears, never as a percentage alone.
 
 use crate::input::READ;
-use crate::metrics::{dur, pct, share, NO_DATA};
+use crate::metrics::{dur, pct, GUIDELINE_NOT_MEASURED, NO_DATA};
 use crate::model::{Metrics, Proposal, RunRow, Threshold, NOT_RECORDED};
+use crate::proposals::{PackageItem, RANKING};
 use crate::time;
 
 /// What the page is built from: the numbers, the thresholds, the proposals, and the three paths the
@@ -18,6 +19,8 @@ pub struct Page<'a> {
     pub m: &'a Metrics,
     pub thresholds: &'a [Threshold],
     pub proposals: &'a [Proposal],
+    /// The items of the daily package, in the order the package ranks them.
+    pub items: &'a [PackageItem],
     pub lane_dir: &'a str,
     pub state_dir: &'a str,
     /// Proposal directories under `--out` that this run did not raise: left from an older night.
@@ -333,31 +336,29 @@ fn m14(m: &Metrics) -> String {
 }
 
 fn m15(m: &Metrics) -> String {
-    if m.guideline_versions.is_empty() {
-        return metric(
-            "M15",
-            format!(
-                "which guideline version a run saw: {} — {} runs carry one, and no record of a run \
-                 holds the field.",
-                NOT_RECORDED,
-                share(m.guideline_known, m.runs),
-            ),
-        );
-    }
-    let versions = m
-        .guideline_versions
-        .iter()
-        .map(|(h, n)| format!("{h} {n}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    metric(
-        "M15",
-        format!(
-            "which guideline version a run saw: {} runs carry one; versions read: {}.",
-            share(m.guideline_known, m.runs),
+    // The version an agent worked from is written on the agent records agentd starts, and this job
+    // reads no part of them: the coverage has no denominator, so it is not measured (LA-C087).
+    let mut body = format!(
+        "which guideline version a run saw: {GUIDELINE_NOT_MEASURED}. The field belongs to the \
+         agent record, not the run record: the {} run records this job reads are lane rows and \
+         carry none by design.",
+        m.runs
+    );
+    if !m.guideline_versions.is_empty() {
+        let versions = m
+            .guideline_versions
+            .iter()
+            .map(|(h, n)| format!("{h} {n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        body.push_str(&format!(
+            " {} carried a version as a field anyway: {} — a name read off a run record, never a \
+             coverage of the runs.",
+            one(m.guideline_known, "run record"),
             versions
-        ),
-    )
+        ));
+    }
+    metric("M15", body)
 }
 
 fn thresholds_block(rows: &[Threshold]) -> String {
@@ -495,6 +496,22 @@ pub fn render(page: &Page) -> String {
     out.push_str(&thresholds_block(page.thresholds));
     out.push_str("\n\n");
 
+    let fired = page.thresholds.iter().filter(|t| t.fired).count();
+    let items = page.items.len();
+    let ranking = RANKING;
+    out.push_str("## The daily package\n\n");
+    out.push_str(&format!(
+        "The one page the coordinator reads is `package-{}.md`, written beside this report: {} \
+         item{}, ranked {ranking}. Each item is one paragraph — the numbers, the change it asks \
+         for, the mechanical check that would show it worked, and the path of its package. The \
+         full text of all {fired} {} that crossed a line, ranked or not, is under `proposals/` \
+         and listed below.\n\n",
+        m.date,
+        items,
+        if items == 1 { "" } else { "s" },
+        if fired == 1 { "finding" } else { "findings" },
+    ));
+
     out.push_str("## The runs of the night\n\n");
     out.push_str(
         "| run | lead | lane | ended | attempts | verify exit | dirty files | answer | took |\n",
@@ -539,6 +556,85 @@ pub fn render(page: &Page) -> String {
          path was opened for writing. The owner's core rules change through the coordinator, and \
          this job has neither read nor written one.\n",
     );
+    out
+}
+
+/// What the daily package says, and what the report says about it.
+fn package_lines(items: &[PackageItem], fired: usize, date: &str) -> String {
+    let ranking = RANKING;
+    let mut out = String::new();
+    out.push_str(
+        "**Nothing here was applied.** This job reports and proposes only: it changed no rule, no \
+         gate, no config and no line of code, and it applies nothing it proposed. The owner's core \
+         rules change through the coordinator, and only in a change of the coordinator's own; this \
+         page is evidence for such a change, never the change itself.\n\n",
+    );
+    if items.is_empty() {
+        out.push_str(&format!(
+            "Nothing is on this page: nothing crossed a threshold in the night of {date}. The \
+             numbers are in `report-{date}.md`, which prints all twelve thresholds fired and quiet \
+             alike.\n"
+        ));
+        return out;
+    }
+    let dropped = fired.saturating_sub(items.len());
+    let shown = if items.len() == 1 {
+        "one".to_string()
+    } else {
+        items.len().to_string()
+    };
+    out.push_str(&format!(
+        "The night: {date}. {fired} {}, and the {shown} that would save the most {} below, ranked \
+         {ranking}.{} A finding that is not on this page is still a full package under \
+         `proposals/`, and the whole set is listed in `report-{date}.md`.\n\n",
+        if fired == 1 {
+            "finding crossed a line"
+        } else {
+            "findings crossed a line"
+        },
+        if items.len() == 1 { "is" } else { "are" },
+        if dropped == 0 {
+            String::new()
+        } else {
+            format!(
+                " {dropped} stayed out of the ranking, each with its own numbers and its check."
+            )
+        },
+    ));
+    out.push_str(
+        "An item is one paragraph: `Measured` is the number the threshold line read, `Would save` is \
+         what a change would take away in this window, `Asks` is the change in a line, `Check` is a \
+         predicate over the metric lines of a later report — read by number, with no sentence to \
+         interpret — and `Package` is the directory holding the full proposal, its evidence rows and \
+         its risks.\n\n",
+    );
+    for (i, it) in items.iter().enumerate() {
+        out.push_str(&format!(
+            "{}. **{} — {}.** Measured: {}, against the line \"{}\". Would save {}. Asks: {} Check: \
+             {}. Package: proposals/{}/\n\n",
+            i + 1,
+            it.code,
+            it.title,
+            it.measured,
+            it.limit,
+            one(it.saving, &it.unit),
+            it.ask,
+            it.check,
+            it.slug,
+        ));
+    }
+    out.push_str(&format!(
+        "The whole night is in `report-{date}.md`, and nothing outside the output directory this run \
+         was given was written by it.\n"
+    ));
+    out
+}
+
+/// The daily package: `package-<date>.md`.
+pub fn package_md(m: &Metrics, items: &[PackageItem], fired: usize) -> String {
+    let mut out = String::new();
+    out.push_str("# Lucina Agents: the daily package\n\n");
+    out.push_str(&package_lines(items, fired, &m.date));
     out
 }
 
@@ -642,10 +738,176 @@ mod tests {
             m,
             thresholds: t,
             proposals: p,
+            items: &[],
             lane_dir: "/lane",
             state_dir: "/state",
             stale,
         }
+    }
+
+    fn item(code: &'static str, saving: usize, unit: &str) -> PackageItem {
+        PackageItem {
+            code,
+            title: format!("{code} says it crossed a line"),
+            measured: format!("{saving} of 6"),
+            limit: "2".into(),
+            saving,
+            unit: unit.into(),
+            ask: format!("do the one thing {code} asks for."),
+            check: format!("M7 {code} < {saving}"),
+            slug: format!("{code}-slug"),
+        }
+    }
+
+    #[test]
+    fn the_package_page_says_what_it_is_and_ranks_what_it_holds() {
+        let m = Metrics {
+            date: "2026-12-01".into(),
+            runs: 17,
+            ..Default::default()
+        };
+        let items = vec![item("T11", 6, "run"), item("T9", 4, "attempt")];
+        let text = package_md(&m, &items, 2);
+        // What it is: a page of text, applied by nobody, decided by the coordinator.
+        for want in [
+            "Nothing here was applied",
+            "coordinator",
+            "ranked",
+            "would save",
+            "report-2026-12-01.md",
+        ] {
+            assert!(
+                text.contains(want),
+                "the package page omits {want:?}:\n{text}"
+            );
+        }
+        // One paragraph per item, with its four parts and its path.
+        for (n, it) in items.iter().enumerate() {
+            let head = format!("{}. **{} — ", n + 1, it.code);
+            assert!(text.contains(&head), "no item {n}: {text}");
+            for part in [
+                "Measured:",
+                "Would save",
+                "Asks:",
+                "Check:",
+                &format!("Package: proposals/{}/", it.slug),
+            ] {
+                assert!(text.contains(part), "an item lacks {part:?}:\n{text}");
+            }
+        }
+        let at = |c: &str| text.find(&format!("**{c} —")).expect("an item");
+        assert!(at("T11") < at("T9"), "the page is not in its own order");
+        assert!(
+            text.contains("6 runs"),
+            "the saving is not counted out: {text}"
+        );
+        // And it is a page, not a change.
+        for never in ["```diff", "+++", "AGENTS.md", "systemctl", "/home/"] {
+            assert!(
+                !text.contains(never),
+                "the package holds {never:?}:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_page_of_one_finding_reads_as_one_finding() {
+        // A quiet-but-not-silent night: one line crossed, one item, and the page says "one".
+        let m = Metrics {
+            date: "2026-12-01".into(),
+            runs: 7,
+            ..Default::default()
+        };
+        let items = [item("T10", 1, "run")];
+        let text = package_md(&m, &items, 1);
+        for want in [
+            "1 finding crossed a line",
+            "the one that would save the most is below",
+            "Would save 1 run.",
+        ] {
+            assert!(
+                text.contains(want),
+                "a page of one finding never says it holds one ({want:?}):\n{text}"
+            );
+        }
+        for never in ["1 findings", "1 items", "stayed out of the ranking"] {
+            assert!(!text.contains(never), "the page says {never:?}:\n{text}");
+        }
+        // And the report counts the night the same way the page does.
+        let fired = [Threshold {
+            code: "T10",
+            what: "runs that ended with no lane left to try",
+            value: "1 run".into(),
+            limit: "1 run".into(),
+            fired: true,
+            slug: "a-lane-ran-out-of-quota",
+        }];
+        let none: Vec<Proposal> = Vec::new();
+        let stale: Vec<String> = Vec::new();
+        let report = render(&Page {
+            m: &m,
+            thresholds: &fired,
+            proposals: &none,
+            items: &items,
+            lane_dir: "/lane",
+            state_dir: "/state",
+            stale: &stale,
+        });
+        assert!(
+            report.contains("1 item, ranked"),
+            "the report calls a single item plural:\n{report}"
+        );
+        assert!(
+            report.contains("all 1 finding that crossed a line"),
+            "the report counts one crossed line as several:\n{report}"
+        );
+    }
+
+    #[test]
+    fn the_report_points_at_the_package_page_written_with_it() {
+        let m = Metrics {
+            date: "2026-12-01".into(),
+            runs: 17,
+            ..Default::default()
+        };
+        let none: Vec<Threshold> = Vec::new();
+        let no: Vec<Proposal> = Vec::new();
+        let stale: Vec<String> = Vec::new();
+        let text = render(&page(&m, &none, &no, &stale));
+        assert!(
+            text.contains("package-2026-12-01.md"),
+            "the long page never names the short one: {text}"
+        );
+        assert!(
+            text.contains("## The daily package"),
+            "the report has no section for the package: {text}"
+        );
+        assert!(
+            text.contains("ranked"),
+            "the report does not say the package is ranked: {text}"
+        );
+    }
+
+    #[test]
+    fn a_quiet_night_pages_says_there_was_nothing_to_page() {
+        let m = Metrics {
+            date: "2026-12-01".into(),
+            runs: 17,
+            ..Default::default()
+        };
+        let text = package_md(&m, &[], 0);
+        assert!(
+            text.contains("nothing crossed a threshold"),
+            "a quiet page does not say so: {text}"
+        );
+        assert!(
+            !text.contains("\n1. "),
+            "a quiet page put an item on itself: {text}"
+        );
+        assert!(
+            text.contains("Nothing here was applied"),
+            "a quiet page forgets what it is: {text}"
+        );
     }
 
     #[test]

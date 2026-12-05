@@ -1,0 +1,17 @@
+{
+  "id": "la-r212-opp",
+  "state": "verified",
+  "lead": "CO",
+  "run": "LA-R212",
+  "change": "LA-C092",
+  "final_lane": "gb-4",
+  "model": "glm-4.6",
+  "created": "2026-11-29T07:00:00Z",
+  "updated": "2026-11-29T11:30:00Z",
+  "attempts": [
+    { "lane": "gb-4", "outcome": "ok", "reason": "CANARY" }
+  ],
+  "verify": { "ran": true, "exit_code": 0, "timed_out": false },
+  "dirty_files": [],
+  "cooldowns": []
+}
