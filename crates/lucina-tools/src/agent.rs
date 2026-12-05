@@ -232,6 +232,7 @@ impl LoopGuard {
         &mut self,
         name: &str,
         args: &Value,
+        summary: &str,
         result: &str,
         call_id: &str,
         ok: bool,
@@ -276,7 +277,9 @@ impl LoopGuard {
             }
         }
         let stub = if count >= 2 && ok && result.chars().count() >= STUB_MIN_CHARS {
-            let mut preview = canonical_json(args);
+            // The tool's own one-line summary, never the raw arguments: a typed value or a
+            // url query must not come back into the result (and from there into carry).
+            let mut preview = summary.to_owned();
             if preview.chars().count() > STUB_ARGS_PREVIEW_CHARS {
                 preview = preview
                     .chars()
@@ -285,7 +288,7 @@ impl LoopGuard {
                     + "…";
             }
             Some(format!(
-                "[This result is identical to the {name} result earlier in this turn (call {}); it has not changed. Arguments: {preview}]",
+                "[This result is identical to the {name} result earlier in this turn (call {}); it has not changed. Call: {preview}]",
                 self.streak_first_call_id
             ))
         } else {
@@ -781,8 +784,14 @@ pub async fn run(
             let mut content = clip_output(&record.output, cfg.max_tool_output_chars);
             if record.executed() && !last_of_cut {
                 on_executed(&record);
-                let (stub, warning, halt) =
-                    guard.observe(&record.name, &record.args, &content, &call.id, record.ok);
+                let (stub, warning, halt) = guard.observe(
+                    &record.name,
+                    &record.args,
+                    &record.summary,
+                    &content,
+                    &call.id,
+                    record.ok,
+                );
                 if let Some(stub) = stub {
                     content = stub;
                 }
@@ -925,4 +934,117 @@ pub(crate) async fn handle_call_for_test(
     pending: &PendingStore,
 ) -> ToolRecord {
     handle_call(registry, call, ctx, pending, Duration::from_secs(30)).await
+}
+
+#[cfg(test)]
+mod guard_canary_tests {
+    use super::*;
+    use crate::{schema_for, SideEffect, Tool, ToolEnv, ToolResult};
+    use lucina_llm::ScriptedModel;
+
+    const CANARY: &str = "hunter2-CANARY-7731";
+
+    /// `juno_browser`'s stand-in: takes a typed value, answers the same long text each time and
+    /// summarizes without the value.
+    struct Typer;
+
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    struct TyperArgs {
+        #[allow(dead_code)]
+        op: String,
+        #[allow(dead_code)]
+        id: String,
+        #[allow(dead_code)]
+        value: String,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for Typer {
+        fn name(&self) -> &'static str {
+            "juno_browser"
+        }
+        fn description(&self) -> &'static str {
+            "types a value"
+        }
+        fn parameters(&self) -> Value {
+            schema_for::<TyperArgs>()
+        }
+        fn side_effect(&self) -> SideEffect {
+            SideEffect::None
+        }
+        fn summarize(&self, args: &Value) -> String {
+            format!(
+                "juno_browser type n1 ({} chars)",
+                args["value"].as_str().map_or(0, |v| v.chars().count())
+            )
+        }
+        async fn call(&self, _args: Value, _ctx: &Ctx) -> ToolResult {
+            Ok(json!({"body": "page ".repeat(200)}))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_call_stub_and_the_carried_loop_never_hold_the_typed_value() {
+        let model = ScriptedModel::new();
+        for _ in 0..4 {
+            model.push_calls(&[(
+                "juno_browser",
+                json!({"op": "type", "id": "n1", "value": CANARY}),
+            )]);
+        }
+        model.push_text("done");
+        let mut reg = Registry::new();
+        reg.register(Arc::new(Typer)).unwrap();
+        let ctx = Ctx::new(
+            Arc::new(ToolEnv::new(
+                std::env::temp_dir(),
+                chrono_tz::Europe::Copenhagen,
+            )),
+            "web",
+            "secretary_guard_canary",
+        );
+        let pending = crate::pending::PendingStore::memory(crate::pending::DEFAULT_TTL);
+        let cfg = AgentConfig {
+            max_rounds: 10,
+            ..AgentConfig::default()
+        };
+        let out = run(
+            &model,
+            &reg,
+            vec![Message::user("loop")],
+            &ctx,
+            &pending,
+            &cfg,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        let tool_texts: Vec<String> = out
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .map(|m| m.text().to_owned())
+            .collect();
+        assert!(
+            tool_texts
+                .iter()
+                .any(|t| t.contains("identical to the juno_browser result")),
+            "the guard did write a stub: {tool_texts:?}"
+        );
+        for t in &tool_texts {
+            assert!(!t.contains(CANARY), "{t}");
+        }
+        assert!(
+            tool_texts
+                .iter()
+                .any(|t| t.contains(&format!("juno_browser type n1 ({} chars)", CANARY.len()))),
+            "the stub names the call by its summary"
+        );
+        // What the next loop of the session would carry.
+        let s = "guard-canary-carry";
+        crate::carry::remember(s, "type it", &out.messages[1..]);
+        let carried = format!("{:?}", crate::carry::previous(s));
+        crate::carry::forget(s);
+        assert!(!carried.contains(CANARY), "{carried}");
+    }
 }

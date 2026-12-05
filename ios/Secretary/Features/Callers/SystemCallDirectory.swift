@@ -3,7 +3,7 @@ import Foundation
 import UIKit
 
 struct SystemCallDirectory: CallDirectoryManaging {
-    static let extensionIdentifier = "tech.getsecretary.app.calldirectory"
+    static let extensionIdentifier = SecretaryIdentity.bundleIdBase + ".calldirectory"
 
     func enabledStatus() async -> CallerExtensionStatus {
         await withCheckedContinuation { continuation in

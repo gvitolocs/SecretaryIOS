@@ -31,6 +31,7 @@ pub mod insights;
 pub mod keep_import;
 pub mod library;
 pub mod links;
+pub mod mail;
 pub mod models;
 pub mod notebooks;
 pub mod notes;
@@ -370,6 +371,7 @@ pub fn app(state: AppState) -> Router {
         .merge(system_health::routes())
         .merge(system_overview::routes())
         .merge(computer::routes())
+        .merge(mail::routes())
         .merge(ops::routes())
         .merge(flaws::routes())
         .merge(reach::routes())

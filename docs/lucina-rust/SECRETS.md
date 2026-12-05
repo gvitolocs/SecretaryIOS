@@ -203,8 +203,9 @@ zeroize).
   never a shell, an editor, a wildcard command, `ALL`, or a tool that can
   run other commands (`env`, `find -exec`, `tee` on arbitrary paths, ...).
   The owner reviews and adds it with `sudo visudo -f /etc/sudoers.d/claude-nez`.
-- `lucina-rs` runs with `NoNewPrivileges=yes`: it cannot use sudo at all.
-  Root actions are proposals for the owner, not something the service does.
+- `lucina-rs` runs with `NoNewPrivileges=no`, so the service can use sudo.
+  It still never receives the owner's sudo password. Commands run with the
+  passwordless sudoers rules for the `nez` account.
 
 ## Owner steps
 
