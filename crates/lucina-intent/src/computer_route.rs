@@ -317,6 +317,11 @@ pub fn classify(text: &str) -> Option<Mode> {
     if about_her_own_mail(t) {
         return None;
     }
+    // A plugin question that forbids the send ("feasibility check only; do not send") is not a
+    // job on the computer. The coding agent hears it instead.
+    if declines_the_computer(t) {
+        return None;
+    }
     // The route fires on a request for HIS mail, not on the word "mail": a mail word the turn
     // rules out ("the desktop, not a mailbox", "do not open any mail") is no mail word at all,
     // and a mail word that nothing asks about is not a job on the mailbox either (LA-C080).
@@ -346,6 +351,15 @@ pub fn classify(text: &str) -> Option<Mode> {
 /// True when [`classify`] routes the message to her computer.
 pub fn wants_computer(text: &str) -> bool {
     classify(text).is_some()
+}
+
+/// The caller forbids the action, or is only asking whether it exists. That is not a computer job.
+pub fn declines_the_computer(text: &str) -> bool {
+    re!(
+        r"\b(?:do not send|don't send|dont send|do not make changes|don't make changes|dont make changes|feasibility check|consult only)\b",
+        "i"
+    )
+    .test(text)
 }
 
 /// "What tools do you have?", "its cua check all the tools": a question for her real list, not for chat.
@@ -476,6 +490,15 @@ mod tests {
     const EXPLODE: &str = "Explode outlook in your sandbox";
     /// 07:32, mcp:www.
     const MCP_CHECK: &str = "Quick check only: has Giuseppe already SENT an email this morning (28 Oct 2026) from givi@au.dk to Marianne/Arkaitz about CRAFT self-assessment / \"Ecosystem self assessment-tool for replication\"? If you can see Outlook Sent or notes, say yes/no. If you cannot check, say cannot check. One short answer.";
+
+    #[test]
+    fn a_question_that_forbids_the_send_is_not_a_computer_job() {
+        let q = "He approved the draft and said to send it. This is a feasibility check only; do not send. Is there a supported action, or must he open Lucina himself?";
+        assert!(declines_the_computer(q));
+        assert!(classify(q).is_none(), "{q}");
+        assert!(wants_computer(MCP_CHECK));
+        assert!(!declines_the_computer(MCP_CHECK));
+    }
 
     /// 2 Nov 2026, web: she answered from casual chat that she had no terminal, and no way to list her tools.
     #[test]

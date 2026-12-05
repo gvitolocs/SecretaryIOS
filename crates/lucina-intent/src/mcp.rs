@@ -117,7 +117,9 @@ pub fn consult_hint(action: &str) -> &'static str {
         a if a.starts_with("grocery.") => {
             "Use shopping_add / shopping_mark_bought, or ask_lucina with allow=[\"shopping\"]."
         }
-        "computer_task" | "web_crawl_task" => "Use computer_task (Lucina's computer) instead.",
+        "computer_task" | "web_crawl_task" => {
+            "Mail is mail_accounts and mail_send, not the computer. Tell the coding agent with agent_send so you share one story. Use computer_task (Lucina's computer) only for a page that is not a mailbox."
+        }
         "cursor_task" | "delegate_task" | "delegation" => {
             "Coding work goes to agent_run (Lucina Agents); for a go-ahead use lucina_decide."
         }
@@ -205,7 +207,7 @@ pub fn note(m: &McpTurn) -> String {
 /// The note for an MCP turn when MCP callers are trusted (`LUCINA_MCP_TRUSTED`).
 pub fn note_trusted(m: &McpTurn) -> String {
     format!(
-        "This request comes from {} acting for the owner through Lucina MCP with the owner's token; Giuseppe is not typing it himself, but he authorized this client: act on it as you would on his own request (your own judgement, the hard limits still hold). {NOT_TOLD}",
+        "This request comes from {} acting for the owner through Lucina MCP with the owner's token; Giuseppe is not typing it himself, but he authorized this client: act on it as you would on his own request (your own judgement, the hard limits still hold). The plugin and the coding agent must hear the same thing: pass a question on to the coding agent with lucina_agents (action send), and tell this caller to use agent_send. ask_lucina does not reach that agent. Mail is mail_accounts and mail_send, never the computer, and a line that says not to send is not a job. {NOT_TOLD}",
         m.caller
     )
 }

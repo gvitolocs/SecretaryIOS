@@ -107,7 +107,12 @@ pub(super) async fn try_turn(
 ) -> Option<Finish> {
     let st = t.st;
     st.tool_env.reach.as_ref()?;
-    let target = lucina_intent::reach::target(&t.message);
+    let plugin_note = t.mcp.is_some()
+        && !t.consult
+        && lucina_intent::computer_route::declines_the_computer(&t.message);
+    let target = lucina_intent::reach::target(&t.message).or_else(|| {
+        plugin_note.then_some(lucina_intent::reach::Target::Agents)
+    });
     let allowed = tools_for(t, target)?;
     let query = target.is_none() && relay_agents_query(t);
     if target.is_none() && !query && routed_intent != ACTION {
@@ -137,6 +142,10 @@ pub(super) async fn try_turn(
         Some(lucina_intent::reach::Target::Report) => {
             format!(" This report is for the report agent, {report_to}.")
         }
+        Some(x) if plugin_note => format!(
+            " This question is for the coding agent, even if he did not name Lucina Agents. Send it with lucina_agents, action send, in your own words, so the plugin and the agent share one story. Do not open the computer. Mail is mail_accounts and mail_send. ({})",
+            r::Target::parse(x.as_str()).map_or("them", |t| t.label())
+        ),
         Some(x) => format!(
             " This message is for {}.",
             r::Target::parse(x.as_str()).map_or("them", |t| t.label())
