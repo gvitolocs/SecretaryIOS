@@ -1844,6 +1844,53 @@ mod tests {
         assert_eq!(j.note, None);
     }
 
+    /// The check that would have caught WORK-29: every state word `lane` can print for a run is a
+    /// word `from_lane` knows, so a state that arrives is never left standing as the state before
+    /// it.
+    ///
+    /// The list is `lane`'s own words, from its help on this host (`~/.local/bin/lane`): the ends
+    /// `lane wait --help` names as a run's answer (`verified`, `reported_done`, `failed`,
+    /// `verify_failed`, `all_exhausted`, `dirty_after_quota`, `ended_with_jobs_queued`,
+    /// `ended_dirty`, `ended_empty`, `lost`, `stopped`), the unfinished ones `lane ls` prints
+    /// (`prepared`, `queued`, `running`) and `dismissed`, the word `lane dismiss` leaves behind
+    /// (`lane dismiss --help`: "say a finished run needs nothing further"). It is the list
+    /// `summary::count` copies in its doc comment, with `dismissed` added.
+    ///
+    /// `lane wait --help` names two ends this code still does not know, `injection_reported` and
+    /// `lane_busy`. Mapping them is another change's call (each owes a decision on the id row it
+    /// writes); here they stay out of the list, and the rule that covers them is the one WORK-29
+    /// asked for: an unknown word leaves the job uncounted and the answer partial
+    /// (`summary::count`, `crates/lucina-agentd/src/summary.rs`).
+    #[test]
+    fn every_state_word_lane_can_print_is_one_from_lane_knows() {
+        const LANE_STATES: [&str; 15] = [
+            "prepared",
+            "queued",
+            "running",
+            "reported_done",
+            "verified",
+            "verify_failed",
+            "failed",
+            "all_exhausted",
+            "dirty_after_quota",
+            "ended_dirty",
+            "ended_empty",
+            "ended_with_jobs_queued",
+            "lost",
+            "stopped",
+            "dismissed",
+        ];
+        for raw in LANE_STATES {
+            let mapped = WorkState::from_lane(raw);
+            assert!(
+                mapped.is_some(),
+                "lane can print \"{raw}\", from_lane does not know it"
+            );
+            // A word `lane` prints is never one that only agentd gives: the state carries it back.
+            assert_ne!(mapped.unwrap().as_str(), "suspended", "{raw}");
+        }
+    }
+
     /// `lane stop` ends a run on purpose and calls it `stopped`: the word is known, the run is
     /// over at once, and the wait has a code of its own.
     #[test]

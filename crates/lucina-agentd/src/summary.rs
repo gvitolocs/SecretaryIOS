@@ -496,6 +496,50 @@ mod tests {
         );
     }
 
+    /// A word of `lane`'s that `WorkState::from_lane` does not know leaves the job wearing the
+    /// state it had before: that state is agentd's guess, not `lane`'s answer, so the job counts
+    /// nowhere and the answer says it is short of the truth (WORK-29, the rule the dismissed runs
+    /// were missing).
+    #[test]
+    fn a_job_whose_lane_word_is_unknown_counts_nowhere_and_says_the_answer_partial() {
+        use lucina_agents::work::apply_status;
+        let mut job = WorkJob {
+            id: "LA-R090".into(),
+            lead: "LA".into(),
+            state: WorkState::Running,
+            workspace: "/wt/LA-R090".into(),
+            ..Default::default()
+        };
+        // A word from_lane does not know: the job keeps `running` and gets the note instead.
+        assert!(apply_status(
+            &mut job,
+            &json!({"state": "injection_reported"})
+        ));
+        assert_eq!(
+            job.state,
+            WorkState::Running,
+            "the state before the word stays"
+        );
+        assert_eq!(
+            job.note.as_deref(),
+            Some("unknown lane state: injection_reported")
+        );
+        let l = lane(&[ls("r1", RUNNING, "/wt/r1")]);
+        let s = count(l.as_ref(), &[Run::from_job(&job)], &[], AT);
+        assert_eq!(
+            (s.running, s.queued),
+            (1, 0),
+            "the job with the unread word counts nowhere: {job:?}"
+        );
+        assert!(
+            s.partial,
+            "a job whose state lane was asked about in words nobody read: {s:?}"
+        );
+        // A job that carries no unknown word leaves `partial` to lane alone.
+        let known = count(l.as_ref(), &[run("r2", RUNNING, "/wt/r2")], &[], AT);
+        assert!(!known.partial, "{known:?}");
+    }
+
     /// `WorkJob::state` is a `WorkState`, whose word for the states that count is the same one.
     #[test]
     fn a_job_becomes_a_run_wearing_lanes_own_words() {
