@@ -1,0 +1,83 @@
+# LA-C108: the owner's session data must not sit on a public repository, and a CI job only
+# speaks when someone pushes. This unit is the part that watches without being asked: every
+# five minutes it fetches the remote, scans the commits that are new on any branch or tag and
+# reports a hit to the owner's own timeline.
+#
+# THIS FILE IS NOT INSTALLED. The lead installs and enables it (LA-R243 says so explicitly):
+#
+#   cargo build --release -p session-data-guard
+#   install -m 0755 target/release/session-data-guard ~/.local/bin/
+#   mkdir -p ~/.local/share/session-data-guard
+#   cp deploy/session-data-guard/session-data-guard.{service,timer} ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now session-data-guard.timer
+#   systemctl --user start session-data-guard.service      # the first pass over everything
+#
+# and add it to ~/.config/pokoin/expected-active.txt so the watchdog counts it.
+#
+# What a hit does: one quiet line on the timeline (`meta.via` makes secretary-server classify
+# the item as machine-written and raise no notification, so nothing reaches the phone —
+# crates/secretary-server/src/notify/ingest.rs:162), and for `keep_secret_name` or
+# `approval_id` one decision card through `POST /api/secretary/decisions` on lucina-rs, the
+# route a service may use with the Secretary API token it already has. Never the matched text.
+[Unit]
+Description=session-data-guard: scan what the SecretaryIOS remote has that was never scanned
+Documentation=file:%h/Projects/Lucina/SecretaryIOS/REPORT.md
+# Nothing Requires=: a tick that cannot reach lucina-rs still fetches, still scans and still
+# writes its timeline line. The card is a bonus, not the record.
+After=lucina-rs.service
+# A tick that could not run at all (no repository, a state file it cannot parse) is worth
+# knowing about; a tick that found something is exit 1 and is not a failure — see
+# SuccessExitStatus.
+OnFailure=pokoin-notify@%n.service
+
+[Service]
+Type=oneshot
+# The names the host already has, no new one: `lucina.env` is where LUCINA_DATA_DIR (which
+# holds timeline.jsonl) and SECRETARY_API_TOKEN_FILE live. This unit does not read either value
+# into itself; the binary opens the token file only when it is about to raise a card, and
+# never prints what is in it.
+EnvironmentFile=%h/.config/lucina-rs/lucina.env
+# --repo is the checkout whose `origin` is fetched; --state is the (ref, commit) record that
+# makes a report happen exactly once. Both are spelled out instead of defaulted because a watch
+# of the wrong repository finds nothing and says so by being silent. If the checkout on this
+# host lives elsewhere, that path — and the .git line under ReadWritePaths — is what changes.
+ExecStart=%h/.local/bin/session-data-guard watch --repo %h/Projects/Lucina/SecretaryIOS --state %h/.local/share/session-data-guard/state.json
+# Exit 1 means "a hit was found and reported": that is the unit doing its job. Only 2 — the
+# check could not run — is a broken unit. Without this line every leak would leave the user
+# manager showing a failed unit every five minutes.
+SuccessExitStatus=0 1
+# A fetch and a scan of a few hundred kilobytes of diff, three hundred times a day: last in
+# every queue it joins, and small.
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=10
+MemoryMax=256M
+TasksMax=32
+# A fetch that hangs must not hold the slot past the next tick.
+TimeoutStartSec=4min
+# ProtectSystem/ProtectHome make the whole home read-only, which is nearly what this unit needs:
+# it reads a git repository and writes two files. ReadWritePaths re-opens exactly the state
+# directory and the timeline directory, plus the one thing a fetch must touch inside the
+# checkout — its .git, where fetched objects and pruned refs are written. No source file in the
+# checkout is writable by this unit; the guard reads commits and never a worktree.
+# The alternative, if the owner would rather not grant even .git: keep a dedicated mirror
+# (git clone --mirror … ~/.local/share/session-data-guard/repo.git, fetch works there too) and
+# point both --repo and ReadWritePaths inside this directory.
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/share/session-data-guard
+ReadWritePaths=%h/Projects/Lucina/data
+ReadWritePaths=%h/Projects/Lucina/SecretaryIOS/.git
+# It needs the network: `git fetch` is the point of it, and the card is a loopback POST. So no
+# PrivateNetwork, unlike the reader-only units in this directory. PrivateTmp=yes is still worth
+# having: nothing here writes a temporary outside the state directory anyway (the state file is
+# written as <name>.json.tmp in its own directory and renamed over the old one).
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# A state file and a timeline line are the owner's; 0077 keeps them off other readers of a
+# shared host.
+UMask=0077

@@ -8,6 +8,7 @@
 //! | POST | `/agents` | create request | snapshot |
 //! | GET | `/agents` | `?archived=true` | `{agents: [snapshot]}` |
 //! | GET | `/agents/items` | `?archived=true` | `{agents: [list item]}` |
+//! | GET | `/agents/summary` | | `{running, queued, lane, sessions, partial, at}` (lane runs and agent sessions counted together) |
 //! | GET | `/agents/{id}` | id or unique prefix | snapshot |
 //! | PATCH | `/agents/{id}` | `{title}` | snapshot |
 //! | POST | `/agents/{id}/send` | `{prompt, activeTurnBehavior}` | `{disposition}` |
@@ -168,6 +169,7 @@ pub fn router(manager: Manager) -> Router {
         .route("/providers/{id}/clear", post(clear_provider))
         .route("/agents", get(list).post(create))
         .route("/agents/items", get(items))
+        .route("/agents/summary", get(summary))
         .route("/agents/{id}", get(inspect).delete(delete).patch(rename))
         .route("/agents/{id}/events", post(post_events))
         .route("/agents/{id}/commands/{command_id}/ack", post(ack_command))
@@ -283,6 +285,11 @@ async fn list(State(m): State<Manager>, Query(q): Query<ListQuery>) -> ApiResult
 
 async fn items(State(m): State<Manager>, Query(q): Query<ListQuery>) -> ApiResult {
     to_json(json!({"agents": m.list(q.archived)}))
+}
+
+/// What runs now, counted once: `lane` runs and agent sessions together.
+async fn summary(State(m): State<Manager>) -> ApiResult {
+    to_json(m.counts().await)
 }
 
 #[derive(Deserialize)]
