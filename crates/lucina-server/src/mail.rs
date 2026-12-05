@@ -1,6 +1,6 @@
 //! LucinaMail on the secretary API: `/api/secretary/mail/*`.
 //!
-//! The program runs on this machine. The OAuth token stays in the account
+//! The program is LucinaMail, on Juno when `LUCINAMAIL_SSH` is set. The OAuth token stays in the account
 //! file; these routes only pass the uid, the recipient and the text.
 //!
 //! - `POST /mail/accounts` → `{addresses: [{address, account, connected, tools}]}`
@@ -47,9 +47,26 @@ fn account_of(body: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-/// What Jev's email action does with LucinaMail. `email.send` does not send:
-/// it says what `mail_send` needs. List and read use the one address that has
-/// the tool, or say which addresses he has to name.
+/// What Jev's email action does with LucinaMail. A letter written out in
+/// `message` (from, to, subject, body) is sent. A bare `email.send` says what
+/// `mail_send` needs and sends nothing. List and read use the one address that
+/// has the tool, or say which addresses he has to name.
+pub async fn from_message(action: &str, message: &str) -> String {
+    if action == "email.send" {
+        if let Some(letter) = lucina_intent::computer_route::composed_send(message) {
+            let letter = letter.clone();
+            let joined = tokio::task::spawn_blocking(move || send_composed(&letter))
+                .await
+                .unwrap_or_else(|_| Err("lucinamail stopped".into()));
+            return match joined {
+                Ok(text) => text,
+                Err(e) => e,
+            };
+        }
+    }
+    from_intent(action).await
+}
+
 pub async fn from_intent(action: &str) -> String {
     let action = action.to_owned();
     let joined = tokio::task::spawn_blocking(move || from_intent_blocking(&action))
@@ -59,6 +76,16 @@ pub async fn from_intent(action: &str) -> String {
         Ok(text) => text,
         Err(e) => e,
     }
+}
+
+fn send_composed(letter: &lucina_intent::computer_route::ComposedSend) -> Result<String, String> {
+    let box_ = Mailbox::from_env();
+    let name = box_.resolve(Some(letter.from.as_str()), "mail_send")?;
+    box_.send(&name, &letter.to, &letter.subject, &letter.body)?;
+    Ok(format!(
+        "Sent from {} to {}.\nSubject: {}",
+        letter.from, letter.to, letter.subject
+    ))
 }
 
 fn from_intent_blocking(action: &str) -> Result<String, String> {

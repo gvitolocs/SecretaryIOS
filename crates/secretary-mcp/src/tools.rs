@@ -967,7 +967,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec!("library_sync_status", "Library sync status", Scope::Read, ro = true, destructive = false, idempotent = true, NoArgs, "Show the last imports and library counts."),
         spec!("library_generate_brief", "Library generate brief", Scope::Write, ro = false, destructive = false, idempotent = true, LibraryBookArgs, "Generate an extractive brief from highlights, with citations. Model briefs are not implemented."),
         spec!("mail_accounts", "LucinaMail addresses", Scope::Read, ro = true, destructive = false, idempotent = true, NoArgs,
-            "The addresses on this machine and the Lucina mail tools each one allows: mail_list, mail_read, mail_attachment, mail_send, mail_folders. An address added on the LucinaMail desk appears here. An address removed there does not."),
+            "The addresses on LucinaMail (the program on Juno) and the tools each one allows: mail_list, mail_read, mail_attachment, mail_send, mail_folders. An address added on the LucinaMail desk appears here. An address removed there does not. This is not the browser."),
         spec!("mail_list", "LucinaMail inbox", Scope::Read, ro = true, destructive = false, idempotent = true, MailListArgs,
             "The newest messages in one mailbox, from LucinaMail: uid, date, from and subject. count is 1-50, default 15. account is the address, and is required when more than one address can list mail. An address that was removed is refused."),
         spec!("mail_read", "Read LucinaMail message", Scope::Read, ro = true, destructive = false, idempotent = true, MailReadArgs,
@@ -2275,7 +2275,11 @@ impl Tools<'_> {
     }
 
     pub async fn mail_accounts(&self, _args: &JsonObject) -> ToolResult {
-        let v = self.app.backend.post("/v1/mail/accounts", &json!({})).await?;
+        let v = self
+            .app
+            .backend
+            .post("/v1/mail/accounts", &json!({}))
+            .await?;
         let Some(addresses) = v.get("addresses").and_then(Value::as_array) else {
             return Ok("no address is connected".into());
         };
@@ -2316,7 +2320,12 @@ impl Tools<'_> {
             return Err(bad("count must be 1..=50"));
         }
         let mut body = json!({"count": count});
-        if let Some(account) = a.account.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(account) = a
+            .account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             body["account"] = json!(account);
         }
         let v = self.app.backend.post("/v1/mail/list", &body).await?;
@@ -2349,7 +2358,12 @@ impl Tools<'_> {
             return Err(bad("uid must be at least 1"));
         }
         let mut body = json!({"uid": a.uid});
-        if let Some(account) = a.account.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(account) = a
+            .account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             body["account"] = json!(account);
         }
         let v = self.app.backend.post("/v1/mail/read", &body).await?;
@@ -2366,14 +2380,15 @@ impl Tools<'_> {
         }
         let text = check_text("text", &a.text, 20_000)?;
         let mut body = json!({"to": to, "subject": subject, "text": text});
-        if let Some(account) = a.account.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(account) = a
+            .account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             body["account"] = json!(account);
         }
-        let v = self
-            .app
-            .backend
-            .post("/v1/mail/send", &body)
-            .await?;
+        let v = self.app.backend.post("/v1/mail/send", &body).await?;
         let sent = v.get("to").and_then(Value::as_str).unwrap_or(&to);
         Ok(format!("sent to {sent}"))
     }

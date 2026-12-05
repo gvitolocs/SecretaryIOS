@@ -47,10 +47,16 @@ impl Cap {
 pub struct Mailbox {
     pub bin: PathBuf,
     pub dir: PathBuf,
+    /// `LUCINAMAIL_SSH`: run `bin` on this host (Juno) instead of on this machine.
+    pub ssh_host: Option<String>,
 }
 
 impl Mailbox {
     pub fn from_env() -> Self {
+        let ssh_host = std::env::var("LUCINAMAIL_SSH")
+            .ok()
+            .map(|host| host.trim().to_string())
+            .filter(|host| !host.is_empty());
         Self {
             bin: std::env::var_os("LUCINAMAIL_BIN")
                 .map(PathBuf::from)
@@ -58,20 +64,58 @@ impl Mailbox {
             dir: std::env::var_os("LUCINAMAIL_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_DIR)),
+            ssh_host,
         }
     }
 
-    /// The addresses on this machine and the tools each one allows.
+    /// The addresses LucinaMail knows, and the tools each one allows.
     ///
-    /// A current LucinaMail prints `capabilities`. An older one has no such
-    /// command; its `status` lists every signed-in mailbox, and each of those
-    /// may use every mail tool.
+    /// A current LucinaMail prints `capabilities`. The program on Juno has no
+    /// such command: the account list is the signed-in mailboxes, and
+    /// `entity` is the desk. An older one again has `status`, and each
+    /// signed-in mailbox may use every mail tool.
     pub fn capabilities(&self) -> Result<Vec<Cap>, String> {
         match self.run(&["capabilities"]) {
             Ok(out) => parse_capabilities(&out),
-            Err(e) if e.contains("unknown command") => self.capabilities_from_status(),
+            Err(e) if unknown_command(&e) => self.capabilities_without_that_command(),
             Err(e) => Err(e),
         }
+    }
+
+    fn capabilities_without_that_command(&self) -> Result<Vec<Cap>, String> {
+        match self.capabilities_from_juno() {
+            Ok(caps) => Ok(caps),
+            Err(e) if unknown_command(&e) || e.contains("not understood") => {
+                match self.capabilities_from_status() {
+                    Ok(caps) => Ok(caps),
+                    Err(status)
+                        if unknown_command(&status) || status.contains("not understood") =>
+                    {
+                        Err(e)
+                    }
+                    Err(status) => Err(status),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Juno's LucinaMail: no `capabilities`. Signed-in accounts come from the
+    /// bare command. Desk grants come from each entity. A grant with no
+    /// account file is not signed in. A signed-in account that no entity
+    /// names stays usable, because a run with no `--entity` may use every account.
+    fn capabilities_from_juno(&self) -> Result<Vec<Cap>, String> {
+        let accounts = parse_account_list(&self.run(&[])?)?;
+        let names = match self.run(&["entities"]) {
+            Ok(out) => parse_entity_names(&out),
+            Err(e) if unknown_command(&e) => return Ok(accounts_as_caps(&accounts)),
+            Err(e) => return Err(e),
+        };
+        let mut grants = Vec::new();
+        for name in &names {
+            grants.extend(parse_grants(&self.run(&["entity", name])?)?);
+        }
+        Ok(merge_accounts_and_grants(&accounts, &grants))
     }
 
     fn capabilities_from_status(&self) -> Result<Vec<Cap>, String> {
@@ -152,10 +196,25 @@ impl Mailbox {
     }
 
     fn run(&self, args: &[&str]) -> Result<String, String> {
-        let mut cmd = Command::new(&self.bin);
-        cmd.args(args)
-            .env("LUCINAMAIL_DIR", &self.dir)
-            .stdin(Stdio::null())
+        let mut cmd = match &self.ssh_host {
+            Some(host) => {
+                let host = ssh_host(host)?;
+                let remote = remote_command(&self.dir, &self.bin, args);
+                let ssh_bin =
+                    std::env::var_os("LUCINAMAIL_SSH_BIN").unwrap_or_else(|| "ssh".into());
+                let mut cmd = Command::new(ssh_bin);
+                cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"])
+                    .arg(host)
+                    .arg(remote);
+                cmd
+            }
+            None => {
+                let mut cmd = Command::new(&self.bin);
+                cmd.args(args).env("LUCINAMAIL_DIR", &self.dir);
+                cmd
+            }
+        };
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = cmd
@@ -203,11 +262,187 @@ impl Mailbox {
     }
 }
 
-fn all_tools() -> Vec<String> {
-    ["mail_list", "mail_read", "mail_attachment", "mail_send", "mail_folders"]
-        .into_iter()
-        .map(str::to_owned)
+fn unknown_command(err: &str) -> bool {
+    err.to_ascii_lowercase().contains("unknown command")
+}
+
+/// A hostname or an ssh config alias. Nothing that the remote shell could read as code.
+pub fn ssh_host(host: &str) -> Result<String, String> {
+    let ok = !host.is_empty()
+        && host.len() <= 80
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_');
+    if ok {
+        Ok(host.to_string())
+    } else {
+        Err("lucinamail ssh host is not a hostname".into())
+    }
+}
+
+/// One remote command. Each argument is single-quoted, so a subject or a body
+/// cannot become a second command on Juno.
+pub fn remote_command(dir: &std::path::Path, bin: &std::path::Path, args: &[&str]) -> String {
+    let mut parts = Vec::with_capacity(args.len() + 2);
+    parts.push(format!(
+        "LUCINAMAIL_DIR={}",
+        sh_quote(&dir.to_string_lossy())
+    ));
+    parts.push(sh_quote(&bin.to_string_lossy()));
+    for arg in args {
+        parts.push(sh_quote(arg));
+    }
+    parts.join(" ")
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// `LucinaMail 0.1.0` then `name  address` for each signed-in account.
+pub fn parse_account_list(stdout: &str) -> Result<Vec<(String, String)>, String> {
+    let mut rows = Vec::new();
+    let mut banner = false;
+    let mut none = false;
+    for line in stdout.lines() {
+        let line = line.trim_end_matches('\r').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with("LucinaMail") {
+            banner = true;
+            continue;
+        }
+        if line.starts_with("No account") {
+            none = true;
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let name = parts.next().unwrap_or("");
+        let address = parts.next().unwrap_or("");
+        if address.contains('@') && parts.next().is_none() && !name.is_empty() {
+            rows.push((name.to_string(), address.to_string()));
+            continue;
+        }
+        return Err("lucinamail accounts were not understood".into());
+    }
+    if rows.is_empty() && !banner && !none {
+        return Err("lucinamail accounts were not understood".into());
+    }
+    Ok(rows)
+}
+
+/// `Personal  5` — the entity name is the first word.
+pub fn parse_entity_names(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let name = line.split_whitespace().next().unwrap_or("");
+            if name.is_empty() || name.starts_with('#') || name.starts_with("LucinaMail") {
+                None
+            } else {
+                Some(name.to_string())
+            }
+        })
         .collect()
+}
+
+/// `address \t list read send folders`, the desk's own action names.
+pub fn parse_grants(stdout: &str) -> Result<Vec<(String, Vec<String>)>, String> {
+    let mut grants = Vec::new();
+    for line in stdout.lines() {
+        let line = line.trim_end_matches('\r').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.splitn(2, '\t');
+        let address = parts.next().unwrap_or("").trim();
+        let actions = parts.next().unwrap_or("").trim();
+        if !address.contains('@') {
+            return Err("lucinamail entity was not understood".into());
+        }
+        grants.push((address.to_string(), mail_tools(actions)));
+    }
+    Ok(grants)
+}
+
+fn mail_tools(actions: &str) -> Vec<String> {
+    let mut tools = Vec::new();
+    for action in actions.split_whitespace() {
+        match action {
+            "list" => tools.push("mail_list".into()),
+            "read" => {
+                tools.push("mail_read".into());
+                tools.push("mail_attachment".into());
+            }
+            "send" => tools.push("mail_send".into()),
+            "folders" => tools.push("mail_folders".into()),
+            "mail_list" | "mail_read" | "mail_attachment" | "mail_send" | "mail_folders" => {
+                tools.push(action.to_string());
+            }
+            _ => {}
+        }
+    }
+    tools
+}
+
+fn accounts_as_caps(accounts: &[(String, String)]) -> Vec<Cap> {
+    accounts
+        .iter()
+        .map(|(name, address)| Cap {
+            address: address.clone(),
+            name: name.clone(),
+            connected: true,
+            tools: all_tools(),
+        })
+        .collect()
+}
+
+/// Grants first. A signed-in account fills in the grant with the same address,
+/// or is added on its own when no entity names it.
+pub fn merge_accounts_and_grants(
+    accounts: &[(String, String)],
+    grants: &[(String, Vec<String>)],
+) -> Vec<Cap> {
+    let mut caps: Vec<Cap> = grants
+        .iter()
+        .map(|(address, tools)| Cap {
+            address: address.clone(),
+            name: String::new(),
+            connected: false,
+            tools: tools.clone(),
+        })
+        .collect();
+    for (name, address) in accounts {
+        if let Some(cap) = caps
+            .iter_mut()
+            .find(|cap| cap.address.eq_ignore_ascii_case(address))
+        {
+            cap.connected = true;
+            cap.name = name.clone();
+        } else {
+            caps.push(Cap {
+                address: address.clone(),
+                name: name.clone(),
+                connected: true,
+                tools: all_tools(),
+            });
+        }
+    }
+    caps
+}
+
+fn all_tools() -> Vec<String> {
+    [
+        "mail_list",
+        "mail_read",
+        "mail_attachment",
+        "mail_send",
+        "mail_folders",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 pub fn pick(caps: &[Cap], requested: Option<&str>, tool: &str) -> Result<String, String> {
@@ -217,7 +452,7 @@ pub fn pick(caps: &[Cap], requested: Option<&str>, tool: &str) -> Result<String,
             cap.address.eq_ignore_ascii_case(want) || cap.name.eq_ignore_ascii_case(want)
         });
         let Some(hit) = hit else {
-            return Err("that address is not one of the mailboxes on this machine".into());
+            return Err("that address is not one of the LucinaMail addresses".into());
         };
         if !hit.connected {
             return Err("that address is not signed in".into());
@@ -402,11 +637,17 @@ mod tests {
             "ada@example.com\tada\tconnected\tmail_list mail_read mail_attachment\nbea@example.com\t\tmissing\tmail_send\n",
         )
         .unwrap();
-        assert_eq!(caps[0].summary(), "ada@example.com (signed in): mail_list mail_read mail_attachment");
+        assert_eq!(
+            caps[0].summary(),
+            "ada@example.com (signed in): mail_list mail_read mail_attachment"
+        );
         assert!(caps[0].allows("mail_read"));
         assert!(!caps[0].allows("mail_send"));
         assert!(!caps[1].connected);
-        assert_eq!(caps[1].summary(), "bea@example.com (not signed in): mail_send");
+        assert_eq!(
+            caps[1].summary(),
+            "bea@example.com (not signed in): mail_send"
+        );
         assert!(parse_capabilities("not a line\n").is_err());
     }
 
@@ -427,7 +668,10 @@ mod tests {
             },
         ];
         assert_eq!(pick(&caps, None, "mail_send").unwrap(), "bea");
-        assert_eq!(pick(&caps, Some("Ada@Example.com"), "mail_list").unwrap(), "ada");
+        assert_eq!(
+            pick(&caps, Some("Ada@Example.com"), "mail_list").unwrap(),
+            "ada"
+        );
         assert!(pick(&caps, Some("ada@example.com"), "mail_send")
             .unwrap_err()
             .contains("may not"));
@@ -442,7 +686,9 @@ mod tests {
                 tools: vec!["mail_list".into()],
             },
         ];
-        assert!(pick(&both, None, "mail_list").unwrap_err().contains("which address"));
+        assert!(pick(&both, None, "mail_list")
+            .unwrap_err()
+            .contains("which address"));
     }
 
     #[test]
@@ -485,6 +731,7 @@ mod tests {
         let box_ = Mailbox {
             bin,
             dir: dir.clone(),
+            ssh_host: None,
         };
         box_.send("ada", "a@b.co", "Hi", "Hello.").unwrap();
         let args = std::fs::read_to_string(dir.join("seen-args")).unwrap();
@@ -495,6 +742,142 @@ mod tests {
                 .trim(),
             dir.to_str().unwrap()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn juno_accounts_and_desk_grants_become_one_list() {
+        let accounts = parse_account_list(
+            "LucinaMail 0.1.0\nau810677  au810677@uni.au.dk\nmylucina20  mylucina20@gmail.com\n",
+        )
+        .unwrap();
+        assert_eq!(accounts[0].0, "au810677");
+        let grants = parse_grants("gvitolocs@gmail.com\tlist read send folders\n").unwrap();
+        assert_eq!(
+            grants[0].1,
+            vec![
+                "mail_list",
+                "mail_read",
+                "mail_attachment",
+                "mail_send",
+                "mail_folders"
+            ]
+        );
+        let caps = merge_accounts_and_grants(&accounts, &grants);
+        assert!(!caps[0].connected);
+        assert_eq!(caps[0].address, "gvitolocs@gmail.com");
+        assert!(caps[1].connected && caps[1].name == "au810677");
+        assert!(caps[2].allows("mail_send"));
+        assert!(parse_account_list("No account in /data/lucina/mail.\n")
+            .unwrap()
+            .is_empty());
+        assert!(parse_account_list("usage: lucinamail\n").is_err());
+        assert_eq!(
+            parse_entity_names("Personal  5\n"),
+            vec!["Personal".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_remote_command_quotes_the_body() {
+        let cmd = remote_command(
+            std::path::Path::new("/data/lucina/mail"),
+            std::path::Path::new("/data/lucina/apps/lucinamail"),
+            &["send", "ada", "a@b.co", "Hi", "it's a line\n"],
+        );
+        assert_eq!(
+            cmd,
+            "LUCINAMAIL_DIR='/data/lucina/mail' '/data/lucina/apps/lucinamail' 'send' 'ada' 'a@b.co' 'Hi' 'it'\\''s a line\n'"
+        );
+        assert!(ssh_host("juno").is_ok());
+        assert!(ssh_host("juno 001").is_err());
+        assert!(ssh_host("juno;reboot").is_err());
+    }
+
+    #[test]
+    fn an_ssh_host_runs_lucinamail_on_that_machine() {
+        let dir = std::env::temp_dir().join(format!("lucinamail-ssh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ssh = dir.join("ssh");
+        std::fs::write(
+            &ssh,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$LUCINAMAIL_SSH_LOG\"\necho sent to quoted\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&ssh).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&ssh, p).unwrap();
+        }
+        std::env::set_var("LUCINAMAIL_SSH_BIN", &ssh);
+        std::env::set_var("LUCINAMAIL_SSH_LOG", dir.join("ssh-args"));
+        let box_ = Mailbox {
+            bin: std::path::PathBuf::from("/data/lucina/apps/lucinamail"),
+            dir: std::path::PathBuf::from("/data/lucina/mail"),
+            ssh_host: Some("juno".into()),
+        };
+        let sent = box_.send("ada", "a@b.co", "Hi", "Hello.");
+        std::env::remove_var("LUCINAMAIL_SSH_BIN");
+        std::env::remove_var("LUCINAMAIL_SSH_LOG");
+        sent.unwrap();
+        let seen = std::fs::read_to_string(dir.join("ssh-args")).unwrap();
+        assert!(seen.contains("BatchMode=yes"), "{seen}");
+        assert!(seen.contains("juno"), "{seen}");
+        assert!(seen.contains("/data/lucina/apps/lucinamail"), "{seen}");
+        assert!(
+            seen.contains("LUCINAMAIL_DIR='/data/lucina/mail'"),
+            "{seen}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_program_without_capabilities_uses_the_account_list_and_the_desk() {
+        let dir = std::env::temp_dir().join(format!("lucinamail-juno-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("fake-lucinamail");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+if [ "$1" = capabilities ]; then
+  echo "lucinamail: unknown command capabilities" >&2
+  exit 1
+fi
+if [ "$1" = entities ]; then
+  echo "Personal  1"
+  exit 0
+fi
+if [ "$1" = entity ]; then
+  printf '%s\n' "gvitolocs@gmail.com	list read send"
+  exit 0
+fi
+printf '%s\n' "LucinaMail 0.1.0" "mylucina20  mylucina20@gmail.com"
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&bin).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&bin, p).unwrap();
+        }
+        let box_ = Mailbox {
+            bin,
+            dir: dir.clone(),
+            ssh_host: None,
+        };
+        let caps = box_.capabilities().unwrap();
+        assert_eq!(caps[0].address, "gvitolocs@gmail.com");
+        assert!(!caps[0].connected);
+        assert!(caps[0].allows("mail_send"));
+        assert!(!caps[0].allows("mail_folders"));
+        assert_eq!(caps[1].name, "mylucina20");
+        assert!(caps[1].connected);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

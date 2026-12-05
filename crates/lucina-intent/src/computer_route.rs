@@ -354,9 +354,64 @@ pub fn wants_computer(text: &str) -> bool {
     email_action(text).is_none() && !wants_browser(text) && classify(text).is_some()
 }
 
+/// One letter spelled out in the message: who it is from, who it goes to, the subject and the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposedSend {
+    pub from: String,
+    pub to: String,
+    pub subject: String,
+    pub body: String,
+}
+
+/// A send the caller wrote out in full. "Do not send anything else" and "do not start a browser"
+/// in the same message do not cancel it: those forbid a second letter and the computer.
+pub fn composed_send(text: &str) -> Option<ComposedSend> {
+    let from = capture(
+        text,
+        r"(?i)\bfrom\s+([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})",
+    )?;
+    let to = capture(
+        text,
+        r"(?i)\bto\s+([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})",
+    )?;
+    let subject = capture(text, r"(?i)\bsubject:\s*(.+?)(?:\.\s*body:|\s+body:)")?;
+    let body = capture(
+        text,
+        r"(?i)\bbody:\s*(.+?)(?:\s+No CC\b|\s+Use native\b|\s+If this\b|$)",
+    )?;
+    let subject = subject.trim().trim_end_matches('.').trim().to_string();
+    let body = body.trim().trim_end_matches('.').trim().to_string();
+    if subject.is_empty() || body.is_empty() {
+        return None;
+    }
+    let orders_it = re!(
+        r"(?i)\b(?:send exactly|send once|send it|please send|mail_send)\b|\bsend\b",
+        "i"
+    )
+    .test(text);
+    if !orders_it {
+        return None;
+    }
+    Some(ComposedSend {
+        from,
+        to,
+        subject,
+        body,
+    })
+}
+
+fn capture(text: &str, pattern: &str) -> Option<String> {
+    let re = crate::jsre::Re::try_new(pattern, "").ok()?;
+    let caps = re.exec(text)?;
+    Some(caps.get(1)?.as_str().to_string())
+}
+
 /// Mail through LucinaMail, when he did not ask for the computer or the browser.
 /// `email.list` is `mail_list`, `email.read` is `mail_read`, `email.send` is `mail_send`.
 pub fn email_action(text: &str) -> Option<&'static str> {
+    if composed_send(text).is_some() {
+        return Some("email.send");
+    }
     if declines_the_computer(text) {
         return None;
     }
@@ -372,9 +427,7 @@ pub fn email_action(text: &str) -> Option<&'static str> {
         return Some("email.send");
     }
     // The same mail looks the computer route used to take, when he did not name a machine.
-    if classify(&t).is_none() {
-        return None;
-    }
+    classify(&t)?;
     if list_request(&t) {
         Some("email.list")
     } else {
@@ -406,6 +459,7 @@ fn names_browser(text: &str) -> bool {
     re!(r"\b(?:browser|chromium)\b", "i").test(text)
 }
 
+#[allow(dead_code)] // kept for the mail-word check the computer route used to call
 fn mail_request(text: &str) -> bool {
     let strong = re!(MAIL_STRONG, "i").test(text);
     let weak = re!(MAIL_WEAK, "i").test(text);
@@ -431,11 +485,7 @@ fn send_order(text: &str) -> bool {
     )
     .test(text)
         && (re!(MAIL_STRONG, "i").test(text) || re!(MAIL_WEAK, "i").test(text))
-        && !re!(
-            r"\b(?:has|have|had|did|does|ho|ha|già|already)\b",
-            "i"
-        )
-        .test(text)
+        && !re!(r"\b(?:has|have|had|did|does|ho|ha|già|already)\b", "i").test(text)
 }
 
 /// The caller forbids the action, or is only asking whether it exists. That is not a computer job.
@@ -590,6 +640,7 @@ mod tests {
         let q = "He approved the draft and said to send it. This is a feasibility check only; do not send. Is there a supported action, or must he open Lucina himself?";
         assert!(declines_the_computer(q));
         assert!(classify(q).is_none(), "{q}");
+        assert!(composed_send(q).is_none());
         assert_eq!(email_action(MCP_CHECK), Some("email.read"));
         assert!(!wants_computer(MCP_CHECK));
         assert!(!declines_the_computer(MCP_CHECK));
@@ -700,6 +751,14 @@ mod tests {
             email_action("send an email to Marianne from Outlook"),
             Some("email.send")
         );
+        let test = "Giuseppe asked me to use LucinaMail. Send exactly once: From mylucina20@gmail.com, To vitologiuseppe17@gmail.com, Subject: Test fra LucinaMail. Body: Dette er en test af afsendelse fra LucinaMail. No CC. Use native LucinaMail only. If this connection is consult-only, say so and do not start a browser; do not send anything else.";
+        assert!(declines_the_computer(test));
+        let letter = composed_send(test).unwrap();
+        assert_eq!(letter.from, "mylucina20@gmail.com");
+        assert_eq!(letter.to, "vitologiuseppe17@gmail.com");
+        assert_eq!(letter.subject, "Test fra LucinaMail");
+        assert_eq!(letter.body, "Dette er en test af afsendelse fra LucinaMail");
+        assert_eq!(email_action(test), Some("email.send"));
         assert_eq!(plan("check Outlook").unwrap()["tool"], "mail_read");
         assert!(email_action("write a good email to my boss").is_none());
     }
