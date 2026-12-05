@@ -210,6 +210,7 @@ async fn scopes_are_enforced() {
             "lucina_decision_status".to_string(),
             "lucina_decision_withdraw".to_string(),
             "secret_request".to_string(),
+            "secret_run".to_string(),
             "lucina_job_status".to_string()
         ]
     );
