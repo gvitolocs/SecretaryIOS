@@ -593,6 +593,15 @@ pub fn apply_status(job: &mut WorkJob, status: &Value) -> bool {
     *job != before
 }
 
+/// Whether the last `lane` state word this job read is one [`WorkState::from_lane`] does not
+/// know. Such a job wears the state it had before that answer, which is `lane`'s word no longer:
+/// a count of what runs may not take it for the truth (WORK-29).
+pub fn lane_state_unknown(job: &WorkJob) -> bool {
+    job.lane_state
+        .as_deref()
+        .is_some_and(|raw| WorkState::from_lane(raw).is_none())
+}
+
 /// Whether a finished run produced nothing. With an expected file the file decides.
 /// Without one, a run is empty when no file is dirty and no head other than `base_head`
 /// shows up in `after_head` or `verify_head` (both absent counts as no new commit).

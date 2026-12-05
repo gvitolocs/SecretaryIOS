@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 
-use lucina_agents::work::{LsRows, WorkJob};
+use lucina_agents::work::{lane_state_unknown, LsRows, WorkJob};
 use lucina_agents::{AgentListItem, AgentStatus};
 use serde::Serialize;
 use serde_json::Value;
@@ -30,10 +30,15 @@ const RUNNING: &str = "running";
 const QUEUED: &str = "queued";
 /// A job agentd has started but `lane` has not taken: it waits in agentd's own queue.
 const STARTING: &str = "starting";
+/// A job whose last `lane` answer was in words `WorkState::from_lane` does not know: it wears the
+/// state from before that answer, which is not `lane`'s word. Such a run counts in neither total,
+/// and it is one of the reasons the answer says `partial` (WORK-29).
+const UNKNOWN_LANE_WORD: &str = "unknown_lane_word";
 
 /// One run: the id `lane` knows it by, the state word it carries and the checkout it works in.
 /// `state` is `lane`'s own word for a row of `lane ls` (`running`, `queued`, `prepared`,
-/// `reported_done`, …) and `WorkState::as_str` for a job agentd holds.
+/// `reported_done`, …) and `WorkState::as_str` for a job agentd holds — or `unknown_lane_word`,
+/// for a job whose last `lane` word this code does not know.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
     pub id: String,
@@ -59,11 +64,17 @@ impl Run {
         })
     }
 
-    /// A job agentd started, by the state the daemon holds for it.
+    /// A job agentd started, by the state the daemon holds for it. A job whose last `lane` state
+    /// is a word this code does not know comes out as `unknown_lane_word` instead of that state:
+    /// the state it carries is the one from before the answer it could not read.
     pub fn from_job(job: &WorkJob) -> Run {
         Run {
             id: job.id.clone(),
-            state: job.state.as_str().to_string(),
+            state: if lane_state_unknown(job) {
+                UNKNOWN_LANE_WORD.to_string()
+            } else {
+                job.state.as_str().to_string()
+            },
             workspace: job.workspace.clone(),
         }
     }
@@ -115,7 +126,8 @@ pub struct Summary {
     /// `None` when `lane ls` did not answer: what it holds is then unknown, not zero.
     pub lane: Option<Counts>,
     pub sessions: Sessions,
-    /// `lane ls` failed, or printed lines nobody could read: the counts are short of the truth.
+    /// `lane ls` failed, printed lines nobody could read, or agentd holds a job whose last `lane`
+    /// state is a word this code does not know: the counts are short of the truth.
     pub partial: bool,
     /// RFC 3339, as [`crate::now_iso`] writes it.
     pub at: String,
@@ -132,14 +144,17 @@ pub struct Summary {
 ///
 /// A run counts by its state word and nothing else: `running` and `queued` count, and every
 /// other lane state counts nowhere — `prepared` (the run is set up, not started), `all_exhausted`,
-/// `dirty_after_quota`, `ended_dirty`, `ended_empty`, `ended_with_jobs_queued`, `failed`,
-/// `lost`, `reported_done`, `stopped`, `verified`, `verify_failed` and a state this code does not
-/// know (`WorkState::from_lane` in `lucina-agents/src/work.rs` lists the same words).
+/// `dirty_after_quota`, `dismissed`, `ended_dirty`, `ended_empty`, `ended_with_jobs_queued`,
+/// `failed`, `lost`, `reported_done`, `stopped`, `verified`, `verify_failed` and a state this code
+/// does not know (`WorkState::from_lane` in `lucina-agents/src/work.rs` lists the same words).
 /// `reported_done` is lane's word for a run that says it finished but was not verified: it is not
-/// working, and the merge queue owns it.
+/// working, and the merge queue owns it. `dismissed` is lane's word for a finished run the owner
+/// said needs nothing further, and `from_lane` gives it the end of a run a person stopped.
 ///
 /// Of agentd's own jobs `starting` counts as queued (lane has not taken it: it waits in agentd's
 /// own queue) and `running` as running (a run on another host is never in nezopt's `lane ls`).
+/// A job whose last `lane` state is a word `from_lane` does not know counts in neither: the state
+/// it carries is the one from before the answer nobody could read, and `partial` says so (WORK-29).
 ///
 /// A session counts when it is `AgentStatus::Running`, not archived and not labelled
 /// [`INTERNAL_LABEL`]. A session that is itself a running run counts once, in the run part —
@@ -177,6 +192,10 @@ pub fn count(lane: Option<&Lane>, own: &[Run], agents: &[AgentListItem], at: &st
         .filter(|a| running_session(a) && !tied_to(a, &workspaces, &ids))
         .count();
 
+    // A job wearing the state from before a word nobody could read says less than the answer lets
+    // on: the counts hold for what agentd knows, and `partial` says the rest (WORK-29).
+    let unread_state = mine.iter().any(|r| r.state == UNKNOWN_LANE_WORD);
+
     Summary {
         running: lane_running + own_running + sessions,
         queued: lane_queued + own_queued,
@@ -185,7 +204,7 @@ pub fn count(lane: Option<&Lane>, own: &[Run], agents: &[AgentListItem], at: &st
             queued: lane_queued,
         }),
         sessions: Sessions { running: sessions },
-        partial: lane.is_none_or(|l| l.unparsed > 0),
+        partial: lane.is_none_or(|l| l.unparsed > 0) || unread_state,
         at: at.to_string(),
     }
 }
