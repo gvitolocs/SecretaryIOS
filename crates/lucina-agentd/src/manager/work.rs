@@ -29,6 +29,7 @@ use super::{Manager, ManagerError};
 use crate::hosts::HostTable;
 use crate::lane::{is_forbidden, LaneConfig};
 use crate::now_iso;
+use crate::summary::{self, Lane};
 
 mod remote;
 pub use remote::HostView;
@@ -38,6 +39,9 @@ use remote::{Placement, Probe, ToolsAnswer};
 const RUN_LIMIT: Duration = Duration::from_secs(60);
 /// How long `lane status`, `lane ls` and `git rev-parse` may take.
 const QUERY_LIMIT: Duration = Duration::from_secs(20);
+/// How long one `lane ls` answer is reused for `GET /agents/summary`: a card that polls every few
+/// seconds must not start a `lane` process each time.
+const LS_CACHE: Duration = Duration::from_secs(5);
 /// How long `systemctl --user show build.slice` may take; no answer counts as "not loaded".
 const SLICE_LIMIT: Duration = Duration::from_secs(5);
 /// How long a "build.slice is not loaded" answer is believed before it is looked up again.
@@ -154,6 +158,8 @@ pub(super) struct Work {
     /// What the last look for `build.slice` found: `(loaded, when)`. A loaded answer stays; a
     /// "not loaded" one is looked up again once it is a minute old (WORK-25).
     slice: Mutex<Option<(bool, Instant)>>,
+    /// What the last `lane ls` found, and when (LA-C102): [`LS_CACHE`] old answers still count.
+    ls: Mutex<Option<(Result<LsRows, String>, Instant)>>,
     /// The hosts a run may be placed on (LA-C088); empty without a host table.
     hosts: HostTable,
     /// The last probe of each host, for the board.
@@ -244,6 +250,7 @@ impl Work {
             status_limit: Duration::from_secs(status_secs.unwrap_or(QUERY_LIMIT.as_secs()).max(1)),
             seen: Mutex::new(HashMap::new()),
             slice: Mutex::new(None),
+            ls: Mutex::new(None),
             hosts,
             probes: Mutex::new(HashMap::new()),
             place: tokio::sync::Mutex::new(()),
@@ -1049,7 +1056,7 @@ impl Manager {
             Placement::Host(..) if facts.branch.is_none() => {
                 return Err(ManagerError::Invalid(
                     "a run on another host needs the workspace on a branch".into(),
-                ))
+                ));
             }
             Placement::Host(h, secs) => (Some(h), None, Some(secs)),
             Placement::Fallback(note) => (None, Some(note), None),
@@ -1327,6 +1334,45 @@ impl Manager {
             unparsed,
             hosts: self.work_hosts(),
         }
+    }
+
+    /// What runs now: the lane queue and the agent sessions in one count ([`crate::summary`]).
+    /// `GET /agents/summary` answers with it.
+    pub async fn counts(&self) -> summary::Summary {
+        let ls = self.lane_ls_cached().await.ok();
+        let own: Vec<summary::Run> = self
+            .work()
+            .jobs()
+            .iter()
+            .map(summary::Run::from_job)
+            .collect();
+        summary::count(
+            ls.as_ref().map(Lane::from_ls).as_ref(),
+            &own,
+            &self.list(false),
+            &now_iso(),
+        )
+    }
+
+    /// `lane ls`, or what one less than [`LS_CACHE`] ago answered. A card that polls every few
+    /// seconds must not start a `lane` process each time, and a `lane` that is broken costs one
+    /// process per window rather than one per poll. No lock is held over the wait.
+    async fn lane_ls_cached(&self) -> Result<LsRows, String> {
+        let cached = self
+            .work()
+            .ls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some((ls, at)) = &cached {
+            if at.elapsed() < LS_CACHE {
+                return ls.clone();
+            }
+        }
+        let ls = self.lane_ls().await;
+        *self.work().ls.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((ls.clone(), Instant::now()));
+        ls
     }
 
     /// `lane ls --json --limit 200` (JSON Lines), as rows; the text of the failure when it fails.

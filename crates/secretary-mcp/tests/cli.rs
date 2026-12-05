@@ -46,14 +46,14 @@ async fn token_issue_list_revoke() {
     let grok = out.trim().to_owned();
 
     // the running server picks up the new tokens without a restart
-    assert_eq!(h.tool_names(&token).await.len(), 55);
+    assert_eq!(h.tool_names(&token).await, ALL_TOOLS);
     let (e, text) = h
         .call(&grok, "ask_lucina", json!({"message": "ciao"}))
         .await;
     assert!(!e && text.contains("from grok"), "{text}");
     assert_eq!(
-        h.tool_names(&grok).await.len(),
-        38,
+        h.tool_names(&grok).await,
+        READ_CHAT_TOOLS,
         "default scopes are read,chat"
     );
 
@@ -83,8 +83,8 @@ async fn token_issue_list_revoke() {
         "a revoked token is refused on the next request"
     );
     assert_eq!(
-        h.tool_names(&grok).await.len(),
-        38,
+        h.tool_names(&grok).await,
+        READ_CHAT_TOOLS,
         "other tokens keep working"
     );
     let (code, out, _) = cli(&dir, &["token", "list"]);

@@ -63,6 +63,9 @@ pub mod provider;
 pub mod providers;
 pub mod schedules;
 pub mod store;
+/// What runs now: `lane` runs and agent sessions counted together, for the Home card
+/// (`GET /agents/summary`).
+pub mod summary;
 pub mod terminals;
 pub mod trunks;
 pub mod workspaces;
