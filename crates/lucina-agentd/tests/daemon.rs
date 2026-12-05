@@ -137,6 +137,56 @@ fn plan_approval_then_stop() {
     );
 }
 
+/// SVTEST-02: stopping an agent whose turn already ended still kills the terminal it owns.
+/// `lagent stop` asked only a running agent, so an idle one kept its terminals: the cleanup of
+/// `terminals.rs` won that race only while the host was fast enough.
+#[test]
+fn stopping_an_idle_agent_kills_its_terminals() {
+    let d = Daemon::start_with_env(&[("SHELL", "/bin/sh".into())]);
+    let cwd = d.dir.path().display().to_string();
+    let created = http(
+        &d,
+        "POST",
+        "/agents",
+        &json!({"provider": "mock/e2e-fast-stream", "cwd": cwd, "prompt": "hello"}),
+    );
+    let id = created["id"].as_str().unwrap().to_string();
+    let ws = created["workspaceId"].as_str().unwrap().to_string();
+    let term = http(
+        &d,
+        "POST",
+        "/terminals",
+        &json!({"workspaceId": ws, "agentId": id, "name": "of-mine"}),
+    );
+    let tid = term["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no terminal: {term}"))
+        .to_string();
+    let t = Instant::now();
+    while d.json(&["inspect", &id])["Status"] != "idle" {
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "the agent never went idle"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // An idle agent is not a stopped turn, so the answer stays as it was; only the terminal goes.
+    assert_eq!(
+        d.json(&["stop", &id]),
+        json!({"stoppedCount": 0, "agentIds": []})
+    );
+    let left: Vec<String> = http(&d, "GET", "/terminals", &json!({}))["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        !left.contains(&tid),
+        "the terminal of the stopped agent is still listed: {left:?}"
+    );
+}
+
 #[test]
 fn send_interrupts_and_wait() {
     let d = Daemon::start();
