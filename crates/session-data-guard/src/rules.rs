@@ -5,7 +5,7 @@
 //!
 //! | rule | hits | does not hit |
 //! |---|---|---|
-//! | [`Rule::KeepSecretName`] | a word starting `KEEP_` whose rest contains `PASSWORD`, `PSW`, `PIN`, `TOKEN`, `SECRET` or `KEY` | the Google Keep notes code (`KEEP_COLORS`, `KEEP_ROTATED`, `KEEP_BACKUP_DIR` …), a name with none of the six words, a keyword reached through a longer identifier (`LUCINA_SECRET_KEEP_QWEN_KEY_FILE`), test material ([`is_test_material`]) and a name printed to document it ([`is_doc_prose`]) |
+//! | [`Rule::KeepSecretName`] | a word starting `KEEP_` with `PASSWORD`, `PSW`, `PIN`, `TOKEN`, `SECRET` or `KEY` as one of its `_`-separated segments | the Google Keep notes code (`KEEP_COLORS`, `KEEP_ROTATED`, `KEEP_BACKUP_DIR`, `KEEP_KEYWORDS` …), a name whose keyword is only part of a word, a keyword reached through a longer identifier (`LUCINA_SECRET_KEEP_QWEN_KEY_FILE`), test material ([`is_test_material`]) and a name printed to document it ([`is_doc_prose`]) |
 //! | [`Rule::SecretRef`] | `secret://` with a reference after it | a format placeholder ([`is_placeholder_ref`]), a reference in one of the repository's own service projects ([`is_foreign_ref`], [`APP_PROJECTS`]), and test material |
 //! | [`Rule::ApprovalId`] | `apr_` + 20 or more of `[A-Za-z0-9_-]`, as its own word | the same id in test material — a path containing `test` or `fixture`, or inside a `#[cfg(test)]` module of a `.rs` file (what [`crate::git`] works out) |
 //! | [`Rule::EmailInTools`] | an e-mail address in a file under `tools/` | an address on a domain IANA reserves for documentation, see [`is_doc_domain`] |
@@ -147,13 +147,13 @@ pub fn is_doc_prose(path: &str, line: &str) -> bool {
 
 /// The projects this repository configures its own services with.
 ///
-/// The written allow rule for [`Rule::SecretRef`], taken from what `origin/main` held on
-/// 2026-12-05: 79 references in `lucina`, a few in `lucinaos`, `apis`, `agents` and
-/// `pokoin`. Those name the application's vault, which the repository has always
-/// documented. `personal` — the owner's own project, the one that leaked — is not in this
-/// list and never will be, and a project name that is new here is a hit to be read rather
-/// than a silence to be trusted. A reference is only exempt by its own project, so a line
-/// that names `lucina` and `personal` together still reports.
+/// The written allow rule for [`Rule::SecretRef`], taken from what main held on
+/// 2026-12-05: of 140 references, 80 name `lucina`, 4 `apis`, 2 `lucinaos` and one each
+/// `agents` and `pokoin`. Those are the application's own vaults, which this repository
+/// has always configured in the open. `personal` — the owner's project, the one that
+/// leaked — is not in this list and never will be, and a project name that is new here is
+/// a hit to be read rather than a silence to be trusted. A reference is exempt only by its
+/// own project, so a line naming `lucina` and `personal` together still reports.
 pub fn is_foreign_ref(r: &str) -> bool {
     !is_placeholder_ref(r) && !is_app_project(r)
 }
@@ -174,11 +174,14 @@ fn project_slot(r: &str) -> Option<&str> {
 
 // --- rule 1: keep_secret_name ------------------------------------------------
 
-/// A Keep secret name: a word starting `KEEP_` whose rest carries one of [`KEEP_KEYWORDS`].
+/// A Keep secret name: a word starting `KEEP_` whose rest holds one of [`KEEP_KEYWORDS`]
+/// as a whole segment.
 ///
 /// The name starts a word — `LUCINA_SECRET_KEEP_QWEN_KEY_FILE` is a configuration
-/// variable that happens to contain `KEEP_`, not a secret name — and runs to the
-/// last of `[A-Z0-9_]`, so the keyword test sees the whole name.
+/// variable that happens to contain `KEEP_`, not a secret name — and runs to the last
+/// of `[A-Z0-9_]`. The keyword is then looked for segment by segment, so
+/// `KEEP_DB_PASSWORD` is a name and `KEEP_KEYWORDS` is not: a stored secret is written
+/// `…_KEY`, `…_TOKEN`, never a word that merely starts with one.
 pub fn keep_secret_name(line: &str) -> bool {
     let b = line.as_bytes();
     let mut from = 0;
@@ -193,7 +196,7 @@ pub fn keep_secret_name(line: &str) -> bool {
         }
         // Safe: `end` only stops after an ASCII byte, so it is a char boundary.
         let rest = &line[from..end];
-        if KEEP_KEYWORDS.iter().any(|k| rest.contains(k)) {
+        if rest.split('_').any(|part| KEEP_KEYWORDS.contains(&part)) {
             return true;
         }
     }
@@ -212,8 +215,9 @@ pub fn secret_ref(line: &str) -> bool {
 }
 
 /// Every reference after a `secret://` in the line, cut where a reference cannot
-/// continue: whitespace, a quote, a bracket, a comma, a semicolon, an escape. The
-/// empty one is the scheme named on its own, which is not a reference.
+/// continue: whitespace, a quote, a bracket, a comma, a semicolon, an escape or the
+/// `|` of an alternation. The empty one is the scheme named on its own, which is not
+/// a reference — and neither is the `secret://` inside a regex that writes the format.
 pub fn secret_refs(line: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut from = 0;
@@ -230,7 +234,7 @@ fn is_ref_end(c: char) -> bool {
     c.is_whitespace()
         || matches!(
             c,
-            '"' | '\'' | '`' | '(' | ')' | '[' | ']' | ',' | ';' | '\\'
+            '"' | '\'' | '`' | '(' | ')' | '[' | ']' | ',' | ';' | '\\' | '|'
         )
 }
 
@@ -446,6 +450,21 @@ mod tests {
         assert!(keep_secret_name("KEEP_TELEGRAM_BOT_TOKEN"));
     }
 
+    /// The six words are segments, not substrings: `KEEP_KEYWORDS` is the name of the
+    /// list itself, and `KEYWORDS` is not `KEY`.
+    #[test]
+    fn keep_name_needs_the_keyword_as_a_whole_segment() {
+        assert!(!keep_secret_name(
+            "pub const KEEP_KEYWORDS: [&str; 6] = [];"
+        ));
+        assert!(!keep_secret_name("let KEEP_KEYS_ONLY = 2;"));
+        assert!(
+            keep_secret_name("const KEEP_PRIVATE_KEY_PEM = 1;"),
+            "a segment of its own"
+        );
+        assert!(keep_secret_name("KEEP_PIN"));
+    }
+
     #[test]
     fn secret_ref_hits_a_real_ref_and_misses_the_placeholders() {
         assert!(secret_ref(
@@ -482,6 +501,30 @@ mod tests {
         assert_eq!(secret_refs("f(\"secret://p/pr#K\");"), vec!["p/pr#K"]);
         assert_eq!(secret_refs("a secret://) and"), vec![""]);
         assert_eq!(secret_refs("x secret://p#K, y"), vec!["p#K"]);
+        // The alternation of a regex that writes the format is not part of a name.
+        assert_eq!(secret_refs("\"(secret://|apr_)\""), vec![""]);
+    }
+
+    /// The guard carries the patterns it looks for, in its own source. The scheme is
+    /// written as pieces so that this file is not a hit of the rule it tests either.
+    #[test]
+    fn the_guard_does_not_report_the_patterns_it_searches_for() {
+        let grep = format!(
+            "let mut lines = self.grep(rev, \"(KEEP_|{}|apr_)\", &[])?;",
+            concat!("secret:", "//")
+        );
+        assert_eq!(
+            scan("crates/session-data-guard/src/git.rs", &grep),
+            Vec::new(),
+            "{grep}"
+        );
+        let words =
+            "pub const KEEP_KEYWORDS: [&str; 6] = [\"PASSWORD\", \"PSW\", \"PIN\", \"TOKEN\", \"SECRET\", \"KEY\"];";
+        assert_eq!(
+            scan("crates/session-data-guard/src/rules.rs", words),
+            Vec::new(),
+            "{words}"
+        );
     }
 
     #[test]
