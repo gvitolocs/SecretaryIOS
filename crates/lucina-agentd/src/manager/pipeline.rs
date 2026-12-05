@@ -561,6 +561,7 @@ impl Manager {
                 .display()
                 .to_string(),
             target_root: Some(self.pipeline().config.target_root.clone()),
+            build_root: self.pipeline().config.build_root.clone(),
             target_dir: self
                 .pipeline()
                 .config
@@ -643,6 +644,7 @@ impl Manager {
                 .display()
                 .to_string(),
             target_root: Some(self.pipeline().config.target_root.clone()),
+            build_root: self.pipeline().config.build_root.clone(),
             target_dir: self
                 .pipeline()
                 .config
