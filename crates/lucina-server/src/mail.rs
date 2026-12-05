@@ -1,6 +1,6 @@
 //! LucinaMail on the secretary API: `/api/secretary/mail/*`.
 //!
-//! The program runs on this machine. The OAuth token stays in the account
+//! The program is LucinaMail, on Juno when `LUCINAMAIL_SSH` is set. The OAuth token stays in the account
 //! file; these routes only pass the uid, the recipient and the text.
 //!
 //! - `POST /mail/accounts` → `{addresses: [{address, account, connected, tools}]}`

@@ -90,7 +90,7 @@ impl Tool for MailTool {
         "mail"
     }
     fn description(&self) -> &'static str {
-        "LucinaMail. accounts: the addresses on this machine and the tools each one allows. \
+        "LucinaMail on Juno. accounts: the addresses there and the tools each one allows. \
 list: the newest inbox messages (uid, date, from, subject). read: one message by uid or id. \
 attachments: the files on one message. attachment: one pdf or text file; Junk and Deleted stay closed. \
 folders: the folders. send: a real email from that address. \
