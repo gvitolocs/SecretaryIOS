@@ -2151,8 +2151,15 @@ async fn json_turn(
             .with("[her tools listed]", None);
     }
 
-    // Her own computer ("explore Outlook in your sandbox", "check my inbox"): before every other shortcut,
-    // so the notes, tasks, calendar, memo and media routes, and a playing game, cannot take the message.
+    // Mail he asked for without naming the computer or the browser: LucinaMail, not Chromium.
+    if let Some(action) = lucina_intent::computer_route::email_action(&t.message) {
+        let text = crate::mail::from_intent(action).await;
+        return Finish::reply(text, action);
+    }
+
+    // Her own computer or browser ("explore Outlook in your sandbox", "open the page in your browser"):
+    // before every other shortcut, so the notes, tasks, calendar, memo and media routes, and a playing
+    // game, cannot take the message.
     if let Some(plan) = lucina_intent::computer_route::plan(&t.message) {
         if !t.may("computer_task") {
             return not_run(t, memory, "computer_task").await;

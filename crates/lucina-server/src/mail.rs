@@ -47,6 +47,57 @@ fn account_of(body: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+/// What Jev's email action does with LucinaMail. `email.send` does not send:
+/// it says what `mail_send` needs. List and read use the one address that has
+/// the tool, or say which addresses he has to name.
+pub async fn from_intent(action: &str) -> String {
+    let action = action.to_owned();
+    let joined = tokio::task::spawn_blocking(move || from_intent_blocking(&action))
+        .await
+        .unwrap_or_else(|_| Err("lucinamail stopped".into()));
+    match joined {
+        Ok(text) => text,
+        Err(e) => e,
+    }
+}
+
+fn from_intent_blocking(action: &str) -> Result<String, String> {
+    let tool = match action {
+        "email.list" => "mail_list",
+        "email.read" => "mail_read",
+        "email.send" => "mail_send",
+        _ => return Err("that is not a mail action".into()),
+    };
+    if action == "email.send" {
+        return Ok(
+            "Sending is mail_send. It needs the address, who it goes to, a one-line subject and the text, and only when you asked to send it. Nothing was sent."
+                .into(),
+        );
+    }
+    let box_ = Mailbox::from_env();
+    let name = box_.resolve(None, tool)?;
+    if action == "email.list" {
+        let rows = box_.list(&name, 15)?;
+        if rows.is_empty() {
+            return Ok(format!("{name}: the inbox is empty"));
+        }
+        let mut out = format!("{name}: {} shown", rows.len());
+        for row in rows {
+            out.push_str(&format!(
+                "\n{}\t{}\t{}\t{}",
+                row.uid, row.date, row.from, row.subject
+            ));
+        }
+        return Ok(out);
+    }
+    let rows = box_.list(&name, 1)?;
+    let Some(row) = rows.first() else {
+        return Ok(format!("{name}: the inbox is empty"));
+    };
+    let text = box_.read(&name, row.uid)?;
+    Ok(format!("{name}\nuid {}\n{text}", row.uid))
+}
+
 fn run(box_: &Mailbox, action: &str, body: &Value) -> Result<Value, String> {
     let requested = account_of(body);
     match action {
