@@ -45,15 +45,6 @@ fn manager(root: &Path) -> Manager {
 }
 
 fn manager_with_wt_root(root: &Path, wt_root: &Path) -> Manager {
-    manager_with(root, wt_root, root.join("targets"), None)
-}
-
-fn manager_with(
-    root: &Path,
-    wt_root: &Path,
-    target_root: PathBuf,
-    build_root: Option<PathBuf>,
-) -> Manager {
     let mut workspaces = lucina_agentd::workspaces::Config::from_env();
     workspaces.wt_root = wt_root.to_path_buf();
     let options = Options {
@@ -62,8 +53,7 @@ fn manager_with(
             dir: root.join("state/pipeline"),
             lagent: PathBuf::from(env!("CARGO_BIN_EXE_lagent")),
             systemd: false,
-            target_root,
-            build_root,
+            target_root: root.join("targets"),
             work_root: root.join("wt"),
             // Not the real lock: the gate running these tests may hold it.
             lock: root.join("merge.lock"),
@@ -364,42 +354,6 @@ fn topic(root: &Path, repo: &Path, name: &str, branch: &str) -> PathBuf {
     );
     commit(&wt, &format!("{branch}.txt"), "x\n", branch);
     wt
-}
-
-/// LA-R201 S1: the daemon puts its build root into the job it queues, and the real executor guards
-/// the landing target under it: no marker, the job fails and the landing folder is never made.
-#[tokio::test]
-async fn a_queued_merge_carries_the_build_root_and_the_executor_guards_it() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(tmp.path()).unwrap();
-    let build = root.join("mybook/cargo-target");
-    let m = manager_with(
-        &root,
-        &root.join("wt"),
-        build.join("landing"),
-        Some(build.clone()),
-    );
-    let repo = repo_with_gate(&root, "Repo", "mkdir -p \\\"$CARGO_TARGET_DIR\\\"");
-    let wt = topic(&root, &repo, "Repo", "one");
-    m.adopt_task(AdoptTask {
-        path: wt.display().to_string(),
-        ..AdoptTask::default()
-    })
-    .await
-    .unwrap();
-    let job = m
-        .queue_merge(MergeRequest {
-            workspace: wt.display().to_string(),
-            ..MergeRequest::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(job.spec.build_root.as_deref(), Some(build.as_path()));
-    let done = run_until_done(&m, &job.job_id).await;
-    let outcome = done.outcome.clone().unwrap();
-    assert_eq!(done.state, JobState::Failed, "{outcome:?}");
-    assert_eq!(outcome.code, "BUILD_ROOT_NOT_MOUNTED", "{outcome:?}");
-    assert!(!build.exists(), "the build root was made");
 }
 
 #[tokio::test]

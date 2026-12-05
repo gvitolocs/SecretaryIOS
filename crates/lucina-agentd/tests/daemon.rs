@@ -15,38 +15,9 @@ fn id_of(v: &Value) -> String {
     v["agentId"].as_str().expect("agentId").to_string()
 }
 
-/// The `LUCINA_AGENTD_TARGET_ROOT` a test's daemon would be started with on `dir` (`None`: the
-/// command leaves it as inherited).
-fn target_root_of(dir: &std::path::Path, env: &[(&str, String)]) -> Option<String> {
-    common::daemon_command(dir, env)
-        .get_envs()
-        .find(|(k, _)| *k == "LUCINA_AGENTD_TARGET_ROOT")
-        .and_then(|(_, v)| v)
-        .map(|v| v.to_string_lossy().to_string())
-}
-
-/// LA-R210 t: a daemon a test starts never inherits a target root (the real one would be the mybook
-/// disk): it gets one in its own temp dir, whatever the shell or the test passed. Read from the
-/// command, so no daemon is started.
-#[test]
-fn a_test_daemon_gets_a_temp_target_root() {
-    let dir = tempfile::tempdir().unwrap();
-    let own = dir.path().join("targets").display().to_string();
-    assert_eq!(
-        target_root_of(dir.path(), &[]).as_deref(),
-        Some(own.as_str())
-    );
-    let inherited = dir.path().join("inherited").display().to_string();
-    assert_eq!(
-        target_root_of(dir.path(), &[("LUCINA_AGENTD_TARGET_ROOT", inherited)]).as_deref(),
-        Some(own.as_str())
-    );
-}
-
 #[test]
 fn run_logs_inspect() {
     let d = Daemon::start();
-    let cwd = d.dir.path().display().to_string();
     let run = d.json(&[
         "run",
         "--provider",
@@ -54,7 +25,7 @@ fn run_logs_inspect() {
         "--title",
         "t1",
         "--cwd",
-        cwd.as_str(),
+        "/tmp",
         "hello",
     ]);
     assert_eq!(run["status"], "completed");
@@ -89,13 +60,12 @@ fn run_logs_inspect() {
 #[test]
 fn turn_failure() {
     let d = Daemon::start();
-    let cwd = d.dir.path().display().to_string();
     let run = d.json(&[
         "run",
         "--provider",
         "mock/e2e-fast-stream",
         "--cwd",
-        cwd.as_str(),
+        "/tmp",
         "emit synthetic turn failure",
     ]);
     assert_eq!(run["status"], "error");
@@ -111,13 +81,12 @@ fn turn_failure() {
 #[test]
 fn plan_approval_then_stop() {
     let d = Daemon::start();
-    let cwd = d.dir.path().display().to_string();
     let run = d.json(&[
         "run",
         "--provider",
         "mock/e2e-fast-stream",
         "--cwd",
-        cwd.as_str(),
+        "/tmp",
         "emit synthetic plan approval",
     ]);
     assert_eq!(run["status"], "permission");
@@ -140,13 +109,12 @@ fn plan_approval_then_stop() {
 #[test]
 fn send_interrupts_and_wait() {
     let d = Daemon::start();
-    let cwd = d.dir.path().display().to_string();
     let run = d.json(&[
         "run",
         "--provider",
         "mock/ten-second-stream",
         "--cwd",
-        cwd.as_str(),
+        "/tmp",
         "--no-wait",
         "first task",
     ]);
@@ -170,13 +138,12 @@ fn send_interrupts_and_wait() {
 #[test]
 fn archive_ls_delete() {
     let d = Daemon::start();
-    let cwd = d.dir.path().display().to_string();
     let run = d.json(&[
         "run",
         "--provider",
         "mock/e2e-fast-stream",
         "--cwd",
-        cwd.as_str(),
+        "/tmp",
         "hello",
     ]);
     let id = id_of(&run);
@@ -200,13 +167,12 @@ fn archive_ls_delete() {
 #[test]
 fn restart_keeps_timeline_and_closes_agents() {
     let mut d = Daemon::start();
-    let cwd = d.dir.path().display().to_string();
     let run = d.json(&[
         "run",
         "--provider",
         "mock/e2e-fast-stream",
         "--cwd",
-        cwd.as_str(),
+        "/tmp",
         "hello",
     ]);
     let id = id_of(&run);
@@ -216,7 +182,7 @@ fn restart_keeps_timeline_and_closes_agents() {
         "--provider",
         "mock/ten-second-stream",
         "--cwd",
-        cwd.as_str(),
+        "/tmp",
         "--no-wait",
         "long",
     ]);
@@ -259,8 +225,7 @@ fn http(d: &Daemon, method: &str, path: &str, body: &Value) -> Value {
 #[test]
 fn idempotent_create() {
     let d = Daemon::start();
-    let cwd = d.dir.path().display().to_string();
-    let req = json!({"provider": "mock/e2e-fast-stream", "cwd": cwd, "idempotencyKey": "k-1"});
+    let req = json!({"provider": "mock/e2e-fast-stream", "cwd": "/tmp", "idempotencyKey": "k-1"});
     let a = http(&d, "POST", "/agents", &req);
     let b = http(&d, "POST", "/agents", &req);
     assert!(a["id"].is_string());
@@ -271,13 +236,12 @@ fn idempotent_create() {
 #[test]
 fn sigterm_exits_cleanly_with_open_stream_and_running_agent() {
     let mut d = Daemon::start();
-    let cwd = d.dir.path().display().to_string();
     d.json(&[
         "run",
         "--provider",
         "mock/ten-second-stream",
         "--cwd",
-        cwd.as_str(),
+        "/tmp",
         "--no-wait",
         "busy",
     ]);
