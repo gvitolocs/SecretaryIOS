@@ -68,6 +68,7 @@ final class ChatActions {
     func startSelecting(_ ids: [String]) {
         selecting = true
         selected = Set(ids)
+        selectingTextId = nil
         Haptics.light()
     }
 
@@ -79,6 +80,24 @@ final class ChatActions {
     func endSelecting() {
         selecting = false
         selected = []
+    }
+
+    // MARK: Text selection
+
+    /// The one bubble whose words the owner is selecting in, after a double tap on it (LA-C120). Not the
+    /// multi-select above: this is inside a single message, and the system's own menu does it.
+    private(set) var selectingTextId: String?
+
+    func selectText(in itemId: String) {
+        guard selectingTextId != itemId else { return }
+        selectingTextId = itemId
+    }
+
+    /// Back to the plain Text - only if this bubble is still the one holding it, so an ending that arrives
+    /// late (the text view resigning while another one was already double-tapped) cannot clear the new one.
+    func endTextSelection(on itemId: String) {
+        guard selectingTextId == itemId else { return }
+        selectingTextId = nil
     }
 
     // MARK: Actions
@@ -283,7 +302,10 @@ struct MessageActionsModifier: ViewModifier {
                         .transition(.opacity)
                 }
             }
-            .bubbleSwipe(enabled: !actions.selecting, legacy: swipe(canReply: canReply, canRead: canRead)) { translation in
+            // Not while this bubble is being selected in either: dragging a handle across the words is a
+            // horizontal drag, and it must not answer with a reply (LA-C120).
+            .bubbleSwipe(enabled: !actions.selecting && actions.selectingTextId != item.id,
+                         legacy: swipe(canReply: canReply, canRead: canRead)) { translation in
                 swipeChanged(translation, canReply: canReply, canRead: canRead)
             } ended: { translation, cancelled in
                 swipeEnded(translation, cancelled: cancelled, canReply: canReply, canRead: canRead)

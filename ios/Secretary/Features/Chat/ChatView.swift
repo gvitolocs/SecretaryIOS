@@ -117,7 +117,7 @@ struct ChatTranscript: View {
                         case let .tools(steps):
                             ToolStepsRow(steps: steps).id("tools-" + steps[0].id)
                         case let .message(item):
-                            MessageRow(item: item, job: store.jobs[item.id])
+                            MessageRow(item: item, job: store.jobs[item.id], actions: actions)
                                 .modifier(MessageActionsModifier(item: item))
                                 .id(item.id)
                                 .onAppear {
@@ -395,6 +395,9 @@ struct MessageRow: View {
     let item: TimelineItem
     let job: ChatJob?
     var readOnly = false
+    /// The chat view's action state, passed by the live transcript only (LA-C120): a double tap on a
+    /// bubble's text selects it there. Nil in a read-only transcript, where nothing can be tapped anyway.
+    var actions: ChatActions? = nil
 
     var body: some View {
         content.disabled(readOnly).allowsHitTesting(!readOnly)
@@ -441,8 +444,9 @@ struct MessageRow: View {
                 }
                 // With photos or videos the caption sits inside the media bubble (AttachmentMessage).
                 if !item.displayText.isEmpty && !item.attachments.contains(where: \.isVisual) {
-                    // Her plain replies are markdown too (the Notes renderer): no literal "**".
-                    Text(isUser ? LinkText.attributed(item.displayText) : ChatMarkdown.inline(item.displayText))
+                    // Her plain replies are markdown too (the Notes renderer): no literal "**". A double tap
+                    // on these words puts them in a text view the owner can select in (LA-C120).
+                    ChatBubbleText(item: item, isUser: isUser, actions: actions)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
                         .foregroundStyle(isUser ? Color.white : Color.primary)
@@ -454,7 +458,7 @@ struct MessageRow: View {
                         .accessibilityIdentifier(isUser ? "userMessage" : "lucinaMessage")
                 }
                 if !item.attachments.isEmpty {
-                    AttachmentMessage(item: item, isUser: isUser)
+                    AttachmentMessage(item: item, isUser: isUser, actions: actions)
                 }
                 if let status = store.readingStatus(for: item) {
                     HStack(spacing: 6) {

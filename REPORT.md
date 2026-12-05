@@ -1,291 +1,166 @@
-# CO-C018 — a share turn is never offered Juno's tools
+# LA-C120 — a double tap on a chat bubble selects its text (iOS)
 
-Change: CO-C018. Lead: CO. Run: CO-R077. Refs: LA-R172 (review, security).
-Branch `co-juno-shared-guard`, base `fe85e8c4` (live `lucina-rs`). Host nezopt.
-Everything below ran through `bq` (`--class long`), crate `lucina-server` only, `TMPDIR=$HOME/scratch/tmp`.
+Change: LA-C120. Lead: LA. Run: LA-R257. Fixes: IOSCH-01 (the owner's ask: "on the lucina chat on ios when i
+double tap a message i want to select text").
+Branch `la-r257-chat-dbltap`, base `b3da4f63` (`origin/main` as of 2026-12-05). Host: nezopt — Swift written
+here, **nothing built**: there is no iOS toolchain on this host, so `xcodebuild` was never attempted and the
+lead compiles and runs it on the Mac.
 
-## The hole
+## 1. The design, as the lead gave it
 
-`chat/share_turn.rs` builds the tools of a share turn in `tools_for` and dropped only
-`NOT_WITH_SHARED_CONTENT` — the six `secret*` names and `root_exec` — from the owner's own
-registry (`share_turn.rs:25`, used at `:244`). The owner registry is the one the server builds
-with the laptop in it: `lib.rs:675` adds `lucina_tools::tools::juno::all()` (`juno_tools`,
-`juno_call`, `juno_screenshot`, `juno_bash`, `juno_events` — `lucina-tools/src/tools/juno.rs:1354`)
-whenever `cfg.juno_tools` is on, and `Registry::builtin` never had them.
+Swap on double tap. The normal bubble is untouched — it keeps its one `Text` — and a double tap on its words
+replaces that `Text`, for that one bubble only, with a real `UITextView` holding the same words. Because
+nothing enters the view tree until the double tap, single taps (links, buttons), the long-press menu, the
+swipe to reply and the scroll all stay exactly as they were. The text view takes the first responder after
+layout, selects the word under the finger and leaves the system's menu up; being one text view, its handles
+then reach across the whole message, every paragraph. It goes away — the bubble becomes a `Text` again — on
+an empty selection, on losing the first responder, on another bubble's double tap, and on a tap elsewhere in
+the chat. Only one bubble is ever in it, because the message's id lives in the chat's state.
 
-So a share carrying a note — his words, and a picture/file whose text is untrusted and may itself
-carry an instruction — ran its tool loop with `Ctx::…with_origin(Origin::Owner).owner_turn()`
-(`share_turn.rs:276`) and the laptop's five tools listed to the model. `juno_call` and
-`juno_bash` are exactly the tools that act on his machine.
+## 2. The files
 
-## 1. The red run
+| file | what it is |
+|---|---|
+| `ios/Secretary/Features/Chat/SelectableBubbleText.swift` | new: `ChatBubbleText` (the swap and its gesture), `SelectableBubbleText` (the `UIViewRepresentable` and its coordinator), `BubbleTextUI` (the conversion helper) |
+| `ios/Secretary/Features/Chat/MessageActionViews.swift` | `ChatActions`: `selectingTextId`, `selectText(in:)`, `endTextSelection(on:)`; the row's swipe is off while its own bubble is being selected in |
+| `ios/Secretary/Features/Chat/ChatView.swift` | `MessageRow` carries the chat's `ChatActions`; the bubble's `Text` at the old :445 is now `ChatBubbleText`; the row passes its state to `AttachmentMessage` |
+| `ios/Secretary/Features/Chat/AttachmentBubbles.swift` | the media bubble's caption at the old :97 is the same `ChatBubbleText` |
+| `ios/SecretaryTests/ChatBubbleSelectionTests.swift` | new: the conversion, five cases, plus the one-bubble state |
+| `ios/SecretaryUITests/ChatSelectionTests.swift` | new: the four on-device checks (§5) |
+| `REPORT.md` | this file (it held LA-C108's report) |
 
-`chat::share_turn::tests::a_share_turn_gets_no_juno_tool` (in the existing test module, nothing
-else touched): his registry as `lib.rs` builds it — `Registry::builtin(&ToolSelection::All)` plus
-the real `juno::all()` — plus one invented `juno_clipboard` standing for the juno tool named after
-this fix, so the test asks for a prefix and not for five names. Both branches of the share are
-asked: a note ("what is this?", "check my university email for the 6th", the secret-save note) and
-the bare file, whose focused set is handed a `juno_screenshot` to prove the filter reaches it.
+`ios/project.yml` is **not** touched and needs no entry: XcodeGen globs `Secretary`, `SecretaryTests` and
+`SecretaryUITests` as directories, so a new file in one of them is in its target the moment it exists on disk.
 
-```
-$ bq run --class long --who CO-C018-red -- cargo test -p lucina-server --lib share_turn
-running 8 tests
-test chat::share_turn::tests::a_share_turn_gets_no_juno_tool ... FAILED
-test chat::share_turn::tests::an_asking_note_is_seen_and_a_mentioning_note_is_not ... ok
-test chat::share_turn::tests::the_busy_share_says_the_card_and_that_the_note_did_not_run ... ok
-test chat::share_turn::tests::the_secret_sentence_is_one_plain_line_in_the_reply_language ... ok
-test chat::share_turn::tests::the_share_reply_begins_with_the_secret_sentence_once ... ok
-test chat::share_turn::tests::a_bare_file_keeps_the_focused_set_and_secrets_stay_out ... ok
-test chat::share_turn::tests::a_request_with_an_image_gets_her_full_tools ... ok
-test chat::share_turn::tests::an_asking_note_still_gets_no_secret_tool ... ok
+Four commits: the state, the new file, the call sites, the tests.
 
-thread 'chat::share_turn::tests::a_share_turn_gets_no_juno_tool' (12838) panicked at crates/lucina-server/src/chat/share_turn.rs:419:17:
-what is this?: juno_tools offered next to shared content
-note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+## 3. Each requirement, and where it is met
 
-test result: FAILED. 7 passed; 1 failed; 0 ignored; 0 measured; 693 filtered out; finished in 0.11s
-```
+| requirement | where |
+|---|---|
+| the bubble's text is one `Text`, unchanged in the normal state | `ChatBubbleText.bubble` — the `else` branch is literally `Text(source)`, and both call sites keep their own `.padding`/`.foregroundStyle`/`.tint`/`.background`/`.accessibility…` chain around it |
+| both call sites converted | `ChatView.swift` (plain bubble) and `AttachmentBubbles.swift` (media caption), both `ChatBubbleText(item:isUser:actions:)` |
+| caught with `.simultaneousGesture(SpatialTapGesture(count: 2))` | `ChatBubbleText.body`; simultaneous, so a single tap waits for nothing beyond the system's own double-tap wait, and the row's swipe and long press keep their touches |
+| not added while `actions.selecting` is on | `ChatBubbleText.offered` → `including: .none`. Also off on the bubble that is already a text view, whose double taps belong to UIKit (a second word inside the message) |
+| `UIViewRepresentable` around a `UITextView`, `isEditable = false`, `isSelectable = true`, `isScrollEnabled = false`, `backgroundColor = .clear`, `textContainerInset = .zero`, `textContainer.lineFragmentPadding = 0` | `SelectableBubbleText.makeUIView`, in that order |
+| the same attributed string, converted | `source` is the very expression the `Text` had (`LinkText.attributed` for his, `ChatMarkdown.inline` for hers); `BubbleTextUI.attributed(from:base:color:)` is the conversion |
+| the same font and foreground colour as the `Text` | `UIFont.preferredFont(forTextStyle: .body)` — `.body` is what both call sites render (one explicitly, one by default) — and `.white` / `.label`, which is what `Color.white` and `Color.primary`/`Theme.text` are |
+| `adjustsFontForContentSizeCategory` | set, on a font built from a text style, so Dynamic Type rescales it as SwiftUI's does |
+| `sizeThatFits` so it takes the `Text`'s size | `sizeThatFits(_:uiView:context:)` (iOS 16+; the target is 17, §4), measured as `ComposerTextView` measures, and capped to the proposed width so a short message keeps a narrow bubble |
+| links keep working inside it | `BubbleTextUI` writes `.link` per run and `linkTextAttributes` carries the bubble's tint (white on his, the accent on hers), so the text view opens them as UIKit normally does |
+| becomes first responder after layout, selects the WORD under the tap point | `Coordinator.selectWord(in:)`: `DispatchQueue.main.async` (after the swap's layout), `becomeFirstResponder()`, `closestPosition(to:)` + `tokenizer.rangeEnclosingPosition(_:with: .word, inDirection: .storage(.forward))`. The point is the `SpatialTapGesture` value, in the same coordinate space the `Text`/text view occupies |
+| shows the system edit menu | the callout the system raises itself for a first responder with a non-empty selection — no `UIMenuController`, no `UIEditMenuInteraction`; the UI test asserts the "Copy" that only a real selection brings (§5) |
+| ends on an empty selection | `textViewDidChangeSelection`, suppressed only during the activation that causes one |
+| ends when it resigns first responder | `textViewDidEndEditing`, plus `stop()` on the way out giving the responder up rather than leaving it dangling |
+| ends when another bubble is double-tapped | `selectText(in:)` moves the single id; the old bubble's representable disappears with it |
+| ends on a tap elsewhere in the chat | a `UITapGestureRecognizer` on the window (`cancelsTouchesInView = false`, recognising simultaneously), which ignores touches that land inside the text view — the caret, the handles and the word double taps stay the system's |
+| only one bubble at a time, id in the chat view's state | `ChatActions.selectingTextId`. `ChatActions` is the chat view's own state object (`@State` in `ChatView`, in the environment of the transcript and the composer), and this is the same kind of per-message state the `flashId` and `scrollRequest` beside it. `MessageRow` and `AttachmentMessage` take it as an explicit `ChatActions?` rather than reading `@Environment`: `AllChatsView` builds rows too and injects no actions at all, where an environment read would be a missing value and not a nil |
 
-Committed as the red commit before the fix (`ea528a27`), so the failure is in the branch history.
+Three judgement calls inside the design, worth knowing before the Mac run:
 
-## 2. The fix
+- **The late ending is refused by id.** `endTextSelection(on:)` clears the state only while that bubble still
+  holds it, and the tap-away is deferred one runloop. Without both, a double tap landing on another bubble in
+  the same event ends the new selection as it is created — the endings arrive from a text view that is on its
+  way out, and the order of the two callbacks is not something to guess at.
+- **The row's swipe is off while its own bubble is a text view.** Dragging a selection handle across a message
+  is a horizontal drag, and `HorizontalPan` would otherwise answer it with a reply.
+- **The text view's own drag interaction is removed.** A selection is normally a drag source, so a long press
+  on a selected word starts dragging it out; this bubble only has to hand over text, and the chat has its own
+  row long-press and its own file drop.
 
-`share_turn.rs:38` — one prefix rule, applied to both branches of `tools_for`:
+## 4. The Mac finding, and the deployment target
 
-```rust
-const JUNO_PREFIX: &str = "juno_";
+**No Mac target compiles these files, so no `#if canImport(UIKit)` guard was added and there is no "Mac's
+selection as is" to preserve.** What was checked in `ios/project.yml` (the only `project.yml` in the tree):
+all ten targets are `platform: iOS`; no `SUPPORTS_MACCATALYST` and no macOS/Catalyst destination anywhere;
+the app and the widget target are `TARGETED_DEVICE_FAMILY: "1,2"` (iPhone, iPad); there is no checked-in
+`.xcodeproj`/`.pbxproj` (XcodeGen generates the project from this one spec) and no `Package.swift` in the
+repository at all. The extension targets list their sources file by file, and none of them reaches into
+`Features/Chat` — the only targets that compile the chat are `Secretary`, `SecretaryTests` and
+`SecretaryUITests`, all iOS. Consistent with that, the chat is already UIKit-only:
+`MessageActionViews.swift:2` imports UIKit unconditionally, `ChatActions` uses `UIPasteboard`,
+`UIAccessibility` and `UIImpactFeedbackGenerator`, and `HorizontalPan` is a `UIGestureRecognizerRepresentable`.
 
-/// `reg` without every `juno_*` tool.
-fn without_juno(reg: Registry) -> Registry {
-    let blocked: Vec<&str> = reg
-        .names()
-        .into_iter()
-        .filter(|name| name.starts_with(JUNO_PREFIX))
-        .collect();
-    reg.without(&blocked)
-}
-```
+The `#if canImport(UIKit)` / `import AppKit` pair in `Shared/LucinaTokens.swift` is not evidence of a Mac
+target either: `tools/design-tokens/src/main.rs:186` emits both branches into the generated file for any
+platform. Nothing on this change needs a platform guard.
 
-`tools_for` now returns `without_juno(focused())` for a bare file and
-`without_juno(full.without(NOT_WITH_SHARED_CONTENT))` for a note. `Registry::without` matches names
-exactly, so the names to drop are read from the registry itself: the rule covers whatever the
-registry holds, including a juno tool added tomorrow. `NOT_WITH_SHARED_CONTENT` keeps its seven
-names; nothing else changed, and no other test was touched. Committed as `7742c797`.
+One correction to the run sheet: **the deployment target is iOS 17.0**, not 16
+(`options.deploymentTarget.iOS: "17.0"`; `ios/README.md` says the same, with per-target overrides for
+`SecretaryPhotoUpload` at 27.0 and `SecretaryWidgets` at 18.0 — neither compiles the chat). This changes
+nothing here: every API used — `SpatialTapGesture`, `sizeThatFits(_:uiView:context:)`,
+`textDragInteraction`, `closestPosition(to:)`, the tokenizer call, the `AttributedString` conversions — is
+iOS 16 or older, so no `if #available` was needed anywhere.
 
-## 3. Can a share turn reach Juno another way? No.
+## 5. The tests
 
-Checked, in order:
+Unit (`ChatBubbleSelectionTests`): `testWordsAreUnchanged`, `testBoldStaysBold`, `testCodeStaysMonospaced`,
+`testLinkKeepsItsURL`, `testColorAppliesThroughout`, `testOnlyOneBubbleIsSelectableAtATime`. The conversion
+is the part that can be wrong quietly — a UIKit attribute whose SwiftUI spelling is not what was assumed
+simply renders plain — so each of the four things `Text` shows from those strings is checked in the result,
+plus the words being identical to what the `Text` showed. None of it calls `@MainActor` code from a default
+argument or a static stored property: the base font is a computed property of the `@MainActor` test case, so
+no `UIFont` is built in an initialiser that runs off the actor.
 
-- **Routing to a Juno turn.** `juno_turn::try_turn` has exactly one call site — `chat.rs:2286`,
-  inside `json_turn_rest`. A share leaves `json_turn` at `chat.rs:2099` (`return
-  share_turn::run(t, memory).await;`), and `json_turn` itself is called from one place
-  (`chat.rs:1385`). `juno_turn::wants_juno` (`juno_turn.rs:223`) is reached from `runs`, which is
-  reached from `route`, which is reached from that same `try_turn`. A message that carries shared
-  content therefore never runs a Juno loop, never settles a pending `juno_*` action
-  (`juno_turn.rs:244-308`) and never gets `JUNO_SYSTEM`/`NO_TOOL_RULE` from `planner_system`
-  through the Juno window. Nothing to block there: the early return is the block, and it predates
-  this change.
-- **A tool loop that skips the filter.** `tools_turn` (`chat.rs:3636`) runs `st.registry`
-  unfiltered, so it *would* offer the laptop next to shared content — but its only call site is
-  gated by `!normal_share` (`chat.rs:1131`), and the only share left out is a voice-only one, whose
-  message is his own transcript with no `<Shared content>` block (`share/mod.rs:1769-1776`,
-  `normal_share` at `chat.rs:1100`). Not a path to the laptop, and tools mode is not the live
-  planner. Left as it is.
-- **Before the share branch.** `decide::owner_answer` (`chat.rs:2055`) does run first, but it only
-  parses a `dc-…` answer, records it and files an ops line (`decide.rs:1524`, `record_ops` at
-  `decide.rs:882`); it executes no tool. `decide::status_answer` reads the log. `youtube_turn`
-  starts a background job of its own.
-- **The share's own tools.** `crate::share::tools::all` is `attachments_search` and
-  `attachments_get` (`share/tools.rs:14`) over the attachment memory. `grep -rn juno
-  crates/lucina-server/src/share/` returns nothing.
-- **The tools a note still gets.** `lucina_agents`, the delegate tools and the reach tools are in
-  the request set; neither `lucina-tools/src/tools/reach.rs` nor `delegate.rs` mentions juno, and
-  `crates/lucina-delegate` has no juno reference either — they speak to other services, not to the
-  laptop's bridge.
+UI (`ChatSelectionTests`, on the mock, `ios/scripts/run-mock.sh start`, with `SecretaryFlowTests`' launch
+arguments):
 
-One thing found and not changed, since it is a wording question rather than a door: a share that
-comes from Juno's Chat (`source: "juno-chat"`) still gets `JUNO_SYSTEM` in its system text through
-`juno_fact` (`chat.rs:1170`). Those tools are now absent from the offer, so the text describes
-laptop work she cannot do in this turn — and that same sentence tells her to act on the laptop
-*only* through `juno_*` calls made in the turn and never to claim one that did not happen
-(`chat.rs:78`), so it errs toward saying so rather than pretending. Worth a look in a change of its
-own; not guessed at here.
+1. `testDoubleTapOnABubbleSelectsItsText` — the bubble becomes a text view and the system's menu offers
+   "Copy", which a bare caret does not get: the menu item is the non-empty selection.
+2. `testSingleTapOnABubbleSelectsNothing` — nothing swapped, no system menu, not the bubble's own menu
+   either, composer where it was.
+3. `testLongPressStillShowsTheBubblesOwnMenu` — "Hide"/"Copy text", names the bubble's own menu uses and the
+   system's edit menu never does ("Copy text", not "Copy").
+4. `testTapElsewhereEndsTheSelection` — the ending rule, from the composer taking the first responder.
 
-## 4. Checks
+The app is never left: no springboard, no Settings, no home button, no `XCUIApplication(bundleIdentifier:)`
+of anything else. No existing test was edited.
 
-```
-$ bq run --class long --who CO-C018-green-share -- cargo test -p lucina-server --lib share_turn
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 693 filtered out; finished in 0.17s
-(exit 0)
+## 6. What could not be done, and what to watch on the Mac
 
-$ bq run --class long --who CO-C018-green-juno -- cargo test -p lucina-server --lib juno_turn
-running 16 tests … all ok
-test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 685 filtered out; finished in 0.13s
-(exit 0)
-
-$ bq run --class long --who CO-C018-clippy -- cargo clippy -p lucina-server --lib
-    Checking lucina-server v0.1.0 (…/crates/lucina-server)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 19s
-(exit 0, no warning emitted)
-```
-
-`rustfmt --edition 2021` on the one file changed (`share_turn.rs`), and `--check` on it is clean.
-The existing `tests/share.rs` case `a_request_with_an_image_has_her_full_tools` asks for calendar,
-notes, tasks and reminders in the offer and forbids `secrets_status` — read, not run: the fix
-removes only `juno_*` names, so it holds. No other test mentions the share's tool list.
-
-## Commits
-
-- `ea528a27` CO-C018: red test — a share turn is offered the laptop's tools
-- `7742c797` CO-C018: a share turn never gets a juno_* tool
-- this report
-
-Trailers on each: `Lead: CO`, `Run: CO-R077`, `Change: CO-C018`, `Refs: LA-R172`.
-
----
-
-# LA-R253 — `tests/cli.rs` counts the tools the server really serves (SVTEST-04)
-
-Change: LA-C117. Lead: LA. Run: LA-R253. Fixes: SVTEST-04.
-Branch `la-r253-svtest04-cli-count`, base `3fd382fe` (`origin/main`). Host nezopt.
-Test-only, allowed by the coordinator for VALUES ONLY. Both runs through `bq
-run --class long`, `TMPDIR=$HOME/scratch/tmp`. No `src/` file touched.
-
-## The defect
-
-`tests/cli.rs::token_issue_list_revoke` hardcoded the tool count of a fresh
-token: 55 for a `read,chat,write` token (`:49`) and 38 for the default
-`read,chat` one (`:54`, `:85`). `tests/mcp.rs` kept its list current and
-`cli.rs` was never told, so `--test cli` is red on main.
-
-## 1. The red run
-
-`bq run --class long -- cargo test -p secretary-mcp --test cli`, on the
-untouched tree (`3fd382fe`):
-
-```
-running 2 tests
-test token_add_scope_gives_the_computer_tools ... ok
-test token_issue_list_revoke ... FAILED
-
----- token_issue_list_revoke stdout ----
-
-thread 'token_issue_list_revoke' (6615) panicked at crates/secretary-mcp/tests/cli.rs:49:5:
-assertion `left == right` failed
-  left: 59
- right: 55
-
-test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
-```
-
-Red as reported: the server serves 59, the test asked for 55.
-
-## 2. What was added since 55, and who sees it
-
-`tools/list` filters `tools::specs()` by `ToolSpec::allowed` (`src/mcp.rs:403`,
-`src/tools.rs:821`): a tool is listed when its own `scope` is granted, or the
-`also_allowed` alternative is. The four names that arrived after `cli.rs` was
-written (`git show 360a7085 -- …/tests/mcp.rs`, `git show b7387111 -- …/tests/mcp.rs`):
-
-| tool | commit | scope (`src/tools.rs`) | the `read,chat,write` token | the `grok` token, `read,chat` |
-|---|---|---|---|---|
-| `mail_list` | `360a7085` | `Scope::Read` (`:960`) | yes | yes |
-| `mail_read` | `360a7085` | `Scope::Read` (`:962`) | yes | yes |
-| `mail_send` | `360a7085` | `Scope::Write` (`:964`) | yes | **no** |
-| `secret_run` | `b7387111` | `Scope::Chat` (`:865`) | yes | yes |
-
-`token issue --scopes` defaults to `read,chat` (`src/cli.rs:63`), which is why
-the second token is the `grok` column. So 55 → **59** and 38 → **41**;
-`mail_send` is the only one of the four the default scopes miss. None of them
-is `computer`/`agents`/`notebooks`/`photos`, so no explicit-only gate is
-involved, and `diagnostics_*` stays out of both sets (`offered`,
-`src/mcp.rs:106`, needs a diagnostics store the harness has not).
-
-The same `secret_run` was missing from a third place, `tests/mcp.rs`
-`scopes_are_enforced` (`:205`), a hand-written list for a `chat`-only token:
-fixed by name in `5e3680af`, allowed by the lead under this same SVTEST-04 rule.
-
-## 3. The fix — option (a): one shared list, names instead of numbers
-
-Chosen because it is strictly stronger than a count and is not weaker anywhere:
-
-- `ALL_TOOLS` moved from `tests/mcp.rs` to `tests/common/mod.rs`, byte-identical
-  (same 59 names, same order, `[&str; 59]`), verified with `diff` against the
-  block taken out of `3fd382fe`. `tests/mcp.rs` still gets it through
-  `use common::*;`, so its `assert_eq!(names, ALL_TOOLS)` is unchanged.
-- `cli.rs:49` is now `assert_eq!(h.tool_names(&token).await, ALL_TOOLS)` — the
-  exact names, in listing order, for the `read,chat,write` token. `mcp.rs`
-  applies no filter of its own, so there is no filter to carry over.
-- `READ_CHAT_TOOLS: [&str; 41]` joins it in `common/mod.rs`: `ALL_TOOLS` minus
-  the eighteen `Scope::Write` names, derived from `tools::specs()` and checked
-  with `grep`/`diff` rather than by hand. Both `grok` assertions (`:54`, `:85`)
-  compare against it by name.
-- No `>=`, no `contains`, no count left in the test. The third `cli.rs` case
-  (`token_add_scope_gives_the_computer_tools`) already asks for
-  `computer_task` by name and was left alone.
-
-That is `0e357d84`: one commit, three test files, `rustfmt --edition 2021
---check` clean on all three.
-
-## 4. The green run
-
-```
-$ bq run --class long -- cargo test -p secretary-mcp --test cli
-running 2 tests
-test token_add_scope_gives_the_computer_tools ... ok
-test token_issue_list_revoke ... ok
-
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
-(exit 0)
-
-$ bq run --class long -- cargo test -p secretary-mcp --test mcp
-test result: FAILED. 34 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.53s
-```
-
-`--test cli` is green. `--test mcp` had **one failure that predates this change
-and is not the same defect**; the lead allowed the one-name fix under the same
-SVTEST-04 rule, so it is in `5e3680af` (see the last paragraph of this section):
-
-`scopes_are_enforced`, `crates/secretary-mcp/tests/mcp.rs:205`:
-
-```
-assertion `left == right` failed
-  left: ["ask_lucina", "lucina_decide", "lucina_decision_status", "lucina_decision_withdraw", "secret_request", "secret_run", "lucina_job_status"]
- right: ["ask_lucina", "lucina_decide", "lucina_decision_status", "lucina_decision_withdraw", "secret_request", "lucina_job_status"]
-```
-
-That `vec![…]` is a hand-written expectation of a `chat`-only token, and
-`b7387111` put `secret_run` in as `Scope::Chat` without adding it there — the
-same third place, one file over. That it is not this change's doing is
-checkable, not argued:
-
-- `git diff --stat 3fd382fe HEAD` → `cli.rs`, `common/mod.rs`, `mcp.rs` only.
-  **No `src/` file changed**, so nothing that produces the list changed.
-- The failing block is byte-identical between base and HEAD: `diff` of
-  `git show 3fd382fe:…/mcp.rs` lines 266-278 against HEAD lines 204-216 is
-  empty (the 62-line shift is the moved `ALL_TOOLS`). The moved `const` is not
-  referenced anywhere in `scopes_are_enforced`.
-- The test that *does* use the moved list, `initialize_and_tools_list`, is in
-  the 34 that pass. So the move is sound and the remaining red is independent.
-
-`5e3680af` adds that one name, `"secret_run".to_string()`, after
-`"secret_request"` — the position the server serves it, straight off the `left`
-line above — and nothing else: no other name, no assertion removed or loosened,
-`rustfmt --check` clean on the file. **Not run**: the lead runs the check, so
-the `FAILED. 34 passed; 1 failed` line above stays as it was observed before
-that commit, and the green of `--test mcp` is the lead's to record.
-
-Still found and not changed, because nothing authorised it: `tests/oauth.rs`
-carries the same staleness — `:267` asserts 55 for a `read chat write` grant
-(real: 59) and `:338` asserts 32 for a `read`-only grant (real: 34, since
-`mail_list` and `mail_read` are `Scope::Read`). Not run here; read off
-`tools::specs()`.
-
-## Commits
-
-- `0e357d84` LA-C117: `tests/cli.rs` counts what the server really serves (SVTEST-04)
-- `5e3680af` LA-C117: `scopes_are_enforced` knows `secret_run` exists too
-- `2d72e928` LA-C117: the report, plus one more report commit for `5e3680af`
-
-Trailers on each: `Lead: LA`, `Run: LA-R253`, `Change: LA-C117`,
-`Fixes: SVTEST-04`.
+- **Round 3: the Mac build found one more, in the unit test — `UIFontDescriptor` has no `design`.** The
+  monospaced-code assertion read `fontDescriptor.design == .monospaced`, a SwiftUI notion (`Font.Design`)
+  rather than a UIKit one. It now compares the face the conversion produced against the face it builds for a
+  code span (`UIFont.monospacedSystemFont(ofSize:weight:)`, the same call) by `fontName`, and additionally
+  against the body font, so a code span that came out in the proportional body face fails on both counts. The
+  size assertion stays. `symbolicTraits` was not used instead because whether `monospacedSystemFont` carries
+  `.traitMonoSpace` is not known from nezopt, and a test that guesses at a trait would fail for the wrong
+  reason. Nothing else in either test file reads a property UIKit does not have: the rest is `symbolicTraits`,
+  `pointSize`, `fontName`, `attribute(_:at:effectiveRange:)`, `enumerateAttribute(_:in:using:)` and
+  `String(source.characters)` on the app side, and plain XCUITest queries on the UI side.
+- **Round 2: the Mac build found two errors here, and both were the shape of mistake nezopt cannot see.**
+  `SelectableBubbleText.swift` bound `NSRange(run.range, in: source)` with `guard let` — that initialiser for an
+  `AttributedString` range is not optional, only the `String` one is — and named the intent type
+  `AttributedStringInlinePresentationIntent` instead of Foundation's `InlinePresentationIntent` (which
+  `VaultView.swift:360` already spells correctly, in this tree, one screen away). Fixed in the round-2 commit;
+  `run.range` is now a plain `let` with the `upperBound <= length` check kept as its own guard. Nothing else in
+  the file or in either test used either pattern: the tests only build `NSRange(location:length:)` over the
+  `NSAttributedString`, and no other file in `ios/` converts an
+  `AttributedString` run range.
+- **Nothing was compiled or run here.** nezopt has no iOS toolchain, so every claim below is the lead's Mac
+  build's, not this host's: as of round 3 the app target compiles, and the unit tests and the UI tests have
+  still never been executed — the six unit assertions and the four UI checks are unproven, and the first run of
+  either suite on the Mac is where they will be learned. The code is written against the APIs' documented
+  availability and against precedent in this tree (`ComposerTextView`
+  for the representable, its sizing and its coordinator; `PixivReaderZoom` for a `@MainActor` coordinator with
+  an `@objc` recognizer action; `NoteText` reading `run.link` off markdown's runs; `DrivePreviews` writing
+  `inlinePresentationIntent`).
+- **The bubble's long-press menu stays attached while the bubble is a text view.** `.contextMenu` has no
+  enable flag, so leaving the row's menu alone meant not touching it. If a long press inside a selection
+  turns out to raise the row's preview as well as the system's menu, the fix is to branch the row on
+  `actions.selectingTextId == item.id` and drop the `.contextMenu` for that one state.
+- **`~~strikethrough~~` does not survive the swap.** The conversion re-expresses strong emphasis, emphasis and
+  code — the three whose SwiftUI-scope spelling is certain — and leaves the rest. `Text` shows the strike, the
+  text view would show it plain. The words, the bold, the italics, the code face and the links are identical.
+- **The conversion takes the font from the caller, because a SwiftUI `Font` cannot be read back as a `UIFont`.**
+  `.body` is what both call sites render today. A bubble that ever gets its own `.font(...)` must pass the
+  matching `UIFont` in, or its selection will show the body size.
+- **The link colour is `UIColor(named: "AccentColor")`**, the app's global accent asset, because `Theme.accent`
+  is a SwiftUI `Color` and a text view needs a `UIColor`. Verified the pair is the token's: `#4A5BB5` light,
+  `#7F8FE0` dark, the same numbers `LucinaTokens.Colors.accent` holds.
+- **The tap-away watcher needs the text view to be in a window** at the moment after layout. If it ever is
+  not, the tap elsewhere is the one ending missing; the empty selection, the lost first responder and another
+  bubble's double tap still end it.
+- **VoiceOver keeps the row's own label** (the call site's `.accessibilityLabel` describes the message), so in
+  text mode the bubble reads as one labelled element and the context menu's "Copy text" action remains the
+  accessible path. The double tap is the sighted interaction the owner asked for.
