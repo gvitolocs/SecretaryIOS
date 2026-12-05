@@ -76,7 +76,8 @@ const STDERR_CAP: u64 = 1 << 20;
 
 /// Why an ssh call gave no answer.
 enum SshFail {
-    /// The connection, or ssh itself, failed: the host is lost for now.
+    /// The connection, or ssh itself, failed: the host is unreachable until a later probe
+    /// answers.
     Lost(String),
     /// The host printed more than a cap: nothing it says is taken.
     TooMuch(String),

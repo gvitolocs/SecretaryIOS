@@ -988,6 +988,6 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("HOME"), "{err}");
-        assert!(!err.contains("/tmp"), "{err}");
+        assert!(!err.contains(&std::env::temp_dir().display().to_string()), "{err}");
     }
 }
