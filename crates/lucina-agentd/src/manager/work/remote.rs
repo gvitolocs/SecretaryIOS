@@ -876,7 +876,15 @@ impl Manager {
                 Duration::from_secs(timeout).saturating_add(SSH_GRACE),
             )
             .await
-            .map_err(|e| e.stop(&host.name, "mid-run"))?;
+            .map_err(|e| match e {
+                // A host that floods the run call may still be running its Qoder: the run is
+                // resumable, not failed, as for a host that went away.
+                SshFail::TooMuch(e) => Stop::Suspend(format!(
+                    "{} printed too much mid-run ({e}); its Qoder may still be running: resume it",
+                    host.name
+                )),
+                e => e.stop(&host.name, "mid-run"),
+            })?;
         hosts::parse_rc(&out.stdout)
             .ok_or_else(|| Stop::Suspend(format!("lost {} mid-run: {}", host.name, why(&out))))
     }
