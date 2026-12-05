@@ -68,7 +68,8 @@ The scan is not vacuously clean. Measured at `1ccfad13`:
 - **7 lines** hold an `apr_` id of the leaked shape: two in `secretary-server/src/approvals.rs`, two
   in `src/notify/live.rs` (all four inside `#[cfg(test)]` modules), one in
   `secretary-server/tests/notifications.rs` and two in `ios/SecretaryTests/ApprovalsTests.swift`
-  (test paths). Every one is a fixture of the shape `apr_AbCdEfGhIjKlMnOpQrStUv`.
+  (test paths). Every one is a fixture: mixed case, twenty to twenty-two characters. The
+  guard caught this report spelling one out in full, which is why it is not spelled out here.
 - **19 lines** hold a `KEEP_…` name carrying one of the six words; 7 of them sit outside a test
   path, and those are one `///` line, one `docs/design/secret-keep.md` example, one longer
   identifier and four `#[test]` bodies.
