@@ -143,15 +143,22 @@ fn plan_approval_then_stop() {
 #[test]
 fn stopping_an_idle_agent_kills_its_terminals() {
     let d = Daemon::start_with_env(&[("SHELL", "/bin/sh".into())]);
-    let cwd = d.dir.path().display().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let path = root.display().to_string();
+    let w = d.json(&["workspace", "create", "--isolation", "local", "--path", &path]);
+    let ws = w["workspace"]["workspaceId"]
+        .as_str()
+        .or(w["workspaceId"].as_str())
+        .expect("workspace id")
+        .to_string();
     let created = http(
         &d,
         "POST",
         "/agents",
-        &json!({"provider": "mock/e2e-fast-stream", "cwd": cwd, "prompt": "hello"}),
+        &json!({"provider": "mock/e2e-fast-stream", "cwd": root, "workspaceId": ws, "prompt": "hello"}),
     );
     let id = created["id"].as_str().unwrap().to_string();
-    let ws = created["workspaceId"].as_str().unwrap().to_string();
     let term = http(
         &d,
         "POST",
