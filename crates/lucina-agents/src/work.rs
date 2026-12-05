@@ -1880,6 +1880,29 @@ mod tests {
         );
     }
 
+    /// `lane dismiss` ends a run the way `lane stop` does and calls it `dismissed`: a person ended
+    /// it, it did not finish. The word is known and gives one of the ends, never a state that
+    /// says the run still works.
+    #[test]
+    fn a_dismissed_lane_run_is_an_end_and_not_a_running_one() {
+        let s = WorkState::from_lane("dismissed");
+        assert_eq!(
+            s,
+            Some(WorkState::Stopped),
+            "dismissed is an end, not a new state"
+        );
+        let s = s.unwrap();
+        assert!(s.is_terminal(), "a dismissed run is over");
+        assert_ne!(s, WorkState::Running);
+        assert_ne!(s, WorkState::Queued);
+        assert_ne!(s, WorkState::Starting);
+        assert_eq!(
+            WorkState::Stopped.wait_exit_code(),
+            10,
+            "the wait code of an end"
+        );
+    }
+
     #[test]
     fn only_lane_saying_lost_marks_the_run_as_final() {
         let mut j = job(

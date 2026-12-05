@@ -453,6 +453,49 @@ mod tests {
         assert_eq!(s.queued, s.lane.unwrap().queued + 1);
     }
 
+    /// A job lane never listed counts by the state agentd holds for it, and that state only moves
+    /// when a word of `lane`'s is one this code knows: a run dismissed on the lane keeps filling
+    /// the card with `running` until the read state is applied (WORK-29).
+    #[test]
+    fn a_dismissed_lane_state_takes_an_own_job_out_of_the_running_count() {
+        use lucina_agents::work::apply_status;
+        let mut job = WorkJob {
+            id: "LA-R090".into(),
+            lead: "LA".into(),
+            state: WorkState::Running,
+            workspace: "/wt/LA-R090".into(),
+            note: Some("unknown lane state: dismissed".into()),
+            ..Default::default()
+        };
+        let l = lane(&[ls("r1", RUNNING, "/wt/r1")]);
+        // What the summary says while `dismissed` is a word from_lane does not know.
+        let before = count(l.as_ref(), &[Run::from_job(&job)], &[], AT);
+        assert_eq!(
+            (before.running, before.queued),
+            (2, 0),
+            "the job still counts: {job:?}"
+        );
+        assert!(apply_status(
+            &mut job,
+            &json!({"state": "dismissed", "note": "the owner dismissed the run"})
+        ));
+        assert_eq!(job.state, WorkState::Stopped, "{job:?}");
+        let after = count(l.as_ref(), &[Run::from_job(&job)], &[], AT);
+        // The lane row is all that works now, and `lane` never spoke of the job at all.
+        assert_eq!(
+            (after.running, after.queued),
+            (1, 0),
+            "the dismissed job counts nowhere: {job:?}"
+        );
+        assert_eq!(
+            after.lane,
+            Some(Counts {
+                running: 1,
+                queued: 0
+            })
+        );
+    }
+
     /// `WorkJob::state` is a `WorkState`, whose word for the states that count is the same one.
     #[test]
     fn a_job_becomes_a_run_wearing_lanes_own_words() {

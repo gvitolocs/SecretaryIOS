@@ -3137,4 +3137,62 @@ deep-codex = ["qoder", "codex-a"]
             "the end row of a run `lane` stopped"
         );
     }
+
+    /// A run the owner dismissed on the lane is over on the very poll that reads the answer: the
+    /// job takes an end and the `unknown lane state` note it carried goes with it, and a later
+    /// pass leaves the ended job alone (WORK-29).
+    #[tokio::test]
+    async fn a_dismissed_lane_run_ends_the_job_on_the_poll_that_reads_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // A stand-in `lane` that only ever answers the status of a dismissed run.
+        let lane = dir.path().join("lane");
+        std::fs::write(
+            &lane,
+            "#!/bin/sh\ncat <<'EOF'\n{\"id\":\"wk-1\",\"state\":\"dismissed\",\"owner\":\"LA\",\"queue_position\":null,\"workspace\":\"/w\",\"final_lane\":null,\"model\":null,\"attempts\":[],\"verify\":null,\"dirty_files\":[],\"note\":\"the owner dismissed the run\",\"updated\":\"2026-12-05T11:00:00Z\",\"runner_lost\":false}\nEOF\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&lane, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The run is a minute old and `lost_after` is an hour: this end may not wait for it.
+        let m = manager_at(dir.path(), &lane, Duration::from_secs(3600));
+        let run = issued_run(&m);
+        let at = |secs: i64| (chrono::Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339();
+        m.work().jobs().push(WorkJob {
+            id: "wk-1".into(),
+            lead: "LA".into(),
+            state: WorkState::Running,
+            run_id: Some(run.id.clone()),
+            created_at: at(-60),
+            note: Some("unknown lane state: dismissed".into()),
+            ..WorkJob::default()
+        });
+        m.work_poll().await;
+        let kept = m.work_get("wk-1").expect("the job is gone");
+        assert!(kept.state.is_terminal(), "{kept:?}");
+        assert_ne!(kept.state, WorkState::Running, "{kept:?}");
+        assert_eq!(kept.lane_state.as_deref(), Some("dismissed"));
+        assert!(
+            !kept
+                .note
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("unknown lane state:"),
+            "the word is known now: {kept:?}"
+        );
+        assert_eq!(kept.note.as_deref(), Some("the owner dismissed the run"));
+        assert!(kept.note_from_lane, "{kept:?}");
+        assert!(kept.ended_at.is_some(), "{kept:?}");
+        assert!(!pollable(&kept), "a dismissed run is asked about no more");
+        assert_eq!(
+            m.inner.ids.latest_state(&run.id).as_deref(),
+            Some("failed"),
+            "the end row of a run `lane` dismissed"
+        );
+        // A second pass does not move the ended job back: no state, no ending, no second row.
+        m.work_poll().await;
+        let again = m.work_get("wk-1").expect("the job is gone");
+        assert_eq!(again.state, kept.state, "{again:?}");
+        assert_eq!(again.ended_at, kept.ended_at, "{again:?}");
+        assert_eq!(again.note, kept.note, "{again:?}");
+    }
 }
