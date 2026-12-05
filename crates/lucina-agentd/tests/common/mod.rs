@@ -54,7 +54,13 @@ impl Drop for Guard {
             let _ = Command::new("kill")
                 .args(["-s", "KILL", "--", &format!("-{}", child.id())])
                 .status();
-            let _ = child.wait();
+            // A lane worker has no kill (HOST-08): the ask above is refused and the child outlives
+            // the test. `wait` would then hold the whole binary and no test result would ever be
+            // printed, so the child is given a moment and left to its own exit.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !matches!(child.try_wait(), Ok(Some(_))) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 }
