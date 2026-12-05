@@ -86,6 +86,8 @@ impl FromStr for CostClass {
 pub enum WorkState {
     #[default]
     Starting,
+    /// The run waits its turn: `lane queued` in the lane's queue, and the `lane_busy` hold that
+    /// says run it again — nothing done, nothing failed, nothing owed (WORK-29).
     Queued,
     Running,
     Done,
@@ -94,6 +96,8 @@ pub enum WorkState {
     Failed,
     Exhausted,
     DirtyAfterQuota,
+    /// The run ended and left the lead something to act on: `lane ended_dirty` an uncommitted
+    /// patch, `lane injection_reported` a report to read and then accept or dismiss (WORK-29).
     EndedDirty,
     EndedJobsQueued,
     /// The attempt ended ok but left nothing: no commit, no change, no expected file.
@@ -114,6 +118,8 @@ impl WorkState {
         Some(match state {
             "prepared" => WorkState::Starting,
             "queued" => WorkState::Queued,
+            // `lane wait` 12: "the lane was busy for a short hold and nothing was done or failed".
+            "lane_busy" => WorkState::Queued,
             "running" => WorkState::Running,
             "reported_done" => WorkState::Done,
             "verified" => WorkState::Verified,
@@ -122,6 +128,8 @@ impl WorkState {
             "all_exhausted" => WorkState::Exhausted,
             "dirty_after_quota" => WorkState::DirtyAfterQuota,
             "ended_dirty" => WorkState::EndedDirty,
+            // `lane wait` 10: "instructions in its input that did not come from the brief".
+            "injection_reported" => WorkState::EndedDirty,
             "ended_empty" => WorkState::EndedEmpty,
             "ended_with_jobs_queued" => WorkState::EndedJobsQueued,
             "lost" => WorkState::Lost,

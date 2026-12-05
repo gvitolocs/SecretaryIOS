@@ -145,14 +145,19 @@ pub struct Summary {
 /// A run counts by its state word and nothing else: `running` and `queued` count, and every
 /// other lane state counts nowhere — `prepared` (the run is set up, not started), `all_exhausted`,
 /// `dirty_after_quota`, `dismissed`, `ended_dirty`, `ended_empty`, `ended_with_jobs_queued`,
-/// `failed`, `lost`, `reported_done`, `stopped`, `verified`, `verify_failed` and a state this code
-/// does not know (`WorkState::from_lane` in `lucina-agents/src/work.rs` lists the same words).
+/// `failed`, `injection_reported`, `lane_busy`, `lost`, `reported_done`, `stopped`, `verified`,
+/// `verify_failed` and a state this code does not know (`WorkState::from_lane` in
+/// `lucina-agents/src/work.rs` lists the same words).
 /// `reported_done` is lane's word for a run that says it finished but was not verified: it is not
 /// working, and the merge queue owns it. `dismissed` is lane's word for a finished run the owner
 /// said needs nothing further, and `from_lane` gives it the end of a run a person stopped.
+/// `injection_reported` is a run that stopped to wait for its lead, and `lane_busy` a short hold
+/// that failed nothing: a row in either word is not work going on, so it counts nowhere here.
 ///
 /// Of agentd's own jobs `starting` counts as queued (lane has not taken it: it waits in agentd's
 /// own queue) and `running` as running (a run on another host is never in nezopt's `lane ls`).
+/// One of those jobs carries the state `from_lane` gives its last lane word, so a job held by a
+/// busy lane is `queued` and counts as queued, where its row on the lane counts nowhere.
 /// A job whose last `lane` state is a word `from_lane` does not know counts in neither: the state
 /// it carries is the one from before the answer nobody could read, and `partial` says so (WORK-29).
 ///
@@ -530,19 +535,16 @@ mod tests {
             ..Default::default()
         };
         // A word from_lane does not know: the job keeps `running` and gets the note instead.
-        assert!(apply_status(
-            &mut job,
-            &json!({"state": "injection_reported"})
-        ));
+        // `hibernating` is no word of lane's (`every_state_word_lane_can_print_is_one_from_lane_knows`
+        // in `lucina-agents/src/work.rs` holds all seventeen): it stands for the word a newer lane
+        // brings the day it speaks one nobody here has read.
+        assert!(apply_status(&mut job, &json!({"state": "hibernating"})));
         assert_eq!(
             job.state,
             WorkState::Running,
             "the state before the word stays"
         );
-        assert_eq!(
-            job.note.as_deref(),
-            Some("unknown lane state: injection_reported")
-        );
+        assert_eq!(job.note.as_deref(), Some("unknown lane state: hibernating"));
         let l = lane(&[ls("r1", RUNNING, "/wt/r1")]);
         let s = count(l.as_ref(), &[Run::from_job(&job)], &[], AT);
         assert_eq!(
