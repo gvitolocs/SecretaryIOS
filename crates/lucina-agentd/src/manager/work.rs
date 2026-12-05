@@ -32,7 +32,7 @@ use crate::now_iso;
 
 mod remote;
 pub use remote::HostView;
-use remote::{Placement, Probe};
+use remote::{Placement, Probe, ToolsAnswer};
 
 /// How long `lane run` may take to detach.
 const RUN_LIMIT: Duration = Duration::from_secs(60);
@@ -110,6 +110,15 @@ impl WorkConfig {
     }
 }
 
+/// Seconds from `var` (at least one), or `default`.
+fn secs_from_env(var: &str, default: u64) -> Duration {
+    let secs = std::env::var(var)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default);
+    Duration::from_secs(secs.max(1))
+}
+
 /// A program named by `var`, or `default` when the variable is unset or empty.
 fn program_from_env(var: &str, default: &str) -> Option<PathBuf> {
     match std::env::var(var) {
@@ -152,8 +161,14 @@ pub(super) struct Work {
     /// Held from a host's probe and count to the saved job, so two starts cannot both take
     /// the last place on a host.
     place: tokio::sync::Mutex<()>,
-    /// The hosts that showed they have every tool a remote run needs (asked once each).
-    tools_ok: Mutex<HashSet<String>>,
+    /// Each host's last answer about the tools a remote run needs, and when it came. A start
+    /// only reads it; the poller asks again ([`Manager::probe_hosts_if_due`]).
+    tools: Mutex<HashMap<String, ToolsAnswer>>,
+    /// The hosts that are being asked about their tools right now: one question at a time.
+    tools_asking: Mutex<HashSet<String>>,
+    /// How long an answer is believed: an ok one (`LUCINA_AGENTD_TOOLS_OK_SECS`, an hour) and
+    /// one that is not (`LUCINA_AGENTD_TOOLS_BAD_SECS`, five minutes).
+    tools_ttl: (Duration, Duration),
 }
 
 /// One saved time as this daemon counts it: the age the clock gave at the first look, and the
@@ -232,7 +247,12 @@ impl Work {
             hosts,
             probes: Mutex::new(HashMap::new()),
             place: tokio::sync::Mutex::new(()),
-            tools_ok: Mutex::new(HashSet::new()),
+            tools: Mutex::new(HashMap::new()),
+            tools_asking: Mutex::new(HashSet::new()),
+            tools_ttl: (
+                secs_from_env("LUCINA_AGENTD_TOOLS_OK_SECS", 3600),
+                secs_from_env("LUCINA_AGENTD_TOOLS_BAD_SECS", 300),
+            ),
         }
     }
 
@@ -1012,15 +1032,15 @@ impl Manager {
         let placement = match &wanted_host {
             None => Placement::Nezopt,
             Some(name) => {
-                // The refusals first, then the host's tools, asked before the lock: an ssh call
-                // never holds it.
+                // The refusals first, then the host's last answer about its tools.
                 let (host, timeout) = self.host_for_start(
                     name,
                     lane.as_deref(),
                     verify.as_deref(),
                     req.timeout_secs,
                 )?;
-                let tools = self.check_tools(&host).await;
+                // Only what the poller learnt: a start never waits for the host.
+                let tools = self.tools_for_start(&host);
                 placing = Some(self.work().place.lock().await);
                 self.place(host, timeout, tools).await
             }

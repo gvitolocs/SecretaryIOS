@@ -16,6 +16,8 @@ use crate::hosts::{self, Host, RemoteExit, RemoteInfo};
 const PROBE_LIMIT: Duration = Duration::from_secs(2);
 /// How often the poller probes the hosts for the board.
 const PROBE_EVERY: Duration = Duration::from_secs(60);
+/// How long the question about a host's tools may take.
+const TOOLS_LIMIT: Duration = Duration::from_secs(15);
 /// How long a short ssh call (info, remove) may take.
 const SSH_SHORT: Duration = Duration::from_secs(120);
 /// How long sending or fetching a bundle may take.
@@ -27,6 +29,13 @@ const SSH_GRACE: Duration = Duration::from_secs(300);
 const VERIFY_LIMIT: Duration = Duration::from_secs(3600);
 /// How long `git bundle`, `git clone` and gitleaks may take on nezopt.
 const LOCAL_LIMIT: Duration = Duration::from_secs(900);
+
+/// A host's answer about the tools a remote run needs, and when it came.
+#[derive(Debug, Clone)]
+pub(in crate::manager) struct ToolsAnswer {
+    answer: Result<(), String>,
+    when: Instant,
+}
 
 /// The last probe of one host.
 #[derive(Debug, Clone)]
@@ -235,33 +244,101 @@ impl Manager {
         Placement::Host(host, timeout)
     }
 
-    /// Whether the host has every tool a remote run needs (`timeout` with `-k`, `sha256sum`,
-    /// `wc`), asked over ssh the first time and remembered once it said yes. `Err` is the end of
-    /// the run's note (`lacks sha256sum`). A host that does not answer its probe is not asked:
-    /// the placement says that itself.
-    pub(in crate::manager) async fn check_tools(&self, host: &Host) -> Result<(), String> {
-        let name = host.name.as_str();
-        let known = self
-            .work()
-            .tools_ok
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains(name);
-        if known || self.work().cfg.ssh.is_none() || !self.probe_host(host).await {
-            return Ok(());
-        }
-        let out = self
-            .ssh(host, &hosts::tools_cmd(), Input::None, None, SSH_SHORT)
-            .await;
-        match out.ok().and_then(|o| hosts::parse_tools(&o.stdout)) {
-            Some(missing) if missing.is_empty() => {
-                self.work()
-                    .tools_ok
+    /// What a start knows about the host's tools: the poller's last answer while it is fresh.
+    /// It never asks the host itself, so a host that hangs never holds up a start. No fresh
+    /// answer is a refusal like a missing tool (the run goes to nezopt), and the host is asked
+    /// in the background. `Err` is the end of the run's note (`lacks sha256sum`).
+    pub(in crate::manager) fn tools_for_start(&self, host: &Host) -> Result<(), String> {
+        match self.fresh_tools(&host.name) {
+            Some(answer) => answer,
+            None => {
+                // Only a host that answered its last probe is asked; for one that did not, the
+                // placement says it is offline.
+                let online = self
+                    .work()
+                    .probes
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .insert(name.to_string());
-                Ok(())
+                    .get(&host.name)
+                    .is_some_and(|p| p.online);
+                if online {
+                    self.refresh_tools(host);
+                }
+                Err("has not said yet whether it has the tools a run needs".into())
             }
+        }
+    }
+
+    /// The host's last answer while it is believed: an ok one for an hour, one that is not for
+    /// five minutes (`tools_ttl`), so a host that loses or gains a tool is noticed.
+    fn fresh_tools(&self, name: &str) -> Option<Result<(), String>> {
+        let (ok_ttl, bad_ttl) = self.work().tools_ttl;
+        let tools = self.work().tools.lock().unwrap_or_else(|p| p.into_inner());
+        let a = tools.get(name)?;
+        let ttl = if a.answer.is_ok() { ok_ttl } else { bad_ttl };
+        (a.when.elapsed() < ttl).then(|| a.answer.clone())
+    }
+
+    /// Whether the poller should ask again: no answer yet, or one past half its life, so a
+    /// host that keeps answering ok never has a moment with no fresh answer.
+    fn tools_due(&self, name: &str) -> bool {
+        let (ok_ttl, bad_ttl) = self.work().tools_ttl;
+        let tools = self.work().tools.lock().unwrap_or_else(|p| p.into_inner());
+        tools.get(name).is_none_or(|a| {
+            let ttl = if a.answer.is_ok() { ok_ttl } else { bad_ttl };
+            a.when.elapsed() >= ttl / 2
+        })
+    }
+
+    /// Asks the host about its tools on a task of its own, at most one question at a time per
+    /// host, and keeps the answer, ok or not, with its time.
+    pub(in crate::manager) fn refresh_tools(&self, host: &Host) {
+        let fresh = self
+            .work()
+            .tools_asking
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(host.name.clone());
+        if !fresh || self.work().cfg.ssh.is_none() {
+            if fresh {
+                self.work()
+                    .tools_asking
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&host.name);
+            }
+            return;
+        }
+        let (m, host) = (self.clone(), host.clone());
+        tokio::spawn(async move {
+            let answer = m.ask_tools(&host).await;
+            m.work()
+                .tools
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(
+                    host.name.clone(),
+                    ToolsAnswer {
+                        answer,
+                        when: Instant::now(),
+                    },
+                );
+            m.work()
+                .tools_asking
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&host.name);
+        });
+    }
+
+    /// The question itself: whether the host has `timeout` (with `-k`), `sha256sum` and `wc`,
+    /// in [`TOOLS_LIMIT`] at most.
+    async fn ask_tools(&self, host: &Host) -> Result<(), String> {
+        let out = self
+            .ssh(host, &hosts::tools_cmd(), Input::None, None, TOOLS_LIMIT)
+            .await;
+        match out.ok().and_then(|o| hosts::parse_tools(&o.stdout)) {
+            Some(missing) if missing.is_empty() => Ok(()),
             Some(missing) => Err(format!("lacks {}", missing.join(", "))),
             None => Err("did not answer the check for its tools".into()),
         }
@@ -294,7 +371,8 @@ impl Manager {
         online
     }
 
-    /// Probes every host whose last probe is older than [`PROBE_EVERY`] (the poller's tick).
+    /// Probes every host whose last probe is older than [`PROBE_EVERY`], and asks the ones that
+    /// answer about their tools when that answer is due (the poller's tick).
     pub(in crate::manager) async fn probe_hosts_if_due(&self) {
         let due: Vec<Host> = {
             let probes = self.work().probes.lock().unwrap_or_else(|p| p.into_inner());
@@ -313,11 +391,22 @@ impl Manager {
         for h in due {
             self.probe_host(&h).await;
         }
-        for h in self.work().hosts.hosts.clone() {
-            let m = self.clone();
-            tokio::spawn(async move {
-                let _ = m.check_tools(&h).await;
-            });
+        // The tools of every host that answers its probe, asked again when the answer is old:
+        // on a task of its own, so neither this tick nor a start waits for a host that hangs.
+        let online: Vec<Host> = {
+            let probes = self.work().probes.lock().unwrap_or_else(|p| p.into_inner());
+            self.work()
+                .hosts
+                .hosts
+                .iter()
+                .filter(|h| probes.get(&h.name).is_some_and(|p| p.online))
+                .cloned()
+                .collect()
+        };
+        for h in online {
+            if self.tools_due(&h.name) {
+                self.refresh_tools(&h);
+            }
         }
     }
 
@@ -344,11 +433,14 @@ impl Manager {
                     max_runs: h.max_runs,
                     tools: self
                         .work()
-                        .tools_ok
+                        .tools
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .contains(&h.name)
-                        .then(|| "ok".to_string()),
+                        .get(&h.name)
+                        .map(|a| match &a.answer {
+                            Ok(()) => "ok".to_string(),
+                            Err(why) => why.clone(),
+                        }),
                 }
             })
             .collect()
