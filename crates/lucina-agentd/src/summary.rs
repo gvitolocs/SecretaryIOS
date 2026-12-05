@@ -185,7 +185,7 @@ pub fn count(lane: Option<&Lane>, own: &[Run], agents: &[AgentListItem], at: &st
             queued: lane_queued,
         }),
         sessions: Sessions { running: sessions },
-        partial: lane.map_or(true, |l| l.unparsed > 0),
+        partial: lane.is_none_or(|l| l.unparsed > 0),
         at: at.to_string(),
     }
 }
