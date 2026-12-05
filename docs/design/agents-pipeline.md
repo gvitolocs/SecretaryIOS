@@ -64,25 +64,7 @@ a coordinator that sequences merges (a merge queue), a FIFO queue for shared res
      `cargo test -p` for each touched workspace crate, `cargo check --workspace`, `cargo test --manifest-path` for each
      touched standalone crate (not in `[merge] skip`), declared `[[gate]]`s whose `paths` match, then
      `diffgate --range <trunk>..<candidate>` with the job's `--allow` waivers. Shared `CARGO_TARGET_DIR`
-     `<build root>/landing/<Repo>-landing`, so builds stay warm. The build root (LA-C089) is
-     `<passwd home>/mnt/mybook/cargo-target` on the mybook disk (home from the user database, never `$HOME`);
-     a merge or deploy whose target lies under it checks that `<root>/.lucina-build-root` is a regular file
-     (written once by hand at install) at the start, again before every step (warm-up, gate, deploy build, install,
-     health), and, for a gate that waits for a bq slot, again in its wrapper after the grant: missing, a link or a directory
-     (or the root, or a folder under it, being a link) fails the job with `BUILD_ROOT_NOT_MOUNTED` ("the build root's volume
-     is not mounted: …"), creating nothing, skipping the sweep, never falling back to `/`. A job that already did its work (a
-     merge pushed, a deploy installed and recorded) keeps its outcome, logs the line and adds it to its message; a failed one
-     keeps `landed` and its own failure text after the line. The root is checked once more after the job's work, before the
-     sweep. A deploy's `health` and `deploy-guard record` do not use the target and are not guarded. agentd writes the
-     root into the job (`build_root`) and logs it at start; the executor also guards any target under
-     `<passwd home>/mnt/mybook` on its own, and fails closed when it cannot read its passwd home and a build root is in play.
-     Only a host with the
-     directory `<passwd home>/mnt/mybook` has the build root (nezopt, mounted or not); elsewhere (surya) the target root stays
-     `~/.cache/cargo-target` and no marker is asked for.
-     Install (by hand, on nezopt): with the disk unmounted, `chmod 0555 <passwd home>/mnt/mybook`, so the empty mount point
-     cannot be written while nothing is mounted. The marker checks cannot close the window inside one long step (a gate or an
-     install that is already running when the disk goes away); the read-only mount point does.
-     Rollback: set `LUCINA_AGENTD_TARGET_ROOT` back (`~/.cache/cargo-target`) and restart agentd; the old folders there were kept;
+     `~/.cache/cargo-target/<Repo>-landing`, so builds stay warm;
   4. push the result to the trunk (a fast-forward). If the trunk moved meanwhile, start over (three attempts).
 - After a merge agentd moves the workspace's branch to the merged commit (`reset --keep`, only if the workspace is
   clean and still at the queued commit) and archives it: worktree and branch removed. `--keep` keeps it, starting
@@ -109,10 +91,6 @@ outputs while reusing stable dependencies.
 
 `lagent deploy <runtime> [--note <text>] [--force] [--no-wait]`
 
-- Its `CARGO_TARGET_DIR` is `<target root>/<Repo>-deploy`, beside `<Repo>-landing`: on a host with the build root that
-  is `<build root>/landing/<Repo>-deploy`, under the same marker guard. `health` and `deploy-guard record` do not use the
-  target and are not guarded; after the job the root is checked once more, and a deploy the disk outlived keeps
-  `DEPLOYED` with the not-mounted line in its message and no sweep.
 - A job like a merge (same queue, same lock). In `~/Projects/.worktrees/<Repo>/.deploy` at the trunk's tip:
   `deploy-guard plan` (up to date: `NOTHING_TO_DEPLOY` unless `--force`), the recipe's `build`,
   `deploy-guard check` (refused: `REFUSED`; it already refuses anything but main's tip and anything that drops a
@@ -273,6 +251,115 @@ prompt, if that comes within 24 h.
 }}
 ```
 
+## 7. Work on other hosts (LA-C088)
+
+The owner (2026-12-02): Lucina Agents may run Qoder work on the Samsung S20 when it is online on Tailscale; surya
+uses the same mechanism. Built: the host table, `lagent work start --host`, the remote flow, `suspended` and
+`lagent work resume`, and the hosts on the board.
+
+**The host table.** `<state dir>/hosts.toml` (or `$LUCINA_AGENTD_HOSTS`), read once at start. No file means no remote
+hosts, and agentd behaves exactly as before. A file it cannot read is logged and counts as no hosts. One table per host:
+
+```toml
+[hosts.s20]
+ssh = "s20"                                        # the ssh alias nezopt connects out with
+probe = "100.89.7.91:8022"                         # TCP connect, 2 s
+shell = "proot-distro login debian -- bash -lc"    # the command goes after it, quoted; empty for surya
+work_root = "~/lucina-work"                        # absolute or ~/..., no ..
+max_runs = 2                                       # default 2
+cargo_jobs = 1                                     # CARGO_BUILD_JOBS on the host, default 1
+timeout_secs = 3600                                # the run's timeout when the start gives none; 1 to 21600
+
+verify_runner = ["..."]                            # top level: the fenced command a remote run's verify runs under
+verify_timeout_secs = 3600                         # top level: that verify's limit, 1 to 21600 (timeout -k 10)
+```
+
+Both real entries are in `crates/lucina-agentd/tests/fixtures/hosts/hosts.toml`.
+
+**Placement.** Opt-in per run. `lagent work start --host s20` (the `host` field of `POST /work`) takes only `--lane
+qoder`, and others are refused plainly, as is a `--timeout` outside 1 to 21600 seconds (six hours). agentd probes the
+host (TCP, 2 s) and counts the runs that hold a place there: the unfinished ones and the suspended ones, whose Qoder
+may still be running (a run underway when agentd restarted is one of them). A host that is down, or already at
+`max_runs`, does not get the run: it starts on nezopt through `lane` as before, and the note says so (`s20 offline:
+ran on nezopt`, `s20 busy (2 of 2 runs): ran on nezopt`). Before its first run a host is asked, outside the
+lock, whether it has `timeout` (with `-k`), `sha256sum` and `wc`; one that lacks any does not get the run either (`s20
+lacks sha256sum: ran on nezopt`). Nothing is queued on a host or waited for. There is no
+automatic placement.
+
+**The flow.** The run's ids row says `where=<host>` (a run on nezopt keeps its workspace there), and the job keeps
+`host` and `branch`: the branch the worktree had at the start, pinned. It is the only branch sent, read and landed on.
+1. The exact bytes Qoder will get on stdin (the shared guidelines first, exactly as agentd gives its own agents, then
+   the spec) are written to the run's own directory on nezopt and scanned: `gitleaks dir --no-banner --redact
+   --exit-code 1`. Then `git bundle create` of `refs/heads/<pinned branch>`, and gitleaks (`$LUCINA_AGENTD_GITLEAKS`,
+   default `~/.local/bin/gitleaks`) scans a bare clone of the bundle: `gitleaks git …`. Both scans come before anything
+   is sent. A finding, a scanner error, or no scanner at all: nothing is sent and the run is `failed` with the reason.
+2. `ssh -a -x -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o
+   ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes -o PermitLocalCommand=no -o ControlMaster=no -o
+   ControlPath=none -o StrictHostKeyChecking=yes -o SendEnv=-* -o Tunnel=no <alias> <line>`, with the bundle on stdin
+   and no `SSH_AUTH_SOCK` in its environment: the host clones the branch into `<work_root>/<id>/ws`. nezopt always
+   connects out. The host gets no key, no agent, no variable, no tunnel and no forwarding, and never pulls. Its host
+   key must already be in nezopt's `known_hosts`. The line runs under the host's shell prefix, or under `sh -c` when
+   the prefix is empty, so a login shell that is not POSIX never reads it.
+3. In that clone, with the scanned bytes on stdin: `CARGO_BUILD_JOBS=<cargo_jobs> nice -n 10 timeout -k 30 <s> qodercli
+   -p -m <model> …`. This is the lane wrapper's own call. GNU `timeout` signals its whole process group, so Qoder and
+   everything it started get TERM at the timeout and KILL 30 s later. The model is the qoder lane's, and `auto-free`
+   means `efficient`. The host keeps the exit code (non-zero when `qoder.json` says `"is_error": true`) in
+   `<id>/exit`, and its pid while it runs.
+4. The pinned branch's commits after the base come back in two calls. The host writes a bundle of them to
+   `<id>/back.bundle` and prints its size and sha256. A second call streams the file after a `LUCINA-BEGIN` line, and
+   nezopt takes exactly that many bytes after the line and checks the sum. A login profile that prints to stdout (the
+   S20's `bash -lc`) cannot get into the bundle. The stream may print only the announced size, the opening line and
+   1 MiB more, and its files go on every path. A bundle over 2 GiB is refused, and so is any other ssh output over
+   16 MiB (a host that floods a call fails the run). The bundle is fetched into the nezopt worktree with `--no-tags`
+   and every object checked (`transfer.fsckObjects`, `fetch.fsckObjects`). It is fast-forwarded onto the pinned branch
+   only when the worktree has that branch checked out, and the run's `afterHead` is then the fetched sha. Otherwise
+   (another branch checked out, or no fast-forward) the commits stay at `refs/lucina/remote/<id>`, the run is `failed`
+   with that note, and it has no `afterHead`.
+5. The end is decided like lane's: `failed` (Qoder's code, or commits that did not land on the pinned branch),
+   `ended_dirty` (files left uncommitted, or a clone that left the pinned branch), `ended_empty`, or `done`. A verify
+   runs only for commits that landed, on nezopt and never on the host, under `verify_runner`. A start with `--verify`
+   and no runner is refused. After a clean landing the remote directory is removed. In every other end it stays, and
+   the note names it: a dirty clone, one that left the branch, and commits that were kept at their own ref or could
+   not be fetched.
+
+Diffgate, review and `lagent merge` stay on nezopt, on the fetched commits. Git hooks that run there are nezopt's own:
+the worktree's `core.hooksPath` (or `.git/hooks`) on nezopt, never anything that came in the bundle, which carries
+commits and no hooks.
+
+**Loss.** An ssh call that breaks, or a host that stops answering (ServerAlive), makes the run `suspended`. So does a
+panic in the task that carries the run (its place in the launching set is let go of either way), and so does a run
+that is underway when agentd restarts. This is a new state: it is not failed, `lagent work wait` exits 11, and no end
+row is written. The job keeps `remoteDir`. `lagent work resume ID` (`POST /work/{id}/resume`) takes the run up with
+one compare-and-set that requires `suspended` and the resume count the caller read (`resumes`): two resumes at once
+start it once, a resume never acts on a run another took up in between ("the run changed meanwhile; try again"), and
+a resume that loses gives back only its own place in the launching set. The placement lock is held only
+around the count and that compare-and-set, never across a slow ssh call, so a resume never holds up a `start --host`.
+A plain resume needs the host in the table, online, and with room. It asks the run directory what it holds: a
+finished run is collected, one that never ran is run again in the same clone (its spec scanned again), a clone that
+never arrived is sent again, and a Qoder that is still running leaves the run suspended. `--here` asks the host first,
+with no lock held, and is refused while the host says its Qoder is still running, unless `--force`. Otherwise it
+fetches whatever was committed if the host answers, then reruns the brief on nezopt through `lane` from that head, with
+a `started` row whose `where` is the workspace again. `--here` does not need the host: one that is offline, or no
+longer in the host table, is not asked, and the run goes on as "lost and unreachable". Its remote directory is then
+orphaned on the host: nothing on nezopt points at it any more but the job's `remoteDir`, and removing it is the
+owner's. After any `--here` the remote directory stays on the host.
+
+**The board.** `GET /work` (and so `lagent work ls` and the WORK part of `lagent board`) and `GET /pipeline/board`
+carry `hosts`: each configured host, the last probe (online or offline, and when), and the runs it holds against
+`max_runs`. The poller probes each host once a minute.
+
+**What nothing secret going there means.** Only two things leave nezopt, each scanned before anything goes: the
+bundle of the pinned branch, and the exact spec bytes. No environment, no key, no agent, no forwarding, no lane home.
+The host's own Qoder sign-in is the host's. No fence runs on the host. The owner accepted that, as on surya. Risks the
+owner accepted: the host's own Qoder login and data stay on the host; a phone can be lost or taken, and with it the
+branch's history up to the run (scanned, but a scanner only finds what its rules know); a worker on the host can do
+anything the host's user can; a dropped ssh does not stop a remote Qoder, which runs on to its timeout (resume finds
+its end).
+
+Left for a second slice: incremental bundles (each run sends the branch's whole history, and gitleaks scans all of
+it); a stop for a remote run; resume refusing a reused pid; scanning the bundle that comes back; automatic placement;
+other lanes than Qoder on hosts.
+
 ## Files
 
 | What | Where |
@@ -286,4 +373,7 @@ prompt, if that comes within 24 h.
 | CLI | `crates/lucina-agentd/src/cli/pipe.rs` |
 | End-to-end test (adopt → queue → executor → archive; leases) | `crates/lucina-agentd/tests/pipeline.rs` |
 | Hook | `tools/pipeline-guard` |
+| Work on other hosts: the table, the probe, the shell lines | `crates/lucina-agentd/src/hosts.rs` |
+| The remote flow, suspend and resume | `crates/lucina-agentd/src/manager/work/remote.rs` |
+| End-to-end test (stand-in ssh, gitleaks, qodercli) | `crates/lucina-agentd/tests/remote_hosts.rs` |
 | Recipes and gates of this repo | `.lucina/pipeline.toml` |

@@ -961,7 +961,11 @@ async fn targets(client: &Client, args: &TargetArgs) -> Result<Vec<Value>, CmdEr
 }
 
 pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
-    let client = Client::new(cli.socket.clone().unwrap_or_else(default_socket));
+    let socket = match cli.socket.clone() {
+        Some(s) => s,
+        None => default_socket().map_err(|e| CmdError::new("NO_SOCKET", e))?,
+    };
+    let client = Client::new(socket);
     match &cli.command {
         Command::Run(a) => {
             let wait = !a.no_wait && !a.background;

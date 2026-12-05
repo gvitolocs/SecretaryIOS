@@ -54,8 +54,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_writer(std::io::stderr)
         .init();
     let args = Args::parse();
-    let state_dir = args.state_dir.unwrap_or_else(default_state_dir);
-    let socket = args.socket.unwrap_or_else(default_socket);
+    // No home and no flag: a plain error, never a guessed directory.
+    let state_dir = match args.state_dir {
+        Some(d) => d,
+        None => default_state_dir()?,
+    };
+    let socket = match args.socket {
+        Some(s) => s,
+        None => default_socket()?,
+    };
 
     // `lagent mcp`, which agents run, finds this socket through the environment.
     std::env::set_var(lucina_agentd::config::SOCKET_ENV, &socket);
@@ -91,13 +98,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(3600);
-    let pipeline = lucina_agentd::pipeline::Config::from_env(&state_dir);
-    // LA-C089: which build root this host has, and where the merge queue's targets go.
-    tracing::info!(
-        build_root = %pipeline.build_root.as_deref().map_or("none (no <passwd home>/mnt/mybook)".into(), |r| r.display().to_string()),
-        target_root = %pipeline.target_root.display(),
-        "pipeline build root"
-    );
     let options = Options {
         registry: Some(registry.clone()),
         notifier,
@@ -105,7 +105,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         gate: GateConfig::from_env(),
         workspaces: lucina_agentd::workspaces::Config::from_env(),
         terminals: lucina_agentd::terminals::Config::from_env(&state_dir),
-        pipeline,
+        pipeline: lucina_agentd::pipeline::Config::from_env(&state_dir),
         devices: lucina_agentd::devices::Config::from_env(&state_dir),
         work: lucina_agentd::manager::WorkConfig::from_env(&state_dir),
         caps: lucina_agentd::manager::CapsConfig::from_env(),

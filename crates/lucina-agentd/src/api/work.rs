@@ -6,6 +6,9 @@
 //! | GET | `/work` | `?lead=&direct=&old=` | `{jobs, leads, warning}` |
 //! | GET | `/work/{id}` | | job |
 //! | POST | `/work/{id}/wait` | `{timeoutSecs}` | job (final, or current when the time is up) |
+//! | POST | `/work/{id}/resume` | `{here?}` | job: a suspended run on its host again, or on nezopt with `here` (owner only) |
+//!
+//! `POST /work` also takes `host` and `timeoutSecs` (LA-C088): a Qoder run on another host.
 
 use std::time::Duration;
 
@@ -34,6 +37,27 @@ pub fn routes() -> Router<Manager> {
         .route("/work", get(list).post(start))
         .route("/work/{id}", get(show))
         .route("/work/{id}/wait", post(wait))
+        .route("/work/{id}/resume", post(resume))
+}
+
+#[derive(Deserialize, Default)]
+struct ResumeBody {
+    #[serde(default)]
+    here: bool,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn resume(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Option<Json<ResumeBody>>,
+) -> ApiResult {
+    allow(&m, &peer, &headers, false, "resume a work job")?;
+    let (here, force) = body.map_or((false, false), |Json(b)| (b.here, b.force));
+    to_json(m.work_resume(&id, here, force).await?)
 }
 
 async fn start(

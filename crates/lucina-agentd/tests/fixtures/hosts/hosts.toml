@@ -1,0 +1,18 @@
+# The host table agentd reads at start from <state dir>/hosts.toml (LA-C088): the two hosts
+# Lucina Agents may run Qoder work on besides nezopt. Absent file: no remote hosts.
+
+[hosts.s20]
+# The Samsung phone: Termux sshd on the tailnet, the tools inside a Debian proot.
+ssh = "s20"
+probe = "100.89.7.91:8022"
+shell = "proot-distro login debian -- bash -lc"
+work_root = "~/lucina-work"
+max_runs = 2
+cargo_jobs = 1
+
+[hosts.surya]
+# Plain Debian aarch64: no prefix, the command runs in the login shell ssh gives it.
+ssh = "surya"
+probe = "surya:22"
+shell = ""
+work_root = "~/lucina-work"

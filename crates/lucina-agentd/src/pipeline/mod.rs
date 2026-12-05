@@ -135,10 +135,6 @@ pub struct Spec {
     /// The configured boundary for cache cleanup; absent in jobs queued by older daemons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_root: Option<PathBuf>,
-    /// The host's build root as the daemon saw it when it queued the job (LA-R201 S1): the executor
-    /// guards a target under it with its marker. Absent on a host without one, and in older jobs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub build_root: Option<PathBuf>,
     /// Merge: the branch and the commit queued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -280,36 +276,6 @@ pub const DEVICES: &[(&str, &str)] = &[
     ("poco", "POCO X3 (surya): LucinaOS Diana"),
 ];
 
-/// The build root's marker (LA-C089): the regular file `<root>/.lucina-build-root`, written once by
-/// hand at install; it is there exactly when the root's volume is mounted.
-pub const BUILD_ROOT_MARKER: &str = ".lucina-build-root";
-
-/// The build root on the mybook disk (LA-C089): `<passwd home>/mnt/mybook/cargo-target`, the home
-/// read from the user database and never `$HOME`. Only a host with the directory
-/// `<passwd home>/mnt/mybook` has one (nezopt, mounted or not); elsewhere (surya) there is none, and
-/// nothing asks for its marker. A uid without a passwd home has none here either, but its executor
-/// fails its jobs closed (LA-R201 S1).
-pub fn build_root() -> Option<PathBuf> {
-    build_root_of(exec::passwd_home().as_deref())
-}
-
-/// The directory whose presence under the passwd home says the host has a build root.
-const MYBOOK_DIR: &str = "mnt/mybook";
-
-/// [`build_root`] for the passwd home `home`.
-fn build_root_of(home: Option<&Path>) -> Option<PathBuf> {
-    let mybook = home?.join(MYBOOK_DIR);
-    mybook.is_dir().then(|| mybook.join("cargo-target"))
-}
-
-/// The default target root: `<build root>/landing` on a host with a build root, with no fallback;
-/// on a host without one, `<home>/.cache/cargo-target` as before LA-C089.
-fn default_target_root(build_root: Option<PathBuf>, home: &Path) -> PathBuf {
-    build_root
-        .map(|r| r.join("landing"))
-        .unwrap_or_else(|| home.join(".cache/cargo-target"))
-}
-
 /// Where jobs live and how they are started.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -319,11 +285,8 @@ pub struct Config {
     pub lagent: PathBuf,
     /// Run jobs as transient systemd user units (`LUCINA_AGENTD_PIPELINE_SPAWN=direct` turns it off).
     pub systemd: bool,
-    /// `CARGO_TARGET_DIR`s go under it (`<build root>/landing`, [`build_root`]; on a host without
-    /// one, `~/.cache/cargo-target`).
+    /// `CARGO_TARGET_DIR`s go under it (`~/.cache/cargo-target`).
     pub target_root: PathBuf,
-    /// This host's build root ([`build_root`]), put into every job queued ([`Spec::build_root`]).
-    pub build_root: Option<PathBuf>,
     /// `$WT_ROOT` (`~/Projects/.worktrees`).
     pub work_root: PathBuf,
     /// SecretaryIOS's merge lock, which deploys also hold ([`MERGE_LOCK`]; `LUCINA_AGENTD_MERGE_LOCK` for tests).
@@ -350,15 +313,13 @@ impl Config {
         let projects = std::env::var_os("WT_PROJECTS")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join("Projects"));
-        let build_root = build_root();
         Config {
             dir: state_dir.join("pipeline"),
             lagent,
             systemd,
             target_root: std::env::var_os("LUCINA_AGENTD_TARGET_ROOT")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| default_target_root(build_root.clone(), &home)),
-            build_root,
+                .unwrap_or_else(|| home.join(".cache/cargo-target")),
             work_root: std::env::var_os("WT_ROOT")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| projects.join(".worktrees")),
@@ -618,7 +579,6 @@ mod tests {
             work_root: "/w".into(),
             target_dir: "/t".into(),
             target_root: None,
-            build_root: None,
             branch: Some("b".into()),
             head: Some("abc".into()),
             title: None,
@@ -696,91 +656,5 @@ mod tests {
             c.lock_for("/p/Lucina/LucinaOS", JobKind::Deploy),
             PathBuf::from(MERGE_LOCK)
         );
-    }
-
-    /// LA-C089 item 8: a host has the build root exactly when `<passwd home>/mnt/mybook` is there,
-    /// mounted or not; elsewhere the target root stays `<home>/.cache/cargo-target`.
-    #[test]
-    fn only_a_host_with_mnt_mybook_has_the_build_root() {
-        let scratch = tempfile::tempdir().unwrap();
-        let home = scratch.path().join("surya");
-        std::fs::create_dir_all(&home).unwrap();
-        assert_eq!(build_root_of(Some(&home)), None);
-        assert_eq!(
-            default_target_root(build_root_of(Some(&home)), &home),
-            home.join(".cache/cargo-target")
-        );
-        assert_eq!(build_root_of(None), None);
-        assert!(!home.join("mnt").exists(), "asking created the mount point");
-
-        let home = scratch.path().join("nezopt");
-        std::fs::create_dir_all(home.join("mnt/mybook")).unwrap();
-        let root = home.join("mnt/mybook/cargo-target");
-        assert_eq!(build_root_of(Some(&home)), Some(root.clone()));
-        assert_eq!(
-            default_target_root(build_root_of(Some(&home)), &home),
-            root.join("landing")
-        );
-        assert!(!root.exists(), "asking created the build root");
-    }
-
-    /// LA-C089: `Config::from_env` in a child of this test binary, with `HOME` at `home` and
-    /// `LUCINA_AGENTD_TARGET_ROOT` as `root`; the child prints its `target_root`.
-    fn target_root_in_child(home: &Path, root: Option<&Path>) -> PathBuf {
-        let mut c = std::process::Command::new(std::env::current_exe().unwrap());
-        c.args([
-            "pipeline::tests::the_default_landing_root_is_on_the_mybook_root_of_the_passwd_home",
-            "--exact",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("HOME", home)
-        .env("LA_C089_PRINT_TARGET_ROOT", "1");
-        match root {
-            Some(r) => c.env("LUCINA_AGENTD_TARGET_ROOT", r),
-            None => c.env_remove("LUCINA_AGENTD_TARGET_ROOT"),
-        };
-        let out = c.output().unwrap();
-        let text = String::from_utf8_lossy(&out.stdout).to_string();
-        text.lines()
-            .find_map(|l| l.split_once("target_root="))
-            .map(|(_, p)| PathBuf::from(p))
-            .unwrap_or_else(|| panic!("the child printed no target_root: {text}"))
-    }
-
-    #[test]
-    fn the_default_landing_root_is_on_the_mybook_root_of_the_passwd_home() {
-        if std::env::var_os("LA_C089_PRINT_TARGET_ROOT").is_some() {
-            let dir = tempfile::tempdir().unwrap();
-            println!(
-                "target_root={}",
-                Config::from_env(dir.path()).target_root.display()
-            );
-            return;
-        }
-        // The passwd home, asked of the user database here and not through the code under test.
-        let uid = rustix::process::getuid().as_raw().to_string();
-        let entry = std::process::Command::new("getent")
-            .args(["passwd", &uid])
-            .output()
-            .unwrap();
-        let entry = String::from_utf8_lossy(&entry.stdout).to_string();
-        let passwd_home = PathBuf::from(entry.trim().split(':').nth(5).unwrap());
-        let scratch = tempfile::tempdir().unwrap();
-        let fake_home = scratch.path().join("not-the-passwd-home");
-        let got = target_root_in_child(&fake_home, None);
-        // Item 8: only a host with `<passwd home>/mnt/mybook` has the build root (only looked at here).
-        if passwd_home.join("mnt/mybook").is_dir() {
-            assert_eq!(got, passwd_home.join("mnt/mybook/cargo-target/landing"));
-            assert!(
-                !got.starts_with(&fake_home),
-                "the default followed $HOME: {got:?}"
-            );
-        } else {
-            assert_eq!(got, fake_home.join(".cache/cargo-target"));
-        }
-        // The override still wins, as the tests use it.
-        let over = scratch.path().join("override");
-        assert_eq!(target_root_in_child(&fake_home, Some(&over)), over);
     }
 }

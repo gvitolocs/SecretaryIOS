@@ -60,12 +60,16 @@ pub enum LedgerCommand {
     },
 }
 
-fn ledger_for(state_dir: &Option<PathBuf>) -> Ledger {
-    let dir = state_dir
+/// The ledger in the state directory given, or the default one; no home is a refusal.
+fn ledger_for(state_dir: &Option<PathBuf>) -> Result<Ledger, CmdError> {
+    let dir = match state_dir
         .clone()
         .or_else(|| std::env::var_os("LUCINA_AGENTD_STATE_DIR").map(PathBuf::from))
-        .unwrap_or_else(crate::config::default_state_dir);
-    Ledger::in_state_dir(&dir)
+    {
+        Some(d) => d,
+        None => crate::config::default_state_dir().map_err(|e| CmdError::new("NO_STATE_DIR", e))?,
+    };
+    Ok(Ledger::in_state_dir(&dir))
 }
 
 fn env(name: &str) -> Option<String> {
@@ -150,7 +154,7 @@ pub fn attest(a: &AttestCli) -> Result<Output, CmdError> {
         Some(p) => p.clone(),
         None => std::env::current_dir().map_err(|e| CmdError::new("NO_CWD", e.to_string()))?,
     };
-    let lines = ledger::attest(&ledger_for(&a.state_dir), &dir, &args).map_err(err)?;
+    let lines = ledger::attest(&ledger_for(&a.state_dir)?, &dir, &args).map_err(err)?;
     let mut text = Vec::new();
     let mut js = Vec::new();
     for l in &lines {
@@ -187,7 +191,7 @@ pub fn attest(a: &AttestCli) -> Result<Output, CmdError> {
 pub fn ledger_cmd(cmd: &LedgerCommand) -> Result<Output, CmdError> {
     match cmd {
         LedgerCommand::Verify { state_dir } => {
-            let l = ledger_for(state_dir);
+            let l = ledger_for(state_dir)?;
             match l.read() {
                 Ok(es) => Ok(Output {
                     json: Some(
@@ -216,7 +220,7 @@ pub fn ledger_cmd(cmd: &LedgerCommand) -> Result<Output, CmdError> {
             repo,
             state_dir,
         } => {
-            let l = ledger_for(state_dir);
+            let l = ledger_for(state_dir)?;
             let mut es = l.read().map_err(|b| {
                 CmdError::new(
                     "LEDGER_BROKEN",

@@ -102,6 +102,9 @@ pub enum WorkState {
     Lost,
     /// The owner ended the run on purpose: `lane stop` says `stopped`.
     Stopped,
+    /// A run on another host lost the host mid-way: it is not failed, and `lagent work resume`
+    /// takes it up again (LA-C088). `lane` never gives this state.
+    Suspended,
 }
 
 impl WorkState {
@@ -142,6 +145,7 @@ impl WorkState {
             WorkState::EndedJobsQueued => "ended_jobs_queued",
             WorkState::Lost => "lost",
             WorkState::Stopped => "stopped",
+            WorkState::Suspended => "suspended",
         }
     }
 
@@ -166,6 +170,7 @@ impl WorkState {
             // 9 is what `lane wait` itself gives for a lost run; stopped takes the next code.
             WorkState::Lost => 9,
             WorkState::Stopped => 10,
+            WorkState::Suspended => 11,
         }
     }
 }
@@ -275,6 +280,26 @@ pub struct WorkJob {
     /// run agentd marked `lost` after repeated misses keeps this false and is followed for a day.
     #[serde(default)]
     pub lane_lost: bool,
+    /// The host the run is placed on (`s20`); `None` is nezopt (LA-C088).
+    #[serde(default)]
+    pub host: Option<String>,
+    /// The host the start asked for, kept when the run went to nezopt instead.
+    #[serde(default)]
+    pub wanted_host: Option<String>,
+    /// The run directory on the host (`~/lucina-work/<id>`), once the clone is there.
+    #[serde(default)]
+    pub remote_dir: Option<String>,
+    /// The run's timeout on the host, when the start gave one.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// The branch a run on another host was started on: the one sent and the only one its
+    /// commits may land on.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// How many times a resume took this run up. A resume that read the run before another one
+    /// took it compares this number, so it never acts on what it read (LA-C088).
+    #[serde(default)]
+    pub resumes: u32,
 }
 
 /// What [`parse_ls`] read from `lane ls --json`.
@@ -730,7 +755,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const ALL: [WorkState; 14] = [
+    const ALL: [WorkState; 15] = [
         WorkState::Starting,
         WorkState::Queued,
         WorkState::Running,
@@ -745,6 +770,7 @@ mod tests {
         WorkState::EndedEmpty,
         WorkState::Lost,
         WorkState::Stopped,
+        WorkState::Suspended,
     ];
 
     fn job(id: &str, lead: &str, state: WorkState, priority: Priority, created: &str) -> WorkJob {
@@ -781,6 +807,26 @@ mod tests {
         assert_eq!(WorkState::from_lane("sleeping"), None);
         assert_eq!(WorkState::from_lane(""), None);
         assert_eq!(WorkState::from_lane("lost"), Some(WorkState::Lost));
+        // Only agentd suspends a run: lane has no such word.
+        assert_eq!(WorkState::from_lane("suspended"), None);
+    }
+
+    #[test]
+    fn a_job_saved_before_hosts_existed_runs_on_nezopt() {
+        let old = json!({"id": "la-r001-x", "lead": "LA", "state": "running"});
+        let j: WorkJob = serde_json::from_value(old).unwrap();
+        assert_eq!(j.branch, None);
+        assert_eq!(
+            (j.host, j.wanted_host, j.remote_dir, j.timeout_secs),
+            (None, None, None, None)
+        );
+        let mut j = job("wk-1", "LA", WorkState::Suspended, Priority::Normal, "t");
+        j.host = Some("s20".into());
+        j.remote_dir = Some("~/lucina-work/wk-1".into());
+        let v = serde_json::to_value(&j).unwrap();
+        assert_eq!(v["host"], "s20");
+        assert_eq!(v["remoteDir"], "~/lucina-work/wk-1");
+        assert_eq!(v["state"], "suspended");
     }
 
     #[test]
@@ -800,6 +846,8 @@ mod tests {
             (WorkState::EndedEmpty, true, 8),
             (WorkState::Lost, true, 9),
             (WorkState::Stopped, true, 10),
+            // Resumable, so wait returns with its own code; nothing polls lane for it.
+            (WorkState::Suspended, true, 11),
         ];
         assert_eq!(want.len(), ALL.len());
         for (state, terminal, code) in want {

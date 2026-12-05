@@ -46,6 +46,7 @@ pub mod devices;
 pub mod env;
 pub mod external;
 pub mod guidelines;
+pub mod hosts;
 pub mod journal;
 pub mod jsonrpc;
 pub mod juno_mcp;

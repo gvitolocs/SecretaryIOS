@@ -561,7 +561,6 @@ impl Manager {
                 .display()
                 .to_string(),
             target_root: Some(self.pipeline().config.target_root.clone()),
-            build_root: self.pipeline().config.build_root.clone(),
             target_dir: self
                 .pipeline()
                 .config
@@ -644,7 +643,6 @@ impl Manager {
                 .display()
                 .to_string(),
             target_root: Some(self.pipeline().config.target_root.clone()),
-            build_root: self.pipeline().config.build_root.clone(),
             target_dir: self
                 .pipeline()
                 .config
@@ -1251,6 +1249,8 @@ impl Manager {
             "recentJobs": jobs.iter().filter(|j| j.state.done()).take(15).collect::<Vec<_>>(),
             "leases": self.leases(),
             "deploys": deploys,
+            // The hosts work may run on besides nezopt, with their last probe (LA-C088).
+            "hosts": self.work_hosts(),
         })
     }
 }
