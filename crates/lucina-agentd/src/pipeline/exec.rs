@@ -1173,12 +1173,18 @@ impl Exec {
         PathBuf::from(&self.spec.repo)
     }
 
-    /// The commit ledger the gates are pointed at (`LAGENT_COMMIT_LEDGER`).
-    fn ledger_path(&self) -> PathBuf {
-        match &self.spec.ledger {
-            Some(p) => PathBuf::from(p),
-            None => crate::ledger::Ledger::in_state_dir(&crate::config::default_state_dir()).path,
-        }
+    /// The commit ledger the gates are pointed at (`LAGENT_COMMIT_LEDGER`): the spec's, else the
+    /// one in the state directory under the executor's own `HOME` ([`Exec::source_env`]).
+    fn ledger_path(&self) -> Result<PathBuf, String> {
+        let home = self
+            .source_env
+            .iter()
+            .find(|(k, _)| k == "HOME")
+            .map(|(_, v)| v.clone());
+        ledger_path_in(
+            self.spec.ledger.as_deref(),
+            crate::config::default_state_dir_from(home),
+        )
     }
 
     /// Fetch, then the trunk's commit. A remote repo's trunk is the remote's: once the fetch is
@@ -1324,6 +1330,7 @@ impl Exec {
         let waivers = self.waivers_file();
         for g in gates {
             self.say(&format!("gate: {}", g.name));
+            let t = Instant::now();
             self.gate_env = if g.name == "diffgate" {
                 Vec::new()
             } else {
@@ -1331,13 +1338,25 @@ impl Exec {
                 if let Some(w) = &waivers {
                     env.push((repo::WAIVERS_ENV.to_string(), w.clone()));
                 }
-                env.push((
-                    repo::LEDGER_ENV.to_string(),
-                    self.ledger_path().display().to_string(),
-                ));
+                // A gate is never run without the ledger it is pointed at: one that cannot be
+                // found fails the gate, with the reason (fail closed).
+                match self.ledger_path() {
+                    Ok(p) => env.push((repo::LEDGER_ENV.to_string(), p.display().to_string())),
+                    Err(e) => {
+                        self.say(&format!("gate failed: {}: commit ledger: {e}", g.name));
+                        results.push(GateResult {
+                            name: g.name.clone(),
+                            command: g.run.clone(),
+                            ok: false,
+                            seconds: t.elapsed().as_secs(),
+                            flaky: false,
+                        });
+                        self.gate_env = Vec::new();
+                        return (results, Some(g.name.clone()));
+                    }
+                }
                 env
             };
-            let t = Instant::now();
             let mut ok = self.gate_sh(dir, g);
             let mut flaky = false;
             // Some tests time things or bind ports and fail when nezopt is loaded: a failed cargo
@@ -1605,13 +1624,15 @@ impl Exec {
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default();
-                let ledger = self.ledger_path();
-                let line = match crate::ledger::count_attested(&ledger, &repo, &name, &base, &head) {
+                let line = match self.ledger_path() {
+                    Err(e) => format!("commit ledger: {e}"),
+                    Ok(ledger) => match crate::ledger::count_attested(&ledger, &repo, &name, &base, &head) {
                     Some((total, have)) => format!(
                         "commit ledger: {have} of {total} non-merge commit(s) of the branch have a ledger entry ({})",
                         ledger.display()
                     ),
                     None => format!("commit ledger: could not list the branch's commits ({})", ledger.display()),
+                    },
                 };
                 self.say(&line);
             }
@@ -2014,6 +2035,18 @@ enum Stop {
     Blocked(String, Vec<String>),
 }
 
+/// The commit ledger: the spec's own, else the one in the state directory; a state directory
+/// that cannot be had (no home) is a refusal, not a guess.
+fn ledger_path_in(
+    spec_ledger: Option<&str>,
+    state_dir: Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    match spec_ledger {
+        Some(p) => Ok(PathBuf::from(p)),
+        None => state_dir.map(|d| crate::ledger::Ledger::in_state_dir(&d).path),
+    }
+}
+
 /// The files git names when it refuses a merge (indented lines of its error).
 fn blocking_files(err: &str) -> Vec<String> {
     err.lines()
@@ -2029,6 +2062,48 @@ mod tests {
     use super::*;
     use crate::testutil::write_exec;
     use std::ffi::OsString;
+
+    #[test]
+    fn a_gate_with_no_commit_ledger_fails_and_says_why() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (_origin, repo) = setup(root);
+        std::fs::create_dir_all(repo.join(".lucina")).unwrap();
+        std::fs::write(
+            repo.join(".lucina/pipeline.toml"),
+            "[merge]\ndiffgate = false\n[[gate]]\nname = \"plain\"\nrun = \"true\"\n",
+        )
+        .unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "rules"]);
+        git(&repo, &["push", "-q", "origin", "main"]);
+        git(&repo, &["checkout", "-q", "-b", "topic"]);
+        let head = commit(&repo, "b.txt", "b\n", "add b");
+        let dir = root.join("job-no-home");
+        std::fs::create_dir_all(&dir).unwrap();
+        // No ledger in the spec and no HOME to find the default one in.
+        let mut x = Exec::open(&dir, spec(root, &repo, "topic", &head)).unwrap();
+        x.source_env.retain(|(k, _)| k != "HOME");
+        let out = x.merge();
+        assert_eq!(out.code, "GATE_FAILED", "{out:?}");
+        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
+        assert!(
+            log.contains("commit ledger") && log.contains("HOME"),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn a_ledger_with_no_state_directory_is_a_refusal_not_a_panic() {
+        assert_eq!(
+            ledger_path_in(Some("/l/ledger.jsonl"), Err("HOME is not set".into())),
+            Ok(PathBuf::from("/l/ledger.jsonl"))
+        );
+        let e = ledger_path_in(None, Err("HOME is not set".into())).unwrap_err();
+        assert!(e.contains("HOME"), "{e}");
+        let ok = ledger_path_in(None, Ok(PathBuf::from("/s"))).unwrap();
+        assert!(ok.starts_with("/s"), "{}", ok.display());
+    }
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let o = Command::new("git")
@@ -2261,6 +2336,8 @@ mod tests {
         let dir = root.join("job-fn");
         std::fs::create_dir_all(&dir).unwrap();
         let mut x = Exec::open(&dir, spec(root, &repo, "topic", &head)).unwrap();
+        // The gate runs with a commit ledger, as a real merge job has one.
+        x.spec.ledger = Some(root.join("ledger.jsonl").display().to_string());
         x.path = format!("{}:{}", bin.display(), x.path);
         x.source_env =
             crate::testutil::env_source(&[("BASH_FUNC_cargo%%", "() { echo HIJACKED; }")]);
@@ -4746,6 +4823,8 @@ mod tests {
         let head = commit(&repo, "b.txt", "b\n", "add b");
         let (mut x, dir) = slot_exec(root, Some(bq.clone()));
         x.spec = spec(root, &repo, "topic", &head);
+        // The gates run with a commit ledger, as a real merge job has one.
+        x.spec.ledger = Some(root.join("ledger.jsonl").display().to_string());
         let out = x.merge();
         assert_eq!(out.code, "MERGED", "{out:?}\n{}", slot_log(&dir));
         assert!(
@@ -4769,6 +4848,7 @@ mod tests {
         let head = commit(&repo, "c.txt", "c\n", "add c");
         let (mut x, dir) = slot_exec(root, Some(bq));
         x.spec = spec(root, &repo, "topic2", &head);
+        x.spec.ledger = Some(root.join("ledger.jsonl").display().to_string());
         x.path = format!("{}:{}", bin.display(), x.path);
         let out = x.merge();
         assert_eq!(out.code, "MERGED", "{out:?}\n{}", slot_log(&dir));
@@ -4950,6 +5030,8 @@ mod tests {
         let head = commit(&repo, "b.txt", "b\n", "add b");
         let (mut x, dir) = slot_exec(root, Some(bq));
         x.spec = spec(root, &repo, "topic", &head);
+        // The gate runs with a commit ledger, as a real merge job has one.
+        x.spec.ledger = Some(root.join("ledger.jsonl").display().to_string());
         let out = x.merge();
         let log = slot_log(&dir);
         assert_eq!(out.code, "GATE_FAILED", "{out:?}\n{log}");

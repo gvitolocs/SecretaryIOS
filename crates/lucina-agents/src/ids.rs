@@ -954,7 +954,8 @@ pub fn run_state_for(work_state: WorkState, empty: Option<bool>) -> Option<&'sta
         | WorkState::EndedJobsQueued
         | WorkState::Lost
         | WorkState::Stopped => Some("failed"),
-        WorkState::Starting | WorkState::Queued | WorkState::Running => None,
+        // A suspended run is resumable: it has not ended, so it owes no end row (LA-C088).
+        WorkState::Starting | WorkState::Queued | WorkState::Running | WorkState::Suspended => None,
     }
 }
 
@@ -1938,6 +1939,7 @@ GC\tJS\tgarbage collector, twice\nHOST\tLucinaJS: host objects (CRASH-04)\nREENT
         assert_eq!(run_state_for(Done, None), None);
         assert_eq!(run_state_for(Done, Some(false)), None);
         assert_eq!(run_state_for(Done, Some(true)), Some("empty"));
+        assert_eq!(run_state_for(Suspended, None), None);
         for s in [
             Failed,
             VerifyFailed,

@@ -48,9 +48,7 @@ pub fn is_juno_tool(name: &str) -> bool {
 /// behaviour: a card on every call, never preapproved) is on when
 /// `$HOME/.config/lucina-agentd/juno-decide.ask` exists or `JUNO_DECIDE_ASK=1`.
 pub fn juno_ask_mode() -> bool {
-    let file = home()
-        .join(".config/lucina-agentd/juno-decide.ask")
-        .exists();
+    let file = ask_file_at(home());
     ask_mode_from(
         std::env::var_os("JUNO_DECIDE_ASK")
             .as_deref()
@@ -59,16 +57,22 @@ pub fn juno_ask_mode() -> bool {
     )
 }
 
+/// Whether the ask switch file is there under `home`. A home that is not known counts as the
+/// switch being on: every juno call asks the owner rather than running unasked.
+fn ask_file_at(home: Result<PathBuf, String>) -> bool {
+    home.map(|h| h.join(".config/lucina-agentd/juno-decide.ask").exists())
+        .unwrap_or(true)
+}
+
 /// The pure switch behind [`juno_ask_mode`]: on iff the env var is exactly `1` or the
 /// switch file exists.
 fn ask_mode_from(env_value: Option<&str>, ask_file_exists: bool) -> bool {
     env_value == Some("1") || ask_file_exists
 }
 
-fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+/// `$HOME`, refused rather than replaced by a shared directory when it is not set.
+fn home() -> Result<PathBuf, String> {
+    crate::config::home_from(std::env::var_os("HOME"))
 }
 
 fn config_dir_at(home: &Path) -> PathBuf {
@@ -474,7 +478,8 @@ async fn call(args: &Value) -> Result<String, String> {
             .filter(|u| (1..=MAX_TIMEOUT_SECS).contains(u))
             .ok_or("`timeout_seconds`: an integer 1..600")?,
     };
-    let result = run_call(command, timeout_seconds, &home()).await?;
+    let home = home().map_err(|e| format!("{e}: the juno key has no home"))?;
+    let result = run_call(command, timeout_seconds, &home).await?;
     Ok(serde_json::to_string(&result).unwrap_or_else(|_| "{}".into()))
 }
 
@@ -521,6 +526,17 @@ pub async fn serve() -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::testutil::write_exec;
+
+    #[test]
+    fn an_unknown_home_turns_ask_mode_on() {
+        assert!(ask_file_at(Err("HOME is not set".into())));
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!ask_file_at(Ok(dir.path().to_path_buf())));
+        let switch = dir.path().join(".config/lucina-agentd");
+        std::fs::create_dir_all(&switch).unwrap();
+        std::fs::write(switch.join("juno-decide.ask"), "").unwrap();
+        assert!(ask_file_at(Ok(dir.path().to_path_buf())));
+    }
 
     #[test]
     fn ask_mode_switch() {
