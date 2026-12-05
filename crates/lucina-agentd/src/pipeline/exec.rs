@@ -160,6 +160,52 @@ enum BqSource {
     Fixed(Option<PathBuf>),
 }
 
+/// `p` as the path it names, for the build-root guard (LA-R205b c): its deepest part that exists
+/// canonicalised (links and `..` in it resolved), the rest with `.` and `..` taken out by hand.
+fn resolved(p: &Path) -> PathBuf {
+    for base in p.ancestors() {
+        if let Ok(out) = std::fs::canonicalize(base) {
+            return lexical(&out.join(p.strip_prefix(base).unwrap_or(Path::new(""))));
+        }
+    }
+    lexical(p)
+}
+
+/// `p` with `.` and `..` taken out by hand, links left as written.
+fn lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in p.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Is `target` under `root`, as written (`..` taken out) or as the paths they name ([`resolved`])?
+/// Either is enough: a link on the way must not take a target out of its root's guard.
+fn is_under(target: &Path, root: &Path) -> bool {
+    lexical(target).starts_with(lexical(root)) || resolved(target).starts_with(resolved(root))
+}
+
+/// The exit of a gate's bq wrapper that found the build root's marker gone at the grant (LA-R205b 1).
+const SLOT_NOT_MOUNTED_EXIT: i32 = 96;
+
+/// The executor's own reading of its passwd home, for the build-root guard (LA-R201 S1): a target
+/// under `<home>/mnt/mybook` is guarded whatever the job's spec says, and a home that cannot be read
+/// fails the job closed. A field of the executor so that a test stands one in.
+#[derive(Clone, Debug)]
+enum PasswdHome {
+    /// A test that does not give one: only the spec's build root guards.
+    Unasked,
+    Found(PathBuf),
+    Unreadable,
+}
+
 /// What looking for `bq` found.
 #[derive(Debug, PartialEq, Eq)]
 enum BqFind {
@@ -192,12 +238,22 @@ fn bq_usage_is_ours(usage: &str) -> bool {
 /// script writes the marker (a temporary file renamed into place, so the executor never reads half
 /// of it), unsets the two names it was handed and `exec`s the gate command as `bash -c <command>
 /// bash`, the shape every gate step has. A marker that cannot be written ends the job with 97
-/// instead of running a gate whose clock never starts.
-fn slot_wrapper(bq: &Path, who: &str, cap_secs: u64) -> String {
+/// instead of running a gate whose clock never starts. After the grant, and before the gate
+/// command, each build-root marker in `markers` must still be a regular file and not a link: the
+/// wait may have lasted long enough for the disk to go away (LA-R205b 1); if one is not, the job
+/// ends with [`SLOT_NOT_MOUNTED_EXIT`] and the gate never starts.
+fn slot_wrapper(bq: &Path, who: &str, cap_secs: u64, markers: &[PathBuf]) -> String {
+    let mounted: String = markers
+        .iter()
+        .map(|m| {
+            let q = repo::shell_quote(&m.display().to_string());
+            format!("{{ [ -f {q} ] && [ ! -L {q} ]; }} || exit {SLOT_NOT_MOUNTED_EXIT}; ")
+        })
+        .collect();
     let script = format!(
         "m=${SLOT_GRANT_VAR}; c=${SLOT_COMMAND_VAR}; unset {SLOT_COMMAND_VAR} {SLOT_GRANT_VAR}; \
          {{ printf %s \"$BQ_SLOT\" > \"$m.tmp\" && mv \"$m.tmp\" \"$m\"; }} || exit 97; \
-         exec bash -c \"$c\" bash"
+         {mounted}exec bash -c \"$c\" bash"
     );
     format!(
         "exec {} run --class long --priority gate --max-wait {cap_secs} --who {} -- bash -c {} bash",
@@ -239,7 +295,7 @@ fn queue_failure(code: Option<i32>, bq_says: &str, waited_secs: u64) -> String {
 
 /// The home directory of this uid from the passwd entry, as `scripts/check-fast` reads it: never
 /// `$HOME`.
-fn passwd_home() -> Option<PathBuf> {
+pub(super) fn passwd_home() -> Option<PathBuf> {
     let uid = rustix::process::getuid().as_raw();
     let from_line = |l: &str| {
         let f: Vec<&str> = l.split(':').collect();
@@ -380,6 +436,15 @@ struct Exec {
     /// this unit does. A field of the executor, not a name a step could set. `None`: not run as that
     /// unit (a test, a child-process fallback), and every step says so.
     executor_unit: Option<String>,
+    /// The passwd home the executor read itself ([`PasswdHome`]); with [`Spec::build_root`], what
+    /// says which build root's marker guards the target ([`Exec::build_root_mounted`]).
+    home: PasswdHome,
+    /// The line a failed build-root check said (LA-R201 M1): once a step finds the root unmounted,
+    /// every later step is refused with it and the job ends with it.
+    not_mounted: Option<String>,
+    /// The step being run does not use the target and is not guarded ([`Exec::sh_unguarded`]: a
+    /// deploy's health and `deploy-guard record`, which must check and record an install that happened).
+    unguarded: bool,
 }
 
 /// The unit this process runs in, when it is the runner unit of `job_id`: the last component of its
@@ -437,6 +502,13 @@ impl Exec {
             queue_slack: QUEUE_SLACK,
             grants: 0,
             queue_failed: false,
+            home: if cfg!(test) {
+                PasswdHome::Unasked
+            } else {
+                passwd_home().map_or(PasswdHome::Unreadable, PasswdHome::Found)
+            },
+            not_mounted: None,
+            unguarded: false,
             spec,
             log,
             path,
@@ -498,12 +570,142 @@ impl Exec {
         }
     }
 
-    /// Finish cleanup while the executor still holds the job's flock, regardless of outcome.
+    /// The roots guarding a target (LA-R201 S1): the one the daemon queued the job with, when the
+    /// target is under it, and, from the executor's own passwd home, `<home>/mnt/mybook/cargo-target`
+    /// for any target under `<home>/mnt/mybook`, whether or not that directory is there now. Paths are
+    /// compared as the paths they name ([`resolved`], LA-R205b c). An unreadable home fails closed
+    /// where a build root is in play: the spec names one, or the target has a `mnt/mybook`
+    /// component (LA-R205b a); elsewhere the job carries on.
+    fn guard_roots(&self) -> Result<Vec<PathBuf>, String> {
+        let target = Path::new(&self.spec.target_dir);
+        let mut roots = Vec::new();
+        if let Some(root) = self
+            .spec
+            .build_root
+            .as_ref()
+            .filter(|r| is_under(target, r))
+        {
+            roots.push(root.clone());
+        }
+        match &self.home {
+            PasswdHome::Unasked => {}
+            PasswdHome::Unreadable => {
+                let mybook: Vec<_> = Path::new(super::MYBOOK_DIR).components().collect();
+                let has_mybook = [lexical(target), resolved(target)].iter().any(|t| {
+                    let parts: Vec<_> = t.components().collect();
+                    parts.windows(2).any(|w| w == mybook)
+                });
+                if self.spec.build_root.is_some() || has_mybook {
+                    return Err("the build root cannot be checked: the home directory of this uid cannot be read from the passwd entry".into());
+                }
+            }
+            PasswdHome::Found(home) => {
+                let mybook = home.join(super::MYBOOK_DIR);
+                if is_under(target, &mybook) {
+                    roots.push(mybook.join("cargo-target"));
+                }
+            }
+        }
+        Ok(roots)
+    }
+
+    /// LA-C089: a target under the build root is used only while `<root>/.lucina-build-root` is a
+    /// regular file (not a link, not a directory): without it the volume is not mounted, and the job
+    /// fails before anything (cargo included) creates the root on `/`.
+    ///
+    /// For each root guarding the target ([`Exec::guard_roots`]): the marker is a regular file, and
+    /// neither the root nor a folder under it on the way to the target is a symbolic link (each is a
+    /// folder or not there yet; LA-R205b b). `Err` is the one line the job says.
+    fn build_root_mounted(&self) -> Result<(), String> {
+        let target = Path::new(&self.spec.target_dir);
+        for root in self.guard_roots()? {
+            match std::fs::symlink_metadata(root.join(super::BUILD_ROOT_MARKER)) {
+                Ok(m) if m.file_type().is_file() => {}
+                _ => {
+                    return Err(format!(
+                        "the build root's volume is not mounted: {} has no {}",
+                        root.display(),
+                        super::BUILD_ROOT_MARKER
+                    ))
+                }
+            }
+            let linked =
+                |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+            if linked(&root) {
+                return Err(format!(
+                    "the build root is not usable: {} is a symbolic link",
+                    root.display()
+                ));
+            }
+            // The folders from the root down to the target, as written where the target is written
+            // under the root, else as the paths they name.
+            let (mut p, rest) = match lexical(target).strip_prefix(lexical(&root)) {
+                Ok(rest) => (lexical(&root), rest.to_path_buf()),
+                Err(_) => {
+                    let base = resolved(&root);
+                    let rest = resolved(target)
+                        .strip_prefix(&base)
+                        .map(Path::to_path_buf)
+                        .unwrap_or_default();
+                    (base, rest)
+                }
+            };
+            for part in rest.components() {
+                p.push(part);
+                if linked(&p) {
+                    return Err(format!(
+                        "the build root is not usable: {} is a symbolic link",
+                        p.display()
+                    ));
+                }
+                if !p.is_dir() {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Exec::build_root_mounted`], asked again before every step that can use the target (LA-R201
+    /// M1: the volume can go away mid-job). Sticky: once it fails, it fails for the rest of the job.
+    fn check_build_root(&mut self) -> Result<(), String> {
+        if let Some(line) = &self.not_mounted {
+            return Err(line.clone());
+        }
+        self.build_root_mounted().inspect_err(|line| {
+            self.not_mounted = Some(line.clone());
+        })
+    }
+
+    /// Finish cleanup while the executor still holds the job's flock, regardless of outcome. A job
+    /// that found its build root unmounted sweeps nothing. At the start it ends with that line; later
+    /// (LA-R205b 2) a job that did its work (a merge pushed, a deploy recorded) keeps its outcome,
+    /// `ok` and `landed`, with the line logged and added to its message (LA-R210 s2), and a failed
+    /// one becomes `BUILD_ROOT_NOT_MOUNTED` with the line before its own failure text, `landed` and
+    /// the rest kept. The root is checked once more after the work (LA-R210 s1): a step that does
+    /// not check (an install, health, record) may have run while the disk went away.
     fn job(&mut self) -> Outcome {
-        let outcome = match self.spec.kind {
+        if let Err(line) = self.check_build_root() {
+            return fail("BUILD_ROOT_NOT_MOUNTED", line);
+        }
+        let mut outcome = match self.spec.kind {
             JobKind::Merge => self.merge(),
             JobKind::Deploy => self.deploy(),
         };
+        let _ = self.check_build_root();
+        if let Some(line) = self.not_mounted.clone() {
+            if outcome.ok {
+                self.say(&format!(
+                    "{line} (after the job's work: {} stands; no sweep)",
+                    outcome.code
+                ));
+                outcome.message = format!("{}; {line}", outcome.message);
+            } else {
+                outcome.message = format!("{line}; {}", outcome.message);
+                outcome.code = "BUILD_ROOT_NOT_MOUNTED".into();
+            }
+            return outcome;
+        }
         let root = self
             .spec
             .target_root
@@ -557,6 +759,15 @@ impl Exec {
             let _ = writeln!(self.log, "{e}");
         }
         r
+    }
+
+    /// [`Exec::sh`] for a step that does not use the target (`deploy-guard record`, a deploy's
+    /// health): not refused when the build root went away (LA-R205b 2, LA-R210 s4).
+    fn sh_unguarded(&mut self, cwd: &Path, cmd: &str, timeout_min: u64) -> bool {
+        self.unguarded = true;
+        let ok = self.sh(cwd, cmd, timeout_min);
+        self.unguarded = false;
+        ok
     }
 
     /// `bash -c cmd` in `cwd` with output into the log, under `timeout_min` minutes. Returns its
@@ -621,9 +832,17 @@ impl Exec {
                     self.grants += 1;
                     let dir = std::fs::canonicalize(&self.dir).unwrap_or_else(|_| self.dir.clone());
                     let who = format!("lagent-merge-{}", self.spec.job_id);
+                    // The markers the wrapper checks again at the grant (a root that cannot be had
+                    // refuses the step anyway, before bq is started).
+                    let markers: Vec<PathBuf> = self
+                        .guard_roots()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|r| r.join(super::BUILD_ROOT_MARKER))
+                        .collect();
                     slot_run = Some(SlotRun {
                         name: name.to_string(),
-                        wrapper: slot_wrapper(&bq, &who, self.bq_queue_cap_secs),
+                        wrapper: slot_wrapper(&bq, &who, self.bq_queue_cap_secs, &markers),
                         marker: dir.join(format!("grant-{}", self.grants)),
                         queue_cap_secs: self.bq_queue_cap_secs,
                     });
@@ -919,6 +1138,14 @@ impl Exec {
         timed_out: &str,
         slot: Option<&SlotRun>,
     ) -> Option<String> {
+        // LA-R201 M1: every step (warm-up, gate, metadata read, deploy build, install, health) can
+        // use the target, so each one asks again whether the build root is still mounted; a step
+        // that does not use it (`deploy-guard record`) is run with `unguarded`.
+        if !self.unguarded {
+            if let Err(line) = self.check_build_root() {
+                return Some(line);
+            }
+        }
         // A step with a slot says its command line when it is granted; "queued" is said once the
         // `bq run` has started (R090 F11), not before bash, the scope and bq are known to exist.
         if slot.is_none() {
@@ -1142,6 +1369,15 @@ impl Exec {
                 self.say(&format!("failed: {waited}"));
                 self.queue_failed = true;
                 return Some(waited);
+            }
+        }
+        // LA-R205b 1: the wrapper found a build-root marker gone at the grant and never started the
+        // gate. Read as that only while the root really is unmounted, so a gate's own exit 96 stays
+        // the gate's.
+        if slot.is_some() && ended.status.and_then(|s| s.code()) == Some(SLOT_NOT_MOUNTED_EXIT) {
+            if let Err(line) = self.check_build_root() {
+                self.say(&format!("failed: {line}"));
+                return Some(line);
             }
         }
         if ended.timed_out {
@@ -1958,8 +2194,10 @@ impl Exec {
                 ..Outcome::default()
             };
         }
+        // Health asks the installed runtime, not the target: not guarded (LA-R210 s4), so an
+        // install the disk outlived is still checked and recorded.
         if let Some(health) = &recipe.health {
-            if !self.sh(&dir, health, 5) {
+            if !self.sh_unguarded(&dir, health, 5) {
                 return Outcome {
                     ok: false,
                     code: "UNHEALTHY".into(),
@@ -1980,7 +2218,9 @@ impl Exec {
             )),
             self.spec.job_id
         );
-        if !self.sh(
+        // The install happened: record it even if the build root went away meanwhile. The record
+        // does not use the target, so it is not guarded (LA-R205b 2).
+        if !self.sh_unguarded(
             &dir,
             &format!(
                 "deploy-guard record --runtime {rq} --repo {dq} --note {}",
@@ -2085,6 +2325,7 @@ mod tests {
             work_root: root.join("wt").display().to_string(),
             target_dir: root.join("target").display().to_string(),
             target_root: Some(root.to_path_buf()),
+            build_root: None,
             branch: Some(branch.into()),
             head: Some(head.into()),
             title: Some("t".into()),
@@ -2106,6 +2347,634 @@ mod tests {
         // No cargo or diffgate gates in a repo without crates and with diffgate off.
         let mut x = Exec::open(&dir, spec).unwrap();
         x.merge()
+    }
+
+    /// LA-C089: a `kind` job whose landing target lies under the build root `<scratch>/mybook/cargo-target`,
+    /// with the root's marker `missing`, a regular `file`, a `dir` or a `link` to a file. The job has
+    /// no branch and no runtime, so past the guard it ends `INVALID` without touching anything.
+    fn job_under_build_root(scratch: &Path, kind: JobKind, marker: &str) -> (Outcome, PathBuf) {
+        let build = scratch.join("mybook/cargo-target");
+        let m = build.join(crate::pipeline::BUILD_ROOT_MARKER);
+        match marker {
+            "missing" => {}
+            "file" => {
+                std::fs::create_dir_all(&build).unwrap();
+                std::fs::write(&m, "").unwrap();
+            }
+            "dir" => std::fs::create_dir_all(&m).unwrap(),
+            "link" => {
+                std::fs::create_dir_all(&build).unwrap();
+                std::fs::write(scratch.join("elsewhere"), "").unwrap();
+                std::os::unix::fs::symlink(scratch.join("elsewhere"), &m).unwrap();
+            }
+            other => panic!("no marker case {other}"),
+        }
+        let mut s = spec(scratch, scratch, "b", "h");
+        s.kind = kind;
+        s.branch = None;
+        s.target_root = Some(build.join("landing"));
+        s.target_dir = build.join("landing/R-landing").display().to_string();
+        s.build_root = Some(build.clone());
+        let dir = scratch.join(format!("job-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut x = Exec::open(&dir, s).unwrap();
+        (x.job(), build)
+    }
+
+    #[test]
+    fn a_job_under_a_build_root_without_its_marker_fails_at_once_and_creates_nothing() {
+        for kind in [JobKind::Merge, JobKind::Deploy] {
+            let root = tempfile::tempdir().unwrap();
+            let (out, build) = job_under_build_root(root.path(), kind, "missing");
+            assert!(!out.ok);
+            assert_eq!(out.code, "BUILD_ROOT_NOT_MOUNTED", "{kind:?}: {out:?}");
+            assert_eq!(
+                out.message,
+                format!(
+                    "the build root's volume is not mounted: {} has no .lucina-build-root",
+                    build.display()
+                )
+            );
+            assert!(
+                !root.path().join("mybook").exists(),
+                "{kind:?} created something of the root"
+            );
+        }
+    }
+
+    #[test]
+    fn a_marker_that_is_a_link_or_a_directory_is_not_the_marker() {
+        for marker in ["link", "dir"] {
+            let root = tempfile::tempdir().unwrap();
+            let (out, build) = job_under_build_root(root.path(), JobKind::Merge, marker);
+            assert_eq!(out.code, "BUILD_ROOT_NOT_MOUNTED", "{marker}: {out:?}");
+            assert!(
+                !build.join("landing").exists(),
+                "{marker}: the landing folder was made"
+            );
+        }
+    }
+
+    #[test]
+    fn a_job_under_a_build_root_with_its_marker_goes_past_the_guard() {
+        for kind in [JobKind::Merge, JobKind::Deploy] {
+            let root = tempfile::tempdir().unwrap();
+            let (out, _) = job_under_build_root(root.path(), kind, "file");
+            assert_eq!(out.code, "INVALID", "{kind:?}: {out:?}");
+        }
+    }
+
+    /// LA-C089 item 8: a merge on a host whose passwd home is `<scratch>/home`, with or without
+    /// `mnt/mybook` and the marker, its root and target as the daemon would set them.
+    fn merge_on_host(scratch: &Path, mybook: bool, marker: bool) -> (Outcome, PathBuf) {
+        let home = scratch.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        if mybook {
+            std::fs::create_dir_all(home.join("mnt/mybook")).unwrap();
+        }
+        if marker {
+            let root = home.join("mnt/mybook/cargo-target");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join(crate::pipeline::BUILD_ROOT_MARKER), "").unwrap();
+        }
+        let build = crate::pipeline::build_root_of(Some(&home));
+        let target_root = crate::pipeline::default_target_root(build.clone(), &home);
+        let mut s = spec(scratch, scratch, "b", "h");
+        s.branch = None;
+        s.target_dir = target_root.join("R-landing").display().to_string();
+        s.target_root = Some(target_root);
+        s.build_root = build;
+        let dir = scratch.join("job");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut x = Exec::open(&dir, s).unwrap();
+        (x.job(), home)
+    }
+
+    #[test]
+    fn a_host_with_mnt_mybook_demands_the_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let (out, home) = merge_on_host(root.path(), true, false);
+        assert_eq!(out.code, "BUILD_ROOT_NOT_MOUNTED", "{out:?}");
+        assert!(!home.join("mnt/mybook/cargo-target").exists());
+        assert!(
+            !home.join(".cache").exists(),
+            "it fell back to the old root"
+        );
+        let root = tempfile::tempdir().unwrap();
+        let (out, _) = merge_on_host(root.path(), true, true);
+        assert_eq!(out.code, "INVALID", "{out:?}");
+    }
+
+    #[test]
+    fn a_host_without_mnt_mybook_keeps_the_old_root_and_never_asks_for_the_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let (out, home) = merge_on_host(root.path(), false, false);
+        assert_eq!(out.code, "INVALID", "{out:?}");
+        assert!(!home.join("mnt").exists(), "it made the mount point");
+    }
+
+    /// LA-R201 M1: a mounted build root `<root>/mybook/cargo-target` (marker present) that a step of the
+    /// job unmounts part way (by removing the marker). Returns the build root and its marker.
+    fn mounted_build_root(root: &Path) -> (PathBuf, PathBuf) {
+        let build = root.join("mybook/cargo-target");
+        std::fs::create_dir_all(&build).unwrap();
+        let marker = build.join(crate::pipeline::BUILD_ROOT_MARKER);
+        std::fs::write(&marker, "").unwrap();
+        (build, marker)
+    }
+
+    /// A `kind` job of `spec` whose landing target lies under `build`, run whole ([`Exec::job`]),
+    /// with `bin` ahead on the job's PATH. Returns the outcome and the job log.
+    fn job_on_build_root(
+        root: &Path,
+        build: &Path,
+        mut s: Spec,
+        bin: Option<&Path>,
+    ) -> (Outcome, String) {
+        s.target_root = Some(build.join("landing"));
+        s.target_dir = build.join("landing/R-landing").display().to_string();
+        s.build_root = Some(build.to_path_buf());
+        let dir = root.join(format!("job-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut x = Exec::open(&dir, s).unwrap();
+        if let Some(bin) = bin {
+            x.path = format!("{}:{}", bin.display(), x.path);
+        }
+        let out = x.job();
+        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
+        (out, log)
+    }
+
+    /// What every case of M1 asks: the job ends not mounted, the landing folder was never made, and
+    /// the closing sweep did not run. The message is the line, then the failed step's own text
+    /// (LA-R205b 2).
+    fn assert_ended_not_mounted(out: &Outcome, log: &str, build: &Path) {
+        assert_eq!(out.code, "BUILD_ROOT_NOT_MOUNTED", "{out:?}\nLOG:\n{log}");
+        assert!(
+            out.message.starts_with(&format!(
+                "the build root's volume is not mounted: {} has no .lucina-build-root; ",
+                build.display()
+            )),
+            "{out:?}"
+        );
+        assert!(
+            !build.join("landing").exists(),
+            "a step made the landing folder\nLOG:\n{log}"
+        );
+        assert!(!log.contains("target sweep:"), "the sweep ran\nLOG:\n{log}");
+    }
+
+    #[test]
+    fn a_marker_removed_between_two_gates_stops_the_second() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (build, marker) = mounted_build_root(root);
+        let (_origin, repo) = setup(root);
+        std::fs::create_dir_all(repo.join(".lucina")).unwrap();
+        std::fs::write(
+            repo.join(".lucina/pipeline.toml"),
+            format!(
+                "[merge]\ndiffgate = false\ncargo = \"off\"\n[[gate]]\nname = \"unmount\"\nrun = 'rm -f \"{}\"'\n[[gate]]\nname = \"build\"\nrun = 'mkdir -p \"$CARGO_TARGET_DIR\"'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "rules"]);
+        git(&repo, &["push", "-q", "origin", "main"]);
+        git(&repo, &["checkout", "-q", "-b", "topic"]);
+        let head = commit(&repo, "b.txt", "b\n", "add b");
+        let (out, log) = job_on_build_root(root, &build, spec(root, &repo, "topic", &head), None);
+        assert!(log.contains("unmount"), "{log}");
+        assert_ended_not_mounted(&out, &log, &build);
+    }
+
+    #[test]
+    fn a_marker_removed_by_the_warm_up_stops_the_first_gate() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (build, marker) = mounted_build_root(root);
+        let rules = "[merge]\ndiffgate = false\ncargo = \"check\"\n[[gate]]\nname = \"build\"\nrun = 'mkdir -p \"$CARGO_TARGET_DIR\"'\n";
+        let (_origin, repo) = main_with_cargo(root, rules);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_exec(
+            &bin.join("cargo"),
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = check ]; then rm -f \"{}\"; fi\nexit 0\n",
+                marker.display()
+            ),
+        );
+        git(&repo, &["checkout", "-q", "-b", "topic"]);
+        let head = commit(&repo, "b.txt", "b\n", "add b");
+        let (out, log) =
+            job_on_build_root(root, &build, spec(root, &repo, "topic", &head), Some(&bin));
+        assert!(
+            log.contains("warm-up: cargo check of the merge base"),
+            "{log}"
+        );
+        assert!(!marker.exists(), "the warm-up did not run its cargo\n{log}");
+        assert_ended_not_mounted(&out, &log, &build);
+    }
+
+    #[test]
+    fn a_marker_removed_in_one_merge_attempt_stops_the_next() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (build, marker) = mounted_build_root(root);
+        let (_origin, repo) = setup(root);
+        // Attempt 1: the gate unmounts and moves the trunk, so the push fails and attempt 2 starts;
+        // its gate would make the target folder.
+        let gate = format!(
+            "if [ -f \"{m}\" ]; then rm -f \"{m}\" && git -C \"{r}\" commit -q --allow-empty -m moved && git -C \"{r}\" push -q origin main; else mkdir -p \"$CARGO_TARGET_DIR\"; fi",
+            m = marker.display(),
+            r = repo.display()
+        );
+        std::fs::create_dir_all(repo.join(".lucina")).unwrap();
+        std::fs::write(
+            repo.join(".lucina/pipeline.toml"),
+            format!("[merge]\ndiffgate = false\ncargo = \"off\"\n[[gate]]\nname = \"move\"\nrun = '{gate}'\n"),
+        )
+        .unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "rules"]);
+        git(&repo, &["push", "-q", "origin", "main"]);
+        git(&repo, &["checkout", "-q", "-b", "topic"]);
+        let head = commit(&repo, "b.txt", "b\n", "add b");
+        git(&repo, &["checkout", "-q", "main"]);
+        let (out, log) = job_on_build_root(root, &build, spec(root, &repo, "topic", &head), None);
+        assert!(log.contains("(attempt 2)"), "no second attempt\n{log}");
+        assert_ended_not_mounted(&out, &log, &build);
+    }
+
+    #[test]
+    fn a_marker_removed_by_a_deploy_build_stops_the_install() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (build, marker) = mounted_build_root(root);
+        let (_origin, repo) = setup(root);
+        std::fs::create_dir_all(repo.join(".lucina")).unwrap();
+        std::fs::write(
+            repo.join(".lucina/pipeline.toml"),
+            format!(
+                "[merge]\ndiffgate = false\n[deploy.alpha]\nbuild = 'rm -f \"{}\"'\ninstall = 'mkdir -p \"$CARGO_TARGET_DIR\"'\nhealth = 'mkdir -p \"$CARGO_TARGET_DIR\"'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "rules"]);
+        git(&repo, &["push", "-q", "origin", "main"]);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_exec(
+            &bin.join("deploy-guard"),
+            "#!/bin/sh\ncase \"$1\" in\nplan) echo \"1 change(s) to deploy\";;\nesac\nexit 0\n",
+        );
+        let _on_path = path_stand_in(&bin);
+        let mut s = spec(root, &repo, "main", "x");
+        s.kind = JobKind::Deploy;
+        s.runtime = Some("alpha".into());
+        let (out, log) = job_on_build_root(root, &build, s, Some(&bin));
+        assert!(!marker.exists(), "the build step did not run\n{log}");
+        assert_ended_not_mounted(&out, &log, &build);
+    }
+
+    /// LA-R205b 2: a deploy of `alpha` from a recipe whose install unmounts the build root, with
+    /// `health` when given. deploy-guard on the job's PATH answers plan and check, and `record`
+    /// writes `<root>/recorded`. Returns the outcome, the job log and the build root.
+    fn deploy_losing_the_disk_in_install(
+        root: &Path,
+        health: Option<&str>,
+    ) -> (Outcome, String, PathBuf) {
+        let (build, marker) = mounted_build_root(root);
+        let (_origin, repo) = setup(root);
+        std::fs::create_dir_all(repo.join(".lucina")).unwrap();
+        let health = health
+            .map(|h| format!("health = '{h}'\n"))
+            .unwrap_or_default();
+        std::fs::write(
+            repo.join(".lucina/pipeline.toml"),
+            format!(
+                "[merge]\ndiffgate = false\n[deploy.alpha]\nbuild = 'true'\ninstall = 'rm -f \"{}\"'\n{health}",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "rules"]);
+        git(&repo, &["push", "-q", "origin", "main"]);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_exec(
+            &bin.join("deploy-guard"),
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\nplan) echo \"1 change(s) to deploy\";;\nrecord) touch \"{}\";;\nesac\nexit 0\n",
+                root.join("recorded").display()
+            ),
+        );
+        let _on_path = path_stand_in(&bin);
+        let mut s = spec(root, &repo, "main", "x");
+        s.kind = JobKind::Deploy;
+        s.runtime = Some("alpha".into());
+        let (out, log) = job_on_build_root(root, &build, s, Some(&bin));
+        assert!(!marker.exists(), "the install did not run\n{log}");
+        (out, log, build)
+    }
+
+    #[test]
+    fn a_deploy_whose_disk_goes_away_during_install_is_still_recorded() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (out, log, build) = deploy_losing_the_disk_in_install(root, None);
+        assert!(out.ok, "{out:?}\nLOG:\n{log}");
+        assert_eq!(out.code, "DEPLOYED", "{log}");
+        assert!(out.landed.is_some(), "{out:?}");
+        assert!(root.join("recorded").exists(), "not recorded\n{log}");
+        assert!(!build.join("landing").exists());
+        // LA-R210 s1, s2: the check after the work says the disk went away, in the outcome and the
+        // log, and the sweep did not run.
+        let line = format!(
+            "the build root's volume is not mounted: {} has no .lucina-build-root",
+            build.display()
+        );
+        assert!(out.message.contains(&line), "{out:?}");
+        assert!(log.contains(&line), "{log}");
+        assert!(!log.contains("target sweep:"), "{log}");
+    }
+
+    /// LA-R210 s4: health does not use the target, so it runs, and the install is recorded.
+    #[test]
+    fn a_deploy_with_health_whose_disk_goes_away_during_install_is_still_recorded() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (out, log, build) = deploy_losing_the_disk_in_install(root, Some("true"));
+        assert!(out.ok, "{out:?}\nLOG:\n{log}");
+        assert_eq!(out.code, "DEPLOYED", "{log}");
+        assert!(out.landed.is_some(), "{out:?}");
+        assert!(root.join("recorded").exists(), "not recorded\n{log}");
+        assert!(
+            out.message
+                .contains("the build root's volume is not mounted"),
+            "{out:?}"
+        );
+        assert!(!build.join("landing").exists());
+    }
+
+    #[test]
+    fn a_deploy_whose_health_fails_after_an_unmount_keeps_landed_and_its_own_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (out, log, build) = deploy_losing_the_disk_in_install(root, Some("exit 1"));
+        assert_eq!(out.code, "BUILD_ROOT_NOT_MOUNTED", "{out:?}\nLOG:\n{log}");
+        assert!(out.landed.is_some(), "{out:?}");
+        assert!(
+            out.message.starts_with(&format!(
+                "the build root's volume is not mounted: {} has no .lucina-build-root",
+                build.display()
+            )),
+            "{out:?}"
+        );
+        assert!(
+            out.message
+                .contains("is installed but its health check failed"),
+            "{out:?}"
+        );
+        assert!(!build.join("landing").exists());
+        assert!(!root.join("recorded").exists());
+    }
+
+    /// LA-R205b 2: the warm-up unmounts the root and the clippy half's metadata read is refused; the
+    /// merge has no gate, pushes, and is reported as merged with the line in the log.
+    #[test]
+    fn a_merge_that_pushed_is_reported_merged_with_the_line_logged() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (build, marker) = mounted_build_root(root);
+        let (origin, repo) =
+            main_with_cargo(root, "[merge]\ndiffgate = false\ncargo = \"check\"\n");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_exec(
+            &bin.join("cargo"),
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = check ]; then rm -f \"{}\"; fi\nexit 0\n",
+                marker.display()
+            ),
+        );
+        git(&repo, &["checkout", "-q", "-b", "topic"]);
+        let head = commit(&repo, "x.rs", "fn x() {}\n", "add x.rs");
+        let (out, log) =
+            job_on_build_root(root, &build, spec(root, &repo, "topic", &head), Some(&bin));
+        assert!(out.ok, "{out:?}\nLOG:\n{log}");
+        assert_eq!(out.code, "MERGED", "{log}");
+        assert_eq!(
+            git(&origin, &["rev-parse", "main"]),
+            out.landed.clone().unwrap()
+        );
+        assert!(
+            log.contains("the build root's volume is not mounted"),
+            "{log}"
+        );
+        // LA-R210 s2: the outcome says it too.
+        assert!(
+            out.message
+                .contains("the build root's volume is not mounted"),
+            "{out:?}"
+        );
+        assert!(!log.contains("target sweep:"), "{log}");
+    }
+
+    /// LA-R201 S1: a merge (no branch, so `INVALID` past the guard) with `target`, the daemon's
+    /// `spec_root` in its spec and the executor's own passwd `home`; nothing else stands in.
+    fn guarded_merge(
+        scratch: &Path,
+        spec_root: Option<PathBuf>,
+        home: PasswdHome,
+        target: &Path,
+    ) -> Outcome {
+        let mut s = spec(scratch, scratch, "b", "h");
+        s.branch = None;
+        s.build_root = spec_root;
+        s.target_root = target.parent().map(Path::to_path_buf);
+        s.target_dir = target.display().to_string();
+        let dir = scratch.join(format!("job-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut x = Exec::open(&dir, s).unwrap();
+        x.home = home;
+        x.job()
+    }
+
+    #[test]
+    fn the_build_root_the_daemon_put_in_the_spec_is_guarded() {
+        let root = tempfile::tempdir().unwrap();
+        let build = root.path().join("mybook/cargo-target");
+        let out = guarded_merge(
+            root.path(),
+            Some(build.clone()),
+            PasswdHome::Unasked,
+            &build.join("landing/R-landing"),
+        );
+        assert_eq!(out.code, "BUILD_ROOT_NOT_MOUNTED", "{out:?}");
+        assert!(!root.path().join("mybook").exists());
+        // Rolled back (`LUCINA_AGENTD_TARGET_ROOT` to the old root): a target elsewhere is not guarded.
+        let out = guarded_merge(
+            root.path(),
+            Some(build),
+            PasswdHome::Unasked,
+            &root.path().join(".cache/cargo-target/R-landing"),
+        );
+        assert_eq!(out.code, "INVALID", "{out:?}");
+    }
+
+    #[test]
+    fn a_target_under_mnt_mybook_is_guarded_even_when_the_spec_names_no_root() {
+        let root = tempfile::tempdir().unwrap();
+        // The home has no `mnt/mybook` at all: the lookup found no build root, the target says otherwise.
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        for target in [
+            "mnt/mybook/cargo-target/landing/R-landing",
+            "mnt/mybook/elsewhere/R-landing",
+        ] {
+            let out = guarded_merge(
+                root.path(),
+                None,
+                PasswdHome::Found(home.clone()),
+                &home.join(target),
+            );
+            assert_eq!(out.code, "BUILD_ROOT_NOT_MOUNTED", "{target}: {out:?}");
+            assert_eq!(
+                out.message,
+                format!(
+                    "the build root's volume is not mounted: {} has no .lucina-build-root",
+                    home.join("mnt/mybook/cargo-target").display()
+                )
+            );
+        }
+        assert!(!home.join("mnt").exists(), "the guard created something");
+        // surya: the old root, no marker asked for.
+        let out = guarded_merge(
+            root.path(),
+            None,
+            PasswdHome::Found(home.clone()),
+            &home.join(".cache/cargo-target/R-landing"),
+        );
+        assert_eq!(out.code, "INVALID", "{out:?}");
+    }
+
+    #[test]
+    fn a_passwd_home_that_cannot_be_read_fails_the_job_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root
+            .path()
+            .join("home/mnt/mybook/cargo-target/landing/R-landing");
+        let out = guarded_merge(root.path(), None, PasswdHome::Unreadable, &target);
+        assert_eq!(out.code, "BUILD_ROOT_NOT_MOUNTED", "{out:?}");
+        assert_eq!(
+            out.message,
+            "the build root cannot be checked: the home directory of this uid cannot be read from the passwd entry"
+        );
+        assert!(!root.path().join("home").exists());
+    }
+
+    /// LA-R205b a: an unreadable passwd home fails closed only where a build root could be in play
+    /// (the spec names one, or the target has a `mnt/mybook` component); elsewhere the job carries on.
+    #[test]
+    fn an_unreadable_passwd_home_fails_closed_only_where_a_build_root_is_in_play() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join(".cache/cargo-target/R-landing");
+        let out = guarded_merge(root.path(), None, PasswdHome::Unreadable, &old);
+        assert_eq!(out.code, "INVALID", "{out:?}");
+        let out = guarded_merge(
+            root.path(),
+            Some(root.path().join("mybook/cargo-target")),
+            PasswdHome::Unreadable,
+            &old,
+        );
+        assert_eq!(out.code, "BUILD_ROOT_NOT_MOUNTED", "{out:?}");
+    }
+
+    /// LA-R205b b: a build root, or a folder under it on the way to the target, that is a symbolic
+    /// link is refused with the marker, even when the marker is there.
+    #[test]
+    fn a_build_root_or_landing_folder_that_is_a_link_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join(crate::pipeline::BUILD_ROOT_MARKER), "").unwrap();
+        // The root itself is a link.
+        let linked = root.path().join("linked-root");
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        let out = guarded_merge(
+            root.path(),
+            Some(linked.clone()),
+            PasswdHome::Unasked,
+            &linked.join("landing/R-landing"),
+        );
+        assert_eq!(out.code, "BUILD_ROOT_NOT_MOUNTED", "{out:?}");
+        assert!(out.message.contains("symbolic link"), "{out:?}");
+        // `<root>/landing` is a link to a folder on another disk.
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, real.join("landing")).unwrap();
+        let out = guarded_merge(
+            root.path(),
+            Some(real.clone()),
+            PasswdHome::Unasked,
+            &real.join("landing/R-landing"),
+        );
+        assert_eq!(out.code, "BUILD_ROOT_NOT_MOUNTED", "{out:?}");
+        assert!(out.message.contains("symbolic link"), "{out:?}");
+        assert!(!elsewhere.join("R-landing").exists());
+        // A real folder is fine.
+        std::fs::remove_file(real.join("landing")).unwrap();
+        std::fs::create_dir_all(real.join("landing")).unwrap();
+        let out = guarded_merge(
+            root.path(),
+            Some(real.clone()),
+            PasswdHome::Unasked,
+            &real.join("landing/R-landing"),
+        );
+        assert_eq!(out.code, "INVALID", "{out:?}");
+    }
+
+    /// LA-R205b c: a target written with `..` is compared as the path it names, not as text.
+    #[test]
+    fn a_target_written_with_dot_dot_is_still_under_the_build_root() {
+        let root = tempfile::tempdir().unwrap();
+        let build = root.path().join("mybook/cargo-target");
+        let out = guarded_merge(
+            root.path(),
+            Some(build.clone()),
+            PasswdHome::Unasked,
+            &root
+                .path()
+                .join("x/../mybook/cargo-target/landing/R-landing"),
+        );
+        assert_eq!(out.code, "BUILD_ROOT_NOT_MOUNTED", "{out:?}");
+        let home = root.path().join("home");
+        std::fs::create_dir_all(home.join("a")).unwrap();
+        let out = guarded_merge(
+            root.path(),
+            None,
+            PasswdHome::Found(home.clone()),
+            &home.join("a/../mnt/mybook/cargo-target/landing/R-landing"),
+        );
+        assert_eq!(out.code, "BUILD_ROOT_NOT_MOUNTED", "{out:?}");
+        assert!(!home.join("mnt").exists());
+    }
+
+    #[test]
+    fn a_target_outside_the_build_root_is_not_guarded() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = spec(root.path(), root.path(), "b", "h");
+        s.branch = None;
+        s.build_root = Some(root.path().join("mybook/cargo-target"));
+        let dir = root.path().join("job");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut x = Exec::open(&dir, s).unwrap();
+        assert_eq!(x.job().code, "INVALID");
     }
 
     #[test]
@@ -4607,7 +5476,8 @@ mod tests {
     /// `calls`, holds the grant back for the seconds in `delay` (when that file is there), then runs
     /// `cmd` as bq does: as its child, with `BQ_SLOT=long-0` and `BQ_SLOT_PID` its own pid. With a
     /// `never` file it never grants: it waits out `--max-wait` and fails as bq does; with a `hang` file
-    /// it neither grants nor exits for 20 s (a wedged bq).
+    /// it neither grants nor exits for 20 s (a wedged bq). With an `unmount` file it removes the file
+    /// named in it after the grant, before it starts the job (a disk that went away in the queue).
     fn fake_bq(dir: &Path) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();
         let bq = dir.join("bq");
@@ -4627,6 +5497,7 @@ mod tests {
                  if [ -f \"$d/never\" ]; then sleep \"$maxwait\"; echo \"no build slot in $maxwait s: the long queue is full\" >&2; exit 1; fi\n\
                  if [ -f \"$d/delay\" ]; then sleep \"$(cat \"$d/delay\")\"; fi\n\
                  echo \"bq: got long-0 after the wait\" >&2\n\
+                 if [ -f \"$d/unmount\" ]; then rm -f \"$(cat \"$d/unmount\")\"; fi\n\
                  BQ_SLOT=long-0 BQ_SLOT_PID=$$ \"$@\"\nexit $?\n"
             ),
         );
@@ -4687,6 +5558,38 @@ mod tests {
         assert!(q < g && g < c, "{log}");
         // The grant marker is gone again.
         assert!(!dir.join("grant-1").exists());
+    }
+
+    /// LA-R205b 1: the marker is there when the gate queues and gone when bq grants the slot. The
+    /// wrapper checks it again after the grant, so the gate's build never starts, and the job is told.
+    #[test]
+    fn slot_a_build_root_unmounted_while_the_gate_waited_stops_the_gate_at_the_grant() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (build, marker) = mounted_build_root(root);
+        let bq = fake_bq(&root.join("fake"));
+        std::fs::write(root.join("fake/unmount"), marker.display().to_string()).unwrap();
+        let (mut x, dir) = slot_exec(root, Some(bq));
+        x.spec.build_root = Some(build.clone());
+        x.spec.target_dir = build.join("landing/R-landing").display().to_string();
+        let ok = x.gate_run(
+            root,
+            "g",
+            "mkdir -p \"$CARGO_TARGET_DIR\"",
+            true,
+            Duration::from_secs(10),
+            "10 s",
+        );
+        let log = slot_log(&dir);
+        assert!(!ok, "{log}");
+        assert!(!marker.exists(), "the fake bq did not unmount\n{log}");
+        assert!(!build.join("landing").exists(), "the gate built\n{log}");
+        let line = format!(
+            "the build root's volume is not mounted: {} has no .lucina-build-root",
+            build.display()
+        );
+        assert_eq!(x.not_mounted.as_deref(), Some(line.as_str()), "{log}");
+        assert!(log.contains(&line), "{log}");
     }
 
     /// A gate that really overruns after the grant is killed at its limit plus the grace, the child
@@ -5064,7 +5967,7 @@ mod tests {
     /// and braces whole: the command is not in bq's argument list at all.
     #[test]
     fn slot_the_wrapper_names_bq_the_class_the_priority_the_cap_and_no_gate_text() {
-        let w = slot_wrapper(Path::new("/h/it's/bq"), "lagent-merge-job_1", 1800);
+        let w = slot_wrapper(Path::new("/h/it's/bq"), "lagent-merge-job_1", 1800, &[]);
         assert!(
             w.starts_with(
                 "exec '/h/it'\\''s/bq' run --class long --priority gate --max-wait 1800 --who 'lagent-merge-job_1' -- bash -c '"
