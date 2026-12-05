@@ -1,193 +1,194 @@
-# LA-R236 / LA-C102 — one count of what runs (fixes AGENT-17)
+# LA-R261 / LA-C122 — a `lane` run that was dismissed ends its agentd work job (fixes WORK-29)
 
-Change: LA-C102. Lead: LA. Run: LA-R236. Fixes: AGENT-17.
-Branch `la-r236-agents-summary`, base `1ccfad13` (`origin/main`). Crate `crates/lucina-agentd` only.
+Change: LA-C122. Lead: LA. Run: LA-R261. Fixes: WORK-29.
+Branch `la-r261-work-dismissed`, base `933a469a` (`origin/main`). Files:
+`crates/lucina-agents/src/work.rs`, `crates/lucina-agentd/src/summary.rs`, one test added to
+`crates/lucina-agentd/src/manager/work.rs`.
 Host nezopt, every build through `bq run --class long`, `TMPDIR=$HOME/scratch/tmp`.
 
-## What the card counted, and why it was wrong
+## What was seen, and why the count was wrong
 
-`GET /agents/items` is `Manager::list` (`api.rs:286`): rows of the agent **session** store only. The
-Home card filtered those rows on `running`/`working`. A `lane` run is not an agent session — the
-work side of the daemon builds its jobs from `lane ls` plus `jobs.json` (`manager/work.rs`,
-`work_list`) and never creates an agent record for them — so 15 running and 22 queued runs
-(`lane ls`, 07:32Z) came out as "1 running". The new route counts both worlds; the apps read that.
+Live on nezopt, 2026-12-05: `lagent work ls` held nine work jobs in state `running` whose lane
+state was `dismissed` — JD-R067, JD-R069, JD-R070, JD-R073, LA-R090, PH-R112, PH-R119, PH-R120,
+SD-R011 — each of them noted `unknown lane state: dismissed`. `GET /agents/summary` answered 29
+running, where `lane ls` has 17 running and 3 sessions make 20.
 
-## The rule (`src/summary.rs`)
+The cause is one missing word. `lane dismiss` closes a finished run that needs nothing further
+(`lane dismiss --help`: "Say a finished run needs nothing further, so `lane stale` stops listing
+it") and leaves the state word `dismissed`. `WorkState::from_lane` (`work.rs:113`) did not know it,
+and `apply_status` has exactly two arms for a state (`work.rs:456`): a word it knows moves the job,
+a word it does not leaves `job.state` as it was and writes `unknown lane state: {raw}` into the
+note (`work.rs:472-475`). So a running job stays running: `pollable` (`manager/work.rs:1899`) says
+a non-terminal job is worth asking, the next pass asks `lane`, `lane` says `dismissed` again, the
+note is rewritten and the state again does not move. Nine runs sat there, and the summary counted
+each one — `Run::from_job` (`summary.rs:70`) gives a job the state agentd holds for it.
 
-`count(lane: Option<&Lane>, own: &[Run], agents: &[AgentListItem], at: &str) -> Summary` is pure: it
-takes data, never the daemon, so every rule below is covered by the unit tests in the same file.
+Nothing was seen live from this worktree: the nine runs are no longer in `lane ls --all` here and
+agentd's socket does not answer from the offload container. The numbers above are the card's.
 
-- **running** = `lane` rows whose `state` is exactly `running`, + agentd's own jobs whose state is
-  `running` that `lane` does not list (a run on another host is never in nezopt's `lane ls`), +
-  agent sessions that count.
-- **queued** = `lane` rows whose `state` is exactly `queued`, + agentd's own jobs in `queued` or
-  `starting` that `lane` does not list. `starting` is a job agentd has written but `lane` has not
-  taken yet: it waits in agentd's own queue, so it is queued and not running.
-- **nothing else counts.** `prepared`, `reported_done`, `ended_dirty`, `ended_empty`,
-  `ended_with_jobs_queued`, `all_exhausted`, `dirty_after_quota`, `failed`, `lost`, `stopped`,
-  `verified`, `verify_failed`, the empty state and any state this code does not know: nowhere
-  (`WorkState::from_lane`, `lucina-agents/src/work.rs`, is the list the code was written against).
-  The spec also names `dismissed` and `injection_reported`; neither is a word `lane` prints today, and
-  the fixture test has a row in each of them anyway, because "an unknown state counts nowhere" is the
-  rule that has to hold. `reported_done` is a run that says it finished and was not verified — the
-  merge queue owns it, it is not working. A row with no `id` is not a run at all (the same rule as
-  `from_direct`, `lucina-agents/src/work.rs:637`).
-- **sessions** = `AgentStatus::Running`, `archivedAt` empty, and no non-empty `lucina.internal`
-  label — the falsy test the apps use (`!a.labels?.["lucina.internal"]`,
-  `web/src/state/agents.ts:449`), so a label whose value is empty is no label here either. agentd
-  already keeps its own `AgentRecord::internal` out of the list (`manager.rs:999`), so the
-  label is the second door of the same room.
-- **`lane: null`** only when `lane ls` did not answer at all. An empty `lane ls` is `{running: 0,
-  queued: 0}`, not `null`: "nothing queued" and "I do not know" are different answers.
-- **`partial: true`** when `lane ls` failed or timed out, or when it printed lines that were not
-  JSON (`LsRows::unparsed` — a truncated write says less than the truth). The sessions count is
-  still real, and the route still answers 200. It never answers 500 for that.
+## The change
 
-## How a session and a lane run are known to be the same work
+**`from_lane("dismissed")` is `WorkState::Stopped`** (`work.rs:132`), and the variant's doc says so
+(`work.rs:103`): `lane stop` says `stopped`, `lane dismiss` says `dismissed`. It is not a new
+variant, because `Stopped` already is the end that means "a person ended it and its work is not
+taken": `is_terminal` (`work.rs:152`), `wait_exit_code` 10, and `run_state_for` writes the `failed`
+end row (`lucina-agents/src/ids.rs:956`) — an end, never a success. A sixteenth state would be a
+new word for the poller, the id ledger and `lagent work wait` to learn, and would buy no rule that
+`Stopped` does not already carry. It would also be unexpressible here: the existing
+`ALL: [WorkState; 15]` (`work.rs:772`) and `terminal_states_and_exit_codes` count the variants, and
+this card may not edit an existing test.
 
-Looked for a recorded link, in the order the code offers one:
+**The poller needs no change, and this is what the added test proves.** With the word known, one
+pass is enough: `poll_one` (`manager/work.rs:1515`) reads the status, `apply_status` gives the job
+`Stopped` and drops the `unknown lane state:` note in favour of `lane`'s own words (`work.rs:461`),
+then `job.state.is_terminal() && job.ended_at.is_none()` → `finish` (`manager/work.rs:1607`), which
+writes the end row through `run_state_for`. A job already ended is never moved back: the store is
+only overwritten for a job that matches `pollable(j) || j.state == WorkState::Lost`
+(`manager/work.rs:1622-1624`), and `pollable` is false for any terminal state, so the ended job is
+not asked about again either.
 
-- `WorkJob` (`lucina-agents/src/work.rs`) carries no agent id, and `from_lane` builds it from a
-  `lane ls` row alone.
-- A `lane` run never becomes an agent: nothing on the work path creates a session (`api/work.rs`,
-  POST /work makes a job).
-- No label holds a lane run id (`labels.rs`); `lane_run_id` (`lucina-agents/src/ids.rs:923`) is a
-  **name**, used for the worktree and the branch.
+**`dismissed` is added to the list of words that count nowhere** in `count`'s doc (`summary.rs:147`)
+— no counting logic moved for it. A `dismissed` row of `lane ls` never counted (the rule is
+"`state` exactly `running` or exactly `queued`", and `only_running_and_queued_count` already keeps
+an `r8 dismissed` row); a dismissed own job now arrives as `stopped`, which is already out.
 
-So the two worlds share exactly one thing: **the checkout**. A session is tied to a run that works
-when either
+**A word nobody knows counts nowhere, and the answer says `partial`.** The second half of the fix,
+because the first half only fixes the one word: `lane_state_unknown` (`work.rs:599`) asks whether a
+job's last `lane` answer is a word `from_lane` does not know; `Run::from_job` then gives that job
+`unknown_lane_word` (`summary.rs:36,70`) instead of the state it carries — that state is agentd's
+guess from before the answer, not `lane`'s word — and `count` keeps such a run out of both totals
+and answers `partial: true` (`summary.rs:197,207`). `partial` already meant "this answer is short of
+the truth" for a `lane ls` that failed or printed lines nobody could read; a job whose state was
+answered in words nobody could read is the same case, and the sessions count and whatever `lane ls`
+did say stay real. `Manager::counts` builds every own job through `Run::from_job`
+(`manager/work.rs:1341-1348`), so `GET /agents/summary` and the `lagent ls` header carry the rule
+with no change of their own.
 
-1. its `cwd` equals that run's `workspace` — the lane worktree the run works in, or
-2. its `branch` label (`manager/sessions.rs:237`) equals the run's id — a lane branch is named
-   for its run.
+## The words `lane` can print, and the two still unmapped
 
-A tied session leaves `sessions.running` and stays in `lane.running`, so it is counted once.
-`tied_to` only looks at **running** runs: a session opened in the worktree of a *queued* run is not
-that run working, it is a session, so it counts as one. If nothing ties, the run and the session are
-counted separately — the honest reading, since nothing in the daemon says they are one. Job↔run
-dedupe is exact and is already the daemon's own: `work_list` (`manager/work.rs:1281`) matches
-`WorkJob.id` against the lane run id, and `count` reuses that key.
+`every_state_word_lane_can_print_is_one_from_lane_knows` (`work.rs:1879`) holds the list in one
+const and is the check that would have caught WORK-29. The words are `lane`'s own, from the binary
+on this host (`~/.local/bin/lane`): the unfinished ones `lane ls` prints (`prepared`, `queued`,
+`running`), the ends `lane wait --help` names as a run's answer (`reported_done`, `verified`,
+`verify_failed`, `failed`, `all_exhausted`, `dirty_after_quota`, `ended_with_jobs_queued`,
+`ended_dirty`, `ended_empty`, `lost`, `stopped`) and `dismissed`. It is the list `summary::count`
+copies in its doc comment, with `dismissed` added.
 
-## The route
-
-`GET /agents/summary`, registered between `/agents/items` and `/agents/{id}` (`api.rs:172`) so the
-route table reads in the order the count matters; `matchit` prefers a static segment over the dynamic
-`{id}` anyway, so `summary` can never be taken as an agent id. The module's route table (`api.rs:11`)
-lists it. `Manager::counts` (`manager/work.rs:1341`) reads `lane ls` through `lane_ls_cached`
-(`:1361`), adds its own jobs and `list(false)`, and hands all three to `count`.
-
-`lane_ls` is reused, not reimplemented. The cache is one `Mutex<Option<(Result<LsRows, String>,
-Instant)>>` on `Work` with `LS_CACHE = 5 s`: a page that polls every few seconds starts one `lane`
-process per window instead of one per poll, and a broken `lane` costs the same. The failure is
-cached with the answer for exactly that reason. No lock is held across the `await`, so the handler
-stays `Send`. `at` is `now_iso()` of the answer, not of the cached read.
-
-## `lagent`
-
-`lagent ls` prints `N running · M queued` as the first line of its **text** output, with
-` (partial)` when the answer says so (`cli.rs:1112-1135`, 22 lines added). `--json` keeps Paseo's
-shape untouched, so the differential tests against Paseo are unaffected. When the route cannot be
-reached the header is simply absent and the list prints as it did.
-
-## Example answer
-
-The nezopt case as reported (15 running + 22 queued `lane` rows, 37 agentd jobs whose ids are those
-same runs, one unrelated running session):
-
-```json
-{
-  "at": "2026-12-05T07:32:04Z",
-  "lane": { "running": 15, "queued": 22 },
-  "partial": false,
-  "queued": 22,
-  "running": 16,
-  "sessions": { "running": 1 }
-}
-```
-
-`running = lane.running + sessions.running`, and `queued` is all lane: the 37 own jobs folded into
-the rows they are named for. All six fields are always present, `lane` as `null` when it must; they
-arrive in the sorted order of the example because the handler answers with `to_json`
-(`api.rs:155`, `serde_json::to_value` → a `Map`, and this workspace has no `preserve_order`). With
-`lane ls` down the answer is `{"running": 1, "queued": 0, "lane": null, "sessions": {"running": 1},
-"partial": true, "at": "…"}` — 200, and the sessions count is still true.
+`lane wait --help` names two more ends this code still does not map: `injection_reported` and
+`lane_busy`. Each owes a decision on the id row it writes before it is a `WorkState`, and that is
+another card's call; they stay out of the list, and they are the reason the unknown-word rule
+matters today rather than in the abstract. An unknown word is now safe: the job counts nowhere and
+the card says `partial`.
 
 ## Tests
 
-13 new tests in `summary::tests`, all fixtures through the real `parse_ls`, none of them touching
-`lane`, a socket or another host:
+All five were written before the fix; `f7b874ec` is the commit that holds the first three,
+`8e776c6a` the last two. The fix is `59e95004` (the word) and `281aaf09` (the rule).
 
-- `the_nezopt_case_counts_the_lane_and_not_the_one_session` — the bug, as numbers.
-- `a_session_at_a_running_worktree_is_not_counted_twice`,
-  `a_session_on_a_running_branch_is_not_counted_twice`,
-  `a_session_at_a_queued_run_is_counted_as_a_session` — the dedupe, all three ways.
-- `only_running_and_queued_count` — one row in every state lane prints, plus `""`, an unknown
-  state, an empty workspace and a row with no id.
-- `sessions_that_are_not_counted` — every `AgentStatus`, an archived one, an internal-labelled one
-  and one whose internal label is empty.
-- `own_jobs_count_by_their_state_and_lane_rows_win_the_id`,
-  `a_job_becomes_a_run_wearing_lanes_own_words` — the id dedupe.
-- `no_lane_answer_is_not_a_zero_lane`, `an_empty_lane_answer_is_zeros_and_not_missing`,
-  `an_unparsed_row_is_a_partial_answer` — the failure shapes: `partial: true` with the sessions
-  count.
-- `the_answer_is_the_six_fields` — the wire shape, camelCase.
-- `an_empty_workspace_ties_no_session` — no run ties a session by an empty path.
+- **`a_dismissed_lane_run_is_an_end_and_not_a_running_one`** (`work.rs:1948`) — `from_lane`
+  ("dismissed") is `Stopped`, terminal, never `running`/`queued`/`starting`, and the end's wait code
+  is 10. Red at f7b874ec, the one red line captured verbatim at the time:
+
+  ```
+  ---- work::tests::a_dismissed_lane_run_is_an_end_and_not_a_running_one stdout ----
+  thread 'work::tests::a_dismissed_lane_run_is_an_end_and_not_a_running_one' (2578) panicked at crates/lucina-agents/src/work.rs:1889:9:
+  assertion `left == right` failed: dismissed is an end, not a new state
+    left: None
+   right: Some(Stopped)
+  test result: FAILED. 52 passed; 1 failed; 0 ignored; 0 measured; 160 filtered out; finished in 0.03s
+  error: test failed, to rerun pass `-p lucina-agents --lib`
+  ```
+
+- **`a_dismissed_lane_run_ends_the_job_on_the_poll_that_reads_it`**
+  (`manager/work.rs:3145`) — the poller, over a stand-in `lane` that only answers the status of a
+  dismissed run: a `Running` job with the unknown-state note ends on that very pass, its
+  `lane_state` is `dismissed`, the note is `lane`'s own, `ended_at` is set, `pollable` is false and
+  the id ledger's last row for the run is `failed`. A second pass leaves state, `ended_at` and note
+  untouched: an ended job is not moved back. Red at f7b874ec on the first assertion
+  (`kept.state.is_terminal()`) — with the word unknown, the poll leaves the job `Running`.
+- **`a_dismissed_lane_state_takes_an_own_job_out_of_the_running_count`** (`summary.rs:479`) — the
+  card's own numbers: one lane row plus one running job lane never listed is 2 running; after
+  `apply_status` reads `dismissed` it is 1, and the job is out of both totals. Red at f7b874ec on
+  `assert_eq!(job.state, WorkState::Stopped)` — `apply_status` left `Running`.
+- **`every_state_word_lane_can_print_is_one_from_lane_knows`** (`work.rs:1879`) — the list above,
+  each word mapping to a `WorkState` whose `as_str` is not `suspended` (a word `lane` prints is
+  never one only agentd gives). Red at 8e776c6a on the last entry:
+  `lane can print "dismissed", from_lane does not know it`.
+- **`a_job_whose_lane_word_is_unknown_counts_nowhere_and_says_the_answer_partial`**
+  (`summary.rs:523`) — `apply_status` with `injection_reported`: the job keeps `running` and carries
+  the note, so `count` must not take that `running` for the truth. The job is out of both totals,
+  `partial` is true while it exists, and a job with a known word leaves `partial` to `lane ls`
+  alone. Red at 8e776c6a on the first count (`running` was 2) and on `partial` (was false).
+
+Only the first red line was captured as output, and it is quoted verbatim. The red lines of the
+other four are not: when they were written `bq` refused new long jobs (`HELD: free disk 55 GiB … <
+60`, later `load … > 60`), and the round that lost them also lost `/home/nez/scratch/`, where the
+logs lived. What is stated for them above is the assertion that fails on the named commit, read
+from the code of that commit — not its output. The green runs are the two commands below, from this
+tree.
 
 ## Checks (verbatim)
 
 ```
-$ TMPDIR=$HOME/scratch/tmp bq run --class long -- cargo test -p lucina-agentd --lib
-run by the lead's verify after this commit; results in lane status
-
-$ TMPDIR=$HOME/scratch/tmp bq run --class long -- cargo clippy -p lucina-agentd --all-targets -- -D warnings
-run by the lead's verify after this commit; results in lane status
+$ TMPDIR=$HOME/scratch/tmp bq run --class long -- cargo test -p lucina-agents --lib work
+   Compiling lucina-agents v0.1.0 (/home/nez/Projects/.worktrees/SecretaryIOS/la-r261-work-dismissed/crates/lucina-agents)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 11.16s
+     Running unittests src/lib.rs (target/debug/deps/lucina_agents-699299aad51ec90a)
+running 54 tests
+test work::tests::a_dismissed_lane_run_is_an_end_and_not_a_running_one ... ok
+test work::tests::every_state_word_lane_can_print_is_one_from_lane_knows ... ok
+… (the other 52 lines, each `… ok`)
+test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 160 filtered out; finished in 0.02s
 ```
 
-The second command does not reach this crate on this base: it stops in the dependency, on a finding
-that predates LA-C102 and lives in a crate this run may not touch.
+(the two lines named are the whole point of the run; the other 52 passed as they did before)
 
 ```
-$ TMPDIR=$HOME/scratch/tmp bq run --class long -- cargo clippy -p lucina-agentd --all-targets -- -D warnings
-    Checking lucina-agents v0.1.0 (/home/nez/Projects/.worktrees/SecretaryIOS/la-r236-agents-summary/crates/lucina-agents)
-error: this `match` expression can be replaced with `?`
-  --> crates/lucina-agents/src/turn_watch.rs:83:17
-   |
-83 |       let error = match line.find("error.error=\"") {
-   |  _________________^
-84 | |         Some(i) => {
-85 | |             let rest = &line[i + "error.error=\"".len()..];
-86 | |             rest[..rest.find('"').unwrap_or(rest.len())].to_string()
-87 | |         }
-88 | |         None => return None,
-89 | |     };
-   | |_____^
-   |
-   = note: `-D clippy::question-mark` implied by `-D warnings`
-error: could not compile `lucina-agents` (lib) due to 1 previous error
-warning: build failed, waiting for other jobs to finish...
+$ TMPDIR=$HOME/scratch/tmp bq run --class long -- cargo test -p lucina-agentd --lib summary
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.19s
+     Running unittests src/lib.rs (target/debug/deps/lucina_agentd-c3ae87fb6d5cbff5)
+running 16 tests
+test summary::tests::a_dismissed_lane_state_takes_an_own_job_out_of_the_running_count ... ok
+test summary::tests::a_job_whose_lane_word_is_unknown_counts_nowhere_and_says_the_answer_partial ... ok
+… (the other 14 lines, each `… ok`, among them `only_running_and_queued_count`,
+`own_jobs_count_by_their_state_and_lane_rows_win_the_id` and
+`a_job_becomes_a_run_wearing_lanes_own_words`: none of them moved)
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 422 filtered out; finished in 0.01s
 ```
 
-`crates/lucina-agents/src/turn_watch.rs:83` is `clippy::question_mark` on code from `4f62c0bc`
-("agentd: end hung ACP turns …"), a file this branch never modified. Clippy 1.99 turned it into an
-error under `-D warnings`, and because `lucina-agents` is a path dependency of `lucina-agentd`, the
-check dies there: `error: could not compile lucina-agents (lib) due to 1 previous error`, with
-nothing said about my files either way. Fixing it is a four-line change in another lead's crate —
-outside "Crate: crates/lucina-agentd only", and the gate that checks whole touched files would then
-also own that file's five rustfmt findings — so it is reported, not done here. What can be proven is
-the rest: with the dependency kept out of the lint (`--no-deps`) the same command reaches this crate,
-and its result is run by the lead's verify after this commit; results in lane status.
+`--lib summary` cannot reach the poller test — `a_dismissed_lane_run_ends_the_job_on_the_poll_that_reads_it`
+lives in `manager::work::tests`, and no part of that name contains `summary` — so it was run by its
+own filter as well:
+
+```
+$ TMPDIR=$HOME/scratch/tmp bq run --class long -- cargo test -p lucina-agentd --lib a_dismissed
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.18s
+     Running unittests src/lib.rs (target/debug/deps/lucina_agentd-c3ae87fb6d5cbff5)
+running 2 tests
+test summary::tests::a_dismissed_lane_state_takes_an_own_job_out_of_the_running_count ... ok
+test manager::work::tests::a_dismissed_lane_run_ends_the_job_on_the_poll_that_reads_it ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 436 filtered out; finished in 0.05s
+```
+
+The first time that filter ran, the poller test died on its own setup rather than on an assertion:
+`tempfile::tempdir` asked for `$HOME/scratch/tmp`, which did not exist (the host wiped
+`/home/nez/scratch/` between rounds), and the answer was
+`called \`Result::unwrap()\` on an \`Err\` value: Custom { kind: NotFound, … path: "/home/nez/scratch/tmp/.tmpyJKQkY" … }`
+at `manager/work.rs:3147`. `mkdir -p $HOME/scratch/tmp` and the same command again is what is
+pasted above; that is also why the card puts `TMPDIR=$HOME/scratch/tmp` on every line.
+
+`cargo clippy` was not run: round 3 gives me the two test commands above and nothing else, and
+`clippy -p lucina-agentd --all-targets` stops in `lucina-agents` on LA-C102's finding
+(`turn_watch.rs:83`, `clippy::question_mark`) before it reaches anything. Both files here are
+`rustfmt --edition 2021 --check` clean, and only they were formatted.
 
 ## Not done here, and why
 
-- **The gateway line.** `daemon_path` (`crates/secretary-server/src/agents.rs:286`) maps
-  `/v1/agents/summary` → `/agents/summary` already: `summary` is not in the `TOP` list at `:85`, and
-  a path whose first segment is not in `TOP` goes out as `format!("/agents{rest}")` (`:303`). Read,
-  not tested: a unit test there is one line in `paths_follow_the_contract` (`:464`), but the gate
-  checks the whole touched file and `agents.rs` carries 32 rustfmt findings of its own (`rustfmt
-  --edition 2021 --check`) — formatting a file outside this crate for someone else's change is not
-  mine to do. Left for whoever touches the gateway next.
-- **The clients.** Juno (`web/src/views/Agents.tsx:63`), the desk (`web/src/views/Desk.tsx:107`) and
-  the phone (`ios/Secretary/Features/Agents/AgentsAPI.swift:16`) still count list rows. Another lead
-  owns that change; they now have one route to read.
-- **Integration tests.** None added: the count is pure and the route is three lines over it, so the
-  unit tests cover both without a daemon and without the kill binary.
+- **`injection_reported` and `lane_busy`.** `lane wait --help` prints both as ends; neither is
+  mapped, because each needs a decision about the id row it owes (`run_state_for`) before it is a
+  `WorkState`. They are named in the every-word test, and the unknown-word rule is what makes them
+  harmless until someone makes it.
+- **The nine jobs on nezopt.** Nothing here moves stored state: the next pass after agentd is built
+  with this change ends them (`apply_status` → `finish`), which is what the poller test covers.
+  agentd's socket does not answer from this container, so the live confirmation belongs to the
+  lead's verify on nezopt.
