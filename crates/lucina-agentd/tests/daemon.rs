@@ -146,7 +146,14 @@ fn stopping_an_idle_agent_kills_its_terminals() {
     let dir = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
     let path = root.display().to_string();
-    let w = d.json(&["workspace", "create", "--isolation", "local", "--path", &path]);
+    let w = d.json(&[
+        "workspace",
+        "create",
+        "--isolation",
+        "local",
+        "--path",
+        &path,
+    ]);
     let ws = w["workspace"]["workspaceId"]
         .as_str()
         .or(w["workspaceId"].as_str())
