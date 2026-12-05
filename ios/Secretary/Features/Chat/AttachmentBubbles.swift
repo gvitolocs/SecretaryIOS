@@ -38,6 +38,9 @@ struct AttachmentMessage: View {
     @Environment(MediaPlayer.self) private var media
     let item: TimelineItem
     let isUser: Bool
+    /// Passed down from the message row: the caption of a media bubble selects its text the same way
+    /// (LA-C120). Nil outside the live transcript.
+    var actions: ChatActions? = nil
     @State private var viewerStart: ViewerStart?
     @State private var showPlayer = false
 
@@ -94,7 +97,8 @@ struct AttachmentMessage: View {
                 if let uploading { UploadRing(progress: uploading, size: 46) }
             }
             if !item.displayText.isEmpty {
-                Text(isUser ? LinkText.attributed(item.displayText) : ChatMarkdown.inline(item.displayText))
+                // The caption of a media bubble: double-tapped like a plain one (LA-C120).
+                ChatBubbleText(item: item, isUser: isUser, actions: actions)
                     .font(.body)
                     .foregroundStyle(isUser ? Theme.onAccent : Theme.text)
                     .tint(isUser ? Theme.onAccent : Theme.accent)
