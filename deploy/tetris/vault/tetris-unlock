@@ -1,0 +1,40 @@
+#!/bin/sh
+# tetris-unlock: the owner's unlock after every restart of the phone. Run by hand, as root: sudo tetris-unlock
+# Opens the LUKS container (cryptsetup asks for the passphrase on this terminal; it is never in a file, an argument or
+# the environment), mounts /srv/tetris (fstab line with noauto), checks the plaintext guarantees (tetris-verify), and only
+# then starts tetris-vault.target as the lucina-svc service account. It closes a container only if THIS call opened it.
+set -eu
+IMG=/var/lib/tetris-vault/vault.img
+MAP=tetris-vault
+MNT=/srv/tetris
+SVC_USER=lucina-svc
+here=$(cd "$(dirname "$0")" && pwd)
+[ "$(id -u)" -eq 0 ] || { echo "tetris-unlock: run it with sudo" >&2; exit 1; }
+if mountpoint -q "$MNT"; then
+    echo "tetris-unlock: $MNT is already mounted"
+else
+    opened=0
+    if cryptsetup status "$MAP" > /dev/null 2>&1; then
+        echo "tetris-unlock: the container is already open (another unlock opened it); this call will not close it"
+    else
+        cryptsetup open "$IMG" "$MAP"
+        opened=1
+    fi
+    if ! mount "$MNT"; then
+        if [ "$opened" -eq 1 ]; then
+            cryptsetup close "$MAP" || echo "tetris-unlock: the container is STILL OPEN: close it with: sudo cryptsetup close $MAP" >&2
+            echo "tetris-unlock: mount failed, the container this call opened was closed again" >&2
+        else
+            echo "tetris-unlock: mount failed; the container was open before this call and is left open" >&2
+        fi
+        exit 1
+    fi
+fi
+if ! "$here/tetris-verify"; then
+    echo "tetris-unlock: services NOT started: a check above failed. The storage is mounted; fix it and run tetris-unlock again, or sudo tetris-lock" >&2
+    exit 1
+fi
+uid=$(id -u "$SVC_USER")
+runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user start tetris-vault.target
+rm -f "/run/user/$uid/tetris-vault.state"
+echo "tetris-unlock: unlocked, services started"
