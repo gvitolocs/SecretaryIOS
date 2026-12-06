@@ -2099,7 +2099,7 @@ async fn json_turn(
         return share_turn::run(t, memory).await;
     }
 
-    // A letter written out in the message (from, to, subject, body) goes through LucinaMail
+    // A letter written out in the message (from, to, subject, body) goes through LuciMail
     // before a plugin note can hand it to a coding agent. "Do not start a browser" and
     // "do not send anything else" are in that letter; they are not a refusal of this send.
     if let Some(action) = lucina_intent::computer_route::email_action(&t.message) {

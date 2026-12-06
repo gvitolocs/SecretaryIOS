@@ -1966,8 +1966,8 @@ async fn secret_run_uses_lucina_secrets_and_never_a_value() {
         .as_str()
         .unwrap()
         .contains("Lucina secrets"));
-    let plan = "1. Find GBGO_WIFI_PSK in Lucina secrets.\n2. Run lucinamail list.";
-    let base = json!({"name":"GBGO_WIFI_PSK","project":"lucinaos","environment":"prod","plan": plan, "run": ["lucinamail", "list"]});
+    let plan = "1. Find GBGO_WIFI_PSK in Lucina secrets.\n2. Run lucimail list.";
+    let base = json!({"name":"GBGO_WIFI_PSK","project":"lucinaos","environment":"prod","plan": plan, "run": ["lucimail", "list"]});
     let mut shell = base.clone();
     shell["run"] = json!(["bash", "-c"]);
     assert!(h.call(&t, "secret_run", shell).await.0);
@@ -1975,14 +1975,14 @@ async fn secret_run_uses_lucina_secrets_and_never_a_value() {
     let (err, text) = h.call(&t, "secret_run", base).await;
     assert!(!err, "{text}");
     assert!(
-        text.contains("Ran `lucinamail list` for `GBGO_WIFI_PSK`"),
+        text.contains("Ran `lucimail list` for `GBGO_WIFI_PSK`"),
         "{text}"
     );
     assert!(text.contains("Lucina secrets supplied the value"), "{text}");
     assert!(text.contains("exit 0"), "{text}");
     let sent = &h.mock.requests("/v1/secrets/run")[0];
     assert!(sent.body.get("value").is_none());
-    assert_eq!(sent.body["run"], json!(["lucinamail", "list"]));
+    assert_eq!(sent.body["run"], json!(["lucimail", "list"]));
     assert_eq!(sent.body["asking_client"], "claude-code");
 }
 

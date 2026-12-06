@@ -2115,31 +2115,31 @@ mod tests {
     fn a_plan_names_the_secret_and_the_tool() {
         let mut body = wifi_request();
         body["plan"] =
-            json!("1. Find GBGO_WIFI_PSK in Lucina secrets.\n2. Run lucinamail once it is saved.");
-        body["run"] = json!(["lucinamail", "list"]);
-        body["env"] = json!("LUCINAMAIL_PASSWORD");
+            json!("1. Find GBGO_WIFI_PSK in Lucina secrets.\n2. Run lucimail once it is saved.");
+        body["run"] = json!(["lucimail", "list"]);
+        body["env"] = json!("LUCIMAIL_PASSWORD");
         let r = parse_request(&body).unwrap();
-        assert_eq!(r.run, vec!["lucinamail".to_string(), "list".to_string()]);
-        assert_eq!(r.env_var, "LUCINAMAIL_PASSWORD");
+        assert_eq!(r.run, vec!["lucimail".to_string(), "list".to_string()]);
+        assert_eq!(r.env_var, "LUCIMAIL_PASSWORD");
         let (text, _, _) = request_card(&r, Some(true));
         assert!(
             text.contains("Plan:\n1. Find GBGO_WIFI_PSK in Lucina secrets"),
             "{text}"
         );
-        assert!(text.contains("lucinamail list"), "{text}");
+        assert!(text.contains("lucimail list"), "{text}");
         assert!(text.contains("Lucina secrets supplies the value"), "{text}");
 
         let job = parse_run(&json!({
             "name": "GBGO_WIFI_PSK",
             "project": "lucinaos",
             "environment": "prod",
-            "plan": "1. Find GBGO_WIFI_PSK in Lucina secrets.\n2. Run lucinamail.",
-            "run": ["lucinamail", "list"],
+            "plan": "1. Find GBGO_WIFI_PSK in Lucina secrets.\n2. Run lucimail.",
+            "run": ["lucimail", "list"],
         }))
         .unwrap();
         assert_eq!(job.reference(), "secret://lucinaos/prod#GBGO_WIFI_PSK");
         assert_eq!(job.env_var, "LUCINA_SECRET");
-        let brief = job.brief("1. Find it in Lucina secrets.\n2. Run lucinamail.");
+        let brief = job.brief("1. Find it in Lucina secrets.\n2. Run lucimail.");
         assert!(brief.contains("secret://lucinaos/prod#GBGO_WIFI_PSK"));
         assert!(brief.contains("Lucina secrets"));
         assert!(!brief.contains("hunter2"));
@@ -2151,7 +2151,7 @@ mod tests {
         assert!(!err.message.contains("sk-abc"));
         bad["plan"] = json!("1. Find it.");
         assert_eq!(parse_request(&bad).unwrap_err().code, "bad_plan");
-        bad["plan"] = json!("1. Find GBGO_WIFI_PSK in Lucina secrets.\n2. Run lucinamail.");
+        bad["plan"] = json!("1. Find GBGO_WIFI_PSK in Lucina secrets.\n2. Run lucimail.");
         bad["run"] = json!(["bash", "-c"]);
         assert_eq!(parse_request(&bad).unwrap_err().code, "bad_plan");
     }

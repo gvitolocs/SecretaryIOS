@@ -1,6 +1,6 @@
-//! LucinaMail on the secretary API: `/api/secretary/mail/*`.
+//! LuciMail on the secretary API: `/api/secretary/mail/*`.
 //!
-//! The program is LucinaMail, on Juno when `LUCINAMAIL_SSH` is set. The OAuth token stays in the account
+//! The program is LuciMail, on Juno when `LUCIMAIL_SSH` is set. The OAuth token stays in the account
 //! file; these routes only pass the uid, the recipient and the text.
 //!
 //! - `POST /mail/accounts` → `{addresses: [{address, account, connected, tools}]}`
@@ -35,7 +35,7 @@ pub async fn route(
     let box_ = Mailbox::from_env();
     let data = tokio::task::spawn_blocking(move || run(&box_, &action, &b))
         .await
-        .map_err(|_| ApiError::new(500, "mail_failed", "lucinamail stopped"))?
+        .map_err(|_| ApiError::new(500, "mail_failed", "lucimail stopped"))?
         .map_err(mail_error)?;
     Ok(ok(data))
 }
@@ -76,7 +76,7 @@ fn sender_value(value: &Value) -> Option<String> {
     }
 }
 
-/// What Jev's email action does with LucinaMail. A letter written out in
+/// What Jev's email action does with LuciMail. A letter written out in
 /// `message` (from, to, subject, body) is sent. A bare `email.send` says what
 /// `mail_send` needs and sends nothing. List and read use the one address that
 /// has the tool, or say which addresses he has to name.
@@ -85,7 +85,7 @@ pub async fn from_message(action: &str, message: &str) -> String {
         let message = message.to_owned();
         let joined = tokio::task::spawn_blocking(move || account_status(&message))
             .await
-            .unwrap_or_else(|_| Err("lucinamail stopped".into()));
+            .unwrap_or_else(|_| Err("lucimail stopped".into()));
         return match joined {
             Ok(text) => text,
             Err(e) => e,
@@ -96,7 +96,7 @@ pub async fn from_message(action: &str, message: &str) -> String {
             let letter = letter.clone();
             let joined = tokio::task::spawn_blocking(move || send_composed(&letter))
                 .await
-                .unwrap_or_else(|_| Err("lucinamail stopped".into()));
+                .unwrap_or_else(|_| Err("lucimail stopped".into()));
             return match joined {
                 Ok(text) => text,
                 Err(e) => e,
@@ -110,7 +110,7 @@ pub async fn from_intent(action: &str) -> String {
     let action = action.to_owned();
     let joined = tokio::task::spawn_blocking(move || from_intent_blocking(&action))
         .await
-        .unwrap_or_else(|_| Err("lucinamail stopped".into()));
+        .unwrap_or_else(|_| Err("lucimail stopped".into()));
     match joined {
         Ok(text) => text,
         Err(e) => e,
@@ -121,7 +121,7 @@ fn account_status(message: &str) -> Result<String, String> {
     let caps = Mailbox::from_env().capabilities()?;
     let asked = capture_address(message);
     if caps.is_empty() {
-        return Ok("No address is signed in on LucinaMail.".into());
+        return Ok("No address is signed in on LuciMail.".into());
     }
     let mut lines = Vec::new();
     for cap in &caps {
@@ -134,7 +134,7 @@ fn account_status(message: &str) -> Result<String, String> {
     }
     if lines.is_empty() {
         return Ok(format!(
-            "{} is not signed in on LucinaMail.",
+            "{} is not signed in on LuciMail.",
             asked.unwrap_or_default()
         ));
     }
@@ -291,7 +291,7 @@ fn sender_mentioned(body: &Value, caps: &[lucina_tools::mail::Cap], tool: &str) 
 fn mail_error(message: String) -> ApiError {
     if message == "unknown mail route" {
         ApiError::not_found()
-    } else if message.starts_with("lucinamail") {
+    } else if message.starts_with("lucimail") {
         ApiError::new(502, "mail_failed", message)
     } else {
         ApiError::bad_request(message)

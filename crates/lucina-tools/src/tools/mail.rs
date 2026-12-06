@@ -1,4 +1,4 @@
-//! `mail`: LucinaMail. The addresses and the tools are whatever the desk has
+//! `mail`: LuciMail. The addresses and the tools are whatever the desk has
 //! now. Adding an address grants the tools ticked there. Removing it takes
 //! them away.
 //!
@@ -90,7 +90,7 @@ impl Tool for MailTool {
         "mail"
     }
     fn description(&self) -> &'static str {
-        "LucinaMail on Juno. accounts: the addresses there and the tools each one allows. \
+        "LuciMail on Juno. accounts: the addresses there and the tools each one allows. \
 list: the newest inbox messages (uid, date, from, subject). read: one message by uid or id. \
 attachments: the files on one message. attachment: one pdf or text file; Junk and Deleted stay closed. \
 folders: the folders. send: a real email from that address. \
@@ -213,7 +213,7 @@ An address that was removed, or a tool that was taken off it, is refused. Sendin
             }
         })
         .await
-        .map_err(|_| ToolError::new("lucinamail stopped"))?
+        .map_err(|_| ToolError::new("lucimail stopped"))?
         .map_err(ToolError::new)?;
         Ok(result)
     }

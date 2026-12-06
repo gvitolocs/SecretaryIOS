@@ -3,7 +3,7 @@
 //!
 //! Mail he asks for without naming the computer or the browser is an email
 //! action: `email.list` (`mail_list`), `email.read` (`mail_read`) or
-//! `email.send` (`mail_send`). Those are LucinaMail, the addresses on the desk.
+//! `email.send` (`mail_send`). Those are LuciMail, the addresses on the desk.
 //! Naming the browser ("in your browser", a public page) is `browser`. Naming
 //! the computer or the sandbox, or a terminal, Android or checkout job, stays
 //! `computer_task`.
@@ -410,7 +410,7 @@ fn capture(text: &str, pattern: &str) -> Option<String> {
 /// instructions and in her mail capability, so the agent and she do not disagree.
 pub const MAIL_AGENT_HOW_TO: &str = "To send the owner's email from the Lucina MCP, call mail_send. account is the From address (mail_accounts lists the addresses and which ones have mail_send), to is the recipient, subject is one line, and text is the message. Send only when the owner asked. Do not send by asking Lucina in chat, and do not open a browser or the computer. A question that only says not to send is not a send. If ask_lucina already contains From, To, Subject and Body, that one letter is sent through mail_send. A question about whether an address is signed in is mail_accounts.";
 
-/// Mail through LucinaMail, when he did not ask for the computer or the browser.
+/// Mail through LuciMail, when he did not ask for the computer or the browser.
 /// `email.list` is `mail_list`, `email.read` is `mail_read`, `email.send` is `mail_send`.
 pub fn email_action(text: &str) -> Option<&'static str> {
     if composed_send(text).is_some() {
@@ -773,15 +773,15 @@ mod tests {
             email_action("send an email to Marianne from Outlook"),
             Some("email.send")
         );
-        let test = "Giuseppe asked me to use LucinaMail. Send exactly once: From mylucina20@gmail.com, To vitologiuseppe17@gmail.com, Subject: Test fra LucinaMail. Body: Dette er en test af afsendelse fra LucinaMail. No CC. Use native LucinaMail only. If this connection is consult-only, say so and do not start a browser; do not send anything else.";
+        let test = "Giuseppe asked me to use LuciMail. Send exactly once: From mylucina20@gmail.com, To vitologiuseppe17@gmail.com, Subject: Test fra LuciMail. Body: Dette er en test af afsendelse fra LuciMail. No CC. Use native LuciMail only. If this connection is consult-only, say so and do not start a browser; do not send anything else.";
         assert!(declines_the_computer(test));
         let letter = composed_send(test).unwrap();
         assert_eq!(letter.from, "mylucina20@gmail.com");
         assert_eq!(letter.to, "vitologiuseppe17@gmail.com");
-        assert_eq!(letter.subject, "Test fra LucinaMail");
-        assert_eq!(letter.body, "Dette er en test af afsendelse fra LucinaMail");
+        assert_eq!(letter.subject, "Test fra LuciMail");
+        assert_eq!(letter.body, "Dette er en test af afsendelse fra LuciMail");
         assert_eq!(email_action(test), Some("email.send"));
-        let ikea = "Please send exactly once via native LucinaMail, from gvitolocs@gmail.com to burim.kurosi@ingka.ikea.com. Do not send a duplicate. Do not start a browser. Subject: IKEA Aarhus replenishment role (379170). Body: Hi Burim,\n\nI am interested in the role.\n";
+        let ikea = "Please send exactly once via native LuciMail, from gvitolocs@gmail.com to burim.kurosi@ingka.ikea.com. Do not send a duplicate. Do not start a browser. Subject: IKEA Aarhus replenishment role (379170). Body: Hi Burim,\n\nI am interested in the role.\n";
         let ikea_letter = composed_send(ikea).expect("multiline body");
         assert_eq!(ikea_letter.from, "gvitolocs@gmail.com");
         assert_eq!(ikea_letter.to, "burim.kurosi@ingka.ikea.com");
