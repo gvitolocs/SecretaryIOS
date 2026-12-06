@@ -524,3 +524,167 @@ fn plan_shows_the_disabled_surya_row_and_its_drift() {
     let (_, out) = r.guard(&["plan", "--runtime", "lucina-diagnostics"]);
     assert!(!out.contains("DISABLED"), "{out}");
 }
+
+// --- TM-C001: tetris, the second gated aarch64 offload host.
+
+/// A test's temp tree, removed when it goes out of scope even on a panicking test.
+struct TempTree(PathBuf);
+
+impl Drop for TempTree {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A repo whose targets file has a tetris row (`state` column) next to the nezopt row of the same
+/// binary, plus a surya row: the guard must read them the same way. Returns the repo and the
+/// guard that deletes its temp tree.
+fn repo_with_tetris_row(name: &str, state: &str) -> (Repo, TempTree) {
+    let r = Repo::new(name);
+    let root = TempTree(r.dir.parent().unwrap().to_path_buf());
+    std::fs::create_dir_all(r.dir.join("deploy")).unwrap();
+    std::fs::create_dir_all(r.dir.join("crates/x")).unwrap();
+    std::fs::write(
+        r.dir.join("deploy/targets.tsv"),
+        format!(
+            "lucina-diagnostics\tnezopt\tcrates/x\nlucina-diagnostics-tetris\ttetris\tcrates/x\t{state}\nlucina-diagnostics-surya\tsurya\tcrates/x\tenabled\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(r.dir.join("crates/x/a.rs"), "1").unwrap();
+    sh(&r.dir, &["add", "."]);
+    sh(&r.dir, &["commit", "-q", "-m", "targets"]);
+    (r, root)
+}
+
+#[test]
+fn a_disabled_tetris_row_refuses_check_and_record_and_writes_nothing() {
+    let (r, _tmp) = repo_with_tetris_row("tetris-off", "disabled");
+    r.take_lock();
+    let head = sh(&r.dir, &["rev-parse", "HEAD"]);
+    let (rc, out) = r.guard(&["check", "--runtime", "lucina-diagnostics-tetris"]);
+    assert_eq!(rc, 1, "{out}");
+    assert!(
+        out.contains("tetris deploys nothing until its row is switched to enabled"),
+        "{out}"
+    );
+    let (rc, out) = r.guard(&[
+        "record",
+        "--runtime",
+        "lucina-diagnostics-tetris",
+        "--commit",
+        &head,
+        "--bootstrap",
+    ]);
+    assert_eq!(rc, 1, "{out}");
+    assert!(
+        out.contains("tetris deploys nothing until its row is switched to enabled"),
+        "{out}"
+    );
+    assert!(!r.ledger.join("lucina-diagnostics-tetris.commit").exists());
+    assert_eq!(sh(&r.dir, &["tag", "--list", "deploy/*"]), "");
+    // The enabled surya row of the same checkout is untouched by the gate: it is checked.
+    let (rc, out) = r.guard(&["check", "--runtime", "lucina-diagnostics-surya"]);
+    assert_eq!(rc, 3, "no ledger yet: {out}");
+}
+
+#[test]
+fn a_disabled_tetris_row_is_refused_before_the_lock_and_the_tree() {
+    let (r, _tmp) = repo_with_tetris_row("tetris-off-gate-first", "disabled");
+    // No lock taken, and a dirty tree: the refusal is the row, not the missing lock.
+    std::fs::write(r.dir.join("crates/x/a.rs"), "dirty").unwrap();
+    let (rc, out) = r.guard(&["check", "--runtime", "lucina-diagnostics-tetris"]);
+    assert_eq!(rc, 1, "{out}");
+    assert!(out.contains("tetris deploys nothing"), "{out}");
+    assert!(!out.contains("not held"), "{out}");
+    assert!(!out.contains("uncommitted or untracked"), "{out}");
+    let (rc, out) = r.guard(&["record", "--runtime", "lucina-diagnostics-tetris"]);
+    assert_eq!(rc, 1, "{out}");
+    assert!(out.contains("tetris deploys nothing"), "{out}");
+    assert!(!r.ledger.join("lucina-diagnostics-tetris.commit").exists());
+    assert_eq!(sh(&r.dir, &["tag", "--list", "deploy/*"]), "");
+}
+
+#[test]
+fn a_tetris_runtime_without_an_enabled_row_is_refused() {
+    let (r, _tmp) = repo_with_tetris_row("tetris-norow", "disabled");
+    r.take_lock();
+    let (rc, out) = r.guard(&["check", "--runtime", "secretary-maps-tetris"]);
+    assert_eq!(rc, 1, "{out}");
+    assert!(out.contains("no enabled row"), "{out}");
+    // A targets file that does not read gates every tetris runtime, as it does surya.
+    std::fs::write(
+        r.dir.join("deploy/targets.tsv"),
+        "a-tetris\ttetris\tcrates/x\n",
+    )
+    .unwrap();
+    sh(
+        &r.dir,
+        &["commit", "-q", "-am", "a tetris row with no state"],
+    );
+    let (rc, out) = r.guard(&["check", "--runtime", "a-tetris"]);
+    assert_eq!(rc, 1, "{out}");
+    assert!(
+        out.contains("is a tetris runtime and deploy/targets.tsv does not read"),
+        "{out}"
+    );
+    let (rc, out) = r.guard(&["check", "--runtime", "lucina-diagnostics"]);
+    assert_eq!(rc, 3, "a nezopt runtime is not gated: {out}");
+}
+
+#[test]
+fn an_enabled_tetris_row_is_checked_exactly_like_a_nezopt_one() {
+    let (r, _tmp) = repo_with_tetris_row("tetris-on", "enabled");
+    r.take_lock();
+    let head = sh(&r.dir, &["rev-parse", "HEAD"]);
+    let (rc, out) = r.guard(&["check", "--runtime", "lucina-diagnostics-tetris"]);
+    assert_eq!(rc, 3, "no ledger yet: {out}");
+    let (rc, out) = r.guard(&[
+        "record",
+        "--runtime",
+        "lucina-diagnostics-tetris",
+        "--commit",
+        &head,
+        "--bootstrap",
+    ]);
+    assert_eq!(rc, 0, "{out}");
+    let tags = sh(
+        &r.dir,
+        &["tag", "--list", "deploy/lucina-diagnostics-tetris/*"],
+    );
+    assert!(tags.ends_with(&format!("-{}", &head[..8])), "{tags}");
+    // The nezopt runtime of the same binary has its own ledger and is untouched.
+    assert!(!r.ledger.join("lucina-diagnostics.commit").exists());
+    let (rc, out) = r.guard(&["check", "--runtime", "lucina-diagnostics-tetris"]);
+    assert_eq!(rc, 0, "{out}");
+    // Same refusals: a dirty tree, a missing lock, a build that is not main's tip.
+    std::fs::write(r.dir.join("crates/x/a.rs"), "dirty").unwrap();
+    let (rc, out) = r.guard(&["check", "--runtime", "lucina-diagnostics-tetris"]);
+    assert_eq!(rc, 1, "{out}");
+    sh(&r.dir, &["checkout", "-q", "--", "crates/x/a.rs"]);
+    std::fs::remove_dir_all(&r.lock).unwrap();
+    let (rc, out) = r.guard(&["check", "--runtime", "lucina-diagnostics-tetris"]);
+    assert_eq!(rc, 1, "{out}");
+    assert!(out.contains("not held"), "{out}");
+}
+
+#[test]
+fn plan_marks_a_disabled_tetris_row_and_not_an_enabled_one() {
+    let (r, _tmp) = repo_with_tetris_row("tetris-plan", "disabled");
+    let (_, out) = r.guard(&["plan", "--runtime", "lucina-diagnostics-tetris"]);
+    assert!(out.contains("tetris"), "{out}");
+    assert!(out.contains("[DISABLED: nothing deploys here]"), "{out}");
+    assert!(out.contains("no ledger entry"), "{out}");
+    let (_, out) = r.guard(&["plan", "--runtime", "lucina-diagnostics"]);
+    assert!(!out.contains("DISABLED"), "{out}");
+    // Switched to enabled in the file: the same row plans its drift with no marker.
+    std::fs::write(
+        r.dir.join("deploy/targets.tsv"),
+        "lucina-diagnostics\tnezopt\tcrates/x\nlucina-diagnostics-tetris\ttetris\tcrates/x\tenabled\n",
+    )
+    .unwrap();
+    let (_, out) = r.guard(&["plan", "--runtime", "lucina-diagnostics-tetris"]);
+    assert!(!out.contains("DISABLED"), "{out}");
+    assert!(out.contains("no ledger entry"), "{out}");
+    assert!(out.contains("tetris"), "{out}");
+}
