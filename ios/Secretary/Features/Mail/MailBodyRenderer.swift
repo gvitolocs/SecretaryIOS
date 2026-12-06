@@ -57,6 +57,9 @@ enum MailFormatting {
             : english("MMM d, yyyy", parsed.date)
     }
 
+    /// The instant a stamp means, for putting a list in order. Nil when nothing can be read in it.
+    static func date(from raw: String) -> Date? { parseDate(raw)?.date }
+
     private struct ParsedDate {
         var date: Date
         var hasTime: Bool
@@ -431,50 +434,81 @@ enum MailBodyRenderer {
 
     // MARK: HTML
 
-    /// The page as it goes to the web view: the mail's own markup, with a viewport and readable defaults.
+    /// The page as it goes to the web view. A letter that comes as a whole document is left as it is:
+    /// its tables, colors, fonts and images are the layout the sender meant, and a style sheet bolted
+    /// on in front of it only undoes spacer tables and painted backgrounds. What it does get is the
+    /// two things an iPhone needs and an email never brings — a viewport, and images that fit.
     static func document(forHTML html: String) -> String {
         let body = html.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = body.lowercased()
-        let head = "<meta charset=\"utf-8\">"
-            + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0, maximum-scale=1.0\">"
-            + "<style>" + css + "</style>"
-        if lower.contains("<html") || lower.contains("<!doctype") {
-            return injectingHead(into: body, head: head)
-        }
-        return "<!doctype html><html><head>" + head + "</head><body>" + body + "</body></html>"
+        let head = "<meta charset=\"utf-8\">" + viewport + "<style>" + fitCSS + "</style>"
+        if isWholeDocument(body) { return injectingHead(into: body, head: head) }
+        // A fragment brings no page of its own: give it a plain, light one, so dark ink stays readable.
+        return "<!doctype html><html><head>" + head + "<style>" + fragmentCSS + "</style></head><body>"
+            + body + "</body></html>"
     }
 
+    static func isWholeDocument(_ html: String) -> Bool {
+        let lower = html.lowercased()
+        return lower.contains("<html") || lower.contains("<!doctype")
+    }
+
+    /// The words of an HTML letter, for quoting it in a reply or a forward.
+    static func plainText(fromHTML html: String) -> String {
+        guard !html.isEmpty else { return "" }
+        var out = html
+        out = replacing(in: out, #"(?is)<(script|style|head|title)[^>]*>.*?</\1>"#, with: " ")
+        out = replacing(in: out, #"(?is)<!--.*?-->"#, with: " ")
+        out = replacing(in: out, #"(?i)<br[^>]*>"#, with: "\n")
+        out = replacing(in: out, #"(?i)</(p|div|tr|li|ul|ol|table|h[1-6]|blockquote)>"#, with: "\n")
+        out = replacing(in: out, #"<[^>]+>"#, with: "")
+        out = replacing(in: out, #"(?m)^[ \t]+$"#, with: "")
+        return clean(out)
+    }
+
+    /// The letter's own markup, with the head placed where a viewport is honored.
     private static func injectingHead(into html: String, head: String) -> String {
-        let patterns = ["<head[^>]*>", "<html[^>]*>", "<body[^>]*>"]
-        for pattern in patterns {
-            guard let expression = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
-            let full = NSRange(html.startIndex..<html.endIndex, in: html)
-            guard let match = expression.firstMatch(in: html, options: [], range: full),
-                  let range = Range(match.range, in: html)
-            else { continue }
-            // Viewport and defaults go first, so the mail's own rules still win where it says so.
-            return html[..<range.upperBound] + head + html[range.upperBound...]
+        if let after = endOfTag(matching: "<head[^>]*>", in: html) {
+            // First in the head: everything the letter says for itself comes after and wins.
+            return html[..<after] + head + html[after...]
+        }
+        if let after = endOfTag(matching: "<html[^>]*>", in: html) {
+            return html[..<after] + "<head>" + head + "</head>" + html[after...]
+        }
+        if endOfTag(matching: "<body[^>]*>", in: html) != nil {
+            // A document that starts at <body>: WebKit lifts this into the head, where a viewport belongs.
+            return "<head>" + head + "</head>" + html
         }
         return head + html
     }
 
-    private static let css = """
-    :root { color-scheme: light dark; }
-    html, body { margin: 0; padding: 0; }
+    private static func endOfTag(matching pattern: String, in text: String) -> String.Index? {
+        guard let expression = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let match = expression.firstMatch(in: text, options: [], range: NSRange(text.startIndex..<text.endIndex, in: text)),
+              let range = Range(match.range, in: text)
+        else { return nil }
+        return range.upperBound
+    }
+
+    private static func replacing(in text: String, _ pattern: String, with replacement: String) -> String {
+        text.replacingOccurrences(of: pattern, with: replacement, options: [.regularExpression, .caseInsensitive])
+    }
+
+    /// Without a viewport a mail page is laid out for a desk and shrunk to a stamp.
+    private static let viewport = "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">"
+
+    /// The one rule a whole document is asked to keep: nothing wider than the screen, nothing stretched.
+    private static let fitCSS = "img { max-width: 100%; height: auto; }"
+
+    private static let fragmentCSS = """
+    html { color-scheme: light; }
     body {
+      margin: 0; padding: 6px 4px 14px;
       font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
       font-size: 15px; line-height: 1.45;
-      padding: 4px 2px 12px;
       background-color: #ffffff; color: #1c1c1e;
-      overflow-wrap: break-word; word-break: break-word;
-    }
-    @media (prefers-color-scheme: dark) {
-      body { background-color: #1c1c1e; color: #ececf0; }
-      a { color: #68b5ff; }
+      overflow-wrap: break-word;
     }
     a { color: #0a84ff; }
-    img, video, iframe, table { max-width: 100%; height: auto; }
-    table { border-collapse: collapse; }
     pre { white-space: pre-wrap; overflow-x: auto; }
     blockquote { margin: 0 0 0 12px; padding-left: 12px; border-left: 3px solid rgba(120,120,128,0.36); }
     """
@@ -582,10 +616,15 @@ struct MailBodyWebView: UIViewRepresentable {
         }
 
         private func set(height: CGFloat) {
-            let next = min(max(height, 24), 24_000)
-            guard abs(next - reportedHeight) > 1 else { return }
-            reportedHeight = next
-            onHeight(next)
+            let measured = max(height, 24)
+            guard abs(measured - reportedHeight) > 1 else { return }
+            reportedHeight = measured
+            // Above the tallest page a letter keeps its own scroller instead of losing the bottom of
+            // itself: a frame past that is more than WebKit paints.
+            webView?.scrollView.isScrollEnabled = measured > Self.tallestPage
+            onHeight(min(measured, Self.tallestPage))
         }
+
+        static let tallestPage: CGFloat = 20_000
     }
 }
