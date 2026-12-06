@@ -33,10 +33,11 @@ lucina-proactive-surya	surya	Cargo.toml Cargo.lock deploy/surya crates/lucina-ll
 # is DISABLED: `deploy-guard check|record --runtime <name>-tetris` refuses it, and the nezopt runtime of the same
 # binary keeps deploying on nezopt until the row is switched. Switching to `enabled` is a reviewed commit, made
 # only after step 0 and the relevant wave of deploy/tetris/README.md have been done by hand.
-# `parse_rows` in `tools/deploy-guard/src/main.rs` special-cases host `surya` today: a state column on any other
-# host is a parse error, so `deploy-guard plan` refuses this file until a matching parser change lands and the
-# new deploy-guard is installed. The pipeline gate "installed deploy-guard reads targets.tsv" is the check that
-# refuses the merge before that happens.
+# `parse_rows` in `tools/deploy-guard/src/main.rs` learned the tetris host in TM-C001, and that change is in this branch.
+# What the merge waits for is the binary, not the code: the pipeline gate "installed deploy-guard reads targets.tsv" runs the
+# deploy-guard already installed on nezopt (`$HOME/.local/bin/deploy-guard`), and one built before TM-C001 refuses these rows.
+# It is therefore rebuilt from this branch and installed there before the merge, and that gate is what stops a merge that
+# comes first.
 lucina-diagnostics-tetris	tetris	Cargo.toml Cargo.lock deploy/tetris deploy/lucina-diagnostics crates/lucina-diagnostics	disabled
 secretary-maps-tetris	tetris	Cargo.toml Cargo.lock deploy/tetris deploy/secretary-maps deploy/secretary-maps.service crates/secretary-maps	disabled
 secretary-nclient-tetris	tetris	Cargo.toml Cargo.lock deploy/tetris deploy/secretary-nclient crates/nclient-core crates/secretary-nclient	disabled

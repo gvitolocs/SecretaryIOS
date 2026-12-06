@@ -200,6 +200,12 @@ check 'readme: says the seven rows are disabled and switching one is a reviewed 
 check 'readme: whoever holds the push key can run any aarch64 binary as lucina-svc' has 'can run any aarch64 binary as' "$here/README.md"
 check 'readme: the standing path and the narrower option are both named' sh -c "grep -q 'standing path' '$here/README.md' && grep -q 'standing path' '$x/tailscale-acl.snippet.hujson' && grep -q 'narrower option' '$x/tailscale-acl.snippet.hujson'"
 check 'readme: the lucina vs lucina-rs name mapping is stated where the runbook reads it' sh -c "grep -q 'lucina.built-from' '$here/README.md' && grep -q 'not .lucina-rs.' '$here/README.md'"
+# N1: the branch says what is here and what the merge waits for, without claiming the files are still owed.
+check 'readme: deploy-guard and the tetris files are here; the install of the binary on nezopt is what is owed' sh -c "grep -q 'in this branch' '$here/README.md' && grep -qi 'deploy-guard' '$here/README.md' && grep -qi 'installed.*nezopt\|nezopt.*install' '$here/README.md' && ! grep -qi 'only this README' '$here/README.md'"
+# N2: one name for the knob, and the number tetris-create actually defaults to.
+check 'readme: the vault size is VAULT_SIZE, 24G, exactly as tetris-create reads it' sh -c "grep -q 'sudo VAULT_SIZE=64G sh tetris-create' '$here/README.md' && grep -q 'SIZE=\${VAULT_SIZE:-24G}' '$here/vault/tetris-create' && grep -q '24 GiB' '$here/README.md' && ! grep -q 'TETRIS_VAULT_SIZE' '$here/README.md'"
+# N3: the mapping is stated as it works; the alternative that would need a unit edit is gone.
+check 'readme: lucina-rs-tetris installs .local/bin/lucina-rs with no unit file change, and offers no ExecStart alternative' sh -c "grep -q '/home/lucina-svc/.local/bin/lucina-rs' '$here/README.md' && grep -q 'no unit file' '$here/README.md' && ! grep -q 'ExecStart' '$here/README.md'"
 
 # -- targets.tsv and the recipes: seven rows, all disabled, each with its own recipe ---------------------------
 tsv=$here/../targets.tsv
@@ -215,6 +221,7 @@ done
 check 'targets.tsv: exactly seven tetris rows, no more' [ "$(awk -F'\t' '$2 == "tetris" { n++ } END { print n+0 }' "$tsv")" -eq 7 ]
 check 'targets.tsv: no tetris row is enabled' [ "$(awk -F'\t' '$2 == "tetris" && $4 == "enabled" { n++ } END { print n+0 }' "$tsv")" -eq 0 ]
 check 'targets.tsv: the tetris rows are only the seven names' [ "$(awk -F'\t' '$2 == "tetris" { sub(/-tetris$/, "", $1); print $1 }' "$tsv" | sort | tr '\n' ' ')" = "$(name_list | sort | tr '\n' ' ')" ]
+check 'targets.tsv: its comment says the parser change is in this branch and the installed binary is what gates the merge' sh -c "grep -q 'TM-C001, and that change is in this branch' '$tsv' && grep -qi 'before the merge' '$tsv' && ! grep -qi 'special-cases host' '$tsv'"
 check 'pipeline.toml: exactly seven tetris recipes' [ "$(grep -c '^\[deploy\..*-tetris\]$' "$pipeline")" -eq 7 ]
 check 'pipeline.toml: lucina-rs-tetris builds -p lucina-server (the package whose binary is lucina)' sh -c "grep -A2 '^\[deploy\.lucina-rs-tetris\]\$' '$pipeline' | grep -q -- '-p lucina-server'"
 check 'pipeline.toml: the two standalone crates build from their own manifest into the shared target' sh -c "for n in secretary-instagram secretary-pixiv; do grep -A2 \"^\\[deploy\\.\$n-tetris\\]\$\" '$pipeline' | grep -q -- \"--manifest-path crates/\$n/Cargo.toml\" || exit 1; grep -A2 \"^\\[deploy\\.\$n-tetris\\]\$\" '$pipeline' | grep -q -- '--target-dir' || exit 1; done"

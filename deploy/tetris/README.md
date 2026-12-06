@@ -1,9 +1,11 @@
-# tetris: moving Lucina's offloaded backends off nezopt (TM-C004)
+# tetris: moving Lucina's offloaded backends off nezopt (plan TM-C004, files TM-C002..C008)
 
-**Status: a plan, and inert files. Nothing here is installed, loaded, built or run by anybody.** `deploy/tetris/`
-today holds only this README. Every command below is for the owner to run by hand, on the host it names. No key, token,
-passphrase or value is in any file here or any row of `deploy/targets.tsv`: placeholders are written in capitals
-(`TETRIS_TAILNET_IP`, `NEZOPT_TAILNET_IP`, `PUBLIC_KEY_BASE64_PLACEHOLDER`, `TETRIS_VAULT_PASSPHRASE`, ...).
+**Status: the plan, the scripts it assumed, and inert config. Nothing here is installed, loaded, built or run by anybody.**
+`deploy/tetris/` holds this README, `install-binary.sh`, `tetris-receive`, `vault/`, `exposure/` and `test-tetris.sh`, and
+the `deploy-guard` change that reads the tetris rows is in this branch too. Every command below is for the owner to run by
+hand, on the host it names. No key, token, passphrase or value is in any file here or any row of `deploy/targets.tsv`:
+placeholders are written in capitals (`TETRIS_TAILNET_IP`, `NEZOPT_TAILNET_IP`, `PUBLIC_KEY_BASE64_PLACEHOLDER`,
+`FORWARD_SSH_PORT`, `TETRIS_SSH_PORT`, ...), and the vault passphrase is typed at cryptsetup's prompts and written nowhere.
 
 The seven `<name>-tetris` rows in `deploy/targets.tsv` are **disabled** and the seven `[deploy.<name>-tetris]` recipes in
 `.lucina/pipeline.toml` mirror the `<name>-surya` ones. They change no behaviour: the nezopt runtime of every one of these
@@ -37,20 +39,20 @@ for one week, then stop it. Waves run in order; do not start a wave before the p
 | **2** | `secretary-instagram-tetris`, `secretary-pixiv-tetris`, `lucina-proactive-tetris` | `secretary-instagram`, `secretary-pixiv`, `lucina-proactive` | media plugins (own cache, disk-hungry) and proactive (needs the Postgres/Honcho forward from step 0) |
 | **3** | `lucina-rs-tetris` (+ LuciMail Gmail/API forwarding) | `lucina` (package `lucina-server`) | the main Lucina server itself, last, once every backend it calls is already on tetris and reachable |
 
-## What TM-C004 provides, and what it does not
+## What is here, and what is still owed
 
-TM-C004 is **the plan and the inert config only**. It does not create the scripts the recipes and runbook assume, and it
-changes no Rust. Those are separate, reviewed tasks:
+The files the plan assumed are **in this branch**, and they are inert: none is installed, loaded, built or run by anybody,
+and every tetris row of `deploy/targets.tsv` is `disabled`.
 
-| File the plan assumes | Where it lives | Who makes it | Modelled on |
+| File | Where it lives | Modelled on | What it does |
 |---|---|---|---|
-| `install-binary.sh` | `deploy/tetris/install-binary.sh` | a follow-up task | `deploy/surya/install-binary.sh` |
-| `tetris-receive` | `deploy/tetris/tetris-receive` → `/usr/local/sbin` on tetris | a follow-up task | `deploy/surya/surya-receive` |
-| `vault/` (create/unlock/lock/verify, target, drop-ins) | `deploy/tetris/vault/` | a follow-up task | `deploy/surya/vault/` |
-| `exposure/` (ACL, second sshd on nezopt for the forward, push sshd, nftables fence, ssh config) | `deploy/tetris/exposure/` | a follow-up task | `deploy/surya/exposure/` |
-| `test-tetris.sh` | `deploy/tetris/test-tetris.sh` | a follow-up task | `deploy/surya/test-surya.sh` (the `deploy shell tests` gate) |
-| **deploy-guard: accept the tetris switch column** | `tools/deploy-guard/src/main.rs` | a follow-up task, then reinstall the binary | see "The parser must learn about tetris first" |
-| **lucina-agentd: know the `tetris` host** | the agentd hosts table | a follow-up task | the `surya` entry, `crates/lucina-agentd/src/hosts.rs` |
+| `install-binary.sh` | `deploy/tetris/install-binary.sh` | `deploy/surya/install-binary.sh` | on nezopt: asks the guard again, ties the bytes to the build marker, pushes one binary as the stdin of the forced command |
+| `tetris-receive` | `deploy/tetris/tetris-receive` → `/usr/local/sbin/tetris-receive` on tetris (installed there by `vault/tetris-create`) | `deploy/surya/surya-receive` | the ONE command the push key may run: install one of the seven, keep `.prev`, restart, fail unless active (and `/health` for diagnostics) |
+| `vault/` (create/unlock/lock/verify, target, drop-ins) | `deploy/tetris/vault/` | `deploy/surya/vault/` | the LUKS2 container, its lifecycle, and the plaintext guarantee as checks |
+| `exposure/` (ACL, second sshd on nezopt for the forward, push sshd, nftables fence, ssh config) | `deploy/tetris/exposure/` | `deploy/surya/exposure/` | templates, applied by nobody |
+| `test-tetris.sh` | `deploy/tetris/test-tetris.sh` | `deploy/surya/test-surya.sh` | the `deploy shell tests` gate: `sh scripts/check-deploy-sh.sh` |
+| **deploy-guard: accept the tetris switch column** | `tools/deploy-guard/src/main.rs` | the surya gate | **the change is here; what is owed is the install of its binary on nezopt — see "The parser change is in this branch"** |
+| **lucina-agentd: know the `tetris` host** | the agentd hosts table | the `surya` entry, `crates/lucina-agentd/src/hosts.rs` | **still owed**: until `tetris` is in that table, `lagent deploy <name>-tetris` cannot reach the phone |
 
 ## Deploy recipe and deploy-guard
 
@@ -64,38 +66,45 @@ the nezopt runtime of the same binary is a separate thing throughout.
   `disabled` to `enabled`, made only after its wave's steps below are done by hand.
 - Changing `.lucina/pipeline.toml` is a **gate change**: merging it needs `--allow gate-change="<why>"`.
 
-### The parser must learn about tetris first
+### The parser change is in this branch; the installed binary is the ordering constraint
 
-This is the one thing that makes this change different from a pure add. `tools/deploy-guard/src/main.rs` currently ties the
-fourth column to surya alone:
+This is the one thing that makes this change different from a pure add. The fourth column is a **format** change, and
+`tools/deploy-guard/src/main.rs` used to tie it to surya alone:
 
-- `parse_rows` returns a **parse error** for any row that carries a state column whose host is not `surya`
+- `parse_rows` returned a **parse error** for any row that carried a state column whose host is not `surya`
   ("only a surya row carries a state column"), and
-- `surya_refusal` / the `<name>-surya` suffix check hard-code `surya`.
+- the refusal hard-coded the `<name>-surya` suffix.
 
-So with the tetris rows present but no parser change, **the whole file fails to parse**: `deploy-guard plan` returns Err,
+So with the tetris rows present and the old binary, **the whole file fails to parse**: `deploy-guard plan` returns Err,
 and the pipeline gate **"installed deploy-guard reads targets.tsv"** (`.lucina/pipeline.toml`) refuses the merge — exactly
-as that gate was written to. Its own message says the remedy: the new deploy-guard must be built from a commit that knows
-tetris and installed, with the coordinator's approval, **before** this change merges.
+as that gate was written to.
 
-A follow-up change to `tools/deploy-guard/src/main.rs` must, at minimum:
-1. let a row whose host is `tetris` carry the state column (and keep a state column on any other host a parse error),
-2. pair the host `tetris` with the `<name>-tetris` suffix the way it already pairs `surya` with `-surya`,
-3. refuse `check`/`record` for a disabled or absent tetris row (generalise `surya_refusal` to both offload hosts),
-4. then the rebuilt deploy-guard is installed on nezopt (and wherever else `deploy-guard` runs) by the coordinator.
+That parser change is **already in this branch** (TM-C001): `parse_rows` lets a row whose host is `tetris` carry the state
+column and keeps a state column on any other host a parse error, the host `tetris` pairs with the `<name>-tetris` suffix the
+way `surya` pairs with `-surya`, and `check`/`record` refuse a disabled or absent row of either offload host.
 
-Nothing in TM-C004 should be relied on to *deploy* until that change is merged and its binary installed.
+What the branch cannot do is install itself, and that is the real ordering constraint: the gate runs the **installed**
+`$HOME/.local/bin/deploy-guard` on nezopt against this `targets.tsv`, and the binary that sits there today was built before
+TM-C001. So:
+
+1. build deploy-guard from this branch and have the coordinator **install it on nezopt** (and wherever else
+   `deploy-guard` runs) — with the approval the gate's own message asks for;
+2. **only then** does this branch pass the `deploy/targets.tsv` gate and merge. Every tetris row is still `disabled`, so
+   the install and the merge change no behaviour;
+3. nothing here is relied on to *deploy* until step 0 and the wave of that runtime have been done by hand.
 
 ### Two recipe differences from surya the runbook depends on
 
 The recipes mirror `*-surya`, but two of the seven can not be a literal copy because the binary name is not the runtime
 prefix, or the crate is not in the root workspace:
 
-- **`lucina-rs-tetris`** builds package **`lucina-server`**, whose binary is **`lucina`** (not `lucina-rs`), so the marker is
-  `.../release/lucina.built-from`. `deploy/lucina-rs.service` runs `%h/.local/bin/lucina-rs serve`: on nezopt
-  `install.sh` copies `target/release/lucina` to `~/.local/bin/lucina-rs`. `tetris-receive` must therefore install the
-  pushed `lucina` under the unit's expected name (`lucina-rs`), or the tetris unit's `ExecStart` must point at `lucina`.
-  A surya-style `bin=${runtime%-tetris}` name alone would look for a `lucina-rs` binary that `cargo` never produced.
+- **`lucina-rs-tetris`** builds package **`lucina-server`**, whose binary is **`lucina`** (not `lucina-rs`), so the marker
+  is `.../release/lucina.built-from` and that is the file `install-binary.sh` checks. `deploy/lucina-rs.service` runs
+  `%h/.local/bin/lucina-rs serve`, and on nezopt `install.sh` copies `target/release/lucina` to `~/.local/bin/lucina-rs`;
+  the tetris path does the same thing in two steps, and **no unit file changes**: `install-binary.sh` maps the runtime
+  `lucina-rs-tetris` to the binary `lucina` and sends it under the unit name (`install lucina-rs <sha256> <commit>`), and
+  `tetris-receive` writes those bytes to `/home/lucina-svc/.local/bin/lucina-rs`. A surya-style
+  `bin=${runtime%-tetris}` name alone would look for a `lucina-rs` binary that `cargo` never produced.
 - **`secretary-instagram-tetris` / `secretary-pixiv-tetris`** are **standalone crates** (root `Cargo.toml` `exclude`, each
   with its own `[workspace]`/`Cargo.lock` and absolute path deps that exist **only on nezopt**). `-p <name>` from the root
   workspace finds nothing, so the recipes build from `--manifest-path crates/<name>/Cargo.toml` and pass
@@ -113,14 +122,16 @@ and until then nothing that needs it starts or writes.
   added to a filesystem you may not reformat and leaves names/sizes visible; a LUKS2 file needs only `dm-crypt` and loop
   devices — both **present in tetris's kernel already** (`CONFIG_DM_CRYPT=y`, `CONFIG_BLK_DEV_LOOP=y`), so the preflight
   below confirms rather than discovers them and no fallback design is needed.
-- The container is **larger than surya's 12 GiB**: tetris has 100 GiB free on `/dev/sdc82`. Pick
-  `TETRIS_VAULT_SIZE` (e.g. 64G) with room for the maps tile cache and the instagram/pixiv media caches; it is enlargeable.
+- The container is **larger than surya's 12 GiB**: tetris has 100 GiB free on `/dev/sdc82`. `vault/tetris-create` makes it
+  **24 GiB** — its own default, `VAULT_SIZE` is the only knob and it works once, at creation:
+  `sudo VAULT_SIZE=64G sh tetris-create`. Pick the size with room for the maps tile cache and the instagram/pixiv media
+  caches; the image can be enlarged afterwards, shrinking is what you cannot do.
 - Layout, ordering and the `10-vault.conf` / `20-sandbox.conf` rules are **as in `deploy/surya/README.md`** ("Encrypted
   storage"), with `surya` → `tetris`: container `/var/lib/tetris-vault/vault.img`, mapper `tetris-vault`, mount
   `/srv/tetris`, service account `lucina-svc`, units `WantedBy=tetris-vault.target`, the locked notice
   `tetris-vault-locked.service`, `ProtectSystem=strict` + `ReadWritePaths=/srv/tetris` on every service, no swap on disk
-  and `Storage=volatile` journald. The follow-up `vault/` files implement it; `tetris-verify` refuses to start the services
-  when any check fails.
+  and `Storage=volatile` journald. The `vault/` files of this branch implement it; `tetris-verify` refuses to start the
+  services when any check fails.
 
 Preflight on tetris (read-only; **all must pass**):
 
@@ -133,9 +144,11 @@ systemd-run --user -p ProtectSystem=strict -p ReadWritePaths=/tmp -P true && ech
 free -h; df -h /dev/sdc82                         # confirm ~6.9 GiB RAM and the free space before sizing
 ```
 
-Once created (`sudo sh deploy/tetris/vault/tetris-create`, passphrase typed only at the prompts; copies off
-`/root/tetris-vault.header` go to offline storage and then are shredded — see the surya README for the exact sequence),
-the owner unlocks after every restart with `sudo tetris-unlock` and locks with `sudo tetris-lock`.
+Once created (`cd deploy/tetris/vault && sudo sh tetris-create`, or `sudo VAULT_SIZE=64G sh tetris-create`; the
+passphrase is typed only at the prompts, and copies off `/root/tetris-vault.header` go to offline storage and then are
+shredded — see the surya README for the exact sequence) the owner unlocks after every restart with `sudo tetris-unlock` and
+locks with `sudo tetris-lock`. `tetris-create` installs `tetris-unlock`, `tetris-lock`, `tetris-verify` and
+`tetris-receive` into `/usr/local/sbin/` as it goes.
 
 ## Pushing binaries and the standing path
 
@@ -198,12 +211,14 @@ needs a later step undone, because later steps are not started.
 
 ### Step 0: prepare, move nothing
 
-1. Land the follow-up `tools/deploy-guard/src/main.rs` change, build it, and have the coordinator **install the new
-   deploy-guard on nezopt**. Only then can this TM-C004 commit pass the "installed deploy-guard reads targets.tsv" gate
-   and merge. (Merging this change before that install is correctly refused.)
-2. Merge this change and the follow-up `deploy/tetris/` files (`install-binary.sh`, `tetris-receive`, `vault/`,
-   `exposure/`, `test-tetris.sh`). Still inert: every tetris row is `disabled`.
-3. tetris: preflight (above), `sudo sh vault/tetris-create`, `tetris-unlock`, journald `Storage=volatile`, no disk swap.
+1. Build deploy-guard **from this branch** — the parser change that reads a tetris state column is TM-C001, already in it —
+   and have the coordinator **install the new deploy-guard on nezopt**. Only then can this branch pass the "installed
+   deploy-guard reads targets.tsv" gate and merge. (Merging before that install is correctly refused: the binary that sits
+   on nezopt was built before the tetris rows existed and cannot parse this `targets.tsv`.)
+2. Merge this change: the `deploy-guard` source and the `deploy/tetris/` files (`install-binary.sh`, `tetris-receive`,
+   `vault/`, `exposure/`, `test-tetris.sh`) are one branch. Still inert: every tetris row is `disabled`.
+3. tetris: preflight (above), `cd vault && sudo sh tetris-create` (or `sudo VAULT_SIZE=64G sh tetris-create`),
+   `tetris-unlock`, journald `Storage=volatile`, no disk swap.
 4. tetris: make the forward key pair in the encrypted storage; copy only the public half to nezopt. nezopt: make the push
    key pair; copy only its public half to tetris; install the push sshd block and the one-line `authorized_keys`.
 5. tetris: register the broker's own machine identity (read-only on one Infisical `tetris` folder).
@@ -309,12 +324,17 @@ places by hand in `/srv/tetris/etc`.
 
 ## Open points and what the owner must do by hand
 
-- **The deploy-guard parser change and its install are a hard prerequisite** to anything here merging or deploying; TM-C004
-  deliberately does not touch Rust, so that is a separate reviewed task.
-- **`tetris-receive` binary-name mapping**: it must accept the seven names and, for `lucina-rs`, install the pushed `lucina`
-  bytes under the name the unit runs (or the unit names `lucina`); the naive surya prefix-strip is not enough.
-- **Standalone crates**: instagram/pixiv must be built where their absolute path deps exist (nezopt); confirm the
-  `--target-dir` output matches whatever the follow-up `install-binary.sh` computes.
+- **Installing the new deploy-guard on nezopt is the hard prerequisite** to this branch merging: the parser change it needs
+  is TM-C001, in this branch, so what is owed is the build and the coordinator's install of it (and the `lucina-agentd`
+  hosts entry, before any `lagent deploy <name>-tetris`).
+- **`tetris-receive` binary-name mapping is done, not open**: `install-binary.sh` maps `lucina-rs-tetris` to the `lucina`
+  binary its recipe builds (marker `lucina.built-from`) and sends it under the unit name, and `tetris-receive` writes those
+  bytes to `/home/lucina-svc/.local/bin/lucina-rs` — the name `deploy/lucina-rs.service` runs. No unit file is edited.
+  `test-tetris.sh` pins both ends (a decoy `release/lucina-rs` built from another commit must not be the one pushed).
+- **Standalone crates**: instagram/pixiv are built where their absolute path deps exist (nezopt), from
+  `--manifest-path crates/<name>/Cargo.toml` with `--target-dir "${CARGO_TARGET_DIR:-target}"`, which is the directory
+  `install-binary.sh` reads (`$CARGO_TARGET_DIR`, else the repo's own `target`); `test-tetris.sh` checks the recipe and the
+  pusher against each other.
 - **Ports**: reuse the nezopt service ports — `8794` lucina-diagnostics, `8840` secretary-maps, `8870` secretary-nclient,
   `8871` secretary-instagram, `8872` secretary-pixiv, `8790` lucina-rs — bound to `127.0.0.1,TETRIS_TAILNET_IP`; the exact
   alert/diagnostics path to p1 is undecided (same open item as surya step 1). The ACL grants p1 exactly these six.
