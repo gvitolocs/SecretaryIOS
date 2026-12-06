@@ -1,0 +1,15 @@
+# TEMPLATE for nezopt: /etc/systemd/system/nezopt-sshd-tetris-fwd.service, applied by nobody. The second sshd instance for the
+# forward user only (nezopt-sshd-tetris-fwd.conf). It listens on nezopt's tailnet address and FORWARD_SSH_PORT.
+[Unit]
+Description=sshd for the tetris forward user only (two loopback ports)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+ExecStartPre=/usr/sbin/sshd -t -f /etc/ssh/sshd_tetris_fwd_config
+ExecStart=/usr/sbin/sshd -D -f /etc/ssh/sshd_tetris_fwd_config
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
