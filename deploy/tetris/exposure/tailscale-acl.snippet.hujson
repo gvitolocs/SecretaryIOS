@@ -19,10 +19,10 @@
 		// Inbound to tetris, two rules and nothing else: p1 -> the diagnostics proxy port, and nezopt -> tetris' sshd port
 		// (TETRIS_SSH_PORT), where the push key can run one forced command (tetris-receive) and nothing else. The second is the
 		// only path by which binaries reach tetris; without it a deploy cannot work.
-		// NOTE for the owner: nezopt is expected to reach tetris' login account too, so nezopt is a standing path into the phone beyond
-		// the push key; this rule keeps SSH from nezopt to tetris open and does not change that. The narrower option (a second sshd for
-		// lucina-svc only, on its own port, and no nezopt rule to tetris' port 22) would stop `ssh tetris` from nezopt and the
-		// command-line workers that use it: deploy/surya/README.md, "nezopt already has a standing path", says the same of surya.
+		// NOTE for the owner, to settle before this is loaded: the rule below keeps SSH from nezopt to the phone's login account open,
+		// the way deploy/surya does ("nezopt already has a standing path", its README): nezopt is then a standing path into tetris
+		// beyond the push key. The narrower option (no nezopt rule to tetris' port 22, and a second sshd for lucina-svc only, on its
+		// own port) closes it but would stop `ssh tetris` from nezopt and the command-line workers that use it.
 		{"action": "accept", "src": ["p1"], "dst": ["tag:tetris:8794"]},
 		{"action": "accept", "src": ["nezopt"], "dst": ["tag:tetris:TETRIS_SSH_PORT"]},
 	],
