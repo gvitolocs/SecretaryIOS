@@ -1,0 +1,30 @@
+# TEMPLATE, step 1: lucina-svc user unit ~/.config/systemd/user/tetris-forward.service. Keeps the two nezopt loopback services
+# (Postgres 5432, Honcho 8000) reachable on tetris' OWN loopback, and only there: every -L names 127.0.0.1 and
+# GatewayPorts=no refuses anything else. The key is in the encrypted storage, so this unit starts only after the unlock.
+# Placeholders: NEZOPT_TAILNET_IP, FORWARD_SSH_PORT.
+# tetris-vault.target is the target the tetris vault setup brings up once the storage is open (the same shape as
+# deploy/surya/vault/surya-vault.target); its drop-ins, not part of this change, apply to this unit too.
+# A user manager knows no system units, so there is no After= on the network or tailscaled here: Restart=on-failure
+# below retries every 10 s until the tailnet is up.
+[Unit]
+Description=Forward nezopt 127.0.0.1:5432 and :8000 to tetris 127.0.0.1 (ssh, restricted key)
+After=tetris-vault.target
+PartOf=tetris-vault.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ssh -N -T \
+    -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+    -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o GatewayPorts=no \
+    -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/srv/tetris/forward/known_hosts \
+    -i /srv/tetris/forward/id_ed25519 -p FORWARD_SSH_PORT \
+    -L 127.0.0.1:5432:127.0.0.1:5432 \
+    -L 127.0.0.1:8000:127.0.0.1:8000 \
+    tetris-fwd@NEZOPT_TAILNET_IP
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=tetris-vault.target
