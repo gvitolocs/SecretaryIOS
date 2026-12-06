@@ -37,8 +37,9 @@ private struct RequestView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     requester
-                    Text(item.summary.isEmpty ? item.action : item.summary)
+                    Text(LinkText.attributed(item.summary.isEmpty ? item.action : item.summary))
                         .font(.title3.weight(.semibold))
+                        .tint(Theme.accent)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("approvalSummary")
                     badges
@@ -105,7 +106,10 @@ private struct RequestView: View {
                 Text("\(item.requester.displayName) is asking")
                     .font(.subheadline.weight(.semibold))
                 if !item.requester.detail.isEmpty {
-                    Text(item.requester.detail).font(.footnote).foregroundStyle(.secondary)
+                    Text(LinkText.attributed(item.requester.detail))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .tint(Theme.accent)
                 }
             }
             Spacer(minLength: 8)
@@ -143,8 +147,9 @@ private struct RequestView: View {
             Text("Exactly what will happen")
                 .font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
             ScrollView([.vertical, .horizontal]) {
-                Text(item.details)
+                Text(LinkText.attributed(item.details))
                     .font(.system(.footnote, design: .monospaced))
+                    .tint(Theme.accent)
                     .textSelection(.enabled)
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)

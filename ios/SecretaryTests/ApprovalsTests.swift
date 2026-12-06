@@ -1790,4 +1790,37 @@ final class ApprovalsTests: XCTestCase {
         XCTAssertEqual(store.sheetItem?.id, "apr_w")
         XCTAssertFalse(store.outcome?.isFinal ?? true)
     }
+
+    // MARK: Clickable links
+
+    func testApprovalDetailsLinksProduceClickableRunsWithoutLinkingCommandText() {
+        let authURL = "https://login.tailscale.com/a/abc123def456"
+        let docsURL = "https://example.com/runbooks/tailscale?step=2"
+        let details = """
+        tailscale up --ssh
+        Open \(authURL) to authorize this node.
+        See \(docsURL) before running:
+        systemctl status tailscaled
+        """
+        let attributed = LinkText.attributed(details)
+        XCTAssertEqual(String(attributed.characters), details)
+
+        var linked: [(text: String, url: URL)] = []
+        var unlinked = ""
+        for run in attributed.runs {
+            let slice = String(attributed[run.range].characters)
+            if let url = run.link {
+                linked.append((slice, url))
+            } else {
+                unlinked += slice
+            }
+        }
+
+        XCTAssertEqual(linked.map(\.text), [authURL, docsURL])
+        XCTAssertEqual(linked.map(\.url), [URL(string: authURL)!, URL(string: docsURL)!])
+        XCTAssertTrue(unlinked.contains("tailscale up --ssh"))
+        XCTAssertTrue(unlinked.contains("systemctl status tailscaled"))
+        XCTAssertFalse(unlinked.contains(authURL))
+        XCTAssertFalse(unlinked.contains(docsURL))
+    }
 }
