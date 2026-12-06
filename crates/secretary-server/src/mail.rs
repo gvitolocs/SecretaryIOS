@@ -1,8 +1,8 @@
-//! LucinaMail for the apps and the MCP: `/v1/mail/*`, forwarded to Lucina's
+//! LuciMail for the apps and the MCP: `/v1/mail/*`, forwarded to Lucina's
 //! `/api/secretary/mail/*`.
 //!
 //! Owner devices only, like `/v1/ops`. The addresses are the ones on the
-//! LucinaMail desk. Adding one grants the tools ticked there. Removing one
+//! LuciMail desk. Adding one grants the tools ticked there. Removing one
 //! takes them away. `POST /v1/mail/send` really sends; the caller is who asked.
 //!
 //! - `POST /v1/mail/accounts` the addresses and their tools
@@ -35,7 +35,9 @@ fn account_of(body: &Value) -> Result<Option<&str>, ApiError> {
     match body.get("account") {
         None | Some(Value::Null) => Ok(None),
         Some(v) => {
-            let account = v.as_str().ok_or_else(|| bad("account must be an address"))?;
+            let account = v
+                .as_str()
+                .ok_or_else(|| bad("account must be an address"))?;
             let account = account.trim();
             if account.is_empty() {
                 return Ok(None);
@@ -49,11 +51,7 @@ fn account_of(body: &Value) -> Result<Option<&str>, ApiError> {
 }
 
 async fn accounts(State(st): State<AppState>, headers: HeaderMap) -> ApiResult {
-    forward(
-        &st,
-        Call::mail_accounts().with_caller(&caller(&headers)),
-    )
-    .await
+    forward(&st, Call::mail_accounts().with_caller(&caller(&headers))).await
 }
 
 async fn list(
@@ -114,7 +112,9 @@ async fn send(
     forward(
         &st,
         Call::mail_send(match account {
-            Some(account) => json!({ "to": to, "subject": subject, "text": text, "account": account }),
+            Some(account) => {
+                json!({ "to": to, "subject": subject, "text": text, "account": account })
+            }
             None => json!({ "to": to, "subject": subject, "text": text }),
         })
         .with_caller(&caller(&headers)),

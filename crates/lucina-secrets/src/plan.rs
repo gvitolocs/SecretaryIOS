@@ -322,12 +322,12 @@ mod tests {
 
     #[test]
     fn the_tool_is_a_program_not_a_shell() {
-        check_run(&["lucinamail".into(), "list".into(), "givi@au.dk".into()]).unwrap();
-        check_run(&["/home/nez/.local/bin/lucinamail".into(), "list".into()]).unwrap();
+        check_run(&["lucimail".into(), "list".into(), "givi@au.dk".into()]).unwrap();
+        check_run(&["/home/nez/.local/bin/lucimail".into(), "list".into()]).unwrap();
         assert!(check_run(&["bash".into(), "-c".into()]).is_err());
         assert!(check_run(&["sh".into()]).is_err());
-        assert!(check_run(&["../../bin/lucinamail".into()]).is_err());
-        assert!(check_env("LUCINAMAIL_PASSWORD").is_ok());
+        assert!(check_run(&["../../bin/lucimail".into()]).is_err());
+        assert!(check_env("LUCIMAIL_PASSWORD").is_ok());
         assert!(check_env("PATH").is_err());
         assert!(check_env("LD_PRELOAD").is_err());
     }
@@ -339,13 +339,13 @@ mod tests {
             project: "lucina".into(),
             environment: "prod".into(),
             path: "/".into(),
-            env_var: "LUCINAMAIL_PASSWORD".into(),
-            argv: vec!["lucinamail".into(), "list".into()],
+            env_var: "LUCIMAIL_PASSWORD".into(),
+            argv: vec!["lucimail".into(), "list".into()],
         };
         assert_eq!(job.reference(), "secret://lucina/prod#AU_UNI_PASSWORD");
         let text = job.brief(PLAN);
         assert!(text.contains("secret://lucina/prod#AU_UNI_PASSWORD"));
-        assert!(text.contains("lucinamail list"));
+        assert!(text.contains("lucimail list"));
         assert!(text.contains("Lucina secrets"));
         assert!(text.contains("Do not print"));
         assert!(!text.contains("canary-value"));
