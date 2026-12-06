@@ -4,17 +4,20 @@
 //! file; these routes only pass the uid, the recipient and the text.
 //!
 //! - `POST /mail/accounts` → `{addresses: [{address, account, connected, tools}]}`
-//! - `POST /mail/list` `{count?, account?}` → `{account, messages: [{uid, date, from, subject}]}`
-//! - `POST /mail/read` `{uid, account?}` → `{account, id, text}`
+//! - `POST /mail/list` `{count?, account?, folder?, since_uid?}` → `{account, folder, messages: [{uid, date, from, subject}]}`
+//! - `POST /mail/read` `{uid, account?, folder?}` → `{account, uid, folder, text, html, attachments}`
+//! - `POST /mail/folders` `{account?}` → `{account, folders: [{id, name, kind}]}`
+//! - `POST /mail/entities` → `{entities: [{name, grants: [{address, actions}]}]}`
 //! - `POST /mail/send` `{to, subject, text, account?}` → `{sent: true, account, to}`
 //!
 //! `account` is an address. With one address that has the tool, it can be
 //! left out. An address that was removed, or a tool that was taken off, is refused.
+//! `folder` is the inbox unless named; `since_uid` keeps only the newer messages.
 
 use axum::body::Body;
 use axum::http::Method;
 use axum::response::Response;
-use lucina_tools::mail::Mailbox;
+use lucina_tools::mail::{self, Entity, Folder, Listed, Mailbox};
 use serde_json::{json, Value};
 
 use crate::api::{ok, read_json, ApiError};
@@ -248,6 +251,7 @@ fn run(box_: &Mailbox, action: &str, body: &Value) -> Result<Value, String> {
             let tool = match action {
                 "list" => "mail_list",
                 "read" => "mail_read",
+                "folders" => "mail_folders",
                 "send" => "mail_send",
                 _ => "",
             };
@@ -274,16 +278,14 @@ fn run(box_: &Mailbox, action: &str, body: &Value) -> Result<Value, String> {
             if !(1u64..=50).contains(&count) {
                 return Err("count must be 1..=50".into());
             }
+            let folder = folder_of(body)?;
+            let since_uid = since_uid_of(body)?;
             let name = box_.resolve(requested, "mail_list")?;
-            let rows = box_.list(&name, count as u32)?;
+            let rows = box_.list_in(&name, count as u32, &folder)?;
             Ok(json!({
                 "account": name,
-                "messages": rows.into_iter().map(|r| json!({
-                    "uid": r.uid,
-                    "date": r.date,
-                    "from": r.from,
-                    "subject": r.subject,
-                })).collect::<Vec<_>>(),
+                "folder": folder,
+                "messages": messages_json(&mail::since_filter(rows, since_uid)),
             }))
         }
         "read" => {
@@ -291,10 +293,22 @@ fn run(box_: &Mailbox, action: &str, body: &Value) -> Result<Value, String> {
                 .get("uid")
                 .and_then(Value::as_u64)
                 .ok_or("uid is required")?;
+            if uid == 0 {
+                return Err("uid must be at least 1".into());
+            }
+            let folder = folder_of(body)?;
             let name = box_.resolve(requested, "mail_read")?;
-            let text = box_.read(&name, uid)?;
-            Ok(json!({ "account": name, "uid": uid, "text": text }))
+            let letter = box_.read_body(&name, &uid.to_string(), &folder)?;
+            Ok(letter_json(&name, uid, &folder, &letter))
         }
+        "folders" => {
+            let name = resolve_any(box_, requested, &["mail_folders", "mail_list"])?;
+            Ok(json!({
+                "account": name,
+                "folders": folders_json(&box_.folder_list(&name)),
+            }))
+        }
+        "entities" => Ok(json!({ "entities": entities_json(&box_.entities()?) })),
         "send" => {
             let to = text_field(body, "to")?;
             let subject = text_field(body, "subject")?;
@@ -305,6 +319,95 @@ fn run(box_: &Mailbox, action: &str, body: &Value) -> Result<Value, String> {
         }
         _ => Err("unknown mail route".into()),
     }
+}
+
+/// The folder a request names, or the inbox. Anything the program could not be
+/// handed as a name is refused.
+fn folder_of(body: &Value) -> Result<String, String> {
+    match body.get("folder") {
+        None | Some(Value::Null) => Ok(mail::DEFAULT_FOLDER.to_string()),
+        Some(Value::String(raw)) if raw.trim().is_empty() => Ok(mail::DEFAULT_FOLDER.to_string()),
+        Some(Value::String(raw)) => {
+            mail::safe_folder(raw).ok_or_else(|| "folder is not a folder name".into())
+        }
+        Some(_) => Err("folder is not a folder name".into()),
+    }
+}
+
+/// Only the messages newer than this uid, when the caller has seen the rest.
+fn since_uid_of(body: &Value) -> Result<Option<u64>, String> {
+    match body.get("since_uid") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| "since_uid must be a number".into()),
+    }
+}
+
+/// The first tool the address may do. Listing is asked after folders so a desk
+/// that granted only `list` still gets its folders.
+fn resolve_any(box_: &Mailbox, requested: Option<&str>, tools: &[&str]) -> Result<String, String> {
+    let mut last = Err("that address is not one of the LuciMail addresses".to_string());
+    for tool in tools {
+        last = box_.resolve(requested, tool);
+        if last.is_ok() {
+            return last;
+        }
+    }
+    last
+}
+
+fn messages_json(rows: &[Listed]) -> Vec<Value> {
+    rows.iter()
+        .map(|r| {
+            json!({
+                "uid": r.uid,
+                "date": r.date,
+                "from": r.from,
+                "subject": r.subject,
+            })
+        })
+        .collect()
+}
+
+/// A read message. `html` is null and `attachments` empty when the program has
+/// no `read-json`: the text alone is still the letter.
+fn letter_json(name: &str, uid: u64, folder: &str, letter: &mail::Body) -> Value {
+    json!({
+        "account": name,
+        "uid": uid,
+        "folder": folder,
+        "text": letter.text,
+        "html": letter.html,
+        "attachments": letter.attachments.iter().map(|a| json!({
+            "name": a.name,
+            "size": a.size,
+            "mime": a.mime,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn folders_json(folders: &[Folder]) -> Vec<Value> {
+    folders
+        .iter()
+        .map(|f| json!({"id": f.id, "name": f.name, "kind": f.kind}))
+        .collect()
+}
+
+fn entities_json(entities: &[Entity]) -> Vec<Value> {
+    entities
+        .iter()
+        .map(|e| {
+            json!({
+                "name": e.name,
+                "grants": e.grants.iter().map(|g| json!({
+                    "address": g.address,
+                    "actions": g.actions,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect()
 }
 
 /// If the request names exactly one signed-in mailbox that can do `tool`, use it.
@@ -404,5 +507,102 @@ mod tests {
             sender_mentioned(&body, &caps, "mail_send").as_deref(),
             Some("gvitolocs")
         );
+    }
+
+    #[test]
+    fn the_folder_defaults_to_the_inbox_and_refuses_a_command() {
+        assert_eq!(folder_of(&json!({})).unwrap(), "inbox");
+        assert_eq!(folder_of(&json!({"folder": null})).unwrap(), "inbox");
+        assert_eq!(folder_of(&json!({"folder": "  "})).unwrap(), "inbox");
+        assert_eq!(folder_of(&json!({"folder": "Junk"})).unwrap(), "Junk");
+        assert!(folder_of(&json!({"folder": "junk; reboot"})).is_err());
+        assert!(folder_of(&json!({"folder": 7})).is_err());
+        assert_eq!(since_uid_of(&json!({})).unwrap(), None);
+        assert_eq!(since_uid_of(&json!({"since_uid": 41})).unwrap(), Some(41));
+        assert!(since_uid_of(&json!({"since_uid": "41"})).is_err());
+    }
+
+    #[test]
+    fn a_read_letter_says_html_and_files() {
+        use lucina_tools::mail::Attachment;
+        use lucina_tools::mail::Body as Letter;
+        let letter = Letter {
+            text: "the letter".into(),
+            html: Some("<p>the letter</p>".into()),
+            attachments: vec![Attachment {
+                name: "factura.pdf".into(),
+                size: Some(4187),
+                mime: Some("application/pdf".into()),
+            }],
+        };
+        let v = letter_json("ada", 7, "Junk", &letter);
+        assert_eq!(v["account"], "ada");
+        assert_eq!(v["uid"], 7);
+        assert_eq!(v["folder"], "Junk");
+        assert_eq!(v["text"], "the letter");
+        assert_eq!(v["html"], "<p>the letter</p>");
+        assert_eq!(v["attachments"][0]["name"], "factura.pdf");
+        assert_eq!(v["attachments"][0]["size"], 4187);
+        // The plain-text answer of an older program keeps the same shape.
+        let plain = letter_json(
+            "ada",
+            7,
+            "inbox",
+            &Letter {
+                text: "the letter".into(),
+                html: None,
+                attachments: Vec::new(),
+            },
+        );
+        assert!(plain["html"].is_null());
+        assert_eq!(plain["attachments"], json!([]));
+        assert_eq!(plain["text"], "the letter");
+    }
+
+    #[test]
+    fn folders_and_entities_come_out_as_rows() {
+        use lucina_tools::mail::{Entity, Folder, Grant};
+        let folders = folders_json(&[
+            Folder {
+                id: "INBOX".into(),
+                name: "Inbox".into(),
+                kind: "inbox".into(),
+            },
+            Folder {
+                id: "[Gmail]/Spam".into(),
+                name: "Spam".into(),
+                kind: "junk".into(),
+            },
+        ]);
+        assert_eq!(folders[0]["id"], "INBOX");
+        assert_eq!(folders[1]["kind"], "junk");
+        let entities = entities_json(&[Entity {
+            name: "Personal".into(),
+            grants: vec![Grant {
+                address: "gvitolocs@gmail.com".into(),
+                actions: vec!["list".into(), "read".into()],
+            }],
+        }]);
+        assert_eq!(
+            entities,
+            vec![json!({
+                "name": "Personal",
+                "grants": [{"address": "gvitolocs@gmail.com", "actions": ["list", "read"]}],
+            })]
+        );
+    }
+
+    #[test]
+    fn a_folder_that_is_not_a_name_is_refused() {
+        // 400 from the route, before the mailbox is asked anything.
+        let e = mail_error(folder_of(&json!({"folder": "junk; reboot"})).unwrap_err());
+        assert_eq!(e.status, axum::http::StatusCode::BAD_REQUEST);
+        let box_ = Mailbox {
+            bin: "/nonexistent/lucimail".into(),
+            dir: "/nonexistent".into(),
+            ssh_host: None,
+        };
+        let missing = run(&box_, "entities", &json!({})).unwrap_err();
+        assert!(mail_error(missing).status.as_u16() >= 400);
     }
 }
