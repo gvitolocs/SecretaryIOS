@@ -377,7 +377,7 @@ pub fn composed_send(text: &str) -> Option<ComposedSend> {
     let subject = capture(text, r"(?i)\bsubject:\s*(.+?)(?:\.\s*body:|\s+body:)")?;
     let body = capture(
         text,
-        r"(?i)\bbody:\s*(.+?)(?:\s+No CC\b|\s+Use native\b|\s+If this\b|$)",
+        r"(?is)\bbody:\s*(.+?)(?:\s+No CC\b|\s+Use native\b|\s+If this\b|$)",
     )?;
     let subject = subject.trim().trim_end_matches('.').trim().to_string();
     let body = body.trim().trim_end_matches('.').trim().to_string();
@@ -781,6 +781,12 @@ mod tests {
         assert_eq!(letter.subject, "Test fra LucinaMail");
         assert_eq!(letter.body, "Dette er en test af afsendelse fra LucinaMail");
         assert_eq!(email_action(test), Some("email.send"));
+        let ikea = "Please send exactly once via native LucinaMail, from gvitolocs@gmail.com to burim.kurosi@ingka.ikea.com. Do not send a duplicate. Do not start a browser. Subject: IKEA Aarhus replenishment role (379170). Body: Hi Burim,\n\nI am interested in the role.\n";
+        let ikea_letter = composed_send(ikea).expect("multiline body");
+        assert_eq!(ikea_letter.from, "gvitolocs@gmail.com");
+        assert_eq!(ikea_letter.to, "burim.kurosi@ingka.ikea.com");
+        assert!(ikea_letter.body.contains("interested"));
+        assert_eq!(email_action(ikea), Some("email.send"));
         let status = "Is gvitolocs@gmail.com currently signed in for mail_list and mail_send? Query mail_accounts. This is not a request for a browser, or a mail transmission.";
         assert!(!wants_browser(status), "{status}");
         assert_eq!(email_action(status), Some("email.accounts"));
