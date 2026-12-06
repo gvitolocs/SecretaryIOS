@@ -26,3 +26,21 @@ lucina-diagnostics-surya	surya	Cargo.toml Cargo.lock deploy/surya deploy/lucina-
 secretary-maps-surya	surya	Cargo.toml Cargo.lock deploy/surya deploy/secretary-maps deploy/secretary-maps.service crates/secretary-maps	disabled
 secretary-nclient-surya	surya	Cargo.toml Cargo.lock deploy/surya deploy/secretary-nclient crates/nclient-core crates/secretary-nclient	disabled
 lucina-proactive-surya	surya	Cargo.toml Cargo.lock deploy/surya crates/lucina-llm crates/lucina-memory crates/lucina-phone-core crates/lucina-proactive crates/lucina-secrets crates/lucina-store	disabled
+# --- tetris (TM-C004): CMF Phone 1, native aarch64 Debian 13 (glibc 2.41, 6.9 GiB RAM, 100 GiB free)
+# on /dev/sdc82, `CONFIG_DM_CRYPT=y` and `CONFIG_BLK_DEV_LOOP=y` in the vendor kernel. Built on nezopt with
+# `cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41` and pushed from nezopt (deploy/tetris/README.md).
+# The runtime is <name>-tetris, with its own ledger and deploy tags; the 4th column is the switch. Every row below
+# is DISABLED: `deploy-guard check|record --runtime <name>-tetris` refuses it, and the nezopt runtime of the same
+# binary keeps deploying on nezopt until the row is switched. Switching to `enabled` is a reviewed commit, made
+# only after step 0 and the relevant wave of deploy/tetris/README.md have been done by hand.
+# `parse_rows` in `tools/deploy-guard/src/main.rs` special-cases host `surya` today: a state column on any other
+# host is a parse error, so `deploy-guard plan` refuses this file until a matching parser change lands and the
+# new deploy-guard is installed. The pipeline gate "installed deploy-guard reads targets.tsv" is the check that
+# refuses the merge before that happens.
+lucina-diagnostics-tetris	tetris	Cargo.toml Cargo.lock deploy/tetris deploy/lucina-diagnostics crates/lucina-diagnostics	disabled
+secretary-maps-tetris	tetris	Cargo.toml Cargo.lock deploy/tetris deploy/secretary-maps deploy/secretary-maps.service crates/secretary-maps	disabled
+secretary-nclient-tetris	tetris	Cargo.toml Cargo.lock deploy/tetris deploy/secretary-nclient crates/nclient-core crates/secretary-nclient	disabled
+lucina-proactive-tetris	tetris	Cargo.toml Cargo.lock deploy/tetris crates/lucina-llm crates/lucina-memory crates/lucina-phone-core crates/lucina-proactive crates/lucina-secrets crates/lucina-store	disabled
+secretary-instagram-tetris	tetris	deploy/tetris deploy/secretary-instagram crates/secretary-instagram	disabled
+secretary-pixiv-tetris	tetris	deploy/tetris deploy/secretary-pixiv crates/secretary-pixiv	disabled
+lucina-rs-tetris	tetris	Cargo.toml Cargo.lock deploy/tetris deploy/lucina-rs deploy/lucina-rs.service crates/lucina-approvals crates/lucina-computer-use crates/lucina-deals crates/lucina-delegate crates/lucina-discord crates/lucina-flaws crates/lucina-grocery crates/lucina-intent crates/lucina-jev crates/lucina-llm crates/lucina-memo crates/lucina-memory crates/lucina-meshy crates/lucina-notebooks crates/lucina-ops crates/lucina-phone-core crates/lucina-prompter crates/lucina-secrets crates/lucina-server crates/lucina-store crates/lucina-telegram crates/lucina-tools crates/lucina-vault-ingest crates/lucina-vocab crates/lucina-upstream crates/shopping-text assets/catalog	disabled
