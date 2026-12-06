@@ -85,6 +85,9 @@ install -d -m 0755 "$MNT"
 chattr +i "$MNT"
 grep -q '^/dev/mapper/tetris-vault ' /etc/fstab || echo '/dev/mapper/tetris-vault /srv/tetris ext4 noauto,nofail,nodev,nosuid,noexec 0 0' >> /etc/fstab
 install -m 0755 "$here/tetris-unlock" "$here/tetris-lock" "$here/tetris-verify" /usr/local/sbin/
+# The receiver sits one directory up (it is the command the push key runs, not a vault script), and the forced command
+# in exposure/tetris-push-authorized_keys.template is /usr/local/sbin/tetris-receive, so it belongs beside these three.
+install -m 0755 "$here/../tetris-receive" /usr/local/sbin/
 home=$(getent passwd "$SVC_USER" | cut -d: -f6)
 install -d -m 0755 -o "$SVC_USER" -g "$SVC_USER" "$home/.local" "$home/.local/bin" "$home/.config" "$home/.config/systemd" "$home/.config/systemd/user"
 install -m 0644 -o "$SVC_USER" -g "$SVC_USER" "$here/tetris-vault.target" "$here/tetris-vault-locked.service" "$home/.config/systemd/user/"

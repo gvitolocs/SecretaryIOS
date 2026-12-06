@@ -648,7 +648,8 @@ for s in tetris-unlock tetris-lock tetris-verify tetris-create; do
     check "vault: $s runs the user manager of lucina-svc" has '^SVC_USER=lucina-svc$' "$here/vault/$s"
 done
 check 'push sshd: the forced command is the receiver, absolute' has 'ForceCommand /usr/local/sbin/tetris-receive' "$x/tetris-sshd-push.conf"
-check 'receive is documented as /usr/local/sbin/tetris-receive in every file that names it (never in a test stub)' sh -c "grep -rl --exclude=test-tetris.sh '/usr/local/sbin/tetris-receive' '$here' | wc -l | grep -qx 4"
+check 'receive is documented as /usr/local/sbin/tetris-receive in every file that names it (never in a test stub)' sh -c "grep -rl --exclude=test-tetris.sh '/usr/local/sbin/tetris-receive' '$here' | wc -l | grep -qx 5"
+check 'create: it installs tetris-receive into /usr/local/sbin too, so the forced command exists before the first push' sh -c "grep -q 'install -m 0755 .*tetris-receive.* /usr/local/sbin/' '$here/vault/tetris-create'"
 check 'receive: the forced command, the install target and the README all name the same absolute path' sh -c "grep -q 'command=\"/usr/local/sbin/tetris-receive\"' '$x/tetris-push-authorized_keys.template' && grep -q 'ForceCommand /usr/local/sbin/tetris-receive' '$x/tetris-sshd-push.conf' && grep -q '/usr/local/sbin/tetris-receive' '$here/tetris-receive' && grep -q 'install -m 0755.*tetris-unlock.*tetris-lock.*tetris-verify.*/usr/local/sbin' '$here/vault/tetris-create'"
 check 'readme: lists the service account and says the owner.s own login into the phone is untouched' sh -c "grep -q 'lucina-svc' '$here/README.md' && grep -qi 'standing login' '$here/README.md'"
 
