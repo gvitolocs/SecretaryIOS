@@ -63,11 +63,13 @@ private struct MailInboxView: View {
                 NavigationLink {
                     MailMessageView(account: account, message: message)
                 } label: {
+                    let sender = MailFormatting.sender(from: message.from)
+                    let who = sender.display.isEmpty ? "(no sender)" : sender.display
                     VStack(alignment: .leading, spacing: 2) {
                         Text(message.subject.isEmpty ? "(no subject)" : message.subject)
                             .font(.body)
                             .lineLimit(2)
-                        Text("\(message.from) · \(message.date)")
+                        Text(who + " · " + MailFormatting.conciseDate(from: message.date))
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -112,23 +114,17 @@ private struct MailInboxView: View {
 private struct MailMessageView: View {
     let account: MailAccount
     let message: MailMessage
-    @State private var text = ""
+    @State private var detail: MailBody?
     @State private var error: String?
-    @State private var loading = true
+    /// The web view reports the height its page needs; a fixed frame inside a ScrollView clips it.
+    @State private var bodyHeight: CGFloat = 320
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                Text(message.subject.isEmpty ? "(no subject)" : message.subject).font(.title3)
-                Text(message.from).font(.subheadline).foregroundStyle(.secondary)
-                Text(message.date).font(.footnote).foregroundStyle(.secondary)
-                if let error {
-                    Text(error).foregroundStyle(.secondary)
-                } else if loading {
-                    ProgressView()
-                } else {
-                    Text(text).font(.body).textSelection(.enabled)
-                }
+                header
+                Divider()
+                content
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding()
@@ -137,14 +133,61 @@ private struct MailMessageView: View {
         .task { await load() }
     }
 
+    private var header: some View {
+        let sender = MailFormatting.sender(from: message.from)
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(message.subject.isEmpty ? "(no subject)" : message.subject)
+                .font(.title3.weight(.semibold))
+            VStack(alignment: .leading, spacing: 1) {
+                if !sender.display.isEmpty {
+                    Text(sender.display).font(.subheadline)
+                }
+                if !sender.address.isEmpty, sender.address != sender.display {
+                    Text(sender.address)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
+            Text(MailFormatting.fullDate(from: message.date))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private var content: some View {
+        if let error {
+            Text(error).foregroundStyle(.secondary)
+        } else if let detail {
+            if MailBodyRenderer.isHTML(html: detail.html, text: detail.text) {
+                MailBodyWebView(
+                    document: MailBodyRenderer.document(forHTML: detail.html ?? detail.text),
+                    onHeight: { bodyHeight = $0 }
+                )
+                .frame(maxWidth: .infinity)
+                .frame(height: bodyHeight)
+                .accessibilityIdentifier("mailBody")
+            } else {
+                Text(MailBodyRenderer.attributed(detail.text))
+                    .font(.body)
+                    .lineSpacing(4)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("mailBody")
+            }
+        } else {
+            ProgressView().frame(maxWidth: .infinity)
+        }
+    }
+
     private func load() async {
         do {
-            text = try await MailAPI(client: AppModel.shared.client).read(account: account.address, uid: message.uid).text
+            detail = try await MailAPI(client: AppModel.shared.client).read(account: account.address, uid: message.uid)
             error = nil
         } catch {
             self.error = (error as? APIError)?.userMessage ?? String(localized: "Couldn't open this message.")
         }
-        loading = false
     }
 }
 
