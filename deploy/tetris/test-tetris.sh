@@ -1,0 +1,669 @@
+#!/bin/sh
+# Invariants of deploy/tetris/ (TM-C002..C005), read out of the files and, where a script can be run against stubs,
+# run: nothing here installs, starts, mounts, unlocks or contacts anything. Every scratch tree is under
+# ${TMPDIR:-$HOME/scratch/tmp}, is removed on exit (failure included) and nothing outside it is written.
+# Run by scripts/check-deploy-sh.sh (the `lagent merge` gate "deploy shell tests").
+# shellcheck disable=SC2016  # the stub bodies and the patterns are single-quoted on purpose
+set -eu
+CDPATH=
+here=$(cd "$(dirname "$0")" && pwd)
+base=${TMPDIR:-$HOME/scratch/tmp}
+[ -d "$base" ] || mkdir -p "$base"
+scratch=$(mktemp -d "$base/test-tetris.XXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+fails=''
+ok() { printf '  ok: %s\n' "$1"; }
+fail() {
+    printf '  FAIL: %s\n' "$1" >&2
+    fails="$fails\n  - $1"
+}
+check() { # check <what> <command...>
+    what=$1
+    shift
+    if "$@"; then ok "$what"; else fail "$what"; fi
+}
+# strip <file> <out>: the file without comment lines.
+strip() { grep -v '^[[:space:]]*\(#\|//\)' "$1" > "$2"; }
+has() { grep -q -e "$1" "$2"; }
+hasnt() { ! grep -q -e "$1" "$2"; }
+count_is() { [ "$(grep -c -e "$1" "$3")" -eq "$2" ]; }
+# mkfake <dir> <name> <body>: an executable stub on a scratch PATH. Stubs log to $LOG.<name> and never touch the host.
+mkfake() {
+    mkdir -p "$1"
+    printf '#!/bin/sh\n%s\n' "$3" > "$1/$2"
+    chmod +x "$1/$2"
+}
+log=$scratch/log
+
+# The seven tetris runtimes, and the one whose binary is not named after it.
+names='lucina-diagnostics secretary-maps secretary-nclient lucina-proactive secretary-instagram secretary-pixiv lucina-rs'
+name_list() { for n in $names; do printf '%s\n' "$n"; done; }   # one per line, sorted by the caller
+binof() { # binof <unit> = the name cargo leaves in the release directory
+    case $1 in
+        lucina-rs) echo lucina ;;
+        *) echo "$1" ;;
+    esac
+}
+
+x=$here/exposure
+strip "$x/tetris-forward.service" "$scratch/fwd"
+strip "$x/authorized_keys.template" "$scratch/ak"
+strip "$x/tailscale-acl.snippet.hujson" "$scratch/acl"
+strip "$x/nezopt-tetris-fence.nft" "$scratch/nft"
+strip "$x/nezopt-sshd-tetris-fwd.conf" "$scratch/fwdsshd"
+strip "$x/tetris-sshd-push.conf" "$scratch/pushsshd"
+strip "$x/tetris-push-authorized_keys.template" "$scratch/pushak"
+strip "$here/vault/10-vault.conf" "$scratch/vault"
+strip "$here/vault/20-sandbox.conf" "$scratch/sandbox"
+strip "$here/vault/tetris-vault.target" "$scratch/target"
+
+# -- exposure: the forward unit binds and opens only the two nezopt loopback ports -------------------------------
+check 'forward: exactly two -L' count_is ' -L ' 2 "$scratch/fwd"
+check 'forward: both -L are 127.0.0.1:P:127.0.0.1:P of 5432 or 8000' count_is '-L 127\.0\.0\.1:\(5432\|8000\):127\.0\.0\.1:\(5432\|8000\)' 2 "$scratch/fwd"
+check 'forward: every -L names 127.0.0.1 on both sides' count_is ' -L 127[.]0[.]0[.]1:[0-9]*:127[.]0[.]0[.]1:' 2 "$scratch/fwd"
+check 'forward: 5432 maps to 5432 and 8000 to 8000, nothing else is forwarded' sh -c "grep -q -e ' -L 127[.]0[.]0[.]1:5432:127[.]0[.]0[.]1:5432 ' '$scratch/fwd' && grep -q -e ' -L 127[.]0[.]0[.]1:8000:127[.]0[.]0[.]1:8000 ' '$scratch/fwd'"
+check 'forward: no -R or -D' hasnt ' -[RD] ' "$scratch/fwd"
+check 'forward: GatewayPorts=no' has 'GatewayPorts=no' "$scratch/fwd"
+check 'forward: strict host key' has 'StrictHostKeyChecking=yes' "$scratch/fwd"
+check 'forward: no agent, batch, its own key only, forward failure is fatal' sh -c "for o in IdentityAgent=none BatchMode=yes IdentitiesOnly=yes ExitOnForwardFailure=yes ServerAliveInterval=15; do grep -q -e \"-o \$o\" '$scratch/fwd' || exit 1; done"
+check 'forward: it is -N (no command, no shell)' has ' -N -T ' "$scratch/fwd"
+check 'forward: not the shared sshd port, the forward port instead' sh -c "grep -q -- '-p FORWARD_SSH_PORT' '$scratch/fwd' && ! grep -q -- '-p 22 ' '$scratch/fwd'"
+check 'forward: key and known_hosts are on the encrypted storage' sh -c "grep -q -- '-i /srv/tetris/forward/id_ed25519' '$scratch/fwd' && grep -q 'UserKnownHostsFile=/srv/tetris/forward/known_hosts' '$scratch/fwd'"
+check 'forward: logs in as the forward user, not an account with a shell' sh -c "grep -q 'tetris-fwd@NEZOPT_TAILNET_IP' '$scratch/fwd' && ! grep -qE '(lucina-svc|root)@' '$scratch/fwd'"
+check 'forward: hangs off tetris-vault.target and is part of it' sh -c "grep -q 'WantedBy=tetris-vault.target' '$scratch/fwd' && grep -q 'PartOf=tetris-vault.target' '$scratch/fwd' && grep -q 'After=tetris-vault.target' '$scratch/fwd'"
+check 'forward: nothing of it starts at boot (no default.target, no multi-user.target)' hasnt 'default.target\|multi-user.target' "$scratch/fwd"
+check 'forward: 0077 umask, no new privileges' sh -c "grep -q 'UMask=0077' '$scratch/fwd' && grep -q 'NoNewPrivileges=yes' '$scratch/fwd'"
+check 'forward: a user unit names no system unit (no tailscaled, no network-online)' hasnt 'tailscaled\|network-online' "$scratch/fwd"
+
+# -- exposure: the nezopt authorized_keys of the forward user is locked to those two ports ------------------------
+check 'authorized_keys: one line' count_is '' 1 "$scratch/ak"
+for opt in 'restrict' 'port-forwarding' 'command="/bin/false"' 'permitopen="127[.]0[.]0[.]1:5432"' 'permitopen="127[.]0[.]0[.]1:8000"' 'from="TETRIS_TAILNET_IP"' 'PUBLIC_KEY_BASE64_PLACEHOLDER' ' ssh-ed25519 '; do
+    check "authorized_keys: $opt" has "$opt" "$scratch/ak"
+done
+check 'authorized_keys: no other permitopen' [ "$(grep -o 'permitopen=' "$scratch/ak" | wc -l)" -eq 2 ]
+check 'authorized_keys: no pty, no agent, no tunnel option to undo restrict' hasnt 'pty\|no-agent\|tunnel' "$scratch/ak"
+check 'authorized_keys: named for the forward user (the comment is the only place it says so)' has 'tetris-forward' "$scratch/ak"
+
+# -- exposure: the ACL gives tag:tetris three destinations and takes nothing but the push port inbound ----------
+check 'acl: tag:tetris exists and is admin-owned' sh -c "grep -q '\"tag:tetris\": \\[\"autogroup:admin\"\\]' '$scratch/acl'"
+check 'acl: tag:tetris as source has exactly three rules' count_is '"src": \["tag:tetris"\], "dst"' 3 "$scratch/acl"
+check 'acl: they are 11436, 8830 and the forward port' [ "$(grep '"src": \["tag:tetris"\], "dst"' "$scratch/acl" | grep -o 'nezopt:[A-Z0-9_]*' | sort | tr '\n' ' ')" = 'nezopt:11436 nezopt:8830 nezopt:FORWARD_SSH_PORT ' ]
+check 'acl: two rules to tag:tetris (p1 8794, nezopt push port)' count_is '"dst": \["tag:tetris:' 2 "$scratch/acl"
+check 'acl: p1 reaches only the diagnostics proxy port' has '"src": \["p1"\], "dst": \["tag:tetris:8794"\]' "$scratch/acl"
+check 'acl: nezopt reaches only TETRIS_SSH_PORT' has '"src": \["nezopt"\], "dst": \["tag:tetris:TETRIS_SSH_PORT"\]' "$scratch/acl"
+check 'acl: nothing is granted to "*" or autogroup:member as src' hasnt '"src": \["\*"\]\|"src": \["autogroup:member"' "$scratch/acl"
+check 'acl: no rule accepts nezopt:22 (the forward uses its own sshd)' hasnt '"dst": \["nezopt:22' "$scratch/acl"
+check 'acl: the tests deny tag:tetris -> nezopt:22' sh -c "grep '\"deny\"' '$scratch/acl' | grep -q 'NEZOPT_TAILNET_IP:22'"
+check 'acl: the tests deny the two raw loopback services and p1:22' sh -c "grep '\"deny\"' '$scratch/acl' | grep -q 'NEZOPT_TAILNET_IP:5432' && grep '\"deny\"' '$scratch/acl' | grep -q 'NEZOPT_TAILNET_IP:8000' && grep '\"deny\"' '$scratch/acl' | grep -q 'P1_TAILNET_IP:22'"
+check 'acl: the tests deny nezopt the phone ssh port from p1 and 5432' sh -c "grep -q '\"src\": \"P1_TAILNET_IP\"' '$scratch/acl' && grep '\"deny\"' '$scratch/acl' | grep -q 'tag:tetris:22'"
+check 'acl: no Tailscale SSH section' hasnt '"ssh"' "$scratch/acl"
+check 'acl: no accept anywhere that is not for these three sources' count_is '"action": "accept"' 5 "$scratch/acl"
+
+# -- exposure: the second fence on nezopt ----------------------------------------------------------------------
+nft=$x/nezopt-tetris-fence.nft
+check 'nft: tetris is dropped after the three ports' has 'ip  saddr TETRIS_TAILNET_IP/32   counter drop' "$scratch/nft"
+check 'nft: the ports accepted are the ACL ones' has 'dport { 11436, 8830, FORWARD_SSH_PORT } accept' "$scratch/nft"
+check 'nft: loopback is accepted and not otherwise touched' sh -c "grep -q 'iifname \"lo\" accept' '$scratch/nft' && ! grep -q 'lo.*drop' '$scratch/nft'"
+check 'nft: every saddr is one explicit /32 or /128' sh -c "grep -v '^[[:space:]]*#' '$nft' | grep -q saddr && ! grep -v '^[[:space:]]*#' '$nft' | grep saddr | grep -v -e 'TETRIS_TAILNET_IP/32' -e 'TETRIS_TAILNET_IP6/128' | grep -q ."
+check 'nft: no wider prefix is offered anywhere, comments included' sh -c "! grep -E '/(8|9|10|16|24|48|64)([^0-9]|\$)' '$nft'"
+check 'nft: the file says /32 and /128 are required' sh -c "grep -q '/32' '$nft' && grep -q '/128' '$nft'"
+check 'nft: it is a table of its own, not an edit of the surya one' sh -c "grep -q 'table inet tetris_fence' '$nft' && ! grep -q 'surya' '$nft'"
+
+# -- exposure: the sshd that serves the forward, and the unit that runs it --------------------------------------
+check 'sshd fwd: its own port, not 22, on the tailnet address only' sh -c "grep -q '^Port FORWARD_SSH_PORT' '$scratch/fwdsshd' && ! grep -q '^Port 22\$' '$scratch/fwdsshd' && grep -q '^ListenAddress NEZOPT_TAILNET_IP' '$scratch/fwdsshd'"
+check 'sshd fwd: only the forward user may log in, by key, with no command' sh -c "grep -q '^AllowUsers tetris-fwd\$' '$scratch/fwdsshd' && grep -q '^ForceCommand /bin/false' '$scratch/fwdsshd' && grep -q '^AuthenticationMethods publickey' '$scratch/fwdsshd'"
+check 'sshd fwd: no password, no keyboard, no root, no PAM' sh -c "for o in 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' 'PermitRootLogin no' 'UsePAM no'; do grep -q \"^\$o\$\" '$scratch/fwdsshd' || exit 1; done"
+check 'sshd fwd: PermitOpen equals the authorized_keys permitopen entries' sh -c "p=\$(grep -v '^[[:space:]]*#' '$x/nezopt-sshd-tetris-fwd.conf' | sed -n 's/^[[:space:]]*PermitOpen[[:space:]]*//p' | tr ' ' '\n' | sort | tr '\n' ' '); k=\$(grep -o 'permitopen=\"[^\"]*\"' '$scratch/ak' | sed 's/permitopen=\"//;s/\"//' | sort | tr '\n' ' '); [ -n \"\$p\" ] && [ \"\$p\" = \"\$k\" ]"
+check 'sshd fwd: forwarding is local-only and gateways are off' sh -c "grep -q '^AllowTcpForwarding local' '$scratch/fwdsshd' && grep -q '^GatewayPorts no' '$scratch/fwdsshd'"
+check 'sshd fwd: no tty, no tunnel, no x11, no agent, no user environment' sh -c "for o in PermitTTY PermitTunnel X11Forwarding AllowAgentForwarding PermitUserEnvironment; do grep -q \"^\$o no\" '$scratch/fwdsshd' || exit 1; done"
+check 'sshd fwd: the key is read from a root-owned file the user cannot edit' has '^AuthorizedKeysFile /etc/ssh/authorized_keys.d/%u' "$scratch/fwdsshd"
+check 'sshd fwd: it is a whole sshd config of its own, never a Match block in the shared one' sh -c "! grep -q '^Match ' '$scratch/fwdsshd' && grep -qi 'second sshd instance' '$x/nezopt-sshd-tetris-fwd.conf'"
+check 'sshd fwd: its own pid file, so it cannot fight the shared sshd for one' has '^PidFile /run/sshd_tetris_fwd.pid' "$scratch/fwdsshd"
+strip "$x/nezopt-sshd-tetris-fwd.service" "$scratch/fwdunit"
+check 'sshd fwd unit: the config is tested before it is started' has 'ExecStartPre=/usr/sbin/sshd -t -f /etc/ssh/sshd_tetris_fwd_config' "$scratch/fwdunit"
+check 'sshd fwd unit: it runs sshd in the foreground on that config only' has 'ExecStart=/usr/sbin/sshd -D -f /etc/ssh/sshd_tetris_fwd_config' "$scratch/fwdunit"
+check 'sshd fwd unit: it is a system unit on nezopt, retried, wanted by multi-user' sh -c "grep -q '^WantedBy=multi-user.target' '$scratch/fwdunit' && grep -q '^Restart=on-failure' '$scratch/fwdunit' && grep -q 'tailscaled.service' '$scratch/fwdunit'"
+check 'sshd fwd unit: it never mentions the shared sshd service' hasnt 'sshd\.service' "$scratch/fwdunit"
+
+# -- exposure: the push key on tetris, and the sshd block that forces the receiver -------------------------------
+check 'push key: one line' count_is '' 1 "$scratch/pushak"
+for opt in 'restrict' 'command="/usr/local/sbin/tetris-receive"' 'from="NEZOPT_TAILNET_IP"' 'PUBLIC_KEY_BASE64_PLACEHOLDER'; do
+    check "push key: $opt" has "$opt" "$scratch/pushak"
+done
+check 'push key: it opens no forwarding, no pty and no tunnel' hasnt 'port-forwarding\|pty\|tunnel' "$scratch/pushak"
+check 'push key: the file is /etc/ssh/authorized_keys.d/lucina-svc' has 'authorized_keys.d/lucina-svc' "$x/tetris-push-authorized_keys.template"
+check 'push key: it is labelled nezopt-push and tetris holds no private key' sh -c "grep -q ' nezopt-push\$' '$scratch/pushak' && grep -qi 'tetris holds no private key' '$x/tetris-push-authorized_keys.template'"
+check 'sshd push: the Match block is for lucina-svc, forced to tetris-receive' sh -c "grep -q '^Match User lucina-svc\$' '$scratch/pushsshd' && grep -q 'ForceCommand /usr/local/sbin/tetris-receive' '$scratch/pushsshd'"
+check 'sshd push: key only, from a root-owned file' sh -c "grep -q '^    AuthenticationMethods publickey' '$scratch/pushsshd' && grep -q '^    AuthorizedKeysFile /etc/ssh/authorized_keys.d/%u' '$scratch/pushsshd' && grep -q '^    PasswordAuthentication no' '$scratch/pushsshd'"
+check 'sshd push: no forwarding, tty, tunnel, agent, x11 or user environment' sh -c "for o in AllowTcpForwarding PermitTTY PermitTunnel AllowAgentForwarding X11Forwarding PermitUserEnvironment GatewayPorts; do grep -q \"\$o no\" '$scratch/pushsshd' || exit 1; done"
+check 'sshd push: it grants nothing to the owner login account' sh -c "! grep -qE '^Match User (tetris|nez)\$' '$scratch/pushsshd'"
+check 'ssh config: the push alias is tetris-push, logs in as lucina-svc, checks the host key' sh -c "grep -q '^Host tetris-push\$' '$x/nezopt-ssh-config.snippet' && grep -q '^    User lucina-svc\$' '$x/nezopt-ssh-config.snippet' && grep -q '^    StrictHostKeyChecking yes' '$x/nezopt-ssh-config.snippet' && grep -q '^    ForwardAgent no' '$x/nezopt-ssh-config.snippet'"
+
+# -- vault: the drop-ins, the target and the locked notice ------------------------------------------------------
+check 'vault: 10-vault.conf is PartOf and After the target' sh -c "grep -q 'PartOf=tetris-vault.target' '$scratch/vault' && grep -q 'After=tetris-vault.target' '$scratch/vault'"
+check 'vault: 10-vault.conf says it is locked and exits 77' has 'LOCKED.*exit 77' "$scratch/vault"
+check 'vault: the locked check is the mount point, not a flag file' has 'mountpoint -q /srv/tetris' "$scratch/vault"
+check 'vault: 77 does not restart' has 'RestartPreventExitStatus=77' "$scratch/vault"
+check 'vault: caches and tmp go onto the encrypted storage' sh -c "grep -q '^Environment=XDG_CACHE_HOME=/srv/tetris/cache' '$scratch/vault' && grep -q '^Environment=TMPDIR=/srv/tetris/tmp' '$scratch/vault'"
+check 'vault: 10-vault.conf enables nothing itself' hasnt 'WantedBy' "$scratch/vault"
+check 'sandbox: ProtectSystem=strict and the vault is the only writable path' sh -c "grep -q '^ProtectSystem=strict' '$scratch/sandbox' && grep -q '^ReadWritePaths=/srv/tetris' '$scratch/sandbox'"
+check 'sandbox: home is read-only and /tmp is private' sh -c "grep -q '^ProtectHome=read-only' '$scratch/sandbox' && grep -q '^PrivateTmp=yes' '$scratch/sandbox'"
+check 'sandbox: mandatory, not optional' sh -c "! grep -qi 'optional' '$here/vault/20-sandbox.conf' && ! grep -qi 'optional' '$here/README.md'"
+check 'vault: only the locked notice is WantedBy=default.target' [ "$(grep -l 'WantedBy=default.target' "$here"/vault/* "$x"/*.service)" = "$here/vault/tetris-vault-locked.service" ]
+check 'vault: the target has no [Install] section, so nothing installs it at boot' sh -c "! grep -q 'WantedBy\|\[Install\]' '$scratch/target' && grep -q '^Description=' '$scratch/target'"
+check 'vault: the target says the owner unlock starts it, never boot' has 'never at boot' "$here/vault/tetris-vault.target"
+check 'locked notice: it only runs while /srv/tetris is not a mount point' has 'ConditionPathIsMountPoint=!/srv/tetris' "$here/vault/tetris-vault-locked.service"
+check 'locked notice: it writes to tmpfs only, never to the disk' sh -c "! grep 'ExecStart' '$here/vault/tetris-vault-locked.service' | grep -q '>.*\(srv\|home\|var\)'"
+check 'alert drop-in: a failing unit notifies through the template unit' sh -c "grep -q '^OnFailure=pokoin-notify@%n.service' '$here/90-alert.conf' && grep -q '\[Unit\]' '$here/90-alert.conf'"
+check 'alert drop-in: the file admits the notice may not exist yet, so a failure is silent' sh -c "grep -q 'pokoin-notify@.service must exist' '$here/90-alert.conf' && grep -q 'a failing tetris unit is silent' '$here/90-alert.conf' && grep -q 'nothing is installed by the repo' '$here/90-alert.conf'"
+
+# -- vault: the four scripts, as files --------------------------------------------------------------------------
+for s in tetris-create tetris-unlock tetris-lock tetris-verify; do
+    check "vault: $s is valid sh" sh -n "$here/vault/$s"
+    check "vault: $s is executable" [ -x "$here/vault/$s" ]
+    check "vault: $s names lucina-svc as its service account" sh -c "grep -q '^SVC_USER=lucina-svc\$' '$here/vault/$s'"
+    strip "$here/vault/$s" "$scratch/$s"
+    check "vault: $s takes no key file, key slot or key description" hasnt '--key-file\|--key-slot\|--key-description' "$scratch/$s"
+    check "vault: $s never pipes or echoes a passphrase" hasnt '\(echo\|printf\|cat\).*[^|]|[^|].*cryptsetup\|cryptsetup.*<<' "$scratch/$s"
+    check "vault: $s reads no passphrase from a file or the environment" sh -c "! grep -qE '(VAULT_|LUKS_|TETRIS_)PASSPHRASE|--passphrase(-file)?' '$scratch/$s'"
+    check "vault: $s runs as root and says so" sh -c "grep -q 'id -u' '$scratch/$s' && grep -q 'run it with sudo' '$scratch/$s'"
+done
+check 'vault: the mount is noauto and the container is LUKS2' sh -c "grep -q 'noauto' '$here/vault/tetris-create' && grep -q 'luksFormat --type luks2' '$here/vault/tetris-create'"
+check 'vault: /srv/tetris is made immutable while empty, and the fstab line is added once' sh -c "grep -q 'chattr +i \"\$MNT\"' '$here/vault/tetris-create' && grep -q 'grep -q .*/dev/mapper/tetris-vault.*etc/fstab' '$here/vault/tetris-create'"
+check 'create: refuses an existing vault before it allocates or formats' sh -c 'g=$(grep -n -e "-e \"\$IMG\"" '"$here"'/vault/tetris-create | head -n 1 | cut -d: -f1); f=$(grep -n -e "^fallocate\|^cryptsetup luksFormat" '"$here"'/vault/tetris-create | head -n 1 | cut -d: -f1); [ -n "$g" ] && [ -n "$f" ] && [ "$g" -lt "$f" ]'
+check 'create: the copy off the phone is said before the shred' sh -c "[ \$(grep -c 'off the phone first' '$here/vault/tetris-create') -ge 1 ] && grep -q 'shred -u /root/tetris-vault.header' '$here/vault/tetris-create'"
+check 'create: never names the login account as the service user' hasnt 'SVC_USER=tetris' "$here/vault/tetris-create"
+check 'unlock: it starts the target only after a passing verify' sh -c 'v=$(grep -n "tetris-verify" '"$here"'/vault/tetris-unlock | head -n 1 | cut -d: -f1); s=$(grep -n "start tetris-vault.target" '"$here"'/vault/tetris-unlock | head -n 1 | cut -d: -f1); [ -n "$v" ] && [ -n "$s" ] && [ "$v" -lt "$s" ]'
+check 'readme: the forward sshd is its own instance, never the shared one on 22' sh -c "! grep -q 'the same sshd' '$here/README.md' && grep -q 'second sshd' '$here/README.md'"
+check 'readme: says the seven rows are disabled and switching one is a reviewed commit' sh -c "grep -q 'are \*\*disabled\*\*\|disabled' '$here/README.md' && grep -qi 'reviewed commit' '$here/README.md'"
+check 'readme: whoever holds the push key can run any aarch64 binary as lucina-svc' has 'can run any aarch64 binary as' "$here/README.md"
+check 'readme: the standing path and the narrower option are both named' sh -c "grep -q 'standing path' '$here/README.md' && grep -q 'standing path' '$x/tailscale-acl.snippet.hujson' && grep -q 'narrower option' '$x/tailscale-acl.snippet.hujson'"
+check 'readme: the lucina vs lucina-rs name mapping is stated where the runbook reads it' sh -c "grep -q 'lucina.built-from' '$here/README.md' && grep -q 'not .lucina-rs.' '$here/README.md'"
+
+# -- targets.tsv and the recipes: seven rows, all disabled, each with its own recipe ---------------------------
+tsv=$here/../targets.tsv
+pipeline=$here/../../.lucina/pipeline.toml
+for n in $names; do
+    row=$(awk -F'\t' -v r="$n-tetris" '$1 == r { print $2 "\t" $4 }' "$tsv")
+    check "targets.tsv: $n-tetris is a tetris row and is disabled" [ "$row" = 'tetris	disabled' ]
+    check "pipeline.toml: [deploy.$n-tetris] exists" grep -q "^\[deploy\.$n-tetris\]\$" "$pipeline"
+    check "pipeline.toml: its install step runs deploy/tetris/install-binary.sh $n-tetris" grep -q "^install = \"bash deploy/tetris/install-binary.sh $n-tetris\"\$" "$pipeline"
+    check "pipeline.toml: its build writes $(binof "$n").built-from" sh -c "grep -A2 \"^\\[deploy\\.$n-tetris\\]\$\" '$pipeline' | grep -q '$(binof "$n").built-from'"
+    check "tetris-receive: $n is on the allowlist" sh -c "grep -q ' $n |\\|($n |\| $n)' '$here/tetris-receive'"
+done
+check 'targets.tsv: exactly seven tetris rows, no more' [ "$(awk -F'\t' '$2 == "tetris" { n++ } END { print n+0 }' "$tsv")" -eq 7 ]
+check 'targets.tsv: no tetris row is enabled' [ "$(awk -F'\t' '$2 == "tetris" && $4 == "enabled" { n++ } END { print n+0 }' "$tsv")" -eq 0 ]
+check 'targets.tsv: the tetris rows are only the seven names' [ "$(awk -F'\t' '$2 == "tetris" { sub(/-tetris$/, "", $1); print $1 }' "$tsv" | sort | tr '\n' ' ')" = "$(name_list | sort | tr '\n' ' ')" ]
+check 'pipeline.toml: exactly seven tetris recipes' [ "$(grep -c '^\[deploy\..*-tetris\]$' "$pipeline")" -eq 7 ]
+check 'pipeline.toml: lucina-rs-tetris builds -p lucina-server (the package whose binary is lucina)' sh -c "grep -A2 '^\[deploy\.lucina-rs-tetris\]\$' '$pipeline' | grep -q -- '-p lucina-server'"
+check 'pipeline.toml: the two standalone crates build from their own manifest into the shared target' sh -c "for n in secretary-instagram secretary-pixiv; do grep -A2 \"^\\[deploy\\.\$n-tetris\\]\$\" '$pipeline' | grep -q -- \"--manifest-path crates/\$n/Cargo.toml\" || exit 1; grep -A2 \"^\\[deploy\\.\$n-tetris\\]\$\" '$pipeline' | grep -q -- '--target-dir' || exit 1; done"
+check 'pipeline.toml: no tetris recipe builds on tetris or pushes with scp' sh -c "! grep '^\(build\|install\) = ' '$pipeline' | grep 'tetris' | grep -q 'scp\|ssh tetris'"
+check 'install-binary.sh: every tetris recipe writes its marker after a successful build' sh -c "[ \$(grep -c '^build = .*built-from' '$pipeline') -eq 11 ] && [ \$(grep -A2 '^\\[deploy\\..*-tetris\\]\$' '$pipeline' | grep -c '^build = .*built-from') -eq 7 ]"
+
+# -- install-binary.sh: a disabled row is refused and nothing is reached ----------------------------------------
+mkdir -p "$scratch/t/deploy/tetris" "$scratch/t/bin"
+cp "$here/install-binary.sh" "$scratch/t/deploy/tetris/"
+awk -F'\t' 'BEGIN { OFS = "\t" } $2 == "tetris" { print $1, $2, $3, "disabled" }' "$tsv" > "$scratch/t/deploy/targets.tsv"
+for t in ssh scp; do
+    printf '#!/bin/sh\necho reached >> "%s/reached"\n' "$scratch" > "$scratch/t/bin/$t"
+    chmod +x "$scratch/t/bin/$t"
+done
+rc=0
+PATH="$scratch/t/bin:$PATH" TETRIS_PUSH_HOST=tetris.invalid bash "$scratch/t/deploy/tetris/install-binary.sh" lucina-rs-tetris > "$scratch/out" 2>&1 || rc=$?
+check 'install-binary: a disabled row exits 1' [ "$rc" -eq 1 ]
+check 'install-binary: and says it is not enabled' has 'not enabled' "$scratch/out"
+check 'install-binary: and reached neither ssh nor scp' [ ! -e "$scratch/reached" ]
+rc=0
+bash "$scratch/t/deploy/tetris/install-binary.sh" lucina-rs-nezopt > "$scratch/out" 2>&1 || rc=$?
+if [ "$rc" -eq 1 ] && has 'not a tetris runtime' "$scratch/out"; then ok 'install-binary: a non-tetris runtime is refused, for that reason'; else fail 'install-binary: a non-tetris runtime is refused, for that reason'; fi
+check 'install-binary: it asks the guard again, itself' has 'deploy-guard check --runtime' "$here/install-binary.sh"
+check 'install-binary: a refusing guard stops it before anything is read' has 'deploy-guard did not approve' "$here/install-binary.sh"
+check 'install-binary: the host is TETRIS_PUSH_HOST and defaults to the ssh alias tetris-push' sh -c "grep -q 'TETRIS_PUSH_HOST:-tetris-push' '$here/install-binary.sh' && grep -q '^Host tetris-push\$' '$x/nezopt-ssh-config.snippet'"
+check 'install-binary: it never uses scp (the receiver is a forced command)' hasnt 'scp ' "$here/install-binary.sh"
+
+# -- install-binary.sh: the unit / binary split, with a stubbed enabled row, guard and ssh -----------------------
+p=$scratch/push
+rel=$p/target/aarch64-unknown-linux-gnu/release
+mkdir -p "$p/deploy/tetris" "$p/bin" "$rel"
+cp "$here/install-binary.sh" "$p/deploy/tetris/"
+{
+    awk -F'\t' 'BEGIN { OFS = "\t" } $2 == "tetris" { print $1, $2, $3, "enabled"; next } { print }' "$tsv"
+} > "$p/deploy/targets.tsv"
+git -C "$p" init -q
+git -C "$p" -c user.name=t -c user.email=t@example.test commit -q --allow-empty -m base
+commit=$(git -C "$p" rev-parse HEAD)
+mkfake "$p/bin" ssh 'for a in "$@"; do printf "%s\n" "$a"; done > "$LOG.ssh.args"; cat > "$LOG.ssh.stdin"'
+mkfake "$p/bin" scp 'echo scp >> "$LOG.scp"'
+mkfake "$p/bin" deploy-guard 'echo "$*" > "$LOG.guard"; exit "${FAKE_GUARD_RC:-0}"'
+pushit() { # pushit <runtime> <guard rc> [host]; the script is bash, run by bash (it uses pipefail)
+    rm -f "$log".*
+    rc=0
+    LOG=$log FAKE_GUARD_RC=$2 PATH="$p/bin:$PATH" CARGO_TARGET_DIR="$p/target" \
+        env -u TETRIS_PUSH_HOST ${3:+TETRIS_PUSH_HOST=$3} bash "$p/deploy/tetris/install-binary.sh" "$1" > "$scratch/push.out" 2>&1 < /dev/null || rc=$?
+}
+# A decoy at the runtime-prefix name, built from another commit: only the mapping can avoid reading it.
+printf 'THE-WRONG-BINARY-NAMED-LIKE-THE-UNIT' > "$rel/lucina-rs"
+chmod +x "$rel/lucina-rs"
+printf 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n' > "$rel/lucina-rs.built-from"
+printf 'ELF-BYTES-OF-THE-LUCINA-SERVER-BINARY' > "$rel/lucina"
+chmod +x "$rel/lucina"
+printf '%s\n' "$commit" > "$rel/lucina.built-from"
+sha=$(sha256sum "$rel/lucina" | cut -d' ' -f1)
+pushit lucina-rs-tetris 0 tetris-push.invalid
+check 'push: lucina-rs-tetris succeeds when the guard approves' [ "$rc" -eq 0 ]
+check 'push: ssh gets the host, then install with the UNIT name, the sha256 and the commit' [ "$(tail -n 2 "$log.ssh.args" | tr '\n' '|')" = "tetris-push.invalid|install lucina-rs $sha $commit|" ]
+check 'push: the sha256 sent is not the decoy one' sh -c "[ \"$sha\" != \"$(sha256sum "$rel/lucina-rs" | cut -d' ' -f1)\" ]"
+check 'push: the bytes sent are the lucina binary' [ "$(cat "$log.ssh.stdin")" = 'ELF-BYTES-OF-THE-LUCINA-SERVER-BINARY' ]
+check 'push: ssh gets no empty argument' hasnt '^$' "$log.ssh.args"
+check 'push: no scp' [ ! -e "$log.scp" ]
+check 'push: the guard was asked for the runtime, not the binary' has 'check --runtime lucina-rs-tetris' "$log.guard"
+if [ "$rc" -eq 0 ] && [ -e "$log.ssh.args" ]; then ok 'push: the decoy lucina-rs.built-from names another commit and did not stop it, so the marker it read is lucina.built-from'; else fail 'push: the decoy lucina-rs.built-from names another commit and did not stop it, so the marker it read is lucina.built-from'; fi
+printf 'not-this-commit\n' > "$rel/lucina.built-from"
+pushit lucina-rs-tetris 0 tetris-push.invalid
+if [ "$rc" -ne 0 ] && [ ! -e "$log.ssh.args" ] && has 'built from' "$scratch/push.out"; then ok 'push: a lucina built from another commit is refused before ssh, for that reason'; else fail 'push: a lucina built from another commit is refused before ssh, for that reason'; fi
+printf '%s\n' "$commit" > "$rel/lucina.built-from"
+rm -f "$rel/lucina.built-from"
+pushit lucina-rs-tetris 0 tetris-push.invalid
+if [ "$rc" -ne 0 ] && [ ! -e "$log.ssh.args" ] && has 'build marker' "$scratch/push.out"; then ok 'push: a binary with no build marker is refused before ssh, for that reason'; else fail 'push: a binary with no build marker is refused before ssh, for that reason'; fi
+printf '%s\n' "$commit" > "$rel/lucina.built-from"
+rm -f "$rel/lucina"
+pushit lucina-rs-tetris 0 tetris-push.invalid
+if [ "$rc" -ne 0 ] && [ ! -e "$log.ssh.args" ] && has 'missing' "$scratch/push.out"; then ok 'push: without release/lucina it refuses, though an executable release/lucina-rs is sitting there'; else fail 'push: without release/lucina it refuses, though an executable release/lucina-rs is sitting there'; fi
+printf 'ELF-BYTES-OF-THE-LUCINA-SERVER-BINARY' > "$rel/lucina"
+chmod +x "$rel/lucina"
+pushit lucina-rs-tetris 0
+if [ "$rc" -eq 0 ] && [ "$(tail -n 2 "$log.ssh.args" | head -n 1)" = tetris-push ]; then ok 'push: with no TETRIS_PUSH_HOST the alias defaults to tetris-push (the pipeline passes no env)'; else fail 'push: with no TETRIS_PUSH_HOST the alias defaults to tetris-push (the pipeline passes no env)'; fi
+pushit lucina-rs-tetris 1 tetris-push.invalid
+if [ "$rc" -ne 0 ] && [ ! -e "$log.ssh.args" ] && has 'deploy-guard did not approve' "$scratch/push.out"; then ok 'push: a refusing guard stops it before ssh, for that reason'; else fail 'push: a refusing guard stops it before ssh, for that reason'; fi
+# The other six: binary name equals unit name.
+for n in lucina-diagnostics secretary-maps secretary-nclient lucina-proactive secretary-instagram secretary-pixiv; do
+    printf 'ELF-BYTES-OF-%s' "$n" > "$rel/$n"
+    chmod +x "$rel/$n"
+    printf '%s\n' "$commit" > "$rel/$n.built-from"
+    nsha=$(sha256sum "$rel/$n" | cut -d' ' -f1)
+    pushit "$n-tetris" 0 tetris-push.invalid
+    if [ "$rc" -eq 0 ] && [ "$(tail -n 1 "$log.ssh.args")" = "install $n $nsha $commit" ] && [ "$(cat "$log.ssh.stdin")" = "ELF-BYTES-OF-$n" ]; then
+        ok "push: $n-tetris sends install $n <sha> <head> from release/$n"
+    else
+        fail "push: $n-tetris sends install $n <sha> <head> from release/$n"
+    fi
+done
+check 'push: install-binary.sh never restarts a unit called lucina' sh -c "! grep -q 'install lucina ' '$here/install-binary.sh'"
+
+# -- tetris-receive: the forced command on tetris (a test copy: only the systemctl path and the sleep differ) ----
+r=$scratch/recv
+mkdir -p "$r/home/.local/bin" "$r/xdg"
+mkfake "$r/bin" systemctl 'echo "$*" >> "$LOG.systemctl"; case "$*" in *restart*) exit "${FAKE_RESTART_RC:-0}";; *is-active*) exit "${FAKE_ACTIVE_RC:-0}";; esac'
+mkfake "$r/bin" df 'printf "Filesystem     1024-blocks    Used Available Capacity Mounted on\n/dev/sdc82        90000000 1000000  80000000       2% /tmp\n"'
+sed "s#/usr/bin/systemctl#$r/bin/systemctl#g;s#^sleep 2\$#:#" "$here/tetris-receive" > "$r/tetris-receive"
+check 'receive: the test copy differs from the script only in the systemctl path and the sleep' [ "$(diff "$here/tetris-receive" "$r/tetris-receive" | grep -c '^<')" -le 3 ]
+check 'receive: the program is hardcoded, no variable chooses it' sh -c "grep -q '/usr/bin/systemctl' '$here/tetris-receive' && ! grep -q 'SYSTEMCTL=\|TETRIS_SYSTEMCTL' '$here/tetris-receive'"
+aarch64_elf() { printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\003\000\267\000rest-of-the-binary'; head -c 100 /dev/zero; }
+x86_elf() { printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\003\000\076\000rest-of-the-binary'; head -c 100 /dev/zero; }
+recv() { # recv <original command> <file that is the stdin> [VAR=value ...]
+    rm -f "$log".*
+    rc=0
+    c=$1
+    f=$2
+    shift 2
+    env LOG="$log" HOME="$r/home" XDG_RUNTIME_DIR="$r/xdg" PATH="$r/bin:$PATH" SSH_ORIGINAL_COMMAND="$c" "$@" \
+        sh "$r/tetris-receive" < "$f" > "$scratch/recv.out" 2>&1 || rc=$?
+}
+printf 'old-binary' > "$r/home/.local/bin/lucina-diagnostics"
+aarch64_elf > "$scratch/a64.bin"; x86_elf > "$scratch/x86.bin"; printf '#!/bin/sh\necho pwned\n' > "$scratch/script.bin"
+sha64=$(sha256sum "$scratch/a64.bin" | cut -d' ' -f1)
+c40=1111111111111111111111111111111111111111
+ok_cmd="install lucina-diagnostics $sha64 $c40"
+recv "$ok_cmd" "$scratch/a64.bin"
+if [ "$rc" -eq 0 ] && cmp -s "$r/home/.local/bin/lucina-diagnostics" "$scratch/a64.bin"; then ok 'receive: an aarch64 ELF whose sha256 matches is installed'; else fail 'receive: an aarch64 ELF whose sha256 matches is installed'; fi
+check 'receive: the previous binary is kept as .prev' [ "$(cat "$r/home/.local/bin/lucina-diagnostics.prev")" = 'old-binary' ]
+check 'receive: the unit is restarted by name and then asked if it is active' [ "$(cat "$log.systemctl")" = "--user restart lucina-diagnostics.service
+--user is-active lucina-diagnostics.service" ]
+check 'receive: the sha256 and the commit are recorded next to the binary' sh -c "grep -q '$sha64' '$r/home/.local/bin/lucina-diagnostics.deployed' && grep -q '$c40' '$r/home/.local/bin/lucina-diagnostics.deployed'"
+check 'receive: the binary is executable' [ -x "$r/home/.local/bin/lucina-diagnostics" ]
+check 'receive: no .new is left' [ ! -e "$r/home/.local/bin/lucina-diagnostics.new" ]
+check 'receive: it says which name and hash it installed' has 'installed lucina-diagnostics' "$scratch/recv.out"
+# lucina-rs is the name the unit runs; the bytes came from the binary called lucina.
+recv "install lucina-rs $sha64 $c40" "$scratch/a64.bin"
+if [ "$rc" -eq 0 ] && cmp -s "$r/home/.local/bin/lucina-rs" "$scratch/a64.bin" && [ "$(cat "$log.systemctl")" = "--user restart lucina-rs.service
+--user is-active lucina-rs.service" ]; then ok 'receive: install lucina-rs puts the bytes at .local/bin/lucina-rs and restarts lucina-rs.service'; else fail 'receive: install lucina-rs puts the bytes at .local/bin/lucina-rs and restarts lucina-rs.service'; fi
+for n in $names; do
+    recv "install $n $sha64 $c40" "$scratch/a64.bin"
+    if [ "$rc" -eq 0 ] && [ -x "$r/home/.local/bin/$n" ]; then ok "receive: $n is on the allowlist and installs"; else fail "receive: $n is on the allowlist and installs"; fi
+done
+allow=$(grep -m1 'name=\$2' "$here/tetris-receive" | sed 's/).*//' | tr '|' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' | sort | tr '\n' ' ')
+want=$(name_list | sort | tr '\n' ' ')
+check 'receive: the allowlist is exactly the seven tetris units' [ "$allow" = "$want" ]
+check 'receive: nothing outside the seven is installable (no login account, no other host)' sh -c "! grep -m1 'name=\\\$2' '$here/tetris-receive' | grep -qE '(surya|fwd|root|sbin|/bin)'"
+recv "$ok_cmd" "$scratch/a64.bin" FAKE_ACTIVE_RC=3
+if [ "$rc" -ne 0 ] && has 'not active' "$scratch/recv.out"; then ok 'receive: a unit that is not active afterwards fails the push, saying so'; else fail 'receive: a unit that is not active afterwards fails the push, saying so'; fi
+recv "$ok_cmd" "$scratch/a64.bin" FAKE_RESTART_RC=1
+if [ "$rc" -ne 0 ] && has 'did not start' "$scratch/recv.out" && hasnt 'tetris-receive: installed' "$scratch/recv.out"; then ok 'receive: a unit that will not restart (locked storage) fails the push and the success line is never printed'; else fail 'receive: a unit that will not restart (locked storage) fails the push and the success line is never printed'; fi
+cp "$r/home/.local/bin/lucina-diagnostics" "$scratch/before"
+recv "install lucina-diagnostics 0000000000000000000000000000000000000000000000000000000000000000 $c40" "$scratch/a64.bin"
+if [ "$rc" -ne 0 ] && has 'sha256' "$scratch/recv.out" && cmp -s "$scratch/before" "$r/home/.local/bin/lucina-diagnostics" && [ ! -e "$log.systemctl" ]; then ok 'receive: bytes that do not match the claimed sha256 are refused and change nothing'; else fail 'receive: bytes that do not match the claimed sha256 are refused and change nothing'; fi
+sha86=$(sha256sum "$scratch/x86.bin" | cut -d' ' -f1)
+recv "install lucina-diagnostics $sha86 $c40" "$scratch/x86.bin"
+if [ "$rc" -ne 0 ] && has 'aarch64' "$scratch/recv.out" && cmp -s "$scratch/before" "$r/home/.local/bin/lucina-diagnostics" && [ ! -e "$log.systemctl" ]; then ok 'receive: an x86 ELF is refused, saying aarch64, and the live binary and the unit are untouched'; else fail 'receive: an x86 ELF is refused, saying aarch64, and the live binary and the unit are untouched'; fi
+shs=$(sha256sum "$scratch/script.bin" | cut -d' ' -f1)
+recv "install lucina-diagnostics $shs $c40" "$scratch/script.bin"
+if [ "$rc" -ne 0 ] && [ ! -e "$log.systemctl" ]; then ok 'receive: a script is refused'; else fail 'receive: a script is refused'; fi
+ln -s "$scratch/victim" "$r/home/.local/bin/lucina-diagnostics.new"
+recv "$ok_cmd" "$scratch/a64.bin"
+if [ "$rc" -ne 0 ] && has 'symlink' "$scratch/recv.out" && [ ! -e "$scratch/victim" ] && [ ! -e "$log.systemctl" ]; then ok 'receive: a symlink at the .new path is refused and not followed'; else fail 'receive: a symlink at the .new path is refused and not followed'; fi
+rm -f "$r/home/.local/bin/lucina-diagnostics.new"
+# shell metacharacters, unknown names, wrong arity, wrong hash and commit shapes: all refused before a byte is read.
+for cmd in "install other-binary $sha64 $c40" "install ../lucina-diagnostics $sha64 $c40" "install /home/lucina-svc/.local/bin/x $sha64 $c40" \
+    "install lucina-diagnostics $sha64 $c40; id" 'install lucina-diagnostics x; rm -rf / # 1111111111111111111111111111111111111111' \
+    "install lucina-diagnostics $sha64 $c40 && id" 'install lucina-diagnostics $(id) 1111111111111111111111111111111111111111' \
+    'install lucina-diagnostics `id` 1111111111111111111111111111111111111111' "install lucina-diagnostics $sha64 $c40|" \
+    'install LUCINA-RS x 1111111111111111111111111111111111111111' "install lucina-diagnostics $sha64 $c40 extra" "install lucina-diagnostics '$sha64" \
+    'install' 'install lucina-diagnostics' "install lucina-diagnostics $sha64" "install lucina-diagnostics $sha64 ${c40}1" \
+    "install lucina-diagnostics ${sha64}0 $c40" "install lucina-diagnostics $(printf '%s' "$sha64" | tr a-f A-F) $c40" \
+    "install lucina-diagnostics $(printf '%s' "$sha64" | tr -d 0 | sed 's/$/0/' | cut -c1-64) $c40" \
+    "restart lucina-diagnostics $sha64 $c40" 'bash' '-bash' 'id' '' 'install lucina server' 'install lucina-rs; echo x 1111111111111111111111111111111111111111 1111111111111111111111111111111111111111'; do
+    rm -f "$r/home/.local/bin/other-binary"
+    recv "$cmd" "$scratch/a64.bin"
+    if [ "$rc" -ne 0 ] && has 'refused' "$scratch/recv.out" && [ ! -e "$log.systemctl" ] && [ ! -e "$r/home/.local/bin/other-binary" ] && [ ! -e "$r/home/.local/bin/lucina-diagnostics.new" ]; then
+        ok "receive: refuses '$cmd'"
+    else
+        fail "receive: refuses '$cmd'"
+    fi
+done
+check 'receive: reading stdin has a time limit' has 'timeout [0-9]* head' "$here/tetris-receive"
+check 'receive: the stream is capped, so it cannot fill the phone' sh -c "grep -q 'head -c 134217729' '$here/tetris-receive' && grep -q 'size \$size\|-le 134217728' '$here/tetris-receive'"
+check 'receive: it says how much free space it needs' sh -c "grep -q 'free space' '$here/tetris-receive' && grep -q '294912' '$here/tetris-receive'"
+strip "$here/tetris-receive" "$scratch/recvcode"
+# Everything it writes is named through $HOME (bindir, new); the only absolute paths in its code are the systemctl it runs and /dev/null.
+wpath=$( { grep -nE '(^|[[:space:]])(rm|mv|cp|chmod|install)[[:space:]]' "$scratch/recvcode"; grep -n '>[[:space:]]*/' "$scratch/recvcode"; } | grep -E '/[a-z]' | grep -v -e '/dev/null' -e '/usr/bin/systemctl' || true)
+check 'receive: no writing command or redirection names an absolute path: the files it touches are all under the account home' [ -z "$wpath" ]
+check 'receive: the binary, the temp file and the record are named from $HOME, which is the account it runs as' sh -c "grep -q 'bindir=\${HOME:?}/.local/bin' '$here/tetris-receive' && grep -q 'new=\$bindir/\$name.new' '$here/tetris-receive' && grep -q '\"\\\$bindir/\\\$name.deployed\"' '$here/tetris-receive'"
+check 'receive: the temp file is removed if it fails halfway, and the trap is cleared once the file is moved' sh -c "grep -q 'trap .rm -f \"\$new\". EXIT' '$here/tetris-receive' && grep -q '^trap - EXIT' '$here/tetris-receive'"
+check 'receive: nothing about it needs a key, a passphrase or a shell' sh -c "! grep -qE 'ssh-keygen|passphrase|/bin/bash|bash -c|sh -c' '$here/tetris-receive'"
+check 'receive: it runs with umask 077 and refuses a missing bin dir' sh -c "grep -q '^umask 077' '$here/tetris-receive' && grep -q 'does not exist' '$here/tetris-receive'"
+HOME="$r/nohome" SSH_ORIGINAL_COMMAND="$ok_cmd" sh "$r/tetris-receive" < "$scratch/a64.bin" > "$scratch/nohome.out" 2>&1 || true
+check 'receive: with no bin dir it refuses and installs nothing' has 'does not exist' "$scratch/nohome.out"
+# Space below the requirement: the same stub PATH, but df says the phone is nearly full.
+mkfake "$r/bin" df 'printf "Filesystem     1024-blocks    Used Available Capacity Mounted on\n/dev/sdc82        90000000 89900000    100000      99% /tmp\n"'
+cp "$r/home/.local/bin/lucina-diagnostics" "$scratch/before"
+recv "$ok_cmd" "$scratch/a64.bin"
+if [ "$rc" -ne 0 ] && has 'free space' "$scratch/recv.out" && cmp -s "$scratch/before" "$r/home/.local/bin/lucina-diagnostics"; then ok 'receive: 288 MiB of free space are required, and below it nothing changes'; else fail 'receive: 288 MiB of free space are required, and below it nothing changes'; fi
+mkfake "$r/bin" df 'printf "Filesystem     1024-blocks    Used Available Capacity Mounted on\n/dev/sdc82        90000000 1000000  80000000       2% /tmp\n"'
+
+# -- tetris-unlock / tetris-lock (fake cryptsetup, mount, umount, runuser, verify) ------------------------------
+v=$scratch/vlt
+mkdir -p "$v/sbin" "$v/bin"
+cp "$here/vault/tetris-unlock" "$here/vault/tetris-lock" "$v/sbin/"
+mkfake "$v/sbin" tetris-verify 'echo verify >> "$LOG.calls"; exit "${FAKE_VERIFY_RC:-0}"'
+mkfake "$v/bin" id 'case "${1:-}" in
+    "") echo 0 ;;
+    -u) if [ $# -eq 1 ]; then echo 0; else echo "${FAKE_UID:-999}"; fi ;;
+    -nG) echo "${FAKE_GROUPS:-lucina-svc}" ;;
+    *) echo 0 ;;
+esac'
+mkfake "$v/bin" mountpoint 'exit "${FAKE_MOUNTED:-1}"'   # exit 0 means it IS a mountpoint: FAKE_MOUNTED=0 is mounted
+mkfake "$v/bin" cryptsetup 'echo "cryptsetup $1" >> "$LOG.calls"; case $1 in status) exit "${FAKE_OPEN:-1}";; open) exit "${FAKE_OPEN_RC:-0}";; close) exit "${FAKE_CLOSE_RC:-0}";; esac'
+mkfake "$v/bin" mount 'echo mount >> "$LOG.calls"; exit "${FAKE_MOUNT_RC:-0}"'
+mkfake "$v/bin" umount 'echo umount >> "$LOG.calls"; exit "${FAKE_UMOUNT_RC:-0}"'
+mkfake "$v/bin" runuser 'echo "runuser $*" >> "$LOG.calls"; case "$*" in *" stop "*) exit "${FAKE_STOP_RC:-0}";; *" start "*) exit "${FAKE_START_RC:-0}";; esac'
+sbin() { # sbin <script> [VAR=value ...]
+    s=$1
+    shift
+    rm -f "$log".*
+    rc=0
+    env LOG="$log" PATH="$v/bin:$PATH" "$@" sh "$v/sbin/$s" > "$scratch/vault.out" 2>&1 || rc=$?
+}
+called() { grep -q -e "$1" "$log.calls" 2> /dev/null; }
+sbin tetris-unlock FAKE_MOUNTED=1 FAKE_OPEN=1 FAKE_MOUNT_RC=1
+if [ "$rc" -ne 0 ] && called 'cryptsetup open' && called 'cryptsetup close'; then ok 'unlock: a mount that fails closes the container this call opened'; else fail 'unlock: a mount that fails closes the container this call opened'; fi
+sbin tetris-unlock FAKE_MOUNTED=1 FAKE_OPEN=0 FAKE_MOUNT_RC=1
+if [ "$rc" -ne 0 ] && ! called 'cryptsetup open' && ! called 'cryptsetup close'; then ok 'unlock: a container opened by another unlock is not closed'; else fail 'unlock: a container opened by another unlock is not closed'; fi
+sbin tetris-unlock FAKE_MOUNTED=1 FAKE_OPEN=1
+if [ "$rc" -eq 0 ] && [ "$(grep -n -e '^verify' -e 'start' "$log.calls" | cut -d: -f2 | head -n 1)" = verify ] && called 'runuser.*start tetris-vault.target'; then ok 'unlock: verify runs before the services start'; else fail 'unlock: verify runs before the services start'; fi
+sbin tetris-unlock FAKE_MOUNTED=1 FAKE_OPEN=1 FAKE_VERIFY_RC=1
+if [ "$rc" -ne 0 ] && ! called 'start tetris-vault.target' && has 'NOT started' "$scratch/vault.out"; then ok 'unlock: a failed verify starts nothing and says so'; else fail 'unlock: a failed verify starts nothing and says so'; fi
+sbin tetris-unlock FAKE_MOUNTED=1 FAKE_OPEN=1
+if [ "$rc" -eq 0 ] && called 'runuser.*start tetris-vault.target' && has 'unlocked, services started' "$scratch/vault.out"; then ok 'unlock: a clean unlock opens, mounts, verifies, starts the target and says so'; else fail 'unlock: a clean unlock opens, mounts, verifies, starts the target and says so'; fi
+check 'unlock: the state file it removes is the locked notice, in run dir, never on disk' sh -c "grep -q 'rm -f \"/run/user/\$uid/tetris-vault.state\"' '$here/vault/tetris-unlock' && ! grep -q 'rm -f.*srv' '$here/vault/tetris-unlock'"
+check 'unlock: no key file, no passphrase in an argument or a pipe, nothing but cryptsetup asking' sh -c "! grep -qE -- '--passphrase|--key-file|--key-slot' '$v/sbin/tetris-unlock' && ! grep -qE 'cryptsetup[^|]*<|<<' '$v/sbin/tetris-unlock'"
+sbin tetris-lock FAKE_MOUNTED=0 FAKE_OPEN=0 FAKE_UMOUNT_RC=32
+if [ "$rc" -ne 0 ] && has 'STILL OPEN' "$scratch/vault.out" && hasnt 'tetris-lock: locked' "$scratch/vault.out" && ! called 'cryptsetup close'; then ok 'lock: a busy umount says the vault is STILL OPEN and never claims locked'; else fail 'lock: a busy umount says the vault is STILL OPEN and never claims locked'; fi
+sbin tetris-lock FAKE_MOUNTED=0 FAKE_OPEN=0
+if [ "$rc" -eq 0 ] && called 'umount' && called 'cryptsetup close' && has 'tetris-lock: locked' "$scratch/vault.out"; then ok 'lock: a clean lock stops, unmounts, closes and says locked'; else fail 'lock: a clean lock stops, unmounts, closes and says locked'; fi
+check 'lock: the services stop before the unmount and the unmount before the close' sh -c "r=\$(grep -n 'stop tetris-vault.target' '$log.calls' | cut -d: -f1); u=\$(grep -n '^umount' '$log.calls' | cut -d: -f1); c=\$(grep -n 'cryptsetup close' '$log.calls' | cut -d: -f1); [ -n \"\$r\" ] && [ -n \"\$u\" ] && [ -n \"\$c\" ] && [ \"\$r\" -lt \"\$u\" ] && [ \"\$u\" -lt \"\$c\" ]"
+sbin tetris-lock FAKE_MOUNTED=0 FAKE_OPEN=0 FAKE_STOP_RC=1
+if [ "$rc" -ne 0 ] && ! called 'umount' && has 'STILL OPEN' "$scratch/vault.out"; then ok 'lock: services that did not stop leave the mount alone and say so'; else fail 'lock: services that did not stop leave the mount alone and say so'; fi
+sbin tetris-lock FAKE_MOUNTED=0 FAKE_OPEN=0 FAKE_CLOSE_RC=5
+if [ "$rc" -ne 0 ] && hasnt 'tetris-lock: locked' "$scratch/vault.out"; then ok 'lock: a container that will not close is reported, not called locked'; else fail 'lock: a container that will not close is reported, not called locked'; fi
+sbin tetris-lock FAKE_MOUNTED=1 FAKE_OPEN=1
+if [ "$rc" -eq 0 ] && ! called 'cryptsetup close' && ! called 'umount'; then ok 'lock: nothing is closed or unmounted that was not open or mounted'; else fail 'lock: nothing is closed or unmounted that was not open or mounted'; fi
+
+# -- tetris-verify: the plaintext guarantee as checks (paths redirected into scratch, every command stubbed) -----
+w=$scratch/verify
+V=$w/v
+mkdir -p "$w/bin" "$V/vault-lib" "$V/mnt" "$V/home/lucina-svc/.config/systemd/user"
+for d in data broker etc forward cache tmp; do mkdir -p "$V/mnt/$d"; done
+printf 'x' > "$V/vault-lib/vault.img"
+printf '/dev/mapper/tetris-vault /srv/tetris ext4 noauto,nofail,nodev,nosuid,noexec 0 0\n' > "$V/fstab"
+cp "$here/vault/tetris-vault.target" "$here/vault/tetris-vault-locked.service" "$V/home/lucina-svc/.config/systemd/user/"
+sed -e "s#/var/lib/tetris-vault#$V/vault-lib#g" -e "s#^MNT=/srv/tetris#MNT=$V/mnt#" -e "s#/etc/fstab#$V/fstab#g" "$here/vault/tetris-verify" > "$w/tetris-verify"
+check 'verify: the copy redirected the three host paths it reads' sh -c "has_copy=\$(grep -c -e \"MNT=$V/mnt\" -e \"$V/vault-lib\" -e \"$V/fstab\" '$w/tetris-verify'); [ \"\$has_copy\" -ge 3 ] && ! grep -q -e '^MNT=/srv/tetris' -e '/var/lib/tetris-vault' -e '/etc/fstab' '$w/tetris-verify'"
+check 'verify: it is the script itself: every line the copy changed is a line that names one of those paths' sh -c "! diff '$here/vault/tetris-verify' '$w/tetris-verify' | grep '^[<>]' | grep -v -e '$V' -e '/var/lib/tetris-vault' -e '/srv/tetris' -e '/etc/fstab' | grep -q ."
+mkfake "$w/bin" id 'case "${1:-}" in
+    "") echo 0 ;;
+    -u) if [ $# -eq 1 ]; then echo "${FAKE_ROOT_UID:-0}"; else echo "${FAKE_UID:-999}"; fi ;;
+    -nG) echo "${FAKE_GROUPS:-lucina-svc}" ;;
+    *) echo 0 ;;
+esac'
+mkfake "$w/bin" getent 'printf "lucina-svc:x:%s:%s::%s:/bin/sh\n" "${FAKE_UID:-999}" "${FAKE_UID:-999}" "${FAKE_HOME:-$V/home/lucina-svc}"'
+mkfake "$w/bin" swapon 'printf "%s" "${FAKE_SWAP:-}"'
+mkfake "$w/bin" findmnt 'case "$*" in
+    *SOURCE*) printf "%s\n" "${FAKE_SRC:-/dev/mapper/tetris-vault}" ;;
+    *) printf "%s\n" "${FAKE_OPTS:-rw,nosuid,nodev,noexec,relatime}" ;;
+esac'
+mkfake "$w/bin" mountpoint 'exit "${FAKE_MOUNTED:-0}"'
+mkfake "$w/bin" lsattr 'printf "%s  %s\n" "${FAKE_FLAGS:--i-------------}" "$V/mnt"'
+mkfake "$w/bin" cryptsetup 'case "$1" in
+    status) printf "%s\n" "${FAKE_STATUS_OUT:-        type:           LUKS2}"; exit "${FAKE_STATUS:-0}" ;;
+    *) exit 0 ;;
+esac'
+mkfake "$w/bin" systemd-analyze 'printf "[Journal]\n%s\n" "${FAKE_JOURNAL:-Storage=volatile}"'
+mkfake "$w/bin" runuser 'case "$*" in
+    *default.target*) printf "%s\n" "${FAKE_DEFAULT:-tetris-vault-locked.service}" ;;
+    *list-dependencies*) printf "%s\n" "${FAKE_UNITS:-a.service b.service}" ;;
+    *ProtectSystem*) echo "${FAKE_PROTECT:-strict}" ;;
+    *ReadWritePaths*) echo "${FAKE_RWP:-$V/mnt}" ;;
+esac'
+# perm() reads stat; the fake answers from a table, so a wrong mode or owner is a case like any other.
+mkfake "$w/bin" stat 'p=$3
+v=$(sed -n "s#^$p ##p" "$PF" | head -n 1)
+[ -n "$v" ] || { echo "stat: cannot stat $p: No such file or directory" >&2; exit 1; }
+[ "$v" = MISSING ] && { echo "stat: cannot stat $p: No such file or directory" >&2; exit 1; }
+printf "%s\n" "$v"'
+PF=$scratch/perms
+permrow() { printf '%s %s\n' "$1" "$2" >> "$PF"; }
+vgood() { # a vault exactly as tetris-create leaves it, mounted
+    : > "$PF"
+    permrow "$V/vault-lib" '700 root:root'
+    permrow "$V/vault-lib/vault.img" '600 root:root'
+    for d in data broker etc forward cache tmp; do permrow "$V/mnt/$d" '700 lucina-svc:lucina-svc'; done
+    permrow "$V/home/lucina-svc/.local/bin" '755 lucina-svc:lucina-svc'
+    permrow "$V/home/lucina-svc/.config/systemd/user" '755 lucina-svc:lucina-svc'
+    mkdir -p "$V/home/lucina-svc/.local/bin"
+    rm -f "$V/home/lucina-svc/.ssh/authorized_keys"
+    mkdir -p "$V/mnt"; rm -f "$V/mnt/empty-marker"; touch "$V/mnt/.keep"
+    rm -f "$log".*
+}
+vrun() { # vrun [VAR=value ...]: the copy, against the fixtures exactly as they are now
+    rc=0
+    env PF="$PF" V="$V" PATH="$w/bin:$PATH" "$@" sh "$w/tetris-verify" > "$scratch/verify.out" 2>&1 || rc=$?
+}
+verify() { # verify [VAR=value ...]: a vault exactly as tetris-create left it, mounted
+    vgood
+    vrun "$@"
+}
+verify
+check 'verify: all good passes' [ "$rc" -eq 0 ]
+check 'verify: it checks the six vault directories and reports both user units' sh -c "for d in data broker etc forward cache tmp; do grep -q \"/mnt/\$d is 700, owned lucina-svc\" '$scratch/verify.out' || exit 1; done; for u in tetris-vault.target tetris-vault-locked.service; do grep -q \"\$u is installed\" '$scratch/verify.out' || exit 1; done; true"
+verify FAKE_STATUS=4
+if [ "$rc" -ne 0 ] && grep -qi 'not open' "$scratch/verify.out"; then ok 'verify: a mapper that is not open fails'; else fail 'verify: a mapper that is not open fails'; fi
+verify FAKE_STATUS_OUT='        type:           LUKS1'
+if [ "$rc" -ne 0 ] && grep -q 'LUKS1' "$scratch/verify.out"; then ok 'verify: a container that is not LUKS2 fails, naming the type (cryptsetup prints it indented, after a tab or spaces)'; else fail 'verify: a container that is not LUKS2 fails, naming the type (cryptsetup prints it indented, after a tab or spaces)'; fi
+verify FAKE_SRC=/dev/mmcblk0p9
+check 'verify: /srv/tetris not on the mapper fails' [ "$rc" -ne 0 ]
+verify FAKE_OPTS='rw,relatime'
+if [ "$rc" -ne 0 ] && grep -q 'nodev' "$scratch/verify.out"; then ok 'verify: mount options without nodev/nosuid/noexec fail and name the missing one'; else fail 'verify: mount options without nodev/nosuid/noexec fail and name the missing one'; fi
+verify FAKE_OPTS='rw,nosuid,nodev'
+check 'verify: a mount without noexec fails' [ "$rc" -ne 0 ]
+sed -e 's#^/dev/mapper/tetris-vault /srv/tetris ext4 noauto,nofail,nodev,nosuid,noexec 0 0#/dev/mapper/tetris-vault /srv/tetris ext4 defaults,nofail 0 0#' "$V/fstab" > "$V/fstab.bak" && cp "$V/fstab.bak" "$V/fstab"
+verify
+if [ "$rc" -ne 0 ] && grep -qi 'noauto' "$scratch/verify.out"; then ok 'verify: an fstab line without noauto fails (the options are one comma-separated field, never a word)'; else fail 'verify: an fstab line without noauto fails (the options are one comma-separated field, never a word)'; fi
+cp "$V/fstab.bak" "$V/fstab"
+: > "$V/fstab"
+verify
+if [ "$rc" -ne 0 ] && grep -qi 'fstab' "$scratch/verify.out"; then ok 'verify: no fstab line at all fails'; else fail 'verify: no fstab line at all fails'; fi
+printf '/dev/mapper/tetris-vault /srv/tetris ext4 noauto,nofail,nodev,nosuid,noexec 0 0\n' > "$V/fstab"
+# modes and owners, read through the stubbed stat: a vault whose permissions drifted fails, naming what it found
+: > "$PF"
+permrow "$V/vault-lib" '707 root:root'
+permrow "$V/vault-lib/vault.img" '644 root:root'
+for d in data broker etc forward cache tmp; do permrow "$V/mnt/$d" '700 lucina-svc:lucina-svc'; done
+permrow "$V/home/lucina-svc/.local/bin" '755 lucina-svc:lucina-svc'
+permrow "$V/home/lucina-svc/.config/systemd/user" '755 lucina-svc:lucina-svc'
+vrun
+if [ "$rc" -ne 0 ] && grep -q 'vault-lib is .707' "$scratch/verify.out" && grep -q 'vault.img is .644' "$scratch/verify.out"; then ok 'verify: a loose mode on the vault directory or the image fails, naming the mode it found'; else fail 'verify: a loose mode on the vault directory or the image fails, naming the mode it found'; fi
+: > "$PF"
+permrow "$V/vault-lib" '700 root:root'
+permrow "$V/vault-lib/vault.img" '600 root:root'
+for d in data broker etc forward cache tmp; do permrow "$V/mnt/$d" '700 nobody:nogroup'; done
+permrow "$V/home/lucina-svc/.local/bin" '755 lucina-svc:lucina-svc'
+permrow "$V/home/lucina-svc/.config/systemd/user" '755 lucina-svc:lucina-svc'
+vrun
+if [ "$rc" -ne 0 ] && grep -q 'want 700 owned by lucina-svc' "$scratch/verify.out"; then ok 'verify: a vault directory owned by someone else fails'; else fail 'verify: a vault directory owned by someone else fails'; fi
+verify FAKE_SWAP='/dev/mmcblk0p9 partition 1G'
+if [ "$rc" -ne 0 ] && grep -qi swap "$scratch/verify.out"; then ok 'verify: a swap on disk fails'; else fail 'verify: a swap on disk fails'; fi
+verify FAKE_SWAP='/dev/zram0 partition 1G'
+check 'verify: zram swap passes (it lives in memory)' [ "$rc" -eq 0 ]
+verify FAKE_JOURNAL=Storage=persistent
+if [ "$rc" -ne 0 ] && grep -qi journal "$scratch/verify.out"; then ok 'verify: a persistent journal fails'; else fail 'verify: a persistent journal fails'; fi
+verify FAKE_PROTECT=no
+if [ "$rc" -ne 0 ] && has 'ProtectSystem' "$scratch/verify.out"; then ok 'verify: a unit without ProtectSystem=strict fails'; else fail 'verify: a unit without ProtectSystem=strict fails'; fi
+verify FAKE_RWP="$V/mnt /var/lib/other"
+if [ "$rc" -ne 0 ] && has 'ReadWritePaths' "$scratch/verify.out"; then ok 'verify: a writable path outside the vault fails'; else fail 'verify: a writable path outside the vault fails'; fi
+verify FAKE_DEFAULT='tetris-vault-locked.service a.service'
+if [ "$rc" -ne 0 ] && grep -q 'default.target' "$scratch/verify.out"; then ok 'verify: a service enabled into default.target fails'; else fail 'verify: a service enabled into default.target fails'; fi
+verify FAKE_DEFAULT=
+check 'verify: nothing in default.target passes (the locked notice is optional)' [ "$rc" -eq 0 ]
+verify FAKE_GROUPS='lucina-svc sudo'
+if [ "$rc" -ne 0 ] && grep -q 'sudo group\|is in the sudo group' "$scratch/verify.out"; then ok 'verify: a service account in sudo fails'; else fail 'verify: a service account in sudo fails'; fi
+verify FAKE_UID=1000
+if [ "$rc" -ne 0 ] && grep -q 'login account' "$scratch/verify.out"; then ok 'verify: a service account with a login uid fails'; else fail 'verify: a service account with a login uid fails'; fi
+verify FAKE_HOME="$V/home/other"
+if [ "$rc" -ne 0 ] && grep -q 'is not in' "$scratch/verify.out"; then ok 'verify: an account whose home is not where its units are fails'; else fail 'verify: an account whose home is not where its units are fails'; fi
+# mounted but empty is not the vault (a mount of the wrong device would otherwise pass for an open vault), and locked it
+# wants the mount point immutable and empty underneath. vgood() fills the directory, so these cases use vrun directly.
+mv "$V/mnt" "$V/mnt.full" && mkdir -p "$V/mnt"
+vrun FAKE_MOUNTED=0
+if [ "$rc" -ne 0 ] && grep -qi 'mounted but empty' "$scratch/verify.out"; then ok 'verify: a mount point that holds nothing fails: this is not the vault tetris-create made'; else fail 'verify: a mount point that holds nothing fails: this is not the vault tetris-create made'; fi
+vrun FAKE_MOUNTED=1 FAKE_FLAGS='-----i-----------'
+if [ "$rc" -eq 0 ] && grep -q 'immutable underneath' "$scratch/verify.out" && grep -q 'empty while locked' "$scratch/verify.out" && grep -q 'checked when the vault is mounted' "$scratch/verify.out"; then ok 'verify: locked, immutable and empty underneath passes, and says the mounted checks were skipped'; else fail 'verify: locked, immutable and empty underneath passes, and says the mounted checks were skipped'; fi
+vrun FAKE_MOUNTED=1 FAKE_FLAGS='-------------'
+if [ "$rc" -ne 0 ] && grep -qi 'not immutable' "$scratch/verify.out"; then ok 'verify: a mount point that is not immutable while locked fails and says chattr +i'; else fail 'verify: a mount point that is not immutable while locked fails and says chattr +i'; fi
+printf 'plain' > "$V/mnt/left-behind"
+vrun FAKE_MOUNTED=1 FAKE_FLAGS='-----i-----------'
+if [ "$rc" -ne 0 ] && grep -qi 'while the vault is locked' "$scratch/verify.out"; then ok 'verify: anything sitting under the mount point while locked fails'; else fail 'verify: anything sitting under the mount point while locked fails'; fi
+rm -f "$V/mnt/left-behind" && rmdir "$V/mnt" && mv "$V/mnt.full" "$V/mnt"
+verify FAKE_ROOT_UID=1000
+if [ "$rc" -ne 0 ] && has 'run it with sudo' "$scratch/verify.out" && [ "$(grep -c 'ok:' "$scratch/verify.out")" -eq 0 ]; then ok 'verify: without root it says to use sudo and checks nothing at all'; else fail 'verify: without root it says to use sudo and checks nothing at all'; fi
+
+# -- tetris-create: once only, never over an existing vault, never over someone else.s account -------------------
+c=$scratch/create
+mkdir -p "$c/bin"
+mkfake "$c/bin" id 'case "$*" in
+    -u) echo 0 ;;
+    "lucina-svc") exit "${FAKE_EXISTS:-1}" ;;
+    "-u lucina-svc") echo "${FAKE_UID:-500}" ;;
+    "-nG lucina-svc") echo "${FAKE_GROUPS:-lucina-svc}" ;;
+    *) echo 1 ;;
+esac'
+mkfake "$c/bin" getent 'echo "lucina-svc:x:${FAKE_UID:-500}:${FAKE_UID:-500}::${FAKE_HOME:-/home/lucina-svc}:${FAKE_SHELL:-/bin/sh}"'
+mkfake "$c/bin" cryptsetup '[ "$1" = status ] || echo "cryptsetup $*" >> "$LOG.mut"; exit "${FAKE_STATUS:-1}"'
+mkfake "$c/bin" mountpoint 'exit "${FAKE_MOUNTED:-1}"'
+for need in useradd usermod passwd fallocate chattr loginctl runuser mkfs.ext4 mount umount install shred; do
+    mkfake "$c/bin" "$need" 'echo "$0 $*" >> "$LOG.mut"'
+done
+printf '#!/bin/sh\necho "install $*" >> "$LOG.mut"\nfor a in "$@"; do last=$a; done\ncase $last in "$LOG_DIR"/*|"$SCRATCH"/*) exit 0;; *) echo "install outside scratch: $*" >> "$LOG.mut"; exit 1;; esac\n' > "$c/bin/install"
+chmod +x "$c/bin/install"
+creat() { # creat VAR=value ...: one assignment per argument
+    rm -f "$log".*
+    rc=0
+    env LOG="$log" LOG_DIR="$scratch" SCRATCH="$scratch" FAKE_EXISTS=0 PATH="$c/bin:$PATH" "$@" sh "$here/vault/tetris-create" > "$scratch/create.out" 2>&1 < /dev/null || rc=$?
+}
+for case_ in 'FAKE_UID=1000' 'FAKE_UID=1001' 'FAKE_GROUPS=lucina-svc sudo' 'FAKE_GROUPS=adm' 'FAKE_GROUPS=wheel' 'FAKE_HOME=/home/tetris' 'FAKE_SHELL=/bin/bash' 'FAKE_SHELL=/usr/sbin/nologin'; do
+    creat "FAKE_EXISTS=0" "$case_"
+    if [ "$rc" -ne 0 ] && grep -q 'lucina-svc' "$scratch/create.out" && grep -qi 'refus' "$scratch/create.out" && [ ! -e "$log.mut" ]; then
+        ok "create: refuses an existing lucina-svc that is not its own ($case_), and changes nothing"
+    else
+        fail "create: refuses an existing lucina-svc that is not its own ($case_), and changes nothing"
+    fi
+done
+# The vault itself: a container that is already open, and a mount point that is already mounted, are both refused
+# before a single change.
+creat FAKE_STATUS=0 FAKE_MOUNTED=1
+if [ "$rc" -ne 0 ] && grep -qi 'refusing' "$scratch/create.out" && [ ! -e "$log.mut" ]; then
+    ok 'create: a container that is already open is refused, and nothing is mutated'
+else
+    fail 'create: a container that is already open is refused, and nothing is mutated'
+fi
+creat FAKE_STATUS=1 FAKE_MOUNTED=0
+if [ "$rc" -ne 0 ] && grep -qi 'refusing' "$scratch/create.out" && [ ! -e "$log.mut" ]; then
+    ok 'create: a mount point that is already mounted is refused, and nothing is mutated'
+else
+    fail 'create: a mount point that is already mounted is refused, and nothing is mutated'
+fi
+# An existing image is refused too, and that check is the first thing the script reads after the account.
+check 'create: an existing vault image is refused before anything is written' has 'already exists, so the vault is already created' "$here/vault/tetris-create"
+check 'create: the refusal of an existing image comes before the first fallocate, format or open' sh -c "e=\$(grep -n 'already exists, so the vault is already created' '$here/vault/tetris-create' | cut -d: -f1); f=\$(grep -n 'fallocate -l' '$here/vault/tetris-create' | cut -d: -f1); [ -n \"\$e\" ] && [ -n \"\$f\" ] && [ \"\$e\" -lt \"\$f\" ]"
+# A phone without the tools stops at the check that names them, and the check sits before every change.
+check 'create: it checks every tool it needs, names them, and does it before the account and the image are made' sh -c "grep -q 'for need in cryptsetup mkfs.ext4 fallocate chattr runuser loginctl' '$here/vault/tetris-create' && grep -q 'is missing (sudo apt install' '$here/vault/tetris-create' && n=\$(grep -n 'for need in cryptsetup' '$here/vault/tetris-create' | cut -d: -f1); m=\$(grep -n 'fallocate -l' '$here/vault/tetris-create' | cut -d: -f1); [ -n \"\$n\" ] && [ -n \"\$m\" ] && [ \"\$n\" -lt \"\$m\" ]"
+check 'create: the fstab line it writes mounts noauto, nofail, nodev, nosuid, noexec' has 'noauto,nofail,nodev,nosuid,noexec' "$here/vault/tetris-create"
+check 'create: the six vault directories are 0700 and owned by the service account' has 'install -d -m 0700 -o "$SVC_USER" -g "$SVC_USER" "$MNT/data" "$MNT/broker" "$MNT/etc" "$MNT/forward" "$MNT/cache" "$MNT/tmp"' "$here/vault/tetris-create"
+check 'create: the header backup is made before the vault is closed again' sh -c 'b=$(grep -n "luksHeaderBackup" '"$here"'/vault/tetris-create | head -n 1 | cut -d: -f1); u=$(grep -n "^umount\|^cryptsetup close" '"$here"'/vault/tetris-create | tail -n 1 | cut -d: -f1); [ -n "$b" ] && [ -n "$u" ] && [ "$b" -lt "$u" ]'
+check 'create: the account is a system uid with /bin/sh and linger, never a login account' sh -c "grep -q 'useradd --system --create-home --home-dir \"\$HOME_DIR\" --shell /bin/sh' '$here/vault/tetris-create' && grep -q 'loginctl enable-linger' '$here/vault/tetris-create' && grep -q 'passwd -l' '$here/vault/tetris-create'"
+
+# -- no secrets, no real keys, no tokens anywhere under deploy/tetris/ -------------------------------------------
+check 'secrets: no private key material in any file' sh -c "! grep -rIl 'BEGIN [A-Z ]*PRIVATE KEY' '$here'"
+check 'secrets: no real ssh public key blob (both key slots are placeholders)' sh -c "! grep -rIlE 'ssh-(ed25519|rsa|ecdsa|ed448|dss) AAAA[A-Za-z0-9+/]{20,}' '$here'"
+check 'secrets: both key slots carry the placeholder, and they are the only two' [ "$(grep -rl 'PUBLIC_KEY_BASE64_PLACEHOLDER' "$here/exposure" | wc -l)" -eq 2 ]
+check 'secrets: no passphrase or key value in a file, an argument or the environment' sh -c "! grep -rInE 'LUKS_PASSPHRASE|VAULT_PASSPHRASE|TETRIS_(PUSH_)?(KEY|SECRET|TOKEN)|--passphrase|--key-file|-N .\$' '$here/vault' '$here/exposure'"
+check 'secrets: nothing assigns a literal password, token or api key' sh -c "! grep -rIn --exclude=test-tetris.sh -E '(password|passwd|token|secret|api[_-]?key)[[:space:]]*[=:][[:space:]]*[a-zA-Z0-9]' '$here'"
+check 'secrets: no ip-shaped literal anywhere (addresses are placeholders in capitals)' sh -c "! grep -rIn --exclude=test-tetris.sh -E '100\.[64][0-9]{1,2}\.[0-9]{1,3}\.[0-9]{1,3}|fd7f:' '$here'"
+check 'secrets: every placeholder is named in capitals where the operator must fill it' sh -c "for ph in TETRIS_TAILNET_IP TETRIS_TAILNET_IP6 NEZOPT_TAILNET_IP P1_TAILNET_IP FORWARD_SSH_PORT TETRIS_SSH_PORT PUBLIC_KEY_BASE64_PLACEHOLDER; do grep -rq \"\$ph\" '$here' || exit 1; done"
+check 'secrets: the templates say applied by nobody, so nothing is installed by this repo' [ "$(grep -rl 'applied by nobody' "$here" | wc -l)" -ge 6 ]
+
+# -- the account: lucina-svc is the service account, the owner login account is never targeted -------------------
+bad=$(grep -rEn '(Match User|^[[:space:]]*User|useradd|usermod|userdel|passwd( -l)?|runuser -u|sudo -u|AllowUsers|chown|SVC_USER|id -u|id -nG)[^|#]*[[:space:]="](tetris|nez)([[:space:]"]|$)' "$here" -I | grep -v '/test-tetris.sh:' | grep -v 'nezopt' || true)
+if [ -z "$bad" ]; then ok 'no file targets an account called tetris or nez (Match, passwd, usermod, useradd, runuser, sudo -u, chown)'; else fail "a file targets a login account: $bad"; fi
+for s in tetris-unlock tetris-lock tetris-verify tetris-create; do
+    check "vault: $s runs the user manager of lucina-svc" has '^SVC_USER=lucina-svc$' "$here/vault/$s"
+done
+check 'push sshd: the forced command is the receiver, absolute' has 'ForceCommand /usr/local/sbin/tetris-receive' "$x/tetris-sshd-push.conf"
+check 'receive is documented as /usr/local/sbin/tetris-receive in every file that names it (never in a test stub)' sh -c "grep -rl --exclude=test-tetris.sh '/usr/local/sbin/tetris-receive' '$here' | wc -l | grep -qx 4"
+check 'receive: the forced command, the install target and the README all name the same absolute path' sh -c "grep -q 'command=\"/usr/local/sbin/tetris-receive\"' '$x/tetris-push-authorized_keys.template' && grep -q 'ForceCommand /usr/local/sbin/tetris-receive' '$x/tetris-sshd-push.conf' && grep -q '/usr/local/sbin/tetris-receive' '$here/tetris-receive' && grep -q 'install -m 0755.*tetris-unlock.*tetris-lock.*tetris-verify.*/usr/local/sbin' '$here/vault/tetris-create'"
+check 'readme: lists the service account and says the owner.s own login into the phone is untouched' sh -c "grep -q 'lucina-svc' '$here/README.md' && grep -qi 'standing login' '$here/README.md'"
+
+# -- nothing here runs anything on a host: every script is a template or needs stubs to do anything ------------
+check 'no file here is executed by the repo: only templates, tests and the two named scripts exist' sh -c "ls '$here' | grep -v '^\(README.md\|90-alert.conf\|install-binary.sh\|tetris-receive\|test-tetris.sh\|exposure\|vault\)\$' | grep -q . && exit 1; exit 0"
+check 'the three templates that would touch a host are named TEMPLATE and say applied by nobody' sh -c "for f in '$x'/*; do case \$f in *README*) continue;; esac; grep -q 'TEMPLATE' \"\$f\" || exit 1; done"
+check 'no user unit here runs as a named or privileged account (it is a user manager)' sh -c "! grep -rn '^User=\|User=root' '$here/vault' '$x/tetris-forward.service'"
+exect=$(find "$here" -type f -perm -u+x | sed "s#$here/##" | sort | tr '\n' ' ')
+want=$(printf '%s\n' install-binary.sh tetris-receive test-tetris.sh vault/tetris-create vault/tetris-lock vault/tetris-unlock vault/tetris-verify | sort | tr '\n' ' ')
+check 'only the scripts meant to run are executable, and all of them are' [ "$exect" = "$want" ]
+check 'every shell script here parses: the pusher with bash, the four vault scripts and the receiver with sh' sh -c "bash -n '$here/install-binary.sh' && for f in '$here/tetris-receive' '$here/vault/tetris-create' '$here/vault/tetris-unlock' '$here/vault/tetris-lock' '$here/vault/tetris-verify' '$here/test-tetris.sh'; do sh -n \"\$f\" || exit 1; done"
+check 'the receiver and the pusher agree on the command shape (install <name> <sha256> <commit>)' sh -c "grep -q 'install \$unit \$sha \$head' '$here/install-binary.sh' && grep -q \"only 'install <name> <sha256> <commit>'\" '$here/tetris-receive'"
+
+if [ -n "$fails" ]; then
+    printf 'tetris: FAILED%b\n' "$fails" >&2
+    exit 1
+fi
+printf 'tetris: every case passed\n'
