@@ -32,6 +32,8 @@ pub const SHOPPING_LANGS: &[&str] = &["it", "en", "da"];
 pub const MAX_SESSION_ID_LEN: usize = 64;
 /// Max length of any id (job, reminder, shopping item, session, client message).
 pub const MAX_ID_LEN: usize = 128;
+/// Max length of a mail folder name.
+pub const MAX_FOLDER_CHARS: usize = 64;
 
 fn invalid(field: &'static str, message: impl Into<String>) -> Error {
     Error::Invalid {
@@ -74,6 +76,28 @@ pub fn session_id(field: &'static str, s: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// A mail folder name: the mailbox words, nothing LuciMail could read as more
+/// than a name. Lucina's `/mail/*` routes apply the same rule.
+pub fn folder(field: &'static str, s: &str) -> Result<()> {
+    let ok = !s.is_empty()
+        && s.chars().count() <= MAX_FOLDER_CHARS
+        && !s.starts_with(['-', '.'])
+        && !s.ends_with('/')
+        && !s.contains("..")
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'.' | b'_' | b'-' | b'/' | b' ' | b'[' | b']' | b'&')
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid(
+            field,
+            format!("must be 1..={MAX_FOLDER_CHARS} characters of a folder name"),
+        ))
+    }
 }
 
 /// A shopping language: `it`, `en` or `da`.

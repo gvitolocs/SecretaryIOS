@@ -350,6 +350,20 @@ impl Call {
     ///
     /// `account` is the address. Leave it out when only one address can list.
     pub fn mail_list(count: u32, account: Option<&str>) -> Result<Self> {
+        Self::mail_list_in(count, account, None, None)
+    }
+
+    /// `POST /mail/list` with a folder and an incremental read.
+    ///
+    /// `folder` is the mailbox folder (`inbox`, `sent`, `drafts`, `junk`,
+    /// `promotions`, `trash`); left out it is the inbox. `since_uid` is the
+    /// highest uid the caller already has: only newer messages come back.
+    pub fn mail_list_in(
+        count: u32,
+        account: Option<&str>,
+        folder: Option<&str>,
+        since_uid: Option<u64>,
+    ) -> Result<Self> {
         if !(1..=50).contains(&count) {
             return Err(Error::Invalid {
                 field: "count",
@@ -360,11 +374,24 @@ impl Call {
         if let Some(account) = account.map(str::trim).filter(|s| !s.is_empty()) {
             body["account"] = serde_json::json!(account);
         }
+        if let Some(folder) = folder.map(str::trim).filter(|s| !s.is_empty()) {
+            validate::folder("folder", folder)?;
+            body["folder"] = serde_json::json!(folder);
+        }
+        if let Some(since_uid) = since_uid {
+            body["since_uid"] = serde_json::json!(since_uid);
+        }
         Ok(Self::new(Method::POST, &["mail", "list"]).with_body(body))
     }
 
     /// `POST /mail/read`: one message by IMAP uid.
     pub fn mail_read(uid: u64, account: Option<&str>) -> Result<Self> {
+        Self::mail_read_in(uid, account, None)
+    }
+
+    /// `POST /mail/read` in one folder. The answer carries `html` and
+    /// `attachments` when Lucina's LuciMail can give them.
+    pub fn mail_read_in(uid: u64, account: Option<&str>, folder: Option<&str>) -> Result<Self> {
         if uid == 0 {
             return Err(Error::Invalid {
                 field: "uid",
@@ -375,7 +402,27 @@ impl Call {
         if let Some(account) = account.map(str::trim).filter(|s| !s.is_empty()) {
             body["account"] = serde_json::json!(account);
         }
+        if let Some(folder) = folder.map(str::trim).filter(|s| !s.is_empty()) {
+            validate::folder("folder", folder)?;
+            body["folder"] = serde_json::json!(folder);
+        }
         Ok(Self::new(Method::POST, &["mail", "read"]).with_body(body))
+    }
+
+    /// `POST /mail/folders`: the folders of one mailbox. Leave `account` out
+    /// when only one address can list.
+    pub fn mail_folders(account: Option<&str>) -> Result<Self> {
+        let mut body = serde_json::json!({});
+        if let Some(account) = account.map(str::trim).filter(|s| !s.is_empty()) {
+            body["account"] = serde_json::json!(account);
+        }
+        Ok(Self::new(Method::POST, &["mail", "folders"]).with_body(body))
+    }
+
+    /// `POST /mail/entities`: the entities on the LuciMail desk and what each
+    /// address of theirs may do.
+    pub fn mail_entities() -> Self {
+        Self::new(Method::POST, &["mail", "entities"]).with_body(serde_json::json!({}))
     }
 
     /// `POST /mail/send`: send from one mailbox. The server checks the address
@@ -3055,5 +3102,49 @@ mod tests {
         }
         assert!(Call::decisions(Some("all"), None).is_err());
         assert!(Call::decisions(None, Some("101")).is_err());
+    }
+
+    #[test]
+    fn mail_list_carries_the_folder_and_the_seen_uid() {
+        let plain = Call::mail_list(20, Some("ada@example.com")).unwrap();
+        assert_eq!(plain.path(), "/api/secretary/mail/list");
+        assert_eq!(
+            plain.body(),
+            Some(&json!({"count": 20, "account": "ada@example.com"}))
+        );
+        let junk = Call::mail_list_in(20, None, Some(" Junk "), Some(41)).unwrap();
+        assert_eq!(
+            junk.body(),
+            Some(&json!({"count": 20, "folder": "Junk", "since_uid": 41}))
+        );
+        assert!(Call::mail_list_in(20, None, Some("junk; rm -rf /"), None).is_err());
+        assert!(Call::mail_list_in(0, None, None, None).is_err());
+        assert!(Call::mail_list_in(51, None, None, None).is_err());
+    }
+
+    #[test]
+    fn mail_read_names_the_folder_and_the_desk_needs_nothing() {
+        let read = Call::mail_read_in(7, Some("ada"), Some("Sent Items")).unwrap();
+        assert_eq!(read.path(), "/api/secretary/mail/read");
+        assert_eq!(
+            read.body(),
+            Some(&json!({"uid": 7, "account": "ada", "folder": "Sent Items"}))
+        );
+        assert_eq!(
+            Call::mail_read(7, None).unwrap().body(),
+            Some(&json!({"uid": 7}))
+        );
+        assert!(Call::mail_read(0, None).is_err());
+        assert!(Call::mail_read_in(7, None, Some("../etc")).is_err());
+        let folders = Call::mail_folders(None).unwrap();
+        assert_eq!(folders.path(), "/api/secretary/mail/folders");
+        assert_eq!(folders.body(), Some(&json!({})));
+        assert_eq!(
+            Call::mail_folders(Some("ada")).unwrap().body(),
+            Some(&json!({"account": "ada"}))
+        );
+        let entities = Call::mail_entities();
+        assert_eq!(entities.path(), "/api/secretary/mail/entities");
+        assert_eq!(entities.body(), Some(&json!({})));
     }
 }
