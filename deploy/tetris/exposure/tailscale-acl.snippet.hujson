@@ -1,0 +1,52 @@
+// TEMPLATE, applied by nobody: the pieces to MERGE into the tailnet policy file by hand (admin console, Access controls).
+// Placeholders: TETRIS_SSH_PORT is the port of tetris' sshd (exposure/tetris-sshd-push.conf). NEZOPT, P1 are the machines' tailnet addresses or host aliases in the owner's policy; FORWARD_SSH_PORT is the
+// port of the sshd that serves the forward user (deploy/tetris/exposure/nezopt-sshd-tetris-fwd.conf).
+{
+	"tagOwners": {
+		"tag:tetris": ["autogroup:admin"],
+	},
+
+	"hosts": {
+		"nezopt": "NEZOPT_TAILNET_IP",
+		"p1":     "P1_TAILNET_IP",
+	},
+
+	"acls": [
+		// tetris -> nezopt: the two key-protected services and the forward user's SSH port. Nothing else.
+		{"action": "accept", "src": ["tag:tetris"], "dst": ["nezopt:11436"]}, // Qwen gateway (key)
+		{"action": "accept", "src": ["tag:tetris"], "dst": ["nezopt:8830"]},  // media public API (key)
+		{"action": "accept", "src": ["tag:tetris"], "dst": ["nezopt:FORWARD_SSH_PORT"]}, // forward user: only 127.0.0.1:5432 and :8000
+		// Inbound to tetris, two rules and nothing else: p1 -> the diagnostics proxy port, and nezopt -> tetris' sshd port
+		// (TETRIS_SSH_PORT), where the push key can run one forced command (tetris-receive) and nothing else. The second is the
+		// only path by which binaries reach tetris; without it a deploy cannot work.
+		// NOTE for the owner, to settle before this is loaded: the rule below keeps SSH from nezopt to the phone's login account open,
+		// the way deploy/surya does ("nezopt already has a standing path", its README): nezopt is then a standing path into tetris
+		// beyond the push key. The narrower option (no nezopt rule to tetris' port 22, and a second sshd for lucina-svc only, on its
+		// own port) closes it but would stop `ssh tetris` from nezopt and the command-line workers that use it.
+		{"action": "accept", "src": ["p1"], "dst": ["tag:tetris:8794"]},
+		{"action": "accept", "src": ["nezopt"], "dst": ["tag:tetris:TETRIS_SSH_PORT"]},
+	],
+
+	// No Tailscale SSH for the tag: there is no "ssh" rule with tag:tetris as src or dst, and none may be added.
+	// (A rule that already exists for autogroup:member or "*" must be narrowed so that it does not reach tag:tetris.)
+
+	// These tests make the policy editor refuse a save that widens the above. Replace NEZOPT_TAILNET_IP / P1_TAILNET_IP.
+	// The nezopt:22 deny is the point: the forward user never authenticates on the shared sshd, only on FORWARD_SSH_PORT.
+	"tests": [
+		{
+			"src": "tag:tetris",
+			"accept": ["NEZOPT_TAILNET_IP:11436", "NEZOPT_TAILNET_IP:8830", "NEZOPT_TAILNET_IP:FORWARD_SSH_PORT"],
+			"deny": ["NEZOPT_TAILNET_IP:5432", "NEZOPT_TAILNET_IP:8000", "NEZOPT_TAILNET_IP:22", "P1_TAILNET_IP:22", "P1_TAILNET_IP:443"],
+		},
+		{
+			"src": "P1_TAILNET_IP",
+			"accept": ["tag:tetris:8794"],
+			"deny": ["tag:tetris:22", "tag:tetris:5432"],
+		},
+		{
+			"src": "NEZOPT_TAILNET_IP",
+			"accept": ["tag:tetris:TETRIS_SSH_PORT"],
+			"deny": ["tag:tetris:8794", "tag:tetris:5432"],
+		},
+	],
+}

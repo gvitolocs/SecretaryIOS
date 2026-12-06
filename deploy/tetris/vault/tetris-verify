@@ -1,0 +1,112 @@
+#!/bin/sh
+# tetris-verify: the plaintext guarantee as checks, run by tetris-unlock before any service starts (and by the owner at
+# any time: sudo tetris-verify). Every line is ok or FAIL; one FAIL makes the exit status 1 and tetris-unlock refuses
+# to start. It reads and never writes: no directory made, no flag changed, no unit started or stopped.
+#   - /srv/tetris is the opened LUKS2 container and nothing else, mounted with nodev, nosuid, noexec from a noauto fstab;
+#   - /srv/tetris is immutable and empty underneath while the vault is locked, so nothing can land there plain;
+#   - the container, its directory and the six directories inside have the modes and the owner tetris-create gave them;
+#   - lucina-svc is a plain system account with its own .local/bin and .config/systemd/user;
+#   - no swap on a disk, the journal volatile, and every service under tetris-vault.target runs with
+#     ProtectSystem=strict and ReadWritePaths=/srv/tetris, so the unencrypted disk is read-only to it.
+set -u
+IMG=/var/lib/tetris-vault/vault.img
+MAP=tetris-vault
+MNT=/srv/tetris
+SVC_USER=lucina-svc
+bad=0
+ok() { echo "tetris-verify: ok: $1"; }
+fail() { echo "tetris-verify: FAIL: $1" >&2; bad=1; }
+# perm(path, mode, user:group): the mode and the owner as numbers and names, or missing.
+perm() {
+    got=$(stat -c '%a %U:%G' "$1" 2> /dev/null || echo missing)
+    if [ "$got" = "$2 $3" ]; then ok "$1 is $2, owned $3"; else fail "$1 is '$got', want $2 owned by $3"; fi
+}
+[ "$(id -u)" -eq 0 ] || { echo "tetris-verify: run it with sudo" >&2; exit 1; }
+
+if cryptsetup status "$MAP" > /dev/null 2>&1; then
+    ok "container $MAP is open"
+    ctype=$(cryptsetup status "$MAP" 2> /dev/null | awk 'tolower($1) == "type:" {print $2; exit}')
+    if [ "$ctype" = "LUKS2" ]; then ok "the container is $ctype"; else fail "the container is type '${ctype:-unknown}', want LUKS2"; fi
+else
+    fail "container $MAP is not open"
+fi
+src=$(findmnt -n -o SOURCE "$MNT" 2> /dev/null || true)
+if [ "$src" = "/dev/mapper/$MAP" ]; then ok "$MNT is the container"; else fail "$MNT is not on /dev/mapper/$MAP (source: ${src:-none})"; fi
+opts=$(findmnt -n -o OPTIONS "$MNT" 2> /dev/null || true)
+for o in nodev nosuid noexec; do
+    case ",$opts," in
+        *",$o,"*) ok "$MNT is mounted $o" ;;
+        *) fail "$MNT is mounted without $o (options: ${opts:-not mounted}); the fstab line must carry it" ;;
+    esac
+done
+fstab=$(grep -m1 "^/dev/mapper/$MAP " /etc/fstab 2> /dev/null || true)
+if [ -z "$fstab" ]; then
+    fail "no fstab line for /dev/mapper/$MAP"
+else
+    # the options are one comma-separated field, so noauto is never a word of its own
+    f_opts=$(printf '%s\n' "$fstab" | awk '{print $4}')
+    case ",$f_opts," in
+        *",noauto,"*) ok "fstab mounts $MNT noauto, so boot never mounts and never asks" ;;
+        *) fail "the fstab line has no noauto in its options, so the services would start at boot: $fstab" ;;
+    esac
+fi
+
+if mountpoint -q "$MNT"; then
+    # lsattr here reads the vault's own top directory, not the empty one underneath it; that one is checked locked.
+    if [ -n "$(ls -A "$MNT" 2> /dev/null)" ]; then ok "$MNT is mounted and holds the vault"; else fail "$MNT is mounted but empty: this is not the vault tetris-create made"; fi
+else
+    flags=$(lsattr -d "$MNT" 2> /dev/null | cut -d' ' -f1)
+    case "$flags" in
+        *i*) ok "$MNT is immutable underneath the mount (flags: $flags)" ;;
+        *) fail "$MNT is not immutable (flags: ${flags:-unknown}): sudo chattr +i $MNT while it is empty and unmounted" ;;
+    esac
+    if [ -n "$(ls -A "$MNT" 2> /dev/null)" ]; then fail "something is inside $MNT while the vault is locked: nothing may be written under the mount point"; else ok "$MNT is empty while locked"; fi
+fi
+
+perm /var/lib/tetris-vault 700 root:root
+perm "$IMG" 600 root:root
+if mountpoint -q "$MNT"; then
+    for d in data broker etc forward cache tmp; do
+        perm "$MNT/$d" 700 "$SVC_USER:$SVC_USER"
+    done
+else
+    ok "the directories inside are checked when the vault is mounted"
+fi
+
+disk_swap=$(swapon --noheadings --show=NAME 2> /dev/null | grep -v '^/dev/zram' || true)
+if [ -z "$disk_swap" ]; then ok "no swap on a disk"; else fail "swap on the unencrypted disk: $disk_swap (sudo swapoff -a, and remove it from /etc/fstab)"; fi
+storage=$(systemd-analyze cat-config systemd/journald.conf 2> /dev/null | sed -n 's/^Storage=//p' | tail -n 1)
+if [ "$storage" = volatile ]; then ok "journal is volatile"; else fail "journal Storage is '${storage:-unset}', want volatile"; fi
+
+if ! id "$SVC_USER" > /dev/null 2>&1; then
+    fail "the service account $SVC_USER does not exist (sudo sh tetris-create makes it)"
+    exit "$bad"
+fi
+uid=$(id -u "$SVC_USER")
+if [ "$uid" -lt 1000 ]; then ok "$SVC_USER is a system account (uid $uid)"; else fail "$SVC_USER has uid $uid: a login account, not a service account"; fi
+groups=$(id -nG "$SVC_USER" 2> /dev/null || true)
+for g in sudo wheel adm; do
+    case " $groups " in
+        *" $g "*) fail "the service account $SVC_USER is in the $g group (it must be a plain service account)" ;;
+    esac
+done
+home=$(getent passwd "$SVC_USER" | cut -d: -f6)
+if [ -s "$home/.ssh/authorized_keys" ]; then fail "$SVC_USER has $home/.ssh/authorized_keys: keys for it belong in the root-owned /etc/ssh/authorized_keys.d/$SVC_USER"; else ok "no authorized_keys of its own in $home"; fi
+perm "$home/.local/bin" 755 "$SVC_USER:$SVC_USER"
+perm "$home/.config/systemd/user" 755 "$SVC_USER:$SVC_USER"
+
+user_dir="$home/.config/systemd/user"
+for u in tetris-vault.target tetris-vault-locked.service; do
+    if [ -f "$user_dir/$u" ]; then ok "$u is installed for the user manager of the account"; else fail "$u is not in $user_dir (tetris-create installs both)"; fi
+done
+default_units=$(runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user show -p Wants -p Requires --value default.target 2> /dev/null | grep -o '[A-Za-z0-9_.@-]*\.service' | grep -v '^tetris-vault-locked\.service$' || true)
+if [ -z "$default_units" ]; then ok "no service starts from default.target (only the locked notice)"; else fail "service units enabled into default.target start at boot, before the unlock: $default_units (they must be WantedBy=tetris-vault.target)"; fi
+units=$(runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user list-dependencies --plain --no-pager tetris-vault.target 2> /dev/null | grep -o '[A-Za-z0-9_.@-]*\.service' || true)
+if [ -z "$units" ]; then ok "no service is under tetris-vault.target yet"; fi
+for u in $units; do
+    p=$(runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user show -p ProtectSystem --value "$u" 2> /dev/null || true)
+    if [ "$p" = strict ]; then ok "$u has ProtectSystem=strict"; else fail "$u has ProtectSystem='${p:-unknown}', want strict: install vault/20-sandbox.conf for it"; fi
+    rw=$(runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user show -p ReadWritePaths --value "$u" 2> /dev/null || true)
+    if [ "$rw" = "$MNT" ]; then ok "$u may write only $MNT"; else fail "$u has ReadWritePaths='${rw:-none}', want exactly $MNT: writable paths outside the encrypted storage"; fi
+done
+exit "$bad"

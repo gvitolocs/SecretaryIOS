@@ -1,0 +1,103 @@
+#!/bin/sh
+# tetris-create: make the encrypted storage, ONCE. Run by hand on tetris, as root, from this directory (the files next
+# to it are installed from here, nothing is pulled):  sudo sh tetris-create
+# It asks for the passphrase itself, at cryptsetup's prompts (never in a file or an argument). It refuses to run again
+# over an existing vault, because a second format of the same image destroys everything in it.
+# The image is 24 GiB (tetris has about 100 GiB free on its native ext4 root); VAULT_SIZE overrides it, once, at
+# creation:  sudo VAULT_SIZE=40G sh tetris-create
+set -eu
+IMG=/var/lib/tetris-vault/vault.img
+MAP=tetris-vault
+MNT=/srv/tetris
+SVC_USER=lucina-svc
+SIZE=${VAULT_SIZE:-24G}
+here=$(cd "$(dirname "$0")" && pwd)
+[ "$(id -u)" -eq 0 ] || { echo "tetris-create: run it with sudo" >&2; exit 1; }
+bad_size() {
+    echo "tetris-create: VAULT_SIZE is '$SIZE', want digits with a unit, like 24G or 24GiB (never an option, a dash or a space)." >&2
+    exit 1
+}
+case "$SIZE" in
+    '' | -*) bad_size ;;                  # fallocate would read it as an option
+    *[!0-9KMGTiB]*) bad_size ;;           # only digits and the letters of K M G T i B
+    *[0-9]*) ;;                           # and at least one digit, so "G" alone is not a size
+    *) bad_size ;;
+esac
+# The service account is NEW and its own. The owner's own login account on this phone (uid 1000, in sudo and adm) is
+# someone else: this script never reads, creates, locks or changes it. An account called lucina-svc that already
+# exists is accepted only if it is exactly what this script would have made; anything else is refused before a single
+# change.
+HOME_DIR=/home/$SVC_USER
+refuse_account() {
+    echo "tetris-create: the account $SVC_USER exists and is not the one this script makes: $1." >&2
+    echo "tetris-create: refusing, nothing was changed. Fix the account by hand or choose another name (SVC_USER, in every file of deploy/tetris)." >&2
+    exit 1
+}
+if id "$SVC_USER" > /dev/null 2>&1; then
+    entry=$(getent passwd "$SVC_USER")
+    a_uid=$(id -u "$SVC_USER")
+    a_home=$(printf '%s' "$entry" | cut -d: -f6)
+    a_shell=$(printf '%s' "$entry" | cut -d: -f7)
+    [ "$a_uid" -lt 1000 ] || refuse_account "its uid is $a_uid, not a system uid (below 1000)"
+    a_groups=$(id -nG "$SVC_USER" | tr ',' ' ')
+    for g in sudo wheel adm; do
+        case " $a_groups " in
+            *" $g "*) refuse_account "it is in the $g group" ;;
+        esac
+    done
+    [ "$a_home" = "$HOME_DIR" ] || refuse_account "its home is $a_home, not $HOME_DIR"
+    [ "$a_shell" = /bin/sh ] || refuse_account "its shell is $a_shell, not /bin/sh (the account is not for logins)"
+    if [ -s "$HOME_DIR/.ssh/authorized_keys" ]; then
+        refuse_account "it has its own $HOME_DIR/.ssh/authorized_keys (any key for it belongs in the root-owned /etc/ssh/authorized_keys.d/$SVC_USER)"
+    fi
+fi
+if [ -e "$IMG" ]; then
+    echo "tetris-create: $IMG already exists, so the vault is already created. Refusing: formatting it again would destroy its contents." >&2
+    echo "tetris-create: to start over, copy the data off the phone first, then sudo tetris-lock, and remove the image by hand." >&2
+    exit 1
+fi
+if cryptsetup status "$MAP" > /dev/null 2>&1 || mountpoint -q "$MNT"; then
+    echo "tetris-create: $MAP is open or $MNT is mounted: refusing" >&2
+    exit 1
+fi
+for need in cryptsetup mkfs.ext4 fallocate chattr runuser loginctl; do
+    command -v "$need" > /dev/null || { echo "tetris-create: $need is missing (sudo apt install cryptsetup e2fsprogs util-linux systemd)" >&2; exit 1; }
+done
+# The account: a system uid, no password, no login shell beyond /bin/sh, linger on so its user manager runs while
+# nobody is logged in. Only ever lucina-svc.
+id "$SVC_USER" > /dev/null 2>&1 || useradd --system --create-home --home-dir "$HOME_DIR" --shell /bin/sh "$SVC_USER"
+passwd -l "$SVC_USER" > /dev/null
+loginctl enable-linger "$SVC_USER"
+uid=$(id -u "$SVC_USER")
+install -d -m 0700 /var/lib/tetris-vault
+fallocate -l "$SIZE" "$IMG"
+chmod 0600 "$IMG"
+CIPHER="--cipher aes-xts-plain64 --key-size 512"
+grep -q -m1 -w aes /proc/cpuinfo || CIPHER="--cipher xchacha12,aes-adiantum-plain64 --key-size 256"
+# shellcheck disable=SC2086  # CIPHER is two options on purpose
+cryptsetup luksFormat --type luks2 $CIPHER --hash sha256 --pbkdf argon2id --pbkdf-memory 262144 "$IMG"
+cryptsetup open "$IMG" "$MAP"
+mkfs.ext4 -L tetris-vault -m 0 "/dev/mapper/$MAP"
+cryptsetup close "$MAP"
+# The mount point is made immutable while it is empty and nothing is mounted on it, so a service that starts while
+# locked finds a directory it cannot put anything in.
+install -d -m 0755 "$MNT"
+chattr +i "$MNT"
+grep -q '^/dev/mapper/tetris-vault ' /etc/fstab || echo '/dev/mapper/tetris-vault /srv/tetris ext4 noauto,nofail,nodev,nosuid,noexec 0 0' >> /etc/fstab
+install -m 0755 "$here/tetris-unlock" "$here/tetris-lock" "$here/tetris-verify" /usr/local/sbin/
+home=$(getent passwd "$SVC_USER" | cut -d: -f6)
+install -d -m 0755 -o "$SVC_USER" -g "$SVC_USER" "$home/.local" "$home/.local/bin" "$home/.config" "$home/.config/systemd" "$home/.config/systemd/user"
+install -m 0644 -o "$SVC_USER" -g "$SVC_USER" "$here/tetris-vault.target" "$here/tetris-vault-locked.service" "$home/.config/systemd/user/"
+runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user daemon-reload
+runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user enable tetris-vault-locked.service
+# First open: lay out the directories inside, then back up the header and close again.
+cryptsetup open "$IMG" "$MAP"
+mount "$MNT"
+install -d -m 0700 -o "$SVC_USER" -g "$SVC_USER" "$MNT/data" "$MNT/broker" "$MNT/etc" "$MNT/forward" "$MNT/cache" "$MNT/tmp"
+cryptsetup luksHeaderBackup "$IMG" --header-backup-file /root/tetris-vault.header
+chmod 0600 /root/tetris-vault.header
+umount "$MNT"
+cryptsetup close "$MAP"
+echo "tetris-create: done, the vault is locked."
+echo "tetris-create: copy /root/tetris-vault.header to OFFLINE storage now (it plus your passphrase opens the data), then: sudo shred -u /root/tetris-vault.header"
+echo "tetris-create: next: sudo tetris-unlock"

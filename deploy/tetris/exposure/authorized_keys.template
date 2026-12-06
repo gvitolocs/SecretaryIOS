@@ -1,0 +1,6 @@
+# TEMPLATE for nezopt: /etc/ssh/authorized_keys.d/tetris-fwd (root:root 0644), applied by nobody.
+# One line, nothing else in the file. Replace TETRIS_TAILNET_IP and the public key (the owner makes the key pair on tetris, in
+# the encrypted storage; only the PUBLIC half is ever copied to nezopt).
+# restrict turns everything off, port-forwarding turns back on only forwarding, permitopen names the two loopback
+# ports (Postgres, Honcho), command=/bin/false is the second lock on a shell, from= is tetris' tailnet address.
+from="TETRIS_TAILNET_IP",restrict,port-forwarding,permitopen="127.0.0.1:5432",permitopen="127.0.0.1:8000",command="/bin/false" ssh-ed25519 PUBLIC_KEY_BASE64_PLACEHOLDER tetris-forward

@@ -1,0 +1,13 @@
+# TEMPLATE for nezopt: ~/.ssh/config of the user that runs `lagent deploy`, applied by nobody. TETRIS_PUSH_HOST=tetris-push.
+# tetris' tailnet address and its sshd port (TETRIS_SSH_PORT) are the owner's to fill; the private key stays on nezopt.
+Host tetris-push
+    HostName TETRIS_TAILNET_IP
+    Port TETRIS_SSH_PORT
+    User lucina-svc
+    IdentityFile ~/.ssh/tetris-push
+    IdentitiesOnly yes
+    IdentityAgent none
+    BatchMode yes
+    StrictHostKeyChecking yes
+    ForwardAgent no
+    RequestTTY no
