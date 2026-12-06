@@ -475,6 +475,7 @@ cp "$here/vault/tetris-vault.target" "$here/vault/tetris-vault-locked.service" "
 sed -e "s#/var/lib/tetris-vault#$V/vault-lib#g" -e "s#^MNT=/srv/tetris#MNT=$V/mnt#" -e "s#/etc/fstab#$V/fstab#g" "$here/vault/tetris-verify" > "$w/tetris-verify"
 check 'verify: the copy redirected the three host paths it reads' sh -c "has_copy=\$(grep -c -e \"MNT=$V/mnt\" -e \"$V/vault-lib\" -e \"$V/fstab\" '$w/tetris-verify'); [ \"\$has_copy\" -ge 3 ] && ! grep -q -e '^MNT=/srv/tetris' -e '/var/lib/tetris-vault' -e '/etc/fstab' '$w/tetris-verify'"
 check 'verify: it is the script itself: every line the copy changed is a line that names one of those paths' sh -c "! diff '$here/vault/tetris-verify' '$w/tetris-verify' | grep '^[<>]' | grep -v -e '$V' -e '/var/lib/tetris-vault' -e '/srv/tetris' -e '/etc/fstab' | grep -q ."
+check 'verify: no runuser query swallows its error, so an unreachable manager cannot read as an empty answer' sh -c "grep -q 'userctl() { runuser' '$here/vault/tetris-verify' && ! grep -E 'userctl|runuser' '$scratch/tetris-verify' | grep -qE '(2> /dev/null|\|\| true)'"
 mkfake "$w/bin" id 'case "${1:-}" in
     "") echo 0 ;;
     -u) if [ $# -eq 1 ]; then echo "${FAKE_ROOT_UID:-0}"; else echo "${FAKE_UID:-999}"; fi ;;
@@ -497,9 +498,10 @@ mkfake "$w/bin" systemd-analyze 'printf "[Journal]\n%s\n" "${FAKE_JOURNAL:-Stora
 mkfake "$w/bin" runuser 'case "$*" in
     *default.target*) printf "%s\n" "${FAKE_DEFAULT:-tetris-vault-locked.service}" ;;
     *list-dependencies*) printf "%s\n" "${FAKE_UNITS:-a.service b.service}" ;;
-    *ProtectSystem*) echo "${FAKE_PROTECT:-strict}" ;;
-    *ReadWritePaths*) echo "${FAKE_RWP:-$V/mnt}" ;;
-esac'
+    *ProtectSystem*) printf "%s\n" "${FAKE_PROTECT:-strict}"; exit "${FAKE_SHOW_RC:-0}" ;;
+    *ReadWritePaths*) printf "%s\n" "${FAKE_RWP:-$V/mnt}"; exit "${FAKE_RWP_RC:-0}" ;;
+esac
+exit "${FAKE_RUNUSER_RC:-0}"'
 # perm() reads stat; the fake answers from a table, so a wrong mode or owner is a case like any other.
 mkfake "$w/bin" stat 'p=$3
 v=$(sed -n "s#^$p ##p" "$PF" | head -n 1)
@@ -580,6 +582,12 @@ verify FAKE_DEFAULT='tetris-vault-locked.service a.service'
 if [ "$rc" -ne 0 ] && grep -q 'default.target' "$scratch/verify.out"; then ok 'verify: a service enabled into default.target fails'; else fail 'verify: a service enabled into default.target fails'; fi
 verify FAKE_DEFAULT=
 check 'verify: nothing in default.target passes (the locked notice is optional)' [ "$rc" -eq 0 ]
+verify FAKE_RUNUSER_RC=1
+if [ "$rc" -ne 0 ] && [ "$(grep -c 'cannot reach' "$scratch/verify.out")" -eq 2 ] && ! has 'no service starts from default.target' "$scratch/verify.out" && ! has 'no service is under tetris-vault.target' "$scratch/verify.out"; then ok 'verify: a user manager that cannot be reached fails, twice over, and prints neither empty-list ok'; else fail 'verify: a user manager that cannot be reached fails, twice over, and prints neither empty-list ok'; fi
+verify FAKE_SHOW_RC=1
+if [ "$rc" -ne 0 ] && has 'sandbox is unknown' "$scratch/verify.out" && ! has 'has ProtectSystem=strict' "$scratch/verify.out" && ! has 'want strict: install' "$scratch/verify.out"; then ok 'verify: a unit whose ProtectSystem cannot be read fails as an unreachable manager, not as advice to install a drop-in'; else fail 'verify: a unit whose ProtectSystem cannot be read fails as an unreachable manager, not as advice to install a drop-in'; fi
+verify FAKE_RWP_RC=1
+if [ "$rc" -ne 0 ] && has 'writable paths are unknown' "$scratch/verify.out" && has 'a.service has ProtectSystem=strict' "$scratch/verify.out"; then ok 'verify: a unit whose ReadWritePaths cannot be read fails too, after its ProtectSystem passed'; else fail 'verify: a unit whose ReadWritePaths cannot be read fails too, after its ProtectSystem passed'; fi
 verify FAKE_GROUPS='lucina-svc sudo'
 if [ "$rc" -ne 0 ] && grep -q 'sudo group\|is in the sudo group' "$scratch/verify.out"; then ok 'verify: a service account in sudo fails'; else fail 'verify: a service account in sudo fails'; fi
 verify FAKE_UID=1000

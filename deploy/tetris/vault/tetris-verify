@@ -7,7 +7,8 @@
 #   - the container, its directory and the six directories inside have the modes and the owner tetris-create gave them;
 #   - lucina-svc is a plain system account with its own .local/bin and .config/systemd/user;
 #   - no swap on a disk, the journal volatile, and every service under tetris-vault.target runs with
-#     ProtectSystem=strict and ReadWritePaths=/srv/tetris, so the unencrypted disk is read-only to it.
+#     ProtectSystem=strict and ReadWritePaths=/srv/tetris, so the unencrypted disk is read-only to it;
+#   - a user manager that cannot be reached is itself a FAIL: "nothing is enabled" is a pass only when it was asked.
 set -u
 IMG=/var/lib/tetris-vault/vault.img
 MAP=tetris-vault
@@ -99,14 +100,39 @@ user_dir="$home/.config/systemd/user"
 for u in tetris-vault.target tetris-vault-locked.service; do
     if [ -f "$user_dir/$u" ]; then ok "$u is installed for the user manager of the account"; else fail "$u is not in $user_dir (tetris-create installs both)"; fi
 done
-default_units=$(runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user show -p Wants -p Requires --value default.target 2> /dev/null | grep -o '[A-Za-z0-9_.@-]*\.service' | grep -v '^tetris-vault-locked\.service$' || true)
-if [ -z "$default_units" ]; then ok "no service starts from default.target (only the locked notice)"; else fail "service units enabled into default.target start at boot, before the unlock: $default_units (they must be WantedBy=tetris-vault.target)"; fi
-units=$(runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user list-dependencies --plain --no-pager tetris-vault.target 2> /dev/null | grep -o '[A-Za-z0-9_.@-]*\.service' || true)
-if [ -z "$units" ]; then ok "no service is under tetris-vault.target yet"; fi
-for u in $units; do
-    p=$(runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user show -p ProtectSystem --value "$u" 2> /dev/null || true)
-    if [ "$p" = strict ]; then ok "$u has ProtectSystem=strict"; else fail "$u has ProtectSystem='${p:-unknown}', want strict: install vault/20-sandbox.conf for it"; fi
-    rw=$(runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user show -p ReadWritePaths --value "$u" 2> /dev/null || true)
-    if [ "$rw" = "$MNT" ]; then ok "$u may write only $MNT"; else fail "$u has ReadWritePaths='${rw:-none}', want exactly $MNT: writable paths outside the encrypted storage"; fi
-done
+# The unit queries below go to the service account's own manager through runuser. An error is never swallowed into an empty
+# answer: an empty answer from a manager that could not be reached would read as a pass, and it is not one.
+userctl() { runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user "$@"; }
+default=$(userctl show -p Wants -p Requires --value default.target)
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    fail "cannot reach the $SVC_USER user manager (systemctl --user show default.target exited $rc): is it running? loginctl show-user -p Linger $SVC_USER"
+else
+    default_units=$(printf '%s\n' "$default" | grep -o '[A-Za-z0-9_.@-]*\.service' | grep -v '^tetris-vault-locked\.service$' || true)
+    if [ -z "$default_units" ]; then ok "no service starts from default.target (only the locked notice)"; else fail "service units enabled into default.target start at boot, before the unlock: $default_units (they must be WantedBy=tetris-vault.target)"; fi
+fi
+units_out=$(userctl list-dependencies --plain --no-pager tetris-vault.target)
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    fail "cannot reach the $SVC_USER user manager (systemctl --user list-dependencies tetris-vault.target exited $rc): nothing is known about the units under it"
+else
+    units=$(printf '%s\n' "$units_out" | grep -o '[A-Za-z0-9_.@-]*\.service' || true)
+    if [ -z "$units" ]; then ok "no service is under tetris-vault.target yet"; fi
+    for u in $units; do
+        p=$(userctl show -p ProtectSystem --value "$u")
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            fail "cannot ask the $SVC_USER user manager about $u (systemctl --user show exited $rc): its sandbox is unknown, which is not a pass"
+            continue
+        fi
+        if [ "$p" = strict ]; then ok "$u has ProtectSystem=strict"; else fail "$u has ProtectSystem='${p:-unknown}', want strict: install vault/20-sandbox.conf for it"; fi
+        rw=$(userctl show -p ReadWritePaths --value "$u")
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            fail "cannot ask the $SVC_USER user manager about $u (systemctl --user show exited $rc): its writable paths are unknown, which is not a pass"
+            continue
+        fi
+        if [ "$rw" = "$MNT" ]; then ok "$u may write only $MNT"; else fail "$u has ReadWritePaths='${rw:-none}', want exactly $MNT: writable paths outside the encrypted storage"; fi
+    done
+fi
 exit "$bad"
