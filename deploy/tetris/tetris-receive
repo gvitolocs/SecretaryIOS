@@ -3,9 +3,10 @@
 # /usr/local/sbin/tetris-receive; exposure/tetris-push-authorized_keys.template forces it, and nothing else, for that key.
 #   nezopt:  ssh tetris-push "install lucina-diagnostics <sha256> <commit>" < aarch64-binary
 # It installs exactly one of the seven named binaries into /home/lucina-svc/.local/bin, the lucina-svc service account's own
-# bin directory, keeps the previous one as .prev, restarts the unit of the same name, and checks that it is active. The command
-# comes from SSH_ORIGINAL_COMMAND and is matched whole against an allowlist, never interpreted; the binary comes from stdin and
-# must be an aarch64 ELF whose sha256 is the one claimed. It opens no shell, reads no other file, and needs no key.
+# bin directory, keeps the previous one as .prev, restarts the unit of the same name, and checks that it is active (and, for
+# diagnostics, that /health answers). The command comes from SSH_ORIGINAL_COMMAND and is matched whole against an allowlist,
+# never interpreted; the binary comes from stdin and must be an aarch64 ELF whose sha256 is the one claimed. It opens no
+# shell, reads no other file, and needs no key.
 # Space: the new file and the .prev copy are both on the unencrypted disk, up to 128 MiB each, so it wants 288 MiB of free
 # space in the account's .local/bin and refuses below that. Reading stdin gives up after 300 s.
 set -eu
@@ -61,4 +62,8 @@ export XDG_RUNTIME_DIR
 /usr/bin/systemctl --user restart "$name.service" || { echo "tetris-receive: $name installed, but its unit did not start (storage locked? see: journalctl --user -u $name)" >&2; exit 1; }
 sleep 2
 /usr/bin/systemctl --user is-active "$name.service" > /dev/null || { echo "tetris-receive: $name installed, but $name.service is not active" >&2; exit 1; }
+# Active is not serving: a unit can stay up while its socket refuses. diagnostics answers /health on its loopback port.
+if [ "$name" = lucina-diagnostics ]; then
+    /usr/bin/curl -fsS -m 5 -o /dev/null http://127.0.0.1:8794/health || { echo "tetris-receive: $name is active but /health did not answer" >&2; exit 1; }
+fi
 echo "tetris-receive: installed $name $sha"

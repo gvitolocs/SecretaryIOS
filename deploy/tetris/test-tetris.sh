@@ -290,14 +290,15 @@ for n in lucina-diagnostics secretary-maps secretary-nclient lucina-proactive se
 done
 check 'push: install-binary.sh never restarts a unit called lucina' sh -c "! grep -q 'install lucina ' '$here/install-binary.sh'"
 
-# -- tetris-receive: the forced command on tetris (a test copy: only the systemctl path and the sleep differ) ----
+# -- tetris-receive: the forced command on tetris (a test copy: only the program paths and the sleep differ) ----
 r=$scratch/recv
 mkdir -p "$r/home/.local/bin" "$r/xdg"
 mkfake "$r/bin" systemctl 'echo "$*" >> "$LOG.systemctl"; case "$*" in *restart*) exit "${FAKE_RESTART_RC:-0}";; *is-active*) exit "${FAKE_ACTIVE_RC:-0}";; esac'
+mkfake "$r/bin" curl 'echo "$*" >> "$LOG.curl"; exit "${FAKE_CURL_RC:-0}"'
 mkfake "$r/bin" df 'printf "Filesystem     1024-blocks    Used Available Capacity Mounted on\n/dev/sdc82        90000000 1000000  80000000       2% /tmp\n"'
-sed "s#/usr/bin/systemctl#$r/bin/systemctl#g;s#^sleep 2\$#:#" "$here/tetris-receive" > "$r/tetris-receive"
-check 'receive: the test copy differs from the script only in the systemctl path and the sleep' [ "$(diff "$here/tetris-receive" "$r/tetris-receive" | grep -c '^<')" -le 3 ]
-check 'receive: the program is hardcoded, no variable chooses it' sh -c "grep -q '/usr/bin/systemctl' '$here/tetris-receive' && ! grep -q 'SYSTEMCTL=\|TETRIS_SYSTEMCTL' '$here/tetris-receive'"
+sed "s#/usr/bin/systemctl#$r/bin/systemctl#g;s#/usr/bin/curl#$r/bin/curl#g;s#^sleep 2\$#:#" "$here/tetris-receive" > "$r/tetris-receive"
+check 'receive: the test copy differs from the script only in the program paths and the sleep' [ "$(diff "$here/tetris-receive" "$r/tetris-receive" | grep -c '^<')" -le 5 ]
+check 'receive: the programs are hardcoded, no variable chooses them' sh -c "grep -q '/usr/bin/systemctl' '$here/tetris-receive' && grep -q '/usr/bin/curl' '$here/tetris-receive' && ! grep -q 'SYSTEMCTL=\|CURL=\|TETRIS_SYSTEMCTL\|TETRIS_CURL' '$here/tetris-receive'"
 aarch64_elf() { printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\003\000\267\000rest-of-the-binary'; head -c 100 /dev/zero; }
 x86_elf() { printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\003\000\076\000rest-of-the-binary'; head -c 100 /dev/zero; }
 recv() { # recv <original command> <file that is the stdin> [VAR=value ...]
@@ -319,6 +320,7 @@ if [ "$rc" -eq 0 ] && cmp -s "$r/home/.local/bin/lucina-diagnostics" "$scratch/a
 check 'receive: the previous binary is kept as .prev' [ "$(cat "$r/home/.local/bin/lucina-diagnostics.prev")" = 'old-binary' ]
 check 'receive: the unit is restarted by name and then asked if it is active' [ "$(cat "$log.systemctl")" = "--user restart lucina-diagnostics.service
 --user is-active lucina-diagnostics.service" ]
+check 'receive: diagnostics is probed on /health, on loopback and with a time limit' sh -c "grep -q -- '-fsS -m 5 -o /dev/null http://127[.]0[.]0[.]1:8794/health' '$log.curl' && [ \"\$(grep -c . '$log.curl')\" -eq 1 ]"
 check 'receive: the sha256 and the commit are recorded next to the binary' sh -c "grep -q '$sha64' '$r/home/.local/bin/lucina-diagnostics.deployed' && grep -q '$c40' '$r/home/.local/bin/lucina-diagnostics.deployed'"
 check 'receive: the binary is executable' [ -x "$r/home/.local/bin/lucina-diagnostics" ]
 check 'receive: no .new is left' [ ! -e "$r/home/.local/bin/lucina-diagnostics.new" ]
@@ -327,6 +329,7 @@ check 'receive: it says which name and hash it installed' has 'installed lucina-
 recv "install lucina-rs $sha64 $c40" "$scratch/a64.bin"
 if [ "$rc" -eq 0 ] && cmp -s "$r/home/.local/bin/lucina-rs" "$scratch/a64.bin" && [ "$(cat "$log.systemctl")" = "--user restart lucina-rs.service
 --user is-active lucina-rs.service" ]; then ok 'receive: install lucina-rs puts the bytes at .local/bin/lucina-rs and restarts lucina-rs.service'; else fail 'receive: install lucina-rs puts the bytes at .local/bin/lucina-rs and restarts lucina-rs.service'; fi
+check 'receive: a name other than diagnostics is not probed (nothing of it serves /health)' [ ! -e "$log.curl" ]
 for n in $names; do
     recv "install $n $sha64 $c40" "$scratch/a64.bin"
     if [ "$rc" -eq 0 ] && [ -x "$r/home/.local/bin/$n" ]; then ok "receive: $n is on the allowlist and installs"; else fail "receive: $n is on the allowlist and installs"; fi
@@ -337,6 +340,8 @@ check 'receive: the allowlist is exactly the seven tetris units' [ "$allow" = "$
 check 'receive: nothing outside the seven is installable (no login account, no other host)' sh -c "! grep -m1 'name=\\\$2' '$here/tetris-receive' | grep -qE '(surya|fwd|root|sbin|/bin)'"
 recv "$ok_cmd" "$scratch/a64.bin" FAKE_ACTIVE_RC=3
 if [ "$rc" -ne 0 ] && has 'not active' "$scratch/recv.out"; then ok 'receive: a unit that is not active afterwards fails the push, saying so'; else fail 'receive: a unit that is not active afterwards fails the push, saying so'; fi
+recv "$ok_cmd" "$scratch/a64.bin" FAKE_CURL_RC=7
+if [ "$rc" -ne 0 ] && has 'health' "$scratch/recv.out" && hasnt 'tetris-receive: installed' "$scratch/recv.out"; then ok 'receive: a failing /health probe fails the push, saying so, and the success line is never printed'; else fail 'receive: a failing /health probe fails the push, saying so, and the success line is never printed'; fi
 recv "$ok_cmd" "$scratch/a64.bin" FAKE_RESTART_RC=1
 if [ "$rc" -ne 0 ] && has 'did not start' "$scratch/recv.out" && hasnt 'tetris-receive: installed' "$scratch/recv.out"; then ok 'receive: a unit that will not restart (locked storage) fails the push and the success line is never printed'; else fail 'receive: a unit that will not restart (locked storage) fails the push and the success line is never printed'; fi
 cp "$r/home/.local/bin/lucina-diagnostics" "$scratch/before"
