@@ -72,7 +72,10 @@ fn folder_of(body: &Value) -> Result<Option<String>, ApiError> {
 fn since_uid_of(body: &Value) -> Result<Option<u64>, ApiError> {
     match body.get("since_uid") {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => v.as_u64().ok_or_else(|| bad("since_uid must be a number")),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| bad("since_uid must be a number")),
     }
 }
 

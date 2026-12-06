@@ -166,10 +166,14 @@ impl Mailbox {
     pub fn list_in(&self, account: &str, count: u32, folder: &str) -> Result<Vec<Listed>, String> {
         let count = count.clamp(1, 50);
         let count = count.to_string();
+        let folder_arg = if is_default_folder(folder) {
+            None
+        } else {
+            Some(safe_folder(folder).ok_or("that is not a folder name")?)
+        };
         let mut args = vec!["list", account, count.as_str()];
-        if !is_default_folder(folder) {
-            let folder = safe_folder(folder).ok_or("that is not a folder name")?;
-            args.push(folder.as_str());
+        if let Some(folder) = folder_arg.as_deref() {
+            args.push(folder);
         }
         let out = self.run(&args)?;
         parse_list(&out)
@@ -184,7 +188,7 @@ impl Mailbox {
 
     pub fn read_id(&self, account: &str, id: &str) -> Result<String, String> {
         let id = self.message_id(id)?;
-        self.run(&["read", account, id])
+        self.run(&["read", account, &id])
     }
 
     /// One message with its HTML and its files. `read-json` is the current
