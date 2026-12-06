@@ -387,7 +387,6 @@ enum MailBodyRenderer {
 
     /// Every URL in the text, wrapped or bare, in reading order and without overlaps.
     private static func linkRanges(in text: String) -> [(Range<String.Index>, String)] {
-        var found: [(Range<String.Index>, String)] = []
         // `[https://…], <https://…>, [<https://…>]: the wrapper is noise, the address is the link.
         let wrapped = matches(in: text, pattern: #"[<\[]\s*<?\s*((?:https?|ftp|mailto:)[^<>\[\]\s]+?)\s*>?\s*[>\]]"#)
         let bare = matches(in: text, pattern: #"(?i)((?:https?|ftp)://[^\s<>"'\[\]|\\]+)"#)
