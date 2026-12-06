@@ -272,7 +272,7 @@ final class MailStore {
     /// Safe as a path component, and one name can never become another: everything a path means
     /// anything by (`/`, `.`, `:`, `_`) leaves percent-encoded, so nothing walks out of the cache.
     static func safeComponent(_ raw: String) -> String {
-        guard let encoded = raw.addingPercentEncoding(withAllowed: .alphanumerics), !encoded.isEmpty else { return "none" }
+        guard let encoded = raw.addingPercentEncoding(withAllowedCharacters: .alphanumerics), !encoded.isEmpty else { return "none" }
         guard encoded.utf8.count <= 160 else {
             // A name nobody really has: a prefix and a stable tail, so it stays one file.
             var hash: UInt64 = 5381

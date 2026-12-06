@@ -212,9 +212,10 @@ final class MailTests: XCTestCase {
 
         // The route is not on the server yet: no entities to show, and the standard six mailboxes.
         let offline = makeAPI { _ in notFound }
-        XCTAssertEqual(try await offline.folders(account: "one@test").map(\.kind),
-                       ["inbox", "sent", "drafts", "junk", "promotions", "trash"])
-        XCTAssertEqual(try await offline.entities(), [])
+        let six = try await offline.folders(account: "one@test")
+        XCTAssertEqual(six.map(\.kind), ["inbox", "sent", "drafts", "junk", "promotions", "trash"])
+        let none = try await offline.entities()
+        XCTAssertEqual(none, [])
         XCTAssertEqual(sentTo("/v1/mail/folders").count, 1, "it asks once, then falls back")
     }
 
@@ -362,6 +363,40 @@ final class MailTests: XCTestCase {
         XCTAssertEqual(store.folders(for: "one@test").count, 6, "the standard six show anyway")
         XCTAssertTrue(store.readable.isEmpty)
         XCTAssertEqual(StubURLProtocol.requests.count, 0)
+    }
+
+    /// The guard the app puts on every store — no access key, no API — proven from the outside: an
+    /// unsigned-in phone must not spend a request, a refresh, a folder list or a letter on mail.
+    func testRejectsRefreshWithoutAccessKey() async {
+        StubURLProtocol.handler = mailReply
+        for key in [nil, ""] as [String?] {
+            let client = StubURLProtocol.makeClient(key: key)
+            let store = MailStore(
+                api: { client.accessKey?.isEmpty == false ? MailAPI(client: client) : nil },
+                cacheDirectory: directory
+            )
+            let reason = "an access key of \(String(describing: key)) is no key to read mail with"
+            await store.load()
+            XCTAssertEqual(store.loadError, "Sign in to Secretary to read your mail.", reason)
+            XCTAssertTrue(store.accounts.isEmpty, reason)
+            await store.refreshMessages(account: "one@test", folder: "inbox", full: true)
+            XCTAssertNotNil(store.listError(account: "one@test", folder: "inbox"), reason)
+            XCTAssertTrue(store.messages(account: "one@test", folder: "inbox").isEmpty, reason)
+            await store.refreshFolders(account: "one@test")
+            await store.refreshAllInboxes()
+            let letter = await store.loadBody(account: "one@test", folder: "inbox", uid: 9)
+            XCTAssertNil(letter, reason)
+            XCTAssertTrue(store.readable.isEmpty, reason)
+            XCTAssertTrue(store.entities.isEmpty, reason)
+            XCTAssertFalse(store.isFetching(account: "one@test", folder: "inbox"), reason)
+            XCTAssertEqual(StubURLProtocol.requests.count, 0, "nothing goes out at all: \(reason)")
+        }
+
+        // The same wiring with a key does ask, so what stopped the loop above is the key alone.
+        let signedIn = makeStore(mailReply)
+        await signedIn.refreshMessages(account: "one@test", folder: "inbox")
+        XCTAssertEqual(signedIn.messages(account: "one@test", folder: "inbox").map(\.uid), [11, 9, 7])
+        XCTAssertFalse(StubURLProtocol.requests.isEmpty)
     }
 
     func testCacheNamesStayInsideTheCacheDirectory() {

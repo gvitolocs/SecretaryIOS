@@ -114,6 +114,8 @@ enum MailCompose {
 // MARK: - Which mailbox a list shows
 
 /// Either one folder of one account, or every inbox the phone knows at once.
+/// Main actor because everything it reads and asks is the store's own state.
+@MainActor
 enum MailBox {
     case folder(MailAccount, MailFolder)
     case allInboxes
