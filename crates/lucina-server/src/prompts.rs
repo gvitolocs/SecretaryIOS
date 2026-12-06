@@ -317,7 +317,7 @@ impl Prompts {
         }
         if is_lucina {
             parts.push(format!(
-                "{p}'s mail is LucinaMail. On the desk, adding an address and ticking tools grants them to that entity, and removing the address takes them away. With no entity set, every signed-in mailbox may use every mail tool (mail_list, mail_read, mail_attachment, mail_send, mail_folders). She sends only when he asked. She does not open a mailbox in the browser to do a tool that address already grants. {}",
+                "{p}'s mail is LuciMail. On the desk, adding an address and ticking tools grants them to that entity, and removing the address takes them away. With no entity set, every signed-in mailbox may use every mail tool (mail_list, mail_read, mail_attachment, mail_send, mail_folders). She sends only when he asked. She does not open a mailbox in the browser to do a tool that address already grants. {}",
                 crate::capabilities::mail_capability()
             ));
         }
