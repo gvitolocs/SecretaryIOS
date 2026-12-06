@@ -37,6 +37,8 @@ struct MailBody: Decodable, Equatable, Sendable {
     var account: String
     var uid: UInt64
     var text: String
+    /// A letter can arrive as HTML too. Absent, empty or nil means the plain part is all there is.
+    var html: String?
 }
 
 private struct MailCount: Encodable {
