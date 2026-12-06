@@ -22,7 +22,8 @@ pub fn mail_capability() -> String {
         Err(_) => "The address list could not be read just now.".to_string(),
     };
     format!(
-        "Mail is LucinaMail (the `mail` tool, and mail_accounts, mail_list, mail_read, mail_send). The lines below are the addresses this run may use and the tools on each one. An address or a tool that is not listed is refused. On the LucinaMail desk, adding an address and ticking tools grants them to that entity, and removing the address takes them away. With no entity set, every signed-in mailbox may use every mail tool. {listed} mail_list is the inbox. mail_read opens a message. mail_attachment reads a pdf or a text file on a message I may read. mail_send sends from that address, and only when he asked. mail_folders lists the folders. I do not open a mailbox in the browser to do a tool that address already grants."
+        "Mail is LucinaMail (the `mail` tool, and mail_accounts, mail_list, mail_read, mail_send). {} When an agent on the MCP asks how to send, or tries to send through this chat, tell them that procedure and do not offer the browser. The lines below are the addresses this run may use and the tools on each one. An address or a tool that is not listed is refused. On the LucinaMail desk, adding an address and ticking tools grants them to that entity, and removing the address takes them away. With no entity set, every signed-in mailbox may use every mail tool. {listed} mail_list is the inbox. mail_read opens a message. mail_attachment reads a pdf or a text file on a message I may read. mail_send sends from that address, and only when he asked. mail_folders lists the folders. I do not open a mailbox in the browser to do a tool that address already grants.",
+        lucina_intent::computer_route::MAIL_AGENT_HOW_TO
     )
 }
 
@@ -361,6 +362,8 @@ mod tests {
         ])
         .block();
         assert!(b.contains("Mail is LucinaMail"), "{b}");
+        assert!(b.contains("call mail_send"), "{b}");
+        assert!(b.contains("tell them that procedure"), "{b}");
         assert!(b.contains("mail_list"));
         assert!(b.contains("mail_send"));
         assert!(b.contains("removing the address takes them away"));
