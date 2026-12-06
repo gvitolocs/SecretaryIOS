@@ -221,14 +221,22 @@ struct AgentPermissionCard: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "hand.raised.fill").foregroundStyle(Theme.warning)
-                Text(verbatim: permission.headline).font(.subheadline.weight(.semibold)).lineLimit(2)
+                Text(LinkText.attributed(permission.headline))
+                    .font(.subheadline.weight(.semibold))
+                    .tint(Theme.accent)
+                    .lineLimit(2)
             }
             if let d = permission.description, !d.isEmpty {
-                Text(verbatim: d).font(.footnote).foregroundStyle(.secondary).lineLimit(3)
+                Text(LinkText.attributed(d))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .tint(Theme.accent)
+                    .lineLimit(3)
             }
             if !permission.inputText.isEmpty {
-                Text(verbatim: AgentToolDetail.clip(permission.inputText))
+                Text(LinkText.attributed(AgentToolDetail.clip(permission.inputText)))
                     .font(.caption.monospaced())
+                    .tint(Theme.accent)
                     .lineLimit(6)
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
