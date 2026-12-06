@@ -795,8 +795,12 @@ pub struct MailSendArgs {
     /// The message.
     pub text: String,
     /// The address to send from. Required when more than one address can send.
+    /// The same value as `from`.
     #[serde(default)]
     pub account: Option<String>,
+    /// The From address. The same as `account`. Set this or `account`.
+    #[serde(default)]
+    pub from: Option<String>,
 }
 
 pub struct ToolSpec {
@@ -973,7 +977,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec!("mail_read", "Read LucinaMail message", Scope::Read, ro = true, destructive = false, idempotent = true, MailReadArgs,
             "Read one message by the uid mail_list showed. account is that address when more than one can be read. The text is the message; nothing is marked read."),
         spec!("mail_send", "Send from LucinaMail", Scope::Write, ro = false, destructive = false, idempotent = false, MailSendArgs,
-            "Send the owner's email from this ChatGPT connection through LucinaMail. Call this, not ask_lucina. account is the From address when more than one address can send. to is the recipient, subject one line, text the message. Only when the owner asked to send it."),
+            "Send the owner's email from this ChatGPT connection through LucinaMail. Call this, not ask_lucina. account is the From address, and from is the same field: set one of them to the mailbox, for example gvitolocs@gmail.com, whenever more than one address can send. to is the recipient, subject one line, text the message. Only when the owner asked to send it."),
         spec!("computer_task", "Computer task", Scope::Computer, ro = false, destructive = false, idempotent = false, crate::computer::TaskArgs,
             "Give Lucina's own Linux desktop (an isolated sandbox with Chromium, a terminal and files; no access to the owner's machines) a whole job in words; her computer-use engine does it and reports what it observed. Tasks run up to 200 s: this waits up to wait_seconds (default 45) and otherwise returns a job id for computer_task_status. One task at a time. Lucina's computer is an isolated Linux desktop sandbox (container `lucina-workspace` on nezopt; not nezopt's host, not the owner's Mac). Its only browser is Chromium: one window, already open and signed in to the owner's accounts (Outlook, Google). Use the Lucina MCP tools: `computer_screenshot` to see it (it lists each window's pid and window_id), `computer_call` with `get_window_state` {pid, window_id} to read that Chromium window and `click`, `type_text`, `press_key` to act in it (reuse its tabs; ctrl+t opens a new tab there), `computer_bash` for shell work, or `computer_task` to have Lucina do the whole job. The driver's browser_* tools cannot attach to that window; never open a second browser window or an isolated profile, and never install or launch Firefox. Those signed-in sessions are the owner's: read and navigate freely, but never send email or messages, buy anything, accept terms or change account settings without the owner's explicit OK."),
         spec!("computer_task_status", "Computer task status", Scope::Computer, ro = true, destructive = false, idempotent = true, crate::computer::JobArgs,
@@ -1119,6 +1123,28 @@ impl From<BackendError> for ToolError {
 }
 
 pub type ToolResult = Result<String, ToolError>;
+
+fn sender_text(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(text) => {
+            let text = text.trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text.to_string())
+            }
+        }
+        Value::Object(map) => map
+            .get("address")
+            .or_else(|| map.get("email"))
+            .or_else(|| map.get("account"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string),
+        _ => None,
+    }
+}
 
 fn bad(msg: impl Into<String>) -> ToolError {
     ToolError(msg.into())
@@ -2385,7 +2411,24 @@ impl Tools<'_> {
     }
 
     pub async fn mail_send(&self, args: &JsonObject) -> ToolResult {
-        let a: MailSendArgs = parse(args)?;
+        let mut args = args.clone();
+        for key in ["account", "from"] {
+            if let Some(sender) = sender_text(args.get(key)) {
+                args.insert(key.into(), json!(sender));
+            }
+        }
+        if sender_text(args.get("account")).is_none() && sender_text(args.get("from")).is_none() {
+            for key in ["sender", "fromAddress", "from_address"] {
+                if let Some(sender) = sender_text(args.get(key)) {
+                    args.insert("account".into(), json!(sender));
+                    break;
+                }
+            }
+        }
+        for key in ["sender", "fromAddress", "from_address"] {
+            args.remove(key);
+        }
+        let a: MailSendArgs = parse(&args)?;
         let to = check_text("to", &a.to, 200)?;
         let subject = check_text("subject", &a.subject, 200)?;
         if subject.contains('\n') {
@@ -2393,12 +2436,13 @@ impl Tools<'_> {
         }
         let text = check_text("text", &a.text, 20_000)?;
         let mut body = json!({"to": to, "subject": subject, "text": text});
-        if let Some(account) = a
+        let account = a
             .account
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
+            .or_else(|| a.from.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+        if let Some(account) = account {
             body["account"] = json!(account);
         }
         let v = self.app.backend.post("/v1/mail/send", &body).await?;
