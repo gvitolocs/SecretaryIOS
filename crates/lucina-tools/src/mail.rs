@@ -1659,9 +1659,9 @@ case "$1" in
   entities) printf '%s\n' "LuciMail 0.1.0" "Personal  2" "Work  1" ;;
   entity)
     if [ "$2" = Personal ]; then
-      printf '%s\n' "gvitolocs@gmail.com\tlist read send" "ada@example.com\tfolders"
+      printf 'gvitolocs@gmail.com\tlist read send\nada@example.com\tfolders\n'
     else
-      printf '%s\n' "bea@example.com\tlist"
+      printf 'bea@example.com\tlist\n'
     fi ;;
   *) printf '%s\n' "LuciMail 0.1.0" "gvitolocs  gvitolocs@gmail.com" ;;
 esac
