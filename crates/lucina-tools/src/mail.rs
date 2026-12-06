@@ -448,9 +448,17 @@ fn all_tools() -> Vec<String> {
 pub fn pick(caps: &[Cap], requested: Option<&str>, tool: &str) -> Result<String, String> {
     let want = requested.map(str::trim).filter(|s| !s.is_empty());
     if let Some(want) = want {
-        let hit = caps.iter().find(|cap| {
-            cap.address.eq_ignore_ascii_case(want) || cap.name.eq_ignore_ascii_case(want)
-        });
+        let hits: Vec<_> = caps
+            .iter()
+            .filter(|cap| {
+                cap.address.eq_ignore_ascii_case(want) || cap.name.eq_ignore_ascii_case(want)
+            })
+            .collect();
+        let hit = hits
+            .iter()
+            .copied()
+            .find(|cap| cap.connected)
+            .or_else(|| hits.first().copied());
         let Some(hit) = hit else {
             return Err("that address is not one of the LucinaMail addresses".into());
         };
@@ -478,7 +486,9 @@ pub fn pick(caps: &[Cap], requested: Option<&str>, tool: &str) -> Result<String,
                 .map(|cap| cap.address.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            Err(format!("which address? {names}"))
+            Err(format!(
+                "which address? Set account to the From address. These can send: {names}"
+            ))
         }
     }
 }

@@ -40,11 +40,40 @@ pub async fn route(
     Ok(ok(data))
 }
 
-fn account_of(body: &Value) -> Option<&str> {
-    body.get("account")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+fn account_of(body: &Value) -> Option<String> {
+    for key in ["account", "from", "sender", "fromAddress", "from_address"] {
+        if let Some(value) = body.get(key) {
+            if let Some(found) = sender_value(value) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn sender_value(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => {
+            let text = text.trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text.to_string())
+            }
+        }
+        Value::Object(map) => {
+            for key in ["address", "email", "account", "from"] {
+                if let Some(found) = map.get(key).and_then(Value::as_str) {
+                    let found = found.trim();
+                    if !found.is_empty() {
+                        return Some(found.to_string());
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// What Jev's email action does with LucinaMail. A letter written out in
@@ -169,7 +198,21 @@ fn from_intent_blocking(action: &str) -> Result<String, String> {
 }
 
 fn run(box_: &Mailbox, action: &str, body: &Value) -> Result<Value, String> {
-    let requested = account_of(body);
+    let mut requested = account_of(body);
+    if requested.is_none() {
+        if let Ok(caps) = box_.capabilities() {
+            let tool = match action {
+                "list" => "mail_list",
+                "read" => "mail_read",
+                "send" => "mail_send",
+                _ => "",
+            };
+            if !tool.is_empty() {
+                requested = sender_mentioned(body, &caps, tool);
+            }
+        }
+    }
+    let requested = requested.as_deref();
     match action {
         "accounts" => {
             let caps = box_.capabilities()?;
@@ -220,6 +263,31 @@ fn run(box_: &Mailbox, action: &str, body: &Value) -> Result<Value, String> {
     }
 }
 
+/// If the request names exactly one signed-in mailbox that can do `tool`, use it.
+fn sender_mentioned(body: &Value, caps: &[lucina_tools::mail::Cap], tool: &str) -> Option<String> {
+    let blob = body.to_string().to_ascii_lowercase();
+    let hits: Vec<_> = caps
+        .iter()
+        .filter(|cap| cap.connected && cap.allows(tool))
+        .filter(|cap| {
+            let address = cap.address.to_ascii_lowercase();
+            if !address.is_empty() && blob.contains(&address) {
+                return true;
+            }
+            let name = cap.name.to_ascii_lowercase();
+            !name.is_empty() && blob.contains(&format!("\"{name}\""))
+        })
+        .collect();
+    match hits.as_slice() {
+        [one] => Some(if one.name.is_empty() {
+            one.address.clone()
+        } else {
+            one.name.clone()
+        }),
+        _ => None,
+    }
+}
+
 fn mail_error(message: String) -> ApiError {
     if message == "unknown mail route" {
         ApiError::not_found()
@@ -236,4 +304,47 @@ fn text_field<'a>(body: &'a Value, key: &str) -> Result<&'a str, String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("{key} is required"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_is_the_same_as_account() {
+        let body =
+            json!({"from": "gvitolocs@gmail.com", "to": "a@b.c", "subject": "s", "text": "t"});
+        assert_eq!(account_of(&body).as_deref(), Some("gvitolocs@gmail.com"));
+    }
+
+    #[test]
+    fn a_nested_sender_counts() {
+        let body = json!({"sender": {"address": "gvitolocs@gmail.com"}});
+        assert_eq!(account_of(&body).as_deref(), Some("gvitolocs@gmail.com"));
+    }
+
+    #[test]
+    fn a_letter_that_names_one_mailbox_uses_it() {
+        use lucina_tools::mail::Cap;
+        let caps = vec![
+            Cap {
+                address: "gvitolocs@gmail.com".into(),
+                name: "gvitolocs".into(),
+                connected: true,
+                tools: vec!["mail_send".into()],
+            },
+            Cap {
+                address: "mylucina20@gmail.com".into(),
+                name: "mylucina20".into(),
+                connected: true,
+                tools: vec!["mail_send".into()],
+            },
+        ];
+        let body =
+            json!({"to": "burim.kurosi@ingka.ikea.com", "text": "send as gvitolocs@gmail.com"});
+        assert_eq!(
+            sender_mentioned(&body, &caps, "mail_send").as_deref(),
+            Some("gvitolocs")
+        );
+    }
 }
