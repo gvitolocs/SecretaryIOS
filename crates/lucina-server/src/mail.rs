@@ -32,12 +32,56 @@ pub async fn route(
     }
     let b = read_json(body, BODY_BYTES).await?;
     let action = parts.first().cloned().unwrap_or_default();
+    let fields = log_fields(&b);
     let box_ = Mailbox::from_env();
-    let data = tokio::task::spawn_blocking(move || run(&box_, &action, &b))
+    let action_for_run = action.clone();
+    let data = tokio::task::spawn_blocking(move || run(&box_, &action_for_run, &b))
         .await
-        .map_err(|_| ApiError::new(500, "mail_failed", "lucimail stopped"))?
-        .map_err(mail_error)?;
+        .map_err(|_| ApiError::new(500, "mail_failed", "lucimail stopped"))?;
+    match &data {
+        Ok(_) => tracing::info!(
+            action = %action,
+            account = %fields.account,
+            to = %fields.to,
+            subject = %fields.subject,
+            "lucimail"
+        ),
+        Err(e) => tracing::warn!(
+            action = %action,
+            account = %fields.account,
+            to = %fields.to,
+            subject = %fields.subject,
+            error = %e,
+            "lucimail"
+        ),
+    }
+    let data = data.map_err(mail_error)?;
     Ok(ok(data))
+}
+
+/// What a mail log line may say. The message text stays out of the log.
+struct LogFields {
+    account: String,
+    to: String,
+    subject: String,
+}
+
+fn log_fields(body: &Value) -> LogFields {
+    LogFields {
+        account: account_of(body).unwrap_or_default(),
+        to: body
+            .get("to")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        subject: body
+            .get("subject")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+    }
 }
 
 fn account_of(body: &Value) -> Option<String> {
@@ -309,6 +353,20 @@ fn text_field<'a>(body: &'a Value, key: &str) -> Result<&'a str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_names_the_sender_and_not_the_letter() {
+        let body = json!({
+            "from": "flapore1711@gmail.com",
+            "to": "vitologiuseppe17@gmail.com",
+            "subject": "LuciMail test",
+            "text": "the letter itself stays out of the log"
+        });
+        let fields = log_fields(&body);
+        assert_eq!(fields.account, "flapore1711@gmail.com");
+        assert_eq!(fields.to, "vitologiuseppe17@gmail.com");
+        assert_eq!(fields.subject, "LuciMail test");
+    }
 
     #[test]
     fn from_is_the_same_as_account() {
