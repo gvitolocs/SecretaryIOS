@@ -119,3 +119,50 @@ timeout_min = 30
 build = "cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41 -p lucina-proactive && git rev-parse HEAD > \"${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-gnu/release/lucina-proactive.built-from\""
 install = "bash deploy/surya/install-binary.sh lucina-proactive-surya"
 timeout_min = 30
+
+# tetris (TM-C004): the third machine, a CMF Phone 1 running native aarch64 Debian 13.8 (glibc 2.41), built on nezopt
+# with `cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41` and pushed to tetris. INERT: every tetris row
+# in deploy/targets.tsv is disabled, so a tetris deploy is refused (and deploy/tetris/install-binary.sh would refuse a
+# second time). See deploy/tetris/README.md.
+# These recipes mirror the *-surya ones: the build ends by writing <binary>.built-from (the commit), which
+# install-binary.sh checks against HEAD. Two deliberate differences, both explained inline:
+#   - lucina-rs is the `lucina-server` package whose binary is `lucina`, so the marker names lucina.built-from (not
+#     lucina-rs.built-from, the runtime prefix): install-binary.sh must map lucina-rs-tetris to the `lucina` binary.
+#   - secretary-instagram and secretary-pixiv are standalone (root Cargo.toml `exclude`, each its own [workspace] and
+#     Cargo.lock, path deps that exist only on nezopt), so `-p <name>` from the root workspace finds nothing: build from
+#     the crate's own manifest and force --target-dir at the shared root target so the aarch64 binary and its marker
+#     land where install-binary.sh looks.
+[deploy.lucina-diagnostics-tetris]
+build = "cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41 -p lucina-diagnostics && git rev-parse HEAD > \"${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-gnu/release/lucina-diagnostics.built-from\""
+install = "bash deploy/tetris/install-binary.sh lucina-diagnostics-tetris"
+timeout_min = 30
+
+[deploy.secretary-maps-tetris]
+build = "cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41 -p secretary-maps && git rev-parse HEAD > \"${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-gnu/release/secretary-maps.built-from\""
+install = "bash deploy/tetris/install-binary.sh secretary-maps-tetris"
+timeout_min = 30
+
+[deploy.secretary-nclient-tetris]
+build = "cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41 -p secretary-nclient && git rev-parse HEAD > \"${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-gnu/release/secretary-nclient.built-from\""
+install = "bash deploy/tetris/install-binary.sh secretary-nclient-tetris"
+timeout_min = 30
+
+[deploy.lucina-proactive-tetris]
+build = "cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41 -p lucina-proactive && git rev-parse HEAD > \"${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-gnu/release/lucina-proactive.built-from\""
+install = "bash deploy/tetris/install-binary.sh lucina-proactive-tetris"
+timeout_min = 30
+
+[deploy.secretary-instagram-tetris]
+build = "cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41 --manifest-path crates/secretary-instagram/Cargo.toml --target-dir \"${CARGO_TARGET_DIR:-target}\" && git rev-parse HEAD > \"${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-gnu/release/secretary-instagram.built-from\""
+install = "bash deploy/tetris/install-binary.sh secretary-instagram-tetris"
+timeout_min = 30
+
+[deploy.secretary-pixiv-tetris]
+build = "cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41 --manifest-path crates/secretary-pixiv/Cargo.toml --target-dir \"${CARGO_TARGET_DIR:-target}\" && git rev-parse HEAD > \"${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-gnu/release/secretary-pixiv.built-from\""
+install = "bash deploy/tetris/install-binary.sh secretary-pixiv-tetris"
+timeout_min = 30
+
+[deploy.lucina-rs-tetris]
+build = "cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41 -p lucina-server && git rev-parse HEAD > \"${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-gnu/release/lucina.built-from\""
+install = "bash deploy/tetris/install-binary.sh lucina-rs-tetris"
+timeout_min = 30
