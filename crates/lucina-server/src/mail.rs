@@ -52,6 +52,16 @@ fn account_of(body: &Value) -> Option<&str> {
 /// `mail_send` needs and sends nothing. List and read use the one address that
 /// has the tool, or say which addresses he has to name.
 pub async fn from_message(action: &str, message: &str) -> String {
+    if action == "email.accounts" || lucina_intent::computer_route::mail_status_question(message) {
+        let message = message.to_owned();
+        let joined = tokio::task::spawn_blocking(move || account_status(&message))
+            .await
+            .unwrap_or_else(|_| Err("lucinamail stopped".into()));
+        return match joined {
+            Ok(text) => text,
+            Err(e) => e,
+        };
+    }
     if action == "email.send" {
         if let Some(letter) = lucina_intent::computer_route::composed_send(message) {
             let letter = letter.clone();
@@ -76,6 +86,39 @@ pub async fn from_intent(action: &str) -> String {
         Ok(text) => text,
         Err(e) => e,
     }
+}
+
+fn account_status(message: &str) -> Result<String, String> {
+    let caps = Mailbox::from_env().capabilities()?;
+    let asked = capture_address(message);
+    if caps.is_empty() {
+        return Ok("No address is signed in on LucinaMail.".into());
+    }
+    let mut lines = Vec::new();
+    for cap in &caps {
+        if let Some(asked) = asked.as_deref() {
+            if !cap.address.eq_ignore_ascii_case(asked) && !cap.name.eq_ignore_ascii_case(asked) {
+                continue;
+            }
+        }
+        lines.push(cap.summary());
+    }
+    if lines.is_empty() {
+        return Ok(format!(
+            "{} is not signed in on LucinaMail.",
+            asked.unwrap_or_default()
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+fn capture_address(text: &str) -> Option<String> {
+    let re = lucina_intent::jsre::Re::try_new(
+        r"\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b",
+        "",
+    )
+    .ok()?;
+    Some(re.exec(text)?.get(1)?.as_str().to_string())
 }
 
 fn send_composed(letter: &lucina_intent::computer_route::ComposedSend) -> Result<String, String> {

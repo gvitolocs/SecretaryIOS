@@ -412,6 +412,9 @@ pub fn email_action(text: &str) -> Option<&'static str> {
     if composed_send(text).is_some() {
         return Some("email.send");
     }
+    if mail_status_question(text) {
+        return Some("email.accounts");
+    }
     if declines_the_computer(text) {
         return None;
     }
@@ -456,7 +459,22 @@ fn names_computer(text: &str) -> bool {
 }
 
 fn names_browser(text: &str) -> bool {
-    re!(r"\b(?:browser|chromium)\b", "i").test(text)
+    let mention = re!(r"\b(?:browser|chromium)\b", "i");
+    if !mention.test(text) {
+        return false;
+    }
+    // "not a browser" and "do not start a browser" are refusals, not a request.
+    let denied = re!(
+        r"\b(?:not|never|no|without|don'?t|dont|do not)\b(?:\s+\w+){0,6}\s+\b(?:browser|chromium)\b",
+        "i"
+    )
+    .replace_all(text, " ");
+    mention.test(&denied)
+}
+
+/// "Is this address signed in?" / mail_accounts. Not a send and not a browser job.
+pub fn mail_status_question(text: &str) -> bool {
+    re!(r"\b(?:signed in|mail_accounts)\b", "i").test(text) && !composed_send(text).is_some()
 }
 
 #[allow(dead_code)] // kept for the mail-word check the computer route used to call
@@ -759,6 +777,12 @@ mod tests {
         assert_eq!(letter.subject, "Test fra LucinaMail");
         assert_eq!(letter.body, "Dette er en test af afsendelse fra LucinaMail");
         assert_eq!(email_action(test), Some("email.send"));
+        let status = "Is gvitolocs@gmail.com currently signed in for mail_list and mail_send? Query mail_accounts. This is not a request for a browser, or a mail transmission.";
+        assert!(!wants_browser(status), "{status}");
+        assert_eq!(email_action(status), Some("email.accounts"));
+        assert!(wants_browser(
+            "Use your browser to search the web for who called from +45 70 40 52 05"
+        ));
         assert_eq!(plan("check Outlook").unwrap()["tool"], "mail_read");
         assert!(email_action("write a good email to my boss").is_none());
     }
