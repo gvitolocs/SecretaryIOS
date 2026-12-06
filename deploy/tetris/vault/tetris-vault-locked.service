@@ -1,0 +1,13 @@
+# The one unit tetris starts at boot (user manager, linger on). It does nothing but say, in the journal and in
+# $XDG_RUNTIME_DIR (tmpfs, not the disk), that the storage is locked and the services wait for the owner.
+# It writes nothing to the unencrypted disk. Skipped when the storage is already mounted.
+[Unit]
+Description=Tetris encrypted storage is locked: the Lucina services wait for the owner's unlock
+ConditionPathIsMountPoint=!/srv/tetris
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "tetris: encrypted storage is LOCKED - lucina services are NOT started and write nothing; waiting for the owner to run: sudo tetris-unlock"; echo locked > "$XDG_RUNTIME_DIR/tetris-vault.state"'
+
+[Install]
+WantedBy=default.target

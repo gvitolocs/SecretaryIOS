@@ -1,0 +1,7 @@
+# Everything that touches tetris's data or secrets is wanted by this target and by nothing else, so none of it starts
+# at boot. `tetris-unlock` (deploy/tetris/vault/tetris-unlock) starts the target once /srv/tetris is mounted;
+# `tetris-lock` stops it before the unmount. Each service joins it with the drop-in 10-vault.conf (PartOf=) and an
+# [Install] WantedBy=tetris-vault.target of its own, never default.target.
+[Unit]
+Description=Tetris services that need the encrypted storage (started by the owner's unlock, never at boot)
+Documentation=file:///srv/tetris/README-vault
