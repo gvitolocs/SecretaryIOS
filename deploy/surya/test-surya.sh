@@ -136,7 +136,7 @@ push 0 surya-push.invalid
 if [ "$rc" -ne 0 ] && [ ! -e "$log.ssh.args" ] && has 'build marker' "$scratch/push.out"; then ok 'push: a binary with no build marker is refused before ssh, for that reason'; else fail 'push: a binary with no build marker is refused before ssh, for that reason'; fi
 printf '%s\n' "$commit" > "$rel/lucina-diagnostics.built-from"
 check 'push: the host variable is not called the forward user' hasnt 'forward user' "$here/install-binary.sh"
-check 'push: every surya recipe writes the build marker after a successful build' [ "$(grep -c '^build = .*built-from' "$here/../../.lucina/pipeline.toml")" -eq 4 ]
+check 'push: every surya recipe writes the build marker after a successful build' [ "$(awk '/^\[/ { surya = ($0 ~ /^\[deploy\..*-surya\]/) } surya && /^build = .*built-from/ { n++ } END { print n + 0 }' "$here/../../.lucina/pipeline.toml")" -eq 4 ]
 
 # -- surya-receive: the forced command on surya (a test copy: only the program paths and the sleep differ) ---------------
 r=$scratch/recv
