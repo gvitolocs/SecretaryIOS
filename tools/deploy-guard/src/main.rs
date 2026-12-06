@@ -46,8 +46,8 @@ const ALIASES_RETIRED: &str = "aliases-retired";
 /// The retired deploy line a runtime used to deploy from (kept as a read-only alias until every session has moved to main).
 fn legacy_line(runtime: &str) -> &'static str {
     match runtime {
-        // A surya runtime is new (LA-C075): there is no retired line to keep in step.
-        r if r.ends_with(SURYA_SUFFIX) => "",
+        // A gated offload runtime is new (LA-C075, TM-C001): there is no retired line to keep in step.
+        r if gated_offload_host_of_runtime(r).is_some() => "",
         "secretary-server" | "secretary-mcp" => "server-live",
         "web" => "web-live",
         "ios" => "ios-app",
@@ -60,6 +60,44 @@ fn legacy_line(runtime: &str) -> &'static str {
 /// The host name of the second machine, and the suffix of every runtime that deploys there.
 const SURYA: &str = "surya";
 const SURYA_SUFFIX: &str = "-surya";
+
+/// The host name of the third machine, and the suffix of every runtime that deploys there.
+const TETRIS: &str = "tetris";
+const TETRIS_SUFFIX: &str = "-tetris";
+
+/// The aarch64 offload machines, each with the suffix of the runtimes that deploy there. Nothing
+/// goes live on one of them unless its own row in `deploy/targets.tsv` says `enabled`.
+const GATED_OFFLOAD_HOSTS: [(&str, &str); 2] = [(SURYA, SURYA_SUFFIX), (TETRIS, TETRIS_SUFFIX)];
+
+/// Whether `host` is a gated offload machine, so that its rows must carry a state column.
+pub fn is_gated_offload_host(host: &str) -> bool {
+    GATED_OFFLOAD_HOSTS.iter().any(|(h, _)| *h == host)
+}
+
+/// The runtime-name suffix a gated host's runtimes must carry, or None for every other host.
+fn gated_offload_suffix(host: &str) -> Option<&'static str> {
+    GATED_OFFLOAD_HOSTS
+        .iter()
+        .find(|(h, _)| *h == host)
+        .map(|(_, s)| *s)
+}
+
+/// The gated host a runtime name points at, by its suffix, or None for a runtime that is not one.
+fn gated_offload_host_of_runtime(runtime: &str) -> Option<&'static str> {
+    GATED_OFFLOAD_HOSTS
+        .iter()
+        .find(|(_, s)| runtime.ends_with(s))
+        .map(|(h, _)| *h)
+}
+
+/// The gated hosts as one list for a message: `surya, tetris`.
+fn gated_offload_host_names() -> String {
+    GATED_OFFLOAD_HOSTS
+        .iter()
+        .map(|(h, _)| *h)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 /// The deploy tag of a runtime's build, e.g. `deploy/web/20261030T0912Z-f401dc24`.
 pub fn deploy_tag(runtime: &str, stamp: &str, commit: &str) -> String {
@@ -596,7 +634,8 @@ fn run() -> Result<ExitCode, String> {
         Some(t) => t.clone(),
         None => TRUNK.to_string(),
     };
-    if let Some(why) = surya_refusal(&a.repo, &runtime) {
+    // The gate first: a disabled offload row deploys nothing, lock or no lock.
+    if let Some(why) = gated_offload_refusal(&a.repo, &runtime) {
         eprintln!("deploy-guard: REFUSED {runtime}: {why}");
         return Ok(ExitCode::from(1));
     }
@@ -896,8 +935,8 @@ pub struct Target {
     pub paths: Vec<String>,
 }
 
-/// A targets row with its `state` column. Only a surya row must carry one (`enabled` or `disabled`);
-/// every other row reads as enabled, exactly as before the column existed.
+/// A targets row with its `state` column. Only a gated offload row (surya, tetris) must carry one
+/// (`enabled` or `disabled`); every other row reads as enabled, exactly as before the column existed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub target: Target,
@@ -905,7 +944,8 @@ pub struct Row {
 }
 
 /// `runtime<TAB>host<TAB>path path ...[<TAB>enabled|disabled]`; blank lines and `#` comments are skipped.
-/// A surya row (host `surya`, runtime `<name>-surya`) must say its state: nothing deploys there by omission.
+/// A gated offload row (host `surya` or `tetris`, runtime `<name>-<host>`) must say its state:
+/// nothing deploys there by omission. Every other row must not carry one.
 pub fn parse_rows(text: &str) -> Result<Vec<Row>, String> {
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
@@ -921,23 +961,37 @@ pub fn parse_rows(text: &str) -> Result<Vec<Row>, String> {
             _ => return Err(at("want runtime<TAB>host<TAB>paths[<TAB>enabled|disabled]")),
         };
         let (runtime, host) = (runtime.trim(), host.trim());
+        let gated = is_gated_offload_host(host);
+        let suffix = gated_offload_suffix(host);
         let disabled = match state {
-            Some(_) if host != SURYA => {
-                return Err(at(
-                    "only a surya row carries a state column (enabled or disabled)",
-                ))
+            Some(_) if !gated => {
+                return Err(at(&format!(
+                    "only a row of {} carries a state column (enabled or disabled)",
+                    gated_offload_host_names()
+                )))
             }
             Some("enabled") => false,
             Some("disabled") => true,
             Some(other) => {
                 return Err(at(&format!("state is `{other}`, want enabled or disabled")))
             }
-            None if host == SURYA => return Err(at("a surya row must say enabled or disabled")),
+            None if gated => return Err(at(&format!("a {host} row must say enabled or disabled"))),
             None => false,
         };
-        if (host == SURYA) != runtime.ends_with(SURYA_SUFFIX) {
+        // Host and runtime name go together, so an offload binary can never be ledgered as
+        // another machine's, and no other host may borrow an offload name.
+        if let Some(s) = suffix {
+            if !runtime.ends_with(s) {
+                return Err(at(&format!(
+                    "host {host} and a runtime named <name>{s} go together"
+                )));
+            }
+        } else if let Some((h, s)) = GATED_OFFLOAD_HOSTS
+            .iter()
+            .find(|(_, s)| runtime.ends_with(s))
+        {
             return Err(at(&format!(
-                "host {SURYA} and a runtime named <name>{SURYA_SUFFIX} go together"
+                "host {host} and a runtime named <name>{s} do not go together: only {h} deploys it"
             )));
         }
         if out.iter().any(|r: &Row| r.target.runtime == runtime) {
@@ -962,12 +1016,10 @@ pub fn parse_targets(text: &str) -> Result<Vec<Target>, String> {
     Ok(parse_rows(text)?.into_iter().map(|r| r.target).collect())
 }
 
-/// Why a surya runtime may not be checked or recorded, or None. Any other runtime is not judged
-/// here, so every existing check stays as it was. A surya runtime needs an enabled row.
-fn surya_refusal(repo: &Path, runtime: &str) -> Option<String> {
-    if !runtime.ends_with(SURYA_SUFFIX) {
-        return None;
-    }
+/// Why a gated offload runtime may not be checked or recorded, or None. Any other runtime is not
+/// judged here, so every existing check stays as it was. A gated runtime needs an enabled row.
+fn gated_offload_refusal(repo: &Path, runtime: &str) -> Option<String> {
+    let host = gated_offload_host_of_runtime(runtime)?;
     let file = repo.join("deploy/targets.tsv");
     let rows = match std::fs::read_to_string(&file)
         .map_err(|e| e.to_string())
@@ -976,14 +1028,14 @@ fn surya_refusal(repo: &Path, runtime: &str) -> Option<String> {
         Ok(r) => r,
         Err(e) => {
             return Some(format!(
-                "{runtime} is a surya runtime and deploy/targets.tsv does not read ({e})"
+                "{runtime} is a {host} runtime and deploy/targets.tsv does not read ({e})"
             ))
         }
     };
     match rows.iter().find(|r| r.target.runtime == runtime) {
         None => Some(format!("{runtime} has no enabled row in deploy/targets.tsv")),
         Some(r) if r.disabled => Some(format!(
-            "{runtime} is disabled in deploy/targets.tsv: surya deploys nothing until its row is switched to enabled"
+            "{runtime} is disabled in deploy/targets.tsv: {host} deploys nothing until its row is switched to enabled"
         )),
         Some(_) => None,
     }
@@ -1076,11 +1128,13 @@ pub fn ops_place(runtime: &str, project_override: Option<&str>) -> (String, &'st
         }
         None => "lucina".to_owned(),
     };
-    let host = match runtime {
-        "secretary-server" | "secretary-mcp" | "web" => "p1",
-        "ios" => "iphone",
-        r if r.ends_with(SURYA_SUFFIX) => SURYA,
-        _ => "nezopt",
+    let host = match gated_offload_host_of_runtime(runtime) {
+        Some(h) => h,
+        None => match runtime {
+            "secretary-server" | "secretary-mcp" | "web" => "p1",
+            "ios" => "iphone",
+            _ => "nezopt",
+        },
     };
     (project, host)
 }
@@ -1559,6 +1613,224 @@ web	p1	web
 "
         )
         .is_err());
+    }
+
+    #[test]
+    fn surya_and_tetris_are_the_gated_offload_hosts() {
+        assert!(is_gated_offload_host(SURYA));
+        assert!(is_gated_offload_host(TETRIS));
+        for host in [
+            "nezopt",
+            "p1",
+            "iphone",
+            "Surya",
+            "surya ",
+            "tetris-offload",
+            "",
+        ] {
+            assert!(!is_gated_offload_host(host), "{host}");
+        }
+        assert_eq!(gated_offload_suffix("tetris"), Some("-tetris"));
+        assert_eq!(gated_offload_suffix("surya"), Some("-surya"));
+        assert_eq!(gated_offload_suffix("nezopt"), None);
+        assert_eq!(
+            gated_offload_host_of_runtime("lucina-memo-tetris"),
+            Some("tetris")
+        );
+        assert_eq!(
+            gated_offload_host_of_runtime("lucina-memo-surya"),
+            Some("surya")
+        );
+        // A host name is not a runtime suffix: the gate keys on `-<host>`, as before.
+        assert_eq!(gated_offload_host_of_runtime("tetris"), None);
+        assert_eq!(gated_offload_host_of_runtime("lucina-memo"), None);
+    }
+
+    #[test]
+    fn tetris_rows_carry_a_state_and_nothing_else_changes() {
+        let t = "lucina-diagnostics\tnezopt\tcrates/x\n\
+                 lucina-diagnostics-tetris\ttetris\tcrates/x\tdisabled\n\
+                 lucina-memo-tetris\ttetris\tcrates/x\tenabled\n\
+                 lucina-diagnostics-surya\tsurya\tcrates/x\tdisabled\n\
+                 web\tp1\tweb\n";
+        let rows = parse_rows(t).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.disabled).collect::<Vec<_>>(),
+            [false, true, false, true, false]
+        );
+        assert_eq!(parse_targets(t).unwrap()[1].host, "tetris");
+        assert_eq!(parse_targets(t).unwrap()[2].host, "tetris");
+        // An enabled tetris row is a plain row: its runtime and paths read as any other.
+        assert_eq!(
+            rows[2].target,
+            Target {
+                runtime: "lucina-memo-tetris".into(),
+                host: "tetris".into(),
+                paths: vec!["crates/x".into()],
+            }
+        );
+        // A tetris row must say its state, and the state is one of two words.
+        assert!(parse_rows("a-tetris\ttetris\tx\n").is_err());
+        assert!(parse_rows("a-tetris\ttetris\tx\toff\n").is_err());
+        assert!(parse_rows("a-tetris\ttetris\tx\tEnabled\n").is_err());
+        assert!(parse_rows("a-tetris\ttetris\tx\t\t").is_err());
+        // A tetris row is not complete whatever the columns after the host say.
+        assert!(parse_rows("a-tetris\ttetris\n").is_err());
+        assert!(parse_rows("a-tetris\ttetris\tx\tenabled\textra\n").is_err());
+        // The host and the name go together, so a tetris binary cannot be ledgered as another host's.
+        assert!(parse_rows("a\ttetris\tx\tdisabled\n").is_err());
+        assert!(parse_rows("a-surya\ttetris\tx\tenabled\n").is_err());
+        assert!(parse_rows("a-tetris\tsurya\tx\tenabled\n").is_err());
+        assert!(parse_rows("a\ttetris\tx\n").is_err());
+        assert!(parse_rows("a-tetris\tnezopt\tx\tdisabled\n").is_err());
+        assert!(parse_rows("a-tetris\tnezopt\tx\n").is_err());
+        assert!(parse_rows("a-tetris\tp1\tx\n").is_err());
+        // A valid tetris row switches off only itself: the next row reads as it always did.
+        let rows = parse_rows("a-tetris\ttetris\tx\tdisabled\nweb\tp1\tweb\n").unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.disabled).collect::<Vec<_>>(),
+            [true, false]
+        );
+    }
+
+    #[test]
+    fn only_a_gated_row_may_carry_a_state_and_no_runtime_repeats_for_tetris_too() {
+        // Same rule as surya: a state column on a host that is not gated would read as a
+        // switch nothing honours, so it stays a parse error.
+        for (host, runtime) in [("nezopt", "lucina-rs"), ("p1", "web"), ("iphone", "ios")] {
+            for state in ["enabled", "disabled", "off"] {
+                let row = format!("{runtime}\t{host}\tx\t{state}\n");
+                assert!(parse_rows(&row).is_err(), "{runtime} {host} {state}");
+                assert!(parse_targets(&row).is_err(), "{runtime} {host} {state}");
+            }
+            let row = format!("{runtime}\t{host}\tx\n");
+            assert!(parse_rows(&row).is_ok(), "{runtime} {host}");
+        }
+        // A runtime named twice is refused whatever the rows say, so an enabled copy never
+        // shadows a disabled one, on tetris exactly as on surya.
+        assert!(parse_rows(
+            "a-tetris	tetris	x	enabled
+a-tetris	tetris	x	disabled
+"
+        )
+        .is_err());
+        assert!(parse_rows(
+            "a-tetris	tetris	x	disabled
+a-tetris	tetris	x	enabled
+"
+        )
+        .is_err());
+        assert!(parse_rows(
+            "a-tetris	tetris	x	enabled
+a-tetris	nezopt	x
+"
+        )
+        .is_err());
+        // The same binary on both machines is two rows and two runtimes, and reads fine.
+        let rows = parse_rows(
+            "a-tetris	tetris	x	disabled
+a-surya	surya	x	enabled
+a	nezopt	x
+",
+        )
+        .unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.disabled).collect::<Vec<_>>(),
+            [true, false, false]
+        );
+    }
+
+    #[test]
+    fn a_tetris_runtime_has_no_retired_line_and_its_own_host() {
+        assert_eq!(legacy_line("lucina-diagnostics-tetris"), "");
+        assert_eq!(legacy_line("lucina-diagnostics"), "lucina-rs");
+        assert_eq!(
+            ops_place("lucina-diagnostics-tetris", None),
+            ("lucina".into(), "tetris")
+        );
+        assert_eq!(
+            ops_place("secretary-maps-tetris", Some("pokoin")),
+            ("pokoin".into(), "tetris")
+        );
+        // As with surya, the offload suffix wins over a name known from nezopt or p1.
+        assert_eq!(ops_place("web-tetris", None).1, "tetris");
+        assert_eq!(ops_place("secretary-server-tetris", None).1, "tetris");
+        assert_eq!(legacy_line("web-tetris"), "");
+        assert_eq!(ops_place("web", None).1, "p1");
+        assert_eq!(ops_place("tetris", None).1, "nezopt");
+    }
+
+    /// A temp tree that is gone when the test ends, panic included.
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A repo directory holding only `deploy/targets.tsv` (`None`: no file at all).
+    fn repo_with_targets(tag: &str, text: Option<&str>) -> Scratch {
+        let root = Scratch(std::env::temp_dir().join(format!(
+                "deploy-guard-unit-{tag}-{}-{}",
+                std::process::id(),
+                std::time::UNIX_EPOCH
+                    .elapsed()
+                    .map(|d| d.subsec_nanos())
+                    .unwrap_or(0)
+            )));
+        match text {
+            None => std::fs::create_dir_all(root.0.join("deploy")).unwrap(),
+            Some(t) => {
+                std::fs::create_dir_all(root.0.join("deploy")).unwrap();
+                std::fs::write(root.0.join("deploy/targets.tsv"), t).unwrap();
+            }
+        }
+        root
+    }
+
+    const GATED_ROWS: &str = "lucina-diagnostics\tnezopt\tcrates/x\n\
+                              lucina-diagnostics-tetris\ttetris\tcrates/x\tdisabled\n\
+                              lucina-memo-tetris\ttetris\tcrates/x\tenabled\n\
+                              lucina-diagnostics-surya\tsurya\tcrates/x\tdisabled\n";
+
+    #[test]
+    fn the_gate_refuses_a_disabled_tetris_row_and_names_the_host() {
+        let r = repo_with_targets("gate", Some(GATED_ROWS));
+        let why = gated_offload_refusal(&r.0, "lucina-diagnostics-tetris").unwrap();
+        assert!(why.contains("disabled"), "{why}");
+        assert!(
+            why.contains("tetris deploys nothing until its row is switched to enabled"),
+            "{why}"
+        );
+        // An enabled tetris row is no gate at all, and a disabled surya row names surya.
+        assert_eq!(gated_offload_refusal(&r.0, "lucina-memo-tetris"), None);
+        let why = gated_offload_refusal(&r.0, "lucina-diagnostics-surya").unwrap();
+        assert!(
+            why.contains("surya deploys nothing until its row is switched to enabled"),
+            "{why}"
+        );
+        // A runtime of another host is never judged here, even one the file does not list.
+        assert_eq!(gated_offload_refusal(&r.0, "lucina-diagnostics"), None);
+        assert_eq!(gated_offload_refusal(&r.0, "web"), None);
+    }
+
+    #[test]
+    fn the_gate_refuses_a_tetris_runtime_the_targets_file_does_not_enable() {
+        // No row at all, and a file that does not read, are both refusals of the runtime.
+        let r = repo_with_targets("gate-norow", Some("web\tp1\tweb\n"));
+        let why = gated_offload_refusal(&r.0, "lucina-memo-tetris").unwrap();
+        assert!(why.contains("no enabled row"), "{why}");
+        let r = repo_with_targets("gate-broken", Some("a-tetris\ttetris\tx\n"));
+        let why = gated_offload_refusal(&r.0, "a-tetris").unwrap();
+        assert!(
+            why.contains("is a tetris runtime and deploy/targets.tsv does not read"),
+            "{why}"
+        );
+        // A runtime name alone does not put a row under the gate: without one it is refused.
+        let r = repo_with_targets("gate-nofile", None);
+        assert!(gated_offload_refusal(&r.0, "lucina-memo-tetris").is_some());
+        assert_eq!(gated_offload_refusal(&r.0, "lucina-diagnostics"), None);
     }
 
     #[test]
