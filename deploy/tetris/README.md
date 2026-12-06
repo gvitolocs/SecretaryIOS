@@ -144,14 +144,20 @@ As with surya: the push key pair is made **on nezopt** (`ssh-keygen -t ed25519 -
 `restrict`, `from=NEZOPT_TAILNET_IP`, `command="/usr/local/sbin/tetris-receive"`. `install-binary.sh` on nezopt checks the
 build marker against `HEAD`, asks `deploy-guard check` again, and pushes one binary over ssh as the stdin of that forced
 command; `tetris-receive` accepts exactly `install <name> <sha256> <commit>` for the named binaries, keeps `.prev`, moves
-the new one in, restarts the unit and **fails unless it is active** (and health answers). The `SURYA_PUSH_HOST` pattern is
+the new one in, restarts the unit and **fails unless it is active** (and, for diagnostics, unless `127.0.0.1:8794/health`
+answers). The `SURYA_PUSH_HOST` pattern is
 reused as `TETRIS_PUSH_HOST` (default alias `tetris-push`). **Whoever holds the push key can run any aarch64 binary as
-`lucina-svc`** — that is why the key lives on nezopt and `lucina-svc` is unprivileged. Note the `lucina` vs `lucina-rs`
-name mapping and the standalone-crate paths from the section above; `tetris-receive` must list the accepted names and, for
-`lucina-rs`, install the `lucina` bytes under the name the unit runs.
+`lucina-svc`** — that is why the key lives on nezopt and `lucina-svc` is unprivileged. `tetris-receive` lists the seven
+accepted names and, for `lucina-rs`, installs the pushed `lucina` bytes as `/home/lucina-svc/.local/bin/lucina-rs`, the
+name the unit runs (see the two recipe differences above); the standalone-crate paths of instagram/pixiv are a nezopt-side
+build concern, not a receiver one.
 
-nezopt already has the owner's standing login into the phone; that is unchanged by this plan and no narrower (see the surya
-README's "nezopt already has a standing path" for the same trade-off).
+nezopt already has the owner's standing login into the phone. The ACL grants nezopt one port on tetris,
+`TETRIS_SSH_PORT`, and that port serves the phone's whole sshd, so the login account is reachable over it as well: nezopt
+stays a standing path into tetris beyond the push key, the same trade-off the surya README spells out under "nezopt
+already has a standing path". The narrower option — a second sshd for `lucina-svc` only, on a port of its own, with no rule
+that can reach the login account — is the owner's call before the snippet is loaded, and `TETRIS_SSH_PORT` is never 22
+either way.
 
 ## Exposure (templates applied by nobody)
 
@@ -161,10 +167,29 @@ Mirror `deploy/surya/exposure/` with `surya` → `tetris`, `tag:surya` → `tag:
 - Postgres `127.0.0.1:5432` and Honcho `127.0.0.1:8000` (loopback only on nezopt): reached from tetris over the forward
   user on a **second sshd** on nezopt (`FORWARD_SSH_PORT`, any free port but 22), `tetris-forward.service` on tetris binds
   `127.0.0.1` only. The forward key pair is made **on tetris, in the encrypted storage**; only `id_ed25519.pub` leaves it.
-- Inbound to tetris: p1 → `tag:tetris:<diagnostics port>`, nezopt → `tag:tetris:TETRIS_SSH_PORT` (the push); **no
-  Tailscale SSH** for the tag; the nftables fence on nezopt drops everything from tetris to nezopt but the forward port.
-- The ACL `tests` block asserts nezopt:22 is denied to `tag:tetris`. Check the rest of the policy for any broad rule
-  (`*:*`, `autogroup:member`) that would already cover `tag:tetris`.
+- Inbound to tetris, two sources and nothing else: **p1 → the six service ports of the plan** (one ACL rule per wave, the
+  table below) and **nezopt → `tag:tetris:TETRIS_SSH_PORT`** (the push). **No Tailscale SSH** for the tag; the nftables
+  fence on nezopt drops everything from tetris to nezopt but the forward port.
+
+  | Port | Service | Wave | Why p1 must reach it |
+  |---|---|---|---|
+  | `8794` | `lucina-diagnostics` | 1 | p1's Caddy proxies the diagnostics API there (`deploy/lucina-diagnostics/Caddyfile.p1`) |
+  | `8840` | `secretary-maps` | 1 | p1's maps upstream (`X-Maps-Upstream-Key`) |
+  | `8870` | `secretary-nclient` | 1 | p1's reader-plugin proxy (`deploy/secretary-nclient/Caddyfile.snippet`) |
+  | `8871` | `secretary-instagram` | 2 | p1's instagram proxy (`deploy/secretary-instagram/Caddyfile.snippet`) |
+  | `8872` | `secretary-pixiv` | 2 | p1's pixiv proxy (`deploy/secretary-pixiv/Caddyfile.snippet`) |
+  | `8790` | `lucina-rs` (the `lucina` binary) | 3 | p1's main server proxy |
+
+  Wave 1 needs all three of its ports from the first day: step 6 of a wave repoints p1's upstreams, and an ACL that only
+  carried 8794 would cut maps and nclient off at that moment. A rule reaches nothing until its service listens on tetris,
+  so the wave 2 and wave 3 rules are inert the day the snippet is loaded; the owner who wants strictly one wave at a
+  time leaves out the rules of the waves not in force (and adds them back with their wave, in a reviewed commit).
+- **`TETRIS_SSH_PORT` is never 22.** It is the port of the sshd that takes the push key, and the `tests` block below denies
+  `tag:tetris:22` to p1 and to nezopt alike — a policy with 22 filled in can not be saved. The sshd on tetris therefore
+  listens on a port of its own (`exposure/tetris-sshd-push.conf` is a Match block of it, never the standard port).
+- The ACL `tests` block asserts `tag:tetris -> nezopt:22` is denied, that p1 gets exactly the six ports above and no SSH,
+  and that nezopt gets `TETRIS_SSH_PORT` only. Check the rest of the policy for any broad rule (`*:*`,
+  `autogroup:member`) that would already cover `tag:tetris`.
 
 ## Order of steps and rollbacks
 
@@ -290,9 +315,11 @@ places by hand in `/srv/tetris/etc`.
   bytes under the name the unit runs (or the unit names `lucina`); the naive surya prefix-strip is not enough.
 - **Standalone crates**: instagram/pixiv must be built where their absolute path deps exist (nezopt); confirm the
   `--target-dir` output matches whatever the follow-up `install-binary.sh` computes.
-- **Ports**: reuse the nezopt service ports (diagnostics 8794, lucina-rs 8790, instagram 8871, pixiv 8872) bound to
-  `127.0.0.1,TETRIS_TAILNET_IP`; the exact alert/diagnostics path to p1 is undecided (same open item as surya step 1).
-- `FORWARD_SSH_PORT` (second sshd on nezopt, not 22) and `TETRIS_SSH_PORT` (tetris's own sshd) are chosen by the owner.
+- **Ports**: reuse the nezopt service ports — `8794` lucina-diagnostics, `8840` secretary-maps, `8870` secretary-nclient,
+  `8871` secretary-instagram, `8872` secretary-pixiv, `8790` lucina-rs — bound to `127.0.0.1,TETRIS_TAILNET_IP`; the exact
+  alert/diagnostics path to p1 is undecided (same open item as surya step 1). The ACL grants p1 exactly these six.
+- `FORWARD_SSH_PORT` (second sshd on nezopt, not 22) and `TETRIS_SSH_PORT` (tetris's own sshd, **never 22**) are chosen by
+  the owner.
 - **The ACL grows one rule against "inbound only from p1"**: `nezopt -> tag:tetris:TETRIS_SSH_PORT`, without which nezopt
   cannot push. If the owner refuses it, binaries must reach tetris another way; the rest of the plan is unchanged.
 - Moving existing data to tetris needs a path the push key does not give: the owner does it by hand while storage is unlocked.

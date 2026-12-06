@@ -1,5 +1,5 @@
 // TEMPLATE, applied by nobody: the pieces to MERGE into the tailnet policy file by hand (admin console, Access controls).
-// Placeholders: TETRIS_SSH_PORT is the port of tetris' sshd (exposure/tetris-sshd-push.conf). NEZOPT, P1 are the machines' tailnet addresses or host aliases in the owner's policy; FORWARD_SSH_PORT is the
+// Placeholders: TETRIS_SSH_PORT is the port of tetris' sshd (exposure/tetris-sshd-push.conf) and it is NEVER 22. NEZOPT, P1 are the machines' tailnet addresses or host aliases in the owner's policy; FORWARD_SSH_PORT is the
 // port of the sshd that serves the forward user (deploy/tetris/exposure/nezopt-sshd-tetris-fwd.conf).
 {
 	"tagOwners": {
@@ -16,14 +16,24 @@
 		{"action": "accept", "src": ["tag:tetris"], "dst": ["nezopt:11436"]}, // Qwen gateway (key)
 		{"action": "accept", "src": ["tag:tetris"], "dst": ["nezopt:8830"]},  // media public API (key)
 		{"action": "accept", "src": ["tag:tetris"], "dst": ["nezopt:FORWARD_SSH_PORT"]}, // forward user: only 127.0.0.1:5432 and :8000
-		// Inbound to tetris, two rules and nothing else: p1 -> the diagnostics proxy port, and nezopt -> tetris' sshd port
-		// (TETRIS_SSH_PORT), where the push key can run one forced command (tetris-receive) and nothing else. The second is the
-		// only path by which binaries reach tetris; without it a deploy cannot work.
-		// NOTE for the owner, to settle before this is loaded: the rule below keeps SSH from nezopt to the phone's login account open,
-		// the way deploy/surya does ("nezopt already has a standing path", its README): nezopt is then a standing path into tetris
-		// beyond the push key. The narrower option (no nezopt rule to tetris' port 22, and a second sshd for lucina-svc only, on its
-		// own port) closes it but would stop `ssh tetris` from nezopt and the command-line workers that use it.
-		{"action": "accept", "src": ["p1"], "dst": ["tag:tetris:8794"]},
+		// Inbound to tetris, and nothing else: p1 -> the service ports (one rule per wave, listed below) and nezopt -> tetris'
+		// sshd port (TETRIS_SSH_PORT), where the push key can run one forced command (tetris-receive) and nothing else. The last
+		// rule is the only path by which binaries reach tetris; without it a deploy cannot work.
+		// p1 needs every port its own Caddy proxies point at, so the inbound set is the whole plan and not wave 1 alone: with
+		// only 8794 here, wave 1 would already fail, because p1 repoints its maps (8840) and nclient (8870) upstreams to tetris
+		// in the same step. A rule reaches nothing until a service listens on tetris, so the later waves are inert the day this
+		// is loaded; the owner who prefers one wave at a time may leave out the rules of the waves not in force.
+		// TETRIS_SSH_PORT is never 22: the tests below deny tag:tetris:22 to both p1 and nezopt, so a policy with 22 filled in
+		// can not be saved. The push port stays tellable apart from the standard one, and no rule quietly grants SSH on 22.
+		// NOTE for the owner, to settle before this is loaded: TETRIS_SSH_PORT serves the phone's whole sshd, so the rule
+		// below keeps the owner's standing login from nezopt open along with the push key: nezopt is then a standing path into
+		// tetris beyond the push key, the way deploy/surya says it is ("nezopt already has a standing path", its README). The
+		// narrower option (a second sshd for lucina-svc only, on its own port, and no rule that can reach the login account)
+		// closes it but would stop `ssh tetris` from nezopt and the command-line workers that use it.
+		{"action": "accept", "src": ["p1"], "dst": ["tag:tetris:8794"]},                     // wave 1: lucina-diagnostics
+		{"action": "accept", "src": ["p1"], "dst": ["tag:tetris:8840", "tag:tetris:8870"]},  // wave 1: secretary-maps, secretary-nclient
+		{"action": "accept", "src": ["p1"], "dst": ["tag:tetris:8871", "tag:tetris:8872"]},  // wave 2: secretary-instagram, secretary-pixiv
+		{"action": "accept", "src": ["p1"], "dst": ["tag:tetris:8790"]},                      // wave 3: lucina-rs (the lucina binary)
 		{"action": "accept", "src": ["nezopt"], "dst": ["tag:tetris:TETRIS_SSH_PORT"]},
 	],
 
@@ -32,6 +42,7 @@
 
 	// These tests make the policy editor refuse a save that widens the above. Replace NEZOPT_TAILNET_IP / P1_TAILNET_IP.
 	// The nezopt:22 deny is the point: the forward user never authenticates on the shared sshd, only on FORWARD_SSH_PORT.
+	// The two tag:tetris:22 denies are the other half: the push port is never 22, and neither p1 nor nezopt gets it.
 	"tests": [
 		{
 			"src": "tag:tetris",
@@ -39,14 +50,16 @@
 			"deny": ["NEZOPT_TAILNET_IP:5432", "NEZOPT_TAILNET_IP:8000", "NEZOPT_TAILNET_IP:22", "P1_TAILNET_IP:22", "P1_TAILNET_IP:443"],
 		},
 		{
+			// p1: the six service ports of the plan, and no SSH, no database, no other port of the phone.
 			"src": "P1_TAILNET_IP",
-			"accept": ["tag:tetris:8794"],
-			"deny": ["tag:tetris:22", "tag:tetris:5432"],
+			"accept": ["tag:tetris:8794", "tag:tetris:8840", "tag:tetris:8870", "tag:tetris:8871", "tag:tetris:8872", "tag:tetris:8790"],
+			"deny": ["tag:tetris:22", "tag:tetris:5432", "tag:tetris:8000", "tag:tetris:11436", "tag:tetris:8830"],
 		},
 		{
+			// nezopt: the push port only. 22 is denied, which is what makes TETRIS_SSH_PORT = 22 unsaveable.
 			"src": "NEZOPT_TAILNET_IP",
 			"accept": ["tag:tetris:TETRIS_SSH_PORT"],
-			"deny": ["tag:tetris:8794", "tag:tetris:5432"],
+			"deny": ["tag:tetris:22", "tag:tetris:8794", "tag:tetris:8840", "tag:tetris:8790", "tag:tetris:5432"],
 		},
 	],
 }
