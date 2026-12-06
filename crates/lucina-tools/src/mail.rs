@@ -118,15 +118,12 @@ impl Mailbox {
     /// names stays usable, because a run with no `--entity` may use every account.
     fn capabilities_from_juno(&self) -> Result<Vec<Cap>, String> {
         let accounts = parse_account_list(&self.run(&[])?)?;
-        let names = match self.run(&["entities"]) {
-            Ok(out) => parse_entity_names(&out),
-            Err(e) if unknown_command(&e) => return Ok(accounts_as_caps(&accounts)),
-            Err(e) => return Err(e),
-        };
-        let mut grants = Vec::new();
-        for name in &names {
-            grants.extend(parse_grants(&self.run(&["entity", name])?)?);
-        }
+        let grants: Vec<(String, Vec<String>)> = self
+            .entities()?
+            .iter()
+            .flat_map(|entity| entity.grants.iter())
+            .map(|grant| (grant.address.clone(), mail_tools_for(&grant.actions)))
+            .collect();
         Ok(merge_accounts_and_grants(&accounts, &grants))
     }
 
@@ -161,8 +158,24 @@ impl Mailbox {
     }
 
     pub fn list(&self, account: &str, count: u32) -> Result<Vec<Listed>, String> {
+        self.list_in(account, count, DEFAULT_FOLDER)
+    }
+
+    /// The newest messages of one folder. The inbox is what the program lists
+    /// with no third argument, so it is never named to it.
+    pub fn list_in(&self, account: &str, count: u32, folder: &str) -> Result<Vec<Listed>, String> {
         let count = count.clamp(1, 50);
-        let out = self.run(&["list", account, &count.to_string()])?;
+        let count = count.to_string();
+        let folder_arg = if is_default_folder(folder) {
+            None
+        } else {
+            Some(safe_folder(folder).ok_or("that is not a folder name")?)
+        };
+        let mut args = vec!["list", account, count.as_str()];
+        if let Some(folder) = folder_arg.as_deref() {
+            args.push(folder);
+        }
+        let out = self.run(&args)?;
         parse_list(&out)
     }
 
@@ -174,15 +187,83 @@ impl Mailbox {
     }
 
     pub fn read_id(&self, account: &str, id: &str) -> Result<String, String> {
+        let id = self.message_id(id)?;
+        self.run(&["read", account, &id])
+    }
+
+    /// One message with its HTML and its files. `read-json` is the current
+    /// program; an older one has no such command, or answers in some other
+    /// shape, and the plain `read` of the same message is returned instead.
+    pub fn read_body(&self, account: &str, id: &str, folder: &str) -> Result<Body, String> {
+        let id = self.message_id(id)?;
+        let mut args = vec!["read-json", account, id.as_str()];
+        let folder = if is_default_folder(folder) {
+            String::new()
+        } else {
+            safe_folder(folder).ok_or("that is not a folder name")?
+        };
+        if !folder.is_empty() {
+            args.push(folder.as_str());
+        }
+        match self.run(&args) {
+            Ok(out) => match parse_read_json(&out) {
+                Some(body) => Ok(body),
+                None => plain_read(self, account, &id),
+            },
+            Err(e) if missing_command(&e) => plain_read(self, account, &id),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn message_id(&self, id: &str) -> Result<String, String> {
         let id = id.trim();
         if id.is_empty() || id.chars().any(|c| c.is_control()) {
             return Err("the message id is not valid".into());
         }
-        self.run(&["read", account, id])
+        Ok(id.to_string())
     }
 
     pub fn folders(&self, account: &str) -> Result<String, String> {
         self.run(&["folders", account])
+    }
+
+    /// The folders as rows. A program without the command, or an answer that
+    /// is not a list, gets the six every mailbox has.
+    pub fn folder_list(&self, account: &str) -> Vec<Folder> {
+        match self.run(&["folders", account]) {
+            Ok(out) => {
+                let folders = parse_folders(&out);
+                if folders.is_empty() {
+                    standard_folders()
+                } else {
+                    folders
+                }
+            }
+            Err(_) => standard_folders(),
+        }
+    }
+
+    /// The desk: every entity and what it grants. A program without the
+    /// command has no entities.
+    pub fn entities(&self) -> Result<Vec<Entity>, String> {
+        let names = match self.run(&["entities"]) {
+            Ok(out) => parse_entity_names(&out),
+            Err(e) if missing_command(&e) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut entities = Vec::new();
+        for name in names {
+            let out = match self.run(&["entity", &name]) {
+                Ok(out) => out,
+                Err(e) if missing_command(&e) => return Ok(Vec::new()),
+                Err(e) => return Err(e),
+            };
+            entities.push(Entity {
+                grants: parse_actions(&out)?,
+                name,
+            });
+        }
+        Ok(entities)
     }
 
     pub fn attachments(&self, account: &str, id: &str) -> Result<String, String> {
@@ -274,8 +355,28 @@ impl Mailbox {
     }
 }
 
+/// The text of a message, from a program that has no `read-json`. The folder
+/// is not passed: the old command only reads the inbox.
+fn plain_read(box_: &Mailbox, account: &str, id: &str) -> Result<Body, String> {
+    Ok(Body {
+        text: box_.run(&["read", account, id])?,
+        html: None,
+        attachments: Vec::new(),
+    })
+}
+
 fn unknown_command(err: &str) -> bool {
     err.to_ascii_lowercase().contains("unknown command")
+}
+
+/// The program does not have this command, rather than it failing.
+fn missing_command(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    unknown_command(err)
+        || lower.contains("unknown subcommand")
+        || lower.contains("unrecognized")
+        || lower.contains("invalid command")
+        || lower.contains("no such command")
 }
 
 /// A hostname or an ssh config alias. Nothing that the remote shell could read as code.
@@ -363,12 +464,391 @@ pub fn parse_entity_names(stdout: &str) -> Vec<String> {
         .collect()
 }
 
-/// `address \t list read send folders`, the desk's own action names.
-pub fn parse_grants(stdout: &str) -> Result<Vec<(String, Vec<String>)>, String> {
+/// One folder, as the mail screens list it. `id` is what `list` is given back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folder {
+    pub id: String,
+    pub name: String,
+    /// What the folder holds: `inbox`, `sent`, `drafts`, `junk`, `promotions`,
+    /// `trash`, `archive` or `other`.
+    pub kind: String,
+}
+
+/// One file on a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    pub name: String,
+    pub size: Option<u64>,
+    pub mime: Option<String>,
+}
+
+/// A message opened: the text, the HTML when the letter has any, and its files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Body {
+    pub text: String,
+    pub html: Option<String>,
+    pub attachments: Vec<Attachment>,
+}
+
+/// One address an entity may write to, and what the desk ticked for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    pub address: String,
+    pub actions: Vec<String>,
+}
+
+/// One entity on the LuciMail desk, and the addresses it grants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entity {
+    pub name: String,
+    pub grants: Vec<Grant>,
+}
+
+/// The folder every mail route uses when the caller does not name one.
+pub const DEFAULT_FOLDER: &str = "inbox";
+
+/// What a mailbox holds when the program will not say.
+pub fn standard_folders() -> Vec<Folder> {
+    [
+        ("inbox", "Inbox"),
+        ("sent", "Sent"),
+        ("drafts", "Drafts"),
+        ("junk", "Junk"),
+        ("promotions", "Promotions"),
+        ("trash", "Trash"),
+    ]
+    .into_iter()
+    .map(|(id, name)| Folder {
+        id: id.to_string(),
+        name: name.to_string(),
+        kind: folder_kind(name).to_string(),
+    })
+    .collect()
+}
+
+/// The kind of folder a name says.
+pub fn folder_kind(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+    if has(&["inbox"]) {
+        "inbox"
+    } else if has(&["sent", "postsendt", "gesendet"]) {
+        "sent"
+    } else if has(&["draft", "kladde", "utkast"]) {
+        "drafts"
+    } else if has(&["junk", "spam", "uønsket", "blasted"]) {
+        "junk"
+    } else if has(&[
+        "promo",
+        "commercial",
+        "newsletter",
+        "market",
+        "tilbud",
+        "social",
+        "updates",
+        "forums",
+    ]) {
+        "promotions"
+    } else if has(&["archive", "arkiv"]) {
+        // An archive is its own kind: it is not a place letters are waited for.
+        "archive"
+    } else if has(&["trash", "deleted", "slettet", "papirkurv"])
+        || lower
+            .split(['/', ' '])
+            .any(|word| word == "bin" || word == "trash")
+    {
+        "trash"
+    } else {
+        "other"
+    }
+}
+
+/// A folder name LuciMail may be handed: the mailbox words, nothing the shell
+/// or an IMAP command could read as more than a name.
+pub fn safe_folder(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with(['-', '.'])
+        && !name.ends_with('/')
+        && !name.contains("..")
+        && name.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ' ' | '[' | ']' | '&')
+        });
+    if ok {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+/// The inbox, however it is written. It is the folder LuciMail lists with no
+/// third argument, so it is never passed as one.
+pub fn is_default_folder(folder: &str) -> bool {
+    folder.trim().eq_ignore_ascii_case(DEFAULT_FOLDER)
+}
+
+/// The rows newer than `since_uid`. `None` keeps them all.
+pub fn since_filter(rows: Vec<Listed>, since_uid: Option<u64>) -> Vec<Listed> {
+    match since_uid {
+        Some(uid) => rows.into_iter().filter(|row| row.uid > uid).collect(),
+        None => rows,
+    }
+}
+
+/// One mailbox's folders. A name per line, or `id \t name \t flags`; the IMAP
+/// `\` flags are read, and a `\Noselect` folder is left out. Junk of one
+/// provider and spam of another come out as the same kind.
+pub fn parse_folders(stdout: &str) -> Vec<Folder> {
+    let text = stdout.trim();
+    if text.starts_with('{') || text.starts_with('[') {
+        if let Some(folders) = folders_from_json(text) {
+            return folders;
+        }
+    }
+    let mut folders = Vec::new();
+    for line in stdout.lines() {
+        let line = line.trim_end_matches('\r').trim();
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with("LuciMail")
+            || line.starts_with("LucinaMail")
+            || line.starts_with("usage:")
+            || line.contains('@')
+            || line.to_ascii_lowercase().contains("no folder")
+        {
+            continue;
+        }
+        let line = line.trim_start_matches(['-', '*', '•', ':', ' ']).trim();
+        let mut parts = line
+            .split('\t')
+            .map(str::trim)
+            .filter(|part| !part.is_empty());
+        let Some(first) = parts.next() else { continue };
+        let first = first.trim_matches(|c| c == '"' || c == '\'' || c == '<' || c == '>');
+        let Some(id) = safe_folder(first) else {
+            continue;
+        };
+        let mut name = String::new();
+        let mut kind = String::new();
+        let mut selectable = true;
+        for part in parts {
+            if let Some(flag) = part.strip_prefix('\\') {
+                if flag.eq_ignore_ascii_case("noselect") {
+                    selectable = false;
+                } else if folder_kind(flag) != "other" {
+                    kind = folder_kind(flag).to_string();
+                }
+                continue;
+            }
+            if part.chars().all(|c| c.is_ascii_digit()) {
+                continue; // a count, not a name
+            }
+            if name.is_empty() {
+                name = part.to_string();
+            }
+        }
+        if !selectable || folders.iter().any(|folder: &Folder| folder.id == id) {
+            continue;
+        }
+        if name.is_empty() {
+            name = id.clone();
+        }
+        if kind == "other" || kind.is_empty() {
+            kind = folder_kind(&id).to_string();
+        }
+        if kind == "other" {
+            kind = folder_kind(&name).to_string();
+        }
+        folders.push(Folder { id, name, kind });
+    }
+    folders
+}
+
+/// The same list when the program answers in JSON.
+fn folders_from_json(text: &str) -> Option<Vec<Folder>> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let items = match value {
+        serde_json::Value::Array(items) => items,
+        serde_json::Value::Object(map) => map
+            .get("folders")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        _ => return None,
+    };
+    let mut folders = Vec::new();
+    for item in items {
+        let get = |keys: &[&str]| -> Option<String> {
+            keys.iter().find_map(|key| {
+                item.get(*key)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+            })
+        };
+        let flags: Vec<String> = item
+            .get("flags")
+            .and_then(serde_json::Value::as_array)
+            .map(|flags| {
+                flags
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if flags.iter().any(|flag| {
+            flag.trim_start_matches('\\')
+                .eq_ignore_ascii_case("noselect")
+        }) {
+            continue;
+        }
+        let id = match &item {
+            serde_json::Value::String(id) => id.clone(),
+            _ => get(&["id", "name", "folder", "path"]).unwrap_or_default(),
+        };
+        let Some(id) = safe_folder(&id) else { continue };
+        let name = get(&["name", "displayName", "display_name"]).unwrap_or_else(|| id.clone());
+        let kind = get(&["kind", "specialUse", "role", "type"]).or_else(|| {
+            flags
+                .iter()
+                .map(|flag| flag.trim_start_matches('\\'))
+                .find(|flag| folder_kind(flag) != "other")
+                .map(str::to_string)
+        });
+        let kind = match kind.as_deref() {
+            Some(kind) if !kind.eq_ignore_ascii_case("other") => folder_kind(kind),
+            _ if folder_kind(&id) != "other" => folder_kind(&id),
+            _ => folder_kind(&name),
+        };
+        if !folders.iter().any(|folder: &Folder| folder.id == id) {
+            folders.push(Folder {
+                id,
+                name,
+                kind: kind.to_string(),
+            });
+        }
+    }
+    Some(folders)
+}
+
+/// A letter the program answered in JSON: `{text, html, attachments}`. Keys
+/// differ per version, and a header line before the object is skipped.
+pub fn parse_read_json(stdout: &str) -> Option<Body> {
+    let start = stdout.find(['{', '['])?;
+    let value: serde_json::Value = serde_json::from_str(stdout[start..].trim()).ok()?;
+    let map = match value {
+        serde_json::Value::Object(map) => map,
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .find_map(|item| item.as_object().cloned())?,
+        _ => return None,
+    };
+    let mut sources = vec![&map];
+    if let Some(letter) = map.get("message").and_then(serde_json::Value::as_object) {
+        sources.push(letter);
+    }
+    let text = sources.iter().find_map(|source| {
+        json_text(
+            source,
+            &[
+                "text",
+                "plain",
+                "plainText",
+                "plain_text",
+                "bodyPlain",
+                "body_plain",
+                "body",
+            ],
+        )
+    });
+    let html = sources
+        .iter()
+        .find_map(|source| json_text(source, &["html", "htmlBody", "html_body"]));
+    let attachments = sources
+        .iter()
+        .find_map(|source| {
+            let files = json_attachments(source);
+            (!files.is_empty()).then_some(files)
+        })
+        .unwrap_or_default();
+    if text.is_none() && html.is_none() && attachments.is_empty() {
+        return None;
+    }
+    Some(Body {
+        text: text.unwrap_or_default(),
+        html,
+        attachments,
+    })
+}
+
+fn json_text(map: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        map.get(*key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// `attachments` (or `files`, `parts`): names, sizes and types. A bare string
+/// in the array is a file name.
+fn json_attachments(map: &serde_json::Map<String, serde_json::Value>) -> Vec<Attachment> {
+    let items = ["attachments", "files", "parts"]
+        .iter()
+        .find_map(|key| map.get(*key).and_then(serde_json::Value::as_array))
+        .cloned()
+        .unwrap_or_default();
+    items
+        .iter()
+        .filter_map(|item| {
+            let (name, size, mime) = match item {
+                serde_json::Value::String(name) => (name.clone(), None, None),
+                serde_json::Value::Object(map) => {
+                    let name = ["name", "filename", "fileName", "file"]
+                        .iter()
+                        .find_map(|k| map.get(*k).and_then(serde_json::Value::as_str))
+                        .unwrap_or("")
+                        .to_string();
+                    let size = ["size", "bytes", "octets", "fileSize"]
+                        .iter()
+                        .find_map(|k| map.get(*k).and_then(serde_json::Value::as_u64));
+                    let mime = [
+                        "mimeType",
+                        "mime_type",
+                        "mime",
+                        "type",
+                        "contentType",
+                        "mediaType",
+                    ]
+                    .iter()
+                    .find_map(|k| map.get(*k).and_then(serde_json::Value::as_str))
+                    .map(str::to_string);
+                    (name, size, mime)
+                }
+                _ => return None,
+            };
+            let name = name.trim().to_string();
+            if name.is_empty() && size.is_none() && mime.is_none() {
+                return None;
+            }
+            Some(Attachment {
+                name: if name.is_empty() { "file".into() } else { name },
+                size,
+                mime,
+            })
+        })
+        .collect()
+}
+
+/// `address \t list read send folders`, the desk's own action words. A line
+/// without the tab is not a grant (a banner, a count) and is passed over.
+pub fn parse_actions(stdout: &str) -> Result<Vec<Grant>, String> {
     let mut grants = Vec::new();
     for line in stdout.lines() {
         let line = line.trim_end_matches('\r').trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() || line.starts_with('#') || !line.contains('\t') {
             continue;
         }
         let mut parts = line.splitn(2, '\t');
@@ -377,15 +857,31 @@ pub fn parse_grants(stdout: &str) -> Result<Vec<(String, Vec<String>)>, String> 
         if !address.contains('@') {
             return Err("lucimail entity was not understood".into());
         }
-        grants.push((address.to_string(), mail_tools(actions)));
+        grants.push(Grant {
+            address: address.to_string(),
+            actions: actions
+                .split_whitespace()
+                .map(|action| action.trim_matches(',').to_ascii_lowercase())
+                .filter(|action| !action.is_empty())
+                .collect(),
+        });
     }
     Ok(grants)
 }
 
-fn mail_tools(actions: &str) -> Vec<String> {
+/// `address \t list read send folders`, the desk's own action names.
+pub fn parse_grants(stdout: &str) -> Result<Vec<(String, Vec<String>)>, String> {
+    Ok(parse_actions(stdout)?
+        .into_iter()
+        .map(|grant| (grant.address, mail_tools_for(&grant.actions)))
+        .collect())
+}
+
+/// The Lucina tools one entity's action words unlock.
+fn mail_tools_for(actions: &[String]) -> Vec<String> {
     let mut tools = Vec::new();
-    for action in actions.split_whitespace() {
-        match action {
+    for action in actions {
+        match action.as_str() {
             "list" => tools.push("mail_list".into()),
             "read" => {
                 tools.push("mail_read".into());
@@ -394,24 +890,12 @@ fn mail_tools(actions: &str) -> Vec<String> {
             "send" => tools.push("mail_send".into()),
             "folders" => tools.push("mail_folders".into()),
             "mail_list" | "mail_read" | "mail_attachment" | "mail_send" | "mail_folders" => {
-                tools.push(action.to_string());
+                tools.push(action.clone());
             }
             _ => {}
         }
     }
     tools
-}
-
-fn accounts_as_caps(accounts: &[(String, String)]) -> Vec<Cap> {
-    accounts
-        .iter()
-        .map(|(name, address)| Cap {
-            address: address.clone(),
-            name: name.clone(),
-            connected: true,
-            tools: all_tools(),
-        })
-        .collect()
 }
 
 /// Grants first. A signed-in account fills in the grant with the same address,
@@ -571,7 +1055,7 @@ pub fn parse_list(stdout: &str) -> Result<Vec<Listed>, String> {
         if line.is_empty() {
             continue;
         }
-        if line.contains("the inbox is empty") {
+        if !line.contains('\t') && line.contains("is empty") {
             return Ok(Vec::new());
         }
         rows.push(
@@ -904,5 +1388,318 @@ printf '%s\n' "LuciMail 0.1.0" "mylucina20  mylucina20@gmail.com"
         assert_eq!(caps[1].name, "mylucina20");
         assert!(caps[1].connected);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A LuciMail that writes down every argument it was given.
+    fn fake_lucimail(tag: &str, script: &str) -> (Mailbox, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("lucimail-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("fake-lucimail");
+        std::fs::write(&bin, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&bin).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&bin, p).unwrap();
+        }
+        (
+            Mailbox {
+                bin,
+                dir: dir.clone(),
+                ssh_host: None,
+            },
+            dir,
+        )
+    }
+
+    fn seen(dir: &std::path::Path) -> String {
+        std::fs::read_to_string(dir.join("seen")).unwrap_or_default()
+    }
+
+    const RECORD: &str = "for a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$LUCIMAIL_DIR/seen\"; done; printf -- '---\\n' >> \"$LUCIMAIL_DIR/seen\"";
+
+    #[test]
+    fn only_a_folder_that_is_a_name_reaches_the_program() {
+        assert_eq!(safe_folder("  Junk  ").as_deref(), Some("Junk"));
+        assert_eq!(
+            safe_folder("[Gmail]/All Mail").as_deref(),
+            Some("[Gmail]/All Mail")
+        );
+        assert_eq!(safe_folder("Sent Items").as_deref(), Some("Sent Items"));
+        assert!(safe_folder("").is_none());
+        assert!(safe_folder("-rf").is_none());
+        assert!(safe_folder("../etc").is_none());
+        assert!(safe_folder("inbox; reboot").is_none());
+        assert!(safe_folder("inbox`id`").is_none());
+        assert!(safe_folder("inbox$HOME").is_none());
+        assert!(safe_folder(&"a".repeat(65)).is_none());
+        assert!(is_default_folder("INbox"));
+        assert!(!is_default_folder("junk"));
+        assert_eq!(folder_kind("[Gmail]/Spam"), "junk");
+        assert_eq!(folder_kind("Postsendt"), "sent");
+        assert_eq!(folder_kind("Tilbud"), "promotions");
+        assert_eq!(folder_kind("Arkiv"), "archive");
+        assert_eq!(folder_kind("Projects"), "other");
+    }
+
+    #[test]
+    fn a_folder_is_the_third_argument_and_the_inbox_is_not() {
+        let (box_, dir) = fake_lucimail(
+            "folder",
+            &format!(
+                "#!/bin/sh\n{RECORD}\nprintf '7\\tdate\\tAida\\tHi\\n' \nprintf '9\\tdate\\tBela\\tDeal\\n'\n"
+            ),
+        );
+        let rows = box_.list("ada", 20).unwrap();
+        assert_eq!(rows.len(), 2);
+        box_.list_in("ada", 20, "Junk").unwrap();
+        box_.list_in("ada", 20, "inbox").unwrap();
+        assert_eq!(
+            seen(&dir),
+            "list\nada\n20\n---\nlist\nada\n20\nJunk\n---\nlist\nada\n20\n---\n"
+        );
+        assert!(box_.list_in("ada", 20, "junk; rm -r /").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_folder_is_not_an_unreadable_one() {
+        assert!(parse_list("ada@example.com: the inbox is empty\n")
+            .unwrap()
+            .is_empty());
+        assert!(parse_list("ada@example.com: junk is empty\n")
+            .unwrap()
+            .is_empty());
+        // A subject that says so is still a row.
+        assert_eq!(
+            parse_list("7\tdate\tAida\tThe inbox is empty\n")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn only_letters_newer_than_the_seen_uid_are_kept() {
+        let rows = vec![
+            Listed {
+                uid: 9,
+                date: String::new(),
+                from: String::new(),
+                subject: "new".into(),
+            },
+            Listed {
+                uid: 7,
+                date: String::new(),
+                from: String::new(),
+                subject: "old".into(),
+            },
+        ];
+        assert_eq!(since_filter(rows.clone(), None).len(), 2);
+        let newer = since_filter(rows.clone(), Some(8));
+        assert_eq!(newer.len(), 1);
+        assert_eq!(newer[0].subject, "new");
+        assert!(since_filter(rows, Some(9)).is_empty());
+    }
+
+    #[test]
+    fn a_json_letter_keeps_its_html_and_files() {
+        let body = parse_read_json(
+            r#"{"text":"hi","html":"<p>hi <b>there</b></p>","attachments":[{"name":"invoice.pdf","size":4187,"mimeType":"application/pdf"},"note.txt"]}"#,
+        )
+        .unwrap();
+        assert_eq!(body.text, "hi");
+        assert_eq!(body.html.as_deref(), Some("<p>hi <b>there</b></p>"));
+        assert_eq!(body.attachments.len(), 2);
+        assert_eq!(body.attachments[0].name, "invoice.pdf");
+        assert_eq!(body.attachments[0].size, Some(4187));
+        assert_eq!(body.attachments[0].mime.as_deref(), Some("application/pdf"));
+        assert_eq!(body.attachments[1].name, "note.txt");
+        // A header line before the object, and the body keys of another version.
+        let body =
+            parse_read_json("ada@example.com: 7\n{\"bodyPlain\":\"t\",\"htmlBody\":\"<p>t</p>\"}")
+                .unwrap();
+        assert_eq!(body.text, "t");
+        assert_eq!(body.html.as_deref(), Some("<p>t</p>"));
+        assert!(body.attachments.is_empty());
+        assert!(parse_read_json("From: ada\n\njust text\n").is_none());
+        assert!(parse_read_json("{}").is_none());
+    }
+
+    #[test]
+    fn a_program_without_read_json_gives_the_text_and_nothing_else() {
+        let (box_, dir) = fake_lucimail(
+            "readjson",
+            &format!(
+                "#!/bin/sh\n{RECORD}\nif [ \"$1\" = read-json ]; then echo 'lucimail: unknown command: read-json' >&2; exit 1; fi\nprintf 'From: aida\\n\\nThe letter.\\n'\n"
+            ),
+        );
+        let body = box_.read_body("ada", "7", "inbox").unwrap();
+        assert_eq!(body.text, "From: aida\n\nThe letter.\n");
+        assert_eq!(body.html, None);
+        assert!(body.attachments.is_empty());
+        assert_eq!(seen(&dir), "read-json\nada\n7\n---\nread\nada\n7\n---\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_answer_that_is_not_json_falls_back_to_the_text() {
+        let (box_, dir) = fake_lucimail(
+            "readplain",
+            &format!(
+                "#!/bin/sh\n{RECORD}\nif [ \"$1\" = read-json ]; then echo 'the letter as plain text'; exit 0; fi\nprintf 'The letter.\\n'\n"
+            ),
+        );
+        let body = box_.read_body("ada", "7", "Junk").unwrap();
+        assert_eq!(body.text, "The letter.\n");
+        assert_eq!(body.html, None);
+        // The folder went with the question, and the fallback reads the inbox.
+        assert_eq!(
+            seen(&dir),
+            "read-json\nada\n7\nJunk\n---\nread\nada\n7\n---\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_json_letter_is_the_answer_and_the_text_is_not_read_again() {
+        let (box_, dir) = fake_lucimail(
+            "readjson-ok",
+            &format!(
+                "#!/bin/sh\n{RECORD}\nif [ \"$1\" = read ]; then exit 1; fi\nprintf '%s' '{{\"text\":\"hi\",\"html\":\"<p>hi</p>\"}}'\n"
+            ),
+        );
+        let body = box_.read_body("ada", "7", "Sent").unwrap();
+        assert_eq!(body.html.as_deref(), Some("<p>hi</p>"));
+        assert_eq!(seen(&dir), "read-json\nada\n7\nSent\n---\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folders_are_names_flags_or_json() {
+        let plain = parse_folders("LuciMail 0.1.0\nINBOX\nSent Items\nDrafts\nJunk\nNotes\n");
+        assert_eq!(
+            plain
+                .iter()
+                .map(|f| (f.id.as_str(), f.kind.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("INBOX", "inbox"),
+                ("Sent Items", "sent"),
+                ("Drafts", "drafts"),
+                ("Junk", "junk"),
+                ("Notes", "other"),
+            ]
+        );
+        let flagged = parse_folders(
+            "folders of ada@example.com:\nINBOX\t\\HasNoChildren\t\\Marked\nJunk\t12\t\\Junk\nTrash\t\\Noselect\nKilder\there and there\n",
+        );
+        assert_eq!(
+            flagged
+                .iter()
+                .map(|f| (f.id.as_str(), f.name.as_str(), f.kind.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("INBOX", "INBOX", "inbox"),
+                ("Junk", "Junk", "junk"),
+                ("Kilder", "here and there", "other"),
+            ]
+        );
+        let json = parse_folders(
+            r#"[{"id":"inbox","name":"Inbox","specialUse":"\\Inbox"},{"name":"Trash","flags":["\\Noselect"]},{"id":"[Gmail]/Promotions"}]"#,
+        );
+        assert_eq!(
+            json.iter()
+                .map(|f| (f.id.as_str(), f.name.as_str(), f.kind.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("inbox", "Inbox", "inbox"),
+                ("[Gmail]/Promotions", "[Gmail]/Promotions", "promotions"),
+            ]
+        );
+        assert!(parse_folders("").is_empty());
+        assert!(parse_folders("usage: lucimail folders <account>\n").is_empty());
+    }
+
+    #[test]
+    fn a_program_without_folders_gives_the_six_we_know() {
+        let (box_, dir) = fake_lucimail(
+            "folders",
+            &format!(
+                "#!/bin/sh\n{RECORD}\necho 'lucimail: unknown command: folders' >&2\nexit 1\n"
+            ),
+        );
+        let folders = box_.folder_list("ada");
+        assert_eq!(
+            folders
+                .iter()
+                .map(|f| (f.id.as_str(), f.name.as_str(), f.kind.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("inbox", "Inbox", "inbox"),
+                ("sent", "Sent", "sent"),
+                ("drafts", "Drafts", "drafts"),
+                ("junk", "Junk", "junk"),
+                ("promotions", "Promotions", "promotions"),
+                ("trash", "Trash", "trash"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_desk_lists_each_entity_and_its_grants() {
+        let (box_, dir) = fake_lucimail(
+            "entities",
+            r#"#!/bin/sh
+case "$1" in
+  capabilities) echo "lucimail: unknown command: capabilities" >&2; exit 1 ;;
+  entities) printf '%s\n' "LuciMail 0.1.0" "Personal  2" "Work  1" ;;
+  entity)
+    if [ "$2" = Personal ]; then
+      printf 'gvitolocs@gmail.com\tlist read send\nada@example.com\tfolders\n'
+    else
+      printf 'bea@example.com\tlist\n'
+    fi ;;
+  *) printf '%s\n' "LuciMail 0.1.0" "gvitolocs  gvitolocs@gmail.com" ;;
+esac
+"#,
+        );
+        let entities = box_.entities().unwrap();
+        assert_eq!(entities.len(), 2);
+        assert_eq!(entities[0].name, "Personal");
+        assert_eq!(entities[0].grants.len(), 2);
+        assert_eq!(entities[0].grants[0].address, "gvitolocs@gmail.com");
+        assert_eq!(
+            entities[0].grants[0].actions,
+            ["list".to_string(), "read".to_string(), "send".to_string()]
+        );
+        assert_eq!(entities[1].grants[0].address, "bea@example.com");
+        let caps = box_.capabilities().unwrap();
+        assert_eq!(caps.len(), 3);
+        assert!(caps[0].allows("mail_attachment"));
+        assert!(caps[1].allows("mail_folders"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_program_without_entities_has_an_empty_desk() {
+        let (box_, dir) = fake_lucimail(
+            "noentities",
+            &format!(
+                "#!/bin/sh\n{RECORD}\necho 'lucimail: unknown command: entities' >&2\nexit 1\n"
+            ),
+        );
+        assert!(box_.entities().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            parse_actions("Personal  2\nada@example.com\tlist, read\n")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(parse_actions("ada\tlist\n").is_err());
     }
 }
