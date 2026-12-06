@@ -406,6 +406,10 @@ fn capture(text: &str, pattern: &str) -> Option<String> {
     Some(caps.get(1)?.as_str().to_string())
 }
 
+/// What Lucina tells an agent on the Lucina MCP. The same words are in the plugin
+/// instructions and in her mail capability, so the agent and she do not disagree.
+pub const MAIL_AGENT_HOW_TO: &str = "To send the owner's email from the Lucina MCP, call mail_send. account is the From address (mail_accounts lists the addresses and which ones have mail_send), to is the recipient, subject is one line, and text is the message. Send only when the owner asked. Do not send by asking Lucina in chat, and do not open a browser or the computer. A question that only says not to send is not a send. If ask_lucina already contains From, To, Subject and Body, that one letter is sent through mail_send. A question about whether an address is signed in is mail_accounts.";
+
 /// Mail through LucinaMail, when he did not ask for the computer or the browser.
 /// `email.list` is `mail_list`, `email.read` is `mail_read`, `email.send` is `mail_send`.
 pub fn email_action(text: &str) -> Option<&'static str> {
