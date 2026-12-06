@@ -1,14 +1,17 @@
-//! The Cua stdio MCP proxy: `cua-mcp.sh` for the `lucina-workspace` desktop
-//! and `android-cua-mcp.sh` for the `lucina-android` container.
+//! The Cua stdio MCP proxy: one script per computer (`cua-mcp.sh` for the
+//! `lucina-workspace` desktop, `android-cua-mcp.sh` for the `lucina-android`
+//! container), as chosen by [`Spaces`].
 //!
 //! Both scripts refuse to start unless the Cua daemon's socket exists, and
-//! they expose only the sandbox named on the command line, so every call this
-//! module makes lands inside a container. The host paths in [`HOST_PATHS`]
-//! are refused before the call is made, and the sandbox has none of them
-//! anyway (`check-cua-mcp.sh` asserts it).
+//! they expose only the space named on the command line, so every call this
+//! module makes lands on that one computer and nowhere else. The host paths in
+//! [`HOST_PATHS`] are refused before the call is made, and none of her
+//! computers has them (`check-cua-mcp.sh` asserts it for the containers).
 
-use std::path::PathBuf;
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -16,34 +19,111 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::timeout;
 
+use crate::control::SandboxId;
 use crate::Error;
 
-/// The workspace desktop's MCP proxy.
-pub const WORKSPACE_SANDBOX_SHELL: &str = "/home/nez/Projects/Lucina/lucina-cua/scripts/cua-mcp.sh";
-/// The Android container's MCP proxy.
-pub const ANDROID_SANDBOX_SHELL: &str =
-    "/home/nez/Projects/Lucina/lucina-cua/scripts/android-cua-mcp.sh";
-/// The desktop's space name as a literal, so a prompt constant can `concat!` it. The one
-/// definition of the name: [`WORKSPACE_SPACE`] is built from it and nothing else spells it out.
-#[macro_export]
-macro_rules! workspace_space {
-    () => {
-        "local:lucina-workspace"
-    };
+/// Where Lucina's two computers are: the Cua space of each and the stdio MCP
+/// proxy that reaches it.
+///
+/// Read once from the environment, so one server can drive other computers
+/// than the two containers: `LUCINA_CUA_WORKSPACE_SPACE`,
+/// `LUCINA_CUA_ANDROID_SPACE` (space ids) and `LUCINA_CUA_WORKSPACE_SHELL`,
+/// `LUCINA_CUA_ANDROID_SHELL` (absolute paths of the proxies). Unset or empty
+/// means the default. A space id is never second-guessed: an unknown one fails
+/// at the Cua daemon, it does not fall back to another computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spaces {
+    /// The desktop's space: `local:lucina-workspace`, the Linux container, unless the
+    /// environment names another computer.
+    pub workspace: &'static str,
+    /// The Android sandbox's space: `direct:127.0.0.1:32792`, the Android container,
+    /// unless the environment names another computer.
+    pub android: &'static str,
+    /// The desktop's proxy: `cua-mcp.sh`.
+    pub workspace_shell: &'static Path,
+    /// The Android sandbox's proxy: `android-cua-mcp.sh`.
+    pub android_shell: &'static Path,
 }
-/// `local:lucina-workspace`: the Linux desktop container.
-pub const WORKSPACE_SPACE: &str = crate::workspace_space!();
-/// The phone's space name as a literal, for the same reason as [`workspace_space!`].
-#[macro_export]
-macro_rules! android_space {
-    () => {
-        "direct:127.0.0.1:32792"
-    };
-}
-/// `direct:127.0.0.1:32792`: the Android container.
-pub const ANDROID_SPACE: &str = crate::android_space!();
 
-/// Tool calls reach a container, not the host: these are never allowed.
+impl Spaces {
+    pub const DEFAULT_WORKSPACE_SPACE: &'static str = "local:lucina-workspace";
+    pub const DEFAULT_ANDROID_SPACE: &'static str = "direct:127.0.0.1:32792";
+    pub const DEFAULT_WORKSPACE_SHELL: &'static str =
+        "/home/nez/Projects/Lucina/lucina-cua/scripts/cua-mcp.sh";
+    pub const DEFAULT_ANDROID_SHELL: &'static str =
+        "/home/nez/Projects/Lucina/lucina-cua/scripts/android-cua-mcp.sh";
+
+    /// The computers of this process.
+    pub fn global() -> &'static Spaces {
+        static GLOBAL: LazyLock<Spaces> = LazyLock::new(Spaces::from_env);
+        &GLOBAL
+    }
+
+    /// What the environment names.
+    pub fn from_env() -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// From any lookup of variable names: the environment's, or a test's. A variable that is
+    /// unset, empty or whitespace counts as unset.
+    fn from_lookup(look: impl Fn(&str) -> Option<String>) -> Self {
+        let look = |k: &str| {
+            look(k)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+        // A relative proxy path is ignored: a proxy is found by absolute path or not at all.
+        let shell = |k: &str, default: &'static str| -> &'static Path {
+            match look(k) {
+                Some(p) if Path::new(&p).is_absolute() => {
+                    &*Box::leak(PathBuf::from(p).into_boxed_path())
+                }
+                _ => Path::new(default),
+            }
+        };
+        // Leaked: the names live as long as the process.
+        let name = |k: &str, default: &'static str| -> &'static str {
+            look(k).map_or(default, |v| &*String::leak(v))
+        };
+        Self {
+            workspace: name("LUCINA_CUA_WORKSPACE_SPACE", Self::DEFAULT_WORKSPACE_SPACE),
+            android: name("LUCINA_CUA_ANDROID_SPACE", Self::DEFAULT_ANDROID_SPACE),
+            workspace_shell: shell("LUCINA_CUA_WORKSPACE_SHELL", Self::DEFAULT_WORKSPACE_SHELL),
+            android_shell: shell("LUCINA_CUA_ANDROID_SHELL", Self::DEFAULT_ANDROID_SHELL),
+        }
+    }
+
+    /// The space of one computer.
+    pub fn space(&self, sb: SandboxId) -> &'static str {
+        match sb {
+            SandboxId::Workspace => self.workspace,
+            SandboxId::Android => self.android,
+        }
+    }
+
+    /// The proxy of one computer.
+    pub fn shell(&self, sb: SandboxId) -> &'static Path {
+        match sb {
+            SandboxId::Workspace => self.workspace_shell,
+            SandboxId::Android => self.android_shell,
+        }
+    }
+}
+
+/// Stands for the desktop's space name in instruction text written as a `const`
+/// (a `const` cannot read the environment); [`with_space`] replaces it.
+pub const SPACE_MARKER: &str = "\u{27E6}space\u{27E7}";
+
+/// Instruction text with [`SPACE_MARKER`] replaced by the desktop's space name.
+pub fn with_space(text: &'static str) -> Cow<'static, str> {
+    if text.contains(SPACE_MARKER) {
+        Cow::Owned(text.replace(SPACE_MARKER, SandboxId::Workspace.space()))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// Tool calls reach a computer of Lucina's own, never nezopt: these are never allowed.
 pub const HOST_PATHS: [&str; 5] = [
     "/home/nez",
     "/var/run/docker.sock",
@@ -251,24 +331,34 @@ fn names_firefox(value: &Value) -> bool {
 pub struct Sandbox {
     script: PathBuf,
     space: String,
+    /// Which of her computers this is: the desktop carries the one-browser rule.
+    computer: SandboxId,
     call_timeout: Duration,
 }
 
 impl Sandbox {
-    /// The `lucina-workspace` Linux desktop.
+    /// Her Linux desktop: the space and the proxy the environment names, by
+    /// default the `lucina-workspace` container.
     pub fn workspace() -> Self {
-        Self {
-            script: PathBuf::from(WORKSPACE_SANDBOX_SHELL),
-            space: WORKSPACE_SPACE.into(),
-            call_timeout: CALL_TIMEOUT,
-        }
+        Self::of(SandboxId::Workspace)
     }
 
-    /// The `lucina-android` container.
+    /// Her Android sandbox: by default the `lucina-android` container.
     pub fn android() -> Self {
+        Self::of(SandboxId::Android)
+    }
+
+    /// One computer, as [`Spaces::global`] names it.
+    pub fn of(sb: SandboxId) -> Self {
+        Self::in_spaces(Spaces::global(), sb)
+    }
+
+    /// One computer as `spaces` names it.
+    fn in_spaces(spaces: &Spaces, sb: SandboxId) -> Self {
         Self {
-            script: PathBuf::from(ANDROID_SANDBOX_SHELL),
-            space: ANDROID_SPACE.into(),
+            script: spaces.shell(sb).to_path_buf(),
+            space: spaces.space(sb).to_owned(),
+            computer: sb,
             call_timeout: CALL_TIMEOUT,
         }
     }
@@ -342,7 +432,8 @@ impl Sandbox {
 
     /// Enforce at the lowest shared entry point, including raw `call` users.
     fn check_browser_policy(&self, tool: &str, args: &Value) -> Result<(), Error> {
-        if self.space != WORKSPACE_SPACE {
+        // The one-browser rule is the desktop's.
+        if self.computer != SandboxId::Workspace {
             return Ok(());
         }
         let denied = (tool == "space_bash"
@@ -681,5 +772,90 @@ mod tests {
             Some(("image/png".to_string(), "AAA".to_string()))
         );
         assert_eq!(image_of(&text), None);
+    }
+
+    #[test]
+    fn the_two_containers_are_the_default_computers() {
+        let s = Spaces::from_lookup(|_| None);
+        assert_eq!(s.workspace, "local:lucina-workspace");
+        assert_eq!(s.android, "direct:127.0.0.1:32792");
+        assert_eq!(
+            s.workspace_shell,
+            Path::new("/home/nez/Projects/Lucina/lucina-cua/scripts/cua-mcp.sh")
+        );
+        assert_eq!(
+            s.android_shell,
+            Path::new("/home/nez/Projects/Lucina/lucina-cua/scripts/android-cua-mcp.sh")
+        );
+        assert_eq!(s.space(SandboxId::Workspace), s.workspace);
+        assert_eq!(s.shell(SandboxId::Android), s.android_shell);
+        let g = Spaces::global();
+        assert_eq!(g.space(SandboxId::Workspace), g.workspace);
+        assert_eq!(g.shell(SandboxId::Android), g.android_shell);
+    }
+
+    #[test]
+    fn the_environment_names_other_computers() {
+        let s = Spaces::from_lookup(|k| match k {
+            "LUCINA_CUA_WORKSPACE_SPACE" => Some("  direct:127.0.0.1:32181 ".to_owned()),
+            "LUCINA_CUA_ANDROID_SPACE" => Some(String::new()),
+            "LUCINA_CUA_WORKSPACE_SHELL" => Some("cua-mcp.sh".to_owned()),
+            "LUCINA_CUA_ANDROID_SHELL" => Some("/opt/cua/bin/android-cua-mcp.sh".to_owned()),
+            _ => None,
+        });
+        assert_eq!(s.workspace, "direct:127.0.0.1:32181");
+        // A blank value and a relative path are "not set".
+        assert_eq!(s.android, Spaces::DEFAULT_ANDROID_SPACE);
+        assert_eq!(s.workspace_shell, Spaces::DEFAULT_WORKSPACE_SHELL);
+        assert_eq!(
+            s.android_shell,
+            Path::new("/opt/cua/bin/android-cua-mcp.sh")
+        );
+        let sb = Sandbox::in_spaces(&s, SandboxId::Workspace);
+        assert_eq!(sb.space(), "direct:127.0.0.1:32181");
+        assert_eq!(sb.script(), s.workspace_shell);
+    }
+
+    #[tokio::test]
+    async fn a_proxy_named_by_the_environment_must_exist() {
+        let s = Spaces::from_lookup(|_| Some("/nonexistent/tetris-cua-mcp.sh".to_owned()));
+        let e = Sandbox::in_spaces(&s, SandboxId::Workspace)
+            .spaces()
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "sandbox_unavailable");
+    }
+
+    #[tokio::test]
+    async fn the_desktop_keeps_its_browser_rule_wherever_it_is() {
+        // Keyed on the computer, not on its space name: moving the desktop does not drop the rule.
+        let s = Spaces::from_lookup(|_| Some("direct:127.0.0.1:32181".to_owned()));
+        let sb =
+            Sandbox::in_spaces(&s, SandboxId::Workspace).with_script("/nonexistent/cua-mcp.sh");
+        assert_eq!(
+            sb.bash("firefox", None).await.unwrap_err(),
+            Error::BrowserPolicy
+        );
+        let sb = Sandbox::in_spaces(&s, SandboxId::Android).with_script("/nonexistent/cua-mcp.sh");
+        assert_eq!(
+            sb.bash("firefox", None).await.unwrap_err().code(),
+            "sandbox_unavailable"
+        );
+    }
+
+    #[test]
+    fn the_space_marker_is_filled_with_the_desktop_space() {
+        assert_eq!(
+            with_space("space=\u{27E6}space\u{27E7} and \u{27E6}space\u{27E7}"),
+            format!(
+                "space={} and {}",
+                SandboxId::Workspace.space(),
+                SandboxId::Workspace.space()
+            )
+        );
+        match with_space("no marker") {
+            std::borrow::Cow::Borrowed(t) => assert_eq!(t, "no marker"),
+            std::borrow::Cow::Owned(t) => panic!("rewritten without a marker: {t}"),
+        }
     }
 }

@@ -1,9 +1,11 @@
-//! Lucina's own computer for the apps and the MCP (`/api/secretary/computer/*`).
+//! Lucina's own two computers for the apps and the MCP (`/api/secretary/computer/*`).
 //!
-//! Two isolated Cua sandboxes on nezopt: the Linux desktop `lucina-workspace` and the
-//! Android `lucina-android` (crate `lucina_computer_use`). Nothing here runs a host
-//! command: tasks go to the Hermes engine pinned to the workspace, direct calls go to
-//! the Cua MCP proxy, and guest paths that name host locations are refused.
+//! A Linux desktop and an Android sandbox, reached as Cua spaces (crate
+//! `lucina_computer_use`): by default the containers `lucina-workspace` and
+//! `lucina-android` on nezopt, or whatever the environment names instead. Nothing
+//! here runs a host command: tasks go to the Hermes engine pinned to the desktop,
+//! direct calls go to the Cua MCP proxy, and guest paths that name host locations
+//! are refused.
 //!
 //! - `GET  /computer`                  status (task engine, sandboxes, who drives each)
 //! - `POST /computer/task`             `{task, async?}`: Lucina's engine does the whole task;
@@ -217,8 +219,12 @@ pub(crate) async fn her_tools(registry: &lucina_tools::Registry) -> String {
         return format!("In this chat: {chat}.\n\nMy own computer is switched off on this runtime.");
     }
     let sb = Sandbox::workspace();
+    // What the desktop says of itself: kernel, user, hostname, and whether sudo asks no password.
     let system = match sb
-        .bash("uname -sr; if sudo -n true 2>/dev/null; then echo sudo; fi", Some(15))
+        .bash(
+            "uname -sr; id -un; hostname; if sudo -n true 2>/dev/null; then echo sudo; fi",
+            Some(15),
+        )
         .await
     {
         Ok(r) => text_of(&r),
@@ -239,9 +245,18 @@ pub(crate) async fn her_tools(registry: &lucina_tools::Registry) -> String {
     } else {
         ""
     };
-    let kernel = system.lines().next().unwrap_or("Linux").trim();
+    let mut said = system.lines().map(str::trim);
+    let kernel = said.next().filter(|l| !l.is_empty()).unwrap_or("Linux");
+    let user = said.next().filter(|l| !l.is_empty()).unwrap_or("me");
+    let host = said.next().filter(|l| !l.is_empty()).unwrap_or("");
+    // A container is known by its registry name; a desktop reached by address, by its hostname.
+    let name = SandboxId::Workspace
+        .space()
+        .strip_prefix("local:")
+        .filter(|n| !n.is_empty())
+        .unwrap_or(host);
     format!(
-        "On my computer (lucina-workspace, {kernel}): a terminal, where I run shell commands as user cua{sudo}; whole jobs through my computer-use engine; screenshots; and the desktop driver: {}.\n\nIn this chat: {chat}.",
+        "On my computer ({name}, {kernel}): a terminal, where I run shell commands as user {user}{sudo}; whole jobs through my computer-use engine; screenshots; and the desktop driver: {}.\n\nIn this chat: {chat}.",
         if driver.is_empty() { "its tool list didn't answer just now".to_owned() } else { driver.join(", ") },
     )
 }
@@ -513,8 +528,8 @@ pub async fn computer(
                 "jev": lucina_jev::shared().stats(),
                 "jevEngine": lucina_computer_use::jev_drive::enabled(),
                 "sandboxes": [
-                    {"name": "workspace", "space": lucina_computer_use::WORKSPACE_SPACE, "kind": "linux-desktop", "control": control().state(SandboxId::Workspace)},
-                    {"name": "android", "space": lucina_computer_use::ANDROID_SPACE, "kind": "android", "control": control().state(SandboxId::Android)},
+                    {"name": "workspace", "space": SandboxId::Workspace.space(), "kind": "linux-desktop", "control": control().state(SandboxId::Workspace)},
+                    {"name": "android", "space": SandboxId::Android.space(), "kind": "android", "control": control().state(SandboxId::Android)},
                 ],
             })))
         }

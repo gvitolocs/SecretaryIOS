@@ -2004,7 +2004,7 @@ fn web_crawl_as_computer_task(plan: &Value, message: &str) -> Value {
     };
     json!({
         "action": "computer_task",
-        "task": format!("{what}. Use your one Chromium window through accessibility tools (get_window_state, click, type_text, press_key; ctrl+t opens a new tab). {} Read only: do not log in, buy, post, send or change anything. Answer briefly with what the page actually says and its URL.", lucina_intent::computer_route::SPACE_NOTE),
+        "task": format!("{what}. Use your one Chromium window through accessibility tools (get_window_state, click, type_text, press_key; ctrl+t opens a new tab). {} Read only: do not log in, buy, post, send or change anything. Answer briefly with what the page actually says and its URL.", lucina_intent::computer_route::space_note()),
         "ack": ack,
     })
 }
@@ -4119,7 +4119,7 @@ mod tests {
         let task = p["task"].as_str().unwrap();
         assert!(task.contains("call_tool"), "{task}");
         assert!(
-            task.contains(lucina_computer_use::WORKSPACE_SPACE),
+            task.contains(lucina_computer_use::SandboxId::Workspace.space()),
             "the space is missing: {task}"
         );
     }

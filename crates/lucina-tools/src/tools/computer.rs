@@ -1,11 +1,11 @@
-//! `computer`: Lucina's own isolated computers on nezopt (Cua sandboxes): the
-//! Linux desktop `lucina-workspace` (browser, terminal, files) and the Android
-//! `lucina-android`. Registered by the server when
+//! `computer`: Lucina's own two computers (Cua spaces): a Linux desktop
+//! (browser, terminal, files) and an Android sandbox, by default the
+//! `lucina-workspace` and `lucina-android` containers. Registered by the server when
 //! `LUCINA_COMPUTER_USE_ENABLED=true` (crate `lucina_computer_use`).
 //!
-//! The desktop is a sandbox container on nezopt (not nezopt's host, not the
-//! owner's Mac) and its only browser is Chromium; the sandbox layer refuses
-//! Firefox launches and installs.
+//! The desktop is a machine of her own (not the owner's own computers) and its
+//! only browser is Chromium; the sandbox layer refuses Firefox launches and
+//! installs.
 //!
 //! `task` hands a whole job to her computer-use engine (Hermes + Cua, capped at
 //! 200 s) and returns its receipts; the other actions call the sandbox directly.
@@ -78,7 +78,7 @@ impl Tool for ComputerTool {
     }
 
     fn description(&self) -> &'static str {
-        "Your own isolated computers on nezopt: a Linux desktop (lucina-workspace, with Chromium, a terminal and files) and an Android sandbox (lucina-android). Use it yourself whenever a request needs a real browser or desktop: visiting a website, downloading and inspecting a file, filling a web page, checking how something looks. Prefer action `task` for multi-step work; use `bash`, `screenshot` and `tool` for quick direct steps. Nothing here can reach Giuseppe's own machines or files. The desktop is a sandbox container on nezopt, not nezopt's host and not Giuseppe's Mac. Its only browser is Chromium, one window already open and signed in to Giuseppe's accounts (Outlook, Google): for web pages use action `tool` with get_window_state on that window, then click, type_text and press_key. Never open a second browser window or an isolated profile, and never install or launch Firefox. In those signed-in sessions read and navigate freely, but never send email or messages, buy anything, accept terms or change account settings without Giuseppe's explicit OK."
+        "Your own computers: a Linux desktop (with Chromium, a terminal and files) and an Android sandbox. Use it yourself whenever a request needs a real browser or desktop: visiting a website, downloading and inspecting a file, filling a web page, checking how something looks. Prefer action `task` for multi-step work; use `bash`, `screenshot` and `tool` for quick direct steps. Nothing here can reach Giuseppe's own machines or files. The desktop is a machine of your own, not Giuseppe's own computers. Its only browser is Chromium, one window already open and signed in to Giuseppe's accounts (Outlook, Google): for web pages use action `tool` with get_window_state on that window, then click, type_text and press_key. Never open a second browser window or an isolated profile, and never install or launch Firefox. In those signed-in sessions read and navigate freely, but never send email or messages, buy anything, accept terms or change account settings without Giuseppe's explicit OK."
     }
 
     fn parameters(&self) -> Value {

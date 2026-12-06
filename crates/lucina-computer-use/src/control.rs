@@ -65,12 +65,9 @@ impl SandboxId {
         }
     }
 
-    /// The Cua space id.
+    /// The Cua space id, as the environment names it (see [`crate::Spaces`]).
     pub fn space(self) -> &'static str {
-        match self {
-            Self::Workspace => crate::WORKSPACE_SPACE,
-            Self::Android => crate::ANDROID_SPACE,
-        }
+        crate::Spaces::global().space(self)
     }
 
     fn index(self) -> usize {
