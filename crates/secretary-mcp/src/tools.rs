@@ -2411,6 +2411,11 @@ impl Tools<'_> {
     }
 
     pub async fn mail_send(&self, args: &JsonObject) -> ToolResult {
+        let keys = args
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(",");
         let mut args = args.clone();
         for key in ["account", "from"] {
             if let Some(sender) = sender_text(args.get(key)) {
@@ -2428,7 +2433,19 @@ impl Tools<'_> {
         for key in ["sender", "fromAddress", "from_address"] {
             args.remove(key);
         }
-        let a: MailSendArgs = parse(&args)?;
+        let a: MailSendArgs = match parse(&args) {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::warn!(
+                    target: "secretary_mcp::audit",
+                    event = "mail_send",
+                    keys = %keys,
+                    error = %e.0,
+                    "mail_send failed"
+                );
+                return Err(e);
+            }
+        };
         let to = check_text("to", &a.to, 200)?;
         let subject = check_text("subject", &a.subject, 200)?;
         if subject.contains('\n') {
@@ -2445,9 +2462,43 @@ impl Tools<'_> {
         if let Some(account) = account {
             body["account"] = json!(account);
         }
-        let v = self.app.backend.post("/v1/mail/send", &body).await?;
-        let sent = v.get("to").and_then(Value::as_str).unwrap_or(&to);
-        Ok(format!("sent to {sent}"))
+        let account = account.unwrap_or("");
+        tracing::info!(
+            target: "secretary_mcp::audit",
+            event = "mail_send",
+            to = %to,
+            subject = %subject,
+            account,
+            keys = %keys,
+            "mail_send"
+        );
+        match self.app.backend.post("/v1/mail/send", &body).await {
+            Ok(v) => {
+                let sent = v.get("to").and_then(Value::as_str).unwrap_or(&to);
+                tracing::info!(
+                    target: "secretary_mcp::audit",
+                    event = "mail_send",
+                    to = %sent,
+                    account,
+                    ok = true,
+                    "mail_send"
+                );
+                Ok(format!("sent to {sent}"))
+            }
+            Err(e) => {
+                let err = ToolError::from(e);
+                tracing::warn!(
+                    target: "secretary_mcp::audit",
+                    event = "mail_send",
+                    to = %to,
+                    subject = %subject,
+                    account,
+                    error = %err.0,
+                    "mail_send failed"
+                );
+                Err(err)
+            }
+        }
     }
 
     pub async fn note_get(&self, args: &JsonObject) -> ToolResult {
