@@ -16,17 +16,16 @@ SVC_USER=lucina-svc
 bad=0
 ok() { echo "tetris-verify: ok: $1"; }
 fail() { echo "tetris-verify: FAIL: $1" >&2; bad=1; }
-# owner(path, mode, user:group): the mode and the owner as numbers and names, or missing.
-owner() { stat -c '%a %U:%G' "$1" 2> /dev/null || echo missing; }
+# perm(path, mode, user:group): the mode and the owner as numbers and names, or missing.
 perm() {
-    got=$(owner "$1")
+    got=$(stat -c '%a %U:%G' "$1" 2> /dev/null || echo missing)
     if [ "$got" = "$2 $3" ]; then ok "$1 is $2, owned $3"; else fail "$1 is '$got', want $2 owned by $3"; fi
 }
 [ "$(id -u)" -eq 0 ] || { echo "tetris-verify: run it with sudo" >&2; exit 1; }
 
 if cryptsetup status "$MAP" > /dev/null 2>&1; then
     ok "container $MAP is open"
-    ctype=$(cryptsetup status "$MAP" 2> /dev/null | sed -n 's/^type:[[:space:]]*//p' | head -n 1)
+    ctype=$(cryptsetup status "$MAP" 2> /dev/null | awk 'tolower($1) == "type:" {print $2; exit}')
     if [ "$ctype" = "LUKS2" ]; then ok "the container is $ctype"; else fail "the container is type '${ctype:-unknown}', want LUKS2"; fi
 else
     fail "container $MAP is not open"
@@ -44,9 +43,11 @@ fstab=$(grep -m1 "^/dev/mapper/$MAP " /etc/fstab 2> /dev/null || true)
 if [ -z "$fstab" ]; then
     fail "no fstab line for /dev/mapper/$MAP"
 else
-    case " $fstab " in
-        *" noauto "*) ok "fstab mounts $MNT noauto, so boot never mounts and never asks" ;;
-        *) fail "the fstab line has no noauto, so the services would start at boot: $fstab" ;;
+    # the options are one comma-separated field, so noauto is never a word of its own
+    f_opts=$(printf '%s\n' "$fstab" | awk '{print $4}')
+    case ",$f_opts," in
+        *",noauto,"*) ok "fstab mounts $MNT noauto, so boot never mounts and never asks" ;;
+        *) fail "the fstab line has no noauto in its options, so the services would start at boot: $fstab" ;;
     esac
 fi
 
