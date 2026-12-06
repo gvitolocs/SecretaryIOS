@@ -80,7 +80,11 @@ enum MailFormatting {
     private static func parseDateText(_ text: String) -> ParsedDate? {
         guard !text.isEmpty else { return nil }
         let iso = ISO8601DateFormatter()
-        for options in [[.withInternetDateTime, .withFractionalSeconds], [.withInternetDateTime]] {
+        let optionSets: [ISO8601DateFormatter.Options] = [
+            [.withInternetDateTime, .withFractionalSeconds],
+            [.withInternetDateTime],
+        ]
+        for options in optionSets {
             iso.formatOptions = options
             if let date = iso.date(from: text) {
                 return ParsedDate(date: date, hasTime: text.count > 10)
@@ -286,14 +290,14 @@ enum MailBodyRenderer {
         var searchFrom = text.startIndex
         while let brace = text[searchFrom...].firstIndex(of: "{") {
             if let close = matchingCloseBrace(in: text, open: brace) {
-                let (start, selectorStart) = selectorBounds(in: text, brace: brace)
+                let (selectorRange, selectorStart) = selectorBounds(in: text, brace: brace)
                 let selector = String(text[selectorStart..<brace]).trimmingCharacters(in: .whitespacesAndNewlines)
                 let body = String(text[text.index(after: brace)..<close])
                 if selector.hasPrefix("@") || (looksLikeSelector(selector) && looksLikeDeclarations(body)) {
                     var end = text.index(after: close)
                     if end < text.endIndex, text[end] == "\r" { end = text.index(after: end) }
                     if end < text.endIndex, text[end] == "\n" { end = text.index(after: end) }
-                    return start..<end
+                    return selectorRange.lowerBound..<end
                 }
             }
             searchFrom = text.index(after: brace)
@@ -404,7 +408,7 @@ enum MailBodyRenderer {
             else { continue }
             guard let trimmed = trimmedURL(String(text[urlRange])) else { continue }
             // A wrapped link loses its brackets; a trailing comma or full stop stays where it was.
-            let end = trimmed.count == urlRange.count
+            let end = trimmed.count == text[urlRange].count
                 ? wholeRange.upperBound
                 : text.index(urlRange.lowerBound, offsetBy: trimmed.count)
             out.append((wholeRange.lowerBound..<end, trimmed))
