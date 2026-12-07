@@ -19,7 +19,12 @@ struct MailAccount: Codable, Identifiable, Equatable, Sendable {
 }
 
 struct MailMessage: Codable, Identifiable, Equatable, Sendable {
+    /// The IMAP uid, for a mailbox that counts its letters. Zero for one that answers with ids of
+    /// its own (Outlook/Graph sends `AAMkAGI2…` and no uid at all).
     var uid: UInt64
+    /// What this letter is known by: the server's `id` when it sends one, the uid as text otherwise.
+    /// One field on the phone, because the two kinds arrive from the same route.
+    var messageId: String
     var date: String
     var from: String
     var subject: String
@@ -27,7 +32,48 @@ struct MailMessage: Codable, Identifiable, Equatable, Sendable {
     /// row; the store tags the cached rows so the unified inbox can say where a letter is from.
     var account: String?
 
-    var id: UInt64 { uid }
+    var id: String { messageId }
+
+    init(uid: UInt64 = 0, messageId: String? = nil, date: String, from: String, subject: String, account: String? = nil) {
+        self.uid = uid
+        self.messageId = MailMessage.serverId(messageId, uid: uid)
+        self.date = date
+        self.from = from
+        self.subject = subject
+        self.account = account
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case uid, id, date, from, subject, account
+    }
+
+    init(from decoder: Decoder) throws {
+        let box = try decoder.container(keyedBy: CodingKeys.self)
+        uid = try box.decodeIfPresent(UInt64.self, forKey: .uid) ?? 0
+        date = try box.decode(String.self, forKey: .date)
+        from = try box.decode(String.self, forKey: .from)
+        subject = try box.decode(String.self, forKey: .subject)
+        account = try box.decodeIfPresent(String.self, forKey: .account)
+        messageId = MailMessage.serverId(try box.decodeIfPresent(String.self, forKey: .id), uid: uid)
+    }
+
+    /// Both the id and the uid go out, so a row written before ids existed — and one read after —
+    /// come back as the same letter.
+    func encode(to encoder: Encoder) throws {
+        var box = encoder.container(keyedBy: CodingKeys.self)
+        try box.encode(uid, forKey: .uid)
+        try box.encode(messageId, forKey: .id)
+        try box.encode(date, forKey: .date)
+        try box.encode(from, forKey: .from)
+        try box.encode(subject, forKey: .subject)
+        try box.encodeIfPresent(account, forKey: .account)
+    }
+
+    /// The server's word for a letter, or its uid as text for a server that sends no `id` of its own.
+    static func serverId(_ raw: String?, uid: UInt64) -> String {
+        guard let text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return String(uid) }
+        return text
+    }
 }
 
 struct MailPage: Codable, Equatable, Sendable {
@@ -228,11 +274,49 @@ struct MailEntity: Codable, Identifiable, Equatable, Sendable {
 
 struct MailBody: Codable, Equatable, Sendable {
     var account: String
+    /// The IMAP uid, 0 for a mailbox that knows its letters by id alone.
     var uid: UInt64
+    /// The server's own id for the letter, when it brought one.
+    var messageId: String?
     var text: String
     /// A letter can arrive as HTML too. Absent, empty or nil means the plain part is all there is.
     var html: String?
     var attachments: [MailAttachment]?
+
+    init(account: String, uid: UInt64 = 0, messageId: String? = nil, text: String,
+         html: String? = nil, attachments: [MailAttachment]? = nil) {
+        self.account = account
+        self.uid = uid
+        self.messageId = messageId
+        self.text = text
+        self.html = html
+        self.attachments = attachments
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case account, uid, id, text, html, attachments
+    }
+
+    init(from decoder: Decoder) throws {
+        let box = try decoder.container(keyedBy: CodingKeys.self)
+        account = try box.decode(String.self, forKey: .account)
+        uid = try box.decodeIfPresent(UInt64.self, forKey: .uid) ?? 0
+        let given = try box.decodeIfPresent(String.self, forKey: .id)
+        messageId = (given?.isEmpty == true) ? nil : given
+        text = try box.decode(String.self, forKey: .text)
+        html = try box.decodeIfPresent(String.self, forKey: .html)
+        attachments = try box.decodeIfPresent([MailAttachment].self, forKey: .attachments)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var box = encoder.container(keyedBy: CodingKeys.self)
+        try box.encode(account, forKey: .account)
+        try box.encode(uid, forKey: .uid)
+        try box.encodeIfPresent(messageId, forKey: .id)
+        try box.encode(text, forKey: .text)
+        try box.encodeIfPresent(html, forKey: .html)
+        try box.encodeIfPresent(attachments, forKey: .attachments)
+    }
 }
 
 private struct MailCount: Encodable {
@@ -252,7 +336,8 @@ private struct MailListRequest: Encodable {
     var count: Int
     var account: String
     var folder: String
-    /// Only what is newer than this. The store sends the newest uid it already has.
+    /// Only what is newer than this. The store sends the newest numeric uid it already has, and
+    /// nothing at all for a mailbox whose letters are known by id.
     var sinceUid: UInt64?
 
     private enum CodingKeys: String, CodingKey {
@@ -269,9 +354,25 @@ private struct MailListRequest: Encodable {
 }
 
 private struct MailReadRequest: Encodable {
+    /// The id the list gave for this letter.
+    var id: String
+    /// Its IMAP uid, 0 when the mailbox counts its letters by id instead.
     var uid: UInt64
     var account: String
     var folder: String
+
+    private enum CodingKeys: String, CodingKey {
+        case id, uid, account, folder
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var box = encoder.container(keyedBy: CodingKeys.self)
+        try box.encode(id, forKey: .id)
+        // A uid of 0 is no uid: saying so would ask the server for the first letter of the mailbox.
+        if uid > 0 { try box.encode(uid, forKey: .uid) }
+        try box.encode(account, forKey: .account)
+        try box.encode(folder, forKey: .folder)
+    }
 }
 
 private struct MailAccountRequest: Encodable {
@@ -307,9 +408,9 @@ struct MailAPI: Sendable {
                               timeout: Self.timeout, idempotent: true)
     }
 
-    func read(account: String, uid: UInt64, folder: String = "inbox") async throws -> MailBody {
+    func read(account: String, id: String, uid: UInt64 = 0, folder: String = "inbox") async throws -> MailBody {
         try await client.send("POST", "/v1/mail/read",
-                              body: MailReadRequest(uid: uid, account: account, folder: folder),
+                              body: MailReadRequest(id: id, uid: uid, account: account, folder: folder),
                               timeout: Self.timeout, idempotent: true)
     }
 

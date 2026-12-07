@@ -496,8 +496,16 @@ enum MailBodyRenderer {
     /// Without a viewport a mail page is laid out for a desk and shrunk to a stamp.
     private static let viewport = "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">"
 
-    /// The one rule a whole document is asked to keep: nothing wider than the screen, nothing stretched.
-    private static let fitCSS = "img { max-width: 100%; height: auto; }"
+    /// The rules a whole document is asked to keep, and nothing else: nothing wider than the screen,
+    /// nothing stretched out of shape. A letter hides its pictures the way it hides its spacing — a cell
+    /// of no width, an image set on a line of no height — so a picture is given a box of its own, and one
+    /// that never was sized stays inside its line instead of breaking the sentence in two. Ours comes
+    /// first in the head, so the letter can still overrule all of it.
+    private static let fitCSS = """
+    img { max-width: 100%; height: auto; }
+    img { min-width: 1px; min-height: 1px; }
+    img:not([width]):not([height]) { display: inline-block; vertical-align: middle; }
+    """
 
     private static let fragmentCSS = """
     html { color-scheme: light; }
@@ -523,6 +531,12 @@ struct MailBodyWebView: UIViewRepresentable {
     /// The height the page needs, so the message scrolls as one piece instead of clipping.
     var onHeight: @MainActor (CGFloat) -> Void
 
+    /// A letter's own pictures are written the way a web page writes them: `//cdn.example.com/a.png`,
+    /// a root-relative `/x.png`, a source with no scheme at all. Those are answered against the page
+    /// they came from, and with no page — a nil base — WebKit answers them against `about:blank` and
+    /// the letter arrives with holes where its images were.
+    static let pageBase = URL(string: "https://mail.getsecretary.tech/")
+
     func makeCoordinator() -> Coordinator { Coordinator(onHeight: onHeight) }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -541,7 +555,7 @@ struct MailBodyWebView: UIViewRepresentable {
         view.scrollView.contentInsetAdjustmentBehavior = .never
         context.coordinator.webView = view
         context.coordinator.watchContentSize(of: view)
-        view.loadHTMLString(document, baseURL: nil)
+        view.loadHTMLString(document, baseURL: Self.pageBase)
         context.coordinator.loaded = document
         return view
     }
@@ -550,7 +564,7 @@ struct MailBodyWebView: UIViewRepresentable {
         context.coordinator.onHeight = onHeight
         guard context.coordinator.loaded != document else { return }
         context.coordinator.loaded = document
-        view.loadHTMLString(document, baseURL: nil)
+        view.loadHTMLString(document, baseURL: Self.pageBase)
     }
 
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
@@ -572,9 +586,10 @@ struct MailBodyWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             reportContentSize()
-            // Fonts and images land after the page is done, and JavaScript stays off, so the page
-            // is measured again instead of asked.
-            for delay in [0.4, 1.2] {
+            // Fonts and pictures land after the page is done — a remote hero slower than the text
+            // around it — and JavaScript stays off, so the page is measured again instead of asked.
+            // The content size is watched too, which catches a load that lands past the last delay.
+            for delay in [0.3, 1.0, 2.5] {
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak webView] in
                     guard webView != nil else { return }
                     self?.reportContentSize()
