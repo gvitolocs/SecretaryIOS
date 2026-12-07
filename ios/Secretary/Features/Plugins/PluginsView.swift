@@ -20,6 +20,8 @@ struct Plugin: Identifiable {
                    isActive: app.backup.remaining > 0) { app.showGallery = true },
             Plugin(id: "calendar", icon: "calendar", title: "Calendar",
                    detail: String(localized: "Lucina's calendar")) { app.showCalendar = true },
+            Plugin(id: "mail", icon: "envelope", title: "Mail",
+                   detail: String(localized: "LuciMail, with your Secretary sign-in")) { app.showMail = true },
             Plugin(id: "drive", icon: "externaldrive", title: "Drive",
                    detail: String(localized: "Archive, files and audio")) { app.openDrive() },
             Plugin(id: "memos", icon: app.memos.recorder.isActive ? "waveform.circle.fill" : "waveform",
@@ -111,6 +113,7 @@ struct PluginsView: View {
         .navigationDestination(isPresented: $app.showCallers) { CallersView() }
         .navigationDestination(isPresented: $app.showParcels) { ParcelsView() }
         .navigationDestination(isPresented: $app.showCalendar) { CalendarScreen() }
+        .navigationDestination(isPresented: $app.showMail) { MailView() }
         .navigationDestination(isPresented: $app.showInstagram) { InstagramScreen() }
         .navigationDestination(isPresented: $app.showPixiv) { PixivScreen() }
         .navigationDestination(isPresented: $app.showNClient) { NClientScreen() }

@@ -795,8 +795,12 @@ pub struct MailSendArgs {
     /// The message.
     pub text: String,
     /// The address to send from. Required when more than one address can send.
+    /// The same value as `from`.
     #[serde(default)]
     pub account: Option<String>,
+    /// The From address. The same as `account`. Set this or `account`.
+    #[serde(default)]
+    pub from: Option<String>,
 }
 
 pub struct ToolSpec {
@@ -862,7 +866,7 @@ macro_rules! spec {
 pub fn specs() -> Vec<ToolSpec> {
     vec![
         spec!("ask_lucina", "Ask Lucina", Scope::Chat, ro = false, destructive = false, idempotent = false, AskArgs,
-            "Send a message to Lucina, the owner's personal AI assistant, and get her reply. Lucina knows the owner (long-term memory), their reminders, shopping list, notes and recent conversations on every channel, and recent context. For agent clients this one tool is consult-only: answers, no jobs, computer tasks, reminders, posts or list writes. It does not reach a coding agent. Tell that agent the same fact with agent_send, so the plugin and the agent are not left with two stories. Mail is mail_accounts, mail_list, mail_read and mail_send, never this chat and never the computer. A line that says not to send is a question, not a job. This chat never alerts the owner's phone, so asking her to tell him does not reach him: if he has to know or decide, use lucina_decide. For a go-ahead use lucina_decide. For actions use reminder_create, shopping_add, note_save, task_add, computer_task or agent_run. The optional allow array lets this one message act on that kind of request: reminders, notes, tasks, shopping, or juno_browser (Lucina uses her own browser, LucinaNet, on Juno; only the owner's own trusted apps, never an agent). She is told which client is asking. Actions with consequences (purchases, posts, messages to other people) go through Lucina's own confirmation flow. Messages are limited to 12000 characters: do NOT paste long documents, briefings or context here; save them with note_save (and note_append) and then tell Lucina the note's slug. She answers within wait_seconds (default 25), or you get a turn id for lucina_job_status while she goes on working; long jobs finish in the background and show up in lucina_timeline. Her mailbox is mail_list, mail_read and mail_send."),
+            "Send a message to Lucina, the owner's personal AI assistant, and get her reply. Lucina knows the owner (long-term memory), their reminders, shopping list, notes and recent conversations on every channel, and recent context. For agent clients this one tool is consult-only: answers, no jobs, computer tasks, reminders, posts or list writes. It does not reach a coding agent. Tell that agent the same fact with agent_send, so the plugin and the agent are not left with two stories. To send email, call mail_send. If this message already contains From, To, Subject and Body, it is sent through LuciMail and nothing else runs. A signed-in or mail_accounts question is answered from LuciMail. A line that only says not to send is a question, not a job. Never use the computer or the browser for mail. This chat never alerts the owner's phone, so asking her to tell him does not reach him: if he has to know or decide, use lucina_decide. For a go-ahead use lucina_decide. For actions use reminder_create, shopping_add, note_save, task_add, computer_task or agent_run. The optional allow array lets this one message act on that kind of request: reminders, notes, tasks, shopping, or juno_browser (Lucina uses her own browser, LucinaNet, on Juno; only the owner's own trusted apps, never an agent). She is told which client is asking. Actions with consequences (purchases, posts, messages to other people) go through Lucina's own confirmation flow. Messages are limited to 12000 characters: do NOT paste long documents, briefings or context here; save them with note_save (and note_append) and then tell Lucina the note's slug. She answers within wait_seconds (default 25), or you get a turn id for lucina_job_status while she goes on working; long jobs finish in the background and show up in lucina_timeline. Her mailbox is mail_list, mail_read and mail_send."),
         spec!("lucina_decide", "Ask Lucina for a decision", Scope::Chat, ro = false, destructive = false, idempotent = false, DecideArgs,
             "THE way for agents to get a go-ahead: use this instead of asking the owner or using ask_lucina. Lucina decides from the owner's memory, messages and earlier decisions with JEV. She asks the owner on his phone for high impact, irreversible or owner-only requests, conflicting evidence or low confidence. A pending answer means do not act yet; follow it with lucina_decision_status. Optionally wait and poll for up to 100 seconds."),
         spec!("lucina_decision_status", "Lucina decision status", Scope::Chat, ro = true, destructive = false, idempotent = true, DecisionStatusArgs,
@@ -872,7 +876,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec!("secret_request", "Ask the owner for a secret", Scope::Chat, ro = false, destructive = false, idempotent = true, SecretRequestArgs,
             "Ask the owner for a secret you need (an API key, a Wi-Fi passphrase…) BY NAME, and send a plan: at least two steps (`1.` or `-`) saying what it is for and what happens after it exists. This tool never takes a value and never returns one. Lucina posts a card in his chat (web app, Mac app) and pushes it to his phone; his tap opens \"Add secret\" with the name, project, environment and folder filled in, he pastes the value and it goes straight to Infisical (an owner grant into Lucina secrets), never through you, the timeline or a log. Optional `run` is the program and its arguments to run with the secret once it is saved in Lucina secrets; the value goes only into that program's environment. To use a secret Lucina secrets already has, call secret_run. Do not read the secret with your own broker. A receipt \"Saved `NAME` in …\" appears in lucina_timeline when he saved it. Never ask the owner to paste a secret into a chat or into ask_lucina; never put a value in reason or in the plan. The same request repeated within 10 minutes answers with the first card."),
         spec!("secret_run", "Use a Lucina secret", Scope::Chat, ro = false, destructive = false, idempotent = false, SecretRunArgs,
-            "Use a secret Lucina secrets already has, and run one program with it. Send a plan (at least two steps) and `run` (the program and its arguments, no shell). Lucina secrets resolves the secret and puts the value only in the program's environment (`LUCINA_SECRET`, or `env`, for example LUCINAMAIL_PASSWORD). You get the exit code and the program's output with the value removed. This tool never takes a value and never returns one. If the secret is not in Lucina secrets yet, use secret_request with the same plan so it can be saved there."),
+            "Use a secret Lucina secrets already has, and run one program with it. Send a plan (at least two steps) and `run` (the program and its arguments, no shell). Lucina secrets resolves the secret and puts the value only in the program's environment (`LUCINA_SECRET`, or `env`, for example LUCIMAIL_PASSWORD). You get the exit code and the program's output with the value removed. This tool never takes a value and never returns one. If the secret is not in Lucina secrets yet, use secret_request with the same plan so it can be saved there."),
         spec!("lucina_job_status", "Lucina job status", Scope::Chat, ro = true, destructive = false, idempotent = true, JobStatusArgs,
             "Follow a background job started by Lucina, or pick up the answer to an ask_lucina that gave you a turn id: status, action, result or error, and created, started and finished times. For go-aheads use lucina_decide; ask_lucina is answers-only for agents."),
         spec!("lucina_timeline", "Lucina timeline", Scope::Read, ro = true, destructive = false, idempotent = true, TimelineArgs,
@@ -966,14 +970,14 @@ pub fn specs() -> Vec<ToolSpec> {
         spec!("library_find_related_notes", "Library find related notes", Scope::Read, ro = true, destructive = false, idempotent = true, LibraryBookArgs, "Read Obsidian notes indexed as referring to a book, cited as [obsidian:<vault>/<path>#L<line>]. Mentions are relations, not reading evidence."),
         spec!("library_sync_status", "Library sync status", Scope::Read, ro = true, destructive = false, idempotent = true, NoArgs, "Show the last imports and library counts."),
         spec!("library_generate_brief", "Library generate brief", Scope::Write, ro = false, destructive = false, idempotent = true, LibraryBookArgs, "Generate an extractive brief from highlights, with citations. Model briefs are not implemented."),
-        spec!("mail_accounts", "LucinaMail addresses", Scope::Read, ro = true, destructive = false, idempotent = true, NoArgs,
-            "The addresses on this machine and the Lucina mail tools each one allows: mail_list, mail_read, mail_attachment, mail_send, mail_folders. An address added on the LucinaMail desk appears here. An address removed there does not."),
-        spec!("mail_list", "LucinaMail inbox", Scope::Read, ro = true, destructive = false, idempotent = true, MailListArgs,
-            "The newest messages in one mailbox, from LucinaMail: uid, date, from and subject. count is 1-50, default 15. account is the address, and is required when more than one address can list mail. An address that was removed is refused."),
-        spec!("mail_read", "Read LucinaMail message", Scope::Read, ro = true, destructive = false, idempotent = true, MailReadArgs,
+        spec!("mail_accounts", "LuciMail addresses", Scope::Read, ro = true, destructive = false, idempotent = true, NoArgs,
+            "The addresses on LuciMail (the program on Juno) and the tools each one allows: mail_list, mail_read, mail_attachment, mail_send, mail_folders. An address added on the LuciMail desk appears here. An address removed there does not. This is not the browser."),
+        spec!("mail_list", "LuciMail inbox", Scope::Read, ro = true, destructive = false, idempotent = true, MailListArgs,
+            "The newest messages in one mailbox, from LuciMail: uid, date, from and subject. count is 1-50, default 15. account is the address, and is required when more than one address can list mail. An address that was removed is refused."),
+        spec!("mail_read", "Read LuciMail message", Scope::Read, ro = true, destructive = false, idempotent = true, MailReadArgs,
             "Read one message by the uid mail_list showed. account is that address when more than one can be read. The text is the message; nothing is marked read."),
-        spec!("mail_send", "Send from LucinaMail", Scope::Write, ro = false, destructive = false, idempotent = false, MailSendArgs,
-            "Send a real email through LucinaMail from an address that has mail_send. Only when the owner asked to send it. account is that address when more than one can send. to is the recipient, subject one line, text the message."),
+        spec!("mail_send", "Send from LuciMail", Scope::Write, ro = false, destructive = false, idempotent = false, MailSendArgs,
+            "Send the owner's email from this ChatGPT connection through LuciMail. Call this, not ask_lucina. account is the From address, and from is the same field: set one of them to the mailbox, for example gvitolocs@gmail.com, whenever more than one address can send. to is the recipient, subject one line, text the message. Only when the owner asked to send it."),
         spec!("computer_task", "Computer task", Scope::Computer, ro = false, destructive = false, idempotent = false, crate::computer::TaskArgs,
             "Give Lucina's own Linux desktop (an isolated sandbox with Chromium, a terminal and files; no access to the owner's machines) a whole job in words; her computer-use engine does it and reports what it observed. Tasks run up to 200 s: this waits up to wait_seconds (default 45) and otherwise returns a job id for computer_task_status. One task at a time. Lucina's computer is an isolated Linux desktop sandbox (container `lucina-workspace` on nezopt; not nezopt's host, not the owner's Mac). Its only browser is Chromium: one window, already open and signed in to the owner's accounts (Outlook, Google). Use the Lucina MCP tools: `computer_screenshot` to see it (it lists each window's pid and window_id), `computer_call` with `get_window_state` {pid, window_id} to read that Chromium window and `click`, `type_text`, `press_key` to act in it (reuse its tabs; ctrl+t opens a new tab there), `computer_bash` for shell work, or `computer_task` to have Lucina do the whole job. The driver's browser_* tools cannot attach to that window; never open a second browser window or an isolated profile, and never install or launch Firefox. Those signed-in sessions are the owner's: read and navigate freely, but never send email or messages, buy anything, accept terms or change account settings without the owner's explicit OK."),
         spec!("computer_task_status", "Computer task status", Scope::Computer, ro = true, destructive = false, idempotent = true, crate::computer::JobArgs,
@@ -1119,6 +1123,28 @@ impl From<BackendError> for ToolError {
 }
 
 pub type ToolResult = Result<String, ToolError>;
+
+fn sender_text(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(text) => {
+            let text = text.trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text.to_string())
+            }
+        }
+        Value::Object(map) => map
+            .get("address")
+            .or_else(|| map.get("email"))
+            .or_else(|| map.get("account"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string),
+        _ => None,
+    }
+}
 
 fn bad(msg: impl Into<String>) -> ToolError {
     ToolError(msg.into())
@@ -1490,6 +1516,19 @@ impl Tools<'_> {
     pub async fn ask(&self, args: &JsonObject) -> ToolResult {
         let a: AskArgs = parse(args)?;
         let msg = check_text("message", &a.message, MAX_ASK_CHARS)?;
+        // ChatGPT asks Lucina to send instead of calling mail_send. A letter
+        // written out here is the send. A signed-in question is mail_accounts.
+        if let Some(letter) = lucina_intent::computer_route::composed_send(&msg) {
+            let mut args = JsonObject::new();
+            args.insert("to".into(), json!(letter.to));
+            args.insert("subject".into(), json!(letter.subject));
+            args.insert("text".into(), json!(letter.body));
+            args.insert("account".into(), json!(letter.from));
+            return self.mail_send(&args).await;
+        }
+        if lucina_intent::computer_route::mail_status_question(&msg) {
+            return self.mail_accounts(&JsonObject::new()).await;
+        }
         let mut session = format!("mcp-{}", self.caller.name);
         if let Some(c) = a
             .conversation
@@ -2275,7 +2314,11 @@ impl Tools<'_> {
     }
 
     pub async fn mail_accounts(&self, _args: &JsonObject) -> ToolResult {
-        let v = self.app.backend.post("/v1/mail/accounts", &json!({})).await?;
+        let v = self
+            .app
+            .backend
+            .post("/v1/mail/accounts", &json!({}))
+            .await?;
         let Some(addresses) = v.get("addresses").and_then(Value::as_array) else {
             return Ok("no address is connected".into());
         };
@@ -2316,7 +2359,12 @@ impl Tools<'_> {
             return Err(bad("count must be 1..=50"));
         }
         let mut body = json!({"count": count});
-        if let Some(account) = a.account.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(account) = a
+            .account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             body["account"] = json!(account);
         }
         let v = self.app.backend.post("/v1/mail/list", &body).await?;
@@ -2349,7 +2397,12 @@ impl Tools<'_> {
             return Err(bad("uid must be at least 1"));
         }
         let mut body = json!({"uid": a.uid});
-        if let Some(account) = a.account.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(account) = a
+            .account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             body["account"] = json!(account);
         }
         let v = self.app.backend.post("/v1/mail/read", &body).await?;
@@ -2358,7 +2411,41 @@ impl Tools<'_> {
     }
 
     pub async fn mail_send(&self, args: &JsonObject) -> ToolResult {
-        let a: MailSendArgs = parse(args)?;
+        let keys = args
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut args = args.clone();
+        for key in ["account", "from"] {
+            if let Some(sender) = sender_text(args.get(key)) {
+                args.insert(key.into(), json!(sender));
+            }
+        }
+        if sender_text(args.get("account")).is_none() && sender_text(args.get("from")).is_none() {
+            for key in ["sender", "fromAddress", "from_address"] {
+                if let Some(sender) = sender_text(args.get(key)) {
+                    args.insert("account".into(), json!(sender));
+                    break;
+                }
+            }
+        }
+        for key in ["sender", "fromAddress", "from_address"] {
+            args.remove(key);
+        }
+        let a: MailSendArgs = match parse(&args) {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::warn!(
+                    target: "secretary_mcp::audit",
+                    event = "mail_send",
+                    keys = %keys,
+                    error = %e.0,
+                    "mail_send failed"
+                );
+                return Err(e);
+            }
+        };
         let to = check_text("to", &a.to, 200)?;
         let subject = check_text("subject", &a.subject, 200)?;
         if subject.contains('\n') {
@@ -2366,16 +2453,52 @@ impl Tools<'_> {
         }
         let text = check_text("text", &a.text, 20_000)?;
         let mut body = json!({"to": to, "subject": subject, "text": text});
-        if let Some(account) = a.account.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let account = a
+            .account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| a.from.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+        if let Some(account) = account {
             body["account"] = json!(account);
         }
-        let v = self
-            .app
-            .backend
-            .post("/v1/mail/send", &body)
-            .await?;
-        let sent = v.get("to").and_then(Value::as_str).unwrap_or(&to);
-        Ok(format!("sent to {sent}"))
+        let account = account.unwrap_or("");
+        tracing::info!(
+            target: "secretary_mcp::audit",
+            event = "mail_send",
+            to = %to,
+            subject = %subject,
+            account,
+            keys = %keys,
+            "mail_send"
+        );
+        match self.app.backend.post("/v1/mail/send", &body).await {
+            Ok(v) => {
+                let sent = v.get("to").and_then(Value::as_str).unwrap_or(&to);
+                tracing::info!(
+                    target: "secretary_mcp::audit",
+                    event = "mail_send",
+                    to = %sent,
+                    account,
+                    ok = true,
+                    "mail_send"
+                );
+                Ok(format!("sent to {sent}"))
+            }
+            Err(e) => {
+                let err = ToolError::from(e);
+                tracing::warn!(
+                    target: "secretary_mcp::audit",
+                    event = "mail_send",
+                    to = %to,
+                    subject = %subject,
+                    account,
+                    error = %err.0,
+                    "mail_send failed"
+                );
+                Err(err)
+            }
+        }
     }
 
     pub async fn note_get(&self, args: &JsonObject) -> ToolResult {

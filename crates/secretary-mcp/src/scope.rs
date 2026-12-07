@@ -87,7 +87,7 @@ impl Scope {
             }
             Scope::Chat => "Talk to Lucina (she may act through her own confirmation flow)",
             Scope::Computer => "Use Lucina's own sandboxed computers (her Linux desktop and Android sandbox): run tasks and commands, click and type, take screenshots",
-            Scope::Write => "Add to / tick off the shopping list, create and cancel reminders, propose calendar events (you confirm them in the app), save notes, send mail from LucinaMail, generate library briefs, add and complete tasks",
+            Scope::Write => "Add to / tick off the shopping list, create and cancel reminders, propose calendar events (you confirm them in the app), save notes, send mail from LuciMail, generate library briefs, add and complete tasks",
             Scope::Agents => "Run and steer your coding agents (Lucina Agents on nezopt) in worktrees: start runs, send follow-ups, read logs, diffs and files, stop and archive. It can never answer their permission requests, push or open PRs",
             Scope::Notebooks => "Use your Lucina Notebooks: read notebooks and their sources, add sources (links, text, files from Lucina's desktop, notes), ask questions answered only from the sources with citations, run transformations and make podcasts. It cannot delete anything",
             Scope::Photos => "See your photos: search the Gallery and fetch the pictures themselves",

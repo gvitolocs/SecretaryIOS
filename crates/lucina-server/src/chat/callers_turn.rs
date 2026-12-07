@@ -98,6 +98,7 @@ pub async fn routes(text: &str) -> bool {
     if caller::find_numbers(text).is_empty()
         || action_on_number(text)
         || lucina_intent::computer_route::wants_computer(text)
+        || lucina_intent::computer_route::wants_browser(text)
     {
         return false;
     }
@@ -269,7 +270,7 @@ mod tests {
         assert!(!routes("call +45 70 40 52 05").await);
         assert!(!routes("who called me yesterday?").await);
         assert!(!routes("my new number is 20682758, write it down").await);
-        // Her browser button goes to the computer, not here.
+        // Her browser button is the browser action, not a caller screen.
         assert!(!routes(&browser_request(&["+45 70 40 52 05".into()], ReplyLang::En)).await);
     }
 
@@ -298,7 +299,7 @@ mod tests {
             let lang = ReplyLang::from_code(code);
             let text = browser_request(&["+45 70 40 52 05".into(), "+357 94 095733".into()], lang);
             assert!(
-                lucina_intent::computer_route::wants_computer(&text),
+                lucina_intent::computer_route::wants_browser(&text),
                 "{text}"
             );
         }

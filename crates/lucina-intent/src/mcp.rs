@@ -313,7 +313,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.caller, "www");
-        assert!(crate::computer_route::wants_computer(&m.text));
+        // An Outlook question is mail now, not her computer. A sandbox job still is.
+        assert_eq!(
+            crate::computer_route::email_action(&m.text),
+            Some("email.read")
+        );
+        assert!(!crate::computer_route::wants_computer(&m.text));
+        let computer = turn_info(
+            "mcp-www",
+            "[via Lucina MCP, from www] Explore Outlook in your sandbox",
+        )
+        .unwrap();
+        assert!(crate::computer_route::wants_computer(&computer.text));
         assert!(note_trusted(&m).contains("act on it as you would on his own request"));
     }
 

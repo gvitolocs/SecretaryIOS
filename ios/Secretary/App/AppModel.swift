@@ -84,6 +84,8 @@ final class AppModel {
     var showCallers = false
     /// Parcels Lucina tracks for the owner (/v1/parcels), a plugin.
     var showParcels = false
+    /// Mail through LuciMail (/v1/mail), a plugin. The Secretary sign-in is the only login.
+    var showMail = false
     /// Lucina's own calendar (/v1/calendar), a plugin (`/calendar`).
     var showCalendar = false
     /// `/calendar?event=<id>&at=<ms>` (a notification, a chat link): the event the calendar opens on.
@@ -134,6 +136,8 @@ final class AppModel {
     let callers: CallersStore
     /// The parcels Lucina tracks (/v1/parcels).
     let parcels: ParcelsStore
+    /// The owner's mail, through LuciMail (/v1/mail). The phone uses the Secretary sign-in.
+    let mail: MailStore
     let health: HealthStore
     let lucina: LucinaStageController
     /// Lucina's outfit (GET/PUT /v1/avatar), applied to the stage.
@@ -220,6 +224,7 @@ final class AppModel {
         server = ServerStore(api: { client.accessKey?.isEmpty == false ? ServerAPI(client: client) : nil })
         callers = CallersStore(api: { client.accessKey?.isEmpty == false ? CallersAPI(client: client) : nil }, manager: SystemCallDirectory())
         parcels = ParcelsStore(api: { client.accessKey?.isEmpty == false ? ParcelsAPI(client: client) : nil })
+        mail = MailStore(api: { client.accessKey?.isEmpty == false ? MailAPI(client: client) : nil })
         health = HealthStore(api: { SecretaryAPI(client: client) })
         // Cheap: no web view, model or voice engine until the Lucina tab first opens.
         lucina = PerfLog.measure("lucina") { LucinaStageController(client: client, chat: chat) }

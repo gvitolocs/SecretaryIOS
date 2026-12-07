@@ -49,7 +49,7 @@ client ──HTTPS──▶ Caddy (getsecretary.tech) ──▶ secretary-mcp 12
 | `notes_search {q?, tag?, label?, color?, type?, archived?, limit?}` | `read` | `GET /v1/notes?q=&tag=&color=&type=&archived=`: slug, title, source, labels, colour, checklist progress, reminder and an excerpt per hit; without `q`, the latest notes. `archived` is `include` (default), `exclude` or `only`. |
 | `note_labels` | `read` | `GET /v1/notes/labels`: label display names with note counts. |
 | `lucina_status` | `read` | Server and Lucina health, whether the backend token is accepted, owner time zone and local time, this caller's scopes. |
-| `mail_list {count?}` | `read` | `POST /v1/mail/list`: the newest messages in Lucina's mailbox (mylucina20@gmail.com) via LucinaMail. count is 1-50, default 15. |
+| `mail_list {count?}` | `read` | `POST /v1/mail/list`: the newest messages in Lucina's mailbox (mylucina20@gmail.com) via LuciMail. count is 1-50, default 15. |
 | `mail_read {uid}` | `read` | `POST /v1/mail/read`: one message by the uid from mail_list. Nothing is marked read. |
 | `mail_send {to, subject, text}` | `write` | `POST /v1/mail/send`: a real email from Lucina's mailbox. Only when the owner asked to send it. |
 | `diagnostics_recent {app?, kind?, since?, limit?, before?}` | `read` | lucina-diagnostics `GET /v1/diagnostics/reports`: crash reports from every Lucina client, newest first, with repeat counts and the top frame. Listed only with `SECRETARY_MCP_DIAGNOSTICS_URL`. |
