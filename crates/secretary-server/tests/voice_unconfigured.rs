@@ -97,11 +97,23 @@ impl H {
             .post(format!("{}/v1/voice", self.base))
             .bearer_auth(&self.token)
             .header("content-type", "audio/x-s16le;rate=16000")
-            .body(vec![0u8; 32_000])
+            .body(speech())
             .send()
             .await
             .unwrap()
     }
+}
+
+/// One second of 16 kHz mono 16-bit speech at a normal level. A silent
+/// recording is turned away with 422 before the transcriber is asked (section
+/// 10.7), which would hide what these three tests are about.
+fn speech() -> Vec<u8> {
+    (0..16_000)
+        .flat_map(|i| {
+            ((8_000.0 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16_000.0).sin()) as i16)
+                .to_le_bytes()
+        })
+        .collect()
 }
 
 #[tokio::test]
