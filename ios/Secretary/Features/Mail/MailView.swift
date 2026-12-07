@@ -424,7 +424,8 @@ struct MailMessageView: View {
         return Card(spacing: 6) {
             Text(message.subject.isEmpty ? "(no subject)" : message.subject)
                 .font(.title3.weight(.semibold))
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                MailSenderAvatarView(from: message.from, size: 36)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(sender.display.isEmpty ? "(no sender)" : sender.display).font(.subheadline)
                     if !sender.address.isEmpty, sender.address != sender.display {
@@ -506,6 +507,155 @@ private struct MailAttachmentsStrip: View {
     }
 }
 
+// MARK: - Who wrote it
+
+/// The sender the way Gmail and Outlook draw them: the logo of the organisation that wrote to you,
+/// and a colored monogram for everybody else. The rules live apart from the view, so they can be
+/// read — and tested — without a screen.
+struct MailSenderAvatar: Equatable, Sendable {
+    /// One or two uppercase letters.
+    var initials: String
+    /// The domain of the address, lowercased and bare of "www.". Empty when there was none to read.
+    var domain: String
+    /// The logo of an organisation's mail domain. Nil for a personal mailbox, where a logo would say
+    /// "gmail" about every sender and nothing about who they are — and where the hundred addresses
+    /// with no icon would leave a grey hole in the list.
+    var logoURL: URL?
+    /// Which of the palette colors the monogram wears, so one sender keeps one color.
+    var paletteIndex: Int
+
+    /// The providers a letter comes through, rather than the name a letter comes from.
+    static let personalDomains: Set<String> = [
+        "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com",
+        "icloud.com", "me.com", "yahoo.com", "proton.me", "protonmail.com",
+    ]
+
+    /// Grounds dark enough to carry white letters.
+    static let palette: [UInt32] = [
+        0x1e88e5, 0x7b1fa2, 0xd81b60, 0xe64a19, 0x00897b, 0x3949ab, 0x558b2f, 0x6d4c41,
+    ]
+
+    init(from raw: String) {
+        let sender = MailFormatting.sender(from: raw)
+        initials = Self.initials(display: sender.display, address: sender.address)
+        let host = Self.domain(of: sender.address)
+        domain = host ?? ""
+        logoURL = host.flatMap { host in
+            Self.isPersonal(host) ? nil : URL(string: "https://www.google.com/s2/favicons?domain=\(host)&sz=128")
+        }
+        paletteIndex = Self.colorIndex(for: sender.address.isEmpty ? sender.display : sender.address)
+    }
+
+    /// A private relay address is still an iCloud address.
+    static func isPersonal(_ domain: String) -> Bool {
+        personalDomains.contains(domain) || personalDomains.contains { domain.hasSuffix(".\($0)") }
+    }
+
+    /// The mail host of an address: what a letter is really sent from, once the display name, the
+    /// route part, the port and a bracketed literal are off it. Nil for anything that does not read
+    /// as a domain, because a monogram always says more than a broken logo.
+    static func domain(of address: String) -> String? {
+        let text = address.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let at = text.lastIndex(of: "@") else { return nil }
+        var host = String(text[text.index(after: at)...])
+        if let slash = host.firstIndex(of: "/") { host = String(host[..<slash]) }
+        if let bracket = host.lastIndex(of: "]") { host = String(host[host.index(after: bracket)...]) }
+        if let colon = host.firstIndex(of: ":") { host = String(host[..<colon]) }
+        if host.hasPrefix("www.") { host = String(host.dropFirst(4)) }
+        while host.hasSuffix(".") { host.removeLast() }
+        // Percent-escaped or non-Latin: something this list cannot draw, and a query string must
+        // never reach a URL built by hand.
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789.-_")
+        guard host.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
+        guard host.contains("."), !host.hasPrefix("."), !host.hasSuffix("."), !host.contains("..") else { return nil }
+        return host
+    }
+
+    /// The letters a client shows for a sender it has no picture of: the first word and the last of
+    /// a name, or the front of the mailbox part when the name is only the address again.
+    static func initials(display: String, address: String) -> String {
+        let name = display.trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = name.isEmpty || name.lowercased() == address.lowercased() ? mailbox(of: address) : name
+        let words = source.uppercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+        guard let first = words.first, let lead = first.first else { return "?" }
+        if words.count > 1, let tail = words.last?.first { return String(lead) + String(tail) }
+        return String(first.prefix(2))
+    }
+
+    private static func mailbox(of address: String) -> String {
+        guard let at = address.firstIndex(of: "@") else { return address }
+        return String(address[address.startIndex..<at])
+    }
+
+    /// `hashValue` changes with every launch, so the color comes from a hash of the address itself.
+    static func colorIndex(for text: String) -> Int {
+        var hash: UInt32 = 2_166_136_261
+        for unit in text.utf16 { hash = (hash ^ UInt32(unit)) &* 16_777_619 }
+        return Int(hash % UInt32(palette.count))
+    }
+}
+
+/// A sender drawn in a circle of `size`: 40 in a list row, 36 above a letter. A logo page carries the
+/// monogram until its picture arrives, so the circle is never empty and never swaps itself for a box.
+struct MailSenderAvatarView: View {
+    let avatar: MailSenderAvatar
+    var size: CGFloat = 40
+
+    init(from: String, size: CGFloat = 40) {
+        avatar = MailSenderAvatar(from: from)
+        self.size = size
+    }
+
+    var body: some View {
+        ZStack {
+            monogram
+            if let url = avatar.logoURL {
+                AsyncImage(url: url) { phase in
+                    if let image = phase.image {
+                        image
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .padding(size * 0.16)
+                            .frame(width: size, height: size)
+                            // A logo comes on transparency: the white it was drawn for has to sit
+                            // under the whole circle, or the letters show through its holes.
+                            .background(Circle().fill(Color.white))
+                    }
+                }
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+        .overlay(Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+        .accessibilityHidden(true)   // the row says the name in words
+    }
+
+    private var monogram: some View {
+        Circle()
+            .fill(Self.color(for: avatar))
+            .overlay(
+                Text(avatar.initials)
+                    .font(.system(size: monogramSize, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white)
+            )
+    }
+
+    /// Two letters have to fit where one has room to be big.
+    private var monogramSize: CGFloat {
+        max(9, size * (avatar.initials.count > 1 ? 0.34 : 0.44))
+    }
+
+    static func color(for avatar: MailSenderAvatar) -> Color {
+        let hex = MailSenderAvatar.palette[avatar.paletteIndex]
+        return Color(
+            red: Double((hex >> 16) & 0xff) / 255,
+            green: Double((hex >> 8) & 0xff) / 255,
+            blue: Double(hex & 0xff) / 255
+        )
+    }
+}
+
 // MARK: - Rows
 
 private struct MailRow: View {
@@ -514,23 +664,26 @@ private struct MailRow: View {
 
     var body: some View {
         let sender = MailFormatting.sender(from: message.from)
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
-                if showsAccount, let account = message.account {
-                    Text(account).font(.caption2).foregroundStyle(Theme.accent).lineLimit(1)
+        HStack(spacing: 11) {
+            MailSenderAvatarView(from: message.from, size: 40)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    if showsAccount, let account = message.account {
+                        Text(account).font(.caption2).foregroundStyle(Theme.accent).lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Text(MailFormatting.conciseDate(from: message.date))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .layoutPriority(1)
                 }
-                Spacer(minLength: 4)
-                Text(MailFormatting.conciseDate(from: message.date))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .layoutPriority(1)
+                Text(sender.display.isEmpty ? "(no sender)" : sender.display)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                Text(message.subject.isEmpty ? "(no subject)" : message.subject)
+                    .font(.body)
+                    .lineLimit(2)
             }
-            Text(sender.display.isEmpty ? "(no sender)" : sender.display)
-                .font(.subheadline.weight(.medium))
-                .lineLimit(1)
-            Text(message.subject.isEmpty ? "(no subject)" : message.subject)
-                .font(.body)
-                .lineLimit(2)
         }
         .padding(.vertical, 2)
     }

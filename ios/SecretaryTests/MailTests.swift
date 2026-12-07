@@ -507,6 +507,56 @@ final class MailTests: XCTestCase {
                       "a name nobody really has still fits one file")
     }
 
+    // MARK: - Sender avatars
+
+    func testAnOrganizationGetsItsLogoAndAPersonTheirLetters() {
+        let brand = MailSenderAvatar(from: "Aarhus University <no-reply@au.test>")
+        XCTAssertEqual(brand.domain, "au.test")
+        XCTAssertEqual(brand.initials, "AU", "a brand without a picture still says who it is")
+        XCTAssertEqual(brand.logoURL?.absoluteString, "https://www.google.com/s2/favicons?domain=au.test&sz=128")
+
+        // The providers a letter comes through are not the name the letter comes from.
+        for raw in ["flapore1711@gmail.com", "a@googlemail.com", "a@outlook.com", "a@hotmail.com",
+                    "a@live.com", "a@icloud.com", "a@me.com", "a@yahoo.com", "a@proton.me",
+                    "a@protonmail.com", "hidden@private.icloud.com", "News@Lists.GMAIL.COM"] {
+            let avatar = MailSenderAvatar(from: raw)
+            XCTAssertNil(avatar.logoURL, "\(raw) is a person, not a brand")
+            XCTAssertFalse(avatar.initials.isEmpty, "\(raw) is never an empty circle")
+        }
+    }
+
+    func testAvatarInitialsComeFromTheNameAndTheAddressBehindIt() {
+        XCTAssertEqual(MailSenderAvatar(from: "Giuseppe Vitolo <g@example.com>").initials, "GV")
+        XCTAssertEqual(MailSenderAvatar(from: "\"Vitolo, Giuseppe\" <g@example.com>").initials, "VG",
+                       "the first word and the last of the name as the server wrote it")
+        XCTAssertEqual(MailSenderAvatar(from: "Ann <ann@example.com>").initials, "AN")
+        XCTAssertEqual(MailSenderAvatar(from: "flapore1711@gmail.com").initials, "FL",
+                       "no name at all: the mailbox part is all there is to show")
+        XCTAssertEqual(MailSenderAvatar(from: "").initials, "?")
+        XCTAssertEqual(MailSenderAvatar(from: "").domain, "")
+        XCTAssertNil(MailSenderAvatar(from: "").logoURL)
+    }
+
+    func testAvatarDomainIsTheMailHostAndNothingElse() {
+        XCTAssertEqual(MailSenderAvatar.domain(of: "x+tag@WWW.Example.com."), "example.com")
+        XCTAssertEqual(MailSenderAvatar.domain(of: "x@example.com:25"), "example.com")
+        XCTAssertEqual(MailSenderAvatar.domain(of: "no-reply@au.test"), "au.test")
+        XCTAssertNil(MailSenderAvatar.domain(of: "x@localhost"), "a host with no dot is no domain")
+        XCTAssertNil(MailSenderAvatar.domain(of: "no address at all"))
+        XCTAssertNil(MailSenderAvatar.domain(of: "x@exämple.com"), "nothing the favicon service can be asked about")
+        XCTAssertNil(MailSenderAvatar.domain(of: "x@[10.0.0.1]"), "a literal host is not a name")
+    }
+
+    func testOneSenderKeepsOneAvatarColor() {
+        let letter = MailSenderAvatar(from: "a@x.test")
+        XCTAssertTrue((0..<MailSenderAvatar.palette.count).contains(letter.paletteIndex))
+        XCTAssertEqual(letter.paletteIndex, MailSenderAvatar(from: "A <a@x.test>").paletteIndex,
+                       "the color follows the address, however the name happens to be written")
+        let across = Set(["a@x.test", "b@x.test", "c@y.test", "d@y.test", "e@z.test", "f@z.test", "g@w.test", "h@v.test"]
+            .map { MailSenderAvatar(from: $0).paletteIndex })
+        XCTAssertGreaterThan(across.count, 1, "senders do not all land on the same color")
+    }
+
     // MARK: - Search
 
     func testSearchMatchesSubjectSenderMailboxAndDate() {
