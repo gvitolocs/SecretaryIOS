@@ -1,0 +1,30 @@
+# Lucina's Phone screen: Xvfb :100, cage on it, Waydroid's UI inside that (deploy/tetris/phone/README.md).
+# Installed by deploy/tetris/phone/install-user-phone.sh into ~/.config/systemd/user/ of the account that
+# runs her Phone (the owner's own login account on tetris) and started with it. No root, and no User= line:
+# a user manager runs its units as the account that owns the manager.
+#
+# This one installs into default.target and not into tetris-vault.target, unlike the backends: it reads
+# nothing on the encrypted storage. The Android container is the distro's own system unit, up from boot;
+# a user manager orders nothing against a system unit, so this unit does not name it either — it simply
+# waits for the container's socket, which the launcher does with `waydroid wait-for-BOOT`.
+[Unit]
+Description=Lucina's Phone screen: Waydroid under cage on Xvfb (DISPLAY :100, 540x1200)
+Documentation=file:///home/nez/Projects/Lucina/SecretaryIOS/deploy/tetris/phone/README.md
+
+[Service]
+Type=simple
+ExecStart=%h/.local/libexec/lucina-android-session-run
+# A compositor that dies takes the picture with it, and the next view mints a fresh one; retry rather
+# than leave her Phone dark until somebody notices.
+Restart=on-failure
+RestartSec=10
+StartLimitIntervalSec=600
+StartLimitBurst=10
+# The launcher kills its own children; a compositor that ignores SIGTERM gets the SIGKILL after this.
+TimeoutStopSec=20s
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
