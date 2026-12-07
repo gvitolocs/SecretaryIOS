@@ -2374,14 +2374,20 @@ esac
             argv.contains("register-account\nimap\nada@example.com\n"),
             "{argv}"
         );
-        assert!(
-            argv.contains("--imap-host\nimap.example.com\n--imap-port\n993\n"),
-            "{argv}"
-        );
-        assert!(
-            argv.contains("--smtp-host\nsmtp.example.com\n--smtp-port\n465\n"),
-            "{argv}"
-        );
+        for (flag, value) in [
+            ("--username", "ada@example.com"),
+            ("--imap-host", "imap.example.com"),
+            ("--imap-port", "993"),
+            ("--smtp-host", "smtp.example.com"),
+            ("--smtp-port", "465"),
+        ] {
+            assert!(
+                argv.contains(&format!("{flag}\n{value}\n")),
+                "{flag} is not in {argv}"
+            );
+        }
+        assert!(!argv.contains("--pop3"), "{argv}");
+        assert!(!argv.contains("--jmap"), "{argv}");
         assert!(
             !argv.contains(secret),
             "the secret reached the argv: {argv}"
@@ -2445,7 +2451,16 @@ esac
         box_.register_account(&req).unwrap();
         let argv = seen(&dir);
         assert!(
-            argv.contains("--imap-host\nimap.example.com\n--imap-port\n993\n"),
+            argv.contains("register-account\nimap\nada@example.com\n"),
+            "{argv}"
+        );
+        assert!(
+            argv.contains("--imap-host\nimap.example.com\n"),
+            "the host was not lowercased away: {argv}"
+        );
+        assert!(argv.contains("--imap-port\n993\n"), "{argv}");
+        assert!(
+            argv.contains("--jmap-url\nhttps://jmap.example.com/.well-known/jmap\n"),
             "{argv}"
         );
         assert!(!argv.contains("abcd"), "{argv}");
