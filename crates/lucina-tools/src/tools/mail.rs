@@ -20,7 +20,7 @@ enum Action {
     Accounts,
     /// The newest messages in the inbox.
     List,
-    /// One message, by the uid from `list`.
+    /// One message, by the id or uid from `list`.
     Read,
     /// The files on one message.
     Attachments,
@@ -66,7 +66,7 @@ pub struct MailTool;
 
 fn message_id(uid: Option<u64>, id: Option<&str>) -> Result<String, String> {
     if let Some(id) = id.map(str::trim).filter(|s| !s.is_empty()) {
-        if id.chars().any(|c| c.is_control()) {
+        if id.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err("the message id is not valid".into());
         }
         return Ok(id.to_string());
@@ -91,7 +91,7 @@ impl Tool for MailTool {
     }
     fn description(&self) -> &'static str {
         "LuciMail on Juno. accounts: the addresses there and the tools each one allows. \
-list: the newest inbox messages (uid, date, from, subject). read: one message by uid or id. \
+list: the newest inbox messages (id, uid, date, from, subject). read: one message by uid or id; an Outlook or university mailbox lists Graph ids, which are not numbers. \
 attachments: the files on one message. attachment: one pdf or text file; Junk and Deleted stay closed. \
 folders: the folders. send: a real email from that address. \
 account is the address, and is required when more than one address can do the action. \
@@ -135,7 +135,17 @@ An address that was removed, or a tool that was taken off it, is refused. Sendin
             ),
             "read" => format!(
                 "mail read{where_} {}",
-                args.get("uid").and_then(Value::as_u64).unwrap_or(0)
+                args.get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        args.get("uid")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                            .to_string()
+                    })
             ),
             "folders" => format!("mail folders{where_}"),
             "attachments" | "attachment" => format!("mail attachment{where_}"),
@@ -169,6 +179,7 @@ An address that was removed, or a tool that was taken off it, is refused. Sendin
                     Ok(json!({
                         "account": name,
                         "messages": rows.into_iter().map(|r| json!({
+                            "id": r.id,
                             "uid": r.uid,
                             "date": r.date,
                             "from": r.from,
