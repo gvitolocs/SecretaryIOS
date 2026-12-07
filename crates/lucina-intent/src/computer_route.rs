@@ -61,38 +61,47 @@ impl App {
 }
 
 /// The one sentence naming the Cua space. It is a macro because the instructions below are
-/// `const`: the space itself comes from the `workspace_space!` macro of `lucina_computer_use`,
-/// so its name is spelled nowhere in this crate (LA-C077, TURN-40).
+/// `const`: they carry the marker (`lucina_computer_use::SPACE_MARKER`, spelled out because
+/// `concat!` takes literals only) where the name goes, as a `const` cannot read the
+/// environment, and `with_space` puts the desktop's real space in (LA-C077, TURN-40). Its
+/// name is spelled nowhere in this crate.
 #[macro_export]
 macro_rules! cua_space_note {
     () => {
         concat!(
             "Those tools are reached through the `cua` MCP server's `call_tool`, which requires space=\"",
-            lucina_computer_use::workspace_space!(),
+            "\u{27E6}space\u{27E7}",
             "\" (`list_spaces` shows it): a call without the space fails with \"missing field `space`\"."
         )
     };
 }
 
-/// The sentence on its own, for an instruction assembled at runtime.
-pub const SPACE_NOTE: &str = cua_space_note!();
+/// Instruction text of this module with the desktop's real space in place of the marker.
+pub fn with_space(text: &'static str) -> std::borrow::Cow<'static, str> {
+    lucina_computer_use::with_space(text)
+}
+
+/// The sentence on its own, with the desktop's real space: for an instruction assembled at runtime.
+pub fn space_note() -> std::borrow::Cow<'static, str> {
+    with_space(cua_space_note!())
+}
 
 /// Appended to the corrected request (the Outlook account and the rules of the sandbox).
-pub const READ_ONLY_SUFFIX: &str = concat!(
+const READ_ONLY_SUFFIX: &str = concat!(
     "Use the Outlook (givi@au.dk) tab already open and signed in in your one Chromium window, through accessibility tools (get_window_state, click, type_text, press_key). ",
     cua_space_note!(),
     " Read only: do not send, reply, forward, delete, move, archive or change anything."
 );
 
 /// The same for a request that names Gmail (Google account) and not Outlook.
-pub const READ_ONLY_SUFFIX_GMAIL: &str = concat!(
+const READ_ONLY_SUFFIX_GMAIL: &str = concat!(
     "Use the Gmail (Google account) tab already open and signed in in your one Chromium window, through accessibility tools (get_window_state, click, type_text, press_key). ",
     cua_space_note!(),
     " Read only: do not send, reply, forward, delete, move, archive or change anything."
 );
 
 /// For a request that asks for something that writes: no send path exists, so it stays a draft.
-pub const CONFIRM_SUFFIX: &str = concat!(
+const CONFIRM_SUFFIX: &str = concat!(
     "Use the Outlook (givi@au.dk) tab already open and signed in in your one Chromium window, through accessibility tools (get_window_state, click, type_text, press_key). ",
     cua_space_note!(),
     " Do not send, reply, forward, delete, move, archive or change anything now. If the request asks for one of these, only prepare it: describe exactly what you would do (or leave the text as an unsent draft), tell the owner, and ask for his explicit OK in your answer. Never click Send."
@@ -102,14 +111,14 @@ pub const CONFIRM_SUFFIX: &str = concat!(
 pub const SENT_HINT: &str = "For a question about sent mail, open the Sent folder (Sent Items, Posta inviata) first, and answer briefly with what you actually saw (yes or no).";
 
 /// For an AU site in her browser (not the mail): the four AU sites, quoted text, no logins.
-pub const AU_WEB_SUFFIX: &str = concat!(
+const AU_WEB_SUFFIX: &str = concat!(
     "Use your one Chromium window (a new tab with ctrl+t) through accessibility tools (get_window_state, click, type_text, press_key). ",
     cua_space_note!(),
     " Read only: stay on www.au.dk, mit.au.dk, brightspace.au.dk and pure.au.dk and links actually seen on their pages; quote the exact page text with its URL; stop at any login or credentials page and never type the owner's AU credentials."
 );
 
 /// For a public "who called" lookup in her browser: search pages and who-called sites, quoted, read only.
-pub const CALLER_WEB_SUFFIX: &str = concat!(
+const CALLER_WEB_SUFFIX: &str = concat!(
     "Use your one Chromium window (a new tab with ctrl+t) through accessibility tools (get_window_state, click, type_text, press_key). ",
     cua_space_note!(),
     " Read only: search the web for each phone number (a search engine and public who-called pages such as tellows, hvemringer.dk or who-called sites); for each number quote the exact text you saw with its URL, or say nothing was found. Never call, text, report or rate the number, never sign in, and decline cookies and terms."
@@ -213,10 +222,13 @@ const COMPUTER: &str = r"(?:\bsandbox\b|\blucina-workspace\b|\bchromium\b|\b(?:y
 const DESKTOP_JOB: &str = r"\b(?:install\w*|uninstall\w*|run|execute|launch|download\w*|update|upgrade|terminal|shell|apt|dpkg|sudo|\.?deb|installa\w*|disinstalla\w*|scarica\w*|esegui|avvia|lancia|install[ée]r\w*|k[øo]r|hent)\b";
 
 /// Added to a desktop job: what she can really do there.
-pub const DESKTOP_SUFFIX: &str = concat!(
-    "This is on your own Linux desktop (lucina-workspace), and it is the owner's own request, so do it and leave it done. Use what the job needs: the terminal (space_bash) runs commands as user cua, with passwordless sudo; files are under /home/cua (his downloads in ~/Downloads); get_window_state, click and type_text work on any window. ",
+/// Added to a desktop job: what she can really do there. Which user she is, where her home is
+/// and whether `sudo` asks for a password differ between her desktops, so the text tells her to
+/// look rather than naming the container's.
+const DESKTOP_SUFFIX: &str = concat!(
+    "This is on your own Linux desktop, and it is the owner's own request, so do it and leave it done. Use what the job needs: the terminal (space_bash) runs commands on the desktop (whoami and echo $HOME say the user and the home folder; his downloads are in ~/Downloads); get_window_state, click and type_text work on any window. ",
     cua_space_note!(),
-    " For a package: find the file or the name, install it with sudo apt-get install -y, and check that it is really installed. Never install or launch Firefox or a second browser, and leave the signed-in Chromium sessions alone unless the job is about them. Answer briefly with what you actually ran and how it ended; if something blocks it, say exactly what."
+    " For a package: find the file or the name, install it with sudo apt-get install -y (if the desktop asks for a password you do not have, stop and say so), and check that it is really installed. Never install or launch Firefox or a second browser, and leave the signed-in Chromium sessions alone unless the job is about them. Answer briefly with what you actually ran and how it ended; if something blocks it, say exactly what."
 );
 
 /// Asking to look at the mailbox.
@@ -538,13 +550,13 @@ pub fn task_text(text: &str, mode: Mode) -> String {
     let fixed = fix_stt(text);
     let fixed = fixed.trim();
     if mode == Mode::DesktopJob {
-        return format!("{fixed}\n\n{DESKTOP_SUFFIX}");
+        return format!("{fixed}\n\n{}", with_space(DESKTOP_SUFFIX));
     }
     if mode == Mode::ReadOnly && au_site(fixed).is_some() {
-        return format!("{fixed}\n\n{AU_WEB_SUFFIX}");
+        return format!("{fixed}\n\n{}", with_space(AU_WEB_SUFFIX));
     }
     if mode == Mode::ReadOnly && caller_lookup(fixed) {
-        return format!("{fixed}\n\n{CALLER_WEB_SUFFIX}");
+        return format!("{fixed}\n\n{}", with_space(CALLER_WEB_SUFFIX));
     }
     let app = app_of(fixed);
     let suffix = match (mode, app) {
@@ -553,6 +565,7 @@ pub fn task_text(text: &str, mode: Mode) -> String {
         (Mode::ReadOnly, App::Outlook) => READ_ONLY_SUFFIX,
         (Mode::ReadOnly, App::Gmail) => READ_ONLY_SUFFIX_GMAIL,
     };
+    let suffix = with_space(suffix);
     let sent = re!(
         r"\b(?:sent|send|sending)\b|posta inviata|inviat|mandat|spedit",
         "i"
@@ -678,7 +691,13 @@ mod tests {
             task.starts_with("on your pc sandbox install the steam deb"),
             "{task}"
         );
-        assert!(task.contains("passwordless sudo"), "{task}");
+        // Her desktop's user, home folder and sudo are not the same on every computer she has:
+        // the task sends her to look, and says what to do when sudo wants a password.
+        assert!(task.contains("whoami and echo $HOME"), "{task}");
+        assert!(
+            task.contains("if the desktop asks for a password you do not have, stop"),
+            "{task}"
+        );
         assert_eq!(p["ack"], "On it: I'm doing this on my computer now.");
         for t in [
             "run df -h in your terminal on your computer",
@@ -859,7 +878,7 @@ mod tests {
         assert_eq!(p["action"], "computer_task");
         let task = p["task"].as_str().unwrap();
         assert!(task.starts_with("Explore Outlook in your sandbox\n\n"));
-        assert!(task.contains(READ_ONLY_SUFFIX));
+        assert!(task.contains(with_space(READ_ONLY_SUFFIX).as_ref()));
         assert!(!task.to_lowercase().contains("explode"));
         assert_eq!(
             p["ack"],
@@ -882,7 +901,10 @@ mod tests {
             .unwrap()
             .starts_with("Ok, jeg åbner Outlook"));
         let p = plan("open Gmail in your own browser").unwrap();
-        assert!(p["task"].as_str().unwrap().contains(READ_ONLY_SUFFIX_GMAIL));
+        assert!(p["task"]
+            .as_str()
+            .unwrap()
+            .contains(with_space(READ_ONLY_SUFFIX_GMAIL).as_ref()));
         assert!(plan("ciao").is_none());
     }
 
@@ -892,7 +914,10 @@ mod tests {
         assert_eq!(classify(en), Some(Mode::ReadOnly));
         let p = plan(en).unwrap();
         assert!(
-            p["task"].as_str().unwrap().ends_with(CALLER_WEB_SUFFIX),
+            p["task"]
+                .as_str()
+                .unwrap()
+                .ends_with(with_space(CALLER_WEB_SUFFIX).as_ref()),
             "{p}"
         );
         assert!(p["ack"].as_str().unwrap().contains("read-only"), "{p}");
@@ -1069,11 +1094,14 @@ mod tests {
     }
 
     /// TURN-40: the accessibility tools are not their own MCP tools. Every instruction she
-    /// hands her desktop agent names the `call_tool` call and the space it requires, taken
-    /// from the one constant in `lucina_computer_use`.
+    /// hands her desktop agent names the `call_tool` call and the space it requires: written
+    /// with the marker, filled from the one place that knows her desktop.
     #[test]
     fn every_desktop_instruction_names_the_space() {
-        let space = lucina_computer_use::WORKSPACE_SPACE;
+        let space = lucina_computer_use::SandboxId::Workspace.space();
+        // The sentence is spelled with the marker `with_space` fills: if the two drift apart,
+        // every instruction below still ends with the marker instead of the name.
+        assert!(cua_space_note!().contains(lucina_computer_use::SPACE_MARKER));
         for (name, text) in [
             ("READ_ONLY_SUFFIX", READ_ONLY_SUFFIX),
             ("READ_ONLY_SUFFIX_GMAIL", READ_ONLY_SUFFIX_GMAIL),
@@ -1082,6 +1110,7 @@ mod tests {
             ("CALLER_WEB_SUFFIX", CALLER_WEB_SUFFIX),
             ("DESKTOP_SUFFIX", DESKTOP_SUFFIX),
         ] {
+            let text = with_space(text);
             assert!(text.contains("get_window_state"), "{name} lost its tools");
             assert!(
                 text.contains("call_tool"),
@@ -1094,6 +1123,10 @@ mod tests {
             assert!(
                 text.contains("list_spaces"),
                 "{name} does not say list_spaces: {text}"
+            );
+            assert!(
+                !text.contains(lucina_computer_use::SPACE_MARKER),
+                "{name} kept the marker: {text}"
             );
         }
         for text in [
@@ -1118,7 +1151,10 @@ mod tests {
             assert_eq!(classify(text), Some(Mode::ReadOnly), "{text}");
             let p = plan(text).unwrap();
             let task = p["task"].as_str().unwrap();
-            assert!(task.ends_with(AU_WEB_SUFFIX), "{task}");
+            assert!(
+                task.ends_with(with_space(AU_WEB_SUFFIX).as_ref()),
+                "{task}"
+            );
             assert!(!task.contains("Outlook"), "{task}");
             assert!(p["ack"].as_str().unwrap().contains("www.au.dk"), "{p}");
         }

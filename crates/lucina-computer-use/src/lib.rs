@@ -3,9 +3,11 @@
 //!
 //! The CUA stack itself is unchanged and stays outside this crate: the Cua
 //! Spaces daemon (`lucina-cua.service`, socket
-//! `Lucina/data/cua-runtime/cua.sock`) and the two containers it drives,
-//! `lucina-workspace` (Linux desktop, `local:lucina-workspace`) and
-//! `lucina-android` (`direct:127.0.0.1:32792`). This crate is the transport:
+//! `Lucina/data/cua-runtime/cua.sock`) and the two computers it drives. By
+//! default both are containers, `lucina-workspace` (Linux desktop,
+//! `local:lucina-workspace`) and `lucina-android`
+//! (`direct:127.0.0.1:32792`); [`Spaces`] is where the environment can name
+//! others, for a desktop reached by address. This crate is the transport:
 //!
 //! - [`parse_computer_result`]: Hermes' stream-json → receipts. A model saying
 //!   "done" proves nothing; only observed tool results do.
@@ -17,7 +19,7 @@
 //!   for the direct sandbox tools, so an outside agent can run a command or
 //!   click in the shared desktop without going through the model.
 //!
-//! Everything runs inside the containers: this crate never executes a host
+//! Everything runs inside her computers: this crate never executes a host
 //! command, and the launcher refuses to start unless the Hermes profile is
 //! pinned to `local:lucina-workspace`.
 
@@ -33,10 +35,7 @@ pub use client::{
     TASK_TIMEOUT,
 };
 pub use control::{control, run_task, shared_client, Control, SandboxId, Takeover, OWNER_LEASE};
-pub use sandbox::{
-    guest_path, image_of, text_of, Sandbox, ANDROID_SANDBOX_SHELL, ANDROID_SPACE,
-    WORKSPACE_SANDBOX_SHELL, WORKSPACE_SPACE,
-};
+pub use sandbox::{guest_path, image_of, text_of, with_space, Sandbox, Spaces, SPACE_MARKER};
 pub use viewer::{ViewMode, ViewTicket, ViewerConfig};
 
 use serde_json::{json, Value};

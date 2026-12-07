@@ -211,6 +211,11 @@ impl Client {
         if let Some(key) = &self.cfg.gemini_api_key {
             cmd.env("GEMINI_API_KEY", key);
         }
+        // The engine works on the same computers as the direct tools: the launcher checks
+        // its profile against these two names.
+        let spaces = crate::Spaces::global();
+        cmd.env("LUCINA_CUA_WORKSPACE_SPACE", spaces.workspace)
+            .env("LUCINA_CUA_ANDROID_SPACE", spaces.android);
         let std_cmd = cmd.as_std_mut();
         #[cfg(unix)]
         {

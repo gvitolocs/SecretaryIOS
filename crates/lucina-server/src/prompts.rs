@@ -322,7 +322,7 @@ impl Prompts {
             ));
         }
         if is_lucina {
-            parts.push(format!("{p}'s own computer (lucina-workspace) is a Linux desktop with a terminal: she runs shell commands there as user cua with sudo, clicks and types on its screen, and knows the list of her tools. Asked to do something on it, she does it, or quotes the actual error; she never says she has no terminal, no shell or no way to list her tools, and never asks the owner how or whether to look."));
+            parts.push(format!("{p}'s own computer is a Linux desktop with a terminal: she runs shell commands there, clicks and types on its screen, and knows the list of her tools. Asked to do something on it, she does it, or quotes the actual error; she never says she has no terminal, no shell or no way to list her tools, and never asks the owner how or whether to look."));
         }
         if is_lucina {
             parts.push(CONSISTENCY_RULE.into());
@@ -504,7 +504,7 @@ impl Prompts {
             format!("Decide whether the user wants a normal text reply, wants {p} to crawl/read/scrape a supplied URL with the web reader, wants {p} to generate a new image, wants {p} to generate a graph/chart from a spreadsheet, wants {p} to update/write a Google Drive spreadsheet, wants {p} to publish a social/news post{oracle_decide}, wants {p} to administer the current Discord server, or wants {p} to work on the code/project with DeepSeek Harness (not Cursor CLI)."),
             "Choose generate_image when the user asks for a visual deliverable or when an image is clearly the best useful output, not merely decorative. Avoid repeated or filler images.".into(),
             "Do not choose generate_image when the user is only discussing images, asking about a photo, asking for advice, or using words like create/send for non-image tasks.".into(),
-            concat!("Choose computer_task when the job needs your own computer (your isolated Linux desktop lucina-workspace with Chromium, a terminal and files, or your Android sandbox): operating a real browser (open, click, fill a form, log in, download), using a desktop or Android app, checking how a page looks, or whenever Giuseppe asks you to use your computer, desktop, sandbox or browser yourself. Put the whole job in task, in plain words. For only reading a public page's text, web_crawl_task is enough. Finding flights or trains (live prices, dates, filters) and ordering food on Wolt or Just Eat are computer_task too: write the task with the places, dates, restaurant and items in his words (\"my usual\": only items you know he orders; if you do not know them, ask him instead). A food order fills the basket and stops at the checkout page: he pays himself, never you. That desktop is a sandbox container on nezopt (not nezopt's host, not Giuseppe's Mac) and its only browser is Chromium; never install or launch Firefox. The agent that works there reaches its tools through the Cua MCP servers' `call_tool`, which requires space=\"", lucina_computer_use::workspace_space!(), "\" for the desktop and space=\"", lucina_computer_use::android_space!(), "\" for the phone (`list_spaces` shows them); a call without the space fails with \"missing field `space`\".").into(),
+            format!("Choose computer_task when the job needs your own computer (your own Linux desktop with Chromium, a terminal and files, or your Android sandbox): operating a real browser (open, click, fill a form, log in, download), using a desktop or Android app, checking how a page looks, or whenever Giuseppe asks you to use your computer, desktop, sandbox or browser yourself. Put the whole job in task, in plain words. For only reading a public page's text, web_crawl_task is enough. Finding flights or trains (live prices, dates, filters) and ordering food on Wolt or Just Eat are computer_task too: write the task with the places, dates, restaurant and items in his words (\"my usual\": only items you know he orders; if you do not know them, ask him instead). A food order fills the basket and stops at the checkout page: he pays himself, never you. That desktop is a machine of her own (not Giuseppe's own computers) and its only browser is Chromium; never install or launch Firefox. The agent that works there reaches its tools through the Cua MCP servers' `call_tool`, which requires space=\"{}\" for the desktop and space=\"{}\" for the phone (`list_spaces` shows them); a call without the space fails with \"missing field `space`\".", lucina_computer_use::SandboxId::Workspace.space(), lucina_computer_use::SandboxId::Android.space()).into(),
             "Choose web_crawl_task when the user supplies a URL and the answer/action depends on that page content, even if they do not explicitly say crawl/read/scrape. Do not answer from guesses about a URL title alone.".into(),
             "Also choose web_crawl_task for bare page links, \"this page\", \"what is this\", \"should I use this\", \"implement this\", \"teach yourself this\", comparisons, explanations, setup questions, or extraction/summarization requests about a supplied URL.".into(),
             "Choose web_crawl_task when the user explicitly asks you to look/search online for a public page/link and no URL was supplied. In that case leave url empty and put the search goal in query.".into(),
@@ -762,11 +762,11 @@ mod tests {
         let p = Prompts::minimal("Lucina");
         let sys = p.plan_system();
         assert!(
-            sys.contains(lucina_computer_use::WORKSPACE_SPACE),
+            sys.contains(lucina_computer_use::SandboxId::Workspace.space()),
             "the desktop space is missing from the computer_task rule"
         );
         assert!(
-            sys.contains(lucina_computer_use::ANDROID_SPACE),
+            sys.contains(lucina_computer_use::SandboxId::Android.space()),
             "the phone space is missing from the computer_task rule"
         );
     }

@@ -120,26 +120,29 @@ fn loopback_url(port: u64) -> Result<String, Error> {
 
 /// The sandbox's cua-spacesd URL from the Lucina Cua registry.
 pub fn machine_url(cfg: &ViewerConfig, sb: SandboxId) -> Result<String, Error> {
-    match sb {
-        SandboxId::Workspace => {
-            let v = read_json(&cfg.cua_home.join("sandboxes/lucina-workspace.json"))?;
-            let port = v
-                .pointer("/exposed_ports/3211")
-                .and_then(Value::as_u64)
-                .or_else(|| v.get("api_port").and_then(Value::as_u64))
-                .ok_or_else(|| Error::Viewer("lucina-workspace has no api port".into()))?;
-            loopback_url(port)
-        }
-        SandboxId::Android => {
-            // `direct:127.0.0.1:<port>`: the id is the address.
-            let port = sb
-                .space()
-                .strip_prefix("direct:127.0.0.1:")
-                .and_then(|p| p.parse::<u64>().ok())
-                .ok_or_else(|| Error::Viewer("android space is not a loopback address".into()))?;
-            loopback_url(port)
-        }
+    machine_url_of(cfg, sb.space())
+}
+
+/// The cua-spacesd URL of a space id: `direct:127.0.0.1:<port>` is its own
+/// address; the `local:lucina-workspace` container is reached on the port
+/// Docker gave it.
+fn machine_url_of(cfg: &ViewerConfig, space: &str) -> Result<String, Error> {
+    if let Some(port) = space
+        .strip_prefix("direct:127.0.0.1:")
+        .and_then(|p| p.parse::<u64>().ok())
+    {
+        return loopback_url(port);
     }
+    if space != crate::Spaces::DEFAULT_WORKSPACE_SPACE {
+        return Err(Error::Viewer(format!("{space} is not a loopback address")));
+    }
+    let v = read_json(&cfg.cua_home.join("sandboxes/lucina-workspace.json"))?;
+    let port = v
+        .pointer("/exposed_ports/3211")
+        .and_then(Value::as_u64)
+        .or_else(|| v.get("api_port").and_then(Value::as_u64))
+        .ok_or_else(|| Error::Viewer("lucina-workspace has no api port".into()))?;
+    loopback_url(port)
 }
 
 fn token(cfg: &ViewerConfig, sb: SandboxId) -> Result<String, Error> {
@@ -322,6 +325,34 @@ mod tests {
         )
         .unwrap();
         assert!(machine_url(&cfg, SandboxId::Workspace).is_err());
+    }
+
+    #[test]
+    fn a_direct_space_is_its_own_address_whichever_computer_it_is() {
+        // No registry file at all: a space reached by address needs none.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ViewerConfig {
+            cua_home: dir.path().into(),
+            cua_bin: "/bin/false".into(),
+        };
+        assert_eq!(
+            machine_url_of(&cfg, "direct:127.0.0.1:32181").unwrap(),
+            "http://127.0.0.1:32181"
+        );
+        for (space, why) in [
+            ("direct:192.168.1.9:3211", "not loopback"),
+            ("direct:127.0.0.1:0", "port 0"),
+            ("direct:127.0.0.1:70000", "no port number"),
+            (
+                "local:another-container",
+                "a local container is looked up by name",
+            ),
+        ] {
+            assert!(
+                machine_url_of(&cfg, space).is_err(),
+                "{space} ({why}) must not resolve"
+            );
+        }
     }
 
     #[test]

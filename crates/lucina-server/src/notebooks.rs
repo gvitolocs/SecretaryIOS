@@ -5,7 +5,8 @@
 //! - ingest: web pages and PDF links through the share pipeline's SSRF-safe fetch
 //!   (`share::extract`), YouTube through the video pipeline (yt-dlp captions, else local
 //!   Whisper; never Gemini or ZCode for a notebook), audio and video files through Whisper,
-//!   Office files and OCR from `share::extract`, files on Lucina's computer with `docker cp`;
+//!   Office files and OCR from `share::extract`, files on Lucina's computer (copied from
+//!   the container with `docker cp`, or over ssh from another computer of hers);
 //! - models: DeepSeek with Lucina's key (`cfg.deepseek`) and the local Qwen gateway;
 //! - embeddings: `lucina-notebooks-embed.service` (EmbeddingGemma 2 on the CPU, :8897);
 //! - notes: secretary-server's Keep store (`LUCINA_SECRETARY_SERVER_URL`, service token);
@@ -14,7 +15,10 @@
 //! Env: `LUCINA_NOTEBOOKS` (`off` disables), `LUCINA_NOTEBOOKS_DIR` (default
 //! `<data dir>/notebooks`), `LUCINA_NOTEBOOKS_EMBED_URL`, `LUCINA_NOTEBOOKS_TTS_URL`,
 //! `LUCINA_NOTEBOOKS_QWEN_URL`, `LUCINA_NOTEBOOKS_QWEN_MODEL`, `LUCINA_NOTEBOOKS_QWEN_KEY_FILE`,
-//! `LUCINA_NOTEBOOKS_SANDBOX` (container, default `lucina-workspace`).
+//! `LUCINA_NOTEBOOKS_SANDBOX` (container, default `lucina-workspace`), and for a computer of
+//! hers that is not a container (`Computer` below): `LUCINA_NOTEBOOKS_SSH` (`user@host`, such
+//! as `tetris@tetris` for her desktop on the phone) and `LUCINA_NOTEBOOKS_HOME` (her home
+//! there, default `/home/cua/`).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -269,15 +273,11 @@ impl Extractor for LucinaExtractor {
     }
 
     async fn sandbox(&self, path: &str, dest_dir: &Path) -> anyhow::Result<PathBuf> {
-        if !path.starts_with("/home/cua/") || path.split('/').any(|p| p == "..") {
-            anyhow::bail!("only files under /home/cua/ on Lucina's computer");
+        let computer = Computer::from_env()?;
+        if !computer.holds(path) {
+            anyhow::bail!("only files under {} on Lucina's computer", computer.home());
         }
-        let container = env("LUCINA_NOTEBOOKS_SANDBOX").unwrap_or_else(|| "lucina-workspace".into());
-        let size = tokio::process::Command::new("docker")
-            .args(["exec", &container, "stat", "-c", "%s %F", path])
-            .kill_on_drop(true)
-            .output()
-            .await?;
+        let size = computer.stat(path).kill_on_drop(true).output().await?;
         let info = String::from_utf8_lossy(&size.stdout).trim().to_owned();
         let (bytes, kind) = info.split_once(' ').unwrap_or(("", ""));
         if !size.status.success() || kind != "regular file" {
@@ -289,19 +289,168 @@ impl Extractor for LucinaExtractor {
         tokio::fs::create_dir_all(dest_dir).await?;
         let name = path.rsplit('/').next().unwrap_or("file");
         let dest = dest_dir.join(name);
-        let out = tokio::time::timeout(
-            Duration::from_secs(300),
-            tokio::process::Command::new("docker")
-                .arg("cp")
-                .arg(format!("{container}:{path}"))
-                .arg(&dest)
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await??;
+        let out = tokio::time::timeout(Duration::from_secs(300), computer.copy(path, &dest)?.output()).await??;
         if !out.status.success() {
             anyhow::bail!("copying from Lucina's computer failed: {}", String::from_utf8_lossy(&out.stderr).trim());
         }
         Ok(dest)
+    }
+}
+
+/// Lucina's computer as notebooks reach it: the container, with `docker` (the default:
+/// `LUCINA_NOTEBOOKS_SANDBOX`), or another computer of hers over ssh
+/// (`LUCINA_NOTEBOOKS_SSH`, `user@host`, with this server's own key and known hosts).
+/// Files come only from under her home there (`LUCINA_NOTEBOOKS_HOME`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Computer {
+    Container(String),
+    Ssh { host: String, home: String },
+}
+
+/// The server's own key or nothing: no password prompt, and an unknown host key is refused.
+const SSH: [&str; 6] = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=yes"];
+
+/// Quoted for the shell at the other end: single quotes, with nothing else interpreted.
+fn quoted(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+impl Computer {
+    fn from_env() -> anyhow::Result<Self> {
+        Self::from_lookup(|k| env(k))
+    }
+
+    fn from_lookup(look: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let look = |k: &str| look(k).filter(|v| !v.trim().is_empty());
+        let Some(host) = look("LUCINA_NOTEBOOKS_SSH") else {
+            return Ok(Self::Container(
+                look("LUCINA_NOTEBOOKS_SANDBOX").unwrap_or_else(|| "lucina-workspace".into()),
+            ));
+        };
+        // A destination, never an option of ssh: one word of user, host, dot, dash.
+        if host.starts_with('-') || !host.chars().all(|c| c.is_ascii_alphanumeric() || "@.-_".contains(c)) {
+            anyhow::bail!("LUCINA_NOTEBOOKS_SSH must be `user@host`, not {host:?}");
+        }
+        let home = look("LUCINA_NOTEBOOKS_HOME").unwrap_or_else(|| "/home/cua/".into());
+        let home = if home.ends_with('/') { home } else { format!("{home}/") };
+        Ok(Self::Ssh { host, home })
+    }
+
+    /// Her home folder on that computer, with its closing slash.
+    fn home(&self) -> &str {
+        match self {
+            Self::Container(_) => "/home/cua/",
+            Self::Ssh { home, .. } => home,
+        }
+    }
+
+    /// A path under her home, with no `..`: the only files that may leave her computer.
+    fn holds(&self, path: &str) -> bool {
+        path.starts_with(self.home()) && !path.split('/').any(|p| p == "..")
+    }
+
+    /// `stat -c "%s %F"` of the file there: its size and its kind.
+    fn stat(&self, path: &str) -> tokio::process::Command {
+        match self {
+            Self::Container(c) => {
+                let mut cmd = tokio::process::Command::new("docker");
+                cmd.args(["exec", c.as_str(), "stat", "-c", "%s %F", path]);
+                cmd
+            }
+            Self::Ssh { host, .. } => {
+                let mut cmd = tokio::process::Command::new("ssh");
+                cmd.args(SSH).arg(host).arg(format!("stat -c '%s %F' -- {}", quoted(path)));
+                cmd
+            }
+        }
+    }
+
+    /// The command that copies the file there into `dest`.
+    fn copy(&self, path: &str, dest: &Path) -> std::io::Result<tokio::process::Command> {
+        match self {
+            Self::Container(c) => {
+                let mut cmd = tokio::process::Command::new("docker");
+                cmd.arg("cp").arg(format!("{c}:{path}")).arg(dest);
+                Ok(cmd)
+            }
+            Self::Ssh { host, .. } => {
+                let mut cmd = tokio::process::Command::new("ssh");
+                cmd.args(SSH).arg(host).arg(format!("cat -- {}", quoted(path)));
+                cmd.stdout(std::fs::File::create(dest)?);
+                Ok(cmd)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod computer_tests {
+    use super::*;
+
+    #[test]
+    fn her_container_is_the_default_and_its_home_is_cua_s() {
+        let c = Computer::from_lookup(|k| (k == "LUCINA_NOTEBOOKS_SANDBOX").then(|| "other-box".into())).unwrap();
+        assert_eq!(c, Computer::Container("other-box".into()));
+        assert_eq!(c.home(), "/home/cua/");
+        assert_eq!(
+            Computer::from_lookup(|_| None).unwrap(),
+            Computer::Container("lucina-workspace".into())
+        );
+        assert!(c.holds("/home/cua/Documents/notes.pdf"));
+        for p in ["/etc/passwd", "/home/cua/../nez/.ssh/id_ed25519", "/home/cuax/file", "home/cua/file"] {
+            assert!(!c.holds(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn another_computer_of_hers_is_reached_by_ssh_under_its_own_home() {
+        let c = Computer::from_lookup(|k| match k {
+            "LUCINA_NOTEBOOKS_SSH" => Some("tetris@tetris".into()),
+            "LUCINA_NOTEBOOKS_HOME" => Some("/home/tetris".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(c, Computer::Ssh { host: "tetris@tetris".into(), home: "/home/tetris/".into() });
+        assert!(c.holds("/home/tetris/Documents/notes.pdf"));
+        // The container's home is not hers there.
+        assert!(!c.holds("/home/cua/Documents/notes.pdf"));
+        assert!(!c.holds("/home/tetrisx/file"));
+        // The container named in the environment is not consulted once ssh is named.
+        let c = Computer::from_lookup(|k| match k {
+            "LUCINA_NOTEBOOKS_SSH" => Some("u@h".into()),
+            "LUCINA_NOTEBOOKS_SANDBOX" => Some("other-box".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(c.home(), "/home/cua/");
+    }
+
+    #[test]
+    fn a_destination_that_is_not_user_at_host_is_refused() {
+        for bad in ["-oProxyCommand=evil", "a b", "u@h;rm", "u@h/x"] {
+            assert!(
+                Computer::from_lookup(|k| (k == "LUCINA_NOTEBOOKS_SSH").then(|| bad.into())).is_err(),
+                "{bad:?}"
+            );
+        }
+        // A blank value is "not set": the container stays.
+        assert_eq!(
+            Computer::from_lookup(|_| Some("  ".into())).unwrap(),
+            Computer::Container("lucina-workspace".into())
+        );
+    }
+
+    #[test]
+    fn the_path_is_one_quoted_word_for_the_remote_shell() {
+        assert_eq!(quoted("/home/tetris/my notes.pdf"), "'/home/tetris/my notes.pdf'");
+        assert_eq!(quoted("it's"), "'it'\\''s'");
+        assert_eq!(quoted("a;rm -rf ~"), "'a;rm -rf ~'");
+        let c = Computer::from_lookup(|k| (k == "LUCINA_NOTEBOOKS_SSH").then(|| "u@h".into())).unwrap();
+        let said: Vec<String> = c.stat("it's").as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(said.last().unwrap(), "stat -c '%s %F' -- 'it'\\''s'");
+        // The container route passes the path as it is: no shell reads it.
+        let d = Computer::Container("box".into());
+        let said: Vec<String> = d.stat("it's").as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(said, ["exec", "box", "stat", "-c", "%s %F", "it's"].map(String::from));
     }
 }
