@@ -6,8 +6,8 @@
 //! takes them away. `POST /v1/mail/send` really sends; the caller is who asked.
 //!
 //! - `POST /v1/mail/accounts` the addresses and their tools
-//! - `POST /v1/mail/list`  `{count?, account?, folder?, since_uid?}` the newest messages of one folder
-//! - `POST /v1/mail/read`  `{uid, account?, folder?}` one message, with its html and files
+//! - `POST /v1/mail/list`  `{count?, account?, folder?, since_uid?}` the newest messages of one folder, each with the `id` to read it by
+//! - `POST /v1/mail/read`  `{id | uid, account?, folder?}` one message, with its html and files
 //! - `POST /v1/mail/folders` `{account?}` the folders of one address
 //! - `POST /v1/mail/entities` the entities on the desk and what each address may do
 //! - `POST /v1/mail/send`  `{to, subject, text, account?}` send from that address
@@ -79,6 +79,29 @@ fn since_uid_of(body: &Value) -> Result<Option<u64>, ApiError> {
     }
 }
 
+/// The message to read: the `id` `/v1/mail/list` printed, or the `uid` of an
+/// app that only knows IMAP. A Microsoft Graph id of an Outlook or university
+/// mailbox is not a number, so `id` is how such a letter is reached.
+fn message_id_of(body: &Value) -> Result<String, ApiError> {
+    if let Some(id) = body.get("id").filter(|v| !v.is_null()) {
+        let id = match id {
+            Value::String(raw) => raw.trim().to_string(),
+            Value::Number(n) => n.to_string(),
+            _ => return Err(bad("id must be a message id")),
+        };
+        secretary_core::validate::mail_id("id", &id)?;
+        return Ok(id);
+    }
+    match body.get("uid") {
+        None | Some(Value::Null) => Err(bad("uid or id is required")),
+        Some(uid) => uid
+            .as_u64()
+            .filter(|uid| *uid > 0)
+            .map(|uid| uid.to_string())
+            .ok_or_else(|| bad("uid must be a number of at least 1")),
+    }
+}
+
 async fn accounts(State(st): State<AppState>, headers: HeaderMap) -> ApiResult {
     forward(&st, Call::mail_accounts().with_caller(&caller(&headers))).await
 }
@@ -111,15 +134,12 @@ async fn read(
     headers: HeaderMap,
     JsonBody(body): JsonBody<Value>,
 ) -> ApiResult {
-    let uid = body
-        .get("uid")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| bad("uid is required"))?;
+    let id = message_id_of(&body)?;
     let account = account_of(&body)?;
     let folder = folder_of(&body)?;
     forward(
         &st,
-        Call::mail_read_in(uid, account, folder.as_deref())?.with_caller(&caller(&headers)),
+        Call::mail_read_id(&id, account, folder.as_deref())?.with_caller(&caller(&headers)),
     )
     .await
 }
@@ -298,6 +318,50 @@ mod tests {
             call.body(),
             Some(&json!({"uid": 7, "account": "ada@example.com"}))
         );
+    }
+
+    #[test]
+    fn a_read_by_a_graph_id_is_forwarded_as_an_id() {
+        let id = "AAMkADJkZDQyLWM0MzQtNDM1Yy0hMDAwLTY3NTlmNmM0MzQy=";
+        let body = json!({"id": id, "account": "au810677@uni.au.dk", "folder": "Junk"});
+        assert_eq!(message_id_of(&body).unwrap(), id);
+        let call = Call::mail_read_id(
+            &message_id_of(&body).unwrap(),
+            account_of(&body).unwrap(),
+            folder_of(&body).unwrap().as_deref(),
+        )
+        .unwrap();
+        assert_eq!(
+            call.body(),
+            Some(&json!({"id": id, "account": "au810677@uni.au.dk", "folder": "Junk"}))
+        );
+        // A numeric id is a uid again, so an older Lucina answers it, and the
+        // `uid` an app sends today needs no change at all.
+        assert_eq!(message_id_of(&json!({"id": " 43620 "})).unwrap(), "43620");
+        assert_eq!(message_id_of(&json!({"uid": 43_620})).unwrap(), "43620");
+        assert_eq!(
+            Call::mail_read_id(&message_id_of(&json!({"uid": 43_620})).unwrap(), None, None)
+                .unwrap()
+                .body(),
+            Some(&json!({"uid": 43620}))
+        );
+        // The id wins when a caller sends both.
+        assert_eq!(
+            message_id_of(&json!({"id": "AAMk1", "uid": 7})).unwrap(),
+            "AAMk1"
+        );
+        for bad in [
+            json!({}),
+            json!({"uid": null, "id": null}),
+            json!({"id": ""}),
+            json!({"id": "two words"}),
+            json!({"id": "7\nread ada"}),
+            json!({"id": {"account": "ada"}}),
+            json!({"uid": 0}),
+            json!({"uid": "seven"}),
+        ] {
+            assert!(message_id_of(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
