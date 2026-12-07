@@ -36,6 +36,12 @@ pub const MAX_ID_LEN: usize = 128;
 pub const MAX_FOLDER_CHARS: usize = 64;
 /// Max length of a mail message id, Graph ids being long opaque strings.
 pub const MAX_MAIL_ID_CHARS: usize = 512;
+/// Max length of a mail protocol or provider preset.
+pub const MAX_PROTOCOL_CHARS: usize = 32;
+/// Max length of the mail address of an account being registered.
+pub const MAX_EMAIL_CHARS: usize = 200;
+/// Max length of an app password or JMAP bearer token.
+pub const MAX_SECRET_CHARS: usize = 4096;
 
 fn invalid(field: &'static str, message: impl Into<String>) -> Error {
     Error::Invalid {
@@ -117,6 +123,73 @@ pub fn mail_id(field: &'static str, s: &str) -> Result<()> {
             format!("must be 1..={MAX_MAIL_ID_CHARS} characters of a message id"),
         ))
     }
+}
+
+/// A mail protocol or provider preset: one lowercase word `lucimail` can match,
+/// of `[a-z0-9-]`, never starting or ending with a dash. Lucina's
+/// `/mail/register/*` routes apply the same rule.
+pub fn mail_protocol(field: &'static str, s: &str) -> Result<()> {
+    let ok = !s.is_empty()
+        && s.len() <= MAX_PROTOCOL_CHARS
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid(
+            field,
+            format!("must be 1..={MAX_PROTOCOL_CHARS} characters of a lowercase protocol name"),
+        ))
+    }
+}
+
+/// A mail address: one mailbox at one domain, no display name and no second
+/// address. Lucina's own check is the same and a step stricter.
+pub fn email(field: &'static str, s: &str) -> Result<()> {
+    let ok = !s.is_empty()
+        && s.len() <= MAX_EMAIL_CHARS
+        && s.matches('@').count() == 1
+        && !s
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | ','))
+        && s.split_once('@').is_some_and(|(_, host)| {
+            !host.is_empty() && host.contains('.') && !host.starts_with('.') && !host.ends_with('.')
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid(
+            field,
+            format!("must be one mail address of at most {MAX_EMAIL_CHARS} characters"),
+        ))
+    }
+}
+
+/// The id of a registration that waits for the owner in the browser: the
+/// alphabet of a session id, since it names one waiting run of the program.
+pub fn registration_id(field: &'static str, s: &str) -> Result<()> {
+    session_id(field, s)
+}
+
+/// The secret of a mail account: an app password or a JMAP bearer token. It
+/// travels in a request body and nowhere else — not in a path, a query, an
+/// argument or a log line — and is never quoted back in an error.
+pub fn secret(field: &'static str, s: &str) -> Result<()> {
+    if s.is_empty() {
+        return Err(invalid(field, "must not be empty"));
+    }
+    if s.len() > MAX_SECRET_CHARS {
+        return Err(invalid(
+            field,
+            format!("must be at most {MAX_SECRET_CHARS} characters"),
+        ));
+    }
+    if s.chars().any(char::is_control) {
+        return Err(invalid(field, "must not contain control characters"));
+    }
+    Ok(())
 }
 
 /// A shopping language: `it`, `en` or `da`.
@@ -419,6 +492,54 @@ mod tests {
         ] {
             assert!(mail_id("id", bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_registration_names_a_protocol_an_address_and_a_secret() {
+        for good in [
+            "gmail",
+            "outlook",
+            "imap",
+            "pop3",
+            "jmap",
+            "proton-bridge",
+            "fastmail",
+        ] {
+            assert!(mail_protocol("protocol", good).is_ok(), "{good:?}");
+        }
+        for bad in [
+            "",
+            "Gmail",
+            "gmail ",
+            "gmail; id",
+            "-imap",
+            "imap-",
+            "im ap",
+            &"x".repeat(MAX_PROTOCOL_CHARS + 1),
+        ] {
+            assert!(mail_protocol("protocol", bad).is_err(), "{bad:?}");
+        }
+        assert!(email("email", "ada@example.com").is_ok());
+        for bad in [
+            "",
+            "ada",
+            "ada@example",
+            "ada@exa mple.com",
+            "a@b@c.com",
+            "Ada <ada@example.com>",
+            &format!("{}@example.com", "x".repeat(MAX_EMAIL_CHARS)),
+        ] {
+            assert!(email("email", bad).is_err(), "{bad:?}");
+        }
+        assert!(registration_id("registration_id", "reg_1-A").is_ok());
+        for bad in ["", "reg 1", "reg/../1", &"x".repeat(MAX_SESSION_ID_LEN + 1)] {
+            assert!(registration_id("registration_id", bad).is_err(), "{bad:?}");
+        }
+        assert!(secret("secret", "sq3v-abcdef-7k9m").is_ok());
+        assert!(secret("secret", "").is_err());
+        assert!(secret("secret", "a\nb").is_err());
+        assert!(secret("secret", &"x".repeat(MAX_SECRET_CHARS)).is_ok());
+        assert!(secret("secret", &"x".repeat(MAX_SECRET_CHARS + 1)).is_err());
     }
 
     #[test]
