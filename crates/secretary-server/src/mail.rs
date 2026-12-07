@@ -11,6 +11,14 @@
 //! - `POST /v1/mail/folders` `{account?}` the folders of one address
 //! - `POST /v1/mail/entities` the entities on the desk and what each address may do
 //! - `POST /v1/mail/send`  `{to, subject, text, account?}` send from that address
+//! - `POST /v1/mail/protocols` what LuciMail can register: protocols, presets, fields
+//! - `POST /v1/mail/register/start` `{protocol, email}` the link and code of a sign-in to approve
+//! - `POST /v1/mail/register/finish` `{registration_id}` the approval the owner gave
+//! - `POST /v1/mail/register/account` `{protocol, email, secret, host/port?}` an address that opens with a password
+//!
+//! The `secret` of a registration is read out of the body and put back into a
+//! body of its own, so nothing else the caller sent travels with it. It is
+//! never an argument, never a path and never part of a log line.
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -192,6 +200,104 @@ async fn send(
     .await
 }
 
+/// What LuciMail can register: the protocols, the provider presets and the
+/// fields each one takes.
+async fn protocols(State(st): State<AppState>, headers: HeaderMap) -> ApiResult {
+    forward(&st, Call::mail_protocols().with_caller(&caller(&headers))).await
+}
+
+/// The sign-in of `gmail` or `outlook` starts. The answer is the link and the
+/// code the owner approves in a browser; no password of his is asked for here.
+async fn register_start(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    JsonBody(body): JsonBody<Value>,
+) -> ApiResult {
+    let protocol = field(&body, "protocol")?;
+    let email = field(&body, "email")?;
+    if !email_ok(email) {
+        return Err(bad("that is not an email address"));
+    }
+    forward(
+        &st,
+        Call::mail_register_start(protocol, email)?.with_caller(&caller(&headers)),
+    )
+    .await
+}
+
+/// A registration the owner has just approved in the browser is put on the desk.
+async fn register_finish(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    JsonBody(body): JsonBody<Value>,
+) -> ApiResult {
+    let id = field(&body, "registration_id")?;
+    forward(
+        &st,
+        Call::mail_register_finish(id)?.with_caller(&caller(&headers)),
+    )
+    .await
+}
+
+/// An account that opens with an app password or a JMAP bearer token. Only the
+/// fields of a registration are read out of the request and put into a body of
+/// their own, so nothing else the caller sent travels on with the secret — and
+/// the secret itself is never named back.
+async fn register_account(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    JsonBody(body): JsonBody<Value>,
+) -> ApiResult {
+    let out = registration_body(&body)?;
+    forward(
+        &st,
+        Call::mail_register_account(out)?.with_caller(&caller(&headers)),
+    )
+    .await
+}
+
+/// The body that goes on to Lucina: the three fields of a registration and the
+/// settings it names, nothing else of what the caller sent. The secret is read
+/// and put back as it came; an error says which field is wrong and never what
+/// was in it.
+fn registration_body(body: &Value) -> Result<Value, ApiError> {
+    let protocol = field(body, "protocol")?;
+    let email = field(body, "email")?;
+    if !email_ok(email) {
+        return Err(bad("that is not an email address"));
+    }
+    let secret = match body.get("secret") {
+        None | Some(Value::Null) => return Err(bad("secret is required")),
+        Some(Value::String(raw)) => {
+            let raw = raw.trim();
+            if raw.is_empty() {
+                return Err(bad("secret is required"));
+            }
+            raw
+        }
+        Some(_) => return Err(bad("secret must be the password as text")),
+    };
+    let mut out = json!({"protocol": protocol, "email": email, "secret": secret});
+    for key in REGISTRATION_SETTINGS {
+        if let Some(value) = body.get(key).filter(|v| !v.is_null()) {
+            out[key] = value.clone();
+        }
+    }
+    Ok(out)
+}
+
+/// The fields of a registration that say where a mailbox is, not who opens it.
+const REGISTRATION_SETTINGS: &[&str] = &[
+    "username",
+    "imap_host",
+    "imap_port",
+    "smtp_host",
+    "smtp_port",
+    "pop3_host",
+    "pop3_port",
+    "jmap_url",
+];
+
 fn field<'a>(body: &'a Value, key: &str) -> Result<&'a str, ApiError> {
     body.get(key)
         .and_then(Value::as_str)
@@ -226,6 +332,10 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/mail/folders", post(folders))
         .route("/v1/mail/entities", post(entities))
         .route("/v1/mail/send", post(send))
+        .route("/v1/mail/protocols", post(protocols))
+        .route("/v1/mail/register/start", post(register_start))
+        .route("/v1/mail/register/finish", post(register_finish))
+        .route("/v1/mail/register/account", post(register_account))
 }
 
 #[cfg(test)]
@@ -373,5 +483,93 @@ mod tests {
             "/api/secretary/mail/folders"
         );
         assert_eq!(Call::mail_entities().path(), "/api/secretary/mail/entities");
+    }
+
+    #[test]
+    fn a_registration_body_carries_the_secret_and_nothing_else() {
+        let body = json!({
+            "protocol": " imap ",
+            "email": "ada@example.com",
+            "secret": "sq3v-abcdef-7k9m",
+            "imap_host": "imap.example.com",
+            "imap_port": 993,
+            "jmap_url": null,
+            "account": "someone.else@example.com",
+            "text": "a field of no business here",
+        });
+        let out = registration_body(&body).unwrap();
+        assert_eq!(
+            out,
+            json!({
+                "protocol": "imap",
+                "email": "ada@example.com",
+                "secret": "sq3v-abcdef-7k9m",
+                "imap_host": "imap.example.com",
+                "imap_port": 993,
+            })
+        );
+        let call = Call::mail_register_account(out).unwrap();
+        assert_eq!(call.path(), "/api/secretary/mail/register/account");
+        // The secret is a body field: not in the path, not in the debug line.
+        assert!(!call.path().contains("sq3v"));
+        assert!(!format!("{call:?}").contains("sq3v"));
+
+        for (bad, message) in [
+            (
+                json!({"protocol": "imap", "email": "ada@example.com"}),
+                "secret is required",
+            ),
+            (
+                json!({"protocol": "imap", "email": "ada@example.com", "secret": "  "}),
+                "secret is required",
+            ),
+            (
+                json!({"protocol": "imap", "email": "ada@example.com", "secret": 7}),
+                "secret must be the password as text",
+            ),
+            (
+                json!({"protocol": "imap", "email": "ada example.com", "secret": "sq3v"}),
+                "that is not an email address",
+            ),
+            (
+                json!({"email": "ada@example.com", "secret": "sq3v"}),
+                "protocol is required",
+            ),
+        ] {
+            let e = registration_body(&bad).unwrap_err();
+            assert_eq!(e.message, message, "{bad}");
+            assert_eq!(e.status, StatusCode::BAD_REQUEST);
+            assert!(!e.message.contains("sq3v"), "{:?}", e.message);
+        }
+        // A protocol that is not a word is refused on the way out, not here.
+        let rogue = json!({"protocol": "imap; reboot", "email": "ada@example.com", "secret": "x"});
+        assert!(Call::mail_register_account(registration_body(&rogue).unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_sign_in_starts_with_a_protocol_and_an_address() {
+        let body = json!({"protocol": "gmail", "email": "ada@example.com"});
+        let call = Call::mail_register_start(
+            field(&body, "protocol").unwrap(),
+            field(&body, "email").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(call.path(), "/api/secretary/mail/register/start");
+        assert_eq!(
+            call.body(),
+            Some(&json!({"protocol": "gmail", "email": "ada@example.com"}))
+        );
+        assert!(field(&json!({"protocol": " "}), "protocol").is_err());
+        assert!(field(&json!({}), "protocol").is_err());
+        // A sign-in that waits for the owner is named by its id alone.
+        let pending = json!({"registration_id": "reg-7"});
+        let call = Call::mail_register_finish(field(&pending, "registration_id").unwrap()).unwrap();
+        assert_eq!(call.path(), "/api/secretary/mail/register/finish");
+        assert_eq!(call.body(), Some(&json!({"registration_id": "reg-7"})));
+        assert!(Call::mail_register_finish("reg 7").is_err());
+        assert_eq!(
+            Call::mail_protocols().path(),
+            "/api/secretary/mail/protocols"
+        );
     }
 }
