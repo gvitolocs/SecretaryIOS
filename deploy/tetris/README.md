@@ -1,4 +1,4 @@
-# tetris: moving Lucina's offloaded backends off nezopt (plan TM-C004, files TM-C002..C008)
+# tetris: moving Lucina's offloaded backends off nezopt (plan TM-C004, files TM-C002..C008, TM-C016)
 
 **Status: the plan, the scripts it assumed, and inert config. Nothing here is installed, loaded, built or run by anybody.**
 `deploy/tetris/` holds this README, `install-binary.sh`, `tetris-receive`, `vault/`, `exposure/` and `test-tetris.sh`, and
@@ -7,9 +7,18 @@ hand, on the host it names. No key, token, passphrase or value is in any file he
 placeholders are written in capitals (`TETRIS_TAILNET_IP`, `NEZOPT_TAILNET_IP`, `PUBLIC_KEY_BASE64_PLACEHOLDER`,
 `FORWARD_SSH_PORT`, `TETRIS_SSH_PORT`, ...), and the vault passphrase is typed at cryptsetup's prompts and written nowhere.
 
-The seven `<name>-tetris` rows in `deploy/targets.tsv` are **disabled** and the seven `[deploy.<name>-tetris]` recipes in
-`.lucina/pipeline.toml` mirror the `<name>-surya` ones. They change no behaviour: the nezopt runtime of every one of these
-binaries keeps building and deploying on nezopt until its row is switched on.
+TM-C016 widens the plan from "the backends on nezopt" to **tetris owning the whole of Lucina's own side**: the app gateway
+`secretary-server` (an eighth row, and the only tetris row whose other half runs on **p1** rather than nezopt), the mail
+program `lucimail` with its OAuth grants (today on **Juno**, the owner's laptop, on a plain disk), and Lucina's two
+computers — her Computer and her Phone, `cua-spacesd` on the phone's own desktop and in Waydroid — today two Docker
+containers on nezopt. Those three are the last things named "elsewhere" in this plan; after them p1 is Caddy alone, nezopt
+is the build host and the GPU, and Juno is a laptop again.
+
+The eight `<name>-tetris` rows in `deploy/targets.tsv` are **disabled** and the eight `[deploy.<name>-tetris]` recipes in
+`.lucina/pipeline.toml` mirror the `<name>-surya` ones. They change no behaviour: the nezopt runtime of seven of them and
+the p1 runtime of `secretary-server` keep building and deploying where they run today, until the row is switched on.
+`lucimail` is not one of the eight: it is not built from this tree, so it has no row and no recipe and is pushed by hand
+(see "Pushing binaries"), and it is the ninth name `tetris-receive` takes.
 
 ## Why tetris and not surya
 
@@ -22,9 +31,10 @@ that already run on it. tetris is a bigger phone with real free disk, so the bac
 
 | Host | What it is | What stays / moves |
 |---|---|---|
-| **tetris** | CMF Phone 1, **native aarch64 Debian 13.8**, glibc 2.41, 8-core (A55 + A78), **6.9 GiB RAM**, **100 GiB free** on `/dev/sdc82`. Vendor kernel already has `CONFIG_DM_CRYPT=y` and `CONFIG_BLK_DEV_LOOP=y`. Builds nothing, pulls nothing; nezopt pushes binaries over ssh. | target for the offloaded backends (waves below) |
-| **nezopt** | x86_64 AI/GPU server and **build host**: `llama-server`, `lucina-notebooks-embed`, `lucina-memo` (Whisper), `lucina-media` (ML), `lucina-com3d2`, `lucina-agentd`. Builds every tetris binary with `cargo zigbuild` and pushes it. | keeps a **fallback copy** of each moved service running through cutover; the ML/GPU/agentd work never moves (needs the GPU / is the builder) |
-| **p1 / p2** (Oracle) | the public Caddy edge and the always-on front: `secretary-server`, `secretary-mcp`, `lucina-otp-relay`. | **repoints its Caddy upstreams and env URLs wave by wave** at tetris; one-line rollback per wave. Nothing is built or served from the backends here |
+| **tetris** | CMF Phone 1, **native aarch64 Debian 13.8**, glibc 2.41, 8-core (A55 + A78), **6.9 GiB RAM**, **100 GiB free** on `/dev/sdc82`. Vendor kernel already has `CONFIG_DM_CRYPT=y` and `CONFIG_BLK_DEV_LOOP=y`. Builds nothing, pulls nothing; nezopt pushes binaries over ssh. | target for the whole of it: the offloaded backends, the app gateway, the mail program and **Lucina's own two computers** (waves below) |
+| **nezopt** | x86_64 AI/GPU server and **build host**: `llama-server`, `lucina-notebooks-embed`, `lucina-memo` (Whisper), `lucina-media` (ML), `lucina-com3d2`, `lucina-agentd`. Builds every tetris binary with `cargo zigbuild` and pushes it. | keeps a **fallback copy** of each moved service running through cutover; the ML/GPU/agentd work never moves (needs the GPU / is the builder). Its two Docker CUA containers, `lucina-workspace` and `lucina-android`, are **retired** by the last step (see "Lucina's two computers") |
+| **p1 / p2** (Oracle) | the public Caddy edge and the always-on front: `secretary-server`, `secretary-mcp`, `lucina-otp-relay`. | **repoints its Caddy upstreams and env URLs wave by wave** at tetris; one-line rollback per wave. Wave 4 moves `secretary-server` itself, and p1 is left with Caddy, `secretary-mcp` and the OTP relay |
+| **juno** | the owner's laptop (LucinaOS): `lucina-devd`, its own copy of the vault, and until now **LuciMail** — the program in `~/.local/bin/lucimail`, its accounts and OAuth grants in `/data/lucina/mail` on an unencrypted disk. | **loses LuciMail** (wave 3): the program and its state move to tetris, the laptop keeps nothing of the mail |
 | **lubmi** | VPN / Mysterium exit and the **Infisical** server. | **unchanged** by this plan; secrets keep their home there |
 | **surya** (surya-debian) | the first offload phone, CLI workers only. | **no backends moved here** (see above); its `-surya` rows stay disabled |
 
@@ -37,7 +47,9 @@ for one week, then stop it. Waves run in order; do not start a wave before the p
 |---|---|---|---|
 | **1** | `lucina-diagnostics-tetris`, `secretary-maps-tetris`, `secretary-nclient-tetris` | `lucina-diagnostics`, `secretary-maps`, `secretary-nclient` | stateless-ish, independent, already proven on the surya path; a self-contained first move |
 | **2** | `secretary-instagram-tetris`, `secretary-pixiv-tetris`, `lucina-proactive-tetris` | `secretary-instagram`, `secretary-pixiv`, `lucina-proactive` | media plugins (own cache, disk-hungry) and proactive (needs the Postgres/Honcho forward from step 0) |
-| **3** | `lucina-rs-tetris` (+ LuciMail Gmail/API forwarding) | `lucina` (package `lucina-server`) | the main Lucina server itself, last, once every backend it calls is already on tetris and reachable |
+| **3** | `lucina-rs-tetris`, plus `lucimail` pushed by hand (its Gmail/API forwarding moves with it) | `lucina` (package `lucina-server`), `lucimail` | the main Lucina server itself, once every backend it calls is on tetris; the mail program moves with the one server that calls it |
+| **4** | `secretary-server-tetris` | `secretary-server` | the public app gateway: p1 keeps the certificate and Caddy and moves one `reverse_proxy` target to the phone |
+| **last** | no rows and no recipes: `lucina-spacesd@desktop.service` and `lucina-spacesd@android.service` (Waydroid) on tetris | not built from this tree | her Computer and her Phone become the phone's own desktop and its own Waydroid, so the two `LUCINA_CUA_*_SPACE` names are repointed and nezopt's containers go away |
 
 ## What is here, and what is still owed
 
@@ -47,7 +59,7 @@ and every tetris row of `deploy/targets.tsv` is `disabled`.
 | File | Where it lives | Modelled on | What it does |
 |---|---|---|---|
 | `install-binary.sh` | `deploy/tetris/install-binary.sh` | `deploy/surya/install-binary.sh` | on nezopt: asks the guard again, ties the bytes to the build marker, pushes one binary as the stdin of the forced command |
-| `tetris-receive` | `deploy/tetris/tetris-receive` → `/usr/local/sbin/tetris-receive` on tetris (installed there by `vault/tetris-create`) | `deploy/surya/surya-receive` | the ONE command the push key may run: install one of the seven, keep `.prev`, restart, fail unless active (and `/health` for diagnostics) |
+| `tetris-receive` | `deploy/tetris/tetris-receive` → `/usr/local/sbin/tetris-receive` on tetris (installed there by `vault/tetris-create`) | `deploy/surya/surya-receive` | the ONE command the push key may run: install one of the nine, keep `.prev`, restart, fail unless active (and `/health` for diagnostics); `lucimail` installs without a restart, being a command line tool |
 | `vault/` (create/unlock/lock/verify, target, drop-ins) | `deploy/tetris/vault/` | `deploy/surya/vault/` | the LUKS2 container, its lifecycle, and the plaintext guarantee as checks |
 | `exposure/` (ACL, second sshd on nezopt for the forward, push sshd, nftables fence, ssh config) | `deploy/tetris/exposure/` | `deploy/surya/exposure/` | templates, applied by nobody |
 | `test-tetris.sh` | `deploy/tetris/test-tetris.sh` | `deploy/surya/test-surya.sh` | the `deploy shell tests` gate: `sh scripts/check-deploy-sh.sh` |
@@ -95,7 +107,7 @@ TM-C001. So:
 
 ### Two recipe differences from surya the runbook depends on
 
-The recipes mirror `*-surya`, but two of the seven can not be a literal copy because the binary name is not the runtime
+The recipes mirror `*-surya`, but two of the eight can not be a literal copy because the binary name is not the runtime
 prefix, or the crate is not in the root workspace:
 
 - **`lucina-rs-tetris`** builds package **`lucina-server`**, whose binary is **`lucina`** (not `lucina-rs`), so the marker
@@ -111,6 +123,10 @@ prefix, or the crate is not in the root workspace:
   `--target-dir "${CARGO_TARGET_DIR:-target}"` so the aarch64 binary and its marker land in the **shared root `target`**
   where `install-binary.sh` looks — not in the crate's own `<name>/target`. The build still runs on nezopt (that is where
   the path deps live), then pushes to tetris; tetris does not build them.
+
+**`secretary-server-tetris`**, the eighth, is the plain shape: package, binary, unit and receiver name are all
+`secretary-server`, so neither difference above applies and `install-binary.sh` needs no mapping for it. What is new about
+it is not the push but the runbook — its other half runs on p1, and its wave is 4.
 
 ## Encrypted storage (tetris)
 
@@ -132,6 +148,10 @@ and until then nothing that needs it starts or writes.
   `tetris-vault-locked.service`, `ProtectSystem=strict` + `ReadWritePaths=/srv/tetris` on every service, no swap on disk
   and `Storage=volatile` journald. The `vault/` files of this branch implement it; `tetris-verify` refuses to start the
   services when any check fails.
+- Inside are seven directories, all `0700` and owned by `lucina-svc`: `data`, `mail`, `broker`, `etc`, `forward`, `cache`,
+  `tmp`. TM-C016 adds **`mail`**: it is where LuciMail keeps its account files and OAuth grants, which until now sat in
+  `/data/lucina/mail` on Juno's plain disk. Nothing else may live outside the container, and `tetris-verify` checks the
+  mode and the owner of all seven (one that drifted fails by name).
 
 Preflight on tetris (read-only; **all must pass**):
 
@@ -160,10 +180,24 @@ command; `tetris-receive` accepts exactly `install <name> <sha256> <commit>` for
 the new one in, restarts the unit and **fails unless it is active** (and, for diagnostics, unless `127.0.0.1:8794/health`
 answers). The `SURYA_PUSH_HOST` pattern is
 reused as `TETRIS_PUSH_HOST` (default alias `tetris-push`). **Whoever holds the push key can run any aarch64 binary as
-`lucina-svc`** — that is why the key lives on nezopt and `lucina-svc` is unprivileged. `tetris-receive` lists the seven
+`lucina-svc`** — that is why the key lives on nezopt and `lucina-svc` is unprivileged. `tetris-receive` lists the nine
 accepted names and, for `lucina-rs`, installs the pushed `lucina` bytes as `/home/lucina-svc/.local/bin/lucina-rs`, the
 name the unit runs (see the two recipe differences above); the standalone-crate paths of instagram/pixiv are a nezopt-side
 build concern, not a receiver one.
+
+`lucimail` is the ninth name, and the only one with no row, no recipe and no unit: it is not built from this tree. The
+owner puts its aarch64 binary on nezopt and pushes it as the stdin of the same forced command, by hand:
+
+```sh
+sha=$(sha256sum lucimail | cut -d' ' -f1)
+ssh tetris-push "install lucimail $sha <40-hex-commit>" < lucimail     # commit: where the binary came from, recorded not checked
+```
+
+The receiver writes it to `/home/lucina-svc/.local/bin/lucimail`, keeps `.prev` and records `.deployed` exactly like every
+other name, and stops there: it restarts nothing, because there is no `lucimail.service`. The mail tools run it as a child
+process, so a locked vault can neither fail a mail push nor leave a stale one running — and the server that calls it picks
+the new program up when that unit next starts, which is why the mail move happens in the same wave as `lucina-rs` and its
+unit is restarted once by hand.
 
 nezopt already has the owner's standing login into the phone. The ACL grants nezopt one port on tetris,
 `TETRIS_SSH_PORT`, and that port serves the phone's whole sshd, so the login account is reachable over it as well: nezopt
@@ -180,7 +214,7 @@ Mirror `deploy/surya/exposure/` with `surya` → `tetris`, `tag:surya` → `tag:
 - Postgres `127.0.0.1:5432` and Honcho `127.0.0.1:8000` (loopback only on nezopt): reached from tetris over the forward
   user on a **second sshd** on nezopt (`FORWARD_SSH_PORT`, any free port but 22), `tetris-forward.service` on tetris binds
   `127.0.0.1` only. The forward key pair is made **on tetris, in the encrypted storage**; only `id_ed25519.pub` leaves it.
-- Inbound to tetris, two sources and nothing else: **p1 → the six service ports of the plan** (one ACL rule per wave, the
+- Inbound to tetris, two sources and nothing else: **p1 → the seven service ports of the plan** (one ACL rule per wave, the
   table below) and **nezopt → `tag:tetris:TETRIS_SSH_PORT`** (the push). **No Tailscale SSH** for the tag; the nftables
   fence on nezopt drops everything from tetris to nezopt but the forward port.
 
@@ -196,12 +230,12 @@ Mirror `deploy/surya/exposure/` with `surya` → `tetris`, `tag:surya` → `tag:
 
   Wave 1 needs all three of its ports from the first day: step 6 of a wave repoints p1's upstreams, and an ACL that only
   carried 8794 would cut maps and nclient off at that moment. A rule reaches nothing until its service listens on tetris,
-  so the wave 2 and wave 3 rules are inert the day the snippet is loaded; the owner who wants strictly one wave at a
+  so the wave 2, wave 3 and wave 4 rules are inert the day the snippet is loaded; the owner who wants strictly one wave at a
   time leaves out the rules of the waves not in force (and adds them back with their wave, in a reviewed commit).
 - **`TETRIS_SSH_PORT` is never 22.** It is the port of the sshd that takes the push key, and the `tests` block below denies
   `tag:tetris:22` to p1 and to nezopt alike — a policy with 22 filled in can not be saved. The sshd on tetris therefore
   listens on a port of its own (`exposure/tetris-sshd-push.conf` is a Match block of it, never the standard port).
-- The ACL `tests` block asserts `tag:tetris -> nezopt:22` is denied, that p1 gets exactly the six ports above and no SSH,
+- The ACL `tests` block asserts `tag:tetris -> nezopt:22` is denied, that p1 gets exactly the seven ports above and no SSH,
   and that nezopt gets `TETRIS_SSH_PORT` only. Check the rest of the policy for any broad rule (`*:*`,
   `autogroup:member`) that would already cover `tag:tetris`.
 
@@ -237,15 +271,17 @@ sshd and the forward user, delete nezopt's push key and its `~/.ssh/config` host
 `authorized_keys.d/lucina-svc`, reload sshd, `sudo tetris-lock`; to remove the container **copy anything to keep off the
 phone first** (it is unrecoverable once gone), then `sudo rm /var/lib/tetris-vault/vault.img` and its fstab line.
 
-### A wave, step by step (diagnostics shown; maps/nclient/instagram/pixiv/proactive follow the same shape)
+### A wave, step by step (diagnostics shown; the other six follow the same shape, and secretary-server takes wave 4's three differences)
 
 For each runtime, one at a time:
 
 1. Switch `<name>-tetris` to `enabled` (reviewed commit to main).
 2. tetris, **before the first deploy**: install the unit (adapt the nezopt unit; `EnvironmentFile`s and data dir under
    `/srv/tetris`, bind `127.0.0.1:<port>,TETRIS_TAILNET_IP:<port>`) with `10-vault.conf` + `20-sandbox.conf`,
-   `WantedBy=tetris-vault.target`, `daemon-reload` and `enable`, **not** start (no binary yet). With storage unlocked, the
-   owner copies old data in by hand over their own ssh session into `/srv/tetris/data/<name>/` (the push key cannot carry
+   `WantedBy=tetris-vault.target`, `daemon-reload` and `enable`, **not** start (no binary yet). Wave 4 adapts **p1's**
+   unit instead, and it becomes a `lucina-svc` user unit there too: nothing on tetris runs as root or as a named account.
+   With storage unlocked,
+   the owner copies old data in by hand over their own ssh session into `/srv/tetris/data/<name>/` (the push key cannot carry
    data). For maps/instagram/pixiv check free space first (`df /srv/tetris`) — caches are large.
 3. nezopt, once, **the baseline record**: a runtime with no ledger entry is refused by `deploy-guard check` (exit 3), so
    the first deploy cannot start. From a clean detached checkout of `origin/main`, take the merge lock and record main's
@@ -256,8 +292,10 @@ For each runtime, one at a time:
 5. Check `/health` on tetris loopback, and the named port from p1.
 6. p1: point the relevant Caddy upstream at tetris instead of nezopt (`deploy/lucina-diagnostics/Caddyfile.p1`,
    `deploy/secretary-nclient/Caddyfile.snippet`, `deploy/secretary-instagram/Caddyfile.snippet`,
-   `deploy/secretary-pixiv/Caddyfile.snippet`; maps via its `X-Maps-Upstream-Key` upstream), `caddy reload`.
-7. Keep the nezopt copy running **one week** as the fallback; then stop it.
+   `deploy/secretary-pixiv/Caddyfile.snippet`; maps via its `X-Maps-Upstream-Key` upstream; wave 4 is the one line of
+   `deploy/Caddyfile.p1` that proxies `getsecretary.tech`), `caddy reload`.
+7. Keep the nezopt copy running **one week** as the fallback; then stop it. Wave 4 keeps **p1's** copy instead, and the
+   mail program has no copy anywhere — its fallback is Juno's own, untouched until the week is up.
 
 **Rollback (per service):** repoint p1's Caddy back to nezopt and reload (one line); the nezopt copy never stopped during
 the window, so nothing else is needed. Reports/data written on tetris in the meantime are copied back by hand.
@@ -276,14 +314,101 @@ through nezopt); do not treat wave 1 as done on alerts alone, and do not stop th
 - proactive: needs the Postgres (5432) and Honcho (8000) forward from step 0 exercised first. Uses
   `GROCERY_DATABASE_URL`, `LUCINA_PROACTIVE_DATABASE_URL`, `HONCHO_API_KEY` against `127.0.0.1:5432`/`:8000` on tetris.
 
-### Wave 3 — lucina-rs and LuciMail forwarding
+### Wave 3 — lucina-rs, and LuciMail with it
 
-Move `lucina-rs` (the `lucina` binary from `lucina-server`) **last**, once every backend it calls already lives on tetris
-and is reachable on tetris's loopback / tailnet. Repoint `LUCINA_SECRETARY_SERVER_URL` and the per-backend upstream URLs in
+Move `lucina-rs` (the `lucina` binary from `lucina-server`) once every backend it calls already lives on tetris and is
+reachable on tetris's loopback / tailnet. Repoint `LUCINA_SECRETARY_SERVER_URL` and the per-backend upstream URLs in
 the tetris copy of `lucina.env` (placed by hand in `/srv/tetris/etc`, or via the broker) at the tetris instances. Apply the
-`lucina` vs `lucina-rs` install-name mapping noted above. LuciMail Gmail/API forwarding moves with it (the same
-forward/vault pattern). Rollback: repoint p1's Caddy and the app base URLs to the nezopt `lucina-rs`, which keeps running
-as the fallback for the week.
+`lucina` vs `lucina-rs` install-name mapping noted above. Rollback: repoint p1's Caddy and the app base URLs to the nezopt
+`lucina-rs`, which keeps running as the fallback for the week.
+
+LuciMail moves in this wave, because the only thing that calls it is that server. It comes off **Juno** — where the
+program is `~/.local/bin/lucimail` and its accounts and OAuth grants are `/data/lucina/mail`, on an unencrypted disk —
+and onto tetris:
+
+1. the program goes to `/home/lucina-svc/.local/bin/lucimail` with the by-hand push above: no row, no recipe, no restart;
+2. its state goes to `/srv/tetris/mail`, on the encrypted container. The owner copies `/data/lucina/mail` there over their
+   own ssh session while the vault is unlocked, then `chmod -R go-rwx /srv/tetris/mail` (the directory is already
+   `0700 lucina-svc`, from `tetris-create`), and checks the accounts answer with `lucimail capabilities`;
+3. the tetris `lucina.env` names the local program and the vault directory,
+   `LUCINAMAIL_BIN=/home/lucina-svc/.local/bin/lucimail` and `LUCINAMAIL_DIR=/srv/tetris/mail`
+   (`LUCIMAIL_BIN` / `LUCIMAIL_DIR` are the same two knobs under the newer names), and **leaves the ssh one unset**
+   (`LUCINAMAIL_SSH`, `LUCIMAIL_SSH`): that unset is the whole of the move, the server runs the program itself instead of
+   asking Juno to run it;
+4. the unit restarts once, by hand (`systemctl --user restart lucina-rs.service`), because a command line tool has no unit
+   of its own to restart;
+5. Juno is emptied only after the week: its `/data/lucina/mail` shredded and its `lucimail` removed. The grants themselves
+   stay valid (the same Google accounts), so nothing needs re-authenticating; revoking them is the fallback if the phone
+   is lost.
+
+Rollback of the mail half, while Juno still holds its copy: set the ssh knob back to Juno's alias in `lucina.env`, restart
+`lucina-rs.service`, and the tools shell out as they do today.
+
+### Wave 4 — secretary-server, the public gateway
+
+`secretary-server` is the app gateway: the iOS, web and desktop clients dial `https://getsecretary.tech/v1/...`, p1's Caddy
+terminates TLS for it, and the proxy hands it to the gateway on `127.0.0.1:8800` (`deploy/Caddyfile.p1`,
+`deploy/secretary-server.service`). TM-C016 makes it the eighth tetris row, and the one whose other half is **p1** rather
+than nezopt. Three things are different from waves 1-3 because of that:
+
+- the row's closure is `secretary-server`'s own paths plus `deploy/tetris`, and its recipe is the aarch64 `cargo zigbuild`
+  of the same package the p1 recipe builds for musl (`[deploy.secretary-server]` stays as it is until the week is up);
+- the ACL gains the phone's `8800`, because that proxy hop now crosses the tailnet instead of p1's loopback. It is the only
+  public-facing port of the plan: every other port on tetris is reached by p1's Caddy for a named upstream, and nothing on
+  the phone listens outside `127.0.0.1` and the tailnet;
+- the fallback is not a copy on nezopt — it is **p1's own running unit**, untouched, and Caddy's `reverse_proxy` line, one
+  edit away.
+
+Steps, in the shape of a wave: switch `secretary-server-tetris` to `enabled` (reviewed commit), install the unit on tetris
+as a `lucina-svc` user unit named `secretary-server.service` with `10-vault.conf` + `20-sandbox.conf`, bound to
+`127.0.0.1:8800,TETRIS_TAILNET_IP:8800` and `WantedBy=tetris-vault.target`; `lagent deploy secretary-server-tetris`
+(builds, pushes, restarts, fails unless active); then move what it holds, by hand and while the vault is unlocked, because
+the push key carries binaries and not data — the state directory p1 keeps as `StateDirectory=secretary` (the device list
+and the session store) goes to `/srv/tetris/data/secretary-server/`, and the env file to `/srv/tetris/etc`.
+`SECRETARY_TRUST_PROXY` stays set on tetris: Caddy still fronts the request and still writes the client address into
+`X-Forwarded-For`, so login rate limits keep working per client and not per proxy.
+
+Check before p1 lets go: the route answers on tetris loopback, a real sign-in from the iOS app through
+`TETRIS_TAILNET_IP:8800` from p1, and wave 3's `lucina-rs` and the gateway reach each other on the phone. Only then does
+p1's Caddy point at `tetris:8800` and reload; p1's own unit stops a week later.
+
+**Rollback:** one line back in `/etc/caddy/Caddyfile` and `caddy reload`. Nothing else was stopped or moved in the window,
+so the clients are on p1 again; anything the app wrote to the phone's store meanwhile is copied back by hand.
+
+## Lucina's two computers (the last step)
+
+Her Computer and her Phone are two `cua-spacesd` spaces, and `crates/lucina-computer-use` reads which two from the
+environment (`Spaces`: `LUCINA_CUA_WORKSPACE_SPACE`, `LUCINA_CUA_ANDROID_SPACE`, and the absolute paths of the two stdio
+MCP proxies `LUCINA_CUA_WORKSPACE_SHELL`, `LUCINA_CUA_ANDROID_SHELL`). Today those names mean two Docker containers on
+nezopt — `local:lucina-workspace`, whose port the Cua registry resolves from `exposed_ports`, and the published Android
+port. Under full tetris ownership both computers are the phone itself:
+
+- **Lucina's Computer** — `lucina-spacesd@desktop.service`, the phone's own Wayland desktop, answering on `127.0.0.1:3211`;
+- **Lucina's Phone** — Waydroid running, and `lucina-spacesd@android.service` on the Android side of it, answering on
+  `127.0.0.1:3213`.
+
+```
+LUCINA_CUA_WORKSPACE_SPACE=direct:127.0.0.1:3211      # her Computer: the phone's own desktop
+LUCINA_CUA_ANDROID_SPACE=direct:127.0.0.1:3213        # her Phone: the Waydroid container on it
+```
+
+A `direct:127.0.0.1:<port>` space needs no registry and no container: the space id *is* the address, so
+`machine_url` answers it from the name alone and the live-view socket is that port on the phone's loopback, which p1
+already proxies the way it proxies the desktop now. This step has **no row and no recipe** — `cua-spacesd` and Waydroid are
+not built from this tree, and `tetris-receive` does not take them: nothing is pushed. The owner enables the two units on
+tetris, sets the two names in `/srv/tetris/etc/lucina.env`, points the two `..._SHELL` names at the phone's own copies of
+the proxy scripts, and restarts `lucina-rs.service`. Each proxy refuses to start unless its daemon's socket exists, and
+exposes only the one space named on its command line, so a wrong name fails there rather than reaching elsewhere.
+
+Doing it: enable Waydroid and the two `lucina-spacesd@` units (they hang off `tetris-vault.target` like every other
+service, so they do not start while storage is locked), check both spaces answer on the phone, repoint the four names,
+restart `lucina-rs.service`, and check her Computer and her Phone from the app. **Then stop nezopt's two containers** and
+keep them stopped for the week; `docker rm` and the image prune are the last thing done in the whole plan, once nothing
+calls them. Watch memory rather than disk: Waydroid and a desktop session on top of the backends is the first step of this
+plan that is not disk-bound, so `free -h` with both units up decides whether Android stays or goes back to nezopt.
+
+**Rollback:** unset the two space names (their defaults are nezopt's containers), restart `lucina-rs.service`,
+`docker start` the two containers. Nothing on the phone is undone: its own desktop simply stops being called.
 
 ## Per-secret inventory (names only; values never written down)
 
@@ -299,7 +424,9 @@ as the fallback for the week.
 | instagram session/cookie + cache signing key (names per `instagram.env`) | secretary-instagram | `/srv/tetris/etc` | broker | rotate/reissue |
 | pixiv session + cache signing key (names per `pixiv.env`) | secretary-pixiv | `/srv/tetris/etc` | broker | rotate/reissue |
 | `GROCERY_DATABASE_URL`, `LUCINA_PROACTIVE_DATABASE_URL` (Postgres role passwords), `HONCHO_API_KEY` | lucina-proactive, lucina-rs | `/srv/tetris/etc` | broker | change the roles' passwords |
-| luciMail Gmail/API forwarding credentials (names per `lucina.env`) | wave 3 | `/srv/tetris/etc` | broker | revoke the OAuth grants |
+| LuciMail account files and the OAuth grants inside them (names only; the values are in the files) | `lucimail`, run by lucina-rs | `/srv/tetris/mail` (0700, the vault) | owner, by hand from Juno's `/data/lucina/mail` | revoke the grants at the provider; the phone holds the only copy after the week |
+| the gateway's own signing/session store (names per its env file) | secretary-server | `/srv/tetris/etc`, state under `/srv/tetris/data` | broker / by hand | rotate the signing keys; every device pairs again |
+| the two Cua space credentials (her Computer, her Phone) | `lucina-spacesd@desktop`, `lucina-spacesd@android`, the live view | `/srv/tetris/etc` | owner, by hand | revoke both space credentials, and the two units answer nothing |
 
 No plaintext copy of `lucina.env` goes to tetris: services get single secrets through the broker
 (`infisical-broker exec ... --env NAME=secret://...`, the `deploy/lucina-memo/70-infisical.conf` pattern) or files the owner
@@ -315,11 +442,14 @@ places by hand in `/srv/tetris/etc`.
    role passwords and the Honcho key (reachable through the forward).
 5. **Revoke the broker's machine identity** in Infisical and rotate every secret in its one tetris folder.
 6. **Rotate the per-service secrets** from the inventory (diagnostics tokens, maps/instagram/pixiv keys, nclient secrets,
-   Telegram token, Gmail/API forwarding grants).
-7. **p1**: repoint the Caddy proxies for every moved service back to nezopt (the nezopt copies were kept as fallback).
+   Telegram token, the LuciMail OAuth grants, the gateway's own signing keys, the two Cua space credentials).
+7. **p1**: repoint the Caddy proxies for every moved service back to nezopt (the nezopt copies were kept as fallback) — and
+   for `secretary-server` back to **p1's own unit**, because wave 4's fallback is p1 itself and never was nezopt.
 8. **Wipe tetris** when back in hand: copy anything still needed **off the phone first** (erase is final), then
    `sudo cryptsetup luksErase /var/lib/tetris-vault/vault.img`, then reinstall. Also delete the push key pair on nezopt
-   (`~/.ssh/tetris-push*`) and its `~/.ssh/config` host.
+   (`~/.ssh/tetris-push*`) and its `~/.ssh/config` host. The two computers go with it — `/srv/tetris/mail` included, which
+   is why its grants are revoked at step 6 — and her Computer and her Phone come back on nezopt by unsetting the two
+   `LUCINA_CUA_*_SPACE` names and starting the two containers again, which were only ever stopped.
 9. **Look back**: nezopt `journalctl -u ssh` for `tetris-fwd` and `nft list table inet tetris_fence` counters for the
    window, then record the incident (`ops_record`).
 
@@ -337,8 +467,21 @@ places by hand in `/srv/tetris/etc`.
   `install-binary.sh` reads (`$CARGO_TARGET_DIR`, else the repo's own `target`); `test-tetris.sh` checks the recipe and the
   pusher against each other.
 - **Ports**: reuse the nezopt service ports — `8794` lucina-diagnostics, `8840` secretary-maps, `8870` secretary-nclient,
-  `8871` secretary-instagram, `8872` secretary-pixiv, `8790` lucina-rs — bound to `127.0.0.1,TETRIS_TAILNET_IP`; the exact
-  alert/diagnostics path to p1 is undecided (same open item as surya step 1). The ACL grants p1 exactly these six.
+  `8871` secretary-instagram, `8872` secretary-pixiv, `8790` lucina-rs, `8800` secretary-server — bound to
+  `127.0.0.1,TETRIS_TAILNET_IP`; the exact alert/diagnostics path to p1 is undecided (same open item as surya step 1). The
+  ACL grants p1 exactly these seven. Of them only `8800` is public-facing, and it is public only through p1's Caddy: no
+  client reaches the phone directly, and no certificate moves there either.
+- **`lucimail` is pushed, never deployed**: it has no row and no recipe (it is not built from this tree), so
+  `install-binary.sh` refuses it and the by-hand `ssh tetris-push "install lucimail <sha256> <commit>"` is the only path.
+  Its `.deployed` record names the commit it came from, and nothing checks that against `HEAD` — the owner's build does.
+  Whoever maintains the program on Juno today must be told where it lives after wave 3.
+- **Her two computers are not runtimes either**: `lucina-spacesd` and Waydroid are the phone's own software, so the last
+  step changes no deploy file at all. What is open about it is memory, not plumbing — a Wayland desktop and a Waydroid
+  container beside eight backends on 6.9 GiB — and the answer decides whether Android follows the desktop to tetris or
+  stays a container on nezopt.
+- **The gateway is the one row that moves a public service**: p1 is the fallback for its week instead of nezopt, and the app
+  URLs never change. What is owed before its wave is a decision on the session/device store: it moves by hand into
+  `/srv/tetris/data`, so every device stays paired; a re-pair instead would be the cleaner cutover and is the owner's call.
 - `FORWARD_SSH_PORT` (second sshd on nezopt, not 22) and `TETRIS_SSH_PORT` (tetris's own sshd, **never 22**) are chosen by
   the owner.
 - **The ACL grows one rule against "inbound only from p1"**: `nezopt -> tag:tetris:TETRIS_SSH_PORT`, without which nezopt
