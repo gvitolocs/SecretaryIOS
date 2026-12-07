@@ -1682,3 +1682,206 @@ relation = "port"
 confidence = "confirmed"
 rely_on = ["protocol v1.0 messages", "basic catalogue v1", "data model and binding", "functions and expressions", "actions", "conformance suite", "Express and Direct JSON notations", "security rules"]
 notes = "Port record: docs/design/a2ui-port.md. LICENSE read at the pin: Apache-2.0. The conformance suite, the catalogues and the v1.0 specification are vendored unmodified under third_party/a2ui/upstream (notice kept) and are the oracle of the port; crates/lucina-a2ui/src/vendored_tree.rs checks the copy against its manifest and the pin. The original has no Rust implementation: crates/lucina-a2ui reimplements the behaviour. Clone for reading on nezopt: ~/Projects/Lucina/a2ui-upstream."
+
+# ───────────────────────── LucinaInference (the infr engine) ─────────────────────────
+
+[[upstream]]
+id = "infr"
+name = "infr"
+url = "https://github.com/kryptic-sh/infr"
+source = "github"
+repo = "kryptic-sh/infr"
+branch = "main"
+track = "commits"
+pin = "f2f89cb3a1e56fdfed98629e7e558027db79d8ba"
+ours = [{ repo = "/home/nez/Projects/Lucina/LucinaInference", path = ".", base = "origin/main" }]
+licence_upstream = "MIT"
+licence_ours = "MIT"
+relation = "fork"
+confidence = "confirmed"
+rely_on = ["quantized matmul kernels", "GGUF loader", "KV cache", "inference scheduler", "Vulkan/Metal/CPU backends"]
+notes = "Adopted 2026-12-07 (TM-C019). Pin checked on GitHub: f2f89cb3 is on main, 2026-10-29 (\"docs(backlog): record the first full release run\"). Its LICENSE is MIT (Copyright (c) 2026 kryptic.sh), so licence_upstream is MIT and not unknown. Backends: the README says Vulkan (ash/SPIR-V) + native Metal + a CPU reference and \"no CUDA and no llama.cpp underneath\" — CUDA is not one of them. Same language as ours, so it is a fork we carry, not a port."
+
+# ───────────────────────── LuciMail (mail, moving to tetris) ─────────────────────────
+
+[[upstream]]
+id = "zero-mail"
+name = "Zero (Mail-0)"
+url = "https://github.com/Mail-0/Zero"
+source = "github"
+repo = "Mail-0/Zero"
+branch = "main"
+track = "commits"
+pin_date = "2026-12-03"
+ours = [{ repo = "/home/nez/Projects/Lucina/LucinaMail", path = "crates", base = "origin/main" }]
+licence_upstream = "MIT"
+licence_ours = "MIT"
+relation = "port"
+confidence = "confirmed"
+rely_on = ["Gmail/Outlook sync model", "mail agent MCP tools", "inbox/reader/compose state", "folder and label model"]
+notes = "Adopted 2026-12-07 (TM-C019). Zero is a TypeScript/Bun self-hosted mail app (MIT, default branch main); LucinaMail/crates is the Rust port, so upstream commits are read for behaviour rather than merged — no rev was recorded at port time, pin_date is the port date. The mail program and its OAuth grants move from Juno to tetris (deploy/tetris/README.md, wave 3)."
+
+# ───────────────────────── tetris: the CMF Phone 1 (mainline Linux, Waydroid) ─────────────────────────
+
+[[upstream]]
+id = "cmf-mainline"
+name = "CMF Phone 1 Mainline (cmf-mainline)"
+url = "https://github.com/rajmahavir/cmf-mainline"
+source = "github"
+repo = "rajmahavir/cmf-mainline"
+branch = "main"
+track = "commits"
+pin = "f4d1c932fcebf404183f47805942c6e53e46b16b"
+pin_date = "2026-12-06"
+ours = [{ repo = "/home/nez/Projects/Lucina/nothingphone", path = ".", base = "main" }]
+licence_upstream = "GPL-2.0-only"
+licence_ours = "GPL-2.0-only"
+relation = "reference"
+confidence = "confirmed"
+rely_on = ["MT6878 kernel patches", "Wi-Fi/BT connectivity patches", "FT3519 touch & PMIC keys", "charging/battery/RTC", "display/Panthor GPU", "modem CCCI"]
+notes = "Adopted 2026-12-07 (TM-C019). Upstream is mainline Linux 7.2 on the CMF Phone 1 (Dimensity 7300 / MT6878, codename tetris): display, Panthor Mali-G615, FT3519 touch, Wi-Fi 6/BT 5.3 out-of-tree, CCCI modem, MT6685 RTC — the rely_on list matches its README. Pin checked: f4d1c932 is on main (2026-12-04, camera ISP bring-up). Reference, not a fork: kernel patches we read and re-derive, GPL-2.0 stays out of MIT trees. Camera patches are not published upstream yet, so that part cannot be tracked from the repo."
+
+[[upstream]]
+id = "waydroid"
+name = "Waydroid"
+url = "https://github.com/waydroid/waydroid"
+source = "github"
+repo = "waydroid/waydroid"
+branch = "main"
+track = "tags"
+pin_date = "2026-12-06"
+ours = [{ repo = "/home/nez/Projects/Lucina/SecretaryIOS", path = "deploy/tetris", base = "origin/main" }]
+licence_upstream = "GPL-3.0-only"
+licence_ours = "MIT"
+relation = "reference"
+confidence = "confirmed"
+rely_on = ["Android container runtime on tetris", "binder/mainline kernel compatibility", "Wayland session & ADB bridge"]
+notes = "Adopted 2026-12-07 (TM-C019). Nothing of Waydroid is copied into our tree: deploy/tetris holds the units and the plan for her Phone (\"cua-spacesd and Waydroid are the phone's own software\", deploy/tetris/README.md), which is reference rather than vendored; the plan is still inert — nothing installed or run yet. The repo is the launcher/config around an AOSP image, so a new tag (1.6.3 at inventory) means an image to test on tetris, not code to merge. Watch binder/DMC setup against the mainline kernel."
+
+# ───────────────────────── Fortuna (the DSi shell) ─────────────────────────
+
+[[upstream]]
+id = "nds-bootstrap"
+name = "nds-bootstrap"
+url = "https://github.com/DS-Homebrew/nds-bootstrap"
+source = "github"
+repo = "DS-Homebrew/nds-bootstrap"
+branch = "master"
+track = "releases"
+pin = "v2.17.0"
+pin_date = "2026-10-11"
+ours = [
+  { repo = "/home/nez/Projects/Lucina/dsihomebrew-rs", path = "crates", base = "main" },
+  { repo = "/home/nez/Projects/Lucina/LucinaOS", path = "crates", base = "origin/main" },
+]
+licence_upstream = "GPL-3.0-only"
+licence_ours = "MIT"
+relation = "port"
+confidence = "confirmed"
+rely_on = ["NDS/DSi ROM loader", "cardEngine ARM7/ARM9", "nds-bootstrap.ini config format", "save redirection", "SDMMC/NDMA patching"]
+notes = "Adopted 2026-12-07 (TM-C019). v2.17.0 is its newest GitHub release (published 2026-10-11, matches pin_date); default branch is master, releases are what moves. C code (ARM7/ARM9) under GPL-3.0, our crates are MIT: behaviour and the .ini format are ported, no code copied. The DSi channel is `dsi` in this repo (crates/secretary-core/src/channel.rs, crates/lucina-server/src/device.rs)."
+
+[[upstream]]
+id = "blocksds-libnds"
+name = "BlocksDS libnds"
+url = "https://github.com/blocksds/libnds"
+source = "github"
+repo = "blocksds/libnds"
+branch = "master"
+track = "tags"
+pin_date = "2026-12-02"
+ours = [{ repo = "/home/nez/Projects/Lucina/LucinaOS", path = "crates", base = "origin/main" }]
+licence_upstream = "Zlib"
+licence_ours = "MIT"
+relation = "port"
+confidence = "confirmed"
+rely_on = ["ARM7/ARM9 hardware init", "FIFO IPC", "DSi SCFG/SDMMC/DMA", "interrupts and timers"]
+notes = "Adopted 2026-12-07 (TM-C019). Its readme says libnds is provided under the Zlib license (licenses/LICENSE); the FatFs driver it carries is separately licensed, so that part stays unported. Tags are the BlocksDS releases (v2.0.1-blocks at inventory), default branch master."
+
+[[upstream]]
+id = "blocksds-dswifi"
+name = "BlocksDS dswifi"
+url = "https://github.com/blocksds/dswifi"
+source = "github"
+repo = "blocksds/dswifi"
+branch = "master"
+track = "tags"
+pin_date = "2026-12-02"
+ours = [{ repo = "/home/nez/Projects/Lucina/LucinaOS", path = "crates", base = "origin/main" }]
+licence_upstream = "MIT"
+licence_ours = "MIT"
+relation = "port"
+confidence = "confirmed"
+rely_on = ["DS/DSi Wi-Fi driver", "AR6002 DSi Wi-Fi", "lwIP integration"]
+notes = "Adopted 2026-12-07 (TM-C019). COPYING states \"DSWifi is licenced under the MIT open source license\" (GitHub only reports NOASSERTION); it bundles lwIP and mbedTLS under their own licences (COPYING.lwip, COPYING.mbedtls), which are not MIT — port around them, not through them."
+
+[[upstream]]
+id = "blocksds-ndstool"
+name = "BlocksDS ndstool"
+url = "https://github.com/blocksds/ndstool"
+source = "github"
+repo = "blocksds/ndstool"
+branch = "master"
+track = "tags"
+pin_date = "2026-12-02"
+ours = [{ repo = "/home/nez/Projects/Lucina/dsihomebrew-rs", path = "crates/dsi-bootstrap-core", base = "main" }]
+licence_upstream = "GPL-3.0-only"
+licence_ours = "MIT"
+relation = "port"
+confidence = "confirmed"
+rely_on = ["NDS/DSi ROM header layout", "CRC-16 banner/header checksums", "NitroFS packing"]
+notes = "Adopted 2026-12-07 (TM-C019). Licence corrected: the repo ships COPYING.gpl3 (plain GPL version 3, GitHub detects GPL-3.0) plus COPYING.mit for Forest Belton's 2009 file — not GPL-2.0-or-later. Header layout and checksums are read from it as a format reference; GPL-3.0 code must not enter the MIT crates."
+
+[[upstream]]
+id = "melonds"
+name = "melonDS"
+url = "https://github.com/melonDS-emu/melonDS"
+source = "github"
+repo = "melonDS-emu/melonDS"
+branch = "master"
+track = "releases"
+pin_date = "2026-11-29"
+ours = [{ repo = "/home/nez/Projects/Lucina/LucinaOS", path = "crates", base = "origin/main" }]
+licence_upstream = "GPL-3.0-only"
+licence_ours = "MIT"
+relation = "reference"
+confidence = "confirmed"
+rely_on = ["DSi hardware emulation accuracy", "NAND/SDMMC/Wi-Fi behavior", "Fortuna automated emulator tests"]
+notes = "Adopted 2026-12-07 (TM-C019). GPLv3 (LICENSE is the plain version-3 text, README badges GPLv3), default branch master, releases rather than tags (1.1 at inventory). Reference only: hardware behaviour and the test oracle, no code. No pin, so the check compares commits since pin_date."
+
+# ───────────────────────── LucinaNet: Servo crates we carry in their own repos ─────────────────────────
+
+[[upstream]]
+id = "webrender"
+name = "Servo WebRender"
+url = "https://github.com/servo/webrender"
+source = "github"
+repo = "servo/webrender"
+branch = "main"
+track = "commits"
+pin = "d399b904fdce7bab553fb6514204790155a7fb07"
+pin_date = "2026-10-29"
+ours = [{ repo = "/home/nez/Projects/Lucina/LucinaNet-webrender", path = ".", base = "master" }]
+licence_upstream = "MPL-2.0"
+licence_ours = "MPL-2.0"
+relation = "vendored"
+confidence = "confirmed"
+rely_on = ["display list rendering", "glyph rasterization", "compositor/swgl integration", "security & rendering fixes"]
+notes = "Adopted 2026-12-07 (TM-C019). LucinaNet-webrender is webrender 0.70.1 taken from crates.io, not a git fork: no remote, nine commits over the import, and its NOTICE says \"a modified copy of webrender 0.70.1 as published on crates.io\", so relation is vendored (as swgl is). Pin corrected: e49d0c8 was our own publish-prep merge and is not a commit of servo/webrender — a compare against it fails every run. d399b904 (\"Bump version to 0.70.1\", 2026-10-29) is the sha1 in the crate's .cargo_vcs_info.json and exists upstream. servo/webrender publishes no 0.70.x tags, so commits on main is the only trackable line; a new webrender release means a new crate to import, not a merge."
+
+[[upstream]]
+id = "ipc-channel"
+name = "Servo ipc-channel"
+url = "https://github.com/servo/ipc-channel"
+source = "github"
+repo = "servo/ipc-channel"
+branch = "main"
+track = "commits"
+pin_date = "2026-11-17"
+ours = [{ repo = "/home/nez/Projects/Lucina/LucinaNet-ipc-channel", path = "." }]
+licence_upstream = "MIT OR Apache-2.0"
+licence_ours = "MIT OR Apache-2.0"
+relation = "fork"
+confidence = "confirmed"
+rely_on = ["cross-process IPC channels", "router reliability", "Linux/macOS socket transport"]
+notes = "Adopted 2026-12-07 (TM-C019). No pin: e5672e1 from the task sheet is not a commit of servo/ipc-channel (GitHub 404), and a base that does not resolve upstream fails the weekly compare; pin_date is the date we took it. Recover the real base rev from the import (for webrender it was the sha1 in .cargo_vcs_info.json) and add it as pin. Both licences are in the repo (LICENSE-APACHE + LICENSE-MIT). It releases as tags (v0.23.0 at inventory) — if we follow releases rather than the branch, move track to tags. Its fork is a separate checkout; only webrender's was on this machine at inventory time, so its branch name is unrecorded here."
