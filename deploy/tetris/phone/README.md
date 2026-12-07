@@ -101,6 +101,10 @@ systemctl --user restart lucina-rs.service
 systemctl --user is-active lucina-rs.service
 ```
 
+**What the owner sees:** Plugins gains a card beside "Lucina's computer" — **Lucina's phone**, `/phone` on the web
+and the same screen opened on `sandbox=android` in the app. Nothing new is served for it: both ask `/v1/computer/*`
+for the android space, which is what these two units put on the wire.
+
 **Rollback:** unset the two `..._SPACE` names (their defaults are nezopt's two Docker containers), restart
 `lucina-rs.service`, `docker start` the containers. Nothing on tetris has to be undone — `:100` and `:3213` simply
 stop being called, and the units can stay up.

@@ -737,6 +737,7 @@ check 'phone: the units go to the account manager and are enabled there, reloade
 check 'phone: the runbook names the tunnel, both ports and all four lucina-rs names' sh -c "for n in 'lucina-tetris-tunnel.service' '127[.]0[.]0[.]1:32181' '127[.]0[.]0[.]1:32182' 'LUCINA_CUA_WORKSPACE_SPACE=direct:127[.]0[.]0[.]1:32181' 'LUCINA_CUA_ANDROID_SPACE=direct:127[.]0[.]0[.]1:32182' 'LUCINA_CUA_WORKSPACE_SHELL' 'LUCINA_CUA_ANDROID_SHELL' 'tetris-cua-mcp[.]sh' 'tetris-android-cua-mcp[.]sh'; do grep -q \"\$n\" '$ph/README.md' || exit 1; done"
 check 'phone: the runbook says the installer needs no root, by name' sh -c "grep -qi 'no sudo' '$ph/README.md' && grep -q 'install-user-phone.sh' '$ph/README.md'"
 check 'phone: the desktop half stays as it was: 3211 and 3213 both named, 3213 as the new one' sh -c "grep -q '3211' '$ph/README.md' && grep -q '3213' '$ph/README.md'"
+check 'phone: the runbook names the card the owner gets and the route it opens' sh -c "grep -q \"Lucina.s phone\" '$ph/README.md' && grep -q '/phone' '$ph/README.md'"
 
 # -- phone: the launcher, run against stubs: order, the display cage gets, and the cleanup under it ------
 pl=$scratch/pl
