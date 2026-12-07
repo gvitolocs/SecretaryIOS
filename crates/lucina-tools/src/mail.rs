@@ -532,7 +532,7 @@ impl RegisterAccountRequest {
                 Some(_) => return Err(format!("{key} must be a port")),
             };
             raw.filter(|p| (1..=65_535).contains(p))
-                .map(|p| p as u16)
+                .map(|p| Some(p as u16))
                 .ok_or_else(|| format!("{key} must be a port 1..=65535"))
         };
         let username = match optional("username")? {
@@ -1448,7 +1448,7 @@ pub fn parse_protocols(stdout: &str) -> Result<Value, String> {
                 {
                     return None;
                 }
-                safe_protocol(first).map(protocol_entry)
+                safe_protocol(first).as_deref().map(protocol_entry)
             })
             .collect()
     };

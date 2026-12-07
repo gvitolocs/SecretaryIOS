@@ -598,7 +598,7 @@ mod tests {
         // The plain-text answer of an older program keeps the same shape.
         let plain = letter_json(
             "ada",
-            7,
+            "7",
             "inbox",
             &Letter {
                 text: "the letter".into(),
