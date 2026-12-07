@@ -9,6 +9,13 @@
 //! - `POST /mail/folders` `{account?}` → `{account, folders: [{id, name, kind}]}`
 //! - `POST /mail/entities` → `{entities: [{name, grants: [{address, actions}]}]}`
 //! - `POST /mail/send` `{to, subject, text, account?}` → `{sent: true, account, to}`
+//! - `POST /mail/protocols` → `{protocols, presets, overrides, how}`
+//! - `POST /mail/register/start` `{protocol, email}` → the OAuth link and code, with `registration_id`
+//! - `POST /mail/register/finish` `{registration_id}` → what the program answered
+//! - `POST /mail/register/account` `{protocol, email, secret, host/port overrides}` → what the program answered
+//!
+//! The secret of a registration goes to LuciMail on stdin alone: it is never an
+//! argument, never a log field and never part of an error line.
 //!
 //! `account` is an address. With one address that has the tool, it can be
 //! left out. An address that was removed, or a tool that was taken off, is refused.
@@ -37,7 +44,8 @@ pub async fn route(
         return Err(ApiError::method_not_allowed(&["POST"]));
     }
     let b = read_json(body, BODY_BYTES).await?;
-    let action = parts.first().cloned().unwrap_or_default();
+    // `register/start` is one action of two parts, not a folder of routes.
+    let action = parts.join("/");
     let fields = log_fields(&b);
     let box_ = Mailbox::from_env();
     let action_for_run = action.clone();
@@ -250,15 +258,16 @@ fn from_intent_blocking(action: &str) -> Result<String, String> {
 fn run(box_: &Mailbox, action: &str, body: &Value) -> Result<Value, String> {
     let mut requested = account_of(body);
     if requested.is_none() {
-        if let Ok(caps) = box_.capabilities() {
-            let tool = match action {
-                "list" => "mail_list",
-                "read" => "mail_read",
-                "folders" => "mail_folders",
-                "send" => "mail_send",
-                _ => "",
-            };
-            if !tool.is_empty() {
+        let tool = match action {
+            "list" => "mail_list",
+            "read" => "mail_read",
+            "folders" => "mail_folders",
+            "send" => "mail_send",
+            _ => "",
+        };
+        // A registration names no account: the desk is not asked who it is for.
+        if !tool.is_empty() {
+            if let Ok(caps) = box_.capabilities() {
                 requested = sender_mentioned(body, &caps, tool);
             }
         }
@@ -313,6 +322,22 @@ fn run(box_: &Mailbox, action: &str, body: &Value) -> Result<Value, String> {
             let name = box_.resolve(requested, "mail_send")?;
             box_.send(&name, to, subject, text)?;
             Ok(json!({ "sent": true, "account": name, "to": to }))
+        }
+        "protocols" => box_.protocols(),
+        "register/start" => {
+            let protocol = text_field(body, "protocol")?;
+            let email = text_field(body, "email")?;
+            box_.register_start(protocol, email)
+        }
+        "register/finish" => {
+            let id = text_field(body, "registration_id")?;
+            box_.register_finish(id)
+        }
+        // The secret is read into the request and written to the program's
+        // stdin; nothing here quotes a field of the body back.
+        "register/account" => {
+            let req = mail::RegisterAccountRequest::from_json(body)?;
+            box_.register_account(&req)
         }
         _ => Err("unknown mail route".into()),
     }
@@ -573,7 +598,7 @@ mod tests {
         // The plain-text answer of an older program keeps the same shape.
         let plain = letter_json(
             "ada",
-            7,
+            "7",
             "inbox",
             &Letter {
                 text: "the letter".into(),
@@ -720,5 +745,158 @@ mod tests {
         };
         let missing = run(&box_, "entities", &json!({})).unwrap_err();
         assert!(mail_error(missing).status.as_u16() >= 400);
+    }
+
+    /// A LuciMail that writes down what it was called with and what it was fed.
+    fn recording_lucimail(tag: &str) -> (Mailbox, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("lucimail-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("fake-lucimail");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$LUCIMAIL_DIR/seen\"; done\nprintf -- '---\\n' >> \"$LUCIMAIL_DIR/seen\"\ncase \"$1\" in\n  protocols) printf '%s' '{\"protocols\":[{\"name\":\"gmail\",\"method\":\"oauth\",\"required\":[\"email\"]}],\"presets\":[]}'; ;;\n  register-start) printf '%s' '{\"registration_id\":\"reg-1\",\"user_code\":\"ABCD\"}'; ;;\n  register-finish) printf '%s' '{\"added\":\"gmail\"}'; ;;\n  register-account) cat > \"$LUCIMAIL_DIR/stdin\"; printf '%s' '{\"added\":\"imap\"}'; ;;\n  *) echo 'lucimail: unknown command' >&2; exit 1;;\nesac\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&bin).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&bin, p).unwrap();
+        }
+        (
+            Mailbox {
+                bin,
+                dir: dir.clone(),
+                ssh_host: None,
+            },
+            dir,
+        )
+    }
+
+    fn forget(dir: &std::path::Path) {
+        let _ = std::fs::remove_file(dir.join("seen"));
+    }
+
+    fn said(dir: &std::path::Path) -> String {
+        std::fs::read_to_string(dir.join("seen")).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_registration_is_called_by_its_two_part_name() {
+        let (box_, dir) = recording_lucimail("register-route");
+        let v = run(&box_, "protocols", &json!({})).unwrap();
+        assert_eq!(v["protocols"][0]["name"], "gmail");
+        // The desk was not asked who the account belongs to: a registration
+        // adds an address, it does not read one.
+        assert_eq!(said(&dir), "protocols\n---\n");
+
+        forget(&dir);
+        let v = run(
+            &box_,
+            "register/start",
+            &json!({"protocol": "gmail", "email": "ada@example.com"}),
+        )
+        .unwrap();
+        assert_eq!(v["registration_id"], "reg-1");
+        assert_eq!(said(&dir), "register-start\ngmail\nada@example.com\n---\n");
+
+        forget(&dir);
+        let v = run(
+            &box_,
+            "register/finish",
+            &json!({"registration_id": "reg-1"}),
+        )
+        .unwrap();
+        assert_eq!(v["added"], "gmail");
+        assert_eq!(said(&dir), "register-finish\nreg-1\n---\n");
+
+        let secret = "sq3v-abcdef-7k9m";
+        forget(&dir);
+        let v = run(
+            &box_,
+            "register/account",
+            &json!({
+                "protocol": "imap",
+                "email": "ada@example.com",
+                "secret": secret,
+                "imap_host": "imap.example.com",
+                "imap_port": 993,
+            }),
+        )
+        .unwrap();
+        assert_eq!(v["added"], "imap");
+        let argv = said(&dir);
+        assert!(
+            argv.contains("register-account\nimap\nada@example.com\n--imap-host\nimap.example.com\n--imap-port\n993\n"),
+            "{argv}"
+        );
+        assert!(!argv.contains(secret), "the secret was an argument: {argv}");
+        assert_eq!(std::fs::read_to_string(dir.join("stdin")).unwrap(), secret);
+        // A log line of such a request names nothing of it.
+        let fields =
+            log_fields(&json!({"protocol": "imap", "email": "ada@example.com", "secret": secret}));
+        assert!(fields.account.is_empty() && fields.to.is_empty() && fields.subject.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_registration_that_is_not_filled_in_is_refused_before_the_run() {
+        let (box_, dir) = recording_lucimail("register-refused");
+        for (action, body, message) in [
+            (
+                "register/start",
+                json!({"email": "ada@example.com"}),
+                "protocol is required",
+            ),
+            (
+                "register/start",
+                json!({"protocol": "gmail"}),
+                "email is required",
+            ),
+            (
+                "register/start",
+                json!({"protocol": "gmail; id", "email": "ada@example.com"}),
+                "that is not a mail protocol",
+            ),
+            ("register/finish", json!({}), "registration_id is required"),
+            (
+                "register/finish",
+                json!({"registration_id": "reg 1; id"}),
+                "that is not a registration id",
+            ),
+            (
+                "register/account",
+                json!({"protocol": "imap", "email": "ada@example.com"}),
+                "secret is required",
+            ),
+            (
+                "register/account",
+                json!({"protocol": "imap", "email": "ada@example.com", "secret": "x", "imap_port": 99999}),
+                "imap_port must be a port 1..=65535",
+            ),
+        ] {
+            forget(&dir);
+            assert_eq!(
+                run(&box_, action, &body).unwrap_err(),
+                message,
+                "{action} took {body}"
+            );
+            assert_eq!(said(&dir), "", "the program ran for {body}");
+            assert_eq!(mail_error(message.into()).status.as_u16(), 400);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_route_of_one_part_that_is_not_mail_is_not_found() {
+        let box_ = Mailbox {
+            bin: "/nonexistent/lucimail".into(),
+            dir: "/nonexistent".into(),
+            ssh_host: None,
+        };
+        let e = mail_error(run(&box_, "register", &json!({})).unwrap_err());
+        assert_eq!(e.status.as_u16(), 404);
     }
 }

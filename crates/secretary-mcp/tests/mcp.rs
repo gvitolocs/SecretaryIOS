@@ -2146,3 +2146,235 @@ async fn debug_events_lists_the_phone_steps_with_filters() {
     let (err, _) = h.call(&t, "debug_events", json!({"nope": 1})).await;
     assert!(err);
 }
+
+#[tokio::test]
+async fn a_new_mail_account_is_registered_over_mcp() {
+    let h = start().await;
+    let t = h.issue("claude-code", "read,chat,write");
+    let r = h.rpc(&t, "tools/list", json!({})).await;
+    let tool = |name: &str| -> Value {
+        r["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|one| one["name"] == name)
+            .cloned()
+            .unwrap()
+    };
+
+    // The three are offered, each with the schema and the hints it promises.
+    let protocols = tool("mail_protocols");
+    assert_eq!(protocols["annotations"]["readOnlyHint"], true);
+    assert_eq!(protocols["annotations"]["destructiveHint"], false);
+    assert_eq!(protocols["annotations"]["idempotentHint"], true);
+    assert_eq!(protocols["inputSchema"]["type"], "object");
+    for word in ["protocols", "presets", "gmail", "proton-bridge"] {
+        assert!(
+            protocols["description"].as_str().unwrap().contains(word),
+            "mail_protocols says nothing of {word}: {}",
+            protocols["description"]
+        );
+    }
+    let start_tool = tool("mail_register_start");
+    assert_eq!(start_tool["annotations"]["readOnlyHint"], false);
+    assert_eq!(start_tool["annotations"]["destructiveHint"], false);
+    assert_eq!(
+        start_tool["inputSchema"]["required"],
+        json!(["protocol", "email"])
+    );
+    assert_eq!(start_tool["inputSchema"]["additionalProperties"], false);
+    for field in [
+        "protocol",
+        "email",
+        "secret",
+        "username",
+        "imap_host",
+        "imap_port",
+        "smtp_host",
+        "smtp_port",
+        "pop3_host",
+        "pop3_port",
+        "jmap_url",
+    ] {
+        assert!(
+            start_tool["inputSchema"]["properties"].get(field).is_some(),
+            "mail_register_start takes no {field}"
+        );
+    }
+    assert!(
+        start_tool["description"]
+            .as_str()
+            .unwrap()
+            .contains("mail_register_finish"),
+        "{}",
+        start_tool["description"]
+    );
+    let finish = tool("mail_register_finish");
+    assert_eq!(finish["annotations"]["readOnlyHint"], false);
+    assert_eq!(
+        finish["inputSchema"]["required"],
+        json!(["registration_id"])
+    );
+    assert_eq!(finish["inputSchema"]["additionalProperties"], false);
+    let accounts = tool("mail_accounts");
+    assert!(accounts["description"]
+        .as_str()
+        .unwrap()
+        .contains("mail_protocols"));
+    assert!(accounts["description"]
+        .as_str()
+        .unwrap()
+        .contains("mail_register_start"));
+
+    let (err, text) = h.call(&t, "mail_protocols", json!({})).await;
+    assert!(!err, "{text}");
+    assert_eq!(h.mock.requests("/v1/mail/protocols").len(), 1);
+    for word in [
+        "gmail",
+        "outlook",
+        "imap",
+        "pop3",
+        "jmap",
+        "icloud",
+        "proton-bridge",
+        "oauth",
+        "account",
+        "email secret",
+    ] {
+        assert!(
+            text.contains(word),
+            "the table says nothing of {word}: {text}"
+        );
+    }
+
+    // gmail and outlook: a link, a code and an id, and no password asked for.
+    let (err, text) = h
+        .call(
+            &t,
+            "mail_register_start",
+            json!({"protocol": "Gmail", "email": "ada@example.com"}),
+        )
+        .await;
+    assert!(!err, "{text}");
+    let sent = h.mock.requests("/v1/mail/register/start");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method, "POST");
+    assert_eq!(
+        sent[0].body,
+        json!({"protocol": "gmail", "email": "ada@example.com"})
+    );
+    assert!(text.contains("https://example.test/device"), "{text}");
+    assert!(text.contains("ABCD-EF01"), "{text}");
+    assert!(text.contains("reg-7"), "{text}");
+    assert!(text.contains("mail_register_finish"), "{text}");
+
+    // A password for a protocol that signs in through the browser is refused,
+    // and nothing at all goes out.
+    let (err, text) = h
+        .call(
+            &t,
+            "mail_register_start",
+            json!({"protocol": "gmail", "email": "ada@example.com", "secret": "hunter2"}),
+        )
+        .await;
+    assert!(err && text.contains("never asked for"), "{text}");
+    assert_eq!(h.mock.requests("/v1/mail/register/start").len(), 1);
+    assert!(h.mock.requests("/v1/mail/register/account").is_empty());
+
+    // An app password goes into one request body and into nothing else.
+    let secret = "sq3v-abcdef-7k9m";
+    let (err, text) = h
+        .call(
+            &t,
+            "mail_register_start",
+            json!({
+                "protocol": "imap",
+                "email": "ada@example.com",
+                "secret": secret,
+                "imap_host": "imap.example.com",
+                "imap_port": 993,
+            }),
+        )
+        .await;
+    assert!(!err, "{text}");
+    let sent = h.mock.requests("/v1/mail/register/account");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].body,
+        json!({
+            "protocol": "imap",
+            "email": "ada@example.com",
+            "secret": secret,
+            "imap_host": "imap.example.com",
+            "imap_port": 993,
+        })
+    );
+    assert!(!sent[0].path.contains(secret), "{}", sent[0].path);
+    assert!(
+        !text.contains(secret),
+        "the answer repeats the secret: {text}"
+    );
+    assert!(text.contains("imap.example.com"), "{text}");
+
+    for (args, why) in [
+        (
+            json!({"protocol": "imap", "email": "ada@example.com"}),
+            "needs its secret",
+        ),
+        (
+            json!({"protocol": "imap", "email": "  ", "secret": secret}),
+            "empty",
+        ),
+        (
+            json!({"protocol": "imap", "email": "ada@example.com", "secret": secret, "nope": 1}),
+            "Invalid arguments",
+        ),
+    ] {
+        let (err, text) = h.call(&t, "mail_register_start", args.clone()).await;
+        assert!(err && text.contains(why), "{args} answered {text}");
+    }
+    assert_eq!(h.mock.requests("/v1/mail/register/account").len(), 1);
+
+    // The one that waited for the browser is finished by its id.
+    let (err, text) = h
+        .call(
+            &t,
+            "mail_register_finish",
+            json!({"registration_id": "reg-7"}),
+        )
+        .await;
+    assert!(!err, "{text}");
+    let sent = h.mock.requests("/v1/mail/register/finish");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].body, json!({"registration_id": "reg-7"}));
+    assert!(
+        text.contains("reg-7") && text.contains("signed_in"),
+        "{text}"
+    );
+    for args in [json!({}), json!({"registration_id": " "})] {
+        let (err, _) = h.call(&t, "mail_register_finish", args.clone()).await;
+        assert!(err, "{args} was taken");
+    }
+    assert_eq!(h.mock.requests("/v1/mail/register/finish").len(), 1);
+
+    // `read,chat` may see the table, and register nothing.
+    let ro = h.issue("grok", "read,chat");
+    let (err, _) = h.call(&ro, "mail_protocols", json!({})).await;
+    assert!(!err);
+    for (name, args) in [
+        (
+            "mail_register_start",
+            json!({"protocol": "gmail", "email": "ada@example.com"}),
+        ),
+        ("mail_register_finish", json!({"registration_id": "reg-7"})),
+    ] {
+        let (err, text) = h.call(&ro, name, args).await;
+        assert!(
+            err && text.contains("lacks the `write` scope"),
+            "{name}: {text}"
+        );
+    }
+    assert_eq!(h.mock.requests("/v1/mail/register/start").len(), 1);
+    assert_eq!(h.mock.requests("/v1/mail/register/finish").len(), 1);
+    assert_eq!(h.mock.requests("/v1/mail/register/account").len(), 1);
+}

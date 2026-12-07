@@ -2580,7 +2580,8 @@ async fn an_ima_adpcm_note_keeps_the_clients_blocks() {
 
     let calls = shares(&h, 1).await;
     let c = &calls[0];
-    assert_eq!(c.field("channel"), Some("web"));
+    // The claim is `web`, but the source says Fortuna: the channel is corrected to `dsi`.
+    assert_eq!(c.field("channel"), Some("dsi"));
     assert_eq!(c.field("source"), Some("fortuna-chat"));
     assert!(c.field("replyTo").is_none() && c.field("sessionId").is_none() && c.field("lang").is_none());
     // The client's bytes after a 60-byte IMA-ADPCM header.

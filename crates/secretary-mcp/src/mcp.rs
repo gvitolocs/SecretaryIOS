@@ -35,7 +35,7 @@ Use lucina_decide for go-aheads instead of asking the owner; follow pending deci
 When you need a secret the owner has (an API key, a passphrase), ask for it by name with secret_request and send a plan (the steps, and the tool to run); he pastes the value in the app and Lucina secrets saves it. To use a secret Lucina secrets already has, call secret_run with the same plan and the tool: Lucina secrets resolves it and runs the tool, and the value never comes back to you. Never ask him to paste a secret into a chat, and never read it with your own broker. ask_lucina is answers-only for agents, for consultation and memory; Lucina is told which client is asking, and that chat does not reach a coding agent. \
 The plugin and the coding agent must share one story: tell the coding agent with agent_send (or lucina_agents, action send). Do not ask Lucina in prose to open the computer. \
 Use the direct tools for quick reads (lucina_timeline, shopping_list, reminders_list, gym_summary, body_summary, lucina_status) \
-and small edits (shopping_add, shopping_mark_bought, reminder_create, reminder_cancel). Mail is mail_accounts, mail_list, mail_read and mail_send: the addresses on the LuciMail desk, and the tools each one allows. An address that was removed is not there. Send only when the owner asked. \
+and small edits (shopping_add, shopping_mark_bought, reminder_create, reminder_cancel). Mail is mail_accounts, mail_list, mail_read and mail_send: the addresses on the LuciMail desk, and the tools each one allows. An address that was removed is not there. Send only when the owner asked. A new address is registered with mail_protocols (what the program knows and takes) and mail_register_start: gmail and outlook answer a link, a code and a registration_id for the owner to approve in a browser, then mail_register_finish; imap, pop3, jmap and a provider preset take an app password or bearer token in that one call and are registered at once, and such a secret is never repeated in a message, a note or a command. \
 To hand Lucina a briefing, document or anything long or worth keeping, save it as a note (note_save, then note_append for further parts) \
 instead of pasting it into ask_lucina; the owner sees notes in the Secretary app and Lucina recalls them by slug (note_get, notes_search). \
 Notes are Google-Keep style: labels, colours, pinned/archived, checklists (note_get shows item numbers; note_update checks items off, adds or removes them, and changes labels, colour, archive and reminder), and note_labels lists the labels. \
@@ -304,6 +304,9 @@ impl LucinaMcp {
             "mail_list" => t.mail_list(args).await,
             "mail_read" => t.mail_read(args).await,
             "mail_send" => t.mail_send(args).await,
+            "mail_protocols" => t.mail_protocols(args).await,
+            "mail_register_start" => t.mail_register_start(args).await,
+            "mail_register_finish" => t.mail_register_finish(args).await,
             "debug_events" => t.debug_events(args).await,
             _ => Err(ToolError(format!("unknown tool {name}"))),
         }

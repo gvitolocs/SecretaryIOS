@@ -452,6 +452,51 @@ impl Call {
         Self::new(Method::POST, &["mail", "send"]).with_body(body)
     }
 
+    /// `POST /mail/protocols`: what LuciMail can register — the protocols, the
+    /// provider presets and the fields each one takes.
+    pub fn mail_protocols() -> Self {
+        Self::new(Method::POST, &["mail", "protocols"]).with_body(serde_json::json!({}))
+    }
+
+    /// `POST /mail/register/start`: the sign-in of `gmail` or `outlook` starts.
+    /// The answer is the link and the code the owner approves in a browser,
+    /// with the `registration_id` that finishes it. No password of his is
+    /// asked for here, and none is ever sent.
+    pub fn mail_register_start(protocol: &str, email: &str) -> Result<Self> {
+        let protocol = protocol.trim();
+        let email = email.trim();
+        validate::mail_protocol("protocol", protocol)?;
+        validate::email("email", email)?;
+        Ok(Self::new(Method::POST, &["mail", "register", "start"])
+            .with_body(serde_json::json!({"protocol": protocol, "email": email})))
+    }
+
+    /// `POST /mail/register/finish`: the registration the owner has just
+    /// approved in the browser is put on the desk.
+    pub fn mail_register_finish(registration_id: &str) -> Result<Self> {
+        let registration_id = registration_id.trim();
+        validate::registration_id("registration_id", registration_id)?;
+        Ok(Self::new(Method::POST, &["mail", "register", "finish"])
+            .with_body(serde_json::json!({"registration_id": registration_id})))
+    }
+
+    /// `POST /mail/register/account`: an account that signs in with a secret —
+    /// an app password (imap, pop3 or a provider preset) or a JMAP bearer
+    /// token. `{protocol, email, secret, username?, imap_host?, imap_port?,
+    /// smtp_host?, smtp_port?, pop3_host?, pop3_port?, jmap_url?}`
+    ///
+    /// The secret is in the body and nowhere else: the log records only its
+    /// length, `Debug` of a `Call` only the size of the body, and Lucina hands
+    /// the value to the program on stdin. The host and port of an override are
+    /// Lucina's to check, being a matter for the mailbox, not for this client.
+    pub fn mail_register_account(body: Value) -> Result<Self> {
+        let field = |key: &str| body.get(key).and_then(Value::as_str).unwrap_or("");
+        validate::mail_protocol("protocol", field("protocol"))?;
+        validate::email("email", field("email"))?;
+        validate::secret("secret", field("secret"))?;
+        Ok(Self::new(Method::POST, &["mail", "register", "account"]).with_body(body))
+    }
+
     /// `GET /flaws?q=&state=&platform=&status=&limit=`: Lucina's flaw tracker, worst first.
     pub fn flaws_list(
         q: Option<&str>,
@@ -3193,5 +3238,60 @@ mod tests {
         let entities = Call::mail_entities();
         assert_eq!(entities.path(), "/api/secretary/mail/entities");
         assert_eq!(entities.body(), Some(&json!({})));
+    }
+
+    #[test]
+    fn a_registration_goes_to_the_register_routes() {
+        let protocols = Call::mail_protocols();
+        assert_eq!(protocols.method(), &Method::POST);
+        assert_eq!(protocols.path(), "/api/secretary/mail/protocols");
+        assert_eq!(protocols.body(), Some(&json!({})));
+
+        let start = Call::mail_register_start(" gmail ", " ada@example.com ").unwrap();
+        assert_eq!(start.path(), "/api/secretary/mail/register/start");
+        assert_eq!(
+            start.body(),
+            Some(&json!({"protocol": "gmail", "email": "ada@example.com"}))
+        );
+        for bad in [
+            Call::mail_register_start("", "ada@example.com"),
+            Call::mail_register_start("gmail; id", "ada@example.com"),
+            Call::mail_register_start("GMAIL", "ada@example.com"),
+            Call::mail_register_start("gmail", "ada example.com"),
+            Call::mail_register_start("gmail", "ada"),
+        ] {
+            assert!(bad.is_err());
+        }
+
+        let finish = Call::mail_register_finish(" reg-7 ").unwrap();
+        assert_eq!(finish.path(), "/api/secretary/mail/register/finish");
+        assert_eq!(finish.body(), Some(&json!({"registration_id": "reg-7"})));
+        assert!(Call::mail_register_finish("reg 7").is_err());
+        assert!(Call::mail_register_finish("").is_err());
+
+        let body = json!({
+            "protocol": "imap",
+            "email": "ada@example.com",
+            "secret": "sq3v-abcdef-7k9m",
+            "imap_host": "imap.example.com",
+            "imap_port": 993,
+        });
+        let account = Call::mail_register_account(body.clone()).unwrap();
+        assert_eq!(account.path(), "/api/secretary/mail/register/account");
+        assert_eq!(account.body(), Some(&body));
+        // The secret is a body field: it is not in the path and not in `Debug`.
+        assert!(!account.path().contains("sq3v"));
+        assert!(!format!("{account:?}").contains("sq3v"));
+        for bad in [
+            json!({"email": "a@b.co", "secret": "x"}),
+            json!({"protocol": "imap", "email": "a@b.co"}),
+            json!({"protocol": "imap", "email": "a@b.co", "secret": ""}),
+            json!({"protocol": "imap", "email": "a@b.co", "secret": "a\nb"}),
+            json!({"protocol": "imap; reboot", "email": "a@b.co", "secret": "x"}),
+            json!({"protocol": "imap", "email": "a@b@example.com", "secret": "x"}),
+            json!({"protocol": "imap", "email": "a@b.co", "secret": &"x".repeat(validate::MAX_SECRET_CHARS + 1)}),
+        ] {
+            assert!(Call::mail_register_account(bad.clone()).is_err(), "{bad}");
+        }
     }
 }

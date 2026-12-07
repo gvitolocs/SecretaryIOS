@@ -25,7 +25,7 @@ pub const OWNER_PASSWORD: &str = "correct horse battery";
 /// Every tool a `read,chat,write` token is served, in listing order.
 /// `tests/mcp.rs` matches `tools/list` against it name by name, and `tests/cli.rs`
 /// holds the CLI-issued token to the same list.
-pub const ALL_TOOLS: [&str; 60] = [
+pub const ALL_TOOLS: [&str; 63] = [
     "ask_lucina",
     "lucina_decide",
     "lucina_decision_status",
@@ -85,13 +85,16 @@ pub const ALL_TOOLS: [&str; 60] = [
     "mail_list",
     "mail_read",
     "mail_send",
+    "mail_protocols",
+    "mail_register_start",
+    "mail_register_finish",
     "debug_events",
 ];
 
-/// The tools of a `read,chat` token: `ALL_TOOLS` without the eighteen that need
+/// The tools of a `read,chat` token: `ALL_TOOLS` without the twenty that need
 /// `write` — the only tools the default scopes miss, since none of them is
 /// `computer`, `agents`, `notebooks` or `photos`.
-pub const READ_CHAT_TOOLS: [&str; 42] = [
+pub const READ_CHAT_TOOLS: [&str; 43] = [
     "ask_lucina",
     "lucina_decide",
     "lucina_decision_status",
@@ -133,6 +136,7 @@ pub const READ_CHAT_TOOLS: [&str; 42] = [
     "mail_accounts",
     "mail_list",
     "mail_read",
+    "mail_protocols",
     "debug_events",
 ];
 
@@ -509,6 +513,37 @@ async fn handle(
             .into_response()
         }
         _ if !device_ok(&headers) => err(StatusCode::UNAUTHORIZED, "unauthorized"),
+        // LuciMail (crate::mail): what it can register, and the two ways of doing it.
+        ("POST", ["v1", "mail", "protocols"]) => Json(json!({
+            "protocols": [
+                {"name": "gmail", "method": "oauth", "required": ["email"]},
+                {"name": "outlook", "method": "oauth", "required": ["email"]},
+                {"name": "imap", "method": "account", "required": ["email", "secret"],
+                 "optional": ["username", "imap_host", "imap_port", "smtp_host", "smtp_port"]},
+                {"name": "pop3", "method": "account", "required": ["email", "secret"],
+                 "optional": ["username", "pop3_host", "pop3_port"]},
+                {"name": "jmap", "method": "account", "required": ["email", "secret"], "optional": ["jmap_url"]}
+            ],
+            "presets": [
+                {"name": "icloud", "method": "account", "required": ["email", "secret"], "preset": true},
+                {"name": "proton-bridge", "method": "account", "required": ["email", "secret"], "preset": true}
+            ],
+            "overrides": ["username", "imap_host", "imap_port", "smtp_host", "smtp_port", "pop3_host", "pop3_port", "jmap_url"],
+            "how": [
+                "oauth: register-start, the owner approves, register-finish",
+                "account: register-account with the secret on stdin"
+            ]
+        })).into_response(),
+        ("POST", ["v1", "mail", "register", "start"]) => Json(json!({
+            "registration_id": "reg-7",
+            "verification_uri": "https://example.test/device",
+            "user_code": "ABCD-EF01",
+            "expires_in": 900,
+            "interval": 5
+        })).into_response(),
+        ("POST", ["v1", "mail", "register", "finish"]) => Json(json!({"added": body["registration_id"], "signed_in": true})).into_response(),
+        // The answer of a registration names the account, never the secret it was given.
+        ("POST", ["v1", "mail", "register", "account"]) => Json(json!({"added": body["protocol"], "email": body["email"], "imap_host": body["imap_host"]})).into_response(),
         ("GET", ["v1", "library", "books"]) => Json(json!({"books":[{"id":"bk_0123456789abcdef","title":"Book","authors":["Writer"],"status":"unknown"}]})).into_response(),
         ("GET", ["v1", "library", "search"]) => Json(json!({"results":[{"bookId":"bk_0123456789abcdef","title":"Book","authors":["Writer"],"highlightId":"hl_0123456789abcdef","snippet":"A thought","page":"12","location":{"start":170,"end":172},"source":"kindle-clippings"}]})).into_response(),
         ("GET", ["v1", "library", "recent"]) => Json(json!({"highlights":[library_highlight()],"changes":[],"sessions":[],"readingSessions":"unavailable_on_stock_kindle"})).into_response(),

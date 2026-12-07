@@ -52,6 +52,9 @@ client ──HTTPS──▶ Caddy (getsecretary.tech) ──▶ secretary-mcp 12
 | `mail_list {count?}` | `read` | `POST /v1/mail/list`: the newest messages in Lucina's mailbox (mylucina20@gmail.com) via LuciMail. count is 1-50, default 15. |
 | `mail_read {uid}` | `read` | `POST /v1/mail/read`: one message by the uid from mail_list. Nothing is marked read. |
 | `mail_send {to, subject, text}` | `write` | `POST /v1/mail/send`: a real email from Lucina's mailbox. Only when the owner asked to send it. |
+| `mail_protocols` | `read` | `POST /v1/mail/protocols`: what LuciMail can register — the protocols (gmail, outlook, imap, pop3, jmap), the provider presets (icloud, fastmail, yahoo, zoho, gmx, aruba, proton-bridge) and the fields each one takes. |
+| `mail_register_start {protocol, email, secret?, username?, imap_host?, imap_port?, smtp_host?, smtp_port?, pop3_host?, pop3_port?, jmap_url?}` | `write` | A new address on the LuciMail desk. gmail and outlook (`POST /v1/mail/register/start`) answer a link, a code and a `registration_id` for the owner to approve in a browser — no Google or Microsoft password is ever asked for. imap, pop3, jmap and a preset (`POST /v1/mail/register/account`) take the app password as `secret` and are registered at once; the secret goes into that one request body and into no log, message or command line. |
+| `mail_register_finish {registration_id}` | `write` | `POST /v1/mail/register/finish`: complete a gmail or outlook sign-in the owner has approved. Nothing to call for a protocol that registered at once. |
 | `diagnostics_recent {app?, kind?, since?, limit?, before?}` | `read` | lucina-diagnostics `GET /v1/diagnostics/reports`: crash reports from every Lucina client, newest first, with repeat counts and the top frame. Listed only with `SECRETARY_MCP_DIAGNOSTICS_URL`. |
 | `diagnostics_get {id, log_tail?}` | `read` | `GET /v1/diagnostics/reports/{id}`: message, stack, context, attachments, plus the end of its main log (6 000 characters by default). |
 | `diagnostics_file {id, name, from_end?, max_chars?}` | `read` | A text attachment (`…/files/{name}?tail=` or `head=`), up to 60 000 characters. Minidumps are refused. |
@@ -95,6 +98,11 @@ with its service token: set `SECRETARY_MCP_DIAGNOSTICS_URL=http://<nezopt tailne
   `ask_lucina` is for consultation and memory.
 - Every call is logged on target `secretary_mcp::audit` with tool, caller, auth kind, token or grant
   id, duration and ok. Arguments, bodies and tokens are never logged.
+- `mail_register_start` is the one tool that carries a password: for imap, pop3, jmap or a provider
+  preset the owner hands over the app password, it goes into that one request body, from there into
+  the `lucimail register-account` process on stdin (never its command line) and is scrubbed out of
+  anything that comes back. Gmail and Outlook never take one: they answer a link and a code, and the
+  owner approves them in his own browser.
 
 ## Install on p1
 

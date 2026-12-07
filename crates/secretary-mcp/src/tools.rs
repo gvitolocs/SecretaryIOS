@@ -803,6 +803,51 @@ pub struct MailSendArgs {
     pub from: Option<String>,
 }
 
+/// Arguments of `mail_register_start`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MailRegisterStartArgs {
+    /// The protocol or provider preset to register: gmail, outlook, imap, pop3, jmap, or one of icloud, fastmail, yahoo, zoho, gmx, aruba, proton-bridge. mail_protocols says which ones this LuciMail knows.
+    pub protocol: String,
+    /// The address of the account, e.g. ada@example.com.
+    pub email: String,
+    /// The app password (imap, pop3, a preset) or the JMAP bearer token (jmap). Required for those. Never set it for gmail or outlook: they sign in with the link and code the tool answers, and no Google or Microsoft password is ever asked for.
+    #[serde(default)]
+    pub secret: Option<String>,
+    /// The login name, when it is not the address itself. imap and pop3.
+    #[serde(default)]
+    pub username: Option<String>,
+    /// The incoming mail server, when the preset's own is wrong. imap.
+    #[serde(default)]
+    pub imap_host: Option<String>,
+    /// The incoming mail port, 1-65535. imap.
+    #[serde(default)]
+    pub imap_port: Option<u16>,
+    /// The outgoing mail server, when the preset's own is wrong. imap.
+    #[serde(default)]
+    pub smtp_host: Option<String>,
+    /// The outgoing mail port, 1-65535. imap.
+    #[serde(default)]
+    pub smtp_port: Option<u16>,
+    /// The incoming mail server, when the preset's own is wrong. pop3.
+    #[serde(default)]
+    pub pop3_host: Option<String>,
+    /// The incoming mail port, 1-65535. pop3.
+    #[serde(default)]
+    pub pop3_port: Option<u16>,
+    /// The JMAP address, when it is not the provider's own; for a local bridge, http://127.0.0.1:<port>/. jmap.
+    #[serde(default)]
+    pub jmap_url: Option<String>,
+}
+
+/// Arguments of `mail_register_finish`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MailRegisterFinishArgs {
+    /// The `registration_id` mail_register_start answered.
+    pub registration_id: String,
+}
+
 pub struct ToolSpec {
     pub name: &'static str,
     pub title: &'static str,
@@ -971,13 +1016,19 @@ pub fn specs() -> Vec<ToolSpec> {
         spec!("library_sync_status", "Library sync status", Scope::Read, ro = true, destructive = false, idempotent = true, NoArgs, "Show the last imports and library counts."),
         spec!("library_generate_brief", "Library generate brief", Scope::Write, ro = false, destructive = false, idempotent = true, LibraryBookArgs, "Generate an extractive brief from highlights, with citations. Model briefs are not implemented."),
         spec!("mail_accounts", "LuciMail addresses", Scope::Read, ro = true, destructive = false, idempotent = true, NoArgs,
-            "The addresses on LuciMail (the program on Juno) and the tools each one allows: mail_list, mail_read, mail_attachment, mail_send, mail_folders. An address added on the LuciMail desk appears here. An address removed there does not. This is not the browser."),
+            "The addresses on LuciMail (the program on Juno) and the tools each one allows: mail_list, mail_read, mail_attachment, mail_send, mail_folders. An address added on the LuciMail desk appears here. An address removed there does not. This is not the browser. mail_protocols and mail_register_start add one."),
         spec!("mail_list", "LuciMail inbox", Scope::Read, ro = true, destructive = false, idempotent = true, MailListArgs,
             "The newest messages in one mailbox, from LuciMail: uid, date, from and subject. count is 1-50, default 15. account is the address, and is required when more than one address can list mail. An address that was removed is refused."),
         spec!("mail_read", "Read LuciMail message", Scope::Read, ro = true, destructive = false, idempotent = true, MailReadArgs,
             "Read one message by the uid mail_list showed. account is that address when more than one can be read. The text is the message; nothing is marked read."),
         spec!("mail_send", "Send from LuciMail", Scope::Write, ro = false, destructive = false, idempotent = false, MailSendArgs,
             "Send the owner's email from this ChatGPT connection through LuciMail. Call this, not ask_lucina. account is the From address, and from is the same field: set one of them to the mailbox, for example gvitolocs@gmail.com, whenever more than one address can send. to is the recipient, subject one line, text the message. Only when the owner asked to send it."),
+        spec!("mail_protocols", "Mail protocols", Scope::Read, ro = true, destructive = false, idempotent = true, NoArgs,
+            "What LuciMail can register: the protocols (gmail, outlook, imap, pop3, jmap), the provider presets that stand for one company's servers (icloud, fastmail, yahoo, zoho, gmx, aruba, proton-bridge) and the fields each one takes, with the two ways of registering. Read this before mail_register_start when a protocol is not obvious, or when the owner asks what can be added."),
+        spec!("mail_register_start", "Register a mail account", Scope::Write, ro = false, destructive = false, idempotent = false, MailRegisterStartArgs,
+            "Put a new email account on the LuciMail desk. Two ways, by protocol. gmail and outlook: only the protocol and the email are needed; the answer is the link the owner opens in a browser, the code he types there, and the registration_id to give back to mail_register_finish once he has approved — no Google or Microsoft password is asked for, and never ask the owner for one. imap, pop3, jmap and a preset (icloud, fastmail, yahoo, zoho, gmx, aruba, proton-bridge): the secret too, an app password (or a JMAP bearer token for jmap), and any host or port that is not the provider's own; the account is registered at once and nothing waits for a browser. The secret goes in this call and nowhere else: never in a message, a note, a command line or a log. mail_protocols lists what the program knows and what each one takes."),
+        spec!("mail_register_finish", "Finish a mail registration", Scope::Write, ro = false, destructive = false, idempotent = false, MailRegisterFinishArgs,
+            "Complete a registration that waits for the owner in the browser, by the registration_id mail_register_start answered. Call it once he has approved the link and the code, or once he says he has; it answers whether the address is now on the desk. Nothing to do for imap, pop3, jmap or a preset, which mail_register_start registers at once."),
         spec!("computer_task", "Computer task", Scope::Computer, ro = false, destructive = false, idempotent = false, crate::computer::TaskArgs,
             "Give Lucina's own Linux desktop (Chromium, a terminal and files; a machine of her own, not the owner's own computers) a whole job in words; her computer-use engine does it and reports what it observed. Tasks run up to 200 s: this waits up to wait_seconds (default 45) and otherwise returns a job id for computer_task_status. One task at a time. Lucina's computer is her own Linux desktop (a machine of her own; not the owner's own computers). Its only browser is Chromium: one window, already open and signed in to the owner's accounts (Outlook, Google). Use the Lucina MCP tools: `computer_screenshot` to see it (it lists each window's pid and window_id), `computer_call` with `get_window_state` {pid, window_id} to read that Chromium window and `click`, `type_text`, `press_key` to act in it (reuse its tabs; ctrl+t opens a new tab there), `computer_bash` for shell work, or `computer_task` to have Lucina do the whole job. The driver's browser_* tools cannot attach to that window; never open a second browser window or an isolated profile, and never install or launch Firefox. Those signed-in sessions are the owner's: read and navigate freely, but never send email or messages, buy anything, accept terms or change account settings without the owner's explicit OK."),
         spec!("computer_task_status", "Computer task status", Scope::Computer, ro = true, destructive = false, idempotent = true, crate::computer::JobArgs,
@@ -1144,6 +1195,128 @@ fn sender_text(value: Option<&Value>) -> Option<String> {
             .map(str::to_string),
         _ => None,
     }
+}
+
+/// The protocols that sign in the way of the provider's own device flow: the
+/// owner approves a link in a browser and no password of his is ever sent.
+/// Everything else LuciMail registers, a provider preset included, opens with
+/// a secret the owner gives for that one call.
+const OAUTH_PROTOCOLS: [&str; 2] = ["gmail", "outlook"];
+
+/// The fields of an answer the owner acts on, one `field<TAB>value` line each.
+fn answer_lines(v: &Value, skip: &[&str]) -> String {
+    let mut lines = Vec::new();
+    if let Some(map) = v.as_object() {
+        for (key, value) in map {
+            if skip.contains(&key.as_str()) {
+                continue;
+            }
+            match value {
+                Value::String(text) => lines.push(format!("{key}\t{text}")),
+                Value::Bool(b) => lines.push(format!("{key}\t{b}")),
+                Value::Number(n) => lines.push(format!("{key}\t{n}")),
+                _ => {}
+            }
+        }
+    } else if !v.is_null() {
+        lines.push(v.to_string());
+    }
+    lines.join("\n")
+}
+
+/// What a sign-in that waits for the browser answered: the link to open, the
+/// code to type there and the id that finishes it.
+fn register_start_text(protocol: &str, email: &str, v: &Value) -> String {
+    let link = ["verification_uri", "verification_url", "url"]
+        .iter()
+        .find_map(|key| v.get(*key).and_then(Value::as_str));
+    let code = ["user_code", "userCode"]
+        .iter()
+        .find_map(|key| v.get(*key).and_then(Value::as_str));
+    let mut out = format!("{protocol} sign-in started for {email}.\n");
+    match (link, code) {
+        (Some(link), Some(code)) => {
+            out.push_str(&format!(
+                "Open {link} and enter the code {code}; the owner approves it in the browser.\n"
+            ));
+        }
+        (Some(link), None) => {
+            out.push_str(&format!("Open {link}; the owner approves it there.\n"));
+        }
+        (None, Some(code)) => {
+            out.push_str(&format!(
+                "The owner opens the provider's page and enters the code {code}.\n"
+            ));
+        }
+        (None, None) => out.push_str("The program answered no link and no code.\n"),
+    }
+    if v.get("registration_id").is_some() {
+        out.push_str("When the owner has approved it, call mail_register_finish.\n");
+    }
+    out.push_str(&answer_lines(
+        v,
+        &[
+            "verification_uri",
+            "verification_url",
+            "url",
+            "user_code",
+            "userCode",
+        ],
+    ));
+    out
+}
+
+/// What an account registered with a secret answered. The secret is not in it.
+fn register_account_text(protocol: &str, email: &str, v: &Value) -> String {
+    let lines = answer_lines(v, &[]);
+    if lines.is_empty() {
+        return format!("{email} is registered on the desk as {protocol}.");
+    }
+    format!("{email} registered as {protocol}.\n{lines}")
+}
+
+/// The table of what the program can register.
+fn protocols_text(v: &Value) -> String {
+    let mut out = String::new();
+    for (key, label) in [("protocols", "protocols"), ("presets", "provider presets")] {
+        let Some(rows) = v
+            .get(key)
+            .and_then(Value::as_array)
+            .filter(|r| !r.is_empty())
+        else {
+            continue;
+        };
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(label);
+        for row in rows {
+            let name = row.get("name").and_then(Value::as_str).unwrap_or("?");
+            let method = row.get("method").and_then(Value::as_str).unwrap_or("");
+            let mut line = format!("\n{name}\t{method}");
+            for (word, field) in [("needs", "required"), ("also", "optional")] {
+                let items = row
+                    .get(field)
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                if !items.is_empty() {
+                    line.push_str(&format!("\t{word} {}", items.join(" ")));
+                }
+            }
+            out.push_str(&line);
+        }
+    }
+    if let Some(how) = v.get("how").and_then(Value::as_array) {
+        for line in how.iter().filter_map(Value::as_str) {
+            out.push('\n');
+            out.push_str(line);
+        }
+    }
+    if out.is_empty() {
+        return v.to_string();
+    }
+    out
 }
 
 fn bad(msg: impl Into<String>) -> ToolError {
@@ -2499,6 +2672,144 @@ impl Tools<'_> {
                 Err(err)
             }
         }
+    }
+
+    /// What the program can register: the protocols, the presets and the fields
+    /// each one takes.
+    pub async fn mail_protocols(&self, _args: &JsonObject) -> ToolResult {
+        let v = self
+            .app
+            .backend
+            .post("/v1/mail/protocols", &json!({}))
+            .await?;
+        Ok(protocols_text(&v))
+    }
+
+    /// A new address on the desk. The two protocols that sign in through a
+    /// browser get a link and a code and nothing else; the rest, a provider
+    /// preset included, are registered at once with the secret the owner
+    /// gives. That secret goes into this one request and is written nowhere.
+    pub async fn mail_register_start(&self, args: &JsonObject) -> ToolResult {
+        let keys = args
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(",");
+        let a: MailRegisterStartArgs = parse(args)?;
+        let protocol = check_text("protocol", &a.protocol, 32)?.to_ascii_lowercase();
+        let email = check_text("email", &a.email, 200)?;
+        let secret = match a.secret.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(check_text(
+                "secret",
+                raw,
+                secretary_core::validate::MAX_SECRET_CHARS,
+            )?),
+            _ => None,
+        };
+        if OAUTH_PROTOCOLS.contains(&protocol.as_str()) {
+            if secret.is_some() {
+                return Err(bad(
+                    "gmail and outlook sign in with a link and a code; their password is never asked for, so send no secret",
+                ));
+            }
+            tracing::info!(
+                target: "secretary_mcp::audit",
+                event = "mail_register_start",
+                protocol = %protocol,
+                email = %email,
+                keys = %keys,
+                "mail_register_start"
+            );
+            let v = self
+                .app
+                .backend
+                .post(
+                    "/v1/mail/register/start",
+                    &json!({"protocol": protocol, "email": email}),
+                )
+                .await?;
+            return Ok(register_start_text(&protocol, &email, &v));
+        }
+        let Some(secret) = secret else {
+            return Err(bad(format!(
+                "{protocol} needs its secret: an app password (imap, pop3, a preset) or a JMAP bearer token (jmap). gmail and outlook take none; they answer a link and a code."
+            )));
+        };
+        let mut body = json!({"protocol": protocol, "email": email, "secret": secret});
+        for (key, value) in [
+            ("username", a.username.as_deref()),
+            ("imap_host", a.imap_host.as_deref()),
+            ("smtp_host", a.smtp_host.as_deref()),
+            ("pop3_host", a.pop3_host.as_deref()),
+            ("jmap_url", a.jmap_url.as_deref()),
+        ] {
+            if let Some(value) = value.map(str::trim).filter(|s| !s.is_empty()) {
+                body[key] = json!(value);
+            }
+        }
+        for (key, port) in [
+            ("imap_port", a.imap_port),
+            ("smtp_port", a.smtp_port),
+            ("pop3_port", a.pop3_port),
+        ] {
+            if let Some(port) = port {
+                body[key] = json!(port);
+            }
+        }
+        // Of the secret the log learns how long it is, never what it is.
+        tracing::info!(
+            target: "secretary_mcp::audit",
+            event = "mail_register_start",
+            protocol = %protocol,
+            email = %email,
+            secret_bytes = secret.len(),
+            keys = %keys,
+            "mail_register_start"
+        );
+        match self
+            .app
+            .backend
+            .post("/v1/mail/register/account", &body)
+            .await
+        {
+            Ok(v) => Ok(register_account_text(&protocol, &email, &v)),
+            Err(e) => {
+                let err = ToolError::from(e);
+                tracing::warn!(
+                    target: "secretary_mcp::audit",
+                    event = "mail_register_start",
+                    protocol = %protocol,
+                    email = %email,
+                    error = %err.0,
+                    "mail_register_start failed"
+                );
+                Err(err)
+            }
+        }
+    }
+
+    /// A registration that waited for the owner in the browser, completed by
+    /// the id it was started with.
+    pub async fn mail_register_finish(&self, args: &JsonObject) -> ToolResult {
+        let a: MailRegisterFinishArgs = parse(args)?;
+        let id = check_text("registration_id", &a.registration_id, 64)?;
+        tracing::info!(
+            target: "secretary_mcp::audit",
+            event = "mail_register_finish",
+            registration_id = %id,
+            "mail_register_finish"
+        );
+        let v = self
+            .app
+            .backend
+            .post("/v1/mail/register/finish", &json!({"registration_id": id}))
+            .await?;
+        let lines = answer_lines(&v, &[]);
+        Ok(if lines.is_empty() {
+            format!("registration {id}: the program answered nothing that reads as a result")
+        } else {
+            format!("registration {id}:\n{lines}")
+        })
     }
 
     pub async fn note_get(&self, args: &JsonObject) -> ToolResult {
