@@ -14,9 +14,9 @@ final class MailStore {
     private(set) var entities: [MailEntity] = []
     /// By account address.
     private(set) var folders: [String: [MailFolder]] = [:]
-    /// By `account␟folder`, newest uid first.
+    /// By `account␟folder`, newest first.
     private(set) var messages: [String: [MailMessage]] = [:]
-    /// By `account␟folder␟uid`. Filled as letters are opened, from disk or from the server.
+    /// By `account␟folder␟message id`. Filled as letters are opened, from disk or from the server.
     private(set) var bodies: [String: MailBody] = [:]
     private(set) var isLoading = false
     private(set) var hasLoaded = false
@@ -46,7 +46,7 @@ final class MailStore {
             folders[cached.account] = cached.folders
         }
         for cached in scanCache(CachedList.self, directory: "messages") {
-            messages[Self.key(account: cached.account, folder: cached.folder)] = Self.sortedByUid(cached.messages)
+            messages[Self.key(account: cached.account, folder: cached.folder)] = Self.sortedByDate(cached.messages)
         }
     }
 
@@ -61,10 +61,10 @@ final class MailStore {
     }
 
     /// A letter already on the phone, taken into memory the first time it is asked for.
-    func body(account: String, folder: String, uid: UInt64) -> MailBody? {
-        let key = Self.key(account: account, folder: folder, uid: uid)
+    func body(account: String, folder: String, id: String) -> MailBody? {
+        let key = Self.key(account: account, folder: folder, id: id)
         if let cached = bodies[key] { return cached }
-        let file = Self.fileName(account, folder, "\(uid)")
+        let file = Self.fileName(account, folder, id)
         guard let loaded = readCache(MailBody.self, "bodies", file) else { return nil }
         bodies[key] = loaded
         // Opened again: the letter earns its place in the cache once more.
@@ -77,8 +77,8 @@ final class MailStore {
 
     func listError(account: String, folder: String) -> String? { listErrors[Self.key(account: account, folder: folder)] }
 
-    func bodyError(account: String, folder: String, uid: UInt64) -> String? {
-        bodyErrors[Self.key(account: account, folder: folder, uid: uid)]
+    func bodyError(account: String, folder: String, id: String) -> String? {
+        bodyErrors[Self.key(account: account, folder: folder, id: id)]
     }
 
     func isFetching(account: String, folder: String) -> Bool { fetching.contains(Self.key(account: account, folder: folder)) }
@@ -153,7 +153,7 @@ final class MailStore {
     }
 
     /// New mail into what is cached. `full` (pull-to-refresh) asks for a page again; otherwise the
-    /// newest uid already on the phone says where to start.
+    /// newest numeric uid already on the phone says where to start.
     func refreshMessages(account: String, folder: String = MailFolder.inbox.name, full: Bool = false) async {
         let key = Self.key(account: account, folder: folder)
         guard let api = api() else {
@@ -186,10 +186,11 @@ final class MailStore {
     }
 
     /// The letter: straight out of the cache when it is there, off to the server only when it is not.
+    /// `uid` travels along for a mailbox that counts its letters, and says nothing for one that does not.
     @discardableResult
-    func loadBody(account: String, folder: String, uid: UInt64) async -> MailBody? {
-        if let cached = body(account: account, folder: folder, uid: uid) { return cached }
-        let key = Self.key(account: account, folder: folder, uid: uid)
+    func loadBody(account: String, folder: String, id: String, uid: UInt64 = 0) async -> MailBody? {
+        if let cached = body(account: account, folder: folder, id: id) { return cached }
+        let key = Self.key(account: account, folder: folder, id: id)
         guard let api = api() else {
             bodyErrors[key] = String(localized: "Sign in to Secretary to read your mail.")
             return nil
@@ -198,10 +199,10 @@ final class MailStore {
         fetching.insert(key)
         defer { fetching.remove(key) }
         do {
-            let fetched = try await api.read(account: account, uid: uid, folder: folder)
+            let fetched = try await api.read(account: account, id: id, uid: uid, folder: folder)
             bodies[key] = fetched
             bodyErrors[key] = nil
-            writeCache(fetched, "bodies", Self.fileName(account, folder, "\(uid)"))
+            writeCache(fetched, "bodies", Self.fileName(account, folder, id))
             pruneBodies()
             return fetched
         } catch is CancellationError {
@@ -214,28 +215,32 @@ final class MailStore {
 
     // MARK: - The rules, so they can be tested without a mailbox
 
-    /// Rows merged into one list, one per uid with the fresh copy winning, newest uid first.
+    /// Rows merged into one list, one per message id with the fresh copy winning, newest first.
     static func merge(cached: [MailMessage], fetched: [MailMessage]) -> [MailMessage] {
-        var byUid: [UInt64: MailMessage] = [:]
-        byUid.reserveCapacity(cached.count + fetched.count)
-        for row in cached { byUid[row.uid] = row }
-        for row in fetched { byUid[row.uid] = row }
-        return sortedByUid(Array(byUid.values))
+        var byId: [String: MailMessage] = [:]
+        byId.reserveCapacity(cached.count + fetched.count)
+        for row in cached { byId[row.messageId] = row }
+        for row in fetched { byId[row.messageId] = row }
+        return sortedByDate(Array(byId.values))
     }
 
-    static func sortedByUid(_ rows: [MailMessage]) -> [MailMessage] { rows.sorted { $0.uid > $1.uid } }
-
-    /// Newest first across accounts, where a uid means nothing. A header that will not parse falls
-    /// behind one that will, instead of scrambling the list it is in.
+    /// Newest first, in one mailbox and across several, where a uid means nothing between accounts
+    /// and often nothing at all inside an Outlook one. A header that will not parse falls behind one
+    /// that will instead of scrambling the list it is in; letters of one instant stay in uid order,
+    /// and the id decides last, so the same rows never appear in two different orders.
     static func sortedByDate(_ rows: [MailMessage]) -> [MailMessage] {
         rows.sorted { left, right in
-            (MailFormatting.date(from: left.date) ?? .distantPast, left.account ?? "", left.uid)
+            (MailFormatting.date(from: left.date) ?? .distantPast, left.account ?? "", left.uid, left.messageId)
                 >
-            (MailFormatting.date(from: right.date) ?? .distantPast, right.account ?? "", right.uid)
+            (MailFormatting.date(from: right.date) ?? .distantPast, right.account ?? "", right.uid, right.messageId)
         }
     }
 
-    static func newestUid(in rows: [MailMessage]) -> UInt64? { rows.map(\.uid).max() }
+    /// The newest uid on the phone. Rows a mailbox only names by an id carry 0, and `since_uid: 0`
+    /// is a cursor that has not moved: the server answers with the same page, or with nothing.
+    static func newestUid(in rows: [MailMessage]) -> UInt64? {
+        rows.map(\.uid).filter { $0 > 0 }.max()
+    }
 
     static func tag(_ rows: [MailMessage], account: String) -> [MailMessage] {
         rows.map { row in
@@ -262,7 +267,7 @@ final class MailStore {
     private static let fileSeparator = "__"
 
     static func key(account: String, folder: String) -> String { "\(account)\u{1F}\(folder)" }
-    static func key(account: String, folder: String, uid: UInt64) -> String { "\(account)\u{1F}\(folder)\u{1F}\(uid)" }
+    static func key(account: String, folder: String, id: String) -> String { "\(account)\u{1F}\(folder)\u{1F}\(id)" }
 
     /// The JSON name of a cached thing, one safe component per part.
     static func fileName(_ parts: String...) -> String {

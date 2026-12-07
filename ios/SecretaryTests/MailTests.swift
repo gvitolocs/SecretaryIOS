@@ -64,12 +64,29 @@ private func inboxJSON(account: String, folder: String, sinceUid: Double?) -> St
     return #"{"account":"\#(account)","messages":[\#(encoded)]}"#
 }
 
-private func readJSON(uid: Double) -> String {
+private func readJSON(uid: Double, id: String?) -> String {
     let number = Int(uid)
-    return "{\"account\":\"one@test\",\"uid\":\(number),\"text\":\"\","
-        + "\"html\":\"<html><body><p>Letter \(number)</p></body></html>\","
+    // A mailbox that names its letters by id gets the id back, the way the server answers.
+    let identity = id.map { "\"id\":\"\#($0)\"," } ?? ""
+    let which = id ?? "\(number)"
+    return "{\"account\":\"one@test\",\(identity)\"uid\":\(number),\"text\":\"\","
+        + "\"html\":\"<html><body><p>Letter \(which)</p></body></html>\","
         + "\"attachments\":[{\"filename\":\"order.pdf\",\"mime\":\"application/pdf\",\"size\":1234567},"
         + "{\"filename\":\"note.txt\",\"mime\":\"text/plain\",\"size\":2048}]}"
+}
+
+/// Rows as Outlook/Graph sends them: an opaque id, no uid at all and no order to keep.
+private let graphRows = """
+{"account":"student@uni.test","messages":[
+ {"id":"AAMkAGI2aaa-3","date":"Fri, 4 Dec 2026 09:00:00 +0100","from":"Aarhus University <no-reply@au.test>","subject":"Third"},
+ {"id":"AAMkAGI2aaa-1","date":"Mon, 7 Dec 2026 09:00:00 +0100","from":"Aarhus University <no-reply@au.test>","subject":"First"},
+ {"id":"AAMkAGI2aaa-2","date":"Sat, 5 Dec 2026 09:00:00 +0100","from":"Aarhus University <no-reply@au.test>","subject":"Second"}
+]}
+"""
+
+private func graphReply(to request: URLRequest) -> StubURLProtocol.Reply {
+    guard request.url?.path == "/v1/mail/list" else { return mailReply(to: request) }
+    return .init(body: graphRows)
 }
 
 private func mailReply(to request: URLRequest) -> StubURLProtocol.Reply {
@@ -83,7 +100,8 @@ private func mailReply(to request: URLRequest) -> StubURLProtocol.Reply {
             folder: requestField(request, "folder") ?? "inbox",
             sinceUid: requestNumber(request, "since_uid")
         ))
-    case "/v1/mail/read": return .init(body: readJSON(uid: requestNumber(request, "uid") ?? 0))
+    case "/v1/mail/read":
+        return .init(body: readJSON(uid: requestNumber(request, "uid") ?? 0, id: requestField(request, "id")))
     default: return notFound
     }
 }
@@ -141,13 +159,34 @@ final class MailTests: XCTestCase {
         {"account":"flapore1711","messages":[{"uid":12,"date":"2026-12-06","from":"a@b.c","subject":"Hello"}]}
         """)
         XCTAssertEqual(inbox.messages[0].uid, 12)
+        XCTAssertEqual(inbox.messages[0].messageId, "12", "a uid is a message id too, as text")
+        XCTAssertEqual(inbox.messages[0].id, "12")
         XCTAssertNil(inbox.messages[0].account, "the list carries the account, not every row")
         let body = try Fixtures.decode(MailBody.self, """
         {"account":"flapore1711","uid":12,"text":"Hi"}
         """)
         XCTAssertEqual(body.text, "Hi")
+        XCTAssertNil(body.messageId, "IMAP answers with the uid alone")
         XCTAssertNil(body.html)
         XCTAssertNil(body.attachments)
+    }
+
+    // MARK: - String message ids
+
+    func testAnOutlookLetterHasAStringIdAndNoUid() throws {
+        let inbox = try Fixtures.decode(MailInbox.self, graphRows)
+        XCTAssertEqual(inbox.messages.map(\.messageId), ["AAMkAGI2aaa-3", "AAMkAGI2aaa-1", "AAMkAGI2aaa-2"])
+        XCTAssertEqual(inbox.messages.map(\.uid), [0, 0, 0], "Graph names a letter, it does not count them")
+        XCTAssertEqual(inbox.messages.map(\.id), inbox.messages.map(\.messageId))
+
+        // An "id" that came empty is no id, and a body keeps its id when the server brought one.
+        let blank = try Fixtures.decode(MailMessage.self, """
+        {"uid":13,"id":"  ","date":"2026-12-06","from":"a@b.c","subject":"Hello"}
+        """)
+        XCTAssertEqual(blank.messageId, "13")
+        let body = try Fixtures.decode(MailBody.self, #"{"account":"one","id":"AAMkAGI2aaa-1","text":"Hi"}"#)
+        XCTAssertEqual(body.messageId, "AAMkAGI2aaa-1")
+        XCTAssertEqual(body.uid, 0, "a mailbox that names its letters has no uid to give")
     }
 
     func testHTMLPartDecodesWhenTheServerSendsOne() throws {
@@ -227,9 +266,11 @@ final class MailTests: XCTestCase {
         try roundTrip(MailEntityGrant(address: "x@y.test", permission: "read"))
         try roundTrip(MailEntity(name: "Bot", grants: [MailEntityGrant(address: "x@y.test", permission: "read")]))
         try roundTrip(MailMessage(uid: 1, date: "2026-01-01", from: "a@b.c", subject: "s", account: "me@x.test"))
+        try roundTrip(MailMessage(uid: 0, messageId: "AAMkAGI2aaa-1", date: "2026-01-01", from: "a@b.c", subject: "s", account: "me@x.test"))
         try roundTrip(MailAccount(address: "a@b.c", account: "a", connected: true, tools: ["mail_list"]))
         try roundTrip(MailBody(account: "a", uid: 1, text: "t", html: "<p>t</p>",
                                attachments: [MailAttachment(filename: "f", mime: "", size: 0)]))
+        try roundTrip(MailBody(account: "a", uid: 0, messageId: "AAMkAGI2aaa-1", text: "t"))
     }
 
     // MARK: - The cache
@@ -301,6 +342,41 @@ final class MailTests: XCTestCase {
         XCTAssertTrue(MailStore.merge(cached: [], fetched: []).isEmpty)
     }
 
+    func testStringIdRowsAreOneRowPerIdNewestFirstAndSendNoCursor() {
+        func row(_ id: String, _ date: String, _ subject: String) -> MailMessage {
+            MailMessage(messageId: id, date: date, from: "no-reply@au.test", subject: subject, account: "student@uni.test")
+        }
+        let cached = [row("AAMk-1", "2026-12-07", "First"), row("AAMk-2", "2026-12-06", "Second")]
+        let fetched = [row("AAMk-1", "2026-12-07", "First (read)"), row("AAMk-3", "2026-12-05", "Third")]
+        let merged = MailStore.merge(cached: cached, fetched: fetched)
+        XCTAssertEqual(merged.map(\.messageId), ["AAMk-1", "AAMk-2", "AAMk-3"],
+                       "the id is what a row is known by, and the date is what orders them")
+        XCTAssertEqual(merged.first?.subject, "First (read)", "the fresh copy wins")
+        XCTAssertNil(MailStore.newestUid(in: merged), "a mailbox that counts nothing has no cursor")
+    }
+
+    func testStringIdRowsComeOffTheDiskInTheirDateOrder() async {
+        let store = makeStore { graphReply(to: $0) }
+        await store.refreshMessages(account: "student@uni.test", folder: "inbox", full: true)
+        let rows = store.messages(account: "student@uni.test", folder: "inbox")
+        XCTAssertEqual(rows.map(\.subject), ["First", "Second", "Third"],
+                       "no uid to order by, so the date header says which letter is newest")
+        XCTAssertEqual(rows.map(\.messageId), ["AAMkAGI2aaa-1", "AAMkAGI2aaa-2", "AAMkAGI2aaa-3"])
+
+        // The same page again: three rows, not six, even though every uid they carry is 0.
+        await store.refreshMessages(account: "student@uni.test", folder: "inbox", full: true)
+        XCTAssertEqual(store.messages(account: "student@uni.test", folder: "inbox").count, 3)
+
+        // Nothing numeric on the phone, so a quiet refresh asks for the page instead of "since 0".
+        await store.refreshMessages(account: "student@uni.test", folder: "inbox")
+        let ask = String(decoding: sentTo("/v1/mail/list").last?.httpBody ?? Data(), as: UTF8.self)
+        XCTAssertFalse(ask.contains("since_uid"), "a mailbox of string ids has no cursor to send: \(ask)")
+
+        let reopened = makeStore { _ in notFound }
+        XCTAssertEqual(reopened.messages(account: "student@uni.test", folder: "inbox").map(\.subject),
+                       ["First", "Second", "Third"], "and the id survives the trip to the disk")
+    }
+
     func testEveryFolderKeepsItsOwnRows() async {
         let store = makeStore(mailReply)
         await store.refreshMessages(account: "one@test", folder: "sent")
@@ -314,20 +390,40 @@ final class MailTests: XCTestCase {
 
     func testABodyIsReadOnceAndNeverFetchedAgain() async {
         let store = makeStore(mailReply)
-        let body = await store.loadBody(account: "one@test", folder: "inbox", uid: 9)
+        let body = await store.loadBody(account: "one@test", folder: "inbox", id: "9", uid: 9)
         XCTAssertEqual(body?.uid, 9)
+        XCTAssertEqual(body?.messageId, "9", "the id the list used comes back with the letter")
         XCTAssertEqual(body?.attachments?.map(\.filename), ["order.pdf", "note.txt"])
         XCTAssertEqual(sentTo("/v1/mail/read").count, 1)
         XCTAssertTrue(MailBodyRenderer.isHTML(html: body?.html, text: body?.text))
         XCTAssertTrue(body?.html?.contains("Letter 9") == true)
+        let asked = String(decoding: sentTo("/v1/mail/read")[0].httpBody ?? Data(), as: UTF8.self)
+        XCTAssertTrue(asked.contains("\"uid\":9"), "an IMAP letter is read by its uid as well: \(asked)")
 
         // Out of this store's memory, then out of a new store's disk: both without a request.
-        XCTAssertEqual(store.body(account: "one@test", folder: "inbox", uid: 9)?.html, body?.html)
+        XCTAssertEqual(store.body(account: "one@test", folder: "inbox", id: "9")?.html, body?.html)
         let reopened = makeStore { _ in .init(status: 500, body: "{}") }
-        let asked = StubURLProtocol.requests.count
-        let again = await reopened.loadBody(account: "one@test", folder: "inbox", uid: 9)
+        let before = StubURLProtocol.requests.count
+        let again = await reopened.loadBody(account: "one@test", folder: "inbox", id: "9", uid: 9)
         XCTAssertEqual(again?.attachments?.count, 2, "the files of a letter are cached with it")
-        XCTAssertEqual(StubURLProtocol.requests.count, asked, "opening a letter again sends no request")
+        XCTAssertEqual(StubURLProtocol.requests.count, before, "opening a letter again sends no request")
+    }
+
+    func testAStringIdLetterIsCachedUnderItsId() async {
+        let store = makeStore { graphReply(to: $0) }
+        await store.refreshMessages(account: "student@uni.test", folder: "inbox", full: true)
+        let rows = store.messages(account: "student@uni.test", folder: "inbox")
+        let first = rows[0]
+        let body = await store.loadBody(account: "student@uni.test", folder: "inbox", id: first.messageId)
+        XCTAssertEqual(body?.html, "<html><body><p>Letter AAMkAGI2aaa-1</p></body></html>")
+
+        // The id, not a uid of 0, is what the letter is kept under — twice over, from disk.
+        let asked = String(decoding: sentTo("/v1/mail/read").last?.httpBody ?? Data(), as: UTF8.self)
+        XCTAssertTrue(asked.contains("\"id\":\"AAMkAGI2aaa-1\""), "the id is what the server has: \(asked)")
+        XCTAssertFalse(asked.contains("\"uid\""), "no uid of 0 goes out pretending to be a cursor: \(asked)")
+        let reopened = makeStore { _ in .init(status: 500, body: "{}") }
+        XCTAssertEqual(reopened.body(account: "student@uni.test", folder: "inbox", id: "AAMkAGI2aaa-1")?.html, body?.html)
+        XCTAssertNil(reopened.body(account: "student@uni.test", folder: "inbox", id: "0"))
     }
 
     func testAllInboxesMergesEveryAccountNewestFirst() async {
@@ -357,9 +453,9 @@ final class MailTests: XCTestCase {
         XCTAssertEqual(store.loadError, "Sign in to Secretary to read your mail.")
         await store.refreshMessages(account: "one@test", folder: "inbox")
         XCTAssertNotNil(store.listError(account: "one@test", folder: "inbox"))
-        let body = await store.loadBody(account: "one@test", folder: "inbox", uid: 3)
+        let body = await store.loadBody(account: "one@test", folder: "inbox", id: "3", uid: 3)
         XCTAssertNil(body)
-        XCTAssertNotNil(store.bodyError(account: "one@test", folder: "inbox", uid: 3))
+        XCTAssertNotNil(store.bodyError(account: "one@test", folder: "inbox", id: "3"))
         XCTAssertEqual(store.folders(for: "one@test").count, 6, "the standard six show anyway")
         XCTAssertTrue(store.readable.isEmpty)
         XCTAssertEqual(StubURLProtocol.requests.count, 0)
@@ -384,7 +480,7 @@ final class MailTests: XCTestCase {
             XCTAssertTrue(store.messages(account: "one@test", folder: "inbox").isEmpty, reason)
             await store.refreshFolders(account: "one@test")
             await store.refreshAllInboxes()
-            let letter = await store.loadBody(account: "one@test", folder: "inbox", uid: 9)
+            let letter = await store.loadBody(account: "one@test", folder: "inbox", id: "9", uid: 9)
             XCTAssertNil(letter, reason)
             XCTAssertTrue(store.readable.isEmpty, reason)
             XCTAssertTrue(store.entities.isEmpty, reason)

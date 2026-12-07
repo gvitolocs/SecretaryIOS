@@ -324,7 +324,7 @@ private struct MailListView: View {
                 } label: {
                     MailRow(message: message, showsAccount: mailbox.showsAccount)
                 }
-                .accessibilityIdentifier("mailMessage-\(message.account ?? "")-\(message.uid)")
+                .accessibilityIdentifier("mailMessage-\(message.account ?? "")-\(message.messageId)")
             }
             if rows.isEmpty, !fetching {
                 Section {
@@ -385,7 +385,7 @@ struct MailMessageView: View {
     /// Straight out of the store: already there when the letter was read before, and the screen
     /// updates the moment a first download lands. Never reloaded on the way back.
     private var detail: MailBody? {
-        app.mail.body(account: target.address, folder: target.folder, uid: message.uid)
+        app.mail.body(account: target.address, folder: target.folder, id: message.messageId)
     }
 
     var body: some View {
@@ -408,7 +408,7 @@ struct MailMessageView: View {
                     .accessibilityLabel("Forward")
             }
         }
-        .task { await app.mail.loadBody(account: target.address, folder: target.folder, uid: message.uid) }
+        .task { await app.mail.loadBody(account: target.address, folder: target.folder, id: message.messageId, uid: message.uid) }
         .sheet(item: $composing) { kind in
             Group {
                 if let account = app.mail.accounts.first(where: { $0.address == target.address }) {
@@ -472,7 +472,7 @@ struct MailMessageView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("mailBody")
             }
-        } else if let error = store.bodyError(account: target.address, folder: target.folder, uid: message.uid) {
+        } else if let error = store.bodyError(account: target.address, folder: target.folder, id: message.messageId) {
             Text(error).foregroundStyle(.secondary)
         } else {
             // Only a letter the phone has never held waits here: anything cached is already above.
