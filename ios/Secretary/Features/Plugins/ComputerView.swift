@@ -2,8 +2,8 @@ import SwiftUI
 import WebKit
 import os
 
-// Lucina's computer (plugin card "Lucina's computer"): her Linux desktop and Android sandbox, live, from
-// /v1/computer/* (secretary-server → Lucina → the Cua sandboxes on nezopt).
+// Lucina's computer and her phone (the plugin cards of the same names): her Linux desktop on nezopt and
+// her Android phone on tetris, live, from /v1/computer/* (secretary-server → Lucina → the Cua spaces).
 //
 // The picture is Cua's own web viewer (H.264 over a WebSocket) in a WKWebView, at a capability URL that
 // POST /v1/computer/view mints for this device: watch-only until the owner takes over, then a control
@@ -72,7 +72,7 @@ extension SecretaryAPI {
 
 struct LucinaComputerView: View {
     @Environment(AppModel.self) private var app
-    @State private var sandbox = "workspace"
+    @State private var sandbox: String
     @State private var state: ComputerControl?
     @State private var mine = false
     @State private var viewURL: URL?
@@ -96,6 +96,11 @@ struct LucinaComputerView: View {
     static let maxRetries = 5
     static let connectTimeout: TimeInterval = 20
 
+    /// One screen for both of her computers: the card says which one it opens on.
+    init(initialSandbox: String = "workspace") {
+        _sandbox = State(initialValue: initialSandbox)
+    }
+
     var body: some View {
         // One layout for both modes (only modifiers and the hidden rows change), so the web view and its stream
         // stay the same when full screen starts or ends.
@@ -105,7 +110,7 @@ struct LucinaComputerView: View {
                     if !fullScreen {
                         Picker("Which computer", selection: $sandbox) {
                             Text("Desktop").tag("workspace")
-                            Text("Android").tag("android")
+                            Text("Phone").tag("android")
                         }
                         .pickerStyle(.segmented)
                     }
@@ -205,7 +210,7 @@ struct LucinaComputerView: View {
                 .accessibilityIdentifier("computer-exit-fullscreen")
             }
         }
-        .lucinaScreen("Lucina's computer")
+        .lucinaScreen(sandbox == "android" ? "Lucina's phone" : "Lucina's computer")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { setFullScreen(true) } label: {
@@ -219,7 +224,8 @@ struct LucinaComputerView: View {
         .toolbar(fullScreen ? .hidden : .automatic, for: .tabBar)
         .statusBarHidden(fullScreen)
         .persistentSystemOverlays(fullScreen ? .hidden : .automatic)
-        .confirmationDialog("Take over Lucina's computer?", isPresented: $confirmTake, titleVisibility: .visible) {
+        .confirmationDialog(sandbox == "android" ? "Take over Lucina's phone?" : "Take over Lucina's computer?",
+                            isPresented: $confirmTake, titleVisibility: .visible) {
             Button("Take over", role: .destructive) { Task { await takeOver() } }
         } message: {
             if let task = state?.task {

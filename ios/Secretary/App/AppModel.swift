@@ -77,8 +77,10 @@ final class AppModel {
     var showMemos = false
     /// Lucina's Pokémon game (live screen, team, play/pause), a plugin.
     var showPokemon = false
-    /// Lucina's computer (her desktop and Android sandbox, live; takeover), a plugin.
+    /// Lucina's computer (her Linux desktop, live; takeover), a plugin.
     var showComputer = false
+    /// Lucina's phone (the Android sandbox on tetris, live; takeover), the same screen opened on it.
+    var showPhone = false
     var showAllChats = false
     /// "Who called?": caller screening with Jev and the Call Directory labels, a plugin.
     var showCallers = false
