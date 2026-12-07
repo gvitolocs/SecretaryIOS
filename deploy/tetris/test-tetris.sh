@@ -1,5 +1,5 @@
 #!/bin/sh
-# Invariants of deploy/tetris/ (TM-C002..C005), read out of the files and, where a script can be run against stubs,
+# Invariants of deploy/tetris/ (TM-C002..C005, TM-C016), read out of the files and, where a script can be run against stubs,
 # run: nothing here installs, starts, mounts, unlocks or contacts anything. Every scratch tree is under
 # ${TMPDIR:-$HOME/scratch/tmp}, is removed on exit (failure included) and nothing outside it is written.
 # Run by scripts/check-deploy-sh.sh (the `lagent merge` gate "deploy shell tests").
@@ -35,8 +35,10 @@ mkfake() {
 }
 log=$scratch/log
 
-# The seven tetris runtimes, and the one whose binary is not named after it.
-names='lucina-diagnostics secretary-maps secretary-nclient lucina-proactive secretary-instagram secretary-pixiv lucina-rs'
+# The eight tetris runtimes (targets.tsv rows and pipeline recipes), and the one whose binary is not named after it.
+names='lucina-diagnostics secretary-maps secretary-nclient lucina-proactive secretary-instagram secretary-pixiv lucina-rs secretary-server'
+# The nine names the receiver takes: the eight runtimes plus lucimail, a command line tool with no row, no recipe and no unit.
+allow_names="$names lucimail"
 name_list() { for n in $names; do printf '%s\n' "$n"; done; }   # one per line, sorted by the caller
 binof() { # binof <unit> = the name cargo leaves in the release directory
     case $1 in
@@ -207,7 +209,7 @@ check 'readme: the vault size is VAULT_SIZE, 24G, exactly as tetris-create reads
 # N3: the mapping is stated as it works; the alternative that would need a unit edit is gone.
 check 'readme: lucina-rs-tetris installs .local/bin/lucina-rs with no unit file change, and offers no ExecStart alternative' sh -c "grep -q '/home/lucina-svc/.local/bin/lucina-rs' '$here/README.md' && grep -q 'no unit file' '$here/README.md' && ! grep -q 'ExecStart' '$here/README.md'"
 
-# -- targets.tsv and the recipes: seven rows, all disabled, each with its own recipe ---------------------------
+# -- targets.tsv and the recipes: eight rows, all disabled, each with its own recipe ----------------------------
 tsv=$here/../targets.tsv
 pipeline=$here/../../.lucina/pipeline.toml
 for n in $names; do
@@ -218,15 +220,20 @@ for n in $names; do
     check "pipeline.toml: its build writes $(binof "$n").built-from" sh -c "grep -A2 \"^\\[deploy\\.$n-tetris\\]\$\" '$pipeline' | grep -q '$(binof "$n").built-from'"
     check "tetris-receive: $n is on the allowlist" sh -c "grep -q ' $n |\\|($n |\| $n)' '$here/tetris-receive'"
 done
-check 'targets.tsv: exactly seven tetris rows, no more' [ "$(awk -F'\t' '$2 == "tetris" { n++ } END { print n+0 }' "$tsv")" -eq 7 ]
+awk -F'\t' '$1 == "secretary-server" { print $3 }' "$tsv" | tr ' ' '\n' | grep -v '^$' | sort > "$scratch/ss_nezopt"
+awk -F'\t' '$1 == "secretary-server-tetris" { print $3 }' "$tsv" | tr ' ' '\n' | grep -v '^$' | sort > "$scratch/ss_tetris"
+{ cat "$scratch/ss_nezopt"; echo deploy/tetris; } | sort > "$scratch/ss_want"
+check 'targets.tsv: secretary-server-tetris reads exactly secretary-server paths plus deploy/tetris' cmp -s "$scratch/ss_tetris" "$scratch/ss_want"
+check 'pipeline.toml: secretary-server-tetris is the aarch64 zigbuild of the same package, never the p1 musl build' sh -c "b=\$(grep -A2 '^\[deploy\.secretary-server-tetris\]\$' '$pipeline'); printf '%s\n' \"\$b\" | grep -q -- 'cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41 -p secretary-server' && ! printf '%s\n' \"\$b\" | grep -q 'musl'"
+check 'targets.tsv: exactly eight tetris rows, no more' [ "$(awk -F'\t' '$2 == "tetris" { n++ } END { print n+0 }' "$tsv")" -eq 8 ]
 check 'targets.tsv: no tetris row is enabled' [ "$(awk -F'\t' '$2 == "tetris" && $4 == "enabled" { n++ } END { print n+0 }' "$tsv")" -eq 0 ]
-check 'targets.tsv: the tetris rows are only the seven names' [ "$(awk -F'\t' '$2 == "tetris" { sub(/-tetris$/, "", $1); print $1 }' "$tsv" | sort | tr '\n' ' ')" = "$(name_list | sort | tr '\n' ' ')" ]
+check 'targets.tsv: the tetris rows are only the eight names' [ "$(awk -F'\t' '$2 == "tetris" { sub(/-tetris$/, "", $1); print $1 }' "$tsv" | sort | tr '\n' ' ')" = "$(name_list | sort | tr '\n' ' ')" ]
 check 'targets.tsv: its comment says the parser change is in this branch and the installed binary is what gates the merge' sh -c "grep -q 'TM-C001, and that change is in this branch' '$tsv' && grep -qi 'before the merge' '$tsv' && ! grep -qi 'special-cases host' '$tsv'"
-check 'pipeline.toml: exactly seven tetris recipes' [ "$(grep -c '^\[deploy\..*-tetris\]$' "$pipeline")" -eq 7 ]
+check 'pipeline.toml: exactly eight tetris recipes' [ "$(grep -c '^\[deploy\..*-tetris\]$' "$pipeline")" -eq 8 ]
 check 'pipeline.toml: lucina-rs-tetris builds -p lucina-server (the package whose binary is lucina)' sh -c "grep -A2 '^\[deploy\.lucina-rs-tetris\]\$' '$pipeline' | grep -q -- '-p lucina-server'"
 check 'pipeline.toml: the two standalone crates build from their own manifest into the shared target' sh -c "for n in secretary-instagram secretary-pixiv; do grep -A2 \"^\\[deploy\\.\$n-tetris\\]\$\" '$pipeline' | grep -q -- \"--manifest-path crates/\$n/Cargo.toml\" || exit 1; grep -A2 \"^\\[deploy\\.\$n-tetris\\]\$\" '$pipeline' | grep -q -- '--target-dir' || exit 1; done"
 check 'pipeline.toml: no tetris recipe builds on tetris or pushes with scp' sh -c "! grep '^\(build\|install\) = ' '$pipeline' | grep 'tetris' | grep -q 'scp\|ssh tetris'"
-check 'install-binary.sh: every tetris recipe writes its marker after a successful build' sh -c "[ \$(grep -c '^build = .*built-from' '$pipeline') -eq 11 ] && [ \$(grep -A2 '^\\[deploy\\..*-tetris\\]\$' '$pipeline' | grep -c '^build = .*built-from') -eq 7 ]"
+check 'install-binary.sh: every tetris recipe writes its marker after a successful build' sh -c "[ \$(grep -c '^build = .*built-from' '$pipeline') -eq 12 ] && [ \$(grep -A2 '^\\[deploy\\..*-tetris\\]\$' '$pipeline' | grep -c '^build = .*built-from') -eq 8 ]"
 
 # -- install-binary.sh: a disabled row is refused and nothing is reached ----------------------------------------
 mkdir -p "$scratch/t/deploy/tetris" "$scratch/t/bin"
@@ -303,8 +310,8 @@ pushit lucina-rs-tetris 0
 if [ "$rc" -eq 0 ] && [ "$(tail -n 2 "$log.ssh.args" | head -n 1)" = tetris-push ]; then ok 'push: with no TETRIS_PUSH_HOST the alias defaults to tetris-push (the pipeline passes no env)'; else fail 'push: with no TETRIS_PUSH_HOST the alias defaults to tetris-push (the pipeline passes no env)'; fi
 pushit lucina-rs-tetris 1 tetris-push.invalid
 if [ "$rc" -ne 0 ] && [ ! -e "$log.ssh.args" ] && has 'deploy-guard did not approve' "$scratch/push.out"; then ok 'push: a refusing guard stops it before ssh, for that reason'; else fail 'push: a refusing guard stops it before ssh, for that reason'; fi
-# The other six: binary name equals unit name.
-for n in lucina-diagnostics secretary-maps secretary-nclient lucina-proactive secretary-instagram secretary-pixiv; do
+# The other seven: binary name equals unit name.
+for n in lucina-diagnostics secretary-maps secretary-nclient lucina-proactive secretary-instagram secretary-pixiv secretary-server; do
     printf 'ELF-BYTES-OF-%s' "$n" > "$rel/$n"
     chmod +x "$rel/$n"
     printf '%s\n' "$commit" > "$rel/$n.built-from"
@@ -358,14 +365,32 @@ recv "install lucina-rs $sha64 $c40" "$scratch/a64.bin"
 if [ "$rc" -eq 0 ] && cmp -s "$r/home/.local/bin/lucina-rs" "$scratch/a64.bin" && [ "$(cat "$log.systemctl")" = "--user restart lucina-rs.service
 --user is-active lucina-rs.service" ]; then ok 'receive: install lucina-rs puts the bytes at .local/bin/lucina-rs and restarts lucina-rs.service'; else fail 'receive: install lucina-rs puts the bytes at .local/bin/lucina-rs and restarts lucina-rs.service'; fi
 check 'receive: a name other than diagnostics is not probed (nothing of it serves /health)' [ ! -e "$log.curl" ]
-for n in $names; do
+for n in $allow_names; do
     recv "install $n $sha64 $c40" "$scratch/a64.bin"
     if [ "$rc" -eq 0 ] && [ -x "$r/home/.local/bin/$n" ]; then ok "receive: $n is on the allowlist and installs"; else fail "receive: $n is on the allowlist and installs"; fi
 done
+# lucimail is the allowlisted name that is NOT a service: it installs to the account's own bin directory, keeps its .prev
+# and its .deployed record like every other name, and touches no unit at all (no restart, so a locked vault cannot fail it).
+printf 'old-lucimail' > "$r/home/.local/bin/lucimail"
+recv "install lucimail $sha64 $c40" "$scratch/a64.bin"
+if [ "$rc" -eq 0 ] && cmp -s "$r/home/.local/bin/lucimail" "$scratch/a64.bin" && [ ! -e "$log.systemctl" ] && [ ! -e "$log.curl" ]; then
+    ok 'receive: install lucimail writes .local/bin/lucimail and never calls systemctl (a CLI, there is no lucimail.service)'
+else
+    fail 'receive: install lucimail writes .local/bin/lucimail and never calls systemctl (a CLI, there is no lucimail.service)'
+fi
+check 'receive: lucimail keeps the previous one as .prev like every other name' [ "$(cat "$r/home/.local/bin/lucimail.prev")" = 'old-lucimail' ]
+check 'receive: lucimail records the sha256 and the commit next to the binary' sh -c "grep -q '$sha64' '$r/home/.local/bin/lucimail.deployed' && grep -q '$c40' '$r/home/.local/bin/lucimail.deployed'"
+check 'receive: it says out loud that lucimail has no unit to restart' has 'no unit' "$scratch/recv.out"
+check 'receive: the restart skip is keyed on the one name, lucimail' sh -c "grep -qF 'if [ \"\$name\" = lucimail ]; then' '$here/tetris-receive'"
+# secretary-server IS a service: the name joins the allowlist as a unit of the same name, so its push restarts it.
+recv "install secretary-server $sha64 $c40" "$scratch/a64.bin"
+if [ "$rc" -eq 0 ] && [ "$(cat "$log.systemctl")" = "--user restart secretary-server.service
+--user is-active secretary-server.service" ]; then ok 'receive: install secretary-server restarts and checks secretary-server.service'; else fail 'receive: install secretary-server restarts and checks secretary-server.service'; fi
 allow=$(grep -m1 'name=\$2' "$here/tetris-receive" | sed 's/).*//' | tr '|' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' | sort | tr '\n' ' ')
-want=$(name_list | sort | tr '\n' ' ')
-check 'receive: the allowlist is exactly the seven tetris units' [ "$allow" = "$want" ]
-check 'receive: nothing outside the seven is installable (no login account, no other host)' sh -c "! grep -m1 'name=\\\$2' '$here/tetris-receive' | grep -qE '(surya|fwd|root|sbin|/bin)'"
+want=$(for n in $allow_names; do printf '%s\n' "$n"; done | sort | tr '\n' ' ')
+check 'receive: the allowlist is exactly the eight tetris units plus lucimail' [ "$allow" = "$want" ]
+check 'receive: nothing outside the nine is installable (no login account, no other host)' sh -c "! grep -m1 'name=\\\$2' '$here/tetris-receive' | grep -qE '(surya|fwd|root|sbin|/bin)'"
+check 'lucimail is a receiver name only: no targets.tsv row, no pipeline recipe (it is pushed by hand)' sh -c "! grep -q 'lucimail' '$tsv' && ! grep -q 'lucimail' '$pipeline'"
 recv "$ok_cmd" "$scratch/a64.bin" FAKE_ACTIVE_RC=3
 if [ "$rc" -ne 0 ] && has 'not active' "$scratch/recv.out"; then ok 'receive: a unit that is not active afterwards fails the push, saying so'; else fail 'receive: a unit that is not active afterwards fails the push, saying so'; fi
 recv "$ok_cmd" "$scratch/a64.bin" FAKE_CURL_RC=7

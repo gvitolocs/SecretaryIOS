@@ -166,3 +166,12 @@ timeout_min = 30
 build = "cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41 -p lucina-server && git rev-parse HEAD > \"${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-gnu/release/lucina.built-from\""
 install = "bash deploy/tetris/install-binary.sh lucina-rs-tetris"
 timeout_min = 30
+
+# TM-C016: the public app gateway too. secretary-server runs on p1 today (`[deploy.secretary-server]` above, built for
+# x86_64-musl and pushed by deploy/p1/install-binary.sh); this recipe builds the SAME package aarch64 on nezopt and pushes
+# it to tetris, where p1's Caddy proxies getsecretary.tech to it on :8800. The tetris unit is a user unit of the same name,
+# so install-binary.sh sends `install secretary-server <sha256> <commit>` and tetris-receive restarts secretary-server.service.
+[deploy.secretary-server-tetris]
+build = "cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41 -p secretary-server && git rev-parse HEAD > \"${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-gnu/release/secretary-server.built-from\""
+install = "bash deploy/tetris/install-binary.sh secretary-server-tetris"
+timeout_min = 30
