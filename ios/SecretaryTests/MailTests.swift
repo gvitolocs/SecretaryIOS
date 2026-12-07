@@ -67,8 +67,9 @@ private func inboxJSON(account: String, folder: String, sinceUid: Double?) -> St
 private func readJSON(uid: Double, id: String?) -> String {
     let number = Int(uid)
     // A mailbox that names its letters by id gets the id back, the way the server answers.
-    let identity = id.map { "\"id\":\"\#($0)\"," } ?? ""
-    let which = id ?? "\(number)"
+    var identity = ""
+    if let id { identity = "{\"id\":\"\(id)\"," }
+    let which = id.map(String.init) ?? "\(number)"
     return "{\"account\":\"one@test\",\(identity)\"uid\":\(number),\"text\":\"\","
         + "\"html\":\"<html><body><p>Letter \(which)</p></body></html>\","
         + "\"attachments\":[{\"filename\":\"order.pdf\",\"mime\":\"application/pdf\",\"size\":1234567},"
@@ -704,8 +705,9 @@ final class MailTests: XCTestCase {
     <table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:600px;background-color:#ffffff">
       <tr><td height="24" style="height:24px;line-height:24px">&nbsp;</td></tr>
       <tr><td align="center"><img src="https://cdn.example.com/hero.png" width="600" height="200" alt="Hero"></td></tr>
+      <tr><td><img src="//cdn.example.com/relative.png" width="48" height="48"></td></tr>
       <tr><td><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="1" height="1"></td></tr>
-      <tr><td style="color:#1a1a1a;font-family:Georgia,serif;font-size:18px">Half price today</td></tr>
+      <tr><td style="color:#1a1a1a;font-family:Georgia,serif;font-size:18px">Half price today <img src="https://cdn.example.com/lock.svg"></td></tr>
     </table>
     </body></html>
     """
@@ -729,6 +731,10 @@ final class MailTests: XCTestCase {
         XCTAssertTrue(doc.contains("font-family:Georgia,serif"))
         XCTAssertTrue(doc.contains("src=\"https://cdn.example.com/hero.png\""))
         XCTAssertTrue(doc.contains("src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\""))
+        // The rules that keep a picture of the letter drawn at all, and one of a sentence inline.
+        XCTAssertTrue(doc.contains("img { max-width: 100%; height: auto; }"))
+        XCTAssertTrue(doc.contains("img { min-width: 1px; min-height: 1px; }"))
+        XCTAssertTrue(doc.contains("img:not([width]):not([height]) { display: inline-block; vertical-align: middle; }"))
         // Ours comes first in the head, so the letter's own rules still win.
         guard let opened = doc.range(of: "<head"), let viewport = doc.range(of: "viewport"),
               let theirs = doc.range(of: "background-color:#eeeeee") else {
@@ -736,6 +742,16 @@ final class MailTests: XCTestCase {
         }
         XCTAssertGreaterThan(viewport.lowerBound, opened.lowerBound)
         XCTAssertLessThan(viewport.upperBound, theirs.lowerBound)
+    }
+
+    /// `<img src="//cdn.example.com/a.png">` is a whole letter's worth of pictures — Gmail and Outlook
+    /// write them by the hundred — and they are resolved against the page they are loaded into.
+    func testThePageHasAnAddressSoItsProtocolRelativePicturesHaveOneToo() {
+        XCTAssertEqual(MailBodyWebView.pageBase?.absoluteString, "https://mail.getsecretary.tech/",
+                       "with no base at all, WebKit resolves //host/x.png against about:blank and drops it")
+        let doc = MailBodyRenderer.document(forHTML: campaign)
+        XCTAssertTrue(doc.contains("src=\"//cdn.example.com/relative.png\""),
+                      "the markup is left alone; it is the base that makes it work")
     }
 
     func testADocumentWithoutAHeadStillGetsItsViewportInOne() {
