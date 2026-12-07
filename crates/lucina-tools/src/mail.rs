@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
+
 /// Where the program and the account files live unless the environment says otherwise.
 pub const DEFAULT_BIN: &str = "/home/nez/.local/bin/lucimail";
 pub const DEFAULT_DIR: &str = "/home/nez/.config/lucina-rs/mail";
@@ -296,7 +298,77 @@ impl Mailbox {
         Ok(())
     }
 
+    /// What the program can register: the protocols, the provider presets and
+    /// the fields each takes. An older LuciMail has no `protocols` command and
+    /// gets the built-in answer, which is what that program was built with.
+    pub fn protocols(&self) -> Result<Value, String> {
+        match self.run(&["protocols"]) {
+            Ok(out) => parse_protocols(&out),
+            Err(e) if unknown_command(&e) => Ok(builtin_protocols()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The first half of an OAuth registration: the program opens a device
+    /// flow and answers with the link the owner has to approve. No password is
+    /// ever asked for or sent here.
+    pub fn register_start(&self, protocol: &str, email: &str) -> Result<Value, String> {
+        let protocol = safe_protocol(protocol).ok_or("that is not a mail protocol")?;
+        check_account_email(email)?;
+        let out = self.run(&["register-start", &protocol, email])?;
+        json_answer(&out)
+    }
+
+    /// The second half: the account is added once the owner has approved the link.
+    pub fn register_finish(&self, registration_id: &str) -> Result<Value, String> {
+        let id = safe_registration_id(registration_id).ok_or("that is not a registration id")?;
+        let out = self.run(&["register-finish", &id])?;
+        json_answer(&out)
+    }
+
+    /// An account of a protocol that signs in with a secret (imap, pop3, jmap,
+    /// or a preset). The secret goes to the program on stdin only: never in an
+    /// argument, a log line or an error.
+    pub fn register_account(&self, req: &RegisterAccountRequest) -> Result<Value, String> {
+        let protocol = safe_protocol(&req.protocol).ok_or("that is not a mail protocol")?;
+        check_account_email(&req.email)?;
+        let mut args: Vec<String> = vec!["register-account".into(), protocol, req.email.clone()];
+        for (flag, value) in [
+            ("--username", req.username.as_deref()),
+            ("--imap-host", req.imap_host.as_deref()),
+            ("--smtp-host", req.smtp_host.as_deref()),
+            ("--pop3-host", req.pop3_host.as_deref()),
+            ("--jmap-url", req.jmap_url.as_deref()),
+        ] {
+            if let Some(value) = value {
+                args.push(flag.into());
+                args.push(value.to_string());
+            }
+        }
+        for (flag, port) in [
+            ("--imap-port", req.imap_port),
+            ("--smtp-port", req.smtp_port),
+            ("--pop3-port", req.pop3_port),
+        ] {
+            if let Some(port) = port {
+                args.push(flag.into());
+                args.push(port.to_string());
+            }
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        match self.run_stdin(&args, Some(&req.secret)) {
+            Ok(out) => json_answer(&out),
+            Err(e) => Err(scrub_secret(&e, &req.secret)),
+        }
+    }
+
     fn run(&self, args: &[&str]) -> Result<String, String> {
+        self.run_stdin(args, None)
+    }
+
+    /// One LuciMail run. A `secret` is written to stdin and nowhere else, and
+    /// a failure line that repeats it is stripped before it is handed back.
+    fn run_stdin(&self, args: &[&str], secret: Option<&str>) -> Result<String, String> {
         let mut cmd = match &self.ssh_host {
             Some(host) => {
                 let host = ssh_host(host)?;
@@ -315,12 +387,28 @@ impl Mailbox {
                 cmd
             }
         };
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        match secret {
+            Some(_) => cmd.stdin(Stdio::piped()),
+            None => cmd.stdin(Stdio::null()),
+        }
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("lucimail is not available ({e})"))?;
+        if let Some(secret) = secret {
+            if let Some(mut stdin) = child.stdin.take() {
+                let bytes = secret.as_bytes().to_vec();
+                std::thread::spawn(move || {
+                    use std::io::Write;
+                    // The value alone, then the end of the file: a newline
+                    // would become part of a password read to its end.
+                    let _ = stdin.write_all(&bytes);
+                    let _ = stdin.flush();
+                    drop(stdin);
+                });
+            }
+        }
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
         let (tx_out, rx_out) = std::sync::mpsc::channel();
@@ -361,6 +449,218 @@ impl Mailbox {
         }
         Err(public_failure(&stderr, &stdout))
     }
+}
+
+/// An account to put on the desk, and the secret that opens it. `Debug` keeps
+/// the secret out, so a struct that reaches a log by mistake names the fields
+/// and not the password.
+#[derive(Clone)]
+pub struct RegisterAccountRequest {
+    pub protocol: String,
+    pub email: String,
+    pub secret: String,
+    pub username: Option<String>,
+    pub imap_host: Option<String>,
+    pub imap_port: Option<u16>,
+    pub smtp_host: Option<String>,
+    pub smtp_port: Option<u16>,
+    pub pop3_host: Option<String>,
+    pub pop3_port: Option<u16>,
+    pub jmap_url: Option<String>,
+}
+
+impl std::fmt::Debug for RegisterAccountRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisterAccountRequest")
+            .field("protocol", &self.protocol)
+            .field("email", &self.email)
+            .field("secret", &"<hidden>")
+            .field("username", &self.username)
+            .field("imap_host", &self.imap_host)
+            .field("imap_port", &self.imap_port)
+            .field("smtp_host", &self.smtp_host)
+            .field("smtp_port", &self.smtp_port)
+            .field("pop3_host", &self.pop3_host)
+            .field("pop3_port", &self.pop3_port)
+            .field("jmap_url", &self.jmap_url)
+            .finish()
+    }
+}
+
+impl RegisterAccountRequest {
+    /// The request of `POST /mail/register/account`. A field that will not do
+    /// is named, never quoted back: the body may hold a password.
+    pub fn from_json(body: &Value) -> Result<Self, String> {
+        let protocol =
+            safe_protocol(required(body, "protocol")?).ok_or("that is not a mail protocol")?;
+        let email = required(body, "email")?.to_string();
+        check_account_email(&email)?;
+        let secret = required(body, "secret")?;
+        if secret.len() > MAX_SECRET_CHARS || secret.chars().any(|c| c.is_control()) {
+            return Err(format!(
+                "secret must be text of at most {MAX_SECRET_CHARS} characters"
+            ));
+        }
+        let secret = secret.to_string();
+        let optional = |key: &'static str| -> Result<Option<String>, String> {
+            match body.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(raw)) => {
+                    let raw = raw.trim();
+                    if raw.is_empty() {
+                        Ok(None)
+                    } else {
+                        Ok(Some(raw.to_string()))
+                    }
+                }
+                Some(_) => Err(format!("{key} must be text")),
+            }
+        };
+        let host = |key: &'static str| -> Result<Option<String>, String> {
+            match optional(key)? {
+                None => Ok(None),
+                Some(raw) => safe_host(&raw)
+                    .map(Some)
+                    .ok_or_else(|| format!("{key} is not a hostname")),
+            }
+        };
+        let port = |key: &'static str| -> Result<Option<u16>, String> {
+            let raw = match body.get(key) {
+                None | Some(Value::Null) => return Ok(None),
+                Some(Value::Number(n)) => n.as_u64(),
+                Some(Value::String(raw)) => raw.trim().parse::<u64>().ok(),
+                Some(_) => return Err(format!("{key} must be a port")),
+            };
+            raw.filter(|p| (1..=65_535).contains(p))
+                .map(|p| p as u16)
+                .ok_or_else(|| format!("{key} must be a port 1..=65535"))
+        };
+        let username = match optional("username")? {
+            None => None,
+            Some(raw) => safe_username(&raw)
+                .map(Some)
+                .ok_or("username is not a user name")?,
+        };
+        let jmap_url = match optional("jmap_url")? {
+            None => None,
+            Some(raw) => safe_url(&raw)
+                .map(Some)
+                .ok_or("jmap_url must be an http(s) address")?,
+        };
+        Ok(Self {
+            protocol,
+            email,
+            secret,
+            username,
+            imap_host: host("imap_host")?,
+            imap_port: port("imap_port")?,
+            smtp_host: host("smtp_host")?,
+            smtp_port: port("smtp_port")?,
+            pop3_host: host("pop3_host")?,
+            pop3_port: port("pop3_port")?,
+            jmap_url,
+        })
+    }
+}
+
+/// Longest app password or bearer token the program is handed.
+pub const MAX_SECRET_CHARS: usize = 4096;
+
+fn required<'a>(body: &'a Value, key: &str) -> Result<&'a str, String> {
+    body.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| format!("{key} is required"))
+}
+
+/// A protocol or preset name: lowercase, one word the program can match.
+pub fn safe_protocol(raw: &str) -> Option<String> {
+    let name = raw.trim().to_ascii_lowercase();
+    let ok = !name.is_empty()
+        && name.len() <= 32
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !name.starts_with('-')
+        && !name.ends_with('-');
+    ok.then_some(name)
+}
+
+/// A registration id the program gave: one opaque word, nothing the remote
+/// shell could read as more than an argument.
+pub fn safe_registration_id(raw: &str) -> Option<String> {
+    let id = raw.trim();
+    let ok = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    ok.then(|| id.to_string())
+}
+
+fn safe_host(raw: &str) -> Option<String> {
+    let host = raw.trim().to_ascii_lowercase();
+    let ok = !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with(['.', '-'])
+        && !host.ends_with(['.', '-'])
+        && !host.contains("..")
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+    ok.then_some(host)
+}
+
+fn safe_username(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    let ok = !name.is_empty()
+        && name.len() <= 200
+        && name.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '%' | '+' | '@' | ':')
+        });
+    ok.then(|| name.to_string())
+}
+
+/// A JMAP address: https, or http on the machine itself (Proton Bridge).
+fn safe_url(raw: &str) -> Option<String> {
+    let url = raw.trim();
+    let ok = url.len() <= 512
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+        && (url.starts_with("https://")
+            || url.starts_with("http://127.")
+            || url.starts_with("http://localhost"));
+    ok.then(|| url.to_string())
+}
+
+/// The address of an account, held to more than a recipient address is: one
+/// mailbox at one domain, since it becomes the name the account is filed under.
+fn check_account_email(email: &str) -> Result<(), String> {
+    if email.matches('@').count() != 1 {
+        return Err("that is not an email address".into());
+    }
+    check_email(email)
+}
+
+/// The answer of a register command: the program speaks JSON. A line that is
+/// not JSON says so, and quotes nothing of what the program printed.
+fn json_answer(stdout: &str) -> Result<Value, String> {
+    let text = stdout.trim();
+    if text.starts_with('{') || text.starts_with('[') {
+        if let Ok(value) = serde_json::from_str::<Value>(text) {
+            return Ok(value);
+        }
+    }
+    Err("lucimail register was not understood".into())
+}
+
+/// A failure line with the secret taken out of it, in case the program echoed
+/// what it was handed.
+fn scrub_secret(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        return text.to_string();
+    }
+    text.replace(secret, "[hidden]")
 }
 
 /// The text of a message, from a program that has no `read-json`. The folder
@@ -1038,6 +1338,150 @@ pub fn parse_capabilities(stdout: &str) -> Result<Vec<Cap>, String> {
         });
     }
     Ok(caps)
+}
+
+/// The protocols and presets of the built-in answer, and what each takes:
+/// `method` is `oauth` (the owner approves a link, no password is ever asked)
+/// or `account` (a secret on stdin). A current LuciMail says its own list;
+/// this is what an older one was built with.
+const KNOWN_PROTOCOLS: &[(&str, &str, &[&str], &[&str])] = &[
+    ("gmail", "oauth", &["email"], &[]),
+    ("outlook", "oauth", &["email"], &[]),
+    (
+        "imap",
+        "account",
+        &["email", "secret"],
+        &[
+            "username",
+            "imap_host",
+            "imap_port",
+            "smtp_host",
+            "smtp_port",
+        ],
+    ),
+    (
+        "pop3",
+        "account",
+        &["email", "secret"],
+        &["username", "pop3_host", "pop3_port"],
+    ),
+    ("jmap", "account", &["email", "secret"], &["jmap_url"]),
+];
+
+/// A provider name that stands for the IMAP or JMAP settings of one company.
+const KNOWN_PRESETS: &[&str] = &[
+    "icloud",
+    "fastmail",
+    "yahoo",
+    "zoho",
+    "gmx",
+    "aruba",
+    "proton-bridge",
+];
+
+/// The host and port flags any `account` registration may override.
+const REGISTER_OVERRIDES: &[&str] = &[
+    "username",
+    "imap_host",
+    "imap_port",
+    "smtp_host",
+    "smtp_port",
+    "pop3_host",
+    "pop3_port",
+    "jmap_url",
+];
+
+fn protocol_entry(name: &str) -> Value {
+    match KNOWN_PROTOCOLS.iter().find(|(one, ..)| *one == name) {
+        Some((name, method, required, optional)) => serde_json::json!({
+            "name": name,
+            "method": method,
+            "required": required,
+            "optional": optional,
+        }),
+        None if KNOWN_PRESETS.contains(&name) => serde_json::json!({
+            "name": name,
+            "method": "account",
+            "required": ["email", "secret"],
+            "preset": true,
+        }),
+        None => serde_json::json!({"name": name}),
+    }
+}
+
+/// What LuciMail can register, for a program too old to be asked.
+pub fn builtin_protocols() -> Value {
+    serde_json::json!({
+        "protocols": KNOWN_PROTOCOLS.iter().map(|(name, ..)| protocol_entry(name)).collect::<Vec<_>>(),
+        "presets": KNOWN_PRESETS.iter().map(|name| protocol_entry(name)).collect::<Vec<_>>(),
+        "overrides": REGISTER_OVERRIDES,
+        "how": [
+            "oauth: register-start <protocol> <email> answers the link and the code the owner approves in the browser; register-finish <registration_id> adds the account once he has.",
+            "account: register-account <protocol> <email> [overrides], the app password or the JMAP bearer token on stdin and never in an argument.",
+        ],
+    })
+}
+
+/// The program's answer: JSON when it prints any, else one protocol per line.
+/// A name it knows is described from the built-in table. An object is the
+/// program's own answer and is handed on as it is.
+pub fn parse_protocols(stdout: &str) -> Result<Value, String> {
+    let text = stdout.trim();
+    if text.starts_with('{') {
+        return serde_json::from_str::<Value>(text)
+            .map_err(|_| "lucimail protocols was not understood".to_string());
+    }
+    let entries: Vec<Value> = if text.starts_with('[') {
+        let items: Vec<Value> = serde_json::from_str(text)
+            .map_err(|_| "lucimail protocols was not understood".to_string())?;
+        items.iter().map(protocol_of_item).collect()
+    } else {
+        text.lines()
+            .filter_map(|line| {
+                let line = line.trim_end_matches('\r').trim();
+                let first = line.split_whitespace().next()?;
+                if line.starts_with('#')
+                    || first.starts_with(['-', '#'])
+                    || first.to_ascii_lowercase().starts_with("lucimail")
+                    || first.to_ascii_lowercase().starts_with("lucinamail")
+                    || first.to_ascii_lowercase().starts_with("usage")
+                {
+                    return None;
+                }
+                safe_protocol(first).map(protocol_entry)
+            })
+            .collect()
+    };
+    if entries.is_empty() {
+        return Err("lucimail protocols was not understood".into());
+    }
+    let row = |preset: bool| {
+        entries
+            .iter()
+            .filter(|entry| is_preset(entry) == preset)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    Ok(serde_json::json!({"protocols": row(false), "presets": row(true)}))
+}
+
+/// A preset stands for one provider's own servers; a protocol says only how it
+/// signs in. The program may also say so itself.
+fn is_preset(entry: &Value) -> bool {
+    entry.get("preset").and_then(Value::as_bool) == Some(true)
+        || entry
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| KNOWN_PRESETS.contains(&name))
+}
+
+/// One row of a JSON list: a bare name, or an object the program described.
+fn protocol_of_item(item: &Value) -> Value {
+    match item {
+        Value::String(name) => protocol_entry(name.trim()),
+        Value::Object(_) => item.clone(),
+        _ => serde_json::json!({}),
+    }
 }
 
 /// The program's own error line, never a token that might have leaked into it.
@@ -1788,5 +2232,259 @@ esac
             1
         );
         assert!(parse_actions("ada\tlist\n").is_err());
+    }
+
+    #[test]
+    fn the_program_that_lists_protocols_is_the_one_asked() {
+        let (box_, dir) = fake_lucimail(
+            "protocolsjson",
+            &format!(
+                "#!/bin/sh\n{RECORD}\nprintf '%s' '{{\"protocols\":[{{\"name\":\"gmail\",\"method\":\"oauth\",\"required\":[\"email\"]}}],\"presets\":[]}}'\n"
+            ),
+        );
+        let v = box_.protocols().unwrap();
+        assert_eq!(v["protocols"][0]["name"], "gmail");
+        assert_eq!(v["protocols"][0]["method"], "oauth");
+        assert_eq!(seen(&dir), "protocols\n---\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_older_program_gets_the_list_it_was_built_with() {
+        let (box_, dir) = fake_lucimail(
+            "protocolsold",
+            &format!(
+                "#!/bin/sh\n{RECORD}\necho 'lucimail: unknown command: protocols' >&2\nexit 1\n"
+            ),
+        );
+        let v = box_.protocols().unwrap();
+        let names = |key: &str| -> Vec<String> {
+            v[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["name"].as_str().unwrap_or("").to_string())
+                .collect()
+        };
+        assert_eq!(
+            names("protocols"),
+            ["gmail", "outlook", "imap", "pop3", "jmap"]
+        );
+        assert_eq!(
+            names("presets"),
+            [
+                "icloud",
+                "fastmail",
+                "yahoo",
+                "zoho",
+                "gmx",
+                "aruba",
+                "proton-bridge"
+            ]
+        );
+        assert_eq!(v["protocols"][0]["method"], "oauth");
+        assert_eq!(
+            v["protocols"][2]["required"],
+            serde_json::json!(["email", "secret"])
+        );
+        assert_eq!(v["presets"][0]["preset"], true);
+        assert_eq!(v["how"].as_array().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_protocol_list_may_also_be_plain_lines() {
+        let v = parse_protocols(
+            "LuciMail 0.1.0\nusage: lucimail protocols\ngmail  OAuth device flow\nimap\tapp password\nicloud\n",
+        )
+        .unwrap();
+        assert_eq!(v["protocols"].as_array().unwrap().len(), 2);
+        assert_eq!(v["protocols"][0]["name"], "gmail");
+        assert_eq!(v["protocols"][0]["method"], "oauth");
+        assert_eq!(v["presets"][0]["name"], "icloud");
+        assert_eq!(
+            parse_protocols("[\"gmail\",\"icloud\"]").unwrap()["presets"][0]["name"],
+            "icloud"
+        );
+        assert!(parse_protocols("LuciMail 0.1.0\n").is_err());
+    }
+
+    #[test]
+    fn a_registration_start_leaves_the_secret_to_the_browser() {
+        let (box_, dir) = fake_lucimail(
+            "registerstart",
+            &format!(
+                "#!/bin/sh\n{RECORD}\nprintf '%s' '{{\"registration_id\":\"reg-7\",\"verification_uri\":\"https://example.test/device\",\"user_code\":\"ABCD\"}}'\n"
+            ),
+        );
+        let v = box_.register_start("Gmail", "ada@example.com").unwrap();
+        assert_eq!(v["registration_id"], "reg-7");
+        assert_eq!(seen(&dir), "register-start\ngmail\nada@example.com\n---\n");
+        assert!(box_
+            .register_start("gmail; rm -rf /", "ada@example.com")
+            .is_err());
+        assert!(box_
+            .register_start("gmail", "two@words@example.com")
+            .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pending_registration_is_finished_by_its_id_alone() {
+        let (box_, dir) = fake_lucimail(
+            "registerfinish",
+            &format!(
+                "#!/bin/sh\n{RECORD}\nprintf '%s' '{{\"account\":\"gmail\",\"added\":true}}'\n"
+            ),
+        );
+        let v = box_.register_finish("reg_7").unwrap();
+        assert_eq!(v["added"], true);
+        assert_eq!(seen(&dir), "register-finish\nreg_7\n---\n");
+        assert!(box_.register_finish("reg 7; sync").is_err());
+        assert!(box_.register_finish("").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_password_reaches_the_program_on_stdin_and_nowhere_else() {
+        let secret = "sq3v-abcdef-7k9m-wolverine";
+        let (box_, dir) = fake_lucimail(
+            "registeraccount",
+            &format!(
+                "#!/bin/sh\n{RECORD}\ncat > \"$LUCIMAIL_DIR/stdin\"\nprintf '%s' '{{\"added\":\"imap\"}}'\n"
+            ),
+        );
+        let req = RegisterAccountRequest {
+            protocol: "imap".into(),
+            email: "ada@example.com".into(),
+            secret: secret.into(),
+            username: Some("ada@example.com".into()),
+            imap_host: Some("imap.example.com".into()),
+            imap_port: Some(993),
+            smtp_host: Some("smtp.example.com".into()),
+            smtp_port: Some(465),
+            pop3_host: None,
+            pop3_port: None,
+            jmap_url: None,
+        };
+        let v = box_.register_account(&req).unwrap();
+        assert_eq!(v["added"], "imap");
+        let argv = seen(&dir);
+        assert!(
+            argv.contains("register-account\nimap\nada@example.com\n"),
+            "{argv}"
+        );
+        assert!(
+            argv.contains("--imap-host\nimap.example.com\n--imap-port\n993\n"),
+            "{argv}"
+        );
+        assert!(
+            argv.contains("--smtp-host\nsmtp.example.com\n--smtp-port\n465\n"),
+            "{argv}"
+        );
+        assert!(
+            !argv.contains(secret),
+            "the secret reached the argv: {argv}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("stdin")).unwrap(),
+            secret,
+            "stdin holds the secret and nothing more, not even a newline"
+        );
+        assert!(!format!("{req:?}").contains(secret));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failing_program_does_not_repeat_the_password() {
+        let secret = "hunter2-app-password";
+        let (box_, dir) = fake_lucimail(
+            "registeraccountfails",
+            &format!(
+                "#!/bin/sh\n{RECORD}\ncat > \"$LUCIMAIL_DIR/stdin\"\necho 'lucimail: LOGIN failed with {secret}' >&2\nexit 1\n"
+            ),
+        );
+        let req = RegisterAccountRequest {
+            protocol: "imap".into(),
+            email: "ada@example.com".into(),
+            secret: secret.into(),
+            username: None,
+            imap_host: Some("imap.example.com".into()),
+            imap_port: None,
+            smtp_host: None,
+            smtp_port: None,
+            pop3_host: None,
+            pop3_port: None,
+            jmap_url: Some("https://jmap.example.com/.well-known/jmap".into()),
+        };
+        let e = box_.register_account(&req).unwrap_err();
+        assert!(!e.contains(secret), "the failure repeats the secret: {e}");
+        assert!(e.contains("[hidden]"), "the failure is bare: {e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_registration_is_read_back_before_it_is_built() {
+        let (box_, dir) = fake_lucimail(
+            "registeraccountchecks",
+            &format!(
+                "#!/bin/sh\n{RECORD}\ncat > \"$LUCIMAIL_DIR/stdin\"\nprintf '%s' '{{\"added\":\"imap\"}}'\n"
+            ),
+        );
+        let body = serde_json::json!({
+            "protocol": "imap",
+            "email": "ada@example.com",
+            "secret": "abcd",
+            "imap_host": "IMAP.Example.COM",
+            "imap_port": "993",
+            "jmap_url": "https://jmap.example.com/.well-known/jmap",
+        });
+        let req = RegisterAccountRequest::from_json(&body).unwrap();
+        assert_eq!(req.imap_host.as_deref(), Some("imap.example.com"));
+        assert_eq!(req.imap_port, Some(993));
+        box_.register_account(&req).unwrap();
+        let argv = seen(&dir);
+        assert!(
+            argv.contains("--imap-host\nimap.example.com\n--imap-port\n993\n"),
+            "{argv}"
+        );
+        assert!(!argv.contains("abcd"), "{argv}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("stdin")).unwrap(),
+            "abcd",
+            "the same secret arrives once"
+        );
+        let mut rogue = req.clone();
+        rogue.protocol = "imap; rm".into();
+        assert!(box_.register_account(&rogue).is_err());
+        let mut rogue = req.clone();
+        rogue.email = "a@b@c".into();
+        assert!(box_.register_account(&rogue).is_err());
+        for bad in [
+            serde_json::json!({"protocol": "imap", "email": "ada@example.com"}),
+            serde_json::json!({"protocol": "imap", "email": "ada@example.com", "secret": ""}),
+            serde_json::json!({"protocol": "im; cp", "email": "a@b.co", "secret": "x"}),
+            serde_json::json!({"protocol": "imap", "email": "no-at-sign", "secret": "x"}),
+            serde_json::json!({"protocol": "imap", "email": "a@b.co", "secret": "x", "imap_port": 0}),
+            serde_json::json!({"protocol": "imap", "email": "a@b.co", "secret": "x", "imap_port": 70000}),
+            serde_json::json!({"protocol": "imap", "email": "a@b.co", "secret": "x", "imap_host": "bad..host"}),
+            serde_json::json!({"protocol": "imap", "email": "a@b.co", "secret": "x", "jmap_url": "http://evil.test/jmap"}),
+            serde_json::json!({"protocol": "imap", "email": "a@b.co", "secret": "x", "username": "ada;id"}),
+        ] {
+            assert!(
+                RegisterAccountRequest::from_json(&bad).is_err(),
+                "accepted {bad}"
+            );
+        }
+        assert_eq!(
+            RegisterAccountRequest::from_json(&serde_json::json!({
+                "protocol": "imap",
+                "email": "a@b.co",
+                "imap_port": 1
+            }))
+            .unwrap_err(),
+            "secret is required"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
