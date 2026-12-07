@@ -25,7 +25,8 @@ or the `{ok, data}` envelope.
 
 ## Authentication
 
-Every `/v1` route except `GET /v1/health`, `/v1/session` and
+Every `/v1` route except `GET /v1/health`, `GET /v1/health/services`,
+`/v1/session` and
 `POST /v1/auth/device` needs one of:
 
 | Client | How | Notes |
@@ -253,6 +254,47 @@ probe has a 3 s timeout and is cached for 10 s. When Lucina is down:
 (`error` is one of `lucina_unreachable`, `lucina_timeout`, `lucina_error`,
 `not_configured`, or a Lucina error code; `latencyMs` is set when Lucina
 answered with an error).
+
+### `GET /health`, `GET /status` (no auth)
+
+One self-contained HTML status page for every Lucina service: the gateway
+itself, `lucina-rs` from the cached probe above, and every host and check the
+sentinels posted ([Server health](#server-health)). It is a few KiB with one
+inline `<style>`, no script, no external stylesheet, font, image or frame,
+light or dark with the browser, and it reloads itself every 30 s. Its own
+`Content-Security-Policy` is
+`default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'`.
+
+Nothing is fetched to draw it — the same TTL-cached probe and the snapshots
+already in memory — so an open page costs the other services nothing. It shows
+only a state, a short name, a host label, a latency, an `ok / total` count and
+when a host last reported: never a check's `detail`, its metrics, a token, a
+path or an address. The answer is `200` whatever the state; the verdict is in
+the page (`OK` / `DEGRADED` / `DOWN`, with `STALE` for a host that stopped
+reporting).
+
+### `GET /v1/health/services` (no auth)
+
+The same report as JSON, `200` too:
+
+```json
+{ "overall": "ok", "generated_at": "2026-12-07T22:30:00Z",
+  "services": [{ "name": "secretary-server", "status": "ok", "version": "0.1.0", "uptime_seconds": 34207 },
+               { "name": "lucina-rs", "status": "ok", "latency_ms": 18 }],
+  "hosts": [{ "host": "nezopt", "status": "warn", "stale": false, "updated_at": "2026-12-07T22:29:40Z",
+              "checks_ok": 31, "checks_total": 33,
+              "problems": [{ "name": "cardrails-sync", "group": "CardRails", "status": "warn" }],
+              "problems_hidden": 0 }],
+  "checks_ok": 32, "checks_total": 34, "hosts_hidden": 0 }
+```
+
+`overall` is `ok`, `degraded` or `down`; a row `status` is `ok`, `warn`,
+`crit`, `down` or `stale`. `down` needs a service that does not answer or a
+`crit` check on a host that is still reporting — a host that only went silent
+is `degraded`. At most 8 hosts and 6 named problems per host show, the rest
+counted in `hosts_hidden` / `problems_hidden`; a name is cut at 32 characters.
+A `note` on a service row is one
+of `not configured`, `timeout`, `bad answer`, `unreachable`.
 
 ## Chat
 
