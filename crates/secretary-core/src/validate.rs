@@ -34,6 +34,8 @@ pub const MAX_SESSION_ID_LEN: usize = 64;
 pub const MAX_ID_LEN: usize = 128;
 /// Max length of a mail folder name.
 pub const MAX_FOLDER_CHARS: usize = 64;
+/// Max length of a mail message id, Graph ids being long opaque strings.
+pub const MAX_MAIL_ID_CHARS: usize = 512;
 
 fn invalid(field: &'static str, message: impl Into<String>) -> Error {
     Error::Invalid {
@@ -96,6 +98,23 @@ pub fn folder(field: &'static str, s: &str) -> Result<()> {
         Err(invalid(
             field,
             format!("must be 1..={MAX_FOLDER_CHARS} characters of a folder name"),
+        ))
+    }
+}
+
+/// A mail message id: the uid an IMAP mailbox printed, or the opaque Microsoft
+/// Graph id (`AAMkADJk…`) an Outlook or university one printed. One word, so
+/// LuciMail can only be handed an id, never a second argument.
+pub fn mail_id(field: &'static str, s: &str) -> Result<()> {
+    let ok = !s.is_empty()
+        && s.chars().count() <= MAX_MAIL_ID_CHARS
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control());
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid(
+            field,
+            format!("must be 1..={MAX_MAIL_ID_CHARS} characters of a message id"),
         ))
     }
 }
@@ -384,6 +403,21 @@ mod tests {
         assert!(id("id", "r_1-a.b:c").is_ok());
         for bad in ["", ".", "..", "a/b", "a b", "a%2Fb", &"x".repeat(129)] {
             assert!(id("id", bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn mail_ids_are_one_word() {
+        assert!(mail_id("id", "43620").is_ok());
+        assert!(mail_id("id", "AAMkADJkZDQyLWM0MzQtNDM1Yy0hMDAwLTY3NTlmNmM0MzQy=").is_ok());
+        assert!(mail_id("id", &"x".repeat(MAX_MAIL_ID_CHARS)).is_ok());
+        for bad in [
+            "",
+            "two words",
+            "7\nread ada",
+            &"x".repeat(MAX_MAIL_ID_CHARS + 1),
+        ] {
+            assert!(mail_id("id", bad).is_err(), "{bad:?}");
         }
     }
 

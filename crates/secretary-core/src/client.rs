@@ -357,7 +357,9 @@ impl Call {
     ///
     /// `folder` is the mailbox folder (`inbox`, `sent`, `drafts`, `junk`,
     /// `promotions`, `trash`); left out it is the inbox. `since_uid` is the
-    /// highest uid the caller already has: only newer messages come back.
+    /// highest uid the caller already has: only newer messages come back. A
+    /// Microsoft Graph mailbox (Outlook, a university address) has no uids, so
+    /// its rows are never filtered away by a cursor.
     pub fn mail_list_in(
         count: u32,
         account: Option<&str>,
@@ -398,7 +400,26 @@ impl Call {
                 message: "must be at least 1".into(),
             });
         }
-        let mut body = serde_json::json!({"uid": uid});
+        Self::mail_read_id(&uid.to_string(), account, folder)
+    }
+
+    /// `POST /mail/read` by the id `mail_list` printed. An IMAP mailbox prints
+    /// a number and is asked with `uid`, so an older Lucina still answers it;
+    /// an Outlook or university mailbox prints an opaque Microsoft Graph id
+    /// (`AAMkADJk…`), which only `id` can carry.
+    pub fn mail_read_id(id: &str, account: Option<&str>, folder: Option<&str>) -> Result<Self> {
+        let id = id.trim();
+        validate::mail_id("id", id)?;
+        let mut body = match id.parse::<u64>() {
+            Ok(uid) if uid > 0 => serde_json::json!({"uid": uid}),
+            Ok(_) => {
+                return Err(Error::Invalid {
+                    field: "id",
+                    message: "must be at least 1".into(),
+                })
+            }
+            Err(_) => serde_json::json!({"id": id}),
+        };
         if let Some(account) = account.map(str::trim).filter(|s| !s.is_empty()) {
             body["account"] = serde_json::json!(account);
         }
@@ -3136,6 +3157,32 @@ mod tests {
         );
         assert!(Call::mail_read(0, None).is_err());
         assert!(Call::mail_read_in(7, None, Some("../etc")).is_err());
+        // A Microsoft Graph id of an Outlook or university mailbox goes as `id`.
+        let graph = Call::mail_read_id(
+            "AAMkADJkZDQyLWM0MzQtNDM1Yy0hMDAwLTY3NTlmNmM0MzQy=",
+            Some("au810677"),
+            Some(" Sent Items "),
+        )
+        .unwrap();
+        assert_eq!(graph.path(), "/api/secretary/mail/read");
+        assert_eq!(
+            graph.body(),
+            Some(&json!({
+                "id": "AAMkADJkZDQyLWM0MzQtNDM1Yy0hMDAwLTY3NTlmNmM0MzQy=",
+                "account": "au810677",
+                "folder": "Sent Items",
+            }))
+        );
+        // A numeric id is a uid, so an older Lucina is asked the old question.
+        assert_eq!(
+            Call::mail_read_id(" 43620 ", None, None).unwrap().body(),
+            Some(&json!({"uid": 43620}))
+        );
+        assert!(Call::mail_read_id("", None, None).is_err());
+        assert!(Call::mail_read_id("0", None, None).is_err());
+        assert!(Call::mail_read_id("two words", None, None).is_err());
+        assert!(Call::mail_read_id("7\nread ada", None, None).is_err());
+        assert!(Call::mail_read_id("AAMk1", None, Some("../etc")).is_err());
         let folders = Call::mail_folders(None).unwrap();
         assert_eq!(folders.path(), "/api/secretary/mail/folders");
         assert_eq!(folders.body(), Some(&json!({})));
