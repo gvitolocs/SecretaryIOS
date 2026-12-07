@@ -88,7 +88,7 @@ check 'authorized_keys: no other permitopen' [ "$(grep -o 'permitopen=' "$scratc
 check 'authorized_keys: no pty, no agent, no tunnel option to undo restrict' hasnt 'pty\|no-agent\|tunnel' "$scratch/ak"
 check 'authorized_keys: named for the forward user (the comment is the only place it says so)' has 'tetris-forward' "$scratch/ak"
 
-# -- exposure: the ACL gives tag:tetris three destinations, p1 the six planned ports, nezopt the push port ------
+# -- exposure: the ACL gives tag:tetris three destinations, p1 the seven planned ports, nezopt the push port ----
 # Each tests block is one line per list; the six lines are pulled out here so the checks read them like any other file.
 # acl_test <src of the test block> <accept|deny> <out file>
 acl_test() { grep -A2 "\"src\": \"$1\"" "$scratch/acl" | grep -m1 "\"$2\":" > "$3"; }
@@ -102,13 +102,14 @@ check 'acl: every test block carries both its accept and its deny list' sh -c "f
 check 'acl: tag:tetris exists and is admin-owned' sh -c "grep -q '\"tag:tetris\": \\[\"autogroup:admin\"\\]' '$scratch/acl'"
 check 'acl: tag:tetris as source has exactly three rules' count_is '"src": \["tag:tetris"\], "dst"' 3 "$scratch/acl"
 check 'acl: they are 11436, 8830 and the forward port' [ "$(grep '"src": \["tag:tetris"\], "dst"' "$scratch/acl" | grep -o 'nezopt:[A-Z0-9_]*' | sort | tr '\n' ' ')" = 'nezopt:11436 nezopt:8830 nezopt:FORWARD_SSH_PORT ' ]
-check 'acl: five rules to tag:tetris (four p1 wave rules, the nezopt push port)' count_is '"dst": \["tag:tetris:' 5 "$scratch/acl"
+check 'acl: six rules to tag:tetris (five p1 wave rules, the nezopt push port)' count_is '"dst": \["tag:tetris:' 6 "$scratch/acl"
 check 'acl: p1 reaches the diagnostics port of wave 1' has '"src": \["p1"\], "dst": \["tag:tetris:8794"\]' "$scratch/acl"
 check 'acl: inbound to tag:tetris comes from p1 and nezopt only' sh -c "! grep '\"dst\": \\[\"tag:tetris:' '$scratch/acl' | grep -v '\"src\": \\[\"p1\"\\]\|\"src\": \\[\"nezopt\"\\]' | grep -q ."
 p1_rules=$(grep '"src": \["p1"\]' "$scratch/acl" | grep -o 'tag:tetris:[0-9]*' | sed 's/.*://' | sort -n | tr '\n' ' ')
-check 'acl: p1 is granted exactly the six ports of the plan' [ "$p1_rules" = '8790 8794 8840 8870 8871 8872 ' ]
-check 'acl: each of the six p1 ports sits on a rule that names its wave' sh -c "for p in 8794 8840 8870 8871 8872 8790; do grep '\"src\": \\[\"p1\"\\]' '$scratch/acl' | grep \"tag:tetris:\$p\" | grep -q '// wave' || exit 1; done"
-check 'acl: the p1 rules name the six services, not numbers alone' sh -c "for s in lucina-diagnostics secretary-maps secretary-nclient secretary-instagram secretary-pixiv lucina-rs; do grep '\"src\": \\[\"p1\"\\]' '$scratch/acl' | grep -q \"\$s\" || exit 1; done"
+check 'acl: p1 is granted exactly the seven ports of the plan' [ "$p1_rules" = '8790 8794 8800 8840 8870 8871 8872 ' ]
+check 'acl: p1 reaches secretary-server on 8800, so its Caddy can proxy getsecretary.tech to tetris' has '"src": \["p1"\], "dst": \["tag:tetris:8800"\]}' "$scratch/acl"
+check 'acl: each of the seven p1 ports sits on a rule that names its wave' sh -c "for p in 8794 8840 8870 8871 8872 8790 8800; do grep '\"src\": \\[\"p1\"\\]' '$scratch/acl' | grep \"tag:tetris:\$p\" | grep -q '// wave' || exit 1; done"
+check 'acl: the p1 rules name the seven services, not numbers alone' sh -c "for s in lucina-diagnostics secretary-maps secretary-nclient secretary-instagram secretary-pixiv lucina-rs secretary-server; do grep '\"src\": \\[\"p1\"\\]' '$scratch/acl' | grep -q \"\$s\" || exit 1; done"
 check 'acl: nezopt reaches only TETRIS_SSH_PORT' has '"src": \["nezopt"\], "dst": \["tag:tetris:TETRIS_SSH_PORT"\]' "$scratch/acl"
 check 'acl: nothing is granted to "*" or autogroup:member as src' hasnt '"src": \["\*"\]\|"src": \["autogroup:member"' "$scratch/acl"
 check 'acl: no rule accepts nezopt:22 (the forward uses its own sshd)' hasnt '"dst": \["nezopt:22' "$scratch/acl"
@@ -119,7 +120,7 @@ check 'acl: the tests deny p1 the phone ssh port, 5432 and 8000' sh -c "for e in
 check 'acl: the tests deny nezopt the phone ssh port 22, so TETRIS_SSH_PORT cannot be it' sh -c "grep -q 'tag:tetris:22' '$scratch/t_nz_den' && grep -q 'tag:tetris:TETRIS_SSH_PORT' '$scratch/t_nz_acc'"
 check 'acl: the snippet says TETRIS_SSH_PORT is never 22, and says what enforces it' sh -c "grep -q 'it is NEVER 22' '$x/tailscale-acl.snippet.hujson' && grep -q 'TETRIS_SSH_PORT is never 22' '$x/tailscale-acl.snippet.hujson'"
 check 'acl: no Tailscale SSH section' hasnt '"ssh"' "$scratch/acl"
-check 'acl: no accept anywhere that is not for these three sources' count_is '"action": "accept"' 8 "$scratch/acl"
+check 'acl: no accept anywhere that is not for these three sources' count_is '"action": "accept"' 9 "$scratch/acl"
 readme_ports=$(grep -E '^  \| `[0-9]{4}` \|' "$here/README.md" | sed 's/^  | `\([0-9]*\)`.*/\1/' | sort -n | tr '\n' ' ')
 check 'readme: its inbound table is exactly the ports the ACL grants p1' [ "$readme_ports" = "$p1_rules" ]
 check 'readme: it says TETRIS_SSH_PORT is never 22' sh -c "grep -q 'TETRIS_SSH_PORT\` is never 22' '$here/README.md'"

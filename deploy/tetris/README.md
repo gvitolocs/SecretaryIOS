@@ -192,6 +192,7 @@ Mirror `deploy/surya/exposure/` with `surya` → `tetris`, `tag:surya` → `tag:
   | `8871` | `secretary-instagram` | 2 | p1's instagram proxy (`deploy/secretary-instagram/Caddyfile.snippet`) |
   | `8872` | `secretary-pixiv` | 2 | p1's pixiv proxy (`deploy/secretary-pixiv/Caddyfile.snippet`) |
   | `8790` | `lucina-rs` (the `lucina` binary) | 3 | p1's main server proxy |
+  | `8800` | `secretary-server` | 4 | p1's Caddy proxies `getsecretary.tech` to the app gateway, wherever it runs |
 
   Wave 1 needs all three of its ports from the first day: step 6 of a wave repoints p1's upstreams, and an ACL that only
   carried 8794 would cut maps and nclient off at that moment. A rule reaches nothing until its service listens on tetris,
