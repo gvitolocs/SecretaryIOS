@@ -44,6 +44,7 @@ const NotebooksView = lazy(() => import("./views/Notebooks"));
 const NotebookView = lazy(() => import("./views/Notebook"));
 const PokemonView = lazy(() => import("./views/Pokemon"));
 const ComputerView = lazy(() => import("./views/Computer"));
+const PhoneView = lazy(() => import("./views/Computer").then((m) => ({ default: m.PhoneView })));
 const MediaView = lazy(() => import("./views/Media"));
 const GalleryView = lazy(() => import("./views/Gallery"));
 const GalleryAlbumsView = lazy(() => import("./views/GalleryAlbums"));
@@ -112,6 +113,7 @@ render(
       <Route path="/plugins" component={PluginsView} />
       <Route path="/pokemon" component={PokemonView} />
       <Route path="/computer" component={ComputerView} />
+      <Route path="/phone" component={PhoneView} />
       <Route path="/links" component={LinksView} />
       <Route path="/parcels/:id?" component={ParcelsView} />
       <Route path="/library/:id?" component={LibraryView} />

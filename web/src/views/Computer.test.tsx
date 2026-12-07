@@ -8,7 +8,7 @@ import { stubWide } from "../test/wide";
 import { stubFetch, type Call } from "../test/fetch";
 import { renderAt } from "../test/router";
 import { deferred } from "../test/fetch";
-import ComputerView, { auditLine, callerName, contentRect, driverLabel, meaningful, passKey, pointIn, relayClipboard } from "./Computer";
+import ComputerView, { PhoneView, auditLine, callerName, contentRect, driverLabel, meaningful, passKey, pointIn, relayClipboard } from "./Computer";
 
 const VIEW_ID = "v".repeat(64);
 
@@ -147,12 +147,27 @@ describe("Lucina's computer", () => {
     expect(screen.getByRole("heading", { level: 1, name: "Lucina's computer" })).toBeInTheDocument();
     const nav = screen.getByRole("navigation", { name: "Which computer" });
     expect(within(nav).getByRole("link", { name: "Desktop" })).toHaveAttribute("aria-current", "page");
-    fireEvent.click(within(nav).getByRole("link", { name: "Android" }));
-    expect(within(nav).getByRole("link", { name: "Android" })).toHaveAttribute("aria-current", "page");
+    fireEvent.click(within(nav).getByRole("link", { name: "Phone" }));
+    expect(within(nav).getByRole("link", { name: "Phone" })).toHaveAttribute("aria-current", "page");
     expect(document.querySelectorAll(".pg-cta")).toHaveLength(1);
     expect(document.querySelector(".computer-status, .computer-seg, #computer-title")).toBeNull();
     expect(screen.getByRole("region", { name: "Lucina's screen" })).toHaveClass("pg-card");
     expect(await screen.findByTitle("Lucina's screen")).toBeInTheDocument();
+  });
+
+  it("opens on her phone for the phone card, and asks the server for that space", async () => {
+    const calls = fakeLucina(state({ sandbox: "android" }));
+    renderAt("/phone", () => <Route path="/phone" component={PhoneView} />);
+    expect(await screen.findByRole("heading", { level: 1, name: "Lucina's phone" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Phone", pressed: true })).toBeInTheDocument();
+    expect(calls.some((c) => c.url.includes("/v1/computer/control?sandbox=android"))).toBe(true);
+  });
+
+  it("opens on the phone the address asks for, not on what was looked at last", async () => {
+    localStorage.setItem("computer.sandbox", "workspace");
+    fakeLucina(state({ sandbox: "android" }));
+    renderAt("/computer?sandbox=android", () => <Route path="/computer" component={ComputerView} />);
+    expect(await screen.findByRole("heading", { level: 1, name: "Lucina's phone" })).toBeInTheDocument();
   });
 
   it("keeps the desktop header visible when the computer cannot load", async () => {

@@ -1,13 +1,16 @@
 import type { FeatureDictionary } from "../types";
 
-// Lucina's computer (Plugins → Lucina's computer): live view and takeover of her sandboxes.
+// Lucina's computer and her phone (the Plugins cards of the same names): live view and takeover of the
+// two Cua spaces, her desktop on nezopt and her Android phone on tetris.
 
 const en = {
   title: "Lucina's computer",
+  phoneTitle: "Lucina's phone",
   chatPanel: "Chat",
   detail: "Watch her desktop live, take over",
+  phoneDetail: "Watch her Android phone on tetris, take over",
   desktop: "Desktop",
-  android: "Android",
+  android: "Phone",
   sandboxes: "Which computer",
   live: "Live",
   simple: "Simple",
@@ -87,10 +90,12 @@ export const computer: FeatureDictionary<typeof en> = {
   en,
   it: {
     title: "Il computer di Lucina",
+    phoneTitle: "Il telefono di Lucina",
     chatPanel: "Chat",
     detail: "Guarda il suo desktop dal vivo, prendi il controllo",
+    phoneDetail: "Guarda il suo telefono Android su tetris, prendi il controllo",
     desktop: "Desktop",
-    android: "Android",
+    android: "Telefono",
     sandboxes: "Quale computer",
     live: "Dal vivo",
     simple: "Semplice",
@@ -167,10 +172,12 @@ export const computer: FeatureDictionary<typeof en> = {
   },
   da: {
     title: "Lucinas computer",
+    phoneTitle: "Lucinas telefon",
     chatPanel: "Chat",
     detail: "Se hendes skrivebord live, tag over",
+    phoneDetail: "Se hendes Android-telefon på tetris, tag over",
     desktop: "Skrivebord",
-    android: "Android",
+    android: "Telefon",
     sandboxes: "Hvilken computer",
     live: "Live",
     simple: "Enkel",
