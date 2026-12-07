@@ -7,7 +7,7 @@
 //! delivered reminders, Honcho (only for policies that allow it, clipped to
 //! the policy budget).
 //!
-//! Every owner block (presence, calendar, notes, tasks, shopping, recent
+//! Every owner block (presence, trading, calendar, notes, tasks, shopping, recent
 //! turns, delivered reminders, Honcho) is the owner's personal memory: a turn
 //! whose surface may not read it gets only the metadata and the game block
 //! (`docs/lucina-rust/MEMORY-SURFACES.md`).
@@ -643,6 +643,15 @@ pub async fn prepare_keyed(
         block: game,
         running: game_live,
     } = crate::bridges::game_context(&st.secretary.http).await;
+    // Her own LucinaTrading paper portfolio, live, so she answers as the trader with her own numbers.
+    // Owner-only, as the rest of his personal state: the portfolio, its P&L and its risk limits are his.
+    let trading = if owner {
+        crate::bridges::trading_context(&st.secretary.http)
+            .await
+            .block
+    } else {
+        String::new()
+    };
     let calendar = if owner && st.cfg.calendar_enabled {
         crate::bridges::calendar_context(&st.secretary, user_text, now, tz).await
     } else {
@@ -729,6 +738,7 @@ pub async fn prepare_keyed(
         presence,
         vocabulary,
         other_surface,
+        trading,
         calendar,
         notes,
         attachments,
