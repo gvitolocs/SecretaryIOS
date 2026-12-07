@@ -39,6 +39,8 @@ log=$scratch/log
 names='lucina-diagnostics secretary-maps secretary-nclient lucina-proactive secretary-instagram secretary-pixiv lucina-rs secretary-server'
 # The nine names the receiver takes: the eight runtimes plus lucimail, a command line tool with no row, no recipe and no unit.
 allow_names="$names lucimail"
+# The seven directories tetris-create lays out inside the vault (TM-C016 adds `mail`, for LuciMail's tokens and accounts).
+vault_dirs='data mail broker etc forward cache tmp'
 name_list() { for n in $names; do printf '%s\n' "$n"; done; }   # one per line, sorted by the caller
 binof() { # binof <unit> = the name cargo leaves in the release directory
     case $1 in
@@ -500,7 +502,7 @@ if [ "$rc" -eq 0 ] && ! called 'cryptsetup close' && ! called 'umount'; then ok 
 w=$scratch/verify
 V=$w/v
 mkdir -p "$w/bin" "$V/vault-lib" "$V/mnt" "$V/home/lucina-svc/.config/systemd/user"
-for d in data broker etc forward cache tmp; do mkdir -p "$V/mnt/$d"; done
+for d in $vault_dirs; do mkdir -p "$V/mnt/$d"; done
 printf 'x' > "$V/vault-lib/vault.img"
 printf '/dev/mapper/tetris-vault /srv/tetris ext4 noauto,nofail,nodev,nosuid,noexec 0 0\n' > "$V/fstab"
 cp "$here/vault/tetris-vault.target" "$here/vault/tetris-vault-locked.service" "$V/home/lucina-svc/.config/systemd/user/"
@@ -546,7 +548,7 @@ vgood() { # a vault exactly as tetris-create leaves it, mounted
     : > "$PF"
     permrow "$V/vault-lib" '700 root:root'
     permrow "$V/vault-lib/vault.img" '600 root:root'
-    for d in data broker etc forward cache tmp; do permrow "$V/mnt/$d" '700 lucina-svc:lucina-svc'; done
+    for d in $vault_dirs; do permrow "$V/mnt/$d" '700 lucina-svc:lucina-svc'; done
     permrow "$V/home/lucina-svc/.local/bin" '755 lucina-svc:lucina-svc'
     permrow "$V/home/lucina-svc/.config/systemd/user" '755 lucina-svc:lucina-svc'
     mkdir -p "$V/home/lucina-svc/.local/bin"
@@ -564,7 +566,7 @@ verify() { # verify [VAR=value ...]: a vault exactly as tetris-create left it, m
 }
 verify
 check 'verify: all good passes' [ "$rc" -eq 0 ]
-check 'verify: it checks the six vault directories and reports both user units' sh -c "for d in data broker etc forward cache tmp; do grep -q \"/mnt/\$d is 700, owned lucina-svc\" '$scratch/verify.out' || exit 1; done; for u in tetris-vault.target tetris-vault-locked.service; do grep -q \"\$u is installed\" '$scratch/verify.out' || exit 1; done; true"
+check 'verify: it checks the seven vault directories and reports both user units' sh -c "for d in $vault_dirs; do grep -q \"/mnt/\$d is 700, owned lucina-svc\" '$scratch/verify.out' || exit 1; done; for u in tetris-vault.target tetris-vault-locked.service; do grep -q \"\$u is installed\" '$scratch/verify.out' || exit 1; done; true"
 verify FAKE_STATUS=4
 if [ "$rc" -ne 0 ] && grep -qi 'not open' "$scratch/verify.out"; then ok 'verify: a mapper that is not open fails'; else fail 'verify: a mapper that is not open fails'; fi
 verify FAKE_STATUS_OUT='        type:           LUKS1'
@@ -587,7 +589,7 @@ printf '/dev/mapper/tetris-vault /srv/tetris ext4 noauto,nofail,nodev,nosuid,noe
 : > "$PF"
 permrow "$V/vault-lib" '707 root:root'
 permrow "$V/vault-lib/vault.img" '644 root:root'
-for d in data broker etc forward cache tmp; do permrow "$V/mnt/$d" '700 lucina-svc:lucina-svc'; done
+for d in $vault_dirs; do permrow "$V/mnt/$d" '700 lucina-svc:lucina-svc'; done
 permrow "$V/home/lucina-svc/.local/bin" '755 lucina-svc:lucina-svc'
 permrow "$V/home/lucina-svc/.config/systemd/user" '755 lucina-svc:lucina-svc'
 vrun
@@ -595,11 +597,16 @@ if [ "$rc" -ne 0 ] && grep -q 'vault-lib is .707' "$scratch/verify.out" && grep 
 : > "$PF"
 permrow "$V/vault-lib" '700 root:root'
 permrow "$V/vault-lib/vault.img" '600 root:root'
-for d in data broker etc forward cache tmp; do permrow "$V/mnt/$d" '700 nobody:nogroup'; done
+for d in $vault_dirs; do permrow "$V/mnt/$d" '700 nobody:nogroup'; done
 permrow "$V/home/lucina-svc/.local/bin" '755 lucina-svc:lucina-svc'
 permrow "$V/home/lucina-svc/.config/systemd/user" '755 lucina-svc:lucina-svc'
 vrun
 if [ "$rc" -ne 0 ] && grep -q 'want 700 owned by lucina-svc' "$scratch/verify.out"; then ok 'verify: a vault directory owned by someone else fails'; else fail 'verify: a vault directory owned by someone else fails'; fi
+# The mail directory is one of the seven, and a drift of its own fails it by name: LuciMail's OAuth tokens live there.
+vgood
+{ grep -v "^$V/mnt/mail " "$PF"; printf '%s %s\n' "$V/mnt/mail" '707 nobody:nogroup'; } > "$PF.new" && mv "$PF.new" "$PF"
+vrun
+if [ "$rc" -ne 0 ] && grep -q '/mnt/mail is .707' "$scratch/verify.out"; then ok 'verify: a mail directory that drifted from 0700 lucina-svc fails, naming it'; else fail 'verify: a mail directory that drifted from 0700 lucina-svc fails, naming it'; fi
 verify FAKE_SWAP='/dev/mmcblk0p9 partition 1G'
 if [ "$rc" -ne 0 ] && grep -qi swap "$scratch/verify.out"; then ok 'verify: a swap on disk fails'; else fail 'verify: a swap on disk fails'; fi
 verify FAKE_SWAP='/dev/zram0 partition 1G'
@@ -693,7 +700,9 @@ check 'create: the refusal of an existing image comes before the first fallocate
 # A phone without the tools stops at the check that names them, and the check sits before every change.
 check 'create: it checks every tool it needs, names them, and does it before the account and the image are made' sh -c "grep -q 'for need in cryptsetup mkfs.ext4 fallocate chattr runuser loginctl' '$here/vault/tetris-create' && grep -q 'is missing (sudo apt install' '$here/vault/tetris-create' && n=\$(grep -n 'for need in cryptsetup' '$here/vault/tetris-create' | cut -d: -f1); m=\$(grep -n 'fallocate -l' '$here/vault/tetris-create' | cut -d: -f1); [ -n \"\$n\" ] && [ -n \"\$m\" ] && [ \"\$n\" -lt \"\$m\" ]"
 check 'create: the fstab line it writes mounts noauto, nofail, nodev, nosuid, noexec' has 'noauto,nofail,nodev,nosuid,noexec' "$here/vault/tetris-create"
-check 'create: the six vault directories are 0700 and owned by the service account' has 'install -d -m 0700 -o "$SVC_USER" -g "$SVC_USER" "$MNT/data" "$MNT/broker" "$MNT/etc" "$MNT/forward" "$MNT/cache" "$MNT/tmp"' "$here/vault/tetris-create"
+check 'create: the seven vault directories are 0700 and owned by the service account' has 'install -d -m 0700 -o "$SVC_USER" -g "$SVC_USER" "$MNT/data" "$MNT/mail" "$MNT/broker" "$MNT/etc" "$MNT/forward" "$MNT/cache" "$MNT/tmp"' "$here/vault/tetris-create"
+check 'create: /srv/tetris/mail is made inside the vault, for LuciMail on the encrypted storage' sh -c "grep -q '\"\\\$MNT/mail\"' '$here/vault/tetris-create' && grep -qi 'lucimail' '$here/vault/tetris-create'"
+check 'create: the mail directory is laid out with the vault, after it is mounted' sh -c 'm=$(grep -n "^mount \"\$MNT\"" '"$here"'/vault/tetris-create | tail -n 1 | cut -d: -f1); d=$(grep -n "\"\$MNT/mail\"" '"$here"'/vault/tetris-create | tail -n 1 | cut -d: -f1); [ -n "$m" ] && [ -n "$d" ] && [ "$m" -lt "$d" ]'
 check 'create: the header backup is made before the vault is closed again' sh -c 'b=$(grep -n "luksHeaderBackup" '"$here"'/vault/tetris-create | head -n 1 | cut -d: -f1); u=$(grep -n "^umount\|^cryptsetup close" '"$here"'/vault/tetris-create | tail -n 1 | cut -d: -f1); [ -n "$b" ] && [ -n "$u" ] && [ "$b" -lt "$u" ]'
 check 'create: the account is a system uid with /bin/sh and linger, never a login account' sh -c "grep -q 'useradd --system --create-home --home-dir \"\$HOME_DIR\" --shell /bin/sh' '$here/vault/tetris-create' && grep -q 'loginctl enable-linger' '$here/vault/tetris-create' && grep -q 'passwd -l' '$here/vault/tetris-create'"
 

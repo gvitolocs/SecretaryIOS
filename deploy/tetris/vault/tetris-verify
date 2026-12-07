@@ -4,7 +4,7 @@
 # to start. It reads and never writes: no directory made, no flag changed, no unit started or stopped.
 #   - /srv/tetris is the opened LUKS2 container and nothing else, mounted with nodev, nosuid, noexec from a noauto fstab;
 #   - /srv/tetris is immutable and empty underneath while the vault is locked, so nothing can land there plain;
-#   - the container, its directory and the six directories inside have the modes and the owner tetris-create gave them;
+#   - the container, its directory and the seven directories inside have the modes and the owner tetris-create gave them;
 #   - lucina-svc is a plain system account with its own .local/bin and .config/systemd/user;
 #   - no swap on a disk, the journal volatile, and every service under tetris-vault.target runs with
 #     ProtectSystem=strict and ReadWritePaths=/srv/tetris, so the unencrypted disk is read-only to it;
@@ -67,7 +67,7 @@ fi
 perm /var/lib/tetris-vault 700 root:root
 perm "$IMG" 600 root:root
 if mountpoint -q "$MNT"; then
-    for d in data broker etc forward cache tmp; do
+    for d in data mail broker etc forward cache tmp; do
         perm "$MNT/$d" 700 "$SVC_USER:$SVC_USER"
     done
 else

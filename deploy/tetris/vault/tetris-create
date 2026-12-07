@@ -94,9 +94,11 @@ install -m 0644 -o "$SVC_USER" -g "$SVC_USER" "$here/tetris-vault.target" "$here
 runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user daemon-reload
 runuser -u "$SVC_USER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user enable tetris-vault-locked.service
 # First open: lay out the directories inside, then back up the header and close again.
+# `mail` is LuciMail's own directory (TM-C016): the OAuth tokens and the account files it keeps are secrets, and the
+# mailbox program is a command line tool the services call, so its state belongs on the encrypted storage like the rest.
 cryptsetup open "$IMG" "$MAP"
 mount "$MNT"
-install -d -m 0700 -o "$SVC_USER" -g "$SVC_USER" "$MNT/data" "$MNT/broker" "$MNT/etc" "$MNT/forward" "$MNT/cache" "$MNT/tmp"
+install -d -m 0700 -o "$SVC_USER" -g "$SVC_USER" "$MNT/data" "$MNT/mail" "$MNT/broker" "$MNT/etc" "$MNT/forward" "$MNT/cache" "$MNT/tmp"
 cryptsetup luksHeaderBackup "$IMG" --header-backup-file /root/tetris-vault.header
 chmod 0600 /root/tetris-vault.header
 umount "$MNT"
