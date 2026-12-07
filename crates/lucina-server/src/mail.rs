@@ -1,11 +1,11 @@
 //! LuciMail on the secretary API: `/api/secretary/mail/*`.
 //!
 //! The program is LuciMail, on Juno when `LUCIMAIL_SSH` is set. The OAuth token stays in the account
-//! file; these routes only pass the uid, the recipient and the text.
+//! file; these routes only pass the message id, the recipient and the text.
 //!
 //! - `POST /mail/accounts` → `{addresses: [{address, account, connected, tools}]}`
-//! - `POST /mail/list` `{count?, account?, folder?, since_uid?}` → `{account, folder, messages: [{uid, date, from, subject}]}`
-//! - `POST /mail/read` `{uid, account?, folder?}` → `{account, uid, folder, text, html, attachments}`
+//! - `POST /mail/list` `{count?, account?, folder?, since_uid?}` → `{account, folder, messages: [{id, uid, date, from, subject}]}`
+//! - `POST /mail/read` `{id | uid, account?, folder?}` → `{account, id, uid, folder, text, html, attachments}`
 //! - `POST /mail/folders` `{account?}` → `{account, folders: [{id, name, kind}]}`
 //! - `POST /mail/entities` → `{entities: [{name, grants: [{address, actions}]}]}`
 //! - `POST /mail/send` `{to, subject, text, account?}` → `{sent: true, account, to}`
@@ -13,6 +13,9 @@
 //! `account` is an address. With one address that has the tool, it can be
 //! left out. An address that was removed, or a tool that was taken off, is refused.
 //! `folder` is the inbox unless named; `since_uid` keeps only the newer messages.
+//! A message is the `id` `list` gave: a number in an IMAP mailbox, an opaque
+//! Microsoft Graph string in an Outlook or university one, where `since_uid`
+//! cannot order the rows and every letter of the folder comes back.
 
 use axum::body::Body;
 use axum::http::Method;
@@ -231,7 +234,7 @@ fn from_intent_blocking(action: &str) -> Result<String, String> {
         for row in rows {
             out.push_str(&format!(
                 "\n{}\t{}\t{}\t{}",
-                row.uid, row.date, row.from, row.subject
+                row.id, row.date, row.from, row.subject
             ));
         }
         return Ok(out);
@@ -240,8 +243,8 @@ fn from_intent_blocking(action: &str) -> Result<String, String> {
     let Some(row) = rows.first() else {
         return Ok(format!("{name}: the inbox is empty"));
     };
-    let text = box_.read(&name, row.uid)?;
-    Ok(format!("{name}\nuid {}\n{text}", row.uid))
+    let text = box_.read_id(&name, &row.id)?;
+    Ok(format!("{name}\nid {}\n{text}", row.id))
 }
 
 fn run(box_: &Mailbox, action: &str, body: &Value) -> Result<Value, String> {
@@ -289,17 +292,11 @@ fn run(box_: &Mailbox, action: &str, body: &Value) -> Result<Value, String> {
             }))
         }
         "read" => {
-            let uid = body
-                .get("uid")
-                .and_then(Value::as_u64)
-                .ok_or("uid is required")?;
-            if uid == 0 {
-                return Err("uid must be at least 1".into());
-            }
+            let id = message_id_of(body)?;
             let folder = folder_of(body)?;
             let name = box_.resolve(requested, "mail_read")?;
-            let letter = box_.read_body(&name, &uid.to_string(), &folder)?;
-            Ok(letter_json(&name, uid, &folder, &letter))
+            let letter = box_.read_body(&name, &id, &folder)?;
+            Ok(letter_json(&name, &id, &folder, &letter))
         }
         "folders" => {
             let name = resolve_any(box_, requested, &["mail_folders", "mail_list"])?;
@@ -345,6 +342,32 @@ fn since_uid_of(body: &Value) -> Result<Option<u64>, String> {
     }
 }
 
+/// The message to read: the `id` list gave, or the `uid` an older caller sends.
+/// A Graph id is not a number, so `id` is the only way to a university letter.
+fn message_id_of(body: &Value) -> Result<String, String> {
+    let ok = |id: &str| !id.is_empty() && !id.chars().any(|c| c.is_whitespace() || c.is_control());
+    if let Some(id) = body.get("id").filter(|v| !v.is_null()) {
+        let id = match id {
+            Value::String(raw) => raw.trim().to_string(),
+            Value::Number(n) => n.to_string(),
+            _ => return Err("id is not a message id".into()),
+        };
+        return if ok(&id) {
+            Ok(id)
+        } else {
+            Err("id is not a message id".into())
+        };
+    }
+    match body.get("uid") {
+        None | Some(Value::Null) => Err("uid or id is required".into()),
+        Some(uid) => uid
+            .as_u64()
+            .filter(|uid| *uid > 0)
+            .map(|uid| uid.to_string())
+            .ok_or_else(|| "uid must be at least 1".into()),
+    }
+}
+
 /// The first tool the address may do. Listing is asked after folders so a desk
 /// that granted only `list` still gets its folders.
 fn resolve_any(box_: &Mailbox, requested: Option<&str>, tools: &[&str]) -> Result<String, String> {
@@ -362,6 +385,7 @@ fn messages_json(rows: &[Listed]) -> Vec<Value> {
     rows.iter()
         .map(|r| {
             json!({
+                "id": r.id,
                 "uid": r.uid,
                 "date": r.date,
                 "from": r.from,
@@ -371,12 +395,14 @@ fn messages_json(rows: &[Listed]) -> Vec<Value> {
         .collect()
 }
 
-/// A read message. `html` is null and `attachments` empty when the program has
-/// no `read-json`: the text alone is still the letter.
-fn letter_json(name: &str, uid: u64, folder: &str, letter: &mail::Body) -> Value {
+/// A read message. `uid` is 0 when the mailbox gives Graph ids, which the
+/// caller has to read back as `id`. `html` is null and `attachments` empty when
+/// the program has no `read-json`: the text alone is still the letter.
+fn letter_json(name: &str, id: &str, folder: &str, letter: &mail::Body) -> Value {
     json!({
         "account": name,
-        "uid": uid,
+        "id": id,
+        "uid": mail::uid_of(id),
         "folder": folder,
         "text": letter.text,
         "html": letter.html,
@@ -535,8 +561,9 @@ mod tests {
                 mime: Some("application/pdf".into()),
             }],
         };
-        let v = letter_json("ada", 7, "Junk", &letter);
+        let v = letter_json("ada", "7", "Junk", &letter);
         assert_eq!(v["account"], "ada");
+        assert_eq!(v["id"], "7");
         assert_eq!(v["uid"], 7);
         assert_eq!(v["folder"], "Junk");
         assert_eq!(v["text"], "the letter");
@@ -557,6 +584,95 @@ mod tests {
         assert!(plain["html"].is_null());
         assert_eq!(plain["attachments"], json!([]));
         assert_eq!(plain["text"], "the letter");
+    }
+
+    #[test]
+    fn a_read_takes_the_id_the_list_gave_or_the_uid_of_an_older_caller() {
+        assert_eq!(
+            message_id_of(&json!({"id": "AAMkADJkZDQyLWM0MzQ="})).unwrap(),
+            "AAMkADJkZDQyLWM0MzQ="
+        );
+        assert_eq!(message_id_of(&json!({"id": " 43620 "})).unwrap(), "43620");
+        assert_eq!(message_id_of(&json!({"uid": 43_620})).unwrap(), "43620");
+        // The id wins when a caller sends both.
+        assert_eq!(
+            message_id_of(&json!({"id": "AAMk1", "uid": 7})).unwrap(),
+            "AAMk1"
+        );
+        for bad in [
+            json!({}),
+            json!({"id": ""}),
+            json!({"id": "two words"}),
+            json!({"id": "7\nread ada"}),
+            json!({"id": {"account": "ada"}}),
+            json!({"uid": 0}),
+            json!({"uid": "seven"}),
+        ] {
+            assert!(message_id_of(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_graph_row_is_listed_and_read_by_its_id() {
+        let rows = mail::parse_list("AAMkADJkZDQyLWM0MzQ\tdis\tAida\tDeadline\n").unwrap();
+        let messages = messages_json(&rows);
+        assert_eq!(messages[0]["id"], "AAMkADJkZDQyLWM0MzQ");
+        assert_eq!(messages[0]["uid"], 0);
+        assert_eq!(
+            messages_json(&mail::since_filter(rows, Some(43_620)))[0]["id"],
+            "AAMkADJkZDQyLWM0MzQ"
+        );
+        let letter = letter_json(
+            "au810677",
+            "AAMkADJkZDQyLWM0MzQ",
+            "inbox",
+            &mail::Body {
+                text: "the letter".into(),
+                html: None,
+                attachments: Vec::new(),
+            },
+        );
+        assert_eq!(letter["account"], "au810677");
+        assert_eq!(letter["id"], "AAMkADJkZDQyLWM0MzQ");
+        assert_eq!(letter["uid"], 0);
+        assert_eq!(letter["text"], "the letter");
+    }
+
+    #[test]
+    fn the_read_route_hands_a_graph_id_to_the_program_and_answers_with_both() {
+        let dir = std::env::temp_dir().join(format!("lucimail-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("fake-lucimail");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$LUCIMAIL_DIR/seen\"; done\nif [ \"$1\" = capabilities ]; then printf '%s\\n' 'au810677@uni.au.dk\tau810677\tconnected\tmail_list mail_read'; exit 0; fi\nif [ \"$1\" = read-json ]; then printf '%s' '{\"text\":\"the letter\",\"html\":\"<p>the letter</p>\"}'; exit 0; fi\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&bin).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&bin, p).unwrap();
+        }
+        let box_ = Mailbox {
+            bin,
+            dir: dir.clone(),
+            ssh_host: None,
+        };
+        let out = run(
+            &box_,
+            "read",
+            &json!({"id": "AAMkADJkZDQyLWM0MzQ", "account": "au810677"}),
+        )
+        .unwrap();
+        assert_eq!(out["id"], "AAMkADJkZDQyLWM0MzQ");
+        assert_eq!(out["uid"], 0);
+        assert_eq!(out["html"], "<p>the letter</p>");
+        let seen = std::fs::read_to_string(dir.join("seen")).unwrap();
+        assert!(seen.contains("AAMkADJkZDQyLWM0MzQ"), "{seen}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
