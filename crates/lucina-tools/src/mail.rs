@@ -10,8 +10,14 @@ pub const DEFAULT_BIN: &str = "/home/nez/.local/bin/lucimail";
 pub const DEFAULT_DIR: &str = "/home/nez/.config/lucina-rs/mail";
 
 /// One inbox row, as `lucimail list` prints it.
+///
+/// `id` is what the program printed and what `read` is given back: an IMAP uid
+/// for a Gmail mailbox, an opaque Microsoft Graph id (`AAMkADJk…`) for an
+/// Outlook or university one. `uid` is the same value when it is a number, so
+/// a caller that only knows uids still sees 0 for a letter it cannot order by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed {
+    pub id: String,
     pub uid: u64,
     pub date: String,
     pub from: String,
@@ -215,9 +221,11 @@ impl Mailbox {
         }
     }
 
+    /// A message id the program may be handed: an IMAP uid or a Graph id, one
+    /// word and nothing the remote shell could read as more than an argument.
     fn message_id(&self, id: &str) -> Result<String, String> {
         let id = id.trim();
-        if id.is_empty() || id.chars().any(|c| c.is_control()) {
+        if id.is_empty() || id.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err("the message id is not valid".into());
         }
         Ok(id.to_string())
@@ -589,9 +597,14 @@ pub fn is_default_folder(folder: &str) -> bool {
 }
 
 /// The rows newer than `since_uid`. `None` keeps them all.
+///
+/// A Graph row has no uid, so no cursor can say it is old: it is always kept.
 pub fn since_filter(rows: Vec<Listed>, since_uid: Option<u64>) -> Vec<Listed> {
     match since_uid {
-        Some(uid) => rows.into_iter().filter(|row| row.uid > uid).collect(),
+        Some(uid) => rows
+            .into_iter()
+            .filter(|row| row.uid == 0 || row.uid > uid)
+            .collect(),
         None => rows,
     }
 }
@@ -1067,13 +1080,22 @@ pub fn parse_list(stdout: &str) -> Result<Vec<Listed>, String> {
 
 pub fn parse_list_line(line: &str) -> Option<Listed> {
     let mut parts = line.splitn(4, '\t');
-    let uid = parts.next()?.parse().ok()?;
+    let id = parts.next()?.trim();
+    if id.is_empty() || id.chars().any(|c| c.is_control()) {
+        return None;
+    }
     Some(Listed {
-        uid,
+        uid: uid_of(id),
+        id: id.to_owned(),
         date: parts.next()?.to_owned(),
         from: parts.next()?.to_owned(),
         subject: parts.next()?.to_owned(),
     })
+}
+
+/// The uid a message id carries. A Microsoft Graph id is not a number and has none.
+pub fn uid_of(id: &str) -> u64 {
+    id.trim().parse().unwrap_or(0)
 }
 
 pub fn check_email(to: &str) -> Result<(), String> {
@@ -1129,9 +1151,33 @@ mod tests {
     fn a_list_line_is_uid_date_from_subject() {
         let row = parse_list_line("34\tWed, 02 Dec 2026 14:01:20 +0000\tTradera\tNæsten færdig!")
             .unwrap();
+        assert_eq!(row.id, "34");
         assert_eq!(row.uid, 34);
         assert_eq!(row.from, "Tradera");
         assert_eq!(row.subject, "Næsten færdig!");
+        // Surrounding blanks are not part of the id.
+        let row = parse_list_line(" 34 \tWed\tTradera\tHi").unwrap();
+        assert_eq!(row.id, "34");
+    }
+
+    #[test]
+    fn a_graph_row_is_understood_although_its_id_is_not_a_number() {
+        let out = "AAMkADJkZDQyLWM0MzQtNDM1Yy0A8wMDAtNjc1OWM3M2FmNTJiYgBGAAAAAAAJK\tdis\tAida\tDeadline\n\
+                   43620\tdis\tBea\tRent\n";
+        let rows = parse_list(out).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].id,
+            "AAMkADJkZDQyLWM0MzQtNDM1Yy0A8wMDAtNjc1OWM3M2FmNTJiYgBGAAAAAAAJK"
+        );
+        assert_eq!(rows[0].uid, 0);
+        assert_eq!(rows[0].subject, "Deadline");
+        assert_eq!(rows[1].id, "43620");
+        assert_eq!(rows[1].uid, 43620);
+        assert!(parse_list_line("\tdis\tAida\tHi").is_none());
+        // The subject is the rest of the line, tabs and all.
+        let row = parse_list_line("43\tdis\tAida\ta\tsubject").unwrap();
+        assert_eq!(row.subject, "a\tsubject");
     }
 
     #[test]
@@ -1485,12 +1531,14 @@ printf '%s\n' "LuciMail 0.1.0" "mylucina20  mylucina20@gmail.com"
     fn only_letters_newer_than_the_seen_uid_are_kept() {
         let rows = vec![
             Listed {
+                id: "9".into(),
                 uid: 9,
                 date: String::new(),
                 from: String::new(),
                 subject: "new".into(),
             },
             Listed {
+                id: "7".into(),
                 uid: 7,
                 date: String::new(),
                 from: String::new(),
@@ -1502,6 +1550,25 @@ printf '%s\n' "LuciMail 0.1.0" "mylucina20  mylucina20@gmail.com"
         assert_eq!(newer.len(), 1);
         assert_eq!(newer[0].subject, "new");
         assert!(since_filter(rows, Some(9)).is_empty());
+    }
+
+    #[test]
+    fn a_graph_row_survives_a_cursor_that_only_counts_uids() {
+        let graph = parse_list_line("AAMkADJkZDQyLWM0MzQ\tdis\tAida\tDeadline").unwrap();
+        assert_eq!(graph.uid, 0);
+        let rows = vec![
+            graph,
+            Listed {
+                id: "7".into(),
+                uid: 7,
+                date: String::new(),
+                from: String::new(),
+                subject: "old".into(),
+            },
+        ];
+        let kept = since_filter(rows, Some(43_620));
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, "AAMkADJkZDQyLWM0MzQ");
     }
 
     #[test]
@@ -1574,6 +1641,26 @@ printf '%s\n' "LuciMail 0.1.0" "mylucina20  mylucina20@gmail.com"
         let body = box_.read_body("ada", "7", "Sent").unwrap();
         assert_eq!(body.html.as_deref(), Some("<p>hi</p>"));
         assert_eq!(seen(&dir), "read-json\nada\n7\nSent\n---\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_graph_id_reaches_the_program_as_it_was_listed() {
+        let (box_, dir) = fake_lucimail(
+            "graphid",
+            &format!("#!/bin/sh\n{RECORD}\nprintf '%s' '{{\"text\":\"the letter\"}}'\n"),
+        );
+        let id = "AAMkADJkZDQyLWM0MzQtNDM1Yy0hMDAwLTY3NTlmNmM0MzQy=";
+        let body = box_.read_body("au810677", id, "inbox").unwrap();
+        assert_eq!(body.text, "the letter");
+        box_.read_id("au810677", " 43620 ").unwrap();
+        assert_eq!(
+            seen(&dir),
+            format!("read-json\nau810677\n{id}\n---\nread\nau810677\n43620\n---\n")
+        );
+        assert!(box_.read_body("au810677", "two words", "inbox").is_err());
+        assert!(box_.read_id("au810677", "").is_err());
+        assert!(box_.read_id("au810677", "7\nread ada").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
