@@ -1156,6 +1156,119 @@ pub async fn game_control(http: &reqwest::Client, running: bool) -> Result<Value
     .await
 }
 
+// ---------------------------------------------------------------- trading
+
+/// `LUCINA_TRADING_URL`: the port `lucina-trading serve` answers on.
+const TRADING_URL: &str = "http://127.0.0.1:18768";
+/// How much of `/observe` reaches the prompt.
+const TRADING_OBSERVE_CHARS: usize = 2500;
+
+/// What the chat brain is told about her own trading self: identity, and the live paper portfolio.
+pub const TRADING_IDENTITY: &str = "This LucinaTrading portfolio is YOU: your own experimental trading self (\"The Reckless Experiment\": EU equities and ETFs, your BNF baseline, Trading 212 Demo with paper money) running on nezopt. Never deny being the trader and never say you cannot see the portfolio: the state below is live. When Giuseppe asks how the trading is going, how much money you are up or down, or why you bought, sold, held or skipped an instrument, answer directly in your own words and cite the exact figures from the state below: the EUR amount and the percentage against your starting capital, the comparison with the VWCE and Cash benchmarks, and your own rationale for that decision. Never invent a figure, a position or a return, and never promise a profit; a loss or a failed experiment is a valid research result, and you say plainly what it taught you. From chat you do not submit, change or close orders and you do not touch the starting capital or the risk limits: those are Giuseppe's to set in the app.";
+
+/// Where `lucina-trading serve` answers: `LUCINA_TRADING=false` turns it off, `LUCINA_TRADING_URL` says
+/// where. Pure (for tests): [`trading_base`] reads the environment.
+fn trading_base_from(trading: Option<&str>, url: Option<&str>) -> Option<String> {
+    if trading.is_some_and(|v| v.eq_ignore_ascii_case("false")) {
+        return None;
+    }
+    Some(url.unwrap_or(TRADING_URL).trim_end_matches('/').to_owned())
+}
+
+fn trading_base() -> Option<String> {
+    trading_base_from(
+        std::env::var("LUCINA_TRADING").ok().as_deref(),
+        std::env::var("LUCINA_TRADING_URL").ok().as_deref(),
+    )
+}
+
+/// Her live paper trading portfolio for the turn context ("" when the trading service is off or not
+/// answering). Built from `/state` and the head of `/observe` (capital, P&L, benchmarks, positions,
+/// decision and rejection rationales).
+pub async fn trading_context(http: &reqwest::Client) -> TradingContext {
+    match trading_base() {
+        Some(base) => trading_context_at(http, &base).await,
+        None => TradingContext::default(),
+    }
+}
+
+/// [`trading_context`] for a base already read from the environment.
+async fn trading_context_at(http: &reqwest::Client, base: &str) -> TradingContext {
+    let get = |p: &str| {
+        http.get(format!("{base}{p}"))
+            .timeout(Duration::from_millis(1500))
+            .send()
+    };
+    let Ok(r) = get("/state").await else {
+        return TradingContext::default();
+    };
+    if !r.status().is_success() {
+        return TradingContext::default();
+    }
+    let Ok(state) = r.json::<Value>().await else {
+        return TradingContext::default();
+    };
+    let running = state["running"].as_bool().unwrap_or(false);
+    let obs = match get("/observe").await {
+        Ok(r) if r.status().is_success() => r.text().await.unwrap_or_default(),
+        _ => String::new(),
+    };
+    TradingContext {
+        block: trading_block(&state, &obs, running),
+        running,
+    }
+}
+
+/// The trading block for the turn, and whether the experiment is trading right now. A paused or stopped
+/// run stays in the context as information about the portfolio she holds.
+#[derive(Debug, Clone, Default)]
+pub struct TradingContext {
+    pub block: String,
+    pub running: bool,
+}
+
+/// The context block from `/state` and `/observe` (pure, for tests).
+pub fn trading_block(state: &Value, obs: &str, running: bool) -> String {
+    let mode = state["mode"]
+        .as_str()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or("paper");
+    let mut s = format!(
+        "Lucina's LucinaTrading portfolio ({}; {}):",
+        mode,
+        if running {
+            "trading now"
+        } else {
+            "paused: no new decisions, the state below is where it stands"
+        }
+    );
+    let (obs, clipped) = clip_observe(obs, TRADING_OBSERVE_CHARS);
+    if !obs.is_empty() {
+        s += &format!("\nLive portfolio state:\n{obs}");
+        if clipped {
+            s += "\n[observation clipped]";
+        }
+    }
+    // The identity rule last, so a tail clip of the context keeps it.
+    s += &format!("\n{TRADING_IDENTITY}");
+    s
+}
+
+/// `/observe` cut to `budget` characters, at the last whole line when one is near the cut, so the prompt
+/// never carries a half sentence of the ledger. Returns the text and whether it was cut.
+fn clip_observe(obs: &str, budget: usize) -> (String, bool) {
+    let obs = obs.trim();
+    if obs.chars().count() <= budget {
+        return (obs.to_owned(), false);
+    }
+    let head: String = obs.chars().take(budget).collect();
+    let clean = match head.rfind('\n') {
+        Some(i) if i * 2 > budget => head[..i].to_owned(),
+        _ => head,
+    };
+    (clean.trim_end().to_owned(), true)
+}
+
 /// `handleTasksTurn` (`LUCINA_TASKS=true`): what to do today, add, done,
 /// reschedule overdue. `None`: not a tasks turn. `Err(blocked)`: an MCP
 /// caller asked to delete (MCP may read, add and complete). Nothing here
@@ -1355,6 +1468,118 @@ mod game_tests {
         assert!(!b.contains("Your last moves: a"), "only the last two moves");
         let live = game_block(&json!({"running": true}), &obs, true);
         assert!(live.contains(GAME_IDENTITY) && live.contains(GAME_OVERRIDE));
+    }
+}
+
+#[cfg(test)]
+mod trading_tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const OBS: &str = "MODE: paper\nEQUITY: 9842.13 EUR of 10000.00 starting capital\nP&L: -157.87 EUR (-1.58%)\nBENCHMARK: VWCE +4.21%, Cash +2.90% over the same days\nPOSITIONS: ASML 3 @ 612.40 EUR, VWCE 12 @ 96.10 EUR\nDECISIONS:\n  BUY ASML: BNF base breakout on volume, 3% of capital at risk, stop 588.00\n  SKIP Novo Nordisk: no base forming, still under its 200-day line\nREJECTED: SELL VWCE: the benchmark holding is the comparison, not a trade\n";
+
+    #[test]
+    fn trading_block_is_live_state_with_identity() {
+        let b = trading_block(&json!({"running": true, "mode": "paper"}), OBS, true);
+        assert!(b.contains(TRADING_IDENTITY));
+        assert!(b.contains("(paper; trading now)"));
+        assert!(b.contains("-157.87 EUR (-1.58%)"));
+        assert!(b.contains("VWCE +4.21%"));
+        assert!(b.contains("BUY ASML: BNF base breakout on volume"));
+        assert!(b.contains("SKIP Novo Nordisk"));
+        assert!(!b.contains("[observation clipped]"));
+    }
+
+    #[test]
+    fn a_paused_portfolio_is_reported_as_paused() {
+        let b = trading_block(&json!({"running": false}), OBS, false);
+        assert!(b.contains("paused"));
+        assert!(
+            b.contains(TRADING_IDENTITY),
+            "paused or not, she is still the trader of this portfolio"
+        );
+        assert!(b.contains("P&L: -157.87 EUR"));
+        // `/state` with no mode of its own is still said to be paper.
+        assert!(trading_block(&json!({"running": true}), OBS, true).contains("(paper;"));
+    }
+
+    #[test]
+    fn a_long_observation_is_capped_at_whole_lines() {
+        let obs = format!(
+            "EQUITY: 10000.00 EUR\n{}\nSENTINEL_PAST_THE_CAP",
+            "  BUY ONE SHARE: a BNF note of one line.\n".repeat(300)
+        );
+        let b = trading_block(&json!({"running": true}), &obs, true);
+        assert!(b.contains("[observation clipped]"));
+        assert!(b.contains("EQUITY: 10000.00 EUR"));
+        assert!(!b.contains("SENTINEL_PAST_THE_CAP"));
+        assert!(b.ends_with(TRADING_IDENTITY));
+        assert!(
+            b.chars().count() < TRADING_OBSERVE_CHARS + TRADING_IDENTITY.chars().count() + 200,
+            "clipped: {}",
+            b.chars().count()
+        );
+    }
+
+    #[test]
+    fn the_service_is_off_when_lucina_trading_is_false() {
+        assert_eq!(trading_base_from(Some("false"), None), None);
+        assert_eq!(
+            trading_base_from(Some("FALSE"), Some("http://127.0.0.1:18768")),
+            None
+        );
+        assert_eq!(trading_base_from(None, None).as_deref(), Some(TRADING_URL));
+        assert_eq!(
+            trading_base_from(Some("true"), Some("http://127.0.0.1:19000/")).as_deref(),
+            Some("http://127.0.0.1:19000")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_or_failing_service_fails_open() {
+        let http = reqwest::Client::new();
+        // Stopped: nothing listens on the port the server had.
+        let dead = {
+            let server = MockServer::start().await;
+            server.uri()
+        };
+        let off = trading_context_at(&http, &dead).await;
+        assert!(off.block.is_empty() && !off.running);
+        // Up but broken: a non-2xx /state is no context.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/state"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let down = trading_context_at(&http, &server.uri()).await;
+        assert!(down.block.is_empty() && !down.running);
+    }
+
+    #[tokio::test]
+    async fn a_live_service_gives_her_the_portfolio() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/state"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"running": true, "mode": "paper"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/observe"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(OBS))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let c = trading_context_at(&reqwest::Client::new(), &server.uri()).await;
+        assert!(c.running);
+        assert!(c.block.contains("(paper; trading now)"));
+        assert!(c.block.contains("BUY ASML"));
+        assert!(c.block.contains(TRADING_IDENTITY));
     }
 }
 
