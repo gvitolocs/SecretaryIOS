@@ -55,6 +55,7 @@ pub mod parcels;
 pub mod parity;
 pub mod places;
 pub mod planner;
+pub mod plugins;
 pub mod prompter;
 pub mod prompts;
 pub mod reach;
