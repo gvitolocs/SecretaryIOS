@@ -2,7 +2,8 @@
 
 A remote [MCP](https://modelcontextprotocol.io/specification/2026-07-28) server that lets
 **Claude Code**, **ChatGPT** and **Grok** talk to Lucina and use her Secretary tools.
-It runs on p1 next to secretary-server and calls only secretary-server, never Lucina directly.
+It runs on p1 next to secretary-server and calls only secretary-server, never Lucina directly. Wave 4 of the tetris plan
+(`deploy/tetris/README.md`) moves it to tetris on `:8810`, still fronted by p1's Caddy at the same `https://getsecretary.tech/mcp`.
 
 ```text
 client ──HTTPS──▶ Caddy (getsecretary.tech) ──▶ secretary-mcp 127.0.0.1:8810 ──▶ secretary-server 127.0.0.1:8800 ──▶ Lucina

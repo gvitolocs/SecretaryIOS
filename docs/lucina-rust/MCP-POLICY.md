@@ -1,6 +1,7 @@
 # Lucina MCP: who may make Lucina act (policy, 2026-10-28)
 
-Lucina MCP (`secretary-mcp` on p1) lets clients talk to Lucina with a token. Every token names its caller
+Lucina MCP (`secretary-mcp`, on p1 today and on `tetris:8810` after Wave 4 of `deploy/tetris/README.md`, both times behind
+p1's Caddy) lets clients talk to Lucina with a token. Every token names its caller
 (`claude-code`, `chatgpt`, `www` for Cursor, …); secretary-mcp sets it, the client cannot. Two kinds of
 caller:
 

@@ -497,5 +497,6 @@ Scope: `agents`, plus `read` for reads. Hermes gets a token with `read` + `agent
   - Optional in the agentd unit: `LUCINA_AGENTD_PUBLIC_URL=https://getsecretary.tech` (`proxyUrl` and `PASEO_URL`
     become the public service paths) and `LUCINA_AGENTD_SCRIPT_CPU_QUOTA` (default `200%`).
   - systemd-run must reach the user manager, which it does from a user unit.
-- **p1:** secretary-server and secretary-mcp from `agents-p5-server`.
+- **p1:** secretary-server and secretary-mcp from `agents-p5-server`. Wave 4 of the tetris plan
+  (`deploy/tetris/README.md`) moves both to tetris — secretary-server on `:8800`, secretary-mcp on `:8810` — still behind p1's Caddy.
 - **Caddy:** nothing new; `/v1/*` already goes to secretary-server.

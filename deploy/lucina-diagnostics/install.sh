@@ -5,7 +5,8 @@
 # - creates ~/.config/lucina-diagnostics/{diagnostics.env,gateway.token,service.token} on first install;
 # - installs lucina-diagnostics.service and restarts it.
 # The diagnostics.env template binds 127.0.0.1 and nezopt's tailnet address (p1's Caddy proxies /v1/diagnostics there).
-# p1 (Caddy, secretary-mcp) is not touched: see docs/diagnostics.md, "Deploy".
+# p1 (Caddy) and secretary-mcp are not touched here, wherever the MCP runs (p1 today, tetris:8810 after
+# Wave 4 of deploy/tetris/README.md — its diagnostics_* tools reach nezopt directly): see docs/diagnostics.md, "Deploy".
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 TARGET=${CARGO_TARGET_DIR:-$REPO/target}

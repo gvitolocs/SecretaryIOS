@@ -13,7 +13,7 @@ no writes). The idea comes from oh-my-hermes' memory model (MIT); the code is ou
 
 ```
 owner web session / iOS device token ─┐
-MCP client ── Lucina MCP OAuth token ─┤ (checked by secretary-mcp on p1, which calls with its device credential)
+MCP client ── Lucina MCP OAuth token ─┤ (checked by secretary-mcp, p1 now / tetris:8810 in Wave 4, which calls with its device credential)
                                       ▼
 secretary-server /v1/chat (authenticates the owner, sets channel web|ios)
                                       ▼
