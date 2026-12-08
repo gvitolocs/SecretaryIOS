@@ -23,9 +23,10 @@
 		// only 8794 here, wave 1 would already fail, because p1 repoints its maps (8840) and nclient (8870) upstreams to tetris
 		// in the same step. A rule reaches nothing until a service listens on tetris, so the later waves are inert the day this
 		// is loaded; the owner who prefers one wave at a time may leave out the rules of the waves not in force.
-		// 8800 is the last of them and the only public-facing one (TM-C016): secretary-server, the app gateway p1 runs today.
-		// Switching that row moves the binary, not the certificate: p1's Caddy keeps terminating getsecretary.tech and only
-		// points its reverse_proxy at tetris:8800. Nothing else on the phone is reachable from outside the tailnet.
+		// Wave 4's two ports are the public-facing ones (TM-C016, LA-C141): 8800 secretary-server and 8810 secretary-mcp, the app
+		// gateway and the remote MCP that p1 runs today. Switching those rows moves the binaries, not the certificate: p1's Caddy
+		// keeps terminating getsecretary.tech and only points its reverse_proxy at tetris:8800 for the app and tetris:8810 for the
+		// MCP (/mcp, /oauth/*, /.well-known/oauth-*). Nothing else on the phone is reachable from outside the tailnet.
 		// TETRIS_SSH_PORT is never 22: the tests below deny tag:tetris:22 to both p1 and nezopt, so a policy with 22 filled in
 		// can not be saved. The push port stays tellable apart from the standard one, and no rule quietly grants SSH on 22.
 		// NOTE for the owner, to settle before this is loaded: TETRIS_SSH_PORT serves the phone's whole sshd, so the rule
@@ -37,7 +38,7 @@
 		{"action": "accept", "src": ["p1"], "dst": ["tag:tetris:8840", "tag:tetris:8870"]},  // wave 1: secretary-maps, secretary-nclient
 		{"action": "accept", "src": ["p1"], "dst": ["tag:tetris:8871", "tag:tetris:8872"]},  // wave 2: secretary-instagram, secretary-pixiv
 		{"action": "accept", "src": ["p1"], "dst": ["tag:tetris:8790"]},                      // wave 3: lucina-rs (the lucina binary)
-		{"action": "accept", "src": ["p1"], "dst": ["tag:tetris:8800"]},                      // wave 4: secretary-server (getsecretary.tech)
+		{"action": "accept", "src": ["p1"], "dst": ["tag:tetris:8800", "tag:tetris:8810"]},  // wave 4: secretary-server (getsecretary.tech), secretary-mcp (/mcp, /oauth/*)
 		{"action": "accept", "src": ["nezopt"], "dst": ["tag:tetris:TETRIS_SSH_PORT"]},
 	],
 
@@ -54,9 +55,9 @@
 			"deny": ["NEZOPT_TAILNET_IP:5432", "NEZOPT_TAILNET_IP:8000", "NEZOPT_TAILNET_IP:22", "P1_TAILNET_IP:22", "P1_TAILNET_IP:443"],
 		},
 		{
-			// p1: the seven service ports of the plan, and no SSH, no database, no other port of the phone.
+			// p1: the eight service ports of the plan, and no SSH, no database, no other port of the phone.
 			"src": "P1_TAILNET_IP",
-			"accept": ["tag:tetris:8794", "tag:tetris:8840", "tag:tetris:8870", "tag:tetris:8871", "tag:tetris:8872", "tag:tetris:8790", "tag:tetris:8800"],
+			"accept": ["tag:tetris:8794", "tag:tetris:8840", "tag:tetris:8870", "tag:tetris:8871", "tag:tetris:8872", "tag:tetris:8790", "tag:tetris:8800", "tag:tetris:8810"],
 			"deny": ["tag:tetris:22", "tag:tetris:5432", "tag:tetris:8000", "tag:tetris:11436", "tag:tetris:8830"],
 		},
 		{

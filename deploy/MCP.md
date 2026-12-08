@@ -2,7 +2,8 @@
 
 A remote [MCP](https://modelcontextprotocol.io/specification/2026-07-28) server that lets
 **Claude Code**, **ChatGPT** and **Grok** talk to Lucina and use her Secretary tools.
-It runs on p1 next to secretary-server and calls only secretary-server, never Lucina directly.
+It runs on p1 next to secretary-server and calls only secretary-server, never Lucina directly. Wave 4 of the tetris plan
+(`deploy/tetris/README.md`) moves it to tetris on `:8810`, still fronted by p1's Caddy at the same `https://getsecretary.tech/mcp`.
 
 ```text
 client ──HTTPS──▶ Caddy (getsecretary.tech) ──▶ secretary-mcp 127.0.0.1:8810 ──▶ secretary-server 127.0.0.1:8800 ──▶ Lucina
@@ -105,6 +106,11 @@ with its service token: set `SECRETARY_MCP_DIAGNOSTICS_URL=http://<nezopt tailne
   owner approves them in his own browser.
 
 ## Install on p1
+
+This is the **p1** install, as it runs today (the `127.0.0.1:8810` above and below). Wave 4 of the tetris plan
+(`deploy/tetris/README.md`) moves `secretary-mcp` to the phone — `tetris:8810`, `SECRETARY_MCP_BIND=<tetris tailnet IP>:8810` —
+still behind this same p1 Caddy at `getsecretary.tech/mcp`; there `deploy/Caddyfile.mcp` points `@lucina_mcp` at
+`TETRIS_TAILNET_IP:8810` and the app stays reachable at `getsecretary.tech/v1/...`. Read the tetris runbook for the move.
 
 ### 1. Build (on nezopt)
 

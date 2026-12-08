@@ -48,5 +48,5 @@ fi
 sha=$(sha256sum "$src" | cut -d' ' -f1)
 # The unit waits for the encrypted storage; while it is locked the receiver cannot restart the unit and fails the push,
 # which is the truth: nothing is running on the new binary, so nothing is recorded.
-# shellcheck disable=SC2029  # the names are expanded here on purpose; the receiver allows only nine names
+# shellcheck disable=SC2029  # the names are expanded here on purpose; the receiver allows only ten names
 ssh "$host" "install $unit $sha $head" < "$src"

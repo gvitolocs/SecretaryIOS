@@ -7,7 +7,7 @@ Inspected on 2026-10-24 from the real repositories and hosts. This file names no
 | Component | Host | Source | Notes |
 |---|---|---|---|
 | Secretary server (`secretary-server`, Rust/axum) | Oracle `p1`, :8800 behind Caddy at getsecretary.tech | `crates/secretary-server` (this repo) | Owner devices use Bearer tokens or a cookie plus `X-Secretary-CSRF`; Lucina uses a service token |
-| Lucina MCP (`secretary-mcp`, Rust, rmcp 3.5.1) | `p1`, 127.0.0.1:8810, `/mcp` | `crates/secretary-mcp` | Calls secretary-server with its own device token. Scopes read/chat/write; OAuth 2.1 for ChatGPT |
+| Lucina MCP (`secretary-mcp`, Rust, rmcp 3.5.1) | `p1`, 127.0.0.1:8810, `/mcp` | `crates/secretary-mcp` | Calls secretary-server with its own device token. Scopes read/chat/write; OAuth 2.1 for ChatGPT. Wave 4 of the tetris plan (`deploy/tetris/README.md`) moves it to `tetris:8810`, still behind p1's Caddy at `getsecretary.tech/mcp` |
 | Secretary web | `p1` static files | `web/` (Solid + Vite) | Views: Chat, Notes, Links, Shopping, Tasks, Gym, Weight, Models, Desk |
 | Secretary iOS | iPhone | `ios/` | Separate SwiftUI app |
 | Lucina (Rust, `lucina-rs`) | `nezopt` :8790 | branch `lucina-rs`, worktree `.worktrees/SecretaryIOS/lucina` (`crates/lucina-*`) | Serves the Secretary chat API since the phase-1 cutover (2026-10-22) |

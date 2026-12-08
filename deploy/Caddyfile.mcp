@@ -2,6 +2,12 @@
 # /etc/caddy/Caddyfile (deploy/Caddyfile.p1), ABOVE the final catch-all
 # `handle { reverse_proxy 127.0.0.1:8800 }`. Everything else stays on
 # secretary-server.
+#
+# Wave 4 of the tetris plan (deploy/tetris/README.md) keeps this handler where it
+# is and changes only the upstream: the MCP moves to tetris, so `reverse_proxy`
+# points at `TETRIS_TAILNET_IP:8810` (the same move as the app's `:8800` line, and
+# the ACL rule that opens tetris:8810 to p1). p1's own secretary-mcp unit stops a
+# week after the switch.
 
 	@lucina_mcp path /mcp /mcp/* /oauth/* /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/* /.well-known/oauth-authorization-server /.well-known/oauth-authorization-server/*
 	handle @lucina_mcp {

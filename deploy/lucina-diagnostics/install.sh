@@ -5,7 +5,11 @@
 # - creates ~/.config/lucina-diagnostics/{diagnostics.env,gateway.token,service.token} on first install;
 # - installs lucina-diagnostics.service and restarts it.
 # The diagnostics.env template binds 127.0.0.1 and nezopt's tailnet address (p1's Caddy proxies /v1/diagnostics there).
-# p1 (Caddy, secretary-mcp) is not touched: see docs/diagnostics.md, "Deploy".
+# p1 (Caddy) and secretary-mcp are not touched here. secretary-mcp on p1 today reads nezopt:8794 over the tailnet; after
+# Wave 4 of deploy/tetris/README.md the MCP runs on tetris and reads the tetris lucina-diagnostics instance instead
+# (SECRETARY_MCP_DIAGNOSTICS_URL=http://127.0.0.1:8794) — diagnostics itself moved to the phone in Wave 1, and tag:tetris is
+# never granted nezopt:8794 (the fence and ACL allow tetris→nezopt only on 11436, 8830 and FORWARD_SSH_PORT).
+# See docs/diagnostics.md, "Deploy".
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 TARGET=${CARGO_TARGET_DIR:-$REPO/target}

@@ -45,7 +45,12 @@ lucina-proactive-tetris	tetris	Cargo.toml Cargo.lock deploy/tetris crates/lucina
 secretary-instagram-tetris	tetris	deploy/tetris deploy/secretary-instagram crates/secretary-instagram	disabled
 secretary-pixiv-tetris	tetris	deploy/tetris deploy/secretary-pixiv crates/secretary-pixiv	disabled
 lucina-rs-tetris	tetris	Cargo.toml Cargo.lock deploy/tetris deploy/lucina-rs deploy/lucina-rs.service crates/lucina-approvals crates/lucina-computer-use crates/lucina-deals crates/lucina-delegate crates/lucina-discord crates/lucina-flaws crates/lucina-grocery crates/lucina-intent crates/lucina-jev crates/lucina-llm crates/lucina-memo crates/lucina-memory crates/lucina-meshy crates/lucina-notebooks crates/lucina-ops crates/lucina-phone-core crates/lucina-prompter crates/lucina-secrets crates/lucina-server crates/lucina-store crates/lucina-telegram crates/lucina-tools crates/lucina-vault-ingest crates/lucina-vocab crates/lucina-upstream crates/shopping-text assets/catalog	disabled
-# TM-C016 adds `secretary-server-tetris`, and it is the one tetris row whose OTHER half is not a nezopt runtime: that
-# gateway runs on p1 today (`deploy/Caddyfile.p1` proxies getsecretary.tech to 127.0.0.1:8800), so switching this row
-# moves the public app gateway too, and p1 is left with Caddy alone. Its closure is secretary-server's own paths plus deploy/tetris.
+# TM-C016 adds `secretary-server-tetris`; LA-C141 adds `secretary-mcp-tetris`. These are the two tetris rows whose OTHER half is
+# not a nezopt runtime: both run on p1 today (`deploy/Caddyfile.p1` proxies getsecretary.tech to 127.0.0.1:8800, and
+# `deploy/Caddyfile.mcp` sends /mcp, /oauth/* and /.well-known/oauth-* to secretary-mcp on 127.0.0.1:8810). Wave 4 moves BOTH
+# onto tetris behind p1's Caddy -- secretary-server-tetris on :8800 and secretary-mcp-tetris on :8810 -- leaving p1 with Caddy
+# (the static `web/` app and the proxies it repoints) and `lucina-otp-relay`.
+# Each closure is its own service's paths plus deploy/tetris. The p1 rows `secretary-server` and `secretary-mcp` (above) stay
+# active, building and deploying on p1, until these tetris rows are switched to `enabled` at the head of Wave 4.
 secretary-server-tetris	tetris	Cargo.toml Cargo.lock deploy/tetris deploy/secretary-server.service crates/ink-library crates/ink-obsidian crates/ink-sync crates/lucina-vocab crates/secretary-body crates/secretary-calendar crates/secretary-core crates/secretary-gym crates/secretary-server crates/secretary-tasks	disabled
+secretary-mcp-tetris	tetris	Cargo.toml Cargo.lock deploy/tetris deploy/secretary-mcp.service crates/lucina-agents crates/secretary-core crates/secretary-mcp	disabled
