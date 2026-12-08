@@ -612,6 +612,9 @@ pub fn caller_for_host(host: &str) -> String {
     if is("mistral.ai") {
         return "mistral".into();
     }
+    if is("antigravity.google") {
+        return "antigravity".into();
+    }
     let label: String = h
         .split('.')
         .next()
@@ -1804,6 +1807,57 @@ mod tests {
         assert_eq!(caller_for_host("cursor.sh"), "cursor");
         assert_eq!(caller_for_host("callback.mistral.ai"), "mistral");
         assert_eq!(caller_for_host("chat.mistral.ai"), "mistral");
+        assert_eq!(caller_for_host("antigravity.google"), "antigravity");
+        assert_eq!(
+            caller_for_host("accounts.antigravity.google"),
+            "antigravity"
+        );
+    }
+
+    /// The `cimd_client` prefix rule, for checking the defaults without fetching.
+    fn cimd_allowed(cfg: &Config, url: &str) -> bool {
+        cfg.cimd_prefixes
+            .iter()
+            .any(|p| url.starts_with(p.as_str()) && url.len() > p.len())
+    }
+
+    /// Antigravity's OAuth documents
+    /// (`https://antigravity.google/oauth/client-metadata.json`), 2026-12-08.
+    #[test]
+    fn the_antigravity_defaults_allow_its_oauth_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::new("https://getsecretary.tech", dir.path()).unwrap();
+
+        assert!(cimd_allowed(
+            &cfg,
+            "https://antigravity.google/oauth/client-metadata.json"
+        ));
+        assert!(redirect_allowed(
+            crate::config::ANTIGRAVITY_REDIRECT,
+            &cfg.redirect_allow
+        ));
+        assert!(cfg
+            .allowed_origins
+            .contains(&"https://antigravity.google:443".to_owned()));
+        assert_eq!(
+            crate::config::origin_with_port("https://antigravity.google"),
+            "https://antigravity.google:443"
+        );
+
+        for bad in [
+            "http://antigravity.google/oauth-callback",
+            "https://antigravity.google.evil.com/oauth/client-metadata.json",
+            "https://antigravity.google/oauth-callback/extra",
+        ] {
+            assert!(!redirect_allowed(bad, &cfg.redirect_allow), "{bad}");
+        }
+        for bad in [
+            "https://antigravity.google.evil.com/oauth/client-metadata.json",
+            "https://antigravity.google/oauth/",
+            "http://antigravity.google/oauth/client-metadata.json",
+        ] {
+            assert!(!cimd_allowed(&cfg, bad), "{bad}");
+        }
     }
 
     /// The owner decides a connector's reach on the consent page: "Keep full access", 2026-11-02.
