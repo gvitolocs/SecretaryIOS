@@ -235,6 +235,11 @@ awk -F'\t' '$1 == "secretary-server-tetris" { print $3 }' "$tsv" | tr ' ' '\n' |
 { cat "$scratch/ss_nezopt"; echo deploy/tetris; } | sort > "$scratch/ss_want"
 check 'targets.tsv: secretary-server-tetris reads exactly secretary-server paths plus deploy/tetris' cmp -s "$scratch/ss_tetris" "$scratch/ss_want"
 check 'pipeline.toml: secretary-server-tetris is the aarch64 zigbuild of the same package, never the p1 musl build' sh -c "b=\$(grep -A2 '^\[deploy\.secretary-server-tetris\]\$' '$pipeline'); printf '%s\n' \"\$b\" | grep -q -- 'cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41 -p secretary-server' && ! printf '%s\n' \"\$b\" | grep -q 'musl'"
+awk -F'\t' '$1 == "secretary-mcp" { print $3 }' "$tsv" | tr ' ' '\n' | grep -v '^$' | sort > "$scratch/mc_nezopt"
+awk -F'\t' '$1 == "secretary-mcp-tetris" { print $3 }' "$tsv" | tr ' ' '\n' | grep -v '^$' | sort > "$scratch/mc_tetris"
+{ cat "$scratch/mc_nezopt"; echo deploy/tetris; } | sort > "$scratch/mc_want"
+check 'targets.tsv: secretary-mcp-tetris reads exactly secretary-mcp paths plus deploy/tetris' cmp -s "$scratch/mc_tetris" "$scratch/mc_want"
+check 'pipeline.toml: secretary-mcp-tetris is the aarch64 zigbuild of the same package, never the p1 musl build' sh -c "b=\$(grep -A2 '^\[deploy\.secretary-mcp-tetris\]\$' '$pipeline'); printf '%s\n' \"\$b\" | grep -q -- 'cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41 -p secretary-mcp' && ! printf '%s\n' \"\$b\" | grep -q 'musl'"
 check 'targets.tsv: exactly nine tetris rows, no more' [ "$(awk -F'\t' '$2 == "tetris" { n++ } END { print n+0 }' "$tsv")" -eq 9 ]
 check 'targets.tsv: no tetris row is enabled' [ "$(awk -F'\t' '$2 == "tetris" && $4 == "enabled" { n++ } END { print n+0 }' "$tsv")" -eq 0 ]
 check 'targets.tsv: the tetris rows are only the nine names' [ "$(awk -F'\t' '$2 == "tetris" { sub(/-tetris$/, "", $1); print $1 }' "$tsv" | sort | tr '\n' ' ')" = "$(name_list | sort | tr '\n' ' ')" ]
