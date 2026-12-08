@@ -15,6 +15,10 @@
 //! command names a Lucina repo. `LAGENT_BYPASS=<reason>` in the command lets it through
 //! (logged to `~/.local/state/pipeline-guard/bypass.log`); agentd's own jobs never pass
 //! through Claude hooks.
+//!
+//! Antigravity's `hooks.json` runs the same hook under its own names: with `--antigravity` (or a
+//! camelCase `toolCall` / `hookEventName` payload) it reads `toolCall.args.CommandLine` and answers
+//! `{"decision": "allow"}` or `{"decision": "deny", "reason": "…"}`.
 
 use std::io::{Read, Write};
 
@@ -1501,9 +1505,11 @@ fn try_capture(dir: &std::path::Path, now: u64, v: &Value) -> Option<()> {
     if std::fs::symlink_metadata(dir.join(sentinel)).is_ok() {
         return None;
     }
-    match v["hook_event_name"].as_str() {
-        None | Some("PreToolUse") => {}
-        Some(_) => return None,
+    // Antigravity names the same event under its own key, and a payload that says it is something else
+    // is not a tool call worth recording.
+    match (v["hook_event_name"].as_str(), v["hookEventName"].as_str()) {
+        (None | Some("PreToolUse"), None | Some("PreToolUse")) => {}
+        _ => return None,
     }
     let obj = v.as_object()?;
     let tag = if v["agent_id"].as_str().is_some_and(|a| !a.is_empty()) {
@@ -1566,43 +1572,55 @@ fn log_attempt(dir: &std::path::Path, session: &str, cwd: &str, honoured: bool, 
 }
 
 fn main() {
+    let (session_hook, antigravity) = cli(&std::env::args().skip(1).collect::<Vec<String>>());
     let mut input = String::new();
     if std::io::stdin().read_to_string(&mut input).is_err() {
+        if antigravity {
+            antigravity_allow();
+        }
         return;
     }
-    if std::env::args().nth(1).as_deref() == Some("session-hook") {
-        std::process::exit(session::run(&input));
+    if session_hook {
+        std::process::exit(session::run(&input, antigravity));
     }
-    let Ok(v) = serde_json::from_str::<Value>(&input) else {
-        return;
-    };
-    let command = v["tool_input"]["command"].as_str().unwrap_or_default();
-    let cwd = v["cwd"].as_str().unwrap_or_default();
-    let bypass = bypass_given(command);
     let home = std::env::var("HOME").unwrap_or_default();
     let dir = format!("{home}/.local/state/pipeline-guard");
+    let dir = std::path::Path::new(&dir);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    capture_keys(std::path::Path::new(&dir), now, &v);
+    let app_id = std::env::var("CLAUDE_CODE_HOST_SESSION_ID").ok();
+    let ctx = Ctx {
+        dir,
+        now,
+        is_mac: cfg!(target_os = "macos"),
+        app_id: app_id.as_deref(),
+        enforce: ENFORCE_IDENTITY,
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&input) else {
+        if antigravity {
+            antigravity_allow();
+        }
+        return;
+    };
+    if antigravity || session::antigravity_payload(&v) {
+        antigravity_pre_tool_use(&v, dir, now, &ctx);
+        return;
+    }
+    let command = v["tool_input"]["command"].as_str().unwrap_or_default();
+    let cwd = v["cwd"].as_str().unwrap_or_default();
+    let bypass = bypass_given(command);
+    capture_keys(dir, now, &v);
     if command.contains("LAGENT_BYPASS=") {
         // Every occurrence is logged, honoured or denied, so a blank attempt leaves a record too.
         log_attempt(
-            std::path::Path::new(&dir),
+            dir,
             v["session_id"].as_str().unwrap_or("?"),
             cwd,
             bypass,
             command,
         );
     }
-    let app_id = std::env::var("CLAUDE_CODE_HOST_SESSION_ID").ok();
-    let ctx = Ctx {
-        dir: std::path::Path::new(&dir),
-        now,
-        is_mac: cfg!(target_os = "macos"),
-        app_id: app_id.as_deref(),
-        enforce: ENFORCE_IDENTITY,
-    };
     if let Some(text) = judge(&v, command, cwd, &ctx) {
         let out = json!({
             "hookSpecificOutput": {
@@ -1615,9 +1633,75 @@ fn main() {
     }
 }
 
+/// The PreToolUse hook as Antigravity runs it: its names going in, its own answer coming out.
+fn antigravity_pre_tool_use(v: &Value, dir: &std::path::Path, now: u64, ctx: &Ctx) {
+    let Some((adapted, command, cwd)) = adapt_antigravity(v) else {
+        capture_keys(dir, now, v);
+        return antigravity_allow();
+    };
+    let bypass = bypass_given(&command);
+    capture_keys(dir, now, &adapted);
+    if command.contains("LAGENT_BYPASS=") {
+        log_attempt(
+            dir,
+            adapted["session_id"].as_str().unwrap_or("?"),
+            &cwd,
+            bypass,
+            &command,
+        );
+    }
+    let text = judge(&adapted, &command, &cwd, ctx);
+    session::print_antigravity(&antigravity_decision(text));
+}
+
+/// The command line: an optional `session-hook` subcommand and an optional `--antigravity` flag, in
+/// either order.
+fn cli(args: &[String]) -> (bool, bool) {
+    (
+        args.iter().any(|a| a == "session-hook"),
+        args.iter().any(|a| a == "--antigravity"),
+    )
+}
+
+/// An Antigravity `PreToolUse` payload in the shape the rules read: `(payload, command, cwd)`, or
+/// `None` when the call runs no command. It names the session `conversationId`, the tool
+/// `toolCall.name` and its argument `toolCall.args.CommandLine`, so those are filled in under the
+/// names `judge`, `bypass.log` and `capture_keys` read; the payload's own keys stay, so the capture
+/// still shows Antigravity's shape.
+fn adapt_antigravity(v: &Value) -> Option<(Value, String, String)> {
+    let call = &v["toolCall"];
+    if call["name"].as_str() != Some("run_command") {
+        return None;
+    }
+    let command = call["args"]["CommandLine"].as_str()?.to_string();
+    let cwd = session::cwd_of(v).to_string();
+    let mut adapted = v.as_object().cloned().unwrap_or_default();
+    if v["session_id"].as_str().is_none() {
+        if let Some(conversation) = v["conversationId"].as_str() {
+            adapted.insert("session_id".to_string(), json!(conversation));
+        }
+    }
+    adapted.insert("cwd".to_string(), json!(cwd));
+    adapted.insert("tool_input".to_string(), json!({"command": command}));
+    Some((Value::Object(adapted), command, cwd))
+}
+
+/// The Antigravity PreToolUse answer for a verdict: its reason, or allow.
+fn antigravity_decision(reason: Option<String>) -> Value {
+    match reason {
+        Some(reason) => json!({"decision": "deny", "reason": reason}),
+        None => json!({"decision": "allow"}),
+    }
+}
+
+/// Antigravity waits for one answer on stdout; anything unreadable passes.
+fn antigravity_allow() {
+    session::print_antigravity(&antigravity_decision(None));
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{decide, decide_on, local_kill, verdict, without_heredocs};
+    use super::{decide, decide_on, json, local_kill, verdict, without_heredocs};
 
     const LUCINA: &str = "/home/nez/Projects/Lucina/SecretaryIOS";
     const PHONE: &str = "-destination 'id=00008140-001225CE1A03801C'";
@@ -1662,8 +1746,9 @@ mod tests {
 
     #[test]
     fn installs_inside_a_script_count() {
-        let dir = std::env::temp_dir().join(format!("pipeline-guard-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let t = tmp("scripts");
+        let dir = &t.0;
+        std::fs::create_dir_all(dir).unwrap();
         let bad = dir.join("deploy.sh");
         std::fs::write(
             &bad,
@@ -1680,9 +1765,6 @@ mod tests {
             "the script names Secretary"
         );
         assert!(decide(&format!("bash {}", fine.display()), LUCINA).is_none());
-        std::fs::remove_file(bad).unwrap();
-        std::fs::remove_file(fine).unwrap();
-        let _ = std::fs::remove_dir(dir);
     }
 
     #[test]
@@ -1947,7 +2029,8 @@ mod tests {
 
     #[test]
     fn a_cargo_marker_directory_counts_only_on_its_host() {
-        let dir = std::env::temp_dir().join(format!("pipeline-guard-tgt-{}", std::process::id()));
+        let t = tmp("tgt");
+        let dir = &t.0;
         std::fs::create_dir_all(dir.join("probe/deps")).unwrap();
         std::fs::write(
             dir.join("CACHEDIR.TAG"),
@@ -1958,7 +2041,6 @@ mod tests {
         let c = format!("find {}/probe/deps -type f -delete", dir.display());
         let on_host = decide_on(&c, "/home/nez/scratch", false).is_some();
         let on_mac = decide_on(&c, "/home/nez/scratch", true).is_none();
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(on_host, "the Linux binary sees the markers");
         assert!(on_mac, "the Mac binary goes by names only");
     }
@@ -3147,5 +3229,276 @@ mod tests {
         assert_eq!(cols[2], "honoured");
         assert_eq!(cols[3].chars().count(), 2000);
         assert!(cols[3].starts_with("a b"));
+    }
+
+    // ---- LA-C138: the Antigravity hooks.json format ----
+
+    /// The shape Antigravity sends its shell calls in.
+    fn ag_payload(command: &str, cwd: &str) -> serde_json::Value {
+        serde_json::json!({
+            "toolCall": {"id": "call-1", "name": "run_command", "args": {"CommandLine": command}},
+            "conversationId": "conv_9f2a",
+            "workspacePaths": [cwd],
+            "cwd": cwd,
+            "hookEventName": "PreToolUse",
+        })
+    }
+
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| w.to_string()).collect()
+    }
+
+    #[test]
+    fn the_antigravity_flag_stands_before_or_after_the_subcommand() {
+        use super::cli;
+        assert_eq!(cli(&args(&[])), (false, false));
+        assert_eq!(cli(&args(&["session-hook"])), (true, false));
+        assert_eq!(cli(&args(&["--antigravity"])), (false, true));
+        assert_eq!(cli(&args(&["--antigravity", "session-hook"])), (true, true));
+        assert_eq!(cli(&args(&["session-hook", "--antigravity"])), (true, true));
+        // Nothing else on the command line turns Antigravity or the session hook on.
+        assert_eq!(cli(&args(&["--version"])), (false, false));
+        assert_eq!(cli(&args(&["session-hooks"])), (false, false));
+    }
+
+    #[test]
+    fn a_run_command_is_read_as_the_bash_call_it_is() {
+        let v = ag_payload("git worktree add ../x -b x", LUCINA);
+        let (adapted, command, cwd) = super::adapt_antigravity(&v).expect("a run_command call");
+        assert_eq!(command, "git worktree add ../x -b x");
+        assert_eq!(cwd, LUCINA);
+        assert_eq!(v["session_id"], serde_json::Value::Null);
+        assert_eq!(adapted["session_id"], serde_json::json!("conv_9f2a"));
+        assert_eq!(
+            adapted["tool_input"]["command"],
+            serde_json::json!("git worktree add ../x -b x")
+        );
+        assert_eq!(adapted["cwd"], serde_json::json!(LUCINA));
+        // A session id of its own wins over the conversation.
+        let both = serde_json::json!({
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}},
+            "session_id": "sess-1", "conversationId": "conv_9f2a", "cwd": "/c",
+        });
+        assert_eq!(
+            super::adapt_antigravity(&both).unwrap().0["session_id"],
+            serde_json::json!("sess-1")
+        );
+        // No `cwd`: the first workspace root is the directory.
+        let no_cwd = serde_json::json!({
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}},
+            "workspacePaths": [LUCINA, "/home/nez/Projects/Other"],
+        });
+        assert_eq!(super::adapt_antigravity(&no_cwd).unwrap().2, LUCINA);
+        // A command argument that is not text is nothing to judge; an empty one is no command.
+        let odd =
+            serde_json::json!({"toolCall": {"name": "run_command", "args": {"CommandLine": 7}}});
+        assert_eq!(super::adapt_antigravity(&odd), None);
+        let empty = serde_json::json!({"toolCall": {"name": "run_command", "args": {"CommandLine": ""}}, "cwd": LUCINA});
+        assert_eq!(super::adapt_antigravity(&empty).unwrap().1, "");
+    }
+
+    #[test]
+    fn a_call_that_runs_no_command_is_answered_allow() {
+        for v in [
+            serde_json::json!({"toolCall": {"name": "write_file", "args": {"Path": format!("{LUCINA}/x.rs")}},
+                              "conversationId": "conv_1", "cwd": LUCINA, "hookEventName": "PreToolUse"}),
+            serde_json::json!({"toolCall": {"name": "read_file", "args": {}}, "conversationId": "conv_1"}),
+            serde_json::json!({"toolCall": {"name": "run_command"}, "conversationId": "conv_1"}),
+            serde_json::json!({"conversationId": "conv_1", "hookEventName": "SessionStart"}),
+            serde_json::json!({}),
+            serde_json::json!("not a payload"),
+            serde_json::json!([1, 2]),
+            serde_json::Value::Null,
+        ] {
+            assert_eq!(super::adapt_antigravity(&v), None, "{v}");
+        }
+        // What `main` prints for each of them, and for empty or unreadable JSON: allow, exit 0.
+        assert_eq!(
+            super::antigravity_decision(None),
+            serde_json::json!({"decision": "allow"})
+        );
+    }
+
+    #[test]
+    fn antigravity_denies_the_pipeline_rules_in_its_own_json() {
+        let t = tmp("ag-deny");
+        for command in [
+            "git worktree add ../x -b x",
+            "git push origin main",
+            "git push origin HEAD:main",
+            "cd ~/Projects/Lucina/SecretaryIOS && wt add x origin/main",
+            "LAGENT_BYPASS= git push origin HEAD:main",
+        ] {
+            let (adapted, c, cwd) =
+                super::adapt_antigravity(&ag_payload(command, LUCINA)).expect("a run_command call");
+            let reason = super::judge(&adapted, &c, &cwd, &ctx(&t.0, None, false))
+                .unwrap_or_else(|| panic!("{command} allowed"));
+            let out = super::antigravity_decision(Some(reason.clone()));
+            assert_eq!(out["decision"], serde_json::json!("deny"), "{out}");
+            assert_eq!(out["reason"].as_str(), Some(reason.as_str()), "{out}");
+            assert!(reason.contains("pipeline-guard: "), "{reason}");
+        }
+        for command in [
+            "ls -la",
+            "git status",
+            "cargo test -p secretary-core",
+            "git worktree list",
+            "git push origin my-branch",
+        ] {
+            let (adapted, c, cwd) = super::adapt_antigravity(&ag_payload(command, LUCINA)).unwrap();
+            assert_eq!(
+                super::judge(&adapted, &c, &cwd, &ctx(&t.0, None, false)),
+                None,
+                "{command}"
+            );
+        }
+        assert_eq!(ledger(&t.0), "", "no honoured bypass, so no ledger line");
+    }
+
+    #[test]
+    fn an_antigravity_bypass_is_honoured_and_named_by_the_conversation() {
+        let t = tmp("ag-bypass");
+        let command = "LAGENT_BYPASS=owner-said-so git push origin HEAD:main";
+        let (adapted, c, cwd) = super::adapt_antigravity(&ag_payload(command, LUCINA)).unwrap();
+        assert_eq!(
+            super::antigravity_decision(super::judge(&adapted, &c, &cwd, &ctx(&t.0, None, false))),
+            serde_json::json!({"decision": "allow"})
+        );
+        let line = ledger(&t.0);
+        let cols: Vec<&str> = line.trim_end().split('\t').collect();
+        assert_eq!(cols.len(), 8, "{line:?}");
+        assert_eq!(cols[2], "conv_9f2a", "the conversation is the session");
+        assert_eq!(cols[6], "owner-said-so");
+        // The attempts log and the capture read the same adapted value.
+        let log = super::bypass_log_line(
+            adapted["session_id"].as_str().unwrap_or("?"),
+            &cwd,
+            true,
+            &c,
+        );
+        assert!(log.starts_with("conv_9f2a\t"), "{log:?}");
+        assert!(log.contains(LUCINA), "{log}");
+        super::capture_keys(&t.0, 1_700_000_000, &adapted);
+        let text = keys_file(&t.0);
+        assert_eq!(
+            text,
+            "2023-11-14T22:13:20Z\tconversationId,cwd,hookEventName,session_id,toolCall,tool_input,workspacePaths\tagent_id=absent\n"
+        );
+        for no in ["conv_9f2a", "LAGENT_BYPASS", "CommandLine"] {
+            assert!(!text.contains(no), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_claude_payload_is_still_read_the_claude_way() {
+        // The same command in the snake_case shape, judged with the same value the hook builds.
+        let t = tmp("claude-still");
+        let v = serde_json::json!({
+            "session_id": "sess-1", "hook_event_name": "PreToolUse",
+            "cwd": LUCINA, "tool_input": {"command": "git push origin HEAD:main"},
+        });
+        let command = v["tool_input"]["command"].as_str().unwrap();
+        let cwd = v["cwd"].as_str().unwrap();
+        let reason = super::judge(&v, command, cwd, &ctx(&t.0, None, false)).expect("denied");
+        assert!(reason.contains("merge queue"), "{reason}");
+        assert_eq!(ledger(&t.0), "");
+        // And Antigravity's own detection leaves it alone.
+        assert!(!super::session::antigravity_payload(&v));
+        assert_eq!(
+            super::antigravity_decision(None).to_string(),
+            "{\"decision\":\"allow\"}"
+        );
+    }
+
+    // ---- LA-R289: the empty directory, and the event under both names ----
+
+    #[test]
+    fn an_empty_cwd_falls_back_to_the_workspace_root() {
+        // A rule that lives in the directory, not in the command: merging into a main checkout.
+        let command = "git merge main";
+        let in_repo = ag_payload(command, LUCINA);
+        let named = super::adapt_antigravity(&in_repo).expect("a run_command call");
+        let blank = serde_json::json!({
+            "toolCall": {"name": "run_command", "args": {"CommandLine": command}},
+            "conversationId": "conv_9f2a",
+            "workspacePaths": [LUCINA, "/home/nez/Projects/Other"],
+            "cwd": "",
+            "hookEventName": "PreToolUse",
+        });
+        let without = super::adapt_antigravity(&blank).expect("a run_command call");
+        assert_eq!(without.1, command);
+        assert_eq!(
+            without.2, LUCINA,
+            "an empty cwd names nothing, so the first workspace is the directory"
+        );
+        assert_eq!(without.0["cwd"], json!(LUCINA));
+        let t = tmp("empty-cwd");
+        let reason = super::judge(&without.0, &without.1, &without.2, &ctx(&t.0, None, false))
+            .expect("the workspace root is judged, not the empty cwd");
+        assert_eq!(
+            reason,
+            super::judge(&named.0, &named.1, &named.2, &ctx(&t.0, None, false)).expect("named cwd")
+        );
+        // What the empty string used to be worth: judged on its own, the same call passes.
+        assert_eq!(
+            super::judge(&without.0, command, "", &ctx(&t.0, None, false)),
+            None,
+            "the fallback is what closes this"
+        );
+        // Only the first workspace root stands in for `cwd`; a payload that names no directory at all is
+        // judged with none, as a Claude payload without `cwd` always has been.
+        assert_eq!(
+            super::session::cwd_of(&serde_json::json!({"cwd": "", "workspacePaths": ["", "/x"]})),
+            ""
+        );
+        assert_eq!(
+            super::session::cwd_of(&serde_json::json!({"workspacePaths": []})),
+            ""
+        );
+        assert_eq!(
+            super::session::cwd_of(&serde_json::json!({"cwd": "/x"})),
+            "/x"
+        );
+    }
+
+    #[test]
+    fn the_capture_reads_the_event_under_both_names() {
+        let t = tmp("capture-both");
+        for event in ["PreToolUse", "PostToolUse", "SessionStart", "Stop"] {
+            let v = serde_json::json!({
+                "conversationId": "conv_1", "hookEventName": event,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}},
+            });
+            super::capture_keys(&t.0, 1_700_000_000, &v);
+        }
+        let text = keys_file(&t.0);
+        assert_eq!(text.lines().count(), 1, "{text:?}");
+        assert!(
+            text.contains("conversationId,hookEventName,toolCall"),
+            "{text:?}"
+        );
+        // A payload naming no event at all is a tool call, as it always was.
+        super::capture_keys(
+            &t.0,
+            1_700_000_060,
+            &serde_json::json!({"tool_input": {"command": "ls"}}),
+        );
+        assert_eq!(keys_file(&t.0).lines().count(), 2);
+        // Claude Code's own key keeps its rule unchanged.
+        super::capture_keys(
+            &t.0,
+            1_700_000_120,
+            &serde_json::json!({"hook_event_name": "PostToolUse", "tool_input": {}}),
+        );
+        super::capture_keys(
+            &t.0,
+            1_700_000_180,
+            &serde_json::json!({"hook_event_name": "PreToolUse", "tool_input": {}}),
+        );
+        assert_eq!(
+            keys_file(&t.0).lines().count(),
+            3,
+            "only PreToolUse, under either name"
+        );
     }
 }
