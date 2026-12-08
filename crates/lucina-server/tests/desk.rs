@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use common::{harness, script, TOKEN};
 use futures_util::{SinkExt, StreamExt};
-use lucina_computer_use::{control, Cancel, Error, SandboxId};
+use lucina_computer_use::{control, Cancel, Error, SandboxId, Spaces};
 use serde_json::{json, Value};
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
@@ -177,6 +177,40 @@ fn recent_event(event: &str) -> Option<Value> {
         .find(|e| e["event"] == event)
 }
 
+/// Sets the two space names the desk matches, and puts the process environment back as it was,
+/// however the block ends.
+struct SpaceEnv {
+    prior: [(&'static str, Option<std::ffi::OsString>); 2],
+}
+
+impl SpaceEnv {
+    fn set(workspace: Option<&str>, desk: Option<&str>) -> Self {
+        let keys = ["LUCINA_CUA_WORKSPACE_SPACE", "LUCINA_DESK_SPACE"];
+        let prior = [
+            (keys[0], std::env::var_os(keys[0])),
+            (keys[1], std::env::var_os(keys[1])),
+        ];
+        for (key, value) in keys.into_iter().zip([workspace, desk]) {
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+        Self { prior }
+    }
+}
+
+impl Drop for SpaceEnv {
+    fn drop(&mut self) {
+        for (key, value) in std::mem::take(&mut self.prior) {
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
 /// One test: the lease and the audit ring are process-wide.
 #[tokio::test]
 async fn desk_tickets_lease_and_audit() {
@@ -192,6 +226,33 @@ async fn desk_tickets_lease_and_audit() {
         "{b}"
     );
     let mut gw = fake_gateway(UnixListener::bind(&sock).unwrap());
+
+    // The gateway serves one desktop: a ticket only while the space the server drives is the
+    // one LucinaDesk was set up for, so the phone falls back to the live view instead.
+    {
+        let tetris = "direct:127.0.0.1:32181";
+        let _env = SpaceEnv::set(Some(tetris), None);
+        let (s, b) = mint(&h, "watch", true).await;
+        assert_eq!(
+            (s, b["error"].as_str()),
+            (503, Some("desk_unavailable")),
+            "this gateway does not serve tetris: {b}"
+        );
+        assert_eq!(
+            b["message"].as_str(),
+            Some(
+                format!(
+                    "LucinaDesk is configured for {}, not {tetris}",
+                    Spaces::DEFAULT_WORKSPACE_SPACE
+                )
+                .as_str()
+            ),
+            "{b}"
+        );
+        std::env::set_var("LUCINA_DESK_SPACE", tetris);
+        let (s, b) = mint(&h, "watch", true).await;
+        assert_eq!(s, 200, "the same space named on both sides: {b}");
+    }
 
     // Auth: no bearer, no ticket, a bad ticket, the wrong sandbox.
     assert_eq!(mint(&h, "watch", false).await.0, 401);
