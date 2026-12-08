@@ -1,6 +1,8 @@
 //! `pipeline-guard session-hook`: what makes a Claude session show as an agent in Lucina Agents
 //! (design: `docs/design/agents-pipeline.md`, "Claude sessions"). Claude Code runs it on
-//! SessionStart, UserPromptSubmit, PostToolUse, Stop and SessionEnd. Each call reports to agentd
+//! SessionStart, UserPromptSubmit, PostToolUse, Stop and SessionEnd. Antigravity runs the same hook
+//! with its own payload names (`--antigravity`, or detected from a camelCase payload): its prompt
+//! event is `PreInvocation`, and it reads the answer on stdout. Each call reports to agentd
 //! through `lagent session beat` (over SSH from the Mac) and delivers what waits for the session:
 //!
 //! - While the session works, a message arrives as context on its next tool result or prompt.
@@ -64,11 +66,50 @@ pub fn session_id(host_session: Option<&str>, payload: &Value) -> Option<String>
     let id = host_session
         .filter(|s| !s.is_empty())
         .or(payload["session_id"].as_str())?;
-    let valid = (1..=64).contains(&id.len())
+    valid_id(id).then(|| id.to_string())
+}
+
+/// Antigravity has no session id: its conversation is the session (`--antigravity`, or a payload that
+/// names `conversationId`).
+pub fn antigravity_session_id(host_session: Option<&str>, payload: &Value) -> Option<String> {
+    let id = host_session
+        .filter(|s| !s.is_empty())
+        .or(payload["conversationId"].as_str())?;
+    valid_id(id).then(|| id.to_string())
+}
+
+/// An id is passed to a remote command line, so it is only ever a short word.
+fn valid_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
         && id
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
-    valid.then(|| id.to_string())
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Whether a payload is Antigravity's own shape: camelCase, and none of Claude Code's keys.
+pub fn antigravity_payload(payload: &Value) -> bool {
+    let camel = payload.get("toolCall").is_some() || payload.get("hookEventName").is_some();
+    let snake = payload.get("tool_input").is_some() || payload.get("hook_event_name").is_some();
+    camel && !snake
+}
+
+/// The directory the tool call runs in: `cwd`, or Antigravity's first workspace root.
+pub fn cwd_of(payload: &Value) -> &str {
+    payload["cwd"]
+        .as_str()
+        .or_else(|| payload["workspacePaths"].get(0).and_then(Value::as_str))
+        .unwrap_or_default()
+}
+
+/// The tool a payload reports, as `(name, arguments)`: Claude Code's `tool_name` and `tool_input`, or
+/// Antigravity's `toolCall.name` and `toolCall.args`.
+pub fn tool_call(payload: &Value) -> (&str, &Value) {
+    let name = payload["tool_name"].as_str().unwrap_or_default();
+    if !name.is_empty() || payload.get("tool_input").is_some() {
+        return (name, &payload["tool_input"]);
+    }
+    let call = &payload["toolCall"];
+    (call["name"].as_str().unwrap_or_default(), &call["args"])
 }
 
 /// The worktree root a path is in, as nezopt calls it. The dot directories are the pipeline's own.
@@ -94,27 +135,26 @@ pub fn worktree_of(text: &str) -> Vec<String> {
 /// The worktrees this tool call shows the session working in. Reading one proves nothing (the
 /// coordinator looks at everybody's): editing a file or committing there does.
 pub fn pointed_paths(payload: &Value) -> Vec<String> {
-    let mut out = worktree_of(payload["cwd"].as_str().unwrap_or_default());
-    let tool = payload["tool_name"].as_str().unwrap_or_default();
+    let mut out = worktree_of(cwd_of(payload));
+    let (tool, input) = tool_call(payload);
     let found = match tool {
         "Edit" | "Write" | "NotebookEdit" | "MultiEdit" => worktree_of(
-            payload["tool_input"]["file_path"]
+            input["file_path"]
                 .as_str()
-                .or(payload["tool_input"]["notebook_path"].as_str())
+                .or(input["notebook_path"].as_str())
                 .unwrap_or_default(),
         ),
-        "Bash" => {
-            let command = payload["tool_input"]["command"]
-                .as_str()
-                .unwrap_or_default();
-            if Regex::new(r"\bgit\s+(-C\s+\S+\s+|-c\s+\S+\s+)*commit\b")
-                .is_ok_and(|r| r.is_match(command))
-            {
-                worktree_of(command)
-            } else {
-                Vec::new()
-            }
+        "Bash" => command_worktrees(input["command"].as_str().unwrap_or_default()),
+        // Antigravity names its file tools and its shell.
+        "write_file" | "edit_file" | "replace_file_content" | "multi_replace_file_content" => {
+            worktree_of(
+                input["Path"]
+                    .as_str()
+                    .or(input["TargetFile"].as_str())
+                    .unwrap_or_default(),
+            )
         }
+        "run_command" => command_worktrees(input["CommandLine"].as_str().unwrap_or_default()),
         _ => Vec::new(),
     };
     for p in found {
@@ -125,14 +165,28 @@ pub fn pointed_paths(payload: &Value) -> Vec<String> {
     out
 }
 
+/// The worktrees a shell command points at: only the ones it commits to.
+fn command_worktrees(command: &str) -> Vec<String> {
+    if Regex::new(r"\bgit\s+(-C\s+\S+\s+|-c\s+\S+\s+)*commit\b").is_ok_and(|r| r.is_match(command))
+    {
+        worktree_of(command)
+    } else {
+        Vec::new()
+    }
+}
+
 /// `lagent task start|adopt` over a bare `ssh`: its answer names the workspace.
 pub fn named_workspaces(payload: &Value) -> Vec<String> {
-    let command = payload["tool_input"]["command"]
-        .as_str()
-        .unwrap_or_default();
-    if payload["tool_name"] != "Bash"
-        || !Regex::new(r"\blagent\s+task\s+(start|adopt)\b").is_ok_and(|r| r.is_match(command))
-    {
+    let (tool, input) = tool_call(payload);
+    let command = match tool {
+        "Bash" => input["command"].as_str(),
+        "run_command" => input["CommandLine"].as_str(),
+        _ => None,
+    };
+    let Some(command) = command else {
+        return Vec::new();
+    };
+    if !Regex::new(r"\blagent\s+task\s+(start|adopt)\b").is_ok_and(|r| r.is_match(command)) {
         return Vec::new();
     }
     let answer = payload["tool_response"].to_string();
@@ -151,8 +205,8 @@ pub fn named_workspaces(payload: &Value) -> Vec<String> {
 /// A tool call worth reporting whatever the throttle says: it may have just given the session
 /// a workspace.
 fn tool_call_matters(payload: &Value) -> bool {
-    !pointed_paths(payload).is_empty() && payload["tool_name"] != "Read"
-        || !named_workspaces(payload).is_empty()
+    let (tool, _) = tool_call(payload);
+    !pointed_paths(payload).is_empty() && tool != "Read" || !named_workspaces(payload).is_empty()
 }
 
 /// Whether a PostToolUse beat is due.
@@ -374,6 +428,33 @@ fn print_context(event: &str, text: &str) {
     let _ = std::io::stdout().flush();
 }
 
+/// Antigravity's hook reads one JSON answer on stdout and always takes exit 0.
+pub(crate) fn print_antigravity(answer: &Value) -> i32 {
+    println!("{answer}");
+    let _ = std::io::stdout().flush();
+    0
+}
+
+/// The answer to an Antigravity hook call, and whether it took the waiting messages: only the events
+/// that inject context do, so a `PostToolUse` or `Stop` message waits for the next prompt.
+pub fn antigravity_answer(event: &str, commands: &[Value]) -> (Value, bool) {
+    let injects = matches!(event, "SessionStart" | "PreInvocation");
+    match (injects, message_text(commands)) {
+        (true, Some(text)) => (
+            json!({"injectSteps": [{"systemMessage": {"systemMessage": text}}]}),
+            true,
+        ),
+        _ => (json!({}), false),
+    }
+}
+
+/// Whether a Stop hook keeps polling after its beat: Claude Code runs it in the background
+/// (`asyncRewake`), so waiting costs nothing. Antigravity waits for the hook's answer before the
+/// agent loop continues, so a poll there would stop the agent for a day.
+pub fn stop_polls(ag: bool) -> bool {
+    !ag
+}
+
 fn alive(claude_pid: Option<&str>) -> bool {
     if std::os::unix::process::parent_id() == 1 {
         return false;
@@ -391,9 +472,18 @@ fn alive(claude_pid: Option<&str>) -> bool {
 
 /// The interactive session's Stop hook, running in the background: report the turn's end, then
 /// wait for a message until the next turn starts. Exit code 2 wakes the model.
-fn stop_and_watch(session: &str, payload: &Value) -> i32 {
+fn stop_and_watch(session: &str, payload: &Value, ag: bool) -> i32 {
     let mut state = State::load(session);
     let title = desktop_title(session, &mut state);
+    if !stop_polls(ag) {
+        beat(
+            session,
+            &mut state,
+            json!({"event": "stop", "title": title}),
+        );
+        state.save();
+        return print_antigravity(&json!({}));
+    }
     let message = payload["last_assistant_message"].as_str();
     let mut body = json!({"event": "stop", "title": title});
     if state.tracked() != Some(false) {
@@ -456,8 +546,9 @@ fn wake(session: &str, state: &mut State, reply: &Value) -> Option<i32> {
     Some(2)
 }
 
-/// The hook. Returns the exit code.
-pub fn run(input: &str) -> i32 {
+/// The hook. Returns the exit code. `antigravity` is the CLI flag; a camelCase payload is detected
+/// without it.
+pub fn run(input: &str, antigravity: bool) -> i32 {
     // An agent agentd runs is on the list already.
     if std::env::var("LUCINA_AGENT_ID").is_ok_and(|a| !a.is_empty()) {
         return 0;
@@ -465,30 +556,38 @@ pub fn run(input: &str) -> i32 {
     let Ok(payload) = serde_json::from_str::<Value>(input) else {
         return 0;
     };
+    let ag = antigravity || antigravity_payload(&payload);
     let host_session = std::env::var("CLAUDE_CODE_HOST_SESSION_ID").ok();
-    let Some(session) = session_id(host_session.as_deref(), &payload) else {
+    let Some(session) = (if ag {
+        antigravity_session_id(host_session.as_deref(), &payload)
+    } else {
+        session_id(host_session.as_deref(), &payload)
+    }) else {
         return 0;
     };
-    let event = payload["hook_event_name"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
+    let event_key = if ag {
+        "hookEventName"
+    } else {
+        "hook_event_name"
+    };
+    let event = payload[event_key].as_str().unwrap_or_default().to_string();
     if event == "Stop" {
-        return stop_and_watch(&session, &payload);
+        return stop_and_watch(&session, &payload, ag);
     }
     let mut state = State::load(&session);
     let subagent = payload["agent_id"].as_str().is_some_and(|a| !a.is_empty());
     let now = now_ms();
     state.v["activeMs"] = json!(now);
     let tracked = state.tracked();
+    let prompt_key = if ag { "lastUserInput" } else { "prompt" };
     let body = match event.as_str() {
         "SessionStart" => {
             json!({"event": "start", "paths": pointed_paths(&payload), "title": desktop_title(&session, &mut state)})
         }
-        "UserPromptSubmit" => {
+        "UserPromptSubmit" | "PreInvocation" => {
             let mut b = json!({"event": "prompt", "paths": pointed_paths(&payload), "title": desktop_title(&session, &mut state)});
             if tracked != Some(false) {
-                b["prompt"] = payload["prompt"].clone();
+                b["prompt"] = payload[prompt_key].clone();
             }
             b
         }
@@ -496,25 +595,35 @@ pub fn run(input: &str) -> i32 {
             let last = state.v["lastBeatMs"].as_u64().unwrap_or(0);
             if !tool_beat_due(now, last, tracked, tool_call_matters(&payload)) {
                 state.save();
-                return 0;
+                return if ag { print_antigravity(&json!({})) } else { 0 };
             }
             json!({"event": "tool", "paths": pointed_paths(&payload), "workspaces": named_workspaces(&payload), "noCommands": subagent})
         }
         "SessionEnd" => {
             beat(&session, &mut state, json!({"event": "end"}));
             let _ = std::fs::remove_file(&state.path);
-            return 0;
+            return if ag { print_antigravity(&json!({})) } else { 0 };
         }
         _ => return 0,
     };
     let reply = beat(&session, &mut state, body);
     state.save();
-    if let Some(reply) = reply {
-        let commands = reply["commands"].as_array().cloned().unwrap_or_default();
-        if let Some(text) = message_text(&commands) {
-            print_context(&event, &text);
+    let commands = reply
+        .as_ref()
+        .and_then(|r| r["commands"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    if ag {
+        let (answer, taken) = antigravity_answer(&event, &commands);
+        print_antigravity(&answer);
+        if taken {
             ack(&session, &mut state, &command_ids(&commands));
         }
+        return 0;
+    }
+    if let Some(text) = message_text(&commands) {
+        print_context(&event, &text);
+        ack(&session, &mut state, &command_ids(&commands));
     }
     0
 }
@@ -669,5 +778,200 @@ mod tests {
             command_ids(&[json!({"commandId": "c1"}), json!({})]),
             ["c1"]
         );
+    }
+
+    // ---- LA-C138: the Antigravity hooks.json shape ----
+
+    #[test]
+    fn a_conversation_names_the_antigravity_session() {
+        let p = json!({"conversationId": "conv_9f2a", "hookEventName": "PreInvocation"});
+        assert_eq!(
+            antigravity_session_id(None, &p).as_deref(),
+            Some("conv_9f2a")
+        );
+        assert_eq!(
+            antigravity_session_id(Some("local_abc"), &p).as_deref(),
+            Some("local_abc"),
+            "the desktop app still owns the session"
+        );
+        assert_eq!(
+            antigravity_session_id(Some(""), &p).as_deref(),
+            Some("conv_9f2a")
+        );
+        assert_eq!(
+            antigravity_session_id(None, &json!({"session_id": "s"})),
+            None
+        );
+        assert_eq!(antigravity_session_id(None, &json!({})), None);
+        // The same word check: the id goes into a remote command line.
+        let long = "x".repeat(65);
+        for bad in ["", "a b; rm", "conv/1", long.as_str()] {
+            assert_eq!(
+                antigravity_session_id(None, &json!({"conversationId": bad})),
+                None,
+                "{bad:?}"
+            );
+        }
+        let ok = "x".repeat(64);
+        assert_eq!(
+            antigravity_session_id(None, &json!({"conversationId": ok.as_str()})).as_deref(),
+            Some(ok.as_str())
+        );
+        // Claude Code's reader is unchanged by any of this.
+        assert_eq!(session_id(None, &p), None);
+        assert_eq!(
+            session_id(None, &json!({"session_id": "s-1"})).as_deref(),
+            Some("s-1")
+        );
+    }
+
+    #[test]
+    fn camelcase_payloads_are_antigravity() {
+        for ag in [
+            json!({"hookEventName": "SessionStart"}),
+            json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}}),
+            json!({"conversationId": "c1", "hookEventName": "Stop", "toolCall": {}}),
+        ] {
+            assert!(antigravity_payload(&ag), "{ag}");
+        }
+        for claude in [
+            json!({}),
+            json!({"session_id": "s"}),
+            json!({"hook_event_name": "PreToolUse", "tool_input": {"command": "ls"}}),
+            json!({"tool_input": {"command": "ls"}}),
+            json!({"hook_event_name": "Stop"}),
+            // CamelCase with a snake_case key present is not one: the reader stays with Claude Code.
+            json!({"toolCall": {}, "tool_input": {}}),
+            json!({"toolCall": {}, "hook_event_name": "PreToolUse"}),
+            json!({"hookEventName": "PreInvocation", "hook_event_name": "UserPromptSubmit"}),
+            json!(null),
+            json!([1, 2]),
+        ] {
+            assert!(!antigravity_payload(&claude), "{claude}");
+        }
+    }
+
+    #[test]
+    fn antigravity_tool_calls_point_at_worktrees() {
+        let wt = "/home/nez/Projects/.worktrees/SecretaryIOS/ag-fix";
+        let want = vec![wt.to_string()];
+        let call = |name: &str, args: Value| {
+            json!({"toolCall": {"id": "t1", "name": name, "args": args},
+                   "conversationId": "conv_1",
+                   "cwd": "/home/nez/Projects/Lucina/SecretaryIOS",
+                   "hookEventName": "PostToolUse"})
+        };
+        for (name, args) in [
+            ("write_file", json!({"Path": format!("{wt}/a.rs")})),
+            ("edit_file", json!({"Path": format!("{wt}/a.rs")})),
+            (
+                "replace_file_content",
+                json!({"Path": format!("{wt}/a.rs")}),
+            ),
+            (
+                "multi_replace_file_content",
+                json!({"Path": format!("{wt}/a.rs")}),
+            ),
+            ("write_file", json!({"TargetFile": format!("{wt}/a.rs")})),
+            ("edit_file", json!({"TargetFile": format!("{wt}/b.rs")})),
+        ] {
+            assert_eq!(
+                pointed_paths(&call(name, args.clone())),
+                want,
+                "{name} {args}"
+            );
+        }
+        assert_eq!(
+            pointed_paths(&call(
+                "run_command",
+                json!({"CommandLine": format!("cd {wt} && git commit -m x")})
+            )),
+            want
+        );
+        // Reading, and a command that commits nowhere, prove nothing.
+        for args in [
+            json!({"Path": format!("{wt}/a.rs")}),
+            json!({"Path": format!("{wt}/a.rs"), "Query": "x"}),
+        ] {
+            for name in ["read_file", "list_dir", "search", ""] {
+                assert!(
+                    pointed_paths(&call(name, args.clone())).is_empty(),
+                    "{name}"
+                );
+            }
+        }
+        assert!(pointed_paths(&call(
+            "run_command",
+            json!({"CommandLine": format!("git -C {wt} log")})
+        ))
+        .is_empty());
+        // The call's directory counts, whatever the tool: `cwd`, else the first workspace.
+        let inside = json!({"cwd": wt, "toolCall": {"name": "read_file", "args": {}}});
+        assert_eq!(pointed_paths(&inside), want);
+        let workspaces = json!({"workspacePaths": [wt, "/home/nez/Projects/Lucina"], "toolCall": {"name": "read_file", "args": {}}});
+        assert_eq!(pointed_paths(&workspaces), want);
+        let both = json!({"cwd": "/home/nez/Projects/Lucina/Other", "workspacePaths": [wt], "toolCall": {"name": "read_file", "args": {}}});
+        assert_eq!(pointed_paths(&both), Vec::<String>::new(), "cwd wins");
+        // An Antigravity `run_command` answer naming a workspace matters too.
+        let started = json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "lagent task start x"}},
+                            "tool_response": {"stdout": "workspace  wks_7bea30e6571a431c"},
+                            "conversationId": "conv_1"});
+        assert_eq!(named_workspaces(&started), ["wks_7bea30e6571a431c"]);
+        assert!(tool_call_matters(&started));
+        assert!(tool_call_matters(&call(
+            "write_file",
+            json!({"Path": format!("{wt}/a.rs")})
+        )));
+        assert!(
+            !tool_call_matters(&call("read_file", json!({"Path": format!("{wt}/a.rs")}))),
+            "reading one proves nothing"
+        );
+    }
+
+    #[test]
+    fn antigravity_answers_with_injected_steps() {
+        let commands = [json!({"commandId": "c1", "command": {"kind": "send", "prompt": "ping"}})];
+        let text = message_text(&commands).unwrap();
+        for event in ["SessionStart", "PreInvocation"] {
+            let (answer, taken) = antigravity_answer(event, &commands);
+            assert_eq!(
+                answer,
+                json!({"injectSteps": [{"systemMessage": {"systemMessage": text}}]}),
+                "{event}"
+            );
+            assert!(taken, "{event} acks what it injected");
+        }
+        // The events that take no context are answered empty and leave the message waiting.
+        for event in ["PostToolUse", "Stop", "SessionEnd", "Whatever"] {
+            let (answer, taken) = antigravity_answer(event, &commands);
+            assert_eq!(answer, json!({}), "{event}");
+            assert!(!taken, "{event} never acks");
+        }
+        assert_eq!(antigravity_answer("PreInvocation", &[]), (json!({}), false));
+        assert_eq!(
+            antigravity_answer("PreInvocation", &[json!({"command": {"kind": "stop"}})]),
+            (json!({}), false)
+        );
+        // The text is the same message a Claude session reads.
+        let (answer, _) = antigravity_answer("PreInvocation", &commands);
+        assert_eq!(
+            answer["injectSteps"][0]["systemMessage"]["systemMessage"].as_str(),
+            Some(text.as_str())
+        );
+    }
+
+    #[test]
+    fn an_antigravity_stop_reports_once_and_returns() {
+        assert!(
+            !stop_polls(true),
+            "the hook blocks the agent loop: polling there would stop it for a day"
+        );
+        assert!(
+            stop_polls(false),
+            "Claude Code runs the Stop hook in the background"
+        );
+        // The whole answer of the Antigravity branch: `{}`, exit 0, no message taken with it.
+        let commands = [json!({"commandId": "c1", "command": {"kind": "send", "prompt": "ping"}})];
+        assert_eq!(antigravity_answer("Stop", &commands), (json!({}), false));
     }
 }
