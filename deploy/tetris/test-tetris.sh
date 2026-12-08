@@ -726,9 +726,11 @@ check 'phone: readiness is asked of xdpyinfo, never a fixed sleep' sh -c "grep -
 check 'phone: a child that has exited is known by the state the kernel keeps, since a zombie takes a signal too' sh -c "grep -q '/proc/\\\$1/stat' '$ph/lucina-android-session-run' && grep -q '\"\\\$state\" != Z' '$ph/lucina-android-session-run' && grep -q 'alive \"\\\$xvfb\"' '$ph/lucina-android-session-run' && grep -q '! alive \"\\\$session\"' '$ph/lucina-android-session-run'"
 check 'phone: cage is nested on that display, x11 backend, no local devices, drawn in software, and it runs this script as its client' sh -c "grep -q 'WLR_BACKENDS=x11 WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman LIBGL_ALWAYS_SOFTWARE=1 DISPLAY=\"\\\$display\" cage -- \"\\\$0\" --inside-cage' '$ph/lucina-android-session-run'"
 check 'phone: the launcher is one file and two runs: the unit starts the display, cage starts the Android half' sh -c "grep -q -e '--inside-cage' '$ph/lucina-android-session-run' && grep -q 'inside_cage' '$ph/lucina-android-session-run' && grep -q 'outside_cage' '$ph/lucina-android-session-run'"
-check 'phone: the Android half asks for the socket cage exports before it speaks to Waydroid at all' sh -c 'n=$(grep -n "WAYLAND_DISPLAY:-" '"$ph"'/lucina-android-session-run | head -n 1 | cut -d: -f1); w=$(grep -n "waydroid status" '"$ph"'/lucina-android-session-run | head -n 1 | cut -d: -f1); [ -n "$n" ] && [ -n "$w" ] && [ "$n" -lt "$w" ]'
+check 'phone: the Android half asks for the socket cage exports before it speaks to Waydroid at all' sh -c 'g=$(awk "/^inside_cage\(\)/{o=1} o && /WAYLAND_DISPLAY:-/{print NR; exit}" '"$ph"'/lucina-android-session-run); w=$(awk "/^inside_cage\(\)/{o=1} o && /waydroid_running/{print NR; exit}" '"$ph"'/lucina-android-session-run); [ -n "$g" ] && [ -n "$w" ] && [ "$g" -lt "$w" ]'
+check 'phone: whether a session answers is asked of waydroid status, the one signal that means its ipc is reachable' sh -c "grep -q 'waydroid_running() { waydroid status 2> /dev/null | grep -q' '$ph/lucina-android-session-run'"
+check 'phone: a session that was found running is stopped and started again, since its own compositor is long gone' sh -c "grep -q 'waydroid session stop > /dev/null 2>&1 || true' '$ph/lucina-android-session-run' && grep -q 'if waydroid_running; then' '$ph/lucina-android-session-run' && ! grep -q 'the Android session is already running' '$ph/lucina-android-session-run'"
 check 'phone: the session is stopped on the way out only when this run was the one that started it' sh -c "grep -q 'we_started_session' '$ph/lucina-android-session-run' && grep -q 'waydroid session stop' '$ph/lucina-android-session-run'"
-check 'phone: the Android session is started only when it is not running' sh -c "grep -q 'Session:\[\[:space:\]\]\*RUNNING' '$ph/lucina-android-session-run' && grep -q 'waydroid session start &' '$ph/lucina-android-session-run'"
+check 'phone: the session of this run is raised with waydroid session start, and its readiness is asked of waydroid status' sh -c "grep -q 'Session:\[\[:space:\]\]\*RUNNING' '$ph/lucina-android-session-run' && grep -q 'waydroid session start &' '$ph/lucina-android-session-run'"
 check 'phone: boot readiness is polled of sys.boot_completed, and the invalid wait-for-BOOT subcommand (waydroid 1.6.3 rejects it) is never used' sh -c "grep -q 'prop get sys.boot_completed' '$ph/lucina-android-session-run' && ! grep -q 'wait-for-BOOT' '$ph/lucina-android-session-run'"
 check 'phone: show-full-ui is a one-shot call (never backgrounded), and it is the session that is waited on, so cage and Xvfb stay up for its whole life' sh -c "grep -q 'waydroid show-full-ui || true' '$ph/lucina-android-session-run' && ! grep -q 'show-full-ui &' '$ph/lucina-android-session-run' && grep -q 'wait \"\\\$session\"' '$ph/lucina-android-session-run' && ! grep -q 'wait \"\\\$ui\"' '$ph/lucina-android-session-run'"
 check 'phone: every child it starts is killed and reaped on exit, so the lock is never left behind' sh -c "grep -q '^trap cleanup EXIT' '$ph/lucina-android-session-run' && grep -q 'kill -0 \"\$pid\" 2> /dev/null && kill -9' '$ph/lucina-android-session-run' && grep -q 'wait \"\$pid\"' '$ph/lucina-android-session-run'"
@@ -754,6 +756,31 @@ check 'phone: the runbook says the installer needs no root, by name' sh -c "grep
 check 'phone: the desktop half stays as it was: 3211 and 3213 both named, 3213 as the new one' sh -c "grep -q '3211' '$ph/README.md' && grep -q '3213' '$ph/README.md'"
 check 'phone: the runbook names the card the owner gets and the route it opens' sh -c "grep -q \"Lucina.s phone\" '$ph/README.md' && grep -q '/phone' '$ph/README.md'"
 
+# -- phone (TM-C025): the phone size has to reach both the X11 window and the Android container ---------------
+plr="$ph/lucina-android-session-run"
+check 'phone: the window nudge needs xdotool and xwininfo only if present, and they are never required to launch' sh -c "grep -q 'command -v xdotool' '$plr' && grep -q 'command -v xwininfo' '$plr' && ! grep -E 'for need in .*xdotool' '$plr'"
+check 'phone: the cursor overlay is named so it can be skipped when the cage window is picked from the children' sh -c "grep -q 'Cua.AgentCursorOverlay' '$plr'"
+check 'phone: a name is never what picks the window, since an unnamed child answers empty and is the surface' sh -c "grep -q 'grep -v Cua.AgentCursorOverlay' '$plr' && ! grep -Fq '[ -n \"\$name\" ] || continue' '$plr'"
+check 'phone: the picked window is moved to the origin and sized, not merely found' sh -c "grep -q 'windowmove' '$plr' && grep -q 'windowsize' '$plr'"
+# What the live restart on tetris showed: DISPLAY went to cage as an inline assignment and nowhere else, so
+# the bare `xdotool` inside the nudge asked after a screen this process was never given, and the window stayed
+# at wlroots' hardcoded 1024x768. xwininfo names its display with -display; xdotool can only be told in front.
+check 'phone: the nudge names the display for xdotool, exactly as it names it for xwininfo' sh -c "grep -qF 'DISPLAY=\"\$display\" xdotool windowmove' '$plr'"
+check 'phone: no xdotool call in the launcher is left to guess which screen it is working on' sh -c "! grep -E '(^|[[:space:]])xdotool[[:space:]]' '$plr' | grep -v '^[[:space:]]*#' | grep -v 'command -v xdotool' | grep -vF 'DISPLAY=\"\$display\" xdotool' | grep -q ."
+check 'phone: a refused nudge reports what xdotool answered, not only that it was refused' sh -c "grep -q '2>&1); then' '$plr' && grep -qF 'was refused (%s)' '$plr' && grep -qF 'xdotool said nothing' '$plr'"
+# The stale-session stop (finding 2), read where it must happen: inside the cage half, after cage is up, before
+# this run raises its own session, with the wait for the leftover bounded so it can never hold the screen down.
+check 'phone: the cage half stops the leftover session, waits for it to come down and only then starts its own' sh -c 'a=$(awk "/^inside_cage\(\)/{o=1} o && /waydroid session stop/{print NR; exit}" '"$plr"'); b=$(awk "/^inside_cage\(\)/{o=1} o && /until ! waydroid_running/{print NR; exit}" '"$plr"'); c=$(awk "/^inside_cage\(\)/{o=1} o && /still up after/{print NR; exit}" '"$plr"'); d=$(awk "/^inside_cage\(\)/{o=1} o && /waydroid session start &/{print NR; exit}" '"$plr"'); [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ -n "$d" ] && [ "$a" -lt "$b" ] && [ "$b" -lt "$c" ] && [ "$c" -lt "$d" ]'
+check 'phone: width and height come out of ANDROID_GEOMETRY, never hardcoded a second time' sh -c "grep -q 'width=\${geometry' '$plr' && grep -q 'height=\${geometry' '$plr'"
+check 'phone: the container size is aligned through persist.waydroid.<name> for both dimensions, best effort and never fatal' sh -c "grep -q 'align_size_prop' '$plr' && grep -q 'persist.waydroid.' '$plr' && grep -q 'align_size_prop width' '$plr' && grep -q 'align_size_prop height' '$plr' && grep -q '2> /dev/null) || return 0' '$plr' && grep -q '> /dev/null 2>&1 || true' '$plr'"
+check 'phone: every resize bail-out returns without failing the launch, so a missing tool or a refused nudge is survivable' sh -c "grep -q 'leaving cage its own window size' '$plr' && grep -q 'leaving it as it came up' '$plr' && grep -qE '^[[:space:]]+return 0$' '$plr'"
+check 'phone: the runbook names xdotool and x11-utils, and says nothing is installed as root unless the owner owns the box' sh -c "grep -q 'xdotool' '$ph/README.md' && grep -q 'x11-utils' '$ph/README.md' && grep -q 'NOPASSWD' '$ph/README.md'"
+check 'phone: the runbook names the display for xdotool and says a leftover session is stopped, never joined' sh -c "grep -q 'DISPLAY=:100 xdotool windowmove' '$ph/README.md' && grep -q 'stops any session it finds running' '$ph/README.md' && grep -qi 'raises its own' '$ph/README.md'"
+cl=$(grep -nF 'cage=$!' "$plr" | head -n 1 | cut -d: -f1)
+rl=$(grep -nE '^[[:space:]]*resize_cage_window$' "$plr" | head -n 1 | cut -d: -f1)
+wl=$(grep -nF 'wait "$cage"' "$plr" | head -n 1 | cut -d: -f1)
+check 'phone: the nudge runs in the display half, right after cage starts and before the parent waits on it' test -n "$cl" -a -n "$rl" -a -n "$wl" -a "$cl" -lt "$rl" -a "$rl" -lt "$wl"
+
 # -- phone: the launcher, run against stubs: order, the display cage gets, and the cleanup under it ------
 pl=$scratch/pl
 mkdir -p "$pl/bin" "$pl/tmp" "$pl/rt/waydroid"
@@ -775,19 +802,30 @@ WAYLAND_DISPLAY=wayland-0
 export WAYLAND_DISPLAY
 exec "$@"'
 mkfake "$pl/bin" waydroid 'echo "waydroid $*" >> "$LOG.calls"
+# A property can only be read or written over a live session'"'"'s ipc: none up (no session started here and
+# none left over from before), or FAKE_PROP_FAIL, and `prop get`/`prop set` answer with an error, exactly as
+# they do on a stopped container. sys.boot_completed is polled during boot, so it stays reachable regardless.
+sess_up() { [ -e "$XDG_RUNTIME_DIR/waydroid/session.up" ] || { [ "${FAKE_SESSION:-}" = RUNNING ] && [ ! -e "$XDG_RUNTIME_DIR/waydroid/stopped" ]; }; }
 if [ "$1" = status ]; then
-    # RUNNING only while a live session process holds the session up; a dead pid is a stopped session.
+    # RUNNING only while a live session process holds it up; a dead pid is a stopped session. FAKE_SESSION is a
+    # session this run did not raise (the one a dead compositor left behind): a `session stop` ends it, and so
+    # does the UI call, since nothing of this run holds it up. That last escape is also what keeps a launcher
+    # that joined such a session from hanging the suite instead of failing a check.
     if [ -e "$XDG_RUNTIME_DIR/waydroid/session.up" ]; then
         sp=$(head -n 1 "$XDG_RUNTIME_DIR/waydroid/session.up" 2> /dev/null | tr -dc "0-9")
         if [ -n "$sp" ] && kill -0 "$sp" 2> /dev/null; then printf "Session:       RUNNING\n"
         else printf "Session:       STOPPED\n"; fi
-    elif [ "${FAKE_SESSION:-}" = RUNNING ] && [ -e "$XDG_RUNTIME_DIR/waydroid/shown" ]; then
-        printf "Session:       STOPPED\n"   # a session we only joined, ending once its UI has been shown
-    else printf "Session:       %s\n" "${FAKE_SESSION:-STOPPED}"
+    elif [ "${FAKE_SESSION:-}" = RUNNING ] && [ ! -e "$XDG_RUNTIME_DIR/waydroid/stopped" ] \
+            && [ ! -e "$XDG_RUNTIME_DIR/waydroid/shown" ]; then
+        printf "Session:       RUNNING\n"
+    else printf "Session:       STOPPED\n"
     fi
 elif [ "$1" = session ] && [ "${2:-}" = start ]; then
+    # The socket this session would draw on, kept so a test can say which compositor the session was raised on.
+    printf "%s\n" "${WAYLAND_DISPLAY:-none}" >> "$LOG.sessionwl"
     [ -n "${FAKE_SESSION_DIE:-}" ] && exit 1
     printf "%s\n" "$$" > "$XDG_RUNTIME_DIR/waydroid/session.up"
+    rm -f "$XDG_RUNTIME_DIR/waydroid/stopped"
     # The session stays up for its whole life. It ends shortly after boot here, so a run that (correctly)
     # waits on the session and not on the one-shot show-full-ui still comes down on its own.
     until [ -e "$XDG_RUNTIME_DIR/waydroid/boot.done" ]; do sleep 0.1; done
@@ -795,17 +833,52 @@ elif [ "$1" = session ] && [ "${2:-}" = start ]; then
     exit 0
 elif [ "$1" = session ] && [ "${2:-}" = stop ]; then
     rm -f "$XDG_RUNTIME_DIR/waydroid/session.up"
+    : > "$XDG_RUNTIME_DIR/waydroid/stopped"
 elif [ "$1" = prop ] && [ "${2:-}" = get ] && [ "${3:-}" = sys.boot_completed ]; then
     printf "1\n"
     : > "$XDG_RUNTIME_DIR/waydroid/boot.done"
+elif [ "$1" = prop ] && [ "${2:-}" = get ]; then
+    [ -n "${FAKE_PROP_FAIL:-}" ] && exit 1
+    sess_up || exit 1
+    val=$(head -n 1 "$XDG_RUNTIME_DIR/waydroid/prop.$3" 2> /dev/null) || val=""
+    printf "%s\n" "$val"
+elif [ "$1" = prop ] && [ "${2:-}" = set ]; then
+    [ -n "${FAKE_PROP_FAIL:-}" ] && exit 1
+    sess_up || exit 1
+    printf "%s\n" "${4:-}" > "$XDG_RUNTIME_DIR/waydroid/prop.$3"
 elif [ "$1" = show-full-ui ]; then
     : > "$XDG_RUNTIME_DIR/waydroid/shown"
 fi
 exit 0'
-phonereset() { rm -f "$log.calls" "$log.xvfbpid" "$pl/tmp/.X100-lock" "$pl/tmp/.X100-up" "$pl/rt/waydroid/session.up" "$pl/rt/waydroid/boot.done" "$pl/rt/waydroid/shown"; }
+# The two X tools, so the window nudge runs against a known tree instead of the host's X. This is the tree
+# tetris showed: the cursor overlay, named, and cage's own surface, which cage never names at all and which
+# is the window that has to be found anyway.
+mkfake "$pl/bin" xwininfo 'echo "xwininfo $*" >> "$LOG.calls"
+printf "%s\n" \
+"Root window id: 0x2c" \
+"     0x400003 \"Cua.AgentCursorOverlay.default\": ()  540x1200+0+0  +0+0" \
+"     0x200004 (has no name): ()  1024x768+0+0  +0+0"'
+mkfake "$pl/bin" xdotool 'echo "xdotool DISPLAY=${DISPLAY:-none} $*" >> "$LOG.calls"
+if [ "$1" = getwindowname ]; then
+    # Named on the overlay, empty on a window that has no name: never an error, so a name cannot be the way
+    # to tell the two children apart.
+    if [ "$2" = 0x400003 ]; then printf "Cua.AgentCursorOverlay.default\n"; else printf "\n"; fi
+    exit 0
+fi
+# There is no host X behind this stub: a call naming any other screen is refused, exactly as the real xdotool
+# refuses when the run carries no DISPLAY for the Xvfb it wants to touch. Nothing but an assignment in front
+# of the command can name it here, since the run itself is started without one.
+[ "${DISPLAY:-}" = :100 ] || { printf "xdotool: cannot open display: %s\n" "${DISPLAY:-none}" >&2; exit 1; }
+# A refusal that gave no reason would leave the launcher line as the only clue there is.
+if [ -n "${FAKE_XDOTOOL_FAIL:-}" ]; then printf "xdotool: window: BadWindow (invalid WindowParameter)\n" >&2; exit 1; fi
+exit 0'
+phonereset() { rm -f "$log.calls" "$log.xvfbpid" "$log.sessionwl" "$pl/tmp/.X100-lock" "$pl/tmp/.X100-up" "$pl/rt/waydroid/session.up" "$pl/rt/waydroid/stopped" "$pl/rt/waydroid/boot.done" "$pl/rt/waydroid/shown" "$pl/rt/waydroid/prop."*; }
 runphone() { # runphone [VAR=value ...]: the launcher, against the scratch tree exactly as it stands
+    # DISPLAY is cleared because the unit starts the launcher with none: whatever screen this suite happens to
+    # run under is not the one the launcher may reach, and a stub that inherited it would hide a missing
+    # assignment.
     rc=0
-    env LOG="$log" PATH="$pl/bin:$PATH" XDG_RUNTIME_DIR="$pl/rt" ANDROID_TMPDIR="$pl/tmp" "$@" \
+    env LOG="$log" PATH="$pl/bin:$PATH" XDG_RUNTIME_DIR="$pl/rt" ANDROID_TMPDIR="$pl/tmp" DISPLAY= "$@" \
         sh "$ph/lucina-android-session-run" > "$scratch/ph.out" 2>&1 || rc=$?
 }
 phonelaunch() { phonereset; runphone "$@"; }
@@ -818,8 +891,10 @@ check 'phone: a stopped session is started, and its boot is polled (never the in
 check 'phone: the UI is shown on the session, and the session it started itself is stopped on the way out' sh -c "grep -q '^waydroid show-full-ui$' '$log.calls' && grep -q '^waydroid session stop$' '$log.calls' && ! [ -e '$pl/rt/waydroid/session.up' ]"
 check 'phone: the Xvfb it started is gone when it exits (no server, no lock left owned)' sh -c "! kill -0 \"$(cat "$log.xvfbpid")\" 2> /dev/null"
 phonelaunch FAKE_SESSION=RUNNING
-check 'phone: a session that already runs is not started a second time' sh -c "grep -q '^waydroid status$' '$log.calls' && ! grep -q '^waydroid session start$' '$log.calls'"
-check 'phone: a session it only joined is left running for whoever started it' sh -c "! grep -q '^waydroid session stop$' '$log.calls'"
+check 'phone: a session left up by the cage that died is stopped, and never joined onto a socket that is gone' sh -c "grep -q '^waydroid session stop$' '$log.calls' && grep -q 'outlived the compositor' '$scratch/ph.out' && ! grep -q 'the Android session is already running' '$scratch/ph.out'"
+check 'phone: the leftover is stopped after cage comes up and before this run starts a session of its own' sh -c 'c=$(grep -n "^cage " '"$log"'.calls | head -n 1 | cut -d: -f1); r=$(grep -n "^waydroid session stop$" '"$log"'.calls | head -n 1 | cut -d: -f1); s=$(grep -n "^waydroid session start$" '"$log"'.calls | head -n 1 | cut -d: -f1); [ -n "$c" ] && [ -n "$r" ] && [ -n "$s" ] && [ "$c" -lt "$r" ] && [ "$r" -lt "$s" ]'
+check 'phone: the session this run raises is asked for on the socket cage just made (wayland-0, never none)' sh -c "[ \"\$(head -n 1 '$log.sessionwl')\" = wayland-0 ]"
+check 'phone: a session that was already up is not taken for this run'"'"'s own: the wait is on the session it started' sh -c "[ \"\$(grep -c '^waydroid session start$' '$log.calls')\" -eq 1 ] && [ \"\$(grep -c '^waydroid session stop$' '$log.calls')\" -eq 2 ] && [ \"$rc\" -eq 0 ] && ! [ -e '$pl/rt/waydroid/session.up' ]"
 phonelaunch FAKE_SESSION_DIE=1
 check 'phone: a session start that dies without ever running ends the run, shows no UI, and takes the display down with it' sh -c "[ \"$rc\" -ne 0 ] && grep -q 'session start died' '$scratch/ph.out' && ! grep -q '^waydroid show-full-ui$' '$log.calls' && ! kill -0 \"$(cat "$log.xvfbpid")\" 2> /dev/null"
 phonelaunch FAKE_CAGE_DIE=1
@@ -840,6 +915,34 @@ printf '999999\n' > "$pl/tmp/.X100-lock"
 runphone
 check 'phone: the lock of a server that is gone is cleared, and the screen comes up' sh -c "[ \"$rc\" -eq 0 ] && grep -q '^cage ' '$log.calls'"
 check 'phone: without a run dir it refuses, since Waydroid cannot be reached there' sh -c 'rc=0; env LOG="'"$log"'" PATH="'"$pl"'/bin:$PATH" XDG_RUNTIME_DIR= ANDROID_TMPDIR="'"$pl"'/tmp" sh "'"$ph"'/lucina-android-session-run" > "'"$scratch"'/phn.out" 2>&1 || rc=$?; [ "$rc" -ne 0 ] && grep -q "XDG_RUNTIME_DIR is not set" "'"$scratch"'/phn.out"'
+
+# -- phone (TM-C025), against the stub X tree: the size reaching the window and the container ----------------
+phonelaunch
+check 'phone: the launcher lists the children of the display before it resizes anything' sh -c "grep -q '^xwininfo -root -children -display :100$' '$log.calls'"
+check 'phone: the surface is the child that is not the overlay, even when it carries no name at all, and the nudge is taken' sh -c "grep -q '^xdotool DISPLAY=:100 windowmove 0x200004 0 0 windowsize 0x200004 540 1200$' '$log.calls' && ! grep -q 'windowmove 0x400003' '$log.calls' && ! grep -q 'was refused' '$scratch/ph.out' && grep -q 'moved and sized to 540x1200' '$scratch/ph.out'"
+check 'phone: once a session answers, its persist.waydroid.width and height are set to the phone geometry' sh -c "grep -q '^waydroid prop set persist.waydroid.width 540$' '$log.calls' && grep -q '^waydroid prop set persist.waydroid.height 1200$' '$log.calls'"
+check 'phone: the properties are set only once a session is up to answer, never before it can be reached' sh -c 's=$(grep -n "^waydroid session start$" '"$log"'.calls | head -n 1 | cut -d: -f1); p=$(grep -n "^waydroid prop set persist.waydroid.width " '"$log"'.calls | head -n 1 | cut -d: -f1); [ -n "$s" ] && [ -n "$p" ] && [ "$p" -gt "$s" ]'
+phonelaunch ANDROID_GEOMETRY=720x1280x24
+check 'phone: what reaches the window and the container is parsed from ANDROID_GEOMETRY, not a re-hardcoded 540' sh -c "grep -q '^xdotool DISPLAY=:100 windowmove 0x200004 0 0 windowsize 0x200004 720 1280$' '$log.calls' && grep -q '^waydroid prop set persist.waydroid.width 720$' '$log.calls' && grep -q '^Xvfb :100 -screen 0 720x1280x24 -nolisten tcp$' '$log.calls'"
+phonereset
+printf '540\n'  > "$pl/rt/waydroid/prop.persist.waydroid.width"
+printf '1200\n' > "$pl/rt/waydroid/prop.persist.waydroid.height"
+runphone FAKE_SESSION=RUNNING
+check 'phone: a session already at the phone size is read but not written again (set only when it differs)' sh -c "grep -q '^waydroid prop get persist.waydroid.width$' '$log.calls' && ! grep -q '^waydroid prop set persist.waydroid' '$log.calls' && [ \"$rc\" -eq 0 ]"
+phonelaunch FAKE_PROP_FAIL=1
+check 'phone: when the properties cannot be read the size is left alone and the screen comes up regardless' sh -c "[ \"$rc\" -eq 0 ] && grep -q '^cage ' '$log.calls' && ! grep -q '^waydroid prop set persist.waydroid' '$log.calls' && grep -q '^waydroid prop get sys.boot_completed$' '$log.calls'"
+phonelaunch FAKE_XDOTOOL_FAIL=1
+check 'phone: a window nudge that is refused is reported and does not fail the launch' sh -c "[ \"$rc\" -eq 0 ] && grep -q 'was refused' '$scratch/ph.out' && grep -q '^cage ' '$log.calls'"
+check 'phone: the report of a refusal carries what xdotool said, so the reason is on the record and not only the fact' has 'was refused (xdotool: window: BadWindow (invalid WindowParameter))' "$scratch/ph.out"
+check 'phone: a nudge refused for the wrong screen is still a screen up: the launch is not failed and the UI is shown' sh -c "grep -q 'leaving it as it came up' '$scratch/ph.out' && grep -q '^waydroid show-full-ui$' '$log.calls' && grep -q 'her Phone is on :100' '$scratch/ph.out'"
+nox="$pl/nox"
+mkdir -p "$nox"
+for f in Xvfb xdpyinfo cage waydroid; do cp "$pl/bin/$f" "$nox/$f"; done
+for f in od grep head rm sed tr sleep cat; do src=$(command -v "$f" 2> /dev/null || true); [ -n "$src" ] && ln -sf "$src" "$nox/$f" || true; done
+phonereset
+rc=0
+env LOG="$log" PATH="$nox" XDG_RUNTIME_DIR="$pl/rt" ANDROID_TMPDIR="$pl/tmp" /bin/sh "$ph/lucina-android-session-run" > "$scratch/ph.out" 2>&1 || rc=$?
+check 'phone: with neither xdotool nor xwininfo installed the nudge is skipped and the screen still comes up' sh -c "[ \"$rc\" -eq 0 ] && grep -q 'no xdotool; leaving cage its own window size' '$scratch/ph.out' && grep -q '^cage ' '$log.calls' && ! grep -q 'xwininfo -root' '$log.calls'"
 
 # -- phone: install-user-phone.sh, run against a scratch home and a stub systemctl -----------------------------
 pi=$scratch/pi
