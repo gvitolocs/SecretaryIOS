@@ -50,7 +50,6 @@ done
 xvfb=''
 session=''
 cage=''
-ui=''
 # Whether the Android session is ours or one we only joined; only ours is ours to stop.
 we_started_session=''
 
@@ -58,7 +57,7 @@ we_started_session=''
 # dead server's lock file would make the next start refuse.
 cleanup() {
     trap - EXIT
-    for pid in $cage $ui $xvfb; do
+    for pid in $cage $xvfb; do
         kill "$pid" 2> /dev/null || true
     done
     # Stopping the session is how it comes down in an orderly way; the kill after it is only for the one
@@ -68,7 +67,7 @@ cleanup() {
         kill $session 2> /dev/null || true
     fi
     sleep 1
-    for pid in $cage $ui $session $xvfb; do
+    for pid in $cage $session $xvfb; do
         kill -0 "$pid" 2> /dev/null && kill -9 "$pid" 2> /dev/null || true
         wait "$pid" 2> /dev/null || true
     done
@@ -120,13 +119,42 @@ inside_cage() {
             sleep 0.5
         done
     fi
-    waydroid wait-for-BOOT 90 ||
-        printf 'lucina-android-session: Android has not finished booting in 90 s; showing what is there\n' >&2
 
-    waydroid show-full-ui &
-    ui=$!
+    # Boot completion is polled, not waited for by a subcommand: waydroid 1.6.3 has no BOOT-wait action at
+    # all (its argument parser rejects one outright), and the only honest readiness signal is the Android
+    # property that flips when the framework is up. It is asked of the running session, so a session that
+    # dies mid-boot is caught early rather than after the whole window.
+    tries=0
+    until [ "$(waydroid prop get sys.boot_completed 2> /dev/null || true)" = "1" ]; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 90 ] || {
+            printf 'lucina-android-session: Android has not finished booting in 90 s; showing what is there\n' >&2
+            break
+        }
+        if [ -n "$we_started_session" ] && ! alive "$session"; then
+            printf 'lucina-android-session: the session died during boot\n' >&2
+            exit 1
+        fi
+        sleep 1
+    done
+
+    # `waydroid show-full-ui` is a one-shot ipc call (showFullUI returns as soon as it has named the active
+    # apps, or after its own 20 s timeout); it is not the session and must never be waited on as if it were.
+    # It only focuses the UI here. What holds this process, and so cage and Xvfb with it, open is the session
+    # daemon itself: `waydroid session start` is the foreground process for the lifetime of the session.
+    waydroid show-full-ui || true
     printf 'lucina-android-session: her Phone is on %s over %s; cua-spacesd may serve it\n' "$display" "$WAYLAND_DISPLAY"
-    wait "$ui"
+    if [ -n "$we_started_session" ]; then
+        # We own the session, so we are up exactly as long as it is: waiting on it keeps the display alive
+        # for the whole session rather than the 20 s show-full-ui happens to take.
+        wait "$session"
+    else
+        # The session was already running when we arrived, so there is no process of ours to wait on. Hold
+        # the screen for as long as that session stays up, and come down the moment it does not.
+        while waydroid status 2> /dev/null | grep -q '^Session:[[:space:]]*RUNNING'; do
+            sleep 1
+        done
+    fi
 }
 
 # ---- run by the unit: the display, and cage upon it -------------------------------------------------------

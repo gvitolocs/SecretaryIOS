@@ -58,8 +58,31 @@ waydroid status                                 # Session: RUNNING
 
 The picture is 540x1200 because that is the phone's own aspect: a viewer showing her Phone should look like a
 phone, and the touch coordinates cua-spacesd maps are then one-to-one with what the owner sees. Android is slow to
-boot after the container starts, so the launcher waits up to 90 s on `waydroid wait-for-BOOT` and shows whatever the
-session gives after that rather than failing.
+boot after the container starts, so the launcher polls the `sys.boot_completed` property for up to 90 s (waydroid
+1.6.3 has no BOOT-wait subcommand) and shows whatever the session gives after that rather than failing. It then
+holds on the running session itself — `waydroid show-full-ui` is only a one-shot call that focuses the UI and returns,
+never the thing that keeps the screen alive.
+
+### If the screen comes up black (no GPU writeable on the headless display)
+
+Under Xvfb + cage there is no hardware GPU behind the Wayland socket, so on some builds surfaceflinger cannot get a
+buffer it can write and the UI stays black. `~/.local/share/waydroid/data/data/misc/tombstones/` then fills with
+`surfaceflinger` crashes reading `output buffer not gpu writeable`. The fix is to make Android render in software too,
+by forcing the default gralloc and the SwiftShader EGL driver. Edit `/var/lib/waydroid/waydroid.cfg` (root) and put
+these under `[properties]`:
+
+```
+[properties]
+ro.hardware.gralloc=default
+ro.hardware.egl=swiftshader
+```
+
+Then push the change into the already-installed image offline and start her Phone again:
+
+```
+sudo waydroid upgrade --offline
+systemctl --user restart lucina-android-session.service
+```
 
 **To stop it:** `systemctl --user disable --now lucina-spacesd-android.service lucina-android-session.service`.
 The installed files stay; deleting them by hand is the only removal, and it is safe — nothing else on the phone uses
