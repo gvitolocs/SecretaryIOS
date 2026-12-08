@@ -6,16 +6,17 @@ Her two computers are two `cua-spacesd` spaces (deploy/tetris/README.md, "Lucina
 `127.0.0.1:3213`.
 
 ```
-Waydroid (the Android container, the distro's own system unit)
-   -> cage, nested on Xvfb DISPLAY=:100, 540x1200 (the phone's own aspect)   lucina-android-session-run
-      -> cua-spacesd on :100, listening on 127.0.0.1:3213                    lucina-spacesd-android.service
-         -> nezopt's tunnel unit: 127.0.0.1:32182 -> tetris 127.0.0.1:3213
-            -> lucina-rs: LUCINA_CUA_ANDROID_SPACE=direct:127.0.0.1:32182
+Xvfb :100, 540x1200 (the phone's own aspect), -nolisten tcp                     lucina-android-session-run
+   -> cage on it, x11 backend, no local input, drawn in software, its client this same script again
+      -> waydroid session start + show-full-ui, on cage's Wayland socket         lucina-android-session-run --inside-cage
+         -> cua-spacesd on :100, listening on 127.0.0.1:3213                     lucina-spacesd-android.service
+            -> nezopt's tunnel unit: 127.0.0.1:32182 -> tetris 127.0.0.1:3213
+               -> lucina-rs: LUCINA_CUA_ANDROID_SPACE=direct:127.0.0.1:32182
 ```
 
 | File | What it is |
 |---|---|
-| `lucina-android-session-run` | the launcher: Xvfb `:100` at 540x1200x24 with `-nolisten tcp`, `waydroid session start` when none runs, cage on that display showing Waydroid's full UI; it owns its children and takes them down with itself |
+| `lucina-android-session-run` | the launcher, in two runs of one file: Xvfb `:100` at 540x1200x24 with `-nolisten tcp`, cage on it, and — as cage's own client, `--inside-cage` — the Waydroid session and its UI; it owns its children and stops what it started |
 | `lucina-android-session.service` | user unit for that launcher (`~/.config/systemd/user/`) |
 | `lucina-spacesd-android.service` | user unit for `/usr/local/bin/cua-spacesd` on `:100`, loopback `:3213`, QUIC and the mesh off, audio off |
 | `install-user-phone.sh` | the installer: **no sudo**, and it does nothing outside the home of the account running it |
@@ -35,8 +36,16 @@ sh deploy/tetris/phone/install-user-phone.sh
 
 It installs the launcher to `~/.local/libexec/`, the two units to `~/.config/systemd/user/`, and makes
 `~/.config/lucina-spacesd/android.token` — 32 random bytes, `0600`, **only if it is not already there**, so a second
-run never changes the value nezopt and any paired viewer already hold. Then `daemon-reload` and `enable --now` both
-units.
+run never changes the value nezopt and any paired viewer already hold. Then it asks logind to linger the account — so
+her Phone outlives the ssh session that installed it — and `daemon-reload` and `enable --now` both units. A run from a
+non-interactive ssh, where the environment names no `XDG_RUNTIME_DIR` but logind has made the run dir of the uid
+anyway, takes that directory and installs as any other run; with neither, it refuses before it changes anything.
+
+The Android session is started *inside* cage, never before it: `waydroid session start` comes up as a Wayland client
+and dies at once when no compositor has published a socket yet, which on a login that runs no desktop is exactly what
+happens. Cage makes that socket, so it runs the launcher a second time as its own client and the session starts there.
+The account is not on tetris's render group, so the nested compositor is told to draw in software
+(`WLR_RENDERER=pixman`, `LIBGL_ALWAYS_SOFTWARE=1`) instead of retrying a GPU it cannot open.
 
 Check it, in this order:
 
@@ -54,7 +63,8 @@ session gives after that rather than failing.
 
 **To stop it:** `systemctl --user disable --now lucina-spacesd-android.service lucina-android-session.service`.
 The installed files stay; deleting them by hand is the only removal, and it is safe — nothing else on the phone uses
-`:100`.
+`:100`. The linger the installer asked for stays too, since it is a setting of the account and not of her Phone: undo
+it with `loginctl disable-linger $(id -un)` if the account is to stop running its units over logout.
 
 ## The same two units as system units (only if the screen must outlive the login)
 

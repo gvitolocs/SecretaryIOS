@@ -828,18 +828,21 @@ check 'phone: without a run dir it refuses, since Waydroid cannot be reached the
 pi=$scratch/pi
 mkdir -p "$pi/home" "$pi/bin" "$pi/rt"
 mkfake "$pi/bin" systemctl 'echo "systemctl $*" >> "$LOG.systemctl"'
+mkfake "$pi/bin" loginctl 'echo "loginctl $*" >> "$LOG.loginctl"'
 runinstaller() { # runinstaller [VAR=value ...]: the installer, for the scratch account only
     rc=0
     env HOME="$pi/home" XDG_RUNTIME_DIR="$pi/rt" PATH="$pi/bin:$PATH" LOG="$log" ${1+"$@"} \
         sh "$ph/install-user-phone.sh" > "$scratch/pi.out" 2>&1 || rc=$?
 }
-rm -f "$log".systemctl
+rm -f "$log".systemctl "$log".loginctl
 runinstaller
 check 'phone: the installer succeeds for one account, with no root at all' [ "$rc" -eq 0 ]
 check 'phone: it puts the launcher in .local/libexec, executable' [ -x "$pi/home/.local/libexec/lucina-android-session-run" ]
 check 'phone: it puts both units in the account systemd user directory' sh -c "[ -f '$pi/home/.config/systemd/user/lucina-android-session.service' ] && [ -f '$pi/home/.config/systemd/user/lucina-spacesd-android.service' ]"
 check 'phone: the units it installed are the ones in the repository, byte for byte' sh -c "cmp -s '$ph/lucina-android-session.service' '$pi/home/.config/systemd/user/lucina-android-session.service' && cmp -s '$ph/lucina-spacesd-android.service' '$pi/home/.config/systemd/user/lucina-spacesd-android.service'"
 check 'phone: the credential is 0600 and 64 hex digits: 32 bytes' sh -c "m=\$(stat -c %a '$pi/home/.config/lucina-spacesd/android.token'); v=\$(cat '$pi/home/.config/lucina-spacesd/android.token'); [ \"\$m\" = 600 ] && printf '%s' \"\$v\" | grep -qE '^[0-9a-f]{64}$' && ! [ -e '$pi/home/.config/lucina-spacesd/android.token.new' ]"
+check 'phone: the installer asks logind to keep the account manager up over logout, and insists on nothing' sh -c "grep -q 'loginctl enable-linger \"\$(id -un)\"' '$ph/install-user-phone.sh' && grep -q '2> /dev/null || true' '$ph/install-user-phone.sh'"
+check 'phone: and the one run asked for is this account, never a named one' sh -c "[ \"\$(grep -c '^loginctl enable-linger ' '$log.loginctl')\" -eq 1 ] && grep -q \"^loginctl enable-linger \$(id -un)\$\" '$log.loginctl'"
 check 'phone: it reloads the manager first, then enables and starts both units, by --user' sh -c "[ \"\$(grep -c '^systemctl --user enable --now ' '$log.systemctl')\" -eq 2 ] && [ \"\$(grep -c '^systemctl --user daemon-reload$' '$log.systemctl')\" -eq 1 ] && [ \"\$(head -n 1 '$log.systemctl')\" = 'systemctl --user daemon-reload' ] && ! grep -v '^systemctl --user ' '$log.systemctl' | grep -q ."
 saved=$(cat "$pi/home/.config/lucina-spacesd/android.token")
 find "$pi" -type f | sort > "$scratch/pi.before"
@@ -851,8 +854,18 @@ check 'phone: and says it kept it' has 'keeping the credential' "$scratch/pi.out
 check 'phone: a second run changes no file the first made: the launcher is replaced with the same bytes' sh -c "cmp -s '$ph/lucina-android-session-run' '$pi/home/.local/libexec/lucina-android-session-run'"
 check 'phone: no writing command in it names a path outside the account: every target is home-relative' sh -c "! grep -E '(install|mkdir|chmod|rm|mv|cp|touch)[[:space:]]' '$ph/install-user-phone.sh' | grep -E '(/etc/|/srv/|/var/|/usr/|/root/|/home/[a-z])' | grep -q ."
 rc=0
-env HOME="$pi/home" XDG_RUNTIME_DIR= PATH="$pi/bin:$PATH" LOG="$log" sh "$ph/install-user-phone.sh" > "$scratch/pin.out" 2>&1 || rc=$?
-check 'phone: with no run dir it refuses and enables nothing' sh -c "[ \"$rc\" -ne 0 ] && grep -q 'XDG_RUNTIME_DIR is not set' '$scratch/pin.out'"
+rm -f "$log".systemctl
+env HOME="$pi/home" XDG_RUNTIME_DIR= INSTALL_RUN_DIRS="$pi/nodir" PATH="$pi/bin:$PATH" LOG="$log" \
+    sh "$ph/install-user-phone.sh" > "$scratch/pin.out" 2>&1 || rc=$?
+check 'phone: with no run dir in the environment and no logind one either it refuses and enables nothing' sh -c "[ \"$rc\" -ne 0 ] && grep -q 'XDG_RUNTIME_DIR is not set' '$scratch/pin.out' && ! [ -s '$log.systemctl' ]"
+# The case the phone actually gives: a non-interactive ssh, where the environment names no run dir but
+# logind has made one for the uid all the same. There is a manager to install into, and it is used.
+rm -f "$log".systemctl
+mkdir -p "$pi/$(id -u)"
+rc=0
+env HOME="$pi/home" XDG_RUNTIME_DIR= INSTALL_RUN_DIRS="$pi" PATH="$pi/bin:$PATH" LOG="$log" \
+    sh "$ph/install-user-phone.sh" > "$scratch/pif.out" 2>&1 || rc=$?
+check 'phone: with nothing but the logind run dir to go by it takes it, says so, and installs like any other run' sh -c "[ \"$rc\" -eq 0 ] && grep -q 'XDG_RUNTIME_DIR was not in the environment' '$scratch/pif.out' && [ \"\$(grep -c '^systemctl --user enable --now ' '$log.systemctl')\" -eq 2 ]"
 # Nothing outside the account is touched even when the pieces are missing: it checks its own directory first.
 rc=0
 env HOME="$pi/nohome" XDG_RUNTIME_DIR="$pi/rt" PATH="$pi/bin:$PATH" LOG="$log" sh "$ph/install-user-phone.sh" > "$scratch/ph2.out" 2>&1 || rc=$?

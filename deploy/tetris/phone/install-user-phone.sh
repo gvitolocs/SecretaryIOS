@@ -35,7 +35,16 @@ for f in lucina-android-session-run lucina-android-session.service lucina-spaces
         exit 1
     }
 done
-# A user manager has to be reachable: no XDG_RUNTIME_DIR means no session bus to install into.
+# A user manager has to be reachable: no run dir means no session bus to install into. A non-interactive
+# ssh of the account reaches it with XDG_RUNTIME_DIR absent from the environment even though logind has made
+# the directory, so the directory is looked for before the run is refused; only a test moves where it is.
+run_dirs=${INSTALL_RUN_DIRS:-/run/user}
+own_run_dir=$run_dirs/$(id -u)
+if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "$own_run_dir" ]; then
+    XDG_RUNTIME_DIR=$own_run_dir
+    export XDG_RUNTIME_DIR
+    printf 'install-user-phone: XDG_RUNTIME_DIR was not in the environment; using %s\n' "$XDG_RUNTIME_DIR"
+fi
 [ -n "${XDG_RUNTIME_DIR:-}" ] || {
     printf 'install-user-phone: XDG_RUNTIME_DIR is not set; run it from a real login of this account\n' >&2
     exit 1
@@ -58,6 +67,12 @@ fi
 # The directory is the account's own; the file alone must not be readable by anyone else.
 chmod 0700 "$confdir"
 chmod 0600 "$cred"
+
+# Her Phone is to stay up after this ssh session closes, and a user manager is only kept running over
+# logout for an account logind lingers. It is asked for and not insisted on: an account already lingering
+# says no, and an installation that left the files in place is worth having either way — the units come
+# back up with the next login of the account regardless.
+loginctl enable-linger "$(id -un)" 2> /dev/null || true
 
 systemctl --user daemon-reload
 for u in lucina-android-session.service lucina-spacesd-android.service; do
