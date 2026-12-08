@@ -12,7 +12,8 @@ TM-C016 widens the plan from "the backends on nezopt" to **tetris owning the who
 half runs on **p1** rather than nezopt — the mail
 program `lucimail` with its OAuth grants (today on **Juno**, the owner's laptop, on a plain disk), and Lucina's two
 computers — her Computer and her Phone, `cua-spacesd` on the phone's own desktop and in Waydroid — today two Docker
-containers on nezopt. Those are the last things named "elsewhere" in this plan; after them p1 is Caddy and the OTP relay,
+containers on nezopt. Those are the last things named "elsewhere" in this plan; after them p1 is Caddy (with the static
+`web/` app it keeps serving and the `getsecretary.tech` proxies it points at tetris) and the OTP relay,
 nezopt is the build host and the GPU, and Juno is a laptop again.
 
 The nine `<name>-tetris` rows in `deploy/targets.tsv` are **disabled** and the nine `[deploy.<name>-tetris]` recipes in
@@ -34,7 +35,7 @@ that already run on it. tetris is a bigger phone with real free disk, so the bac
 |---|---|---|
 | **tetris** | CMF Phone 1, **native aarch64 Debian 13.8**, glibc 2.41, 8-core (A55 + A78), **6.9 GiB RAM**, **100 GiB free** on `/dev/sdc82`. Vendor kernel already has `CONFIG_DM_CRYPT=y` and `CONFIG_BLK_DEV_LOOP=y`. Builds nothing, pulls nothing; nezopt pushes binaries over ssh. | target for the whole of it: the offloaded backends, the app gateway, the mail program and **Lucina's own two computers** (waves below) |
 | **nezopt** | x86_64 AI/GPU server and **build host**: `llama-server`, `lucina-notebooks-embed`, `lucina-memo` (Whisper), `lucina-media` (ML), `lucina-com3d2`, `lucina-agentd`. Builds every tetris binary with `cargo zigbuild` and pushes it. | keeps a **fallback copy** of each moved service running through cutover; the ML/GPU/agentd work never moves (needs the GPU / is the builder). Its two Docker CUA containers, `lucina-workspace` and `lucina-android`, are **retired** by the last step (see "Lucina's two computers") |
-| **p1 / p2** (Oracle) | the public Caddy edge and the always-on front: `secretary-server`, `secretary-mcp`, `lucina-otp-relay`. | **repoints its Caddy upstreams and env URLs wave by wave** at tetris; one-line rollback per wave. Wave 4 moves both `secretary-server` and `secretary-mcp`, and p1 is left with Caddy and the OTP relay |
+| **p1 / p2** (Oracle) | the public Caddy edge and the always-on front: `secretary-server`, `secretary-mcp`, `lucina-otp-relay`, the static `web/` app. | **repoints its Caddy upstreams and env URLs wave by wave** at tetris; one-line rollback per wave. Wave 4 moves both `secretary-server` and `secretary-mcp`, and p1 is left with Caddy (and the static `web/` it serves) and the OTP relay |
 | **juno** | the owner's laptop (LucinaOS): `lucina-devd`, its own copy of the vault, and until now **LuciMail** — the program in `~/.local/bin/lucimail`, its accounts and OAuth grants in `/data/lucina/mail` on an unencrypted disk. | **loses LuciMail** (wave 3): the program and its state move to tetris, the laptop keeps nothing of the mail |
 | **lubmi** | VPN / Mysterium exit and the **Infisical** server. | **unchanged** by this plan; secrets keep their home there |
 | **surya** (surya-debian) | the first offload phone, CLI workers only. | **no backends moved here** (see above); its `-surya` rows stay disabled |
@@ -274,7 +275,7 @@ sshd and the forward user, delete nezopt's push key and its `~/.ssh/config` host
 `authorized_keys.d/lucina-svc`, reload sshd, `sudo tetris-lock`; to remove the container **copy anything to keep off the
 phone first** (it is unrecoverable once gone), then `sudo rm /var/lib/tetris-vault/vault.img` and its fstab line.
 
-### A wave, step by step (diagnostics shown; the other six follow the same shape, and secretary-server takes wave 4's three differences)
+### A wave, step by step (diagnostics shown; the other six follow the same shape, and secretary-server and secretary-mcp take wave 4's three differences)
 
 For each runtime, one at a time:
 
@@ -295,8 +296,9 @@ For each runtime, one at a time:
 5. Check `/health` on tetris loopback, and the named port from p1.
 6. p1: point the relevant Caddy upstream at tetris instead of nezopt (`deploy/lucina-diagnostics/Caddyfile.p1`,
    `deploy/secretary-nclient/Caddyfile.snippet`, `deploy/secretary-instagram/Caddyfile.snippet`,
-   `deploy/secretary-pixiv/Caddyfile.snippet`; maps via its `X-Maps-Upstream-Key` upstream; wave 4 is the one line of
-   `deploy/Caddyfile.p1` that proxies `getsecretary.tech`), `caddy reload`.
+   `deploy/secretary-pixiv/Caddyfile.snippet`; maps via its `X-Maps-Upstream-Key` upstream; wave 4 repoints **two** proxies —
+   the `reverse_proxy 127.0.0.1:8800` line of `deploy/Caddyfile.p1` and the `@lucina_mcp` handler of `deploy/Caddyfile.mcp` at
+   `:8810`, both to the phone), `caddy reload`.
 7. Keep the nezopt copy running **one week** as the fallback; then stop it. Wave 4 keeps **p1's** copy instead, and the
    mail program has no copy anywhere — its fallback is Juno's own, untouched until the week is up.
 
@@ -375,21 +377,40 @@ install both units on tetris as `lucina-svc` user units named `secretary-server.
 `lagent deploy secretary-server-tetris` and `lagent deploy secretary-mcp-tetris` (each builds, pushes, restarts, fails unless
 active); then move what they hold, by hand and while the vault is unlocked, because the push key carries binaries and not
 data — the state directory p1 keeps as `StateDirectory=secretary` (the device list and the session store) goes to
-`/srv/tetris/data/secretary-server/`, the MCP's own store (the service-token and OAuth-grant files under `StateDirectory`)
-goes to `/srv/tetris/data/secretary-mcp/`, and both env files go to `/srv/tetris/etc`.
+`/srv/tetris/data/secretary-server/`. The MCP's store is **not** a system `StateDirectory`: these are `lucina-svc` user units
+sandboxed by `10-vault.conf` + `20-sandbox.conf` (`ProtectHome=read-only`, `ReadWritePaths=/srv/tetris`), so it is pointed at
+its files with `SECRETARY_MCP_DATA_DIR=/srv/tetris/data/secretary-mcp` (its `tokens.json`, `oauth.json` and token files are
+`lucina-svc:lucina-svc 0600`), and both env files go to `/srv/tetris/etc`.
 
 `secretary-mcp` on tetris still fronts the same gateway, now on the same phone, so its env points the MCP at the app's
-loopback: `SECRETARY_MCP_BACKEND_URL=http://127.0.0.1:8800`, the backend device token under
-`SECRETARY_MCP_BACKEND_TOKEN_FILE`, and `SECRETARY_MCP_STATUS_URL=http://TETRIS_TAILNET_IP:8810/internal/status` (the URL
-secretary-server reads for the app's Links tab). `SECRETARY_MCP_TRUST_PROXY=1` and `SECRETARY_TRUST_PROXY` both stay set:
-Caddy still fronts the request and still writes the client address into `X-Forwarded-For`, so the gateway's login rate limits
-and the MCP's OAuth-login limits keep working per client and not per proxy.
+loopback — `SECRETARY_MCP_BACKEND_URL=http://127.0.0.1:8800`, the backend device token under
+`SECRETARY_MCP_BACKEND_TOKEN_FILE`, and the same-phone service tokens under `SECRETARY_MCP_AGENTS_TOKEN_FILE` (the `agent_*`
+tools) and `SECRETARY_MCP_SERVICE_TOKEN_FILE` (`gym_summary`) where they are wanted. Because `SECRETARY_MCP_BIND` is a single
+address and nothing listens on the phone's `127.0.0.1:8810`, `secretary-server` reads the MCP's client list over the tailnet:
+`SECRETARY_MCP_STATUS_URL=http://TETRIS_TAILNET_IP:8810/internal/status` (that endpoint is not behind the `/mcp` host filter,
+only behind its own bearer token). The `diagnostics_*` tools follow the same logic — `lucina-diagnostics` moved to this phone
+in wave 1, so on tetris they read the phone's own instance, `SECRETARY_MCP_DIAGNOSTICS_URL=http://127.0.0.1:8794` with
+`SECRETARY_MCP_DIAGNOSTICS_TOKEN_FILE` (the phone's copy of the diagnostics service token); `tag:tetris` is never granted
+`nezopt:8794`. `SECRETARY_MCP_TRUST_PROXY=1` and `SECRETARY_TRUST_PROXY` both stay set: Caddy still fronts the request and
+still writes the client address into `X-Forwarded-For`, so the gateway's login rate limits and the MCP's OAuth-login limits
+keep working per client and not per proxy.
 
-Check before p1 lets go: the route answers on tetris loopback, a real sign-in from the iOS app through
-`TETRIS_TAILNET_IP:8800` from p1, `/mcp` on `TETRIS_TAILNET_IP:8810` answers its discovery endpoints, and wave 3's
-`lucina-rs`, the gateway and the MCP reach each other on the phone. Only then does p1's Caddy point both handlers at tetris
-— `TETRIS_TAILNET_IP:8800` for the app and `@lucina_mcp` at `TETRIS_TAILNET_IP:8810` for the MCP — and reload; p1's own
-units stop a week later.
+Check before p1 lets go: the gateway answers on tetris loopback (`127.0.0.1:8800`), a real sign-in from the iOS app reaches
+`TETRIS_TAILNET_IP:8800` from p1, and the MCP — bound to `TETRIS_TAILNET_IP:8810` alone, since `SECRETARY_MCP_BIND` parses one
+address, so there is no phone-loopback `:8810` to probe — answers from p1: `curl http://TETRIS_TAILNET_IP:8810/healthz` and
+`/.well-known/oauth-authorization-server` come back clean, and `curl -H 'Host: getsecretary.tech' http://TETRIS_TAILNET_IP:8810/mcp`
+returns the MCP `401` challenge. The `/mcp` handler checks `Host` against `SECRETARY_MCP_ALLOWED_HOSTS` (default
+`getsecretary.tech,localhost,127.0.0.1`) — that is why the raw-address probe needs the header: repointed, p1's Caddy forwards
+`Host: getsecretary.tech` unchanged, so the live path needs no allowlist edit, and only a pre-cutover test hitting the tailnet
+IP for `/mcp` either passes `-H 'Host: getsecretary.tech'` as above or adds `TETRIS_TAILNET_IP` to
+`SECRETARY_MCP_ALLOWED_HOSTS` for the window (drop it again before the switch). `/internal/status` is not subject to that
+`/mcp` host filter, so `SECRETARY_MCP_STATUS_URL` works on the bare tailnet address. **The negative check**, so the MCP is not
+left exposed: from a tailnet node that is **not** p1, `curl -m 3 -H 'Host: getsecretary.tech' http://TETRIS_TAILNET_IP:8810/mcp`
+must fail or time out — with `SECRETARY_MCP_TRUST_PROXY=1` a stray broad rule (`*:*`, `autogroup:member`) would hand `:8810` to
+any peer who could then spoof `X-Forwarded-For` past the OAuth-login limit, and this is where that is caught. Wave 3's
+`lucina-rs`, the gateway and the MCP reach each other on the phone. Only when all of this passes does p1's Caddy point both
+handlers at tetris — `TETRIS_TAILNET_IP:8800` for the app and `@lucina_mcp` at `TETRIS_TAILNET_IP:8810` for the MCP — and
+reload; p1's own units stop a week later.
 
 **Rollback:** one line back in each of the two Caddy handlers and `caddy reload`. Nothing else was stopped or moved in the
 window, so the clients and the MCP callers are on p1 again; anything written to the phone's stores meanwhile is copied back
@@ -447,7 +468,7 @@ plan that is not disk-bound, so `free -h` with both units up decides whether And
 | `GROCERY_DATABASE_URL`, `LUCINA_PROACTIVE_DATABASE_URL` (Postgres role passwords), `HONCHO_API_KEY` | lucina-proactive, lucina-rs | `/srv/tetris/etc` | broker | change the roles' passwords |
 | LuciMail account files and the OAuth grants inside them (names only; the values are in the files) | `lucimail`, run by lucina-rs | `/srv/tetris/mail` (0700, the vault) | owner, by hand from Juno's `/data/lucina/mail` | revoke the grants at the provider; the phone holds the only copy after the week |
 | the gateway's own signing/session store (names per its env file) | secretary-server | `/srv/tetris/etc`, state under `/srv/tetris/data` | broker / by hand | rotate the signing keys; every device pairs again |
-| `SECRETARY_MCP_BACKEND_TOKEN_FILE`, `SECRETARY_MCP_STATUS_TOKEN_FILE`, the service-token and OAuth-grant stores (`tokens.json`, `oauth.json`) | secretary-mcp | `/srv/tetris/etc`, state under `/srv/tetris/data` | broker / by hand | revoke the `lucina-mcp` device token (cuts every MCP client) and the MCP's own OAuth grants |
+| `SECRETARY_MCP_BACKEND_TOKEN_FILE`, `SECRETARY_MCP_STATUS_TOKEN_FILE`, `SECRETARY_MCP_AGENTS_TOKEN_FILE`, `SECRETARY_MCP_SERVICE_TOKEN_FILE`, `SECRETARY_MCP_DIAGNOSTICS_TOKEN_FILE`, the OAuth-grant stores (`tokens.json`, `oauth.json`) | secretary-mcp | `/srv/tetris/etc`, state under `SECRETARY_MCP_DATA_DIR` = `/srv/tetris/data/secretary-mcp` | broker / by hand | revoke the `lucina-mcp` device token (cuts every MCP client) and the MCP's own OAuth grants |
 | the two Cua space credentials (her Computer, her Phone) | `lucina-spacesd@desktop`, `lucina-spacesd@android`, the live view | `/srv/tetris/etc` | owner, by hand | revoke both space credentials, and the two units answer nothing |
 
 No plaintext copy of `lucina.env` goes to tetris: services get single secrets through the broker
@@ -491,8 +512,10 @@ places by hand in `/srv/tetris/etc`.
   `install-binary.sh` reads (`$CARGO_TARGET_DIR`, else the repo's own `target`); `test-tetris.sh` checks the recipe and the
   pusher against each other.
 - **Ports**: reuse the service ports — `8794` lucina-diagnostics, `8840` secretary-maps, `8870` secretary-nclient,
-  `8871` secretary-instagram, `8872` secretary-pixiv, `8790` lucina-rs, `8800` secretary-server, `8810` secretary-mcp — bound
-  to `127.0.0.1,TETRIS_TAILNET_IP`; the exact alert/diagnostics path to p1 is undecided (same open item as surya step 1). The
+  `8871` secretary-instagram, `8872` secretary-pixiv, `8790` lucina-rs, `8800` secretary-server, `8810` secretary-mcp — the
+  first seven bound `127.0.0.1,TETRIS_TAILNET_IP`, while `secretary-mcp` binds `TETRIS_TAILNET_IP:8810` alone
+  (`SECRETARY_MCP_BIND` parses a single `SocketAddr`, and `secretary-server` reaches it at that address for
+  `/internal/status`); the exact alert/diagnostics path to p1 is undecided (same open item as surya step 1). The
   ACL grants p1 exactly these eight. Of them only `8800` and `8810` are public-facing, and they are public only through p1's
   Caddy: no client reaches the phone directly, and no certificate moves there either.
 - **`lucimail` is pushed, never deployed**: it has no row and no recipe (it is not built from this tree), so
@@ -501,7 +524,7 @@ places by hand in `/srv/tetris/etc`.
   Whoever maintains the program on Juno today must be told where it lives after wave 3.
 - **Her two computers are not runtimes either**: `lucina-spacesd` and Waydroid are the phone's own software, so the last
   step changes no deploy file at all. What is open about it is memory, not plumbing — a Wayland desktop and a Waydroid
-  container beside eight backends on 6.9 GiB — and the answer decides whether Android follows the desktop to tetris or
+  container beside nine backends on 6.9 GiB — and the answer decides whether Android follows the desktop to tetris or
   stays a container on nezopt.
 - **The gateway and the MCP are the two rows that move a public service**: p1 is the fallback for their week instead of
   nezopt, and neither the app URLs nor `https://getsecretary.tech/mcp` ever change. What is owed before wave 4 is a decision

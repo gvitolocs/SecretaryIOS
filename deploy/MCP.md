@@ -107,6 +107,11 @@ with its service token: set `SECRETARY_MCP_DIAGNOSTICS_URL=http://<nezopt tailne
 
 ## Install on p1
 
+This is the **p1** install, as it runs today (the `127.0.0.1:8810` above and below). Wave 4 of the tetris plan
+(`deploy/tetris/README.md`) moves `secretary-mcp` to the phone — `tetris:8810`, `SECRETARY_MCP_BIND=<tetris tailnet IP>:8810` —
+still behind this same p1 Caddy at `getsecretary.tech/mcp`; there `deploy/Caddyfile.mcp` points `@lucina_mcp` at
+`TETRIS_TAILNET_IP:8810` and the app stays reachable at `getsecretary.tech/v1/...`. Read the tetris runbook for the move.
+
 ### 1. Build (on nezopt)
 
 ```bash
