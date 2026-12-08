@@ -2,9 +2,9 @@
 # tetris-receive: the ONE command the push key may run on tetris (CMF Phone 1, native Debian 13). Install it root-owned as
 # /usr/local/sbin/tetris-receive; exposure/tetris-push-authorized_keys.template forces it, and nothing else, for that key.
 #   nezopt:  ssh tetris-push "install lucina-diagnostics <sha256> <commit>" < aarch64-binary
-# It installs exactly one of the nine named binaries into /home/lucina-svc/.local/bin, the lucina-svc service account's own
+# It installs exactly one of the ten named binaries into /home/lucina-svc/.local/bin, the lucina-svc service account's own
 # bin directory, keeps the previous one as .prev, restarts the unit of the same name, and checks that it is active (and, for
-# diagnostics, that /health answers). Eight of the nine ARE services and restart like that; the ninth, lucimail, is a command
+# diagnostics, that /health answers). Nine of the ten ARE services and restart like that; the tenth, lucimail, is a command
 # line tool the services call, so it only installs (see the skip below). The command comes from SSH_ORIGINAL_COMMAND and is
 # matched whole against an allowlist, never interpreted; the binary comes from stdin and must be an aarch64 ELF whose sha256
 # is the one claimed. It opens no shell, reads no other file, and needs no key.
@@ -23,8 +23,8 @@ set -- $cmd
 set +f
 [ $# -eq 4 ] && [ "$1" = install ] || refuse "only 'install <name> <sha256> <commit>'"
 case $2 in
-    lucina-diagnostics | secretary-maps | secretary-nclient | lucina-proactive | secretary-instagram | secretary-pixiv | lucina-rs | secretary-server | lucimail) name=$2 ;;
-    *) refuse "$2 is not one of the nine names on the allowlist" ;;
+    lucina-diagnostics | secretary-maps | secretary-nclient | lucina-proactive | secretary-instagram | secretary-pixiv | lucina-rs | secretary-server | secretary-mcp | lucimail) name=$2 ;;
+    *) refuse "$2 is not one of the ten names on the allowlist" ;;
 esac
 sha=$3
 commit=$4

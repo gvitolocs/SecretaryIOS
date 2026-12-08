@@ -175,3 +175,14 @@ timeout_min = 30
 build = "cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41 -p secretary-server && git rev-parse HEAD > \"${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-gnu/release/secretary-server.built-from\""
 install = "bash deploy/tetris/install-binary.sh secretary-server-tetris"
 timeout_min = 30
+
+# LA-C141: the MCP moves with the gateway it calls. secretary-mcp runs on p1 today (`[deploy.secretary-mcp]` above, built for
+# x86_64-musl and pushed by deploy/p1/install-binary.sh); this recipe builds the SAME package aarch64 on nezopt and pushes it to
+# tetris on :8810, where p1's Caddy still proxies getsecretary.tech /mcp and /oauth/* to it (`deploy/Caddyfile.mcp`). Wave 4
+# switches both tetris rows together and leaves p1 with Caddy and the OTP relay; the p1 recipe above keeps deploying until then.
+# The tetris unit is a user unit of the same name, so install-binary.sh sends `install secretary-mcp <sha256> <commit>` and
+# tetris-receive restarts secretary-mcp.service.
+[deploy.secretary-mcp-tetris]
+build = "cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41 -p secretary-mcp && git rev-parse HEAD > \"${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-gnu/release/secretary-mcp.built-from\""
+install = "bash deploy/tetris/install-binary.sh secretary-mcp-tetris"
+timeout_min = 30
