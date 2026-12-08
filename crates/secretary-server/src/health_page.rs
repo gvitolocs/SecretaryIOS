@@ -945,7 +945,7 @@ mod tests {
             // A host that calls itself an address is not named by it.
             Snapshot {
                 host: "10.0.0.9".into(),
-                at,
+                at: at.clone(),
                 overall: State3::Ok,
                 metrics: Metrics {
                     disks: vec![],
