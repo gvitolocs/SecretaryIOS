@@ -662,7 +662,7 @@ struct MailBodyWebView: UIViewRepresentable {
             // that carries colspan cells cannot honour its column widths, and a table or a block wider
             // than the phone has to be scaled or clamped. The pass runs in an isolated content world,
             // which — unlike page JavaScript — is ours and goes ahead with the letter's scripts off.
-            webView.evaluateJavaScript(Self.outlookLayoutScript, in: nil, in: .defaultClient) { [weak self] _, _ in
+            webView.evaluateJavaScript(Self.outlookLayoutScript, in: nil, in: .defaultClient) { [weak self] _ in
                 Task { @MainActor in self?.reportContentSize() }
             }
             reportContentSize()
