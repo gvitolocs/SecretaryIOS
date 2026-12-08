@@ -63,6 +63,35 @@ boot after the container starts, so the launcher polls the `sys.boot_completed` 
 holds on the running session itself — `waydroid show-full-ui` is only a one-shot call that focuses the UI and returns,
 never the thing that keeps the screen alive.
 
+### Making the picture 540x1200 (cage and Waydroid both default to something else)
+
+Two things stand between the Xvfb screen and a phone-sized image. The launcher handles both, and each is a
+best-effort nicety that can never take the launch down:
+
+- **cage clips the screen.** wlroots' X11 backend opens its window inside Xvfb at a hardcoded `1024x768+0+0`
+  regardless of the screen size, so the right of the phone is cut off and a black band sits below y=768. Once
+  the window appears, the launcher lists the display's children with `xwininfo -root -children -display :100`,
+  skips the cursor overlay (`Cua.AgentCursorOverlay`), and puts the surface back where it belongs:
+  `xdotool windowmove "$wid" 0 0 windowsize "$wid" "$width" "$height"`. It polls for up to ~15 s; if the tools
+  are missing, no window shows in time, or the nudge is refused, it leaves the window exactly as cage drew it.
+- **Waydroid ignores the aspect.** Android sizes its display to the host panel unless the persistent properties
+  agree with the screen. Once the session answers `RUNNING`, the launcher aligns them —
+  `waydroid prop set persist.waydroid.width "$width"` and `...persist.waydroid.height "$height"` — but only
+  when `waydroid prop get` reads them cleanly and they are not already that value. The properties are
+  persistent, so one aligned run carries the size into the next boot. Both numbers are parsed from
+  `ANDROID_GEOMETRY` (default `540x1200x24`), never hardcoded a second time.
+
+```sh
+sudo apt install xdotool x11-utils      # the window nudge only; her Phone runs fine without either
+```
+
+Nothing here is installed as root and none of it needs `sudo` to run: the launcher touches `waydroid`, `xdotool`
+and `xwininfo` only as the login user, and the install script stays inside that account's home. The single root
+step anywhere in this runbook is the optional image fix below (`sudo waydroid upgrade --offline`), and it is only
+there if a black screen leads you to it — on a phone Lucina owns outright, where the account already carries
+`tetris ALL=(ALL) NOPASSWD: ALL`, that owner is the only one who would run it. This directory installs no sudo
+rule of its own.
+
 ### If the screen comes up black (no GPU writeable on the headless display)
 
 Under Xvfb + cage there is no hardware GPU behind the Wayland socket, so on some builds surfaceflinger cannot get a

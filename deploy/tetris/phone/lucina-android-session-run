@@ -27,6 +27,10 @@ CDPATH=
 display=${ANDROID_DISPLAY:-:100}
 geometry=${ANDROID_GEOMETRY:-540x1200x24}
 number=${display#:}
+# Xvfb's screen is named "<W>x<H>x<D>" (a "+x+y" offset may follow); the phone's own size is the first two
+# numbers. Splitting with parameter expansion, not a pipe, so this holds whatever PATH the run has.
+width=${geometry%%[!0-9]*}
+height=${geometry#*x}; height=${height%%[!0-9]*}
 # Where X11 puts a server's lock file and its socket. Only a test moves it; the name is not a knob.
 tmpdir=${ANDROID_TMPDIR:-/tmp}
 lock=$tmpdir/.X${number}-lock
@@ -85,13 +89,28 @@ alive() {
 }
 
 # ---- run as cage's client: the Android session, and its UI on cage's socket -------------------------------
-# cage exports WAYLAND_DISPLAY to the command it runs, which is exactly what makes this half able to start a
-# session at all. Nothing here belongs to the display: by now Xvfb and cage are the parent's business.
+# Waydroid sizes the container to the host panel unless the persistent properties say otherwise, so the
+# screen it hands to cage is a tablet on a phone-shaped display unless we align them. They can only be read
+# and written over the live session's ipc, so this is best effort: when `prop get` answers, set the prop to
+# our size if it does not already match; when it cannot be reached (no session yet, an old waydroid), leave
+# it alone. A prop is persistent, so one aligned run carries the size into the next boot.
+align_size_prop() { # align_size_prop <suffix> <want>: persist.waydroid.<suffix> to <want>, never fatal
+    have=$(waydroid prop get "persist.waydroid.$1" 2> /dev/null) || return 0
+    [ "$have" = "$2" ] || waydroid prop set "persist.waydroid.$1" "$2" > /dev/null 2>&1 || true
+    return 0
+}
+
 inside_cage() {
     [ -n "${WAYLAND_DISPLAY:-}" ] || {
         printf 'lucina-android-session: cage handed us no WAYLAND_DISPLAY; there is no socket to show on\n' >&2
         exit 1
     }
+
+    # First attempt, before anything starts: it lands only when a session is already up to answer (a screen
+    # we joined, or a restart over a session that outlived the last one), which is when a prop set still
+    # takes effect for whoever shows UI next.
+    align_size_prop width "$width"
+    align_size_prop height "$height"
 
     # `waydroid session start` is the session's own foreground process, so it runs beside us and dies with
     # us. The container manager (a system unit, root's) must already hold the container up.
@@ -119,6 +138,11 @@ inside_cage() {
             sleep 0.5
         done
     fi
+
+    # The session is up now either way, so its properties are reachable for the first time on a cold start:
+    # align again here so a session we started ourselves carries our size into its next boot too.
+    align_size_prop width "$width"
+    align_size_prop height "$height"
 
     # Boot completion is polled, not waited for by a subcommand: waydroid 1.6.3 has no BOOT-wait action at
     # all (its argument parser rejects one outright), and the only honest readiness signal is the Android
@@ -158,6 +182,54 @@ inside_cage() {
 }
 
 # ---- run by the unit: the display, and cage upon it -------------------------------------------------------
+# wlroots' X11 backend, which is what cage runs as here, opens its window inside Xvfb at a hardcoded
+# 1024x768+0+0 no matter how big the Xvfb screen is: the right of the phone is clipped and a black band sits
+# below. cage offers no way to name that size, so once the window is on the screen it is nudged back to the
+# phone's own geometry through X11. This is decoration only: without xdotool/xwininfo, or if the window
+# never shows, or if the nudge is refused, the screen simply stays as cage drew it, and the launch is not
+# failed for it.
+resize_cage_window() {
+    command -v xdotool > /dev/null 2>&1 || {
+        printf 'lucina-android-session: no xdotool; leaving cage its own window size\n'
+        return 0
+    }
+    command -v xwininfo > /dev/null 2>&1 || {
+        printf 'lucina-android-session: no xwininfo; leaving cage its own window size\n'
+        return 0
+    }
+    # Poll for cage's window on the root: it takes a moment to map, and cua-spacesd draws a cursor overlay as
+    # a second child. The overlay is named, so it is skipped; whatever named child is left is the surface.
+    wid=''
+    tries=0
+    while [ "$tries" -lt 30 ]; do
+        tries=$((tries + 1))
+        for id in $(xwininfo -root -children -display "$display" 2> /dev/null \
+                        | sed -n 's/^[[:space:]]*\(0x[0-9a-fA-F]\{1,\}\).*/\1/p'); do
+            name=$(xdotool getwindowname "$id" 2> /dev/null) || continue
+            case "$name" in
+                *Cua.AgentCursorOverlay*) continue ;;
+            esac
+            [ -n "$name" ] || continue
+            wid=$id
+            break
+        done
+        [ -n "$wid" ] && break
+        # A cage that has already died is not going to show a window; give up on the nudge, not the run.
+        alive "$cage" || break
+        sleep 0.5
+    done
+    [ -n "$wid" ] || {
+        printf 'lucina-android-session: no cage window on %s yet; leaving it as it came up\n' "$display"
+        return 0
+    }
+    if xdotool windowmove "$wid" 0 0 windowsize "$wid" "$width" "$height" > /dev/null 2>&1; then
+        printf 'lucina-android-session: the cage window is moved and sized to %sx%s\n' "$width" "$height"
+    else
+        printf 'lucina-android-session: the window nudge on %s was refused; leaving it as it came up\n' "$display"
+    fi
+    return 0
+}
+
 outside_cage() {
     # A lock whose server is gone is ours to clear; a lock a live server holds is not ours to steal.
     if [ -e "$lock" ]; then
@@ -196,6 +268,7 @@ outside_cage() {
     WLR_BACKENDS=x11 WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman LIBGL_ALWAYS_SOFTWARE=1 DISPLAY="$display" cage -- "$0" --inside-cage &
     cage=$!
     printf 'lucina-android-session: the screen is drawn on %s; cage holds it\n' "$display"
+    resize_cage_window
     wait "$cage"
 }
 

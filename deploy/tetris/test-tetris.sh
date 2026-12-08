@@ -754,6 +754,20 @@ check 'phone: the runbook says the installer needs no root, by name' sh -c "grep
 check 'phone: the desktop half stays as it was: 3211 and 3213 both named, 3213 as the new one' sh -c "grep -q '3211' '$ph/README.md' && grep -q '3213' '$ph/README.md'"
 check 'phone: the runbook names the card the owner gets and the route it opens' sh -c "grep -q \"Lucina.s phone\" '$ph/README.md' && grep -q '/phone' '$ph/README.md'"
 
+# -- phone (TM-C025): the phone size has to reach both the X11 window and the Android container ---------------
+plr="$ph/lucina-android-session-run"
+check 'phone: the window nudge needs xdotool and xwininfo only if present, and they are never required to launch' sh -c "grep -q 'command -v xdotool' '$plr' && grep -q 'command -v xwininfo' '$plr' && ! grep -E 'for need in .*xdotool' '$plr'"
+check 'phone: the cursor overlay is named so it can be skipped when the cage window is picked from the children' sh -c "grep -q 'Cua.AgentCursorOverlay' '$plr'"
+check 'phone: the picked window is moved to the origin and sized, not merely found' sh -c "grep -q 'windowmove' '$plr' && grep -q 'windowsize' '$plr'"
+check 'phone: width and height come out of ANDROID_GEOMETRY, never hardcoded a second time' sh -c "grep -q 'width=\${geometry' '$plr' && grep -q 'height=\${geometry' '$plr'"
+check 'phone: the container size is aligned through persist.waydroid.<name> for both dimensions, best effort and never fatal' sh -c "grep -q 'align_size_prop' '$plr' && grep -q 'persist.waydroid.' '$plr' && grep -q 'align_size_prop width' '$plr' && grep -q 'align_size_prop height' '$plr' && grep -q '2> /dev/null) || return 0' '$plr' && grep -q '> /dev/null 2>&1 || true' '$plr'"
+check 'phone: every resize bail-out returns without failing the launch, so a missing tool or a refused nudge is survivable' sh -c "grep -q 'leaving cage its own window size' '$plr' && grep -q 'leaving it as it came up' '$plr' && grep -qE '^[[:space:]]+return 0$' '$plr'"
+check 'phone: the runbook names xdotool and x11-utils, and says nothing is installed as root unless the owner owns the box' sh -c "grep -q 'xdotool' '$ph/README.md' && grep -q 'x11-utils' '$ph/README.md' && grep -q 'NOPASSWD' '$ph/README.md'"
+cl=$(grep -nF 'cage=$!' "$plr" | head -n 1 | cut -d: -f1)
+rl=$(grep -nE '^[[:space:]]*resize_cage_window$' "$plr" | head -n 1 | cut -d: -f1)
+wl=$(grep -nF 'wait "$cage"' "$plr" | head -n 1 | cut -d: -f1)
+check 'phone: the nudge runs in the display half, right after cage starts and before the parent waits on it' test -n "$cl" -a -n "$rl" -a -n "$wl" -a "$cl" -lt "$rl" -a "$rl" -lt "$wl"
+
 # -- phone: the launcher, run against stubs: order, the display cage gets, and the cleanup under it ------
 pl=$scratch/pl
 mkdir -p "$pl/bin" "$pl/tmp" "$pl/rt/waydroid"
@@ -775,6 +789,10 @@ WAYLAND_DISPLAY=wayland-0
 export WAYLAND_DISPLAY
 exec "$@"'
 mkfake "$pl/bin" waydroid 'echo "waydroid $*" >> "$LOG.calls"
+# A property can only be read or written over a live session'"'"'s ipc: none up (no session started here and
+# none we joined), or FAKE_PROP_FAIL, and `prop get`/`prop set` answer with an error, exactly as they do on a
+# stopped container. sys.boot_completed is polled during boot, so it stays reachable regardless.
+sess_up() { [ -e "$XDG_RUNTIME_DIR/waydroid/session.up" ] || [ "${FAKE_SESSION:-}" = RUNNING ]; }
 if [ "$1" = status ]; then
     # RUNNING only while a live session process holds the session up; a dead pid is a stopped session.
     if [ -e "$XDG_RUNTIME_DIR/waydroid/session.up" ]; then
@@ -798,11 +816,38 @@ elif [ "$1" = session ] && [ "${2:-}" = stop ]; then
 elif [ "$1" = prop ] && [ "${2:-}" = get ] && [ "${3:-}" = sys.boot_completed ]; then
     printf "1\n"
     : > "$XDG_RUNTIME_DIR/waydroid/boot.done"
+elif [ "$1" = prop ] && [ "${2:-}" = get ]; then
+    [ -n "${FAKE_PROP_FAIL:-}" ] && exit 1
+    sess_up || exit 1
+    val=$(head -n 1 "$XDG_RUNTIME_DIR/waydroid/prop.$3" 2> /dev/null) || val=""
+    printf "%s\n" "$val"
+elif [ "$1" = prop ] && [ "${2:-}" = set ]; then
+    [ -n "${FAKE_PROP_FAIL:-}" ] && exit 1
+    sess_up || exit 1
+    printf "%s\n" "${4:-}" > "$XDG_RUNTIME_DIR/waydroid/prop.$3"
 elif [ "$1" = show-full-ui ]; then
     : > "$XDG_RUNTIME_DIR/waydroid/shown"
 fi
 exit 0'
-phonereset() { rm -f "$log.calls" "$log.xvfbpid" "$pl/tmp/.X100-lock" "$pl/tmp/.X100-up" "$pl/rt/waydroid/session.up" "$pl/rt/waydroid/boot.done" "$pl/rt/waydroid/shown"; }
+# The two X tools, so the window nudge runs against a known tree instead of the host's X: the root has an
+# overlay child (which must be skipped) and a cage window, both named so xdotool can tell them apart.
+mkfake "$pl/bin" xwininfo 'echo "xwininfo $*" >> "$LOG.calls"
+printf "%s\n" \
+"Root window id: 0x2c" \
+"   0x00e00001 (\"Cua.AgentCursorOverlay\" \"cursor\"): 64x64+0+0" \
+"   0x00e00007 (\"cage\" \"cage\"): 1024x768+0+0"'
+mkfake "$pl/bin" xdotool 'echo "xdotool $*" >> "$LOG.calls"
+if [ "$1" = getwindowname ]; then
+    case "$2" in
+        0x00e00001) printf "Cua.AgentCursorOverlay\n" ;;
+        0x00e00007) printf "cage\n" ;;
+        *) printf "\n" ;;
+    esac
+    exit 0
+fi
+[ -z "${FAKE_XDOTOOL_FAIL:-}" ] || exit 1
+exit 0'
+phonereset() { rm -f "$log.calls" "$log.xvfbpid" "$pl/tmp/.X100-lock" "$pl/tmp/.X100-up" "$pl/rt/waydroid/session.up" "$pl/rt/waydroid/boot.done" "$pl/rt/waydroid/shown" "$pl/rt/waydroid/prop."*; }
 runphone() { # runphone [VAR=value ...]: the launcher, against the scratch tree exactly as it stands
     rc=0
     env LOG="$log" PATH="$pl/bin:$PATH" XDG_RUNTIME_DIR="$pl/rt" ANDROID_TMPDIR="$pl/tmp" "$@" \
@@ -840,6 +885,32 @@ printf '999999\n' > "$pl/tmp/.X100-lock"
 runphone
 check 'phone: the lock of a server that is gone is cleared, and the screen comes up' sh -c "[ \"$rc\" -eq 0 ] && grep -q '^cage ' '$log.calls'"
 check 'phone: without a run dir it refuses, since Waydroid cannot be reached there' sh -c 'rc=0; env LOG="'"$log"'" PATH="'"$pl"'/bin:$PATH" XDG_RUNTIME_DIR= ANDROID_TMPDIR="'"$pl"'/tmp" sh "'"$ph"'/lucina-android-session-run" > "'"$scratch"'/phn.out" 2>&1 || rc=$?; [ "$rc" -ne 0 ] && grep -q "XDG_RUNTIME_DIR is not set" "'"$scratch"'/phn.out"'
+
+# -- phone (TM-C025), against the stub X tree: the size reaching the window and the container ----------------
+phonelaunch
+check 'phone: the launcher lists the children of the display before it resizes anything' sh -c "grep -q '^xwininfo -root -children -display :100$' '$log.calls'"
+check 'phone: the cage window is moved to the origin and sized to the phone, and the overlay child is left alone' sh -c "grep -q '^xdotool windowmove 0x00e00007 0 0 windowsize 0x00e00007 540 1200$' '$log.calls' && ! grep -q 'windowmove 0x00e00001' '$log.calls'"
+check 'phone: once a session answers, its persist.waydroid.width and height are set to the phone geometry' sh -c "grep -q '^waydroid prop set persist.waydroid.width 540$' '$log.calls' && grep -q '^waydroid prop set persist.waydroid.height 1200$' '$log.calls'"
+check 'phone: the properties are set only once a session is up to answer, never before it can be reached' sh -c 's=$(grep -n "^waydroid session start$" '"$log"'.calls | head -n 1 | cut -d: -f1); p=$(grep -n "^waydroid prop set persist.waydroid.width " '"$log"'.calls | head -n 1 | cut -d: -f1); [ -n "$s" ] && [ -n "$p" ] && [ "$p" -gt "$s" ]'
+phonelaunch ANDROID_GEOMETRY=720x1280x24
+check 'phone: what reaches the window and the container is parsed from ANDROID_GEOMETRY, not a re-hardcoded 540' sh -c "grep -q '^xdotool windowmove 0x00e00007 0 0 windowsize 0x00e00007 720 1280$' '$log.calls' && grep -q '^waydroid prop set persist.waydroid.width 720$' '$log.calls' && grep -q '^Xvfb :100 -screen 0 720x1280x24 -nolisten tcp$' '$log.calls'"
+phonereset
+printf '540\n'  > "$pl/rt/waydroid/prop.persist.waydroid.width"
+printf '1200\n' > "$pl/rt/waydroid/prop.persist.waydroid.height"
+runphone FAKE_SESSION=RUNNING
+check 'phone: a session already at the phone size is read but not written again (set only when it differs)' sh -c "grep -q '^waydroid prop get persist.waydroid.width$' '$log.calls' && ! grep -q '^waydroid prop set persist.waydroid' '$log.calls' && [ \"$rc\" -eq 0 ]"
+phonelaunch FAKE_PROP_FAIL=1
+check 'phone: when the properties cannot be read the size is left alone and the screen comes up regardless' sh -c "[ \"$rc\" -eq 0 ] && grep -q '^cage ' '$log.calls' && ! grep -q '^waydroid prop set persist.waydroid' '$log.calls' && grep -q '^waydroid prop get sys.boot_completed$' '$log.calls'"
+phonelaunch FAKE_XDOTOOL_FAIL=1
+check 'phone: a window nudge that is refused is reported and does not fail the launch' sh -c "[ \"$rc\" -eq 0 ] && grep -q 'was refused' '$scratch/ph.out' && grep -q '^cage ' '$log.calls'"
+nox="$pl/nox"
+mkdir -p "$nox"
+for f in Xvfb xdpyinfo cage waydroid; do cp "$pl/bin/$f" "$nox/$f"; done
+for f in od grep head rm sed tr sleep cat; do src=$(command -v "$f" 2> /dev/null || true); [ -n "$src" ] && ln -sf "$src" "$nox/$f" || true; done
+phonereset
+rc=0
+env LOG="$log" PATH="$nox" XDG_RUNTIME_DIR="$pl/rt" ANDROID_TMPDIR="$pl/tmp" /bin/sh "$ph/lucina-android-session-run" > "$scratch/ph.out" 2>&1 || rc=$?
+check 'phone: with neither xdotool nor xwininfo installed the nudge is skipped and the screen still comes up' sh -c "[ \"$rc\" -eq 0 ] && grep -q 'no xdotool; leaving cage its own window size' '$scratch/ph.out' && grep -q '^cage ' '$log.calls' && ! grep -q 'xwininfo -root' '$log.calls'"
 
 # -- phone: install-user-phone.sh, run against a scratch home and a stub systemctl -----------------------------
 pi=$scratch/pi
