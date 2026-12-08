@@ -22,7 +22,9 @@ import os
 // Full screen: Cua's toolbar button asks the page (`lucina:fullscreen`, crates/lucina-server/viewer/lucina-shim.js),
 // and on the iPhone the viewer IS the page, with no element Fullscreen API in WebKit, so nothing happened. The app now
 // catches that click (and has its own button): the same web view fills the screen without the status, navigation and
-// tab bars, in landscape, with an exit button in the corner. The stream is not reopened.
+// tab bars, with an exit button in the corner. The stream is not reopened. Which way the screen turns depends on the
+// computer: her desktop is 1280x800 and asks for landscape, her phone is a portrait Waydroid screen (540x1200) and
+// stays portrait.
 
 struct ComputerControl: Decodable, Equatable, Sendable {
     struct Owner: Decodable, Equatable, Sendable { let device: String }
@@ -89,7 +91,7 @@ struct LucinaComputerView: View {
     @State private var reconnect: Task<Void, Never>?
     /// When the current view was opened (a stream still not live 20 s later is treated as dropped).
     @State private var openedAt = Date.distantPast
-    /// The stream fills the screen (no bars, landscape allowed).
+    /// The stream fills the screen (no bars): landscape for the desktop, portrait for her phone.
     @State private var fullScreen = false
     @Environment(\.scenePhase) private var scenePhase
 
@@ -178,13 +180,18 @@ struct LucinaComputerView: View {
                         }
                         streamOverlay
                     }
-                    .aspectRatio(1280.0 / 800.0, contentMode: .fit)
+                    .aspectRatio(Self.aspectRatio(for: sandbox), contentMode: .fit)
                     .clipShape(RoundedRectangle(cornerRadius: fullScreen ? 0 : 10, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .stroke(fullScreen ? .clear : Theme.separator, lineWidth: 1)
                     )
-                    .frame(maxWidth: .infinity, minHeight: fullScreen ? geo.size.height : nil)
+                    // Full screen takes the whole height; inline her phone is a portrait screen, so it gets a
+                    // height cap (ScrollView proposes no height at all, and an uncapped portrait box would run
+                    // past the screen). The desktop keeps the wide ratio and no cap.
+                    .frame(maxWidth: .infinity,
+                           minHeight: fullScreen ? geo.size.height : nil,
+                           maxHeight: fullScreen ? geo.size.height : Self.inlineMaxHeight(for: sandbox, containerHeight: geo.size.height))
                 }
                 .padding(.horizontal, fullScreen ? 0 : LucinaTokens.Space.gutter)
                 .padding(.top, fullScreen ? 0 : LucinaTokens.Space.sm)
@@ -255,6 +262,11 @@ struct LucinaComputerView: View {
                 try? await Task.sleep(for: .seconds(3))
             }
         }
+        // Switching computers while full screen: the lock follows the new one (landscape for the desktop,
+        // portrait for her phone).
+        .onChange(of: sandbox) { _, newSandbox in
+            if fullScreen { applyOrientation(fullScreen: true, sandbox: newSandbox) }
+        }
         // Back from the background: the socket is gone (iOS suspends it), so open a fresh view at once.
         .onChange(of: scenePhase) { old, phase in
             guard phase == .active, old == .background, viewURL != nil else { return }
@@ -308,17 +320,41 @@ struct LucinaComputerView: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// Full screen turns landscape on (and asks for it: the desktop is wide); leaving it goes back to portrait.
+    /// Full screen turns landscape on for the desktop only; her phone and the inline view stay portrait.
     private func setFullScreen(_ on: Bool) {
         guard on != fullScreen else { return }
         ComputerWebView.log.notice("ComputerFullScreen \(on ? "on" : "off", privacy: .public)")
         withAnimation(.easeInOut(duration: 0.2)) { fullScreen = on }
-        OrientationLock.set(on ? .allButUpsideDown : .portrait)
-        if on, UIDevice.current.userInterfaceIdiom == .phone {
-            for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
-                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
-            }
+        applyOrientation(fullScreen: on, sandbox: sandbox)
+    }
+
+    /// Releases the portrait lock and asks the window for landscape (iPhone only) when the desktop goes full
+    /// screen. Her phone is a portrait screen: full screen for it means bigger, not sideways.
+    private func applyOrientation(fullScreen: Bool, sandbox: String) {
+        OrientationLock.set(Self.fullScreenOrientationMask(for: sandbox, fullScreen: fullScreen))
+        guard fullScreen, Self.requestsLandscapeOnFullScreen(for: sandbox),
+              UIDevice.current.userInterfaceIdiom == .phone else { return }
+        for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
         }
+    }
+
+    /// Waydroid runs her phone at 540x1200, Cua's desktop view at 1280x800.
+    static func aspectRatio(for sandbox: String) -> CGFloat {
+        sandbox == "android" ? 540.0 / 1200.0 : 1280.0 / 800.0
+    }
+
+    static func requestsLandscapeOnFullScreen(for sandbox: String) -> Bool {
+        sandbox != "android"
+    }
+
+    static func fullScreenOrientationMask(for sandbox: String, fullScreen: Bool) -> UIInterfaceOrientationMask {
+        fullScreen && requestsLandscapeOnFullScreen(for: sandbox) ? .allButUpsideDown : .portrait
+    }
+
+    /// Inline, the portrait phone is capped so it reads as a phone and not a tall column; the desktop is left free.
+    static func inlineMaxHeight(for sandbox: String, containerHeight: CGFloat) -> CGFloat? {
+        sandbox == "android" ? min(containerHeight * 0.68, 560) : nil
     }
 
     /// Cua's status dot changed.
