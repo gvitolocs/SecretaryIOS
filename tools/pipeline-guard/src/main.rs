@@ -1505,9 +1505,11 @@ fn try_capture(dir: &std::path::Path, now: u64, v: &Value) -> Option<()> {
     if std::fs::symlink_metadata(dir.join(sentinel)).is_ok() {
         return None;
     }
-    match v["hook_event_name"].as_str() {
-        None | Some("PreToolUse") => {}
-        Some(_) => return None,
+    // Antigravity names the same event under its own key, and a payload that says it is something else
+    // is not a tool call worth recording.
+    match (v["hook_event_name"].as_str(), v["hookEventName"].as_str()) {
+        (None | Some("PreToolUse"), None | Some("PreToolUse")) => {}
+        _ => return None,
     }
     let obj = v.as_object()?;
     let tag = if v["agent_id"].as_str().is_some_and(|a| !a.is_empty()) {
@@ -1699,7 +1701,7 @@ fn antigravity_allow() {
 
 #[cfg(test)]
 mod tests {
-    use super::{decide, decide_on, local_kill, verdict, without_heredocs};
+    use super::{decide, decide_on, json, local_kill, verdict, without_heredocs};
 
     const LUCINA: &str = "/home/nez/Projects/Lucina/SecretaryIOS";
     const PHONE: &str = "-destination 'id=00008140-001225CE1A03801C'";
@@ -3405,6 +3407,98 @@ mod tests {
         assert_eq!(
             super::antigravity_decision(None).to_string(),
             "{\"decision\":\"allow\"}"
+        );
+    }
+
+    // ---- LA-R289: the empty directory, and the event under both names ----
+
+    #[test]
+    fn an_empty_cwd_falls_back_to_the_workspace_root() {
+        // A rule that lives in the directory, not in the command: merging into a main checkout.
+        let command = "git merge main";
+        let in_repo = ag_payload(command, LUCINA);
+        let named = super::adapt_antigravity(&in_repo).expect("a run_command call");
+        let blank = serde_json::json!({
+            "toolCall": {"name": "run_command", "args": {"CommandLine": command}},
+            "conversationId": "conv_9f2a",
+            "workspacePaths": [LUCINA, "/home/nez/Projects/Other"],
+            "cwd": "",
+            "hookEventName": "PreToolUse",
+        });
+        let without = super::adapt_antigravity(&blank).expect("a run_command call");
+        assert_eq!(without.1, command);
+        assert_eq!(
+            without.2, LUCINA,
+            "an empty cwd names nothing, so the first workspace is the directory"
+        );
+        assert_eq!(without.0["cwd"], json!(LUCINA));
+        let t = tmp("empty-cwd");
+        let reason = super::judge(&without.0, &without.1, &without.2, &ctx(&t.0, None, false))
+            .expect("the workspace root is judged, not the empty cwd");
+        assert_eq!(
+            reason,
+            super::judge(&named.0, &named.1, &named.2, &ctx(&t.0, None, false)).expect("named cwd")
+        );
+        // What the empty string used to be worth: judged on its own, the same call passes.
+        assert_eq!(
+            super::judge(&without.0, command, "", &ctx(&t.0, None, false)),
+            None,
+            "the fallback is what closes this"
+        );
+        // Only the first workspace root stands in for `cwd`; a payload that names no directory at all is
+        // judged with none, as a Claude payload without `cwd` always has been.
+        assert_eq!(
+            super::session::cwd_of(&serde_json::json!({"cwd": "", "workspacePaths": ["", "/x"]})),
+            ""
+        );
+        assert_eq!(
+            super::session::cwd_of(&serde_json::json!({"workspacePaths": []})),
+            ""
+        );
+        assert_eq!(
+            super::session::cwd_of(&serde_json::json!({"cwd": "/x"})),
+            "/x"
+        );
+    }
+
+    #[test]
+    fn the_capture_reads_the_event_under_both_names() {
+        let t = tmp("capture-both");
+        for event in ["PreToolUse", "PostToolUse", "SessionStart", "Stop"] {
+            let v = serde_json::json!({
+                "conversationId": "conv_1", "hookEventName": event,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}},
+            });
+            super::capture_keys(&t.0, 1_700_000_000, &v);
+        }
+        let text = keys_file(&t.0);
+        assert_eq!(text.lines().count(), 1, "{text:?}");
+        assert!(
+            text.contains("conversationId,hookEventName,toolCall"),
+            "{text:?}"
+        );
+        // A payload naming no event at all is a tool call, as it always was.
+        super::capture_keys(
+            &t.0,
+            1_700_000_060,
+            &serde_json::json!({"tool_input": {"command": "ls"}}),
+        );
+        assert_eq!(keys_file(&t.0).lines().count(), 2);
+        // Claude Code's own key keeps its rule unchanged.
+        super::capture_keys(
+            &t.0,
+            1_700_000_120,
+            &serde_json::json!({"hook_event_name": "PostToolUse", "tool_input": {}}),
+        );
+        super::capture_keys(
+            &t.0,
+            1_700_000_180,
+            &serde_json::json!({"hook_event_name": "PreToolUse", "tool_input": {}}),
+        );
+        assert_eq!(
+            keys_file(&t.0).lines().count(),
+            3,
+            "only PreToolUse, under either name"
         );
     }
 }

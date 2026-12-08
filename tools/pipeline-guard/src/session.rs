@@ -93,12 +93,24 @@ pub fn antigravity_payload(payload: &Value) -> bool {
     camel && !snake
 }
 
-/// The directory the tool call runs in: `cwd`, or Antigravity's first workspace root.
+/// The directory the tool call runs in: `cwd`, or Antigravity's first workspace root. An empty `cwd`
+/// counts as nothing named, so the workspace root is judged instead of no directory at all.
 pub fn cwd_of(payload: &Value) -> &str {
-    payload["cwd"]
-        .as_str()
-        .or_else(|| payload["workspacePaths"].get(0).and_then(Value::as_str))
+    non_empty_str(payload, "cwd")
+        .or_else(|| first_workspace(payload))
         .unwrap_or_default()
+}
+
+fn non_empty_str<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
+    payload[key].as_str().filter(|s| !s.is_empty())
+}
+
+/// Antigravity's first workspace root, which is where it runs when it sends no `cwd`.
+fn first_workspace(payload: &Value) -> Option<&str> {
+    payload["workspacePaths"]
+        .get(0)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
 }
 
 /// The tool a payload reports, as `(name, arguments)`: Claude Code's `tool_name` and `tool_input`, or
@@ -435,8 +447,26 @@ pub(crate) fn print_antigravity(answer: &Value) -> i32 {
     0
 }
 
+/// Nothing to report. Antigravity still takes a JSON answer, Claude Code takes silence.
+fn skipped(ag: bool) -> i32 {
+    match skip_answer(ag) {
+        Some(answer) => print_antigravity(&answer),
+        None => 0,
+    }
+}
+
+/// The answer for a hook call that reports nothing: `{}`, or nothing at all.
+fn skip_answer(ag: bool) -> Option<Value> {
+    ag.then(|| json!({}))
+}
+
 /// The answer to an Antigravity hook call, and whether it took the waiting messages: only the events
 /// that inject context do, so a `PostToolUse` or `Stop` message waits for the next prompt.
+///
+/// Answer shapes: Antigravity's `hooks.json` schema (`agy-customizations/docs/hooks.md`). Returning
+/// `{}` is safe rather than merely quiet: agentd's `beat` reads `commands.pending()` without
+/// consuming them, so a message stays queued until `session ack`
+/// (`crates/lucina-agentd/src/manager/sessions.rs:186,320`) and the next injecting event delivers it.
 pub fn antigravity_answer(event: &str, commands: &[Value]) -> (Value, bool) {
     let injects = matches!(event, "SessionStart" | "PreInvocation");
     match (injects, message_text(commands)) {
@@ -551,10 +581,10 @@ fn wake(session: &str, state: &mut State, reply: &Value) -> Option<i32> {
 pub fn run(input: &str, antigravity: bool) -> i32 {
     // An agent agentd runs is on the list already.
     if std::env::var("LUCINA_AGENT_ID").is_ok_and(|a| !a.is_empty()) {
-        return 0;
+        return skipped(antigravity);
     }
     let Ok(payload) = serde_json::from_str::<Value>(input) else {
-        return 0;
+        return skipped(antigravity);
     };
     let ag = antigravity || antigravity_payload(&payload);
     let host_session = std::env::var("CLAUDE_CODE_HOST_SESSION_ID").ok();
@@ -563,7 +593,7 @@ pub fn run(input: &str, antigravity: bool) -> i32 {
     } else {
         session_id(host_session.as_deref(), &payload)
     }) else {
-        return 0;
+        return skipped(ag);
     };
     let event_key = if ag {
         "hookEventName"
@@ -595,16 +625,16 @@ pub fn run(input: &str, antigravity: bool) -> i32 {
             let last = state.v["lastBeatMs"].as_u64().unwrap_or(0);
             if !tool_beat_due(now, last, tracked, tool_call_matters(&payload)) {
                 state.save();
-                return if ag { print_antigravity(&json!({})) } else { 0 };
+                return skipped(ag);
             }
             json!({"event": "tool", "paths": pointed_paths(&payload), "workspaces": named_workspaces(&payload), "noCommands": subagent})
         }
         "SessionEnd" => {
             beat(&session, &mut state, json!({"event": "end"}));
             let _ = std::fs::remove_file(&state.path);
-            return if ag { print_antigravity(&json!({})) } else { 0 };
+            return skipped(ag);
         }
-        _ => return 0,
+        _ => return skipped(ag),
     };
     let reply = beat(&session, &mut state, body);
     state.save();
@@ -912,6 +942,25 @@ mod tests {
         assert_eq!(pointed_paths(&workspaces), want);
         let both = json!({"cwd": "/home/nez/Projects/Lucina/Other", "workspacePaths": [wt], "toolCall": {"name": "read_file", "args": {}}});
         assert_eq!(pointed_paths(&both), Vec::<String>::new(), "cwd wins");
+        // An empty `cwd` names no directory, so it is absent rather than a directory: the workspace root
+        // still points the session, and an empty one points nowhere.
+        let blank = json!({"cwd": "", "workspacePaths": [wt], "toolCall": {"name": "edit_file", "args": {"Path": format!("{wt}/a.rs")}}});
+        assert_eq!(pointed_paths(&blank), want, "an empty cwd falls back");
+        let blank_cwd = json!({"cwd": "", "workspacePaths": [wt]});
+        assert_eq!(cwd_of(&blank_cwd), wt);
+        assert_eq!(
+            cwd_of(&json!({"cwd": "", "workspacePaths": ["", wt]})),
+            "",
+            "the first root is the directory; an empty one names nothing"
+        );
+        assert_eq!(cwd_of(&json!({"cwd": "", "workspacePaths": []})), "");
+        assert_eq!(
+            pointed_paths(
+                &json!({"cwd": "", "toolCall": {"name": "edit_file", "args": {"Path": format!("{wt}/a.rs")}}})
+            ),
+            want,
+            "the file still points, with no directory at all"
+        );
         // An Antigravity `run_command` answer naming a workspace matters too.
         let started = json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "lagent task start x"}},
                             "tool_response": {"stdout": "workspace  wks_7bea30e6571a431c"},
@@ -973,5 +1022,56 @@ mod tests {
         // The whole answer of the Antigravity branch: `{}`, exit 0, no message taken with it.
         let commands = [json!({"commandId": "c1", "command": {"kind": "send", "prompt": "ping"}})];
         assert_eq!(antigravity_answer("Stop", &commands), (json!({}), false));
+    }
+
+    #[test]
+    fn a_hook_with_nothing_to_report_still_answers_antigravity() {
+        // Claude Code reads nothing when there is nothing to say; Antigravity reads an answer on every
+        // call, so a silent exit would look like a broken hook to it.
+        assert_eq!(skip_answer(true), Some(json!({})));
+        assert_eq!(skip_answer(false), None);
+        // Every path out of `run` before a beat is one of these, so each is answered. The binary's own
+        // stdout is checked in `main`'s command-line tests; here the exit code, which is the whole
+        // contract a hook may never break.
+        for (name, input) in [
+            ("broken json", "{bad".to_string()),
+            ("no json", String::new()),
+            (
+                "no conversation",
+                json!({"hookEventName": "PreInvocation"}).to_string(),
+            ),
+            (
+                "an id that is not a word",
+                json!({"conversationId": "conv 1; rm -rf /", "hookEventName": "PreInvocation"})
+                    .to_string(),
+            ),
+            (
+                "an unknown event",
+                json!({"conversationId": "conv_seam", "hookEventName": "Whatever"}).to_string(),
+            ),
+            (
+                "no event",
+                json!({"conversationId": "conv_seam"}).to_string(),
+            ),
+        ] {
+            assert_eq!(run(&input, true), 0, "{name}");
+            assert_eq!(run(&input, false), 0, "{name}");
+        }
+        // Detection answers without the flag.
+        assert_eq!(
+            run(
+                &json!({"conversationId": "conv_seam", "hookEventName": "Whatever"}).to_string(),
+                false
+            ),
+            0
+        );
+        assert_eq!(
+            run(
+                &json!({"session_id": "sess_seam", "hook_event_name": "Whatever"}).to_string(),
+                false
+            ),
+            0,
+            "a Claude payload is untouched by all of this"
+        );
     }
 }
