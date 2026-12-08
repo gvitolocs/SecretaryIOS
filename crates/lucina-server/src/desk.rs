@@ -224,6 +224,16 @@ pub fn gateway_path() -> PathBuf {
         .map_or_else(|| PathBuf::from(DEFAULT_GATEWAY), PathBuf::from)
 }
 
+/// The Cua space LucinaDesk is set up for (`LUCINA_DESK_SPACE`): the one its gateway serves.
+/// Unset or empty means this machine's own desktop.
+fn desk_space() -> String {
+    std::env::var("LUCINA_DESK_SPACE")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| lucina_computer_use::Spaces::DEFAULT_WORKSPACE_SPACE.to_owned())
+}
+
 type Gateway = tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>;
 
 async fn connect_gateway(sb: SandboxId, codecs: &str, mode: ViewMode) -> Result<Gateway, String> {
@@ -586,6 +596,17 @@ async fn mint_body(v: Result<Value, ApiError>) -> Result<Response, ApiError> {
     }
     let mode = ViewMode::parse(v.get("mode").and_then(Value::as_str).unwrap_or("watch"))
         .ok_or_else(|| ApiError::bad_request("mode must be watch or control"))?;
+    // A ticket for another desktop would hand the owner a different machine than the gateway
+    // serves; `desk_unavailable` is what sends DeskPlayer back to `/v1/computer/view`.
+    let active = lucina_computer_use::Spaces::from_env().workspace;
+    let desk = desk_space();
+    if active != desk {
+        return Err(ApiError::new(
+            503,
+            "desk_unavailable",
+            format!("LucinaDesk is configured for {desk}, not {active}"),
+        ));
+    }
     if !gateway_path().exists() {
         return Err(ApiError::new(
             503,
