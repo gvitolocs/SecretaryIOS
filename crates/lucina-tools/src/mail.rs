@@ -873,15 +873,20 @@ pub fn folder_kind(name: &str) -> &'static str {
 
 /// A folder name LuciMail may be handed: the mailbox words, nothing the shell
 /// or an IMAP command could read as more than a name.
+///
+/// The letters are Unicode ones, because a mailbox is named in the language it
+/// is read in: `lucimail folders` on an Outlook account answers `Uønsket mail`,
+/// and a folder the phone was just given cannot be refused for its `ø`.
 pub fn safe_folder(raw: &str) -> Option<String> {
     let name = raw.trim();
     let ok = !name.is_empty()
-        && name.len() <= 64
+        && name.chars().count() <= 64
         && !name.starts_with(['-', '.'])
         && !name.ends_with('/')
         && !name.contains("..")
+        && !name.chars().any(char::is_control)
         && name.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ' ' | '[' | ']' | '&')
+            c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ' ' | '[' | ']' | '&')
         });
     if ok {
         Some(name.to_string())
@@ -1932,6 +1937,32 @@ printf '%s\n' "LuciMail 0.1.0" "mylucina20  mylucina20@gmail.com"
         assert_eq!(folder_kind("Tilbud"), "promotions");
         assert_eq!(folder_kind("Arkiv"), "archive");
         assert_eq!(folder_kind("Projects"), "other");
+    }
+
+    #[test]
+    fn a_folder_named_in_danish_is_still_a_folder() {
+        // What `lucimail folders au810677` prints on a Danish Outlook mailbox.
+        assert_eq!(safe_folder("Uønsket mail").as_deref(), Some("Uønsket mail"));
+        assert_eq!(
+            safe_folder("Konti & studierabatter").as_deref(),
+            Some("Konti & studierabatter")
+        );
+        assert_eq!(folder_kind("Uønsket mail"), "junk");
+        // Sixty-four characters of them, and no more.
+        assert!(safe_folder(&"ø".repeat(64)).is_some());
+        assert!(safe_folder(&"ø".repeat(65)).is_none());
+        // A letter is no reason to let a second argument through.
+        assert!(safe_folder("junk; reboot").is_none());
+        assert!(safe_folder("-rf").is_none());
+        assert!(safe_folder("../x").is_none());
+        assert!(safe_folder("ø\nlist ada").is_none());
+        let folders =
+            parse_folders("Uønsket mail\t1000\t\\HasNoChildren\nKonti & studierabatter\n");
+        assert_eq!(
+            folders.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+            ["Uønsket mail", "Konti & studierabatter"]
+        );
+        assert_eq!(folders[0].kind, "junk");
     }
 
     #[test]
