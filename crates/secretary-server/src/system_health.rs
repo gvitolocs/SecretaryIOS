@@ -382,6 +382,56 @@ async fn get_health(State(st): State<AppState>) -> Json<Value> {
     Json(st.system_health.view(Utc::now()))
 }
 
+/// One check as the public status page sees it: the `detail` (free text from
+/// the host, which quotes paths, addresses and service output) is left out.
+#[derive(Debug, Clone)]
+pub struct CheckBrief {
+    pub name: String,
+    pub group: Group,
+    pub state: State3,
+}
+
+/// One host as the public status page sees it: no metrics, no events.
+#[derive(Debug, Clone)]
+pub struct HostChecks {
+    pub host: String,
+    pub received_at: DateTime<Utc>,
+    /// What the host itself concluded.
+    pub overall: State3,
+    /// Nothing received for [`STALE_AFTER`].
+    pub stale: bool,
+    pub checks: Vec<CheckBrief>,
+}
+
+impl HealthStore {
+    /// Every host's check states at `now`, in host name order. In memory
+    /// only, like [`HealthStore::view`], but without the metrics, the events
+    /// and the check details (see [`crate::health_page`]).
+    pub fn check_states(&self, now: DateTime<Utc>) -> Vec<HostChecks> {
+        self.file.read(|st| {
+            st.hosts
+                .iter()
+                .map(|(host, h)| HostChecks {
+                    host: host.clone(),
+                    received_at: h.received_at,
+                    overall: h.snapshot.overall,
+                    stale: now - h.received_at > STALE_AFTER,
+                    checks: h
+                        .snapshot
+                        .checks
+                        .iter()
+                        .map(|c| CheckBrief {
+                            name: c.name.clone(),
+                            group: c.group,
+                            state: c.state,
+                        })
+                        .collect(),
+                })
+                .collect()
+        })
+    }
+}
+
 pub fn store(data_dir: &Path) -> Arc<HealthStore> {
     Arc::new(HealthStore::open(data_dir))
 }

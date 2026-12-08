@@ -27,6 +27,7 @@ pub mod error;
 pub mod flaws;
 pub mod google;
 pub mod health;
+pub mod health_page;
 pub mod insights;
 pub mod keep_import;
 pub mod library;
@@ -407,6 +408,9 @@ pub fn app(state: AppState) -> Router {
 
     let api = Router::new()
         .merge(routes::public())
+        // `/health`, `/status` and `/v1/health/services`, merged here so they
+        // answer before the SPA fallback below.
+        .merge(health_page::routes())
         .merge(links::public_routes())
         .merge(todoist::public_routes())
         .merge(tasks::routes(state.clone()))
