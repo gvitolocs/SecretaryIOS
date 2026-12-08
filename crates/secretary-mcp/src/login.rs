@@ -38,7 +38,8 @@ fieldset { border:1px solid var(--line); border-radius:12px; margin:18px 0 0; pa
 legend { font-size:.85rem; color:var(--muted); padding:0 4px; }
 .scope { display:flex; gap:10px; align-items:flex-start; margin:8px 0; font-size:.92rem; }
 .scope b { display:block; }
-.row { display:flex; gap:10px; margin-top:22px; }
+/* Allow leads in the DOM so Enter submits it; row-reverse restores Deny on the left. */
+.row { display:flex; flex-direction:row-reverse; gap:10px; margin-top:22px; }
 button { flex:1; padding:11px; border-radius:10px; border:1px solid var(--line); background:transparent; color:var(--fg); font-size:1rem; cursor:pointer; }
 button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
 .err { color:var(--err); margin:12px 0 0; font-size:.95rem; }
@@ -167,7 +168,7 @@ pub fn consent_page(
 </div>
 <fieldset><legend>Allow</legend>{boxes}</fieldset>
 {err}
-<div class="row"><button type="submit" name="decision" value="deny" formnovalidate>Deny</button><button class="primary" type="submit" name="decision" value="approve">Allow</button></div>
+<div class="row"><button class="primary" type="submit" name="decision" value="approve">Allow</button><button type="submit" name="decision" value="deny" formnovalidate>Deny</button></div>
 </form>
 <p class="note foot">This connection has no tools that buy things, message other people or delete data; requests like that go to Lucina and her own confirmation flow. Revoke it any time with <code>secretary-mcp oauth revoke</code>.</p>
 <script src="/oauth/authorize/qr.js" defer></script>
@@ -265,6 +266,7 @@ const QR_JS: &str = r#"(function () {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::to_bytes;
 
     #[test]
     fn escapes() {
@@ -272,5 +274,63 @@ mod tests {
             esc("<a href=\"x\">'&"),
             "&lt;a href=&quot;x&quot;&gt;&#39;&amp;"
         );
+    }
+
+    async fn consent_html() -> String {
+        let res = consent_page(
+            "rid-1",
+            "Some Client",
+            "https://client.example/callback",
+            &Scopes::default_grant(),
+            None,
+        );
+        let bytes = to_bytes(res.into_body(), 1 << 20).await.expect("body");
+        String::from_utf8(bytes.to_vec()).expect("utf-8")
+    }
+
+    /// Enter in a text field is implicit submission, and that fires the first
+    /// submit button in DOM order: it has to be Allow, not Deny.
+    #[tokio::test]
+    async fn enter_defaults_to_allow() {
+        let html = consent_html().await;
+        let tag = "<form method=\"post\" action=\"/oauth/authorize\"";
+        let at = html.find(tag).expect("the consent form") + tag.len();
+        let form = html[at..html.find("</form>").expect("form end")].to_owned();
+
+        let approve = form
+            .find(r#"<button class="primary" type="submit" name="decision" value="approve">Allow</button>"#)
+            .expect("an approve submit button");
+        let deny = form
+            .find(r#"<button type="submit" name="decision" value="deny" formnovalidate>Deny</button>"#)
+            .expect("a deny submit button");
+        assert!(
+            approve < deny,
+            "Deny must not be the form's first submit button, Enter would submit it: {form}"
+        );
+        assert_eq!(form.matches(r#"type="submit""#).count(), 2, "{form}");
+        assert!(
+            form.contains(
+                r#"<input id="email" name="email" type="email" autocomplete="username" required>"#
+            ),
+            "Allow validates, so the form must still mark its fields required"
+        );
+        assert!(
+            form.contains(r#"<input id="password" name="password" type="password" autocomplete="current-password" required>"#),
+            "Allow validates, so the form must still mark its fields required"
+        );
+    }
+
+    /// The swap is invisible: Deny keeps its place on the left.
+    #[test]
+    fn deny_stays_on_the_left() {
+        let row = STYLE
+            .split(".row {")
+            .nth(1)
+            .expect("the .row rule")
+            .split('}')
+            .next()
+            .unwrap();
+        assert!(row.contains("display:flex"), "{row}");
+        assert!(row.contains("flex-direction:row-reverse"), "{row}");
     }
 }
