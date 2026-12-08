@@ -634,6 +634,9 @@ extension AppModel {
         case "computer":
             selectedTab = .plugins
             showComputer = true
+        case "phone":
+            selectedTab = .plugins
+            showPhone = true
         case "callers":
             selectedTab = .plugins
             showCallers = true

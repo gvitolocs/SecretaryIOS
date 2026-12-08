@@ -202,7 +202,7 @@ Every other page (release b). Screenshots are named after the route in `page-sys
 | Connections (`/links`) | Calendars, chats, AI clients | subtitle · — · **Sync calendars** | rail: waiting for your OK, next 7 days · sources | ![](page-system/links.jpg) |
 | Plugins (`/plugins`) | Everything else | count · — · — | full tile grid | ![](page-system/plugins.jpg) |
 | Agents (`/agents/*`) | Coding agents | running / permission counts · Runs · Permissions · Schedules · Usage · Map · **New run** | split: runs · the agent | ![](page-system/agents.jpg) |
-| Lucina's computer (`/computer`) | Watch and take over her desktop | connection status · Desktop · Android · **Take over** | full viewer | ![](page-system/computer.jpg) |
+| Lucina's computer (`/computer`), her phone (`/phone`) | Watch and take over her desktop, or her Android phone on tetris | connection status · Desktop · Phone · **Take over** | full viewer | ![](page-system/computer.jpg) |
 | Server (`/server-health`) | Hosts, services, incidents, deploys (owner ops dashboard, server-v2-web) | status line · Overview · Services · Incidents · Deploys, refresh icon · — | per section; host details in a sheet | ![](page-system/server-health.jpg) |
 | Secrets (`/secrets`) | Secret names by location | — · — · **Add secret** (sheet) | single | ![](page-system/secrets.jpg) |
 | Account (`/account`) | Settings of this device | device · General · Notification settings · Import · — | rail: settings cards · device, log out | ![](page-system/account.jpg) |

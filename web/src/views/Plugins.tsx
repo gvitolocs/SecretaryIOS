@@ -81,6 +81,7 @@ export const PLUGINS: Plugin[] = [
     href: "/pokemon",
   },
   { id: "computer", icon: ComputerIcon, title: () => t("computer.title"), detail: () => t("computer.detail"), href: "/computer" },
+  { id: "lucinaPhone", icon: PhoneIcon, title: () => t("computer.phoneTitle"), detail: () => t("computer.phoneDetail"), href: "/phone" },
   { id: "wardrobe", icon: HangerIcon, title: () => t("plugins.wardrobe"), detail: () => t("plugins.wardrobeDetail"), run: () => openWardrobe() },
   {
     id: "phone",

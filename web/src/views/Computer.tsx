@@ -1,4 +1,4 @@
-import { A } from "@solidjs/router";
+import { A, useSearchParams } from "@solidjs/router";
 import { createEffect, createMemo, createSignal, For, lazy, on, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { toApiError } from "../api/client";
 import {
@@ -34,7 +34,9 @@ const CHAT_PANEL_MIN_PX = 1000;
 // LucinaDesk (the RustDesk-protocol view of the desktop) in its own chunk: only the owner's live view loads it.
 const LucinaDesk = lazy(() => import("../components/DeskPlayer"));
 
-// Lucina's computer (Plugins → Lucina's computer): her Linux desktop and Android sandbox, live.
+// Lucina's computer and her phone (the Plugins cards of the same names): her Linux desktop and her
+// Android phone on tetris, live. One screen, two spaces: /computer opens on the desktop, /phone on the
+// phone, and the segment switches between them.
 //
 // "Live" embeds Cua's own viewer (H.264 over a WebSocket, through secretary-server and Lucina) in a
 // sandboxed iframe: watch-only until the owner takes over, then a control ticket with mouse,
@@ -281,9 +283,16 @@ export function pointIn(
   };
 }
 
-export default function ComputerView() {
+export default function ComputerView(props: { initialSandbox?: Sandbox } = {}) {
   const { wide, trackSlot } = useWide();
-  const [sandbox, setSandbox] = createSignal<Sandbox>(readString("local", "computer.sandbox") === "android" ? "android" : "workspace");
+  // Which screen this address asks for: the "Lucina's phone" card passes it, ?sandbox= says it, and
+  // what the owner last looked at is the fallback.
+  const [params] = useSearchParams<{ sandbox?: string }>();
+  const asked = typeof params.sandbox === "string" ? params.sandbox : "";
+  const fromUrl: Sandbox | null = asked === "android" ? "android" : asked === "workspace" ? "workspace" : null;
+  const [sandbox, setSandbox] = createSignal<Sandbox>(
+    props.initialSandbox ?? fromUrl ?? (readString("local", "computer.sandbox") === "android" ? "android" : "workspace"),
+  );
   const [mode, setMode] = createSignal<"live" | "simple">(readString("local", "computer.mode") === "simple" ? "simple" : "live");
   const [state, setState] = createSignal<ControlState | null>(null);
   const [recent, setRecent] = createSignal<AuditEntry[]>([]);
@@ -317,6 +326,8 @@ export default function ComputerView() {
    * screen, takeover bar, key bar and input card step aside while it shows.
    */
   const desk = () => sandbox() === "workspace" && mode() === "live" && !classic() && !deskBroken() && deskCapable();
+  /** The same screen, named by what it shows: her computer on the desktop, her phone on the Android space. */
+  const pageTitle = () => (sandbox() === "android" ? t("computer.phoneTitle") : t("computer.title"));
   /** The pill's key row and clipboard popover. */
   const [tools, setTools] = createSignal(false);
   /** A takeover waiting for "yes" in full screen (Lucina or an agent is mid-task). */
@@ -1091,7 +1102,7 @@ export default function ComputerView() {
   const PhoneHeader = () => <>      <A href="/plugins" class="computer-back">
         <BackIcon /> {t("plugins.title")}
       </A>
-      <h1 id="computer-title">{t("computer.title")}</h1>
+      <h1 id="computer-title">{pageTitle()}</h1>
 
       <div class="computer-bar">
         <div class="computer-seg" role="group" aria-label={t("computer.sandboxes")}>
@@ -1412,7 +1423,7 @@ export default function ComputerView() {
   );
 
   return (
-    <section ref={trackSlot} class={wide() ? "computer-desktop" : "computer-page"} aria-label={wide() ? t("computer.title") : undefined} aria-labelledby={wide() ? undefined : "computer-title"} data-full={full() ? "yes" : "no"} data-chat={chatOpen() ? "yes" : "no"} onClick={(e) => {
+    <section ref={trackSlot} class={wide() ? "computer-desktop" : "computer-page"} aria-label={wide() ? pageTitle() : undefined} aria-labelledby={wide() ? undefined : "computer-title"} data-full={full() ? "yes" : "no"} data-chat={chatOpen() ? "yes" : "no"} onClick={(e) => {
       if (!wide()) return;
       const link = (e.target as HTMLElement).closest<HTMLAnchorElement>(".pg-seg a");
       if (!link) return;
@@ -1421,7 +1432,7 @@ export default function ComputerView() {
     }}>
       <Show when={wide()} fallback={<><PhoneHeader /><Show when={!full()}><button class="btn computer-chat-toggle" type="button" aria-pressed={chatOpen()} onClick={toggleChat}>{t("computer.chatPanel")}</button></Show><Content /><Show when={!full()}><ChatPanel /></Show></>}>
         <Page class="computer-wide">
-          <PageHeader title={t("computer.title")} context={<>
+          <PageHeader title={pageTitle()} context={<>
             <span role="status">{driverLabel(state(), mine() || (desk() && deskDriving()))}</span>
             <Show when={state()?.task}>{(task) => <> · {t("computer.working", { what: task().what })}</>}</Show>
             <Show when={!mine() && !desk()}> · {t("computer.watchOnly")}</Show>
@@ -1450,4 +1461,9 @@ export default function ComputerView() {
       </Show>
     </section>
   );
+}
+
+/** The same screen opened on her phone (/phone, the "Lucina's phone" card). */
+export function PhoneView() {
+  return <ComputerView initialSandbox="android" />;
 }

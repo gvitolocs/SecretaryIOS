@@ -1,0 +1,35 @@
+# The Android half of Lucina's two computers (her Phone): cua-spacesd on the Waydroid screen, answering
+# on tetris loopback only. Installed by deploy/tetris/phone/install-user-phone.sh into
+# ~/.config/systemd/user/ of the same account as lucina-android-session.service; no root, no User= line.
+#
+# nezopt reaches it through its own tunnel unit, which forwards 127.0.0.1:32182 to this 127.0.0.1:3213,
+# and lucina-rs names it as a direct space (deploy/tetris/phone/README.md). QUIC is off (0) and the mesh
+# is off: one loopback port on one phone is the whole transport, so there is nothing to discover and
+# nothing to reach around the tunnel.
+[Unit]
+Description=cua-spacesd on her Phone: the Waydroid screen on 127.0.0.1:3213
+Requires=lucina-android-session.service
+After=lucina-android-session.service
+# Counted here, where systemd reads them; in [Service] these two keys are only warned away.
+StartLimitIntervalSec=600
+StartLimitBurst=10
+
+[Service]
+Type=simple
+Environment=DISPLAY=:100
+Environment=CUA_ENV_LISTEN=127.0.0.1:3213
+Environment=CUA_ENV_TOKEN_FILE=%h/.config/lucina-spacesd/android.token
+Environment=CUA_ENV_QUIC_PORT=0
+Environment=CUA_X_SERVER=xvfb
+Environment=CUA_AUDIO=false
+Environment=CUA_MESH=off
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 120); do xdpyinfo -display :100 >/dev/null 2>&1 && exit 0; sleep 0.5; done; echo "spacesd-android: DISPLAY :100 never came up" >&2; exit 1'
+ExecStart=/usr/local/bin/cua-spacesd
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=20s
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Invariants of deploy/tetris/ (TM-C002..C005, TM-C016), read out of the files and, where a script can be run against stubs,
+# Invariants of deploy/tetris/ (TM-C002..C005, TM-C016, TM-C024), read out of the files and, where a script can be run against stubs,
 # run: nothing here installs, starts, mounts, unlocks or contacts anything. Every scratch tree is under
 # ${TMPDIR:-$HOME/scratch/tmp}, is removed on exit (failure included) and nothing outside it is written.
 # Run by scripts/check-deploy-sh.sh (the `lagent merge` gate "deploy shell tests").
@@ -27,6 +27,12 @@ strip() { grep -v '^[[:space:]]*\(#\|//\)' "$1" > "$2"; }
 has() { grep -q -e "$1" "$2"; }
 hasnt() { ! grep -q -e "$1" "$2"; }
 count_is() { [ "$(grep -c -e "$1" "$3")" -eq "$2" ]; }
+# in_unit_section <file> <Section> <pattern>: a key that systemd will actually read from that section.
+# A key in a section systemd does not look in is only warned about, and the unit runs without it.
+in_unit_section() {
+    awk -v s="[$2]" '{ if ($0 ~ /^\[/) on = ($0 == s); else if (on) print }' "$1" | grep -q "$3"
+}
+not_in_unit_section() { ! in_unit_section "$@"; }
 # mkfake <dir> <name> <body>: an executable stub on a scratch PATH. Stubs log to $LOG.<name> and never touch the host.
 mkfake() {
     mkdir -p "$1"
@@ -707,6 +713,182 @@ check 'create: the mail directory is laid out with the vault, after it is mounte
 check 'create: the header backup is made before the vault is closed again' sh -c 'b=$(grep -n "luksHeaderBackup" '"$here"'/vault/tetris-create | head -n 1 | cut -d: -f1); u=$(grep -n "^umount\|^cryptsetup close" '"$here"'/vault/tetris-create | tail -n 1 | cut -d: -f1); [ -n "$b" ] && [ -n "$u" ] && [ "$b" -lt "$u" ]'
 check 'create: the account is a system uid with /bin/sh and linger, never a login account' sh -c "grep -q 'useradd --system --create-home --home-dir \"\$HOME_DIR\" --shell /bin/sh' '$here/vault/tetris-create' && grep -q 'loginctl enable-linger' '$here/vault/tetris-create' && grep -q 'passwd -l' '$here/vault/tetris-create'"
 
+# -- phone: her Phone on tetris (TM-C024): the Waydroid screen, its spacesd, the rootless installer ----------
+ph=$here/phone
+strip "$ph/lucina-android-session.service" "$scratch/phsess"
+strip "$ph/lucina-spacesd-android.service" "$scratch/phsd"
+check 'phone: the two new scripts parse with sh' sh -c "sh -n '$ph/lucina-android-session-run' && sh -n '$ph/install-user-phone.sh'"
+check 'phone: and with bash' sh -c "bash -n '$ph/lucina-android-session-run' && bash -n '$ph/install-user-phone.sh'"
+check 'phone: the launcher checks the tools it needs and names them' sh -c "grep -q 'for need in Xvfb cage waydroid xdpyinfo' '$ph/lucina-android-session-run' && grep -q 'missing:' '$ph/lucina-android-session-run'"
+check 'phone: nothing runs as root: no sudo, no pkexec, no su, and no bare systemctl (its advice lines excepted)' sh -c "! cat '$ph'/*.sh '$ph'/*-run '$ph'/*.service | grep -vE '^[[:space:]]*#|printf|echo' | grep -qE '(^|[[:space:]])(sudo|pkexec)([[:space:]]|\$)|^[[:space:]]*systemctl ([^-]|\$)|(^|[[:space:]])su[[:space:]]'"
+check 'phone: Xvfb is started on :100, 540x1200x24, listening on nothing' sh -c "grep -q ':100' '$ph/lucina-android-session-run' && grep -q '540x1200x24' '$ph/lucina-android-session-run' && grep -q 'Xvfb \"\\\$display\" -screen 0 \"\\\$geometry\" -nolisten tcp' '$ph/lucina-android-session-run'"
+check 'phone: readiness is asked of xdpyinfo, never a fixed sleep' sh -c "grep -q 'until xdpyinfo -display \"\\\$display\"' '$ph/lucina-android-session-run' && grep -q 'never answered' '$ph/lucina-android-session-run'"
+check 'phone: a child that has exited is known by the state the kernel keeps, since a zombie takes a signal too' sh -c "grep -q '/proc/\\\$1/stat' '$ph/lucina-android-session-run' && grep -q '\"\\\$state\" != Z' '$ph/lucina-android-session-run' && grep -q 'alive \"\\\$xvfb\"' '$ph/lucina-android-session-run' && grep -q '! alive \"\\\$session\"' '$ph/lucina-android-session-run'"
+check 'phone: cage is nested on that display, x11 backend, no local devices, drawn in software, and it runs this script as its client' sh -c "grep -q 'WLR_BACKENDS=x11 WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman LIBGL_ALWAYS_SOFTWARE=1 DISPLAY=\"\\\$display\" cage -- \"\\\$0\" --inside-cage' '$ph/lucina-android-session-run'"
+check 'phone: the launcher is one file and two runs: the unit starts the display, cage starts the Android half' sh -c "grep -q -e '--inside-cage' '$ph/lucina-android-session-run' && grep -q 'inside_cage' '$ph/lucina-android-session-run' && grep -q 'outside_cage' '$ph/lucina-android-session-run'"
+check 'phone: the Android half asks for the socket cage exports before it speaks to Waydroid at all' sh -c 'n=$(grep -n "WAYLAND_DISPLAY:-" '"$ph"'/lucina-android-session-run | head -n 1 | cut -d: -f1); w=$(grep -n "waydroid status" '"$ph"'/lucina-android-session-run | head -n 1 | cut -d: -f1); [ -n "$n" ] && [ -n "$w" ] && [ "$n" -lt "$w" ]'
+check 'phone: the session is stopped on the way out only when this run was the one that started it' sh -c "grep -q 'we_started_session' '$ph/lucina-android-session-run' && grep -q 'waydroid session stop' '$ph/lucina-android-session-run'"
+check 'phone: the Android session is started only when it is not running' sh -c "grep -q 'Session:\[\[:space:\]\]\*RUNNING' '$ph/lucina-android-session-run' && grep -q 'waydroid session start &' '$ph/lucina-android-session-run'"
+check 'phone: boot readiness is polled of sys.boot_completed, and the invalid wait-for-BOOT subcommand (waydroid 1.6.3 rejects it) is never used' sh -c "grep -q 'prop get sys.boot_completed' '$ph/lucina-android-session-run' && ! grep -q 'wait-for-BOOT' '$ph/lucina-android-session-run'"
+check 'phone: show-full-ui is a one-shot call (never backgrounded), and it is the session that is waited on, so cage and Xvfb stay up for its whole life' sh -c "grep -q 'waydroid show-full-ui || true' '$ph/lucina-android-session-run' && ! grep -q 'show-full-ui &' '$ph/lucina-android-session-run' && grep -q 'wait \"\\\$session\"' '$ph/lucina-android-session-run' && ! grep -q 'wait \"\\\$ui\"' '$ph/lucina-android-session-run'"
+check 'phone: every child it starts is killed and reaped on exit, so the lock is never left behind' sh -c "grep -q '^trap cleanup EXIT' '$ph/lucina-android-session-run' && grep -q 'kill -0 \"\$pid\" 2> /dev/null && kill -9' '$ph/lucina-android-session-run' && grep -q 'wait \"\$pid\"' '$ph/lucina-android-session-run'"
+check 'phone: a display a live server holds is refused, and a dead one is cleared' sh -c "grep -q 'is held by pid' '$ph/lucina-android-session-run' && grep -q 'rm -f \"\\\$lock\" \"\\\$sock\"' '$ph/lucina-android-session-run'"
+check 'phone: the session unit runs the installed launcher, by %h' has 'ExecStart=%h/.local/libexec/lucina-android-session-run' "$scratch/phsess"
+check 'phone: neither user unit names a system unit as a dependency, nor a User= of its own' sh -c "! grep -qE '^(After|Wants|Requires|BindsTo|Upstarts)=.*(waydroid-container|tailscaled|network-online|\.service)' '$scratch/phsess' && ! grep -qE '^(After|Wants|Requires|BindsTo)=.*waydroid-container' '$scratch/phsd' && ! grep -q '^User=' '$scratch/phsess' && ! grep -q '^User=' '$scratch/phsd'"
+check 'phone: the session unit restarts on failure and gives its children a stop window' sh -c "grep -q '^Restart=on-failure' '$scratch/phsess' && grep -q '^TimeoutStopSec=' '$scratch/phsess'"
+check 'phone: the session unit counts its restarts in [Unit], where a user manager reads them' in_unit_section "$scratch/phsess" Unit '^StartLimitIntervalSec=600$'
+check 'phone: and never in [Service], where the very same two keys are only warned away' not_in_unit_section "$scratch/phsess" Service '^StartLimit'
+check 'phone: the spacesd unit counts its restarts in [Unit] as well' in_unit_section "$scratch/phsd" Unit '^StartLimitBurst=10$'
+check 'phone: and names none of them in [Service]' not_in_unit_section "$scratch/phsd" Service '^StartLimit'
+check 'phone: spacesd waits for the session unit and for DISPLAY :100 answering, before it starts' sh -c "grep -q '^Requires=lucina-android-session.service' '$scratch/phsd' && grep -q '^After=lucina-android-session.service' '$scratch/phsd' && grep -q 'ExecStartPre=.*xdpyinfo -display :100' '$scratch/phsd'"
+check 'phone: spacesd waits before ExecStart, not after' sh -c 'p=$(grep -n "^ExecStartPre=" '"$scratch"'/phsd | head -n 1 | cut -d: -f1); s=$(grep -n "^ExecStart=" '"$scratch"'/phsd | head -n 1 | cut -d: -f1); [ -n "$p" ] && [ -n "$s" ] && [ "$p" -lt "$s" ]'
+check 'phone: spacesd is on the phone loopback :3213, reads :100, and is one binary of its own' sh -c "grep -q '^Environment=CUA_ENV_LISTEN=127[.]0[.]0[.]1:3213$' '$scratch/phsd' && grep -q '^Environment=DISPLAY=:100$' '$scratch/phsd' && grep -q '^ExecStart=/usr/local/bin/cua-spacesd$' '$scratch/phsd'"
+check 'phone: spacesd runs with the desktop-only settings (no QUIC, no mesh, no audio, xvfb)' sh -c "for e in 'CUA_ENV_QUIC_PORT=0' 'CUA_X_SERVER=xvfb' 'CUA_AUDIO=false' 'CUA_MESH=off'; do grep -q \"^Environment=\$e\$\" '$scratch/phsd' || exit 1; done"
+check 'phone: the credential file the unit names is the one the installer makes' sh -c "grep -q '^Environment=CUA_ENV_TOKEN_FILE=%h/\\.config/lucina-spacesd/android\\.token$' '$scratch/phsd' && grep -q '^cred=\\\$confdir/android\\.token$' '$ph/install-user-phone.sh' && grep -q '^confdir=\\\$home/\\.config/lucina-spacesd$' '$ph/install-user-phone.sh'"
+check 'phone: the launcher the unit runs is the one the installer installs' sh -c "grep -q 'install -m 0755 \"\\\$here/lucina-android-session-run\" \"\\\$libexec/lucina-android-session-run\"' '$ph/install-user-phone.sh' && grep -q '^libexec=\\\$home/\\.local/libexec$' '$ph/install-user-phone.sh'"
+check 'phone: the installer is idempotent by construction: install -d, install -m, and a credential only when absent' sh -c "grep -q 'install -d -m 0755' '$ph/install-user-phone.sh' && grep -q 'if \[ -s \"\\\$cred\" \]' '$ph/install-user-phone.sh' && grep -q 'chmod 0600 \"\\\$cred\"' '$ph/install-user-phone.sh'"
+check 'phone: the credential is 32 bytes read from the urandom pool, umask 077, written once' sh -c "grep -q 'umask 077; od -An -N32 -tx1 /dev/urandom' '$ph/install-user-phone.sh'"
+check 'phone: the units go to the account manager and are enabled there, reloaded first' sh -c "grep -q '^systemctl --user daemon-reload$' '$ph/install-user-phone.sh' && grep -q 'systemctl --user enable --now' '$ph/install-user-phone.sh'"
+check 'phone: the runbook names the tunnel, both ports and all four lucina-rs names' sh -c "for n in 'lucina-tetris-tunnel.service' '127[.]0[.]0[.]1:32181' '127[.]0[.]0[.]1:32182' 'LUCINA_CUA_WORKSPACE_SPACE=direct:127[.]0[.]0[.]1:32181' 'LUCINA_CUA_ANDROID_SPACE=direct:127[.]0[.]0[.]1:32182' 'LUCINA_CUA_WORKSPACE_SHELL' 'LUCINA_CUA_ANDROID_SHELL' 'tetris-cua-mcp[.]sh' 'tetris-android-cua-mcp[.]sh'; do grep -q \"\$n\" '$ph/README.md' || exit 1; done"
+check 'phone: the runbook says the installer needs no root, by name' sh -c "grep -qi 'no sudo' '$ph/README.md' && grep -q 'install-user-phone.sh' '$ph/README.md'"
+check 'phone: the desktop half stays as it was: 3211 and 3213 both named, 3213 as the new one' sh -c "grep -q '3211' '$ph/README.md' && grep -q '3213' '$ph/README.md'"
+check 'phone: the runbook names the card the owner gets and the route it opens' sh -c "grep -q \"Lucina.s phone\" '$ph/README.md' && grep -q '/phone' '$ph/README.md'"
+
+# -- phone: the launcher, run against stubs: order, the display cage gets, and the cleanup under it ------
+pl=$scratch/pl
+mkdir -p "$pl/bin" "$pl/tmp" "$pl/rt/waydroid"
+mkfake "$pl/bin" Xvfb 'echo "Xvfb $*" >> "$LOG.calls"
+[ -z "${FAKE_XVFB_DIE:-}" ] || exit 1
+printf "%s\n" "$$" > "$LOG.xvfbpid"
+printf "%s\n" "$$" > "$ANDROID_TMPDIR/.X100-lock"
+printf "%s\n" "$$" > "$ANDROID_TMPDIR/.X100-up"
+while :; do sleep 0.2; done'
+mkfake "$pl/bin" xdpyinfo 'echo "xdpyinfo $*" >> "$LOG.calls"
+[ -e "$ANDROID_TMPDIR/.X100-up" ] || exit 1   # a server that is gone answers nothing'
+mkfake "$pl/bin" cage 'echo "cage $DISPLAY $WLR_BACKENDS $WLR_LIBINPUT_NO_DEVICES $WLR_RENDERER $LIBGL_ALWAYS_SOFTWARE $*" >> "$LOG.calls"
+[ -z "${FAKE_CAGE_DIE:-}" ] || exit 1
+[ "$1" = -- ] || exit 1   # cage takes the client it runs after a bare --
+shift
+# What cage does for the command it runs: it makes a Wayland socket of its own and names that socket in the
+# environment of the child. Nothing may start an Android session before this point.
+WAYLAND_DISPLAY=wayland-0
+export WAYLAND_DISPLAY
+exec "$@"'
+mkfake "$pl/bin" waydroid 'echo "waydroid $*" >> "$LOG.calls"
+if [ "$1" = status ]; then
+    # RUNNING only while a live session process holds the session up; a dead pid is a stopped session.
+    if [ -e "$XDG_RUNTIME_DIR/waydroid/session.up" ]; then
+        sp=$(head -n 1 "$XDG_RUNTIME_DIR/waydroid/session.up" 2> /dev/null | tr -dc "0-9")
+        if [ -n "$sp" ] && kill -0 "$sp" 2> /dev/null; then printf "Session:       RUNNING\n"
+        else printf "Session:       STOPPED\n"; fi
+    elif [ "${FAKE_SESSION:-}" = RUNNING ] && [ -e "$XDG_RUNTIME_DIR/waydroid/shown" ]; then
+        printf "Session:       STOPPED\n"   # a session we only joined, ending once its UI has been shown
+    else printf "Session:       %s\n" "${FAKE_SESSION:-STOPPED}"
+    fi
+elif [ "$1" = session ] && [ "${2:-}" = start ]; then
+    [ -n "${FAKE_SESSION_DIE:-}" ] && exit 1
+    printf "%s\n" "$$" > "$XDG_RUNTIME_DIR/waydroid/session.up"
+    # The session stays up for its whole life. It ends shortly after boot here, so a run that (correctly)
+    # waits on the session and not on the one-shot show-full-ui still comes down on its own.
+    until [ -e "$XDG_RUNTIME_DIR/waydroid/boot.done" ]; do sleep 0.1; done
+    sleep 0.3
+    exit 0
+elif [ "$1" = session ] && [ "${2:-}" = stop ]; then
+    rm -f "$XDG_RUNTIME_DIR/waydroid/session.up"
+elif [ "$1" = prop ] && [ "${2:-}" = get ] && [ "${3:-}" = sys.boot_completed ]; then
+    printf "1\n"
+    : > "$XDG_RUNTIME_DIR/waydroid/boot.done"
+elif [ "$1" = show-full-ui ]; then
+    : > "$XDG_RUNTIME_DIR/waydroid/shown"
+fi
+exit 0'
+phonereset() { rm -f "$log.calls" "$log.xvfbpid" "$pl/tmp/.X100-lock" "$pl/tmp/.X100-up" "$pl/rt/waydroid/session.up" "$pl/rt/waydroid/boot.done" "$pl/rt/waydroid/shown"; }
+runphone() { # runphone [VAR=value ...]: the launcher, against the scratch tree exactly as it stands
+    rc=0
+    env LOG="$log" PATH="$pl/bin:$PATH" XDG_RUNTIME_DIR="$pl/rt" ANDROID_TMPDIR="$pl/tmp" "$@" \
+        sh "$ph/lucina-android-session-run" > "$scratch/ph.out" 2>&1 || rc=$?
+}
+phonelaunch() { phonereset; runphone "$@"; }
+phonelaunch
+check 'phone: against stubs it comes up and exits clean' [ "$rc" -eq 0 ]
+check 'phone: Xvfb is asked for :100 at 540x1200x24 with no tcp' sh -c "grep -q '^Xvfb :100 -screen 0 540x1200x24 -nolisten tcp$' '$log.calls'"
+check 'phone: the display comes up, then cage, and every Waydroid call after cage (a session needs the socket cage makes, so it cannot precede it)' sh -c 'c=$(grep -n "^cage " '"$log"'.calls | head -n 1 | cut -d: -f1); for p in "^Xvfb " "^xdpyinfo "; do l=$(grep -n "$p" '"$log"'.calls | head -n 1 | cut -d: -f1); [ -n "$l" ] && [ -n "$c" ] && [ "$l" -lt "$c" ] || exit 1; done; for p in "^waydroid status$" "^waydroid session start$" "^waydroid prop get sys.boot_completed$" "^waydroid show-full-ui$"; do l=$(grep -n "$p" '"$log"'.calls | head -n 1 | cut -d: -f1); [ -n "$l" ] && [ -n "$c" ] && [ "$l" -gt "$c" ] || exit 1; done'
+check 'phone: cage is handed the display, the x11 backend, no devices, software rendering and this script again as its client' sh -c "grep -q '^cage :100 x11 1 pixman 1 -- $ph/lucina-android-session-run --inside-cage$' '$log.calls'"
+check 'phone: a stopped session is started, and its boot is polled (never the invalid wait-for-BOOT)' sh -c "grep -q '^waydroid session start$' '$log.calls' && grep -q '^waydroid prop get sys.boot_completed$' '$log.calls' && ! grep -q 'wait-for-BOOT' '$log.calls'"
+check 'phone: the UI is shown on the session, and the session it started itself is stopped on the way out' sh -c "grep -q '^waydroid show-full-ui$' '$log.calls' && grep -q '^waydroid session stop$' '$log.calls' && ! [ -e '$pl/rt/waydroid/session.up' ]"
+check 'phone: the Xvfb it started is gone when it exits (no server, no lock left owned)' sh -c "! kill -0 \"$(cat "$log.xvfbpid")\" 2> /dev/null"
+phonelaunch FAKE_SESSION=RUNNING
+check 'phone: a session that already runs is not started a second time' sh -c "grep -q '^waydroid status$' '$log.calls' && ! grep -q '^waydroid session start$' '$log.calls'"
+check 'phone: a session it only joined is left running for whoever started it' sh -c "! grep -q '^waydroid session stop$' '$log.calls'"
+phonelaunch FAKE_SESSION_DIE=1
+check 'phone: a session start that dies without ever running ends the run, shows no UI, and takes the display down with it' sh -c "[ \"$rc\" -ne 0 ] && grep -q 'session start died' '$scratch/ph.out' && ! grep -q '^waydroid show-full-ui$' '$log.calls' && ! kill -0 \"$(cat "$log.xvfbpid")\" 2> /dev/null"
+phonelaunch FAKE_CAGE_DIE=1
+check 'phone: cage down at once ends the run, and nothing at all is asked of Waydroid outside it' sh -c "[ \"$rc\" -ne 0 ] && ! grep -q '^waydroid ' '$log.calls'"
+phonelaunch FAKE_XVFB_DIE=1
+check 'phone: an Xvfb that dies at once ends the run, names itself, and cage is never started' sh -c "[ \"$rc\" -ne 0 ] && grep -q 'Xvfb on :100 died' '$scratch/ph.out' && ! grep -q '^cage ' '$log.calls'"
+phonereset
+rc=0
+env LOG="$log" PATH="$pl/bin:$PATH" XDG_RUNTIME_DIR="$pl/rt" ANDROID_TMPDIR="$pl/tmp" WAYLAND_DISPLAY= \
+    sh "$ph/lucina-android-session-run" --inside-cage > "$scratch/phw.out" 2>&1 || rc=$?
+check 'phone: as the client of cage, with no Wayland socket it refuses and asks Waydroid for nothing' sh -c "[ \"$rc\" -ne 0 ] && grep -q 'no WAYLAND_DISPLAY' '$scratch/phw.out' && [ ! -e '$log.calls' ]"
+phonereset
+printf '%s\n' "$$" > "$pl/tmp/.X100-lock"
+runphone
+check 'phone: a display a live process holds is refused, naming that pid, and starts nothing' sh -c "[ \"$rc\" -ne 0 ] && grep -q 'is held by pid' '$scratch/ph.out' && [ ! -e '$log.calls' ]"
+phonereset
+printf '999999\n' > "$pl/tmp/.X100-lock"
+runphone
+check 'phone: the lock of a server that is gone is cleared, and the screen comes up' sh -c "[ \"$rc\" -eq 0 ] && grep -q '^cage ' '$log.calls'"
+check 'phone: without a run dir it refuses, since Waydroid cannot be reached there' sh -c 'rc=0; env LOG="'"$log"'" PATH="'"$pl"'/bin:$PATH" XDG_RUNTIME_DIR= ANDROID_TMPDIR="'"$pl"'/tmp" sh "'"$ph"'/lucina-android-session-run" > "'"$scratch"'/phn.out" 2>&1 || rc=$?; [ "$rc" -ne 0 ] && grep -q "XDG_RUNTIME_DIR is not set" "'"$scratch"'/phn.out"'
+
+# -- phone: install-user-phone.sh, run against a scratch home and a stub systemctl -----------------------------
+pi=$scratch/pi
+mkdir -p "$pi/home" "$pi/bin" "$pi/rt"
+mkfake "$pi/bin" systemctl 'echo "systemctl $*" >> "$LOG.systemctl"'
+mkfake "$pi/bin" loginctl 'echo "loginctl $*" >> "$LOG.loginctl"'
+runinstaller() { # runinstaller [VAR=value ...]: the installer, for the scratch account only
+    rc=0
+    env HOME="$pi/home" XDG_RUNTIME_DIR="$pi/rt" PATH="$pi/bin:$PATH" LOG="$log" ${1+"$@"} \
+        sh "$ph/install-user-phone.sh" > "$scratch/pi.out" 2>&1 || rc=$?
+}
+rm -f "$log".systemctl "$log".loginctl
+runinstaller
+check 'phone: the installer succeeds for one account, with no root at all' [ "$rc" -eq 0 ]
+check 'phone: it puts the launcher in .local/libexec, executable' [ -x "$pi/home/.local/libexec/lucina-android-session-run" ]
+check 'phone: it puts both units in the account systemd user directory' sh -c "[ -f '$pi/home/.config/systemd/user/lucina-android-session.service' ] && [ -f '$pi/home/.config/systemd/user/lucina-spacesd-android.service' ]"
+check 'phone: the units it installed are the ones in the repository, byte for byte' sh -c "cmp -s '$ph/lucina-android-session.service' '$pi/home/.config/systemd/user/lucina-android-session.service' && cmp -s '$ph/lucina-spacesd-android.service' '$pi/home/.config/systemd/user/lucina-spacesd-android.service'"
+check 'phone: the credential is 0600 and 64 hex digits: 32 bytes' sh -c "m=\$(stat -c %a '$pi/home/.config/lucina-spacesd/android.token'); v=\$(cat '$pi/home/.config/lucina-spacesd/android.token'); [ \"\$m\" = 600 ] && printf '%s' \"\$v\" | grep -qE '^[0-9a-f]{64}$' && ! [ -e '$pi/home/.config/lucina-spacesd/android.token.new' ]"
+check 'phone: the installer asks logind to keep the account manager up over logout, and insists on nothing' sh -c "grep -q 'loginctl enable-linger \"\$(id -un)\"' '$ph/install-user-phone.sh' && grep -q '2> /dev/null || true' '$ph/install-user-phone.sh'"
+check 'phone: and the one run asked for is this account, never a named one' sh -c "[ \"\$(grep -c '^loginctl enable-linger ' '$log.loginctl')\" -eq 1 ] && grep -q \"^loginctl enable-linger \$(id -un)\$\" '$log.loginctl'"
+check 'phone: it reloads the manager first, then enables and starts both units, by --user' sh -c "[ \"\$(grep -c '^systemctl --user enable --now ' '$log.systemctl')\" -eq 2 ] && [ \"\$(grep -c '^systemctl --user daemon-reload$' '$log.systemctl')\" -eq 1 ] && [ \"\$(head -n 1 '$log.systemctl')\" = 'systemctl --user daemon-reload' ] && ! grep -v '^systemctl --user ' '$log.systemctl' | grep -q ."
+saved=$(cat "$pi/home/.config/lucina-spacesd/android.token")
+find "$pi" -type f | sort > "$scratch/pi.before"
+runinstaller
+find "$pi" -type f | sort > "$scratch/pi.after"
+check 'phone: a second run creates no file anywhere: the tree is exactly what it was' cmp -s "$scratch/pi.before" "$scratch/pi.after"
+check 'phone: a second run keeps the credential nezopt already holds' [ "$(cat "$pi/home/.config/lucina-spacesd/android.token")" = "$saved" ]
+check 'phone: and says it kept it' has 'keeping the credential' "$scratch/pi.out"
+check 'phone: a second run changes no file the first made: the launcher is replaced with the same bytes' sh -c "cmp -s '$ph/lucina-android-session-run' '$pi/home/.local/libexec/lucina-android-session-run'"
+check 'phone: no writing command in it names a path outside the account: every target is home-relative' sh -c "! grep -E '(install|mkdir|chmod|rm|mv|cp|touch)[[:space:]]' '$ph/install-user-phone.sh' | grep -E '(/etc/|/srv/|/var/|/usr/|/root/|/home/[a-z])' | grep -q ."
+rc=0
+rm -f "$log".systemctl
+env HOME="$pi/home" XDG_RUNTIME_DIR= INSTALL_RUN_DIRS="$pi/nodir" PATH="$pi/bin:$PATH" LOG="$log" \
+    sh "$ph/install-user-phone.sh" > "$scratch/pin.out" 2>&1 || rc=$?
+check 'phone: with no run dir in the environment and no logind one either it refuses and enables nothing' sh -c "[ \"$rc\" -ne 0 ] && grep -q 'XDG_RUNTIME_DIR is not set' '$scratch/pin.out' && ! [ -s '$log.systemctl' ]"
+# The case the phone actually gives: a non-interactive ssh, where the environment names no run dir but
+# logind has made one for the uid all the same. There is a manager to install into, and it is used.
+rm -f "$log".systemctl
+mkdir -p "$pi/$(id -u)"
+rc=0
+env HOME="$pi/home" XDG_RUNTIME_DIR= INSTALL_RUN_DIRS="$pi" PATH="$pi/bin:$PATH" LOG="$log" \
+    sh "$ph/install-user-phone.sh" > "$scratch/pif.out" 2>&1 || rc=$?
+check 'phone: with nothing but the logind run dir to go by it takes it, says so, and installs like any other run' sh -c "[ \"$rc\" -eq 0 ] && grep -q 'XDG_RUNTIME_DIR was not in the environment' '$scratch/pif.out' && [ \"\$(grep -c '^systemctl --user enable --now ' '$log.systemctl')\" -eq 2 ]"
+# Nothing outside the account is touched even when the pieces are missing: it checks its own directory first.
+rc=0
+env HOME="$pi/nohome" XDG_RUNTIME_DIR="$pi/rt" PATH="$pi/bin:$PATH" LOG="$log" sh "$ph/install-user-phone.sh" > "$scratch/ph2.out" 2>&1 || rc=$?
+check 'phone: an account with no home yet gets the tree it needs, not an error' sh -c "[ \"$rc\" -eq 0 ] && [ -f '$pi/nohome/.config/lucina-spacesd/android.token' ]"
+rm -f "$log".systemctl
+
 # -- no secrets, no real keys, no tokens anywhere under deploy/tetris/ -------------------------------------------
 check 'secrets: no private key material in any file' sh -c "! grep -rIl 'BEGIN [A-Z ]*PRIVATE KEY' '$here'"
 check 'secrets: no real ssh public key blob (both key slots are placeholders)' sh -c "! grep -rIlE 'ssh-(ed25519|rsa|ecdsa|ed448|dss) AAAA[A-Za-z0-9+/]{20,}' '$here'"
@@ -730,13 +912,13 @@ check 'receive: the forced command, the install target and the README all name t
 check 'readme: lists the service account and says the owner.s own login into the phone is untouched' sh -c "grep -q 'lucina-svc' '$here/README.md' && grep -qi 'standing login' '$here/README.md'"
 
 # -- nothing here runs anything on a host: every script is a template or needs stubs to do anything ------------
-check 'no file here is executed by the repo: only templates, tests and the two named scripts exist' sh -c "ls '$here' | grep -v '^\(README.md\|90-alert.conf\|install-binary.sh\|tetris-receive\|test-tetris.sh\|exposure\|vault\)\$' | grep -q . && exit 1; exit 0"
+check 'no file here is executed by the repo: only templates, tests and the named scripts exist' sh -c "ls '$here' | grep -v '^\(README.md\|90-alert.conf\|install-binary.sh\|tetris-receive\|test-tetris.sh\|exposure\|phone\|vault\)\$' | grep -q . && exit 1; exit 0"
 check 'the three templates that would touch a host are named TEMPLATE and say applied by nobody' sh -c "for f in '$x'/*; do case \$f in *README*) continue;; esac; grep -q 'TEMPLATE' \"\$f\" || exit 1; done"
 check 'no user unit here runs as a named or privileged account (it is a user manager)' sh -c "! grep -rn '^User=\|User=root' '$here/vault' '$x/tetris-forward.service'"
 exect=$(find "$here" -type f -perm -u+x | sed "s#$here/##" | sort | tr '\n' ' ')
-want=$(printf '%s\n' install-binary.sh tetris-receive test-tetris.sh vault/tetris-create vault/tetris-lock vault/tetris-unlock vault/tetris-verify | sort | tr '\n' ' ')
+want=$(printf '%s\n' install-binary.sh phone/install-user-phone.sh phone/lucina-android-session-run tetris-receive test-tetris.sh vault/tetris-create vault/tetris-lock vault/tetris-unlock vault/tetris-verify | sort | tr '\n' ' ')
 check 'only the scripts meant to run are executable, and all of them are' [ "$exect" = "$want" ]
-check 'every shell script here parses: the pusher with bash, the four vault scripts and the receiver with sh' sh -c "bash -n '$here/install-binary.sh' && for f in '$here/tetris-receive' '$here/vault/tetris-create' '$here/vault/tetris-unlock' '$here/vault/tetris-lock' '$here/vault/tetris-verify' '$here/test-tetris.sh'; do sh -n \"\$f\" || exit 1; done"
+check 'every shell script here parses: the pusher with bash, the vault scripts, the receiver and the two phone scripts with sh' sh -c "bash -n '$here/install-binary.sh' && for f in '$here/tetris-receive' '$here/vault/tetris-create' '$here/vault/tetris-unlock' '$here/vault/tetris-lock' '$here/vault/tetris-verify' '$here/test-tetris.sh' '$here/phone/lucina-android-session-run' '$here/phone/install-user-phone.sh'; do sh -n \"\$f\" || exit 1; done"
 check 'the receiver and the pusher agree on the command shape (install <name> <sha256> <commit>)' sh -c "grep -q 'install \$unit \$sha \$head' '$here/install-binary.sh' && grep -q \"only 'install <name> <sha256> <commit>'\" '$here/tetris-receive'"
 
 if [ -n "$fails" ]; then

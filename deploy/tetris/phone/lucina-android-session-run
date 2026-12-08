@@ -1,0 +1,202 @@
+#!/bin/sh
+# Lucina's Phone screen (TM-C024): the Waydroid container, drawn on a display of its own.
+#
+# tetris serves two spaces: her Computer on the phone's own desktop (:99) and her Phone here, on :100.
+# Waydroid hands its UI out as a Wayland socket of the Android session, and nothing on the login side
+# would show that socket, so the picture goes through a nested compositor: Xvfb owns a 540x1200x24
+# screen (the phone's own 9:20 aspect, so a viewer sees a phone and not a letterboxed desktop), cage
+# runs on that X11 screen as its only surface, and cua-spacesd is pointed at exactly that display by
+# lucina-spacesd-android.service.
+#
+# The order of the two halves is not free: `waydroid session start` comes up as a Wayland client and asks
+# for WAYLAND_DISPLAY the moment it starts, so it dies at once on a login that has no compositor running.
+# The session cannot precede cage. cage therefore takes this same script as its client (`--inside-cage`
+# below): the second run, in cage's own environment, where WAYLAND_DISPLAY names the socket cage just made,
+# is the one that starts the Android session and shows its UI.
+#
+# WLR_RENDERER=pixman and LIBGL_ALWAYS_SOFTWARE=1: the account holding her Phone is not on tetris's render
+# group, so a GPU it cannot open is not on the table, and libEGL saying so once a second is no log either.
+# A 540x1200 screen of Android is small, and pixman draws it well enough.
+#
+# It needs no root and asks for none: the Android container itself is the distro's own
+# waydroid-container.service, and this script is the login user's private screen beside it. Started,
+# stopped and installed by install-user-phone.sh in this directory; the runbook is README.md.
+set -eu
+CDPATH=
+
+display=${ANDROID_DISPLAY:-:100}
+geometry=${ANDROID_GEOMETRY:-540x1200x24}
+number=${display#:}
+# Where X11 puts a server's lock file and its socket. Only a test moves it; the name is not a knob.
+tmpdir=${ANDROID_TMPDIR:-/tmp}
+lock=$tmpdir/.X${number}-lock
+sock=$tmpdir/.X11-unix/X${number}
+
+# The Waydroid session's socket lives in the run dir; without it waydroid cannot be reached at all.
+[ -n "${XDG_RUNTIME_DIR:-}" ] || {
+    printf 'lucina-android-session: XDG_RUNTIME_DIR is not set; run this from the user manager\n' >&2
+    exit 1
+}
+
+missing=''
+for need in Xvfb cage waydroid xdpyinfo od; do
+    command -v "$need" > /dev/null 2>&1 || missing="$missing $need"
+done
+[ -z "$missing" ] || {
+    printf 'lucina-android-session: missing:%s (sudo apt install xvfb cage waydroid x11-utils)\n' "$missing" >&2
+    exit 1
+}
+
+xvfb=''
+session=''
+cage=''
+# Whether the Android session is ours or one we only joined; only ours is ours to stop.
+we_started_session=''
+
+# Every child we started, down in the reverse order they came up, and reaped: a display left holding a
+# dead server's lock file would make the next start refuse.
+cleanup() {
+    trap - EXIT
+    for pid in $cage $xvfb; do
+        kill "$pid" 2> /dev/null || true
+    done
+    # Stopping the session is how it comes down in an orderly way; the kill after it is only for the one
+    # that would not take the hint. A session we merely joined is left running for whoever started it.
+    if [ -n "$we_started_session" ]; then
+        waydroid session stop > /dev/null 2>&1 || true
+        kill $session 2> /dev/null || true
+    fi
+    sleep 1
+    for pid in $cage $session $xvfb; do
+        kill -0 "$pid" 2> /dev/null && kill -9 "$pid" 2> /dev/null || true
+        wait "$pid" 2> /dev/null || true
+    done
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+# Whether a child of ours is still working. `kill -0` cannot answer this: a child that has exited stays
+# in the process table as a zombie until it is waited for, and a signal reaches a zombie as happily as a
+# live one. Its state, read where the kernel keeps it, does tell.
+alive() {
+    [ -n "$1" ] || return 1
+    state=$(sed -e 's/.*)[[:space:]]*//' -e 's/[[:space:]].*//' -- "/proc/$1/stat" 2> /dev/null) || return 1
+    [ "$state" != Z ]
+}
+
+# ---- run as cage's client: the Android session, and its UI on cage's socket -------------------------------
+# cage exports WAYLAND_DISPLAY to the command it runs, which is exactly what makes this half able to start a
+# session at all. Nothing here belongs to the display: by now Xvfb and cage are the parent's business.
+inside_cage() {
+    [ -n "${WAYLAND_DISPLAY:-}" ] || {
+        printf 'lucina-android-session: cage handed us no WAYLAND_DISPLAY; there is no socket to show on\n' >&2
+        exit 1
+    }
+
+    # `waydroid session start` is the session's own foreground process, so it runs beside us and dies with
+    # us. The container manager (a system unit, root's) must already hold the container up.
+    if waydroid status 2> /dev/null | grep -q '^Session:[[:space:]]*RUNNING'; then
+        printf 'lucina-android-session: the Android session is already running\n'
+    else
+        waydroid session start &
+        session=$!
+        we_started_session=1
+        # Readiness is asked of the session itself, the same way it is asked anywhere else: `waydroid status`
+        # answers RUNNING only once its ipc socket is there to speak over. A start that dies on the way there
+        # is not a screen worth opening, but it takes a moment to settle, so two seconds pass before a death
+        # is believed.
+        tries=0
+        until waydroid status 2> /dev/null | grep -q '^Session:[[:space:]]*RUNNING'; do
+            tries=$((tries + 1))
+            [ "$tries" -lt 180 ] || {
+                printf 'lucina-android-session: the Android session is not running after 90 s\n' >&2
+                exit 1
+            }
+            if [ "$tries" -gt 4 ] && ! alive "$session"; then
+                printf 'lucina-android-session: waydroid session start died\n' >&2
+                exit 1
+            fi
+            sleep 0.5
+        done
+    fi
+
+    # Boot completion is polled, not waited for by a subcommand: waydroid 1.6.3 has no BOOT-wait action at
+    # all (its argument parser rejects one outright), and the only honest readiness signal is the Android
+    # property that flips when the framework is up. It is asked of the running session, so a session that
+    # dies mid-boot is caught early rather than after the whole window.
+    tries=0
+    until [ "$(waydroid prop get sys.boot_completed 2> /dev/null || true)" = "1" ]; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 90 ] || {
+            printf 'lucina-android-session: Android has not finished booting in 90 s; showing what is there\n' >&2
+            break
+        }
+        if [ -n "$we_started_session" ] && ! alive "$session"; then
+            printf 'lucina-android-session: the session died during boot\n' >&2
+            exit 1
+        fi
+        sleep 1
+    done
+
+    # `waydroid show-full-ui` is a one-shot ipc call (showFullUI returns as soon as it has named the active
+    # apps, or after its own 20 s timeout); it is not the session and must never be waited on as if it were.
+    # It only focuses the UI here. What holds this process, and so cage and Xvfb with it, open is the session
+    # daemon itself: `waydroid session start` is the foreground process for the lifetime of the session.
+    waydroid show-full-ui || true
+    printf 'lucina-android-session: her Phone is on %s over %s; cua-spacesd may serve it\n' "$display" "$WAYLAND_DISPLAY"
+    if [ -n "$we_started_session" ]; then
+        # We own the session, so we are up exactly as long as it is: waiting on it keeps the display alive
+        # for the whole session rather than the 20 s show-full-ui happens to take.
+        wait "$session"
+    else
+        # The session was already running when we arrived, so there is no process of ours to wait on. Hold
+        # the screen for as long as that session stays up, and come down the moment it does not.
+        while waydroid status 2> /dev/null | grep -q '^Session:[[:space:]]*RUNNING'; do
+            sleep 1
+        done
+    fi
+}
+
+# ---- run by the unit: the display, and cage upon it -------------------------------------------------------
+outside_cage() {
+    # A lock whose server is gone is ours to clear; a lock a live server holds is not ours to steal.
+    if [ -e "$lock" ]; then
+        owner=$(head -n 1 "$lock" 2> /dev/null | tr -dc '0-9' | head -c 9)
+        if [ -n "$owner" ] && kill -0 "$owner" 2> /dev/null; then
+            printf 'lucina-android-session: %s is held by pid %s; stop it or set ANDROID_DISPLAY\n' "$display" "$owner" >&2
+            exit 1
+        fi
+        rm -f "$lock" "$sock"
+    fi
+
+    # -nolisten tcp: the screen is reachable from this account's own processes and from nothing else.
+    Xvfb "$display" -screen 0 "$geometry" -nolisten tcp &
+    xvfb=$!
+
+    # The socket answers before the server is ready for clients, so readiness is polled, not assumed. A
+    # server that dies at once (a bad geometry, a taken display) must not wait out the whole loop.
+    tries=0
+    until xdpyinfo -display "$display" > /dev/null 2>&1; do
+        alive "$xvfb" || {
+            printf 'lucina-android-session: Xvfb on %s died at once\n' "$display" >&2
+            exit 1
+        }
+        tries=$((tries + 1))
+        [ "$tries" -lt 120 ] || {
+            printf 'lucina-android-session: %s never answered in 60 s\n' "$display" >&2
+            exit 1
+        }
+        sleep 0.5
+    done
+    printf 'lucina-android-session: %s is up at %s\n' "$display" "$geometry"
+
+    # cage with one backend and no devices: the only thing on this screen is Waydroid's UI, and the touches
+    # come from cua-spacesd through the display, never from a local input device. The client cage runs is
+    # this script again, because the session it starts can only begin once cage has made its socket.
+    WLR_BACKENDS=x11 WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman LIBGL_ALWAYS_SOFTWARE=1 DISPLAY="$display" cage -- "$0" --inside-cage &
+    cage=$!
+    printf 'lucina-android-session: the screen is drawn on %s; cage holds it\n' "$display"
+    wait "$cage"
+}
+
+if [ "${1:-}" = --inside-cage ]; then inside_cage; else outside_cage; fi

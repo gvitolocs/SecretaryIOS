@@ -18,9 +18,16 @@ describe("Plugins", () => {
 
   it("lists the plugin cards", () => {
     renderPlugins();
-    for (const name of ["Voice memos", "Films", "Notes", "Tasks", "Connections", "Pokémon", "Lucina.s computer", "Wardrobe", "Server health"]) {
+    for (const name of ["Voice memos", "Films", "Notes", "Tasks", "Connections", "Pokémon", "Lucina.s computer", "Lucina.s phone", "Wardrobe", "Server health"]) {
       expect(screen.getByRole("button", { name: new RegExp(name) })).toBeInTheDocument();
     }
+  });
+
+  it("has a phone card that opens /phone, beside the computer it shares its screen with", () => {
+    renderPlugins();
+    expect(PLUGINS.find((p) => p.id === "lucinaPhone")?.href).toBe("/phone");
+    expect(PLUGINS.findIndex((p) => p.id === "lucinaPhone")).toBe(PLUGINS.findIndex((p) => p.id === "computer") + 1);
+    expect(screen.getByRole("button", { name: /^Lucina's phone/ })).toHaveAttribute("data-plugin", "lucinaPhone");
   });
 
   it("has a Keep card that opens /keep", () => {
@@ -84,15 +91,16 @@ describe("Plugins", () => {
     expect(screen.getByRole("button", { name: /Server health/ })).toHaveAttribute("data-plugin", "server");
   });
 
-  it("shows the Phone card only inside the Android app", () => {
+  it("shows the calls Phone card only inside the Android app (Lucina's phone is another card)", () => {
     renderPlugins();
-    expect(screen.queryByRole("button", { name: /Phone/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Phone/ })).toBeNull();
+    expect(screen.getByRole("button", { name: /^Lucina's phone/ })).toBeInTheDocument();
   });
 
   it("shows the Phone card when the user agent is the Android app's", () => {
     vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Linux; Android 15) SecretaryAndroid/0.2.0");
     renderPlugins();
-    expect(screen.getByRole("button", { name: /Phone/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Phone/ })).toBeInTheDocument();
   });
 
   it("hides adult plugins when this device's switch is off", () => {
