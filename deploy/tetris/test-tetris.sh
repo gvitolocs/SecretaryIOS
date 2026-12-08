@@ -27,6 +27,12 @@ strip() { grep -v '^[[:space:]]*\(#\|//\)' "$1" > "$2"; }
 has() { grep -q -e "$1" "$2"; }
 hasnt() { ! grep -q -e "$1" "$2"; }
 count_is() { [ "$(grep -c -e "$1" "$3")" -eq "$2" ]; }
+# in_unit_section <file> <Section> <pattern>: a key that systemd will actually read from that section.
+# A key in a section systemd does not look in is only warned about, and the unit runs without it.
+in_unit_section() {
+    awk -v s="[$2]" '{ if ($0 ~ /^\[/) on = ($0 == s); else if (on) print }' "$1" | grep -q "$3"
+}
+not_in_unit_section() { ! in_unit_section "$@"; }
 # mkfake <dir> <name> <body>: an executable stub on a scratch PATH. Stubs log to $LOG.<name> and never touch the host.
 mkfake() {
     mkdir -p "$1"
@@ -718,13 +724,20 @@ check 'phone: nothing runs as root: no sudo, no pkexec, no su, and no bare syste
 check 'phone: Xvfb is started on :100, 540x1200x24, listening on nothing' sh -c "grep -q ':100' '$ph/lucina-android-session-run' && grep -q '540x1200x24' '$ph/lucina-android-session-run' && grep -q 'Xvfb \"\\\$display\" -screen 0 \"\\\$geometry\" -nolisten tcp' '$ph/lucina-android-session-run'"
 check 'phone: readiness is asked of xdpyinfo, never a fixed sleep' sh -c "grep -q 'until xdpyinfo -display \"\\\$display\"' '$ph/lucina-android-session-run' && grep -q 'never answered' '$ph/lucina-android-session-run'"
 check 'phone: a child that has exited is known by the state the kernel keeps, since a zombie takes a signal too' sh -c "grep -q '/proc/\\\$1/stat' '$ph/lucina-android-session-run' && grep -q '\"\\\$state\" != Z' '$ph/lucina-android-session-run' && grep -q 'alive \"\\\$xvfb\"' '$ph/lucina-android-session-run' && grep -q '! alive \"\\\$session\"' '$ph/lucina-android-session-run'"
-check 'phone: cage is nested on that display, x11 backend, no local devices, showing Waydroid' sh -c "grep -q 'WLR_BACKENDS=x11 WLR_LIBINPUT_NO_DEVICES=1 DISPLAY=\"\\\$display\" cage -- waydroid show-full-ui' '$ph/lucina-android-session-run'"
+check 'phone: cage is nested on that display, x11 backend, no local devices, drawn in software, and it runs this script as its client' sh -c "grep -q 'WLR_BACKENDS=x11 WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman LIBGL_ALWAYS_SOFTWARE=1 DISPLAY=\"\\\$display\" cage -- \"\\\$0\" --inside-cage' '$ph/lucina-android-session-run'"
+check 'phone: the launcher is one file and two runs: the unit starts the display, cage starts the Android half' sh -c "grep -q -e '--inside-cage' '$ph/lucina-android-session-run' && grep -q 'inside_cage' '$ph/lucina-android-session-run' && grep -q 'outside_cage' '$ph/lucina-android-session-run'"
+check 'phone: the Android half asks for the socket cage exports before it speaks to Waydroid at all' sh -c 'n=$(grep -n "WAYLAND_DISPLAY:-" '"$ph"'/lucina-android-session-run | head -n 1 | cut -d: -f1); w=$(grep -n "waydroid status" '"$ph"'/lucina-android-session-run | head -n 1 | cut -d: -f1); [ -n "$n" ] && [ -n "$w" ] && [ "$n" -lt "$w" ]'
+check 'phone: the session is stopped on the way out only when this run was the one that started it' sh -c "grep -q 'we_started_session' '$ph/lucina-android-session-run' && grep -q 'waydroid session stop' '$ph/lucina-android-session-run'"
 check 'phone: the Android session is started only when it is not running, and its boot is waited for' sh -c "grep -q 'Session:\[\[:space:\]\]\*RUNNING' '$ph/lucina-android-session-run' && grep -q 'waydroid session start &' '$ph/lucina-android-session-run' && grep -q 'waydroid wait-for-BOOT' '$ph/lucina-android-session-run'"
 check 'phone: every child it starts is killed and reaped on exit, so the lock is never left behind' sh -c "grep -q '^trap cleanup EXIT' '$ph/lucina-android-session-run' && grep -q 'kill -0 \"\$pid\" 2> /dev/null && kill -9' '$ph/lucina-android-session-run' && grep -q 'wait \"\$pid\"' '$ph/lucina-android-session-run'"
 check 'phone: a display a live server holds is refused, and a dead one is cleared' sh -c "grep -q 'is held by pid' '$ph/lucina-android-session-run' && grep -q 'rm -f \"\\\$lock\" \"\\\$sock\"' '$ph/lucina-android-session-run'"
 check 'phone: the session unit runs the installed launcher, by %h' has 'ExecStart=%h/.local/libexec/lucina-android-session-run' "$scratch/phsess"
 check 'phone: neither user unit names a system unit as a dependency, nor a User= of its own' sh -c "! grep -qE '^(After|Wants|Requires|BindsTo|Upstarts)=.*(waydroid-container|tailscaled|network-online|\.service)' '$scratch/phsess' && ! grep -qE '^(After|Wants|Requires|BindsTo)=.*waydroid-container' '$scratch/phsd' && ! grep -q '^User=' '$scratch/phsess' && ! grep -q '^User=' '$scratch/phsd'"
 check 'phone: the session unit restarts on failure and gives its children a stop window' sh -c "grep -q '^Restart=on-failure' '$scratch/phsess' && grep -q '^TimeoutStopSec=' '$scratch/phsess'"
+check 'phone: the session unit counts its restarts in [Unit], where a user manager reads them' in_unit_section "$scratch/phsess" Unit '^StartLimitIntervalSec=600$'
+check 'phone: and never in [Service], where the very same two keys are only warned away' not_in_unit_section "$scratch/phsess" Service '^StartLimit'
+check 'phone: the spacesd unit counts its restarts in [Unit] as well' in_unit_section "$scratch/phsd" Unit '^StartLimitBurst=10$'
+check 'phone: and names none of them in [Service]' not_in_unit_section "$scratch/phsd" Service '^StartLimit'
 check 'phone: spacesd waits for the session unit and for DISPLAY :100 answering, before it starts' sh -c "grep -q '^Requires=lucina-android-session.service' '$scratch/phsd' && grep -q '^After=lucina-android-session.service' '$scratch/phsd' && grep -q 'ExecStartPre=.*xdpyinfo -display :100' '$scratch/phsd'"
 check 'phone: spacesd waits before ExecStart, not after' sh -c 'p=$(grep -n "^ExecStartPre=" '"$scratch"'/phsd | head -n 1 | cut -d: -f1); s=$(grep -n "^ExecStart=" '"$scratch"'/phsd | head -n 1 | cut -d: -f1); [ -n "$p" ] && [ -n "$s" ] && [ "$p" -lt "$s" ]'
 check 'phone: spacesd is on the phone loopback :3213, reads :100, and is one binary of its own' sh -c "grep -q '^Environment=CUA_ENV_LISTEN=127[.]0[.]0[.]1:3213$' '$scratch/phsd' && grep -q '^Environment=DISPLAY=:100$' '$scratch/phsd' && grep -q '^ExecStart=/usr/local/bin/cua-spacesd$' '$scratch/phsd'"
@@ -750,7 +763,15 @@ printf "%s\n" "$$" > "$ANDROID_TMPDIR/.X100-up"
 while :; do sleep 0.2; done'
 mkfake "$pl/bin" xdpyinfo 'echo "xdpyinfo $*" >> "$LOG.calls"
 [ -e "$ANDROID_TMPDIR/.X100-up" ] || exit 1   # a server that is gone answers nothing'
-mkfake "$pl/bin" cage 'echo "cage $DISPLAY $WLR_BACKENDS $WLR_LIBINPUT_NO_DEVICES $*" >> "$LOG.calls"'
+mkfake "$pl/bin" cage 'echo "cage $DISPLAY $WLR_BACKENDS $WLR_LIBINPUT_NO_DEVICES $WLR_RENDERER $LIBGL_ALWAYS_SOFTWARE $*" >> "$LOG.calls"
+[ -z "${FAKE_CAGE_DIE:-}" ] || exit 1
+[ "$1" = -- ] || exit 1   # cage takes the client it runs after a bare --
+shift
+# What cage does for the command it runs: it makes a Wayland socket of its own and names that socket in the
+# environment of the child. Nothing may start an Android session before this point.
+WAYLAND_DISPLAY=wayland-0
+export WAYLAND_DISPLAY
+exec "$@"'
 mkfake "$pl/bin" waydroid 'echo "waydroid $*" >> "$LOG.calls"
 if [ "$1" = status ]; then
     if [ -e "$XDG_RUNTIME_DIR/waydroid/session.up" ]; then printf "Session:       RUNNING\n"
@@ -760,6 +781,8 @@ elif [ "$1" = session ] && [ "${2:-}" = start ]; then
     [ -n "${FAKE_SESSION_DIE:-}" ] && exit 1
     printf "%s\n" "$$" > "$XDG_RUNTIME_DIR/waydroid/session.up"
     while :; do sleep 0.2; done
+elif [ "$1" = session ] && [ "${2:-}" = stop ]; then
+    rm -f "$XDG_RUNTIME_DIR/waydroid/session.up"
 fi
 exit 0'
 phonereset() { rm -f "$log.calls" "$log.xvfbpid" "$pl/tmp/.X100-lock" "$pl/tmp/.X100-up" "$pl/rt/waydroid/session.up"; }
@@ -772,16 +795,25 @@ phonelaunch() { phonereset; runphone "$@"; }
 phonelaunch
 check 'phone: against stubs it comes up and exits clean' [ "$rc" -eq 0 ]
 check 'phone: Xvfb is asked for :100 at 540x1200x24 with no tcp' sh -c "grep -q '^Xvfb :100 -screen 0 540x1200x24 -nolisten tcp$' '$log.calls'"
-check 'phone: Xvfb, the display query and the Waydroid calls are all before cage (a session start is backgrounded, so it is not ordered here)' sh -c 'c=$(grep -n "^cage " '"$log"'.calls | head -n 1 | cut -d: -f1); for p in "^Xvfb " "^xdpyinfo " "^waydroid status" "^waydroid wait-for-BOOT"; do l=$(grep -n "$p" '"$log"'.calls | head -n 1 | cut -d: -f1); [ -n "$l" ] && [ -n "$c" ] && [ "$l" -lt "$c" ] || exit 1; done'
-check 'phone: cage is handed the display, the x11 backend, no devices and Waydroid full UI' sh -c "grep -q '^cage :100 x11 1 -- waydroid show-full-ui$' '$log.calls'"
+check 'phone: the display comes up, then cage, and every Waydroid call after cage (a session needs the socket cage makes, so it cannot precede it)' sh -c 'c=$(grep -n "^cage " '"$log"'.calls | head -n 1 | cut -d: -f1); for p in "^Xvfb " "^xdpyinfo "; do l=$(grep -n "$p" '"$log"'.calls | head -n 1 | cut -d: -f1); [ -n "$l" ] && [ -n "$c" ] && [ "$l" -lt "$c" ] || exit 1; done; for p in "^waydroid status$" "^waydroid session start$" "^waydroid wait-for-BOOT 90$" "^waydroid show-full-ui$"; do l=$(grep -n "$p" '"$log"'.calls | head -n 1 | cut -d: -f1); [ -n "$l" ] && [ -n "$c" ] && [ "$l" -gt "$c" ] || exit 1; done'
+check 'phone: cage is handed the display, the x11 backend, no devices, software rendering and this script again as its client' sh -c "grep -q '^cage :100 x11 1 pixman 1 -- $ph/lucina-android-session-run --inside-cage$' '$log.calls'"
 check 'phone: a stopped session is started, and its boot is waited for' sh -c "grep -q '^waydroid session start$' '$log.calls' && grep -q '^waydroid wait-for-BOOT 90$' '$log.calls'"
+check 'phone: the UI is shown on the session, and the session it started itself is stopped on the way out' sh -c "grep -q '^waydroid show-full-ui$' '$log.calls' && grep -q '^waydroid session stop$' '$log.calls' && ! [ -e '$pl/rt/waydroid/session.up' ]"
 check 'phone: the Xvfb it started is gone when it exits (no server, no lock left owned)' sh -c "! kill -0 \"$(cat "$log.xvfbpid")\" 2> /dev/null"
 phonelaunch FAKE_SESSION=RUNNING
 check 'phone: a session that already runs is not started a second time' sh -c "grep -q '^waydroid status$' '$log.calls' && ! grep -q '^waydroid session start$' '$log.calls'"
+check 'phone: a session it only joined is left running for whoever started it' sh -c "! grep -q '^waydroid session stop$' '$log.calls'"
 phonelaunch FAKE_SESSION_DIE=1
-check 'phone: a session start that dies without ever running ends the run, before any cage' sh -c "[ \"$rc\" -ne 0 ] && grep -q 'session start died' '$scratch/ph.out' && ! grep -q '^cage ' '$log.calls'"
+check 'phone: a session start that dies without ever running ends the run, shows no UI, and takes the display down with it' sh -c "[ \"$rc\" -ne 0 ] && grep -q 'session start died' '$scratch/ph.out' && ! grep -q '^waydroid show-full-ui$' '$log.calls' && ! kill -0 \"$(cat "$log.xvfbpid")\" 2> /dev/null"
+phonelaunch FAKE_CAGE_DIE=1
+check 'phone: cage down at once ends the run, and nothing at all is asked of Waydroid outside it' sh -c "[ \"$rc\" -ne 0 ] && ! grep -q '^waydroid ' '$log.calls'"
 phonelaunch FAKE_XVFB_DIE=1
 check 'phone: an Xvfb that dies at once ends the run, names itself, and cage is never started' sh -c "[ \"$rc\" -ne 0 ] && grep -q 'Xvfb on :100 died' '$scratch/ph.out' && ! grep -q '^cage ' '$log.calls'"
+phonereset
+rc=0
+env LOG="$log" PATH="$pl/bin:$PATH" XDG_RUNTIME_DIR="$pl/rt" ANDROID_TMPDIR="$pl/tmp" WAYLAND_DISPLAY= \
+    sh "$ph/lucina-android-session-run" --inside-cage > "$scratch/phw.out" 2>&1 || rc=$?
+check 'phone: as the client of cage, with no Wayland socket it refuses and asks Waydroid for nothing' sh -c "[ \"$rc\" -ne 0 ] && grep -q 'no WAYLAND_DISPLAY' '$scratch/phw.out' && [ ! -e '$log.calls' ]"
 phonereset
 printf '%s\n' "$$" > "$pl/tmp/.X100-lock"
 runphone

@@ -10,16 +10,17 @@
 [Unit]
 Description=Lucina's Phone screen: Waydroid under cage on Xvfb (DISPLAY :100, 540x1200)
 Documentation=file:///home/nez/Projects/Lucina/SecretaryIOS/deploy/tetris/phone/README.md
+# A compositor that dies takes the picture with it, and the next view mints a fresh one: retry rather
+# than leave her Phone dark until somebody notices. The rate those retries are counted at is read here and
+# not from [Service], where systemd would only warn the two keys away.
+StartLimitIntervalSec=600
+StartLimitBurst=10
 
 [Service]
 Type=simple
 ExecStart=%h/.local/libexec/lucina-android-session-run
-# A compositor that dies takes the picture with it, and the next view mints a fresh one; retry rather
-# than leave her Phone dark until somebody notices.
 Restart=on-failure
 RestartSec=10
-StartLimitIntervalSec=600
-StartLimitBurst=10
 # The launcher kills its own children; a compositor that ignores SIGTERM gets the SIGKILL after this.
 TimeoutStopSec=20s
 KillMode=mixed
