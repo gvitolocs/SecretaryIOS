@@ -2378,7 +2378,7 @@ esac
 
     #[test]
     fn the_password_reaches_the_program_on_stdin_and_nowhere_else() {
-        let secret = "sq3v-abcdef-7k9m-wolverine";
+        let secret = "example-mailbox-pass";
         let (box_, dir) = fake_lucimail(
             "registeraccount",
             &format!(

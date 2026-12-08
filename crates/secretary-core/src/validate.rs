@@ -566,7 +566,7 @@ mod tests {
         for bad in ["", "reg 1", "reg/../1", &"x".repeat(MAX_SESSION_ID_LEN + 1)] {
             assert!(registration_id("registration_id", bad).is_err(), "{bad:?}");
         }
-        assert!(secret("secret", "sq3v-abcdef-7k9m").is_ok());
+        assert!(secret("secret", "example-mailbox-pass").is_ok());
         assert!(secret("secret", "").is_err());
         assert!(secret("secret", "a\nb").is_err());
         assert!(secret("secret", &"x".repeat(MAX_SECRET_CHARS)).is_ok());
