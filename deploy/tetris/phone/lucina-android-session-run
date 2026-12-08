@@ -54,7 +54,7 @@ done
 xvfb=''
 session=''
 cage=''
-# Whether the Android session is ours or one we only joined; only ours is ours to stop.
+# Whether this run is the one that raised the Android session; only a session it raised is ours to stop here.
 we_started_session=''
 
 # Every child we started, down in the reverse order they came up, and reaped: a display left holding a
@@ -65,7 +65,8 @@ cleanup() {
         kill "$pid" 2> /dev/null || true
     done
     # Stopping the session is how it comes down in an orderly way; the kill after it is only for the one
-    # that would not take the hint. A session we merely joined is left running for whoever started it.
+    # that would not take the hint. A run that never raised a session (no socket from cage) stops nothing on
+    # the way out; a session that was up when this run arrived is stopped on purpose, at its start.
     if [ -n "$we_started_session" ]; then
         waydroid session stop > /dev/null 2>&1 || true
         kill $session 2> /dev/null || true
@@ -100,47 +101,68 @@ align_size_prop() { # align_size_prop <suffix> <want>: persist.waydroid.<suffix>
     return 0
 }
 
+# Whether a session answers at all, asked the only way it can be: `waydroid status` says RUNNING once the
+# session's ipc socket is there to speak over, and stops saying it the moment the session process is gone.
+waydroid_running() { waydroid status 2> /dev/null | grep -q '^Session:[[:space:]]*RUNNING'; }
+
 inside_cage() {
     [ -n "${WAYLAND_DISPLAY:-}" ] || {
         printf 'lucina-android-session: cage handed us no WAYLAND_DISPLAY; there is no socket to show on\n' >&2
         exit 1
     }
 
-    # First attempt, before anything starts: it lands only when a session is already up to answer (a screen
-    # we joined, or a restart over a session that outlived the last one), which is when a prop set still
-    # takes effect for whoever shows UI next.
+    # First attempt, before anything is stopped or started: a session left up from the last cage answers here,
+    # and a prop is persistent, so an alignment made over it is read by the Android boot that follows.
     align_size_prop width "$width"
     align_size_prop height "$height"
 
-    # `waydroid session start` is the session's own foreground process, so it runs beside us and dies with
-    # us. The container manager (a system unit, root's) must already hold the container up.
-    if waydroid status 2> /dev/null | grep -q '^Session:[[:space:]]*RUNNING'; then
-        printf 'lucina-android-session: the Android session is already running\n'
-    else
-        waydroid session start &
-        session=$!
-        we_started_session=1
-        # Readiness is asked of the session itself, the same way it is asked anywhere else: `waydroid status`
-        # answers RUNNING only once its ipc socket is there to speak over. A start that dies on the way there
-        # is not a screen worth opening, but it takes a moment to settle, so two seconds pass before a death
-        # is believed.
+    # A session that is already running is not this screen's, and cannot be joined into it: `waydroid session
+    # start` binds to the WAYLAND_DISPLAY it was raised under and never changes it, and every cage before this
+    # one exited with its socket. What is up is therefore showing itself on a dead compositor (which is what a
+    # restart on tetris left behind: a session that outlived the cage it belonged to, her Phone dark however
+    # happily the session ran). It comes down, and this run raises its own on the socket cage just made.
+    if waydroid_running; then
+        printf 'lucina-android-session: an Android session outlived the compositor it was raised on; stopping it\n'
+        waydroid session stop > /dev/null 2>&1 || true
+        # Stopping is asked for, not done: the session takes a moment to come down, and a start issued over one
+        # still winding down is swallowed by it, leaving this run convinced that a dying session is its own.
+        # Bounded, because a session that will not stop is no reason to keep her Phone dark.
         tries=0
-        until waydroid status 2> /dev/null | grep -q '^Session:[[:space:]]*RUNNING'; do
+        until ! waydroid_running; do
             tries=$((tries + 1))
-            [ "$tries" -lt 180 ] || {
-                printf 'lucina-android-session: the Android session is not running after 90 s\n' >&2
-                exit 1
+            [ "$tries" -lt 60 ] || {
+                printf 'lucina-android-session: the leftover session is still up after 15 s; starting beside it\n' >&2
+                break
             }
-            if [ "$tries" -gt 4 ] && ! alive "$session"; then
-                printf 'lucina-android-session: waydroid session start died\n' >&2
-                exit 1
-            fi
-            sleep 0.5
+            sleep 0.25
         done
     fi
 
-    # The session is up now either way, so its properties are reachable for the first time on a cold start:
-    # align again here so a session we started ourselves carries our size into its next boot too.
+    # `waydroid session start` is the session's own foreground process, so it runs beside us and dies with
+    # us. The container manager (a system unit, root's) must already hold the container up.
+    waydroid session start &
+    session=$!
+    we_started_session=1
+    # Readiness is asked of the session itself, the same way it is asked anywhere else: `waydroid status`
+    # answers RUNNING only once its ipc socket is there to speak over. A start that dies on the way there
+    # is not a screen worth opening, but it takes a moment to settle, so two seconds pass before a death
+    # is believed.
+    tries=0
+    until waydroid_running; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 180 ] || {
+            printf 'lucina-android-session: the Android session is not running after 90 s\n' >&2
+            exit 1
+        }
+        if [ "$tries" -gt 4 ] && ! alive "$session"; then
+            printf 'lucina-android-session: waydroid session start died\n' >&2
+            exit 1
+        fi
+        sleep 0.5
+    done
+
+    # The session this run raised is up now, so its properties are reachable: align again so the boot that
+    # follows this one carries our size from the persistent properties too.
     align_size_prop width "$width"
     align_size_prop height "$height"
 
@@ -155,7 +177,7 @@ inside_cage() {
             printf 'lucina-android-session: Android has not finished booting in 90 s; showing what is there\n' >&2
             break
         }
-        if [ -n "$we_started_session" ] && ! alive "$session"; then
+        if ! alive "$session"; then
             printf 'lucina-android-session: the session died during boot\n' >&2
             exit 1
         fi
@@ -168,17 +190,9 @@ inside_cage() {
     # daemon itself: `waydroid session start` is the foreground process for the lifetime of the session.
     waydroid show-full-ui || true
     printf 'lucina-android-session: her Phone is on %s over %s; cua-spacesd may serve it\n' "$display" "$WAYLAND_DISPLAY"
-    if [ -n "$we_started_session" ]; then
-        # We own the session, so we are up exactly as long as it is: waiting on it keeps the display alive
-        # for the whole session rather than the 20 s show-full-ui happens to take.
-        wait "$session"
-    else
-        # The session was already running when we arrived, so there is no process of ours to wait on. Hold
-        # the screen for as long as that session stays up, and come down the moment it does not.
-        while waydroid status 2> /dev/null | grep -q '^Session:[[:space:]]*RUNNING'; do
-            sleep 1
-        done
-    fi
+    # The session is this run's own, so it is up exactly as long as she has a screen: waiting on it keeps the
+    # display alive for the whole session rather than the 20 s show-full-ui happens to take.
+    wait "$session"
 }
 
 # ---- run by the unit: the display, and cage upon it -------------------------------------------------------
@@ -218,10 +232,15 @@ resize_cage_window() {
         printf 'lucina-android-session: no cage window on %s yet; leaving it as it came up\n' "$display"
         return 0
     }
-    if xdotool windowmove "$wid" 0 0 windowsize "$wid" "$width" "$height" > /dev/null 2>&1; then
+    # DISPLAY is named here exactly as -display is named for xwininfo above. The unit starts this process with
+    # no DISPLAY of its own, and DISPLAY only reaches cage as an inline assignment, so a bare xdotool asks after
+    # whatever screen the manager happens to carry (none, on tetris) and is refused. What it answers is kept, so
+    # a refusal names the reason instead of only the fact.
+    if nudge=$(DISPLAY="$display" xdotool windowmove "$wid" 0 0 windowsize "$wid" "$width" "$height" 2>&1); then
         printf 'lucina-android-session: the cage window is moved and sized to %sx%s\n' "$width" "$height"
     else
-        printf 'lucina-android-session: the window nudge on %s was refused; leaving it as it came up\n' "$display"
+        printf 'lucina-android-session: the window nudge on %s was refused (%s); leaving it as it came up\n' \
+            "$display" "${nudge:-xdotool said nothing}"
     fi
     return 0
 }
