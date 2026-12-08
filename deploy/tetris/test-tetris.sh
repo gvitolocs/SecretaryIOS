@@ -758,6 +758,7 @@ check 'phone: the runbook names the card the owner gets and the route it opens' 
 plr="$ph/lucina-android-session-run"
 check 'phone: the window nudge needs xdotool and xwininfo only if present, and they are never required to launch' sh -c "grep -q 'command -v xdotool' '$plr' && grep -q 'command -v xwininfo' '$plr' && ! grep -E 'for need in .*xdotool' '$plr'"
 check 'phone: the cursor overlay is named so it can be skipped when the cage window is picked from the children' sh -c "grep -q 'Cua.AgentCursorOverlay' '$plr'"
+check 'phone: a name is never what picks the window, since an unnamed child answers empty and is the surface' sh -c "grep -q 'grep -v Cua.AgentCursorOverlay' '$plr' && ! grep -Fq '[ -n \"\$name\" ] || continue' '$plr'"
 check 'phone: the picked window is moved to the origin and sized, not merely found' sh -c "grep -q 'windowmove' '$plr' && grep -q 'windowsize' '$plr'"
 check 'phone: width and height come out of ANDROID_GEOMETRY, never hardcoded a second time' sh -c "grep -q 'width=\${geometry' '$plr' && grep -q 'height=\${geometry' '$plr'"
 check 'phone: the container size is aligned through persist.waydroid.<name> for both dimensions, best effort and never fatal' sh -c "grep -q 'align_size_prop' '$plr' && grep -q 'persist.waydroid.' '$plr' && grep -q 'align_size_prop width' '$plr' && grep -q 'align_size_prop height' '$plr' && grep -q '2> /dev/null) || return 0' '$plr' && grep -q '> /dev/null 2>&1 || true' '$plr'"
@@ -829,20 +830,19 @@ elif [ "$1" = show-full-ui ]; then
     : > "$XDG_RUNTIME_DIR/waydroid/shown"
 fi
 exit 0'
-# The two X tools, so the window nudge runs against a known tree instead of the host's X: the root has an
-# overlay child (which must be skipped) and a cage window, both named so xdotool can tell them apart.
+# The two X tools, so the window nudge runs against a known tree instead of the host's X. This is the tree
+# tetris showed: the cursor overlay, named, and cage's own surface, which cage never names at all and which
+# is the window that has to be found anyway.
 mkfake "$pl/bin" xwininfo 'echo "xwininfo $*" >> "$LOG.calls"
 printf "%s\n" \
 "Root window id: 0x2c" \
-"   0x00e00001 (\"Cua.AgentCursorOverlay\" \"cursor\"): 64x64+0+0" \
-"   0x00e00007 (\"cage\" \"cage\"): 1024x768+0+0"'
+"     0x400003 \"Cua.AgentCursorOverlay.default\": ()  540x1200+0+0  +0+0" \
+"     0x200004 (has no name): ()  1024x768+0+0  +0+0"'
 mkfake "$pl/bin" xdotool 'echo "xdotool $*" >> "$LOG.calls"
 if [ "$1" = getwindowname ]; then
-    case "$2" in
-        0x00e00001) printf "Cua.AgentCursorOverlay\n" ;;
-        0x00e00007) printf "cage\n" ;;
-        *) printf "\n" ;;
-    esac
+    # Named on the overlay, empty on a window that has no name: never an error, so a name cannot be the way
+    # to tell the two children apart.
+    if [ "$2" = 0x400003 ]; then printf "Cua.AgentCursorOverlay.default\n"; else printf "\n"; fi
     exit 0
 fi
 [ -z "${FAKE_XDOTOOL_FAIL:-}" ] || exit 1
@@ -889,11 +889,11 @@ check 'phone: without a run dir it refuses, since Waydroid cannot be reached the
 # -- phone (TM-C025), against the stub X tree: the size reaching the window and the container ----------------
 phonelaunch
 check 'phone: the launcher lists the children of the display before it resizes anything' sh -c "grep -q '^xwininfo -root -children -display :100$' '$log.calls'"
-check 'phone: the cage window is moved to the origin and sized to the phone, and the overlay child is left alone' sh -c "grep -q '^xdotool windowmove 0x00e00007 0 0 windowsize 0x00e00007 540 1200$' '$log.calls' && ! grep -q 'windowmove 0x00e00001' '$log.calls'"
+check 'phone: the surface is the child that is not the overlay, even when it carries no name at all' sh -c "grep -q '^xdotool windowmove 0x200004 0 0 windowsize 0x200004 540 1200$' '$log.calls' && ! grep -q 'windowmove 0x400003' '$log.calls'"
 check 'phone: once a session answers, its persist.waydroid.width and height are set to the phone geometry' sh -c "grep -q '^waydroid prop set persist.waydroid.width 540$' '$log.calls' && grep -q '^waydroid prop set persist.waydroid.height 1200$' '$log.calls'"
 check 'phone: the properties are set only once a session is up to answer, never before it can be reached' sh -c 's=$(grep -n "^waydroid session start$" '"$log"'.calls | head -n 1 | cut -d: -f1); p=$(grep -n "^waydroid prop set persist.waydroid.width " '"$log"'.calls | head -n 1 | cut -d: -f1); [ -n "$s" ] && [ -n "$p" ] && [ "$p" -gt "$s" ]'
 phonelaunch ANDROID_GEOMETRY=720x1280x24
-check 'phone: what reaches the window and the container is parsed from ANDROID_GEOMETRY, not a re-hardcoded 540' sh -c "grep -q '^xdotool windowmove 0x00e00007 0 0 windowsize 0x00e00007 720 1280$' '$log.calls' && grep -q '^waydroid prop set persist.waydroid.width 720$' '$log.calls' && grep -q '^Xvfb :100 -screen 0 720x1280x24 -nolisten tcp$' '$log.calls'"
+check 'phone: what reaches the window and the container is parsed from ANDROID_GEOMETRY, not a re-hardcoded 540' sh -c "grep -q '^xdotool windowmove 0x200004 0 0 windowsize 0x200004 720 1280$' '$log.calls' && grep -q '^waydroid prop set persist.waydroid.width 720$' '$log.calls' && grep -q '^Xvfb :100 -screen 0 720x1280x24 -nolisten tcp$' '$log.calls'"
 phonereset
 printf '540\n'  > "$pl/rt/waydroid/prop.persist.waydroid.width"
 printf '1200\n' > "$pl/rt/waydroid/prop.persist.waydroid.height"

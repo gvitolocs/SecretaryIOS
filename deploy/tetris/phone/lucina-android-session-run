@@ -198,21 +198,17 @@ resize_cage_window() {
         return 0
     }
     # Poll for cage's window on the root: it takes a moment to map, and cua-spacesd draws a cursor overlay as
-    # a second child. The overlay is named, so it is skipped; whatever named child is left is the surface.
+    # a second child. The child is picked by exclusion, never by name: cage names no window of its own, so
+    # `xwininfo` reports it as "(has no name)" and `xdotool getwindowname` answers empty for it. Only the
+    # overlay is named, so whatever line is not the overlay and starts with a window id is the surface.
     wid=''
     tries=0
     while [ "$tries" -lt 30 ]; do
         tries=$((tries + 1))
-        for id in $(xwininfo -root -children -display "$display" 2> /dev/null \
-                        | sed -n 's/^[[:space:]]*\(0x[0-9a-fA-F]\{1,\}\).*/\1/p'); do
-            name=$(xdotool getwindowname "$id" 2> /dev/null) || continue
-            case "$name" in
-                *Cua.AgentCursorOverlay*) continue ;;
-            esac
-            [ -n "$name" ] || continue
-            wid=$id
-            break
-        done
+        wid=$(xwininfo -root -children -display "$display" 2> /dev/null \
+                | grep -v Cua.AgentCursorOverlay \
+                | sed -n 's/^[[:space:]]*\(0x[0-9a-fA-F]\{1,\}\)[[:space:]].*/\1/p' \
+                | head -n 1)
         [ -n "$wid" ] && break
         # A cage that has already died is not going to show a window; give up on the nudge, not the run.
         alive "$cage" || break
