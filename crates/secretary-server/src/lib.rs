@@ -41,6 +41,7 @@ pub mod ops;
 pub mod owner;
 pub mod owner_secrets;
 pub mod parcels;
+pub mod plugins;
 pub mod proactive;
 pub mod qr_login;
 pub mod ratelimit;
@@ -140,6 +141,9 @@ pub struct Inner {
     pub agents: Option<agents::Agents>,
     /// `/v1/notebooks/*` (`None` without a Lucina token).
     pub notebooks: Option<notebooks::Notebooks>,
+    /// Installed dynamic plugins and the way to Lucina's plugin registry
+    /// (`/v1/plugins*`, `plugins::PluginStore`).
+    pub plugins: plugins::PluginStore,
     pub devices: DeviceAuth,
     pub sessions: SessionAuth,
     pub limiter: RateLimiter,
@@ -248,6 +252,12 @@ impl AppState {
             lucina,
             agents,
             notebooks,
+            // The plugin store always works: only the `lucina` kind needs the token.
+            plugins: plugins::PluginStore::new(
+                &cfg.data_dir,
+                &cfg.lucina_url,
+                cfg.lucina_token.as_deref(),
+            ),
             devices: DeviceAuth::new(DeviceStore::new(&cfg.data_dir)),
             sessions: SessionAuth::new(SessionStore::new(&cfg.data_dir)),
             limiter: RateLimiter::new(cfg.rate_limit_per_minute),

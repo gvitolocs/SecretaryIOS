@@ -379,4 +379,6 @@ pub fn protected() -> Router<AppState> {
         .route("/v1/game/state", get(game_state))
         .route("/v1/game/screenshot", get(game_screenshot))
         .route("/v1/game/control", post(game_control))
+        // Dynamic plugins: their own routes, their own store and sandbox.
+        .merge(crate::plugins::routes())
 }
