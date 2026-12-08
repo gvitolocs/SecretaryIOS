@@ -1772,7 +1772,7 @@ source = "github"
 repo = "ggml-org/llama.cpp"
 branch = "master"
 track = "commits"
-pin = "3612199ed"
+pin = "465e49b9cea78a68b9c244ffb48d0ee24a82873d"
 paths = ["src/models/qwen35.cpp", "src/models/delta-net-base.cpp", "src/models/qwen4exp.cpp", "ggml/src/ggml-vulkan", "tools/server"]
 notify = "report"
 ours = [{ repo = "/home/nez/Projects/Lucina/LucinaInference", path = ".", base = "main" }]
@@ -1781,7 +1781,7 @@ licence_ours = "MIT"
 relation = "reference"
 confidence = "confirmed"
 rely_on = ["qwen35 forward", "ggml CPU kernels", "ggml-vulkan shaders", "llama-server API, slots, checkpoints"]
-notes = "Oracle for LucinaInference behaviour, logits, and Vulkan speed. Filtered by paths and notify=report to avoid noisy unrelated commits."
+notes = "Oracle for LucinaInference behaviour, logits, and Vulkan speed. Filtered by paths and notify=report to avoid noisy unrelated commits. Pin 465e49b9cea is the ggml-org/llama.cpp master base of local ~/llama.cpp vulkan-pr25592 (3612199ed)."
 
 [[upstream]]
 id = "bitnet"
