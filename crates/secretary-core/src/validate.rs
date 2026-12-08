@@ -88,15 +88,19 @@ pub fn session_id(field: &'static str, s: &str) -> Result<()> {
 
 /// A mail folder name: the mailbox words, nothing LuciMail could read as more
 /// than a name. Lucina's `/mail/*` routes apply the same rule.
+///
+/// Letters are Unicode ones, since a mailbox is named in the language of the
+/// mail program: an Outlook account writes junk mail as `Uønsket mail`, and a
+/// rule that knew only ASCII would refuse the folder the phone was just given.
 pub fn folder(field: &'static str, s: &str) -> Result<()> {
     let ok = !s.is_empty()
         && s.chars().count() <= MAX_FOLDER_CHARS
         && !s.starts_with(['-', '.'])
         && !s.ends_with('/')
         && !s.contains("..")
-        && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(b, b'.' | b'_' | b'-' | b'/' | b' ' | b'[' | b']' | b'&')
+        && !s.chars().any(char::is_control)
+        && s.chars().all(|c| {
+            c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ' ' | '[' | ']' | '&')
         });
     if ok {
         Ok(())
@@ -480,6 +484,33 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_name_may_be_written_in_any_language() {
+        for good in [
+            "INBOX",
+            "[Gmail]/Sent Mail",
+            "Uønsket mail",
+            "Konti & studierabatter",
+            "&Ouré/Post sendt [2]",
+        ] {
+            assert!(folder("folder", good).is_ok(), "{good:?}");
+        }
+        for bad in [
+            "",
+            "junk; reboot",
+            "-rf",
+            "../x",
+            "inbox`id`",
+            "inbox$HOME",
+            "tail/",
+            "a\nread ada",
+            &"a".repeat(MAX_FOLDER_CHARS + 1),
+        ] {
+            assert!(folder("folder", bad).is_err(), "{bad:?}");
+        }
+        assert!(folder("folder", &"æ".repeat(MAX_FOLDER_CHARS)).is_ok());
+    }
+
+    #[test]
     fn mail_ids_are_one_word() {
         assert!(mail_id("id", "43620").is_ok());
         assert!(mail_id("id", "AAMkADJkZDQyLWM0MzQtNDM1Yy0hMDAwLTY3NTlmNmM0MzQy=").is_ok());
@@ -535,7 +566,7 @@ mod tests {
         for bad in ["", "reg 1", "reg/../1", &"x".repeat(MAX_SESSION_ID_LEN + 1)] {
             assert!(registration_id("registration_id", bad).is_err(), "{bad:?}");
         }
-        assert!(secret("secret", "sq3v-abcdef-7k9m").is_ok());
+        assert!(secret("secret", "example-mailbox-pass").is_ok());
         assert!(secret("secret", "").is_err());
         assert!(secret("secret", "a\nb").is_err());
         assert!(secret("secret", &"x".repeat(MAX_SECRET_CHARS)).is_ok());

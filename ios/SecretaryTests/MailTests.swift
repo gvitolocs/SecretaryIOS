@@ -304,6 +304,30 @@ final class MailTests: XCTestCase {
         XCTAssertEqual(reopened.folders(for: "one@test").map(\.displayName), ["Inbox", "Sent", "Drafts", "Deals"])
     }
 
+    /// Seven mailboxes signed in are seven mailboxes preloaded. The startup pass used to stop at six,
+    /// which left the last one — the Outlook account in practice — without folders until its screen
+    /// was opened by hand.
+    func testEveryConnectedMailboxIsPreloadedAndNotJustTheFirstSix() async {
+        let seven = """
+        {"addresses":[
+         {"address":"a1@test","account":"a1","connected":true,"tools":["mail_list","mail_read"]},
+         {"address":"a2@test","account":"a2","connected":true,"tools":["mail_list","mail_read"]},
+         {"address":"a3@test","account":"a3","connected":true,"tools":["mail_list","mail_read"]},
+         {"address":"a4@test","account":"a4","connected":true,"tools":["mail_list","mail_read"]},
+         {"address":"a5@test","account":"a5","connected":true,"tools":["mail_list","mail_read"]},
+         {"address":"a6@test","account":"a6","connected":true,"tools":["mail_list","mail_read"]},
+         {"address":"au810677@test","account":"au810677","connected":true,"tools":["mail_list","mail_read"]}
+        ]}
+        """
+        let store = makeStore { request in
+            request.url?.path == "/v1/mail/accounts" ? StubURLProtocol.Reply(body: seven) : mailReply(to: request)
+        }
+        await store.load()
+        XCTAssertEqual(store.readable.count, 7)
+        XCTAssertEqual(sentTo("/v1/mail/folders").count, 7, "no signed-in mailbox is left out of the startup load")
+        XCTAssertEqual(sentTo("/v1/mail/list").count, 7, "and each of them gets its inbox with its folders")
+    }
+
     func testRefreshAsksOnlyForWhatIsNewerAndMergesWithoutDuplicates() async {
         let store = makeStore(mailReply)
         await store.refreshMessages(account: "one@test", folder: "inbox", full: true)
@@ -771,6 +795,112 @@ final class MailTests: XCTestCase {
         XCTAssertTrue(doc.contains("img { max-width: 100%; height: auto; }"))
         XCTAssertTrue(doc.contains("<p>Hi<br>there</p>"))
         XCTAssertFalse(doc.contains("table {"), "even a fragment keeps the tables it was written with")
+    }
+
+    // MARK: - Outlook rendering
+
+    /// The letter is preprocessed the way Outlook Mobile preprocesses it: a sender's viewport is written
+    /// for a desk and would decide the scale for the phone, and Word wraps a whole style sheet in comment
+    /// markers that WebKit reads as rules that never end.
+    func testTheSenderViewPortIsReplacedByOursAndAStyleCommentWrapperIsTakenOff() {
+        let doc = MailBodyRenderer.document(forHTML: """
+        <!doctype html><html><head>
+        <meta name="viewport" content="width=1024">
+        <META NAME='VIEWPORT' CONTENT='initial-scale=0.5' />
+        <style type="text/css"><!--
+        @font-face { font-family:Agenda-Head; }
+        p.MsoNormal { font-size:11.0pt; }
+        --></style>
+        </head><body><p>Order confirmed</p></body></html>
+        """)
+        XCTAssertFalse(doc.contains("width=1024"), "the sender does not decide how the phone scales a letter")
+        XCTAssertFalse(doc.contains("initial-scale=0.5"))
+        XCTAssertEqual(doc.components(separatedBy: "viewport").count - 1, 1, "only our own viewport is left")
+        XCTAssertTrue(doc.contains("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">"))
+        XCTAssertFalse(doc.contains("<!--"), "the wrappers go, the rules between them stay")
+        XCTAssertFalse(doc.contains("-->"))
+        XCTAssertTrue(doc.contains("@font-face { font-family:Agenda-Head; }"))
+        XCTAssertTrue(doc.contains("p.MsoNormal { font-size:11.0pt; }"))
+        XCTAssertTrue(doc.contains("<p>Order confirmed</p>"))
+    }
+
+    /// A letter out of Word or Outlook on a computer carries the desktop half of itself along: Office XML,
+    /// `<!--[if mso]>` blocks a phone must not read and `<!--[if !mso]><!-->` branches that are precisely
+    /// the part written for the phone.
+    func testTheWordHalfOfALetterGoesAndThePhoneHalfStays() {
+        let doc = MailBodyRenderer.document(forHTML: """
+        <!doctype html><html><head>
+        <style><!-- p { margin:0 } --></style>
+        <!--[if gte mso 9]><xml><o:OfficeDocumentSettings><o:AllowPNG/></o:OfficeDocumentSettings></xml><![endif]-->
+        <!--[if mso]><style>p { font-family:Calibri; }</style><![endif]-->
+        <style><w:WordDocument><w:View>Print</w:View></w:WordDocument></style>
+        </head><body lang=DA>
+        <!--[if !mso]><!--><div class="phone">Læs brevet her</div><!--<![endif]-->
+        <p class=MsoNormal>Hej<o:p>&nbsp;</o:p> nez <w:p></w:p></p>
+        <!--[if (gte mso 9)|(IE)]><table width="600"><tr><td><![endif]-->
+        <p>Words the phone has to read</p>
+        <!--[if (gte mso 9)|(IE)]></td></tr></table><![endif]-->
+        </body></html>
+        """)
+        XCTAssertFalse(doc.contains("<xml"), "the Office XML namespace is not markup a phone reads")
+        XCTAssertFalse(doc.contains("OfficeDocumentSettings"))
+        XCTAssertFalse(doc.contains("WordDocument"))
+        XCTAssertFalse(doc.contains("Calibri"), "that rule is written for a desktop client only")
+        XCTAssertFalse(doc.contains("<o:p>"), "Word's paragraph markers say nothing")
+        XCTAssertFalse(doc.contains("</o:p>"))
+        XCTAssertFalse(doc.contains("<w:p>"))
+        XCTAssertFalse(doc.contains("[if"), "and no conditional guard survives to be read as text")
+        XCTAssertTrue(doc.contains("p { margin:0 }"), "the letter's own rules are untouched by it")
+        XCTAssertTrue(doc.contains("Læs brevet her"), "the !mso branch is the half written for us")
+        XCTAssertTrue(doc.contains("Words the phone has to read"), "between two mso guards the words stay")
+        XCTAssertTrue(doc.contains("Hej"), "and a sentence that carried an o:p in the middle still reads")
+        XCTAssertTrue(doc.contains("nez"))
+        XCTAssertTrue(doc.contains("lang=DA"))
+    }
+
+    /// The base styles Outlook hands a letter to its web view. Ours are first, so a letter that paints its
+    /// own page wins, and a letter that says nothing about ink or paper — the plain Word mail, the
+    /// Exchange automatic reply — arrives readable in dark mode instead of dark ink on a dark page.
+    func testTheLetterIsGivenOutlooksOwnBaseStyles() {
+        let doc = MailBodyRenderer.document(forHTML: "<!doctype html><html><body><p>Invoice for December</p></body></html>")
+        XCTAssertTrue(doc.contains("html { background-color: #ffffff; color-scheme: light; -webkit-text-size-adjust: 100%; }"))
+        XCTAssertTrue(doc.contains("margin: 0; padding: 12px 14px;"))
+        XCTAssertTrue(doc.contains("background-color: #ffffff; color: #212121;"))
+        XCTAssertTrue(doc.contains("font-family: \"Helvetica Neue\", Helvetica, sans-serif;"))
+        XCTAssertTrue(doc.contains("font-size: 12pt; line-height: 1.5;"))
+        XCTAssertTrue(doc.contains("a[href], p { overflow-wrap: break-word; }"))
+        XCTAssertTrue(doc.contains("pre { white-space: pre-wrap; overflow-x: auto; }"))
+        XCTAssertTrue(doc.contains("blockquote { margin: 0px 10px !important; }"))
+        XCTAssertTrue(doc.contains("hr { width: 100% !important; }"))
+        XCTAssertTrue(doc.contains("ol { padding-inline-start: 2.5em; }"))
+        XCTAssertTrue(doc.contains("table[align=\"center\"] { margin-left: auto; margin-right: auto; }"))
+        XCTAssertTrue(doc.contains("<p>Invoice for December</p>"))
+
+        guard let ours = doc.range(of: "color-scheme: light"), let letter = doc.range(of: "<body") else {
+            return XCTFail("the base styles belong in the head, before the letter")
+        }
+        XCTAssertLessThan(ours.upperBound, letter.lowerBound)
+
+        let painted = MailBodyRenderer.document(forHTML: campaign)
+        guard let ourPaper = painted.range(of: "background-color: #ffffff"),
+              let theirs = painted.range(of: "background-color:#eeeeee") else {
+            return XCTFail("a letter that paints its own page still wins")
+        }
+        XCTAssertLessThan(ourPaper.lowerBound, theirs.lowerBound)
+    }
+
+    /// The wide-table pass runs in the app's own content world, which is what lets it work at all on a
+    /// page whose JavaScript is switched off — and switched off it stays.
+    func testTheLayoutPassLaysTablesOutWithoutEverRunningTheLettersScript() {
+        let script = MailBodyWebView.Coordinator.outlookLayoutScript
+        XCTAssertTrue(script.contains("'table-layout'"), "a fixed table with colspan cells cannot keep its widths")
+        XCTAssertTrue(script.contains("data-mail-scaled"), "a wrapped table is marked, so a second pass does not wrap it twice")
+        XCTAssertTrue(script.contains("'transform'"))
+        XCTAssertTrue(script.contains("transform-origin"))
+        XCTAssertTrue(script.contains("box-sizing"))
+        XCTAssertFalse(script.contains("innerHTML"), "the pass measures and scales, it does not rewrite the letter")
+        XCTAssertFalse(script.contains("document.write"))
+        XCTAssertFalse(script.contains("eval("))
     }
 
     func testQuotingAnHTMLLetterKeepsTheWordsAndDropsTheMarkup() {

@@ -127,7 +127,8 @@ final class MailStore {
             return // Cancelled: the cached entities stay, and the folders below are not worth asking.
         }
         // The mailboxes and the inbox of each, so the unified inbox has something next time too.
-        for account in readable.prefix(6) {
+        // Every account connected, not the first handful: the seventh one is the one that was missing.
+        for account in readable {
             guard generation == self.generation else { return }
             await refreshFolders(account: account.address)
         }

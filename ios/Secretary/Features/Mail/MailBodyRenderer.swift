@@ -439,12 +439,68 @@ enum MailBodyRenderer {
     /// on in front of it only undoes spacer tables and painted backgrounds. What it does get is the
     /// two things an iPhone needs and an email never brings — a viewport, and images that fit.
     static func document(forHTML html: String) -> String {
-        let body = html.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = prepareForRendering(html).trimmingCharacters(in: .whitespacesAndNewlines)
         let head = "<meta charset=\"utf-8\">" + viewport + "<style>" + fitCSS + "</style>"
         if isWholeDocument(body) { return injectingHead(into: body, head: head) }
         // A fragment brings no page of its own: give it a plain, light one, so dark ink stays readable.
         return "<!doctype html><html><head>" + head + "<style>" + fragmentCSS + "</style></head><body>"
             + body + "</body></html>"
+    }
+
+    // MARK: Outlook's preprocessor
+
+    /// The letter before it is shown, the way Outlook Mobile hands it to its own web view: the sender's
+    /// viewport — which is written for a desk and would lock the page out of scaling — and the markup
+    /// that only Word, Outlook on a computer or an old mail program understands.
+    static func prepareForRendering(_ html: String) -> String {
+        var out = html
+        out = replacing(in: out, #"(?is)<meta\b[^>]*\bviewport\b[^>]*>"#, with: "")
+        out = unwrappingStyleComments(in: out)
+        out = removingMSO(in: out)
+        return out
+    }
+
+    /// Word writes a whole style sheet inside a comment — `<!--` on one line, `-->` past the last rule —
+    /// for the benefit of programs that could not parse CSS. WebKit reads the rules as broken instead,
+    /// so the wrappers come off and the rules inside them stay.
+    private static func unwrappingStyleComments(in text: String) -> String {
+        guard let expression = try? NSRegularExpression(pattern: #"(?is)<style\b[^>]*>.*?</style>"#) else { return text }
+        let full = NSRange(text.startIndex..<text.endIndex, in: text)
+        var out = ""
+        var cursor = text.startIndex
+        for match in expression.matches(in: text, options: [], range: full) {
+            guard let whole = Range(match.range, in: text) else { continue }
+            out += text[cursor..<whole.lowerBound]
+            out += String(text[whole])
+                .replacingOccurrences(of: "<!--", with: "")
+                .replacingOccurrences(of: "-->", with: "")
+            cursor = whole.upperBound
+        }
+        return out + text[cursor...]
+    }
+
+    /// The desktop-only half of a Word or Outlook letter: the Office XML namespace, the rules wrapped in
+    /// `<!--[if …mso…]>` that a phone must not read, and the `o:p` paragraph markers Word leaves behind.
+    /// A `<!--[if !mso]><!-->` branch is the opposite — it is the part written for us — so only its two
+    /// comment wrappers come off, and what is between them renders.
+    private static func removingMSO(in text: String) -> String {
+        var out = text
+        out = replacing(in: out, #"(?is)<!--\[if\s+!mso\s*\]><!--\s*>"#, with: "")
+        out = replacing(in: out, #"(?is)<!--\s*<!\[endif\]\s*--\s*>"#, with: "")
+        // Word nests these blocks, so the innermost go first: a block never reaches past the next
+        // `<!--[if` looking for its `<![endif]-->`, which is what leaves a letter's own words intact.
+        let desktopOnly = #"(?is)<!--\[if(?!\s*!)[^\]]*\bmso\b[^\]]*\]>(?:(?!<!--\[if).)*?<!\[endif\]-->"#
+        for _ in 0..<4 {
+            let peeled = replacing(in: out, desktopOnly, with: "")
+            if peeled == out { break }
+            out = peeled
+        }
+        out = replacing(in: out, #"(?is)<xml\b[^>]*>.*?</xml>"#, with: "")
+        out = replacing(in: out, #"(?is)<o:OfficeDocumentSettings\b[^>]*>.*?</o:OfficeDocumentSettings>"#, with: "")
+        out = replacing(in: out, #"(?is)<w:WordDocument\b[^>]*>.*?</w:WordDocument>"#, with: "")
+        out = replacing(in: out, "(?is)<o:p\\s*>(?:&nbsp;|\u{00A0}|[[:space:]])*</o:p>", with: "")
+        out = replacing(in: out, #"(?is)</?o:p\b[^>]*>"#, with: "")
+        return replacing(in: out, #"(?is)</?w:[a-z0-9]+[^>]*>"#, with: "")
     }
 
     static func isWholeDocument(_ html: String) -> Bool {
@@ -499,12 +555,29 @@ enum MailBodyRenderer {
     /// The rules a whole document is asked to keep, and nothing else: nothing wider than the screen,
     /// nothing stretched out of shape. A letter hides its pictures the way it hides its spacing — a cell
     /// of no width, an image set on a line of no height — so a picture is given a box of its own, and one
-    /// that never was sized stays inside its line instead of breaking the sentence in two. Ours comes
-    /// first in the head, so the letter can still overrule all of it.
+    /// that never was sized stays inside its line instead of breaking the sentence in two. The defaults
+    /// after them are the ones Outlook Mobile hands a letter to its web view, so that a plain Word or
+    /// Exchange document — which says nothing about color or padding — arrives readable rather than as
+    /// dark ink on a dark page; anything the letter says for itself is written later and wins. Ours
+    /// comes first in the head, so the letter can still overrule all of it.
     private static let fitCSS = """
     img { max-width: 100%; height: auto; }
     img { min-width: 1px; min-height: 1px; }
     img:not([width]):not([height]) { display: inline-block; vertical-align: middle; }
+    html { background-color: #ffffff; color-scheme: light; -webkit-text-size-adjust: 100%; }
+    body {
+      margin: 0; padding: 12px 14px;
+      background-color: #ffffff; color: #212121;
+      font-family: "Helvetica Neue", Helvetica, sans-serif;
+      font-size: 12pt; line-height: 1.5;
+      overflow-wrap: break-word;
+    }
+    a[href], p { overflow-wrap: break-word; }
+    pre { white-space: pre-wrap; overflow-x: auto; }
+    blockquote { margin: 0px 10px !important; }
+    hr { width: 100% !important; }
+    ol { padding-inline-start: 2.5em; }
+    table[align="center"] { margin-left: auto; margin-right: auto; }
     """
 
     private static let fragmentCSS = """
@@ -585,6 +658,13 @@ struct MailBodyWebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            // Outlook lays a letter out in its own pass rather than trusting the page: a fixed table
+            // that carries colspan cells cannot honour its column widths, and a table or a block wider
+            // than the phone has to be scaled or clamped. The pass runs in an isolated content world,
+            // which — unlike page JavaScript — is ours and goes ahead with the letter's scripts off.
+            webView.evaluateJavaScript(Self.outlookLayoutScript, in: nil, in: .defaultClient) { [weak self] _, _ in
+                Task { @MainActor in self?.reportContentSize() }
+            }
             reportContentSize()
             // Fonts and pictures land after the page is done — a remote hero slower than the text
             // around it — and JavaScript stays off, so the page is measured again instead of asked.
@@ -641,5 +721,71 @@ struct MailBodyWebView: UIViewRepresentable {
         }
 
         static let tallestPage: CGFloat = 20_000
+
+        /// What Outlook Mobile's rendering pass does to a letter once the page is there: a fixed table
+        /// whose cells span columns cannot keep its column widths, a table wider than the phone is
+        /// scaled to it inside a box of the scaled height, and a block that is merely too wide is
+        /// clamped. Wrapped in a call so nothing of it reaches the page's own scope.
+        static let outlookLayoutScript = """
+        (function () {
+            var root = document.documentElement;
+            var available = Math.max(root ? root.clientWidth : 0, window.innerWidth || 0);
+
+            function ancestors(node, pick) {
+                for (var p = node.parentNode; p; p = p.parentNode) { if (pick(p)) return p; }
+                return null;
+            }
+            function inTable(node) { return ancestors(node, function (p) { return p.tagName === 'TABLE'; }); }
+            function inScaledWrapper(node) {
+                return ancestors(node, function (p) {
+                    return p.getAttribute && p.getAttribute('data-mail-scaled') === '1';
+                });
+            }
+
+            var tables = Array.prototype.slice.call(document.getElementsByTagName('table'));
+            tables.forEach(function (table) {
+                if (window.getComputedStyle(table).tableLayout !== 'fixed') return;
+                var columns = 0, uneven = false, spans = false;
+                Array.prototype.forEach.call(table.rows, function (row) {
+                    var count = 0;
+                    Array.prototype.forEach.call(row.cells, function (cell) {
+                        var span = parseInt(cell.getAttribute('colspan'), 10);
+                        span = span > 0 ? span : 1;
+                        if (span > 1) spans = true;
+                        count += span;
+                    });
+                    if (columns > 0 && count > 0 && count !== columns) uneven = true;
+                    columns = Math.max(columns, count);
+                });
+                if (spans || uneven) table.style.setProperty('table-layout', 'auto', 'important');
+            });
+
+            if (available > 0) {
+                tables.forEach(function (table) {
+                    if (inTable(table) || inScaledWrapper(table) || !table.parentNode) return;
+                    var rect = table.getBoundingClientRect();
+                    var width = Math.max(rect.width, table.scrollWidth || 0);
+                    if (width <= available + 2) return;
+                    var ratio = Math.max(available / width, 0.25);
+                    var wrapper = document.createElement('div');
+                    wrapper.setAttribute('data-mail-scaled', '1');
+                    wrapper.style.setProperty('overflow', 'hidden');
+                    wrapper.style.setProperty('width', '100%');
+                    wrapper.style.setProperty('height', Math.ceil(rect.height * ratio) + 'px');
+                    table.parentNode.insertBefore(wrapper, table);
+                    wrapper.appendChild(table);
+                    table.style.setProperty('transform-origin', 'top left');
+                    table.style.setProperty('transform', 'scale(' + ratio + ')');
+                });
+                Array.prototype.forEach.call(document.getElementsByTagName('div'), function (div) {
+                    if (inScaledWrapper(div)) return;
+                    if (div.getBoundingClientRect().width <= available) return;
+                    div.style.setProperty('max-width', '100%', 'important');
+                    div.style.setProperty('box-sizing', 'border-box', 'important');
+                });
+            }
+            return document.body ? document.body.getBoundingClientRect().height : 0;
+        })();
+        """
     }
 }
