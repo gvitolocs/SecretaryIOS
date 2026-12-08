@@ -1854,7 +1854,7 @@ licence_upstream = "GPL-2.0-only"
 licence_ours = "GPL-2.0-only"
 relation = "reference"
 confidence = "confirmed"
-rely_on = ["MT6878 kernel patches", "Wi-Fi/BT connectivity patches", "FT3519 touch & PMIC keys", "charging/battery/RTC", "display/Panthor GPU", "modem CCCI"]
+rely_on = ["MT6878 kernel patches", "Wi-Fi/BT connectivity patches", "charging/battery/RTC", "FT3519 touch & PMIC keys", "display/Panthor GPU", "modem CCCI"]
 notes = "Adopted 2026-12-07 (TM-C019). Upstream is mainline Linux 7.2 on the CMF Phone 1 (Dimensity 7300 / MT6878, codename tetris): display, Panthor Mali-G615, FT3519 touch, Wi-Fi 6/BT 5.3 out-of-tree, CCCI modem, MT6685 RTC — the rely_on list matches its README. Pin checked: f4d1c932 is on main (2026-12-04, camera ISP bring-up). Reference, not a fork: kernel patches we read and re-derive, GPL-2.0 stays out of MIT trees. Camera patches are not published upstream yet, so that part cannot be tracked from the repo."
 
 [[upstream]]
