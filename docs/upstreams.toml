@@ -1694,13 +1694,129 @@ repo = "kryptic-sh/infr"
 branch = "main"
 track = "commits"
 pin = "f2f89cb3a1e56fdfed98629e7e558027db79d8ba"
-ours = [{ repo = "/home/nez/Projects/Lucina/LucinaInference", path = ".", base = "origin/main" }]
+ours = [{ repo = "/home/nez/Projects/Lucina/LucinaInference", path = ".", base = "main" }]
 licence_upstream = "MIT"
 licence_ours = "MIT"
 relation = "fork"
 confidence = "confirmed"
 rely_on = ["quantized matmul kernels", "GGUF loader", "KV cache", "inference scheduler", "Vulkan/Metal/CPU backends"]
 notes = "Adopted 2026-12-07 (TM-C019). Pin checked on GitHub: f2f89cb3 is on main, 2026-10-29 (\"docs(backlog): record the first full release run\"). Its LICENSE is MIT (Copyright (c) 2026 kryptic.sh), so licence_upstream is MIT and not unknown. Backends: the README says Vulkan (ash/SPIR-V) + native Metal + a CPU reference and \"no CUDA and no llama.cpp underneath\" — CUDA is not one of them. Same language as ours, so it is a fork we carry, not a port."
+
+  [[upstream.contrib]]
+  id = "infr-qwen35-pretokenizer"
+  title = "qwen35 pre-tokenizer regex (Qwen3.5/3.6/3.8 vocab tokenized with the GPT-2 default)"
+  ours = "4f60614 (crates/infr-llama/src/util.rs, tokenizer.rs; test crates/lucina-parity/tests/tokenizer_parity.rs)"
+  upstream_target = "kryptic-sh/infr crates/infr-llama/src/tokenizer.rs"
+  notes = "34 of 144 corpus lines differed from llama.cpp before the fix, 0 after. Draft only; needs the owner's OK."
+  status = "candidate"
+
+[[upstream]]
+id = "hipfire"
+name = "hipfire"
+url = "https://github.com/warpfront/hipfire"
+source = "github"
+repo = "warpfront/hipfire"
+branch = "master"
+track = "commits"
+pin = "89e32856d25d6f6e6645319f2ec2c641c46be525"
+pin_date = "2026-11-11"
+ours = [{ repo = "/home/nez/Projects/Lucina/LucinaInference", path = ".", base = "main" }]
+licence_upstream = "Apache-2.0"
+licence_ours = "MIT"
+relation = "reference"
+confidence = "confirmed"
+rely_on = ["MTP verify and DFlash", "DeltaNet snapshot", "stream-ordered decode top-1/draft readbacks", "VmmArena batched decode", "RDNA prefill/decode kernels", "custom quant formats"]
+notes = "Copied from LucinaInference/docs/upstreams.toml and checked on GitHub 2026-12-08 (v0.4.8 at c1061ff). LICENSE is Apache-2.0 for the work as a whole (some files MIT per SPDX header; NOTICE required if code reused). RDNA-native Rust engine for AMD GPUs / Strix Halo and selected architectures (Qwen4 / Flash-Next)."
+
+[[upstream]]
+id = "rusting-strata"
+name = "RustingStrata"
+url = "https://github.com/RustingStudio/RustingStrata"
+source = "github"
+repo = "RustingStudio/RustingStrata"
+branch = "main"
+track = "commits"
+pin = "890cffb10e4d310a353327216a4765b43fb98e5c"
+pin_date = "2026-12-08"
+ours = [{ repo = "/home/nez/Projects/Lucina/LucinaInference", path = ".", base = "main" }]
+licence_upstream = "RustingStrata-1.0"
+licence_ours = "MIT"
+relation = "reference"
+confidence = "confirmed"
+rely_on = ["Inkling 2 VRAM expert pool", "hybrid CPU-GPU MoE offload", "MTP drafts", "prompt and image cache reuse", "Vulkan queue priority", "fast-cpu expert pool"]
+notes = "Ideas/reference ONLY — NO code copied into our MIT tree. LICENSE on GitHub (NOASSERTION badge, read LICENSE file 2026-12-08) is RustingStrata License 1.0, which forbids commercial resale or offering a substitute product. Pure-Rust GGUF engine for selected architectures (Qwen, DeepSeek, GLM, Hy4, Flint)."
+
+[[upstream]]
+id = "pegainfer"
+name = "PegaInfer"
+url = "https://github.com/pegainfer-project/pegainfer"
+source = "github"
+repo = "pegainfer-project/pegainfer"
+branch = "main"
+track = "commits"
+pin = "37c9e8b3b47e16a99fda25092af774a5349cdbee"
+pin_date = "2026-12-07"
+ours = [{ repo = "/home/nez/Projects/Lucina/LucinaInference", path = ".", base = "main" }]
+licence_upstream = "Apache-2.0"
+licence_ours = "MIT"
+relation = "reference"
+confidence = "confirmed"
+rely_on = ["qwen35 snapshot tier and host spill", "Stepped continuous batching", "fused single-pass top-k/logprob kernels", "free-VRAM KV pool sizing", "TPxDP multi-replica serving"]
+notes = "Pure-Rust inference engine targeting selected models (Qwen3, Qwen3.5, Kimi-K2). LICENSE checked on GitHub 2026-12-08: Apache-2.0. Reference for scheduling, KV pool sizing, and qwen35 snapshotting."
+
+[[upstream]]
+id = "llama-cpp-inference-oracle"
+name = "llama.cpp (oracle for LucinaInference)"
+url = "https://github.com/ggml-org/llama.cpp"
+source = "github"
+repo = "ggml-org/llama.cpp"
+branch = "master"
+track = "commits"
+pin = "3612199ed"
+paths = ["src/models/qwen35.cpp", "src/models/delta-net-base.cpp", "src/models/qwen4exp.cpp", "ggml/src/ggml-vulkan", "tools/server"]
+notify = "report"
+ours = [{ repo = "/home/nez/Projects/Lucina/LucinaInference", path = ".", base = "main" }]
+licence_upstream = "MIT"
+licence_ours = "MIT"
+relation = "reference"
+confidence = "confirmed"
+rely_on = ["qwen35 forward", "ggml CPU kernels", "ggml-vulkan shaders", "llama-server API, slots, checkpoints"]
+notes = "Oracle for LucinaInference behaviour, logits, and Vulkan speed. Filtered by paths and notify=report to avoid noisy unrelated commits."
+
+[[upstream]]
+id = "bitnet"
+name = "BitNet (bitnet.cpp)"
+url = "https://github.com/microsoft/BitNet"
+source = "github"
+repo = "microsoft/BitNet"
+branch = "main"
+track = "commits"
+pin = "0b341e582afbf9e1011f24744b554c96a3477eb5"
+pin_date = "2026-07-27"
+notify = "report"
+ours = [{ repo = "/home/nez/Projects/Lucina/LucinaInference", path = ".", base = "main" }]
+licence_upstream = "MIT"
+licence_ours = "MIT"
+relation = "reference"
+confidence = "confirmed"
+rely_on = ["1-bit and 1.58-bit ternary kernels", "TQ2_0 and i2_s packing", "CPU SIMD ternary lookup tables"]
+notes = "Official 1.58-bit ternary inference framework; reference for BitNet b1.58 / Ternary-Bonsai kernels in LucinaInference."
+
+[[upstream]]
+id = "proprietary-single-model-engines"
+name = "Proprietary & single-model inference engines (TensorRT-LLM / Modular MAX / SGLang / Taalas)"
+url = "https://github.com/NVIDIA/TensorRT-LLM"
+source = "manual"
+check_hint = "Review latest releases/papers from proprietary & specialized single-model or selected-model engines (NVIDIA TensorRT-LLM, Modular MAX, SGLang, Taalas): static graph compilation & kernel fusion, fixed-shape KV/memory partitioning, co-designed MTP/draft heads, and custom FP4/ternary quantization recipes. Record findings in LucinaInference/docs/lucina/proprietary-engines.md."
+pin_date = "2026-12-08"
+notify = "report"
+ours = [{ repo = "/home/nez/Projects/Lucina/LucinaInference", path = ".", base = "main" }]
+licence_upstream = "proprietary"
+licence_ours = "MIT"
+relation = "reference"
+confidence = "confirmed"
+rely_on = ["static graph compilation and kernel fusion", "fixed-shape memory and KV layouts", "co-designed speculative MTP/draft heads", "custom mixed-precision/FP4/ternary quantization"]
+notes = "Ideas/architecture reference ONLY (proprietary / mixed vendor licenses; no code copied). Tracks proprietary single-model and selected-model inference techniques for LucinaInference."
 
 # ───────────────────────── LuciMail (mail, moving to tetris) ─────────────────────────
 
