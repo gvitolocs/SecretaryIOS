@@ -21,6 +21,8 @@ use lucina_agents::work::{
     status_unreadable, summarize, validate_target, CostClass, LeadSummary, LsRows, Priority,
     WorkJob, WorkState,
 };
+use lucina_agents::worktree_guard;
+use lucina_agents::workspace::WorkspaceKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
@@ -30,6 +32,7 @@ use crate::hosts::HostTable;
 use crate::lane::{is_forbidden, LaneConfig};
 use crate::now_iso;
 use crate::summary::{self, Lane};
+use crate::workspaces::git;
 
 mod remote;
 pub use remote::HostView;
@@ -39,6 +42,8 @@ use remote::{Placement, Probe, ToolsAnswer};
 const RUN_LIMIT: Duration = Duration::from_secs(60);
 /// How long `lane status`, `lane ls` and `git rev-parse` may take.
 const QUERY_LIMIT: Duration = Duration::from_secs(20);
+/// The only lane an MCP caller may start a work job on: the free Qoder lane.
+const MCP_WORK_LANE: &str = "qoder";
 /// How long one `lane ls` answer is reused for `GET /agents/summary`: a card that polls every few
 /// seconds must not start a `lane` process each time.
 const LS_CACHE: Duration = Duration::from_secs(5);
@@ -973,6 +978,68 @@ impl Manager {
             }
         }
         Ok(scoped)
+    }
+
+    /// What an MCP caller (the owner's own ChatGPT) may not ask of a work job: no verify
+    /// command, no chain, and no lane but [`MCP_WORK_LANE`] — the free one. The workspace must
+    /// be a git worktree that agentd manages, never a main checkout. What is left of the
+    /// request is checked by [`Self::work_start`] as usual.
+    pub async fn mcp_work_check(&self, req: &mut StartWork) -> Result<(), ManagerError> {
+        if nonblank(req.verify.clone()).is_some() {
+            return Err(ManagerError::Forbidden(
+                "an MCP caller cannot set verify: the commands a run is checked with stay the owner's"
+                    .into(),
+            ));
+        }
+        if nonblank(req.chain.clone()).is_some() {
+            return Err(ManagerError::Forbidden(
+                "an MCP caller cannot start a chain: chains are the owner's to pick".into(),
+            ));
+        }
+        match req.lane.as_deref().map(str::trim) {
+            None => req.lane = Some(MCP_WORK_LANE.into()),
+            Some(l) if l.eq_ignore_ascii_case(MCP_WORK_LANE) => req.lane = Some(MCP_WORK_LANE.into()),
+            Some(l) => {
+                return Err(ManagerError::Forbidden(format!(
+                    "an MCP caller can only start a {MCP_WORK_LANE} run, not one on the lane \"{l}\""
+                )))
+            }
+        }
+        let workspace = req.workspace.trim().to_string();
+        req.workspace = workspace.clone();
+        let dir = Path::new(&workspace);
+        if !dir.is_dir() {
+            return Err(ManagerError::Invalid(format!(
+                "workspace \"{workspace}\" is not a directory"
+            )));
+        }
+        let info = crate::workspaces::git::info(dir).await;
+        if info.kind() != worktree_guard::Kind::Worktree {
+            let what = match info.kind() {
+                worktree_guard::Kind::Directory => "not a git checkout",
+                _ => "a main checkout",
+            };
+            return Err(ManagerError::Forbidden(format!(
+                "an MCP caller can only start work in a worktree; \"{}\" is {what}",
+                git::canon(dir).display()
+            )));
+        }
+        let cfg = self.workspaces().config();
+        let wt_root = git::canon(&cfg.wt_root);
+        let managed = self
+            .workspaces()
+            .list(true)
+            .iter()
+            .any(|w| w.cwd == workspace && w.kind == WorkspaceKind::Worktree)
+            || git::canon(dir).starts_with(&wt_root);
+        if !managed {
+            return Err(ManagerError::Forbidden(format!(
+                "\"{}\" is a worktree agentd does not manage; worktree work belongs under {}",
+                git::canon(dir).display(),
+                wt_root.display()
+            )));
+        }
+        Ok(())
     }
 
     /// Starts a work job: stores the spec, then `lane run` with it on stdin. A start that names

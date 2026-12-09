@@ -2,7 +2,7 @@
 //!
 //! | Method | Path | Body / query | Returns |
 //! |---|---|---|---|
-//! | POST | `/work` | `{lead, change, priority?, cost?, lane \| chain, workspace, verify?, expect?, title?, name?, session?, spec}` | job (owner only) |
+//! | POST | `/work` | `{lead, change, priority?, cost?, lane \| chain, workspace, verify?, expect?, title?, name?, session?, spec}` | job (owner; MCP only a qoder run in a managed worktree, no verify, no chain) |
 //! | GET | `/work` | `?lead=&direct=&old=` | `{jobs, leads, warning}` |
 //! | GET | `/work/{id}` | | job |
 //! | POST | `/work/{id}/wait` | `{timeoutSecs}` | job (final, or current when the time is up) |
@@ -16,9 +16,11 @@ use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use lucina_agents::permission_gate::Origin;
 use serde::Deserialize;
 
-use super::pipeline::allow;
+use super::caller;
+use super::pipeline::{allow, allow_mcp};
 use super::{to_json, ApiResult};
 use crate::manager::{Manager, StartWork};
 use crate::peer::Peer;
@@ -64,9 +66,16 @@ async fn start(
     State(m): State<Manager>,
     ConnectInfo(peer): ConnectInfo<Peer>,
     headers: HeaderMap,
-    Json(req): Json<StartWork>,
+    Json(mut req): Json<StartWork>,
 ) -> ApiResult {
-    allow(&m, &peer, &headers, false, "start a work job")?;
+    if caller(&m, &peer, &headers) == Origin::Mcp {
+        // An MCP start is narrowed before anything is written: no verify, no chain, the
+        // free lane and a worktree agentd manages. Depth is checked by `allow_mcp`.
+        allow_mcp(&m, &peer, &headers, false, "start a work job")?;
+        m.mcp_work_check(&mut req).await?;
+    } else {
+        allow(&m, &peer, &headers, false, "start a work job")?;
+    }
     to_json(m.work_start(req).await?)
 }
 

@@ -26,6 +26,9 @@ use lucina_agents::permission_gate::Origin;
 use tokio::net::{TcpListener, UnixListener};
 
 pub const ORIGIN_HEADER: &str = "x-lucina-origin";
+/// What an MCP caller says about its delegation depth (`0` or `1`), forwarded by
+/// secretary-server. The owner's own clients are at 0.
+pub const DEPTH_HEADER: &str = "x-lucina-delegation-depth";
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Peer {
@@ -116,6 +119,18 @@ pub fn origin(peer: &Peer, headers: &HeaderMap, providers: &HashSet<u32>) -> Ori
     }
 }
 
+/// Whether an MCP caller may start something. It says its delegation depth in
+/// [`DEPTH_HEADER`]; only depth 0 (the owner's own ChatGPT, no agent in between) may.
+/// A missing header counts as 0 — secretary-server always forwards one for MCP, and a
+/// caller that claims nothing but is MCP is the owner's direct client. Anything else,
+/// including an unreadable value, is refused: fail closed.
+pub fn mcp_may_start(headers: &HeaderMap) -> bool {
+    match headers.get(DEPTH_HEADER).and_then(|v| v.to_str().ok()) {
+        None => true,
+        Some(v) => v.trim() == "0",
+    }
+}
+
 /// The owner device calling (`device:<id>`), when the origin is [`Origin::OwnerDevice`].
 pub fn device(origin: Origin, headers: &HeaderMap) -> Option<String> {
     if origin != Origin::OwnerDevice {
@@ -177,5 +192,17 @@ mod tests {
         let parent = stat_ids(std::process::id() as i32).unwrap().0 as u32;
         let providers: HashSet<u32> = [parent].into();
         assert_eq!(origin(&me, &h, &providers), Origin::Agent);
+    }
+
+    #[test]
+    fn only_a_depth_0_mcp_caller_may_start() {
+        let mut h = HeaderMap::new();
+        assert!(mcp_may_start(&h));
+        h.insert(DEPTH_HEADER, "0".parse().unwrap());
+        assert!(mcp_may_start(&h));
+        h.insert(DEPTH_HEADER, "1".parse().unwrap());
+        assert!(!mcp_may_start(&h));
+        h.insert(DEPTH_HEADER, "zero".parse().unwrap());
+        assert!(!mcp_may_start(&h));
     }
 }

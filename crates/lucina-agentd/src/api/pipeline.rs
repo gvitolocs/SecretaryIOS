@@ -18,6 +18,8 @@
 //!
 //! Merges may come from the owner, `lagent` on the host and agentd's own agents; deploys
 //! and forced lease releases only from the owner or `lagent` on the host (never an MCP token).
+//! Starting a task is also open to an MCP caller at delegation depth 0 (the owner's own
+//! ChatGPT), see [`allow_mcp`].
 
 use std::time::Duration;
 
@@ -71,6 +73,27 @@ pub(super) fn allow(
     }
 }
 
+/// [`allow`] with the owner's MCP clients let in as well: an MCP token may start
+/// outside an agent's own delegation, so only at depth 0. Everything else, including
+/// an unreadable depth, is refused.
+pub(super) fn allow_mcp(
+    m: &Manager,
+    peer: &Peer,
+    headers: &HeaderMap,
+    agents_too: bool,
+    what: &str,
+) -> Result<(), ApiError> {
+    match origin(peer, headers, &m.provider_pids()) {
+        Origin::Mcp if !crate::peer::mcp_may_start(headers) => Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "DELEGATION_DEPTH".into(),
+            format!("an MCP caller delegated by an agent cannot {what}"),
+        )),
+        Origin::Mcp => Ok(()),
+        _ => allow(m, peer, headers, agents_too, what),
+    }
+}
+
 /// The session that took a task shows as an agent from now on. An agentd agent already is one.
 async fn link_session(m: &Manager, peer: &Peer, headers: &HeaderMap, task: &crate::pipeline::Task) {
     if origin(peer, headers, &m.provider_pids()) != Origin::Local {
@@ -102,7 +125,7 @@ async fn start(
     Json(req): Json<StartTask>,
 ) -> ApiResult {
     if !lucina_service(&peer, &headers) {
-        allow(&m, &peer, &headers, true, "start a task")?;
+        allow_mcp(&m, &peer, &headers, true, "start a task")?;
     }
     let (task, w) = m.start_task(req).await?;
     link_session(&m, &peer, &headers, &task).await;

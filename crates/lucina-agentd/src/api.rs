@@ -593,7 +593,7 @@ async fn provider_subagent_timeline(
     to_json(m.provider_subagent_timeline(&id, &sub, direction(&q)?, q.after_seq, q.limit)?)
 }
 
-fn caller(m: &Manager, peer: &Peer, headers: &HeaderMap) -> Origin {
+pub(super) fn caller(m: &Manager, peer: &Peer, headers: &HeaderMap) -> Origin {
     origin(peer, headers, &m.provider_pids())
 }
 
