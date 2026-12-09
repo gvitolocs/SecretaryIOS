@@ -481,6 +481,14 @@ pub fn schema_for<T: schemars::JsonSchema>() -> Value {
 
 /// Words that mark a purchase or money movement. Matched against the
 /// tokens of a tool name (`send_money` -> `send`, `money`).
+///
+/// The owner's exception of 2026-12-09 ("Allow a balance tool") covers exactly
+/// one thing: the read-only Lucina MCP tool `bitvavo_balance`
+/// (`crates/secretary-mcp/src/tools.rs`), which reads his Bitvavo balance
+/// through LucinaTrading and places nothing. It is not a name in this list and
+/// `is_denied_name` does not refuse it, so this policy stays as it is: orders,
+/// trading, signals and any movement of money remain refused, here and in every
+/// other tool, and no other `lucina-trading` command is allowed anywhere.
 pub const DENY_TERMS: &[&str] = &[
     "pay", "payment", "payments", "paypal", "buy", "checkout", "order", "orders", "transfer",
     "wire", "withdraw", "deposit", "money", "trade", "trading", "invest", "crypto", "wallet",
