@@ -243,11 +243,11 @@ impl PluginStore {
     }
 
     pub fn remove(&self, id: &str) -> Result<bool, ApiError> {
-        Ok(self.mutate(|list| {
+        self.mutate(|list| {
             let before = list.len();
             list.retain(|p| p.id != id);
             list.len() != before
-        })?)
+        })
     }
 
     fn lucina(&self) -> Result<&Lucina, ApiError> {
@@ -1038,6 +1038,7 @@ async fn ui_rest(
 
 /// `ANY /v1/plugins/{id}/api[/{*rest}]`: the plugin's own call, made by the
 /// gateway with the plugin's credentials and none of the caller's.
+#[allow(clippy::too_many_arguments)]
 async fn api(
     st: AppState,
     ident: Identity,
