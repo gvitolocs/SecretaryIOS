@@ -85,6 +85,25 @@ pub fn valid_plugin_id(id: &str) -> bool {
     id.len() <= 64 && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+/// The host as it was written, before the URL parser had its say: a parser turns
+/// `http://2130706433/` into `http://127.0.0.1/`, and only the second spelling is
+/// an address somebody configured on purpose.
+fn typed_host(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let after = lower.split_once("://").map_or("", |(_, rest)| rest);
+    let host = after.split(['/', '?', '#']).next().unwrap_or("");
+    let host = match host.split_once('@').map(|(_, h)| h) {
+        Some(h) => h,
+        None => host,
+    };
+    let bare = match host.find(']') {
+        // An IPv6 literal keeps its brackets until the port.
+        Some(i) if host.starts_with('[') => &host[..=i],
+        _ => host.split(':').next().unwrap_or(host),
+    };
+    bare.trim_matches(['[', ']']).to_owned()
+}
+
 /// Strict loopback `http` origin, or the error saying what is wrong. Only the
 /// three spellings of this machine, each as an address or the name
 /// `localhost`: no host is ever resolved, so no name can point somewhere else.
@@ -94,6 +113,11 @@ pub fn loopback_base(raw: &str) -> Result<String, ApiError> {
         return Err(bad_url("must be http:// on this machine"));
     }
     let host = url.host_str().ok_or_else(|| bad_url("no host"))?;
+    if typed_host(raw) != host.to_ascii_lowercase() {
+        return Err(bad_url(
+            "write the address as 127.0.0.1, localhost or [::1]",
+        ));
+    }
     let norm = if host.eq_ignore_ascii_case("localhost") {
         "localhost".to_owned()
     } else if let Ok(v4) = host.parse::<Ipv4Addr>() {
@@ -271,7 +295,12 @@ async fn forward(
     segments: &[String],
     body: Body,
 ) -> Result<Response, ApiError> {
-    let path = upstream_path(segments);
+    // The tail as the caller wrote it, trailing slash and all: a static server
+    // answers `/ui/` and `/ui` as two different things.
+    let mut path = upstream_path(segments);
+    if !path.is_empty() && uri.path().ends_with('/') && !path.ends_with('/') {
+        path.push('/');
+    }
     let mut url = if path.is_empty() {
         plugin.base.clone()
     } else {
@@ -283,15 +312,13 @@ async fn forward(
     }
     let sends_body = !matches!(*method, Method::GET | Method::HEAD);
     let bytes = if sends_body {
-        axum::body::to_bytes(body, MAX_BODY + 1)
-            .await
-            .map_err(|_| {
-                ApiError::new(
-                    413,
-                    "payload_too_large",
-                    format!("Body exceeds {MAX_BODY} bytes"),
-                )
-            })?
+        axum::body::to_bytes(body, MAX_BODY).await.map_err(|_| {
+            ApiError::new(
+                413,
+                "payload_too_large",
+                format!("Body exceeds {MAX_BODY} bytes"),
+            )
+        })?
     } else {
         axum::body::Bytes::new()
     };
