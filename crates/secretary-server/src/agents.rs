@@ -82,7 +82,7 @@ pub const STREAM_OPEN: &[u8] = b": connected\n\n";
 const LONG_POLL: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// The daemon's top-level routes.
-const TOP: [&str; 15] = ["permissions", "workspaces", "projects", "clone", "providers", "stream", "commands", "files", "health", "schedules", "usage", "terminals", "catalog", "pipeline", "devices"];
+const TOP: [&str; 17] = ["permissions", "workspaces", "projects", "clone", "providers", "stream", "commands", "files", "health", "schedules", "usage", "terminals", "catalog", "pipeline", "devices", "work", "ids"];
 const PASS: [HeaderName; 3] = [header::CONTENT_TYPE, header::ACCEPT, HeaderName::from_static("last-event-id")];
 /// Also passed on to a workspace service (the dev server an agent started).
 const PASS_SERVICE: [&str; 5] = ["accept-language", "if-none-match", "if-modified-since", "range", "x-requested-with"];
@@ -322,12 +322,34 @@ pub fn allowed(caller: &Caller, method: &Method, daemon_path: &str) -> Result<()
                 Err(forbidden("only the owner's devices answer permission requests"))
             } else if service_path(daemon_path) {
                 Err(forbidden("only the owner's devices open workspace services"))
+            } else if mcp_forbidden(method, &segs) {
+                Err(forbidden("the owner does that from a device: the MCP only reads, and starts a run, a task or an id"))
             } else {
                 Ok(())
             }
         }
         Caller::Device(_) => Ok(()),
     }
+}
+
+/// What the owner's MCP may not do, beside answering permissions. Reads are always open,
+/// and so are the three safe starts (`POST /work`, `POST /ids`, `POST /pipeline/tasks`,
+/// each narrowed further by the daemon itself); a resume, a ledger edit, an adopt, a
+/// merge, a deploy and anything a pipeline job runs stay the owner's.
+fn mcp_forbidden(method: &Method, segs: &[&str]) -> bool {
+    if *method != Method::POST {
+        return false;
+    }
+    matches!(
+        segs,
+        ["work", _, "resume"]
+            | ["ids", _, "state"]
+            | ["ids", "import"]
+            | ["pipeline", "merge"]
+            | ["pipeline", "deploy"]
+            | ["pipeline", "tasks", "adopt"]
+            | ["pipeline", "jobs", ..]
+    )
 }
 
 fn timeout_for(method: &Method, daemon_path: &str, query: Option<&str>) -> Option<Duration> {
@@ -476,6 +498,13 @@ mod tests {
             ("/v1/agents/projects", "/projects"),
             ("/v1/agents/clone", "/clone"),
             ("/v1/agents/pipeline/board", "/pipeline/board"),
+            ("/v1/agents/work", "/work"),
+            ("/v1/agents/work/la-r001-ids-writer", "/work/la-r001-ids-writer"),
+            ("/v1/agents/work/la-r001-ids-writer/wait", "/work/la-r001-ids-writer/wait"),
+            ("/v1/agents/ids", "/ids"),
+            ("/v1/agents/ids/LA-C001", "/ids/LA-C001"),
+            ("/v1/agents/ids/LA-C001/trace", "/ids/LA-C001/trace"),
+            ("/v1/agents/ids/trace/commit", "/ids/trace/commit"),
             ("/v1/agents/devices", "/devices"),
             ("/v1/agents/providers", "/providers"),
             ("/v1/agents/stream", "/stream"),
@@ -535,6 +564,46 @@ mod tests {
         assert!(allowed(&mcp, &Method::GET, "/workspaces/w/services/web/").is_err(), "services are the owner's");
         assert!(allowed(&mcp, &Method::GET, "/terminals/t/capture").is_ok());
         assert!(allowed(&Caller::Device("d".into()), &Method::GET, "/workspaces/w/services/web/").is_ok());
+    }
+
+    /// The MCP's work, ids and pipeline routes: every read and the three safe starts,
+    /// nothing that finishes or reruns the owner's work.
+    #[test]
+    fn mcp_starts_but_never_finishes() {
+        let mcp = Caller::Mcp("hermes".into());
+        let dev = Caller::Device("d".into());
+        for (m, p) in [
+            (Method::GET, "/work"),
+            (Method::GET, "/work/la-r1-x"),
+            (Method::POST, "/work"),
+            (Method::POST, "/work/la-r1-x/wait"),
+            (Method::GET, "/ids"),
+            (Method::GET, "/ids/LA-C001"),
+            (Method::GET, "/ids/LA-C001/trace"),
+            (Method::GET, "/ids/trace/commit"),
+            (Method::POST, "/ids"),
+            (Method::GET, "/pipeline/board"),
+            (Method::GET, "/pipeline/tasks"),
+            (Method::POST, "/pipeline/tasks"),
+            (Method::GET, "/pipeline/jobs"),
+            (Method::GET, "/pipeline/jobs/jb_1"),
+            (Method::GET, "/pipeline/jobs/jb_1/log"),
+        ] {
+            assert!(allowed(&mcp, &m, p).is_ok(), "{m} {p}");
+        }
+        for (m, p) in [
+            (Method::POST, "/work/la-r1-x/resume"),
+            (Method::POST, "/ids/LA-C001/state"),
+            (Method::POST, "/ids/import"),
+            (Method::POST, "/pipeline/merge"),
+            (Method::POST, "/pipeline/deploy"),
+            (Method::POST, "/pipeline/tasks/adopt"),
+            (Method::POST, "/pipeline/jobs/jb_1/cancel"),
+            (Method::POST, "/pipeline/jobs/jb_1/next"),
+        ] {
+            assert!(allowed(&mcp, &m, p).is_err(), "the MCP may not {m} {p}");
+            assert!(allowed(&dev, &m, p).is_ok(), "the owner may {m} {p}");
+        }
     }
 
     #[test]
