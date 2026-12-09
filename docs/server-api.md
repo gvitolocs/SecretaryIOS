@@ -2957,6 +2957,20 @@ is `already_asked` with the first card. The owner then saves through `POST /v1/s
 so the value never passes through the agent, the timeline or a log. `POST /v1/secrets/run` (`secretary-mcp` `secret_run`) finds a secret that is already stored and starts `run` with the value only in one environment variable. The answer is `{name, project, environment, path, command, exit, output}` and `output` has the value removed. The run is not written to the owner's chat and does not push: a "Ran …" line was a phone notification for every command. The journal still records the name, the command and the exit code. The sheet matches `project`
 by id, alias, slug or name, never picks another project for it, and puts the cursor in the value.
 
+**The Bitvavo balance (read-only).** `GET /v1/bitvavo/balance` (`secretary-mcp` `bitvavo_balance`)
+is a device-token route like the two above, and it takes nothing: no body, no query. It forwards
+Lucina's `GET /api/secretary/bitvavo/balance` (`crates/lucina-server/src/bitvavo.rs`): Lucina
+resolves `BITVAVO_API_KEY` and `BITVAVO_API_SECRET` in Lucina secrets and starts
+`lucina-trading --json bitvavo-balance` with `env_clear()` and only those two values plus a fixed
+`PATH=/usr/bin:/bin`; a value is never an argument. The answer is the program's own JSON (the
+assets with available, in order and EUR value, and the total) with both values replaced by
+`[secret]`. Errors: 503 `bitvavo_unconfigured` (`LUCINA_TRADING_BIN` or
+`LUCINA_BITVAVO_SECRETS_PROJECT` unset), 404 `not_found` naming the two keys with the configured
+project / environment / folder and pointing at `secret_request`, 502 `bitvavo_failed` with the
+program's stderr, 504 `bitvavo_timeout` after 60 s. It places no order and moves nothing: the
+owner's exception of 2026-12-09 ("Allow a balance tool") is this one read-only tool, and no other
+`lucina-trading` command is reachable through this server.
+
 **The queue and its cards.** A request names a secret, never a value, and waits in Lucina's queue
 (`crates/lucina-server/src/secret_requests.rs`, `<data_dir>/secret-requests.json`, names only): one
 card at a time in the owner's timeline, the next posted when it is saved, dismissed or expires (7
