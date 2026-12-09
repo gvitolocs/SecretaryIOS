@@ -1028,7 +1028,7 @@ mod tests {
         }
         // a 500 says what is wrong in general, never a path or a value
         let five = ApiError::from(StoreError::Crypto(crate::crypto::CryptoError::Io(
-            "/tmp/private/vault.enc: permission denied".into(),
+            "/var/empty/private/vault.enc: permission denied".into(),
         )));
         assert_eq!(five.message, "the vault could not be written");
     }
