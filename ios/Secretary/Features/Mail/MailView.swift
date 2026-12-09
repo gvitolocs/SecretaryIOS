@@ -378,8 +378,6 @@ struct MailMessageView: View {
     @Environment(AppModel.self) private var app
     let target: MailTarget
     let message: MailMessage
-    /// The web view reports the height its page needs; a fixed frame inside a ScrollView clips it.
-    @State private var bodyHeight: CGFloat = 320
     @State private var composing: MailCompose.Kind?
 
     /// Straight out of the store: already there when the letter was read before, and the screen
@@ -389,14 +387,31 @@ struct MailMessageView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                header
-                Divider()
-                content
+        // An HTML letter is not put inside a `ScrollView`: WebKit paints nothing for a web view that
+        // is nested and resized from the outside, so the page keeps its own scroller and the header
+        // is fixed above it. Everything else — plain text, an error, the wait — is still one column.
+        Group {
+            if let detail, MailBodyRenderer.isHTML(html: detail.html, text: detail.text) {
+                VStack(alignment: .leading, spacing: 0) {
+                    header
+                        .padding([.horizontal, .top])
+                        .padding(.bottom, 10)
+                    Divider()
+                    MailBodyWebView(document: MailBodyRenderer.document(forHTML: detail.html ?? detail.text))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .accessibilityIdentifier("mailBody")
+                }
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        header
+                        Divider()
+                        plainContent(detail)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+                }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding()
         }
         .navigationTitle(Text(verbatim: message.subject.isEmpty ? "Message" : message.subject))
         .navigationBarTitleDisplayMode(.inline)
@@ -454,25 +469,17 @@ struct MailMessageView: View {
         }
     }
 
-    @ViewBuilder private var content: some View {
+    /// What is read where the web view does not take over: the letter's own text, the error that kept
+    /// it from arriving, or the wait for a letter this phone has never held.
+    @ViewBuilder private func plainContent(_ detail: MailBody?) -> some View {
         let store = app.mail
         if let detail {
-            if MailBodyRenderer.isHTML(html: detail.html, text: detail.text) {
-                MailBodyWebView(
-                    document: MailBodyRenderer.document(forHTML: detail.html ?? detail.text),
-                    onHeight: { bodyHeight = $0 }
-                )
-                .frame(maxWidth: .infinity)
-                .frame(height: bodyHeight)
+            Text(MailBodyRenderer.attributed(detail.text))
+                .font(.body)
+                .lineSpacing(4)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("mailBody")
-            } else {
-                Text(MailBodyRenderer.attributed(detail.text))
-                    .font(.body)
-                    .lineSpacing(4)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("mailBody")
-            }
         } else if let error = store.bodyError(account: target.address, folder: target.folder, id: message.messageId) {
             Text(error).foregroundStyle(.secondary)
         } else {

@@ -599,10 +599,13 @@ enum MailBodyRenderer {
 
 /// An HTML letter, rendered by WebKit in a sandbox: no JavaScript, no storage, and every link
 /// leaves for the browser instead of burying the mail under a redirect.
+///
+/// The view scrolls the page itself rather than sitting with `isScrollEnabled = false` inside a
+/// SwiftUI `ScrollView` at a height reported up from `contentSize`: WebKit is then compositing tiles
+/// for a frame that never stops changing, and on a real iPhone it paints nothing — the letter is an
+/// empty white rectangle. Its own scroller keeps the page painted; the header stays above it.
 struct MailBodyWebView: UIViewRepresentable {
     var document: String
-    /// The height the page needs, so the message scrolls as one piece instead of clipping.
-    var onHeight: @MainActor (CGFloat) -> Void
 
     /// A letter's own pictures are written the way a web page writes them: `//cdn.example.com/a.png`,
     /// a root-relative `/x.png`, a source with no scheme at all. Those are answered against the page
@@ -610,7 +613,7 @@ struct MailBodyWebView: UIViewRepresentable {
     /// the letter arrives with holes where its images were.
     static let pageBase = URL(string: "https://mail.getsecretary.tech/")
 
-    func makeCoordinator() -> Coordinator { Coordinator(onHeight: onHeight) }
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
@@ -619,22 +622,23 @@ struct MailBodyWebView: UIViewRepresentable {
         configuration.defaultWebpagePreferences = preferences
         // Nothing an email loads may outlive this screen.
         configuration.websiteDataStore = .nonPersistent()
-        let view = WKWebView(frame: .zero, configuration: configuration)
+        // A frame of a phone's own from the first layout: a web view built at `.zero` and stretched
+        // afterwards is a web view whose first page has no width to be written for.
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 600), configuration: configuration)
         view.navigationDelegate = context.coordinator
         view.allowsBackForwardNavigationGestures = false
-        view.isOpaque = false
-        view.backgroundColor = .clear
-        view.scrollView.isScrollEnabled = false
+        view.isOpaque = true
+        view.backgroundColor = .systemBackground
+        view.scrollView.backgroundColor = .systemBackground
+        view.scrollView.isScrollEnabled = true
+        view.scrollView.alwaysBounceVertical = true
         view.scrollView.contentInsetAdjustmentBehavior = .never
-        context.coordinator.webView = view
-        context.coordinator.watchContentSize(of: view)
         view.loadHTMLString(document, baseURL: Self.pageBase)
         context.coordinator.loaded = document
         return view
     }
 
     func updateUIView(_ view: WKWebView, context: Context) {
-        context.coordinator.onHeight = onHeight
         guard context.coordinator.loaded != document else { return }
         context.coordinator.loaded = document
         view.loadHTMLString(document, baseURL: Self.pageBase)
@@ -647,34 +651,29 @@ struct MailBodyWebView: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate {
-        var onHeight: @MainActor (CGFloat) -> Void
         var loaded: String?
-        weak var webView: WKWebView?
-        private var contentSizeObservation: NSKeyValueObservation?
-        private var reportedHeight: CGFloat = 0
-
-        init(onHeight: @escaping @MainActor (CGFloat) -> Void) {
-            self.onHeight = onHeight
-        }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             // Outlook lays a letter out in its own pass rather than trusting the page: a fixed table
             // that carries colspan cells cannot honour its column widths, and a table or a block wider
             // than the phone has to be scaled or clamped. The pass runs in an isolated content world,
             // which — unlike page JavaScript — is ours and goes ahead with the letter's scripts off.
-            webView.evaluateJavaScript(Self.outlookLayoutScript, in: nil, in: .defaultClient) { [weak self] _ in
-                Task { @MainActor in self?.reportContentSize() }
-            }
-            reportContentSize()
-            // Fonts and pictures land after the page is done — a remote hero slower than the text
-            // around it — and JavaScript stays off, so the page is measured again instead of asked.
-            // The content size is watched too, which catches a load that lands past the last delay.
-            for delay in [0.3, 1.0, 2.5] {
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak webView] in
-                    guard webView != nil else { return }
-                    self?.reportContentSize()
+            // The pass measures the phone's width, so a page that lands before SwiftUI has given the
+            // view its frame is passed over once the frame has arrived.
+            guard webView.bounds.width > 0 else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self, weak webView] in
+                    Task { @MainActor in self?.runLayoutPass(on: webView) }
                 }
+                return
             }
+            runLayoutPass(on: webView)
+        }
+
+        /// A view with no width cannot be scaled to it: such a letter is left exactly as WebKit laid it
+        /// out, rather than shrunk to nothing.
+        private func runLayoutPass(on webView: WKWebView?) {
+            guard let webView, webView.bounds.width > 0 else { return }
+            webView.evaluateJavaScript(Self.outlookLayoutScript, in: nil, in: .defaultClient) { _ in }
         }
 
         /// Links go to the app that owns them; a mail web view never browses the web.
@@ -698,29 +697,6 @@ struct MailBodyWebView: UIViewRepresentable {
                 UIApplication.shared.open(url)
             }
         }
-
-        func watchContentSize(of webView: WKWebView) {
-            contentSizeObservation = webView.scrollView.observe(\.contentSize, options: [.initial, .new]) { [weak self] _, _ in
-                Task { @MainActor in self?.reportContentSize() }
-            }
-        }
-
-        private func reportContentSize() {
-            guard let view = webView else { return }
-            set(height: ceil(view.scrollView.contentSize.height))
-        }
-
-        private func set(height: CGFloat) {
-            let measured = max(height, 24)
-            guard abs(measured - reportedHeight) > 1 else { return }
-            reportedHeight = measured
-            // Above the tallest page a letter keeps its own scroller instead of losing the bottom of
-            // itself: a frame past that is more than WebKit paints.
-            webView?.scrollView.isScrollEnabled = measured > Self.tallestPage
-            onHeight(min(measured, Self.tallestPage))
-        }
-
-        static let tallestPage: CGFloat = 20_000
 
         /// What Outlook Mobile's rendering pass does to a letter once the page is there: a fixed table
         /// whose cells span columns cannot keep its column widths, a table wider than the phone is
