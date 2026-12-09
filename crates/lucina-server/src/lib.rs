@@ -14,6 +14,7 @@ pub mod agenda;
 pub mod agentd;
 pub mod api;
 pub mod au;
+pub mod bitvavo;
 pub mod bot_hospital;
 pub mod bridges;
 pub mod busy_wait;
