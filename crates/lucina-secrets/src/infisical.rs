@@ -1,6 +1,9 @@
 //! The Infisical client: Universal Auth login, token renewal, one secret by
 //! name and folder, and names without values.
 //!
+//! Several servers may be configured (`infisical.urls`); they are tried in
+//! order and one that cannot be reached is skipped, each with its own token.
+//!
 //! Endpoints (self-hosted `https://secrets.pokoin.com`):
 //!
 //! - `POST /api/v1/auth/universal-auth/login` `{clientId, clientSecret}` ->
@@ -164,17 +167,19 @@ struct ErrorBody {
 
 pub struct InfisicalClient {
     http: reqwest::Client,
-    base: String,
+    /// Every server in failover order. A token belongs to the server that
+    /// minted it, so the two vectors line up by index.
+    bases: Vec<String>,
     api: ApiVersion,
     org: Option<String>,
     creds: Credentials,
-    token: tokio::sync::Mutex<Option<Token>>,
+    token: tokio::sync::Mutex<Vec<Option<Token>>>,
 }
 
 impl std::fmt::Debug for InfisicalClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InfisicalClient")
-            .field("base", &self.base)
+            .field("bases", &self.bases)
             .field("api", &self.api)
             .finish_non_exhaustive()
     }
@@ -222,6 +227,16 @@ async fn error_for(resp: reqwest::Response) -> SecretError {
 
 impl InfisicalClient {
     pub fn new(cfg: &InfisicalConfig, creds: Credentials) -> Result<Self, SecretError> {
+        let bases: Vec<String> = cfg
+            .effective_urls()
+            .into_iter()
+            .map(|u| u.trim_end_matches('/').to_owned())
+            .collect();
+        if bases.is_empty() {
+            return Err(SecretError::Config(
+                "infisical.url or infisical.urls must name at least one server".into(),
+            ));
+        }
         let http = reqwest::Client::builder()
             .user_agent(concat!("lucina-secrets/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(5))
@@ -229,14 +244,22 @@ impl InfisicalClient {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| SecretError::Config(e.to_string()))?;
+        let tokens: Vec<Option<Token>> = bases.iter().map(|_| None).collect();
         Ok(Self {
             http,
-            base: cfg.url.trim_end_matches('/').to_owned(),
+            bases,
             api: cfg.api,
             org: cfg.organization_slug.clone(),
             creds,
-            token: tokio::sync::Mutex::new(None),
+            token: tokio::sync::Mutex::new(tokens),
         })
+    }
+
+    /// Drop one server's cached token: the next attempt there logs in again.
+    async fn forget(&self, at: usize) {
+        if let Some(slot) = self.token.lock().await.get_mut(at) {
+            *slot = None;
+        }
     }
 
     fn adopt(&self, r: LoginResponse, now: Instant, max_until: Option<Instant>) -> Token {
@@ -256,7 +279,7 @@ impl InfisicalClient {
         token
     }
 
-    async fn login(&self) -> Result<Token, SecretError> {
+    async fn login(&self, at: usize) -> Result<Token, SecretError> {
         let mut body = json!({
             "clientId": self.creds.client_id.expose_secret(),
             "clientSecret": self.creds.client_secret.expose_secret(),
@@ -274,7 +297,10 @@ impl InfisicalClient {
         }
         let resp = self
             .http
-            .post(format!("{}/api/v1/auth/universal-auth/login", self.base))
+            .post(format!(
+                "{}/api/v1/auth/universal-auth/login",
+                self.bases[at]
+            ))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(payload)
             .send()
@@ -290,10 +316,10 @@ impl InfisicalClient {
         Ok(self.adopt(parsed?, Instant::now(), None))
     }
 
-    async fn renew(&self, old: &Token) -> Result<Token, SecretError> {
+    async fn renew(&self, at: usize, old: &Token) -> Result<Token, SecretError> {
         let resp = self
             .http
-            .post(format!("{}/api/v1/auth/token/renew", self.base))
+            .post(format!("{}/api/v1/auth/token/renew", self.bases[at]))
             .json(&json!({"accessToken": old.access.expose_secret()}))
             .send()
             .await
@@ -308,10 +334,15 @@ impl InfisicalClient {
         Ok(self.adopt(parsed?, Instant::now(), Some(old.max_until)))
     }
 
-    /// A valid access token: cached, renewed at 80 % of its TTL (while the
-    /// max TTL allows), otherwise a fresh login.
-    async fn access_token(&self, force_login: bool) -> Result<SecretString, SecretError> {
-        let mut slot = self.token.lock().await;
+    /// A valid access token for one server: cached, renewed at 80 % of its TTL
+    /// (while the max TTL allows), otherwise a fresh login.
+    async fn access_token(
+        &self,
+        at: usize,
+        force_login: bool,
+    ) -> Result<SecretString, SecretError> {
+        let mut slots = self.token.lock().await;
+        let slot = &mut slots[at];
         let now = Instant::now();
         if !force_login {
             if let Some(t) = slot.as_ref() {
@@ -319,7 +350,7 @@ impl InfisicalClient {
                     return Ok(t.access.clone());
                 }
                 if now + Duration::from_secs(30) < t.max_until && now < t.expires_at {
-                    match self.renew(t).await {
+                    match self.renew(at, t).await {
                         Ok(nt) => {
                             let out = nt.access.clone();
                             *slot = Some(nt);
@@ -332,39 +363,80 @@ impl InfisicalClient {
                 }
             }
         }
-        let t = self.login().await?;
+        let t = self.login(at).await?;
         let out = t.access.clone();
         *slot = Some(t);
         Ok(out)
     }
 
+    /// `GET` the path on every server in order. A server that cannot be
+    /// reached (or cannot answer) is dropped and the next one tried, so one
+    /// vault going down does not stop Lucina reading her secrets. A refusal
+    /// that is Lucina's fault — an unknown secret, a rejected name — comes
+    /// back at once: no second server knows better.
     async fn get_json(&self, path: &str, query: &[(&str, &str)]) -> Result<BytesMut, SecretError> {
-        let mut forced = false;
-        loop {
-            let token = self.access_token(forced).await?;
-            let mut auth = reqwest::header::HeaderValue::from_str(&format!(
-                "Bearer {}",
-                token.expose_secret()
-            ))
-            .map_err(|_| SecretError::Unauthorized("bad token".into()))?;
-            auth.set_sensitive(true);
-            let resp = self
-                .http
-                .get(format!("{}{path}", self.base))
-                .query(query)
-                .header(reqwest::header::AUTHORIZATION, auth)
-                .send()
-                .await
-                .map_err(|e| SecretError::Network(e.without_url().to_string()))?;
-            if resp.status().as_u16() == 401 && !forced {
-                forced = true;
-                continue;
+        let mut unreachable = None;
+        for at in 0..self.bases.len() {
+            let mut forced = false;
+            loop {
+                let token = match self.access_token(at, forced).await {
+                    Ok(t) => t,
+                    Err(SecretError::Network(e)) => {
+                        self.forget(at).await;
+                        unreachable = Some(e);
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let mut auth = reqwest::header::HeaderValue::from_str(&format!(
+                    "Bearer {}",
+                    token.expose_secret()
+                ))
+                .map_err(|_| SecretError::Unauthorized("bad token".into()))?;
+                auth.set_sensitive(true);
+                let resp = match self
+                    .http
+                    .get(format!("{}{path}", self.bases[at]))
+                    .query(query)
+                    .header(reqwest::header::AUTHORIZATION, auth)
+                    .send()
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.forget(at).await;
+                        unreachable = Some(e.without_url().to_string());
+                        break;
+                    }
+                };
+                if resp.status().as_u16() == 401 && !forced {
+                    forced = true;
+                    continue;
+                }
+                if !resp.status().is_success() {
+                    return Err(error_for(resp).await);
+                }
+                match body_bytes(resp).await {
+                    Ok(b) => return Ok(b),
+                    Err(SecretError::Network(e)) => {
+                        self.forget(at).await;
+                        unreachable = Some(e);
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
-            if !resp.status().is_success() {
-                return Err(error_for(resp).await);
+            if at + 1 < self.bases.len() {
+                tracing::warn!(
+                    url = %self.bases[at],
+                    error = unreachable.as_deref().unwrap_or_default(),
+                    "infisical unreachable; trying the next url"
+                );
             }
-            return body_bytes(resp).await;
         }
+        Err(SecretError::Network(
+            unreachable.unwrap_or_else(|| "no infisical url configured".into()),
+        ))
     }
 
     fn scope_query<'a>(

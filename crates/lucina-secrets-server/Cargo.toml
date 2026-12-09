@@ -1,0 +1,38 @@
+[package]
+name = "lucina-secrets-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "LucinaSecrets: Lucina's own encrypted secrets vault, Infisical-API compatible, write-through to a second Infisical as backup."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "lucina-secrets-server"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+tokio = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+ring = "0.17"
+zeroize = "=1.9.1"
+secrecy = "=0.10.3"
+subtle = "2"
+base64 = "=0.22.1"
+lucina-secrets = { path = "../lucina-secrets" }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tempfile = "3"
+wiremock = "0.6"
