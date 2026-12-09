@@ -33,8 +33,28 @@ pub fn providers() -> Value {
             {"id": "auto", "colorTier": "moderate"}, {"id": "read-only", "colorTier": "safe"},
             {"id": "full-access", "colorTier": "dangerous"}]},
         {"id": "opencode", "label": "OpenCode", "defaultModeId": null, "models": [], "modes": []},
+        {"id": "qoder", "label": "Qoder", "defaultModeId": "default", "models": [{"id": "efficient", "label": "Efficient", "isDefault": true}], "modes": [
+            {"id": "default", "colorTier": "safe", "label": "Default"},
+            {"id": "accept_edits", "colorTier": "safe", "label": "Accept edits"},
+            {"id": "bypass_permissions", "colorTier": "dangerous", "label": "Bypass"}]},
         {"id": "zcode", "label": "ZCode", "defaultModeId": null, "models": [], "modes": []}
     ])
+}
+
+/// One work run, as agentd's `WorkJob` serializes it.
+pub fn work_job(id: &str, state: &str) -> Value {
+    json!({
+        "id": id, "lead": "TM", "priority": "normal", "cost": "build", "lane": "qoder",
+        "chain": null, "workspace": "/home/nez/Projects/.worktrees/demo/fix-it", "verify": null,
+        "expect": null, "title": "Fix the flaky test", "specPath": "/run/spec.md",
+        "createdAt": "2026-12-09T08:37:32.713Z", "baseHead": "6af0d2e4", "state": state,
+        "laneState": state, "finalLane": null, "model": "efficient", "queuePosition": null,
+        "afterHead": "b462108b", "verifyExit": null, "verifyHead": null, "dirtyFiles": 2,
+        "attempts": [{"lane": "qoder", "outcome": if state == "running" { "running" } else { "reported_done" }, "reason": null}],
+        "endedAt": null, "empty": null, "note": if state == "running" { Value::Null } else { json!("lane reported done") },
+        "noteFromLane": true, "direct": false, "runId": "TM-R047", "change": "TM-C035",
+        "session": null, "scope": null, "runnerLost": false, "laneLost": false, "host": "surya",
+    })
 }
 
 /// An agentd snapshot (`AgentSnapshot`) for the fake's agents.
@@ -231,6 +251,103 @@ pub fn route(st: &mut MockState, method: &str, rest: &[&str], query: &str, heade
                        "findings": [{"level": "ok", "what": "container pokoin-marketplace-postgres-15t", "detail": "Up 1 minute (healthy)"}]}})).into_response(),
         ("GET", ["catalog", "drift"]) => Json(json!({"unknown": [{"kind": "unit", "host": "nezopt", "item": "user:new-thing.service", "detail": "active/running"}],
             "missing": [], "skipped_hosts": [], "discovered": 300})).into_response(),
+        // The id ledger (agentd `/ids*`): an MCP caller mints a run, a change or a finding only.
+        ("POST", ["ids"]) => {
+            let depth = headers.get("x-lucina-delegation-depth").and_then(|v| v.to_str().ok()).unwrap_or("0");
+            if depth != "0" {
+                return err(StatusCode::FORBIDDEN, "DELEGATION_DEPTH", "an MCP caller delegated by an agent cannot issue an id");
+            }
+            let kind = body["kind"].as_str().unwrap_or("");
+            if !matches!(kind, "run" | "change" | "finding") {
+                return err(StatusCode::FORBIDDEN, "OWNER_ONLY", &format!("an MCP caller can issue a run, a change or a finding, not a {kind}"));
+            }
+            let n = st.seq + 1;
+            st.seq += 1;
+            let id = match kind {
+                "change" => format!("TM-C{n:03}"),
+                "finding" => format!("TM-F{n:03}"),
+                _ => format!("TM-R{n:03}"),
+            };
+            Json(json!({"id": id, "utc": "2026-12-09T08:37:32.713Z", "kind": kind, "state": "open",
+                "title": body["title"], "by": format!("mcp:{}", headers.get("x-lucina-mcp-caller").and_then(|v| v.to_str().ok()).unwrap_or("")),
+                "spec": "", "where": "", "base": "", "result": "", "refs": body["refs"],
+                "declaredBy": "daemon", "rows": 1}))
+            .into_response()
+        }
+        ("GET", ["ids"]) => Json(json!({"ids": [
+                {"id": "TM-C035", "kind": "change", "state": "open", "title": "Let the owner's ChatGPT start Lucina work", "utc": "2026-12-09T08:37:32.713Z",
+                 "by": "mcp:hermes", "lane": "qoder", "refs": ["crates/secretary-mcp/src/agents.rs"]},
+                {"id": "TM-A01", "kind": "area", "state": "", "title": "Agents", "utc": "2026-11-02T08:37:32.713Z", "by": "nez", "refs": []}],
+                "chainBrokenAt": null, "readOnly": false}))
+            .into_response(),
+        ("GET", ["ids", id, "trace"]) => Json(json!({
+                "subject": {"id": id, "kind": "change", "state": "open", "title": "Let the owner's ChatGPT start Lucina work", "by": "mcp:hermes", "refs": []},
+                "links": [{"relation": "lead", "view": {"id": "TM", "kind": "lead", "state": "", "title": "Task Machine", "by": "nez", "refs": []}},
+                          {"relation": "runs", "view": {"id": "TM-R047", "kind": "run", "state": "done", "title": "qoder run", "by": "lane", "refs": []}}],
+                "chainBrokenAt": null}))
+            .into_response(),
+        ("POST", ["ids", _, "state"]) | ("POST", ["ids", "import"]) => {
+            err(StatusCode::FORBIDDEN, "OWNER_ONLY", "Only the owner can change the ledger")
+        }
+        // The pipeline board and its tasks (agentd `/pipeline/*`); merges and deploys stay the owner's.
+        ("GET", ["pipeline", "board"]) => Json(json!({
+            "workspaces": [
+                {"workspaceId": "wks_42a3dadd481e4d7f", "name": "fix-it", "project": "demo", "branch": "fix-it",
+                 "cwd": "/home/nez/Projects/.worktrees/demo/fix-it", "state": "open", "dirty": true, "ahead": 3, "behind": 0,
+                 "idleDays": 0, "procs": 1, "rssMb": 240, "commands": ["cargo test"],
+                 "task": {"title": "Fix the flaky test", "owner": "mcp:hermes"}, "session": null, "lastJob": null},
+                {"workspaceId": "wks_merged0000001", "name": "done", "project": "demo", "branch": "done",
+                 "cwd": "/home/nez/Projects/.worktrees/demo/done", "state": "merged", "dirty": false, "ahead": 0, "behind": 9,
+                 "idleDays": 12, "procs": 0, "rssMb": 0, "commands": [], "task": null, "session": null, "lastJob": null}],
+            "mainCheckouts": [{"path": MAIN_CHECKOUT, "dirtyFiles": 4, "sample": ["src/a.rs"], "procs": 0, "rssMb": 0, "commands": []}],
+            "unmanaged": [{"path": "/home/nez/Projects/demo/hand", "branch": "hand", "dirty": false, "idleDays": 1}],
+            "queue": [{"jobId": "jb_1", "kind": "merge", "state": "queued"}],
+            "recentJobs": [{"jobId": "jb_0", "kind": "merge", "state": "done"}],
+            "leases": [], "deploys": [],
+            "hosts": [{"name": "nezopt", "state": "up", "runs": 1}, {"name": "surya", "state": "up", "runs": 0}]}))
+            .into_response(),
+        ("POST", ["pipeline", "tasks"]) => {
+            let depth = headers.get("x-lucina-delegation-depth").and_then(|v| v.to_str().ok()).unwrap_or("0");
+            if depth != "0" {
+                return err(StatusCode::FORBIDDEN, "DELEGATION_DEPTH", "an MCP caller delegated by an agent cannot start a task");
+            }
+            if body["title"].as_str().unwrap_or("").trim().is_empty() {
+                return err(StatusCode::BAD_REQUEST, "INVALID_REQUEST", "A task needs a title");
+            }
+            Json(json!({"task": {"id": "tsk_1", "title": body["title"], "owner": body["owner"], "repo": body["repo"]},
+                        "workspace": workspace()}))
+            .into_response()
+        }
+        ("POST", ["pipeline", "merge"]) | ("POST", ["pipeline", "deploy"]) | ("POST", ["pipeline", "tasks", "adopt"]) => {
+            err(StatusCode::FORBIDDEN, "OWNER_ONLY", "Only the owner merges, deploys and adopts")
+        }
+        // Work runs (agentd `/work*`): the MCP's start is narrowed to the free qoder lane.
+        ("POST", ["work"]) => {
+            let depth = headers.get("x-lucina-delegation-depth").and_then(|v| v.to_str().ok()).unwrap_or("0");
+            if depth != "0" {
+                return err(StatusCode::FORBIDDEN, "DELEGATION_DEPTH", "an MCP caller delegated by an agent cannot start a work job");
+            }
+            if body["verify"].is_string() {
+                return err(StatusCode::FORBIDDEN, "PERMISSION_FORBIDDEN", "an MCP caller cannot set verify");
+            }
+            if body["chain"].is_string() {
+                return err(StatusCode::FORBIDDEN, "PERMISSION_FORBIDDEN", "an MCP caller cannot start a chain");
+            }
+            if body["lane"].as_str().unwrap_or("qoder") != "qoder" {
+                return err(StatusCode::FORBIDDEN, "PERMISSION_FORBIDDEN", "an MCP caller can only start a qoder run");
+            }
+            if body["workspace"].as_str() == Some(MAIN_CHECKOUT) {
+                return err(StatusCode::FORBIDDEN, "PERMISSION_FORBIDDEN", "an MCP caller can only start work in a worktree");
+            }
+            st.seq += 1;
+            Json(work_job(&format!("la-r{}-qoder", st.seq), "starting")).into_response()
+        }
+        ("GET", ["work"]) => Json(json!({"jobs": [work_job("la-r47-qoder", "running"), work_job("la-r46-qoder", "done")],
+            "leads": [{"lead": "TM", "open": 2}], "warning": null, "unparsed": 0, "hosts": []}))
+            .into_response(),
+        ("GET", ["work", id]) => Json(work_job(id, "running")).into_response(),
+        ("POST", ["work", id, "wait"]) => Json(work_job(id, "done")).into_response(),
+        ("POST", ["work", _, "resume"]) => err(StatusCode::FORBIDDEN, "OWNER_ONLY", "Only the owner resumes a run"),
         // agentd today: `/agents/schedules` reads as an agent id.
         (_, ["schedules", ..]) => err(StatusCode::NOT_FOUND, "AGENT_NOT_FOUND", "No agent found matching: schedules"),
         ("GET", [id]) => match find(st, id) {
