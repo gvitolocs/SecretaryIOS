@@ -51,14 +51,21 @@ fn creds() -> Credentials {
 }
 
 async fn mount_login(s: &MockServer, token: &str, expires: u64) {
-    Mock::given(method("POST"))
+    mount_login_expect(s, token, expires, 0).await;
+}
+
+/// `expect` 0 leaves the count unchecked (wiremock reads it as none).
+async fn mount_login_expect(s: &MockServer, token: &str, expires: u64, expect: u64) {
+    let mut m = Mock::given(method("POST"))
         .and(path("/api/v1/auth/universal-auth/login"))
         .and(body_json(json!({"clientId": CLIENT_ID, "clientSecret": CLIENT_SECRET})))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "accessToken": token, "expiresIn": expires, "accessTokenMaxTTL": 7200, "tokenType": "Bearer"
-        })))
-        .mount(s)
-        .await;
+        })));
+    if expect > 0 {
+        m = m.expect(expect);
+    }
+    m.mount(s).await;
 }
 
 fn secret_body(key: &str, value: &str) -> serde_json::Value {
@@ -398,6 +405,192 @@ async fn v3_raw_endpoints() {
         .await
         .unwrap();
     assert_eq!(v.expose_secret(), VALUE);
+}
+
+/// A url nothing can answer on: loopback, so the config accepts it, and no
+/// service listens on port 1, so the connect fails at once.
+fn dead_url() -> String {
+    "http://127.0.0.1:1".to_string()
+}
+
+fn multi_config(
+    uris: &[String],
+    api: &str,
+    timeout: u64,
+    audit: &std::path::Path,
+) -> SecretsConfig {
+    let list = uris
+        .iter()
+        .map(|u| format!("\"{u}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    SecretsConfig::from_toml(&format!(
+        r#"
+[infisical]
+urls = [{list}]
+api = "{api}"
+timeout_secs = {timeout}
+
+[projects]
+lucina = "proj-0001"
+
+[scope]
+project = "lucina"
+environment = "prod"
+path = "/lucina"
+
+[audit]
+path = "{}"
+
+[refs]
+"weather.api_key" = "secret://lucina/prod/lucina#OPEN_METEO_API_KEY"
+"#,
+        audit.display()
+    ))
+    .unwrap()
+}
+
+/// One server is down: the read goes to the next one, which the client has to
+/// log in to on its own.
+#[tokio::test]
+async fn an_unreachable_url_fails_over_to_the_next_one() {
+    let live = MockServer::start().await;
+    mount_login(&live, TOKEN_1, 3600).await;
+    mount_secret(&live, TOKEN_1, "OPEN_METEO_API_KEY", VALUE, 1).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = SecretStore::with_credentials(
+        multi_config(
+            &[dead_url(), live.uri()],
+            "v4",
+            10,
+            &dir.path().join("a.jsonl"),
+        ),
+        creds(),
+    )
+    .unwrap();
+    let v = store
+        .resolve(&r("OPEN_METEO_API_KEY"), "weather")
+        .await
+        .unwrap();
+    assert_eq!(v.expose_secret(), VALUE);
+    live.verify().await;
+}
+
+#[tokio::test]
+async fn failover_works_with_the_primary_last() {
+    let live = MockServer::start().await;
+    mount_login(&live, TOKEN_2, 3600).await;
+    mount_secret(&live, TOKEN_2, "OPEN_METEO_API_KEY", VALUE, 1).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = SecretStore::with_credentials(
+        multi_config(
+            &[dead_url(), live.uri(), dead_url()],
+            "v4",
+            10,
+            &dir.path().join("b.jsonl"),
+        ),
+        creds(),
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .resolve(&r("OPEN_METEO_API_KEY"), "weather")
+            .await
+            .unwrap()
+            .expose_secret(),
+        VALUE
+    );
+}
+
+/// Nothing answers: one Network error naming the last failure, no hang.
+#[tokio::test]
+async fn every_url_dead_is_a_network_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SecretStore::with_credentials(
+        multi_config(
+            &[dead_url(), dead_url()],
+            "v4",
+            10,
+            &dir.path().join("c.jsonl"),
+        ),
+        creds(),
+    )
+    .unwrap();
+    let err = store
+        .resolve(&r("OPEN_METEO_API_KEY"), "weather")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "network", "{err}");
+}
+
+/// A refusal is the answer, not a reason to ask a second server.
+#[tokio::test]
+async fn a_refusal_does_not_move_to_the_next_url() {
+    let live = MockServer::start().await;
+    mount_login(&live, TOKEN_1, 3600).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/secrets/MISSING_KEY"))
+        .respond_with(
+            ResponseTemplate::new(404)
+                .set_body_json(json!({"statusCode": 404, "message": "Secret not found"})),
+        )
+        .expect(1)
+        .mount(&live)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = SecretStore::with_credentials(
+        multi_config(
+            &[live.uri(), dead_url()],
+            "v4",
+            10,
+            &dir.path().join("d.jsonl"),
+        ),
+        creds(),
+    )
+    .unwrap();
+    assert!(matches!(
+        store.resolve(&r("MISSING_KEY"), "weather").await,
+        Err(SecretError::NotFound(_))
+    ));
+}
+
+/// A token belongs to the server that minted it: a primary that stops
+/// answering is left behind, and the backup logs in for itself.
+#[tokio::test]
+async fn each_url_keeps_its_own_token() {
+    let hung = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"accessToken": TOKEN_1}))
+                .set_delay(Duration::from_millis(1500)),
+        )
+        .expect(1)
+        .mount(&hung)
+        .await;
+    let backup = MockServer::start().await;
+    mount_login_expect(&backup, TOKEN_2, 3600, 1).await;
+    mount_secret(&backup, TOKEN_2, "OPEN_METEO_API_KEY", VALUE, 1).await;
+    let dir = tempfile::tempdir().unwrap();
+    // timeout_secs clamps to one second, so the hung primary is given up on
+    let store = SecretStore::with_credentials(
+        multi_config(
+            &[hung.uri(), backup.uri()],
+            "v4",
+            0,
+            &dir.path().join("e.jsonl"),
+        ),
+        creds(),
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .resolve(&r("OPEN_METEO_API_KEY"), "weather")
+            .await
+            .unwrap()
+            .expose_secret(),
+        VALUE
+    );
 }
 
 #[test]

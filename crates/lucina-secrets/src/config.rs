@@ -1,10 +1,12 @@
 //! `secrets.toml` (`LUCINA_SECRETS_CONFIG`). No values in it, ever: only
-//! where Infisical is, which folder Lucina may read, the policy, and which
-//! secret each tool uses (by reference).
+//! where Infisical is (one url, or several in failover order), which folder
+//! Lucina may read, the policy, and which secret each tool uses (by
+//! reference).
 //!
 //! ```toml
 //! [infisical]
 //! url = "https://secrets.pokoin.com"
+//! # urls = ["http://127.0.0.1:8088", "https://secrets.pokoin.com"]   # failover order
 //! api = "v4"                       # "v3" for older servers
 //! # organization_slug = "pokoin"
 //! # credentials_dir: default $CREDENTIALS_DIRECTORY (systemd)
@@ -80,7 +82,14 @@ fn yes() -> bool {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InfisicalConfig {
-    pub url: String,
+    /// The server Lucina starts with. Optional: `urls` alone is fine, and
+    /// every deployed config has this one alone.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Additional servers, tried in order when one is unreachable. `url`
+    /// still leads when both are given ([`InfisicalConfig::effective_urls`]).
+    #[serde(default)]
+    pub urls: Vec<String>,
     #[serde(default)]
     pub api: ApiVersion,
     #[serde(default)]
@@ -94,6 +103,31 @@ pub struct InfisicalConfig {
     pub client_secret_credential: String,
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
+}
+
+impl InfisicalConfig {
+    /// Every server to try, in order: `url` first when set, then `urls`,
+    /// trimmed and deduplicated. Empty when neither names a server, which
+    /// config validation refuses.
+    pub fn effective_urls(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(1 + self.urls.len());
+        for u in self.url.iter().chain(self.urls.iter()) {
+            let u = u.trim();
+            if u.is_empty() {
+                continue;
+            }
+            // `https://a` and `https://a/` are the same server: trying both
+            // would spend a round trip on a repeat.
+            let same = u.trim_end_matches('/');
+            if !out
+                .iter()
+                .any(|seen: &String| seen.trim_end_matches('/') == same)
+            {
+                out.push(u.to_owned());
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -207,14 +241,21 @@ impl SecretsConfig {
     }
 
     fn validate(&self) -> Result<(), SecretError> {
-        let url = self.infisical.url.trim();
-        let local = url.starts_with("http://127.0.0.1")
-            || url.starts_with("http://localhost")
-            || url.starts_with("http://[::1]");
-        if !url.starts_with("https://") && !local {
+        let urls = self.infisical.effective_urls();
+        if urls.is_empty() {
             return Err(SecretError::Config(
-                "infisical.url must be https (http only for localhost)".into(),
+                "infisical.url or infisical.urls must name at least one server".into(),
             ));
+        }
+        for url in &urls {
+            let local = url.starts_with("http://127.0.0.1")
+                || url.starts_with("http://localhost")
+                || url.starts_with("http://[::1]");
+            if !url.starts_with("https://") && !local {
+                return Err(SecretError::Config(format!(
+                    "infisical url {url} must be https (http only for localhost)"
+                )));
+            }
         }
         if !self.scope.path.starts_with('/') {
             return Err(SecretError::Config("scope.path must start with /".into()));
@@ -308,6 +349,57 @@ path = "/lucina"
         );
         assert!(c.redaction.preload);
         assert_eq!(c.policy().min_value_len, 8);
+    }
+
+    fn infisical(toml: &str) -> InfisicalConfig {
+        toml::from_str(toml).unwrap()
+    }
+
+    #[test]
+    fn effective_urls_leads_with_url_and_deduplicates() {
+        assert_eq!(
+            infisical(r#"url = "https://a.example""#).effective_urls(),
+            vec!["https://a.example".to_string()]
+        );
+
+        assert_eq!(
+            infisical(r#"urls = ["http://127.0.0.1:8088", "https://secrets.pokoin.com"]"#)
+                .effective_urls(),
+            vec![
+                "http://127.0.0.1:8088".to_string(),
+                "https://secrets.pokoin.com".to_string()
+            ]
+        );
+
+        // url first, then urls; a trailing slash and blank entries are noise.
+        assert_eq!(
+            infisical(
+                r#"url = " https://primary.example "
+                   urls = ["https://backup.example", "https://primary.example/", ""]"#
+            )
+            .effective_urls(),
+            vec![
+                "https://primary.example".to_string(),
+                "https://backup.example".to_string()
+            ]
+        );
+
+        assert!(infisical("urls = []").effective_urls().is_empty());
+        assert!(infisical(r#"url = "   ""#).effective_urls().is_empty());
+    }
+
+    #[test]
+    fn a_full_config_needs_one_usable_url() {
+        let urls_only = OK.replace(
+            r#"url = "https://secrets.pokoin.com""#,
+            r#"urls = ["http://127.0.0.1:8088", "https://secrets.pokoin.com"]"#,
+        );
+        assert!(SecretsConfig::from_toml(&urls_only).is_ok());
+        let bad_second =
+            urls_only.replace("https://secrets.pokoin.com", "http://secrets.pokoin.com");
+        assert!(SecretsConfig::from_toml(&bad_second).is_err());
+        let none = OK.replace(r#"url = "https://secrets.pokoin.com""#, "urls = []");
+        assert!(SecretsConfig::from_toml(&none).is_err());
     }
 
     #[test]
