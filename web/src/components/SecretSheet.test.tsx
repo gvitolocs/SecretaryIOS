@@ -177,7 +177,7 @@ describe("Add secret", () => {
     render(() => <SecretSheet />);
     // `target` is for older sheets: with `project` set, it never picks a project.
     openSecretSheet({ mode: "save", name: "GBGO_WIFI_SSID", project: "lucinaos", environment: "prod", path: "/", target: "poko/prod" });
-    expect(await screen.findByText(/lucinaos isn't one of your Infisical projects yet/)).toBeInTheDocument();
+    expect(await screen.findByText(/lucinaos isn't one of your LucinaSecrets projects yet/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Review" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Create project" }));
     expect((screen.getByLabelText("Project name") as HTMLInputElement).value).toBe("lucinaos");
@@ -188,7 +188,7 @@ describe("Add secret", () => {
     // Back on the form with the new project picked, the name kept.
     expect(await screen.findByText(/Project Poko Shorts created/)).toBeInTheDocument();
     expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("GBGO_WIFI_SSID");
-    expect(screen.queryByText(/isn't one of your Infisical projects yet/)).toBeNull();
+    expect(screen.queryByText(/isn't one of your LucinaSecrets projects yet/)).toBeNull();
   });
 
   it("a held value from Lucina's card is sent by id, and a new project needs a confirmation", async () => {
@@ -206,7 +206,7 @@ describe("Add secret", () => {
     closeSecretSheet();
     openSecretSheet({ mode: "project", projectName: "Poko Shorts" });
     fireEvent.click(await screen.findByRole("button", { name: "Review" }));
-    expect(screen.getByText("Create the Infisical project Poko Shorts?")).toBeInTheDocument();
+    expect(screen.getByText("Create the LucinaSecrets project Poko Shorts?")).toBeInTheDocument();
     expect(calls.some((c) => c.url === "/v1/secrets/projects")).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "Create project" }));
     expect(await screen.findByText(/Project Poko Shorts created/)).toBeInTheDocument();

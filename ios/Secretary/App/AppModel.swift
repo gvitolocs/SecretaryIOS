@@ -47,6 +47,8 @@ final class AppModel {
     var showNotes = false
     /// The Obsidian vault on this phone, a plugin.
     var showVault = false
+    /// LucinaSecrets (/v1/secrets): key names and places only, a plugin.
+    var showSecrets = false
     /// Tasks, a plugin like Notes.
     var showTasks = false
     /// Lucina Agents (the coding agents on nezopt), a plugin pushed on the Plugins tab.
