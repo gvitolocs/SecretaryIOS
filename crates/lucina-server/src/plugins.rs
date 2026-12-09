@@ -113,7 +113,7 @@ pub fn loopback_base(raw: &str) -> Result<String, ApiError> {
         return Err(bad_url("must be http:// on this machine"));
     }
     let host = url.host_str().ok_or_else(|| bad_url("no host"))?;
-    if typed_host(raw) != host.to_ascii_lowercase() {
+    if typed_host(raw) != host.trim_matches(['[', ']').to_ascii_lowercase() {
         return Err(bad_url(
             "write the address as 127.0.0.1, localhost or [::1]",
         ));

@@ -316,7 +316,9 @@ async fn a_local_plugin_is_proxied_both_ways() {
     // Its page, fetched from Lucina, bridged, sandboxed, and without Lucina's cookie.
     let (status, page, headers) = h.page("/v1/plugins/lucina-trading/ui/index.html").await;
     assert_eq!(status, StatusCode::OK);
-    assert!(page.contains(TRADING_HTML), "{page}");
+    // The bridge went in before `</head>`, so the page is checked in pieces.
+    assert!(page.contains("<title>Trading</title>"), "{page}");
+    assert!(page.contains("<body><p>p</p></body>"), "{page}");
     assert!(page.contains("var API_BASE=\"/v1/plugins/lucina-trading/api/\";"));
     assert_eq!(H::csp(&headers), Some(SANDBOX_CSP.to_owned()));
     assert!(
@@ -435,7 +437,16 @@ async fn an_outside_source_is_https_to_a_public_host() {
 async fn ids_and_paths_are_one_safe_segment() {
     let h = harness(false).await;
     let long = "a".repeat(65);
-    for bad in ["../bad", "a/b", "Bad", "a b", "", "-x", "a_b", long.as_str()] {
+    for bad in [
+        "../bad",
+        "a/b",
+        "Bad",
+        "a b",
+        "",
+        "-x",
+        "a_b",
+        long.as_str(),
+    ] {
         let (status, body) = h
             .install(
                 json!({"bundle": {"id": bad, "name": "N", "version": "1", "html": "<p>x</p>"}}),

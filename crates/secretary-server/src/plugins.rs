@@ -1054,7 +1054,7 @@ async fn api(
     let rest = safe_rest(&rest).ok_or_else(ApiError::not_found)?;
     let sends_body = !matches!(method, Method::GET | Method::HEAD);
     let bytes = if sends_body {
-        axum::body::to_bytes(body, MAX_BODY + 1)
+        axum::body::to_bytes(body, MAX_BODY)
             .await
             .map_err(|_| too_large("the request body", MAX_BODY))?
     } else {
