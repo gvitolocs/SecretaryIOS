@@ -174,6 +174,46 @@ pub fn secret_run(r: &Value) -> String {
     )
 }
 
+/// `bitvavo_balance`: one line per asset (available, in order, its EUR value) and
+/// the total. The numbers are `lucina-trading`'s own — this only lays them out.
+pub fn bitvavo_balance(r: &Value) -> String {
+    let field = |a: &Value, keys: &[&str]| -> String {
+        keys.iter()
+            .filter_map(|k| a.get(*k))
+            .map(|v| scalar(Some(v)))
+            .find(|t| !t.is_empty())
+            .unwrap_or_else(|| "-".to_owned())
+    };
+    let empty = Vec::new();
+    let assets = r.get("assets").and_then(Value::as_array).unwrap_or(&empty);
+    let mut lines = vec![
+        "Bitvavo balance, read through LucinaTrading. Nothing was ordered or moved:".to_owned(),
+    ];
+    if assets.is_empty() {
+        lines.push("No assets reported.".to_owned());
+    }
+    for a in assets {
+        lines.push(format!(
+            "- {}: available {}, in order {}, EUR {}",
+            field(a, &["symbol", "asset", "name"]),
+            field(a, &["available", "amount"]),
+            field(a, &["inOrder", "in_order"]),
+            field(a, &["eur", "totalEur", "value"]),
+        ));
+    }
+    let total = match r.get("total") {
+        Some(t @ Value::Object(_)) => field(t, &["eur", "totalEur", "amount"]),
+        Some(t) => scalar(Some(t)),
+        None => String::new(),
+    };
+    if total.is_empty() {
+        lines.push("Total: EUR -".to_owned());
+    } else {
+        lines.push(format!("Total: EUR {total}"));
+    }
+    lines.join("\n")
+}
+
 /// Contract decision summary followed by the complete record.
 pub fn decision(r: &Value) -> String {
     let id = s(r, "decision_id").unwrap_or("?");
@@ -2026,6 +2066,36 @@ mod decision_tests {
         assert_eq!(
             notebook_hits(&json!({"hits": []}), "ring"),
             "Nothing in the notebooks matches \"ring\"."
+        );
+    }
+
+    #[test]
+    fn bitvavo_balance_one_line_per_asset_then_total() {
+        let v = json!({
+            "assets": [
+                {"symbol": "BTC", "available": "0.0015", "inOrder": "0.0000", "eur": 62.1},
+                {"symbol": "ADA", "available": 12.5, "inOrder": 0, "totalEur": 4.03}
+            ],
+            "total": {"eur": 66.13}
+        });
+        assert_eq!(
+            bitvavo_balance(&v),
+            "Bitvavo balance, read through LucinaTrading. Nothing was ordered or moved:\n\
+             - BTC: available 0.0015, in order 0.0000, EUR 62.1\n\
+             - ADA: available 12.5, in order 0, EUR 4.03\n\
+             Total: EUR 66.13"
+        );
+        assert_eq!(
+            bitvavo_balance(&json!({"assets": [{"symbol": "ETH"}], "total": 123})),
+            "Bitvavo balance, read through LucinaTrading. Nothing was ordered or moved:\n\
+             - ETH: available -, in order -, EUR -\n\
+             Total: EUR 123"
+        );
+        assert_eq!(
+            bitvavo_balance(&json!({})),
+            "Bitvavo balance, read through LucinaTrading. Nothing was ordered or moved:\n\
+             No assets reported.\n\
+             Total: EUR -"
         );
     }
 }

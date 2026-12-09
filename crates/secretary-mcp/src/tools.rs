@@ -922,6 +922,8 @@ pub fn specs() -> Vec<ToolSpec> {
             "Ask the owner for a secret you need (an API key, a Wi-Fi passphrase…) BY NAME, and send a plan: at least two steps (`1.` or `-`) saying what it is for and what happens after it exists. This tool never takes a value and never returns one. Lucina posts a card in his chat (web app, Mac app) and pushes it to his phone; his tap opens \"Add secret\" with the name, project, environment and folder filled in, he pastes the value and it goes straight to Infisical (an owner grant into Lucina secrets), never through you, the timeline or a log. Optional `run` is the program and its arguments to run with the secret once it is saved in Lucina secrets; the value goes only into that program's environment. To use a secret Lucina secrets already has, call secret_run. Do not read the secret with your own broker. A receipt \"Saved `NAME` in …\" appears in lucina_timeline when he saved it. Never ask the owner to paste a secret into a chat or into ask_lucina; never put a value in reason or in the plan. The same request repeated within 10 minutes answers with the first card."),
         spec!("secret_run", "Use a Lucina secret", Scope::Chat, ro = false, destructive = false, idempotent = false, SecretRunArgs,
             "Use a secret Lucina secrets already has, and run one program with it. Send a plan (at least two steps) and `run` (the program and its arguments, no shell). Lucina secrets resolves the secret and puts the value only in the program's environment (`LUCINA_SECRET`, or `env`, for example LUCIMAIL_PASSWORD). You get the exit code and the program's output with the value removed. This tool never takes a value and never returns one. If the secret is not in Lucina secrets yet, use secret_request with the same plan so it can be saved there."),
+        spec!("bitvavo_balance", "Bitvavo balance", Scope::Read, ro = true, destructive = false, idempotent = true, NoArgs,
+            "The owner's Bitvavo balance, read through LucinaTrading. Read-only: it places no order and moves nothing, and it takes no argument. The key stays in Lucina secrets and goes only into that program's environment, so no value ever comes back here. If a key is missing, ask the owner with secret_request for `BITVAVO_API_KEY` and `BITVAVO_API_SECRET`; never read it with your own broker. No tool here trades, places an order or moves money."),
         spec!("lucina_job_status", "Lucina job status", Scope::Chat, ro = true, destructive = false, idempotent = true, JobStatusArgs,
             "Follow a background job started by Lucina, or pick up the answer to an ask_lucina that gave you a turn id: status, action, result or error, and created, started and finished times. For go-aheads use lucina_decide; ask_lucina is answers-only for agents."),
         spec!("lucina_timeline", "Lucina timeline", Scope::Read, ro = true, destructive = false, idempotent = true, TimelineArgs,
@@ -1665,6 +1667,14 @@ impl Tools<'_> {
             )
             .await?;
         Ok(format::secret_run(&response))
+    }
+
+    /// The owner's Bitvavo balance. No argument goes in, and LucinaTrading's own
+    /// numbers come back with the keys removed: the balance is an answer, never a
+    /// command (`lucina-server::bitvavo`).
+    pub async fn bitvavo_balance(&self) -> ToolResult {
+        let v = self.app.backend.get("/v1/bitvavo/balance", &[]).await?;
+        Ok(format::bitvavo_balance(&v))
     }
 
     pub async fn job_status(&self, args: &JsonObject) -> ToolResult {
