@@ -1,6 +1,6 @@
 import { useNavigate } from "@solidjs/router";
 import { For, Show, type JSX } from "solid-js";
-import { AgentsIcon, BookIcon, BulbIcon, BubbleIcon, CheckCircleIcon, CodeIcon, ComputerIcon, DriveIcon, FilmIcon, GamepadIcon, GridIcon, HangerIcon, InstagramIcon, LinkIcon, ListIcon, MicIcon, NoteIcon, NotebookIcon, PagesIcon, ParcelIcon, PhoneIcon, PixivIcon, PulseIcon, QrIcon, SpeakerIcon } from "../components/Icons";
+import { AgentsIcon, BookIcon, BulbIcon, BubbleIcon, CheckCircleIcon, CodeIcon, ComputerIcon, DriveIcon, FilmIcon, GamepadIcon, GridIcon, HangerIcon, InstagramIcon, LinkIcon, ListIcon, LockIcon, MicIcon, NoteIcon, NotebookIcon, PagesIcon, ParcelIcon, PhoneIcon, PixivIcon, PulseIcon, QrIcon, SpeakerIcon } from "../components/Icons";
 import { EmptyState, Page, PageGrid, PageHeader, useWide } from "../components/page";
 import { t } from "../i18n";
 import { desktopShell } from "../lib/desktopShell";
@@ -66,6 +66,8 @@ export const PLUGINS: Plugin[] = [
   // Notebooks: sources, linked Keep notes and a cited chat, from Open Notebook (views/Notebooks.tsx).
   { id: "notebooks", icon: NotebookIcon, title: () => t("notebooks.title"), detail: () => t("notebooks.detail"), href: "/notebooks" },
   { id: "notes", icon: NoteIcon, title: () => t("plugins.notes"), detail: () => t("plugins.notesDetail"), href: "/notes" },
+  // LucinaSecrets: names and locations only, never values (views/Secrets.tsx).
+  { id: "secrets", icon: LockIcon, title: () => t("plugins.secrets"), detail: () => t("plugins.secretsDetail"), href: "/secrets" },
   // Adult, owner-only (secretary-nclient's child-safety filter is on the server): hidden when "Show adult plugins" is off.
   { id: "nclient", icon: PagesIcon, title: () => t("nclient.title"), detail: () => t("nclient.detail"), href: "/nclient", adult: true },
   { id: "keep", icon: BulbIcon, title: () => t("keep.title"), detail: () => t("keep.detail"), href: "/keep" },
