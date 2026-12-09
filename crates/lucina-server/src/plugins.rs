@@ -34,7 +34,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -298,10 +298,12 @@ async fn forward(
     let mut req = http()
         .request(method.clone(), &url)
         .timeout(FORWARD_TIMEOUT);
-    for name in [header::CONTENT_TYPE, header::ACCEPT] {
-        if let Some(v) = headers.get(name) {
-            req = req.header(name, v);
-        }
+    // Only these two go on: nothing that says who is asking, and no cookie.
+    if let Some(v) = headers.get(header::CONTENT_TYPE) {
+        req = req.header(header::CONTENT_TYPE, v);
+    }
+    if let Some(v) = headers.get(header::ACCEPT) {
+        req = req.header(header::ACCEPT, v);
     }
     if sends_body {
         req = req.body(bytes);
