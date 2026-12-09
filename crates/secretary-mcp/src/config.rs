@@ -14,7 +14,7 @@
 //! | `SECRETARY_MCP_AGENTS_RUNS_PER_HOUR` | `30` | `agent_run` calls per token per hour |
 //! | `SECRETARY_MCP_TIMEZONE` | `Europe/Rome` | for gym/body summaries and timeline times |
 //! | `SECRETARY_MCP_TRUST_PROXY` | `0` | `1`: client IP from the right-most `X-Forwarded-For` |
-//! | `SECRETARY_MCP_OAUTH_REDIRECTS` | ChatGPT's two, Mistral's, Claude.ai's and Antigravity's callbacks | allowed `redirect_uri`s: exact URLs, or prefixes ending in `/` |
+//! | `SECRETARY_MCP_OAUTH_REDIRECTS` | ChatGPT's two, Mistral's, Claude.ai's, Antigravity's and Claude Code's two loopback callbacks | allowed `redirect_uri`s: exact URLs, or prefixes ending in `/`; an entry with host `localhost`, `127.0.0.1` or `[::1]` and scheme http matches that host on any port, for CIMD clients only (RFC 8252 §7.3) |
 //! | `SECRETARY_MCP_OAUTH_CIMD` | `https://chatgpt.com/oauth/`, `https://claude.ai/oauth/`, `https://antigravity.google/oauth/` | allowed client-id metadata document URL prefixes (empty: CIMD off) |
 //! | `SECRETARY_MCP_ALLOWED_HOSTS` | public host, `localhost`, `127.0.0.1` | inbound `Host` check of `/mcp` |
 //! | `SECRETARY_MCP_ALLOWED_ORIGINS` | public origin, `https://chatgpt.com`, `https://claude.ai`, `https://antigravity.google` | `Origin` check of `/mcp` (requests without `Origin` pass) |
@@ -59,6 +59,14 @@ pub const ANTIGRAVITY_CIMD_PREFIX: &str = "https://antigravity.google/oauth/";
 
 /// Google Antigravity's OAuth callback, read from its CIMD document.
 pub const ANTIGRAVITY_REDIRECT: &str = "https://antigravity.google/oauth-callback";
+
+/// Claude Code's OAuth callbacks, from its CIMD document
+/// (`https://claude.ai/oauth/claude-code-client-metadata`). Claude Code opens a
+/// loopback listener on a port it picks at run time, so these are the
+/// loopback-any-port entries of RFC 8252 §7.3: `oauth` matches them on any port
+/// for CIMD clients only, and `redirect_allowed` still refuses them elsewhere.
+pub const CLAUDE_CODE_REDIRECTS: [&str; 2] =
+    ["http://localhost/callback", "http://127.0.0.1/callback"];
 
 #[derive(Clone)]
 pub struct Config {
@@ -153,6 +161,7 @@ impl Config {
             trust_proxy: false,
             redirect_allow: CHATGPT_REDIRECTS
                 .iter()
+                .chain(CLAUDE_CODE_REDIRECTS.iter())
                 .chain([&MISTRAL_REDIRECT, &CLAUDE_REDIRECT, &ANTIGRAVITY_REDIRECT])
                 .map(|s| (*s).to_owned())
                 .collect(),
