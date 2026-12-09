@@ -907,6 +907,19 @@ async fn cimd(State(m): State<Mock>) -> Json<Value> {
     }))
 }
 
+/// Claude Code's CIMD document, as the server serves it: loopback callbacks
+/// only, and a public client.
+async fn claude_code_cimd(State(m): State<Mock>) -> Json<Value> {
+    Json(json!({
+        "client_id": format!("{}/oauth/claude-code.json", m.url),
+        "client_name": "Claude Code",
+        "redirect_uris": ["http://localhost/callback", "http://127.0.0.1/callback"],
+        "token_endpoint_auth_method": "none",
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"]
+    }))
+}
+
 pub async fn start_mock() -> Mock {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
@@ -928,6 +941,7 @@ pub async fn start_mock() -> Mock {
     };
     let app = Router::new()
         .route("/oauth/client.json", get(cimd))
+        .route("/oauth/claude-code.json", get(claude_code_cimd))
         .fallback(any(handle))
         .with_state(mock.clone());
     tokio::spawn(async move {

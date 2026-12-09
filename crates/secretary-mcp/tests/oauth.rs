@@ -698,6 +698,131 @@ async fn client_id_metadata_document() {
     assert!(loc.is_none() && body.contains("not allowed"), "{body}");
 }
 
+/// `GET /oauth/authorize` for the Claude Code CIMD client with `redirect`.
+async fn loopback_authorize(
+    h: &Harness,
+    client_id: &str,
+    redirect: &str,
+) -> (u16, String, Option<String>) {
+    let ch = challenge(VERIFIER);
+    authorize(
+        h,
+        &[
+            ("response_type", "code"),
+            ("client_id", client_id),
+            ("redirect_uri", redirect),
+            ("state", "st-claude"),
+            ("scope", "read chat"),
+            ("code_challenge", &ch),
+            ("code_challenge_method", "S256"),
+            ("resource", RESOURCE),
+        ],
+    )
+    .await
+}
+
+/// The consent page of the mock's Claude Code document, then its code.
+async fn loopback_code(h: &Harness, client_id: &str, redirect: &str) -> String {
+    let (s, html, loc) = loopback_authorize(h, client_id, redirect).await;
+    assert_eq!(s, 200, "{html}");
+    assert!(loc.is_none());
+    assert!(html.contains("Connect Claude Code to Lucina"), "{html}");
+    let rid = request_id(&html);
+    let (s, body, loc) = submit(
+        h,
+        &[
+            ("request_id", &rid),
+            ("email", OWNER_EMAIL),
+            ("password", OWNER_PASSWORD),
+            ("decision", "approve"),
+            ("scope_read", "1"),
+            ("scope_chat", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(s, 303, "{body}");
+    let loc = loc.expect("the redirect back to the client");
+    assert!(loc.starts_with(&format!("{redirect}?")), "{loc}");
+    assert_eq!(
+        query_param(&loc, "state").as_deref(),
+        Some("st-claude"),
+        "{loc}"
+    );
+    assert_eq!(
+        query_param(&loc, "iss").as_deref(),
+        Some("https://getsecretary.tech"),
+        "{loc}"
+    );
+    query_param(&loc, "code").expect("a code in the redirect")
+}
+
+/// Claude Code signs in with a client-id metadata document whose callbacks are
+/// loopback ones, and opens its listener on a port it picked at run time:
+/// RFC 8252 §7.3 lets that port vary, and only that.
+#[tokio::test]
+async fn cimd_loopback_redirect_accepts_any_port() {
+    let h = start_with(|c, m| c.cimd_prefixes = vec![format!("{}/oauth/", m.url)]).await;
+    let client_id = format!("{}/oauth/claude-code.json", h.mock.url);
+    let callback = "http://localhost:53124/callback";
+
+    let code = loopback_code(&h, &client_id, callback).await;
+    let (s, tok) = token(
+        &h,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", callback),
+            ("client_id", &client_id),
+            ("code_verifier", VERIFIER),
+            ("resource", RESOURCE),
+        ],
+    )
+    .await;
+    assert_eq!(s, 200, "{tok}");
+    assert_eq!(tok["scope"], "read chat");
+    let access = tok["access_token"].as_str().unwrap();
+    assert!(access.starts_with("mcpa_"), "{tok}");
+
+    // the code stays bound to the port it was issued for
+    let code = loopback_code(&h, &client_id, callback).await;
+    let (s, v) = token(
+        &h,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", "http://localhost:9999/callback"),
+            ("client_id", &client_id),
+            ("code_verifier", VERIFIER),
+        ],
+    )
+    .await;
+    assert_eq!((s, v["error"].as_str()), (400, Some("invalid_grant")));
+    assert!(
+        v["error_description"]
+            .as_str()
+            .unwrap()
+            .contains("redirect_uri does not match"),
+        "{v}"
+    );
+
+    // the other loopback host, on its own port
+    let (s, html, _) = loopback_authorize(&h, &client_id, "http://127.0.0.1:40000/callback").await;
+    assert_eq!(s, 200, "{html}");
+    assert!(html.contains("Connect Claude Code to Lucina"), "{html}");
+
+    // another host, or another path, is still refused
+    for bad in [
+        "http://localhost.evil.com:53124/callback",
+        "http://evil.com:53124/callback",
+        "http://localhost:53124/elsewhere",
+    ] {
+        let (s, body, loc) = loopback_authorize(&h, &client_id, bad).await;
+        assert_eq!(s, 400, "{bad}");
+        assert!(loc.is_none(), "{bad}");
+        assert!(body.contains("redirect_uri does not match"), "{body}");
+    }
+}
+
 #[tokio::test]
 async fn agents_scope_is_never_implied() {
     let h = start().await;
