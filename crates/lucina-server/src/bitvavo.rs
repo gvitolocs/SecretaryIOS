@@ -85,18 +85,27 @@ fn slug(get: Option<String>) -> Option<String> {
     .then_some(v)
 }
 
-/// A Lucina secrets folder: `/`, `/bitvavo`, `/bitvavo/live`. `None` for anything else.
+/// A Lucina secrets folder: `/`, `/bitvavo`, `/bitvavo/live`. `None` for anything
+/// else, a shape that reaches outside its folder included: a folder is cleaned,
+/// never resolved.
 fn folder(get: Option<String>) -> Option<String> {
     let raw = get?.trim().to_owned();
-    let segments: Vec<&str> = raw
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .filter(|s| *s != "." && *s != ".." && s.len() <= 64)
-        .filter(|s| {
-            s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        })
-        .collect();
+    let mut segments = Vec::new();
+    for s in raw.split('/') {
+        if s.is_empty() {
+            continue;
+        }
+        if s == "." || s == ".." || s.len() > 64 {
+            return None;
+        }
+        if !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return None;
+        }
+        segments.push(s);
+    }
     if segments.is_empty() {
         return Some(DEFAULT_PATH.to_owned());
     }
@@ -521,7 +530,7 @@ preload = false
     #[tokio::test]
     async fn the_program_gets_the_fixed_argv_and_only_the_two_keys() {
         let dir = tempfile::tempdir().unwrap();
-        let (_, store) = store(dir.path(), &[]).await;
+        let (_server, store) = store(dir.path(), &[]).await;
         let cfg = config(fake_trading(dir.path(), ECHO));
         let answer = run(&cfg, Some(&store)).await.unwrap();
         assert_eq!(answer["argv"], "--json bitvavo-balance");
@@ -538,7 +547,7 @@ preload = false
     #[tokio::test]
     async fn a_missing_key_names_both_and_points_at_secret_request() {
         let dir = tempfile::tempdir().unwrap();
-        let (_, store) = store(dir.path(), &[SECRET_NAME]).await;
+        let (_server, store) = store(dir.path(), &[SECRET_NAME]).await;
         let cfg = config(fake_trading(dir.path(), ECHO));
         let e = run(&cfg, Some(&store)).await.unwrap_err();
         assert_eq!((e.status.as_u16(), e.code.as_str()), (404, "not_found"));
@@ -557,7 +566,7 @@ preload = false
     #[tokio::test]
     async fn a_program_that_takes_too_long_is_killed() {
         let dir = tempfile::tempdir().unwrap();
-        let (_, store) = store(dir.path(), &[]).await;
+        let (_server, store) = store(dir.path(), &[]).await;
         let cfg = config(fake_trading(
             dir.path(),
             "sleep 5\nprintf '{\"assets\":[]}'",
@@ -573,7 +582,7 @@ preload = false
     #[tokio::test]
     async fn a_program_that_fails_answers_with_its_own_stderr() {
         let dir = tempfile::tempdir().unwrap();
-        let (_, store) = store(dir.path(), &[]).await;
+        let (_server, store) = store(dir.path(), &[]).await;
         let cfg = config(fake_trading(
             dir.path(),
             r#"printf 'bitvavo: rejected the key %s\n' "$BITVAVO_API_KEY" >&2
@@ -596,7 +605,7 @@ exit 3"#,
     #[tokio::test]
     async fn off_without_the_program_its_place_or_the_store() {
         let dir = tempfile::tempdir().unwrap();
-        let (_, store) = store(dir.path(), &[]).await;
+        let (_server, store) = store(dir.path(), &[]).await;
         let bin = fake_trading(dir.path(), ECHO);
         let off = unconfigured("").status;
         for (cfg, which) in [
