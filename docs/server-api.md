@@ -2960,12 +2960,15 @@ by id, alias, slug or name, never picks another project for it, and puts the cur
 **The Bitvavo balance (read-only).** `GET /v1/bitvavo/balance` (`secretary-mcp` `bitvavo_balance`)
 is a device-token route like the two above, and it takes nothing: no body, no query. It forwards
 Lucina's `GET /api/secretary/bitvavo/balance` (`crates/lucina-server/src/bitvavo.rs`): Lucina
-resolves `BITVAVO_API_KEY` and `BITVAVO_API_SECRET` in Lucina secrets and starts
-`lucina-trading --json bitvavo-balance` with `env_clear()` and only those two values plus a fixed
+resolves the two configured secrets — `LUCINA_BITVAVO_KEY_NAME` (default
+`Bitvavo_apikey_ID`) and `LUCINA_BITVAVO_SECRET_NAME` (default `bitvavo_apikey_secret`), at
+`lucina / prod /` unless `LUCINA_BITVAVO_SECRETS_*` says otherwise — in Lucina secrets and starts
+`lucina-trading --json bitvavo-balance` with `env_clear()` and only those two values, under the
+fixed names `BITVAVO_API_KEY` and `BITVAVO_API_SECRET` the program reads, plus a fixed
 `PATH=/usr/bin:/bin`; a value is never an argument. The answer is the program's own JSON (the
 assets with available, in order and EUR value, and the total) with both values replaced by
-`[secret]`. Errors: 503 `bitvavo_unconfigured` (`LUCINA_TRADING_BIN` or
-`LUCINA_BITVAVO_SECRETS_PROJECT` unset), 404 `not_found` naming the two keys with the configured
+`[secret]`. Errors: 503 `bitvavo_unconfigured` (`LUCINA_TRADING_BIN` unset — the only gate),
+404 `not_found` naming the configured secret names with the configured
 project / environment / folder and pointing at `secret_request`, 502 `bitvavo_failed` with the
 program's stderr, 504 `bitvavo_timeout` after 60 s. It places no order and moves nothing: the
 owner's exception of 2026-12-09 ("Allow a balance tool") is this one read-only tool, and no other

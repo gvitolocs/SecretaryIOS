@@ -5,14 +5,18 @@
 //! with its JSON. No order, no signal, no other `lucina-trading` command.
 //!
 //! - `LUCINA_TRADING_BIN` is the absolute path of the program; unset means the
-//!   feature is off (503 `bitvavo_unconfigured`).
-//! - `BITVAVO_API_KEY` and `BITVAVO_API_SECRET` come from Lucina secrets, at
-//!   `LUCINA_BITVAVO_SECRETS_PROJECT` / `LUCINA_BITVAVO_SECRETS_ENVIRONMENT`
-//!   (default `prod`) / `LUCINA_BITVAVO_SECRETS_PATH` (default `/`), resolved
-//!   with `SecretStore::resolve` under the tool name `bitvavo_balance`.
-//! - The program gets `env_clear()` and only those two values plus a fixed
-//!   `PATH=/usr/bin:/bin`. Its argv is fixed: nothing a caller sends reaches
-//!   it, and a value is never an argument.
+//!   feature is off (503 `bitvavo_unconfigured`). It is the only gate.
+//! - The two keys come from Lucina secrets by name:
+//!   `LUCINA_BITVAVO_KEY_NAME` (default `Bitvavo_apikey_ID`) and
+//!   `LUCINA_BITVAVO_SECRET_NAME` (default `bitvavo_apikey_secret`), at
+//!   `LUCINA_BITVAVO_SECRETS_PROJECT` (default `lucina`) /
+//!   `LUCINA_BITVAVO_SECRETS_ENVIRONMENT` (default `prod`) /
+//!   `LUCINA_BITVAVO_SECRETS_PATH` (default `/`), resolved with
+//!   `SecretStore::resolve` under the tool name `bitvavo_balance`.
+//! - The program gets `env_clear()` and only those two values, under the fixed
+//!   environment names `BITVAVO_API_KEY` and `BITVAVO_API_SECRET` that
+//!   `lucina-trading` reads, plus `PATH=/usr/bin:/bin`. Its argv is fixed:
+//!   nothing a caller sends reaches it, and a value is never an argument.
 //! - 60 s: the process is killed and the answer is 504 `bitvavo_timeout`.
 //!   stdout and stderr are read to at most 256 KiB each. A non-zero exit is
 //!   502 `bitvavo_failed` with the program's own stderr text.
@@ -30,9 +34,16 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::api::ApiError;
 
-/// The secret names, in this order: what `secret_request` has to ask for.
-pub const KEY_NAME: &str = "BITVAVO_API_KEY";
-pub const SECRET_NAME: &str = "BITVAVO_API_SECRET";
+/// The environment names `lucina-trading` reads. They are fixed and are not the
+/// names the secrets live under (`LUCINA_BITVAVO_KEY_NAME`, `..._SECRET_NAME`).
+pub const KEY_ENV: &str = "BITVAVO_API_KEY";
+pub const SECRET_ENV: &str = "BITVAVO_API_SECRET";
+/// `LUCINA_BITVAVO_KEY_NAME` default: where the owner actually stored the key.
+pub const DEFAULT_KEY_NAME: &str = "Bitvavo_apikey_ID";
+/// `LUCINA_BITVAVO_SECRET_NAME` default.
+pub const DEFAULT_SECRET_NAME: &str = "bitvavo_apikey_secret";
+/// `LUCINA_BITVAVO_SECRETS_PROJECT` default.
+pub const DEFAULT_PROJECT: &str = "lucina";
 /// `LUCINA_BITVAVO_SECRETS_ENVIRONMENT` default.
 pub const DEFAULT_ENVIRONMENT: &str = "prod";
 /// `LUCINA_BITVAVO_SECRETS_PATH` default: the root of the scope folder.
@@ -46,19 +57,26 @@ const FIXED_PATH: &str = "/usr/bin:/bin";
 /// How much of the program's stderr reaches the answer.
 const MAX_ERROR_CHARS: usize = 500;
 
-/// `LUCINA_TRADING_BIN`, `LUCINA_BITVAVO_SECRETS_*`: the program and where its keys live.
+/// `LUCINA_TRADING_BIN`, `LUCINA_BITVAVO_*`: the program and where its keys live.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BitvavoConfig {
     /// `LUCINA_TRADING_BIN`: absolute path of `lucina-trading`. `None` (unset)
-    /// is the feature off.
+    /// is the feature off — the only gate there is.
     pub bin: Option<PathBuf>,
-    /// `LUCINA_BITVAVO_SECRETS_PROJECT`: the Lucina secrets project alias the
-    /// two keys live in. `None` means the place is unknown, so the feature is off.
-    pub project: Option<String>,
+    /// `LUCINA_BITVAVO_SECRETS_PROJECT` (default `lucina`): the Lucina secrets
+    /// project the two keys live in.
+    pub project: String,
     /// `LUCINA_BITVAVO_SECRETS_ENVIRONMENT` (default `prod`).
     pub environment: String,
     /// `LUCINA_BITVAVO_SECRETS_PATH` (default `/`): the folder, `/` or `/name/…`.
     pub path: String,
+    /// `LUCINA_BITVAVO_KEY_NAME` (default `Bitvavo_apikey_ID`): the name the API
+    /// key is stored under. The value still reaches the program as
+    /// [`KEY_ENV`].
+    pub key_name: String,
+    /// `LUCINA_BITVAVO_SECRET_NAME` (default `bitvavo_apikey_secret`): the name
+    /// the API secret is stored under, like `key_name` but for [`SECRET_ENV`].
+    pub secret_name: String,
     /// How long `lucina-trading` may run. Fixed, never read from the environment.
     pub timeout: Duration,
 }
@@ -67,9 +85,11 @@ impl Default for BitvavoConfig {
     fn default() -> Self {
         Self {
             bin: None,
-            project: None,
+            project: DEFAULT_PROJECT.to_owned(),
             environment: DEFAULT_ENVIRONMENT.to_owned(),
             path: DEFAULT_PATH.to_owned(),
+            key_name: DEFAULT_KEY_NAME.to_owned(),
+            secret_name: DEFAULT_SECRET_NAME.to_owned(),
             timeout: TIMEOUT,
         }
     }
@@ -112,6 +132,16 @@ fn folder(get: Option<String>) -> Option<String> {
     Some(format!("/{}", segments.join("/")))
 }
 
+/// A Lucina secrets name: letters, digits and `_ . @ -`, 1..=256 characters.
+fn secret_name(get: Option<String>) -> Option<String> {
+    let v = get?.trim().to_owned();
+    (!v.is_empty()
+        && v.len() <= 256
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'@' | b'-')))
+    .then_some(v)
+}
+
 impl BitvavoConfig {
     pub fn from_lookup(get: &impl Fn(&str) -> Option<String>) -> Self {
         let text = |k: &str| {
@@ -123,23 +153,23 @@ impl BitvavoConfig {
             bin: text("LUCINA_TRADING_BIN")
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute()),
-            project: slug(text("LUCINA_BITVAVO_SECRETS_PROJECT")),
+            project: slug(text("LUCINA_BITVAVO_SECRETS_PROJECT"))
+                .unwrap_or_else(|| DEFAULT_PROJECT.to_owned()),
             environment: slug(text("LUCINA_BITVAVO_SECRETS_ENVIRONMENT"))
                 .unwrap_or_else(|| DEFAULT_ENVIRONMENT.to_owned()),
             path: folder(text("LUCINA_BITVAVO_SECRETS_PATH"))
                 .unwrap_or_else(|| DEFAULT_PATH.to_owned()),
+            key_name: secret_name(text("LUCINA_BITVAVO_KEY_NAME"))
+                .unwrap_or_else(|| DEFAULT_KEY_NAME.to_owned()),
+            secret_name: secret_name(text("LUCINA_BITVAVO_SECRET_NAME"))
+                .unwrap_or_else(|| DEFAULT_SECRET_NAME.to_owned()),
             timeout: TIMEOUT,
         }
     }
 
     /// Where the keys are looked for, as the answer and the errors name it.
     fn place(&self) -> String {
-        format!(
-            "{} / {} / {}",
-            self.project.as_deref().unwrap_or("?"),
-            self.environment,
-            self.path
-        )
+        format!("{} / {} / {}", self.project, self.environment, self.path)
     }
 }
 
@@ -147,17 +177,18 @@ fn unconfigured(why: &str) -> ApiError {
     ApiError::new(503, "bitvavo_unconfigured", why)
 }
 
-/// A key that is not in Lucina secrets: names both keys and their place, and
-/// sends the caller to `secret_request`. Never a value.
+/// A key that is not in Lucina secrets: names both configured secret names and
+/// their place, and sends the caller to `secret_request`. Never a value.
 fn missing(cfg: &BitvavoConfig, name: &str) -> ApiError {
     ApiError::new(
         404,
         "not_found",
         format!(
             "{name} is not in Lucina secrets at {}. Ask the owner with secret_request for \
-             {KEY_NAME} and {SECRET_NAME} in that project, environment and folder; the values \
-             never come to you.",
-            cfg.place()
+             {} and {} in that project, environment and folder; the values never come to you.",
+            cfg.place(),
+            cfg.key_name,
+            cfg.secret_name
         ),
     )
 }
@@ -257,8 +288,8 @@ async fn start(
     cmd.arg("--json").arg("bitvavo-balance");
     cmd.env_clear();
     cmd.env("PATH", FIXED_PATH);
-    cmd.env(KEY_NAME, key);
-    cmd.env(SECRET_NAME, secret);
+    cmd.env(KEY_ENV, key);
+    cmd.env(SECRET_ENV, secret);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -304,30 +335,25 @@ pub async fn run(
             "LUCINA_TRADING_BIN is not set, so the Bitvavo balance is off",
         ));
     };
-    let Some(project) = cfg.project.clone() else {
-        return Err(unconfigured(
-            "LUCINA_BITVAVO_SECRETS_PROJECT is not set, so Lucina does not know where the Bitvavo keys live",
-        ));
-    };
     let Some(store) = store else {
         return Err(unconfigured(
             "Lucina secrets is not configured, so the Bitvavo keys cannot be read",
         ));
     };
     let reference = |key: &str| lucina_secrets::SecretRef {
-        project: project.clone(),
+        project: cfg.project.clone(),
         environment: cfg.environment.clone(),
         path: cfg.path.clone(),
         key: key.to_owned(),
     };
     let key = store
-        .resolve(&reference(KEY_NAME), "bitvavo_balance")
+        .resolve(&reference(&cfg.key_name), "bitvavo_balance")
         .await
-        .map_err(|e| resolve_error(cfg, KEY_NAME, e))?;
+        .map_err(|e| resolve_error(cfg, &cfg.key_name, e))?;
     let secret = store
-        .resolve(&reference(SECRET_NAME), "bitvavo_balance")
+        .resolve(&reference(&cfg.secret_name), "bitvavo_balance")
         .await
-        .map_err(|e| resolve_error(cfg, SECRET_NAME, e))?;
+        .map_err(|e| resolve_error(cfg, &cfg.secret_name, e))?;
     let values = [key.expose_secret(), secret.expose_secret()];
     let started = Instant::now();
     let (exit, stdout, stderr) = start(bin, values[0], values[1], cfg.timeout).await?;
@@ -436,7 +462,11 @@ preload = false
 
     /// The same store seam the owner-secrets tests use: a fake Infisical, never
     /// the real one. `missing` names the keys it does not have.
-    async fn store(dir: &Path, missing: &[&str]) -> (MockServer, lucina_secrets::SecretStore) {
+    async fn store(
+        dir: &Path,
+        names: &[&str; 2],
+        missing: &[&str],
+    ) -> (MockServer, lucina_secrets::SecretStore) {
         let infisical = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/v1/auth/universal-auth/login"))
@@ -446,7 +476,7 @@ preload = false
             })))
             .mount(&infisical)
             .await;
-        for (name, value) in [(KEY_NAME, KEY_VALUE), (SECRET_NAME, SECRET_VALUE)] {
+        for (name, value) in [(names[0], KEY_VALUE), (names[1], SECRET_VALUE)] {
             let endpoint = format!("/api/v4/secrets/{name}");
             if missing.contains(&name) {
                 Mock::given(method("GET"))
@@ -480,9 +510,11 @@ preload = false
     fn config(bin: PathBuf) -> BitvavoConfig {
         BitvavoConfig {
             bin: Some(bin),
-            project: Some("lucina".to_owned()),
+            project: DEFAULT_PROJECT.to_owned(),
             environment: "prod".to_owned(),
             path: "/".to_owned(),
+            key_name: DEFAULT_KEY_NAME.to_owned(),
+            secret_name: DEFAULT_SECRET_NAME.to_owned(),
             timeout: Duration::from_millis(400),
         }
     }
@@ -494,43 +526,60 @@ preload = false
     }
 
     #[test]
-    fn only_these_four_settings_and_the_defaults() {
+    fn only_these_six_settings_and_the_defaults() {
         let off = BitvavoConfig::from_lookup(&|_: &str| None);
         assert_eq!(off, BitvavoConfig::default());
-        assert!(off.bin.is_none() && off.project.is_none());
+        assert!(off.bin.is_none());
+        assert_eq!(off.project, "lucina");
         assert_eq!(off.environment, "prod");
         assert_eq!(off.path, "/");
+        assert_eq!(off.key_name, "Bitvavo_apikey_ID");
+        assert_eq!(off.secret_name, "bitvavo_apikey_secret");
         assert_eq!(off.timeout, TIMEOUT);
         let on = BitvavoConfig::from_lookup(&|k| match k {
             "LUCINA_TRADING_BIN" => Some("/opt/lucina/lucina-trading".into()),
             "LUCINA_BITVAVO_SECRETS_PROJECT" => Some(" trading ".into()),
             "LUCINA_BITVAVO_SECRETS_ENVIRONMENT" => Some("dev".into()),
             "LUCINA_BITVAVO_SECRETS_PATH" => Some("bitvavo/live/".into()),
+            "LUCINA_BITVAVO_KEY_NAME" => Some(" Bitvavo.Key-1 ".into()),
+            "LUCINA_BITVAVO_SECRET_NAME" => Some("bitvavo_apikey@secret".into()),
             _ => None,
         });
         assert_eq!(
             on.bin.as_deref(),
             Some(Path::new("/opt/lucina/lucina-trading"))
         );
-        assert_eq!(on.project.as_deref(), Some("trading"));
+        assert_eq!(on.project, "trading");
         assert_eq!(on.environment, "dev");
         assert_eq!(on.path, "/bitvavo/live");
+        assert_eq!(on.key_name, "Bitvavo.Key-1");
+        assert_eq!(on.secret_name, "bitvavo_apikey@secret");
         // A relative path and a shape that is not a folder are the feature off, not a surprise.
         let bad = BitvavoConfig::from_lookup(&|k| match k {
             "LUCINA_TRADING_BIN" => Some("lucina-trading".into()),
             "LUCINA_BITVAVO_SECRETS_ENVIRONMENT" => Some("no spaces!".into()),
             "LUCINA_BITVAVO_SECRETS_PATH" => Some("/../etc".into()),
+            "LUCINA_BITVAVO_KEY_NAME" => Some("holds spaces!".into()),
+            "LUCINA_BITVAVO_SECRET_NAME" => Some(format!("x{}", "y".repeat(256))),
             _ => None,
         });
         assert!(bad.bin.is_none());
         assert_eq!(bad.environment, "prod");
         assert_eq!(bad.path, "/");
+        // A name that is not a secret name falls back to the default, and an empty one too.
+        assert_eq!(bad.key_name, DEFAULT_KEY_NAME);
+        assert_eq!(bad.secret_name, DEFAULT_SECRET_NAME);
+        let empty = BitvavoConfig::from_lookup(&|k| {
+            (k == "LUCINA_BITVAVO_KEY_NAME").then(|| "   ".to_owned())
+        });
+        assert_eq!(empty.key_name, DEFAULT_KEY_NAME);
     }
 
     #[tokio::test]
     async fn the_program_gets_the_fixed_argv_and_only_the_two_keys() {
         let dir = tempfile::tempdir().unwrap();
-        let (_server, store) = store(dir.path(), &[]).await;
+        let (_server, store) =
+            store(dir.path(), &[DEFAULT_KEY_NAME, DEFAULT_SECRET_NAME], &[]).await;
         let cfg = config(fake_trading(dir.path(), ECHO));
         let answer = run(&cfg, Some(&store)).await.unwrap();
         assert_eq!(answer["argv"], "--json bitvavo-balance");
@@ -544,16 +593,37 @@ preload = false
         holds_a_value("the answer", &answer.to_string());
     }
 
+    /// The names are what the store is asked for; the child still gets the two
+    /// env names `lucina-trading` reads.
+    #[tokio::test]
+    async fn configured_names_are_the_ones_asked_of_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["team_bitvavo_key", "team_bitvavo_secret"];
+        let (_server, store) = store(dir.path(), &names, &[]).await;
+        let mut cfg = config(fake_trading(dir.path(), ECHO));
+        cfg.key_name = names[0].to_owned();
+        cfg.secret_name = names[1].to_owned();
+        let answer = run(&cfg, Some(&store)).await.unwrap();
+        assert_eq!(answer["keyvalue"], "[secret]");
+        assert_eq!(answer["argv"], "--json bitvavo-balance");
+        holds_a_value("the answer", &answer.to_string());
+    }
+
     #[tokio::test]
     async fn a_missing_key_names_both_and_points_at_secret_request() {
         let dir = tempfile::tempdir().unwrap();
-        let (_server, store) = store(dir.path(), &[SECRET_NAME]).await;
+        let (_server, store) = store(
+            dir.path(),
+            &[DEFAULT_KEY_NAME, DEFAULT_SECRET_NAME],
+            &[DEFAULT_SECRET_NAME],
+        )
+        .await;
         let cfg = config(fake_trading(dir.path(), ECHO));
         let e = run(&cfg, Some(&store)).await.unwrap_err();
         assert_eq!((e.status.as_u16(), e.code.as_str()), (404, "not_found"));
         for want in [
-            KEY_NAME,
-            SECRET_NAME,
+            DEFAULT_KEY_NAME,
+            DEFAULT_SECRET_NAME,
             "lucina / prod /",
             "secret_request",
             "never come to you",
@@ -566,7 +636,8 @@ preload = false
     #[tokio::test]
     async fn a_program_that_takes_too_long_is_killed() {
         let dir = tempfile::tempdir().unwrap();
-        let (_server, store) = store(dir.path(), &[]).await;
+        let (_server, store) =
+            store(dir.path(), &[DEFAULT_KEY_NAME, DEFAULT_SECRET_NAME], &[]).await;
         let cfg = config(fake_trading(
             dir.path(),
             "sleep 5\nprintf '{\"assets\":[]}'",
@@ -582,7 +653,8 @@ preload = false
     #[tokio::test]
     async fn a_program_that_fails_answers_with_its_own_stderr() {
         let dir = tempfile::tempdir().unwrap();
-        let (_server, store) = store(dir.path(), &[]).await;
+        let (_server, store) =
+            store(dir.path(), &[DEFAULT_KEY_NAME, DEFAULT_SECRET_NAME], &[]).await;
         let cfg = config(fake_trading(
             dir.path(),
             r#"printf 'bitvavo: rejected the key %s\n' "$BITVAVO_API_KEY" >&2
@@ -603,19 +675,20 @@ exit 3"#,
     }
 
     #[tokio::test]
-    async fn off_without_the_program_its_place_or_the_store() {
+    async fn off_without_the_program_or_the_store() {
         let dir = tempfile::tempdir().unwrap();
-        let (_server, store) = store(dir.path(), &[]).await;
+        let (_server, store) =
+            store(dir.path(), &[DEFAULT_KEY_NAME, DEFAULT_SECRET_NAME], &[]).await;
         let bin = fake_trading(dir.path(), ECHO);
-        let off = unconfigured("").status;
+        assert_eq!(unconfigured("").status, 503);
         for (cfg, which) in [
             (BitvavoConfig::default(), "no LUCINA_TRADING_BIN"),
             (
                 BitvavoConfig {
-                    project: None,
+                    bin: None,
                     ..config(bin.clone())
                 },
-                "no LUCINA_BITVAVO_SECRETS_PROJECT",
+                "no LUCINA_TRADING_BIN, the rest set",
             ),
         ] {
             let e = run(&cfg, Some(&store)).await.unwrap_err();
@@ -626,7 +699,6 @@ exit 3"#,
             );
             assert!(!e.message.is_empty(), "{which}");
         }
-        assert_eq!(off, 503);
         let e = run(&config(bin), None).await.unwrap_err();
         assert_eq!(e.status.as_u16(), 503);
         assert!(e.message.contains("Lucina secrets"), "{}", e.message);

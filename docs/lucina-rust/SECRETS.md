@@ -161,7 +161,7 @@ Candidates: the weather and places tools if keys are ever needed, email and
 GitHub sources for the proactive engine, Todoist if its token moves from
 secretary-server to Infisical.
 
-## The one balance tool (`LUCINA_TRADING_BIN`, `LUCINA_BITVAVO_SECRETS_*`)
+## The one balance tool (`LUCINA_TRADING_BIN`, `LUCINA_BITVAVO_*`)
 
 The owner's exception of 2026-12-09 ("Allow a balance tool") is the read-only
 Lucina MCP tool `bitvavo_balance`: Lucina reads his Bitvavo balance by starting
@@ -172,19 +172,24 @@ exists; orders, signals and any movement of money stay refused
 
 | setting | meaning |
 |---|---|
-| `LUCINA_TRADING_BIN` | absolute path of `lucina-trading`. Unset (or relative): the feature is off, and the route answers 503 `bitvavo_unconfigured`. |
-| `LUCINA_BITVAVO_SECRETS_PROJECT` | the Lucina secrets project alias the two keys live under (it must be the store's `[scope] project`, or the policy refuses it). Unset: off. |
+| `LUCINA_TRADING_BIN` | absolute path of `lucina-trading`. Unset (or relative): the feature is off, and the route answers 503 `bitvavo_unconfigured`. It is the only gate. |
+| `LUCINA_BITVAVO_KEY_NAME` | the secret the API key is stored under (default `Bitvavo_apikey_ID`, where the owner put it). Letters, digits and `_ . @ -`, 1–256 chars; anything else falls back to the default. |
+| `LUCINA_BITVAVO_SECRET_NAME` | the secret the API secret is stored under (default `bitvavo_apikey_secret`), validated the same way. |
+| `LUCINA_BITVAVO_SECRETS_PROJECT` | the Lucina secrets project alias they live under, default `lucina` (it must be the store's `[scope] project`, or the policy refuses it). |
 | `LUCINA_BITVAVO_SECRETS_ENVIRONMENT` | the environment they live in (default `prod`). |
 | `LUCINA_BITVAVO_SECRETS_PATH` | the folder they live in, `/` or `/name/…` (default `/`). |
 
-Both names — `BITVAVO_API_KEY` and `BITVAVO_API_SECRET` — are resolved with
+Both are resolved by those names with
 `SecretStore::resolve(ref, "bitvavo_balance")`, so the usual rules hold: scope,
 the hard deny list, the deny terms, the 8-character minimum, the TTL cache, the
 redactor learning the value and one audit line per resolve. The child gets
-`env_clear()` plus those two variables and `PATH=/usr/bin:/bin`; its argv is the
+`env_clear()` plus `BITVAVO_API_KEY` and `BITVAVO_API_SECRET` — the names
+`lucina-trading` reads, fixed whatever the secrets are called — and
+`PATH=/usr/bin:/bin`; its argv is the
 fixed `--json bitvavo-balance`, so nothing a caller sends reaches it. The answer
 is the program's JSON with both values replaced by `[secret]` and the redactor
-over it; a missing key answers 404 naming the keys and their place and sends the
+over it; a missing key answers 404 naming the configured secret names and their place
+(`lucina / prod /` by default) and sends the
 caller to `secret_request`. The journal records the exit code and how long it
 took, never a value.
 

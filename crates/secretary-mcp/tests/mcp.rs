@@ -2008,6 +2008,10 @@ async fn bitvavo_balance_is_read_only_and_shows_the_numbers() {
     let description = tool["description"].as_str().unwrap();
     assert!(description.contains("places no order"), "{description}");
     assert!(description.contains("secret_request"), "{description}");
+    assert!(
+        description.contains("Bitvavo_apikey_ID") && description.contains("bitvavo_apikey_secret"),
+        "the description names the secrets by their real names: {description}"
+    );
     let init = h
         .rpc(
             &t,

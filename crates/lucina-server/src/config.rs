@@ -320,7 +320,7 @@ pub struct Config {
     /// infisical-brokerd for "Add secret" (`LUCINA_BROKER_*`).
     pub broker: crate::owner_secrets::BrokerConfig,
     /// The owner's Bitvavo balance, read-only (`LUCINA_TRADING_BIN`,
-    /// `LUCINA_BITVAVO_SECRETS_*`, crate::bitvavo). Off until the program's
+    /// `LUCINA_BITVAVO_*`, crate::bitvavo). Off until the program's
     /// absolute path is set: the owner's exception of 2026-12-09 is this one
     /// tool, and no other trading command.
     pub bitvavo: crate::bitvavo::BitvavoConfig,
