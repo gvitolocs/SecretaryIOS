@@ -133,16 +133,15 @@ enum PluginBridge {
 
     /// The relay path a page may use: this plugin's `api/`, plain segments, and nothing else.
     static func relayPath(_ raw: String, pluginId: String) -> String? {
-        guard isPluginId(pluginId), raw.hasPrefix(relayPrefix(pluginId)) else { return nil }
-        let mark = raw.firstIndex(of: "?")
-        let head = String(raw[..< (mark ?? raw.endIndex)])
-        guard isSafeRest(String(head.dropFirst(relayPrefix(pluginId).count))) else { return nil }
-        if let mark {
-            let query = String(raw[raw.index(after: mark)...])
-            guard !query.isEmpty, query.unicodeScalars.allSatisfy({ CharacterSet.urlQueryAllowed.contains($0) }) else {
-                return nil
-            }
+        let prefix = relayPrefix(pluginId)
+        guard isPluginId(pluginId), raw.hasPrefix(prefix) else { return nil }
+        guard let mark = raw.firstIndex(of: "?") else {
+            return isSafeRest(String(raw.dropFirst(prefix.count))) ? raw : nil
         }
+        let head = String(raw[..<mark])
+        let query = String(raw[raw.index(after: mark)...])
+        guard !query.isEmpty, query.unicodeScalars.allSatisfy({ CharacterSet.urlQueryAllowed.contains($0) }),
+              isSafeRest(String(head.dropFirst(prefix.count))) else { return nil }
         return raw
     }
 
@@ -167,8 +166,8 @@ enum PluginBridge {
 
     /// `application/json`, with or without parameters, and `application/x+json` from a versioned API.
     static func isJSON(_ contentType: String) -> Bool {
-        let base = contentType.lowercased().split(separator: ";").first.map(String.init)?
-            .trimmingCharacters(in: .whitespaces) ?? ""
+        guard let head = contentType.lowercased().split(separator: ";").first else { return false }
+        let base = head.trimmingCharacters(in: .whitespaces)
         return base == "application/json" || base.hasSuffix("+json")
     }
 
