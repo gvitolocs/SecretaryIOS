@@ -39,6 +39,7 @@ export function SecretsView() {
       <Page>
         <PageHeader title={t("secrets.pageTitle")} context={t("secrets.pageContext")}
           action={<PrimaryAction onClick={() => openSecretSheet()}>{t("secrets.title")}</PrimaryAction>} />
+        <p class="pg-muted">{t("secrets.vaultStatus")}</p>
         <PageGrid layout="single">
           <Show when={!catalog.loading} fallback={<LoadingState label={t("secrets.loadingProjects")} />}>
             <Show when={!catalog.error} fallback={<ErrorState message={t("secrets.loadFailed")} retryLabel={t("common.tryAgain")} onRetry={() => void reloadCatalog()} />}>

@@ -160,6 +160,13 @@ impl Call {
         Self::new(Method::GET, &["secrets", "requests"])
     }
 
+    /// `GET /bitvavo/balance`: the owner's Bitvavo balance, read through
+    /// LucinaTrading. It takes nothing and returns `lucina-trading`'s own JSON
+    /// with the two keys removed: the balance is the answer, never a command.
+    pub fn bitvavo_balance() -> Self {
+        Self::new(Method::GET, &["bitvavo", "balance"])
+    }
+
     /// `POST /secrets/requests/<id>/dismiss`: "Not now" on a request's card.
     pub fn secret_request_dismiss(id: &str) -> Result<Self> {
         if id.is_empty()
@@ -2273,6 +2280,19 @@ mod tests {
     }
 
     #[test]
+    fn bitvavo_balance_is_one_get_with_no_input() {
+        let c = client("http://h:1");
+        let call = Call::bitvavo_balance();
+        assert_eq!(call.method(), &Method::GET);
+        assert_eq!(
+            c.url(&call).as_str(),
+            "http://h:1/api/secretary/bitvavo/balance"
+        );
+        assert_eq!(call.path(), "/api/secretary/bitvavo/balance");
+        assert!(call.body().is_none(), "the balance tool takes nothing");
+    }
+
+    #[test]
     fn about_calls() {
         let c = client("http://h:1");
         let id = "af-0123456789abcdef";
@@ -3272,7 +3292,7 @@ mod tests {
         let body = json!({
             "protocol": "imap",
             "email": "ada@example.com",
-            "secret": "sq3v-abcdef-7k9m",
+            "secret": "aaaa-bbbb-cccc-dddd",
             "imap_host": "imap.example.com",
             "imap_port": 993,
         });
@@ -3280,8 +3300,8 @@ mod tests {
         assert_eq!(account.path(), "/api/secretary/mail/register/account");
         assert_eq!(account.body(), Some(&body));
         // The secret is a body field: it is not in the path and not in `Debug`.
-        assert!(!account.path().contains("sq3v"));
-        assert!(!format!("{account:?}").contains("sq3v"));
+        assert!(!account.path().contains("aaaa"));
+        assert!(!format!("{account:?}").contains("aaaa"));
         for bad in [
             json!({"email": "a@b.co", "secret": "x"}),
             json!({"protocol": "imap", "email": "a@b.co"}),

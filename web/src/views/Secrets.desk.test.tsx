@@ -11,7 +11,7 @@ function renderPage() { stubWide(); return renderAt("/secrets", () => <Route pat
 it("shows names, locations and timestamps and opens Add", async () => {
   stubFetch(c => ({ body: c.url.includes("catalog") ? { projects: [{ id: "p", name: "Work", environments: [{ slug: "prod", name: "Production" }] }] } : { folders: [], secrets: [{ key: "API_KEY", updated_at: "2026-10-28T12:00:00Z" }] } }));
   const { container } = renderPage();
-  expect(await screen.findByRole("heading", { level: 1, name: "Secrets" })).toBeInTheDocument();
+  expect(await screen.findByRole("heading", { level: 1, name: "LucinaSecrets" })).toBeInTheDocument();
   expect(await screen.findByText("API_KEY")).toBeInTheDocument();
   expect(screen.getByText("Work · prod · /")).toBeInTheDocument();
   expect(container.querySelector("time")).toHaveAttribute("datetime", "2026-10-28T12:00:00Z");

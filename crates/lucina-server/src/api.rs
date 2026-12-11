@@ -660,6 +660,13 @@ async fn route(
             lucina_secrets::redactor().redact_json(&mut v);
             Ok(ok(v))
         }
+        (Some("bitvavo"), Some("balance")) => {
+            // The owner's Bitvavo balance, read-only: one allowed tool, no order (crate::bitvavo).
+            only(&["GET"])?;
+            let mut v = crate::bitvavo::balance(st).await?;
+            lucina_secrets::redactor().redact_json(&mut v);
+            Ok(ok(v))
+        }
         (Some("selftest"), Some("reset")) => {
             // A self-test starts clean: its recent turns and its own about-you facts go.
             only(&["POST"])?;

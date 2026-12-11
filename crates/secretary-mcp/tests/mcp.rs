@@ -1987,6 +1987,72 @@ async fn secret_run_uses_lucina_secrets_and_never_a_value() {
 }
 
 #[tokio::test]
+async fn bitvavo_balance_is_read_only_and_shows_the_numbers() {
+    let h = start().await;
+    let t = h.issue("claude-code", "read,chat,write");
+    let r = h.rpc(&t, "tools/list", json!({})).await;
+    let tool = r["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "bitvavo_balance")
+        .unwrap();
+    assert_eq!(tool["title"], "Bitvavo balance");
+    assert_eq!(tool["annotations"]["readOnlyHint"], true, "{tool}");
+    assert_eq!(tool["annotations"]["destructiveHint"], false, "{tool}");
+    assert_eq!(tool["annotations"]["idempotentHint"], true, "{tool}");
+    assert!(
+        tool["inputSchema"].get("required").is_none(),
+        "the balance tool takes nothing: {tool}"
+    );
+    let description = tool["description"].as_str().unwrap();
+    assert!(description.contains("places no order"), "{description}");
+    assert!(description.contains("secret_request"), "{description}");
+    assert!(
+        description.contains("Bitvavo_apikey_ID") && description.contains("bitvavo_apikey_secret"),
+        "the description names the secrets by their real names: {description}"
+    );
+    let init = h
+        .rpc(
+            &t,
+            "initialize",
+            json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+        )
+        .await;
+    assert!(
+        init["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("nothing in this server places an order"),
+        "the instructions say the one tool only reads"
+    );
+
+    let (err, text) = h.call(&t, "bitvavo_balance", json!({})).await;
+    assert!(!err, "{text}");
+    assert_eq!(
+        text,
+        "Bitvavo balance, read through LucinaTrading. Nothing was ordered or moved:\n\
+         - BTC: available 0.0022, in order 0.0, held 0.0022, EUR 94.6\n\
+         - ADA: available 12.5, in order 1.0, held 12.5, EUR -\n\
+         No EUR price for: ADA\n\
+         Total: EUR 94.6"
+    );
+    let sent = &h.mock.requests("/v1/bitvavo/balance")[0];
+    assert_eq!(sent.method, "GET");
+    assert!(sent.body.is_null(), "no body: {sent:?}");
+
+    // reading the balance needs the read scope, and it is never a command
+    let chat = h.issue("bot", "chat");
+    assert!(!h
+        .tool_names(&chat)
+        .await
+        .contains(&"bitvavo_balance".to_string()));
+    let (err, text) = h.call(&chat, "bitvavo_balance", json!({})).await;
+    assert!(err && text.contains("`read` scope"), "{text}");
+    assert_eq!(h.mock.requests("/v1/bitvavo/balance").len(), 1);
+}
+
+#[tokio::test]
 async fn decisions_validate_forward_and_stop_polling() {
     let h = start().await;
     let t = h.issue("claude-code", "chat");
@@ -2282,7 +2348,7 @@ async fn a_new_mail_account_is_registered_over_mcp() {
     assert!(h.mock.requests("/v1/mail/register/account").is_empty());
 
     // An app password goes into one request body and into nothing else.
-    let secret = "sq3v-abcdef-7k9m";
+    let secret = "aaaa-bbbb-cccc-dddd";
     let (err, text) = h
         .call(
             &t,

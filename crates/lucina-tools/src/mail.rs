@@ -1379,6 +1379,7 @@ const KNOWN_PRESETS: &[&str] = &[
     "fastmail",
     "yahoo",
     "zoho",
+    "zoho-eu",
     "gmx",
     "aruba",
     "proton-bridge",
@@ -2308,6 +2309,7 @@ esac
                 "fastmail",
                 "yahoo",
                 "zoho",
+                "zoho-eu",
                 "gmx",
                 "aruba",
                 "proton-bridge"

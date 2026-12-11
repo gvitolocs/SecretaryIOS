@@ -807,7 +807,7 @@ pub struct MailSendArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MailRegisterStartArgs {
-    /// The protocol or provider preset to register: gmail, outlook, imap, pop3, jmap, or one of icloud, fastmail, yahoo, zoho, gmx, aruba, proton-bridge. mail_protocols says which ones this LuciMail knows.
+    /// The protocol or provider preset to register: gmail, outlook, imap, pop3, jmap, or one of icloud, fastmail, yahoo, zoho, zoho-eu, gmx, aruba, proton-bridge. mail_protocols says which ones this LuciMail knows.
     pub protocol: String,
     /// The address of the account, e.g. ada@example.com.
     pub email: String,
@@ -922,6 +922,8 @@ pub fn specs() -> Vec<ToolSpec> {
             "Ask the owner for a secret you need (an API key, a Wi-Fi passphrase…) BY NAME, and send a plan: at least two steps (`1.` or `-`) saying what it is for and what happens after it exists. This tool never takes a value and never returns one. Lucina posts a card in his chat (web app, Mac app) and pushes it to his phone; his tap opens \"Add secret\" with the name, project, environment and folder filled in, he pastes the value and it goes straight to Infisical (an owner grant into Lucina secrets), never through you, the timeline or a log. Optional `run` is the program and its arguments to run with the secret once it is saved in Lucina secrets; the value goes only into that program's environment. To use a secret Lucina secrets already has, call secret_run. Do not read the secret with your own broker. A receipt \"Saved `NAME` in …\" appears in lucina_timeline when he saved it. Never ask the owner to paste a secret into a chat or into ask_lucina; never put a value in reason or in the plan. The same request repeated within 10 minutes answers with the first card."),
         spec!("secret_run", "Use a Lucina secret", Scope::Chat, ro = false, destructive = false, idempotent = false, SecretRunArgs,
             "Use a secret Lucina secrets already has, and run one program with it. Send a plan (at least two steps) and `run` (the program and its arguments, no shell). Lucina secrets resolves the secret and puts the value only in the program's environment (`LUCINA_SECRET`, or `env`, for example LUCIMAIL_PASSWORD). You get the exit code and the program's output with the value removed. This tool never takes a value and never returns one. If the secret is not in Lucina secrets yet, use secret_request with the same plan so it can be saved there."),
+        spec!("bitvavo_balance", "Bitvavo balance", Scope::Read, ro = true, destructive = false, idempotent = true, NoArgs,
+            "The owner's Bitvavo balance, read through LucinaTrading. Read-only: it places no order and moves nothing, and it takes no argument. The key stays in Lucina secrets and goes only into that program's environment, so no value ever comes back here. If a key is missing, ask the owner with secret_request for `Bitvavo_apikey_ID` and `bitvavo_apikey_secret` in `lucina / prod /`; never read it with your own broker. No tool here trades, places an order or moves money."),
         spec!("lucina_job_status", "Lucina job status", Scope::Chat, ro = true, destructive = false, idempotent = true, JobStatusArgs,
             "Follow a background job started by Lucina, or pick up the answer to an ask_lucina that gave you a turn id: status, action, result or error, and created, started and finished times. For go-aheads use lucina_decide; ask_lucina is answers-only for agents."),
         spec!("lucina_timeline", "Lucina timeline", Scope::Read, ro = true, destructive = false, idempotent = true, TimelineArgs,
@@ -1024,9 +1026,9 @@ pub fn specs() -> Vec<ToolSpec> {
         spec!("mail_send", "Send from LuciMail", Scope::Write, ro = false, destructive = false, idempotent = false, MailSendArgs,
             "Send the owner's email from this ChatGPT connection through LuciMail. Call this, not ask_lucina. account is the From address, and from is the same field: set one of them to the mailbox, for example gvitolocs@gmail.com, whenever more than one address can send. to is the recipient, subject one line, text the message. Only when the owner asked to send it."),
         spec!("mail_protocols", "Mail protocols", Scope::Read, ro = true, destructive = false, idempotent = true, NoArgs,
-            "What LuciMail can register: the protocols (gmail, outlook, imap, pop3, jmap), the provider presets that stand for one company's servers (icloud, fastmail, yahoo, zoho, gmx, aruba, proton-bridge) and the fields each one takes, with the two ways of registering. Read this before mail_register_start when a protocol is not obvious, or when the owner asks what can be added."),
+            "What LuciMail can register: the protocols (gmail, outlook, imap, pop3, jmap), the provider presets that stand for one company's servers (icloud, fastmail, yahoo, zoho, zoho-eu, gmx, aruba, proton-bridge) and the fields each one takes, with the two ways of registering. Read this before mail_register_start when a protocol is not obvious, or when the owner asks what can be added."),
         spec!("mail_register_start", "Register a mail account", Scope::Write, ro = false, destructive = false, idempotent = false, MailRegisterStartArgs,
-            "Put a new email account on the LuciMail desk. Two ways, by protocol. gmail and outlook: only the protocol and the email are needed; the answer is the link the owner opens in a browser, the code he types there, and the registration_id to give back to mail_register_finish once he has approved — no Google or Microsoft password is asked for, and never ask the owner for one. imap, pop3, jmap and a preset (icloud, fastmail, yahoo, zoho, gmx, aruba, proton-bridge): the secret too, an app password (or a JMAP bearer token for jmap), and any host or port that is not the provider's own; the account is registered at once and nothing waits for a browser. The secret goes in this call and nowhere else: never in a message, a note, a command line or a log. mail_protocols lists what the program knows and what each one takes."),
+            "Put a new email account on the LuciMail desk. Two ways, by protocol. gmail and outlook: only the protocol and the email are needed; the answer is the link the owner opens in a browser, the code he types there, and the registration_id to give back to mail_register_finish once he has approved — no Google or Microsoft password is asked for, and never ask the owner for one. imap, pop3, jmap and a preset (icloud, fastmail, yahoo, zoho, zoho-eu, gmx, aruba, proton-bridge): the secret too, an app password (or a JMAP bearer token for jmap), and any host or port that is not the provider's own; the account is registered at once and nothing waits for a browser. The secret goes in this call and nowhere else: never in a message, a note, a command line or a log. mail_protocols lists what the program knows and what each one takes."),
         spec!("mail_register_finish", "Finish a mail registration", Scope::Write, ro = false, destructive = false, idempotent = false, MailRegisterFinishArgs,
             "Complete a registration that waits for the owner in the browser, by the registration_id mail_register_start answered. Call it once he has approved the link and the code, or once he says he has; it answers whether the address is now on the desk. Nothing to do for imap, pop3, jmap or a preset, which mail_register_start registers at once."),
         spec!("computer_task", "Computer task", Scope::Computer, ro = false, destructive = false, idempotent = false, crate::computer::TaskArgs,
@@ -1665,6 +1667,14 @@ impl Tools<'_> {
             )
             .await?;
         Ok(format::secret_run(&response))
+    }
+
+    /// The owner's Bitvavo balance. No argument goes in, and LucinaTrading's own
+    /// numbers come back with the keys removed: the balance is an answer, never a
+    /// command (`lucina-server::bitvavo`).
+    pub async fn bitvavo_balance(&self) -> ToolResult {
+        let v = self.app.backend.get("/v1/bitvavo/balance", &[]).await?;
+        Ok(format::bitvavo_balance(&v))
     }
 
     pub async fn job_status(&self, args: &JsonObject) -> ToolResult {

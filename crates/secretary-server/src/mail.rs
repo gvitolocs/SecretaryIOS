@@ -490,7 +490,7 @@ mod tests {
         let body = json!({
             "protocol": " imap ",
             "email": "ada@example.com",
-            "secret": "sq3v-abcdef-7k9m",
+            "secret": "aaaa-bbbb-cccc-dddd",
             "imap_host": "imap.example.com",
             "imap_port": 993,
             "jmap_url": null,
@@ -503,7 +503,7 @@ mod tests {
             json!({
                 "protocol": "imap",
                 "email": "ada@example.com",
-                "secret": "sq3v-abcdef-7k9m",
+                "secret": "aaaa-bbbb-cccc-dddd",
                 "imap_host": "imap.example.com",
                 "imap_port": 993,
             })
@@ -511,8 +511,8 @@ mod tests {
         let call = Call::mail_register_account(out).unwrap();
         assert_eq!(call.path(), "/api/secretary/mail/register/account");
         // The secret is a body field: not in the path, not in the debug line.
-        assert!(!call.path().contains("sq3v"));
-        assert!(!format!("{call:?}").contains("sq3v"));
+        assert!(!call.path().contains("aaaa"));
+        assert!(!format!("{call:?}").contains("aaaa"));
 
         for (bad, message) in [
             (
@@ -528,18 +528,18 @@ mod tests {
                 "secret must be the password as text",
             ),
             (
-                json!({"protocol": "imap", "email": "ada example.com", "secret": "sq3v"}),
+                json!({"protocol": "imap", "email": "ada example.com", "secret": "aaaa"}),
                 "that is not an email address",
             ),
             (
-                json!({"email": "ada@example.com", "secret": "sq3v"}),
+                json!({"email": "ada@example.com", "secret": "aaaa"}),
                 "protocol is required",
             ),
         ] {
             let e = registration_body(&bad).unwrap_err();
             assert_eq!(e.message, message, "{bad}");
             assert_eq!(e.status, StatusCode::BAD_REQUEST);
-            assert!(!e.message.contains("sq3v"), "{:?}", e.message);
+            assert!(!e.message.contains("aaaa"), "{:?}", e.message);
         }
         // A protocol that is not a word is refused on the way out, not here.
         let rogue = json!({"protocol": "imap; reboot", "email": "ada@example.com", "secret": "x"});

@@ -32,6 +32,7 @@ client ──HTTPS──▶ Caddy (getsecretary.tech) ──▶ secretary-mcp 12
 | `lucina_decision_withdraw {decision_id, reason?}` | `chat` | Take back a pending decision; the owner's buttons then say it was withdrawn. The optional reason is trimmed and limited to 500 characters. |
 | `secret_request {name, project, environment, reason, plan, path?, from?, new_project?, run?, env?}` | `chat` | Ask the owner to save a secret in Lucina secrets **by name**, and send a plan (`POST /v1/secrets/request`). There is no value field: he pastes it in the app and Lucina secrets stores it. `plan` is at least two steps. `run` is the program that will use it afterwards. Repeats within 10 minutes answer with the first card. |
 | `secret_run {name, project, environment, plan, run, path?, env?, from?}` | `chat` | Use a secret Lucina secrets already has and run one program (`POST /v1/secrets/run`). Lucina secrets resolves it. The value goes only into the program's environment. The answer is the exit code and the output with the value removed. |
+| `bitvavo_balance` | `read` | The owner's Bitvavo balance, read through LucinaTrading (`GET /v1/bitvavo/balance`). No arguments; the key stays in Lucina secrets and goes only into the program's environment. It places no order and moves nothing. |
 | `lucina_timeline {limit?, before?, channel?}` | `read` | Recent messages on all channels, newest first; paginate with `before`. |
 | `shopping_list {list?}` | `read` | v2 list state: needed items with ids, recently bought, other lists. Falls back to legacy `/v1/shopping` when v2 answers 404/502. |
 | `shopping_add {items: [name \| {name, spec?, quantity?, unit?}], list?}` | `write` | v2 `add` ops (new UUID `opId`s); legacy `POST /v1/shopping` as fallback. |
@@ -95,6 +96,9 @@ with its service token: set `SECRETARY_MCP_DIAGNOSTICS_URL=http://<nezopt tailne
 - No tool buys anything or deletes data. `mail_send` is the one tool that emails someone, and only from Lucina's own mailbox when the caller asks it to. There are no shopping `remove`, list
   delete, note delete, gym/body delete or post tools. `note_save` only overwrites a note with an explicit
   `replace: true`.
+- No tool trades. `bitvavo_balance` is the owner's single exception of 2026-12-09 and it only reads his
+  Bitvavo balance; there is no order, sell, buy, transfer or withdrawal tool, and no other
+  `lucina-trading` command is reachable from here.
 - Go-aheads go through `lucina_decide`, so Lucina can decide or ask the owner on his phone.
   `ask_lucina` is for consultation and memory.
 - Every call is logged on target `secretary_mcp::audit` with tool, caller, auth kind, token or grant

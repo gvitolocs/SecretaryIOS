@@ -25,13 +25,14 @@ pub const OWNER_PASSWORD: &str = "correct horse battery";
 /// Every tool a `read,chat,write` token is served, in listing order.
 /// `tests/mcp.rs` matches `tools/list` against it name by name, and `tests/cli.rs`
 /// holds the CLI-issued token to the same list.
-pub const ALL_TOOLS: [&str; 63] = [
+pub const ALL_TOOLS: [&str; 64] = [
     "ask_lucina",
     "lucina_decide",
     "lucina_decision_status",
     "lucina_decision_withdraw",
     "secret_request",
     "secret_run",
+    "bitvavo_balance",
     "lucina_job_status",
     "lucina_timeline",
     "shopping_list",
@@ -94,13 +95,14 @@ pub const ALL_TOOLS: [&str; 63] = [
 /// The tools of a `read,chat` token: `ALL_TOOLS` without the twenty that need
 /// `write` — the only tools the default scopes miss, since none of them is
 /// `computer`, `agents`, `notebooks` or `photos`.
-pub const READ_CHAT_TOOLS: [&str; 43] = [
+pub const READ_CHAT_TOOLS: [&str; 44] = [
     "ask_lucina",
     "lucina_decide",
     "lucina_decision_status",
     "lucina_decision_withdraw",
     "secret_request",
     "secret_run",
+    "bitvavo_balance",
     "lucina_job_status",
     "lucina_timeline",
     "shopping_list",
@@ -568,6 +570,10 @@ async fn handle(
             Json(json!({"name": body["name"], "project": body["project"], "environment": body["environment"], "path": body["path"].as_str().unwrap_or("/"),
                 "command": command, "exit": 0, "output": "ok"})).into_response()
         }
+        ("GET", ["v1", "bitvavo", "balance"]) => Json(json!({"venue":"bitvavo","mode":"read","base_currency":"EUR","assets":[
+            {"symbol":"BTC","available":0.0022,"in_order":0.0,"held":0.0022,"price_eur":43000.0,"value_eur":94.6},
+            {"symbol":"ADA","available":12.5,"in_order":1.0,"held":12.5,"price_eur":null,"value_eur":null}
+        ],"total_value_eur":94.6,"unpriced":["ADA"]})).into_response(),
         ("GET", ["v1", "jobs", id]) => Json(json!({"id":id,"status":"done","action":"research","result":"Found it","error":null,"createdAt":"t0","startedAt":"t1","finishedAt":"t2"})).into_response(),
         ("POST", ["v1", "chat"]) => {
             let msg = body["message"].as_str().unwrap_or("");
@@ -907,6 +913,19 @@ async fn cimd(State(m): State<Mock>) -> Json<Value> {
     }))
 }
 
+/// Claude Code's CIMD document, as the server serves it: loopback callbacks
+/// only, and a public client.
+async fn claude_code_cimd(State(m): State<Mock>) -> Json<Value> {
+    Json(json!({
+        "client_id": format!("{}/oauth/claude-code.json", m.url),
+        "client_name": "Claude Code",
+        "redirect_uris": ["http://localhost/callback", "http://127.0.0.1/callback"],
+        "token_endpoint_auth_method": "none",
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"]
+    }))
+}
+
 pub async fn start_mock() -> Mock {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
@@ -928,6 +947,7 @@ pub async fn start_mock() -> Mock {
     };
     let app = Router::new()
         .route("/oauth/client.json", get(cimd))
+        .route("/oauth/claude-code.json", get(claude_code_cimd))
         .fallback(any(handle))
         .with_state(mock.clone());
     tokio::spawn(async move {

@@ -319,6 +319,11 @@ pub struct Config {
     pub otp: crate::otp::OtpConfig,
     /// infisical-brokerd for "Add secret" (`LUCINA_BROKER_*`).
     pub broker: crate::owner_secrets::BrokerConfig,
+    /// The owner's Bitvavo balance, read-only (`LUCINA_TRADING_BIN`,
+    /// `LUCINA_BITVAVO_*`, crate::bitvavo). Off until the program's
+    /// absolute path is set: the owner's exception of 2026-12-09 is this one
+    /// tool, and no other trading command.
+    pub bitvavo: crate::bitvavo::BitvavoConfig,
     /// Lucina moves a secret to Infisical herself, through the local model (`LUCINA_SECRET_KEEP*`).
     pub secret_keep: crate::secret_keep::KeepConfig,
     /// What she knows about him (`LUCINA_ABOUT*`, crate::about).
@@ -375,6 +380,7 @@ impl std::fmt::Debug for Config {
             .field("outfit", &self.outfit_enabled)
             .field("jobs", &self.dsh.enabled)
             .field("secrets_config", &self.secrets_config)
+            .field("bitvavo", &self.bitvavo.bin.is_some())
             .field("meshy", &self.meshy.enabled)
             .field("delegate", &self.delegate_enabled)
             .field("deals", &self.deals.has_home())
@@ -726,6 +732,7 @@ impl Config {
             delegate_config: get("LUCINA_DELEGATE_CONFIG").map(PathBuf::from),
             otp: crate::otp::OtpConfig::from_lookup(&get),
             broker: crate::owner_secrets::BrokerConfig::from_lookup(&get),
+            bitvavo: crate::bitvavo::BitvavoConfig::from_lookup(&get),
             secret_keep: crate::secret_keep::KeepConfig::from_lookup(&get, &data_dir),
             about: crate::about::extract::ExtractConfig::from_lookup(&get),
             approvals: lucina_approvals::ApprovalsConfig::from_lookup(&get),

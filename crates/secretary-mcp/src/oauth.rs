@@ -8,8 +8,8 @@
 //!   7591 dynamic registration (`/oauth/register`) as the fallback.
 //! - Authorization code + PKCE S256 only; `iss` in every authorization
 //!   response (RFC 9207); RFC 8707 `resource` must be this server's `/mcp`.
-//! - `redirect_uri`s: https only, and only the allowed ones (ChatGPT's two
-//!   callbacks by default).
+//! - `redirect_uri`s: https and allowed only, plus, for CIMD clients, an
+//!   allowed loopback http callback on any port (RFC 8252 §7.3).
 //! - The owner signs in with the Secretary email + password, checked by
 //!   secretary-server (`POST /v1/session`), with login rate limits here on
 //!   top of the server's own lockout.
@@ -120,6 +120,9 @@ pub struct ClientInfo {
     pub auth_method: String,
     pub secret_hash: Option<String>,
     pub caller: String,
+    /// Its id is a client-id metadata document, so a loopback redirect URI is
+    /// good on any port (RFC 8252 §7.3); a registered client is exact only.
+    pub from_cimd: bool,
 }
 
 /// A validated authorization request waiting for the owner's login.
@@ -331,6 +334,7 @@ impl OAuth {
             auth_method: c.auth_method,
             secret_hash: c.secret_hash,
             caller: c.caller,
+            from_cimd: false,
         })
     }
 
@@ -393,10 +397,12 @@ impl OAuth {
         if redirect_uris.is_empty() {
             return Err("client metadata has no redirect_uris".into());
         }
-        if let Some(bad) = redirect_uris
-            .iter()
-            .find(|u| !redirect_allowed(u, &cfg.redirect_allow))
-        {
+        // A loopback entry of the allow list covers its host on any port
+        // (RFC 8252 §7.3), and this is a metadata document, so it counts here.
+        if let Some(bad) = redirect_uris.iter().find(|u| {
+            !(redirect_allowed(u, &cfg.redirect_allow)
+                || loopback_redirect_allowed(u, &cfg.redirect_allow))
+        }) {
             return Err(format!("redirect_uri not allowed: {bad}"));
         }
         // We only do public CIMD clients (PKCE). ChatGPT's document lists
@@ -425,6 +431,7 @@ impl OAuth {
             auth_method: "none".into(),
             secret_hash: None,
             caller: caller_for_host(&host),
+            from_cimd: true,
         };
         self.cimd
             .lock()
@@ -652,6 +659,74 @@ pub fn redirect_allowed(uri: &str, allow: &[String]) -> bool {
             uri == a
         }
     })
+}
+
+/// `u` is an http URL on a loopback host: `localhost`, `127.0.0.1` or `::1`.
+/// The `url::Host` value is what gets compared, never a string prefix or
+/// suffix, so `localhost.evil.com`, `127.0.0.1.nip.io`, `127.0.0.2` and
+/// `0.0.0.0` are not loopback. `Host` cannot be named from this crate (no
+/// direct `url` dependency), so the three hosts are taken from these URLs.
+fn is_loopback_http(u: &Url) -> bool {
+    u.scheme() == "http"
+        && ["http://localhost/", "http://127.0.0.1/", "http://[::1]/"]
+            .into_iter()
+            .filter_map(|s| Url::parse(s).ok())
+            .any(|r| r.host() == u.host())
+}
+
+/// RFC 8252 §7.3: `uri` is an http loopback callback an allowed loopback entry
+/// names, on any port: same host, same path and query once the port is off.
+/// `redirect_allowed` stays https-only, so this is the only way an http
+/// callback ever passes, and `authorize_get` takes it for CIMD clients only.
+pub fn loopback_redirect_allowed(uri: &str, allow: &[String]) -> bool {
+    let Ok(u) = Url::parse(uri) else {
+        return false;
+    };
+    if u.as_str() != uri
+        || !is_loopback_http(&u)
+        || u.fragment().is_some()
+        || !u.username().is_empty()
+        || u.password().is_some()
+    {
+        return false;
+    }
+    let mut want = u.clone();
+    if want.set_port(None).is_err() {
+        return false;
+    }
+    allow.iter().any(|a| {
+        let Some(mut e) = Url::parse(a).ok().filter(is_loopback_http) else {
+            return false;
+        };
+        if e.set_port(None).is_err() {
+            return false;
+        }
+        e.host() == u.host() && e.as_str() == want.as_str()
+    })
+}
+
+/// Whether the client's registered `registered` covers the requested
+/// `requested`. Always an exact match, and with `loopback_any_port` (a CIMD
+/// client, RFC 8252 §7.3) the same loopback callback on another port too.
+/// `localhost` and `127.0.0.1` are different hosts, and a non-loopback URI
+/// with another port never matches.
+fn redirect_matches(registered: &str, requested: &str, loopback_any_port: bool) -> bool {
+    if registered == requested {
+        return true;
+    }
+    if !loopback_any_port {
+        return false;
+    }
+    let (Ok(mut r), Ok(mut u)) = (Url::parse(registered), Url::parse(requested)) else {
+        return false;
+    };
+    if !is_loopback_http(&r) || !is_loopback_http(&u) || r.host() != u.host() {
+        return false;
+    }
+    if r.set_port(None).is_err() || u.set_port(None).is_err() {
+        return false;
+    }
+    r.as_str() == u.as_str()
 }
 
 fn resource_ok(cfg: &Config, r: Option<&str>) -> bool {
@@ -966,8 +1041,11 @@ pub async fn authorize_get(
     };
     let redirect_uri = match q.redirect_uri.as_deref() {
         Some(r)
-            if client.redirect_uris.iter().any(|u| u == r)
-                && redirect_allowed(r, &cfg.redirect_allow) =>
+            // The requested URI is what the code is bound to, port included:
+            // the token endpoint compares it exactly.
+            if client.redirect_uris.iter().any(|u| redirect_matches(u, r, client.from_cimd))
+                && (redirect_allowed(r, &cfg.redirect_allow)
+                    || (client.from_cimd && loopback_redirect_allowed(r, &cfg.redirect_allow))) =>
         {
             r.to_owned()
         }
@@ -2002,5 +2080,104 @@ mod tests {
         assert!(!verifier_ok(&"a".repeat(42)));
         assert!(!verifier_ok(&format!("{}+", "a".repeat(43))));
         assert_eq!(form_decode("a%3Ab+c"), "a:b c");
+    }
+
+    /// RFC 8252 §7.3, for Claude Code: an allowed loopback callback is good on
+    /// the port the client picked, and nothing else about it moves.
+    #[test]
+    fn a_cimd_loopback_callback_is_allowed_on_any_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::new("https://getsecretary.tech", dir.path()).unwrap();
+        for ok in [
+            "http://localhost/callback",
+            "http://localhost:53124/callback",
+            "http://localhost:1/callback",
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:8080/callback",
+        ] {
+            assert!(loopback_redirect_allowed(ok, &cfg.redirect_allow), "{ok}");
+        }
+        for bad in [
+            "http://localhost.evil.com/callback",
+            "http://localhost.evil.com:53124/callback",
+            "http://127.0.0.1.nip.io:53124/callback",
+            "http://evil.com:53124/callback",
+            "http://127.0.0.2:53124/callback",
+            "http://0.0.0.0:53124/callback",
+            "http://[::1]:53124/callback", // not in the default list
+            "http://localhost:53124@evil.com/callback",
+            "http://user@localhost:53124/callback",
+            "http://localhost:53124/callback#x",
+            "http://localhost:53124/callback/x",
+            "http://localhost:53124/other",
+            "http://localhost:53124/callback?x=1",
+            "https://localhost:53124/callback",
+            "http://LOCALHOST:53124/callback",
+            "not a url",
+        ] {
+            assert!(
+                !loopback_redirect_allowed(bad, &cfg.redirect_allow),
+                "{bad}"
+            );
+        }
+        // The IPv6 loopback once it is on the list.
+        let v6 = vec!["http://[::1]/callback".to_owned()];
+        assert!(loopback_redirect_allowed("http://[::1]:9000/callback", &v6));
+        // Dynamic registration stays https-only, loopback included.
+        assert!(!redirect_allowed(
+            "http://localhost:53124/callback",
+            &cfg.redirect_allow
+        ));
+        assert!(!redirect_allowed(
+            "http://localhost/callback",
+            &cfg.redirect_allow
+        ));
+    }
+
+    #[test]
+    fn redirect_matching_is_exact_except_for_a_cimd_loopback_port() {
+        let (cb, other, v6) = (
+            "https://chatgpt.com/connector_platform_oauth_redirect",
+            "http://localhost/callback",
+            "http://127.0.0.1/callback",
+        );
+        assert!(redirect_matches(cb, cb, false));
+        assert!(redirect_matches(
+            other,
+            "http://localhost:53124/callback",
+            true
+        ));
+        assert!(!redirect_matches(
+            other,
+            "http://localhost:53124/callback",
+            false
+        ));
+        // localhost and 127.0.0.1 are different hosts.
+        assert!(!redirect_matches(
+            other,
+            "http://127.0.0.1:53124/callback",
+            true
+        ));
+        assert!(redirect_matches(
+            v6,
+            "http://127.0.0.1:53124/callback",
+            true
+        ));
+        assert!(!redirect_matches(
+            other,
+            "http://localhost:53124/callback2",
+            true
+        ));
+        assert!(!redirect_matches(
+            other,
+            "http://localhost.evil.com:53124/callback",
+            true
+        ));
+        // Only a loopback host gets the port rule.
+        assert!(!redirect_matches(
+            "https://chatgpt.com/connector_platform_oauth_redirect",
+            "https://chatgpt.com:8443/connector_platform_oauth_redirect",
+            true
+        ));
     }
 }

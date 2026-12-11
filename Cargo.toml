@@ -18,6 +18,7 @@ members = [
     "crates/secretary-ffi",
     "crates/secretary-chat",
     "crates/lucina-secrets",
+    "crates/lucina-secrets-server",
     "crates/lucina-approvals",
     "crates/lucina-llm",
     "crates/lucina-jev",

@@ -145,6 +145,12 @@ async fn secret_run(State(st): State<AppState>, JsonBody(body): JsonBody<Value>)
     forward(&st, Call::secret_run(body)?).await
 }
 
+/// The owner's Bitvavo balance, read-only through LucinaTrading. It takes
+/// nothing: no order, no argument, no value on its way in or out.
+async fn bitvavo_balance(State(st): State<AppState>) -> ApiResult {
+    forward(&st, Call::bitvavo_balance()).await
+}
+
 async fn decision(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
     forward(&st, Call::decision(&id)?).await
 }
@@ -370,6 +376,7 @@ pub fn protected() -> Router<AppState> {
             "/v1/secrets/run",
             axum::routing::post(secret_run).layer(DefaultBodyLimit::max(8 * 1024)),
         )
+        .route("/v1/bitvavo/balance", get(bitvavo_balance))
         .route("/v1/reminders", get(reminders).post(create_reminder))
         .route("/v1/reminders/{id}", delete(cancel_reminder))
         .route("/v1/agenda", get(agenda))

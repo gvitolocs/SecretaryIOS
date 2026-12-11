@@ -425,7 +425,7 @@ struct SecretForm: View {
 
     private var missingProject: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("The project \(entry.project) isn't in your Infisical yet.", systemImage: "exclamationmark.triangle.fill")
+            Label("The project \(entry.project) isn't in your LucinaSecrets yet.", systemImage: "exclamationmark.triangle.fill")
                 .font(.caption).foregroundStyle(.orange)
             Button(creating ? String(localized: "Creating…") : String(localized: "Create project")) {
                 Task { await createProject() }
@@ -557,7 +557,7 @@ struct SecretActionSheet: View {
                                .padding()
                 }
             }
-            .navigationTitle(action.mode == "project" ? String(localized: "New Infisical project") : String(localized: "Add secret"))
+            .navigationTitle(action.mode == "project" ? String(localized: "New LucinaSecrets project") : String(localized: "Add secret"))
             .navigationBarTitleDisplayMode(.inline)
         }
         .presentationDetents([.medium, .large])
@@ -566,7 +566,7 @@ struct SecretActionSheet: View {
     private var projectForm: some View {
         let name = action.projectName ?? action.project ?? ""
         return VStack(alignment: .leading, spacing: 12) {
-            Text("Create the Infisical project \(name)? Agents and services get no access to it until you say so.")
+            Text("Create the LucinaSecrets project \(name)? Agents and services get no access to it until you say so.")
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
             Button(creating ? String(localized: "Creating…") : String(localized: "Create project")) {
                 Task { await create(name) }
