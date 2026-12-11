@@ -1,6 +1,6 @@
-//! t3code's Rust control plane as a Lucina agents provider.
+//! The Lucina control plane as a Lucina agents provider.
 //!
-//! The daemon talks to `t3code-rs` (`t3-server`) over HTTP. A turn is a
+//! The daemon talks to the local `lucina-control` server over HTTP. A turn is a
 //! committed command: `POST /v1/threads/{id}/turns` returns `running` before
 //! the effect worker runs. `POST /v1/worker/drain` is that worker. Rewind
 //! stays off, matching the server's Lucina-agents capabilities.
@@ -16,23 +16,23 @@ use serde_json::{json, Value};
 use crate::process::resolve_program;
 use crate::provider::{EventSink, Provider, ProviderError, ProviderInfo, Session, SessionConfig};
 
-pub const ID: &str = "t3";
+pub const ID: &str = "control";
 const DEFAULT_URL: &str = "http://127.0.0.1:32123";
 
-pub struct T3Provider {
+pub struct ControlProvider {
     pub base_url: String,
 }
 
-impl T3Provider {
-    /// Present only when the owner pointed at a server, or the `t3code-rs` binary is installed.
+impl ControlProvider {
+    /// Present only when the owner pointed at a server, or the `lucina-control` binary is installed.
     pub fn discover() -> Option<Self> {
-        if let Ok(url) = std::env::var("T3CODE_RS_URL") {
+        if let Ok(url) = std::env::var("LUCINA_CONTROL_URL") {
             let url = url.trim().trim_end_matches('/').to_string();
             if !url.is_empty() {
                 return Some(Self { base_url: url });
             }
         }
-        resolve_program("t3code-rs").map(|_| Self {
+        resolve_program("lucina-control").map(|_| Self {
             base_url: DEFAULT_URL.into(),
         })
     }
@@ -55,11 +55,11 @@ impl T3Provider {
 }
 
 #[async_trait]
-impl Provider for T3Provider {
+impl Provider for ControlProvider {
     fn info(&self) -> ProviderInfo {
         ProviderInfo {
             id: ID.into(),
-            label: "t3code-rs".into(),
+            label: "Lucina control plane".into(),
             default_mode_id: None,
             modes: Vec::new(),
             models: Vec::new(),
@@ -68,13 +68,17 @@ impl Provider for T3Provider {
         }
     }
 
-    async fn create_session(&self, _config: SessionConfig, events: EventSink) -> Result<Arc<dyn Session>, ProviderError> {
+    async fn create_session(
+        &self,
+        _config: SessionConfig,
+        events: EventSink,
+    ) -> Result<Arc<dyn Session>, ProviderError> {
         let session_id = uuid::Uuid::new_v4().to_string();
         let _ = events.send(StreamEvent::ThreadStarted {
             session_id: session_id.clone(),
             provider: ID.into(),
         });
-        Ok(Arc::new(T3Session {
+        Ok(Arc::new(ControlSession {
             base_url: self.base_url.clone(),
             session_id,
             events,
@@ -92,7 +96,7 @@ impl Provider for T3Provider {
             session_id: handle.session_id.clone(),
             provider: ID.into(),
         });
-        Ok(Arc::new(T3Session {
+        Ok(Arc::new(ControlSession {
             base_url: self.base_url.clone(),
             session_id: handle.session_id.clone(),
             events,
@@ -101,14 +105,14 @@ impl Provider for T3Provider {
     }
 }
 
-struct T3Session {
+struct ControlSession {
     base_url: String,
     session_id: String,
     events: EventSink,
     turn: Mutex<Option<String>>,
 }
 
-impl T3Session {
+impl ControlSession {
     fn client() -> reqwest::Client {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
@@ -118,34 +122,45 @@ impl T3Session {
 }
 
 #[async_trait]
-impl Session for T3Session {
+impl Session for ControlSession {
     fn session_id(&self) -> String {
         self.session_id.clone()
     }
 
-    async fn start_turn(&self, prompt: &str, _client_message_id: Option<String>) -> Result<String, ProviderError> {
+    async fn start_turn(
+        &self,
+        prompt: &str,
+        _client_message_id: Option<String>,
+    ) -> Result<String, ProviderError> {
         if prompt.trim().is_empty() {
-            return Err(ProviderError::new("t3code-rs refused an empty turn"));
+            return Err(ProviderError::new(
+                "the control plane refused an empty turn",
+            ));
         }
         let http = Self::client();
         let created = http
-            .post(format!("{}/v1/threads/{}/turns", self.base_url, self.session_id))
+            .post(format!(
+                "{}/v1/threads/{}/turns",
+                self.base_url, self.session_id
+            ))
             .json(&json!({ "text": prompt }))
             .send()
             .await
-            .map_err(|e| ProviderError::new(format!("t3code-rs is not reachable: {e}")))?;
+            .map_err(|e| ProviderError::new(format!("the control plane is not reachable: {e}")))?;
         if !created.status().is_success() {
             let status = created.status();
             let body = created.text().await.unwrap_or_default();
-            return Err(ProviderError::new(format!("t3code-rs turn failed ({status}): {body}")));
+            return Err(ProviderError::new(format!(
+                "the control plane turn failed ({status}): {body}"
+            )));
         }
         let body: Value = created
             .json()
             .await
-            .map_err(|e| ProviderError::new(format!("t3code-rs turn response: {e}")))?;
+            .map_err(|e| ProviderError::new(format!("the control plane turn response: {e}")))?;
         let run_id = body["runId"].as_str().unwrap_or("").to_string();
         if run_id.is_empty() {
-            return Err(ProviderError::new("t3code-rs returned no runId"));
+            return Err(ProviderError::new("the control plane returned no runId"));
         }
         *self.turn.lock().unwrap_or_else(|p| p.into_inner()) = Some(run_id.clone());
         let _ = self.events.send(StreamEvent::TurnStarted {
@@ -156,7 +171,7 @@ impl Session for T3Session {
             .post(format!("{}/v1/worker/drain", self.base_url))
             .send()
             .await
-            .map_err(|e| ProviderError::new(format!("t3code-rs drain: {e}")))?;
+            .map_err(|e| ProviderError::new(format!("the control plane drain: {e}")))?;
         if !drained.status().is_success() {
             let status = drained.status();
             let text = drained.text().await.unwrap_or_default();
@@ -173,12 +188,12 @@ impl Session for T3Session {
             .get(format!("{}/v1/threads/{}", self.base_url, self.session_id))
             .send()
             .await
-            .map_err(|e| ProviderError::new(format!("t3code-rs thread: {e}")))?
+            .map_err(|e| ProviderError::new(format!("the control plane thread: {e}")))?
             .error_for_status()
-            .map_err(|e| ProviderError::new(format!("t3code-rs thread: {e}")))?
+            .map_err(|e| ProviderError::new(format!("the control plane thread: {e}")))?
             .json::<Value>()
             .await
-            .map_err(|e| ProviderError::new(format!("t3code-rs thread: {e}")))?;
+            .map_err(|e| ProviderError::new(format!("the control plane thread: {e}")))?;
         let _ = self.events.send(event_for_run(&thread, &run_id));
         Ok(run_id)
     }
@@ -204,8 +219,14 @@ impl Session for T3Session {
         Ok(())
     }
 
-    async fn respond_permission(&self, _request_id: &str, _response: PermissionResponse) -> Result<(), ProviderError> {
-        Err(ProviderError::new("t3code-rs does not take permission replies in this slice"))
+    async fn respond_permission(
+        &self,
+        _request_id: &str,
+        _response: PermissionResponse,
+    ) -> Result<(), ProviderError> {
+        Err(ProviderError::new(
+            "the control plane does not take permission replies in this slice",
+        ))
     }
 
     async fn close(&self) {
@@ -240,9 +261,12 @@ impl Session for T3Session {
 /// Map a `GET /v1/threads/{id}` body onto one stream event.
 pub fn event_for_run(thread: &Value, run_id: &str) -> StreamEvent {
     let run = thread["runs"].as_array().and_then(|runs| {
-        runs.iter().find(|run| run["runId"].as_str() == Some(run_id))
+        runs.iter()
+            .find(|run| run["runId"].as_str() == Some(run_id))
     });
-    let phase = run.and_then(|run| run["phase"].as_str()).unwrap_or("failed");
+    let phase = run
+        .and_then(|run| run["phase"].as_str())
+        .unwrap_or("failed");
     let failure = run.and_then(|run| run["failure"].as_str());
     match phase {
         "completed" | "waiting" => StreamEvent::TurnCompleted {
@@ -261,7 +285,7 @@ pub fn event_for_run(thread: &Value, run_id: &str) -> StreamEvent {
             error: match failure {
                 Some("usage_limit") => "usage limit".into(),
                 Some(other) => other.into(),
-                None => format!("t3code-rs run {run_id} is {phase}"),
+                None => format!("the control plane run {run_id} is {phase}"),
             },
             code: failure.map(str::to_owned),
             diagnostic: None,
@@ -275,10 +299,15 @@ mod tests {
 
     #[test]
     fn provider_claims_no_rewind() {
-        let info = T3Provider { base_url: DEFAULT_URL.into() }.info();
+        let info = ControlProvider {
+            base_url: DEFAULT_URL.into(),
+        }
+        .info();
         let c = &info.capabilities;
-        assert_eq!(info.id, "t3");
-        assert!(!(c.supports_rewind_conversation || c.supports_rewind_files || c.supports_rewind_both));
+        assert_eq!(info.id, "control");
+        assert!(
+            !(c.supports_rewind_conversation || c.supports_rewind_files || c.supports_rewind_both)
+        );
     }
 
     #[test]
@@ -292,11 +321,22 @@ mod tests {
                 { "runId": "quota", "phase": "failed", "failure": "usage_limit" }
             ]
         });
-        assert!(matches!(event_for_run(&thread, "ok"), StreamEvent::TurnCompleted { .. }));
-        assert!(matches!(event_for_run(&thread, "wait"), StreamEvent::TurnCompleted { .. }));
-        assert!(matches!(event_for_run(&thread, "stop"), StreamEvent::TurnCanceled { .. }));
+        assert!(matches!(
+            event_for_run(&thread, "ok"),
+            StreamEvent::TurnCompleted { .. }
+        ));
+        assert!(matches!(
+            event_for_run(&thread, "wait"),
+            StreamEvent::TurnCompleted { .. }
+        ));
+        assert!(matches!(
+            event_for_run(&thread, "stop"),
+            StreamEvent::TurnCanceled { .. }
+        ));
         match event_for_run(&thread, "quota") {
-            StreamEvent::TurnFailed { code, .. } => assert_eq!(code.as_deref(), Some("usage_limit")),
+            StreamEvent::TurnFailed { code, .. } => {
+                assert_eq!(code.as_deref(), Some("usage_limit"))
+            }
             other => panic!("expected failure, got {other:?}"),
         }
     }

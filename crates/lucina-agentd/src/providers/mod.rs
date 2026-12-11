@@ -8,7 +8,7 @@
 //! | `cursor`, `opencode`, `copilot`, and `[acp.<id>]` entries | ACP over stdio (`cursor-agent acp`, `opencode acp`, `copilot --acp`) |
 //! | `pi` | `pi --mode rpc` (JSON lines) |
 //! | `zcode` | the ZCode CLI (`zcode.cjs --json`), one process per turn |
-//! | `t3` | t3code-rs control plane (`T3CODE_RS_URL`, else `t3code-rs` on PATH → `127.0.0.1:32123`) |
+//! | `control` | Lucina control plane (`lucina-control`), HTTP (`LUCINA_CONTROL_URL`, else `lucina-control` on PATH → `127.0.0.1:32123`) |
 //!
 //! **Rewind** (parity row A16): which modes a provider supports is its
 //! `supportsRewind{Conversation,Files,Both}` flags, and a session that sets one implements
@@ -32,7 +32,7 @@ pub mod claude;
 pub mod claude_subagents;
 pub mod codex;
 pub mod pi;
-pub mod t3;
+pub mod control;
 pub mod zcode;
 
 use std::sync::Arc;
@@ -79,7 +79,7 @@ pub fn installed(lanes: &LaneConfig, registry: &Registry) -> Vec<Arc<dyn Provide
             out.push(Arc::new(zcode::ZcodeProvider { node, dir, registry: Some(registry.clone()) }));
         }
     }
-    if let Some(provider) = t3::T3Provider::discover() {
+    if let Some(provider) = control::ControlProvider::discover() {
         out.push(Arc::new(provider));
     }
     out
@@ -101,7 +101,7 @@ mod tests {
             Arc::new(codex::CodexProvider { bin: bin(), default_model: None, default_effort: None, registry: None }),
             Arc::new(pi::PiProvider { bin: bin(), registry: None }),
             Arc::new(zcode::ZcodeProvider { node: bin(), dir: bin(), registry: None }),
-            Arc::new(t3::T3Provider { base_url: "http://127.0.0.1:9".into() }),
+            Arc::new(control::ControlProvider { base_url: "http://127.0.0.1:9".into() }),
         ];
         for def in acp::builtin() {
             all.push(Arc::new(acp::AcpProvider::new(def, bin(), None, None)));
