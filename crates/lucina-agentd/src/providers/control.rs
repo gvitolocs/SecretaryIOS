@@ -282,11 +282,16 @@ pub fn event_for_run(thread: &Value, run_id: &str) -> StreamEvent {
         _ => StreamEvent::TurnFailed {
             provider: ID.into(),
             turn_id: Some(run_id.to_owned()),
-            error: match failure {
-                Some("usage_limit") => "usage limit".into(),
-                Some(other) => other.into(),
-                None => format!("the control plane run {run_id} is {phase}"),
-            },
+            error: run
+                .and_then(|run| run["failureMessage"].as_str())
+                .map(str::trim)
+                .filter(|msg| !msg.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| match failure {
+                    Some("usage_limit") => "usage limit".into(),
+                    Some(other) => other.into(),
+                    None => format!("the control plane run {run_id} is {phase}"),
+                }),
             code: failure.map(str::to_owned),
             diagnostic: None,
         },
