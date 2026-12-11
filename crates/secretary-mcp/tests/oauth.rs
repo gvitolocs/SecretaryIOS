@@ -335,7 +335,8 @@ async fn full_flow_register_login_token_call_refresh() {
     assert_eq!(s, 200, "{tok3}");
     assert_eq!(tok3["scope"], "read");
     let access3 = tok3["access_token"].as_str().unwrap().to_owned();
-    assert_eq!(h.tool_names(&access3).await.len(), 36);
+    // 37: bitvavo_balance is a read tool (LT-C010)
+    assert_eq!(h.tool_names(&access3).await.len(), 37);
     // replaying an old refresh token revokes the whole grant
     let (s, v) = token(
         &h,
