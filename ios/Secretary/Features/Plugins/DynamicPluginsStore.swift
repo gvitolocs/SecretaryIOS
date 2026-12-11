@@ -351,9 +351,9 @@ final class DynamicPluginsStore {
             actionError = String(localized: "This bundle is bigger than the 1 MB the server keeps.")
             return false
         }
-        let bundle = PluginBundle(id: firstFilled(id, PluginBundle.suggestedId(from: trimmedName)),
+        let bundle = PluginBundle(id: Self.firstFilled(id, PluginBundle.suggestedId(from: trimmedName)),
                                   name: trimmedName,
-                                  version: firstFilled(version, "1.0"),
+                                  version: Self.firstFilled(version, "1.0"),
                                   html: html)
         return await install(.fromBundle(bundle))
     }
@@ -438,7 +438,7 @@ final class DynamicPluginsStore {
 extension PluginReply {
     /// A plugin's own failure, or the app's, in the gateway's envelope so a page reads both the same way.
     static func error(_ error: APIError) -> PluginReply {
-        error(code: error.code, message: error.userMessage, status: error.status == 0 ? 502 : error.status)
+        Self.error(code: error.code, message: error.userMessage, status: error.status == 0 ? 502 : error.status)
     }
 
     static func error(code: String, message: String, status: Int = 502) -> PluginReply {

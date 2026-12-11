@@ -125,7 +125,7 @@ final class DynamicPluginsTests: XCTestCase {
     // MARK: The contract JSON
 
     func testAPluginDecodesEverySummaryField() throws {
-        let plugin = try plugin()
+        let plugin = try self.plugin()
         XCTAssertEqual(plugin.id, "orders-tracker")
         XCTAssertEqual(plugin.name, "Orders")
         XCTAssertEqual(plugin.version, "0.3")
@@ -144,7 +144,7 @@ final class DynamicPluginsTests: XCTestCase {
     }
 
     func testAMissingFieldAndAnUnknownKindDecodeIntoDefaults() throws {
-        let plugin = try plugin(#"{"id":"a-b","sourceKind":"future"}"#)
+        let plugin = try self.plugin(#"{"id":"a-b","sourceKind":"future"}"#)
         XCTAssertEqual(plugin.name, "a-b", "a plugin with no name answers with its id")
         XCTAssertEqual(plugin.version, "")
         XCTAssertNil(plugin.versionLabel)
@@ -157,7 +157,7 @@ final class DynamicPluginsTests: XCTestCase {
     }
 
     func testALucinaPluginIsProxiedWithoutAnInlinePage() throws {
-        let plugin = try plugin(#"{"id":"lucina-notes","name":"Notes","sourceKind":"lucina","hasInlineUi":false}"#)
+        let plugin = try self.plugin(#"{"id":"lucina-notes","name":"Notes","sourceKind":"lucina","hasInlineUi":false}"#)
         XCTAssertTrue(plugin.isLucina)
         XCTAssertTrue(plugin.hasPage, "her own service answers for the page")
     }
