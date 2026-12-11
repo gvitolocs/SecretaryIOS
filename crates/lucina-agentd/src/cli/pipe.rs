@@ -142,9 +142,9 @@ pub enum DeviceCommand {
         #[arg(long)]
         reason: Option<String>,
     },
-    /// Build on the Mac and install: origin/main's tip, or `--test --approval` a branch build (iphone)
+    /// Build on the Mac and install: origin/main's tip, or `--test --approval` a branch build; `--app CardRailsIOS` is test builds only (iphone)
     Install(super::device::InstallArgs),
-    /// A grant for a phone test run started on the Mac (`ios-install exec --grant <id> -- xcodebuild test …`)
+    /// A grant for a phone test run started on the Mac (`ios-install exec --grant <id> -- xcodebuild test …`, with `--app` `-only-testing:<Target>`)
     Grant(super::device::GrantArgs),
     /// The Mac executor's check that a grant may be used (exit 1 when not)
     GrantCheck { device: String, grant: String },

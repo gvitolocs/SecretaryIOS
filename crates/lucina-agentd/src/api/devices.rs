@@ -3,11 +3,15 @@
 //!
 //! | Method | Path | Body | Returns |
 //! |---|---|---|---|
-//! | POST | `/devices/{d}/install` | `{holder, workspaceId, commit, test, approval, dryRun, build, note}` | `{device, kind, commit, appex, log, deployGuard}` (takes minutes: it builds) |
-//! | POST | `/devices/{d}/grants` | `{holder, workspaceId, commit, approval}` | `{device, grant, requireCleanTip}` (a test run the Mac starts) |
+//! | POST | `/devices/{d}/install` | `{holder, workspaceId, commit, test, approval, dryRun, build, note, app}` | `{device, kind, commit, appex, log, deployGuard}` (takes minutes: it builds) |
+//! | POST | `/devices/{d}/grants` | `{holder, workspaceId, commit, approval, app}` | `{device, grant, requireCleanTip}` (a test run the Mac starts) |
 //! | GET | `/devices/{d}/grants/{id}` | | `{device, grant}`, or `DEVICE_REFUSED` when it may not be used |
 //! | POST | `/devices/{d}/grants/{id}/done` | `{exit, command, dirty, appex}` | `{recorded}` |
-//! | GET | `/devices/{d}/history` | `?limit=` | `{device, installed, history: [event]}` |
+//! | GET | `/devices/{d}/history` | `?limit=` | `{device, installed, apps, history: [event]}` |
+//!
+//! `app` names which app the request is for, absent or `SecretaryIOS` the device's own one; an
+//! app the device does not list is refused before anything is read or run. `installed` is the
+//! device's own app, `apps` the others by name.
 //!
 //! Writes come from `lagent` on this host, an agent's process or an owner device; an
 //! MCP token or an unidentified caller only reads. Errors: `DEVICE_NOT_FOUND` (404),
