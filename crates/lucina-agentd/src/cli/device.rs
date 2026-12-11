@@ -122,7 +122,7 @@ pub async fn grant(client: &Client, a: &GrantArgs) -> Result<Output, CmdError> {
     let text = match v["grant"]["app"].as_str().filter(|app| *app != DEFAULT_APP) {
         // Nothing of another app is on the phone: ios-install builds the commit for the run.
         Some(app) => format!(
-            "grant {id} for a {app} test run of {sha} (one use, 1 h): on the Mac, ios-install exec --grant {id} -- -only-testing:<Target>; ios-install builds {sha} itself"
+            "grant {id} for a {app} test run of {sha} (one use, 1 h): on the Mac, ios-install exec --grant {id} -- [-only-testing:CardRailsTests[/Class[/method]]]; ios-install builds {sha} itself and picks the project, the scheme and the phone"
         ),
         None => format!(
             "grant {id} for a test run of {sha} (one use, 1 h): on the Mac, from that checkout: ios-install exec --grant {id} -- xcodebuild test …"
