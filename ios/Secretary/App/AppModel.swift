@@ -142,6 +142,8 @@ final class AppModel {
     let parcels: ParcelsStore
     /// The owner's mail, through LuciMail (/v1/mail). The phone uses the Secretary sign-in.
     let mail: MailStore
+    /// Plugins the owner installed on the gateway without a rebuild (/v1/plugins), and the pane's bridge calls.
+    let dynamicPlugins: DynamicPluginsStore
     let health: HealthStore
     let lucina: LucinaStageController
     /// Lucina's outfit (GET/PUT /v1/avatar), applied to the stage.
@@ -229,6 +231,7 @@ final class AppModel {
         callers = CallersStore(api: { client.accessKey?.isEmpty == false ? CallersAPI(client: client) : nil }, manager: SystemCallDirectory())
         parcels = ParcelsStore(api: { client.accessKey?.isEmpty == false ? ParcelsAPI(client: client) : nil })
         mail = MailStore(api: { client.accessKey?.isEmpty == false ? MailAPI(client: client) : nil })
+        dynamicPlugins = DynamicPluginsStore(api: { client.accessKey?.isEmpty == false ? DynamicPluginsAPI(client: client) : nil })
         health = HealthStore(api: { SecretaryAPI(client: client) })
         // Cheap: no web view, model or voice engine until the Lucina tab first opens.
         lucina = PerfLog.measure("lucina") { LucinaStageController(client: client, chat: chat) }
@@ -411,6 +414,7 @@ final class AppModel {
         server.onTransportError = onError
         callers.onTransportError = onError
         parcels.onTransportError = onError
+        dynamicPlugins.onTransportError = onError
         shopping.onTransportError = onError
         shopping.onTransportSuccess = onSuccess
         shoppingV2.onTransportError = onError
