@@ -26,15 +26,25 @@
 //! Cookies and authorizations go neither way. A plugin gets `content-type` and
 //! `accept` and nothing about the session; the caller gets the plugin's status,
 //! body and content type.
+//!
+//! A plugin that must tell a call from Lucina's owner-gated route apart from any
+//! other process on the machine reads `X-Lucina-Plugin-Token`. Its value is the
+//! trimmed contents of `~/.config/lucina-rs/plugin-tokens/<id>`
+//! (`LUCINA_PLUGIN_TOKENS_DIR` says where), read fresh per request. The file must be
+//! regular, owner-only (no group or other bits), owned by the running user and
+//! 32..4096 bytes; one that fails a check is ignored with a single warning naming the
+//! rule, never the token. No file is no header. A caller's own `X-Lucina-Plugin-Token`
+//! is never forwarded — only the file's token reaches the plugin.
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -54,6 +64,14 @@ pub const MAX_BODY: usize = 2 * 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// A forwarded plugin call.
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
+/// `LUCINA_PLUGIN_TOKENS_DIR` else `~/.config/lucina-rs/plugin-tokens`.
+const TOKENS_DIR_ENV: &str = "LUCINA_PLUGIN_TOKENS_DIR";
+const TOKENS_DIR_FILE: &str = ".config/lucina-rs/plugin-tokens";
+/// The header that tells a local plugin the call came through Lucina's owner-gated route.
+const PLUGIN_TOKEN_HEADER: &str = "x-lucina-plugin-token";
+/// A token file is at least and at most this many bytes.
+const MIN_TOKEN_BYTES: u64 = 32;
+const MAX_TOKEN_BYTES: u64 = 4096;
 
 fn http() -> &'static reqwest::Client {
     static C: OnceLock<reqwest::Client> = OnceLock::new();
@@ -216,6 +234,62 @@ pub fn load() -> Vec<LocalPlugin> {
     )
 }
 
+/// Where token files live: `LUCINA_PLUGIN_TOKENS_DIR`, else
+/// `~/.config/lucina-rs/plugin-tokens`. `None` when neither can be resolved, so no
+/// token is ever read.
+fn tokens_dir() -> Option<PathBuf> {
+    std::env::var(TOKENS_DIR_ENV)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(TOKENS_DIR_FILE)))
+}
+
+/// One plugin's token from `dir`, read fresh (no caching, like `plugins.toml`). `None`
+/// when there is no file or the file fails a check. A file that fails is warned about
+/// once, by the rule it broke, and its contents are never logged: a regular file, no
+/// group or other bits, owned by the running user, 32..4096 bytes.
+fn token_in(dir: &Path, id: &str) -> Option<String> {
+    let path = dir.join(id);
+    // `symlink_metadata` so a link is seen as the link it is, never as its target.
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return None; // no file, or a path we cannot stat: the unchanged no-token case
+    };
+    let bad = if !meta.is_file() {
+        Some("not_a_file")
+    } else if meta.mode() & 0o077 != 0 {
+        Some("mode")
+    } else {
+        // SAFETY: geteuid has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            Some("owner")
+        } else if meta.size() < MIN_TOKEN_BYTES || meta.size() > MAX_TOKEN_BYTES {
+            Some("size")
+        } else {
+            None
+        }
+    };
+    if let Some(rule) = bad {
+        tracing::warn!(id, rule, "plugin token file ignored");
+        return None;
+    }
+    let trimmed = std::fs::read_to_string(&path).ok()?.trim().to_owned();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// The header value that says this call came through Lucina, for one plugin: the
+/// trimmed token from its file, when there is one we may send. The token itself is
+/// never logged or echoed here.
+fn token_header(dir: Option<&Path>, id: &str) -> Option<HeaderValue> {
+    let token = dir.and_then(|d| token_in(d, id))?;
+    HeaderValue::from_str(&token).ok()
+}
+
 /// The path after `/api/secretary/plugins/{id}`: the decoded segments of the
 /// request, put back on the wire as one safe path.
 fn upstream_path(segments: &[String]) -> String {
@@ -259,17 +333,17 @@ fn unavailable(e: &reqwest::Error) -> ApiError {
 }
 
 /// `GET /api/secretary/plugins`: every configured plugin and whether it answers
-/// `GET /plugin.json`.
-async fn list(reg: &[LocalPlugin]) -> Response {
+/// `GET /plugin.json`. The probe carries the plugin's token when it has one.
+async fn list(reg: &[LocalPlugin], dir: Option<&Path>) -> Response {
     let mut plugins = Vec::with_capacity(reg.len());
     for p in reg {
-        let manifest = match http()
+        let mut probe = http()
             .get(format!("{}/plugin.json", p.base))
-            .timeout(PROBE_TIMEOUT)
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-        {
+            .timeout(PROBE_TIMEOUT);
+        if let Some(v) = token_header(dir, &p.id) {
+            probe = probe.header(HeaderName::from_static(PLUGIN_TOKEN_HEADER), v);
+        }
+        let manifest = match probe.send().await.and_then(|r| r.error_for_status()) {
             Ok(r) => r.json::<Value>().await.ok().filter(Value::is_object),
             Err(_) => None,
         };
@@ -308,6 +382,7 @@ async fn forward(
     headers: &HeaderMap,
     segments: &[String],
     body: Body,
+    dir: Option<&Path>,
 ) -> Result<Response, ApiError> {
     if !tail_is_safe(segments) {
         return Err(ApiError::new(
@@ -346,12 +421,19 @@ async fn forward(
     let mut req = http()
         .request(method.clone(), &url)
         .timeout(FORWARD_TIMEOUT);
-    // Only these two go on: nothing that says who is asking, and no cookie.
+    // Only these two of the caller's go on: nothing that says who is asking, and no
+    // cookie. A caller's own `x-lucina-plugin-token` is not among them, so the one
+    // below is always the file's, never one the caller supplied.
     if let Some(v) = headers.get(header::CONTENT_TYPE) {
         req = req.header(header::CONTENT_TYPE, v);
     }
     if let Some(v) = headers.get(header::ACCEPT) {
         req = req.header(header::ACCEPT, v);
+    }
+    // The token that says this came through Lucina's owner-gated route, read from the
+    // plugin's own file per request. It is never logged, echoed or put in an error.
+    if let Some(v) = token_header(dir, &plugin.id) {
+        req = req.header(HeaderName::from_static(PLUGIN_TOKEN_HEADER), v);
     }
     if sends_body {
         req = req.body(bytes);
@@ -400,11 +482,13 @@ async fn route_with(
     parts: &[String],
     body: Body,
 ) -> Result<Response, ApiError> {
+    let tokens = tokens_dir();
+    let dir = tokens.as_deref();
     let Some(id) = parts.first() else {
         if *method != Method::GET {
             return Err(ApiError::method_not_allowed(&["GET"]));
         }
-        return Ok(list(reg).await);
+        return Ok(list(reg, dir).await);
     };
     if !valid_plugin_id(id) {
         return Err(ApiError::new(404, "plugin_not_found", "no such plugin"));
@@ -413,13 +497,15 @@ async fn route_with(
         .iter()
         .find(|p| &p.id == id)
         .ok_or_else(|| ApiError::new(404, "plugin_not_found", "no such plugin"))?;
-    forward(plugin, method, uri, headers, &parts[1..], body).await
+    forward(plugin, method, uri, headers, &parts[1..], body, dir).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::{Arc, Mutex};
+    use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -940,6 +1026,130 @@ mod tests {
                 .get(header::CACHE_CONTROL)
                 .map(|v| v.to_str().unwrap()),
             Some("no-store")
+        );
+    }
+
+    /// A token well inside 32..4096 bytes, all of it a valid header value.
+    const TEST_TOKEN: &str = "lucina_plugin_token_0123456789_abcdefghijklmnopqrstuvwx";
+
+    /// One plugin's token file in `dir`: `token` bytes, owned by us, with `mode`.
+    fn write_token(dir: &Path, id: &str, token: &str, mode: u32) {
+        let path = dir.join(id);
+        std::fs::write(&path, token).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// One `GET /ui/` through `forward` for plugin `id`, with the token dir `dir`.
+    async fn forward_token(
+        svc: &Mock,
+        id: &str,
+        dir: Option<&Path>,
+        headers: HeaderMap,
+    ) -> Response {
+        let plugin = svc.plugin(id);
+        let uri: Uri = format!("/api/secretary/plugins/{id}/ui/").parse().unwrap();
+        let segs = [String::from("ui")];
+        forward(
+            &plugin,
+            &Method::GET,
+            &uri,
+            &headers,
+            &segs,
+            Body::empty(),
+            dir,
+        )
+        .await
+        .expect("the plugin answers")
+    }
+
+    #[tokio::test]
+    async fn a_good_token_file_is_sent_on_the_call() {
+        let dir = TempDir::new().unwrap();
+        write_token(dir.path(), "p1", TEST_TOKEN, 0o600);
+        let svc = Mock::spawn(&[("/ui/", "<p>ok</p>")]).await;
+        let (status, body) =
+            read(forward_token(&svc, "p1", Some(dir.path()), HeaderMap::new()).await).await;
+        assert_eq!((status, body.as_str()), (200, "<p>ok</p>"));
+        let seen = svc.last().to_ascii_lowercase();
+        assert!(seen.contains("x-lucina-plugin-token:"), "no header: {seen}");
+        assert!(
+            seen.contains(TEST_TOKEN),
+            "the file's token should be on the call: {seen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_token_file_sends_no_header() {
+        let dir = TempDir::new().unwrap(); // empty: no file for p1, the unchanged case
+        let svc = Mock::spawn(&[("/ui/", "<p>ok</p>")]).await;
+        let _ = read(forward_token(&svc, "p1", Some(dir.path()), HeaderMap::new()).await).await;
+        let seen = svc.last().to_ascii_lowercase();
+        assert!(
+            !seen.contains("x-lucina-plugin-token"),
+            "no file, no header: {seen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_file_that_fails_a_check_is_ignored() {
+        let dir = TempDir::new().unwrap();
+        write_token(dir.path(), "p_mode", TEST_TOKEN, 0o644); // group and other may read
+        let real = dir.path().join("real");
+        write_token(dir.path(), "real", TEST_TOKEN, 0o600);
+        std::os::unix::fs::symlink(&real, dir.path().join("p_link")).unwrap(); // a link, not a file
+        write_token(dir.path(), "p_short", "too-short", 0o600); // under 32 bytes
+        std::fs::create_dir(dir.path().join("p_dir")).unwrap(); // a directory, not a file
+
+        let svc = Mock::spawn(&[("/ui/", "<p>ok</p>")]).await;
+        for id in ["p_mode", "p_link", "p_short", "p_dir"] {
+            let _ = read(forward_token(&svc, id, Some(dir.path()), HeaderMap::new()).await).await;
+            let seen = svc.last().to_ascii_lowercase();
+            assert!(
+                !seen.contains("x-lucina-plugin-token"),
+                "{id} fails a check, so it is ignored: {seen}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_caller_supplied_token_header_is_never_forwarded() {
+        let dir = TempDir::new().unwrap();
+        write_token(dir.path(), "p1", TEST_TOKEN, 0o600);
+        let svc = Mock::spawn(&[("/ui/", "<p>ok</p>")]).await;
+        let mut h = HeaderMap::new();
+        h.insert(
+            HeaderName::from_static("x-lucina-plugin-token"),
+            HeaderValue::from_static("caller-supplied-evil-token-value"),
+        );
+        let _ = read(forward_token(&svc, "p1", Some(dir.path()), h).await).await;
+        let seen = svc.last().to_ascii_lowercase();
+        assert!(
+            seen.contains(TEST_TOKEN),
+            "the file's token is sent: {seen}"
+        );
+        assert!(
+            !seen.contains("caller-supplied-evil-token-value"),
+            "the caller's own token must not reach the plugin: {seen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_list_probe_carries_the_token() {
+        let dir = TempDir::new().unwrap();
+        write_token(dir.path(), "p1", TEST_TOKEN, 0o600);
+        let svc = Mock::spawn(&[("/plugin.json", r#"{"id":"p1","name":"P"}"#)]).await;
+        let reg = vec![svc.plugin("p1")];
+        let (status, body) = read(list(&reg, Some(dir.path())).await).await;
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["plugins"][0]["online"], json!(true));
+        let raw = svc.last();
+        assert!(raw.starts_with("GET /plugin.json HTTP/1.1"), "{raw}");
+        let seen = raw.to_ascii_lowercase();
+        assert!(seen.contains("x-lucina-plugin-token:"), "{raw}");
+        assert!(
+            seen.contains(TEST_TOKEN),
+            "the probe should carry it: {raw}"
         );
     }
 }
