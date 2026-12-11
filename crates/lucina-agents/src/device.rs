@@ -168,7 +168,7 @@ pub enum InstallDecision {
 /// Another listed app `a` names as a whole word while leaving `app` out of its question: the
 /// owner's go is for that build, not for this one, even when both name the same session or
 /// workspace. A name glued inside a longer word (`SecretaryIOSLite`) is nobody's go.
-pub fn other_app_named(a: &Approval, app: &str, listed: &[&str]) -> Option<&str> {
+pub fn other_app_named<'a>(a: &Approval, app: &str, listed: &[&'a str]) -> Option<&'a str> {
     if question_names(&a.question, app) {
         return None;
     }
