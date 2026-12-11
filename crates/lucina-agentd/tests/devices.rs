@@ -142,6 +142,7 @@ async fn installs_follow_main_the_lease_and_the_owners_approval() {
                 executor: bin.join("executor").display().to_string(),
                 repo: repo.clone(),
                 runtime: "ios".into(),
+                apps: Vec::new(),
             }],
             deploy_guard: bin.join("deploy-guard").display().to_string(),
             decide: bin.join("lucina-rs").display().to_string(),
@@ -307,4 +308,399 @@ async fn installs_follow_main_the_lease_and_the_owners_approval() {
     );
     let hist = d.history_tail("iphone", 50).unwrap();
     assert!(hist["history"].as_array().unwrap().len() >= 4);
+}
+
+/// A repository of its own, cloned so it has an `origin` with a `main`.
+fn clone_repo(root: &Path, name: &str) -> std::path::PathBuf {
+    let origin = root.join(format!("{name}.git"));
+    let repo = root.join(name);
+    Command::new("git")
+        .args(["init", "-q", "--bare", "-b", "main"])
+        .arg(&origin)
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args(["clone", "-q"])
+        .arg(&origin)
+        .arg(&repo)
+        .status()
+        .unwrap();
+    git(&repo, &["config", "user.email", "t@t"]);
+    git(&repo, &["config", "user.name", "t"]);
+    git(&repo, &["checkout", "-q", "-b", "main"]);
+    repo
+}
+
+/// A refusal of any kind carrying `expect`.
+fn denied(r: Result<serde_json::Value, DevError>, expect: &str) {
+    let msg = match r {
+        Err(DevError::Refused(why)) => why.join("; "),
+        Err(other) => other.to_string(),
+        Ok(v) => panic!("expected a refusal with {expect:?}, got {v}"),
+    };
+    assert!(msg.contains(expect), "{msg} lacks {expect:?}");
+}
+
+/// The device's second app: CardRailsIOS. Test builds and test runs only, from its own
+/// repository, never through deploy-guard and never as the build the phone runs.
+#[tokio::test]
+async fn a_listed_second_app_installs_tests_from_its_own_repository() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let secretary = clone_repo(root, "SecretaryIOS");
+    let cardrails = clone_repo(root, "CardRailsIOS");
+    let main = commit(&secretary, "a", "secretary main");
+    git(&secretary, &["push", "-q", "origin", "main"]);
+    git(&secretary, &["checkout", "-q", "-b", "ig-gallery-paging"]);
+    let sec_branch = commit(&secretary, "b", "secretary branch work");
+    git(&secretary, &["push", "-q", "origin", "ig-gallery-paging"]);
+    let cr_tip = commit(&cardrails, "k", "card rails main");
+    git(&cardrails, &["push", "-q", "origin", "main"]);
+    git(&cardrails, &["checkout", "-q", "-b", "cards-export"]);
+    let cr_branch = commit(&cardrails, "l", "card rails work");
+    git(&cardrails, &["push", "-q", "origin", "cards-export"]);
+
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let calls = root.join("calls");
+    std::fs::create_dir_all(&calls).unwrap();
+    let exec_log = calls.join("executor");
+    let guard_log = calls.join("deploy-guard");
+    let decide_log = calls.join("decide");
+    let log_args = |f: &std::path::Path| format!("echo \"$@\" >> {}", f.display());
+    script(
+        &bin.join("executor"),
+        &format!(
+            "{}\necho 'IOS_INSTALL_RESULT {{\"ok\":true,\"appex\":\"CardRails.appex\"}}'",
+            log_args(&exec_log)
+        ),
+    );
+    script(
+        &bin.join("deploy-guard"),
+        &format!("{}\nexit 0", log_args(&guard_log)),
+    );
+    let decisions = root.join("decisions");
+    std::fs::create_dir_all(&decisions).unwrap();
+    script(
+        &bin.join("lucina-rs"),
+        &format!(
+            "{}\ncat {}/$3.json || {{ echo 'Error: no such decision' >&2; exit 1; }}",
+            log_args(&decide_log),
+            decisions.display()
+        ),
+    );
+    std::env::set_var("DEPLOY_GUARD_LEDGER", root.join("no-ledger"));
+
+    let options = Options {
+        devices: DevConfig {
+            dir: root.join("state/devices"),
+            devices: vec![DeviceSpec {
+                name: "iphone".into(),
+                label: "iPhone".into(),
+                hosts: vec!["local".into()],
+                executor: bin.join("executor").display().to_string(),
+                repo: secretary.clone(),
+                runtime: "ios".into(),
+                apps: vec![lucina_agentd::devices::AppSpec {
+                    name: "CardRailsIOS".into(),
+                    label: "Card Rails".into(),
+                    repo: cardrails.clone(),
+                }],
+            }],
+            deploy_guard: bin.join("deploy-guard").display().to_string(),
+            decide: bin.join("lucina-rs").display().to_string(),
+            install_timeout: Duration::from_secs(60),
+        },
+        ..Options::default()
+    };
+    let m = Manager::open_with(
+        Store::open(&root.join("state")).unwrap(),
+        Vec::new(),
+        LaneConfig::default(),
+        options,
+    )
+    .unwrap();
+    let d = m.devices();
+    let read = |f: &Path| std::fs::read_to_string(f).unwrap_or_default();
+
+    // The owner's go, each naming one app and one commit, for the same session.
+    let decision = |id: &str, q: String| {
+        let j = serde_json::json!({"status": "decided", "decision": "go", "decided_by": "owner", "decided_at": now_iso(), "question": q});
+        std::fs::write(decisions.join(format!("{id}.json")), j.to_string()).unwrap();
+    };
+    decision(
+        "dc-000000000001",
+        format!(
+            "Run the CardRailsIOS tests of {} as local_s1?",
+            &cr_branch[..8]
+        ),
+    );
+    decision(
+        "dc-000000000002",
+        format!(
+            "Install the SecretaryIOS test build {} as local_s1?",
+            &sec_branch[..8]
+        ),
+    );
+    decision(
+        "dc-000000000003",
+        format!(
+            "Run the CardRailsIOS tests of {} as local_s1?",
+            &cr_tip[..8]
+        ),
+    );
+
+    // A main install of the device's own app: no --app for the executor, deploy-guard asked.
+    let v = d.install(&m, "iphone", &install("local_s1")).await.unwrap();
+    assert_eq!(v["commit"], main.as_str());
+    assert!(!read(&exec_log).contains("--app"), "{}", read(&exec_log));
+    assert!(read(&guard_log).contains("check --runtime ios"));
+    assert_eq!(d.installed("iphone").unwrap().kind.as_str(), "main");
+
+    lease(&m, "local_s1");
+    // A CardRailsIOS test build: its own checkout, the executor told which app, and the
+    // deploy ledger left alone.
+    let guards = read(&guard_log);
+    let cr_test = InstallRequest {
+        app: Some("CardRailsIOS".into()),
+        test: true,
+        commit: Some(cr_branch.clone()),
+        approval: Some("dc-000000000001".into()),
+        ..install("local_s1")
+    };
+    let v = d.install(&m, "iphone", &cr_test).await.unwrap();
+    assert_eq!(v["kind"], "test");
+    assert_eq!(v["commit"], cr_branch.as_str());
+    let called = read(&exec_log);
+    let last = called.lines().last().unwrap_or_default();
+    assert!(last.contains("--app CardRailsIOS"), "{last}");
+    assert_eq!(
+        read(&guard_log),
+        guards,
+        "deploy-guard is never asked for another app"
+    );
+    assert!(
+        root.join("state/devices/iphone-CardRailsIOS-ledger")
+            .exists(),
+        "the app gets its own checkout"
+    );
+    assert_eq!(
+        d.installed("iphone").unwrap().commit,
+        main,
+        "the phone still runs the secretary build"
+    );
+    let hist = d.history_tail("iphone", 50).unwrap();
+    assert_eq!(hist["apps"]["CardRailsIOS"]["commit"], cr_branch.as_str());
+    assert_eq!(
+        hist["history"].as_array().unwrap().last().unwrap()["app"],
+        "CardRailsIOS"
+    );
+
+    // A CardRailsIOS test run, and its report: history for that app only.
+    let g = d
+        .grant(
+            &m,
+            "iphone",
+            &GrantRequest {
+                holder: "local_s1".into(),
+                app: Some("CardRailsIOS".into()),
+                commit: cr_tip.clone(),
+                approval: Some("dc-000000000003".into()),
+                ..GrantRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(g["grant"]["app"], "CardRailsIOS");
+    assert_eq!(
+        g["requireCleanTip"], false,
+        "a card rails run is always approved"
+    );
+    let id = g["grant"]["id"].as_str().unwrap().to_string();
+    d.grant_done(
+        "iphone",
+        &id,
+        &GrantDone {
+            exit: 0,
+            command: "xcodebuild test -only-testing:CardRailsTests".into(),
+            ..GrantDone::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        d.installed("iphone").unwrap().kind.as_str(),
+        "main",
+        "a test run of another app does not replace what the phone runs"
+    );
+    let hist = d.history_tail("iphone", 50).unwrap();
+    assert_eq!(hist["apps"]["CardRailsIOS"]["kind"], "test-run");
+    assert_eq!(
+        hist["history"].as_array().unwrap().last().unwrap()["event"],
+        "test-run"
+    );
+
+    // One app's go is not the other's, both ways round.
+    denied(
+        d.install(
+            &m,
+            "iphone",
+            &InstallRequest {
+                test: true,
+                commit: Some(sec_branch.clone()),
+                approval: Some("dc-000000000001".into()),
+                ..install("local_s1")
+            },
+        )
+        .await,
+        "names CardRailsIOS, not SecretaryIOS",
+    );
+    denied(
+        d.install(
+            &m,
+            "iphone",
+            &InstallRequest {
+                app: Some("CardRailsIOS".into()),
+                test: true,
+                commit: Some(cr_branch.clone()),
+                approval: Some("dc-000000000002".into()),
+                ..install("local_s1")
+            },
+        )
+        .await,
+        "does not name CardRailsIOS",
+    );
+    // A commit of the other app's repository is unknown here, both ways round.
+    denied(
+        d.install(
+            &m,
+            "iphone",
+            &InstallRequest {
+                app: Some("CardRailsIOS".into()),
+                test: true,
+                commit: Some(sec_branch.clone()),
+                approval: Some("dc-000000000001".into()),
+                ..install("local_s1")
+            },
+        )
+        .await,
+        "unknown revision",
+    );
+    denied(
+        d.install(
+            &m,
+            "iphone",
+            &InstallRequest {
+                test: true,
+                commit: Some(cr_branch.clone()),
+                approval: Some("dc-000000000002".into()),
+                ..install("local_s1")
+            },
+        )
+        .await,
+        "unknown revision",
+    );
+
+    // A main install of the second app never even reaches the executor.
+    denied(
+        d.install(
+            &m,
+            "iphone",
+            &InstallRequest {
+                app: Some("CardRailsIOS".into()),
+                ..install("local_s1")
+            },
+        )
+        .await,
+        "a main install is SecretaryIOS",
+    );
+
+    // An app the device does not list: refused, and nothing is asked of the Mac or of Lucina.
+    let (exec, guards, decided) = (read(&exec_log), read(&guard_log), read(&decide_log));
+    denied(
+        d.install(
+            &m,
+            "iphone",
+            &InstallRequest {
+                app: Some("cardrailsios".into()),
+                test: true,
+                commit: Some(cr_branch.clone()),
+                approval: Some("dc-000000000001".into()),
+                ..install("local_s1")
+            },
+        )
+        .await,
+        "cardrailsios is not an app iphone takes",
+    );
+    denied(
+        d.grant(
+            &m,
+            "iphone",
+            &GrantRequest {
+                holder: "local_s1".into(),
+                app: Some("WristWatchIOS".into()),
+                commit: cr_branch.clone(),
+                approval: Some("dc-000000000001".into()),
+                ..GrantRequest::default()
+            },
+        )
+        .await,
+        "WristWatchIOS is not an app iphone takes",
+    );
+    assert_eq!(read(&exec_log), exec, "no executor call");
+    assert_eq!(read(&guard_log), guards, "no deploy-guard call");
+    assert_eq!(read(&decide_log), decided, "no decision call");
+}
+
+/// A `state.json` written before the device knew a second app still loads: what it installed is
+/// the device's own app, and its grant too.
+#[tokio::test]
+async fn an_old_state_file_loads_as_the_devices_own_app() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let dir = root.join("state/devices");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("state.json"),
+        r#"{"iphone":{"installed":{"kind":"test","commit":"fd3a9fec00000000000000000000000000000000","holder":"local_s9","workspaceId":null,"at":"2026-11-01T12:00:00Z","approval":"dc-000000000009","appex":[],"note":"before the second app"},"grants":[{"id":"gr_old","device":"iphone","holder":"local_s9","workspaceId":null,"kind":"test-run","commit":"3ab79969d49c198d227b55242a5cc218843232a9","createdAtMs":0,"expiresAtMs":4070900000000,"state":"issued","approval":null,"dryRun":true}]}}"#,
+    )
+    .unwrap();
+    let options = Options {
+        devices: DevConfig {
+            dir,
+            devices: vec![DeviceSpec {
+                name: "iphone".into(),
+                label: "iPhone".into(),
+                hosts: vec!["local".into()],
+                executor: "ios-install".into(),
+                repo: root.join("SecretaryIOS"),
+                runtime: "ios".into(),
+                apps: vec![lucina_agentd::devices::AppSpec {
+                    name: "CardRailsIOS".into(),
+                    label: "Card Rails".into(),
+                    repo: root.join("CardRailsIOS"),
+                }],
+            }],
+            deploy_guard: "deploy-guard".into(),
+            decide: "lucina-rs".into(),
+            install_timeout: Duration::from_secs(60),
+        },
+        ..Options::default()
+    };
+    let m = Manager::open_with(
+        Store::open(&root.join("state")).unwrap(),
+        Vec::new(),
+        LaneConfig::default(),
+        options,
+    )
+    .unwrap();
+    let d = m.devices();
+    assert_eq!(d.installed("iphone").unwrap().kind.as_str(), "test");
+    let g = d.grant_check(&m, "iphone", "gr_old").unwrap();
+    assert_eq!(g["grant"]["app"], "SecretaryIOS");
+    let hist = d.history_tail("iphone", 20).unwrap();
+    assert_eq!(
+        hist["apps"],
+        serde_json::json!({}),
+        "no other app has been installed yet"
+    );
 }
