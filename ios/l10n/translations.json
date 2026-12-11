@@ -1682,5 +1682,8 @@
   "Online": ["Online", "Online"],
   "Not checked": ["Non controllato", "Ikke tjekket"],
   "This plugin cannot open": ["Questo plugin non si apre", "Dette plugin kan ikke åbne"],
-  "Sign in again, or install the plugin once more: the app has no address for it.": ["Accedi di nuovo, o installa ancora il plugin: l'app non ha un indirizzo per aprirlo.", "Log ind igen, eller installér pluginet igen: appen har ingen adresse at åbne det på."]
+  "Sign in again, or install the plugin once more: the app has no address for it.": ["Accedi di nuovo, o installa ancora il plugin: l'app non ha un indirizzo per aprirlo.", "Log ind igen, eller installér pluginet igen: appen har ingen adresse at åbne det på."],
+  "Store": ["Negozio", "Butik"],
+  "Get": ["Ottieni", "Hent"],
+  "The server forgets it too.": ["Anche il server lo dimentica.", "Serveren glemmer den også."]
 }

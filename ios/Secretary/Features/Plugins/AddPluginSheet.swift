@@ -1,16 +1,17 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-// "Add plugin": the three sources `POST /v1/plugins/install` takes (`plugins.rs::InstallRequest`) — a service on
-// Lucina's machine, a public manifest read once at install, or a bundle of HTML the owner hands over. The
-// server's own sentence is what a refusal shows: it is the one that says what was wrong with the address, the
-// manifest or the id.
+// Installing a plugin that is not on Lucina (`plugins.rs::InstallRequest`): a public manifest read once at
+// install, or a bundle of HTML the owner hands over. The store's "+" picks which of the two, so the sheet shows
+// one form. The server's own sentence is what a refusal shows: it is the one that says what was wrong with the
+// address, the manifest or the id.
 
-/// Installing, from URL and from bundle alike.
+/// Installing from an address, or from a bundle.
 struct AddPluginSheet: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
-    @State private var source: Source = .lucina
+    /// Which of the two forms the "+" asked for.
+    var source: Source = .url
     @State private var manifestURL = ""
     @State private var bundleName = ""
     @State private var bundleId = ""
@@ -19,13 +20,12 @@ struct AddPluginSheet: View {
     @State private var pickingFile = false
 
     enum Source: String, CaseIterable, Identifiable {
-        case lucina, url, bundle
+        case url, bundle
 
         var id: String { rawValue }
 
         var title: LocalizedStringKey {
             switch self {
-            case .lucina: return "On Lucina"
             case .url: return "From URL"
             case .bundle: return "Bundle"
             }
@@ -40,13 +40,6 @@ struct AddPluginSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    Picker("Source", selection: $source) {
-                        ForEach(Source.allCases) { Text($0.title).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                }
                 if let error = store.actionError {
                     Section {
                         ErrorBanner(message: error) { store.actionError = nil }
@@ -55,13 +48,12 @@ struct AddPluginSheet: View {
                     }
                 }
                 switch source {
-                case .lucina: lucinaSection
                 case .url: urlSection
                 case .bundle: bundleSection
                 }
             }
             .lucinaList()
-            .navigationTitle("Add plugin")
+            .navigationTitle(source.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
@@ -75,7 +67,6 @@ struct AddPluginSheet: View {
         }
         .lucinaSheet()
         .onAppear { store.actionError = nil }
-        .task { if !store.hasLoaded { await store.load() } }
         // A picked `.html` file, read into the same field the owner would have pasted into.
         .fileImporter(isPresented: $pickingFile, allowedContentTypes: [.html]) { result in
             do {
@@ -93,44 +84,6 @@ struct AddPluginSheet: View {
             } catch {
                 store.actionError = error.localizedDescription
             }
-        }
-    }
-
-    // MARK: On Lucina
-
-    private var lucinaSection: some View {
-        Section {
-            if store.catalog.isEmpty {
-                Text(store.isLoading ? String(localized: "Asking Lucina what she has…") : String(localized: "Nothing on Lucina is waiting to be installed."))
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(store.offers) { offer in
-                    HStack(alignment: .top, spacing: 10) {
-                        OnlineDot(state: offer.online ? .online : .offline)
-                            .padding(.top, 4)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(verbatim: offer.name).font(.headline)
-                            if let version = offer.version, !version.isEmpty {
-                                Text(verbatim: "v\(version)").font(.caption).foregroundStyle(.secondary)
-                            }
-                            if let description = offer.description, !description.isEmpty {
-                                Text(verbatim: description).font(.subheadline).foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                        Spacer(minLength: 8)
-                        Button("Install") {
-                            Task { @MainActor in if await store.installFromLucina(offer.id) { dismiss() } }
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(store.isWorking)
-                        .accessibilityIdentifier("install-\(offer.id)")
-                    }
-                    .padding(.vertical, 2)
-                }
-            }
-        } footer: {
-            Text("Her machine answers with what it offers; an offline Lucina simply lists nothing.")
         }
     }
 
