@@ -337,7 +337,7 @@ private struct SecretRotateSheet: View {
             dismiss()
         } catch {
             let api = APIError.wrap(error)
-            error = api.code == "exists"
+            self.error = api.code == "exists"
                 ? String(localized: "\(key) already exists here. Choose the key in the list to replace it.")
                 : api.userMessage
         }
