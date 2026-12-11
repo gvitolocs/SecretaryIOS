@@ -69,7 +69,7 @@ private func readJSON(uid: Double, id: String?) -> String {
     // A mailbox that names its letters by id gets the id back, the way the server answers.
     var identity = ""
     if let id { identity = "{\"id\":\"\(id)\"," }
-    let which = id.map(String.init) ?? "\(number)"
+    let which = id ?? "\(number)"
     return "{\"account\":\"one@test\",\(identity)\"uid\":\(number),\"text\":\"\","
         + "\"html\":\"<html><body><p>Letter \(which)</p></body></html>\","
         + "\"attachments\":[{\"filename\":\"order.pdf\",\"mime\":\"application/pdf\",\"size\":1234567},"
@@ -239,8 +239,8 @@ final class MailTests: XCTestCase {
         XCTAssertEqual(body.attachments?.map(\.filename), ["order.pdf", "note.txt", "tiny.txt", "no-fields"])
         XCTAssertEqual(body.attachments?.map(\.formattedSize), ["1.2 MB", "2 KB", "1 byte", "0 bytes"])
         XCTAssertEqual(body.attachments?[0], MailAttachment(filename: "order.pdf", mime: "application/pdf", size: 1234567))
-        XCTAssertEqual(body.attachments?[3]?.mime, "")
-        XCTAssertEqual(body.attachments?[3]?.size, 0)
+        XCTAssertEqual(body.attachments?[3].mime, "")
+        XCTAssertEqual(body.attachments?[3].size, 0)
     }
 
     func testEntitiesDecodeAndFallBackToNothingToShow() async throws {
