@@ -3,9 +3,11 @@ import { fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { stubFetch, type Call } from "../test/fetch";
 import PluginsView from "./Plugins";
+import PluginStoreView from "./PluginStore";
 
-// The installed-plugin store and the add sheet (LT-C007), against the fetch mock. The
-// built-in cards (Plugins.nclient.test.tsx) are unchanged by these — only the new sections.
+// Plugins installed through the store are tiles of the same grid as Lucina's own apps (LT-C028):
+// no section of their own, no rows, and nothing said under a name but a dot when a service is down.
+// The store itself — the list, the "+" and the install forms — is a screen: PluginStore.test.tsx.
 
 const summary = (over: Record<string, unknown> = {}) => ({
   id: "demo", name: "Demo", version: "1", description: "", icon: null,
@@ -26,34 +28,72 @@ const renderPlugins = () =>
   ));
 
 const listUrl = (c: Call) => c.method === "GET" && c.url === "/v1/plugins";
+const tile = (id: string) => document.querySelector(`[data-plugin="${id}"]`);
+const tileIds = () => Array.from(document.querySelectorAll(".plugins-grid [data-plugin]")).map((el) => el.getAttribute("data-plugin"));
 
-describe("Plugins: installed store", () => {
+/** The menu of an installed tile, opened the way a pointer or a long press would. */
+async function removeItem(id: string) {
+  await waitFor(() => expect(tile(id)).toBeInTheDocument());
+  fireEvent.contextMenu(tile(id)!);
+  return screen.findByRole("menuitem", { name: "Remove" });
+}
+
+describe("Plugins: installed store plugins", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
-  it("lists an installed plugin with Open and Remove", async () => {
-    stubFetch((c) => (listUrl(c) ? { body: { ok: true, plugins: [summary()], catalog: [catalogEntry({ installed: true })] } } : { body: { ok: true } }));
+  it("is a tile of the grid, named and saying nothing else", async () => {
+    stubFetch((c) => (listUrl(c) ? { body: { ok: true, plugins: [summary()], catalog: [] } } : { body: { ok: true } }));
     renderPlugins();
-    await waitFor(() => expect(screen.getByText("Demo")).toBeInTheDocument());
-    expect(screen.getByRole("button", { name: "Open" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Remove" })).toBeInTheDocument();
+    const card = await screen.findByRole("button", { name: "Demo" });
+    expect(card).toHaveAttribute("data-plugin", "demo");
+    expect(card.textContent).toBe("Demo");
   });
 
-  it("shows Open and Remove only for installed plugins, not the catalog", async () => {
-    stubFetch((c) => (listUrl(c) ? { body: { ok: true, plugins: [], catalog: [catalogEntry()] } } : { body: { ok: true } }));
+  it("has no installed section, no rows and no top-level Add button", async () => {
+    stubFetch((c) => (listUrl(c) ? { body: { ok: true, plugins: [summary()], catalog: [catalogEntry()] } } : { body: { ok: true } }));
     renderPlugins();
-    await waitFor(() => expect(screen.getByRole("button", { name: /Add plugin/ })).toBeInTheDocument());
+    await waitFor(() => expect(tile("demo")).toBeInTheDocument());
+    expect(document.querySelector(".plugins-installed, .plugins-installed-row, .plugins-section-title")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Add plugin/ })).toBeNull();
     expect(screen.queryByRole("button", { name: "Open" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
+  });
+
+  it("sorts after the built-in apps, with the store tile last", async () => {
+    stubFetch((c) => (listUrl(c) ? { body: { ok: true, plugins: [summary()], catalog: [] } } : { body: { ok: true } }));
+    renderPlugins();
+    await waitFor(() => expect(tile("demo")).toBeInTheDocument());
+    const ids = tileIds();
+    expect(ids.at(-1)).toBe("store");
+    expect(ids.indexOf("demo")).toBe(ids.length - 2);
+    expect(ids.indexOf("demo")).toBeGreaterThan(ids.indexOf("films"));
+  });
+
+  it("opens the plugin from its tile", async () => {
+    stubFetch((c) => (listUrl(c) ? { body: { ok: true, plugins: [summary()], catalog: [] } } : { body: { ok: true } }));
+    renderPlugins();
+    fireEvent.click(await screen.findByRole("button", { name: "Demo" }));
+    await waitFor(() => expect(window.location.pathname).toBe("/plugins/demo"));
+  });
+
+  it("carries a small menu, and built-in tiles do not", async () => {
+    stubFetch((c) => (listUrl(c) ? { body: { ok: true, plugins: [summary()], catalog: [] } } : { body: { ok: true } }));
+    renderPlugins();
+    await waitFor(() => expect(document.querySelectorAll(".plugin-tile-menu")).toHaveLength(1));
+    expect(tile("demo")!.closest(".plugin-tile")!.querySelector(".plugin-tile-menu")).toBeInTheDocument();
+    expect(tile("films")!.querySelector(".plugin-tile-menu")).toBeNull();
+    expect(screen.getByRole("button", { name: "Options for Demo" })).toBeInTheDocument();
   });
 
   it("removes a plugin after confirmation (DELETE /v1/plugins/{id})", async () => {
     const calls = stubFetch((c) => (listUrl(c) ? { body: { ok: true, plugins: [summary()], catalog: [] } } : { body: { ok: true, removed: true } }));
     vi.spyOn(window, "confirm").mockReturnValue(true);
     renderPlugins();
-    await waitFor(() => expect(screen.getByRole("button", { name: "Remove" })).toBeInTheDocument());
-    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    fireEvent.click(await removeItem("demo"));
+    expect(window.confirm).toHaveBeenCalledWith("Remove Demo?");
     await waitFor(() =>
       expect(calls.some((c) => c.method === "DELETE" && c.url === "/v1/plugins/demo")).toBe(true),
     );
@@ -64,48 +104,61 @@ describe("Plugins: installed store", () => {
     const calls = stubFetch((c) => (listUrl(c) ? { body: { ok: true, plugins: [summary()], catalog: [] } } : { body: { ok: true } }));
     vi.spyOn(window, "confirm").mockReturnValue(false);
     renderPlugins();
-    await waitFor(() => expect(screen.getByRole("button", { name: "Remove" })).toBeInTheDocument());
-    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    fireEvent.click(await removeItem("demo"));
+    await new Promise((r) => setTimeout(r, 0));
     expect(calls.some((c) => c.method === "DELETE")).toBe(false);
   });
 
-  it("installs a plugin Lucina offers (On Lucina tab)", async () => {
-    const calls = stubFetch((c) =>
+  it("shows a grey dot on a plugin whose service on Lucina is offline", async () => {
+    stubFetch((c) =>
       listUrl(c)
-        ? { body: { ok: true, plugins: [], catalog: [catalogEntry()] } }
-        : { body: { ok: true, plugin: summary({ id: "lucina-trading", sourceKind: "lucina" }) } },
+        ? { body: { ok: true, plugins: [summary({ id: "lucina-trading", name: "LucinaTrading", sourceKind: "lucina" })], catalog: [catalogEntry({ installed: true, online: false })] } }
+        : { body: { ok: true } },
     );
     renderPlugins();
-    await waitFor(() => expect(screen.getByRole("button", { name: /Add plugin/ })).toBeInTheDocument());
-    fireEvent.click(screen.getByRole("button", { name: /Add plugin/ }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Install" })).toBeInTheDocument());
-    fireEvent.click(screen.getByRole("button", { name: "Install" }));
-    await waitFor(() =>
-      expect(calls.some((c) => c.method === "POST" && c.url === "/v1/plugins/install" && (c.body as { lucinaId?: string }).lucinaId === "lucina-trading")).toBe(true),
-    );
+    await waitFor(() => expect(tile("lucina-trading")).toBeInTheDocument());
+    const dot = tile("lucina-trading")!.querySelector(".plugin-dot");
+    expect(dot).toBeInTheDocument();
+    expect(dot).toHaveAttribute("aria-label", "Offline");
+    // The word is gone from the tile itself: only the name is read there.
+    expect(tile("lucina-trading")!.querySelector(".plugin-title")!.textContent).toBe("LucinaTrading");
   });
 
-  it("installs from an https manifest URL (From URL tab)", async () => {
-    const calls = stubFetch((c) =>
-      listUrl(c) ? { body: { ok: true, plugins: [], catalog: [] } } : { body: { ok: true, plugin: summary() } },
+  it("shows no dot while the service answers, nor for a plugin stored here", async () => {
+    stubFetch((c) =>
+      listUrl(c)
+        ? {
+            body: {
+              ok: true,
+              plugins: [
+                summary({ id: "lucina-trading", name: "LucinaTrading", sourceKind: "lucina" }),
+                summary({ id: "demo", name: "Demo" }),
+              ],
+              catalog: [catalogEntry({ installed: true, online: true })],
+            },
+          }
+        : { body: { ok: true } },
     );
     renderPlugins();
-    fireEvent.click(await screen.findByRole("button", { name: /Add plugin/ }));
-    fireEvent.click(screen.getByRole("button", { name: "From URL" }));
-    fireEvent.input(await screen.findByLabelText("Manifest URL"), { target: { value: "https://example.com/plugin.json" } });
-    fireEvent.click(screen.getByRole("button", { name: "Install" }));
-    await waitFor(() =>
-      expect(calls.some((c) => c.method === "POST" && (c.body as { sourceUrl?: string }).sourceUrl === "https://example.com/plugin.json")).toBe(true),
-    );
+    await waitFor(() => expect(tile("demo")).toBeInTheDocument());
+    expect(tile("lucina-trading")!.querySelector(".plugin-dot")).toBeNull();
+    expect(tile("demo")!.querySelector(".plugin-dot")).toBeNull();
   });
 
   it("installs a pasted HTML bundle (Bundle tab), with the id derived from the name", async () => {
     const calls = stubFetch((c) =>
       listUrl(c) ? { body: { ok: true, plugins: [], catalog: [] } } : { body: { ok: true, plugin: summary() } },
     );
-    renderPlugins();
-    fireEvent.click(await screen.findByRole("button", { name: /Add plugin/ }));
-    fireEvent.click(screen.getByRole("button", { name: "Bundle" }));
+    // The whole way in, as a person walks it: the grid, the store tile, its "+", the bundle form.
+    render(() => (
+      <Router>
+        <Route path="/plugins/store" component={PluginStoreView} />
+        <Route path="*" component={PluginsView} />
+      </Router>
+    ));
+    fireEvent.click(await screen.findByRole("button", { name: "Store" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add plugin" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Bundle" }));
     fireEvent.input(await screen.findByLabelText("Name"), { target: { value: "My Tool" } });
     fireEvent.input(screen.getByLabelText("Or paste the HTML"), { target: { value: "<html><body>hi</body></html>" } });
     fireEvent.click(screen.getByRole("button", { name: "Install" }));
@@ -115,17 +168,15 @@ describe("Plugins: installed store", () => {
     });
   });
 
-  it("shows the server's error text when an install is refused", async () => {
+  it("keeps the one line of a removal the server refuses", async () => {
     stubFetch((c) =>
       listUrl(c)
-        ? { body: { ok: true, plugins: [], catalog: [] } }
-        : { status: 400, body: { error: { code: "bad_request", message: "sourceUrl: must be an https:// address" } } },
+        ? { body: { ok: true, plugins: [summary()], catalog: [] } }
+        : { status: 500, body: { error: { code: "server_error", message: "the plugin is busy" } } },
     );
+    vi.spyOn(window, "confirm").mockReturnValue(true);
     renderPlugins();
-    fireEvent.click(await screen.findByRole("button", { name: /Add plugin/ }));
-    fireEvent.click(screen.getByRole("button", { name: "From URL" }));
-    fireEvent.input(await screen.findByLabelText("Manifest URL"), { target: { value: "http://x.example/p.json" } });
-    fireEvent.click(screen.getByRole("button", { name: "Install" }));
-    await waitFor(() => expect(screen.getByText(/must be an https/)).toBeInTheDocument());
+    fireEvent.click(await removeItem("demo"));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("the plugin is busy"));
   });
 });

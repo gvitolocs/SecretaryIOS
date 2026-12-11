@@ -28,6 +28,7 @@ const WeightView = lazy(() => import("./views/Weight"));
 const TrainingView = lazy(() => import("./views/Training"));
 const ChatsView = lazy(() => import("./views/Chats"));
 const PluginsView = lazy(() => import("./views/Plugins"));
+const PluginStoreView = lazy(() => import("./views/PluginStore"));
 const PluginPaneView = lazy(() => import("./views/PluginPane"));
 const CalendarView = lazy(() => import("./views/Calendar"));
 const LibraryView = lazy(() => import("./views/Library"));
@@ -112,6 +113,8 @@ render(
       <Route path="/training" component={TrainingView} />
       <Route path="/chats/:key?" component={ChatsView} />
       <Route path="/plugins" component={PluginsView} />
+      {/* Ahead of /plugins/:id: the store is an app of its own, not a plugin id. */}
+      <Route path="/plugins/store" component={PluginStoreView} />
       <Route path="/plugins/:id" component={PluginPaneView} />
       <Route path="/pokemon" component={PokemonView} />
       <Route path="/computer" component={ComputerView} />

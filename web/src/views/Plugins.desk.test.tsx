@@ -16,7 +16,8 @@ it("renders the full grid, count, badges and working adult toggle", async () => 
   expect(container.querySelector(".pg-grid--full")).toBeInTheDocument();
   expect(container.querySelector(".plugins-page, .plugin-card, .pg-seg")).toBeNull();
   expect(container.querySelectorAll(".pg-cta").length).toBeLessThanOrEqual(1);
-  expect(screen.getByRole("region", { name: "Plugins" }).querySelectorAll(".pg-card")).toHaveLength(visiblePlugins().length);
+  // One grid: every app, the store tile last.
+  expect(screen.getByRole("region", { name: "Plugins" }).querySelectorAll(".pg-card")).toHaveLength(visiblePlugins().length + 1);
   expect(screen.queryByRole("button", { name: /^NClient/ })).toBeNull();
   fireEvent.click(screen.getByRole("checkbox"));
   expect(screen.getByRole("button", { name: /^NClient/ })).toBeInTheDocument();

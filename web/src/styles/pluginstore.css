@@ -1,0 +1,44 @@
+/* The plugin store (views/PluginStore.tsx): one list of every app, on the page system
+   (styles/page.css). A row is an icon, a name and one button — nothing else on it says anything,
+   and the only two ways in that are not an offer sit behind the "+" in the header. */
+
+.pluginstore-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--pg-radius-control);
+  background: var(--pg-fill);
+  color: var(--pg-data);
+}
+
+.pluginstore-icon :is(.icon, .pg-icon) {
+  width: 20px;
+  height: 20px;
+}
+
+.pluginstore-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The "+" that opens the manual installs: a quiet square, not the page's one accent button. */
+.pluginstore-add {
+  justify-content: center;
+  width: 34px;
+  padding: 0;
+}
+
+.plugins-install-error {
+  margin: 0 0 12px;
+  color: var(--lu-negative);
+  font-size: 13px;
+}
+
+.plugins-install-go {
+  margin-top: 4px;
+}

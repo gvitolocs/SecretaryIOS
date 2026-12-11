@@ -474,6 +474,16 @@ export function PlugIcon() {
   );
 }
 
+/** The plugin store: a paper bag. */
+export function StoreIcon() {
+  return (
+    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M5.5 8h13l-1 11.4a1.7 1.7 0 0 1-1.7 1.6H8.2a1.7 1.7 0 0 1-1.7-1.6z" />
+      <path d="M9 8V6.6a3 3 0 0 1 6 0V8" />
+    </svg>
+  );
+}
+
 // ---- Tasks ----
 
 export function CheckCircleIcon() {
