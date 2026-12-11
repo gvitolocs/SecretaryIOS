@@ -81,7 +81,17 @@ call, tool result, permission request, usage, turn end, error). Adapters:
 | cursor | `cursor-agent --output-format stream-json` |
 | acp | any Agent Client Protocol agent over stdio: Copilot, Kimi, Kiro, Trae, generic |
 | pi, zcode | their headless CLIs (`zcode.cjs --json`, Pi's RPC mode) |
+| control | the Lucina control plane over HTTP (`lucina-control`) |
 | mock, mock-slow | test providers matching Paseo's: the same models (`e2e-fast-stream`, `ten-second-stream`, …) and prompt triggers ("emit synthetic turn failure", "emit synthetic plan approval", …), for the differential tests |
+
+**`control` (2026-12-11).** `crates/lucina-agentd/src/providers/control.rs` is the one provider that talks to a running
+local server instead of a CLI: `POST /v1/threads/{id}/turns` commits the turn and answers with its run id at once,
+`POST /v1/worker/drain` is the worker that makes the model call (it blocks for the whole call, so the provider waits on
+a task of its own, never inside `start_turn`), and `GET /v1/threads/{id}` reports how the run ended. Chat only: the
+control plane hands back an assistant message and no tool calls, so `supports_tool_invocations` is off and so are all
+three `supports_rewind*` flags — there is nothing to rewind. It registers when the owner sets `LUCINA_CONTROL_URL`, or
+when the `lucina-control` binary is on `PATH` (then `127.0.0.1:32123`); `docs/upstreams.toml` keeps the port's pin, and
+nothing we ship names the product it was ported from.
 
 Model and effort defaults come from lane's `~/.config/lane/chains.toml`, which stays the single source of truth;
 agentd never changes them and never turns on Fast. A run may name a chain (`--chain deep`): agentd then falls through

@@ -266,6 +266,26 @@ rely_on = ["tui", "session", "providers", "mcp", "lsp"]
 notes = "SecretaryCode (LucinaCode) forks OpenCode; baseline commit e6689ca says v2.1.4, which does not match upstream's release numbering (latest v1.19.5), so dev-branch commits since an approximate date are watched. Re-pin to the exact fork commit once found."
 
 [[upstream]]
+id = "t3code"
+name = "T3 Code"
+url = "https://github.com/pingdotgg/t3code"
+source = "github"
+repo = "pingdotgg/t3code"
+branch = "main"
+track = "commits"
+pin = "512f458beb519c7e61e50e7d970eb78510185ddb"
+ours = [
+  { repo = "/home/nez/Projects/Lucina/t3code-rs", path = "crates", base = "main" },
+  { repo = "/home/nez/Projects/Lucina/SecretaryIOS", path = "crates/lucina-agentd/src/providers/control.rs" },
+]
+licence_upstream = "MIT"
+licence_ours = "MIT"
+relation = "port"
+confidence = "confirmed"
+rely_on = ["orchestration decide then commit", "provider capabilities not driver names"]
+notes = "Unofficial Rust port of the control plane only (Orchestrator, EventSink, EffectWorker, ProviderAdapterV2 turn events), pinned 2026-12-11 14:22 Europe/Copenhagen at 512f458. Not a T3 Tools product: no T3 Code name, logos, or icons in anything we ship. Lucina agents speaks the control plane over HTTP (crates/lucina-agentd/src/providers/control.rs, server binary `lucina-control`). The Lucina Code execution events we once planned for opencode-rust oc-server (GET /api/event, Basic user opencode, session.execution.*) are not built yet. Desktop, mobile, and source-control packages stay upstream TypeScript."
+
+[[upstream]]
 id = "universal-parcel-scraper"
 name = "Universal Parcel Scraper"
 url = "https://github.com/plhery/universal-parcel-scraper"
