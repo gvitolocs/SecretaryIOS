@@ -27,6 +27,8 @@ const QUICK_TIMEOUT: Duration = Duration::from_secs(15);
 /// A drain can land while an interrupt is still being written to the run.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const POLL_CAP: Duration = Duration::from_secs(300);
+/// Cancelling answers at once; it must not wait on the drain it interrupts.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct ControlProvider {
     pub base_url: String,
@@ -225,6 +227,8 @@ impl Session for ControlSession {
         Ok(false)
     }
 
+    /// Ask the control plane to interrupt the run; the drain task reports the
+    /// cancellation as this turn's one terminal event.
     async fn interrupt(&self) -> Result<(), ProviderError> {
         let run_id = self
             .running
@@ -235,7 +239,7 @@ impl Session for ControlSession {
         let Some(run_id) = run_id else {
             return Ok(());
         };
-        let _ = http(QUICK_TIMEOUT)
+        let _ = http(CANCEL_TIMEOUT)
             .post(format!(
                 "{}/v1/threads/{}/turns/{run_id}/terminal",
                 self.base_url, self.session_id
@@ -258,6 +262,24 @@ impl Session for ControlSession {
 
     async fn close(&self) {
         let _ = self.interrupt().await;
+        let turn = self
+            .running
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(turn) = turn {
+            turn.task.abort();
+            // The task is gone, so its terminal event would never arrive on its own.
+            emit_terminal(
+                &turn.terminal,
+                &self.events,
+                StreamEvent::TurnCanceled {
+                    provider: ID.into(),
+                    turn_id: Some(turn.run_id),
+                    reason: "Interrupted".into(),
+                },
+            );
+        }
     }
 
     fn runtime_info(&self) -> RuntimeInfo {
