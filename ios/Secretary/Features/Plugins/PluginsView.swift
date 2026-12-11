@@ -1,129 +1,142 @@
 import SwiftUI
 
-// The Plugins tab (owner, 2026-10-24): everything that is not Chat, Lucina, Shopping or
-// Training + Weight is a plugin card here, instead of another tab. A new feature adds one entry to
-// `Plugin.all` and, when it pushes a screen, a navigationDestination below.
+// The Plugins tab (owner, 2026-12-11): one home-screen grid of every app Lucina has. A built-in, a plugin the
+// owner installed and the store itself are the same tile — an icon and a name. What is live this moment is a
+// badge, an accent fill or a grey dot, never a sentence.
 
 struct Plugin: Identifiable {
     let id: String
     let icon: String
-    let title: LocalizedStringKey
-    var detail: String?
+    /// A built-in's name is in the string table.
+    var title: LocalizedStringKey? = nil
+    /// A plugin the server installed brings its own name, and it is not translated.
+    var name: String? = nil
+    /// A count that is true this moment (parcels on the way, agents waiting): a badge on the icon.
+    var badge: Int? = nil
     /// Shown in the accent colour while something is running (a recording, a backup).
     var isActive = false
+    /// The small grey dot of an installed plugin whose own service does not answer.
+    var isOffline = false
     let open: @MainActor () -> Void
+
+    /// A count nothing has answered with, or a count of zero, is no badge.
+    static func count(_ value: Int?) -> Int? {
+        guard let value, value > 0 else { return nil }
+        return value
+    }
+
+    /// The tile's icon: the manifest's own symbol when it names one this app can draw, a puzzle piece otherwise.
+    static func glyph(for plugin: DynamicPlugin) -> String {
+        guard let icon = plugin.icon, Plugin.isSymbol(icon) else { return "puzzlepiece.extension" }
+        return icon
+    }
+
+    /// An SF Symbol is a bare word of letters, digits, dots and dashes; an asset address is not.
+    static func isSymbol(_ icon: String) -> Bool {
+        guard !icon.isEmpty else { return false }
+        if icon.contains("/") || icon.contains("\\") || icon.contains(":") || icon.contains(" ") { return false }
+        guard let dot = icon.lastIndex(of: ".") else { return true }
+        return !Self.fileExtensions.contains(String(icon[icon.index(after: dot)...]).lowercased())
+    }
+
+    static let fileExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "avif", "pdf", "json"]
 
     @MainActor static func all(_ app: AppModel, showAdult: Bool = AdultPlugins.isShown) -> [Plugin] {
         [
             Plugin(id: "gallery", icon: "photo.on.rectangle.angled", title: "Gallery",
-                   detail: app.backup.backedUp > 0 ? String(localized: "\(app.backup.backedUp) backed up") : nil,
+                   badge: Self.count(app.backup.backedUp),
                    isActive: app.backup.remaining > 0) { app.showGallery = true },
-            Plugin(id: "calendar", icon: "calendar", title: "Calendar",
-                   detail: String(localized: "Lucina's calendar")) { app.showCalendar = true },
-            Plugin(id: "mail", icon: "envelope", title: "Mail",
-                   detail: String(localized: "LuciMail, with your Secretary sign-in")) { app.showMail = true },
-            Plugin(id: "drive", icon: "externaldrive", title: "Drive",
-                   detail: String(localized: "Archive, files and audio")) { app.openDrive() },
+            Plugin(id: "calendar", icon: "calendar", title: "Calendar") { app.showCalendar = true },
+            Plugin(id: "mail", icon: "envelope", title: "Mail") { app.showMail = true },
+            Plugin(id: "drive", icon: "externaldrive", title: "Drive") { app.openDrive() },
             Plugin(id: "memos", icon: app.memos.recorder.isActive ? "waveform.circle.fill" : "waveform",
                    title: "Voice memos",
-                   detail: app.memos.recorder.isActive ? String(localized: "Recording") : nil,
                    isActive: app.memos.recorder.isActive) { app.showMemos = true },
-            Plugin(id: "films", icon: "film", title: "Films",
-                   detail: app.media.current.map(\.title) ?? String(localized: "Film and Dansk film")) { app.showMedia = true },
-            Plugin(id: "instagram", icon: "camera", title: "Instagram",
-                   detail: String(localized: "Profiles, stories and highlights")) { app.showInstagram = true },
-            Plugin(id: "pixiv", icon: "paintpalette", title: "Pixiv",
-                   detail: String(localized: "Rankings, search and bookmarks")) { app.showPixiv = true },
+            Plugin(id: "films", icon: "film", title: "Films") { app.showMedia = true },
+            Plugin(id: "instagram", icon: "camera", title: "Instagram") { app.showInstagram = true },
+            Plugin(id: "pixiv", icon: "paintpalette", title: "Pixiv") { app.showPixiv = true },
         ] + (showAdult ? [
-            Plugin(id: "nclient", icon: "book", title: "NClient",
-                   detail: String(localized: "Browse and read")) { app.showNClient = true },
+            Plugin(id: "nclient", icon: "book", title: "NClient") { app.showNClient = true },
         ] : []) + [
-            Plugin(id: "pokemon", icon: "gamecontroller", title: "Pokémon",
-                   detail: String(localized: "Lucina's game")) { app.showPokemon = true },
-            Plugin(id: "allChats", icon: "bubble.left.and.bubble.right", title: "All chats",
-                   detail: String(localized: "Conversations across devices and channels")) { app.showAllChats = true },
-            Plugin(id: "computer", icon: "desktopcomputer", title: "Lucina's computer",
-                   detail: String(localized: "Watch her desktop live, take over")) { app.showComputer = true },
-            Plugin(id: "phone", icon: "iphone", title: "Lucina's phone",
-                   detail: String(localized: "Watch her Android phone on tetris, take over")) { app.showPhone = true },
+            Plugin(id: "pokemon", icon: "gamecontroller", title: "Pokémon") { app.showPokemon = true },
+            Plugin(id: "allChats", icon: "bubble.left.and.bubble.right", title: "All chats") { app.showAllChats = true },
+            Plugin(id: "computer", icon: "desktopcomputer", title: "Lucina's computer") { app.showComputer = true },
+            Plugin(id: "phone", icon: "iphone", title: "Lucina's phone") { app.showPhone = true },
             Plugin(id: "callers", icon: "person.fill.questionmark", title: "Who called?",
-                   detail: app.callers.extensionStatus == .disabled ? String(localized: "Turn on caller labels")
-                       : String(localized: "Screen unknown numbers with Jev"),
                    isActive: app.callers.extensionStatus == .disabled) { app.showCallers = true },
             Plugin(id: "parcels", icon: "shippingbox", title: "Parcels",
-                   detail: ParcelText.pluginDetail(parcels: app.parcels.hasLoaded ? app.parcels.parcels : nil)) { app.showParcels = true },
-            Plugin(id: "qrSignIn", icon: "qrcode.viewfinder", title: "Scan QR code",
-                   detail: String(localized: "Sign in another device")) { app.showQrSignIn = true },
+                   badge: Self.count(app.parcels.hasLoaded ? ParcelText.onTheWay(app.parcels.parcels) : nil)) { app.showParcels = true },
+            Plugin(id: "qrSignIn", icon: "qrcode.viewfinder", title: "Scan QR code") { app.showQrSignIn = true },
             Plugin(id: "notes", icon: "doc.text", title: "Notes") { app.showNotes = true },
-            Plugin(id: "vault", icon: "books.vertical", title: "Vault",
-                   detail: String(localized: "Obsidian notes, on this phone")) { app.showVault = true },
-            Plugin(id: "secrets", icon: "key.fill", title: "LucinaSecrets",
-                   detail: String(localized: "Vault & Infisical backup")) { app.showSecrets = true },
+            Plugin(id: "vault", icon: "books.vertical", title: "Vault") { app.showVault = true },
+            Plugin(id: "secrets", icon: "key.fill", title: "LucinaSecrets") { app.showSecrets = true },
             Plugin(id: "tasks", icon: "checkmark.circle", title: "Tasks") { app.showTasks = true },
             Plugin(id: "agents", icon: "terminal", title: "Agents",
-                   detail: agentsDetail(app)) { app.showAgents = true },
+                   badge: Self.agentsBadge(app)) { app.showAgents = true },
             Plugin(id: "server", icon: "server.rack", title: "Server",
-                   detail: ServerText.pluginDetail(app.server.overview),
+                   badge: Self.count(app.server.overview?.needCount),
                    isActive: app.server.overview?.overall == .crit) { app.showServer = true },
-            Plugin(id: "countdown", icon: "hourglass", title: "Countdown",
-                   detail: Countdown.visible(Countdown.pinned, fresher: [], now: Date()).first
-                       .map { "\(Countdown.label($0, now: Date())) · \($0.title)" }) { app.showCountdowns = true },
-            Plugin(id: "wardrobe", icon: "tshirt", title: "Wardrobe",
-                   detail: String(localized: "Lucina's outfits")) { app.wardrobe.presented = true },
+            Plugin(id: "countdown", icon: "hourglass", title: "Countdown") { app.showCountdowns = true },
+            Plugin(id: "wardrobe", icon: "tshirt", title: "Wardrobe") { app.wardrobe.presented = true },
         ]
     }
 
-    /// "2 need you" / "1 running" once the list has been loaded.
-    @MainActor private static func agentsDetail(_ app: AppModel) -> String? {
-        let needs = app.agents.items.filter { $0.bucket == .needsInput }.count
-        if needs > 0 { return String(localized: "\(needs) need you") }
-        let running = app.agents.items.filter { $0.bucket == .running }.count
-        return running > 0 ? String(localized: "\(running) running") : String(localized: "Coding agents on nezopt")
+    /// How many agents are waiting for the owner.
+    @MainActor private static func agentsBadge(_ app: AppModel) -> Int? {
+        Self.count(app.agents.items.filter { $0.bucket == .needsInput }.count)
     }
+
+    /// The last tile of the grid: the store is one more app.
+    static let storeId = "store"
+    static let storeIcon = "storefront"
 }
 
 struct PluginsView: View {
     @Environment(AppModel.self) private var app
     @AppStorage(AdultPlugins.key) private var showAdult = true
-    /// The "Add plugin" sheet, with its three sources.
-    @State private var adding = false
     /// The installed plugin whose pane is pushed.
     @State private var openPlugin: DynamicPlugin?
-    /// The installed plugin a swipe asked to remove: the confirmation names it.
+    /// The installed plugin a long-press asked to remove: the confirmation names it.
     @State private var removing: DynamicPlugin?
+    /// The store, pushed like any other app.
+    @State private var showStore = false
 
     private var plugins: DynamicPluginsStore { app.dynamicPlugins }
 
     var body: some View {
         @Bindable var app = app
-        List {
-            Section {
-                StatGrid {
-                    ForEach(Plugin.all(app, showAdult: showAdult)) { plugin in
-                        PluginCard(plugin: plugin)
-                    }
-                }
-                .padding(.top, LucinaTokens.Space.sm)
-                .listRowInsets(EdgeInsets(top: 0, leading: LucinaTokens.Space.gutter,
-                                          bottom: LucinaTokens.Space.xxl, trailing: LucinaTokens.Space.gutter))
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
+        ScrollView {
+            if let failure = plugins.actionError {
+                ErrorBanner(message: failure) { plugins.actionError = nil }
+                    .padding(.top, LucinaTokens.Space.md)
             }
-            installedSection
+            if let failure = plugins.loadError {
+                ErrorBanner(message: failure) { plugins.loadError = nil }
+                    .padding(.top, LucinaTokens.Space.md)
+            }
+            StatGrid {
+                ForEach(Plugin.all(app, showAdult: showAdult)) { plugin in
+                    PluginCard(plugin: plugin)
+                }
+                ForEach(plugins.installed) { plugin in
+                    PluginCard(plugin: installedTile(plugin))
+                        .contextMenu {
+                            Button("Remove", systemImage: "trash", role: .destructive) { removing = plugin }
+                        }
+                }
+                PluginCard(plugin: Plugin(id: Plugin.storeId, icon: Plugin.storeIcon, title: "Store") { showStore = true })
+            }
+            .padding(.top, LucinaTokens.Space.sm)
+            .padding(.horizontal, LucinaTokens.Space.gutter)
+            .padding(.bottom, LucinaTokens.Space.xxl)
         }
-        .listStyle(.plain)
         .lucinaScreen("Plugins")
         .refreshable { await plugins.load() }
         .task { if !AppModel.isUnitTestHost { await plugins.load() } }
-        .sheet(isPresented: $adding) { AddPluginSheet() }
         .navigationDestination(item: $openPlugin) { plugin in PluginPaneView(plugin: plugin) }
-        .confirmationDialog("Remove this plugin?", isPresented: removalBinding, titleVisibility: .visible) {
-            Button("Remove plugin", role: .destructive) { removeNow() }
-            Button("Cancel", role: .cancel) { removing = nil }
-        } message: {
-            Text("The server forgets the page too. Installing it again brings it back.")
-        }
-        // The Server card's status line ("All systems normal"): one look when the tab first shows.
+        .navigationDestination(isPresented: $showStore) { PluginStoreView(openPlugin: $openPlugin) }
+        .modifier(ConfirmPluginRemoval(removing: $removing) { removeNow($0) })
+        // The Server tile's badge ("2 need attention"): one look when the tab first shows.
         .task { if app.server.overview == nil, !AppModel.isUnitTestHost { await app.server.load() } }
         .navigationDestination(isPresented: $app.showGallery) { GalleryScreen() }
         .navigationDestination(isPresented: $app.showDrive) { DriveScreen().environment(app.drive).environment(app.driveNav) }
@@ -150,91 +163,19 @@ struct PluginsView: View {
         .sheet(isPresented: $app.showQrSignIn) { QrSignInSheet() }
     }
 
-    // MARK: - Plugins the owner installed
-
-    private var installedSection: some View {
-        Section {
-            if let error = plugins.loadError {
-                ErrorBanner(message: error) { plugins.loadError = nil }
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-            }
-            if plugins.installed.isEmpty {
-                Text(plugins.isLoading ? String(localized: "Asking the server what is installed…")
-                                        : String(localized: "Nothing installed yet. Add a plugin and it appears here."))
-                    .font(LucinaTokens.Fonts.subheadline)
-                    .foregroundStyle(Theme.textSecondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, LucinaTokens.Space.sm)
-            } else {
-                ForEach(plugins.installed) { plugin in
-                    installedRow(plugin)
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            Button("Remove", systemImage: "trash", role: .destructive) { removing = plugin }
-                        }
-                }
-            }
-            Button {
-                plugins.actionError = nil
-                adding = true
-            } label: {
-                Label("Add plugin", systemImage: "plus.circle.fill")
-                    .font(LucinaTokens.Fonts.subheadline)
-            }
-        } header: {
-            Text("Installed")
-        } footer: {
-            Text("A plugin runs on the server; its page opens here in a sandbox. Its own service answers for the dot.")
-        }
-    }
-
-    private func installedRow(_ plugin: DynamicPlugin) -> some View {
-        Button {
-            openPlugin = plugin
-        } label: {
-            HStack(alignment: .top, spacing: LucinaTokens.Space.md) {
-                OnlineDot(state: plugins.onlineState(of: plugin))
-                    .padding(.top, 5)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(verbatim: plugin.name).font(LucinaTokens.Fonts.headline)
-                    HStack(spacing: 6) {
-                        Text(plugin.sourceKind.title)
-                        if let version = plugin.versionLabel {
-                            Text(verbatim: version)
-                        }
-                    }
-                    .font(LucinaTokens.Fonts.caption2)
-                    .foregroundStyle(Theme.textSecondary)
-                    if !plugin.hasPage {
-                        Text("This plugin has no page of its own.")
-                            .font(LucinaTokens.Fonts.caption2)
-                            .foregroundStyle(Theme.warning)
-                    }
-                }
-                Spacer(minLength: LucinaTokens.Space.sm)
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.textTertiary)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("installed-\(plugin.id)")
-    }
-
-    private var removalBinding: Binding<Bool> {
-        Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })
+    /// A plugin the owner installed is a tile like every other one.
+    private func installedTile(_ plugin: DynamicPlugin) -> Plugin {
+        Plugin(id: plugin.id, icon: Plugin.glyph(for: plugin), name: plugin.name,
+               isOffline: plugins.onlineState(of: plugin) == .offline) { openPlugin = plugin }
     }
 
     /// The confirmation's answer: the removal is the server's, and its failure is the server's sentence.
-    private func removeNow() {
-        guard let plugin = removing else { return }
-        removing = nil
+    private func removeNow(_ plugin: DynamicPlugin) {
         Task { @MainActor in await plugins.remove(id: plugin.id) }
     }
 }
 
-/// One plugin: an icon in an accent circle, the name, and a status line.
+/// One app in the grid: an icon and its name, and the live signal on the icon.
 struct PluginCard: View {
     let plugin: Plugin
 
@@ -244,18 +185,12 @@ struct PluginCard: View {
                 Image(systemName: plugin.icon)
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(plugin.isActive ? Theme.onAccent : Theme.accent)
+                    .accessibilityHidden(true)
                     .frame(width: 44, height: 44)
                     .background(plugin.isActive ? Theme.accentFill : Theme.accentSoft, in: Circle())
-                    .accessibilityHidden(true)
-                Text(plugin.title)
-                    .font(LucinaTokens.Fonts.headline)
-                    .foregroundStyle(Theme.text)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                Text(verbatim: plugin.detail ?? " ")
-                    .font(LucinaTokens.Fonts.caption2)
-                    .foregroundStyle(Theme.textSecondary)
-                    .lineLimit(1)
+                    .overlay(alignment: .topTrailing) { badge }
+                    .overlay(alignment: .bottomTrailing) { offlineDot }
+                name
             }
             .contentShape(RoundedRectangle(cornerRadius: Theme.cornerRadius, style: .continuous))
         }
@@ -263,5 +198,44 @@ struct PluginCard: View {
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
         .accessibilityIdentifier("plugin-\(plugin.id)")
+    }
+
+    @ViewBuilder private var name: some View {
+        if let title = plugin.title {
+            Text(title)
+                .font(LucinaTokens.Fonts.headline)
+                .foregroundStyle(Theme.text)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        } else {
+            Text(verbatim: plugin.name ?? "")
+                .font(LucinaTokens.Fonts.headline)
+                .foregroundStyle(Theme.text)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+    }
+
+    @ViewBuilder private var badge: some View {
+        if let count = plugin.badge {
+            Text(verbatim: "\(count)")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(Theme.onAccent)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Theme.negative, in: Capsule())
+                .offset(x: 5, y: -3)
+        }
+    }
+
+    @ViewBuilder private var offlineDot: some View {
+        if plugin.isOffline {
+            Circle()
+                .fill(Theme.textTertiary)
+                .frame(width: 10, height: 10)
+                .overlay(Circle().stroke(Theme.card, lineWidth: 2))
+                .offset(x: 2, y: 2)
+                .accessibilityLabel("Offline")
+        }
     }
 }
