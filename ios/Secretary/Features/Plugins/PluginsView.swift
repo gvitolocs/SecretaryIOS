@@ -19,8 +19,11 @@ struct Plugin: Identifiable {
     var isOffline = false
     let open: @MainActor () -> Void
 
-    /// Zero is no badge.
-    static func count(_ value: Int) -> Int? { value > 0 ? value : nil }
+    /// A count nothing has answered with, or a count of zero, is no badge.
+    static func count(_ value: Int?) -> Int? {
+        guard let value, value > 0 else { return nil }
+        return value
+    }
 
     /// The tile's icon: the manifest's own symbol when it names one this app can draw, a puzzle piece otherwise.
     static func glyph(for plugin: DynamicPlugin) -> String {
@@ -62,7 +65,7 @@ struct Plugin: Identifiable {
             Plugin(id: "callers", icon: "person.fill.questionmark", title: "Who called?",
                    isActive: app.callers.extensionStatus == .disabled) { app.showCallers = true },
             Plugin(id: "parcels", icon: "shippingbox", title: "Parcels",
-                   badge: app.parcels.hasLoaded ? Self.count(ParcelText.onTheWay(app.parcels.parcels)) : nil) { app.showParcels = true },
+                   badge: Self.count(app.parcels.hasLoaded ? ParcelText.onTheWay(app.parcels.parcels) : nil)) { app.showParcels = true },
             Plugin(id: "qrSignIn", icon: "qrcode.viewfinder", title: "Scan QR code") { app.showQrSignIn = true },
             Plugin(id: "notes", icon: "doc.text", title: "Notes") { app.showNotes = true },
             Plugin(id: "vault", icon: "books.vertical", title: "Vault") { app.showVault = true },
@@ -71,7 +74,7 @@ struct Plugin: Identifiable {
             Plugin(id: "agents", icon: "terminal", title: "Agents",
                    badge: Self.agentsBadge(app)) { app.showAgents = true },
             Plugin(id: "server", icon: "server.rack", title: "Server",
-                   badge: app.server.overview.map { Self.count($0.needCount) },
+                   badge: Self.count(app.server.overview?.needCount),
                    isActive: app.server.overview?.overall == .crit) { app.showServer = true },
             Plugin(id: "countdown", icon: "hourglass", title: "Countdown") { app.showCountdowns = true },
             Plugin(id: "wardrobe", icon: "tshirt", title: "Wardrobe") { app.wardrobe.presented = true },

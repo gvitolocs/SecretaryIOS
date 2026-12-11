@@ -56,7 +56,8 @@ final class PluginGridTests: XCTestCase {
 
     // MARK: The tile
 
-    func testZeroIsNoBadge() {
+    func testOnlyAPositiveAnswerIsABadge() {
+        XCTAssertNil(Plugin.count(nil), "the Server tile before its first look")
         XCTAssertNil(Plugin.count(0))
         XCTAssertNil(Plugin.count(-1))
         XCTAssertEqual(Plugin.count(3), 3)
