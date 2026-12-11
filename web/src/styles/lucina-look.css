@@ -157,7 +157,7 @@ samp {
   --accent-soft: var(--lu-accent-soft);
 }
 
-/* ---------- Plugins: a grid of cards (the iOS Plugins tab) ---------- */
+/* ---------- Plugins: one grid of app tiles (the iOS Plugins tab) ---------- */
 
 .plugins-page {
   display: flex;
@@ -177,10 +177,12 @@ samp {
 }
 
 .plugin-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 10px;
+  width: 100%;
   padding: var(--lu-space-card-padding);
   border: 0;
   border-radius: var(--lu-radius-card);
@@ -190,6 +192,33 @@ samp {
   text-align: left;
   cursor: pointer;
   transition: transform var(--lu-motion-fast) ease-out;
+}
+
+.plugin-tile {
+  position: relative;
+}
+
+/* A plugin installed through the store: its one action besides opening is taken away, so it sits
+   quiet in the corner of the tile and only ever appears on those tiles. */
+.plugin-tile-menu {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--lu-radius-pill);
+  background: transparent;
+  color: var(--lu-text-secondary);
+  cursor: pointer;
+}
+
+.plugin-tile-menu:hover {
+  background: var(--lu-accent-soft);
+  color: var(--lu-text);
 }
 
 .plugin-card:active {
@@ -212,6 +241,7 @@ samp {
 
 
 .plugin-icon {
+  position: relative;
   display: grid;
   place-items: center;
   width: 44px;
@@ -221,15 +251,27 @@ samp {
   color: var(--lu-accent);
 }
 
-.plugin-title {
-  font-size: var(--lu-type-headline);
-  font-weight: var(--lu-type-headline-weight);
+/* A service on Lucina that is not answering: a dot on the icon, never a word under it. */
+.plugin-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 11px;
+  height: 11px;
+  box-sizing: border-box;
+  border: 2px solid var(--lu-card);
+  border-radius: var(--lu-radius-pill);
+  background: var(--lu-text-secondary);
 }
 
-.plugin-detail {
-  min-height: 1lh;
-  color: var(--lu-text-secondary);
-  font-size: var(--lu-type-caption-2);
+.plugin-title {
+  max-width: 100%;
+  overflow: hidden;
+  color: inherit;
+  font-size: var(--lu-type-headline);
+  font-weight: var(--lu-type-headline-weight);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Training + Weight: the two pages stacked. */
@@ -254,7 +296,6 @@ samp {
 }
 
 /* A count on a plugin card (Instagram: new stories and posts of watched accounts). */
-.plugin-card { position: relative; }
 .plugin-badge {
   position: absolute;
   top: 10px;
@@ -274,16 +315,21 @@ samp {
 
 /* Desktop Plugins: page-system surfaces; phone tiles above stay unchanged. */
 .pg .plugins-desk-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 16px; }
-.pg .plugins-desk-tile { position: relative; display: flex; flex-direction: column; align-items: flex-start; gap: 12px; color: var(--pg-text); font: inherit; text-align: left; cursor: pointer; }
+.pg .plugins-desk-tile { position: relative; display: flex; flex-direction: column; align-items: flex-start; gap: 12px; width: 100%; color: var(--pg-text); font: inherit; text-align: left; cursor: pointer; }
 .pg .plugins-desk-tile:hover { background: var(--pg-fill-hover); }
 .pg .plugins-desk-tile:focus-visible { outline: 2px solid var(--pg-data); outline-offset: 4px; }
 .pg .plugins-desk-tile .plugin-icon { background: var(--pg-fill); color: var(--pg-data); border-radius: var(--pg-radius-control); }
 .pg .plugins-desk-tile .plugin-title { font-size: 15px; font-weight: 600; }
-.pg .plugins-desk-tile .plugin-detail { font-size: 13px; color: var(--pg-muted); }
 .pg .plugins-desk-tile .plugin-badge { background: var(--pg-danger); color: var(--pg-text); font-size: 12px; font-weight: 600; }
+.pg .plugins-desk-tile .plugin-dot { border-color: var(--pg-surface); }
+.pg .plugin-tile-menu { color: var(--pg-muted); }
+.pg .plugin-tile-menu:hover { background: var(--pg-fill); color: var(--pg-text); }
 .pg .plugins-desk-adult { display: flex; align-items: center; gap: 8px; color: var(--pg-muted); font-size: 13px; }
 
 /* Device visibility and the account's plugin options share one quiet settings row. */
 .plugins-adult-settings { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-top: 20px; }
 .plugins-adult-settings .plugins-adult { margin-top: 0; }
 .pg .plugins-adult-settings { margin-top: 0; }
+
+/* A removal that the server refused: the one line of text this screen may carry besides a name. */
+.plugins-notice { margin: 12px 0 0; color: var(--lu-negative); font-size: 13px; }

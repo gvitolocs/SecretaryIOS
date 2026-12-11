@@ -74,7 +74,7 @@ describe("Plugins", () => {
 
   it("opens Films from its card and has no Media card", () => {
     renderPlugins();
-    expect(screen.getByRole("button", { name: /Films.*Film and Dansk film/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Films" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^Media/ })).toBeNull();
   });
 
@@ -101,6 +101,23 @@ describe("Plugins", () => {
     vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Linux; Android 15) SecretaryAndroid/0.2.0");
     renderPlugins();
     expect(screen.getByRole("button", { name: /^Phone/ })).toBeInTheDocument();
+  });
+
+  it("renders no description on any tile: an icon and the name, nothing else", () => {
+    renderPlugins();
+    expect(document.querySelector(".plugin-detail")).toBeNull();
+    for (const plugin of visiblePlugins()) {
+      const tile = screen.getByRole("button", { name: plugin.title() });
+      expect(tile!.textContent).toBe(plugin.title());
+    }
+  });
+
+  it("shows the store as one more tile, the last one in the grid", () => {
+    renderPlugins();
+    const tiles = Array.from(document.querySelectorAll(".plugin-card"));
+    expect(tiles).toHaveLength(visiblePlugins().length + 1);
+    expect(tiles.at(-1)).toHaveAttribute("data-plugin", "store");
+    expect(screen.getByRole("button", { name: "Store" })).toHaveTextContent("Store");
   });
 
   it("hides adult plugins when this device's switch is off", () => {
