@@ -843,6 +843,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn close_interrupts_and_stops_the_drain_task() {
+        let mut script = Script::settling("run-5", json!({ "phase": "interrupted" }));
+        script.drain_blocks = true;
+        let (base_url, state) = stub(script).await;
+        let (session, mut rx) = open(&base_url).await;
+        session.start_turn("hi", None).await.expect("turn");
+        wait_for(&state.drain_in_flight, Duration::from_secs(10)).await;
+        session.close().await;
+        let events = turn_events(&mut rx).await;
+        assert_eq!(names(&events), ["thread", "turn_started", "turn_canceled"]);
+        assert!(state.saw("/terminal"), "close never interrupted the run");
+        assert!(late(&mut rx).await.is_empty(), "a second terminal event");
+    }
+
+    #[tokio::test]
     async fn a_busy_thread_is_an_error_at_once() {
         let mut script = Script::settling("run-4", json!({ "phase": "completed" }));
         script.turn_status = 409;
