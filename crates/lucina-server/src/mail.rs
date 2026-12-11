@@ -812,7 +812,7 @@ mod tests {
         assert_eq!(v["added"], "gmail");
         assert_eq!(said(&dir), "register-finish\nreg-1\n---\n");
 
-        let secret = "sq3v-abcdef-7k9m";
+        let secret = "aaaa-bbbb-cccc-dddd";
         forget(&dir);
         let v = run(
             &box_,
