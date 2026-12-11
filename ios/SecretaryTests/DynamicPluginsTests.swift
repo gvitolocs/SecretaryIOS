@@ -465,7 +465,7 @@ final class DynamicPluginsTests: XCTestCase {
     }
 
     func testABodyThisAppCannotSendIsRefused() throws {
-        XCTAssertNil(refusal(request("orders", method: "POST").merging(["body": ""])) { _, new in new }, "an empty body is no body")
+        XCTAssertNil(refusal(request("orders", method: "POST").merging(["body": ""], uniquingKeysWith: { _, new in new })), "an empty body is no body")
         XCTAssertNil(refusal(["id": "p1", "method": "POST", "path": Pane.api + "orders", "body": NSNull()]))
         XCTAssertEqual(try XCTUnwrap(refusal(["id": "p1", "method": "POST", "path": Pane.api + "orders", "body": ["n": 1]])).reason, .badBody)
         XCTAssertEqual(try XCTUnwrap(refusal(["id": "p1", "method": "POST", "path": Pane.api + "orders", "body": 7])).reason, .badBody)
