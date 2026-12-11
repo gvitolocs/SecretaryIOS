@@ -575,7 +575,7 @@ async fn the_root_folder_is_asked_for_as_slash_v4() {
 
     assert_eq!(store.preload_redaction().await.unwrap(), 2);
     assert_eq!(
-        redactor().redact(format!("sent {SERVICE_VALUE} out")),
+        redactor().redact(&format!("sent {SERVICE_VALUE} out")),
         "sent [secret:PUSH_WEBHOOK_KEY] out"
     );
 
