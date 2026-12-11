@@ -136,7 +136,7 @@ struct AddPluginSheet: View {
 
     // MARK: From URL
 
-    private var urlSection: some View {
+    @ViewBuilder private var urlSection: some View {
         Section {
             TextField("Manifest address", text: $manifestURL)
                 .keyboardType(.URL)
@@ -160,7 +160,7 @@ struct AddPluginSheet: View {
 
     // MARK: Bundle
 
-    private var bundleSection: some View {
+    @ViewBuilder private var bundleSection: some View {
         Section {
             TextField("Name", text: $bundleName)
             TextField("Id (letters, digits and dashes)", text: $bundleId)

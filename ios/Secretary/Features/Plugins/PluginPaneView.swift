@@ -69,7 +69,7 @@ struct PluginPaneWebView: UIViewRepresentable {
         view.allowsLinkPreview = false
         view.allowsBackForwardNavigationGestures = false
         view.isOpaque = true
-        view.backgroundColor = Theme.page
+        view.backgroundColor = UIColor(Theme.page)
         context.coordinator.webView = view
         context.coordinator.loadedKey = loadKey
         if let request = Self.request(url: url, token: token) { view.load(request) }
@@ -122,7 +122,7 @@ struct PluginPaneWebView: UIViewRepresentable {
         func received(_ message: Any?, isMainFrame: Bool, framePath: String?) {
             switch PluginBridge.validate(message, isMainFrame: isMainFrame, framePath: framePath, pluginId: pluginId) {
             case let .refused(id, reason):
-                Self.log.error("plugin bridge refused: \(reason.rawValue, privacy: .public)")
+                PluginPaneWebView.log.error("plugin bridge refused: \(reason.rawValue, privacy: .public)")
                 answer(PluginBridge.refusalScript(id, reason: reason))
             case let .call(call):
                 Task { @MainActor [weak self] in
@@ -192,7 +192,7 @@ final class PluginBridgeMessageHandler: NSObject, WKScriptMessageHandler {
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         let body = message.body
-        let isMainFrame = message.frameInfo.isForMainFrame
+        let isMainFrame = message.frameInfo.isMainFrame
         let framePath = message.frameInfo.request.url?.path
         Task { @MainActor [weak coordinator] in
             coordinator?.received(body, isMainFrame: isMainFrame, framePath: framePath)
