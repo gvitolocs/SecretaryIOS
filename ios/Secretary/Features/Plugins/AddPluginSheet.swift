@@ -75,7 +75,7 @@ struct AddPluginSheet: View {
         }
         .lucinaSheet()
         .onAppear { store.actionError = nil }
-        .task { @MainActor in if !store.hasLoaded { await store.load() } }
+        .task { if !store.hasLoaded { await store.load() } }
         // A picked `.html` file, read into the same field the owner would have pasted into.
         .fileImporter(isPresented: $pickingFile, allowedContentTypes: [.html]) { result in
             do {

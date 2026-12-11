@@ -275,8 +275,6 @@ final class DynamicPluginsStore {
         self.api = api
     }
 
-    var apiOrNil: DynamicPluginsAPI? { api() }
-
     var accessKey: String? { api()?.client.accessKey }
 
     /// What Lucina offers that is not installed yet.
@@ -316,7 +314,7 @@ final class DynamicPluginsStore {
 
     /// The pane's address: `GET /v1/plugins/<id>/ui/`, sandboxed and bridged by the gateway.
     func paneURL(for plugin: DynamicPlugin) -> URL? {
-        guard let api, PluginBridge.isPluginId(plugin.id) else { return nil }
+        guard let api = api(), PluginBridge.isPluginId(plugin.id) else { return nil }
         let base = api.client.baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         return URL(string: base + DynamicPluginsAPI.uiPath(plugin.id))
     }
