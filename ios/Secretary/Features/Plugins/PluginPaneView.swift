@@ -127,7 +127,7 @@ struct PluginPaneWebView: UIViewRepresentable {
             case let .call(call):
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    let reply = await self.store.relay(call)
+                    let reply = await self.store.relay(call, pluginId: self.pluginId)
                     self.answer(PluginBridge.replyScript(call.id, reply: reply))
                 }
             }
@@ -173,12 +173,16 @@ struct PluginPaneWebView: UIViewRepresentable {
             onNotice?(APIError.wrap(error).userMessage)
         }
 
-        /// Whether an address is this plugin's own page: the same server and inside its `ui/` prefix.
+        /// Whether an address is this plugin's own page: the gateway it came from, and its `ui/` prefix written
+        /// plainly. Anything else leaves for Safari or is cancelled.
         func isOurs(_ url: URL) -> Bool {
             guard let scheme = url.scheme?.lowercased(), scheme == paneURL.scheme?.lowercased() else { return false }
             guard scheme == "https" || scheme == "http" else { return false }
             guard url.host?.lowercased() == paneURL.host?.lowercased(), url.port == paneURL.port else { return false }
-            return PluginBridge.isPanePath(url.path, pluginId: pluginId)
+            guard let written = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath else {
+                return false
+            }
+            return PluginBridge.paneStaysHere(written, pluginId: pluginId)
         }
     }
 }
@@ -193,7 +197,9 @@ final class PluginBridgeMessageHandler: NSObject, WKScriptMessageHandler {
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         let body = message.body
         let isMainFrame = message.frameInfo.isMainFrame
-        let framePath = message.frameInfo.request.url?.path
+        // The frame's address as it was written: `URL.path` decodes an escape, and an escape is refused outright.
+        let written = message.frameInfo.request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
+        let framePath = written?.percentEncodedPath
         Task { @MainActor [weak coordinator] in
             coordinator?.received(body, isMainFrame: isMainFrame, framePath: framePath)
         }

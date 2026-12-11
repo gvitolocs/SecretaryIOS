@@ -7,8 +7,9 @@ import Foundation
 // reply back with the request id.
 //
 // A page can ask for anything, so everything here is refused before a request leaves the phone: only the pane's
-// own main frame, only this plugin's own relay prefix, only the five methods, only a JSON body, and only the
-// plain path segments `plugins.rs::safe_rest` lets through.
+// own main frame, only this plugin's own relay prefix, only the five methods, only a JSON body, and only plain
+// path segments — no `..`, no escape, no backslash. What is left is built again from the gateway's own address,
+// segment by segment, and refused if the result is not this plugin's `api/` on the host the pane came from.
 
 /// A validated call from a plugin page, and the answer's shape.
 enum PluginBridge {
@@ -97,7 +98,7 @@ enum PluginBridge {
     static func validate(_ message: Any?, isMainFrame: Bool, framePath: String?, pluginId: String) -> Outcome {
         let fields = message as? [String: Any]
         // "this frame of this pane": a child frame, or a page that walked out, gets nothing.
-        guard isMainFrame, framePath.map({ isPanePath($0, pluginId: pluginId) }) ?? true else {
+        guard isMainFrame, framePath.map({ paneStaysHere($0, pluginId: pluginId) }) ?? true else {
             return .refused(id: fields?["id"] as? String, reason: .notThisPane)
         }
         guard let fields, let id = fields["id"] as? String, !id.isEmpty, id.utf8.count <= maxIdBytes else {
@@ -145,12 +146,13 @@ enum PluginBridge {
         return raw
     }
 
-    /// `plugins.rs::safe_rest`, checked both as sent and as the server decodes it: no `..`, no `.`, no empty
-    /// segment, nothing outside `A-Za-z0-9-._~%:@`.
+    /// `plugins.rs::safe_rest`, and stricter about the spelling: no empty segment, no `.` and no `..`, nothing
+    /// outside `A-Za-z0-9-._~:@`. A `%` is refused outright rather than decoded and then judged, so a
+    /// double-written escape has nowhere to hide a `..`.
     static func isSafeRest(_ rest: String) -> Bool {
         let trimmed = rest.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if trimmed.isEmpty { return true }
-        return accepts(trimmed) && accepts(trimmed.removingPercentEncoding ?? trimmed)
+        return accepts(trimmed)
     }
 
     private static func accepts(_ value: String) -> Bool {
@@ -159,9 +161,55 @@ enum PluginBridge {
             !segment.isEmpty && segment != "." && segment != ".."
                 && segment.utf8.allSatisfy { byte in
                     (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte)
-                        || byte == 45 || byte == 46 || byte == 95 || byte == 126 || byte == 37 || byte == 58 || byte == 64
+                        || byte == 45 || byte == 46 || byte == 95 || byte == 126 || byte == 58 || byte == 64
                 }
         }
+    }
+
+    /// An address that steers the pane or the relay is only trusted while it is spelled plainly: `URL.path`
+    /// decodes an escape, so `%2e%2e` and `%2f` are refused as written, and so is a backslash.
+    static func isPlainPath(_ encodedPath: String) -> Bool {
+        let lower = encodedPath.lowercased()
+        return !lower.contains("%2e") && !lower.contains("%2f") && !encodedPath.contains("\\")
+    }
+
+    /// Whether a frame or a navigation stays inside this plugin's own page: the plain address of its `ui/`,
+    /// with no `.` or `..` segment written into it either.
+    static func paneStaysHere(_ encodedPath: String, pluginId: String) -> Bool {
+        guard isPlainPath(encodedPath) else { return false }
+        let segments = encodedPath.split(separator: "/", omittingEmptySubsequences: true)
+        guard !segments.contains(where: { $0 == "." || $0 == ".." }) else { return false }
+        return isPanePath(encodedPath, pluginId: pluginId)
+    }
+
+    /// The plugin a relay path names, out of its own segments: the third of `/v1/plugins/<id>/api/…`.
+    static func pluginId(ofRelayPath path: String) -> String? {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard parts.count >= 4, parts[0] == "v1", parts[1] == "plugins", parts[3] == "api" else { return nil }
+        return parts[2]
+    }
+
+    /// Where a relay call really lands: the gateway's own scheme, host and port, with the path's segments
+    /// appended one at a time the way Foundation builds an address. `nil` is a refusal and nothing is sent —
+    /// the prefix has to be this plugin's `api/` on the gateway, whatever the page wrote.
+    static func relayURL(base: URL, pluginId: String, path: String) -> URL? {
+        guard isPluginId(pluginId), let allowed = relayPath(path, pluginId: pluginId) else { return nil }
+        guard let scheme = base.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return nil }
+        guard let host = base.host else { return nil }
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = host
+        components.port = base.port
+        guard var url = components.url else { return nil }
+        let prefix = relayPrefix(pluginId)
+        let (head, _) = DynamicPluginsAPI.split(allowed)
+        for segment in head.split(separator: "/", omittingEmptySubsequences: true) {
+            url = url.appendingPathComponent(String(segment))
+        }
+        guard let written = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath,
+              url.host?.lowercased() == host.lowercased(), url.port == base.port, url.scheme?.lowercased() == scheme,
+              written == String(prefix.dropLast()) || written.hasPrefix(prefix) else { return nil }
+        return url
     }
 
     /// `application/json`, with or without parameters, and `application/x+json` from a versioned API.

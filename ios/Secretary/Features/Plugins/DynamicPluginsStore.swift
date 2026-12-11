@@ -415,10 +415,17 @@ final class DynamicPluginsStore {
 
     // MARK: The pane's calls
 
-    /// A bridge call: made with this device's token, and always answered (a page waits on the id).
-    func relay(_ call: PluginBridge.Call) async -> PluginReply {
+    /// A bridge call: made with this device's token, and always answered (a page waits on the id). The address is
+    /// built again from the gateway and must come out as this plugin's own `api/` there — `pluginId` is the pane
+    /// that asked, so a page cannot name another plugin and have this device call it.
+    func relay(_ call: PluginBridge.Call, pluginId: String? = nil) async -> PluginReply {
         guard let api = api() else {
             return PluginReply.error(code: "signed_out", message: Self.signedOutMessage, status: 401)
+        }
+        let refusal = PluginBridge.Refusal.badPath
+        guard let owner = pluginId ?? PluginBridge.pluginId(ofRelayPath: call.path),
+              PluginBridge.relayURL(base: api.client.baseURL, pluginId: owner, path: call.path) != nil else {
+            return PluginReply.error(code: refusal.code, message: refusal.message, status: refusal.status)
         }
         do {
             return try await api.relay(method: call.method, path: call.path, body: call.body, contentType: call.contentType)

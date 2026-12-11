@@ -564,12 +564,12 @@ final class DynamicPluginsTests: XCTestCase {
     }
 
     func testTheSafeRestRuleMirrorsTheServer() {
-        for rest in ["", "/orders/", "orders", "orders/1/items", "a-b_c.d~e", "f:g@h", "x%2Fitems",
+        for rest in ["", "/orders/", "orders", "orders/1/items", "a-b_c.d~e", "f:g@h",
                      String(repeating: "a", count: 512)] {
             XCTAssertTrue(PluginBridge.isSafeRest(rest), rest)
         }
-        for rest in ["orders/../x", "orders/./x", "orders//x", "%2e%2e", "%2E%2E/x", "orders?", "a b", "ö",
-                     "orders#x", "x%20y", String(repeating: "a", count: 513)] {
+        for rest in ["orders/../x", "orders/./x", "orders//x", "orders?", "a b", "ö",
+                     "orders#x", String(repeating: "a", count: 513)] {
             XCTAssertFalse(PluginBridge.isSafeRest(rest), rest)
         }
     }
@@ -590,5 +590,122 @@ final class DynamicPluginsTests: XCTestCase {
         XCTAssertFalse(PluginBridge.isPanePath(Pane.api + "orders", pluginId: Pane.id))
         XCTAssertFalse(PluginBridge.isPanePath("/v1/plugins/other/ui/", pluginId: Pane.id))
         XCTAssertFalse(PluginBridge.isPanePath("/v1/plugins", pluginId: Pane.id))
+    }
+
+    // MARK: Nothing written as an escape
+
+    /// A `%` is refused where it is written, so there is no decoding step left that a `..` could arrive through.
+    func testAnEscapeIsRefusedAsWrittenAndNotDecodedFirst() throws {
+        let escapes = ["%2e%2e/secret", "orders/%2e%2e/admin", "orders/%2E%2E/admin", "orders/%252e%252e/admin",
+                       "orders/%252E%252E/admin", "orders%2F..%2F..%2Fx", "x%2Fitems", "orders%20x", "orders%23x",
+                       "%2f", "%", "orders/%00x"]
+        for rest in escapes {
+            XCTAssertFalse(PluginBridge.isSafeRest(rest), rest)
+            XCTAssertNil(PluginBridge.relayPath(Pane.api + rest, pluginId: Pane.id), rest)
+            XCTAssertEqual(try XCTUnwrap(refusal(["id": "p1", "method": "GET", "path": Pane.api + rest])).reason,
+                           .badPath, rest)
+        }
+    }
+
+    func testABackslashAndAHashAreNotPathCharacters() throws {
+        let marks = ["orders\\admin", "orders\\..\\admin", "..\\admin", "orders#top", "orders#", "a#b"]
+        for rest in marks {
+            XCTAssertFalse(PluginBridge.isSafeRest(rest), rest)
+            XCTAssertNil(PluginBridge.relayPath(Pane.api + rest, pluginId: Pane.id), rest)
+            XCTAssertEqual(try XCTUnwrap(refusal(["id": "p1", "method": "GET", "path": Pane.api + rest])).reason,
+                           .badPath, rest)
+        }
+    }
+
+    // MARK: The address a call really lands on
+
+    func testTheCallIsRebuiltOnTheGatewayAndKeepsItsOwnPrefix() throws {
+        let base = try XCTUnwrap(URL(string: "https://gateway.test:8443"))
+        let nested = try XCTUnwrap(PluginBridge.relayURL(base: base, pluginId: Pane.id,
+                                                         path: Pane.api + "orders/1/items?page=2"))
+        XCTAssertEqual(nested.scheme, "https")
+        XCTAssertEqual(nested.host, "gateway.test")
+        XCTAssertEqual(nested.port, 8443)
+        XCTAssertEqual(nested.path, Pane.api + "orders/1/items", "a plain nested path arrives as itself")
+        XCTAssertTrue(nested.absoluteString.hasPrefix("https://gateway.test:8443" + Pane.api), "and stays under it")
+        XCTAssertNotNil(PluginBridge.relayURL(base: base, pluginId: Pane.id, path: Pane.api),
+                        "the plugin's own root is its own too")
+        XCTAssertNotNil(PluginBridge.relayURL(base: base, pluginId: Pane.id, path: Pane.api + "orders/"),
+                        "a trailing slash does not move the path")
+        // The gateway's own address is what counts: a base that is not http, or is another host, sends nothing.
+        XCTAssertNil(PluginBridge.relayURL(base: try XCTUnwrap(URL(string: "file:///tmp")), pluginId: Pane.id,
+                                           path: Pane.api + "orders"))
+        XCTAssertNil(PluginBridge.relayURL(base: base, pluginId: Pane.id, path: "https://evil.test" + Pane.api + "x"))
+    }
+
+    func testAnAddressThatIsNotThisPluginsOwnApiIsRefused() throws {
+        let base = try XCTUnwrap(URL(string: "https://gateway.test"))
+        let leaves = [
+            "/v1/plugins/other/api/x",                     // another plugin, however plainly written
+            "/v1/plugins/orders-tracker/ui/page.html",     // the page is not the api
+            "/v1/plugins/orders-tracker/apis/x",
+            Pane.api + "%2e%2e/admin",
+            Pane.api + "orders/%252e%252e/admin",
+            Pane.api + "orders%2F..%2F..%2Fx",
+            Pane.api + "orders\\admin",
+            Pane.api + "orders#x",
+            Pane.api + "../x",
+            "/v1/plugins/orders-tracker/api",
+            "/v1/chat",
+            "v1/plugins/orders-tracker/api/orders",
+            "//evil.test/v1/plugins/orders-tracker/api/x",
+        ]
+        for path in leaves {
+            XCTAssertNil(PluginBridge.relayURL(base: base, pluginId: Pane.id, path: path), path)
+        }
+    }
+
+    func testThePaneKeepsOnlyAnAddressOfItsOwnSpelledPlainly() {
+        XCTAssertTrue(PluginBridge.paneStaysHere(Pane.ui, pluginId: Pane.id))
+        XCTAssertTrue(PluginBridge.paneStaysHere(Pane.ui + "deep/page.html", pluginId: Pane.id))
+        XCTAssertTrue(PluginBridge.paneStaysHere("/v1/plugins/orders-tracker/ui", pluginId: Pane.id))
+        let leaves = [
+            "/v1/plugins/orders-tracker/ui/%2e%2e/admin",
+            "/v1/plugins/orders-tracker/ui/%252e%252e/admin",
+            "/v1/plugins/orders-tracker/ui/%2fsecret",
+            "/v1/plugins/orders-tracker/ui/%2Fsecret",
+            "/v1/plugins/orders-tracker/ui\\..\\admin",
+            "/v1/plugins/orders-tracker/ui#x",
+            "/v1/plugins/other/ui/",
+            "/v1/chat",
+        ]
+        for written in leaves {
+            XCTAssertFalse(PluginBridge.paneStaysHere(written, pluginId: Pane.id), written)
+        }
+        XCTAssertFalse(PluginBridge.isPlainPath("/a%2eb"), "%2e is refused wherever it is written")
+        XCTAssertFalse(PluginBridge.isPlainPath("/a%2Fb"))
+        XCTAssertFalse(PluginBridge.isPlainPath("/a\\b"))
+        XCTAssertTrue(PluginBridge.isPlainPath(Pane.ui + "orders.json"))
+        // A walk-out written straight into the path is refused too, not only an escape-written one.
+        XCTAssertFalse(PluginBridge.paneStaysHere("/v1/plugins/orders-tracker/ui/../x", pluginId: Pane.id))
+        XCTAssertFalse(PluginBridge.paneStaysHere("/v1/plugins/orders-tracker/ui/./x", pluginId: Pane.id))
+    }
+
+    // MARK: The store checks the address before it sends
+
+    func testACallForAnotherPluginIsAnsweredWithoutReachingTheNetwork() async throws {
+        StubURLProtocol.handler = { _ in .init(body: "{}") }
+        let store = makeStore(StubURLProtocol.makeClient())
+        let reply = await store.relay(PluginBridge.Call(id: "p9", method: "GET", path: "/v1/plugins/other/api/x"),
+                                      pluginId: Pane.id)
+        XCTAssertEqual(reply.status, 403)
+        XCTAssertFalse(reply.ok)
+        XCTAssertEqual(try errorFields(reply.body)["code"] as? String, "plugin_bridge_path")
+        XCTAssertTrue(StubURLProtocol.requests.isEmpty, "nothing left the phone")
+    }
+
+    func testANestedCallOfThisPluginsOwnStillGoesOut() async throws {
+        StubURLProtocol.handler = { _ in .init(body: #"{"ok":true}"#) }
+        let store = makeStore(StubURLProtocol.makeClient())
+        let reply = await store.relay(PluginBridge.Call(id: "p10", method: "GET", path: Pane.api + "orders/1/items"),
+                                      pluginId: Pane.id)
+        XCTAssertTrue(reply.ok)
+        let request = try XCTUnwrap(sent(method: "GET", path: Pane.api + "orders/1/items").first)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer sec_test")
     }
 }
