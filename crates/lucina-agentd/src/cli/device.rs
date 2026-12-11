@@ -97,18 +97,48 @@ pub async fn install(client: &Client, a: &InstallArgs) -> Result<Output, CmdErro
     if app != DEFAULT_APP {
         body["app"] = json!(app);
     }
-    let v = client.post(&format!("/devices/{}/install", a.device), &body).await.map_err(api)?;
+    let v = client
+        .post(&format!("/devices/{}/install", a.device), &body)
+        .await
+        .map_err(api)?;
     // An app besides the device's own is worth naming; without --app the line is what it was.
-    let of = if app == DEFAULT_APP { String::new() } else { format!(" of {app}") };
+    let of = if app == DEFAULT_APP {
+        String::new()
+    } else {
+        format!(" of {app}")
+    };
     let text = if v["dryRun"] == true {
-        let built = if v["executor"]["built"] == false { " (not built: add --build)" } else { "" };
-        format!("dry run OK: {} {}{of} would go on {}{built}\nlog {}", s(&v["kind"]), sha8(&v["commit"]), a.device, s(&v["log"]))
+        let built = if v["executor"]["built"] == false {
+            " (not built: add --build)"
+        } else {
+            ""
+        };
+        format!(
+            "dry run OK: {} {}{of} would go on {}{built}\nlog {}",
+            s(&v["kind"]),
+            sha8(&v["commit"]),
+            a.device,
+            s(&v["log"])
+        )
     } else {
         let appex: Vec<String> = v["appex"].as_array().into_iter().flatten().map(s).collect();
-        let rec = v["deployGuard"].as_str().map(|r| format!("\n{r}")).unwrap_or_default();
-        format!("installed {} {}{of} on {}; extensions: {}{rec}\nlog {}", s(&v["kind"]), sha8(&v["commit"]), a.device, appex.join(", "), s(&v["log"]))
+        let rec = v["deployGuard"]
+            .as_str()
+            .map(|r| format!("\n{r}"))
+            .unwrap_or_default();
+        format!(
+            "installed {} {}{of} on {}; extensions: {}{rec}\nlog {}",
+            s(&v["kind"]),
+            sha8(&v["commit"]),
+            a.device,
+            appex.join(", "),
+            s(&v["log"])
+        )
     };
-    Ok(Output { text, json: Some(v) })
+    Ok(Output {
+        text,
+        json: Some(v),
+    })
 }
 
 pub async fn grant(client: &Client, a: &GrantArgs) -> Result<Output, CmdError> {
@@ -116,7 +146,10 @@ pub async fn grant(client: &Client, a: &GrantArgs) -> Result<Output, CmdError> {
     if let Some(app) = a.app.as_deref().filter(|app| *app != DEFAULT_APP) {
         body["app"] = json!(app);
     }
-    let v = client.post(&format!("/devices/{}/grants", a.device), &body).await.map_err(api)?;
+    let v = client
+        .post(&format!("/devices/{}/grants", a.device), &body)
+        .await
+        .map_err(api)?;
     let id = s(&v["grant"]["id"]);
     let sha = sha8(&v["grant"]["commit"]);
     let text = match v["grant"]["app"].as_str().filter(|app| *app != DEFAULT_APP) {
@@ -128,30 +161,67 @@ pub async fn grant(client: &Client, a: &GrantArgs) -> Result<Output, CmdError> {
             "grant {id} for a test run of {sha} (one use, 1 h): on the Mac, from that checkout: ios-install exec --grant {id} -- xcodebuild test …"
         ),
     };
-    Ok(Output { text, json: Some(v) })
+    Ok(Output {
+        text,
+        json: Some(v),
+    })
 }
 
 pub async fn grant_check(client: &Client, device: &str, grant: &str) -> Result<Output, CmdError> {
-    let v = client.get(&format!("/devices/{device}/grants/{grant}")).await.map_err(api)?;
-    let text = format!("grant {grant}: ok ({} {})", s(&v["grant"]["kind"]), s(&v["grant"]["commit"]));
-    Ok(Output { text, json: Some(v) })
+    let v = client
+        .get(&format!("/devices/{device}/grants/{grant}"))
+        .await
+        .map_err(api)?;
+    let text = format!(
+        "grant {grant}: ok ({} {})",
+        s(&v["grant"]["kind"]),
+        s(&v["grant"]["commit"])
+    );
+    Ok(Output {
+        text,
+        json: Some(v),
+    })
 }
 
 pub async fn grant_done(client: &Client, a: &GrantDoneArgs) -> Result<Output, CmdError> {
     let body = json!({"exit": a.exit, "command": a.command, "dirty": a.dirty});
-    let v = client.post(&format!("/devices/{}/grants/{}/done", a.device, a.grant), &body).await.map_err(api)?;
-    Ok(Output { text: format!("recorded the test run of grant {}", a.grant), json: Some(v) })
+    let v = client
+        .post(
+            &format!("/devices/{}/grants/{}/done", a.device, a.grant),
+            &body,
+        )
+        .await
+        .map_err(api)?;
+    Ok(Output {
+        text: format!("recorded the test run of grant {}", a.grant),
+        json: Some(v),
+    })
 }
 
 pub async fn history(client: &Client, device: &str, limit: usize) -> Result<Output, CmdError> {
-    let v = client.get(&format!("/devices/{device}/history?limit={limit}")).await.map_err(api)?;
+    let v = client
+        .get(&format!("/devices/{device}/history?limit={limit}"))
+        .await
+        .map_err(api)?;
     let rows: Vec<Vec<String>> = v["history"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|h| vec![s(&h["at"]), s(&h["event"]), h["app"].as_str().unwrap_or("").into(), h["kind"].as_str().unwrap_or("").into(), sha8(&h["commit"]), s(&h["holder"])])
+        .map(|h| {
+            vec![
+                s(&h["at"]),
+                s(&h["event"]),
+                h["app"].as_str().unwrap_or("").into(),
+                h["kind"].as_str().unwrap_or("").into(),
+                sha8(&h["commit"]),
+                s(&h["holder"]),
+            ]
+        })
         .collect();
-    Ok(Output { text: table(&["AT", "EVENT", "APP", "KIND", "COMMIT", "HOLDER"], &rows), json: Some(v) })
+    Ok(Output {
+        text: table(&["AT", "EVENT", "APP", "KIND", "COMMIT", "HOLDER"], &rows),
+        json: Some(v),
+    })
 }
 
 /// For `lagent device ls`: what agentd last installed.

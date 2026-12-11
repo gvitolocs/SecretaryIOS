@@ -97,12 +97,21 @@ pub fn approval_problem(a: &Approval, commit: &str, names: &[&str], now_ms: u64)
     }
     let age = now_ms.saturating_sub(a.decided_at_ms);
     if age > APPROVAL_MAX_AGE_MS {
-        return Some(format!("decision {} is {} h old (max 24 h)", a.id, age / 3_600_000));
+        return Some(format!(
+            "decision {} is {} h old (max 24 h)",
+            a.id,
+            age / 3_600_000
+        ));
     }
     let sha8 = &commit[..commit.len().min(8)];
-    let named = sha8.len() == 8 && a.question.contains(sha8) || names.iter().any(|n| n.len() >= 8 && a.question.contains(n));
+    let named = sha8.len() == 8 && a.question.contains(sha8)
+        || names.iter().any(|n| n.len() >= 8 && a.question.contains(n));
     if !named {
-        return Some(format!("decision {} does not name commit {sha8} or {} in its question", a.id, names.join(" or ")));
+        return Some(format!(
+            "decision {} does not name commit {sha8} or {} in its question",
+            a.id,
+            names.join(" or ")
+        ));
     }
     None
 }
@@ -150,7 +159,9 @@ pub struct InstallFacts<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallDecision {
     /// Go ahead; `take_lease`: nobody holds the device, take it for this install.
-    Proceed { take_lease: bool },
+    Proceed {
+        take_lease: bool,
+    },
     Refuse(Vec<String>),
 }
 
@@ -178,7 +189,10 @@ pub fn decide_install(f: &InstallFacts) -> InstallDecision {
     let mut why = Vec::new();
     let mine = f.lease.as_ref().is_some_and(|l| l.holder == f.holder);
     if let Some(l) = f.lease.as_ref().filter(|_| !mine) {
-        why.push(format!("the device is leased to {} until {} ({})", l.holder, l.expires_at, l.purpose));
+        why.push(format!(
+            "the device is leased to {} until {} ({})",
+            l.holder, l.expires_at, l.purpose
+        ));
     }
     let sha8 = &f.commit[..f.commit.len().min(8)];
     let other = f.app != DEFAULT_APP;
@@ -200,7 +214,10 @@ pub fn decide_install(f: &InstallFacts) -> InstallDecision {
         }
         InstallKind::Test | InstallKind::TestRun => {
             if !mine {
-                why.push(format!("a {} needs your own lease: lagent device lease <device> --purpose \"…\"", f.kind.noun()));
+                why.push(format!(
+                    "a {} needs your own lease: lagent device lease <device> --purpose \"…\"",
+                    f.kind.noun()
+                ));
             }
             // A test run of main's tip needs no approval; a build or a run of another app always
             // takes one, at the tip or not.
@@ -240,7 +257,9 @@ pub fn decide_install(f: &InstallFacts) -> InstallDecision {
         }
     }
     if why.is_empty() {
-        InstallDecision::Proceed { take_lease: f.lease.is_none() }
+        InstallDecision::Proceed {
+            take_lease: f.lease.is_none(),
+        }
     } else {
         InstallDecision::Refuse(why)
     }
@@ -287,14 +306,25 @@ pub struct Grant {
 /// still holds the device (a dry run needs no lease).
 pub fn grant_problem(g: &Grant, lease: Option<&Holder>, now_ms: u64) -> Option<String> {
     if g.state != GrantState::Issued {
-        return Some(format!("grant {} is already {}", g.id, if g.state == GrantState::Done { "used" } else { "failed" }));
+        return Some(format!(
+            "grant {} is already {}",
+            g.id,
+            if g.state == GrantState::Done {
+                "used"
+            } else {
+                "failed"
+            }
+        ));
     }
     if now_ms >= g.expires_at_ms {
         return Some(format!("grant {} expired", g.id));
     }
     match lease {
         Some(l) if l.holder == g.holder => None,
-        Some(l) => Some(format!("the device is now leased to {} until {}", l.holder, l.expires_at)),
+        Some(l) => Some(format!(
+            "the device is now leased to {} until {}",
+            l.holder, l.expires_at
+        )),
         None if g.dry_run => None,
         None => Some(format!("{} no longer holds the device", g.holder)),
     }
@@ -314,45 +344,121 @@ mod tests {
     const LISTED: &[&str] = &["SecretaryIOS", "CardRailsIOS"];
 
     fn lease(holder: &str) -> Holder<'_> {
-        Holder { holder, purpose: "owner test", expires_at: "2026-11-01T13:00:00Z" }
+        Holder {
+            holder,
+            purpose: "owner test",
+            expires_at: "2026-11-01T13:00:00Z",
+        }
     }
 
     fn approval(by: &str, at: u64, q: &str) -> Approval {
-        Approval { id: "dc-0123456789ab".into(), status: "decided".into(), decision: "go".into(), decided_by: by.into(), decided_at_ms: at, question: q.into() }
+        Approval {
+            id: "dc-0123456789ab".into(),
+            status: "decided".into(),
+            decision: "go".into(),
+            decided_by: by.into(),
+            decided_at_ms: at,
+            question: q.into(),
+        }
     }
 
-    fn facts<'a>(kind: InstallKind, commit: &'a str, lease: Option<Holder<'a>>, approval: Option<&'a Approval>) -> InstallFacts<'a> {
-        InstallFacts { kind, holder: ME, workspace_id: Some(WS), commit, tip: TIP, contains_live: true, lease, approval, now_ms: 1_000, app: DEFAULT_APP, listed_apps: LISTED }
+    fn facts<'a>(
+        kind: InstallKind,
+        commit: &'a str,
+        lease: Option<Holder<'a>>,
+        approval: Option<&'a Approval>,
+    ) -> InstallFacts<'a> {
+        InstallFacts {
+            kind,
+            holder: ME,
+            workspace_id: Some(WS),
+            commit,
+            tip: TIP,
+            contains_live: true,
+            lease,
+            approval,
+            now_ms: 1_000,
+            app: DEFAULT_APP,
+            listed_apps: LISTED,
+        }
     }
 
     #[test]
     fn main_installs_only_the_tip_that_contains_the_live_build() {
-        assert_eq!(decide_install(&facts(InstallKind::Main, TIP, None, None)), InstallDecision::Proceed { take_lease: true });
-        assert_eq!(decide_install(&facts(InstallKind::Main, TIP, Some(lease(ME)), None)), InstallDecision::Proceed { take_lease: false });
-        assert!(matches!(decide_install(&facts(InstallKind::Main, BRANCH, None, None)), InstallDecision::Refuse(w) if w[0].contains("not origin/main's tip")));
+        assert_eq!(
+            decide_install(&facts(InstallKind::Main, TIP, None, None)),
+            InstallDecision::Proceed { take_lease: true }
+        );
+        assert_eq!(
+            decide_install(&facts(InstallKind::Main, TIP, Some(lease(ME)), None)),
+            InstallDecision::Proceed { take_lease: false }
+        );
+        assert!(
+            matches!(decide_install(&facts(InstallKind::Main, BRANCH, None, None)), InstallDecision::Refuse(w) if w[0].contains("not origin/main's tip"))
+        );
         let mut f = facts(InstallKind::Main, TIP, None, None);
         f.contains_live = false;
-        assert!(matches!(decide_install(&f), InstallDecision::Refuse(w) if w[0].contains("live build")));
-        assert!(matches!(decide_install(&facts(InstallKind::Main, TIP, Some(lease(THEM)), None)), InstallDecision::Refuse(w) if w[0].contains(THEM)));
+        assert!(
+            matches!(decide_install(&f), InstallDecision::Refuse(w) if w[0].contains("live build"))
+        );
+        assert!(
+            matches!(decide_install(&facts(InstallKind::Main, TIP, Some(lease(THEM)), None)), InstallDecision::Refuse(w) if w[0].contains(THEM))
+        );
     }
 
     #[test]
     fn test_builds_need_the_owners_approval_and_a_lease() {
-        let ok = approval("owner", 900, "Install test build fd3a9fec of ig-gallery-paging?");
-        assert_eq!(decide_install(&facts(InstallKind::Test, BRANCH, Some(lease(ME)), Some(&ok))), InstallDecision::Proceed { take_lease: false });
-        for q in [format!("Let {ME} install its build?"), format!("Install the build of workspace {WS}?")] {
+        let ok = approval(
+            "owner",
+            900,
+            "Install test build fd3a9fec of ig-gallery-paging?",
+        );
+        assert_eq!(
+            decide_install(&facts(
+                InstallKind::Test,
+                BRANCH,
+                Some(lease(ME)),
+                Some(&ok)
+            )),
+            InstallDecision::Proceed { take_lease: false }
+        );
+        for q in [
+            format!("Let {ME} install its build?"),
+            format!("Install the build of workspace {WS}?"),
+        ] {
             let a = approval("owner", 900, &q);
-            assert_eq!(decide_install(&facts(InstallKind::Test, BRANCH, Some(lease(ME)), Some(&a))), InstallDecision::Proceed { take_lease: false }, "{q}");
+            assert_eq!(
+                decide_install(&facts(InstallKind::Test, BRANCH, Some(lease(ME)), Some(&a))),
+                InstallDecision::Proceed { take_lease: false },
+                "{q}"
+            );
         }
         // No lease and no approval: both reasons.
-        assert!(matches!(decide_install(&facts(InstallKind::Test, BRANCH, None, None)), InstallDecision::Refuse(w) if w.len() == 2));
+        assert!(
+            matches!(decide_install(&facts(InstallKind::Test, BRANCH, None, None)), InstallDecision::Refuse(w) if w.len() == 2)
+        );
         for (a, expect) in [
             (approval("lucina", 900, "fd3a9fec"), "decided by lucina"),
             (approval("owner", 900, "some other build"), "does not name"),
-            (Approval { decision: "hold".into(), ..ok.clone() }, "not go"),
-            (Approval { status: "pending".into(), ..ok.clone() }, "pending"),
+            (
+                Approval {
+                    decision: "hold".into(),
+                    ..ok.clone()
+                },
+                "not go",
+            ),
+            (
+                Approval {
+                    status: "pending".into(),
+                    ..ok.clone()
+                },
+                "pending",
+            ),
         ] {
-            assert!(matches!(decide_install(&facts(InstallKind::Test, BRANCH, Some(lease(ME)), Some(&a))), InstallDecision::Refuse(w) if w[0].contains(expect)), "{expect}");
+            assert!(
+                matches!(decide_install(&facts(InstallKind::Test, BRANCH, Some(lease(ME)), Some(&a))), InstallDecision::Refuse(w) if w[0].contains(expect)),
+                "{expect}"
+            );
         }
         let mut f = facts(InstallKind::Test, BRANCH, Some(lease(ME)), Some(&ok));
         f.now_ms = 900 + APPROVAL_MAX_AGE_MS + 1;
@@ -361,9 +467,16 @@ mod tests {
 
     #[test]
     fn test_runs_of_the_tip_need_only_the_lease() {
-        assert_eq!(decide_install(&facts(InstallKind::TestRun, TIP, Some(lease(ME)), None)), InstallDecision::Proceed { take_lease: false });
-        assert!(matches!(decide_install(&facts(InstallKind::TestRun, TIP, None, None)), InstallDecision::Refuse(w) if w[0].contains("own lease")));
-        assert!(matches!(decide_install(&facts(InstallKind::TestRun, BRANCH, Some(lease(ME)), None)), InstallDecision::Refuse(w) if w[0].contains("--approval")));
+        assert_eq!(
+            decide_install(&facts(InstallKind::TestRun, TIP, Some(lease(ME)), None)),
+            InstallDecision::Proceed { take_lease: false }
+        );
+        assert!(
+            matches!(decide_install(&facts(InstallKind::TestRun, TIP, None, None)), InstallDecision::Refuse(w) if w[0].contains("own lease"))
+        );
+        assert!(
+            matches!(decide_install(&facts(InstallKind::TestRun, BRANCH, Some(lease(ME)), None)), InstallDecision::Refuse(w) if w[0].contains("--approval"))
+        );
     }
 
     #[test]
@@ -383,15 +496,35 @@ mod tests {
             dry_run: false,
         };
         assert_eq!(grant_problem(&g, Some(&lease(ME)), 10), None);
-        assert!(grant_problem(&g, Some(&lease(THEM)), 10).unwrap().contains(THEM));
-        assert!(grant_problem(&g, None, 10).unwrap().contains("no longer holds"));
-        assert!(grant_problem(&g, Some(&lease(ME)), 1_000).unwrap().contains("expired"));
-        assert!(grant_problem(&Grant { state: GrantState::Done, ..g.clone() }, Some(&lease(ME)), 10).unwrap().contains("used"));
+        assert!(grant_problem(&g, Some(&lease(THEM)), 10)
+            .unwrap()
+            .contains(THEM));
+        assert!(grant_problem(&g, None, 10)
+            .unwrap()
+            .contains("no longer holds"));
+        assert!(grant_problem(&g, Some(&lease(ME)), 1_000)
+            .unwrap()
+            .contains("expired"));
+        assert!(grant_problem(
+            &Grant {
+                state: GrantState::Done,
+                ..g.clone()
+            },
+            Some(&lease(ME)),
+            10
+        )
+        .unwrap()
+        .contains("used"));
         assert_eq!(grant_problem(&Grant { dry_run: true, ..g }, None, 10), None);
     }
 
     /// The same facts for an app the device lists besides its own.
-    fn cr_facts<'a>(kind: InstallKind, commit: &'a str, lease: Option<Holder<'a>>, approval: Option<&'a Approval>) -> InstallFacts<'a> {
+    fn cr_facts<'a>(
+        kind: InstallKind,
+        commit: &'a str,
+        lease: Option<Holder<'a>>,
+        approval: Option<&'a Approval>,
+    ) -> InstallFacts<'a> {
         let mut f = facts(kind, commit, lease, approval);
         f.app = CARDRAILS;
         f
@@ -399,12 +532,19 @@ mod tests {
 
     /// The owner's own go, naming CardRailsIOS and the commit.
     fn cr_approval(at: u64, commit: &str) -> Approval {
-        approval("owner", at, &format!("Run the {CARDRAILS} tests of {}?", &commit[..8]))
+        approval(
+            "owner",
+            at,
+            &format!("Run the {CARDRAILS} tests of {}?", &commit[..8]),
+        )
     }
 
     fn refused_only(f: &InstallFacts, expect: &str) {
         match decide_install(f) {
-            InstallDecision::Refuse(w) => assert!(w.len() == 1 && w[0].contains(expect), "{w:?} is not one refusal with {expect:?}"),
+            InstallDecision::Refuse(w) => assert!(
+                w.len() == 1 && w[0].contains(expect),
+                "{w:?} is not one refusal with {expect:?}"
+            ),
             other => panic!("expected a refusal with {expect:?}, got {other:?}"),
         }
     }
@@ -430,8 +570,14 @@ mod tests {
     #[test]
     fn cardrails_never_goes_on_the_device_as_a_main_install() {
         let ok = cr_approval(900, TIP);
-        refused_only(&cr_facts(InstallKind::Main, TIP, None, None), "a main install is SecretaryIOS");
-        refused_only(&cr_facts(InstallKind::Main, TIP, Some(lease(ME)), Some(&ok)), "a main install is SecretaryIOS");
+        refused_only(
+            &cr_facts(InstallKind::Main, TIP, None, None),
+            "a main install is SecretaryIOS",
+        );
+        refused_only(
+            &cr_facts(InstallKind::Main, TIP, Some(lease(ME)), Some(&ok)),
+            "a main install is SecretaryIOS",
+        );
         assert!(
             matches!(decide_install(&cr_facts(InstallKind::Main, TIP, Some(lease(THEM)), None)), InstallDecision::Refuse(w) if w.len() == 2 && w[1].contains("a main install is SecretaryIOS"))
         );
@@ -448,35 +594,96 @@ mod tests {
                 kind
             );
             // No approval at all, and none for a test run of the tip either.
-            assert!(matches!(decide_install(&cr_facts(kind, CR, Some(lease(ME)), None)), InstallDecision::Refuse(w) if w[0].contains("--approval") && w[0].contains(CARDRAILS)), "{:?}", kind);
-            assert!(matches!(decide_install(&cr_facts(kind, TIP, Some(lease(ME)), None)), InstallDecision::Refuse(w) if w[0].contains("--approval") && w[0].contains(CARDRAILS)), "{:?}", kind);
-            assert_eq!(decide_install(&cr_facts(kind, CR, Some(lease(ME)), Some(&ok))), InstallDecision::Proceed { take_lease: false }, "{:?}", kind);
+            assert!(
+                matches!(decide_install(&cr_facts(kind, CR, Some(lease(ME)), None)), InstallDecision::Refuse(w) if w[0].contains("--approval") && w[0].contains(CARDRAILS)),
+                "{:?}",
+                kind
+            );
+            assert!(
+                matches!(decide_install(&cr_facts(kind, TIP, Some(lease(ME)), None)), InstallDecision::Refuse(w) if w[0].contains("--approval") && w[0].contains(CARDRAILS)),
+                "{:?}",
+                kind
+            );
+            assert_eq!(
+                decide_install(&cr_facts(kind, CR, Some(lease(ME)), Some(&ok))),
+                InstallDecision::Proceed { take_lease: false },
+                "{:?}",
+                kind
+            );
         }
     }
 
     #[test]
     fn every_bad_cardrails_approval_is_refused_on_its_own() {
         let good = cr_approval(900, CR);
-        let named = |q: &str| Approval { question: q.into(), ..good.clone() };
+        let named = |q: &str| Approval {
+            question: q.into(),
+            ..good.clone()
+        };
         for (a, expect) in [
-            (Approval { status: "pending".into(), ..good.clone() }, "pending"),
-            (Approval { decision: "hold".into(), ..good.clone() }, "not go"),
-            (Approval { decided_by: "lucina".into(), ..good.clone() }, "decided by lucina"),
-            (named(&format!("Run the {CARDRAILS} tests?")), "does not name commit"),
-            (named(&format!("Let {ME} run the {CARDRAILS} tests?")), "does not name CardRailsIOS and its commit"),
-            (named(&format!("Run the tests of {}?", &CR[..8])), "does not name CardRailsIOS and its commit"),
-            (named(&format!("Let {ME} run the tests?")), "does not name CardRailsIOS and its commit"),
-            (named(&format!("Run the tests of workspace {WS}?")), "does not name CardRailsIOS and its commit"),
+            (
+                Approval {
+                    status: "pending".into(),
+                    ..good.clone()
+                },
+                "pending",
+            ),
+            (
+                Approval {
+                    decision: "hold".into(),
+                    ..good.clone()
+                },
+                "not go",
+            ),
+            (
+                Approval {
+                    decided_by: "lucina".into(),
+                    ..good.clone()
+                },
+                "decided by lucina",
+            ),
+            (
+                named(&format!("Run the {CARDRAILS} tests?")),
+                "does not name commit",
+            ),
+            (
+                named(&format!("Let {ME} run the {CARDRAILS} tests?")),
+                "does not name CardRailsIOS and its commit",
+            ),
+            (
+                named(&format!("Run the tests of {}?", &CR[..8])),
+                "does not name CardRailsIOS and its commit",
+            ),
+            (
+                named(&format!("Let {ME} run the tests?")),
+                "does not name CardRailsIOS and its commit",
+            ),
+            (
+                named(&format!("Run the tests of workspace {WS}?")),
+                "does not name CardRailsIOS and its commit",
+            ),
         ] {
-            refused_only(&cr_facts(InstallKind::TestRun, CR, Some(lease(ME)), Some(&a)), expect);
+            refused_only(
+                &cr_facts(InstallKind::TestRun, CR, Some(lease(ME)), Some(&a)),
+                expect,
+            );
         }
         // 25 h old.
         let mut f = cr_facts(InstallKind::Test, CR, Some(lease(ME)), Some(&good));
         f.now_ms = 900 + APPROVAL_MAX_AGE_MS + 3_600_000;
         refused_only(&f, "h old");
         // A commit shorter than 8 characters never matches, however the go is worded.
-        let short = approval("owner", 900, &format!("Let {ME} run the {CARDRAILS} tests of {CR}?"));
-        let mut f = cr_facts(InstallKind::TestRun, "9c4be1", Some(lease(ME)), Some(&short));
+        let short = approval(
+            "owner",
+            900,
+            &format!("Let {ME} run the {CARDRAILS} tests of {CR}?"),
+        );
+        let mut f = cr_facts(
+            InstallKind::TestRun,
+            "9c4be1",
+            Some(lease(ME)),
+            Some(&short),
+        );
         f.tip = "9c4be1";
         refused_only(&f, "does not name CardRailsIOS and its commit");
     }
@@ -484,15 +691,39 @@ mod tests {
     #[test]
     fn an_approval_for_one_app_never_opens_the_other() {
         // One session, one workspace, one lease, one commit string, both ways round.
-        let for_cardrails = approval("owner", 900, &format!("Run the {CARDRAILS} tests of {} as {ME}?", &BRANCH[..8]));
-        let for_secretary = approval("owner", 900, &format!("Install the SecretaryIOS test build {} as {ME}?", &BRANCH[..8]));
+        let for_cardrails = approval(
+            "owner",
+            900,
+            &format!("Run the {CARDRAILS} tests of {} as {ME}?", &BRANCH[..8]),
+        );
+        let for_secretary = approval(
+            "owner",
+            900,
+            &format!(
+                "Install the SecretaryIOS test build {} as {ME}?",
+                &BRANCH[..8]
+            ),
+        );
         for kind in [InstallKind::Test, InstallKind::TestRun] {
-            refused_only(&cr_facts(kind, BRANCH, Some(lease(ME)), Some(&for_secretary)), "does not name CardRailsIOS");
-            refused_only(&facts(kind, BRANCH, Some(lease(ME)), Some(&for_cardrails)), "names CardRailsIOS, not SecretaryIOS");
+            refused_only(
+                &cr_facts(kind, BRANCH, Some(lease(ME)), Some(&for_secretary)),
+                "does not name CardRailsIOS",
+            );
+            refused_only(
+                &facts(kind, BRANCH, Some(lease(ME)), Some(&for_cardrails)),
+                "names CardRailsIOS, not SecretaryIOS",
+            );
         }
         // Not even a test run of SecretaryIOS's tip, which needs no approval, takes one for the other app.
-        let at_tip = approval("owner", 900, &format!("Run the {CARDRAILS} tests of {} as {ME}?", &TIP[..8]));
-        refused_only(&facts(InstallKind::TestRun, TIP, Some(lease(ME)), Some(&at_tip)), "names CardRailsIOS, not SecretaryIOS");
+        let at_tip = approval(
+            "owner",
+            900,
+            &format!("Run the {CARDRAILS} tests of {} as {ME}?", &TIP[..8]),
+        );
+        refused_only(
+            &facts(InstallKind::TestRun, TIP, Some(lease(ME)), Some(&at_tip)),
+            "names CardRailsIOS, not SecretaryIOS",
+        );
     }
 
     /// `SecretaryIOSLite` and `cardrailsios` are nobody's app name: an approval is read for the
@@ -501,12 +732,40 @@ mod tests {
     fn an_app_named_inside_another_word_is_no_approval_for_it() {
         // Only a `…Lite` mention: neither app is named, so SecretaryIOS keeps its own rule
         // (the sha8 and the session are enough) and CardRailsIOS is not opened.
-        let lite = approval("owner", 900, &format!("Install the SecretaryIOSLite build {} of {ME}?", &BRANCH[..8]));
-        assert_eq!(decide_install(&facts(InstallKind::Test, BRANCH, Some(lease(ME)), Some(&lite))), InstallDecision::Proceed { take_lease: false });
-        refused_only(&cr_facts(InstallKind::Test, BRANCH, Some(lease(ME)), Some(&lite)), "does not name CardRailsIOS");
+        let lite = approval(
+            "owner",
+            900,
+            &format!(
+                "Install the SecretaryIOSLite build {} of {ME}?",
+                &BRANCH[..8]
+            ),
+        );
+        assert_eq!(
+            decide_install(&facts(
+                InstallKind::Test,
+                BRANCH,
+                Some(lease(ME)),
+                Some(&lite)
+            )),
+            InstallDecision::Proceed { take_lease: false }
+        );
+        refused_only(
+            &cr_facts(InstallKind::Test, BRANCH, Some(lease(ME)), Some(&lite)),
+            "does not name CardRailsIOS",
+        );
         // The other app named whole, this one only inside a longer word: still the other's go.
-        let shielded = approval("owner", 900, &format!("Run the {CARDRAILS} tests of {} for SecretaryIOSLite as {ME}?", &BRANCH[..8]));
-        refused_only(&facts(InstallKind::Test, BRANCH, Some(lease(ME)), Some(&shielded)), "names CardRailsIOS, not SecretaryIOS");
+        let shielded = approval(
+            "owner",
+            900,
+            &format!(
+                "Run the {CARDRAILS} tests of {} for SecretaryIOSLite as {ME}?",
+                &BRANCH[..8]
+            ),
+        );
+        refused_only(
+            &facts(InstallKind::Test, BRANCH, Some(lease(ME)), Some(&shielded)),
+            "names CardRailsIOS, not SecretaryIOS",
+        );
         // Wrong case, or glued to the next word: CardRailsIOS is not named either time.
         for q in [
             format!("Run the cardrailsios tests of {} as {ME}?", &CR[..8]),
@@ -514,7 +773,10 @@ mod tests {
             format!("Run the CardRailsIOS_2 tests of {} as {ME}?", &CR[..8]),
         ] {
             let a = approval("owner", 900, &q);
-            refused_only(&cr_facts(InstallKind::TestRun, CR, Some(lease(ME)), Some(&a)), "does not name CardRailsIOS");
+            refused_only(
+                &cr_facts(InstallKind::TestRun, CR, Some(lease(ME)), Some(&a)),
+                "does not name CardRailsIOS",
+            );
         }
     }
 
@@ -522,7 +784,10 @@ mod tests {
     #[test]
     fn a_name_followed_by_punctuation_names_the_app() {
         for q in [
-            format!("Run the CardRailsIOS, CardTests build {} as {ME}?", &CR[..8]),
+            format!(
+                "Run the CardRailsIOS, CardTests build {} as {ME}?",
+                &CR[..8]
+            ),
             format!("Run CardRailsIOS. Commit {} as {ME}?", &CR[..8]),
             format!("CardRailsIOS? Run {} as {ME}?", &CR[..8]),
             format!("Run (CardRailsIOS) {} as {ME}?", &CR[..8]),
@@ -530,34 +795,87 @@ mod tests {
             format!("Run the {ME} build of {CARDRAILS}, {}.", &CR[..8]),
         ] {
             let a = approval("owner", 900, &q);
-            assert_eq!(decide_install(&cr_facts(InstallKind::TestRun, CR, Some(lease(ME)), Some(&a))), InstallDecision::Proceed { take_lease: false }, "{q}");
+            assert_eq!(
+                decide_install(&cr_facts(
+                    InstallKind::TestRun,
+                    CR,
+                    Some(lease(ME)),
+                    Some(&a)
+                )),
+                InstallDecision::Proceed { take_lease: false },
+                "{q}"
+            );
         }
     }
 
     /// Intended: a go that names both apps and the commit serves either of them.
     #[test]
     fn a_question_naming_both_apps_serves_either_app() {
-        let both = approval("owner", 900, &format!("Run the SecretaryIOS and {CARDRAILS} tests of {} as {ME}?", &BRANCH[..8]));
+        let both = approval(
+            "owner",
+            900,
+            &format!(
+                "Run the SecretaryIOS and {CARDRAILS} tests of {} as {ME}?",
+                &BRANCH[..8]
+            ),
+        );
         for kind in [InstallKind::Test, InstallKind::TestRun] {
-            assert_eq!(decide_install(&facts(kind, BRANCH, Some(lease(ME)), Some(&both))), InstallDecision::Proceed { take_lease: false }, "{kind:?}");
-            assert_eq!(decide_install(&cr_facts(kind, BRANCH, Some(lease(ME)), Some(&both))), InstallDecision::Proceed { take_lease: false }, "{kind:?}");
+            assert_eq!(
+                decide_install(&facts(kind, BRANCH, Some(lease(ME)), Some(&both))),
+                InstallDecision::Proceed { take_lease: false },
+                "{kind:?}"
+            );
+            assert_eq!(
+                decide_install(&cr_facts(kind, BRANCH, Some(lease(ME)), Some(&both))),
+                InstallDecision::Proceed { take_lease: false },
+                "{kind:?}"
+            );
         }
     }
 
     /// The same app, another commit: the go speaks for the build it names, not for this one.
     #[test]
     fn a_cardrails_approval_for_another_commit_is_refused() {
-        let for_tip = approval("owner", 900, &format!("Run the {CARDRAILS} tests of {} as {ME}?", &TIP[..8]));
-        refused_only(&cr_facts(InstallKind::TestRun, CR, Some(lease(ME)), Some(&for_tip)), "does not name CardRailsIOS and its commit");
-        let for_branch = approval("owner", 900, &format!("Run the {CARDRAILS} tests of {} as {ME}?", &CR[..8]));
-        refused_only(&cr_facts(InstallKind::TestRun, TIP, Some(lease(ME)), Some(&for_branch)), "does not name CardRailsIOS and its commit");
+        let for_tip = approval(
+            "owner",
+            900,
+            &format!("Run the {CARDRAILS} tests of {} as {ME}?", &TIP[..8]),
+        );
+        refused_only(
+            &cr_facts(InstallKind::TestRun, CR, Some(lease(ME)), Some(&for_tip)),
+            "does not name CardRailsIOS and its commit",
+        );
+        let for_branch = approval(
+            "owner",
+            900,
+            &format!("Run the {CARDRAILS} tests of {} as {ME}?", &CR[..8]),
+        );
+        refused_only(
+            &cr_facts(
+                InstallKind::TestRun,
+                TIP,
+                Some(lease(ME)),
+                Some(&for_branch),
+            ),
+            "does not name CardRailsIOS and its commit",
+        );
     }
 
     #[test]
     fn an_approval_naming_neither_app_stays_secretarys_own() {
-        let a = approval("owner", 900, &format!("Install the branch build {} of {ME}?", &BRANCH[..8]));
-        assert_eq!(decide_install(&facts(InstallKind::Test, BRANCH, Some(lease(ME)), Some(&a))), InstallDecision::Proceed { take_lease: false });
-        refused_only(&cr_facts(InstallKind::Test, BRANCH, Some(lease(ME)), Some(&a)), "does not name CardRailsIOS");
+        let a = approval(
+            "owner",
+            900,
+            &format!("Install the branch build {} of {ME}?", &BRANCH[..8]),
+        );
+        assert_eq!(
+            decide_install(&facts(InstallKind::Test, BRANCH, Some(lease(ME)), Some(&a))),
+            InstallDecision::Proceed { take_lease: false }
+        );
+        refused_only(
+            &cr_facts(InstallKind::Test, BRANCH, Some(lease(ME)), Some(&a)),
+            "does not name CardRailsIOS",
+        );
     }
 
     #[test]
