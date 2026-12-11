@@ -48,11 +48,27 @@ function refuse(id: string, status: number, why: string): BridgeReply {
   return makeReply(id, status, false, why, "text/plain");
 }
 
-/** A same-origin relay path that stays under this plugin's own `/api/` prefix. */
+/**
+ * A same-origin relay path that stays under this plugin's own `/api/` prefix.
+ *
+ * The page is sandboxed and its `api/…` calls are read here as written, so anything the URL
+ * parser would still change on the way to the wire is refused: a percent (the form is decoded,
+ * so it means a second encoding waiting to be undone once more), a backslash, a fragment, a `.`
+ * or `..` step. Then the parser itself has to agree: `pathname` back equal to what was asked
+ * for, and under the prefix.
+ */
 function insideRelay(rawPath: string, prefix: string): boolean {
   if (!rawPath || rawPath.startsWith("//") || /^[a-zA-Z][a-zA-Z0-9+.\-]*:/.test(rawPath)) return false;
+  if (/[%\\#]/.test(rawPath)) return false;
   const pathOnly = rawPath.split("?")[0] ?? rawPath;
-  return pathOnly === prefix || pathOnly.startsWith(prefix);
+  if (pathOnly.split("/").some((seg) => seg === "." || seg === "..")) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawPath, "https://x.invalid");
+  } catch {
+    return false;
+  }
+  return parsed.pathname === pathOnly && pathOnly.startsWith(prefix);
 }
 
 /** The plugin's own error body, re-serialised so the page can read it back. */
