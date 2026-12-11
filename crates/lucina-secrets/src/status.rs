@@ -15,6 +15,16 @@ fn when(ts: &str) -> String {
 }
 
 pub fn status_text(lang: Lang, folder: &str, items: &[SecretStatus]) -> String {
+    status_text_with(lang, folder, items, &std::collections::BTreeMap::new())
+}
+
+/// [`status_text`] with what each secret is for (`purpose::merged`).
+pub fn status_text_with(
+    lang: Lang,
+    folder: &str,
+    items: &[SecretStatus],
+    purposes: &std::collections::BTreeMap<String, String>,
+) -> String {
     let set = items.iter().filter(|s| s.set).count();
     let missing = items.len() - set;
     let mut lines = Vec::new();
@@ -52,6 +62,12 @@ pub fn status_text(lang: Lang, folder: &str, items: &[SecretStatus]) -> String {
             parts.push(match lang {
                 Lang::En | Lang::It => "blocked by policy".into(),
                 Lang::Da => "blokeret af politikken".into(),
+            });
+        }
+        if let Some(p) = purposes.get(&s.name) {
+            parts.push(match lang {
+                Lang::En | Lang::It => format!("for: {p}"),
+                Lang::Da => format!("til: {p}"),
             });
         }
         lines.push(format!("- {}: {}", s.name, parts.join(", ")));

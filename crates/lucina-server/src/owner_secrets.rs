@@ -449,6 +449,27 @@ pub async fn relay(st: &crate::AppState, mut body: Value) -> Result<Value, ApiEr
         let _ = lucina_item(&st.timeline, &format!("✅ {text}"), "secret_receipt", None);
         tracing::info!(name = %name, action = result["action"].as_str().unwrap_or(""), "owner secret saved");
         // After the receipt: the next request's card comes below it.
+        // What the secret is for: the card's reason, kept beside Lucina's audit log so her secrets
+        // status says it (lucina_secrets::purpose). Names and words only.
+        if let (Some(reason), Some(path)) = (
+            st.secret_requests.open_reason(request_id.as_deref(), &name),
+            st.secrets.as_ref().and_then(|s| s.config().purposes_path()),
+        ) {
+            let project = result["project"]["name"]
+                .as_str()
+                .or(result["project"]["slug"].as_str())
+                .unwrap_or("?");
+            let place = format!(
+                "{project} / {} / {}",
+                result["environment"].as_str().unwrap_or("?"),
+                result["path"].as_str().unwrap_or("/")
+            );
+            match lucina_secrets::purpose::record(&path, &name, &reason, &place, &lucina_store::timeutil::now_iso()) {
+                Ok(true) => tracing::info!(name = %name, "secret purpose recorded"),
+                Ok(false) => tracing::info!(name = %name, "secret purpose not kept: empty or looked like a value"),
+                Err(e) => tracing::warn!(name = %name, error = %e, "secret purpose not recorded"),
+            }
+        }
         let next = st.secret_requests.saved(request_id.as_deref(), &result);
         let mut out = result;
         out["receipt"] = json!(text);
@@ -1134,7 +1155,9 @@ fn secret_run_error(e: lucina_secrets::SecretError) -> ApiError {
     let mut message = e.to_string();
     lucina_secrets::redactor().redact_string(&mut message);
     let (status, code) = match &e {
-        lucina_secrets::SecretError::NotFound(_) => (404, "not_found"),
+        // Not the gateway's `not_found` (a missing route): secretary-server rewrites that code to
+        // "the secretary API lacks this route", which hid a missing secret on 2026-12-11.
+        lucina_secrets::SecretError::NotFound(_) => (404, "secret_not_found"),
         lucina_secrets::SecretError::Denied(..) => (403, "denied"),
         lucina_secrets::SecretError::OutOfScope(_) => (403, "denied"),
         lucina_secrets::SecretError::Unauthorized(_) => (401, "unauthorized"),

@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""lucinet-fill: the nezopt half of Lucina's browser secret fill, started by secret_run.
+
+    secret_run  name=AU_UNI_PASSWORD  run=["/home/nez/.local/bin/lucinet-fill",
+                                           "--node=<16-hex>", "--host=login.microsoftonline.com"]
+
+secret_run (lucina-secrets plan::run_command) places the value in $LUCINA_SECRET for this process
+only. This program takes it out of its own environment, starts a fixed command on tetris over
+ssh (Host tetris in ~/.ssh/config) and writes the value to that command's stdin. The value is not
+on any argv, not in the ssh child's environment, and not in what this prints: only the JSON line
+lucinet-fill-secret answers (ok, role, host, filled, submitted, error, why), re-checked here.
+
+No shell runs on either side with the value: ssh's remote command is a fixed path plus arguments
+validated below. See deploy/tetris/lucinet-fill-secret for the checks on tetris.
+"""
+import json, os, re, subprocess, sys
+
+REMOTE = "/usr/local/bin/lucinet-fill-secret"
+KEYS = {"ok", "role", "host", "filled", "submitted", "error", "why"}
+
+
+def say(obj, code):
+    print(json.dumps({k: v for k, v in obj.items() if k in KEYS}, sort_keys=True))
+    sys.exit(code)
+
+
+def main():
+    value = os.environ.pop("LUCINA_SECRET", "")
+    args, node, host, submit = sys.argv[1:], "", "", False
+    for a in args:
+        if a.startswith("--node="):
+            node = a[7:]
+        elif a.startswith("--host="):
+            host = a[7:].lower()
+        elif a == "--submit":
+            submit = True
+        else:
+            say({"ok": False, "error": "bad_args", "why": "use --node=<16-hex> --host=<host> [--submit]"}, 2)
+    if not re.fullmatch(r"[0-9a-f]{16}", node) or not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", host):
+        say({"ok": False, "error": "bad_args", "why": "--node is a 16-hex node id, --host a hostname"}, 2)
+    if not value:
+        say({"ok": False, "error": "no_value", "why": "start this through Lucina secrets (secret_run)"}, 2)
+    remote = [REMOTE, "--node", node, "--host", host] + (["--submit"] if submit else [])
+    env = {k: v for k, v in os.environ.items() if not k.startswith("LUCINA_SECRET")}
+    try:
+        p = subprocess.run(
+            ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "tetris", " ".join(remote)],
+            input=value.encode() + b"\n", capture_output=True, env=env, timeout=22,
+        )
+    except subprocess.TimeoutExpired:
+        say({"ok": False, "error": "timeout", "why": "tetris did not answer in time"}, 1)
+    finally:
+        value = None
+    lines = [l for l in p.stdout.decode(errors="replace").splitlines() if l.startswith("{")]
+    try:
+        reply = json.loads(lines[-1])
+    except (IndexError, ValueError):
+        say({"ok": False, "error": "no_reply", "why": f"tetris helper gave no answer (ssh exit {p.returncode})"}, 1)
+    say(reply, 0 if reply.get("ok") is True else 1)
+
+
+if __name__ == "__main__":
+    main()

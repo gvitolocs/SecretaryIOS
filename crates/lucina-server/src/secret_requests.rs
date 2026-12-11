@@ -683,6 +683,18 @@ impl SecretRequests {
 
     /// A save went through: close its request (by id, else by the names the broker returned) and
     /// post the next card. `result` is the broker's answer: names and fingerprint, never a value.
+    /// The reason of the open request a save answers (by id, else by name): that secret's purpose.
+    pub fn open_reason(&self, request: Option<&str>, key: &str) -> Option<String> {
+        self.with(|entries| {
+            entries
+                .iter()
+                .find(|e| e.status.open() && request.is_some_and(|id| e.id == id))
+                .or_else(|| entries.iter().find(|e| e.status.open() && !e.name.is_empty() && e.name == key))
+                .map(|e| e.reason.trim().to_owned())
+                .filter(|r| !r.is_empty())
+        })
+    }
+
     pub fn saved(&self, request: Option<&str>, result: &Value) -> Option<String> {
         let key = result["key"].as_str().unwrap_or("");
         let env = result["environment"].as_str().unwrap_or("");

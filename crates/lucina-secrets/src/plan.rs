@@ -332,6 +332,23 @@ mod tests {
         assert!(check_env("LD_PRELOAD").is_err());
     }
 
+    /// The browser fill (docs/lucina-rust/BROWSER-SECRET-FILL.md) is a program secret_run may
+    /// start; the ssh it uses inside stays out of reach of `run`.
+    #[test]
+    fn the_browser_fill_is_a_tool_and_ssh_is_not() {
+        check_run(&[
+            "/home/nez/.local/bin/lucinet-fill".into(),
+            "--node=00000000000053a0".into(),
+            "--host=login.microsoftonline.com".into(),
+            "--submit".into(),
+        ])
+        .unwrap();
+        assert!(check_run(&["ssh".into(), "tetris".into()]).is_err());
+        assert!(check_run(&["/usr/bin/ssh".into(), "tetris".into()]).is_err());
+        assert!(check_run(&["sh".into(), "-c".into()]).is_err());
+        assert!(check_run(&["/home/nez/.local/bin/lucinet-fill".into(), "--host=a.b; xdotool type x".into()]).is_err());
+    }
+
     #[test]
     fn the_brief_names_the_reference_and_not_a_value() {
         let job = Job {

@@ -225,9 +225,27 @@ pub struct SecretsConfig {
     pub redaction: RedactionConfig,
     #[serde(default)]
     pub refs: BTreeMap<String, String>,
+    /// What each secret is for, by exact name (`[purposes]`, `NAME = "site / account / why"`).
+    /// Words only, never a value. Wins over a purpose recorded from a card.
+    #[serde(default)]
+    pub purposes: BTreeMap<String, String>,
+    /// Where purposes recorded from `secret_request` cards are kept. Default: beside the audit log.
+    #[serde(default)]
+    pub purposes_file: Option<PathBuf>,
 }
 
 impl SecretsConfig {
+    /// `purposes_file`, else `secret-purposes.json` beside the audit log.
+    pub fn purposes_path(&self) -> Option<PathBuf> {
+        self.purposes_file.clone().or_else(|| {
+            self.audit
+                .path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(|d| d.join("secret-purposes.json"))
+        })
+    }
+
     pub fn from_toml(text: &str) -> Result<Self, SecretError> {
         let cfg: Self = toml::from_str(text).map_err(|e| SecretError::Config(e.to_string()))?;
         cfg.validate()?;
