@@ -184,6 +184,10 @@ function resolveText(text) {
   return null;
 }
 
+// Declared above the seeding below: `createCustom` runs while the module loads, and a `const`
+// further down is still in its temporal dead zone when it does.
+const clip = (s) => String(s ?? "").trim().slice(0, 200);
+
 function createCustom(text) {
   const name = clip(text);
   const o = { id: newCustomId(), kind: "custom", names: { it: name, en: name, da: name }, aliases: [name], section: "other", icon: null, needsTranslation: true };
@@ -288,7 +292,6 @@ const listState = (list, lang) => ({
 
 // ---------- Ops (same semantics as src/lib/shoppingOps.ts) ----------
 
-const clip = (s) => String(s ?? "").trim().slice(0, 200);
 const qty = (q) => (typeof q === "number" && Number.isFinite(q) && q > 0 ? q : null);
 const nextPos = (list) => list.items.reduce((m, i) => (i.status === "needed" && i.position > m ? i.position : m), 0) + 1;
 const active = (list, id) => list.items.find((i) => i.id === id && i.status !== "removed");

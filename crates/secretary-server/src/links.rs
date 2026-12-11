@@ -506,7 +506,7 @@ pub fn text_field(field: &str, v: &str, max: usize) -> Result<String, ApiError> 
     Ok(t.to_owned())
 }
 
-fn private_ip(ip: IpAddr) -> bool {
+pub(crate) fn private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
             v.is_loopback()
@@ -1444,9 +1444,9 @@ async fn custom_remove(
     Ok(Json(json!({"removed": true})))
 }
 
-/// Who may not manage links (Lucina's service token is read/write for the
-/// calendar only).
-fn owner_only(ident: &Identity) -> Result<(), ApiError> {
+/// Who may not manage links or plugins (Lucina's service token is read/write for
+/// the calendar only).
+pub(crate) fn owner_only(ident: &Identity) -> Result<(), ApiError> {
     if ident.device_id == crate::auth::SERVICE_DEVICE_ID {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,

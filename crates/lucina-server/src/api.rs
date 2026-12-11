@@ -476,6 +476,10 @@ async fn route(
     if resource == Some("vault") {
         return crate::vault_sync::route(method, uri, &parts[1..], body).await;
     }
+    // Dynamic plugins (crate::plugins): the local loopback registry and the proxy for a plugin's UI and API.
+    if resource == Some("plugins") {
+        return crate::plugins::route(method, uri, headers, &parts[1..], body).await;
+    }
     // Lucina Notebooks (crate::notebooks): the lucina-notebooks router.
     if resource == Some("notebooks") {
         return Ok(crate::notebooks::route(st, method, uri, headers, body).await);

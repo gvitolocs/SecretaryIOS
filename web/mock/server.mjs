@@ -1989,6 +1989,75 @@ async function handlePasswordChange(req, res) {
   send(res, 200, { changed: true, sessionsRevoked: revoked });
 }
 
+// Dynamic plugins (LT-C007). The store the web's Plugins page reads, mirroring
+// crates/secretary-server/src/plugins.rs: the same three install shapes, the same refusals, the
+// same reply bodies, so the page behaves here as it does against p1. `LUCINA_PLUGINS` is what a
+// live Lucina would report; a manifest URL cannot be fetched from the mock, so it stands for
+// itself with an id made from its host.
+const PLUGIN_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const MAX_BUNDLE_HTML = 1024 * 1024;
+const LUCINA_PLUGINS = [
+  { id: "trading", name: "Trading", version: "1.2.0", description: "Bitvavo balances and orders", icon: "chart", online: true },
+  { id: "weather", name: "Weather", version: "0.4.1", description: "The week ahead, in one line", icon: "cloud", online: false },
+];
+const installedPlugins = new Map();
+
+const pluginSummary = (p) => ({
+  id: p.id,
+  name: p.name,
+  version: p.version,
+  description: p.description ?? null,
+  icon: p.icon ?? null,
+  uiPath: `/v1/plugins/${p.id}/ui/`,
+  apiPrefix: `/v1/plugins/${p.id}/api/`,
+  sourceKind: p.sourceKind,
+  sourceUrl: p.sourceUrl ?? null,
+  apiBase: p.apiBase ?? null,
+  enabled: true,
+  installedAt: p.installedAt,
+  hasInlineUi: !!p.html,
+});
+
+const rememberPlugin = (p) => {
+  const stored = { ...p, installedAt: iso() };
+  installedPlugins.set(stored.id, stored);
+  return pluginSummary(stored);
+};
+
+const lucinaCatalogEntry = (p) => ({
+  id: p.id,
+  name: p.name,
+  version: p.version,
+  description: p.description ?? null,
+  icon: p.icon ?? null,
+  sourceKind: "lucina",
+  online: p.online,
+  installed: installedPlugins.has(p.id),
+});
+
+/** The page a plugin without its own HTML gets: a counter that talks to its API through the bridge. */
+function demoPluginHtml(plugin) {
+  const relay = `/v1/plugins/${plugin.id}/api/echo`;
+  const count = `<p>A page served for <b>${plugin.name}</b>, installed as ${plugin.sourceKind}.</p>
+<button id="go">Ask the plugin</button><pre id="out">nothing yet</pre>
+<script>
+var n = 0;
+function call() {
+  n += 1;
+  var id = "demo-" + n;
+  var done = function (e) {
+    if (!e.data || e.data.__secretaryPluginResponse !== true || e.data.id !== id) return;
+    window.removeEventListener("message", done);
+    document.getElementById("out").textContent = JSON.stringify(e.data, null, 2);
+  };
+  window.addEventListener("message", done);
+  window.parent.postMessage({ __secretaryPluginFetch: true, id: id, method: "POST", path: "${relay}", body: { hello: n } }, "*");
+}
+document.getElementById("go").addEventListener("click", call);
+</script>`;
+  return `<!doctype html><meta charset="utf-8"><title>${plugin.name}</title>${count}`;
+}
+
 async function route(req, res) {
   const url = new URL(req.url ?? "/", "http://mock.local");
   const path = url.pathname.replace(/\/+$/, "") || "/";
@@ -2218,6 +2287,96 @@ async function route(req, res) {
     item.updatedAt = iso();
     // Like Lucina: PATCH answers only {id, product, status}, product = raw name.
     return send(res, 200, { id: item.id, product: item.rawName, status: item.status });
+  }
+
+  // --- dynamic plugins (LT-C007) ---
+  if (path === "/v1/plugins" && method === "GET") {
+    return send(res, 200, {
+      ok: true,
+      plugins: [...installedPlugins.values()].map(pluginSummary),
+      catalog: LUCINA_PLUGINS.map(lucinaCatalogEntry),
+    });
+  }
+
+  if (path === "/v1/plugins/install" && method === "POST") {
+    const body = await readJson(req);
+    const text = (v) => (typeof v === "string" ? v.trim() : "");
+    const filled = (v) => (typeof v === "string" ? !!v.trim() : !!v);
+    if ([body.lucinaId, body.sourceUrl, body.bundle].filter(filled).length !== 1) {
+      return fail(res, 400, "bad_request", "install: give exactly one of lucinaId, sourceUrl or bundle");
+    }
+    // A lucina:// address names the same thing as a lucinaId, as it does on the server.
+    const rawSource = text(body.sourceUrl);
+    const lucinaId =
+      text(body.lucinaId) ||
+      (/^lucina:\/\//i.test(rawSource) ? rawSource.replace(/^lucina:\/\//i, "").replace(/^\/+|\/+$/g, "") : "");
+    if (lucinaId) {
+      if (!PLUGIN_ID.test(lucinaId)) return fail(res, 400, "bad_request", "lucinaId: letters, digits and dashes only");
+      const entry = LUCINA_PLUGINS.find((p) => p.id === lucinaId);
+      if (!entry) return fail(res, 404, "not_found", "Lucina reports no plugin with that id");
+      if (!entry.online) return fail(res, 503, "plugin_unavailable", "the plugin's service is not answering");
+      return send(res, 200, { ok: true, plugin: rememberPlugin({ ...entry, sourceKind: "lucina", sourceUrl: `lucina://${entry.id}` }) });
+    }
+    if (body.bundle) {
+      const id = text(body.bundle.id);
+      if (!PLUGIN_ID.test(id)) return fail(res, 400, "bad_request", "bundle.id: letters, digits and dashes only");
+      const html = String(body.bundle.html ?? "");
+      if (html.length > MAX_BUNDLE_HTML) return fail(res, 413, "payload_too_large", `bundle.html is over ${MAX_BUNDLE_HTML} bytes`);
+      const name = text(body.bundle.name);
+      const version = text(body.bundle.version);
+      if (!name || name.length > 120) return fail(res, 400, "bad_request", "bundle.name: 1-120 characters");
+      if (!version || version.length > 40) return fail(res, 400, "bad_request", "bundle.version: 1-40 characters");
+      return send(res, 200, {
+        ok: true,
+        plugin: rememberPlugin({
+          id,
+          name,
+          version,
+          description: text(body.bundle.description) || null,
+          icon: text(body.bundle.icon) || null,
+          html,
+          sourceKind: "bundle",
+        }),
+      });
+    }
+    if (!/^https:\/\//i.test(rawSource)) return fail(res, 400, "bad_request", "sourceUrl: must be an https:// address");
+    const host = rawSource.replace(/^https:\/\//i, "").split(/[/?#]/)[0];
+    const slug = host.toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/^-+|-+$/g, "");
+    const id = slug.split("-").reverse().join("-");
+    if (!PLUGIN_ID.test(id)) return fail(res, 400, "bad_request", "sourceUrl: the manifest id is not a plugin id");
+    return send(res, 200, {
+      ok: true,
+      plugin: rememberPlugin({
+        id,
+        name: host,
+        version: "1.0",
+        description: null,
+        icon: null,
+        sourceKind: "manifest_url",
+        sourceUrl: rawSource,
+        apiBase: rawSource.replace(/\/plugin\.json.*$/i, "/api/"),
+      }),
+    });
+  }
+
+  const pluginMatch = path.match(/^\/v1\/plugins\/([^/]+)(?:\/(ui|api)(?:\/(.*))?)?$/);
+  if (pluginMatch) {
+    const id = decodeURIComponent(pluginMatch[1]);
+    const part = pluginMatch[2];
+    const plugin = installedPlugins.get(id);
+    if (!plugin) return fail(res, 404, "not_found", "No such plugin.");
+    if (!part) {
+      if (method !== "DELETE") return fail(res, 405, "method_not_allowed", "Method not allowed.");
+      installedPlugins.delete(id);
+      return send(res, 200, { ok: true, removed: true });
+    }
+    if (part === "ui") {
+      if (method !== "GET") return fail(res, 405, "method_not_allowed", "Method not allowed.");
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+      return res.end(plugin.html ?? demoPluginHtml(plugin));
+    }
+    const sent = ["POST", "PUT", "PATCH"].includes(method) ? await readJson(req) : undefined;
+    return send(res, 200, { ok: true, plugin: id, path: pluginMatch[3] ?? "", method, echo: sent ?? null });
   }
 
   return fail(res, 404, "not_found", "Not found.");
