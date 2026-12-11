@@ -3292,7 +3292,7 @@ mod tests {
         let body = json!({
             "protocol": "imap",
             "email": "ada@example.com",
-            "secret": "sq3v-abcdef-7k9m",
+            "secret": "aaaa-bbbb-cccc-dddd",
             "imap_host": "imap.example.com",
             "imap_port": 993,
         });
@@ -3300,8 +3300,8 @@ mod tests {
         assert_eq!(account.path(), "/api/secretary/mail/register/account");
         assert_eq!(account.body(), Some(&body));
         // The secret is a body field: it is not in the path and not in `Debug`.
-        assert!(!account.path().contains("sq3v"));
-        assert!(!format!("{account:?}").contains("sq3v"));
+        assert!(!account.path().contains("aaaa"));
+        assert!(!format!("{account:?}").contains("aaaa"));
         for bad in [
             json!({"email": "a@b.co", "secret": "x"}),
             json!({"protocol": "imap", "email": "a@b.co"}),
