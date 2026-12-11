@@ -5,19 +5,28 @@
 //! the effect worker runs. `POST /v1/worker/drain` is that worker. Rewind
 //! stays off, matching the server's Lucina-agents capabilities.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use lucina_agents::types::{Capabilities, PersistenceHandle, RuntimeInfo};
-use lucina_agents::{PermissionResponse, StreamEvent};
+use lucina_agents::{PermissionResponse, StreamEvent, TimelineItem};
 use serde_json::{json, Value};
+use tokio::task::JoinHandle;
 
 use crate::process::resolve_program;
 use crate::provider::{EventSink, Provider, ProviderError, ProviderInfo, Session, SessionConfig};
 
 pub const ID: &str = "control";
 const DEFAULT_URL: &str = "http://127.0.0.1:32123";
+/// `POST /v1/worker/drain` blocks for the whole model call.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(300);
+/// Every other endpoint answers at once.
+const QUICK_TIMEOUT: Duration = Duration::from_secs(15);
+/// A drain can land while an interrupt is still being written to the run.
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+const POLL_CAP: Duration = Duration::from_secs(300);
 
 pub struct ControlProvider {
     pub base_url: String,
@@ -82,7 +91,7 @@ impl Provider for ControlProvider {
             base_url: self.base_url.clone(),
             session_id,
             events,
-            turn: Mutex::new(None),
+            running: Mutex::new(None),
         }))
     }
 
@@ -100,7 +109,7 @@ impl Provider for ControlProvider {
             base_url: self.base_url.clone(),
             session_id: handle.session_id.clone(),
             events,
-            turn: Mutex::new(None),
+            running: Mutex::new(None),
         }))
     }
 }
@@ -109,16 +118,22 @@ struct ControlSession {
     base_url: String,
     session_id: String,
     events: EventSink,
-    turn: Mutex<Option<String>>,
+    running: Mutex<Option<Running>>,
 }
 
-impl ControlSession {
-    fn client() -> reqwest::Client {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    }
+/// The turn in flight: the task that drains it, and the slot its one terminal
+/// event is claimed from.
+struct Running {
+    run_id: String,
+    task: JoinHandle<()>,
+    terminal: Arc<AtomicBool>,
+}
+
+fn http(timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 #[async_trait]
@@ -137,8 +152,8 @@ impl Session for ControlSession {
                 "the control plane refused an empty turn",
             ));
         }
-        let http = Self::client();
-        let created = http
+        let quick = http(QUICK_TIMEOUT);
+        let created = quick
             .post(format!(
                 "{}/v1/threads/{}/turns",
                 self.base_url, self.session_id
@@ -147,6 +162,12 @@ impl Session for ControlSession {
             .send()
             .await
             .map_err(|e| ProviderError::new(format!("the control plane is not reachable: {e}")))?;
+        if created.status() == reqwest::StatusCode::CONFLICT {
+            let busy = created.text().await.unwrap_or_default();
+            return Err(ProviderError::new(format!(
+                "the control plane is busy with another turn: {busy}"
+            )));
+        }
         if !created.status().is_success() {
             let status = created.status();
             let body = created.text().await.unwrap_or_default();
@@ -162,39 +183,40 @@ impl Session for ControlSession {
         if run_id.is_empty() {
             return Err(ProviderError::new("the control plane returned no runId"));
         }
-        *self.turn.lock().unwrap_or_else(|p| p.into_inner()) = Some(run_id.clone());
+        let previous = self
+            .running
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(previous) = previous {
+            previous.task.abort();
+            emit_terminal(
+                &previous.terminal,
+                &self.events,
+                StreamEvent::TurnCanceled {
+                    provider: ID.into(),
+                    turn_id: Some(previous.run_id),
+                    reason: "Superseded by a new turn".into(),
+                },
+            );
+        }
         let _ = self.events.send(StreamEvent::TurnStarted {
             provider: ID.into(),
             turn_id: Some(run_id.clone()),
         });
-        let drained = http
-            .post(format!("{}/v1/worker/drain", self.base_url))
-            .send()
-            .await
-            .map_err(|e| ProviderError::new(format!("the control plane drain: {e}")))?;
-        if !drained.status().is_success() {
-            let status = drained.status();
-            let text = drained.text().await.unwrap_or_default();
-            let _ = self.events.send(StreamEvent::TurnFailed {
-                provider: ID.into(),
-                turn_id: Some(run_id.clone()),
-                error: format!("drain failed ({status}): {text}"),
-                code: None,
-                diagnostic: None,
-            });
-            return Ok(run_id);
-        }
-        let thread = http
-            .get(format!("{}/v1/threads/{}", self.base_url, self.session_id))
-            .send()
-            .await
-            .map_err(|e| ProviderError::new(format!("the control plane thread: {e}")))?
-            .error_for_status()
-            .map_err(|e| ProviderError::new(format!("the control plane thread: {e}")))?
-            .json::<Value>()
-            .await
-            .map_err(|e| ProviderError::new(format!("the control plane thread: {e}")))?;
-        let _ = self.events.send(event_for_run(&thread, &run_id));
+        let terminal = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(drive_turn(
+            self.base_url.clone(),
+            self.session_id.clone(),
+            run_id.clone(),
+            self.events.clone(),
+            terminal.clone(),
+        ));
+        *self.running.lock().unwrap_or_else(|p| p.into_inner()) = Some(Running {
+            run_id: run_id.clone(),
+            task,
+            terminal,
+        });
         Ok(run_id)
     }
 
@@ -204,11 +226,16 @@ impl Session for ControlSession {
     }
 
     async fn interrupt(&self) -> Result<(), ProviderError> {
-        let run_id = self.turn.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let run_id = self
+            .running
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|turn| turn.run_id.clone());
         let Some(run_id) = run_id else {
             return Ok(());
         };
-        let _ = Self::client()
+        let _ = http(QUICK_TIMEOUT)
             .post(format!(
                 "{}/v1/threads/{}/turns/{run_id}/terminal",
                 self.base_url, self.session_id
@@ -258,12 +285,128 @@ impl Session for ControlSession {
     }
 }
 
-/// Map a `GET /v1/threads/{id}` body onto one stream event.
-pub fn event_for_run(thread: &Value, run_id: &str) -> StreamEvent {
-    let run = thread["runs"].as_array().and_then(|runs| {
+/// Run the worker for one committed turn and report how the control plane ended it.
+///
+/// The drain call blocks for the whole model call, so this runs as a task and the
+/// turn's id is already back with the caller. `terminal` is claimed once, so an
+/// interrupt that races the drain still leaves exactly one terminal event.
+async fn drive_turn(
+    base_url: String,
+    session_id: String,
+    run_id: String,
+    events: EventSink,
+    terminal: Arc<AtomicBool>,
+) {
+    let failed = |error: String| StreamEvent::TurnFailed {
+        provider: ID.into(),
+        turn_id: Some(run_id.clone()),
+        error,
+        code: None,
+        diagnostic: None,
+    };
+    let drained = http(DRAIN_TIMEOUT)
+        .post(format!("{base_url}/v1/worker/drain"))
+        .send()
+        .await;
+    match drained {
+        Err(e) => {
+            emit_terminal(
+                &terminal,
+                &events,
+                failed(format!("the control plane drain: {e}")),
+            );
+            return;
+        }
+        Ok(reply) if !reply.status().is_success() => {
+            let status = reply.status();
+            let body = reply.text().await.unwrap_or_default();
+            emit_terminal(
+                &terminal,
+                &events,
+                failed(format!("the control plane drain failed ({status}): {body}")),
+            );
+            return;
+        }
+        Ok(_) => {}
+    }
+    let poll = http(QUICK_TIMEOUT);
+    let mut waited = Duration::ZERO;
+    let thread = loop {
+        let body = match fetch_thread(&poll, &base_url, &session_id).await {
+            Ok(body) => body,
+            Err(e) => {
+                emit_terminal(
+                    &terminal,
+                    &events,
+                    failed(format!("the control plane thread: {e}")),
+                );
+                return;
+            }
+        };
+        if run_phase(&body, &run_id) != "running" || waited >= POLL_CAP {
+            break body;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+        waited += POLL_INTERVAL;
+    };
+    if let Some(text) = assistant_text(&thread, &run_id) {
+        let _ = events.send(StreamEvent::Timeline {
+            provider: ID.into(),
+            item: TimelineItem::AssistantMessage {
+                text,
+                message_id: None,
+            },
+            turn_id: Some(run_id.clone()),
+        });
+    }
+    emit_terminal(&terminal, &events, event_for_run(&thread, &run_id));
+}
+
+/// Send this turn's terminal event, once: whoever claims the slot first reports it.
+fn emit_terminal(terminal: &AtomicBool, events: &EventSink, event: StreamEvent) {
+    if !terminal.swap(true, Ordering::SeqCst) {
+        let _ = events.send(event);
+    }
+}
+
+async fn fetch_thread(
+    http: &reqwest::Client,
+    base_url: &str,
+    session_id: &str,
+) -> Result<Value, reqwest::Error> {
+    http.get(format!("{base_url}/v1/threads/{session_id}"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await
+}
+
+fn run_of<'a>(thread: &'a Value, run_id: &str) -> Option<&'a Value> {
+    thread["runs"].as_array().and_then(|runs| {
         runs.iter()
             .find(|run| run["runId"].as_str() == Some(run_id))
-    });
+    })
+}
+
+fn run_phase<'a>(thread: &'a Value, run_id: &str) -> &'a str {
+    run_of(thread, run_id)
+        .and_then(|run| run["phase"].as_str())
+        .unwrap_or("running")
+}
+
+/// What the model answered, when the run carries it.
+fn assistant_text(thread: &Value, run_id: &str) -> Option<String> {
+    run_of(thread, run_id)
+        .and_then(|run| run["assistant"].as_str())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+/// Map a `GET /v1/threads/{id}` body onto one stream event.
+pub fn event_for_run(thread: &Value, run_id: &str) -> StreamEvent {
+    let run = run_of(thread, run_id);
     let phase = run
         .and_then(|run| run["phase"].as_str())
         .unwrap_or("failed");
