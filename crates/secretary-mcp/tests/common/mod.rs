@@ -25,13 +25,14 @@ pub const OWNER_PASSWORD: &str = "correct horse battery";
 /// Every tool a `read,chat,write` token is served, in listing order.
 /// `tests/mcp.rs` matches `tools/list` against it name by name, and `tests/cli.rs`
 /// holds the CLI-issued token to the same list.
-pub const ALL_TOOLS: [&str; 63] = [
+pub const ALL_TOOLS: [&str; 64] = [
     "ask_lucina",
     "lucina_decide",
     "lucina_decision_status",
     "lucina_decision_withdraw",
     "secret_request",
     "secret_run",
+    "bitvavo_balance",
     "lucina_job_status",
     "lucina_timeline",
     "shopping_list",
@@ -94,13 +95,14 @@ pub const ALL_TOOLS: [&str; 63] = [
 /// The tools of a `read,chat` token: `ALL_TOOLS` without the twenty that need
 /// `write` — the only tools the default scopes miss, since none of them is
 /// `computer`, `agents`, `notebooks` or `photos`.
-pub const READ_CHAT_TOOLS: [&str; 43] = [
+pub const READ_CHAT_TOOLS: [&str; 44] = [
     "ask_lucina",
     "lucina_decide",
     "lucina_decision_status",
     "lucina_decision_withdraw",
     "secret_request",
     "secret_run",
+    "bitvavo_balance",
     "lucina_job_status",
     "lucina_timeline",
     "shopping_list",
@@ -568,6 +570,10 @@ async fn handle(
             Json(json!({"name": body["name"], "project": body["project"], "environment": body["environment"], "path": body["path"].as_str().unwrap_or("/"),
                 "command": command, "exit": 0, "output": "ok"})).into_response()
         }
+        ("GET", ["v1", "bitvavo", "balance"]) => Json(json!({"venue":"bitvavo","mode":"read","base_currency":"EUR","assets":[
+            {"symbol":"BTC","available":0.0022,"in_order":0.0,"held":0.0022,"price_eur":43000.0,"value_eur":94.6},
+            {"symbol":"ADA","available":12.5,"in_order":1.0,"held":12.5,"price_eur":null,"value_eur":null}
+        ],"total_value_eur":94.6,"unpriced":["ADA"]})).into_response(),
         ("GET", ["v1", "jobs", id]) => Json(json!({"id":id,"status":"done","action":"research","result":"Found it","error":null,"createdAt":"t0","startedAt":"t1","finishedAt":"t2"})).into_response(),
         ("POST", ["v1", "chat"]) => {
             let msg = body["message"].as_str().unwrap_or("");

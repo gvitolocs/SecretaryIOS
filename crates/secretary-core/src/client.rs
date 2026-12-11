@@ -160,6 +160,13 @@ impl Call {
         Self::new(Method::GET, &["secrets", "requests"])
     }
 
+    /// `GET /bitvavo/balance`: the owner's Bitvavo balance, read through
+    /// LucinaTrading. It takes nothing and returns `lucina-trading`'s own JSON
+    /// with the two keys removed: the balance is the answer, never a command.
+    pub fn bitvavo_balance() -> Self {
+        Self::new(Method::GET, &["bitvavo", "balance"])
+    }
+
     /// `POST /secrets/requests/<id>/dismiss`: "Not now" on a request's card.
     pub fn secret_request_dismiss(id: &str) -> Result<Self> {
         if id.is_empty()
@@ -2270,6 +2277,19 @@ mod tests {
         assert!(Call::withdraw_decision("dc-012345abcdef", Some(&"é".repeat(500))).is_ok());
         assert!(Call::withdraw_decision("dc-012345abcdef", Some(&"é".repeat(501))).is_err());
         assert!(Call::withdraw_decision("dc-012345ABCDEF", None).is_err());
+    }
+
+    #[test]
+    fn bitvavo_balance_is_one_get_with_no_input() {
+        let c = client("http://h:1");
+        let call = Call::bitvavo_balance();
+        assert_eq!(call.method(), &Method::GET);
+        assert_eq!(
+            c.url(&call).as_str(),
+            "http://h:1/api/secretary/bitvavo/balance"
+        );
+        assert_eq!(call.path(), "/api/secretary/bitvavo/balance");
+        assert!(call.body().is_none(), "the balance tool takes nothing");
     }
 
     #[test]
