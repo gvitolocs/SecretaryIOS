@@ -38,8 +38,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path as PathExtract, State};
+use axum::extract::{DefaultBodyLimit, Path as PathExtract, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::middleware::{from_fn, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 use axum::{Extension, Json, Router};
@@ -69,8 +70,13 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const EXTERNAL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The policy of every plugin UI: an opaque origin, nothing loaded, nothing
-/// reached, framable only by this app.
-pub const SANDBOX_CSP: &str = "sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'none'; frame-ancestors 'self'; base-uri 'none'";
+/// reached, no form leaving, framable only by this app.
+pub const SANDBOX_CSP: &str = "sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'none'; form-action 'none'; frame-ancestors 'self'; base-uri 'none'";
+
+/// The policy of an answer from the API relay. A plugin's bytes travel over the
+/// gateway's own origin here, so the answer is inert: no script, no document, no
+/// framing and nothing the browser is free to guess a type for.
+pub const API_CSP: &str = "sandbox; default-src 'none'; frame-ancestors 'none'";
 
 // ------------------------------------------------------------------ the store
 
@@ -275,23 +281,28 @@ impl PluginStore {
         Ok(req)
     }
 
-    fn lucina_url(&self, path: &str) -> Result<String, ApiError> {
-        Ok(format!("{}{path}", self.lucina()?.base))
+    /// A plugin's own address on Lucina: `prefix` is where that plugin lives
+    /// (`/api/secretary/plugins/{id}/api`), `rest` is pushed under it. A `rest` that would
+    /// leave that prefix, or a prefix that does not survive parsing, is a 404 and nothing
+    /// is fetched.
+    fn lucina_inside(&self, prefix: &str, rest: &str) -> Result<reqwest::Url, ApiError> {
+        upstream_url(&self.lucina()?.base, prefix, rest).ok_or_else(ApiError::not_found)
     }
 
-    /// A `GET` of a plugin's page or manifest through Lucina.
-    async fn lucina_get(&self, path: &str, accept: &str) -> Result<reqwest::Response, ApiError> {
-        let url = self.lucina_url(path)?;
-        let mut req = self
-            .call(&Method::GET, &url, true)?
-            .header(header::ACCEPT, accept);
-        if path.ends_with("plugin.json") {
-            // A manifest read at install time, not a live call.
-            req = req.timeout(CALL_TIMEOUT);
-        } else {
-            req = req.timeout(CALL_TIMEOUT);
-        }
-        req.send().await.map_err(|e| unreachable(&e))
+    /// A `GET` of a plugin's page through Lucina.
+    async fn lucina_get(
+        &self,
+        prefix: &str,
+        rest: &str,
+        accept: &str,
+    ) -> Result<reqwest::Response, ApiError> {
+        let url = self.lucina_inside(prefix, rest)?;
+        self.call(&Method::GET, url.as_str(), true)?
+            .header(header::ACCEPT, accept)
+            .timeout(CALL_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| unreachable(&e))
     }
 
     /// What Lucina has on its own machine. No answer is an empty catalog, not an
@@ -302,7 +313,7 @@ impl PluginStore {
         }
         let got = tokio::time::timeout(
             CATALOG_TIMEOUT,
-            self.lucina_get("/api/secretary/plugins", "application/json"),
+            self.lucina_get("/api/secretary/plugins", "", "application/json"),
         )
         .await;
         let list = match got {
@@ -369,6 +380,15 @@ fn too_large(field: &str, limit: usize) -> ApiError {
     )
 }
 
+/// A plugin that was installed without an API to relay.
+fn no_api() -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "plugin_api_missing",
+        "this plugin offers no API",
+    )
+}
+
 /// The part after `…/ui` or `…/api`: plain segments, so a pane cannot walk out of
 /// its own prefix. The rules of `notebooks::upstream_path`.
 pub fn safe_rest(rest: &str) -> Option<String> {
@@ -376,16 +396,67 @@ pub fn safe_rest(rest: &str) -> Option<String> {
     if r.is_empty() {
         return Some(String::new());
     }
-    let ok = r.len() <= 512
-        && r.split('/').all(|seg| {
-            !seg.is_empty()
-                && seg != "."
-                && seg != ".."
-                && seg
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-._~%:@".contains(&b))
-        });
+    let ok = r.len() <= 512 && r.split('/').all(safe_segment);
     ok.then(|| r.to_owned())
+}
+
+/// One segment of a path we are about to put on the wire: letters, digits and
+/// `-._~:@`, nothing else. No percent, because this is the *decoded* form and a `%` left
+/// in it means somebody encoded twice and something else will decode once more; no
+/// backslash, which some servers read as a separator; no dot segment, which every URL
+/// parser resolves. A byte outside this set is a 404 and nothing is fetched.
+fn safe_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~:@".contains(&b))
+}
+
+/// Whether `path` is `prefix` or lies below it, on a segment boundary (`/api` is not
+/// `/apiary`). Both sides are compared without their slashes, so a stored prefix that
+/// ends with one still matches.
+fn path_under(path: &str, prefix: &str) -> bool {
+    fn cut(p: &str) -> &str {
+        p.trim_matches('/')
+    }
+    let (path, prefix) = (cut(path), cut(prefix));
+    prefix.is_empty()
+        || path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|r| r.starts_with('/'))
+}
+
+/// An upstream address: `base`, then `prefix` as its path, then `rest` pushed under it —
+/// segment by segment with `path_segments_mut`, never by formatting a string, so a segment
+/// cannot start a new authority, a query or a fragment.
+///
+/// The result is then checked on its final form: the origin is still `base`'s and the path
+/// is still under `prefix`. Both are required, because a plugin record is read from a file
+/// that can have been edited, and because a prefix that did not survive parsing would be a
+/// different plugin's path. `None` is a 404 with nothing fetched.
+fn upstream_url(base: &str, prefix: &str, rest: &str) -> Option<reqwest::Url> {
+    let mut url = reqwest::Url::parse(base.trim()).ok()?;
+    let origin = url.origin();
+    let head: Vec<&str> = prefix.split('/').filter(|s| !s.is_empty()).collect();
+    let tail: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    if !head.iter().all(|s| safe_segment(s)) || !tail.iter().all(|s| safe_segment(s)) {
+        return None;
+    }
+    // A directory prefix keeps its trailing slash: a static server answers `/ui/` and `/ui`
+    // as two different things, and the pane asked for the one it was given.
+    let keep_slash = prefix.ends_with('/') && tail.is_empty();
+    {
+        let mut segs = url.path_segments_mut().ok()?;
+        segs.clear().extend(head);
+        segs.extend(tail);
+    }
+    if keep_slash && !url.path().ends_with('/') {
+        url.set_path(&format!("{}/", url.path()));
+    }
+    (url.origin() == origin && path_under(url.path(), prefix)).then_some(url)
 }
 
 /// A sub-path a manifest names for its UI or its API: short and path-safe, else
@@ -511,12 +582,22 @@ fn source_error(why: &str) -> ApiError {
 
 /// A manifest as JSON, from Lucina (a path under its base) or from the internet
 /// (an absolute, already guarded URL).
-async fn get_json(url: &str, store: &PluginStore, lucina: bool) -> Result<Value, ApiError> {
+async fn get_json(
+    url: &reqwest::Url,
+    store: &PluginStore,
+    lucina: bool,
+) -> Result<Value, ApiError> {
     let resp = if lucina {
-        store.lucina_get(url, "application/json").await?
+        store
+            .call(&Method::GET, url.as_str(), true)?
+            .header(header::ACCEPT, "application/json")
+            .timeout(CALL_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| unreachable(&e))?
     } else {
         store
-            .call(&Method::GET, url, false)?
+            .call(&Method::GET, url.as_str(), false)?
             .timeout(EXTERNAL_TIMEOUT)
             .send()
             .await
@@ -642,6 +723,10 @@ fn sandboxed(status: StatusCode, content_type: &str, body: Vec<u8>) -> Response 
             (
                 header::CONTENT_SECURITY_POLICY,
                 HeaderValue::from_static(SANDBOX_CSP),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
             ),
         ],
         body,
@@ -774,12 +859,9 @@ async fn build(store: &PluginStore, req: InstallRequest) -> Result<InstalledPlug
 
     // (a) a service on Lucina's machine.
     if let Some(id) = lucina_id(&req)? {
-        let m = get_json(
-            &format!("/api/secretary/plugins/{id}/plugin.json"),
-            store,
-            true,
-        )
-        .await?;
+        let manifest =
+            store.lucina_inside(&format!("/api/secretary/plugins/{id}"), "plugin.json")?;
+        let m = get_json(&manifest, store, true).await?;
         let (mid, name, version) = manifest_fields(&m)?;
         if mid != id {
             tracing::warn!(id, manifest = %mid, "a plugin manifest names another id");
@@ -814,7 +896,7 @@ async fn build(store: &PluginStore, req: InstallRequest) -> Result<InstalledPlug
 
     // (b) a public HTTPS manifest.
     let url = public_https(req.source_url.as_deref().unwrap_or_default(), "sourceUrl").await?;
-    let m = get_json(url.as_str(), store, false).await?;
+    let m = get_json(&url, store, false).await?;
     let (id, name, version) = manifest_fields(&m)?;
     if !valid_plugin_id(&id) {
         return Err(bad("id", "the manifest id is not a plugin id"));
@@ -987,11 +1069,11 @@ async fn ui(st: AppState, ident: Identity, id: String, rest: String) -> Result<R
             None => Err(no_ui()),
         };
     }
-    let path = format!(
-        "/api/secretary/plugins/{}{}{rest}",
-        plugin.id, plugin.ui_path
-    );
-    let resp = st.plugins.lucina_get(&path, "text/html,*/*").await?;
+    let prefix = format!("/api/secretary/plugins/{}{}", plugin.id, plugin.ui_path);
+    let resp = st
+        .plugins
+        .lucina_get(&prefix, &rest, "text/html,*/*")
+        .await?;
     let status = resp.status();
     let ctype = resp
         .headers()
@@ -1060,44 +1142,33 @@ async fn api(
     } else {
         axum::body::Bytes::new()
     };
-    let tail = if rest.is_empty() {
-        String::new()
-    } else {
-        format!("/{rest}")
-    };
-
     let url = if plugin.via_lucina() {
-        st.plugins.lucina_url(&format!(
-            "/api/secretary/plugins/{}{}{tail}",
-            plugin.id, plugin.api_prefix
-        ))?
+        let prefix = format!("/api/secretary/plugins/{}{}", plugin.id, plugin.api_prefix);
+        st.plugins.lucina_inside(&prefix, &rest)?
     } else if plugin.source_kind == "manifest_url" {
-        let base = plugin.api_base.as_deref().ok_or_else(|| {
-            ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "plugin_api_missing",
-                "this plugin offers no API",
-            )
-        })?;
-        let joined = reqwest::Url::parse(base)
-            .map_err(|_| ApiError::internal("the plugin's apiBase is unreadable"))?
-            .join(&tail)
-            .map_err(|_| ApiError::not_found())?;
+        let base = plugin.api_base.as_deref().ok_or_else(no_api)?;
+        let parsed = reqwest::Url::parse(base)
+            .map_err(|_| ApiError::internal("the plugin's apiBase is unreadable"))?;
+        // The rest is pushed onto apiBase's own path, never joined to it: `join`
+        // reads a leading slash as root-relative and leaves the prefix behind.
+        let joined = upstream_url(base, parsed.path(), &rest).ok_or_else(ApiError::not_found)?;
         // Guarded at install; guarded again, because the file on disk can be
         // edited and because DNS is not what it was twenty minutes ago.
         public_https(joined.as_str(), "apiBase").await?;
-        joined.to_string()
+        joined
     } else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "plugin_api_missing",
-            "this plugin offers no API",
-        ));
+        return Err(no_api());
     };
-    let url = match uri.query().filter(|q| !q.is_empty()) {
-        Some(q) => format!("{url}?{q}"),
-        None => url,
-    };
+    // The query follows only once the path is settled, and never a fragment: that
+    // would end the path where it sits rather than travel with it.
+    let mut url = url.to_string();
+    if let Some(q) = uri.query().filter(|q| !q.is_empty()) {
+        if q.contains('#') {
+            return Err(ApiError::not_found());
+        }
+        url.push('?');
+        url.push_str(q);
+    }
 
     let mut req = st
         .plugins
@@ -1156,9 +1227,40 @@ async fn api_rest(
     api(st, ident, method, uri, headers, id, rest, body).await
 }
 
+/// An answer made inert: [API_CSP] over any policy it came with, and `nosniff` so the
+/// browser keeps the content type it was given. Set on the way out, so it holds for a
+/// refusal of ours and a plugin's own error as much as for its body.
+fn make_answer_inert(resp: &mut Response) {
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(API_CSP),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+}
+
+/// The relay's answer, whatever it carries: the plugin's bytes cannot be read as a
+/// page of this app.
+async fn inert_relay_answer(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    make_answer_inert(&mut resp);
+    resp
+}
+
 /// Device-authenticated (`auth::require_device`: token or session, CSRF on
 /// writes, rate limit) plugin routes, owner-only besides.
 pub fn routes() -> Router<AppState> {
+    let api = Router::new()
+        .route("/v1/plugins/{id}/api", any(api_root))
+        .route("/v1/plugins/{id}/api/", any(api_root))
+        .route("/v1/plugins/{id}/api/{*rest}", any(api_rest))
+        // Every answer this relay gives, including a refusal of our own: a plugin's
+        // bytes must not be a document on the gateway's origin.
+        .route_layer(from_fn(inert_relay_answer));
+
     Router::new()
         .route("/v1/plugins", get(list))
         .route(
@@ -1169,9 +1271,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/plugins/{id}/ui", get(ui_root))
         .route("/v1/plugins/{id}/ui/", get(ui_root))
         .route("/v1/plugins/{id}/ui/{*rest}", get(ui_rest))
-        .route("/v1/plugins/{id}/api", any(api_root))
-        .route("/v1/plugins/{id}/api/", any(api_root))
-        .route("/v1/plugins/{id}/api/{*rest}", any(api_rest))
+        .merge(api)
 }
 
 // ------------------------------------------------------------------ tests
@@ -1493,5 +1593,141 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(e.code, "lucina_not_configured");
+    }
+
+    #[test]
+    fn a_plugin_segment_is_letters_digits_and_a_little_more() {
+        for rest in [
+            "a-b",
+            "a_b",
+            "a.b",
+            "a~b",
+            "a:b",
+            "a@b",
+            "1.js",
+            "chunk/1.js",
+        ] {
+            assert_eq!(safe_rest(rest).as_deref(), Some(rest), "{rest}");
+        }
+        // A percent is the sign of a second encoding; a backslash some servers read
+        // as a separator; a fragment ends the path where it stands.
+        for rest in [
+            "a%2fb",
+            "%2e%2e/x",
+            "%252e%252e",
+            "a\\b",
+            "a#b",
+            "a?b",
+            "aéb",
+            "a\u{1}b",
+            "a\nb",
+            ".",
+            "..",
+            "a/../b",
+        ] {
+            assert_eq!(safe_rest(rest), None, "{rest}");
+        }
+    }
+
+    #[test]
+    fn an_upstream_url_is_pushed_segment_by_segment() {
+        let base = "http://127.0.0.1:18768";
+        let prefix = "/api/secretary/plugins/p1/ui/";
+        let u = upstream_url(base, prefix, "chunk/1.js").unwrap();
+        assert_eq!(
+            u.as_str(),
+            "http://127.0.0.1:18768/api/secretary/plugins/p1/ui/chunk/1.js"
+        );
+        // A directory prefix keeps its slash; an empty rest is that directory.
+        assert_eq!(
+            upstream_url(base, prefix, "").unwrap().path(),
+            "/api/secretary/plugins/p1/ui/"
+        );
+        assert_eq!(
+            upstream_url(base, "/api/secretary/plugins/p1/api", "x")
+                .unwrap()
+                .path(),
+            "/api/secretary/plugins/p1/api/x"
+        );
+        // The base's own path is replaced, never appended to, and the authority stays.
+        let u = upstream_url("https://plug.example/v1/api/", "/v1/api/", "orders/2").unwrap();
+        assert_eq!(u.as_str(), "https://plug.example/v1/api/orders/2");
+    }
+
+    #[test]
+    fn an_upstream_url_never_leaves_its_own_prefix() {
+        let base = "http://127.0.0.1:18768";
+        let prefix = "/api/secretary/plugins/p1/api";
+        for rest in [
+            "..",
+            "../..",
+            "./x",
+            "%2e%2e/x",
+            "%252e%252e/x",
+            "a\\b",
+            "a#b",
+            "a%2fb",
+            " ",
+            "/../../etc",
+        ] {
+            assert_eq!(
+                upstream_url(base, prefix, rest),
+                None,
+                "{rest} reaches nowhere"
+            );
+        }
+        // A prefix that is not a path we can put on the wire is a 404 too.
+        assert_eq!(upstream_url(base, "/a b", "x"), None);
+        assert_eq!(upstream_url(base, "/a%2fb", "x"), None);
+        // An authority in the rest is a segment, not a host.
+        let u = upstream_url(base, prefix, "evil.com/x").unwrap();
+        assert_eq!(u.host_str().unwrap(), "127.0.0.1");
+        assert_eq!(u.path(), "/api/secretary/plugins/p1/api/evil.com/x");
+        // And a base with no path of its own still answers.
+        assert_eq!(
+            upstream_url("http://127.0.0.1:18768", "", "a/b")
+                .unwrap()
+                .path(),
+            "/a/b"
+        );
+    }
+
+    #[test]
+    fn a_relay_answer_is_inert_whatever_it_carries() {
+        for ctype in [
+            Some("application/json"),
+            Some("text/html; charset=utf-8"),
+            Some("text/plain"),
+            None,
+        ] {
+            let built = match ctype {
+                Some(ct) => (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, ct)],
+                    "<script>alert(1)</script>",
+                )
+                    .into_response(),
+                None => (StatusCode::NOT_FOUND, "nope").into_response(),
+            };
+            let mut resp = built;
+            // A policy already on it is replaced, not kept beside the new one.
+            resp.headers_mut().insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("default-src 'self'"),
+            );
+            make_answer_inert(&mut resp);
+            assert_eq!(
+                resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+                API_CSP,
+                "{ctype:?}"
+            );
+            assert_eq!(
+                resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+                "nosniff",
+                "{ctype:?}"
+            );
+        }
+        assert!(SANDBOX_CSP.contains("form-action 'none'"));
+        assert!(!API_CSP.contains("allow-scripts"));
     }
 }
