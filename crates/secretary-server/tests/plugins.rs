@@ -530,3 +530,148 @@ async fn without_lucina_the_local_plugins_still_work() {
     assert_eq!(h.install_bundle("demo", "<p>hi</p>").await, StatusCode::OK);
     assert!(h.page("/v1/plugins/demo/ui").await.1.contains("<p>hi</p>"));
 }
+
+/// A1 and A2, over the real stack: a step out of the plugin's own prefix — written
+/// plainly, encoded once or encoded twice — is a 404, and Lucina is never asked. A
+/// nested path of its own still goes through, with its query.
+#[tokio::test]
+async fn a_plugin_path_never_leaves_its_own_prefix() {
+    let h = harness(true).await;
+    let (status, body) = h.install(json!({"lucinaId": "lucina-trading"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Whatever the install took of its own; a refusal may not add to this.
+    let asked = h.lucina.calls().len();
+
+    // A plainly written `.`, `..`, `\` or `#` is resolved away by the client before it
+    // ever reaches the wire, so what has to be refused here is the encoded form of it:
+    // one encoding that the router turns down, and one more that reaches the relay.
+    for rest in [
+        "%2e%2e",
+        "%252e%252e",
+        "%2e%2e/secret",
+        "a/%2e%2e/%2e%2e/b",
+        "%252e%252e/x",
+        "%2e%252e/x",
+        "%2e%2f",
+        "..%2f",
+        "%252f",
+        "a%252fb",
+        "%5c",
+        "a%5cb",
+        "%255c",
+        "%23",
+        "x%23y",
+        "%2523",
+        "%252e",
+    ] {
+        let (api, _) = h
+            .json(
+                reqwest::Method::GET,
+                &format!("/v1/plugins/lucina-trading/api/{rest}"),
+                None,
+            )
+            .await;
+        assert_eq!(api, StatusCode::NOT_FOUND, "api/{rest}");
+        let (ui, _, _) = h
+            .page(&format!("/v1/plugins/lucina-trading/ui/{rest}"))
+            .await;
+        assert_eq!(ui, StatusCode::NOT_FOUND, "ui/{rest}");
+    }
+    assert_eq!(
+        h.lucina.calls().len(),
+        asked,
+        "a refused path fetched nothing: {:?}",
+        &h.lucina.calls()[asked..]
+    );
+
+    // A nested path inside the plugin is the ordinary case.
+    let (status, echo) = h
+        .json(
+            reqwest::Method::POST,
+            "/v1/plugins/lucina-trading/api/trade/open/preview?dry=1",
+            Some(json!({"share": 2})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{echo}");
+    assert_eq!(
+        echo["echo"],
+        "/api/secretary/plugins/lucina-trading/api/trade/open/preview"
+    );
+    assert!(
+        h.lucina.calls().iter().any(|(path, _, _)| path
+            == "POST /api/secretary/plugins/lucina-trading/api/trade/open/preview?dry=1"),
+        "{:?}",
+        h.lucina.calls()
+    );
+}
+
+/// B5, B6 and B7: nothing a plugin answers is a document on this origin. The relay's
+/// answer carries its own sandboxed policy and `nosniff` — JSON, error or refusal —
+/// and a page carries `nosniff` beside [`SANDBOX_CSP`].
+#[tokio::test]
+async fn a_plugin_answer_cannot_run_on_the_gateways_origin() {
+    let h = harness(true).await;
+    let (status, body) = h.install(json!({"lucinaId": "lucina-trading"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        h.install_bundle("demo", "<head></head>").await,
+        StatusCode::OK
+    );
+
+    async fn api(h: &H, path: &str) -> (StatusCode, HeaderMap) {
+        let resp = h.req(reqwest::Method::GET, path).send().await.unwrap();
+        (resp.status(), resp.headers().clone())
+    }
+
+    // The plugin's own JSON.
+    let (status, headers) = api(&h, "/v1/plugins/lucina-trading/api/status").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get("content-security-policy").unwrap(),
+        "sandbox; default-src 'none'; frame-ancestors 'none'",
+        "the relay's answer is inert"
+    );
+    assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
+    assert_eq!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .map(|v| v.to_str().unwrap()),
+        Some("application/json"),
+        "and still says what it is"
+    );
+    assert!(headers.get(HeaderName::from_static("set-cookie")).is_none());
+
+    // A refusal of ours, on the same route.
+    for path in [
+        "/v1/plugins/lucina-trading/api/%252e%252e/x",
+        "/v1/plugins/nothing/api/x",
+        "/v1/plugins/demo/api/x",
+    ] {
+        let (_, headers) = api(&h, path).await;
+        assert_eq!(
+            headers.get("content-security-policy").unwrap(),
+            "sandbox; default-src 'none'; frame-ancestors 'none'",
+            "{path}"
+        );
+        assert_eq!(
+            headers.get("x-content-type-options").unwrap(),
+            "nosniff",
+            "{path}"
+        );
+    }
+
+    // A page: the sandbox, no sniffing, and a form that has nowhere to go.
+    for path in [
+        "/v1/plugins/demo/ui",
+        "/v1/plugins/lucina-trading/ui/index.html",
+    ] {
+        let (_, _, headers) = h.page(path).await;
+        assert_eq!(H::csp(&headers), Some(SANDBOX_CSP.to_owned()), "{path}");
+        assert!(SANDBOX_CSP.contains("form-action 'none'"), "{path}");
+        assert_eq!(
+            headers.get("x-content-type-options").unwrap(),
+            "nosniff",
+            "{path}"
+        );
+    }
+}
