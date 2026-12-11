@@ -631,7 +631,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .push(request);
-            let reply = route(&method, &path, &script, &state).await;
+            let reply = route(method, path, &script, &state).await;
             if writer.write_all(reply.as_bytes()).await.is_err() {
                 return;
             }
@@ -738,11 +738,10 @@ mod tests {
                 StreamEvent::TurnCompleted { .. } => "turn_completed",
                 StreamEvent::TurnCanceled { .. } => "turn_canceled",
                 StreamEvent::TurnFailed { .. } => "turn_failed",
-                StreamEvent::Timeline { item, .. }
-                    if matches!(item, TimelineItem::AssistantMessage { .. }) =>
-                {
-                    "assistant"
-                }
+                StreamEvent::Timeline {
+                    item: TimelineItem::AssistantMessage { .. },
+                    ..
+                } => "assistant",
                 _ => "other",
             })
             .collect()
