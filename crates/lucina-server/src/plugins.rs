@@ -235,6 +235,20 @@ fn upstream_path(segments: &[String]) -> String {
         .join("/")
 }
 
+/// A segment the caller is allowed to put under a plugin's own directory: a name,
+/// not a step and not a separator. `api.rs` hands these over decoded, so `%2e%2e`
+/// is `..` by the time it gets here — and encoding it again would put a directory
+/// step back on the wire. A segment outside this is a 404, before anything is fetched.
+fn tail_is_safe(segments: &[String]) -> bool {
+    segments.iter().enumerate().all(|(i, seg)| {
+        seg != "."
+            && seg != ".."
+            && !seg.contains('/')
+            && !seg.contains('\\')
+            && (i + 1 == segments.len() || !seg.is_empty())
+    })
+}
+
 fn unavailable(e: &reqwest::Error) -> ApiError {
     tracing::warn!(timeout = e.is_timeout(), "plugin upstream unreachable");
     ApiError::new(
@@ -295,6 +309,13 @@ async fn forward(
     segments: &[String],
     body: Body,
 ) -> Result<Response, ApiError> {
+    if !tail_is_safe(segments) {
+        return Err(ApiError::new(
+            404,
+            "plugin_path_unsafe",
+            "the plugin has no such path",
+        ));
+    }
     // The tail as the caller wrote it, trailing slash and all: a static server
     // answers `/ui/` and `/ui` as two different things.
     let mut path = upstream_path(segments);
@@ -345,13 +366,18 @@ async fn forward(
         .to_owned();
     let body = up.bytes().await.map_err(|e| unavailable(&e))?;
     // The plugin's status, body and type, and nothing else: no cookie and no
-    // header that says anything about who is asking.
+    // header that says anything about who is asking. The type is the plugin's, so
+    // it goes with an order not to read the body as anything else.
     let mut resp = (status, Body::from(body.to_vec())).into_response();
     if let Ok(v) = HeaderValue::from_str(&ctype) {
         resp.headers_mut().insert(header::CONTENT_TYPE, v);
     }
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     Ok(resp)
 }
 
@@ -820,5 +846,100 @@ mod tests {
         .await;
         assert_eq!(status, 413);
         assert!(svc.last().is_empty(), "nothing reached the plugin");
+    }
+
+    #[test]
+    fn the_forwarded_tail_carries_no_step_and_no_separator() {
+        let segs = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+        assert!(tail_is_safe(&segs(&[])));
+        assert!(tail_is_safe(&segs(&["ui", "index.html"])));
+        assert!(!tail_is_safe(&segs(&["api", "trade/preview", "1"])));
+        for bad in [".", "..", "a/b", "a\\b", "..\\", "./"] {
+            assert!(!tail_is_safe(&segs(&["ui", bad])), "{bad:?} is not a name");
+        }
+        // An empty segment in the middle is a step the caller did not write; at the
+        // end it is the directory itself, which the plugin answers.
+        assert!(!tail_is_safe(&segs(&["ui", "", "index.html"])));
+        assert!(tail_is_safe(&segs(&["ui", ""])));
+        // A percent is one segment's spelling, not a separator.
+        assert!(tail_is_safe(&segs(&["ui", "%2e%2e", "plugin.json"])));
+    }
+
+    #[tokio::test]
+    async fn a_path_that_walks_out_of_the_plugin_is_not_forwarded() {
+        let svc = Mock::spawn(&[("/ui/deep/page.html", "<p>page</p>")]).await;
+        let reg = vec![svc.plugin("p1")];
+
+        // `api.rs` hands the tail over decoded, so this is what `%2e%2e` and its
+        // kin look like by the time the path is built.
+        for tail in [
+            "ui/../plugin.json",
+            "ui/%2e%2e/../../plugin.json",
+            "api/../api/status",
+            "api/./x",
+            "api/a\\b",
+            "ui/deep/../../plugin.json",
+        ] {
+            let (status, _) = read(
+                call(
+                    &reg,
+                    Method::GET,
+                    &format!("/api/secretary/plugins/p1/{tail}"),
+                    Body::empty(),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, 404, "{tail}");
+        }
+        assert!(
+            svc.last().is_empty(),
+            "a refused tail asked the plugin nothing"
+        );
+
+        // A segment that only *looks* encoded is one name: it goes up as a segment
+        // of its own and never becomes a step out of the plugin's directory.
+        let (status, _) = read(
+            call(
+                &reg,
+                Method::GET,
+                "/api/secretary/plugins/p1/ui/%2e%2e/plugin.json",
+                Body::empty(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(
+            svc.last()
+                .starts_with("GET /ui/%252e%252e/plugin.json HTTP/1.1"),
+            "{}",
+            svc.last()
+        );
+
+        // A nested path of the plugin's own is the ordinary case, and its answer
+        // says what it is instead of letting the browser guess.
+        let resp = call(
+            &reg,
+            Method::GET,
+            "/api/secretary/plugins/p1/ui/deep/page.html",
+            Body::empty(),
+        )
+        .await;
+        let headers = resp.headers().clone();
+        let (status, body) = read(resp).await;
+        assert_eq!((status, body.as_str()), (200, "<p>page</p>"));
+        assert_eq!(
+            headers
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .map(|v| v.to_str().unwrap()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            headers
+                .get(header::CACHE_CONTROL)
+                .map(|v| v.to_str().unwrap()),
+            Some("no-store")
+        );
     }
 }
