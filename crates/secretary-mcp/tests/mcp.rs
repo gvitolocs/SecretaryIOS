@@ -2032,9 +2032,10 @@ async fn bitvavo_balance_is_read_only_and_shows_the_numbers() {
     assert_eq!(
         text,
         "Bitvavo balance, read through LucinaTrading. Nothing was ordered or moved:\n\
-         - BTC: available 0.0015, in order 0.0000, EUR 62.1\n\
-         - ADA: available 12.5, in order 0, EUR 4.03\n\
-         Total: EUR 66.13"
+         - BTC: available 0.0022, in order 0.0, held 0.0022, EUR 94.6\n\
+         - ADA: available 12.5, in order 1.0, held 12.5, EUR -\n\
+         No EUR price for: ADA\n\
+         Total: EUR 94.6"
     );
     let sent = &h.mock.requests("/v1/bitvavo/balance")[0];
     assert_eq!(sent.method, "GET");

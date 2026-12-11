@@ -570,10 +570,10 @@ async fn handle(
             Json(json!({"name": body["name"], "project": body["project"], "environment": body["environment"], "path": body["path"].as_str().unwrap_or("/"),
                 "command": command, "exit": 0, "output": "ok"})).into_response()
         }
-        ("GET", ["v1", "bitvavo", "balance"]) => Json(json!({"assets":[
-            {"symbol":"BTC","available":"0.0015","inOrder":"0.0000","eur":62.1},
-            {"symbol":"ADA","available":12.5,"inOrder":0,"totalEur":4.03}
-        ],"total":{"eur":66.13}})).into_response(),
+        ("GET", ["v1", "bitvavo", "balance"]) => Json(json!({"venue":"bitvavo","mode":"read","base_currency":"EUR","assets":[
+            {"symbol":"BTC","available":0.0022,"in_order":0.0,"held":0.0022,"price_eur":43000.0,"value_eur":94.6},
+            {"symbol":"ADA","available":12.5,"in_order":1.0,"held":12.5,"price_eur":null,"value_eur":null}
+        ],"total_value_eur":94.6,"unpriced":["ADA"]})).into_response(),
         ("GET", ["v1", "jobs", id]) => Json(json!({"id":id,"status":"done","action":"research","result":"Found it","error":null,"createdAt":"t0","startedAt":"t1","finishedAt":"t2"})).into_response(),
         ("POST", ["v1", "chat"]) => {
             let msg = body["message"].as_str().unwrap_or("");

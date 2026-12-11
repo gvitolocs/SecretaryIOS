@@ -174,16 +174,19 @@ pub fn secret_run(r: &Value) -> String {
     )
 }
 
-/// `bitvavo_balance`: one line per asset (available, in order, its EUR value) and
-/// the total. The numbers are `lucina-trading`'s own — this only lays them out.
+/// `bitvavo_balance`: one line per asset (available, in order, held, its EUR
+/// value) and the total. The numbers are `lucina-trading`'s own — this only lays
+/// them out, from the shape that program prints: `value_eur` per asset,
+/// `total_value_eur` for the total, `unpriced` for what has no EUR price. An
+/// asset with no EUR price keeps its line and answers `-` for the value.
 pub fn bitvavo_balance(r: &Value) -> String {
-    let field = |a: &Value, keys: &[&str]| -> String {
+    let present = |a: &Value, keys: &[&str]| -> Option<String> {
         keys.iter()
             .filter_map(|k| a.get(*k))
             .map(|v| scalar(Some(v)))
             .find(|t| !t.is_empty())
-            .unwrap_or_else(|| "-".to_owned())
     };
+    let field = |a: &Value, keys: &[&str]| present(a, keys).unwrap_or_else(|| "-".to_owned());
     let empty = Vec::new();
     let assets = r.get("assets").and_then(Value::as_array).unwrap_or(&empty);
     let mut lines = vec![
@@ -193,19 +196,42 @@ pub fn bitvavo_balance(r: &Value) -> String {
         lines.push("No assets reported.".to_owned());
     }
     for a in assets {
-        lines.push(format!(
-            "- {}: available {}, in order {}, EUR {}",
+        let mut line = format!(
+            "- {}: available {}, in order {},",
             field(a, &["symbol", "asset", "name"]),
             field(a, &["available", "amount"]),
             field(a, &["inOrder", "in_order"]),
-            field(a, &["eur", "totalEur", "value"]),
+        );
+        if let Some(held) = present(a, &["held"]) {
+            line.push_str(&format!(" held {held},"));
+        }
+        line.push_str(&format!(
+            " EUR {}",
+            field(a, &["value_eur", "eur", "totalEur", "value"])
         ));
+        lines.push(line);
     }
-    let total = match r.get("total") {
-        Some(t @ Value::Object(_)) => field(t, &["eur", "totalEur", "amount"]),
-        Some(t) => scalar(Some(t)),
-        None => String::new(),
-    };
+    if let Some(unpriced) = r.get("unpriced").and_then(Value::as_array) {
+        let names: Vec<String> = unpriced
+            .iter()
+            .map(|u| scalar(Some(u)))
+            .filter(|n| !n.is_empty())
+            .collect();
+        if !names.is_empty() {
+            lines.push(format!("No EUR price for: {}", names.join(", ")));
+        }
+    }
+    let mut total = r
+        .get("total_value_eur")
+        .map(|t| scalar(Some(t)))
+        .unwrap_or_default();
+    if total.is_empty() {
+        total = match r.get("total") {
+            Some(t @ Value::Object(_)) => field(t, &["eur", "totalEur", "amount"]),
+            Some(t) => scalar(Some(t)),
+            None => String::new(),
+        };
+    }
     if total.is_empty() {
         lines.push("Total: EUR -".to_owned());
     } else {
@@ -2071,22 +2097,44 @@ mod decision_tests {
 
     #[test]
     fn bitvavo_balance_one_line_per_asset_then_total() {
+        // The shape `lucina-trading --json bitvavo-balance` prints: numbers, not
+        // strings, `held` on every asset, `value_eur`/`total_value_eur`, and a
+        // null price for the asset that has none.
         let v = json!({
+            "venue": "bitvavo",
+            "mode": "read",
+            "base_currency": "EUR",
             "assets": [
-                {"symbol": "BTC", "available": "0.0015", "inOrder": "0.0000", "eur": 62.1},
-                {"symbol": "ADA", "available": 12.5, "inOrder": 0, "totalEur": 4.03}
+                {"symbol": "BTC", "available": 0.0022, "in_order": 0.0, "held": 0.0022,
+                 "price_eur": 43000.0, "value_eur": 94.6},
+                {"symbol": "XYZ", "available": 3.0, "in_order": 1.0, "held": 3.0,
+                 "price_eur": null, "value_eur": null}
             ],
-            "total": {"eur": 66.13}
+            "total_value_eur": 94.6,
+            "unpriced": ["XYZ"]
         });
         assert_eq!(
             bitvavo_balance(&v),
             "Bitvavo balance, read through LucinaTrading. Nothing was ordered or moved:\n\
-             - BTC: available 0.0015, in order 0.0000, EUR 62.1\n\
-             - ADA: available 12.5, in order 0, EUR 4.03\n\
+             - BTC: available 0.0022, in order 0.0, held 0.0022, EUR 94.6\n\
+             - XYZ: available 3.0, in order 1.0, held 3.0, EUR -\n\
+             No EUR price for: XYZ\n\
+             Total: EUR 94.6"
+        );
+        // The older keys still work, and no `held` means no `held` on the line.
+        assert_eq!(
+            bitvavo_balance(&json!({
+                "assets": [{"symbol": "ETH", "available": "0.0015", "inOrder": "0.0000", "eur": 62.1}],
+                "total": {"eur": 66.13}
+            })),
+            "Bitvavo balance, read through LucinaTrading. Nothing was ordered or moved:\n\
+             - ETH: available 0.0015, in order 0.0000, EUR 62.1\n\
              Total: EUR 66.13"
         );
         assert_eq!(
-            bitvavo_balance(&json!({"assets": [{"symbol": "ETH"}], "total": 123})),
+            bitvavo_balance(&json!({
+                "assets": [{"symbol": "ETH"}], "total": 123, "unpriced": []
+            })),
             "Bitvavo balance, read through LucinaTrading. Nothing was ordered or moved:\n\
              - ETH: available -, in order -, EUR -\n\
              Total: EUR 123"
