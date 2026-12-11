@@ -466,6 +466,9 @@ pub fn event_for_run(thread: &Value, run_id: &str) -> StreamEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc::UnboundedReceiver;
 
     #[test]
     fn provider_claims_no_rewind() {
@@ -508,6 +511,397 @@ mod tests {
                 assert_eq!(code.as_deref(), Some("usage_limit"))
             }
             other => panic!("expected failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn failure_message_wins_over_the_failure_kind() {
+        let thread = json!({
+            "runs": [{ "runId": "r", "phase": "failed", "failure": "error",
+                       "failureMessage": "the model refused the request" }]
+        });
+        match event_for_run(&thread, "r") {
+            StreamEvent::TurnFailed { error, code, .. } => {
+                assert_eq!(error, "the model refused the request");
+                assert_eq!(code.as_deref(), Some("error"));
+            }
+            other => panic!("expected failure, got {other:?}"),
+        }
+    }
+
+    // --- a stub control plane, so the provider is tested on the real wire -------
+
+    /// What the stub answers with. `turn_status` 409 stands for a busy thread, and
+    /// `drain_blocks` holds the drain open until the interrupt request lands.
+    struct Script {
+        turn_status: u16,
+        turn_body: String,
+        drain_blocks: bool,
+        thread_body: String,
+    }
+
+    impl Script {
+        /// A thread whose one run answers `run_id` and settles as `run`.
+        fn settling(run_id: &str, run: Value) -> Self {
+            let mut run = run;
+            run["runId"] = json!(run_id);
+            Self {
+                turn_status: 200,
+                turn_body: json!({ "runId": run_id, "phase": "running" }).to_string(),
+                drain_blocks: false,
+                thread_body: json!({ "threadId": "t", "runs": [run] }).to_string(),
+            }
+        }
+    }
+
+    struct State {
+        seen: Mutex<Vec<String>>,
+        drain_in_flight: AtomicBool,
+        released: AtomicBool,
+    }
+
+    impl State {
+        fn saw(&self, needle: &str) -> bool {
+            self.seen
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .any(|request| request.contains(needle))
+        }
+    }
+
+    async fn stub(script: Script) -> (String, Arc<State>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("stub binds");
+        let addr = listener.local_addr().expect("stub address");
+        let script = Arc::new(script);
+        let state = Arc::new(State {
+            seen: Mutex::new(Vec::new()),
+            drain_in_flight: AtomicBool::new(false),
+            released: AtomicBool::new(false),
+        });
+        let accepted = state.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let script = script.clone();
+                let state = accepted.clone();
+                tokio::spawn(async move {
+                    serve(stream, script, state).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), state)
+    }
+
+    async fn serve(stream: tokio::net::TcpStream, script: Arc<Script>, state: Arc<State>) {
+        let (reader, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(reader);
+        loop {
+            let mut line = String::new();
+            if !read_into(&mut reader, &mut line).await {
+                return;
+            }
+            let mut parts = line.split_whitespace();
+            let (Some(method), Some(path)) = (parts.next(), parts.next()) else {
+                return;
+            };
+            let mut length = 0usize;
+            loop {
+                let mut header = String::new();
+                if !read_into(&mut reader, &mut header).await {
+                    return;
+                }
+                if header == "\r\n" || header == "\n" {
+                    break;
+                }
+                let lower = header.to_ascii_lowercase();
+                if let Some(rest) = lower.strip_prefix("content-length:") {
+                    length = rest.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; length];
+            if length > 0 && reader.read_exact(&mut body).await.is_err() {
+                return;
+            }
+            let request = format!("{method} {path} {}", String::from_utf8_lossy(&body));
+            state
+                .seen
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(request);
+            let reply = route(&method, &path, &script, &state).await;
+            if writer.write_all(reply.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// One CRLF-terminated line; false when the peer hung up.
+    async fn read_into<R: AsyncRead + Unpin>(reader: &mut BufReader<R>, into: &mut String) -> bool {
+        into.clear();
+        match reader.read_line(into).await {
+            Ok(0) | Err(_) => false,
+            Ok(_) => true,
+        }
+    }
+
+    async fn route(method: &str, path: &str, script: &Script, state: &State) -> String {
+        if method == "POST" && path.ends_with("/turns") {
+            return reply(script.turn_status, &script.turn_body);
+        }
+        if method == "POST" && path.ends_with("/terminal") {
+            state.released.store(true, Ordering::SeqCst);
+            return reply(200, r#"{"ok":true}"#);
+        }
+        if method == "POST" && path.ends_with("/v1/worker/drain") {
+            state.drain_in_flight.store(true, Ordering::SeqCst);
+            if script.drain_blocks {
+                wait_for(&state.released, Duration::from_secs(10)).await;
+            }
+            return reply(204, "");
+        }
+        if method == "GET" && path.starts_with("/v1/threads/") {
+            return reply(200, &script.thread_body);
+        }
+        reply(404, r#"{"error":"not_found"}"#)
+    }
+
+    fn reply(status: u16, body: &str) -> String {
+        let reason = match status {
+            200 => "OK",
+            204 => "No Content",
+            404 => "Not Found",
+            409 => "Conflict",
+            _ => "Internal Server Error",
+        };
+        if status == 204 || body.is_empty() {
+            return format!("HTTP/1.1 {status} {reason}\r\nconnection: keep-alive\r\n\r\n");
+        }
+        format!(
+            "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: \
+             {}\r\nconnection: keep-alive\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    async fn wait_for(flag: &AtomicBool, cap: Duration) {
+        let until = tokio::time::Instant::now() + cap;
+        while !flag.load(Ordering::SeqCst) && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn open(base_url: &str) -> (Arc<dyn Session>, UnboundedReceiver<StreamEvent>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let session = ControlProvider {
+            base_url: base_url.to_string(),
+        }
+        .create_session(SessionConfig::default(), tx)
+        .await
+        .expect("session");
+        (session, rx)
+    }
+
+    fn settled(event: &StreamEvent) -> bool {
+        matches!(
+            event,
+            StreamEvent::TurnCompleted { .. }
+                | StreamEvent::TurnCanceled { .. }
+                | StreamEvent::TurnFailed { .. }
+        )
+    }
+
+    /// Every event up to and including the terminal one.
+    async fn turn_events(rx: &mut UnboundedReceiver<StreamEvent>) -> Vec<StreamEvent> {
+        let mut out = Vec::new();
+        loop {
+            let event = match tokio::time::timeout(Duration::from_secs(20), rx.recv()).await {
+                Ok(Some(event)) => event,
+                other => panic!("no terminal event after {out:?}: {other:?}"),
+            };
+            let done = settled(&event);
+            out.push(event);
+            if done {
+                return out;
+            }
+        }
+    }
+
+    fn names(events: &[StreamEvent]) -> Vec<&'static str> {
+        events
+            .iter()
+            .map(|event| match event {
+                StreamEvent::ThreadStarted { .. } => "thread",
+                StreamEvent::TurnStarted { .. } => "turn_started",
+                StreamEvent::TurnCompleted { .. } => "turn_completed",
+                StreamEvent::TurnCanceled { .. } => "turn_canceled",
+                StreamEvent::TurnFailed { .. } => "turn_failed",
+                StreamEvent::Timeline { item, .. }
+                    if matches!(item, TimelineItem::AssistantMessage { .. }) =>
+                {
+                    "assistant"
+                }
+                _ => "other",
+            })
+            .collect()
+    }
+
+    /// Events that still arrive after the turn settled: a second terminal would.
+    async fn late(rx: &mut UnboundedReceiver<StreamEvent>) -> Vec<StreamEvent> {
+        let mut out = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+        {
+            out.push(event);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_turn_reports_the_answer_and_then_completes() {
+        let (base_url, state) = stub(Script::settling(
+            "run-1",
+            json!({
+                "phase": "completed",
+                "checkpointId": "ckpt-1",
+                "assistant": " Here is the answer. "
+            }),
+        ))
+        .await;
+        let (session, mut rx) = open(&base_url).await;
+        // start_turn answers with the id while the worker is still running.
+        assert_eq!(session.start_turn("hi", None).await.expect("turn"), "run-1");
+        let events = turn_events(&mut rx).await;
+        assert_eq!(
+            names(&events),
+            ["thread", "turn_started", "assistant", "turn_completed"]
+        );
+        match &events[2] {
+            StreamEvent::Timeline {
+                item: TimelineItem::AssistantMessage { text, message_id },
+                turn_id,
+                ..
+            } => {
+                assert_eq!(text, "Here is the answer.");
+                assert_eq!(message_id, &None);
+                assert_eq!(turn_id.as_deref(), Some("run-1"));
+            }
+            other => panic!("expected the assistant text, got {other:?}"),
+        }
+        assert!(state.saw("POST /v1/worker/drain"));
+        assert!(late(&mut rx).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_model_failure_carries_the_servers_message() {
+        let (base_url, _state) = stub(Script::settling(
+            "run-2",
+            json!({
+                "phase": "failed",
+                "failure": "error",
+                "failureMessage": "the model call was refused"
+            }),
+        ))
+        .await;
+        let (session, mut rx) = open(&base_url).await;
+        session.start_turn("hi", None).await.expect("turn");
+        let events = turn_events(&mut rx).await;
+        assert_eq!(names(&events), ["thread", "turn_started", "turn_failed"]);
+        match events.last().expect("terminal") {
+            StreamEvent::TurnFailed { error, code, .. } => {
+                assert_eq!(error, "the model call was refused");
+                assert_eq!(code.as_deref(), Some("error"));
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+        assert!(late(&mut rx).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn interrupting_a_blocked_drain_cancels_once() {
+        let mut script = Script::settling("run-3", json!({ "phase": "interrupted" }));
+        script.drain_blocks = true;
+        let (base_url, state) = stub(script).await;
+        let (session, mut rx) = open(&base_url).await;
+        // The id comes back although the drain is still open: start_turn does not
+        // wait for the model call.
+        session.start_turn("hi", None).await.expect("turn");
+        wait_for(&state.drain_in_flight, Duration::from_secs(10)).await;
+        assert!(state.drain_in_flight.load(Ordering::SeqCst));
+        assert!(!state.saw("/terminal"));
+        session.interrupt().await.expect("interrupt");
+        let events = turn_events(&mut rx).await;
+        assert_eq!(names(&events), ["thread", "turn_started", "turn_canceled"]);
+        assert!(
+            state.saw(r#""status":"interrupted""#),
+            "the interrupt never reached the control plane: {:?}",
+            state.seen.lock().unwrap_or_else(|p| p.into_inner())
+        );
+        assert!(late(&mut rx).await.is_empty(), "a second terminal event");
+    }
+
+    #[tokio::test]
+    async fn a_busy_thread_is_an_error_at_once() {
+        let mut script = Script::settling("run-4", json!({ "phase": "completed" }));
+        script.turn_status = 409;
+        script.turn_body = json!({ "error": "turn_in_progress", "runId": "run-old" }).to_string();
+        let (base_url, state) = stub(script).await;
+        let (session, mut rx) = open(&base_url).await;
+        let err = session
+            .start_turn("hi", None)
+            .await
+            .expect_err("a busy thread refuses");
+        assert!(err.0.contains("busy"), "{err}");
+        assert!(!state.saw("/v1/worker/drain"));
+        assert_eq!(names(&late(&mut rx).await), ["thread"]);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_server_is_readable() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("free port");
+        let addr = listener.local_addr().expect("address");
+        drop(listener);
+        let (session, _rx) = open(&format!("http://{addr}")).await;
+        let err = session
+            .start_turn("hi", None)
+            .await
+            .expect_err("nothing is listening");
+        assert!(err.0.contains("not reachable"), "{err}");
+    }
+
+    #[test]
+    fn discovery_follows_the_control_plane_url() {
+        // The environment is process-wide: this test owns it alone, and gives it back
+        // even when it panics.
+        let _serial = ENV.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = EnvGuard(
+            "LUCINA_CONTROL_URL",
+            std::env::var("LUCINA_CONTROL_URL").ok(),
+        );
+        std::env::set_var("LUCINA_CONTROL_URL", "http://127.0.0.1:34567/");
+        let found = ControlProvider::discover().expect("the env url is a provider");
+        assert_eq!(found.base_url, "http://127.0.0.1:34567");
+        std::env::set_var("LUCINA_CONTROL_URL", "   ");
+        assert_eq!(
+            ControlProvider::discover().is_some(),
+            resolve_program("lucina-control").is_some(),
+            "a blank url falls back to the installed binary"
+        );
+    }
+    /// Only one test at a time may touch the environment.
+    static ENV: Mutex<()> = Mutex::new(());
+
+    /// Puts a variable back the way it was, panic included.
+    struct EnvGuard(&'static str, Option<String>);
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(value) => std::env::set_var(self.0, value),
+                None => std::env::remove_var(self.0),
+            }
         }
     }
 }
