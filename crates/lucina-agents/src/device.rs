@@ -107,12 +107,22 @@ pub fn approval_problem(a: &Approval, commit: &str, names: &[&str], now_ms: u64)
     None
 }
 
+/// Whether `question` names `app` as a whole word: the characters around it, if any, are neither
+/// alphanumeric nor `_`. Case-sensitive, like every app name here.
+fn question_names(question: &str, app: &str) -> bool {
+    let glued = |edge: Option<char>| edge.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    question.match_indices(app).any(|(at, _)| {
+        !glued(question[..at].chars().next_back())
+            && !glued(question[at + app.len()..].chars().next())
+    })
+}
+
 /// Whether the approval speaks for `app`: its question names the app and the commit's sha8.
 /// A session or a workspace name says nothing about an app the owner listed besides the
 /// default one, and a commit shorter than 8 characters never matches.
 pub fn approval_names_app(a: &Approval, app: &str, commit: &str) -> bool {
     let sha8 = &commit[..commit.len().min(8)];
-    sha8.len() == 8 && a.question.contains(app) && a.question.contains(sha8)
+    sha8.len() == 8 && a.question.contains(sha8) && question_names(&a.question, app)
 }
 
 /// What agentd found before an install or a test run.
@@ -144,15 +154,16 @@ pub enum InstallDecision {
     Refuse(Vec<String>),
 }
 
-/// Another listed app `a` names while leaving `app` out of its question: the owner's go is for
-/// that build, not for this one, even when both name the same session or workspace.
+/// Another listed app `a` names as a whole word while leaving `app` out of its question: the
+/// owner's go is for that build, not for this one, even when both name the same session or
+/// workspace. A name glued inside a longer word (`SecretaryIOSLite`) is nobody's go.
 pub fn other_app_named(a: &Approval, app: &str, listed: &[&str]) -> Option<&str> {
-    if a.question.contains(app) {
+    if question_names(&a.question, app) {
         return None;
     }
     listed
         .iter()
-        .find(|x| **x != app && a.question.contains(**x))
+        .find(|x| **x != app && question_names(&a.question, **x))
         .copied()
 }
 
@@ -405,8 +416,8 @@ mod tests {
             (InstallKind::Test, BRANCH),
             (InstallKind::TestRun, BRANCH),
         ] {
-            let a = cr_approval(900, BRANCH);
-            let mut f = cr_facts(kind, BRANCH, Some(lease(ME)), Some(&a));
+            let a = cr_approval(900, commit);
+            let mut f = cr_facts(kind, commit, Some(lease(ME)), Some(&a));
             f.app = "WristWatchIOS";
             assert!(
                 matches!(decide_install(&f), InstallDecision::Refuse(w) if w[0].contains("WristWatchIOS") && w[0].contains(CARDRAILS)),
@@ -482,6 +493,64 @@ mod tests {
         // Not even a test run of SecretaryIOS's tip, which needs no approval, takes one for the other app.
         let at_tip = approval("owner", 900, &format!("Run the {CARDRAILS} tests of {} as {ME}?", &TIP[..8]));
         refused_only(&facts(InstallKind::TestRun, TIP, Some(lease(ME)), Some(&at_tip)), "names CardRailsIOS, not SecretaryIOS");
+    }
+
+    /// `SecretaryIOSLite` and `cardrailsios` are nobody's app name: an approval is read for the
+    /// app it names as a whole word, case included.
+    #[test]
+    fn an_app_named_inside_another_word_is_no_approval_for_it() {
+        // Only a `…Lite` mention: neither app is named, so SecretaryIOS keeps its own rule
+        // (the sha8 and the session are enough) and CardRailsIOS is not opened.
+        let lite = approval("owner", 900, &format!("Install the SecretaryIOSLite build {} of {ME}?", &BRANCH[..8]));
+        assert_eq!(decide_install(&facts(InstallKind::Test, BRANCH, Some(lease(ME)), Some(&lite))), InstallDecision::Proceed { take_lease: false });
+        refused_only(&cr_facts(InstallKind::Test, BRANCH, Some(lease(ME)), Some(&lite)), "does not name CardRailsIOS");
+        // The other app named whole, this one only inside a longer word: still the other's go.
+        let shielded = approval("owner", 900, &format!("Run the {CARDRAILS} tests of {} for SecretaryIOSLite as {ME}?", &BRANCH[..8]));
+        refused_only(&facts(InstallKind::Test, BRANCH, Some(lease(ME)), Some(&shielded)), "names CardRailsIOS, not SecretaryIOS");
+        // Wrong case, or glued to the next word: CardRailsIOS is not named either time.
+        for q in [
+            format!("Run the cardrailsios tests of {} as {ME}?", &CR[..8]),
+            format!("Run the CardRailsIOStests of {} as {ME}?", &CR[..8]),
+            format!("Run the CardRailsIOS_2 tests of {} as {ME}?", &CR[..8]),
+        ] {
+            let a = approval("owner", 900, &q);
+            refused_only(&cr_facts(InstallKind::TestRun, CR, Some(lease(ME)), Some(&a)), "does not name CardRailsIOS");
+        }
+    }
+
+    /// Punctuation, a space or the end of the question ends the word: each of these names the app.
+    #[test]
+    fn a_name_followed_by_punctuation_names_the_app() {
+        for q in [
+            format!("Run the CardRailsIOS, CardTests build {} as {ME}?", &CR[..8]),
+            format!("Run CardRailsIOS. Commit {} as {ME}?", &CR[..8]),
+            format!("CardRailsIOS? Run {} as {ME}?", &CR[..8]),
+            format!("Run (CardRailsIOS) {} as {ME}?", &CR[..8]),
+            format!("Run the 'CardRailsIOS' build {} as {ME}?", &CR[..8]),
+            format!("Run the {ME} build of {CARDRAILS}, {}.", &CR[..8]),
+        ] {
+            let a = approval("owner", 900, &q);
+            assert_eq!(decide_install(&cr_facts(InstallKind::TestRun, CR, Some(lease(ME)), Some(&a))), InstallDecision::Proceed { take_lease: false }, "{q}");
+        }
+    }
+
+    /// Intended: a go that names both apps and the commit serves either of them.
+    #[test]
+    fn a_question_naming_both_apps_serves_either_app() {
+        let both = approval("owner", 900, &format!("Run the SecretaryIOS and {CARDRAILS} tests of {} as {ME}?", &BRANCH[..8]));
+        for kind in [InstallKind::Test, InstallKind::TestRun] {
+            assert_eq!(decide_install(&facts(kind, BRANCH, Some(lease(ME)), Some(&both))), InstallDecision::Proceed { take_lease: false }, "{kind:?}");
+            assert_eq!(decide_install(&cr_facts(kind, BRANCH, Some(lease(ME)), Some(&both))), InstallDecision::Proceed { take_lease: false }, "{kind:?}");
+        }
+    }
+
+    /// The same app, another commit: the go speaks for the build it names, not for this one.
+    #[test]
+    fn a_cardrails_approval_for_another_commit_is_refused() {
+        let for_tip = approval("owner", 900, &format!("Run the {CARDRAILS} tests of {} as {ME}?", &TIP[..8]));
+        refused_only(&cr_facts(InstallKind::TestRun, CR, Some(lease(ME)), Some(&for_tip)), "does not name CardRailsIOS and its commit");
+        let for_branch = approval("owner", 900, &format!("Run the {CARDRAILS} tests of {} as {ME}?", &CR[..8]));
+        refused_only(&cr_facts(InstallKind::TestRun, TIP, Some(lease(ME)), Some(&for_branch)), "does not name CardRailsIOS and its commit");
     }
 
     #[test]
