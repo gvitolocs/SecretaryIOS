@@ -455,7 +455,9 @@ impl Devices {
             .filter(|v| v["device"] == device)
             .collect();
         let start = rows.len().saturating_sub(limit);
-        Ok(json!({"device": device, "installed": self.installed(device), "apps": self.installed_other(device), "history": rows[start..]}))
+        Ok(
+            json!({"device": device, "installed": self.installed(device), "apps": self.installed_other(device), "history": rows[start..]}),
+        )
     }
 
     /// The clean detached checkout of one app's repository, fetched fresh: `(path, tip)`.
@@ -475,7 +477,12 @@ impl Devices {
             "+refs/tags/deploy/{0}/*:refs/tags/deploy/{0}/*",
             spec.runtime
         );
-        let mut fetch = vec!["fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main"];
+        let mut fetch = vec![
+            "fetch",
+            "-q",
+            "origin",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ];
         if app.name == device::DEFAULT_APP {
             // deploy-guard's tags belong to the device's own app alone.
             fetch.push(&tags);
@@ -604,8 +611,8 @@ impl Devices {
         };
         // The live build is the deploy ledger's, and the deploy ledger is the device's own
         // app's: another app never reads it, and no main install of it is possible anyway.
-        let contains_live = app.name == device::DEFAULT_APP
-            && self.contains_live(spec, &ledger, &commit).await?;
+        let contains_live =
+            app.name == device::DEFAULT_APP && self.contains_live(spec, &ledger, &commit).await?;
         let lease = m.pipeline().lease(&spec.name).filter(live);
         let listed = spec.listed_apps();
         let facts = InstallFacts {
