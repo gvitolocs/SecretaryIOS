@@ -485,7 +485,7 @@ impl Devices {
         ];
         if app.name == device::DEFAULT_APP {
             // deploy-guard's tags belong to the device's own app alone.
-            fetch.push(&tags);
+            fetch.push(tags.as_str());
         }
         git(&path, &fetch).await?;
         let tip = git(&path, &["rev-parse", "origin/main"]).await?;
