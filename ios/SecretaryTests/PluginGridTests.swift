@@ -64,14 +64,14 @@ final class PluginGridTests: XCTestCase {
     }
 
     func testAGlyphIsTheManifestsOwnSymbolWhenItHasOne() throws {
-        XCTAssertEqual(Plugin.glyph(for: plugin(Fixture.orders)), "shippingbox.and.arrow.backward")
+        XCTAssertEqual(Plugin.glyph(for: try plugin(Fixture.orders)), "shippingbox.and.arrow.backward")
     }
 
     func testAPuzzlePieceStandsForAPluginThatGivesNothingBetter() throws {
-        XCTAssertEqual(Plugin.glyph(for: plugin(Fixture.lucinaNotes)), "puzzlepiece.extension",
+        XCTAssertEqual(Plugin.glyph(for: try plugin(Fixture.lucinaNotes)), "puzzlepiece.extension",
                        "no icon at all")
-        XCTAssertEqual(Plugin.glyph(for: plugin(Fixture.nameless)), "puzzlepiece.extension", "an empty one")
-        XCTAssertEqual(Plugin.glyph(for: plugin(Fixture.picture)), "puzzlepiece.extension",
+        XCTAssertEqual(Plugin.glyph(for: try plugin(Fixture.nameless)), "puzzlepiece.extension", "an empty one")
+        XCTAssertEqual(Plugin.glyph(for: try plugin(Fixture.picture)), "puzzlepiece.extension",
                        "a picture this app cannot draw")
     }
 
@@ -95,8 +95,8 @@ final class PluginGridTests: XCTestCase {
 
     func testTheStoreListsEveryAppOnce() throws {
         let rows = PluginStoreView.rows(builtins: [builtin("mail", "Mail"), builtin("notes", "Notes")],
-                                       installed: [plugin(Fixture.orders), plugin(Fixture.lucinaNotes)],
-                                       catalog: [offer(Fixture.offered), offer(Fixture.taken)])
+                                       installed: [try plugin(Fixture.orders), try plugin(Fixture.lucinaNotes)],
+                                       catalog: [try offer(Fixture.offered), try offer(Fixture.taken)])
         XCTAssertEqual(rows.map(\.id), ["mail", "notes", "orders-tracker", "lucina-notes", "lucina-ftp"],
                        "the built-ins, then what is installed, then what she still offers")
         XCTAssertEqual(rows.filter { $0.id == "lucina-notes" }.count, 1,
@@ -105,8 +105,8 @@ final class PluginGridTests: XCTestCase {
 
     func testTheTrailingButtonSaysInstalledGetOrOpen() throws {
         let rows = PluginStoreView.rows(builtins: [builtin("mail", "Mail")],
-                                       installed: [plugin(Fixture.orders), plugin(Fixture.lucinaNotes)],
-                                       catalog: [offer(Fixture.offered), offer(Fixture.taken)])
+                                       installed: [try plugin(Fixture.orders), try plugin(Fixture.lucinaNotes)],
+                                       catalog: [try offer(Fixture.offered), try offer(Fixture.taken)])
         let byId = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
         XCTAssertEqual(byId["mail"]?.action, .installed, "a built-in is already here")
         XCTAssertEqual(byId["orders-tracker"]?.action, .installed, "a bundle the owner put on the gateway")
@@ -122,8 +122,8 @@ final class PluginGridTests: XCTestCase {
 
     func testOnlyAnInstalledPluginIsRemovable() throws {
         let rows = PluginStoreView.rows(builtins: [builtin("mail", "Mail")],
-                                       installed: [plugin(Fixture.orders)],
-                                       catalog: [offer(Fixture.offered)])
+                                       installed: [try plugin(Fixture.orders)],
+                                       catalog: [try offer(Fixture.offered)])
         let byId = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
         XCTAssertEqual(byId["orders-tracker"]?.plugin?.id, "orders-tracker", "a swipe removes it")
         XCTAssertNil(byId["mail"]?.plugin, "a built-in cannot be removed")
@@ -131,15 +131,15 @@ final class PluginGridTests: XCTestCase {
     }
 
     func testTheButtonOfAnInstalledPluginFollowsWhereItCameFrom() throws {
-        XCTAssertEqual(PluginStoreView.action(for: plugin(Fixture.lucinaNotes)), .open)
-        XCTAssertEqual(PluginStoreView.action(for: plugin(Fixture.orders)), .installed)
-        XCTAssertEqual(PluginStoreView.action(for: plugin(Fixture.picture)), .installed)
+        XCTAssertEqual(PluginStoreView.action(for: try plugin(Fixture.lucinaNotes)), .open)
+        XCTAssertEqual(PluginStoreView.action(for: try plugin(Fixture.orders)), .installed)
+        XCTAssertEqual(PluginStoreView.action(for: try plugin(Fixture.picture)), .installed)
     }
 
     func testAnIdThatTurnsUpTwiceIsStillOneRow() throws {
         let rows = PluginStoreView.rows(builtins: [builtin("mail", "Mail")],
-                                       installed: [plugin(Fixture.shadow), plugin(Fixture.shadow)],
-                                       catalog: [offer(Fixture.offered)])
+                                       installed: [try plugin(Fixture.shadow), try plugin(Fixture.shadow)],
+                                       catalog: [try offer(Fixture.offered)])
         XCTAssertEqual(rows.map(\.id), ["mail", "lucina-ftp"],
                        "the list wants its ids apart, and the app Lucina already has stays the row")
         XCTAssertNil(rows.first?.plugin, "a borrowed name does not make the built-in removable")
@@ -147,8 +147,8 @@ final class PluginGridTests: XCTestCase {
 
     func testARowCarriesTheNameTheServerWrote() throws {
         let rows = PluginStoreView.rows(builtins: [builtin("mail", "Mail")],
-                                       installed: [plugin(Fixture.orders)],
-                                       catalog: [offer(Fixture.offered)])
+                                       installed: [try plugin(Fixture.orders)],
+                                       catalog: [try offer(Fixture.offered)])
         let byId = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
         XCTAssertEqual(byId["orders-tracker"]?.name, "Orders")
         XCTAssertEqual(byId["lucina-ftp"]?.name, "FTP")
