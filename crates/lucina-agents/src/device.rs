@@ -144,14 +144,6 @@ pub enum InstallDecision {
     Refuse(Vec<String>),
 }
 
-/// Whether the approval speaks for `app`: its question names the app and the commit's sha8.
-/// A session or a workspace name says nothing about an app listed besides the default one, and
-/// a commit shorter than 8 characters never matches.
-pub fn approval_names_app(a: &Approval, app: &str, commit: &str) -> bool {
-    let sha8 = &commit[..commit.len().min(8)];
-    sha8.len() == 8 && a.question.contains(app) && a.question.contains(sha8)
-}
-
 /// Another listed app `a` names while leaving `app` out of its question: the owner's go is for
 /// that build, not for this one, even when both name the same session or workspace.
 pub fn other_app_named(a: &Approval, app: &str, listed: &[&str]) -> Option<&str> {
