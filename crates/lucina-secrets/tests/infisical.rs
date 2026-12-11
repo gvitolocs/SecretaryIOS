@@ -735,7 +735,6 @@ async fn an_unknown_named_folder_is_still_a_refusal() {
         .expect(1)
         .mount(&s)
         .await;
-    let dir = tempfile::tempdir().unwrap();
     let cfg = format!(
         r#"
 [infisical]
