@@ -15,6 +15,9 @@
 //!   `GET /api/v3/secrets/raw?workspaceId&environment&secretPath` (values
 //!   come back; they are wiped right after parsing)
 //!
+//! `secretPath` is always a folder Infisical knows: the project root is `/`
+//! there, so a scope folder the policy holds as `""` goes out as `/`.
+//!
 //! Response bodies that may hold values are parsed from a buffer that is
 //! zeroized afterwards; error messages carry the HTTP status and
 //! Infisical's message only. The machine identity's credentials and every
@@ -222,6 +225,19 @@ async fn error_for(resp: reqwest::Response) -> SecretError {
     match status {
         401 | 403 => SecretError::Unauthorized(format!("HTTP {status}: {msg}")),
         _ => SecretError::Http(status, msg),
+    }
+}
+
+/// The folder Infisical is asked for. Its project root is `/`, while the
+/// policy may name it `""` (`SecretsConfig::policy` trims the trailing `/` of
+/// `scope.path`), and an empty `secretPath` is a folder called `""` — the
+/// server answers `404 Folder with path '' …` rather than the root. A named
+/// folder goes out as it is, so the request never asks for more than the scope.
+fn folder_on_wire(folder: &str) -> &str {
+    if folder.trim_matches('/').is_empty() {
+        "/"
+    } else {
+        folder
     }
 }
 
@@ -452,7 +468,7 @@ impl InfisicalClient {
         vec![
             (project_param, project_id),
             ("environment", environment),
-            ("secretPath", folder),
+            ("secretPath", folder_on_wire(folder)),
         ]
     }
 
@@ -527,6 +543,7 @@ impl InfisicalClient {
         let parsed = serde_json::from_slice::<ManySecrets>(&b);
         wipe(b);
         let many = parsed.map_err(|_| SecretError::Http(200, "unexpected list response".into()))?;
+        let root = folder_on_wire(folder) == "/";
         Ok(many
             .secrets
             .iter()
@@ -536,7 +553,7 @@ impl InfisicalClient {
                     .secret_path
                     .as_deref()
                     .map(|p| format!("/{}", p.trim_matches('/')))
-                    .filter(|p| p.as_str() != "/" || folder == "/"),
+                    .filter(|p| p.as_str() != "/" || root),
                 version: s.version,
                 updated_at: s.updated_at.clone().or_else(|| s.created_at.clone()),
             })
