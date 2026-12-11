@@ -2282,7 +2282,7 @@ async fn a_new_mail_account_is_registered_over_mcp() {
     assert!(h.mock.requests("/v1/mail/register/account").is_empty());
 
     // An app password goes into one request body and into nothing else.
-    let secret = "sq3v-abcdef-7k9m";
+    let secret = "aaaa-bbbb-cccc-dddd";
     let (err, text) = h
         .call(
             &t,
