@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { stubFetch, type Call } from "../test/fetch";
 import PluginsView from "./Plugins";
+import PluginStoreView from "./PluginStore";
 
 // Plugins installed through the store are tiles of the same grid as Lucina's own apps (LT-C028):
 // no section of their own, no rows, and nothing said under a name but a dot when a service is down.
@@ -142,6 +143,29 @@ describe("Plugins: installed store plugins", () => {
     await waitFor(() => expect(tile("demo")).toBeInTheDocument());
     expect(tile("lucina-trading")!.querySelector(".plugin-dot")).toBeNull();
     expect(tile("demo")!.querySelector(".plugin-dot")).toBeNull();
+  });
+
+  it("installs a pasted HTML bundle (Bundle tab), with the id derived from the name", async () => {
+    const calls = stubFetch((c) =>
+      listUrl(c) ? { body: { ok: true, plugins: [], catalog: [] } } : { body: { ok: true, plugin: summary() } },
+    );
+    // The whole way in, as a person walks it: the grid, the store tile, its "+", the bundle form.
+    render(() => (
+      <Router>
+        <Route path="/plugins/store" component={PluginStoreView} />
+        <Route path="*" component={PluginsView} />
+      </Router>
+    ));
+    fireEvent.click(await screen.findByRole("button", { name: "Store" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add plugin" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Bundle" }));
+    fireEvent.input(await screen.findByLabelText("Name"), { target: { value: "My Tool" } });
+    fireEvent.input(screen.getByLabelText("Or paste the HTML"), { target: { value: "<html><body>hi</body></html>" } });
+    fireEvent.click(screen.getByRole("button", { name: "Install" }));
+    await waitFor(() => {
+      const c = calls.find((x) => x.method === "POST" && x.url === "/v1/plugins/install");
+      expect(c?.body).toMatchObject({ bundle: { id: "my-tool", name: "My Tool", version: "1.0", html: "<html><body>hi</body></html>" } });
+    });
   });
 
   it("keeps the one line of a removal the server refuses", async () => {
