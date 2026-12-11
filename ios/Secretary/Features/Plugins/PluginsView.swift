@@ -85,20 +85,44 @@ struct Plugin: Identifiable {
 struct PluginsView: View {
     @Environment(AppModel.self) private var app
     @AppStorage(AdultPlugins.key) private var showAdult = true
+    /// The "Add plugin" sheet, with its three sources.
+    @State private var adding = false
+    /// The installed plugin whose pane is pushed.
+    @State private var openPlugin: DynamicPlugin?
+    /// The installed plugin a swipe asked to remove: the confirmation names it.
+    @State private var removing: DynamicPlugin?
+
+    private var plugins: DynamicPluginsStore { app.dynamicPlugins }
 
     var body: some View {
         @Bindable var app = app
-        ScrollView {
-            StatGrid {
-                ForEach(Plugin.all(app, showAdult: showAdult)) { plugin in
-                    PluginCard(plugin: plugin)
+        List {
+            Section {
+                StatGrid {
+                    ForEach(Plugin.all(app, showAdult: showAdult)) { plugin in
+                        PluginCard(plugin: plugin)
+                    }
                 }
+                .padding(.top, LucinaTokens.Space.sm)
+                .listRowInsets(EdgeInsets(top: 0, leading: LucinaTokens.Space.gutter,
+                                          bottom: LucinaTokens.Space.xxl, trailing: LucinaTokens.Space.gutter))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
             }
-            .padding(.horizontal, LucinaTokens.Space.gutter)
-            .padding(.top, LucinaTokens.Space.sm)
-            .padding(.bottom, LucinaTokens.Space.xxl)
+            installedSection
         }
+        .listStyle(.plain)
         .lucinaScreen("Plugins")
+        .refreshable { await plugins.load() }
+        .task { if !AppModel.isUnitTestHost { await plugins.load() } }
+        .sheet(isPresented: $adding) { AddPluginSheet() }
+        .navigationDestination(item: $openPlugin) { plugin in PluginPaneView(plugin: plugin) }
+        .confirmationDialog("Remove this plugin?", isPresented: removalBinding, titleVisibility: .visible) {
+            Button("Remove plugin", role: .destructive) { removeNow() }
+            Button("Cancel", role: .cancel) { removing = nil }
+        } message: {
+            Text("The server forgets the page too. Installing it again brings it back.")
+        }
         // The Server card's status line ("All systems normal"): one look when the tab first shows.
         .task { if app.server.overview == nil, !AppModel.isUnitTestHost { await app.server.load() } }
         .navigationDestination(isPresented: $app.showGallery) { GalleryScreen() }
@@ -124,6 +148,89 @@ struct PluginsView: View {
         .navigationDestination(isPresented: $app.showPixiv) { PixivScreen() }
         .navigationDestination(isPresented: $app.showNClient) { NClientScreen() }
         .sheet(isPresented: $app.showQrSignIn) { QrSignInSheet() }
+    }
+
+    // MARK: - Plugins the owner installed
+
+    private var installedSection: some View {
+        Section {
+            if let error = plugins.loadError {
+                ErrorBanner(message: error) { plugins.loadError = nil }
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+            }
+            if plugins.installed.isEmpty {
+                Text(plugins.isLoading ? String(localized: "Asking the server what is installed…")
+                                        : String(localized: "Nothing installed yet. Add a plugin and it appears here."))
+                    .font(LucinaTokens.Fonts.subheadline)
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, LucinaTokens.Space.sm)
+            } else {
+                ForEach(plugins.installed) { plugin in
+                    installedRow(plugin)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button("Remove", systemImage: "trash", role: .destructive) { removing = plugin }
+                        }
+                }
+            }
+            Button {
+                plugins.actionError = nil
+                adding = true
+            } label: {
+                Label("Add plugin", systemImage: "plus.circle.fill")
+                    .font(LucinaTokens.Fonts.subheadline)
+            }
+        } header: {
+            Text("Installed")
+        } footer: {
+            Text("A plugin runs on the server; its page opens here in a sandbox. Its own service answers for the dot.")
+        }
+    }
+
+    private func installedRow(_ plugin: DynamicPlugin) -> some View {
+        Button {
+            openPlugin = plugin
+        } label: {
+            HStack(alignment: .top, spacing: LucinaTokens.Space.md) {
+                OnlineDot(state: plugins.onlineState(of: plugin))
+                    .padding(.top, 5)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: plugin.name).font(LucinaTokens.Fonts.headline)
+                    HStack(spacing: 6) {
+                        Text(plugin.sourceKind.title)
+                        if let version = plugin.versionLabel {
+                            Text(verbatim: version)
+                        }
+                    }
+                    .font(LucinaTokens.Fonts.caption2)
+                    .foregroundStyle(Theme.textSecondary)
+                    if !plugin.hasPage {
+                        Text("This plugin has no page of its own.")
+                            .font(LucinaTokens.Fonts.caption2)
+                            .foregroundStyle(Theme.warning)
+                    }
+                }
+                Spacer(minLength: LucinaTokens.Space.sm)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.textTertiary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("installed-\(plugin.id)")
+    }
+
+    private var removalBinding: Binding<Bool> {
+        Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })
+    }
+
+    /// The confirmation's answer: the removal is the server's, and its failure is the server's sentence.
+    private func removeNow() {
+        guard let plugin = removing else { return }
+        removing = nil
+        Task { @MainActor in await plugins.remove(id: plugin.id) }
     }
 }
 
