@@ -103,7 +103,8 @@ impl fmt::Debug for Call {
 /// `POST /v1/monitor/alarm` (`crates/secretary-server`, monitor).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorLine {
-    /// The alarm's id: Lucina stores the line once, so a retry never doubles it.
+    /// The alarm's id, minted per call by secretary-server: Lucina stores this line once, so a
+    /// retry of it never doubles.
     pub id: String,
     /// The monitored thing (`nas-disk`).
     pub key: String,
@@ -1580,10 +1581,11 @@ impl Call {
 
     /// `POST /monitor/line`: one plain system line of a monitor alarm in the owner's chat, asked
     /// for by secretary-server's `POST /v1/monitor/alarm`. Lucina stores the line once per
-    /// [`MonitorLine::id`], so a retry of the same alarm never doubles it.
+    /// [`MonitorLine::id`], so the sweeper that retries a line the timeline did not take never
+    /// doubles it. The sender posts a new alarm per call and does not reuse an id.
     pub fn monitor_line(line: &MonitorLine) -> Result<Self> {
         validate::id("id", &line.id)?;
-        validate::id("key", &line.key)?;
+        validate::monitor_key("key", &line.key)?;
         validate::one_of("kind", &line.kind, validate::ALARM_KINDS)?;
         validate::id("source", &line.source)?;
         validate::text("title", &line.title, MAX_ALARM_TITLE_CHARS)?;
@@ -2365,6 +2367,11 @@ mod tests {
         assert!(Call::monitor_line(&MonitorLine { id: String::new(), ..line.clone() }).is_err());
         assert!(Call::monitor_line(&MonitorLine { kind: "panic".into(), ..line.clone() }).is_err());
         assert!(Call::monitor_line(&MonitorLine { key: "nas disk".into(), ..line.clone() }).is_err());
+        // The route's rule and this one are the same (`validate::monitor_key`), so a key the route
+        // accepts is always a key this call sends: a dot segment and an uppercase key are refused.
+        assert!(Call::monitor_line(&MonitorLine { key: ".".into(), ..line.clone() }).is_err());
+        assert!(Call::monitor_line(&MonitorLine { key: "..".into(), ..line.clone() }).is_err());
+        assert!(Call::monitor_line(&MonitorLine { key: "NAS-Disk".into(), ..line.clone() }).is_err());
         assert!(Call::monitor_line(&MonitorLine { source: String::new(), ..line.clone() }).is_err());
         assert!(Call::monitor_line(&MonitorLine { title: "   ".into(), ..line.clone() }).is_err());
         assert!(Call::monitor_line(&MonitorLine { text: "x".repeat(MAX_ALARM_TEXT_CHARS + 1), ..line.clone() }).is_err());
