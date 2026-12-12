@@ -57,6 +57,10 @@ pub const MAX_FAILURES: u32 = 10;
 pub const MAX_SUBSCRIPTIONS: usize = 32;
 /// How long a push service keeps an undelivered message.
 pub const DEFAULT_TTL: Duration = Duration::from_secs(6 * 3600);
+/// How long one monitor alarm's whole delivery may take ([`super::Notifier::publish_alarm`]). The
+/// retry ladder above can run to minutes and a device can answer `Retry-After`, but the caller of an
+/// alarm is a machine that waits for one answer.
+pub const ALARM_PUSH_BUDGET: Duration = Duration::from_secs(50);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
 const MAX_ENDPOINT_LEN: usize = 1024;
 
@@ -71,6 +75,8 @@ pub struct PushConfig {
     pub retry_delays: Vec<Duration>,
     pub timeout: Duration,
     pub ttl: Duration,
+    /// How long one monitor alarm's whole delivery may take ([`ALARM_PUSH_BUDGET`] by default).
+    pub alarm_push_budget: Duration,
     pub apns: Option<ApnsConfig>,
 }
 
@@ -83,6 +89,7 @@ impl Default for PushConfig {
             retry_delays: DEFAULT_RETRY_DELAYS.to_vec(),
             timeout: Duration::from_secs(15),
             ttl: DEFAULT_TTL,
+            alarm_push_budget: ALARM_PUSH_BUDGET,
             apns: None,
         }
     }

@@ -7,22 +7,35 @@
 //!   accepted here and nowhere else, the `svc_` one is refused here, and without the setting the
 //!   route answers 503 `monitor_token_not_configured`.
 //! - Four kinds. A `fault` opens its key and a second one for that key is a repeat, shown nowhere
-//!   and sent nowhere; an `over` closes the key; a `reminder` comes at most once every
-//!   [`REMINDER_WINDOW`] while the key is open; a `test` opens nothing. The open keys and the last
-//!   reminder live in `monitor-state.json` (0600), so a restart keeps them.
+//!   and sent nowhere, while the key has been open less than [`REPEAT_WINDOW`]; after that the fault
+//!   is a new alarm and the key's `alarm` and `since` are renewed once it was delivered, since an
+//!   `over` that never reached the owner must not silence the fault that comes next. An `over` closes
+//!   the key; a `reminder` comes at most once every [`REMINDER_WINDOW`] while the key is open; a
+//!   `test` opens nothing. The open keys and the last reminder live in `monitor-state.json` (0600),
+//!   so a restart keeps them.
 //! - The alarm is pushed to every registered device of the owner with
 //!   [`crate::notify::Notifier::publish_alarm`]: no category switch, no presence, no quiet hours and
 //!   no per-device filter applies, and the push is urgent on every channel (Web Push `Urgency: high`,
-//!   APNs `time-sensitive`). When no device could be reached the answer is 502
+//!   APNs `time-sensitive`). That delivery has a time limit
+//!   ([`crate::notify::push::ALARM_PUSH_BUDGET`]) and running out of it counts as reaching nobody,
+//!   unless a device had already taken the alarm. When no device could be reached the answer is 502
 //!   `{"error":"push_failed","id":…}` and nothing is kept, so the monitor's retry with the same body
-//!   shows the alarm once. An inbox that will not take the entry (a full disk) stops nothing: the
-//!   alarm is pushed all the same, its store failure logged, and the answer rests on that push.
-//! - The key's state is written only once the push was delivered, and is never undone: a push that
-//!   reached nobody leaves the key exactly as it was. One lock per key is held from the decision to
-//!   that write, so a second call for the same key waits for the first and then decides on the state
-//!   it left — a repeat after a delivered fault, a fresh alarm after a failed one — while a call for
-//!   another key never waits for this one's push. The work from the decision to the last state write
-//!   runs in its own task, so a caller that hangs up does not stop an alarm half way.
+//!   shows the alarm once. An `over` is the one exception: a recovery is not an alarm, so an `over`
+//!   that reached nobody closes its key all the same, its line is written or queued as usual, its
+//!   inbox entry stays, and the answer is 201
+//!   `{"status":"closed","id":…,"line":…,"pushed":false}`. An inbox that will not take the entry (a
+//!   full disk) stops nothing: the alarm is pushed all the same, its store failure logged, and the
+//!   answer rests on that push.
+//! - The key's state of a `fault`, a `reminder` or a `test` is written only once the push was
+//!   delivered, and is never undone: a push that reached nobody leaves the key exactly as it was. An
+//!   `over` writes its close whether or not its push was delivered — a key left open by an `over`
+//!   that reached nobody would answer every later `fault` for it as a repeat nobody saw — and when
+//!   that write fails the answer is 500, since the key is not closed. One lock per key is held from
+//!   the decision to that write, so a second call for the same key waits for the first and then
+//!   decides on the state it left — a repeat after a delivered fault, a fresh alarm after a failed
+//!   one — while a call for another key never waits for this one's push. The work from the decision
+//!   to the last state write runs in its own task, so a caller that hangs up does not stop an alarm
+//!   half way.
 //! - The table of open keys is bounded ([`MAX_OPEN_KEYS`]) and gives none up: when it is full a new
 //!   `fault` is refused with 503 `monitor_store_full` and `Retry-After`, while an `over` or a
 //!   `reminder` for a key that is open still works. The lines waiting for the timeline are bounded
@@ -71,6 +84,11 @@ pub const MAX_TITLE_CHARS: usize = 120;
 pub const MAX_TEXT_CHARS: usize = 1000;
 /// A key's reminder comes at most once per this long.
 pub const REMINDER_WINDOW: Duration = Duration::from_secs(4 * 3600);
+/// A `fault` for an open key is a repeat of that key's alarm only while the key has been open less
+/// than this long. After it the fault is shown as a new alarm and the key's `alarm` and `since` are
+/// renewed once its push was delivered: an `over` whose push never arrived must not silence the
+/// fault that comes next. A `since` in the future counts as expired too (a clock that moved back).
+pub const REPEAT_WINDOW: Duration = Duration::from_secs(6 * 3600);
 /// A line the timeline has not taken is retried for this long, then given up on.
 pub const LINE_RETRY: Duration = Duration::from_secs(24 * 3600);
 /// At most this many open keys. A monitor that never sends its `over` cannot grow the file, and a
@@ -274,14 +292,25 @@ pub fn new_alarm_id(now: i64) -> Result<String, ApiError> {
     ))
 }
 
+/// Whether a key's open alarm is too old to silence a new fault: [`REPEAT_WINDOW`] has passed, or
+/// the key was written with a `since` in the future (a clock that moved back), which counts as
+/// expired too.
+fn too_old(since: i64, now: i64) -> bool {
+    since > now || now - since >= REPEAT_WINDOW.as_millis() as i64
+}
+
 fn decide(st: &MonitorState, kind: &str, key: &str, id: &str, now: i64) -> Decision {
     let open = st.open.get(key);
     match kind {
         "fault" => match open {
-            // The alarm is already shown: a second one for the same key is nothing new.
-            Some(o) => Decision::Repeat {
+            // The alarm is still new to the key: a second one for the same key is nothing new.
+            Some(o) if !too_old(o.since, now) => Decision::Repeat {
                 alarm: o.alarm.clone(),
             },
+            // [`REPEAT_WINDOW`] has passed, or the key's `since` is in the future: shown as a new
+            // alarm, and [`Monitor::commit`] renews the key's `alarm` and `since` once the push was
+            // delivered. The cap below is about a key that is not open yet, so it never applies here.
+            Some(_) => Decision::Send(Then::Open(id.to_owned())),
             // [`MAX_OPEN_KEYS`] open keys refuse a new fault rather than give one up: an open key
             // that is dropped would turn the next fault for it into a new alarm the owner has already
             // seen. A full waiting list refuses nothing (`Monitor::queue` drops the oldest line).
@@ -309,7 +338,8 @@ fn decide(st: &MonitorState, kind: &str, key: &str, id: &str, now: i64) -> Decis
     }
 }
 
-/// What an alarm does to its key, written by [`Monitor::commit`] once its push was delivered.
+/// What an alarm does to its key, written by [`Monitor::commit`]: once its push was delivered, and
+/// for a close whether or not it was.
 fn apply_then(st: &mut MonitorState, key: &str, then: &Then, now: i64) {
     match then {
         Then::Open(alarm) => {
@@ -421,8 +451,9 @@ impl Monitor {
         self.state.read(|st| decide(st, kind, key, id, now))
     }
 
-    /// The state a delivered alarm leaves behind, written once the push was delivered. There is no
-    /// rollback: a push that reached nobody never got here, so the key is as it was.
+    /// The state an alarm leaves behind: written once its push was delivered, and for an `over`
+    /// whether or not it was. There is no rollback: a push that reached nobody never got here, so
+    /// the key is as it was — the one exception being a close, which is written all the same.
     fn commit(&self, key: &str, then: &Then, now: i64) -> io::Result<()> {
         self.state.update(|st| apply_then(st, key, then, now))
     }
@@ -515,10 +546,10 @@ fn repeat(alarm: &str) -> (StatusCode, Json<Value>) {
     )
 }
 
-/// 502: no device could be reached, so the alarm is not kept. The specification's own shape — the
-/// two top-level fields a sender reads and nothing else. [`ApiError`]'s house shape nests the code
-/// under `error`, which leaves it nowhere to put the id beside it, and this route's caller is a
-/// machine that matches on `error` and `id`.
+/// 502: no device could be reached and this is no `over`, so the alarm is not kept. The
+/// specification's own shape — the two top-level fields a sender reads and nothing else.
+/// [`ApiError`]'s house shape nests the code under `error`, which leaves it nowhere to put the id
+/// beside it, and this route's caller is a machine that matches on `error` and `id`.
 fn push_failed(id: &str) -> (StatusCode, Json<Value>) {
     (
         StatusCode::BAD_GATEWAY,
@@ -547,6 +578,16 @@ fn sent(id: &str, line: &str) -> (StatusCode, Json<Value>) {
     )
 }
 
+/// 201: an `over` whose push reached nobody. Its key is closed all the same — a recovery is not an
+/// alarm and must not leave a key open that silences the next fault — and `pushed: false` says that
+/// no phone was told.
+fn closed(id: &str, line: &str) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::CREATED,
+        Json(json!({"status": "closed", "id": id, "line": line, "pushed": false})),
+    )
+}
+
 /// `POST /v1/monitor/alarm`, behind [`crate::service::require_monitor`].
 async fn alarm(
     State(st): State<AppState>,
@@ -570,7 +611,8 @@ async fn alarm(
 
 /// One call's work: decide under its key's lock, push, and write the key's state only once the push
 /// was delivered. There is no rollback, so a push that reached nobody leaves the key as it was and
-/// the monitor's retry with the same body is a fresh alarm.
+/// the monitor's retry with the same body is a fresh alarm — except for an `over`, whose close is
+/// written whether or not its push was delivered, so that a recovery never leaves a key open.
 async fn alarm_call(
     st: AppState,
     body: AlarmBody,
@@ -605,20 +647,27 @@ async fn alarm_call(
         text: shown_text.clone(),
     };
     let notifier = st.notify.clone();
+    // An `over` closes its key whether or not its push was delivered, so its inbox entry stays: a
+    // recovery is not an alarm and leaving the key open would answer every later `fault` for it as a
+    // repeat nobody saw.
+    let close = matches!(then, Then::Close);
     let delivered = match notifier
-        .publish_alarm(NewNotification {
-            category: Some(Category::System),
-            title: Some(body.title.clone()),
-            body: shown_text,
-            dedup_key: Some(format!("monitor:{id}")),
-            // So the apps can style the notification; the line in the chat carries the same mark.
-            data: Some(json!({
-                "monitor": true,
-                "kind": body.kind.clone(),
-                "source": body.source.clone(),
-            })),
-            ..Default::default()
-        })
+        .publish_alarm(
+            NewNotification {
+                category: Some(Category::System),
+                title: Some(body.title.clone()),
+                body: shown_text,
+                dedup_key: Some(format!("monitor:{id}")),
+                // So the apps can style the notification; the line in the chat carries the same mark.
+                data: Some(json!({
+                    "monitor": true,
+                    "kind": body.kind.clone(),
+                    "source": body.source.clone(),
+                })),
+                ..Default::default()
+            },
+            close,
+        )
         .await
     {
         Ok(delivered) => delivered,
@@ -630,20 +679,24 @@ async fn alarm_call(
             return Err(ApiError::internal("cannot push the alarm"));
         }
     };
-    if !delivered {
-        // No device was reached: nothing is kept, so the monitor's retry with the same body shows the
-        // alarm once.
+    if !delivered && !close {
+        // No device was reached and this is not a close: nothing is kept, so the monitor's retry
+        // with the same body shows the alarm once.
         return Ok(push_failed(&id));
     }
-    // The key's state is written now, once the push was delivered. A write that fails does not undo
-    // the alarm the owner got: the answer stays 201 and the next call shows this alarm again.
+    // The key's state is written now: once the push was delivered, or for a close whether or not it
+    // was. A write that fails does not undo the alarm the owner got — except for a close, which the
+    // answer must not claim.
     if let Err(e) = st.monitor.commit(&key, &then, now) {
         tracing::error!(
             id = %id,
             key = %key,
             error = %e,
-            "the delivered alarm's key state is not written"
+            "the alarm's key state is not written"
         );
+        if close {
+            return Err(ApiError::internal("cannot close the alarm's key"));
+        }
     }
     // This key's own state is written, so its lock can go: the line in the chat follows, and a slow
     // Lucina holds no other call for this key back.
@@ -667,6 +720,9 @@ async fn alarm_call(
             }
         }
     };
+    if close && !delivered {
+        return Ok(closed(&id, line));
+    }
     Ok(sent(&id, line))
 }
 
@@ -1262,6 +1318,9 @@ mod tests {
         refusals: Arc<AtomicUsize>,
         /// How many of the next pushes the service holds for a moment, so one call's push can be slow.
         slow: Arc<AtomicUsize>,
+        /// How long those held pushes are held for, in milliseconds: [`Mocks::slow`]'s length, so a
+        /// test can hold one longer than an alarm's push budget.
+        held: Arc<AtomicUsize>,
         bodies: Arc<Mutex<Vec<Value>>>,
         /// The `Urgency` header of every push the service was asked for, in the order they arrived:
         /// what an alarm's push says about breaking through.
@@ -1284,7 +1343,8 @@ mod tests {
         // rest are answered at once, so a test knows which push was the slow one.
         if m.slow.load(Ordering::Relaxed) > 0 {
             m.slow.fetch_sub(1, Ordering::Relaxed);
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            tokio::time::sleep(Duration::from_millis(m.held.load(Ordering::Relaxed) as u64))
+                .await;
         }
         if m.refusals.load(Ordering::Relaxed) > 0 {
             m.refusals.fetch_sub(1, Ordering::Relaxed);
@@ -1339,9 +1399,17 @@ mod tests {
     /// [`rig`], in a data dir the caller keeps, so it can stand a directory where the state file
     /// belongs.
     async fn rig_in(dir: tempfile::TempDir, monitor: Option<String>) -> Rig {
+        rig_with(dir, monitor, push::ALARM_PUSH_BUDGET).await
+    }
+
+    /// [`rig_in`], with one alarm's whole delivery bounded by `budget`: a test that needs a push
+    /// service to hang does not wait for [`push::ALARM_PUSH_BUDGET`]'s 50 s.
+    async fn rig_with(dir: tempfile::TempDir, monitor: Option<String>, budget: Duration) -> Rig {
         let mocks = Mocks::default();
         // Lucina's timeline takes the line, unless a test says it does not.
         mocks.takes.store(true, Ordering::Relaxed);
+        // A held push is held for a moment, so one call's push can be slow.
+        mocks.held.store(400, Ordering::Relaxed);
         let push_base = mock(Router::new().fallback(post(take_push)), mocks.clone()).await;
         let lucina = mock(
             Router::new().route("/api/secretary/monitor/line", post(take_line)),
@@ -1355,6 +1423,7 @@ mod tests {
         cfg.notify.push.allow_http = true;
         cfg.notify.push.hosts = vec!["127.0.0.1".into()];
         cfg.notify.push.retry_delays = vec![];
+        cfg.notify.push.alarm_push_budget = budget;
         cfg.monitor_token = monitor
             .as_deref()
             .map(|t| ServiceToken::from_prefixed(t, MONITOR_PREFIX).unwrap());
@@ -1567,6 +1636,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_fault_is_a_repeat_only_while_its_key_is_younger_than_the_repeat_window() {
+        let r = rig(Some(monitor_token())).await;
+        subscribe(&r, "dev_phone", 7);
+        let (status, out, _) = ask(&r.st, &r.monitor_token, fault()).await;
+        assert_eq!(status, 201);
+        let opened = out["id"].clone();
+        let since = |ms: i64| {
+            r.st.monitor
+                .state
+                .update(|s| s.open.get_mut("nas-disk").unwrap().since = model::now_ms() - ms)
+                .unwrap();
+        };
+        // 5 h 59 min on: still the same alarm, shown nowhere and sent nowhere.
+        since(REPEAT_WINDOW.as_millis() as i64 - 60_000);
+        let (status, out, _) = ask(&r.st, &r.monitor_token, fault()).await;
+        assert_eq!(status, 200);
+        assert_eq!(out["status"], json!("repeat"));
+        assert_eq!(out["id"], opened);
+        assert_eq!(r.mocks.pushes.load(Ordering::Relaxed), 1);
+        assert_eq!(inbox(&r).len(), 1);
+
+        // 6 h on: a new alarm, pushed, and the key's `alarm` and `since` renewed once it was
+        // delivered — so the fault after it is a repeat again.
+        since(REPEAT_WINDOW.as_millis() as i64);
+        let (status, out, _) = ask(&r.st, &r.monitor_token, fault()).await;
+        assert_eq!(status, 201);
+        assert_eq!(out["status"], json!("sent"));
+        assert_ne!(out["id"], opened, "a new alarm, another id");
+        assert_eq!(r.mocks.pushes.load(Ordering::Relaxed), 2);
+        assert_eq!(inbox(&r).len(), 2);
+        let renewed = r
+            .st
+            .monitor
+            .state
+            .read(|s| s.open.get("nas-disk").unwrap().clone());
+        let shown = out["id"].as_str().unwrap().to_owned();
+        assert_eq!(renewed.alarm, shown);
+        assert!(
+            model::now_ms() - renewed.since < 60_000,
+            "the key's since is renewed, not the old one"
+        );
+        let (status, out, _) = ask(&r.st, &r.monitor_token, fault()).await;
+        assert_eq!(status, 200);
+        assert_eq!(out["status"], json!("repeat"));
+        assert_eq!(out["id"], json!(shown));
+        assert_eq!(r.mocks.pushes.load(Ordering::Relaxed), 2);
+
+        // A key written with a `since` in the future is expired too: a clock that moved back must
+        // not silence the next fault.
+        r.st.monitor
+            .state
+            .update(|s| s.open.get_mut("nas-disk").unwrap().since = model::now_ms() + 3_600_000)
+            .unwrap();
+        let (status, out, _) = ask(&r.st, &r.monitor_token, fault()).await;
+        assert_eq!(status, 201);
+        assert_eq!(out["status"], json!("sent"));
+        assert_eq!(r.mocks.pushes.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
     async fn a_test_never_opens_a_key() {
         let r = rig(Some(monitor_token())).await;
         subscribe(&r, "dev_phone", 7);
@@ -1634,6 +1763,40 @@ mod tests {
         assert_eq!(r.st.monitor.state.read(|s| s.open.len()), 1);
         // The line asked for is the retry's own alarm.
         assert_eq!(r.mocks.bodies.lock().unwrap()[0]["id"], out["id"]);
+    }
+
+    #[tokio::test]
+    async fn an_over_that_reached_nobody_closes_its_key_and_the_next_fault_is_pushed() {
+        let r = rig(Some(monitor_token())).await;
+        subscribe(&r, "dev_phone", 7);
+        let (status, first, _) = ask(&r.st, &r.monitor_token, fault()).await;
+        assert_eq!(status, 201);
+        assert_eq!(r.st.monitor.state.read(|s| s.open.len()), 1);
+        // The owner's phone is gone: the push service refuses this one push, so the `over` below
+        // reaches nobody.
+        r.mocks.refusals.store(1, Ordering::Relaxed);
+        let (status, out, _) = ask(&r.st, &r.monitor_token, kind_body("over", "nas-disk")).await;
+        // A recovery is not an alarm: the key is closed all the same, and the answer says the push
+        // went nowhere.
+        assert_eq!(status, 201);
+        assert_eq!(out["status"], json!("closed"));
+        assert_eq!(out["pushed"], json!(false));
+        assert_eq!(out["line"], json!("stored"));
+        assert_eq!(out.as_object().map(|o| o.len()), Some(4));
+        assert!(r.st.monitor.state.read(|s| s.open.is_empty()));
+        // The inbox entry stays: nothing was dropped, since the alarm is not given up on.
+        assert_eq!(inbox(&r).len(), 2);
+        // The recovery line is in the chat, under the `over`'s own id.
+        let asked = r.mocks.bodies.lock().unwrap()[1].clone();
+        assert_eq!(asked["id"], out["id"]);
+        assert_eq!(asked["kind"], json!("over"));
+        // And the fault that comes next is a new alarm, pushed: the closed key mutes nothing.
+        let (status, out, _) = ask(&r.st, &r.monitor_token, fault()).await;
+        assert_eq!(status, 201);
+        assert_eq!(out["status"], json!("sent"));
+        assert_ne!(out["id"], first["id"], "a new alarm, not the one that recovered");
+        assert_eq!(r.mocks.pushes.load(Ordering::Relaxed), 3);
+        assert_eq!(r.st.monitor.state.read(|s| s.open.len()), 1);
     }
 
     #[tokio::test]
@@ -1816,6 +1979,9 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("state")).unwrap();
         std::fs::create_dir(dir.path().join("state").join(FILE)).unwrap();
         let r = rig_in(dir, Some(monitor_token())).await;
+        // Lucina's timeline takes nothing either, so the delivered alarm below has neither its line
+        // stored nor its line queueable: the store is the only thing that could keep it.
+        r.mocks.takes.store(false, Ordering::Relaxed);
         // No device is registered, so the push reaches nobody.
         let (status, out, _) = ask(&r.st, &r.monitor_token, fault()).await;
         assert_eq!(status, 502);
@@ -1836,11 +2002,54 @@ mod tests {
         assert_eq!(status, 201);
         assert_eq!(out["status"], json!("sent"));
         assert_eq!(r.mocks.pushes.load(Ordering::Relaxed), 1);
+        // Its line is neither stored nor queued: `"failed"` is only answered when the write was
+        // attempted and the store refused it, so this says both that Lucina took nothing and that
+        // the queue was tried.
+        assert_eq!(out["line"], json!("failed"));
+        assert!(r.st.monitor.state.read(|s| s.pending.is_empty()));
         // The key is not open, because its state could not be written: the next call shows it again.
         assert!(r.st.monitor.state.read(|s| s.open.is_empty()));
-        let (status, _, _) = ask(&r.st, &r.monitor_token, fault()).await;
+        let (status, out, _) = ask(&r.st, &r.monitor_token, fault()).await;
         assert_eq!(status, 201);
+        assert_eq!(out["line"], json!("failed"));
         assert_eq!(r.mocks.pushes.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn a_refused_push_writes_no_key_in_memory_and_no_state_file_at_all() {
+        let r = rig(Some(monitor_token())).await;
+        subscribe(&r, "dev_phone", 7);
+        // The push service refuses this one push, so the alarm reaches nobody.
+        r.mocks.refusals.store(1, Ordering::Relaxed);
+        let (status, out, _) = ask(&r.st, &r.monitor_token, fault()).await;
+        assert_eq!(status, 502);
+        assert_eq!(out["error"], json!("push_failed"));
+        // The service was really asked and refused it: a delivery that reached nobody, not a call
+        // with no device to push to.
+        assert_eq!(r.mocks.pushes.load(Ordering::Relaxed), 1);
+        // In memory: nothing is written before the push, so no key is open and no line waits.
+        assert!(
+            r.st.monitor
+                .state
+                .read(|s| s.open.is_empty() && s.pending.is_empty())
+        );
+        // On disk: the store was writable and nothing was written to it, so no state file was made
+        // and a restart reads the default. This is the claim the rig above cannot make: a directory
+        // where the file belongs keeps every assertion about its contents true whatever the code did.
+        assert!(
+            !r.data_dir.join(FILE).exists(),
+            "nothing is written before the push"
+        );
+
+        // The retry is pushed and kept, and only then is the file there, with the key open.
+        let (status, out, _) = ask(&r.st, &r.monitor_token, fault()).await;
+        assert_eq!(status, 201);
+        assert_eq!(out["status"], json!("sent"));
+        assert!(r.data_dir.join(FILE).exists());
+        let copy = tempfile::tempdir().unwrap();
+        std::fs::copy(r.data_dir.join(FILE), copy.path().join(FILE)).unwrap();
+        let restarted = Monitor::open(copy.path());
+        assert_eq!(restarted.state.read(|s| s.open.len()), 1);
     }
 
     #[tokio::test]
@@ -1910,6 +2119,68 @@ mod tests {
         assert!(began.elapsed() >= Duration::from_millis(400));
         // One key each, both shown.
         assert_eq!(r.st.monitor.state.read(|s| s.open.len()), 2);
+    }
+
+    #[tokio::test]
+    async fn a_push_service_that_hangs_loses_the_alarm_within_its_budget() {
+        // A budget of its own, so the test does not wait for `push::ALARM_PUSH_BUDGET`'s 50 s.
+        let r = rig_with(
+            tempfile::tempdir().unwrap(),
+            Some(monitor_token()),
+            Duration::from_millis(600),
+        )
+        .await;
+        subscribe(&r, "dev_phone", 7);
+        // The push service hangs on the next push for three seconds, far past the budget.
+        r.mocks.held.store(3000, Ordering::Relaxed);
+        r.mocks.slow.store(1, Ordering::Relaxed);
+        let began = tokio::time::Instant::now();
+        let (status, out, _) = ask(&r.st, &r.monitor_token, fault()).await;
+        // The call is answered as one that reached nobody, within the budget and not when the
+        // service finally answers.
+        assert_eq!(status, 502);
+        assert_eq!(out["error"], json!("push_failed"));
+        assert_eq!(out.as_object().map(|o| o.len()), Some(2));
+        assert!(
+            began.elapsed() < Duration::from_millis(2500),
+            "{:?}",
+            began.elapsed()
+        );
+        // Nothing is kept, and the inbox entry is dropped again as for any push that reached nobody.
+        assert!(inbox(&r).is_empty());
+        assert!(
+            r.st.monitor
+                .state
+                .read(|s| s.open.is_empty() && s.pending.is_empty())
+        );
+        // The service has answered by now, and the monitor's retry with the same body is pushed.
+        let (status, out, _) = ask(&r.st, &r.monitor_token, fault()).await;
+        assert_eq!(status, 201);
+        assert_eq!(out["status"], json!("sent"));
+        assert_eq!(r.mocks.pushes.load(Ordering::Relaxed), 2);
+        assert_eq!(inbox(&r).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_delivery_that_ran_out_of_its_budget_is_delivered_when_a_device_took_it() {
+        let r = rig_with(
+            tempfile::tempdir().unwrap(),
+            Some(monitor_token()),
+            Duration::from_millis(600),
+        )
+        .await;
+        subscribe(&r, "dev_phone", 7);
+        subscribe(&r, "dev_pad", 9);
+        // One of the two pushes hangs; the other is answered at once.
+        r.mocks.held.store(3000, Ordering::Relaxed);
+        r.mocks.slow.store(1, Ordering::Relaxed);
+        let (status, out, _) = ask(&r.st, &r.monitor_token, fault()).await;
+        // The budget ran out, but a phone had taken the alarm, so it counts as delivered.
+        assert_eq!(status, 201);
+        assert_eq!(out["status"], json!("sent"));
+        assert_eq!(out["line"], json!("stored"));
+        assert_eq!(r.st.monitor.state.read(|s| s.open.len()), 1);
+        assert_eq!(inbox(&r).len(), 1);
     }
 
     #[tokio::test]

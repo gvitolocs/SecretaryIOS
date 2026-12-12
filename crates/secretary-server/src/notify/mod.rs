@@ -36,6 +36,7 @@ pub mod text;
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -262,6 +263,47 @@ async fn blocking<R: Send + 'static>(
         .map_err(|e| io::Error::other(e.to_string()))?
 }
 
+/// One alarm's pushes to every device of the owner, waited for at most `budget`.
+///
+/// [`push::deliver_all`] answers only once every device has answered, which a push service that
+/// hangs can hold for the whole retry ladder; here every device's result is noted as it arrives, so
+/// a delivery that ran out of its budget still counts as delivered when a phone had taken the
+/// alarm. The devices still pushing when the budget runs out are cancelled with the wait, and
+/// nothing is recorded for them: the alarm is the caller's to try again.
+async fn deliver_alarm(
+    me: Arc<Notifier>,
+    targets: Vec<(Subscription, Payload)>,
+    opts: PushOpts,
+    budget: Duration,
+) -> bool {
+    let taken = Arc::new(AtomicBool::new(false));
+    let mut set = tokio::task::JoinSet::new();
+    for (sub, payload) in targets {
+        let me = me.clone();
+        let opts = opts.clone();
+        let taken = taken.clone();
+        set.spawn(async move {
+            let d = me.pusher.deliver(&sub, &payload, &opts).await;
+            if d.ok() {
+                taken.store(true, Ordering::Relaxed);
+            }
+        });
+    }
+    let waited = tokio::time::timeout(budget, async {
+        while let Some(r) = set.join_next().await {
+            if let Err(e) = r {
+                // Only the task's own error: never the alarm's words.
+                tracing::warn!(error = %e, "an alarm's push did not run to its end");
+            }
+        }
+    })
+    .await;
+    if waited.is_err() {
+        tracing::warn!("an alarm's delivery ran out of its budget");
+    }
+    taken.load(Ordering::Relaxed)
+}
+
 impl Notifier {
     pub fn open(dir: &Path, cfg: NotifyConfig) -> anyhow::Result<Self> {
         crate::devices::ensure_dir(dir)?;
@@ -453,12 +495,23 @@ impl Notifier {
     /// A disk that will not take the inbox entry does not stop the alarm either: the store failure is
     /// logged and the push goes out all the same, so the answer rests on the push alone.
     ///
-    /// `Ok(false)` when no device could be reached — none registered, or the push service took
-    /// nothing from any of them. The caller then answers 502 and keeps the alarm's own state as if
-    /// the call had not happened; the inbox entry made here is dropped again, so a retry stores one
-    /// alarm and shows one. When that removal fails too — the inbox cannot be written, which is why
-    /// the entry was never there to keep — it is logged and `Ok(false)` is the answer regardless.
-    pub async fn publish_alarm(self: &Arc<Self>, n: NewNotification) -> io::Result<bool> {
+    /// The whole delivery has a time limit, [`push::ALARM_PUSH_BUDGET`] by default: a push service
+    /// that hangs holds no alarm ([`deliver_alarm`]). Running out counts as reaching nobody unless a
+    /// device had already taken the alarm.
+    ///
+    /// `Ok(false)` when no device could be reached — none registered, the push service took nothing
+    /// from any of them, or the delivery ran out of its budget. `keep_when_undelivered` says whether
+    /// that alarm is worth keeping: when it is `false`, the inbox entry made here is dropped again,
+    /// so the caller answers 502 and keeps its own state as if the call had not happened and a retry
+    /// stores one alarm and shows one. When it is `true` — the caller keeps the alarm whatever the
+    /// push said, as a monitor `over` does, since a recovery is not an alarm — the entry stays. When
+    /// that removal fails too — the inbox cannot be written, which is why the entry was never there
+    /// to keep — it is logged and `Ok(false)` is the answer regardless.
+    pub async fn publish_alarm(
+        self: &Arc<Self>,
+        n: NewNotification,
+        keep_when_undelivered: bool,
+    ) -> io::Result<bool> {
         let now = model::now_ms();
         let me = self.clone();
         let (notification, stored) = blocking(move || {
@@ -477,16 +530,25 @@ impl Notifier {
         }
         let targets = self.alarm_targets(&notification, now);
         let delivered = if targets.is_empty() {
-            Vec::new()
+            false
         } else {
             let opts = PushOpts {
                 urgent: true,
                 ..PushOpts::for_notification(&notification)
             };
-            push::deliver_all(self.clone(), targets, opts).await
+            deliver_alarm(
+                self.clone(),
+                targets,
+                opts,
+                self.cfg.push.alarm_push_budget,
+            )
+            .await
         };
-        if delivered.iter().any(|(_, d)| d.ok()) {
+        if delivered {
             return Ok(true);
+        }
+        if keep_when_undelivered {
+            return Ok(false);
         }
         if let Some(k) = &notification.dedup_key {
             if let Err(e) = self.inbox.remove_key(k) {
