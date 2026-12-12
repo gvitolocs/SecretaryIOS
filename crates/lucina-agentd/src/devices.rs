@@ -9,9 +9,15 @@
 //! (the ledger and the `deploy/ios/*` tag stay deploy-guard's); test installs and test
 //! runs go to this module's history only.
 //!
+//! The device installs its own app, `SecretaryIOS`: it alone has main installs and a place
+//! in deploy-guard's ledger. An app the owner lists beside it (`CardRailsIOS`) is test builds
+//! and test runs only; its commits come from its own repository and its checkout is its own,
+//! so it never reaches the iOS deploy tags or ledger.
+//!
 //! State: `<state>/devices/state.json` (what is installed, open grants) and
 //! `<state>/devices/history.jsonl`; executor logs in `<state>/devices/logs`; the clean
-//! detached checkout deploy-guard reads in `<state>/devices/<device>-ledger`.
+//! detached checkout deploy-guard reads in `<state>/devices/<device>-ledger`, another app's
+//! in `<state>/devices/<device>-<app>-ledger`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -28,6 +34,16 @@ use tokio::process::Command;
 use crate::manager::{LeaseRequest, Manager, ReleaseRequest};
 use crate::pipeline::Lease;
 
+/// One app the device runs, with the repository its builds come from. The device's own app
+/// (`SecretaryIOS`) is `DeviceSpec::repo`; these are the ones listed beside it, for test
+/// builds and test runs only.
+#[derive(Debug, Clone)]
+pub struct AppSpec {
+    pub name: String,
+    pub label: String,
+    pub repo: PathBuf,
+}
+
 /// A device agentd can install on.
 #[derive(Debug, Clone)]
 pub struct DeviceSpec {
@@ -41,6 +57,47 @@ pub struct DeviceSpec {
     pub repo: PathBuf,
     /// deploy-guard's runtime for main installs.
     pub runtime: String,
+    /// Apps the owner listed beside the default one, test builds and test runs only.
+    pub apps: Vec<AppSpec>,
+}
+
+impl DeviceSpec {
+    /// Every app the device takes, the default one first.
+    pub fn listed_apps(&self) -> Vec<&str> {
+        std::iter::once(device::DEFAULT_APP)
+            .chain(self.apps.iter().map(|a| a.name.as_str()))
+            .collect()
+    }
+
+    /// The app a request names; no name is the device's own app. A name the device does not
+    /// list is refused with the apps it knows, before anything reads a repository.
+    pub fn app(&self, name: Option<&str>) -> DevResult<AppSpec> {
+        let name = name.unwrap_or(device::DEFAULT_APP);
+        if name == device::DEFAULT_APP {
+            return Ok(AppSpec {
+                name: name.to_string(),
+                label: self.label.clone(),
+                repo: self.repo.clone(),
+            });
+        }
+        self.apps.iter().find(|a| a.name == name).cloned().ok_or_else(|| {
+            DevError::Refused(vec![format!(
+                "{name} is not an app {} takes ({}); --app is case-sensitive and the owner lists them in its config",
+                self.name,
+                self.listed_apps().join(", ")
+            )])
+        })
+    }
+
+    /// The clean checkout of one app's repository. The default app keeps the device's own
+    /// directory and its git commands; another app's never touches the deploy ledger.
+    fn ledger_dir(&self, app: &str) -> String {
+        if app == device::DEFAULT_APP {
+            format!("{}-ledger", self.name)
+        } else {
+            format!("{}-{app}-ledger", self.name)
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -61,8 +118,9 @@ fn env_or(key: &str, default: String) -> String {
 }
 
 impl Config {
-    /// The iPhone, with `LUCINA_DEVICE_IPHONE_HOSTS` (comma-separated), `…_EXECUTOR` and
-    /// `…_REPO` overrides; `LUCINA_DEPLOY_GUARD` and `LUCINA_DECIDE_BIN` for the tools.
+    /// The iPhone, with `LUCINA_DEVICE_IPHONE_HOSTS` (comma-separated), `…_EXECUTOR`,
+    /// `…_REPO` and `…_CARDRAILS_REPO` overrides; `LUCINA_DEPLOY_GUARD` and
+    /// `LUCINA_DECIDE_BIN` for the tools.
     pub fn from_env(state_dir: &Path) -> Self {
         let home = std::env::var("HOME").unwrap_or_default();
         let iphone = DeviceSpec {
@@ -85,6 +143,14 @@ impl Config {
                 format!("{home}/Projects/Lucina/SecretaryIOS"),
             )),
             runtime: "ios".into(),
+            apps: vec![AppSpec {
+                name: "CardRailsIOS".into(),
+                label: "Card Rails".into(),
+                repo: PathBuf::from(env_or(
+                    "LUCINA_DEVICE_IPHONE_CARDRAILS_REPO",
+                    format!("{home}/Projects/Startup/CardRails/CardRailsIOS"),
+                )),
+            }],
         };
         Config {
             dir: state_dir.join("devices"),
@@ -154,8 +220,12 @@ pub struct Installed {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DeviceState {
+    /// The device's own app only (`SecretaryIOS`): what `lagent device ls` shows.
     #[serde(default)]
     installed: Option<Installed>,
+    /// What agentd last installed of the apps listed beside the default one, by app name.
+    #[serde(default)]
+    apps: BTreeMap<String, Installed>,
     #[serde(default)]
     grants: Vec<Grant>,
 }
@@ -166,6 +236,9 @@ pub struct InstallRequest {
     pub holder: String,
     #[serde(default)]
     pub workspace_id: Option<String>,
+    /// Which app to build: absent is the device's own one.
+    #[serde(default)]
+    pub app: Option<String>,
     #[serde(default)]
     pub commit: Option<String>,
     /// A branch build (needs `approval` and the caller's lease).
@@ -188,6 +261,9 @@ pub struct GrantRequest {
     pub holder: String,
     #[serde(default)]
     pub workspace_id: Option<String>,
+    /// Which app the test run builds: absent is the device's own one.
+    #[serde(default)]
+    pub app: Option<String>,
     pub commit: String,
     #[serde(default)]
     pub approval: Option<String>,
@@ -205,11 +281,13 @@ pub struct GrantDone {
     pub appex: Vec<String>,
 }
 
-/// Who asks: the session that holds (or wants) the lease, and its workspace if any.
+/// Who asks: the session that holds (or wants) the lease, its workspace if any, and the kind
+/// of install it asks for.
 #[derive(Debug, Clone, Copy)]
 struct Who<'a> {
     holder: &'a str,
     workspace: Option<&'a str>,
+    kind: InstallKind,
 }
 
 #[derive(Clone)]
@@ -350,13 +428,24 @@ impl Devices {
         }
     }
 
-    /// What agentd last installed on the device (for `lagent device ls` and the board).
+    /// What agentd last installed on the device (for `lagent device ls` and the board): the
+    /// device's own app only.
     pub fn installed(&self, device: &str) -> Option<Installed> {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(device)
             .and_then(|s| s.installed.clone())
+    }
+
+    /// What agentd last installed of the apps listed beside the device's own one.
+    fn installed_other(&self, device: &str) -> BTreeMap<String, Installed> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(device)
+            .map(|s| s.apps.clone())
+            .unwrap_or_default()
     }
 
     pub fn history_tail(&self, device: &str, limit: usize) -> DevResult<Value> {
@@ -368,18 +457,20 @@ impl Devices {
             .filter(|v| v["device"] == device)
             .collect();
         let start = rows.len().saturating_sub(limit);
-        Ok(json!({"device": device, "installed": self.installed(device), "history": rows[start..]}))
+        Ok(
+            json!({"device": device, "installed": self.installed(device), "apps": self.installed_other(device), "history": rows[start..]}),
+        )
     }
 
-    /// The clean detached checkout deploy-guard reads, fetched fresh: `(path, tip)`.
-    async fn ledger(&self, spec: &DeviceSpec) -> DevResult<(PathBuf, String)> {
-        let path = self.cfg.dir.join(format!("{}-ledger", spec.name));
+    /// The clean detached checkout of one app's repository, fetched fresh: `(path, tip)`.
+    async fn ledger(&self, spec: &DeviceSpec, app: &AppSpec) -> DevResult<(PathBuf, String)> {
+        let path = self.cfg.dir.join(spec.ledger_dir(&app.name));
         if git(&path, &["rev-parse", "--git-dir"]).await.is_err() {
-            let _ = git(&spec.repo, &["worktree", "prune"]).await;
+            let _ = git(&app.repo, &["worktree", "prune"]).await;
             std::fs::create_dir_all(&self.cfg.dir).map_err(|e| DevError::Failed(e.to_string()))?;
             let p = path.display().to_string();
             git(
-                &spec.repo,
+                &app.repo,
                 &["worktree", "add", "-q", "--detach", &p, "origin/main"],
             )
             .await?;
@@ -388,17 +479,17 @@ impl Devices {
             "+refs/tags/deploy/{0}/*:refs/tags/deploy/{0}/*",
             spec.runtime
         );
-        git(
-            &path,
-            &[
-                "fetch",
-                "-q",
-                "origin",
-                "+refs/heads/main:refs/remotes/origin/main",
-                &tags,
-            ],
-        )
-        .await?;
+        let mut fetch = vec![
+            "fetch",
+            "-q",
+            "origin",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ];
+        if app.name == device::DEFAULT_APP {
+            // deploy-guard's tags belong to the device's own app alone.
+            fetch.push(tags.as_str());
+        }
+        git(&path, &fetch).await?;
         let tip = git(&path, &["rev-parse", "origin/main"]).await?;
         Ok((path, tip))
     }
@@ -472,23 +563,28 @@ impl Devices {
         })
     }
 
-    /// Resolve the commit and check everything: `(ledger, tip, commit, approval, take_lease)`.
+    /// Resolve the commit in the app's own repository and check everything:
+    /// `(ledger, tip, commit, approval, take_lease)`.
     async fn check(
         &self,
         m: &Manager,
         spec: &DeviceSpec,
-        kind: InstallKind,
+        app: &AppSpec,
         who: Who<'_>,
         rev: Option<&str>,
         approval: Option<&str>,
     ) -> DevResult<(PathBuf, String, String, Option<Approval>, bool)> {
-        let Who { holder, workspace } = who;
+        let Who {
+            holder,
+            workspace,
+            kind,
+        } = who;
         if holder.trim().is_empty() {
             return Err(DevError::Invalid(
                 "a holder is required (the session id)".into(),
             ));
         }
-        let (ledger, tip) = self.ledger(spec).await?;
+        let (ledger, tip) = self.ledger(spec, app).await?;
         let commit = match rev {
             Some(r) => git(
                 &ledger,
@@ -498,7 +594,7 @@ impl Devices {
             .map_err(|_| {
                 DevError::Invalid(format!(
                     "unknown revision {r}: push it (or fetch it into {})",
-                    spec.repo.display()
+                    app.repo.display()
                 ))
             })?,
             None if kind == InstallKind::Main => tip.clone(),
@@ -518,8 +614,12 @@ impl Devices {
             Some(id) => Some(self.approval(id).await?),
             None => None,
         };
-        let contains_live = self.contains_live(spec, &ledger, &commit).await?;
+        // The live build is the deploy ledger's, and the deploy ledger is the device's own
+        // app's: another app never reads it, and no main install of it is possible anyway.
+        let contains_live =
+            app.name == device::DEFAULT_APP && self.contains_live(spec, &ledger, &commit).await?;
         let lease = m.pipeline().lease(&spec.name).filter(live);
+        let listed = spec.listed_apps();
         let facts = InstallFacts {
             kind,
             holder,
@@ -530,6 +630,8 @@ impl Devices {
             lease: lease.as_ref().map(holder_of),
             approval: approval.as_ref(),
             now_ms: now_ms(),
+            app: &app.name,
+            listed_apps: &listed,
         };
         match device::decide_install(&facts) {
             InstallDecision::Refuse(why) => Err(DevError::Refused(why)),
@@ -542,17 +644,22 @@ impl Devices {
     fn issue(
         &self,
         device: &str,
+        app: &str,
         who: Who<'_>,
-        kind: InstallKind,
         commit: &str,
         approval: Option<String>,
         dry_run: bool,
     ) -> DevResult<Grant> {
-        let Who { holder, workspace } = who;
+        let Who {
+            holder,
+            workspace,
+            kind,
+        } = who;
         let now = now_ms();
         let g = Grant {
             id: format!("gr_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]),
             device: device.into(),
+            app: app.into(),
             holder: holder.into(),
             workspace_id: workspace.map(String::from),
             kind,
@@ -604,16 +711,18 @@ impl Devices {
     /// A grant for a phone test run the Mac starts itself (`ios-install exec`).
     pub async fn grant(&self, m: &Manager, device: &str, req: &GrantRequest) -> DevResult<Value> {
         let spec = self.spec(device)?.clone();
+        let app = spec.app(req.app.as_deref())?;
         let ws = req.workspace_id.as_deref();
         let who = Who {
             holder: &req.holder,
             workspace: ws,
+            kind: InstallKind::TestRun,
         };
         let (_, tip, commit, approval, _) = self
             .check(
                 m,
                 &spec,
-                InstallKind::TestRun,
+                &app,
                 who,
                 Some(&req.commit),
                 req.approval.as_deref(),
@@ -621,13 +730,13 @@ impl Devices {
             .await?;
         let g = self.issue(
             device,
+            &app.name,
             who,
-            InstallKind::TestRun,
             &commit,
             approval.map(|a| a.id),
             false,
         )?;
-        self.history(json!({"device": device, "event": "grant", "kind": "test-run", "grant": g.id, "commit": commit, "holder": req.holder, "workspaceId": ws, "approval": g.approval, "at": iso(now_ms())}));
+        self.history(json!({"device": device, "event": "grant", "kind": "test-run", "app": app.name, "grant": g.id, "commit": commit, "holder": req.holder, "workspaceId": ws, "approval": g.approval, "at": iso(now_ms())}));
         // Without an approval the run must be main's clean tip: the executor checks the tree.
         Ok(
             json!({"device": device, "grant": g, "requireCleanTip": g.approval.is_none(), "tip": tip}),
@@ -650,7 +759,7 @@ impl Devices {
                 GrantState::Failed
             };
             let g = g.clone();
-            s.installed = Some(Installed {
+            let rec = Installed {
                 kind: g.kind,
                 commit: g.commit.clone(),
                 holder: g.holder.clone(),
@@ -668,11 +777,17 @@ impl Devices {
                         ""
                     }
                 ),
-            });
+            };
+            // A test run of another app says nothing about the device's own app.
+            if g.app == device::DEFAULT_APP {
+                s.installed = Some(rec);
+            } else {
+                s.apps.insert(g.app.clone(), rec);
+            }
             Some(g)
         })?;
         let g = g.ok_or_else(|| DevError::Refused(vec![format!("no open grant {id}")]))?;
-        self.history(json!({"device": device, "event": "test-run", "kind": "test-run", "grant": id, "commit": g.commit, "holder": g.holder, "workspaceId": g.workspace_id, "exit": done.exit, "dirty": done.dirty, "command": done.command, "approval": g.approval, "at": iso(now)}));
+        self.history(json!({"device": device, "event": "test-run", "kind": "test-run", "app": g.app, "grant": id, "commit": g.commit, "holder": g.holder, "workspaceId": g.workspace_id, "exit": done.exit, "dirty": done.dirty, "command": done.command, "approval": g.approval, "at": iso(now)}));
         Ok(json!({"device": device, "recorded": true}))
     }
 
@@ -684,6 +799,7 @@ impl Devices {
         req: &InstallRequest,
     ) -> DevResult<Value> {
         let spec = self.spec(device)?.clone();
+        let app = spec.app(req.app.as_deref())?;
         let _one = self
             .installing
             .try_lock()
@@ -697,17 +813,19 @@ impl Devices {
         let who = Who {
             holder: &req.holder,
             workspace: ws,
+            kind,
         };
         let (ledger, tip, commit, approval, take_lease) = self
             .check(
                 m,
                 &spec,
-                kind,
+                &app,
                 who,
                 req.commit.as_deref(),
                 req.approval.as_deref(),
             )
             .await?;
+        // Only the device's own app can be a main install, so this is `SecretaryIOS` alone.
         if kind == InstallKind::Main {
             git(&ledger, &["checkout", "-q", "--detach", "--force", &commit]).await?;
             // Not inside the merge lock: an install never pushes main, and merges hold that
@@ -748,8 +866,8 @@ impl Devices {
         }
         let g = self.issue(
             device,
+            &app.name,
             who,
-            kind,
             &commit,
             approval.as_ref().map(|a| a.id.clone()),
             req.dry_run,
@@ -808,10 +926,18 @@ impl Devices {
             appex: appex.clone(),
             note: note.clone(),
         };
+        let own_app = app.name == device::DEFAULT_APP;
         self.with_state(|st| {
-            st.entry(device.to_string()).or_default().installed = Some(installed)
+            let s = st.entry(device.to_string()).or_default();
+            // Another app's build is history for that app: what the device runs of its own
+            // app is what `lagent device ls` shows.
+            if own_app {
+                s.installed = Some(installed);
+            } else {
+                s.apps.insert(app.name.clone(), installed);
+            }
         })?;
-        self.history(json!({"device": device, "event": "install", "kind": kind.as_str(), "commit": commit, "holder": req.holder, "workspaceId": ws, "approval": approval.as_ref().map(|a| &a.id), "appex": appex, "log": log, "at": iso(now_ms())}));
+        self.history(json!({"device": device, "event": "install", "kind": kind.as_str(), "app": app.name, "commit": commit, "holder": req.holder, "workspaceId": ws, "approval": approval.as_ref().map(|a| &a.id), "appex": appex, "log": log, "at": iso(now_ms())}));
         let mut recorded = Value::Null;
         if kind == InstallKind::Main {
             git(&ledger, &["checkout", "-q", "--detach", "--force", &commit]).await?;
@@ -857,11 +983,18 @@ impl Devices {
     ) -> DevResult<(String, Value)> {
         let logs = self.cfg.dir.join("logs");
         std::fs::create_dir_all(&logs).map_err(|e| DevError::Failed(e.to_string()))?;
+        let own_app = g.app == device::DEFAULT_APP;
+        // Only an app besides the device's own adds its name to the log.
+        let mut name = g.kind.as_str().to_string();
+        if !own_app {
+            name.push('-');
+            name.push_str(&g.app);
+        }
         let log = logs.join(format!(
             "{}-{}-{}.log",
             chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
             short(&g.commit),
-            g.kind.as_str()
+            name
         ));
         // No socket to give the executor: a plain refusal, never a guessed path.
         let socket = crate::config::default_socket()
@@ -885,6 +1018,9 @@ impl Devices {
             shell_quote(&socket),
             shell_quote(&lagent)
         );
+        if !own_app {
+            remote.push_str(&format!(" --app {}", shell_quote(&g.app)));
+        }
         if g.dry_run {
             remote.push_str(" --dry-run");
             if build {

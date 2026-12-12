@@ -135,8 +135,8 @@ needs a reason and is logged.
 
 Built for the iPhone (rules `lucina_agents::device`, daemon `src/devices.rs`, routes `src/api/devices.rs`, CLI
 `src/cli/device.rs`, test `tests/devices.rs`):
-- `lagent device install iphone [--commit] [--test --approval dc-…] [--dry-run [--build]]`, `lagent device grant
-  iphone --commit <sha> [--approval]`, `lagent device history iphone`; `POST /devices/{d}/install|grants`,
+- `lagent device install iphone [--commit] [--test --approval dc-…] [--app CardRailsIOS] [--dry-run [--build]]`, `lagent device grant
+  iphone --commit <sha> [--approval] [--app]`, `lagent device history iphone`; `POST /devices/{d}/install|grants`,
   `GET /devices/{d}/grants/{id}`, `POST /devices/{d}/grants/{id}/done`, `GET /devices/{d}/history`. `GET /devices`
   also shows what agentd last installed.
 - **A main install** is `origin/main`'s tip containing the live build:
@@ -151,6 +151,15 @@ Built for the iPhone (rules `lucina_agents::device`, daemon `src/devices.rs`, ro
 - **A phone test run** (`xcodebuild test` replaces the app with its test host) takes a grant (the lease, plus an
   approval unless the commit is the tip). On the Mac, `ios-install exec --grant <id> -- xcodebuild test …` checks it,
   runs under the device lock and reports back.
+- **An app the device lists besides its own** (`--app CardRailsIOS`, its repository in the device's config) goes on the
+  phone as a test build or a test run only: never a main install, always the caller's lease and the owner's own go
+  naming that app *and* the sha8 — an approval for one app never opens the other, and an app counts only as a whole word
+  (`SecretaryIOSLite` is nobody's go). Its commits resolve in its own repository and its checkout is
+  `<state>/devices/iphone-CardRailsIOS-ledger`, so deploy-guard's check, record and tags never see it. History rows, the
+  executor log and `lagent device history` name the app; `GET /devices/{d}/history` keeps the device's own app in
+  `installed` and the others in `apps`. On the Mac, `ios-install` reads the app from the grant and refuses a `--app`
+  that differs from it. To roll agentd back to a version without `app`: such a version takes an open CardRailsIOS grant
+  for a SecretaryIOS one, so let the open grants end (they live one hour) or release the lease before putting it back.
 - pipeline-guard denies raw iPhone installs (devicectl, ios-deploy, ideviceinstaller, pymobiledevice3,
   `xcodebuild test|install` on the phone, also inside a script the command runs) and points here.
 
