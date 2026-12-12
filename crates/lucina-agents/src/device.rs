@@ -174,7 +174,7 @@ pub fn other_app_named<'a>(a: &Approval, app: &str, listed: &[&'a str]) -> Optio
     }
     listed
         .iter()
-        .find(|x| **x != app && question_names(&a.question, **x))
+        .find(|x| **x != app && question_names(&a.question, x))
         .copied()
 }
 

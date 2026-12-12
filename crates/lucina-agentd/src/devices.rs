@@ -281,11 +281,13 @@ pub struct GrantDone {
     pub appex: Vec<String>,
 }
 
-/// Who asks: the session that holds (or wants) the lease, and its workspace if any.
+/// Who asks: the session that holds (or wants) the lease, its workspace if any, and the kind
+/// of install it asks for.
 #[derive(Debug, Clone, Copy)]
 struct Who<'a> {
     holder: &'a str,
     workspace: Option<&'a str>,
+    kind: InstallKind,
 }
 
 #[derive(Clone)]
@@ -568,12 +570,15 @@ impl Devices {
         m: &Manager,
         spec: &DeviceSpec,
         app: &AppSpec,
-        kind: InstallKind,
         who: Who<'_>,
         rev: Option<&str>,
         approval: Option<&str>,
     ) -> DevResult<(PathBuf, String, String, Option<Approval>, bool)> {
-        let Who { holder, workspace } = who;
+        let Who {
+            holder,
+            workspace,
+            kind,
+        } = who;
         if holder.trim().is_empty() {
             return Err(DevError::Invalid(
                 "a holder is required (the session id)".into(),
@@ -641,12 +646,15 @@ impl Devices {
         device: &str,
         app: &str,
         who: Who<'_>,
-        kind: InstallKind,
         commit: &str,
         approval: Option<String>,
         dry_run: bool,
     ) -> DevResult<Grant> {
-        let Who { holder, workspace } = who;
+        let Who {
+            holder,
+            workspace,
+            kind,
+        } = who;
         let now = now_ms();
         let g = Grant {
             id: format!("gr_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]),
@@ -708,13 +716,13 @@ impl Devices {
         let who = Who {
             holder: &req.holder,
             workspace: ws,
+            kind: InstallKind::TestRun,
         };
         let (_, tip, commit, approval, _) = self
             .check(
                 m,
                 &spec,
                 &app,
-                InstallKind::TestRun,
                 who,
                 Some(&req.commit),
                 req.approval.as_deref(),
@@ -724,7 +732,6 @@ impl Devices {
             device,
             &app.name,
             who,
-            InstallKind::TestRun,
             &commit,
             approval.map(|a| a.id),
             false,
@@ -806,13 +813,13 @@ impl Devices {
         let who = Who {
             holder: &req.holder,
             workspace: ws,
+            kind,
         };
         let (ledger, tip, commit, approval, take_lease) = self
             .check(
                 m,
                 &spec,
                 &app,
-                kind,
                 who,
                 req.commit.as_deref(),
                 req.approval.as_deref(),
@@ -861,7 +868,6 @@ impl Devices {
             device,
             &app.name,
             who,
-            kind,
             &commit,
             approval.as_ref().map(|a| a.id.clone()),
             req.dry_run,
