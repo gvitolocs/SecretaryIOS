@@ -12,7 +12,10 @@
 //! a new id per alarm and reuses none; it is the sweeper that retries a line the timeline did not
 //! take, under the same id, and it can run while the route is still writing that one. So the check,
 //! the store and the mapping are one critical section (the `Lines` map's lock) and one id makes one
-//! line.
+//! line. When the mapping is lost — a missing or damaged `alarm-lines.json` after a restart, an
+//! eviction at `MAX_LINES`, or a write that failed and a restart after it — a second call for an id
+//! that is still on the timeline can store one more line; a doubled line the owner sees is the safe
+//! direction, where an alarm he never sees cannot be.
 //!
 //! The mapping lives in `alarm-lines.json` in the data dir and is written like `card-choices.json`
 //! (temporary file, rename); a write that fails is an error the caller sees, not a silent loss.
@@ -29,7 +32,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use chrono::Utc;
 use lucina_store::timeline::{Meta, NewItem, TimelineStore};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::api::ApiError;
 
@@ -52,11 +55,18 @@ fn bad(message: impl Into<String>) -> ApiError {
 /// same id until it is true.
 pub fn line(dir: &Path, timeline: &TimelineStore, body: &Value) -> Result<Value, ApiError> {
     let id = field(body, "id", MAX_ID_CHARS, alarm_id_ok)?;
-    let key = field(body, "key", MAX_KEY_CHARS, secretary_core::validate::monitor_key_ok)?;
+    let key = field(
+        body,
+        "key",
+        MAX_KEY_CHARS,
+        secretary_core::validate::monitor_key_ok,
+    )?;
     let source = field(body, "source", MAX_SOURCE_CHARS, source_ok)?;
     let title = field(body, "title", MAX_TITLE_CHARS, plain_ok)?;
     let text = field(body, "text", MAX_TEXT_CHARS, plain_ok)?;
-    let kind = body["kind"].as_str().ok_or_else(|| bad("kind is required"))?;
+    let kind = body["kind"]
+        .as_str()
+        .ok_or_else(|| bad("kind is required"))?;
     // The kinds the monitor's own route takes, from the one list both servers share.
     if !secretary_core::validate::ALARM_KINDS.contains(&kind) {
         return Err(bad(format!(
@@ -107,7 +117,9 @@ pub fn line(dir: &Path, timeline: &TimelineStore, body: &Value) -> Result<Value,
 }
 
 fn field(body: &Value, name: &str, max: usize, ok: fn(&str) -> bool) -> Result<String, ApiError> {
-    let v = body[name].as_str().ok_or_else(|| bad(format!("{name} is required")))?;
+    let v = body[name]
+        .as_str()
+        .ok_or_else(|| bad(format!("{name} is required")))?;
     if !ok(v) || v.chars().count() > max {
         return Err(bad(format!("{name}: 1 to {max} characters")));
     }
@@ -116,12 +128,16 @@ fn field(body: &Value, name: &str, max: usize, ok: fn(&str) -> bool) -> Result<S
 
 /// The alarm's id, secretary-server's own (`alrm_…`).
 fn alarm_id_ok(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Who posted the alarm: lowercase letters, digits and `-`.
 fn source_ok(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// Free text: not blank and nothing a client could read as markup or a control code.
@@ -145,8 +161,10 @@ struct Lines {
 impl Lines {
     fn open(dir: &Path) -> Self {
         let path = dir.join("alarm-lines.json");
-        let items =
-            std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let items = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         Self {
             path,
             items: Mutex::new(items),
@@ -179,7 +197,11 @@ impl Lines {
             },
         );
         while items.len() > MAX_LINES {
-            let Some(oldest) = items.iter().min_by_key(|(_, l)| l.at).map(|(k, _)| k.clone()) else {
+            let Some(oldest) = items
+                .iter()
+                .min_by_key(|(_, l)| l.at)
+                .map(|(k, _)| k.clone())
+            else {
                 break;
             };
             items.remove(&oldest);
@@ -187,10 +209,7 @@ impl Lines {
         // Written through, and a failure is the caller's error: the mapping is what makes a retry of
         // an id from before a restart store nothing twice.
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(
-            &tmp,
-            serde_json::to_vec(&*items).map_err(io::Error::other)?,
-        )?;
+        std::fs::write(&tmp, serde_json::to_vec(&*items).map_err(io::Error::other)?)?;
         std::fs::rename(&tmp, &self.path)?;
         Ok(out)
     }
@@ -198,8 +217,13 @@ impl Lines {
 
 fn lines(dir: &Path) -> Arc<Lines> {
     static ALL: OnceLock<Mutex<HashMap<PathBuf, Arc<Lines>>>> = OnceLock::new();
-    let mut m = ALL.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    m.entry(dir.to_path_buf()).or_insert_with(|| Arc::new(Lines::open(dir))).clone()
+    let mut m = ALL
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    m.entry(dir.to_path_buf())
+        .or_insert_with(|| Arc::new(Lines::open(dir)))
+        .clone()
 }
 
 #[cfg(test)]
@@ -239,19 +263,37 @@ mod tests {
         let item: Value = serde_json::from_str(&items[0].raw).unwrap();
         assert_eq!(item["role"], "lucina");
         assert_eq!(item["channel"], "other");
-        assert_eq!(item["text"], "NAS disk almost full\n!!!!! /var on nas is at 94 percent");
+        assert_eq!(
+            item["text"],
+            "NAS disk almost full\n!!!!! /var on nas is at 94 percent"
+        );
         assert_eq!(item["meta"]["kind"], "monitor");
         assert_eq!(item["meta"]["source"], "monitoring");
         assert_eq!(item["clientMessageId"], "alrm_0123456789ab");
-        assert!(item["meta"].get("via").is_none(), "no `via`: the line stays in the main conversation");
+        assert!(
+            item["meta"].get("via").is_none(),
+            "no `via`: the line stays in the main conversation"
+        );
 
         let all = timeline.conversations().unwrap();
-        let main = all.iter().find(|c| c.key == "lucina").expect("the main conversation");
+        let main = all
+            .iter()
+            .find(|c| c.key == "lucina")
+            .expect("the main conversation");
         assert_eq!(main.count, 1);
 
-        assert_eq!(std::fs::read(&recent_path).unwrap(), before, "the file a prompt is read from");
+        assert_eq!(
+            std::fs::read(&recent_path).unwrap(),
+            before,
+            "the file a prompt is read from"
+        );
         assert_eq!(recent.turns("secretary_ios-1").len(), 1);
-        assert_eq!(RecentChat::new(Some(recent_path)).turns("secretary_ios-1").len(), 1);
+        assert_eq!(
+            RecentChat::new(Some(recent_path))
+                .turns("secretary_ios-1")
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -264,10 +306,17 @@ mod tests {
         let again = line(dir.path(), &timeline, &body("alrm_repeat")).unwrap();
         assert_eq!(again, first_call);
         let stored = timeline.read_all().unwrap();
-        assert_eq!(stored[0].raw, first[0].raw, "the same item, nothing stored twice");
+        assert_eq!(
+            stored[0].raw, first[0].raw,
+            "the same item, nothing stored twice"
+        );
         assert_eq!(stored.len(), 1);
         line(dir.path(), &timeline, &body("alrm_other")).unwrap();
-        assert_eq!(timeline.len().unwrap(), 2, "a different alarm is a different line");
+        assert_eq!(
+            timeline.len().unwrap(),
+            2,
+            "a different alarm is a different line"
+        );
     }
 
     #[test]
@@ -279,9 +328,12 @@ mod tests {
         // A fresh mapping, which is what a restart reads: it knows the id and names the item there.
         let reopened = Lines::open(dir.path());
         let known: Option<String> = reopened
-            .once("alrm_restart", |l| -> io::Result<(Option<String>, Option<String>)> {
-                Ok((l.map(|l| l.item.clone()), None))
-            })
+            .once(
+                "alrm_restart",
+                |l| -> io::Result<(Option<String>, Option<String>)> {
+                    Ok((l.map(|l| l.item.clone()), None))
+                },
+            )
             .unwrap();
         assert_eq!(known.as_deref(), Some(stored[0].id.as_str()));
 
@@ -313,7 +365,10 @@ mod tests {
         let answers = answers.into_inner().unwrap();
         assert_eq!(answers.len(), 2);
         for a in &answers {
-            assert_eq!(a.as_ref().unwrap(), &json!({"id": "alrm_race", "stored": true}));
+            assert_eq!(
+                a.as_ref().unwrap(),
+                &json!({"id": "alrm_race", "stored": true})
+            );
         }
         assert_eq!(timeline.len().unwrap(), 1, "one id, one line");
     }
@@ -335,6 +390,10 @@ mod tests {
         assert_eq!(timeline.len().unwrap(), 1);
     }
 
+    /// The channels [`crate::voice_thread::app_block`] reads: a line on one of them is a model input
+    /// unless `meta.kind` holds it out. Mirrors the `matches!` there.
+    const BLOCK_READS: [&str; 4] = ["web", "ios", "dsi", "mac"];
+
     #[test]
     fn a_monitor_line_is_never_part_of_what_a_model_is_sent() {
         let dir = tempfile::tempdir().unwrap();
@@ -346,8 +405,25 @@ mod tests {
             text: "what is on the nas disk".into(),
             ..Default::default()
         });
-        // The alarm's line as the route stores it: channel `other`, `meta.kind` a string.
+        // The alarm's line as the route stores it.
         line(dir.path(), &st.timeline, &body("alrm_prompt")).unwrap();
+        // What holds that line out is proved of the item on the timeline itself: its channel is none
+        // the block reads, and `meta.kind` is the string the block also refuses. Without both, the
+        // block's silence below would only prove that one of the two happened to be enough.
+        let stored = st
+            .timeline
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .filter_map(|i| serde_json::from_str::<Value>(&i.raw).ok())
+            .find(|v| v["clientMessageId"] == json!("alrm_prompt"))
+            .expect("the route's own line is on the timeline");
+        let channel = stored["channel"].as_str().expect("a channel");
+        assert!(
+            !BLOCK_READS.contains(&channel),
+            "app_block reads {channel}, so the line would be a model input"
+        );
+        assert_eq!(stored["meta"]["kind"], json!("monitor"));
         // The alarm's own words on a channel the block reads: `meta.kind` alone keeps it out.
         st.timeline.record(NewItem {
             channel: "ios".into(),
@@ -390,7 +466,10 @@ mod tests {
         // A key with a dot in it is a key, and all four kinds are the monitor's own.
         let mut b = body("alrm_dots");
         b["key"] = json!("nas.disk:1-a_b");
-        assert_eq!(line(dir.path(), &timeline, &b).unwrap()["stored"], json!(true));
+        assert_eq!(
+            line(dir.path(), &timeline, &b).unwrap()["stored"],
+            json!(true)
+        );
         for kind in secretary_core::validate::ALARM_KINDS {
             let mut b = body("alrm_kinds");
             b["kind"] = json!(kind);
