@@ -384,15 +384,25 @@ impl Config {
         }
         for (var, slot) in [
             ("SECRETARY_MCP_AGENTS_TOKEN_FILE", &mut cfg.agents.mcp_token),
-            ("SECRETARY_AGENTS_BROKER_TOKEN_FILE", &mut cfg.agents.broker_token),
+            (
+                "SECRETARY_AGENTS_BROKER_TOKEN_FILE",
+                &mut cfg.agents.broker_token,
+            ),
         ] {
             if let Some(path) = get(var) {
                 let token = read_secret_file(&path, var)?;
-                *slot = Some(crate::service::ServiceToken::from_secret(&token).with_context(|| var.to_owned())?);
+                *slot = Some(
+                    crate::service::ServiceToken::from_secret(&token)
+                        .with_context(|| var.to_owned())?,
+                );
             }
         }
         if let Some(ids) = get("SECRETARY_MCP_DEVICE_IDS") {
-            cfg.agents.mcp_devices = ids.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
+            cfg.agents.mcp_devices = ids
+                .split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
         }
         if let Some(v) = get("SECRETARY_TODOIST_SYNC_SECS") {
             let n: u64 = v
@@ -541,9 +551,8 @@ mod tests {
         std::fs::write(&path, format!("  {token}\n")).unwrap();
         std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600)).unwrap();
         let p = path.to_string_lossy().into_owned();
-        let monitor_only =
-            |k: &str| (k == "SECRETARY_MONITOR_TOKEN_FILE").then(|| p.clone());
-        let cfg = Config::from_lookup(&monitor_only).unwrap();
+        let monitor_only = |k: &str| (k == "SECRETARY_MONITOR_TOKEN_FILE").then(|| p.clone());
+        let cfg = Config::from_lookup(monitor_only).unwrap();
         assert!(cfg
             .monitor_token
             .as_ref()
@@ -553,16 +562,20 @@ mod tests {
             "the monitor token never reaches Debug"
         );
         // Unset is fine: the route itself answers 503.
-        assert!(Config::from_lookup(|_| None).unwrap().monitor_token.is_none());
+        assert!(Config::from_lookup(|_| None)
+            .unwrap()
+            .monitor_token
+            .is_none());
         assert!(Config::new("x", None).monitor_token.is_none());
         // A service token file is no monitor token, and an empty file is no token at all.
         let svc = dir.path().join("service.token");
         crate::service::write_new(&svc, false).unwrap();
         let s = svc.to_string_lossy().into_owned();
-        assert!(Config::from_lookup(|k| (k == "SECRETARY_MONITOR_TOKEN_FILE")
-            .then(|| s.clone()))
-        .is_err());
+        assert!(
+            Config::from_lookup(|k| (k == "SECRETARY_MONITOR_TOKEN_FILE").then(|| s.clone()))
+                .is_err()
+        );
         std::fs::write(&path, "\n").unwrap();
-        assert!(Config::from_lookup(&monitor_only).is_err());
+        assert!(Config::from_lookup(monitor_only).is_err());
     }
 }

@@ -536,13 +536,7 @@ impl Notifier {
                 urgent: true,
                 ..PushOpts::for_notification(&notification)
             };
-            deliver_alarm(
-                self.clone(),
-                targets,
-                opts,
-                self.cfg.push.alarm_push_budget,
-            )
-            .await
+            deliver_alarm(self.clone(), targets, opts, self.cfg.push.alarm_push_budget).await
         };
         if delivered {
             return Ok(true);
@@ -653,7 +647,8 @@ impl Notifier {
                     Some(t) => t.clone(),
                     None if burst >= 2 => text::lucina_burst(burst, l),
                     None if n.category == Category::Agent => {
-                        text::agent_title(n.data.as_ref().and_then(|d| d["reason"].as_str()), l).to_owned()
+                        text::agent_title(n.data.as_ref().and_then(|d| d["reason"].as_str()), l)
+                            .to_owned()
                     }
                     None => text::title(n.category, l).to_owned(),
                 };
@@ -682,7 +677,11 @@ impl Notifier {
                         let id = d["decisionId"].as_str()?.to_owned();
                         let options = d["options"]
                             .as_array()
-                            .map(|a| a.iter().filter_map(|o| o.as_str().map(str::to_owned)).collect())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|o| o.as_str().map(str::to_owned))
+                                    .collect()
+                            })
                             .filter(|_: &Vec<String>| settings.previews)
                             .unwrap_or_default();
                         Some((id, options))
@@ -1225,14 +1224,27 @@ mod tests {
         n.set_presence("dev_1", true);
         let mut a = NewNotification::new(Category::Agent, "Run npm test");
         a.dedup_key = Some("perm:agent-1/req-1".into());
-        a.data = Some(json!({"kind": "agent", "reason": "permission", "agentId": "agent-1", "requestId": "req-1"}));
+        a.data = Some(
+            json!({"kind": "agent", "reason": "permission", "agentId": "agent-1", "requestId": "req-1"}),
+        );
         // Unlike a Lucina message it is kept (Paseo: in-app instead of a push).
-        assert!(matches!(n.publish(a.clone()).await.unwrap(), Outcome::Created { pushed: 0, .. }));
+        assert!(matches!(
+            n.publish(a.clone()).await.unwrap(),
+            Outcome::Created { pushed: 0, .. }
+        ));
         assert_eq!(n.publish(a).await.unwrap(), Outcome::Duplicate);
-        assert_eq!(text::agent_title(Some("permission"), "it"), "Agent needs permission");
+        assert_eq!(
+            text::agent_title(Some("permission"), "it"),
+            "Agent needs permission"
+        );
         assert_eq!(text::agent_title(None, "en"), "Agent finished");
         n.settings.update(|s| s.categories.agent = false).unwrap();
-        assert_eq!(n.publish(NewNotification::new(Category::Agent, "done")).await.unwrap(), Outcome::Disabled);
+        assert_eq!(
+            n.publish(NewNotification::new(Category::Agent, "done"))
+                .await
+                .unwrap(),
+            Outcome::Disabled
+        );
     }
 
     // -- a reply goes where he asked (reply_route; docs/notifications.md) ------
@@ -1273,8 +1285,10 @@ mod tests {
         let ts = time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap();
-        serde_json::from_value(json!({"id": id, "ts": ts, "channel": channel, "role": "lucina",
-            "text": "Here you go", "replyTo": "01USER", "meta": meta}))
+        serde_json::from_value(
+            json!({"id": id, "ts": ts, "channel": channel, "role": "lucina",
+            "text": "Here you go", "replyTo": "01USER", "meta": meta}),
+        )
         .unwrap()
     }
 
@@ -1299,17 +1313,36 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let n = routed(dir.path());
         let _socket = n.link(DSI);
-        ingest(&n, &reply("01DSI", "web", json!({"source": "fortuna-chat", "fromDevice": DSI}))).await;
+        ingest(
+            &n,
+            &reply(
+                "01DSI",
+                "web",
+                json!({"source": "fortuna-chat", "fromDevice": DSI}),
+            ),
+        )
+        .await;
         assert!(!inbox_has(&n, "01DSI"), "held, not pushed at once");
         after_grace().await;
-        assert!(!inbox_has(&n, "01DSI"), "the DSi had it: the iPhone stays silent");
+        assert!(
+            !inbox_has(&n, "01DSI"),
+            "the DSi had it: the iPhone stays silent"
+        );
     }
 
     #[tokio::test]
     async fn juno_turn_stays_on_juno_when_it_polled_after_the_reply() {
         let dir = tempfile::tempdir().unwrap();
         let n = routed(dir.path());
-        ingest(&n, &reply("01JUNO", "web", json!({"source": "juno-chat", "device": JUNO}))).await;
+        ingest(
+            &n,
+            &reply(
+                "01JUNO",
+                "web",
+                json!({"source": "juno-chat", "device": JUNO}),
+            ),
+        )
+        .await;
         n.saw(JUNO);
         after_grace().await;
         assert!(!inbox_has(&n, "01JUNO"));
@@ -1323,7 +1356,15 @@ mod tests {
             // The DSi had a socket, then went away before the reply.
             let _gone = n.link(DSI);
         }
-        ingest(&n, &reply("01GONE", "web", json!({"source": "fortuna-chat", "fromDevice": DSI}))).await;
+        ingest(
+            &n,
+            &reply(
+                "01GONE",
+                "web",
+                json!({"source": "fortuna-chat", "fromDevice": DSI}),
+            ),
+        )
+        .await;
         assert!(!inbox_has(&n, "01GONE"));
         after_grace().await;
         assert!(inbox_has(&n, "01GONE"), "the reply must not be lost");
@@ -1334,11 +1375,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let n = routed(dir.path());
         n.set_presence(IPHONE, true);
-        ingest(&n, &reply("01FRONT", "ios", json!({"source": "ios-chat", "device": IPHONE}))).await;
+        ingest(
+            &n,
+            &reply(
+                "01FRONT",
+                "ios",
+                json!({"source": "ios-chat", "device": IPHONE}),
+            ),
+        )
+        .await;
         assert!(!inbox_has(&n, "01FRONT"));
         n.set_presence(IPHONE, false);
-        ingest(&n, &reply("01AWAY", "ios", json!({"source": "ios-chat", "device": IPHONE}))).await;
-        assert!(inbox_has(&n, "01AWAY"), "app in the background: pushed at once");
+        ingest(
+            &n,
+            &reply(
+                "01AWAY",
+                "ios",
+                json!({"source": "ios-chat", "device": IPHONE}),
+            ),
+        )
+        .await;
+        assert!(
+            inbox_has(&n, "01AWAY"),
+            "app in the background: pushed at once"
+        );
     }
 
     #[tokio::test]
@@ -1346,10 +1406,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let n = routed(dir.path());
         ingest(&n, &reply("01P1", "web", json!({"source": "probe"}))).await;
-        ingest(&n, &reply("01P2", "ios", json!({"device": PROBE, "deviceName": "Voice probe"}))).await;
-        ingest(&n, &reply("01P3", "web", json!({"source": "test-dsi", "fromDevice": DSI}))).await;
-        ingest(&n, &reply("01AG", "web", json!({"via": "mcp", "caller": "claude"}))).await;
-        let mut r = reply("01PR", "web", json!({"kind": "reminder", "source": "probe"}));
+        ingest(
+            &n,
+            &reply(
+                "01P2",
+                "ios",
+                json!({"device": PROBE, "deviceName": "Voice probe"}),
+            ),
+        )
+        .await;
+        ingest(
+            &n,
+            &reply(
+                "01P3",
+                "web",
+                json!({"source": "test-dsi", "fromDevice": DSI}),
+            ),
+        )
+        .await;
+        ingest(
+            &n,
+            &reply("01AG", "web", json!({"via": "mcp", "caller": "claude"})),
+        )
+        .await;
+        let mut r = reply(
+            "01PR",
+            "web",
+            json!({"kind": "reminder", "source": "probe"}),
+        );
         r.reply_to = None;
         ingest(&n, &r).await;
         after_grace().await;
@@ -1360,7 +1444,11 @@ mod tests {
     async fn reminders_and_proactive_messages_still_push() {
         let dir = tempfile::tempdir().unwrap();
         let n = routed(dir.path());
-        let mut r = reply("01REM", "telegram", json!({"kind": "reminder", "isDm": true}));
+        let mut r = reply(
+            "01REM",
+            "telegram",
+            json!({"kind": "reminder", "isDm": true}),
+        );
         r.reply_to = None;
         ingest(&n, &r).await;
         assert!(inbox_has(&n, "01REM"));
@@ -1370,10 +1458,20 @@ mod tests {
         assert!(inbox_has(&n, "01PRO"));
         // A reminder made in a DSi turn pushes at once too.
         let _socket = n.link(DSI);
-        ingest(&n, &reply("01DREM", "web", json!({"kind": "reminder", "fromDevice": DSI}))).await;
+        ingest(
+            &n,
+            &reply(
+                "01DREM",
+                "web",
+                json!({"kind": "reminder", "fromDevice": DSI}),
+            ),
+        )
+        .await;
         assert!(inbox_has(&n, "01DREM"));
         // His settings still apply.
-        n.settings.update(|s| s.categories.reminder = false).unwrap();
+        n.settings
+            .update(|s| s.categories.reminder = false)
+            .unwrap();
         let mut off = reply("01OFF", "web", json!({"kind": "reminder"}));
         off.reply_to = None;
         ingest(&n, &off).await;

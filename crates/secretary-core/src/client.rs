@@ -1590,14 +1590,16 @@ impl Call {
         validate::id("source", &line.source)?;
         validate::text("title", &line.title, MAX_ALARM_TITLE_CHARS)?;
         validate::text("text", &line.text, MAX_ALARM_TEXT_CHARS)?;
-        Ok(Self::new(Method::POST, &["monitor", "line"]).with_body(serde_json::json!({
-            "id": line.id,
-            "key": line.key,
-            "kind": line.kind,
-            "source": line.source,
-            "title": line.title,
-            "text": line.text,
-        })))
+        Ok(
+            Self::new(Method::POST, &["monitor", "line"]).with_body(serde_json::json!({
+                "id": line.id,
+                "key": line.key,
+                "kind": line.kind,
+                "source": line.source,
+                "title": line.title,
+                "text": line.text,
+            })),
+        )
     }
 
     /// `GET /grocery/deals/map?radiusM=`: Lucina's deals map around home.
@@ -2351,7 +2353,10 @@ mod tests {
         };
         let call = Call::monitor_line(&line).unwrap();
         assert_eq!(call.method(), &Method::POST);
-        assert_eq!(c.url(&call).as_str(), "http://h:1/api/secretary/monitor/line");
+        assert_eq!(
+            c.url(&call).as_str(),
+            "http://h:1/api/secretary/monitor/line"
+        );
         let body = call.body().cloned().unwrap();
         assert_eq!(
             body,
@@ -2364,17 +2369,53 @@ mod tests {
                 "text": "!!!!! /var on nas is at 94 percent",
             })
         );
-        assert!(Call::monitor_line(&MonitorLine { id: String::new(), ..line.clone() }).is_err());
-        assert!(Call::monitor_line(&MonitorLine { kind: "panic".into(), ..line.clone() }).is_err());
-        assert!(Call::monitor_line(&MonitorLine { key: "nas disk".into(), ..line.clone() }).is_err());
+        assert!(Call::monitor_line(&MonitorLine {
+            id: String::new(),
+            ..line.clone()
+        })
+        .is_err());
+        assert!(Call::monitor_line(&MonitorLine {
+            kind: "panic".into(),
+            ..line.clone()
+        })
+        .is_err());
+        assert!(Call::monitor_line(&MonitorLine {
+            key: "nas disk".into(),
+            ..line.clone()
+        })
+        .is_err());
         // The route's rule and this one are the same (`validate::monitor_key`), so a key the route
         // accepts is always a key this call sends: a dot segment and an uppercase key are refused.
-        assert!(Call::monitor_line(&MonitorLine { key: ".".into(), ..line.clone() }).is_err());
-        assert!(Call::monitor_line(&MonitorLine { key: "..".into(), ..line.clone() }).is_err());
-        assert!(Call::monitor_line(&MonitorLine { key: "NAS-Disk".into(), ..line.clone() }).is_err());
-        assert!(Call::monitor_line(&MonitorLine { source: String::new(), ..line.clone() }).is_err());
-        assert!(Call::monitor_line(&MonitorLine { title: "   ".into(), ..line.clone() }).is_err());
-        assert!(Call::monitor_line(&MonitorLine { text: "x".repeat(MAX_ALARM_TEXT_CHARS + 1), ..line.clone() }).is_err());
+        assert!(Call::monitor_line(&MonitorLine {
+            key: ".".into(),
+            ..line.clone()
+        })
+        .is_err());
+        assert!(Call::monitor_line(&MonitorLine {
+            key: "..".into(),
+            ..line.clone()
+        })
+        .is_err());
+        assert!(Call::monitor_line(&MonitorLine {
+            key: "NAS-Disk".into(),
+            ..line.clone()
+        })
+        .is_err());
+        assert!(Call::monitor_line(&MonitorLine {
+            source: String::new(),
+            ..line.clone()
+        })
+        .is_err());
+        assert!(Call::monitor_line(&MonitorLine {
+            title: "   ".into(),
+            ..line.clone()
+        })
+        .is_err());
+        assert!(Call::monitor_line(&MonitorLine {
+            text: "x".repeat(MAX_ALARM_TEXT_CHARS + 1),
+            ..line.clone()
+        })
+        .is_err());
     }
 
     #[test]

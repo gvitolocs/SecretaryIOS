@@ -838,7 +838,8 @@ pub fn apns_body(payload: &Payload) -> Value {
     }
     if let Some(id) = &payload.decision_id {
         body["decisionId"] = json!(id);
-        body["decisionOptions"] = json!(payload.decision_options.iter().take(6).collect::<Vec<_>>());
+        body["decisionOptions"] =
+            json!(payload.decision_options.iter().take(6).collect::<Vec<_>>());
         body["aps"]["content-available"] = json!(1);
         body["aps"]["interruption-level"] = json!("time-sensitive");
     }
@@ -892,7 +893,10 @@ mod tests {
         p.decision_options = vec!["Deploy now".into(), "Wait".into()];
         let b = apns_body(&p);
         assert_eq!(b["aps"]["category"], "DECISION");
-        assert_eq!(b["aps"]["alert"]["body"], "Deploy the gallery fix?\n1. Deploy now\n2. Wait");
+        assert_eq!(
+            b["aps"]["alert"]["body"],
+            "Deploy the gallery fix?\n1. Deploy now\n2. Wait"
+        );
         assert_eq!(b["decisionId"], "dc-0123456789ab");
         assert_eq!(b["decisionOptions"], json!(["Deploy now", "Wait"]));
         assert_eq!(b["aps"]["content-available"], 1);
@@ -910,16 +914,27 @@ mod tests {
         assert_eq!(b["aps"]["content-available"], 1);
         assert_eq!(b["approvalSensitive"], false);
         let b = apns_body(&approval_payload(true, None));
-        assert_eq!(b["aps"]["category"], "APPROVAL_SENSITIVE", "no commands in the body");
-        assert_eq!(b["aps"]["alert"]["body"], "Run 2 commands as root on nezopt: test");
+        assert_eq!(
+            b["aps"]["category"], "APPROVAL_SENSITIVE",
+            "no commands in the body"
+        );
+        assert_eq!(
+            b["aps"]["alert"]["body"],
+            "Run 2 commands as root on nezopt: test"
+        );
         // A long plan is cut at a line, and the whole body stays well under APNs' 4 KB.
         let long: String = (0..400).map(|i| format!("echo line-{i}\n")).collect();
         let b = apns_body(&approval_payload(true, Some(long)));
         let text = b["aps"]["alert"]["body"].as_str().unwrap();
         assert!(text.ends_with("\n…"), "{text}");
-        assert!(text.lines().all(|l| l == "…" || l.starts_with("echo line-") || l.starts_with("Run ")));
+        assert!(text
+            .lines()
+            .all(|l| l == "…" || l.starts_with("echo line-") || l.starts_with("Run ")));
         assert!(serde_json::to_vec(&b).unwrap().len() < 4096);
-        assert_eq!(b["aps"]["category"], "APPROVAL_SENSITIVE", "the body is cut: Approve opens the card");
+        assert_eq!(
+            b["aps"]["category"], "APPROVAL_SENSITIVE",
+            "the body is cut: Approve opens the card"
+        );
         // Not an approval: unchanged.
         let mut p = approval_payload(false, Some("x".into()));
         p.approval_id = None;
@@ -930,7 +945,10 @@ mod tests {
 
     #[test]
     fn a_root_plan_shown_whole_is_approved_in_place() {
-        let short = apns_body(&approval_payload(true, Some("systemctl daemon-reload\nsystemctl restart x".into())));
+        let short = apns_body(&approval_payload(
+            true,
+            Some("systemctl daemon-reload\nsystemctl restart x".into()),
+        ));
         assert_eq!(short["aps"]["category"], "APPROVAL_SENSITIVE_INLINE");
         assert_eq!(
             short["aps"]["alert"]["body"],
@@ -939,7 +957,10 @@ mod tests {
         assert_eq!(short["payloadHash"], format!("sha256:{}", "ab".repeat(32)));
         // Exactly the limit still fits; one byte more is cut.
         let at_limit = "x".repeat(APNS_DETAIL_BYTES);
-        assert_eq!(apns_body(&approval_payload(true, Some(at_limit.clone())))["aps"]["category"], "APPROVAL_SENSITIVE_INLINE");
+        assert_eq!(
+            apns_body(&approval_payload(true, Some(at_limit.clone())))["aps"]["category"],
+            "APPROVAL_SENSITIVE_INLINE"
+        );
         let over = apns_body(&approval_payload(true, Some(at_limit + "\ny")));
         assert_eq!(over["aps"]["category"], "APPROVAL_SENSITIVE");
         // Cut already in the inbox (over 2000 characters): never inline.
@@ -947,9 +968,15 @@ mod tests {
         cut.detail_cut = true;
         assert_eq!(apns_body(&cut)["aps"]["category"], "APPROVAL_SENSITIVE");
         // No commands (previews off, or none): the card.
-        assert_eq!(apns_body(&approval_payload(true, None))["aps"]["category"], "APPROVAL_SENSITIVE");
+        assert_eq!(
+            apns_body(&approval_payload(true, None))["aps"]["category"],
+            "APPROVAL_SENSITIVE"
+        );
         // A plain request keeps APPROVAL, whole or not.
-        assert_eq!(apns_body(&approval_payload(false, Some("ls".into())))["aps"]["category"], "APPROVAL");
+        assert_eq!(
+            apns_body(&approval_payload(false, Some("ls".into())))["aps"]["category"],
+            "APPROVAL"
+        );
         // No hash, no key.
         let mut no_hash = approval_payload(true, Some("ls".into()));
         no_hash.payload_hash = None;

@@ -55,23 +55,23 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use axum::{Json, Router, middleware};
+use axum::{middleware, Json, Router};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
-use crate::AppState;
 use crate::error::{ApiError, JsonBody};
 use crate::notify::model;
 use crate::notify::store::JsonFile;
 use crate::notify::{Category, NewNotification};
+use crate::AppState;
 
 /// The monitor's own state in the data dir.
 pub const FILE: &str = "monitor-state.json";
@@ -794,14 +794,14 @@ mod tests {
     use crate::notify::push;
     use crate::notify::settings::DevicePrefs;
     use crate::notify::Outcome;
-    use crate::service::{self, MONITOR_PREFIX, ServiceToken};
-    use axum::body::{Body, to_bytes};
-    use axum::http::{HeaderMap, Request, header};
-    use base64::Engine;
+    use crate::service::{self, ServiceToken, MONITOR_PREFIX};
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, HeaderMap, Request};
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
     use p256::elliptic_curve::sec1::ToEncodedPoint;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
     use tower::ServiceExt;
 
     const NOW: i64 = 1_800_000_000_000;
@@ -946,81 +946,65 @@ mod tests {
             assert_eq!(e.code, "bad_request");
         }
         // The error names the field it refused.
-        assert!(
-            validate(&AlarmBody {
-                key: "NAS".into(),
-                ..body()
-            })
-            .unwrap_err()
-            .message
-            .starts_with("key")
-        );
-        assert!(
-            validate(&AlarmBody {
-                kind: "panic".into(),
-                ..body()
-            })
-            .unwrap_err()
-            .message
-            .starts_with("kind")
-        );
-        assert!(
-            validate(&AlarmBody {
-                source: "S".into(),
-                ..body()
-            })
-            .unwrap_err()
-            .message
-            .starts_with("source")
-        );
-        assert!(
-            validate(&AlarmBody {
-                title: String::new(),
-                ..body()
-            })
-            .unwrap_err()
-            .message
-            .starts_with("title")
-        );
-        assert!(
-            validate(&AlarmBody {
-                text: String::new(),
-                ..body()
-            })
-            .unwrap_err()
-            .message
-            .starts_with("text")
-        );
+        assert!(validate(&AlarmBody {
+            key: "NAS".into(),
+            ..body()
+        })
+        .unwrap_err()
+        .message
+        .starts_with("key"));
+        assert!(validate(&AlarmBody {
+            kind: "panic".into(),
+            ..body()
+        })
+        .unwrap_err()
+        .message
+        .starts_with("kind"));
+        assert!(validate(&AlarmBody {
+            source: "S".into(),
+            ..body()
+        })
+        .unwrap_err()
+        .message
+        .starts_with("source"));
+        assert!(validate(&AlarmBody {
+            title: String::new(),
+            ..body()
+        })
+        .unwrap_err()
+        .message
+        .starts_with("title"));
+        assert!(validate(&AlarmBody {
+            text: String::new(),
+            ..body()
+        })
+        .unwrap_err()
+        .message
+        .starts_with("text"));
     }
 
     #[test]
     fn only_a_fault_wears_the_marker() {
         for kind in ["over", "reminder", "test"] {
-            assert!(
-                validate(&AlarmBody {
-                    kind: kind.into(),
-                    title: "!loud".into(),
-                    ..body()
-                })
-                .is_err()
-            );
-            assert!(
-                validate(&AlarmBody {
-                    kind: kind.into(),
-                    text: "!loud".into(),
-                    ..body()
-                })
-                .is_err()
-            );
+            assert!(validate(&AlarmBody {
+                kind: kind.into(),
+                title: "!loud".into(),
+                ..body()
+            })
+            .is_err());
+            assert!(validate(&AlarmBody {
+                kind: kind.into(),
+                text: "!loud".into(),
+                ..body()
+            })
+            .is_err());
             // A fault may carry one in its own words; the route adds its marker anyway.
-            assert!(
-                validate(&AlarmBody {
-                    kind: "fault".into(),
-                    text: "!loud".into(),
-                    ..body()
-                })
-                .is_ok()
-            );
+            assert!(validate(&AlarmBody {
+                kind: "fault".into(),
+                text: "!loud".into(),
+                ..body()
+            })
+            .is_ok());
         }
     }
 
@@ -1297,11 +1281,11 @@ mod tests {
         }))
         .unwrap();
         let now = 1_792_654_200_000 + 5000;
-        assert!(crate::notify::ingest::classify(&item, now, 6 * 3600_000).is_none());
+        assert!(crate::notify::ingest::classify(&item, now, 6 * 3_600_000).is_none());
         // The same line without its marker is a message like any other.
         let mut unmarked = item;
         unmarked.meta = Some(json!({"source": "monitoring"}));
-        assert!(crate::notify::ingest::classify(&unmarked, now, 6 * 3600_000).is_some());
+        assert!(crate::notify::ingest::classify(&unmarked, now, 6 * 3_600_000).is_some());
     }
 
     // -- the route ---------------------------------------------------------------
@@ -1328,23 +1312,19 @@ mod tests {
     }
 
     async fn take_push(State(m): State<Mocks>, headers: HeaderMap) -> StatusCode {
-        m.urgencies
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(
-                headers
-                    .get("urgency")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or_default()
-                    .to_owned(),
-            );
+        m.urgencies.lock().unwrap_or_else(|e| e.into_inner()).push(
+            headers
+                .get("urgency")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned(),
+        );
         m.pushes.fetch_add(1, Ordering::Relaxed);
         // The next `slow` pushes are held for a moment, and this push takes one of those slots: the
         // rest are answered at once, so a test knows which push was the slow one.
         if m.slow.load(Ordering::Relaxed) > 0 {
             m.slow.fetch_sub(1, Ordering::Relaxed);
-            tokio::time::sleep(Duration::from_millis(m.held.load(Ordering::Relaxed) as u64))
-                .await;
+            tokio::time::sleep(Duration::from_millis(m.held.load(Ordering::Relaxed) as u64)).await;
         }
         if m.refusals.load(Ordering::Relaxed) > 0 {
             m.refusals.fetch_sub(1, Ordering::Relaxed);
@@ -1666,11 +1646,10 @@ mod tests {
         assert_ne!(out["id"], opened, "a new alarm, another id");
         assert_eq!(r.mocks.pushes.load(Ordering::Relaxed), 2);
         assert_eq!(inbox(&r).len(), 2);
-        let renewed = r
-            .st
-            .monitor
-            .state
-            .read(|s| s.open.get("nas-disk").unwrap().clone());
+        let renewed =
+            r.st.monitor
+                .state
+                .read(|s| s.open.get("nas-disk").unwrap().clone());
         let shown = out["id"].as_str().unwrap().to_owned();
         assert_eq!(renewed.alarm, shown);
         assert!(
@@ -1745,11 +1724,11 @@ mod tests {
         assert_eq!(r.mocks.lines.load(Ordering::Relaxed), 0);
         // Nothing is kept: no inbox entry, no open key, no queued line.
         assert!(inbox(&r).is_empty());
-        assert!(
-            r.st.monitor
-                .state
-                .read(|s| s.open.is_empty() && s.pending.is_empty())
-        );
+        assert!(r
+            .st
+            .monitor
+            .state
+            .read(|s| s.open.is_empty() && s.pending.is_empty()));
 
         // The monitor's retry with the same body tries again and shows one alarm.
         subscribe(&r, "dev_phone", 7);
@@ -1794,7 +1773,10 @@ mod tests {
         let (status, out, _) = ask(&r.st, &r.monitor_token, fault()).await;
         assert_eq!(status, 201);
         assert_eq!(out["status"], json!("sent"));
-        assert_ne!(out["id"], first["id"], "a new alarm, not the one that recovered");
+        assert_ne!(
+            out["id"], first["id"],
+            "a new alarm, not the one that recovered"
+        );
         assert_eq!(r.mocks.pushes.load(Ordering::Relaxed), 3);
         assert_eq!(r.st.monitor.state.read(|s| s.open.len()), 1);
     }
@@ -1989,11 +1971,11 @@ mod tests {
         assert_eq!(r.mocks.pushes.load(Ordering::Relaxed), 0);
         // Nothing is kept, and the state file could not be written anyway.
         assert!(inbox(&r).is_empty());
-        assert!(
-            r.st.monitor
-                .state
-                .read(|s| s.open.is_empty() && s.pending.is_empty())
-        );
+        assert!(r
+            .st
+            .monitor
+            .state
+            .read(|s| s.open.is_empty() && s.pending.is_empty()));
 
         // The monitor's retry with the same body is a fresh alarm, not a repeat: it is pushed again,
         // and answered 201 although the key's state could not be written.
@@ -2028,11 +2010,11 @@ mod tests {
         // with no device to push to.
         assert_eq!(r.mocks.pushes.load(Ordering::Relaxed), 1);
         // In memory: nothing is written before the push, so no key is open and no line waits.
-        assert!(
-            r.st.monitor
-                .state
-                .read(|s| s.open.is_empty() && s.pending.is_empty())
-        );
+        assert!(r
+            .st
+            .monitor
+            .state
+            .read(|s| s.open.is_empty() && s.pending.is_empty()));
         // On disk: the store was writable and nothing was written to it, so no state file was made
         // and a restart reads the default. This is the claim the rig above cannot make: a directory
         // where the file belongs keeps every assertion about its contents true whatever the code did.
@@ -2148,11 +2130,11 @@ mod tests {
         );
         // Nothing is kept, and the inbox entry is dropped again as for any push that reached nobody.
         assert!(inbox(&r).is_empty());
-        assert!(
-            r.st.monitor
-                .state
-                .read(|s| s.open.is_empty() && s.pending.is_empty())
-        );
+        assert!(r
+            .st
+            .monitor
+            .state
+            .read(|s| s.open.is_empty() && s.pending.is_empty()));
         // The service has answered by now, and the monitor's retry with the same body is pushed.
         let (status, out, _) = ask(&r.st, &r.monitor_token, fault()).await;
         assert_eq!(status, 201);

@@ -84,8 +84,9 @@ pub fn monitor_key_ok(s: &str) -> bool {
         && s.chars().count() <= MAX_MONITOR_KEY_CHARS
         && s != "."
         && s != ".."
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b':' | b'-'))
+        && s.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b':' | b'-')
+        })
 }
 
 /// [`monitor_key_ok`] as a validation error naming `field`.
@@ -533,7 +534,10 @@ mod tests {
             long.as_str(),
         ] {
             assert!(!monitor_key_ok(bad), "{bad:?} should be rejected");
-            assert!(monitor_key("key", bad).is_err(), "{bad:?} should be rejected");
+            assert!(
+                monitor_key("key", bad).is_err(),
+                "{bad:?} should be rejected"
+            );
         }
     }
 

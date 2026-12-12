@@ -464,7 +464,10 @@ fn failed_jobs_in(lower: &str) -> Option<u64> {
         return None;
     }
     let n = digits.parse().ok()?;
-    let prefix = head[..head.len() - digits.len()].trim().trim_end_matches(',').trim();
+    let prefix = head[..head.len() - digits.len()]
+        .trim()
+        .trim_end_matches(',')
+        .trim();
     (prefix.is_empty() || run_and_success(prefix)).then_some(n)
 }
 
@@ -482,7 +485,10 @@ fn run_and_success(prefix: &str) -> bool {
 
 /// "failed N times in 24 h" from [`plain`].
 fn failure_count_part(s: &str) -> Option<u64> {
-    s.strip_prefix("failed ")?.strip_suffix(" times in 24 h")?.parse().ok()
+    s.strip_prefix("failed ")?
+        .strip_suffix(" times in 24 h")?
+        .parse()
+        .ok()
 }
 
 /// "N failed jobs in history" from [`plain`].
@@ -731,7 +737,9 @@ fn public_hostname(raw: &str) -> bool {
             (1..64).contains(&label.len())
                 && !label.starts_with('-')
                 && !label.ends_with('-')
-                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
 }
 
@@ -745,7 +753,11 @@ fn impact_of(v: Option<&Value>, names: &HashMap<&str, &str>) -> Option<Value> {
     };
     let public: Vec<Value> = arr(v, "public_hostnames_broken")
         .iter()
-        .filter_map(|h| h.as_str().filter(|h| public_hostname(h)).map(|h| json!(redact(h))))
+        .filter_map(|h| {
+            h.as_str()
+                .filter(|h| public_hostname(h))
+                .map(|h| json!(redact(h)))
+        })
         .collect();
     Some(
         json!({"broken": list("broken"), "degraded": list("degraded"), "public_hostnames_broken": public}),
@@ -785,7 +797,11 @@ fn catalog_item(p: Problem, names: &HashMap<&str, &str>) -> Item {
         .filter_map(Value::as_str)
         .collect();
     let summary = if !parts.is_empty() {
-        keep_worse(parts).into_iter().take(2).collect::<Vec<_>>().join("; ")
+        keep_worse(parts)
+            .into_iter()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join("; ")
     } else if !by.is_empty() {
         let how = if state_of(effective) == "crit" {
             "Broken"
@@ -1342,7 +1358,9 @@ pub fn build(
     items.sort_by(|a, b| {
         a.flapping.cmp(&b.flapping).then_with(|| {
             let rank = if a.flapping {
-                b.failures_24h.unwrap_or(0).cmp(&a.failures_24h.unwrap_or(0))
+                b.failures_24h
+                    .unwrap_or(0)
+                    .cmp(&a.failures_24h.unwrap_or(0))
             } else {
                 severity_rank(b.severity).cmp(&severity_rank(a.severity))
             };
@@ -2145,7 +2163,10 @@ mod tests {
         );
         assert_eq!(v["attention_count"], 0);
         assert_eq!(v["attention"].as_array().map(Vec::len), Some(0));
-        assert_eq!(v["services"][0]["projects"][0]["components"][0]["id"], "repo-pokoin-web");
+        assert_eq!(
+            v["services"][0]["projects"][0]["components"][0]["id"],
+            "repo-pokoin-web"
+        );
     }
 
     #[test]

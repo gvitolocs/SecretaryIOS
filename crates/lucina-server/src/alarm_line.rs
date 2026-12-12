@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use chrono::Utc;
 use lucina_store::timeline::{Meta, NewItem, TimelineStore};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::api::ApiError;
 

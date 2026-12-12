@@ -91,8 +91,7 @@ impl ServiceToken {
         if meta.permissions().mode() & 0o077 != 0 {
             tracing::warn!(path, "token file is readable by group/others; chmod 600 it");
         }
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("reading {var} {path}"))?;
+        let raw = std::fs::read_to_string(path).with_context(|| format!("reading {var} {path}"))?;
         if raw.trim().is_empty() {
             bail!("{var} {path} is empty");
         }
@@ -263,12 +262,19 @@ mod tests {
         assert!(t.starts_with(MONITOR_PREFIX) && t.len() == 4 + 43);
         let m = ServiceToken::from_prefixed(&format!("  {t}\n"), MONITOR_PREFIX).unwrap();
         assert!(m.matches(&t));
-        assert!(!m.matches(&generate().unwrap()), "a service token is not a monitor token");
+        assert!(
+            !m.matches(&generate().unwrap()),
+            "a service token is not a monitor token"
+        );
         assert!(!format!("{m:?}").contains(&t[4..]));
         assert!(ServiceToken::from_prefixed(&t, SERVICE_PREFIX).is_err());
         assert!(ServiceToken::from_secret(&t).is_err());
         assert!(ServiceToken::from_prefixed("mon_short", MONITOR_PREFIX).is_err());
-        assert!(ServiceToken::from_prefixed(&t.replacen(MONITOR_PREFIX, "svc_", 1), MONITOR_PREFIX).is_err());
+        assert!(ServiceToken::from_prefixed(
+            &t.replacen(MONITOR_PREFIX, "svc_", 1),
+            MONITOR_PREFIX
+        )
+        .is_err());
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("monitor.token");

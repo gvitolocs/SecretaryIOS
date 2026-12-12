@@ -348,7 +348,13 @@ pub fn run_token(
                 _ => anyhow::bail!("state: on or off"),
             };
             match store.set_test(&id, on)? {
-                Some(d) => writeln!(out, "{} ({}): test {}", d.id, d.name, if on { "on" } else { "off" })?,
+                Some(d) => writeln!(
+                    out,
+                    "{} ({}): test {}",
+                    d.id,
+                    d.name,
+                    if on { "on" } else { "off" }
+                )?,
                 None => anyhow::bail!("no device {id}"),
             }
         }

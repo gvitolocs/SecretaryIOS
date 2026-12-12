@@ -601,7 +601,11 @@ async fn route(
             return Err(ApiError::method_not_allowed(&["POST"]));
         }
         let body = read_json(body, 8 * 1024).await?;
-        return Ok(ok(crate::alarm_line::line(&st.cfg.data_dir, &st.timeline, &body)?));
+        return Ok(ok(crate::alarm_line::line(
+            &st.cfg.data_dir,
+            &st.timeline,
+            &body,
+        )?));
     }
     if extra.is_some() {
         return Err(ApiError::not_found());
