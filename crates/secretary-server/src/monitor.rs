@@ -1084,7 +1084,7 @@ mod tests {
         // The list is full: the line is refused, and the one that has waited longest stays first.
         assert!(!m.queue(&record("alrm_too_late"), NOW).unwrap());
         assert_eq!(m.state.read(|s| s.pending.len()), MAX_PENDING);
-        assert_eq!(m.state.read(|s| s.pending[0].alarm.id), "alrm_0");
+        assert_eq!(m.state.read(|s| s.pending[0].alarm.id.clone()), "alrm_0");
     }
 
     #[test]
