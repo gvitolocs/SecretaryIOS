@@ -10,7 +10,7 @@ use std::fmt;
 use std::time::Duration;
 
 use reqwest::{Method, Url};
-use serde::de::DeserializeOwned;
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
 
 use crate::chat_stream::ChatStream;
@@ -97,6 +97,38 @@ impl fmt::Debug for Call {
             .field("bare", &self.bare)
             .finish()
     }
+}
+
+/// One monitor alarm's line for Lucina's `POST /monitor/line`, sent by secretary-server's
+/// `POST /v1/monitor/alarm` (`crates/secretary-server`, monitor).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorLine {
+    /// The alarm's id: Lucina stores the line once, so a retry never doubles it.
+    pub id: String,
+    /// The monitored thing (`nas-disk`).
+    pub key: String,
+    /// `fault`, `over`, `reminder` or `test`.
+    pub kind: String,
+    /// Who posted the alarm.
+    pub source: String,
+    /// The alarm's title.
+    pub title: String,
+    /// The line as the owner is shown it: the alarm's marker (`!!!!! `, `TEST: `) included.
+    pub text: String,
+}
+
+/// Characters of an alarm's title and of its line's text, the limits `POST /v1/monitor/alarm` sets:
+/// the alarm's own `text` (1000 characters) plus the six of the marker in front of it (`!!!!! `,
+/// `TEST: `), which secretary-server composes before sending.
+const MAX_ALARM_TITLE_CHARS: usize = 120;
+const MAX_ALARM_TEXT_CHARS: usize = 1006;
+
+/// What Lucina answered a [`Call::monitor_line`]: `stored` is false when its timeline took nothing,
+/// so the line is sent again under the same id.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MonitorLineStored {
+    pub id: String,
+    pub stored: bool,
 }
 
 impl Call {
@@ -1546,6 +1578,26 @@ impl Call {
         Ok(Self::new(Method::POST, &["timeline", "cards", item]).with_body(body))
     }
 
+    /// `POST /monitor/line`: one plain system line of a monitor alarm in the owner's chat, asked
+    /// for by secretary-server's `POST /v1/monitor/alarm`. Lucina stores the line once per
+    /// [`MonitorLine::id`], so a retry of the same alarm never doubles it.
+    pub fn monitor_line(line: &MonitorLine) -> Result<Self> {
+        validate::id("id", &line.id)?;
+        validate::id("key", &line.key)?;
+        validate::one_of("kind", &line.kind, validate::ALARM_KINDS)?;
+        validate::id("source", &line.source)?;
+        validate::text("title", &line.title, MAX_ALARM_TITLE_CHARS)?;
+        validate::text("text", &line.text, MAX_ALARM_TEXT_CHARS)?;
+        Ok(Self::new(Method::POST, &["monitor", "line"]).with_body(serde_json::json!({
+            "id": line.id,
+            "key": line.key,
+            "kind": line.kind,
+            "source": line.source,
+            "title": line.title,
+            "text": line.text,
+        })))
+    }
+
     /// `GET /grocery/deals/map?radiusM=`: Lucina's deals map around home.
     /// The optional radius is in meters, 500..=15 000.
     pub fn deals_map(radius_m: Option<u32>) -> Result<Self> {
@@ -2111,6 +2163,11 @@ impl LucinaClient {
         self.call(&Call::timeline_conversations()).await
     }
 
+    /// One plain system line of a monitor alarm in the owner's chat (Lucina's `POST /monitor/line`).
+    pub async fn monitor_line(&self, line: &MonitorLine) -> Result<MonitorLineStored> {
+        self.call(&Call::monitor_line(line)?).await
+    }
+
     /// Open `GET /timeline/stream` (Server-Sent Events) and return the live
     /// response once Lucina answered 2xx with `text/event-stream`; read it
     /// with `bytes_stream()`. `last_event_id` (an id) is sent as
@@ -2277,6 +2334,40 @@ mod tests {
         assert!(Call::withdraw_decision("dc-012345abcdef", Some(&"é".repeat(500))).is_ok());
         assert!(Call::withdraw_decision("dc-012345abcdef", Some(&"é".repeat(501))).is_err());
         assert!(Call::withdraw_decision("dc-012345ABCDEF", None).is_err());
+    }
+
+    #[test]
+    fn a_monitor_line_is_one_post_carrying_the_alarm() {
+        let c = client("http://h:1");
+        let line = MonitorLine {
+            id: "alrm_0123456789ab".into(),
+            key: "nas-disk".into(),
+            kind: "fault".into(),
+            source: "monitoring".into(),
+            title: "NAS disk almost full".into(),
+            text: "!!!!! /var on nas is at 94 percent".into(),
+        };
+        let call = Call::monitor_line(&line).unwrap();
+        assert_eq!(call.method(), &Method::POST);
+        assert_eq!(c.url(&call).as_str(), "http://h:1/api/secretary/monitor/line");
+        let body = call.body().cloned().unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "id": "alrm_0123456789ab",
+                "key": "nas-disk",
+                "kind": "fault",
+                "source": "monitoring",
+                "title": "NAS disk almost full",
+                "text": "!!!!! /var on nas is at 94 percent",
+            })
+        );
+        assert!(Call::monitor_line(&MonitorLine { id: String::new(), ..line.clone() }).is_err());
+        assert!(Call::monitor_line(&MonitorLine { kind: "panic".into(), ..line.clone() }).is_err());
+        assert!(Call::monitor_line(&MonitorLine { key: "nas disk".into(), ..line.clone() }).is_err());
+        assert!(Call::monitor_line(&MonitorLine { source: String::new(), ..line.clone() }).is_err());
+        assert!(Call::monitor_line(&MonitorLine { title: "   ".into(), ..line.clone() }).is_err());
+        assert!(Call::monitor_line(&MonitorLine { text: "x".repeat(MAX_ALARM_TEXT_CHARS + 1), ..line.clone() }).is_err());
     }
 
     #[test]

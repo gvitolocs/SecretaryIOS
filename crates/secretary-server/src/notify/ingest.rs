@@ -188,6 +188,10 @@ pub fn classify(item: &TimelineItem, now_ms: i64, stale_ms: i64) -> Option<NewNo
         // `secret_run` is the same kind of line ("Ran `ls` for `NAME`"): it was pushed as a
         // lucina_message for every command (2026-12-04).
         "tool" | "secret_run" => return None,
+        // A monitor alarm's line (lucina-server `POST /monitor/line`, written by secretary-server's
+        // `POST /v1/monitor/alarm`): the route pushed it itself, so a notification from the item
+        // would be the same alarm twice.
+        "monitor" => return None,
         "reminder" => (Category::Reminder, None),
         "device_command" => {
             let command = &meta["command"];

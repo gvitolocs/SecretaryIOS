@@ -7,6 +7,7 @@
 //! | `SECRETARY_LUCINA_TOKEN_FILE` | — | file with the Lucina Bearer token; required for the /v1 data routes |
 //! | `SECRETARY_DATA_DIR` | `/var/lib/secretary` | holds `devices.json`, `sessions.json`, `gym.json`, `body.json` |
 //! | `SECRETARY_SERVICE_TOKEN_FILE` | — | file with the `svc_…` service token (Lucina); enables `/v1/insights/summary` |
+//! | `SECRETARY_MONITOR_TOKEN_FILE` | — | file with the `mon_…` monitor token; enables `POST /v1/monitor/alarm` alone (unset: that route answers 503) |
 //! | `SECRETARY_UPSTREAM_LEGACY` | — | enables `/v1/upstream/*` (legacy shopping API base) |
 //! | `SECRETARY_UPSTREAM_SERVICES` | — | enables `/v1/upstream/*` (service-family base) |
 //! | `SECRETARY_UPSTREAM_CATALOG` | — | local catalog JSON for `/v1/upstream/catalog_local` |
@@ -109,6 +110,8 @@ pub struct Config {
     pub trust_proxy: bool,
     /// `None` when `SECRETARY_SERVICE_TOKEN_FILE` is unset: insights 503.
     pub service_token: Option<crate::service::ServiceToken>,
+    /// `None` when `SECRETARY_MONITOR_TOKEN_FILE` is unset: the monitor route 503.
+    pub monitor_token: Option<crate::service::ServiceToken>,
     pub private_assets_dir: PathBuf,
     /// Holds `catalog.{lang}.json` (shopping catalog).
     pub catalog_dir: PathBuf,
@@ -169,6 +172,10 @@ impl std::fmt::Debug for Config {
                 "service_token",
                 &self.service_token.as_ref().map(|_| "<set>"),
             )
+            .field(
+                "monitor_token",
+                &self.monitor_token.as_ref().map(|_| "<set>"),
+            )
             .field("timeouts", &self.timeouts)
             .field("rate_limit_per_minute", &self.rate_limit_per_minute)
             .finish()
@@ -188,6 +195,7 @@ impl Config {
             web_dir: None,
             trust_proxy: false,
             service_token: None,
+            monitor_token: None,
             private_assets_dir: PathBuf::from(DEFAULT_PRIVATE_ASSETS_DIR),
             catalog_dir: PathBuf::from(DEFAULT_CATALOG_DIR),
             tts_url: crate::tts::DEFAULT_URL.into(),
@@ -299,6 +307,9 @@ impl Config {
         }
         if let Some(path) = get("SECRETARY_SERVICE_TOKEN_FILE") {
             cfg.service_token = Some(crate::service::ServiceToken::read_file(&path)?);
+        }
+        if let Some(path) = get("SECRETARY_MONITOR_TOKEN_FILE") {
+            cfg.monitor_token = Some(crate::service::ServiceToken::read_monitor_file(&path)?);
         }
         cfg.notify.ingest = match get("SECRETARY_NOTIFY_INGEST").as_deref() {
             None | Some("1") | Some("true") => true,
@@ -520,5 +531,38 @@ mod tests {
                 .then(|| web_key.to_string_lossy().into_owned()))
             .is_err()
         );
+    }
+
+    #[test]
+    fn the_monitor_token_file_is_read_and_never_debugged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("monitor.token");
+        let token = format!("{}{}", crate::service::MONITOR_PREFIX, "a".repeat(43));
+        std::fs::write(&path, format!("  {token}\n")).unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600)).unwrap();
+        let p = path.to_string_lossy().into_owned();
+        let monitor_only =
+            |k: &str| (k == "SECRETARY_MONITOR_TOKEN_FILE").then(|| p.clone());
+        let cfg = Config::from_lookup(&monitor_only).unwrap();
+        assert!(cfg
+            .monitor_token
+            .as_ref()
+            .is_some_and(|m| m.matches(&token)));
+        assert!(
+            !format!("{cfg:?}").contains(&token[4..]),
+            "the monitor token never reaches Debug"
+        );
+        // Unset is fine: the route itself answers 503.
+        assert!(Config::from_lookup(|_| None).unwrap().monitor_token.is_none());
+        assert!(Config::new("x", None).monitor_token.is_none());
+        // A service token file is no monitor token, and an empty file is no token at all.
+        let svc = dir.path().join("service.token");
+        crate::service::write_new(&svc, false).unwrap();
+        let s = svc.to_string_lossy().into_owned();
+        assert!(Config::from_lookup(|k| (k == "SECRETARY_MONITOR_TOKEN_FILE")
+            .then(|| s.clone()))
+        .is_err());
+        std::fs::write(&path, "\n").unwrap();
+        assert!(Config::from_lookup(&monitor_only).is_err());
     }
 }

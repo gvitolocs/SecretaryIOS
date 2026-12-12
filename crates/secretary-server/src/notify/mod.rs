@@ -441,6 +441,63 @@ impl Notifier {
         settings.allows(c, &s.id) && settings.allows(c, &s.device_id)
     }
 
+    /// One monitor alarm (`POST /v1/monitor/alarm`, [`crate::monitor`]): stored in the inbox and
+    /// pushed to every registered device of the owner, the push waited for.
+    ///
+    /// No switch applies here: the category switch, presence, quiet hours / DND and the per-device
+    /// `allows` filter are all bypassed ([`Notifier::admit`] is not run), so an alarm reaches the
+    /// phone with the chat closed. What is *not* bypassed is the owner's `previews` setting: the
+    /// push body stays hidden when he turned previews off.
+    ///
+    /// `Ok(false)` when no device could be reached — none registered, or the push service took
+    /// nothing from any of them. The caller then answers 502 and keeps the alarm's own state as if
+    /// the call had not happened; the inbox entry made here is dropped again, so a retry stores one
+    /// alarm and shows one.
+    pub async fn publish_alarm(self: &Arc<Self>, n: NewNotification) -> io::Result<bool> {
+        let now = model::now_ms();
+        let me = self.clone();
+        let notification = blocking(move || me.store_alarm(n, now)).await?;
+        let targets = self.targets(&notification, now, &Audience::All, false);
+        let delivered = if targets.is_empty() {
+            Vec::new()
+        } else {
+            let opts = PushOpts::for_notification(&notification);
+            push::deliver_all(self.clone(), targets, opts).await
+        };
+        if delivered.iter().any(|(_, d)| d.ok()) {
+            return Ok(true);
+        }
+        if let Some(k) = &notification.dedup_key {
+            self.inbox.remove_key(k)?;
+        }
+        Ok(false)
+    }
+
+    /// The inbox entry of an alarm: [`Notifier::admit`] without any of its checks, and never
+    /// deferred (quiet hours do not hold an alarm).
+    fn store_alarm(&self, n: NewNotification, now: i64) -> io::Result<Notification> {
+        let category = n.category.unwrap_or(Category::System);
+        let notification = Notification {
+            id: model::new_id(now),
+            ts: now,
+            category,
+            title: n.title,
+            body: n.body,
+            route: n
+                .route
+                .unwrap_or_else(|| category.default_route().to_owned()),
+            channel: n.channel,
+            timeline_id: n.timeline_id,
+            dedup_key: n.dedup_key,
+            data: n.data,
+            read: false,
+            read_at: None,
+            deferred: false,
+        };
+        self.inbox.add(notification.clone())?;
+        Ok(notification)
+    }
+
     /// Push an already stored notification to `audience` (the escalation of
     /// an approval to the devices that were not asked first). Returns how
     /// many subscriptions were sent to.
@@ -466,6 +523,18 @@ impl Notifier {
         now: i64,
         audience: &Audience,
     ) -> Vec<(Subscription, Payload)> {
+        self.targets(n, now, audience, true)
+    }
+
+    /// The subscriptions of [`Self::targets_for_audience`]. `filtered` is whether the owner's
+    /// per-device `allows` filter applies: a monitor alarm passes `false` and reaches every device.
+    fn targets(
+        &self,
+        n: &Notification,
+        now: i64,
+        audience: &Audience,
+        filtered: bool,
+    ) -> Vec<(Subscription, Payload)> {
         let settings = self.settings.get();
         let unread = self.inbox.unread();
         let burst = if n.category == Category::LucinaMessage {
@@ -478,7 +547,7 @@ impl Notifier {
             .list()
             .into_iter()
             .filter(|s| audience.includes(&s.device_id))
-            .filter(|s| Self::sub_allows(&settings, n.category, s))
+            .filter(|s| !filtered || Self::sub_allows(&settings, n.category, s))
             .map(|s| {
                 let l = text::lang(s.lang.as_deref().or(Some(settings.language.as_str())));
                 let title = match &n.title {

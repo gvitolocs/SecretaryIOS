@@ -205,9 +205,9 @@ fn key_values(c: &mut Vec<char>) {
 }
 
 /// Keys with a well-known prefix: `sk-…`, `ghp_…`, `xoxb-…`, `glpat-…`, this server's
-/// `sec_`/`svc_` tokens, and JWTs (`eyJ…`).
+/// `sec_`/`svc_`/`mon_` tokens, and JWTs (`eyJ…`).
 fn prefixed(c: &mut Vec<char>) {
-    const PREFIXES: [&str; 16] = [
+    const PREFIXES: [&str; 17] = [
         "sk-",
         "sk_",
         "pk_live_",
@@ -222,6 +222,7 @@ fn prefixed(c: &mut Vec<char>) {
         "xox",
         "sec_",
         "svc_",
+        "mon_",
         "AKIA",
         "eyJ",
     ];

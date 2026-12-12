@@ -28,6 +28,9 @@ pub const MAX_ITEM_NAME_CHARS: usize = 100;
 pub const MAX_ICON_CHARS: usize = 16;
 /// Languages of item object names and of `?lang=`.
 pub const SHOPPING_LANGS: &[&str] = &["it", "en", "da"];
+/// The alarms a monitor posts: `POST /v1/monitor/alarm` (secretary-server) and the line it asks
+/// Lucina for (`POST /monitor/line`).
+pub const ALARM_KINDS: &[&str] = &["fault", "over", "reminder", "test"];
 /// Max length of a chat `sessionId` (`[A-Za-z0-9_-]`).
 pub const MAX_SESSION_ID_LEN: usize = 64;
 /// Max length of any id (job, reminder, shopping item, session, client message).

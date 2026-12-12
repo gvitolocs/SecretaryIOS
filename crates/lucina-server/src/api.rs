@@ -594,6 +594,15 @@ async fn route(
             (_, Some(_)) => Err(ApiError::method_not_allowed(&["POST"])),
         };
     }
+    // One plain system line of a monitor alarm in the owner's chat (crate::alarm_line), written by
+    // secretary-server's `POST /v1/monitor/alarm`: the timeline only, never a chat turn.
+    if resource == Some("monitor") && id == Some("line") && parts.len() == 2 {
+        if method != Method::POST {
+            return Err(ApiError::method_not_allowed(&["POST"]));
+        }
+        let body = read_json(body, 8 * 1024).await?;
+        return Ok(ok(crate::alarm_line::line(&st.cfg.data_dir, &st.timeline, &body)?));
+    }
     if extra.is_some() {
         return Err(ApiError::not_found());
     }
