@@ -210,7 +210,7 @@ fn secret_like(s: &str) -> bool {
     }
     if s.split(|c: char| c.is_whitespace() || c == '/' || c == ',')
         .any(|w| {
-            ["sec_", "svc_", "mcp_", "eyJ"]
+            ["sec_", "svc_", "mon_", "mcp_", "eyJ"]
                 .iter()
                 .any(|p| w.starts_with(p))
         })

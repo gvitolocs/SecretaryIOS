@@ -34,6 +34,7 @@ pub mod library;
 pub mod links;
 pub mod mail;
 pub mod models;
+pub mod monitor;
 pub mod notebooks;
 pub mod notes;
 pub mod notify;
@@ -170,6 +171,12 @@ pub struct Inner {
     pub engines: engines::Engines,
     /// `None` when `SECRETARY_SERVICE_TOKEN_FILE` is unset.
     pub service_token: Option<service::ServiceToken>,
+    /// `None` when `SECRETARY_MONITOR_TOKEN_FILE` is unset: `POST /v1/monitor/alarm` 503s.
+    pub monitor_token: Option<service::ServiceToken>,
+    /// `POST /v1/monitor/alarm` calls, its own bucket ([`service::MONITOR_PER_MINUTE`]).
+    pub monitor_limiter: RateLimiter,
+    /// Monitor alarms and the lines they leave in the owner's chat (`monitor-state.json`).
+    pub monitor: Arc<monitor::Monitor>,
     /// The single owner account (`owner.json`).
     pub owner: owner::OwnerStore,
     pub private_assets_dir: PathBuf,
@@ -275,6 +282,9 @@ impl AppState {
             trust_proxy: cfg.trust_proxy,
             engines: engines::Engines::open(&cfg.data_dir)?,
             service_token: cfg.service_token.clone(),
+            monitor_token: cfg.monitor_token.clone(),
+            monitor_limiter: RateLimiter::new(service::MONITOR_PER_MINUTE),
+            monitor: monitor::store(&cfg.data_dir),
             owner: owner::OwnerStore::new(&cfg.data_dir),
             private_assets_dir: cfg.private_assets_dir.clone(),
             avatar: Arc::new(avatar::AvatarStore::new(&cfg.data_dir)),
@@ -437,6 +447,7 @@ pub fn app(state: AppState) -> Router {
         .merge(insights::routes(state.clone()))
         .merge(avatar::routes(state.clone()))
         .merge(notify::routes::service_routes(state.clone()))
+        .merge(monitor::routes(state.clone()))
         .merge(proactive::service_routes(state.clone()))
         .merge(system_health::service_routes(state.clone()))
         .merge(notes::routes(state.clone()))
@@ -541,6 +552,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     );
     notify::spawn_workers(&state);
     approvals::spawn_sweeper(&state);
+    monitor::spawn_sweeper(&state);
     voice_telemetry::spawn_flusher(&state);
     voice_filler::spawn_prewarm(&state);
     if !cfg.calendar_sync_every.is_zero() {

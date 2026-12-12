@@ -248,21 +248,35 @@ pub fn run_user(
 pub enum ServiceTokenAction {
     /// Write a fresh `svc_…` token to PATH (mode 0600) and print only the
     /// path. Point SECRETARY_SERVICE_TOKEN_FILE at it and give the same file
-    /// to Lucina.
+    /// to Lucina. With `--monitor`, a `mon_…` token for the monitoring service
+    /// instead: SECRETARY_MONITOR_TOKEN_FILE names it and `POST /v1/monitor/alarm`
+    /// alone takes it.
     Generate {
         path: PathBuf,
         /// Replace an existing file.
         #[arg(long)]
         force: bool,
+        /// A monitor token (`mon_…`) rather than a service token.
+        #[arg(long)]
+        monitor: bool,
     },
 }
 
 /// Run a `service-token` action, writing human output to `out`.
 pub fn run_service_token(action: ServiceTokenAction, out: &mut dyn Write) -> anyhow::Result<()> {
     match action {
-        ServiceTokenAction::Generate { path, force } => {
-            crate::service::write_new(&path, force)?;
-            writeln!(out, "service token written to {} (0600)", path.display())?;
+        ServiceTokenAction::Generate {
+            path,
+            force,
+            monitor,
+        } => {
+            let (prefix, kind) = if monitor {
+                (crate::service::MONITOR_PREFIX, "monitor token")
+            } else {
+                (crate::service::SERVICE_PREFIX, "service token")
+            };
+            crate::service::write_new_with(&path, prefix, force)?;
+            writeln!(out, "{kind} written to {} (0600)", path.display())?;
         }
     }
     Ok(())
@@ -334,7 +348,13 @@ pub fn run_token(
                 _ => anyhow::bail!("state: on or off"),
             };
             match store.set_test(&id, on)? {
-                Some(d) => writeln!(out, "{} ({}): test {}", d.id, d.name, if on { "on" } else { "off" })?,
+                Some(d) => writeln!(
+                    out,
+                    "{} ({}): test {}",
+                    d.id,
+                    d.name,
+                    if on { "on" } else { "off" }
+                )?,
                 None => anyhow::bail!("no device {id}"),
             }
         }

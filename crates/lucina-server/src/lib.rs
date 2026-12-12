@@ -12,6 +12,7 @@ pub mod about;
 pub mod act;
 pub mod agenda;
 pub mod agentd;
+pub mod alarm_line;
 pub mod api;
 pub mod au;
 pub mod bitvavo;

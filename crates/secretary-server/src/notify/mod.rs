@@ -36,6 +36,7 @@ pub mod text;
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -262,6 +263,47 @@ async fn blocking<R: Send + 'static>(
         .map_err(|e| io::Error::other(e.to_string()))?
 }
 
+/// One alarm's pushes to every device of the owner, waited for at most `budget`.
+///
+/// [`push::deliver_all`] answers only once every device has answered, which a push service that
+/// hangs can hold for the whole retry ladder; here every device's result is noted as it arrives, so
+/// a delivery that ran out of its budget still counts as delivered when a phone had taken the
+/// alarm. The devices still pushing when the budget runs out are cancelled with the wait, and
+/// nothing is recorded for them: the alarm is the caller's to try again.
+async fn deliver_alarm(
+    me: Arc<Notifier>,
+    targets: Vec<(Subscription, Payload)>,
+    opts: PushOpts,
+    budget: Duration,
+) -> bool {
+    let taken = Arc::new(AtomicBool::new(false));
+    let mut set = tokio::task::JoinSet::new();
+    for (sub, payload) in targets {
+        let me = me.clone();
+        let opts = opts.clone();
+        let taken = taken.clone();
+        set.spawn(async move {
+            let d = me.pusher.deliver(&sub, &payload, &opts).await;
+            if d.ok() {
+                taken.store(true, Ordering::Relaxed);
+            }
+        });
+    }
+    let waited = tokio::time::timeout(budget, async {
+        while let Some(r) = set.join_next().await {
+            if let Err(e) = r {
+                // Only the task's own error: never the alarm's words.
+                tracing::warn!(error = %e, "an alarm's push did not run to its end");
+            }
+        }
+    })
+    .await;
+    if waited.is_err() {
+        tracing::warn!("an alarm's delivery ran out of its budget");
+    }
+    taken.load(Ordering::Relaxed)
+}
+
 impl Notifier {
     pub fn open(dir: &Path, cfg: NotifyConfig) -> anyhow::Result<Self> {
         crate::devices::ensure_dir(dir)?;
@@ -441,6 +483,114 @@ impl Notifier {
         settings.allows(c, &s.id) && settings.allows(c, &s.device_id)
     }
 
+    /// One monitor alarm (`POST /v1/monitor/alarm`, [`crate::monitor`]): its inbox entry and the
+    /// push to every registered device of the owner, the push waited for.
+    ///
+    /// No switch applies here: the category switch, presence, quiet hours / DND and the per-device
+    /// `allows` filter are all bypassed ([`Notifier::admit`] is not run), so an alarm reaches the
+    /// phone with the chat closed. What is *not* bypassed is the owner's `previews` setting: the
+    /// push body stays hidden when he turned previews off. Every push of an alarm is urgent
+    /// ([`Notifier::alarm_targets`], `PushOpts.urgent`): the owner hears it inside a Focus.
+    ///
+    /// A disk that will not take the inbox entry does not stop the alarm either: the store failure is
+    /// logged and the push goes out all the same, so the answer rests on the push alone.
+    ///
+    /// The whole delivery has a time limit, [`push::ALARM_PUSH_BUDGET`] by default: a push service
+    /// that hangs holds no alarm ([`deliver_alarm`]). Running out counts as reaching nobody unless a
+    /// device had already taken the alarm.
+    ///
+    /// `Ok(false)` when no device could be reached — none registered, the push service took nothing
+    /// from any of them, or the delivery ran out of its budget. `keep_when_undelivered` says whether
+    /// that alarm is worth keeping: when it is `false`, the inbox entry made here is dropped again,
+    /// so the caller answers 502 and keeps its own state as if the call had not happened and a retry
+    /// stores one alarm and shows one. When it is `true` — the caller keeps the alarm whatever the
+    /// push said, as a monitor `over` does, since a recovery is not an alarm — the entry stays. When
+    /// that removal fails too — the inbox cannot be written, which is why the entry was never there
+    /// to keep — it is logged and `Ok(false)` is the answer regardless.
+    pub async fn publish_alarm(
+        self: &Arc<Self>,
+        n: NewNotification,
+        keep_when_undelivered: bool,
+    ) -> io::Result<bool> {
+        let now = model::now_ms();
+        let me = self.clone();
+        let (notification, stored) = blocking(move || {
+            let notification = Notifier::alarm_entry(&n, now);
+            let stored = me.inbox.add(notification.clone());
+            Ok((notification, stored))
+        })
+        .await?;
+        if let Err(e) = stored {
+            // Only the id and the error: never the alarm's words.
+            tracing::error!(
+                id = %notification.id,
+                error = %e,
+                "the alarm is not in the inbox: the push alone answers for it"
+            );
+        }
+        let targets = self.alarm_targets(&notification, now);
+        let delivered = if targets.is_empty() {
+            false
+        } else {
+            let opts = PushOpts {
+                urgent: true,
+                ..PushOpts::for_notification(&notification)
+            };
+            deliver_alarm(self.clone(), targets, opts, self.cfg.push.alarm_push_budget).await
+        };
+        if delivered {
+            return Ok(true);
+        }
+        if keep_when_undelivered {
+            return Ok(false);
+        }
+        if let Some(k) = &notification.dedup_key {
+            if let Err(e) = self.inbox.remove_key(k) {
+                tracing::error!(
+                    id = %notification.id,
+                    error = %e,
+                    "the alarm that reached nobody cannot be dropped from the inbox"
+                );
+            }
+        }
+        Ok(false)
+    }
+
+    /// The inbox entry an alarm makes: [`Notifier::admit`]'s notification without any of its checks,
+    /// and never deferred (quiet hours do not hold an alarm).
+    fn alarm_entry(n: &NewNotification, now: i64) -> Notification {
+        let category = n.category.unwrap_or(Category::System);
+        Notification {
+            id: model::new_id(now),
+            ts: now,
+            category,
+            title: n.title.clone(),
+            body: n.body.clone(),
+            route: n
+                .route
+                .clone()
+                .unwrap_or_else(|| category.default_route().to_owned()),
+            channel: n.channel.clone(),
+            timeline_id: n.timeline_id.clone(),
+            dedup_key: n.dedup_key.clone(),
+            data: n.data.clone(),
+            read: false,
+            read_at: None,
+            deferred: false,
+        }
+    }
+
+    /// An alarm's targets: every registered device of the owner — no per-device filter — and every
+    /// payload urgent, which is what turns into `time-sensitive` in the APNs body.
+    /// [`Notifier::publish_alarm`] pushes these.
+    pub fn alarm_targets(&self, n: &Notification, now: i64) -> Vec<(Subscription, Payload)> {
+        let mut targets = self.targets(n, now, &Audience::All, false);
+        for (_, payload) in targets.iter_mut() {
+            payload.urgent = true;
+        }
+        targets
+    }
+
     /// Push an already stored notification to `audience` (the escalation of
     /// an approval to the devices that were not asked first). Returns how
     /// many subscriptions were sent to.
@@ -466,6 +616,18 @@ impl Notifier {
         now: i64,
         audience: &Audience,
     ) -> Vec<(Subscription, Payload)> {
+        self.targets(n, now, audience, true)
+    }
+
+    /// The subscriptions of [`Self::targets_for_audience`]. `filtered` is whether the owner's
+    /// per-device `allows` filter applies: a monitor alarm passes `false` and reaches every device.
+    fn targets(
+        &self,
+        n: &Notification,
+        now: i64,
+        audience: &Audience,
+        filtered: bool,
+    ) -> Vec<(Subscription, Payload)> {
         let settings = self.settings.get();
         let unread = self.inbox.unread();
         let burst = if n.category == Category::LucinaMessage {
@@ -478,14 +640,15 @@ impl Notifier {
             .list()
             .into_iter()
             .filter(|s| audience.includes(&s.device_id))
-            .filter(|s| Self::sub_allows(&settings, n.category, s))
+            .filter(|s| !filtered || Self::sub_allows(&settings, n.category, s))
             .map(|s| {
                 let l = text::lang(s.lang.as_deref().or(Some(settings.language.as_str())));
                 let title = match &n.title {
                     Some(t) => t.clone(),
                     None if burst >= 2 => text::lucina_burst(burst, l),
                     None if n.category == Category::Agent => {
-                        text::agent_title(n.data.as_ref().and_then(|d| d["reason"].as_str()), l).to_owned()
+                        text::agent_title(n.data.as_ref().and_then(|d| d["reason"].as_str()), l)
+                            .to_owned()
                     }
                     None => text::title(n.category, l).to_owned(),
                 };
@@ -514,7 +677,11 @@ impl Notifier {
                         let id = d["decisionId"].as_str()?.to_owned();
                         let options = d["options"]
                             .as_array()
-                            .map(|a| a.iter().filter_map(|o| o.as_str().map(str::to_owned)).collect())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|o| o.as_str().map(str::to_owned))
+                                    .collect()
+                            })
                             .filter(|_: &Vec<String>| settings.previews)
                             .unwrap_or_default();
                         Some((id, options))
@@ -529,6 +696,8 @@ impl Notifier {
                     ts: n.ts,
                     unread,
                     digest: false,
+                    // An alarm's own urgency goes on in [`Notifier::alarm_targets`], never off `data`.
+                    urgent: false,
                     url: approval.as_ref().map(|_| n.route.clone()),
                     sensitive: approval.as_ref().map(|(_, s, _, _)| *s),
                     // The exact commands, for the lock screen's expanded view; hidden with previews off.
@@ -758,6 +927,7 @@ impl Notifier {
                 ts: now,
                 unread,
                 digest: true,
+                urgent: false,
                 url: None,
                 approval_id: None,
                 sensitive: None,
@@ -800,6 +970,7 @@ impl Notifier {
                     ts: now,
                     unread,
                     digest: false,
+                    urgent: false,
                     url: None,
                     approval_id: None,
                     sensitive: None,
@@ -1053,14 +1224,27 @@ mod tests {
         n.set_presence("dev_1", true);
         let mut a = NewNotification::new(Category::Agent, "Run npm test");
         a.dedup_key = Some("perm:agent-1/req-1".into());
-        a.data = Some(json!({"kind": "agent", "reason": "permission", "agentId": "agent-1", "requestId": "req-1"}));
+        a.data = Some(
+            json!({"kind": "agent", "reason": "permission", "agentId": "agent-1", "requestId": "req-1"}),
+        );
         // Unlike a Lucina message it is kept (Paseo: in-app instead of a push).
-        assert!(matches!(n.publish(a.clone()).await.unwrap(), Outcome::Created { pushed: 0, .. }));
+        assert!(matches!(
+            n.publish(a.clone()).await.unwrap(),
+            Outcome::Created { pushed: 0, .. }
+        ));
         assert_eq!(n.publish(a).await.unwrap(), Outcome::Duplicate);
-        assert_eq!(text::agent_title(Some("permission"), "it"), "Agent needs permission");
+        assert_eq!(
+            text::agent_title(Some("permission"), "it"),
+            "Agent needs permission"
+        );
         assert_eq!(text::agent_title(None, "en"), "Agent finished");
         n.settings.update(|s| s.categories.agent = false).unwrap();
-        assert_eq!(n.publish(NewNotification::new(Category::Agent, "done")).await.unwrap(), Outcome::Disabled);
+        assert_eq!(
+            n.publish(NewNotification::new(Category::Agent, "done"))
+                .await
+                .unwrap(),
+            Outcome::Disabled
+        );
     }
 
     // -- a reply goes where he asked (reply_route; docs/notifications.md) ------
@@ -1101,8 +1285,10 @@ mod tests {
         let ts = time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap();
-        serde_json::from_value(json!({"id": id, "ts": ts, "channel": channel, "role": "lucina",
-            "text": "Here you go", "replyTo": "01USER", "meta": meta}))
+        serde_json::from_value(
+            json!({"id": id, "ts": ts, "channel": channel, "role": "lucina",
+            "text": "Here you go", "replyTo": "01USER", "meta": meta}),
+        )
         .unwrap()
     }
 
@@ -1127,17 +1313,36 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let n = routed(dir.path());
         let _socket = n.link(DSI);
-        ingest(&n, &reply("01DSI", "web", json!({"source": "fortuna-chat", "fromDevice": DSI}))).await;
+        ingest(
+            &n,
+            &reply(
+                "01DSI",
+                "web",
+                json!({"source": "fortuna-chat", "fromDevice": DSI}),
+            ),
+        )
+        .await;
         assert!(!inbox_has(&n, "01DSI"), "held, not pushed at once");
         after_grace().await;
-        assert!(!inbox_has(&n, "01DSI"), "the DSi had it: the iPhone stays silent");
+        assert!(
+            !inbox_has(&n, "01DSI"),
+            "the DSi had it: the iPhone stays silent"
+        );
     }
 
     #[tokio::test]
     async fn juno_turn_stays_on_juno_when_it_polled_after_the_reply() {
         let dir = tempfile::tempdir().unwrap();
         let n = routed(dir.path());
-        ingest(&n, &reply("01JUNO", "web", json!({"source": "juno-chat", "device": JUNO}))).await;
+        ingest(
+            &n,
+            &reply(
+                "01JUNO",
+                "web",
+                json!({"source": "juno-chat", "device": JUNO}),
+            ),
+        )
+        .await;
         n.saw(JUNO);
         after_grace().await;
         assert!(!inbox_has(&n, "01JUNO"));
@@ -1151,7 +1356,15 @@ mod tests {
             // The DSi had a socket, then went away before the reply.
             let _gone = n.link(DSI);
         }
-        ingest(&n, &reply("01GONE", "web", json!({"source": "fortuna-chat", "fromDevice": DSI}))).await;
+        ingest(
+            &n,
+            &reply(
+                "01GONE",
+                "web",
+                json!({"source": "fortuna-chat", "fromDevice": DSI}),
+            ),
+        )
+        .await;
         assert!(!inbox_has(&n, "01GONE"));
         after_grace().await;
         assert!(inbox_has(&n, "01GONE"), "the reply must not be lost");
@@ -1162,11 +1375,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let n = routed(dir.path());
         n.set_presence(IPHONE, true);
-        ingest(&n, &reply("01FRONT", "ios", json!({"source": "ios-chat", "device": IPHONE}))).await;
+        ingest(
+            &n,
+            &reply(
+                "01FRONT",
+                "ios",
+                json!({"source": "ios-chat", "device": IPHONE}),
+            ),
+        )
+        .await;
         assert!(!inbox_has(&n, "01FRONT"));
         n.set_presence(IPHONE, false);
-        ingest(&n, &reply("01AWAY", "ios", json!({"source": "ios-chat", "device": IPHONE}))).await;
-        assert!(inbox_has(&n, "01AWAY"), "app in the background: pushed at once");
+        ingest(
+            &n,
+            &reply(
+                "01AWAY",
+                "ios",
+                json!({"source": "ios-chat", "device": IPHONE}),
+            ),
+        )
+        .await;
+        assert!(
+            inbox_has(&n, "01AWAY"),
+            "app in the background: pushed at once"
+        );
     }
 
     #[tokio::test]
@@ -1174,10 +1406,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let n = routed(dir.path());
         ingest(&n, &reply("01P1", "web", json!({"source": "probe"}))).await;
-        ingest(&n, &reply("01P2", "ios", json!({"device": PROBE, "deviceName": "Voice probe"}))).await;
-        ingest(&n, &reply("01P3", "web", json!({"source": "test-dsi", "fromDevice": DSI}))).await;
-        ingest(&n, &reply("01AG", "web", json!({"via": "mcp", "caller": "claude"}))).await;
-        let mut r = reply("01PR", "web", json!({"kind": "reminder", "source": "probe"}));
+        ingest(
+            &n,
+            &reply(
+                "01P2",
+                "ios",
+                json!({"device": PROBE, "deviceName": "Voice probe"}),
+            ),
+        )
+        .await;
+        ingest(
+            &n,
+            &reply(
+                "01P3",
+                "web",
+                json!({"source": "test-dsi", "fromDevice": DSI}),
+            ),
+        )
+        .await;
+        ingest(
+            &n,
+            &reply("01AG", "web", json!({"via": "mcp", "caller": "claude"})),
+        )
+        .await;
+        let mut r = reply(
+            "01PR",
+            "web",
+            json!({"kind": "reminder", "source": "probe"}),
+        );
         r.reply_to = None;
         ingest(&n, &r).await;
         after_grace().await;
@@ -1188,7 +1444,11 @@ mod tests {
     async fn reminders_and_proactive_messages_still_push() {
         let dir = tempfile::tempdir().unwrap();
         let n = routed(dir.path());
-        let mut r = reply("01REM", "telegram", json!({"kind": "reminder", "isDm": true}));
+        let mut r = reply(
+            "01REM",
+            "telegram",
+            json!({"kind": "reminder", "isDm": true}),
+        );
         r.reply_to = None;
         ingest(&n, &r).await;
         assert!(inbox_has(&n, "01REM"));
@@ -1198,10 +1458,20 @@ mod tests {
         assert!(inbox_has(&n, "01PRO"));
         // A reminder made in a DSi turn pushes at once too.
         let _socket = n.link(DSI);
-        ingest(&n, &reply("01DREM", "web", json!({"kind": "reminder", "fromDevice": DSI}))).await;
+        ingest(
+            &n,
+            &reply(
+                "01DREM",
+                "web",
+                json!({"kind": "reminder", "fromDevice": DSI}),
+            ),
+        )
+        .await;
         assert!(inbox_has(&n, "01DREM"));
         // His settings still apply.
-        n.settings.update(|s| s.categories.reminder = false).unwrap();
+        n.settings
+            .update(|s| s.categories.reminder = false)
+            .unwrap();
         let mut off = reply("01OFF", "web", json!({"kind": "reminder"}));
         off.reply_to = None;
         ingest(&n, &off).await;

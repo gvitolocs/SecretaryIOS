@@ -57,6 +57,10 @@ pub const MAX_FAILURES: u32 = 10;
 pub const MAX_SUBSCRIPTIONS: usize = 32;
 /// How long a push service keeps an undelivered message.
 pub const DEFAULT_TTL: Duration = Duration::from_secs(6 * 3600);
+/// How long one monitor alarm's whole delivery may take ([`super::Notifier::publish_alarm`]). The
+/// retry ladder above can run to minutes and a device can answer `Retry-After`, but the caller of an
+/// alarm is a machine that waits for one answer.
+pub const ALARM_PUSH_BUDGET: Duration = Duration::from_secs(50);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
 const MAX_ENDPOINT_LEN: usize = 1024;
 
@@ -71,6 +75,8 @@ pub struct PushConfig {
     pub retry_delays: Vec<Duration>,
     pub timeout: Duration,
     pub ttl: Duration,
+    /// How long one monitor alarm's whole delivery may take ([`ALARM_PUSH_BUDGET`] by default).
+    pub alarm_push_budget: Duration,
     pub apns: Option<ApnsConfig>,
 }
 
@@ -83,6 +89,7 @@ impl Default for PushConfig {
             retry_delays: DEFAULT_RETRY_DELAYS.to_vec(),
             timeout: Duration::from_secs(15),
             ttl: DEFAULT_TTL,
+            alarm_push_budget: ALARM_PUSH_BUDGET,
             apns: None,
         }
     }
@@ -420,6 +427,12 @@ pub struct Payload {
     pub unread: usize,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub digest: bool,
+    /// The push breaks through on every channel: `Urgency: high` / APNs priority 10 (with
+    /// `PushOpts.urgent`) and `"interruption-level": "time-sensitive"` here. Only a monitor
+    /// alarm's push carries it ([`super::Notifier::publish_alarm`]), never read off the
+    /// notification's `data`, which other senders fill with their own meaning.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub urgent: bool,
     /// Approvals only: the web route again as `url`, the approval's id and
     /// whether approving it needs a biometric proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -825,8 +838,13 @@ pub fn apns_body(payload: &Payload) -> Value {
     }
     if let Some(id) = &payload.decision_id {
         body["decisionId"] = json!(id);
-        body["decisionOptions"] = json!(payload.decision_options.iter().take(6).collect::<Vec<_>>());
+        body["decisionOptions"] =
+            json!(payload.decision_options.iter().take(6).collect::<Vec<_>>());
         body["aps"]["content-available"] = json!(1);
+        body["aps"]["interruption-level"] = json!("time-sensitive");
+    }
+    // A monitor alarm: the flag rides on the payload because `apns_body` sees nothing of `PushOpts`.
+    if payload.urgent {
         body["aps"]["interruption-level"] = json!("time-sensitive");
     }
     body
@@ -851,6 +869,7 @@ mod tests {
             ts: 0,
             unread: 1,
             digest: false,
+            urgent: false,
             url: Some("/approvals/apr_1".into()),
             approval_id: Some("apr_1".into()),
             sensitive: Some(sensitive),
@@ -874,7 +893,10 @@ mod tests {
         p.decision_options = vec!["Deploy now".into(), "Wait".into()];
         let b = apns_body(&p);
         assert_eq!(b["aps"]["category"], "DECISION");
-        assert_eq!(b["aps"]["alert"]["body"], "Deploy the gallery fix?\n1. Deploy now\n2. Wait");
+        assert_eq!(
+            b["aps"]["alert"]["body"],
+            "Deploy the gallery fix?\n1. Deploy now\n2. Wait"
+        );
         assert_eq!(b["decisionId"], "dc-0123456789ab");
         assert_eq!(b["decisionOptions"], json!(["Deploy now", "Wait"]));
         assert_eq!(b["aps"]["content-available"], 1);
@@ -892,16 +914,27 @@ mod tests {
         assert_eq!(b["aps"]["content-available"], 1);
         assert_eq!(b["approvalSensitive"], false);
         let b = apns_body(&approval_payload(true, None));
-        assert_eq!(b["aps"]["category"], "APPROVAL_SENSITIVE", "no commands in the body");
-        assert_eq!(b["aps"]["alert"]["body"], "Run 2 commands as root on nezopt: test");
+        assert_eq!(
+            b["aps"]["category"], "APPROVAL_SENSITIVE",
+            "no commands in the body"
+        );
+        assert_eq!(
+            b["aps"]["alert"]["body"],
+            "Run 2 commands as root on nezopt: test"
+        );
         // A long plan is cut at a line, and the whole body stays well under APNs' 4 KB.
         let long: String = (0..400).map(|i| format!("echo line-{i}\n")).collect();
         let b = apns_body(&approval_payload(true, Some(long)));
         let text = b["aps"]["alert"]["body"].as_str().unwrap();
         assert!(text.ends_with("\n…"), "{text}");
-        assert!(text.lines().all(|l| l == "…" || l.starts_with("echo line-") || l.starts_with("Run ")));
+        assert!(text
+            .lines()
+            .all(|l| l == "…" || l.starts_with("echo line-") || l.starts_with("Run ")));
         assert!(serde_json::to_vec(&b).unwrap().len() < 4096);
-        assert_eq!(b["aps"]["category"], "APPROVAL_SENSITIVE", "the body is cut: Approve opens the card");
+        assert_eq!(
+            b["aps"]["category"], "APPROVAL_SENSITIVE",
+            "the body is cut: Approve opens the card"
+        );
         // Not an approval: unchanged.
         let mut p = approval_payload(false, Some("x".into()));
         p.approval_id = None;
@@ -912,7 +945,10 @@ mod tests {
 
     #[test]
     fn a_root_plan_shown_whole_is_approved_in_place() {
-        let short = apns_body(&approval_payload(true, Some("systemctl daemon-reload\nsystemctl restart x".into())));
+        let short = apns_body(&approval_payload(
+            true,
+            Some("systemctl daemon-reload\nsystemctl restart x".into()),
+        ));
         assert_eq!(short["aps"]["category"], "APPROVAL_SENSITIVE_INLINE");
         assert_eq!(
             short["aps"]["alert"]["body"],
@@ -921,7 +957,10 @@ mod tests {
         assert_eq!(short["payloadHash"], format!("sha256:{}", "ab".repeat(32)));
         // Exactly the limit still fits; one byte more is cut.
         let at_limit = "x".repeat(APNS_DETAIL_BYTES);
-        assert_eq!(apns_body(&approval_payload(true, Some(at_limit.clone())))["aps"]["category"], "APPROVAL_SENSITIVE_INLINE");
+        assert_eq!(
+            apns_body(&approval_payload(true, Some(at_limit.clone())))["aps"]["category"],
+            "APPROVAL_SENSITIVE_INLINE"
+        );
         let over = apns_body(&approval_payload(true, Some(at_limit + "\ny")));
         assert_eq!(over["aps"]["category"], "APPROVAL_SENSITIVE");
         // Cut already in the inbox (over 2000 characters): never inline.
@@ -929,9 +968,15 @@ mod tests {
         cut.detail_cut = true;
         assert_eq!(apns_body(&cut)["aps"]["category"], "APPROVAL_SENSITIVE");
         // No commands (previews off, or none): the card.
-        assert_eq!(apns_body(&approval_payload(true, None))["aps"]["category"], "APPROVAL_SENSITIVE");
+        assert_eq!(
+            apns_body(&approval_payload(true, None))["aps"]["category"],
+            "APPROVAL_SENSITIVE"
+        );
         // A plain request keeps APPROVAL, whole or not.
-        assert_eq!(apns_body(&approval_payload(false, Some("ls".into())))["aps"]["category"], "APPROVAL");
+        assert_eq!(
+            apns_body(&approval_payload(false, Some("ls".into())))["aps"]["category"],
+            "APPROVAL"
+        );
         // No hash, no key.
         let mut no_hash = approval_payload(true, Some("ls".into()));
         no_hash.payload_hash = None;

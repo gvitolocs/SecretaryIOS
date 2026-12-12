@@ -28,6 +28,11 @@ pub const MAX_ITEM_NAME_CHARS: usize = 100;
 pub const MAX_ICON_CHARS: usize = 16;
 /// Languages of item object names and of `?lang=`.
 pub const SHOPPING_LANGS: &[&str] = &["it", "en", "da"];
+/// The alarms a monitor posts: `POST /v1/monitor/alarm` (secretary-server) and the line it asks
+/// Lucina for (`POST /monitor/line`).
+pub const ALARM_KINDS: &[&str] = &["fault", "over", "reminder", "test"];
+/// Max characters of a monitor alarm's key ([`monitor_key_ok`]).
+pub const MAX_MONITOR_KEY_CHARS: usize = 120;
 /// Max length of a chat `sessionId` (`[A-Za-z0-9_-]`).
 pub const MAX_SESSION_ID_LEN: usize = 64;
 /// Max length of any id (job, reminder, shopping item, session, client message).
@@ -68,6 +73,34 @@ pub fn id(field: &'static str, s: &str) -> Result<()> {
         return Err(invalid(field, "may only contain A-Z a-z 0-9 _ - . :"));
     }
     Ok(())
+}
+
+/// A monitor alarm's key: 1..=`MAX_MONITOR_KEY_CHARS` of `[a-z0-9._:-]`, and not a dot segment.
+/// The one definition of the rule: `POST /v1/monitor/alarm` checks it, [`crate::client::Call::monitor_line`]
+/// sends it under it and lucina-server's line write accepts it under it, so a key the route takes is
+/// always a key its line can be written under.
+pub fn monitor_key_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().count() <= MAX_MONITOR_KEY_CHARS
+        && s != "."
+        && s != ".."
+        && s.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b':' | b'-')
+        })
+}
+
+/// [`monitor_key_ok`] as a validation error naming `field`.
+pub fn monitor_key(field: &'static str, s: &str) -> Result<()> {
+    if monitor_key_ok(s) {
+        Ok(())
+    } else {
+        Err(invalid(
+            field,
+            format!(
+                "must be 1..={MAX_MONITOR_KEY_CHARS} characters of a-z 0-9 . _ : - and not a dot segment"
+            ),
+        ))
+    }
 }
 
 /// A chat session id: 1..=64 bytes of `[A-Za-z0-9_-]` (Lucina's rule).
@@ -480,6 +513,31 @@ mod tests {
         assert!(id("id", "r_1-a.b:c").is_ok());
         for bad in ["", ".", "..", "a/b", "a b", "a%2Fb", &"x".repeat(129)] {
             assert!(id("id", bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn a_monitor_key_is_one_rule_at_both_ends() {
+        assert!(monitor_key_ok("nas-disk"));
+        assert!(monitor_key("key", "nas-disk").is_ok());
+        assert!(monitor_key_ok(&"k".repeat(MAX_MONITOR_KEY_CHARS)));
+        // A dot segment: what `id` refuses and the line write could not take, so the route refuses it too.
+        let long = "k".repeat(MAX_MONITOR_KEY_CHARS + 1);
+        for bad in [
+            "",
+            ".",
+            "..",
+            "NAS Disk",
+            "nas/disk",
+            "a b",
+            "nas_disk!",
+            long.as_str(),
+        ] {
+            assert!(!monitor_key_ok(bad), "{bad:?} should be rejected");
+            assert!(
+                monitor_key("key", bad).is_err(),
+                "{bad:?} should be rejected"
+            );
         }
     }
 
