@@ -1582,7 +1582,7 @@ mod tests {
         assert_eq!(status, 201);
         assert_eq!(out["line"], json!("stored"));
         assert_eq!(r.mocks.pushes.load(Ordering::Relaxed), 1);
-        assert_eq!(r.st.monitor.state.read(|s| s.open.is_empty()));
+        assert!(r.st.monitor.state.read(|s| s.open.is_empty()));
         assert_eq!(r.st.monitor.state.read(|s| s.pending.len()), MAX_PENDING);
     }
 
