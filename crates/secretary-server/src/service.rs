@@ -153,7 +153,7 @@ pub fn write_new(path: &Path, force: bool) -> anyhow::Result<()> {
     write_new_with(path, SERVICE_PREFIX, force)
 }
 
-fn bearer_of(headers: &HeaderMap, prefix: &str) -> Option<&str> {
+fn bearer_of<'a>(headers: &'a HeaderMap, prefix: &str) -> Option<&'a str> {
     headers
         .get(header::AUTHORIZATION)?
         .to_str()

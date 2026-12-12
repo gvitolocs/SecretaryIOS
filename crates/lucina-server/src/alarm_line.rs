@@ -92,7 +92,6 @@ pub fn line(dir: &Path, timeline: &TimelineStore, body: &Value) -> Result<Value,
             tracing::info!(key = %key, kind, source = %source, item = %item.id, "monitor alarm line on the timeline");
             Ok((true, Some(item.id)))
         })
-        .map(|(written, _)| written)
         .map_err(|e| {
             // Only the alarm's id, key and kind are logged: never its words.
             tracing::warn!(
