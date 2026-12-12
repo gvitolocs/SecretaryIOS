@@ -12,9 +12,11 @@
 //!   reminder live in `monitor-state.json` (0600), so a restart keeps them.
 //! - The alarm is pushed to every registered device of the owner with
 //!   [`crate::notify::Notifier::publish_alarm`]: no category switch, no presence, no quiet hours and
-//!   no per-device filter applies. When no device could be reached the answer is 502
+//!   no per-device filter applies, and the push is urgent on every channel (Web Push `Urgency: high`,
+//!   APNs `time-sensitive`). When no device could be reached the answer is 502
 //!   `{"error":"push_failed","id":…}` and nothing is kept, so the monitor's retry with the same body
-//!   shows the alarm once.
+//!   shows the alarm once. An inbox that will not take the entry (a full disk) stops nothing: the
+//!   alarm is pushed all the same, its store failure logged, and the answer rests on that push.
 //! - The key's state is written only once the push was delivered, and is never undone: a push that
 //!   reached nobody leaves the key exactly as it was. One lock per key is held from the decision to
 //!   that write, so a second call for the same key waits for the first and then decides on the state
@@ -621,9 +623,11 @@ async fn alarm_call(
     {
         Ok(delivered) => delivered,
         Err(e) => {
-            tracing::error!(id = %id, key = %key, error = %e, "cannot store the alarm");
+            // Only the alarm's work itself gets here: an inbox that will not take the entry is
+            // logged by `publish_alarm`, which pushes the alarm all the same.
+            tracing::error!(id = %id, key = %key, error = %e, "the alarm is not pushed");
             // Nothing was written and nothing is kept, so the key is as it was.
-            return Err(ApiError::internal("cannot store the alarm"));
+            return Err(ApiError::internal("cannot push the alarm"));
         }
     };
     if !delivered {
@@ -733,6 +737,7 @@ mod tests {
     use crate::config::Config;
     use crate::notify::push;
     use crate::notify::settings::DevicePrefs;
+    use crate::notify::Outcome;
     use crate::service::{self, MONITOR_PREFIX, ServiceToken};
     use axum::body::{Body, to_bytes};
     use axum::http::{HeaderMap, Request, header};
@@ -1258,9 +1263,22 @@ mod tests {
         /// How many of the next pushes the service holds for a moment, so one call's push can be slow.
         slow: Arc<AtomicUsize>,
         bodies: Arc<Mutex<Vec<Value>>>,
+        /// The `Urgency` header of every push the service was asked for, in the order they arrived:
+        /// what an alarm's push says about breaking through.
+        urgencies: Arc<Mutex<Vec<String>>>,
     }
 
-    async fn take_push(State(m): State<Mocks>) -> StatusCode {
+    async fn take_push(State(m): State<Mocks>, headers: HeaderMap) -> StatusCode {
+        m.urgencies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(
+                headers
+                    .get("urgency")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned(),
+            );
         m.pushes.fetch_add(1, Ordering::Relaxed);
         // The next `slow` pushes are held for a moment, and this push takes one of those slots: the
         // rest are answered at once, so a test knows which push was the slow one.
@@ -1406,6 +1424,28 @@ mod tests {
 
     fn inbox(r: &Rig) -> Vec<crate::notify::Notification> {
         r.st.notify.inbox.page(None, 10, false).items
+    }
+
+    /// Waits until the mock push service has taken `want` pushes, and returns their `Urgency`
+    /// headers in the order they arrived. A route's own push is waited for by the call, a
+    /// notification pushed by `publish` arrives on a task of its own.
+    async fn taken_urgencies(r: &Rig, want: usize) -> Vec<String> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let got = r
+                    .mocks
+                    .urgencies
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if got.len() >= want {
+                    return got;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the push service took {want} pushes"))
     }
 
     #[tokio::test]
@@ -2179,6 +2219,111 @@ mod tests {
         let asked = r.mocks.bodies.lock().unwrap()[0].clone();
         assert_eq!(asked["text"], json!(format!("!!!!! {words}")));
         assert_eq!(asked["title"], json!("NAS disk almost full"));
+    }
+
+    #[tokio::test]
+    async fn an_alarm_breaks_through_on_every_channel() {
+        let r = rig(Some(monitor_token())).await;
+        subscribe(&r, "dev_phone", 7);
+        let alarms = [("fault", fault()), ("test", kind_body("test", "nas-disk"))];
+        for (i, (kind, body)) in alarms.iter().enumerate() {
+            let (status, out, _) = ask(&r.st, &r.monitor_token, body.clone()).await;
+            assert_eq!(status, 201, "{kind}");
+            assert_eq!(out["line"], json!("stored"), "{kind}");
+            // Web Push asks for `Urgency: high`; the same option is APNs priority 10.
+            let taken = taken_urgencies(&r, i + 1).await;
+            assert_eq!(taken.len(), i + 1, "{kind}");
+            assert_eq!(taken[i], "high", "{kind}");
+            // The alarm the route stored, as the phone's APNs body would carry it.
+            let items = inbox(&r);
+            let targets = r.st.notify.alarm_targets(&items[0], model::now_ms());
+            assert_eq!(targets.len(), 1, "{kind}");
+            assert!(targets[0].1.urgent, "{kind}");
+            assert_eq!(
+                push::apns_body(&targets[0].1)["aps"]["interruption-level"],
+                json!("time-sensitive"),
+                "{kind}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_system_notification_is_not_urgent_and_its_json_is_unchanged() {
+        let r = rig(Some(monitor_token())).await;
+        subscribe(&r, "dev_phone", 7);
+        r.st.notify
+            .settings
+            .update(|s| s.categories.system = true)
+            .unwrap();
+        let mut n = NewNotification::new(Category::System, "the backup did not run");
+        n.title = Some("Backup failed".into());
+        // An alarm's own `data`, and nothing about it is urgent: the flag is `publish_alarm`'s and is
+        // never read off what another sender fills here.
+        n.data = Some(json!({"monitor": true, "kind": "fault", "source": "monitoring"}));
+        let Outcome::Created { notification, .. } = r.st.notify.publish(n).await.unwrap() else {
+            panic!("the notification is stored")
+        };
+        assert_eq!(taken_urgencies(&r, 1).await, vec!["normal".to_owned()]);
+
+        let targets = r.st.notify.targets_for(&notification, model::now_ms());
+        assert_eq!(targets.len(), 1);
+        let payload = &targets[0].1;
+        assert!(!payload.urgent);
+        let apns = push::apns_body(payload);
+        assert!(apns["aps"].get("interruption-level").is_none());
+        assert_eq!(apns["category"], json!("system"));
+        // What a client is handed is exactly what it was before, field for field.
+        assert_eq!(
+            serde_json::to_value(payload).unwrap(),
+            json!({
+                "id": notification.id,
+                "category": "system",
+                "title": "Backup failed",
+                "body": "the backup did not run",
+                "route": "/",
+                "tag": notification.id,
+                "ts": notification.ts,
+                "unread": 1,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn an_alarm_is_pushed_when_the_inbox_cannot_be_written() {
+        // A directory stands in the place of the inbox file, so every write to it fails: the rename
+        // onto a directory fails whatever the user's rights are, and no other file is touched
+        // (`load_or_default` defaults on the read).
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("state")).unwrap();
+        std::fs::create_dir(
+            dir.path()
+                .join("state")
+                .join(crate::notify::store::INBOX_FILE),
+        )
+        .unwrap();
+        let r = rig_in(dir, Some(monitor_token())).await;
+        // Nothing can be reached and the entry cannot be dropped again either: the answer is still
+        // the specification's 502, not an error about the store.
+        let (status, out, _) = ask(&r.st, &r.monitor_token, fault()).await;
+        assert_eq!(status, 502);
+        assert_eq!(out["error"], json!("push_failed"));
+        assert_eq!(r.mocks.pushes.load(Ordering::Relaxed), 0);
+        assert!(inbox(&r).is_empty());
+
+        // A device, and the alarm is pushed all the same: the answer rests on that push alone.
+        subscribe(&r, "dev_phone", 7);
+        let (status, out, _) = ask(&r.st, &r.monitor_token, fault()).await;
+        assert_eq!(status, 201);
+        assert_eq!(out["status"], json!("sent"));
+        assert_eq!(out["line"], json!("stored"));
+        assert_eq!(r.mocks.pushes.load(Ordering::Relaxed), 1);
+        assert_eq!(taken_urgencies(&r, 1).await, vec!["high".to_owned()]);
+        // Its key is open: the alarm counts as delivered, whatever the inbox could not keep.
+        assert_eq!(r.st.monitor.state.read(|s| s.open.len()), 1);
+        let (status, out, _) = ask(&r.st, &r.monitor_token, fault()).await;
+        assert_eq!(status, 200);
+        assert_eq!(out["status"], json!("repeat"));
+        assert_eq!(r.mocks.pushes.load(Ordering::Relaxed), 1);
     }
 
     /// A request to a route that is not the monitor's, to show its token is refused there.

@@ -420,6 +420,12 @@ pub struct Payload {
     pub unread: usize,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub digest: bool,
+    /// The push breaks through on every channel: `Urgency: high` / APNs priority 10 (with
+    /// `PushOpts.urgent`) and `"interruption-level": "time-sensitive"` here. Only a monitor
+    /// alarm's push carries it ([`super::Notifier::publish_alarm`]), never read off the
+    /// notification's `data`, which other senders fill with their own meaning.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub urgent: bool,
     /// Approvals only: the web route again as `url`, the approval's id and
     /// whether approving it needs a biometric proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -829,6 +835,10 @@ pub fn apns_body(payload: &Payload) -> Value {
         body["aps"]["content-available"] = json!(1);
         body["aps"]["interruption-level"] = json!("time-sensitive");
     }
+    // A monitor alarm: the flag rides on the payload because `apns_body` sees nothing of `PushOpts`.
+    if payload.urgent {
+        body["aps"]["interruption-level"] = json!("time-sensitive");
+    }
     body
 }
 
@@ -851,6 +861,7 @@ mod tests {
             ts: 0,
             unread: 1,
             digest: false,
+            urgent: false,
             url: Some("/approvals/apr_1".into()),
             approval_id: Some("apr_1".into()),
             sensitive: Some(sensitive),

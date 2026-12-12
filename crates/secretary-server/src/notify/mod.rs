@@ -441,61 +441,98 @@ impl Notifier {
         settings.allows(c, &s.id) && settings.allows(c, &s.device_id)
     }
 
-    /// One monitor alarm (`POST /v1/monitor/alarm`, [`crate::monitor`]): stored in the inbox and
-    /// pushed to every registered device of the owner, the push waited for.
+    /// One monitor alarm (`POST /v1/monitor/alarm`, [`crate::monitor`]): its inbox entry and the
+    /// push to every registered device of the owner, the push waited for.
     ///
     /// No switch applies here: the category switch, presence, quiet hours / DND and the per-device
     /// `allows` filter are all bypassed ([`Notifier::admit`] is not run), so an alarm reaches the
     /// phone with the chat closed. What is *not* bypassed is the owner's `previews` setting: the
-    /// push body stays hidden when he turned previews off.
+    /// push body stays hidden when he turned previews off. Every push of an alarm is urgent
+    /// ([`Notifier::alarm_targets`], `PushOpts.urgent`): the owner hears it inside a Focus.
+    ///
+    /// A disk that will not take the inbox entry does not stop the alarm either: the store failure is
+    /// logged and the push goes out all the same, so the answer rests on the push alone.
     ///
     /// `Ok(false)` when no device could be reached — none registered, or the push service took
     /// nothing from any of them. The caller then answers 502 and keeps the alarm's own state as if
     /// the call had not happened; the inbox entry made here is dropped again, so a retry stores one
-    /// alarm and shows one.
+    /// alarm and shows one. When that removal fails too — the inbox cannot be written, which is why
+    /// the entry was never there to keep — it is logged and `Ok(false)` is the answer regardless.
     pub async fn publish_alarm(self: &Arc<Self>, n: NewNotification) -> io::Result<bool> {
         let now = model::now_ms();
         let me = self.clone();
-        let notification = blocking(move || me.store_alarm(n, now)).await?;
-        let targets = self.targets(&notification, now, &Audience::All, false);
+        let (notification, stored) = blocking(move || {
+            let notification = Notifier::alarm_entry(&n, now);
+            let stored = me.inbox.add(notification.clone());
+            Ok((notification, stored))
+        })
+        .await?;
+        if let Err(e) = stored {
+            // Only the id and the error: never the alarm's words.
+            tracing::error!(
+                id = %notification.id,
+                error = %e,
+                "the alarm is not in the inbox: the push alone answers for it"
+            );
+        }
+        let targets = self.alarm_targets(&notification, now);
         let delivered = if targets.is_empty() {
             Vec::new()
         } else {
-            let opts = PushOpts::for_notification(&notification);
+            let opts = PushOpts {
+                urgent: true,
+                ..PushOpts::for_notification(&notification)
+            };
             push::deliver_all(self.clone(), targets, opts).await
         };
         if delivered.iter().any(|(_, d)| d.ok()) {
             return Ok(true);
         }
         if let Some(k) = &notification.dedup_key {
-            self.inbox.remove_key(k)?;
+            if let Err(e) = self.inbox.remove_key(k) {
+                tracing::error!(
+                    id = %notification.id,
+                    error = %e,
+                    "the alarm that reached nobody cannot be dropped from the inbox"
+                );
+            }
         }
         Ok(false)
     }
 
-    /// The inbox entry of an alarm: [`Notifier::admit`] without any of its checks, and never
-    /// deferred (quiet hours do not hold an alarm).
-    fn store_alarm(&self, n: NewNotification, now: i64) -> io::Result<Notification> {
+    /// The inbox entry an alarm makes: [`Notifier::admit`]'s notification without any of its checks,
+    /// and never deferred (quiet hours do not hold an alarm).
+    fn alarm_entry(n: &NewNotification, now: i64) -> Notification {
         let category = n.category.unwrap_or(Category::System);
-        let notification = Notification {
+        Notification {
             id: model::new_id(now),
             ts: now,
             category,
-            title: n.title,
-            body: n.body,
+            title: n.title.clone(),
+            body: n.body.clone(),
             route: n
                 .route
+                .clone()
                 .unwrap_or_else(|| category.default_route().to_owned()),
-            channel: n.channel,
-            timeline_id: n.timeline_id,
-            dedup_key: n.dedup_key,
-            data: n.data,
+            channel: n.channel.clone(),
+            timeline_id: n.timeline_id.clone(),
+            dedup_key: n.dedup_key.clone(),
+            data: n.data.clone(),
             read: false,
             read_at: None,
             deferred: false,
-        };
-        self.inbox.add(notification.clone())?;
-        Ok(notification)
+        }
+    }
+
+    /// An alarm's targets: every registered device of the owner — no per-device filter — and every
+    /// payload urgent, which is what turns into `time-sensitive` in the APNs body.
+    /// [`Notifier::publish_alarm`] pushes these.
+    pub fn alarm_targets(&self, n: &Notification, now: i64) -> Vec<(Subscription, Payload)> {
+        let mut targets = self.targets(n, now, &Audience::All, false);
+        for (_, payload) in targets.iter_mut() {
+            payload.urgent = true;
+        }
+        targets
     }
 
     /// Push an already stored notification to `audience` (the escalation of
@@ -598,6 +635,8 @@ impl Notifier {
                     ts: n.ts,
                     unread,
                     digest: false,
+                    // An alarm's own urgency goes on in [`Notifier::alarm_targets`], never off `data`.
+                    urgent: false,
                     url: approval.as_ref().map(|_| n.route.clone()),
                     sensitive: approval.as_ref().map(|(_, s, _, _)| *s),
                     // The exact commands, for the lock screen's expanded view; hidden with previews off.
@@ -827,6 +866,7 @@ impl Notifier {
                 ts: now,
                 unread,
                 digest: true,
+                urgent: false,
                 url: None,
                 approval_id: None,
                 sensitive: None,
@@ -869,6 +909,7 @@ impl Notifier {
                     ts: now,
                     unread,
                     digest: false,
+                    urgent: false,
                     url: None,
                     approval_id: None,
                     sensitive: None,
