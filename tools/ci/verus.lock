@@ -3,8 +3,8 @@
 # /home/nez/tools/verus/verus-x86-linux, which scripts/verify.sh uses.
 [verus]
 url = "https://github.com/verus-lang/verus"
-release = "0.2026.11.02.8bf68ee"
-binary_sha256 = "1208c995c8e5244577693eba311d34bc2050c4acf984e10c4c7baf2003abff14"   # the verus launcher
-verifier_sha256 = "30d4325219c3d84b8d7512087a9068939687f740409d2bcf25cdc3174adb19c6" # rust_verify beside it
-rust_toolchain = "1.99.1"
-zip_x86_linux_sha256 = "f3a0119292df8855e4435da8130bee1873b0e6a60c306accf81a08ea687bba3c" # the release asset (GitHub digest)
+release = "0.2026.12.06.d8ac11a"
+binary_sha256 = "e3ae645e2621ca57ad29425dbd440fde8ea6e9616b051daf8d08951849530cb8"
+verifier_sha256 = "b98bc7e0cc83d8e4586dd16698966779d66b8a8db39a72d9976b888477d25900"
+rust_toolchain = "1.100.1"
+zip_x86_linux_sha256 = "48b15010f46aa5a8f9bf3452dd8729643db2b99bd536dc74367310e15a156d0e"
