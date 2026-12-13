@@ -1055,6 +1055,44 @@ rely_on = ["gleam Gl implementation", "shader list without DITHERING"]
 notes = "Copy in ~/Projects/Lucina/LucinaNet-swgl: only names the unknown shader when one is asked for."
 
 [[upstream]]
+id = "wasmtime"
+name = "Wasmtime (Lucinet WebAssembly API reference)"
+url = "https://github.com/bytecodealliance/wasmtime"
+source = "github"
+repo = "bytecodealliance/wasmtime"
+branch = "main"
+track = "commits"
+pin = "b3e41b606e082e98c8de485942a5543ed6800c8c"
+pin_date = "2026-12-12"
+paths = ["crates/wasmtime/src/runtime/limits.rs", "crates/wasmtime/src/runtime/vm/memory.rs", "crates/wasmtime/src/runtime/vm/table.rs", "tests/all/limits.rs"]
+ours = [{ repo = "/home/nez/Projects/Lucina/LucinaNet-brimstone", path = "src/js/runtime/wasm", base = "main" }]
+licence_upstream = "Apache-2.0 WITH LLVM-exception"
+licence_ours = "MIT"
+relation = "reference"
+confidence = "confirmed"
+rely_on = ["ResourceLimiter and ResourceLimiterAsync contracts", "zero-delta memory.grow and table.grow", "denied and failed growth"]
+notes = "Track https://github.com/bytecodealliance/wasmtime/issues/15687 for the limiter semantics Wasmi intends to mirror. Lucinet runs Wasmi. Review behavior against docs/wasm/SPEC.md W5.7 before adapting changes."
+
+[[upstream]]
+id = "wasmi"
+name = "Wasmi (Lucinet WebAssembly interpreter)"
+url = "https://github.com/wasmi-labs/wasmi"
+source = "github"
+repo = "wasmi-labs/wasmi"
+branch = "main"
+track = "commits"
+pin = "b3e24c1ceb635df8248406784ff6970a550b8013"
+pin_date = "2026-12-02"
+paths = ["crates/core/src/limiter.rs", "crates/core/src/memory", "crates/core/src/table", "crates/wasmi/src/engine", "crates/wasmi/src/memory", "crates/wasmi/src/table"]
+ours = [{ repo = "/home/nez/Projects/Lucina/LucinaNet-brimstone", path = "src/js/runtime/wasm", base = "main" }]
+licence_upstream = "MIT OR Apache-2.0"
+licence_ours = "MIT"
+relation = "reference"
+confidence = "confirmed"
+rely_on = ["memory and table limits", "constant and dynamic zero growth", "memory identity and buffer refresh", "resumable calls and host traps"]
+notes = "Direct Cargo dependency pinned to 2.0.5. Follow https://github.com/wasmi-labs/wasmi/issues/2101. Check both the translator and runtime before relying on zero-growth callbacks. Refresh only the affected memory after success."
+
+[[upstream]]
 id = "brimstone"
 name = "Brimstone (upstream of LucinaJavascript, the Rust JavaScript engine under LucinaNet)"
 url = "https://github.com/Hans-Halverson/brimstone"
