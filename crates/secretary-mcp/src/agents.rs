@@ -4316,7 +4316,7 @@ mod tests {
 
     #[test]
     fn capabilities_read_as_a_report_before_any_run_starts() {
-        let cfg = Config::new("https://getsecretary.tech", "/tmp/x").unwrap();
+        let cfg = Config::new("https://getsecretary.tech", "/var/lib/secretary-mcp-test").unwrap();
         let t = capabilities_text(&caps(), &cfg);
         assert!(t.contains("Routing (agent_run's `provider`): default qoder, auto order qoder -> lucinacode, aliases qwen -> lucinacode."), "{t}");
         assert!(t.contains("- qoder · Qoder · available · MCP yes · /usr/local/bin/qodercli · 1/4 at once · model efficient"), "{t}");

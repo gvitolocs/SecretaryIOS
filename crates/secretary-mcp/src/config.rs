@@ -322,7 +322,7 @@ mod tests {
 
     #[test]
     fn urls() {
-        let c = Config::new("https://getsecretary.tech/", "/tmp/x").unwrap();
+        let c = Config::new("https://getsecretary.tech/", "/var/lib/secretary-mcp-test").unwrap();
         assert_eq!(c.public_url, "https://getsecretary.tech");
         assert_eq!(c.resource(), "https://getsecretary.tech/mcp");
         assert_eq!(
@@ -339,7 +339,7 @@ mod tests {
     /// above what one agent needs.
     #[test]
     fn the_agent_budget_defaults() {
-        let c = Config::new("https://getsecretary.tech", "/tmp/x").unwrap();
+        let c = Config::new("https://getsecretary.tech", "/var/lib/secretary-mcp-test").unwrap();
         assert_eq!(c.agents_max_running, 64);
         assert_eq!(c.agents_runs_per_hour, 200);
     }
