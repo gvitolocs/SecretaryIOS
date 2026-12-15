@@ -10,7 +10,8 @@
 //! it reads her Android sandbox's notification dump over ssh/adb
 //! ([`AdbNotificationSource`], `dumpsys notification --noredact`), keeps the WhatsApp records
 //! ([`parse_dumpsys_notifications`]), and for each message it has not seen before, that is younger than
-//! `LUCINA_WHATSAPP_MAX_AGE_MINUTES` and **from an allowlisted sender**, classifies it
+//! `LUCINA_WHATSAPP_MAX_AGE_MINUTES` and **from an allowlisted sender in a private chat** (a group is
+//! marked seen and skipped, so nothing is ever typed into a room), classifies it
 //! ([`classify_message`]) and acts:
 //!
 //! - a bug report is filed with the flaw tracker ([`BugTracker`] → `lucina_flaws::Flaws`) and, when the
@@ -368,11 +369,11 @@ pub fn parse_dumpsys_notifications(dump: &str, now_ms: i64) -> Vec<WhatsAppNotif
             continue;
         }
         let conversation_title = field(block, "android.conversationTitle").map(|s| clip(s.trim(), 80));
+        // Only WhatsApp's own flag says "group": a `conversationTitle` is set for plain chats too.
         let is_group = ["android.isGroupConversation"]
             .iter()
             .find_map(|k| field(block, k))
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
-            || conversation_title.is_some();
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
         let post_time_ms = field(block, "postTime")
             .and_then(|v| v.trim().parse::<i64>().ok())
             .filter(|t| *t > 0 && *t <= now_ms)
@@ -821,26 +822,63 @@ impl LucinetWhatsAppSender {
         None
     }
 
-    /// A WhatsApp Web action: `find` the recipient's chat, then `click`/`type`/`enter` the reply. The
-    /// recipient and text are embedded as JSON string literals into JS, so no message is ever shell text.
-    async fn send_in_tab(&self, tab_id: &str, recipient: &str, text: &str) -> Result<(), String> {
+    /// The WhatsApp Web script that answers one recipient: search, open **only** a chat whose title is
+    /// exactly the recipient, confirm the opened conversation header says the same, and only then type and
+    /// send. Every other outcome returns a code and nothing at all is typed.
+    ///
+    /// The recipient and text are embedded as JSON string literals into JS, so no message is ever shell text.
+    fn sender_js(recipient: &str, text: &str) -> Result<String, String> {
         let rec = serde_json::to_string(recipient).map_err(|e| e.to_string())?;
         let msg = serde_json::to_string(text).map_err(|e| e.to_string())?;
-        // One bounded eval in the WhatsApp Web tab: search the sender, open the first chat, type, send.
-        let js = format!(
-            "(async()=>{{const q={rec};const box=document.querySelector('#side div[contenteditable=\"true\"], \
-             #side-search-input, [aria-label=\"Search input textbox\"]');if(!box)return 'no_search';\
+        Ok(format!(
+            "(async()=>{{const norm=s=>String(s==null?'':s).trim().toLowerCase();const q={rec};\
+             const target=norm(q);\
+             const box=document.querySelector('#side div[contenteditable=\"true\"], #side-search-input, \
+             [aria-label=\"Search input textbox\"]');if(!box)return 'no_search';\
              box.focus();document.execCommand('insertText',false,q);\
-             await new Promise(r=>setTimeout(r,600));\
-             const chat=document.querySelector('#pane-side [role=\"listitem\"]');if(!chat)return 'no_chat';\
-             chat.click();await new Promise(r=>setTimeout(r,800));\
+             await new Promise(r=>setTimeout(r,900));\
+             const items=Array.from(document.querySelectorAll('#pane-side [role=\"listitem\"]'));\
+             const titleOf=el=>{{const d=el.getAttribute('title');if(d&&d.trim())return d;\
+             const s=el.querySelector('span[title],div[title]');if(s&&s.getAttribute('title'))return s.getAttribute('title');\
+             return el.textContent||'';}};\
+             const matches=[];\
+             for(let i=0;i<items.length;i++){{if(norm(titleOf(items[i]))===target)matches.push(i);}}\
+             if(matches.length===0)return 'no_chat';\
+             if(matches.length>1)return 'chat_ambiguous';\
+             const chat=items[matches[0]];\
+             chat.click();await new Promise(r=>setTimeout(r,900));\
+             const header=document.querySelector('#main header')||document.querySelector('div[data-id] header');\
+             if(!header)return 'chat_header_mismatch';\
+             const hs=header.querySelector('span[title],div[title]');\
+             const titles=[hs?hs.getAttribute('title'):null,header.innerText,header.textContent];\
+             if(!titles.some(t=>norm(t)===target))return 'chat_header_mismatch';\
              const inb=document.querySelector('footer div[contenteditable=\"true\"]');if(!inb)return 'no_input';\
              inb.focus();document.execCommand('insertText',false,{msg});\
              await new Promise(r=>setTimeout(r,200));\
              const send=document.querySelector('span[data-icon=\"send\"], button[aria-label=\"Send\"]');\
              if(send)send.click();else{{const e=new KeyboardEvent('keydown',{{key:'Enter',code:'Enter',keyCode:13,bubbles:true}});inb.dispatchEvent(e);}}\
              await new Promise(r=>setTimeout(r,300));return 'sent';}})()"
-        );
+        ))
+    }
+
+    /// What the script reported: only `sent` is a success, and a chat that is not the recipient is an
+    /// error the owner hears about — the sender is never sent anything in that case.
+    fn send_outcome(got: &str, recipient: &str) -> Result<(), String> {
+        match got {
+            "sent" => Ok(()),
+            "no_search" => Err("WhatsApp Web search box was not found".into()),
+            "no_chat" => Err(format!("no chat open for {recipient}")),
+            "chat_ambiguous" => Err(format!("more than one chat matches {recipient}, nothing was sent")),
+            "chat_header_mismatch" => Err(format!(
+                "the opened chat is not {recipient}, nothing was sent to anyone"
+            )),
+            "no_input" => Err("WhatsApp Web message box was not found".into()),
+            other => Err(format!("whatsapp send did not complete: {other}")),
+        }
+    }
+
+    async fn send_in_tab(&self, tab_id: &str, recipient: &str, text: &str) -> Result<(), String> {
+        let js = Self::sender_js(recipient, text)?;
         let req = json!({"op": "eval", "tab_id": tab_id, "expression": js});
         let v = self.ctl(&req).await?;
         let got = v
@@ -848,13 +886,7 @@ impl LucinetWhatsAppSender {
             .and_then(|r| r.as_str())
             .or_else(|| v.as_str())
             .unwrap_or("");
-        match got {
-            "sent" => Ok(()),
-            "no_search" => Err("WhatsApp Web search box was not found".into()),
-            "no_chat" => Err(format!("no chat open for {recipient}")),
-            "no_input" => Err("WhatsApp Web message box was not found".into()),
-            other => Err(format!("whatsapp send did not complete: {other}")),
-        }
+        Self::send_outcome(got, recipient)
     }
 }
 
@@ -1096,6 +1128,10 @@ pub struct WhatsAppResponder {
     max_age: Duration,
     /// When a poll failure was last reported to the owner, so a down phone does not fill his log.
     last_poll_err: Mutex<Option<Instant>>,
+    /// A startup `Allowlist::load` failure, held until the first loop iteration can tell the owner.
+    startup_allowlist_err: Mutex<Option<String>>,
+    /// This instance's last seen allowlist mtime: `None` while the file is gone.
+    last_allowlist_mtime: Mutex<Option<SystemTime>>,
 }
 
 impl WhatsAppResponder {
@@ -1128,18 +1164,26 @@ impl WhatsAppResponder {
             seed_pending: Mutex::new(seed),
             max_age,
             last_poll_err: Mutex::new(None),
+            startup_allowlist_err: Mutex::new(None),
+            last_allowlist_mtime: Mutex::new(None),
         }
     }
 
-    /// The live responder: everything real, wired from the server state.
+    /// The live responder: everything real, wired from the server state. A startup allowlist failure is
+    /// kept and reported to the owner alone by [`Self::report_startup_error`]; the builtins answer until then.
     pub fn live(st: &AppState) -> Self {
         let cfg = &st.cfg.whatsapp;
-        let allowed = Allowlist::load(&cfg.allowed_path, &cfg.extra_allowed).unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "whatsapp: the allowlist did not load, using the builtins");
-            Allowlist::default_builtin()
-        });
+        let mut startup_err = None;
+        let allowed = match Allowlist::load(&cfg.allowed_path, &cfg.extra_allowed) {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::warn!(error = %e, "whatsapp: the allowlist did not load, using the builtins");
+                startup_err = Some(e);
+                Allowlist::default_builtin()
+            }
+        };
         let (seen, existed) = SeenStore::load_or_new(&cfg.state_path);
-        WhatsAppResponder::new(
+        let responder = WhatsAppResponder::new(
             Arc::new(AdbNotificationSource {
                 ssh_host: cfg.adb_ssh_host.clone(),
                 adb_serial: cfg.adb_serial.clone(),
@@ -1163,7 +1207,20 @@ impl WhatsAppResponder {
             cfg.seed_existing && !existed,
             cfg.state_path.clone(),
             cfg.max_age,
-        )
+        );
+        *responder.startup_allowlist_err.lock().unwrap() = startup_err;
+        responder
+    }
+
+    /// Tell Giuseppe once that the startup allowlist load failed, so a broken `whatsapp-allowed.toml` is
+    /// never invisible to him. The builtins stay in force either way; the sender is never told.
+    pub async fn report_startup_error(&self) {
+        let err = std::mem::take(&mut *self.startup_allowlist_err.lock().unwrap());
+        if let Some(err) = err {
+            self.notifier
+                .notify_error("whatsapp allowlist failed to load at startup", &err)
+                .await;
+        }
     }
 
     fn save_seen(&self) {
@@ -1180,6 +1237,10 @@ impl WhatsAppResponder {
         n: &WhatsAppNotification,
         sender: &AllowedSender,
     ) -> HandleOutcome {
+        // A group is never a private chat to answer: no search for its title, no task context leaked into it.
+        if n.is_group {
+            return HandleOutcome::IgnoredUnauthorized;
+        }
         match classify_message(&n.text) {
             MessageKind::IgnoreAck => HandleOutcome::IgnoredAck,
             MessageKind::BugReport => self.on_bug(n, sender).await,
@@ -1331,6 +1392,13 @@ impl WhatsAppResponder {
                     continue;
                 }
             }
+            // A group is marked seen and skipped: its name is never searched in WhatsApp Web, and no task
+            // context is ever typed into a room.
+            if n.is_group {
+                self.seen.lock().unwrap().mark(fp);
+                self.save_seen();
+                continue;
+            }
             let sender = {
                 let allowed = self.allowed.lock().unwrap();
                 allowed.match_sender(&n.sender).cloned()
@@ -1356,20 +1424,26 @@ impl WhatsAppResponder {
         }
     }
 
-    /// Re-read the allowlist if its file changed, so the owner can add a sender without a restart.
-    /// `Err` on a broken file: the caller reports it to the owner alone and the last good list is kept.
+    /// Re-read the allowlist if its file changed **or disappeared**, so the owner can add or remove a
+    /// sender without a restart. `Err` on a broken file: the caller reports it to the owner alone and the
+    /// last good list is kept.
     fn reload_allowlist(&self) -> Result<(), String> {
         let modified = std::fs::metadata(&self.allowlist_path)
             .and_then(|m| m.modified())
             .ok();
         let changed = match modified {
-            Some(t) => *LAST_ALLOWLIST_MTIME.lock().unwrap() != Some(t),
-            None => false,
+            Some(t) => *self.last_allowlist_mtime.lock().unwrap() != Some(t),
+            // A deleted file is a change when one was cached: reload, which falls back to the builtins plus
+            // the extras, so the senders the owner removed lose access at once.
+            None => {
+                !self.allowlist_path.exists()
+                    && self.last_allowlist_mtime.lock().unwrap().is_some()
+            }
         };
         if !changed {
             return Ok(());
         }
-        *LAST_ALLOWLIST_MTIME.lock().unwrap() = modified;
+        *self.last_allowlist_mtime.lock().unwrap() = modified;
         match Allowlist::load(&self.allowlist_path, &self.extra_allowed) {
             Ok(a) => {
                 *self.allowed.lock().unwrap() = a;
@@ -1380,8 +1454,6 @@ impl WhatsAppResponder {
     }
 }
 
-static LAST_ALLOWLIST_MTIME: Mutex<Option<SystemTime>> = Mutex::new(None);
-
 /// Start the responder. `None` (nothing spawned) unless the owner turned it on.
 pub fn spawn(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
     let every = state.cfg.whatsapp.every;
@@ -1391,7 +1463,9 @@ pub fn spawn(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
     }
     let responder = Arc::new(WhatsAppResponder::live(state));
     tracing::info!(every_secs = every.as_secs(), "whatsapp: the responder loop started");
+    let boot = responder.clone();
     Some(tokio::spawn(async move {
+        boot.report_startup_error().await;
         loop {
             tokio::time::sleep(every).await;
             if let Err(e) = responder.reload_allowlist() {
@@ -1703,6 +1777,45 @@ postTime=1700000000500
         assert_eq!(LucinetWhatsAppSender::whatsapp_tab(&none), None);
     }
 
+    /// F1: the reply is typed only into a chat whose title *is* the recipient, checked twice — once in the
+    /// search results, once in the opened conversation header.
+    #[test]
+    fn the_sender_script_verifies_the_chat_before_it_types() {
+        let js = LucinetWhatsAppSender::sender_js("Shakko", "logged this bug (flaw-1)").unwrap();
+        let click = js.find("chat.click()").expect("opens a chat");
+        let verified = js.find("chat_header_mismatch").expect("refuses a mismatched header");
+        let typed = js
+            .find(r#"insertText',false,"logged this bug (flaw-1)""#)
+            .expect("embeds the reply as a JSON literal");
+        let sent = js.find("return 'sent'").expect("reports success last");
+        assert!(click < verified, "the header is checked only after the chat was opened");
+        assert!(verified < typed, "nothing is typed before the header matched the recipient");
+        assert!(typed < sent);
+        // The search results are matched by exact title, and an ambiguous list is refused, not guessed.
+        assert!(js.contains("matches.length===0)return 'no_chat'"));
+        assert!(js.contains("matches.length>1)return 'chat_ambiguous'"));
+        assert!(js.contains("norm(titleOf(items[i]))===target"));
+    }
+
+    #[test]
+    fn the_recipient_never_becomes_script() {
+        let js = LucinetWhatsAppSender::sender_js("a\"b", "hi").unwrap();
+        assert!(js.contains(r#""a\"b""#), "the recipient is a JSON literal: {js}");
+        assert!(!js.contains("const q=a\"b;"));
+    }
+
+    #[test]
+    fn an_unverified_chat_is_an_error_and_never_a_success() {
+        assert!(LucinetWhatsAppSender::send_outcome("sent", "Shakko").is_ok());
+        for code in ["no_search", "no_chat", "chat_ambiguous", "chat_header_mismatch", "no_input", "weird"] {
+            let e = LucinetWhatsAppSender::send_outcome(code, "Shakko").unwrap_err();
+            assert!(!e.is_empty());
+        }
+        assert!(LucinetWhatsAppSender::send_outcome("chat_header_mismatch", "Shakko")
+            .unwrap_err()
+            .contains("nothing was sent"));
+    }
+
     // ---- the brief an agent gets (never tells it to answer the external sender)
 
     #[test]
@@ -1927,5 +2040,100 @@ postTime=1700000000500
         *h.responder.last_poll_err.lock().unwrap() = None;
         h.responder.handle_poll_err(err()).await;
         assert_eq!(h.shared.errors.lock().unwrap().len(), 3);
+    }
+
+    // ---- groups are never answered (F5)
+
+    fn group_note(sender: &str, text: &str) -> WhatsAppNotification {
+        WhatsAppNotification {
+            is_group: true,
+            conversation_title: Some("Family group".into()),
+            ..note(sender, text, now_ms())
+        }
+    }
+
+    #[test]
+    fn only_whats_own_flag_makes_a_group() {
+        let now = 1_800_000_000_000i64;
+        let dump = "\
+NotificationRecord(0x1 pkg=com.whatsapp userId=0
+  notification=Notification(extras=Bundle[{android.title=String (Giuseppe), android.conversationTitle=String (Giuseppe), android.text=String (bug: x)}])
+postTime=1700000000000
+;
+NotificationRecord(0x2 pkg=com.whatsapp userId=0
+  notification=Notification(extras=Bundle[{android.title=String (Family), android.conversationTitle=String (Family), android.isGroupConversation=true, android.text=String (bug: y)}])
+postTime=1700000000500
+;
+";
+        let got = parse_dumpsys_notifications(dump, now);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(!got[0].is_group, "a conversation title alone is not a group");
+        assert!(got[1].is_group);
+    }
+
+    #[tokio::test]
+    async fn a_group_message_is_never_answered() {
+        let h = harness(giuseppe(), false);
+        let n = group_note("Giuseppe", "bug: crash in the group");
+        let r = row("Giuseppe", SenderRole::Owner, true, true);
+        let out = h.responder.process_notification(&n, &r).await;
+        assert_eq!(out, HandleOutcome::IgnoredUnauthorized);
+        // And a poll never searches the sender's name, files a bug, or replies into the room.
+        h.responder.handle_notes(vec![n]).await;
+        assert_eq!(h.shared.bugs.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.tasks.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.errors.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.activity.lock().unwrap().len(), 0);
+    }
+
+    // ---- the owner is told about every allowlist failure (F2, F3)
+
+    #[tokio::test]
+    async fn a_startup_allowlist_failure_is_reported_to_the_owner_once() {
+        let h = harness(giuseppe(), false);
+        // The builtins are in force meanwhile; only Giuseppe hears about the broken file.
+        assert!(h.responder.allowed.lock().unwrap().match_sender("Shakko").is_some());
+        *h.responder.startup_allowlist_err.lock().unwrap() =
+            Some("parse /etc/whatsapp-allowed.toml: expected `.`".into());
+        h.responder.report_startup_error().await;
+        let errs = h.shared.errors.lock().unwrap();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].0, "whatsapp allowlist failed to load at startup");
+        assert!(errs[0].1.contains("whatsapp-allowed.toml"));
+        drop(errs);
+        h.responder.report_startup_error().await;
+        assert_eq!(h.shared.errors.lock().unwrap().len(), 1, "reported once, not every poll");
+        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn deleting_the_allowlist_file_revokes_what_it_removed() {
+        let h = harness(giuseppe(), false);
+        let path = h.responder.allowlist_path.clone();
+        std::fs::write(&path, "[[senders]]\nname = \"Lena\"\n").unwrap();
+        assert!(h.responder.reload_allowlist().is_ok());
+        assert_eq!(
+            h.responder.allowed.lock().unwrap().match_sender("Lena").map(|s| s.role),
+            Some(SenderRole::Trusted)
+        );
+        // The owner deletes the file: the senders in it lose access at once, the builtins come back.
+        std::fs::remove_file(&path).unwrap();
+        assert!(h.responder.reload_allowlist().is_ok());
+        let allowed = h.responder.allowed.lock().unwrap();
+        assert!(allowed.match_sender("Lena").is_none(), "a deleted allowlist must not keep access");
+        assert!(allowed.match_sender("Shakko").is_some());
+        drop(allowed);
+        assert!(h.responder.last_allowlist_mtime.lock().unwrap().is_none());
+        assert_eq!(h.shared.errors.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_broken_allowlist_reload_keeps_the_last_good_list() {
+        let h = harness(giuseppe(), false);
+        let path = h.responder.allowlist_path.clone();
+        std::fs::write(&path, "this is = not = toml = [[").unwrap();
+        assert!(h.responder.reload_allowlist().is_err());
+        assert!(h.responder.allowed.lock().unwrap().match_sender("Shakko").is_some());
     }
 }
