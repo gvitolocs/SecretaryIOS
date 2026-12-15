@@ -214,8 +214,7 @@ pub fn computer_lucina_secret(r: &Value) -> String {
     // must not turn a fill that worked into `no_answer`.
     let fill: Value = output
         .lines()
-        .filter(|l| l.starts_with('{'))
-        .last()
+        .rfind(|l| l.starts_with('{'))
         .and_then(|l| serde_json::from_str(l).ok())
         .unwrap_or(Value::Null);
     let is_window = s(&fill, "target") == Some("window");

@@ -189,12 +189,8 @@ fn folder_ok(s: &str) -> bool {
         return true;
     }
     t.len() < 512
-        && t.split('/').all(|seg| {
-            !seg.is_empty()
-                && seg != "."
-                && seg != ".."
-                && name_ok(seg, 128)
-        })
+        && t.split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != ".." && name_ok(seg, 128))
 }
 
 /// The host rule, aligned with `lucinet-fill-secret`: a real dotted hostname —
@@ -215,14 +211,15 @@ fn host_ok(s: &str) -> bool {
 
 /// The node rule of `lucinet-fill`: 16 lowercase hexadecimal digits.
 fn node_ok(s: &str) -> bool {
-    s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == 16
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// A window title: 2-120 printable ASCII characters, nothing else.
 fn title_ok(s: &str) -> bool {
     (2..=MAX_TITLE).contains(&s.chars().count())
-        && s.chars()
-            .all(|c| (32..=126).contains(&(c as u32)))
+        && s.chars().all(|c| (32..=126).contains(&(c as u32)))
 }
 
 /// URL-safe base64 without padding: `-` and `_` are both characters
@@ -255,10 +252,14 @@ impl ComputerLucinaSecretArgs {
                     return Err(bad("`click_x` and `click_y` are for target window"));
                 }
                 if !self.node.as_deref().is_some_and(node_ok) {
-                    return Err(bad("`node` is the 16 lowercase hexadecimal id of the field"));
+                    return Err(bad(
+                        "`node` is the 16 lowercase hexadecimal id of the field",
+                    ));
                 }
                 if !self.host.as_deref().is_some_and(host_ok) {
-                    return Err(bad("`host` is the host of the page, e.g. login.microsoftonline.com"));
+                    return Err(bad(
+                        "`host` is the host of the page, e.g. login.microsoftonline.com",
+                    ));
                 }
             }
             "window" => {
@@ -337,7 +338,8 @@ fn bad(msg: impl Into<String>) -> ToolError {
 }
 
 fn parse<T: serde::de::DeserializeOwned>(args: &JsonObject) -> Result<T, ToolError> {
-    serde_json::from_value(Value::Object(args.clone())).map_err(|e| bad(format!("Invalid arguments: {e}")))
+    serde_json::from_value(Value::Object(args.clone()))
+        .map_err(|e| bad(format!("Invalid arguments: {e}")))
 }
 
 fn clip(s: &str) -> String {
@@ -401,8 +403,15 @@ pub(crate) fn caller_headers(caller: &str) -> HeaderMap {
 
 impl Backend {
     /// A `/v1/computer/*` call named as the MCP client (`X-Secretary-Caller: mcp:<name>`).
-    pub async fn computer(&self, method: Method, path: &str, body: Option<&Value>, caller: &str) -> BResult<Value> {
-        self.send_device(method, path, body, CALL_TIMEOUT, caller_headers(caller)).await
+    pub async fn computer(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        caller: &str,
+    ) -> BResult<Value> {
+        self.send_device(method, path, body, CALL_TIMEOUT, caller_headers(caller))
+            .await
     }
 }
 
@@ -457,7 +466,12 @@ fn format_job(v: &Value) -> String {
 }
 
 impl Tools<'_> {
-    async fn computer_req(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, ToolError> {
+    async fn computer_req(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, ToolError> {
         self.app
             .backend
             .computer(method, path, body, &self.caller.name)
@@ -466,10 +480,17 @@ impl Tools<'_> {
     }
 
     /// Polls a job until it ends or `limit` passes; `tick` runs between polls.
-    async fn wait_job(&self, id: &str, limit: Duration, tick: &mut (dyn FnMut(u64) + Send)) -> Result<Value, ToolError> {
+    async fn wait_job(
+        &self,
+        id: &str,
+        limit: Duration,
+        tick: &mut (dyn FnMut(u64) + Send),
+    ) -> Result<Value, ToolError> {
         let started = Instant::now();
         loop {
-            let v = self.computer_req(Method::GET, &format!("/v1/computer/task/{id}"), None).await?;
+            let v = self
+                .computer_req(Method::GET, &format!("/v1/computer/task/{id}"), None)
+                .await?;
             if v["status"].as_str() != Some("running") || started.elapsed() + POLL_EVERY > limit {
                 return Ok(v);
             }
@@ -495,9 +516,16 @@ impl Tools<'_> {
                     return Err(bad("`task` must be 1-16000 characters"));
                 }
                 let v = self
-                    .computer_req(Method::POST, "/v1/computer/task", Some(&json!({"task": task})))
+                    .computer_req(
+                        Method::POST,
+                        "/v1/computer/task",
+                        Some(&json!({"task": task})),
+                    )
                     .await?;
-                let id = v["jobId"].as_str().filter(|i| job_id_ok(i)).ok_or_else(|| bad("Lucina returned no job id"))?;
+                let id = v["jobId"]
+                    .as_str()
+                    .filter(|i| job_id_ok(i))
+                    .ok_or_else(|| bad("Lucina returned no job id"))?;
                 let v = self.wait_job(id, wait(a.wait_seconds), tick).await?;
                 text(format_job(&v))
             }
@@ -507,9 +535,14 @@ impl Tools<'_> {
                     return Err(bad("`job_id` is the id computer_task returned"));
                 }
                 let v = if name == "computer_task_cancel" {
-                    self.computer_req(Method::POST, &format!("/v1/computer/task/{}/cancel", a.job_id), Some(&json!({})))
-                        .await?;
-                    self.wait_job(&a.job_id, Duration::from_secs(20), tick).await?
+                    self.computer_req(
+                        Method::POST,
+                        &format!("/v1/computer/task/{}/cancel", a.job_id),
+                        Some(&json!({})),
+                    )
+                    .await?;
+                    self.wait_job(&a.job_id, Duration::from_secs(20), tick)
+                        .await?
                 } else {
                     self.wait_job(&a.job_id, wait(a.wait_seconds), tick).await?
                 };
@@ -525,13 +558,19 @@ impl Tools<'_> {
                 if let Some(t) = a.timeout_seconds {
                     body["timeoutSecs"] = json!(t.clamp(1, 110));
                 }
-                let v = self.computer_req(Method::POST, "/v1/computer/call", Some(&body)).await?;
+                let v = self
+                    .computer_req(Method::POST, "/v1/computer/call", Some(&body))
+                    .await?;
                 text(clip(v["text"].as_str().unwrap_or("")))
             }
             "computer_screenshot" | "android_screenshot" => {
                 let _: NoArgs = parse(args)?;
                 let v = self
-                    .computer_req(Method::POST, "/v1/computer/call", Some(&json!({"sandbox": sandbox, "op": "screenshot"})))
+                    .computer_req(
+                        Method::POST,
+                        "/v1/computer/call",
+                        Some(&json!({"sandbox": sandbox, "op": "screenshot"})),
+                    )
                     .await?;
                 let mut out = Vec::new();
                 if let (Some(data), mime) = (
@@ -540,7 +579,9 @@ impl Tools<'_> {
                 ) {
                     out.push(ContentBlock::image(data, mime));
                 }
-                out.push(ContentBlock::text(clip(v["text"].as_str().unwrap_or("No window list."))));
+                out.push(ContentBlock::text(clip(
+                    v["text"].as_str().unwrap_or("No window list."),
+                )));
                 Ok(out)
             }
             "computer_tools" | "android_tools" => {
@@ -552,13 +593,18 @@ impl Tools<'_> {
                     }
                     body["tool"] = json!(n);
                 }
-                let v = self.computer_req(Method::POST, "/v1/computer/call", Some(&body)).await?;
+                let v = self
+                    .computer_req(Method::POST, "/v1/computer/call", Some(&body))
+                    .await?;
                 text(clip(v["text"].as_str().unwrap_or("")))
             }
             "computer_call" | "android_call" => {
                 let a: CallArgs = parse(args)?;
                 let tool = a.tool.trim();
-                if tool.is_empty() || tool.len() > 64 || !tool.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                if tool.is_empty()
+                    || tool.len() > 64
+                    || !tool.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
                     return Err(bad("`tool` is a driver tool name from computer_tools"));
                 }
                 let body = json!({
@@ -567,12 +613,19 @@ impl Tools<'_> {
                     "tool": tool,
                     "arguments": a.arguments.unwrap_or_default(),
                 });
-                let v = self.computer_req(Method::POST, "/v1/computer/call", Some(&body)).await?;
+                let v = self
+                    .computer_req(Method::POST, "/v1/computer/call", Some(&body))
+                    .await?;
                 let mut out = Vec::new();
                 if let Some(data) = v["image"]["data"].as_str() {
-                    out.push(ContentBlock::image(data, v["image"]["mimeType"].as_str().unwrap_or("image/png")));
+                    out.push(ContentBlock::image(
+                        data,
+                        v["image"]["mimeType"].as_str().unwrap_or("image/png"),
+                    ));
                 }
-                out.push(ContentBlock::text(clip(v["text"].as_str().unwrap_or("done"))));
+                out.push(ContentBlock::text(clip(
+                    v["text"].as_str().unwrap_or("done"),
+                )));
                 Ok(out)
             }
             "computer_lucina_secret" => {
@@ -873,30 +926,72 @@ mod tests {
             (changed(&lucinanet(), "name", json!("")), "`name`"),
             (changed(&lucinanet(), "name", json!("a/b")), "`name`"),
             (changed(&lucinanet(), "name", json!("AU UNI")), "`name`"),
-            (changed(&lucinanet(), "name", json!("A".repeat(257))), "`name`"),
-            (changed(&lucinanet(), "project", json!("lucina;rm")), "`project`"),
-            (changed(&lucinanet(), "environment", json!("")), "`environment`"),
-            (changed(&lucinanet(), "path", json!("/work/../etc")), "`path`"),
+            (
+                changed(&lucinanet(), "name", json!("A".repeat(257))),
+                "`name`",
+            ),
+            (
+                changed(&lucinanet(), "project", json!("lucina;rm")),
+                "`project`",
+            ),
+            (
+                changed(&lucinanet(), "environment", json!("")),
+                "`environment`",
+            ),
+            (
+                changed(&lucinanet(), "path", json!("/work/../etc")),
+                "`path`",
+            ),
             (changed(&lucinanet(), "path", json!("/a b")), "`path`"),
-            (changed(&lucinanet(), "target", json!("browser")), "`target`"),
+            (
+                changed(&lucinanet(), "target", json!("browser")),
+                "`target`",
+            ),
             (changed(&lucinanet(), "node", json!("53a0")), "`node`"),
-            (changed(&lucinanet(), "node", json!("00000000000053A0")), "`node`"),
-            (changed(&lucinanet(), "host", json!("Login.microsoftonline.com")), "`host`"),
+            (
+                changed(&lucinanet(), "node", json!("00000000000053A0")),
+                "`node`",
+            ),
+            (
+                changed(&lucinanet(), "host", json!("Login.microsoftonline.com")),
+                "`host`",
+            ),
             (changed(&lucinanet(), "host", json!("a b")), "`host`"),
             (changed(&lucinanet(), "host", json!("intranet")), "`host`"),
-            (changed(&lucinanet(), "host", json!("example.com.")), "`host`"),
-            (changed(&window(), "window_title", json!("a")), "`window_title`"),
-            (changed(&window(), "window_title", json!("x".repeat(121))), "`window_title`"),
-            (changed(&window(), "window_title", json!("Sign in\u{7}Outlook")), "`window_title`"),
-            (changed(&window(), "window_title", json!("Sign in\u{2013}Outlook")), "`window_title`"),
+            (
+                changed(&lucinanet(), "host", json!("example.com.")),
+                "`host`",
+            ),
+            (
+                changed(&window(), "window_title", json!("a")),
+                "`window_title`",
+            ),
+            (
+                changed(&window(), "window_title", json!("x".repeat(121))),
+                "`window_title`",
+            ),
+            (
+                changed(&window(), "window_title", json!("Sign in\u{7}Outlook")),
+                "`window_title`",
+            ),
+            (
+                changed(&window(), "window_title", json!("Sign in\u{2013}Outlook")),
+                "`window_title`",
+            ),
             (changed(&window(), "reason", json!("")), "`reason`"),
             (changed(&window(), "reason", json!("why\u{1}")), "`reason`"),
-            (changed(&window(), "reason", json!("w".repeat(501))), "`reason`"),
+            (
+                changed(&window(), "reason", json!("w".repeat(501))),
+                "`reason`",
+            ),
             (changed(&window(), "from", json!("f".repeat(121))), "`from`"),
         ];
         for (v, want) in cases {
             let e = refused(&v);
-            assert!(e.contains(want), "{v} was refused with {e}, not with {want}");
+            assert!(
+                e.contains(want),
+                "{v} was refused with {e}, not with {want}"
+            );
         }
 
         // The two click coordinates go together, and neither is off the desktop.
@@ -1085,7 +1180,10 @@ mod tests {
         let m = Mock::start(200, filled, json!({})).await;
         let out = m.call(lucinanet()).await.unwrap();
         assert!(out.contains("AU_UNI_PASSWORD"), "{out}");
-        assert!(out.contains("LucinaNet on login.microsoftonline.com"), "{out}");
+        assert!(
+            out.contains("LucinaNet on login.microsoftonline.com"),
+            "{out}"
+        );
         assert!(out.contains("password_input"), "{out}");
         assert!(out.contains("the field is filled"), "{out}");
         assert!(!out.contains("Enter was pressed"), "{out}");
@@ -1108,7 +1206,10 @@ mod tests {
         assert_eq!(body["run"][3], json!("--host=login.microsoftonline.com"));
         let run = body["run"].as_array().unwrap();
         assert_eq!(run.len(), 4);
-        assert!(body.get("reason").is_none(), "the run body carries no reason");
+        assert!(
+            body.get("reason").is_none(),
+            "the run body carries no reason"
+        );
         assert!(body.get("value").is_none());
         assert!(body.get("env").is_none());
     }
@@ -1137,7 +1238,10 @@ mod tests {
         let body = &calls[1].1;
         assert_eq!(body["name"], json!("AU_UNI_PASSWORD"));
         assert_eq!(body["project"], json!("lucina"));
-        assert_eq!(body["reason"], json!("Sign the owner in to his university account."));
+        assert_eq!(
+            body["reason"],
+            json!("Sign the owner in to his university account.")
+        );
         assert_eq!(body["plan"], json!(parsed(&lucinanet()).plan()));
         assert_eq!(body["run"][0], json!(FILL));
         assert_eq!(body["asking_client"], json!("claude-code"));
@@ -1176,7 +1280,10 @@ mod tests {
         assert!(out.contains("never came back"), "{out}");
         assert!(!out.contains("the field is filled"), "{out}");
         let body = &m.calls()[0].1;
-        assert_eq!(body["run"][2], json!("--window-b64=U2lnbiBpbiAtIE91dGxvb2s"));
+        assert_eq!(
+            body["run"][2],
+            json!("--window-b64=U2lnbiBpbiAtIE91dGxvb2s")
+        );
         assert_eq!(body["run"][3], json!("--click=120:240"));
 
         // A window the fill did find, and a helper that answered nothing at all.

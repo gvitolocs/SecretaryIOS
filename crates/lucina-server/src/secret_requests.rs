@@ -689,7 +689,11 @@ impl SecretRequests {
             entries
                 .iter()
                 .find(|e| e.status.open() && request.is_some_and(|id| e.id == id))
-                .or_else(|| entries.iter().find(|e| e.status.open() && !e.name.is_empty() && e.name == key))
+                .or_else(|| {
+                    entries
+                        .iter()
+                        .find(|e| e.status.open() && !e.name.is_empty() && e.name == key)
+                })
                 .map(|e| e.reason.trim().to_owned())
                 .filter(|r| !r.is_empty())
         })

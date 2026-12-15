@@ -464,9 +464,17 @@ pub async fn relay(st: &crate::AppState, mut body: Value) -> Result<Value, ApiEr
                 result["environment"].as_str().unwrap_or("?"),
                 result["path"].as_str().unwrap_or("/")
             );
-            match lucina_secrets::purpose::record(&path, &name, &reason, &place, &lucina_store::timeutil::now_iso()) {
+            match lucina_secrets::purpose::record(
+                &path,
+                &name,
+                &reason,
+                &place,
+                &lucina_store::timeutil::now_iso(),
+            ) {
                 Ok(true) => tracing::info!(name = %name, "secret purpose recorded"),
-                Ok(false) => tracing::info!(name = %name, "secret purpose not kept: empty or looked like a value"),
+                Ok(false) => {
+                    tracing::info!(name = %name, "secret purpose not kept: empty or looked like a value")
+                }
                 Err(e) => tracing::warn!(name = %name, error = %e, "secret purpose not recorded"),
             }
         }

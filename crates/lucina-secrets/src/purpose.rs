@@ -48,7 +48,13 @@ pub fn load(path: &Path) -> BTreeMap<String, Purpose> {
 }
 
 /// Keep `purpose` for `name` (replacing an older one). `Ok(false)`: nothing kept, see [`clean`].
-pub fn record(path: &Path, name: &str, purpose: &str, place: &str, saved_at: &str) -> std::io::Result<bool> {
+pub fn record(
+    path: &Path,
+    name: &str,
+    purpose: &str,
+    place: &str,
+    saved_at: &str,
+) -> std::io::Result<bool> {
     let Some(purpose) = clean(purpose) else {
         return Ok(false);
     };
@@ -69,7 +75,10 @@ pub fn record(path: &Path, name: &str, purpose: &str, place: &str, saved_at: &st
     // share one file and clobber each other's rename.
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("secret-purposes.json");
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret-purposes.json");
     let tmp = path.with_file_name(format!("{stem}.{}.{}.tmp", std::process::id(), seq));
     {
         let mut opts = std::fs::OpenOptions::new();
@@ -109,9 +118,15 @@ mod tests {
 
     #[test]
     fn a_purpose_is_words_not_a_value() {
-        assert_eq!(clean("  LucinaMail sign-in\n for au810677 "), Some("LucinaMail sign-in for au810677".into()));
+        assert_eq!(
+            clean("  LucinaMail sign-in\n for au810677 "),
+            Some("LucinaMail sign-in for au810677".into())
+        );
         assert_eq!(clean(""), None);
-        assert_eq!(clean("token ghp_abcdefghijklmnopqrstuvwxyz0123456789"), None);
+        assert_eq!(
+            clean("token ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+            None
+        );
         assert!(clean(&"x ".repeat(400)).unwrap().ends_with('…'));
     }
 
@@ -119,19 +134,39 @@ mod tests {
     fn recorded_purposes_persist_and_the_owner_wins() {
         let dir = std::env::temp_dir().join(format!("lucina-purpose-{}", std::process::id()));
         let file = dir.join("secret-purposes.json");
-        assert!(record(&file, "AU_UNI_PASSWORD", "AU Microsoft sign-in (au810677)", "lucina / prod / /", "t").unwrap());
-        assert!(!record(&file, "X", "ghp_abcdefghijklmnopqrstuvwxyz0123456789", "", "").unwrap());
+        assert!(record(
+            &file,
+            "AU_UNI_PASSWORD",
+            "AU Microsoft sign-in (au810677)",
+            "lucina / prod / /",
+            "t"
+        )
+        .unwrap());
+        assert!(!record(
+            &file,
+            "X",
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "",
+            ""
+        )
+        .unwrap());
         let all = load(&file);
         assert_eq!(all["AU_UNI_PASSWORD"].place, "lucina / prod / /");
         assert!(!all.contains_key("X"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
         let mut cfg = BTreeMap::new();
         cfg.insert("AU_UNI_PASSWORD".to_owned(), "owner words".to_owned());
-        cfg.insert("Lucina_all_pw".to_owned(), "Lucina's own accounts".to_owned());
+        cfg.insert(
+            "Lucina_all_pw".to_owned(),
+            "Lucina's own accounts".to_owned(),
+        );
         let m = merged(&cfg, Some(&file));
         assert_eq!(m["AU_UNI_PASSWORD"], "owner words");
         assert_eq!(m["Lucina_all_pw"], "Lucina's own accounts");
@@ -153,7 +188,8 @@ mod tests {
         };
         let mut p = BTreeMap::new();
         p.insert("Lucina_all_pw".to_owned(), "mylucina20 Gmail".to_owned());
-        let text = crate::status::status_text_with(crate::reveal::Lang::En, "lucina/prod/", &[s], &p);
+        let text =
+            crate::status::status_text_with(crate::reveal::Lang::En, "lucina/prod/", &[s], &p);
         assert!(text.contains("for: mylucina20 Gmail"), "{text}");
     }
 }

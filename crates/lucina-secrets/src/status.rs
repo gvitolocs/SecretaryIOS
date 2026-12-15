@@ -109,7 +109,9 @@ pub fn audit_text(lang: Lang, entries: &[AuditEntry]) -> String {
 /// Secrets are not set up on this host.
 pub fn not_configured(lang: Lang) -> &'static str {
     match lang {
-        Lang::En | Lang::It => "Secrets are not configured on this host (LUCINA_SECRETS_CONFIG is not set).",
+        Lang::En | Lang::It => {
+            "Secrets are not configured on this host (LUCINA_SECRETS_CONFIG is not set)."
+        }
         Lang::Da => "Hemmeligheder er ikke sat op på denne vært (LUCINA_SECRETS_CONFIG mangler).",
     }
 }

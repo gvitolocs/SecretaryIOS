@@ -349,7 +349,11 @@ mod tests {
         assert!(check_run(&["ssh".into(), "tetris".into()]).is_err());
         assert!(check_run(&["/usr/bin/ssh".into(), "tetris".into()]).is_err());
         assert!(check_run(&["sh".into(), "-c".into()]).is_err());
-        assert!(check_run(&["/home/nez/.local/bin/lucinet-fill".into(), "--host=a.b; xdotool type x".into()]).is_err());
+        assert!(check_run(&[
+            "/home/nez/.local/bin/lucinet-fill".into(),
+            "--host=a.b; xdotool type x".into()
+        ])
+        .is_err());
     }
 
     /// Every shape `computer_lucina_secret` builds for `lucinet-fill`
