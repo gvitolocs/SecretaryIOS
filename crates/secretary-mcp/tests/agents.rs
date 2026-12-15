@@ -863,7 +863,7 @@ async fn project_create_starts_a_new_repository_with_its_own_worktree() {
         (json!({"name": "x", "if_exists": "skip"}), "`if_exists`"),
         (json!({}), "name"),
     ] {
-        let (err, text) = h.call(&t, "project_create", args).await;
+        let (err, text) = h.call(&t, "project_create", args.clone()).await;
         assert!(err && text.contains(why), "{args}: {text}");
     }
     assert_eq!(agent_requests(&h).iter().filter(|r| r.method == "POST").count(), 1);
@@ -874,7 +874,7 @@ async fn project_create_starts_a_new_repository_with_its_own_worktree() {
     assert!(!err, "{text}");
     assert!(text.contains("Reused the project \"demo\" (Personal):"), "{text}");
     // Registering a project is not pushing, opening a PR or merging anything.
-    assert!(!agent_requests(&h).iter().any(|r| r.path.contains("/push") || r.path.contains("/pr")));
+    assert!(!agent_requests(&h).iter().any(|r| r.path.ends_with("/push") || r.path.ends_with("/pr")));
 }
 
 #[tokio::test]

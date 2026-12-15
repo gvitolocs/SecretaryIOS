@@ -781,7 +781,7 @@ mod tests {
             cwd: dir.path().join("nope").display().to_string(),
             ..Default::default()
         };
-        let e = p.create_session(config, tx).await.unwrap_err();
+        let e = p.create_session(config, tx).await.err().expect("expected error");
         assert!(e.0.contains("WORKSPACE_MISSING"), "{}", e.0);
     }
 
