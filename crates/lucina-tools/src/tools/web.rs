@@ -482,7 +482,7 @@ mod tests {
             .await;
         let tool = WebSearchTool { base: srv.uri() };
         let err = tool.call(json!({"query": "x"}), &ctx()).await.unwrap_err();
-        assert!(err.0.starts_with("web search failed"), "{}", err.0);
+        assert!(err.0.contains("web search failed"), "{}", err.0);
         assert!(err.0.contains("500"), "{}", err.0);
     }
 
@@ -552,9 +552,12 @@ mod tests {
             .call(json!({"urls": [format!("{}/img", srv.uri())]}), &ctx())
             .await
             .unwrap();
-        assert_eq!(
-            out["results"][0]["error"],
-            "refused: the URL resolves to a private or special-use address"
+        assert!(
+            out["results"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("refused: the URL resolves to a private or special-use address"),
+            "{out}"
         );
     }
 

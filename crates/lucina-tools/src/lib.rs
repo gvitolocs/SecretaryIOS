@@ -37,12 +37,15 @@
 pub mod agent;
 pub mod carry;
 pub mod coerce;
+pub mod diagnostic;
 pub mod google;
 pub mod mail;
 pub mod pending;
 pub mod reminder_writer;
 pub mod shopping_gate;
 pub mod tools;
+
+pub use diagnostic::ToolError;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -82,17 +85,6 @@ impl SideEffect {
             SideEffect::Device => "device",
             SideEffect::Delegate => "delegate",
         }
-    }
-}
-
-/// A tool failure, returned to the model as `{"error": ...}`.
-#[derive(Debug, Clone, thiserror::Error)]
-#[error("{0}")]
-pub struct ToolError(pub String);
-
-impl ToolError {
-    pub fn new(msg: impl Into<String>) -> Self {
-        Self(msg.into())
     }
 }
 

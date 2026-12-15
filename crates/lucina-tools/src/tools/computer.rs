@@ -109,7 +109,7 @@ impl Tool for ComputerTool {
     }
 
     async fn call(&self, args: Value, _ctx: &Ctx) -> ToolResult {
-        let a: Args = super::args(args)?;
+        let a: Args = super::args_for("computer", args)?;
         let (sb, id) = match a.sandbox.unwrap_or(Which::Workspace) {
             Which::Workspace => (Sandbox::workspace(), SandboxId::Workspace),
             Which::Android => (Sandbox::android(), SandboxId::Android),

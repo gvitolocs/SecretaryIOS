@@ -415,7 +415,13 @@ async fn rate_limit_and_missing_things_answer_cleanly() {
     assert!(out["error"].as_str().unwrap().contains("12 s"), "{out}");
     let (ok, out) = call(&ctx, "instagram_profile", json!({"username": "ghost"})).await;
     assert!(!ok);
-    assert_eq!(out["error"], "Instagram: not found");
+    assert!(
+        out["error"]
+            .as_str()
+            .unwrap()
+            .contains("Instagram: not found"),
+        "{out}"
+    );
 }
 
 #[tokio::test]
@@ -433,7 +439,7 @@ async fn a_missing_secret_or_a_service_that_is_down_is_not_available() {
     let (ok, out) = call(&ctx, "instagram_profile", json!({"username": "natgeo"})).await;
     assert!(!ok);
     let e = out["error"].as_str().unwrap();
-    assert!(e.starts_with("Instagram is not available"), "{e}");
+    assert!(e.contains("Instagram is not available"), "{e}");
     assert!(
         !e.contains(f.dir.path().to_str().unwrap()),
         "no path leak: {e}"
@@ -448,7 +454,8 @@ async fn a_missing_secret_or_a_service_that_is_down_is_not_available() {
         !ok && out["error"]
             .as_str()
             .unwrap()
-            .starts_with("Pixiv is not available")
+            .contains("Pixiv is not available"),
+        "{out}"
     );
     // nothing listens
     let mut env = f.env();
@@ -456,9 +463,12 @@ async fn a_missing_secret_or_a_service_that_is_down_is_not_available() {
     let ctx = Ctx::new(Arc::new(env), "web", "s");
     let (ok, out) = call(&ctx, "pixiv_ranking", json!({})).await;
     assert!(!ok);
-    assert_eq!(
-        out["error"],
-        "Pixiv is not available: the service is not running on this host"
+    assert!(
+        out["error"]
+            .as_str()
+            .unwrap()
+            .contains("Pixiv is not available: the service is not running on this host"),
+        "{out}"
     );
 }
 
