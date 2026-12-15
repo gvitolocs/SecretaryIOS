@@ -29,18 +29,78 @@ pub struct KnownProvider {
 
 /// The providers a fresh install is expected to know about, in the order the answer lists them.
 pub const KNOWN: &[KnownProvider] = &[
-    KnownProvider { id: "qoder", label: "Qoder", mcp_supported: true, max_concurrent: None },
-    KnownProvider { id: "lucinacode", label: "Lucina Code (Qwen)", mcp_supported: true, max_concurrent: None },
-    KnownProvider { id: "codex", label: "Codex", mcp_supported: true, max_concurrent: None },
-    KnownProvider { id: "claude", label: "Claude Code", mcp_supported: true, max_concurrent: None },
-    KnownProvider { id: "opencode", label: "OpenCode", mcp_supported: true, max_concurrent: None },
-    KnownProvider { id: "cursor", label: "Cursor", mcp_supported: true, max_concurrent: None },
-    KnownProvider { id: "copilot", label: "Copilot", mcp_supported: true, max_concurrent: None },
-    KnownProvider { id: "mistral", label: "Mistral", mcp_supported: true, max_concurrent: None },
-    KnownProvider { id: "vibe", label: "Vibe", mcp_supported: true, max_concurrent: None },
-    KnownProvider { id: "zcode", label: "ZCode", mcp_supported: false, max_concurrent: None },
-    KnownProvider { id: "pi", label: "Pi", mcp_supported: false, max_concurrent: None },
-    KnownProvider { id: "control", label: "Lucina Control", mcp_supported: true, max_concurrent: None },
+    KnownProvider {
+        id: "qoder",
+        label: "Qoder",
+        mcp_supported: true,
+        max_concurrent: None,
+    },
+    KnownProvider {
+        id: "lucinacode",
+        label: "Lucina Code (Qwen)",
+        mcp_supported: true,
+        max_concurrent: None,
+    },
+    KnownProvider {
+        id: "codex",
+        label: "Codex",
+        mcp_supported: true,
+        max_concurrent: None,
+    },
+    KnownProvider {
+        id: "claude",
+        label: "Claude Code",
+        mcp_supported: true,
+        max_concurrent: None,
+    },
+    KnownProvider {
+        id: "opencode",
+        label: "OpenCode",
+        mcp_supported: true,
+        max_concurrent: None,
+    },
+    KnownProvider {
+        id: "cursor",
+        label: "Cursor",
+        mcp_supported: true,
+        max_concurrent: None,
+    },
+    KnownProvider {
+        id: "copilot",
+        label: "Copilot",
+        mcp_supported: true,
+        max_concurrent: None,
+    },
+    KnownProvider {
+        id: "mistral",
+        label: "Mistral",
+        mcp_supported: true,
+        max_concurrent: None,
+    },
+    KnownProvider {
+        id: "vibe",
+        label: "Vibe",
+        mcp_supported: true,
+        max_concurrent: None,
+    },
+    KnownProvider {
+        id: "zcode",
+        label: "ZCode",
+        mcp_supported: false,
+        max_concurrent: None,
+    },
+    KnownProvider {
+        id: "pi",
+        label: "Pi",
+        mcp_supported: false,
+        max_concurrent: None,
+    },
+    KnownProvider {
+        id: "control",
+        label: "Lucina Control",
+        mcp_supported: true,
+        max_concurrent: None,
+    },
 ];
 
 /// One provider's tripped breaker, as the answer spells it.
@@ -138,15 +198,28 @@ pub fn availability_status(p: &ProviderCap) -> (&'static str, Option<String>) {
         return if online {
             ("remote_host", None)
         } else {
-            ("temporarily_unavailable", Some("the host did not answer".into()))
+            (
+                "temporarily_unavailable",
+                Some("the host did not answer".into()),
+            )
         };
     }
     if !p.installed {
-        return ("missing_executable", Some("the executable is not installed".into()));
+        return (
+            "missing_executable",
+            Some("the executable is not installed".into()),
+        );
     }
     if let Some(t) = &p.trip {
         let status = breaker_availability(t);
-        return (status, Some(if t.detail.is_empty() { t.reason.clone() } else { t.detail.clone() }));
+        return (
+            status,
+            Some(if t.detail.is_empty() {
+                t.reason.clone()
+            } else {
+                t.detail.clone()
+            }),
+        );
     }
     if !p.mcp_supported {
         return ("unsupported", Some("the provider does not talk MCP".into()));
@@ -164,7 +237,8 @@ pub fn breaker_state(trip: Option<&TripCap>) -> Value {
     match trip {
         None => json!({"state": "closed"}),
         Some(t) => {
-            let mut v = json!({"state": "open", "reason": t.reason, "detail": t.detail, "since": t.since});
+            let mut v =
+                json!({"state": "open", "reason": t.reason, "detail": t.detail, "since": t.since});
             if let Some(u) = &t.until {
                 v["until"] = json!(u);
             }
@@ -262,7 +336,13 @@ pub fn build(
 mod tests {
     use super::*;
 
-    fn cap(installed: bool, trip: Option<TripCap>, mcp: bool, active: usize, max: Option<usize>) -> ProviderCap {
+    fn cap(
+        installed: bool,
+        trip: Option<TripCap>,
+        mcp: bool,
+        active: usize,
+        max: Option<usize>,
+    ) -> ProviderCap {
         ProviderCap {
             id: "qoder".into(),
             label: "Qoder".into(),
@@ -285,11 +365,26 @@ mod tests {
 
     #[test]
     fn a_tripped_breaker_maps_its_reason() {
-        let quota = TripCap { reason: "quota".into(), detail: "weekly limit".into(), since: "s".into(), until: None };
+        let quota = TripCap {
+            reason: "quota".into(),
+            detail: "weekly limit".into(),
+            since: "s".into(),
+            until: None,
+        };
         assert_eq!(breaker_availability(&quota), "quota_exhausted");
-        let auth = TripCap { reason: "failed".into(), detail: "not logged in".into(), since: "s".into(), until: None };
+        let auth = TripCap {
+            reason: "failed".into(),
+            detail: "not logged in".into(),
+            since: "s".into(),
+            until: None,
+        };
         assert_eq!(breaker_availability(&auth), "auth_failed");
-        let other = TripCap { reason: "server".into(), detail: "503".into(), since: "s".into(), until: None };
+        let other = TripCap {
+            reason: "server".into(),
+            detail: "503".into(),
+            since: "s".into(),
+            until: None,
+        };
         assert_eq!(breaker_availability(&other), "temporarily_unavailable");
         let p = cap(true, Some(quota), true, 0, None);
         assert_eq!(availability_status(&p).0, "quota_exhausted");
@@ -321,7 +416,12 @@ mod tests {
     #[test]
     fn the_breaker_spells_open_and_closed() {
         assert_eq!(breaker_state(None), json!({"state": "closed"}));
-        let t = TripCap { reason: "quota".into(), detail: "d".into(), since: "2026-01-01T00:00:00Z".into(), until: Some("2026-01-02T00:00:00Z".into()) };
+        let t = TripCap {
+            reason: "quota".into(),
+            detail: "d".into(),
+            since: "2026-01-01T00:00:00Z".into(),
+            until: Some("2026-01-02T00:00:00Z".into()),
+        };
         let v = breaker_state(Some(&t));
         assert_eq!(v["state"], "open");
         assert_eq!(v["until"], "2026-01-02T00:00:00Z");
@@ -329,18 +429,25 @@ mod tests {
 
     #[test]
     fn the_answer_names_the_defaults_and_the_browser() {
-        let v = build(&[], &[], &json!({}), &[], &Limits {
-            max_agents_per_caller: 8,
-            max_queued_per_caller: 64,
-            max_agents_host: 16,
-            max_creates_per_minute: 60,
-            qwen_max_concurrent: 1,
-            qoder_max_concurrent: 8,
-            active_agents: 0,
-            queued_agents: 0,
-            lane_light_slots: 0,
-            lane_build_slots: 0,
-        }, true);
+        let v = build(
+            &[],
+            &[],
+            &json!({}),
+            &[],
+            &Limits {
+                max_agents_per_caller: 8,
+                max_queued_per_caller: 64,
+                max_agents_host: 16,
+                max_creates_per_minute: 60,
+                qwen_max_concurrent: 1,
+                qoder_max_concurrent: 8,
+                active_agents: 0,
+                queued_agents: 0,
+                lane_light_slots: 0,
+                lane_build_slots: 0,
+            },
+            true,
+        );
         assert_eq!(v["defaultProvider"], "qoder");
         assert_eq!(v["autoOrder"], json!(["qoder", "lucinacode"]));
         assert_eq!(v["aliases"]["qwen"], "lucinacode");

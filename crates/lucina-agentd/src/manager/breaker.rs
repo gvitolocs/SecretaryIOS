@@ -119,14 +119,8 @@ impl QueueConfig {
                 "LUCINA_AGENTD_MAX_QUEUED_PER_CALLER",
                 d.max_queued_per_caller,
             ),
-            qwen_max_concurrent: num(
-                "LUCINA_AGENTD_QWEN_MAX_CONCURRENT",
-                d.qwen_max_concurrent,
-            ),
-            qoder_max_concurrent: num(
-                "LUCINA_AGENTD_QODER_MAX_CONCURRENT",
-                d.qoder_max_concurrent,
-            ),
+            qwen_max_concurrent: num("LUCINA_AGENTD_QWEN_MAX_CONCURRENT", d.qwen_max_concurrent),
+            qoder_max_concurrent: num("LUCINA_AGENTD_QODER_MAX_CONCURRENT", d.qoder_max_concurrent),
         }
     }
 }

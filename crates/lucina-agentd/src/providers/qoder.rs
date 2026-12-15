@@ -210,7 +210,10 @@ pub fn call_args(
     if browser && crate::mcp::lagent_path().is_some() {
         let l = crate::mcp::lagent_path().expect("checked above");
         args.extend(["--mcp-config".into(), browser_mcp_config(&l).to_string()]);
-        args.extend(["--allowed-mcp-server-names".into(), crate::browser_mcp::SERVER.into()]);
+        args.extend([
+            "--allowed-mcp-server-names".into(),
+            crate::browser_mcp::SERVER.into(),
+        ]);
     } else {
         args.extend(["--mcp-config".into(), MCP_CONFIG_NONE.into()]);
     }
@@ -400,8 +403,14 @@ impl Session for QoderSession {
         let resume = self.lock().session_id.clone();
         crate::provider::check_executable(&self.bin)?;
         crate::provider::check_workspace(&self.cwd)?;
-        let args =
-            call_args(&self.model, self.mode.as_deref(), resume.as_deref(), &self.cwd, self.browser, prompt);
+        let args = call_args(
+            &self.model,
+            self.mode.as_deref(),
+            resume.as_deref(),
+            &self.cwd,
+            self.browser,
+            prompt,
+        );
         let spec = Spec {
             program: self.bin.clone(),
             args,
@@ -642,7 +651,14 @@ mod tests {
     fn a_call_is_sealed_and_names_its_mode() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().display().to_string();
-        let a = call_args("efficient", Some("accept_edits"), Some("sess-1"), &cwd, false, "do the thing");
+        let a = call_args(
+            "efficient",
+            Some("accept_edits"),
+            Some("sess-1"),
+            &cwd,
+            false,
+            "do the thing",
+        );
         let j = a.join("\u{1}");
         assert!(
             j.starts_with("-p\u{1}-m\u{1}efficient\u{1}--output-format\u{1}json"),
@@ -651,19 +667,28 @@ mod tests {
         // `accept_edits` runs as `dont_ask`, and the workspace is fenced to the cwd.
         assert!(j.contains("\u{1}--permission-mode\u{1}dont_ask"), "{j}");
         assert!(j.contains("\u{1}-r\u{1}sess-1"), "{j}");
-        assert!(j.contains("\u{1}--tools\u{1}Read,Grep,Glob,Edit,Write"), "{j}");
+        assert!(
+            j.contains("\u{1}--tools\u{1}Read,Grep,Glob,Edit,Write"),
+            "{j}"
+        );
         assert!(j.contains("\u{1}--disallowed-tools\u{1}Bash"), "{j}");
         assert!(j.contains("--strict-mcp-config"), "{j}");
         // The settings fence Read/Edit/Write to the cwd and deny the sensitive paths.
         let settings_idx = a.iter().position(|x| x == "--settings").unwrap();
         let settings: Value = serde_json::from_str(&a[settings_idx + 1]).unwrap();
         let allow = settings["permissions"]["allow"].as_array().unwrap();
-        assert!(allow.iter().any(|v| v.as_str().unwrap().contains(&format!("Edit({cwd}"))
-            || v.as_str().unwrap().starts_with("Edit(")),
+        assert!(
+            allow
+                .iter()
+                .any(|v| v.as_str().unwrap().contains(&format!("Edit({cwd}"))
+                    || v.as_str().unwrap().starts_with("Edit(")),
             "{allow:?}"
         );
         let deny = settings["permissions"]["deny"].as_array().unwrap();
-        assert!(deny.iter().any(|v| v.as_str().unwrap().contains(".git")), "{deny:?}");
+        assert!(
+            deny.iter().any(|v| v.as_str().unwrap().contains(".git")),
+            "{deny:?}"
+        );
         assert_eq!(settings["disableAllHooks"], json!(true));
         assert_eq!(settings["dream"]["enabled"], json!(false));
         assert_eq!(a.last().map(String::as_str), Some("do the thing"));
@@ -680,7 +705,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().display().to_string();
         // Bypass: no `--tools`, no `--disallowed-tools Bash`.
-        let a = call_args("efficient", Some("bypass_permissions"), None, &cwd, false, "hi");
+        let a = call_args(
+            "efficient",
+            Some("bypass_permissions"),
+            None,
+            &cwd,
+            false,
+            "hi",
+        );
         assert!(!a.iter().any(|x| x == "--tools"), "{a:?}");
         assert!(!a.iter().any(|x| x == "--disallowed-tools"), "{a:?}");
         // A browser call allows the lucina-browser MCP tools in its settings.
@@ -693,8 +725,14 @@ mod tests {
             "{allow:?}"
         );
         let cfg = browser_mcp_config(std::path::Path::new("/opt/bin/lagent"));
-        assert_eq!(cfg["mcpServers"]["lucina-browser"]["command"], "/opt/bin/lagent");
-        assert_eq!(cfg["mcpServers"]["lucina-browser"]["args"], json!(["browser-mcp"]));
+        assert_eq!(
+            cfg["mcpServers"]["lucina-browser"]["command"],
+            "/opt/bin/lagent"
+        );
+        assert_eq!(
+            cfg["mcpServers"]["lucina-browser"]["args"],
+            json!(["browser-mcp"])
+        );
     }
 
     #[test]
@@ -753,7 +791,10 @@ mod tests {
             registry: None,
         };
         let s = p.create_session(config.clone(), tx.clone()).await.unwrap();
-        assert_eq!(s.runtime_info().model.as_deref(), Some(active_model().as_str()));
+        assert_eq!(
+            s.runtime_info().model.as_deref(),
+            Some(active_model().as_str())
+        );
         let handle = PersistenceHandle {
             provider: ID.into(),
             session_id: "sess-9".into(),
@@ -781,7 +822,11 @@ mod tests {
             cwd: dir.path().join("nope").display().to_string(),
             ..Default::default()
         };
-        let e = p.create_session(config, tx).await.err().expect("expected error");
+        let e = p
+            .create_session(config, tx)
+            .await
+            .err()
+            .expect("expected error");
         assert!(e.0.contains("WORKSPACE_MISSING"), "{}", e.0);
     }
 

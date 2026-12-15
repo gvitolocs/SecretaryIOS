@@ -21,8 +21,8 @@ use lucina_agents::work::{
     status_unreadable, summarize, validate_target, CostClass, LeadSummary, LsRows, Priority,
     WorkJob, WorkState,
 };
-use lucina_agents::worktree_guard;
 use lucina_agents::workspace::WorkspaceKind;
+use lucina_agents::worktree_guard;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;

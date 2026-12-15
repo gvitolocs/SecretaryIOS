@@ -665,9 +665,7 @@ fn executable_for(id: &str) -> Option<PathBuf> {
             .map(|h| PathBuf::from(h).join(rel))
             .filter(|p| p.is_file())
     };
-    let found = |name: &str| {
-        resolve_program(name).or_else(|| home(&format!(".local/bin/{name}")))
-    };
+    let found = |name: &str| resolve_program(name).or_else(|| home(&format!(".local/bin/{name}")));
     match id {
         "qoder" => crate::providers::qoder::find_bin(),
         "codex" => found("codex"),
@@ -702,7 +700,11 @@ fn lane_cooldowns() -> std::collections::BTreeMap<String, Cooldown> {
     };
     for e in entries.flatten() {
         let path = e.path();
-        let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
+        let Some(name) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+        else {
             continue;
         };
         let Ok(text) = std::fs::read_to_string(&path) else {
@@ -717,22 +719,24 @@ fn lane_cooldowns() -> std::collections::BTreeMap<String, Cooldown> {
             .or_else(|| v.get("expiresAt"))
             .and_then(Value::as_str)
             .map(str::to_string);
-        let reason = v
-            .get("reason")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let quota = v
-            .get("quota")
-            .and_then(Value::as_bool)
-            .unwrap_or_else(|| {
-                reason
-                    .as_deref()
-                    .is_some_and(|r| r.eq_ignore_ascii_case("quota"))
-            });
+        let reason = v.get("reason").and_then(Value::as_str).map(str::to_string);
+        let quota = v.get("quota").and_then(Value::as_bool).unwrap_or_else(|| {
+            reason
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("quota"))
+        });
         // Cooling while the file names a future reset, or when it carries no time and lane's
         // own marker says so.
         let cooling = until.is_some() || v.get("cooling").and_then(Value::as_bool).unwrap_or(true);
-        out.insert(name, Cooldown { cooling, quota, until, reason });
+        out.insert(
+            name,
+            Cooldown {
+                cooling,
+                quota,
+                until,
+                reason,
+            },
+        );
     }
     out
 }
@@ -1048,7 +1052,11 @@ impl Manager {
             if a.record.provider == provider {
                 on_provider += 1;
             }
-            if a.record.labels.get(CALLER_LABEL).is_some_and(|c| c == caller) {
+            if a.record
+                .labels
+                .get(CALLER_LABEL)
+                .is_some_and(|c| c == caller)
+            {
                 mine += 1;
             }
         }
@@ -1065,9 +1073,7 @@ impl Manager {
             "lucinacode" => {
                 queue.qwen_max_concurrent == 0 || on_provider < queue.qwen_max_concurrent
             }
-            "qoder" => {
-                queue.qoder_max_concurrent == 0 || on_provider < queue.qoder_max_concurrent
-            }
+            "qoder" => queue.qoder_max_concurrent == 0 || on_provider < queue.qoder_max_concurrent,
             _ => true,
         };
         (caps.per_caller == 0 || mine < caps.per_caller)
@@ -1111,9 +1117,10 @@ impl Manager {
             };
             // Not only the front: a Qwen task waiting on Qwen's single slot must not hold up
             // the Qoder task behind it.
-            let Some(next) = waiting.into_iter().find(|qa| {
-                self.has_run_slot(qa.caller.as_deref().unwrap_or(""), &qa.provider)
-            }) else {
+            let Some(next) = waiting
+                .into_iter()
+                .find(|qa| self.has_run_slot(qa.caller.as_deref().unwrap_or(""), &qa.provider))
+            else {
                 return;
             };
             // It left the queue meanwhile (stopped, archived or deleted while it waited).
@@ -1144,7 +1151,10 @@ impl Manager {
         let mut agents = self.lock();
         for (id, pos) in ids {
             if let Some(agent) = agents.get_mut(&id) {
-                agent.record.labels.insert(QUEUE_POSITION_LABEL.into(), pos.to_string());
+                agent
+                    .record
+                    .labels
+                    .insert(QUEUE_POSITION_LABEL.into(), pos.to_string());
                 self.persist(agent);
             }
         }
@@ -1165,7 +1175,10 @@ impl Manager {
         if gone {
             return;
         }
-        match self.activate(qa.id.clone(), qa.config.clone(), qa.prompt.clone()).await {
+        match self
+            .activate(qa.id.clone(), qa.config.clone(), qa.prompt.clone())
+            .await
+        {
             Ok(()) => {
                 let mut agents = self.lock();
                 if let Some(agent) = agents.get_mut(&qa.id) {
@@ -1215,7 +1228,10 @@ impl Manager {
     fn set_position(&self, id: &str, pos: usize) {
         let mut agents = self.lock();
         if let Some(agent) = agents.get_mut(id) {
-            agent.record.labels.insert(QUEUE_POSITION_LABEL.into(), pos.to_string());
+            agent
+                .record
+                .labels
+                .insert(QUEUE_POSITION_LABEL.into(), pos.to_string());
             self.persist(agent);
             self.publish_state(agent);
         }
@@ -1292,7 +1308,12 @@ impl Manager {
             let live: usize = agents.values().filter(|a| breaker::is_capped(a)).count();
             let queued: usize = agents
                 .values()
-                .filter(|a| a.record.labels.get(QUEUED_LABEL).is_some_and(|v| v == "true"))
+                .filter(|a| {
+                    a.record
+                        .labels
+                        .get(QUEUED_LABEL)
+                        .is_some_and(|v| v == "true")
+                })
                 .count();
             (live, queued)
         };
@@ -1380,7 +1401,14 @@ impl Manager {
             lane_build_slots: 0,
         };
         let browser_available = crate::mcp::lagent_path().is_some();
-        caps_mod::build(&providers, &lanes, &chains, &hosts, &limits, browser_available)
+        caps_mod::build(
+            &providers,
+            &lanes,
+            &chains,
+            &hosts,
+            &limits,
+            browser_available,
+        )
     }
 
     /// The lanes from the lane config, each with its cooldown status (`~/.cache/lane/cooldowns`).
@@ -1392,12 +1420,15 @@ impl Manager {
             .iter()
             .filter(|(name, l)| !crate::lane::is_forbidden(name, l))
             .map(|(name, l)| {
-                let provider =
-                    crate::lane::agentd_provider(name, l).map(|(p, _)| p.to_string());
+                let provider = crate::lane::agentd_provider(name, l).map(|(p, _)| p.to_string());
                 let cd = cooldowns.get(name.as_str());
                 let (status, until, reason) = match cd {
                     Some(c) if c.cooling => (
-                        if c.quota { "quota_exhausted" } else { "temporarily_unavailable" },
+                        if c.quota {
+                            "quota_exhausted"
+                        } else {
+                            "temporarily_unavailable"
+                        },
                         c.until.clone(),
                         c.reason.clone(),
                     ),
@@ -1445,7 +1476,12 @@ impl Manager {
                 out.push(crate::capabilities::HostCap {
                     name: h.name.clone(),
                     role: "remote".into(),
-                    status: if online { "remote_host" } else { "temporarily_unavailable" }.into(),
+                    status: if online {
+                        "remote_host"
+                    } else {
+                        "temporarily_unavailable"
+                    }
+                    .into(),
                     online,
                     runs: 0,
                     max_runs: h.max_runs as usize,
@@ -2050,7 +2086,8 @@ impl Manager {
             } else if qwen_ready.0 {
                 req.provider = "lucinacode".into();
                 req.labels.insert("lucina.routing".into(), "auto".into());
-                req.labels.insert("lucina.fallback-from".into(), "qoder".into());
+                req.labels
+                    .insert("lucina.fallback-from".into(), "qoder".into());
                 req.labels
                     .insert("lucina.routing-reason".into(), qoder_ready.1);
             } else {
@@ -2292,7 +2329,8 @@ impl Manager {
             self.wake_queue();
             return self.snapshot(&id);
         }
-        self.activate(id.clone(), config, req.prompt.clone()).await?;
+        self.activate(id.clone(), config, req.prompt.clone())
+            .await?;
         self.snapshot(&id)
     }
 

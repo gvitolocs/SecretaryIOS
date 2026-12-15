@@ -337,10 +337,7 @@ fn the_capabilities_endpoint_answers() {
         providers.iter().any(|p| p["id"] == "qoder"),
         "qoder is named even when its binary is missing: {body}"
     );
-    assert!(
-        body["limits"]["maxAgentsPerCaller"].is_number(),
-        "{body}"
-    );
+    assert!(body["limits"]["maxAgentsPerCaller"].is_number(), "{body}");
     assert!(body["browser"]["engine"].is_string(), "{body}");
 }
 
@@ -367,18 +364,30 @@ fn projects_init_scaffolds_and_registers_a_project() {
     // The same name again is a conflict, not a second scaffold.
     let (status, out) = e.post("/projects/init", "local", None, &body);
     assert_eq!(status, 409, "{out}");
-    assert_eq!(out["error"]["code"].as_str(), Some("PROJECT_EXISTS"), "{out}");
+    assert_eq!(
+        out["error"]["code"].as_str(),
+        Some("PROJECT_EXISTS"),
+        "{out}"
+    );
 
     // A group outside the whitelist is refused.
     let bad = json!({"name": "Other", "group": "Nope", "createWorkspace": false});
     let (status, out) = e.post("/projects/init", "local", None, &bad);
     assert_eq!(status, 400, "{out}");
-    assert_eq!(out["error"]["code"].as_str(), Some("INVALID_GROUP"), "{out}");
+    assert_eq!(
+        out["error"]["code"].as_str(),
+        Some("INVALID_GROUP"),
+        "{out}"
+    );
 
     // An MCP caller delegated by an agent (depth 1) may not bootstrap.
     let (status, out) = e.post("/projects/init", "mcp:test", Some("1"), &body);
     assert_eq!(status, 403, "{out}");
-    assert_eq!(out["error"]["code"].as_str(), Some("DELEGATION_DEPTH"), "{out}");
+    assert_eq!(
+        out["error"]["code"].as_str(),
+        Some("DELEGATION_DEPTH"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -499,7 +508,10 @@ fn a_twenty_task_batch_queues_and_drains_to_idle() {
         }
         ids.push(id);
     }
-    assert!(queued >= 2, "a batch of twenty over two slots queues, got {queued}");
+    assert!(
+        queued >= 2,
+        "a batch of twenty over two slots queues, got {queued}"
+    );
 
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {

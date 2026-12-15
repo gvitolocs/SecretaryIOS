@@ -44,11 +44,16 @@ pub fn check_url(url: &str) -> Result<String, String> {
     let u = url.trim();
     let lower = u.to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-        return Err(format!("only http:// and https:// URLs are allowed, not {url:?}"));
+        return Err(format!(
+            "only http:// and https:// URLs are allowed, not {url:?}"
+        ));
     }
     let rest = lower.split_once("://").map(|(_, r)| r).unwrap_or("");
     let hostport = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let hostport = hostport.rsplit_once('@').map(|(_, h)| h).unwrap_or(hostport);
+    let hostport = hostport
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(hostport);
     // A bracketed IPv6 literal holds its own colons: read it whole, before the port is cut off.
     let host = match hostport.strip_prefix('[') {
         Some(b) => {
@@ -65,7 +70,9 @@ pub fn check_url(url: &str) -> Result<String, String> {
         return Err(format!("the URL {url:?} names no host"));
     }
     if is_local_host(host) {
-        return Err(format!("refusing to navigate to a local or private address: {url:?}"));
+        return Err(format!(
+            "refusing to navigate to a local or private address: {url:?}"
+        ));
     }
     Ok(u.to_string())
 }
@@ -152,9 +159,7 @@ async fn run_lucinet(args: &[String]) -> Result<Value, String> {
     let host = ssh_host();
     let argv = ssh_argv(&cmd, &host);
     let out = tokio::time::timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS + 55), {
-        tokio::process::Command::new("ssh")
-            .args(&argv)
-            .output()
+        tokio::process::Command::new("ssh").args(&argv).output()
     })
     .await
     .map_err(|_| "the browser host did not answer in time".to_string())?
@@ -168,9 +173,8 @@ async fn run_lucinet(args: &[String]) -> Result<Value, String> {
         });
     }
     let text = String::from_utf8_lossy(&out.stdout).to_string();
-    serde_json::from_str(&text).map_err(|_| {
-        format!("the browser host did not answer with JSON: {}", text.trim())
-    })
+    serde_json::from_str(&text)
+        .map_err(|_| format!("the browser host did not answer with JSON: {}", text.trim()))
 }
 
 /// The tools, as MCP `tools/list` entries.
@@ -331,7 +335,11 @@ pub async fn call(name: &str, args: &Value) -> Result<String, String> {
                 .and_then(Value::as_str)
                 .ok_or("browser_find needs a `query`")?;
             let mut a = vec!["find".to_string(), query.to_string()];
-            if let Some(role) = args.get("role").and_then(Value::as_str).filter(|r| !r.is_empty()) {
+            if let Some(role) = args
+                .get("role")
+                .and_then(Value::as_str)
+                .filter(|r| !r.is_empty())
+            {
                 a.push("--role".into());
                 a.push(role.to_string());
             }
@@ -481,7 +489,11 @@ mod tests {
             .unwrap();
         assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
         // A notification (no id) gets no reply.
-        assert!(handle(json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await.is_none());
+        assert!(
+            handle(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+                .await
+                .is_none()
+        );
     }
 
     #[test]

@@ -246,7 +246,10 @@ async fn providers(State(m): State<Manager>) -> ApiResult {
         let mut v = serde_json::to_value(&p).unwrap_or_else(|_| json!({}));
         if let Some(obj) = v.as_object_mut() {
             obj.insert("breaker".into(), breaker_state(trips.get(&p.id)));
-            if let Some(c) = caps.iter().find(|c| c["id"].as_str() == Some(p.id.as_str())) {
+            if let Some(c) = caps
+                .iter()
+                .find(|c| c["id"].as_str() == Some(p.id.as_str()))
+            {
                 for k in [
                     "availabilityStatus",
                     "executablePath",

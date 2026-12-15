@@ -19,7 +19,11 @@ pub const AGENTS_TOKEN: &str = "svc_test_agents_token";
 pub const MAIN_CHECKOUT: &str = "/home/nez/Projects/demo";
 
 fn err(status: StatusCode, code: &str, message: &str) -> Response {
-    (status, Json(json!({"error": {"code": code, "message": message}}))).into_response()
+    (
+        status,
+        Json(json!({"error": {"code": code, "message": message}})),
+    )
+        .into_response()
 }
 
 pub fn providers() -> Value {
@@ -166,13 +170,26 @@ fn rows() -> Value {
 }
 
 fn find<'a>(st: &'a mut MockState, id: &str) -> Option<&'a mut Value> {
-    st.agents.iter_mut().find(|a| a["id"].as_str().is_some_and(|i| i.starts_with(id)))
+    st.agents
+        .iter_mut()
+        .find(|a| a["id"].as_str().is_some_and(|i| i.starts_with(id)))
 }
 
-pub fn route(st: &mut MockState, method: &str, rest: &[&str], query: &str, headers: &HeaderMap, body: &Value) -> Response {
+pub fn route(
+    st: &mut MockState,
+    method: &str,
+    rest: &[&str],
+    query: &str,
+    headers: &HeaderMap,
+    body: &Value,
+) -> Response {
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
     if auth != Some(&format!("Bearer {AGENTS_TOKEN}")) {
-        return err(StatusCode::UNAUTHORIZED, "unauthorized", "agents token required");
+        return err(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "agents token required",
+        );
     }
     match (method, rest) {
         ("GET", ["providers"]) => Json(providers()).into_response(),

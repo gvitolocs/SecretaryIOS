@@ -20,7 +20,7 @@ use serde::Deserialize;
 
 use super::caller;
 use super::pipeline::{allow, allow_mcp};
-use super::{to_json, ApiError, ApiResult, who};
+use super::{to_json, who, ApiError, ApiResult};
 use crate::manager::{ImportIds, Manager, NewId, StateId};
 use crate::peer::Peer;
 
@@ -49,7 +49,10 @@ async fn issue(
             return Err(ApiError(
                 StatusCode::FORBIDDEN,
                 "OWNER_ONLY".into(),
-                format!("an MCP caller can issue a run, a change or a finding, not a {}", req.kind.as_str()),
+                format!(
+                    "an MCP caller can issue a run, a change or a finding, not a {}",
+                    req.kind.as_str()
+                ),
             ));
         }
         if req.by.trim().is_empty() {
