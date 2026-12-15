@@ -10,8 +10,8 @@
 //! | `SECRETARY_MCP_MEDIA_URL` | the public URL | where `/v1/media` answers (Caddy's forward_auth takes the device token) |
 //! | `SECRETARY_MCP_SERVICE_TOKEN_FILE` | unset | the secretary-server service token (`svc_…`) for `/v1/insights/summary` |
 //! | `SECRETARY_MCP_AGENTS_TOKEN_FILE` | unset | the secretary-server service token for `/v1/agents/*` (scope `agents.mcp`; the agent tools say "not connected" without it). Never the device token: the server maps it to origin `mcp:…`, which cannot answer permissions |
-//! | `SECRETARY_MCP_AGENTS_MAX_RUNNING` | `4` | running agents one MCP token may have at once |
-//! | `SECRETARY_MCP_AGENTS_RUNS_PER_HOUR` | `30` | `agent_run` calls per token per hour |
+//! | `SECRETARY_MCP_AGENTS_MAX_RUNNING` | `64` | running agents one MCP token may have at once (a batch of 20 or more tasks runs in parallel) |
+//! | `SECRETARY_MCP_AGENTS_RUNS_PER_HOUR` | `200` | `agent_run` calls per token per hour |
 //! | `SECRETARY_MCP_TIMEZONE` | `Europe/Rome` | for gym/body summaries and timeline times |
 //! | `SECRETARY_MCP_TRUST_PROXY` | `0` | `1`: client IP from the right-most `X-Forwarded-For` |
 //! | `SECRETARY_MCP_OAUTH_REDIRECTS` | ChatGPT's two, Mistral's, Claude.ai's, Antigravity's and Claude Code's two loopback callbacks | allowed `redirect_uri`s: exact URLs, or prefixes ending in `/`; an entry with host `localhost`, `127.0.0.1` or `[::1]` and scheme http matches that host on any port, for CIMD clients only (RFC 8252 §7.3) |
@@ -155,8 +155,8 @@ impl Config {
             backend_token: None,
             service_token: None,
             agents_token: None,
-            agents_max_running: 4,
-            agents_runs_per_hour: 30,
+            agents_max_running: 64,
+            agents_runs_per_hour: 200,
             timezone: chrono_tz::Europe::Rome,
             trust_proxy: false,
             redirect_allow: CHATGPT_REDIRECTS
@@ -333,5 +333,14 @@ mod tests {
         assert_eq!(c.allowed_origins[0], "https://getsecretary.tech:443");
         assert!(Config::new("https://x.tech/mcp", "/tmp").is_err());
         assert!(Config::new("ftp://x.tech", "/tmp").is_err());
+    }
+
+    /// A batch of 20 or more tasks runs in parallel, so the per-token budget is far
+    /// above what one agent needs.
+    #[test]
+    fn the_agent_budget_defaults() {
+        let c = Config::new("https://getsecretary.tech", "/tmp/x").unwrap();
+        assert_eq!(c.agents_max_running, 64);
+        assert_eq!(c.agents_runs_per_hour, 200);
     }
 }

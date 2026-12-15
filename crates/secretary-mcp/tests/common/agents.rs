@@ -3,7 +3,8 @@
 //! are agentd's, captured from a real lucina-agentd with the mock provider on
 //! 2026-10-28 (and Claude's modes from the real `/providers`). It answers only the
 //! agents service token, as the server will, and refuses what agentd refuses an
-//! `mcp:` origin (permission answers, workspace archive, main checkouts).
+//! `mcp:` origin (permission answers, workspace archive, a paid work lane, main
+//! checkouts).
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -37,8 +38,41 @@ pub fn providers() -> Value {
             {"id": "default", "colorTier": "safe", "label": "Default"},
             {"id": "accept_edits", "colorTier": "safe", "label": "Accept edits"},
             {"id": "bypass_permissions", "colorTier": "dangerous", "label": "Bypass"}]},
+        {"id": "lucinacode", "label": "Qwen Code", "defaultModeId": null, "models": [{"id": "qwen3-coder", "label": "Qwen3 Coder", "isDefault": true}], "modes": []},
         {"id": "zcode", "label": "ZCode", "defaultModeId": null, "models": [], "modes": []}
     ])
+}
+
+/// agentd's capability report (`GET /capabilities`, LA-C156): how `agent_run` routes,
+/// the providers with their live availability, the scheduler lanes, the hosts and the
+/// daemon's own limits.
+pub fn capabilities() -> Value {
+    json!({
+        "defaultProvider": "qoder",
+        "autoOrder": ["qoder", "lucinacode"],
+        "aliases": {"qwen": "lucinacode"},
+        "providers": [
+            {"id": "claude", "label": "Claude", "availabilityStatus": "available", "mcpSupported": true,
+             "executablePath": "/usr/local/bin/claude", "active": 1, "maxConcurrent": 4, "model": "claude-opus-5-5"},
+            {"id": "codex", "label": "Codex", "availabilityStatus": "available", "mcpSupported": true,
+             "executablePath": "/usr/local/bin/codex", "active": 0, "maxConcurrent": 2, "model": "gpt-6.1-sol"},
+            {"id": "opencode", "label": "OpenCode", "availabilityStatus": "available", "mcpSupported": true,
+             "executablePath": "/usr/local/bin/opencode", "active": 0, "maxConcurrent": 4},
+            {"id": "qoder", "label": "Qoder", "availabilityStatus": "available", "mcpSupported": true,
+             "executablePath": "/usr/local/bin/qodercli", "active": 0, "maxConcurrent": 4, "model": "efficient"},
+            {"id": "lucinacode", "label": "Qwen Code", "availabilityStatus": "quota_exhausted", "mcpSupported": true},
+            {"id": "zcode", "label": "ZCode", "availabilityStatus": "unsupported", "mcpSupported": false}],
+        "lanes": [
+            {"id": "qoder", "model": "efficient", "exclusive": false, "status": "open", "cooldownMs": 30000},
+            {"id": "qwen", "model": "qwen3-coder", "exclusive": true, "status": "idle", "cooldownMs": 60000}],
+        "hosts": [
+            {"name": "nezopt", "online": true, "runs": 1, "maxRuns": 8, "tools": ["claude", "qodercli"]},
+            {"name": "surya", "online": true, "runs": 0, "maxRuns": 4, "tools": ["claude"]},
+            {"name": "s20", "online": false, "runs": 0, "maxRuns": 2, "tools": []}],
+        "limits": {"maxAgentsPerCaller": 8, "maxQueuedPerCaller": 24, "maxAgentsHost": 32,
+                   "qoderMaxConcurrent": 4, "qwenMaxConcurrent": 1, "laneLightSlots": 6, "laneBuildSlots": 2},
+        "browser": {"engine": "lucina-browser", "supported": true}
+    })
 }
 
 /// One work run, as agentd's `WorkJob` serializes it.
@@ -83,10 +117,23 @@ fn item(s: &Value) -> Value {
 fn workspace() -> Value {
     json!({"background": false, "baseRef": "refs/heads/main", "branch": "fix-it",
         "createdAt": "2026-10-28T08:39:11.338Z", "cwd": "/home/nez/Projects/.worktrees/demo/fix-it",
-        "displayName": "fix-it", "isolation": "worktree", "kind": "worktree", "mainRepoRoot": MAIN_CHECKOUT,
-        "name": "Fix it", "ownedWorktree": true, "projectDisplayName": "demo", "projectId": "prj_e9ca54e36b6f40d4",
+        "cwdExists": true, "displayName": "fix-it", "isolation": "worktree", "kind": "worktree",
+        "mainRepoRoot": MAIN_CHECKOUT, "name": "Fix it", "ownedWorktree": true, "projectDisplayName": "demo",
+        "projectId": "prj_e9ca54e36b6f40d4",
         "setup": {"commands": [], "status": "none"}, "title": "Fix it", "updatedAt": "2026-10-28T08:39:11.355Z",
         "workspaceId": "wks_42a3dadd481e4d7f"})
+}
+
+/// A worktree agentd no longer finds on disk (LA-C156: hidden from `workspaces_list`
+/// unless the caller asks for the missing ones).
+fn gone_workspace() -> Value {
+    json!({"background": false, "baseRef": "refs/heads/main", "branch": "gone",
+        "createdAt": "2026-10-20T08:39:11.338Z", "cwd": "/home/nez/Projects/.worktrees/demo/gone",
+        "cwdExists": false, "displayName": "gone", "isolation": "worktree", "kind": "worktree",
+        "mainRepoRoot": MAIN_CHECKOUT, "name": "Gone", "ownedWorktree": true, "projectDisplayName": "demo",
+        "projectId": "prj_e9ca54e36b6f40d4",
+        "setup": {"commands": [], "status": "none"}, "title": "Gone", "updatedAt": "2026-10-20T08:39:11.355Z",
+        "workspaceId": "wks_gone0000000001"})
 }
 
 fn terminal() -> Value {
@@ -129,6 +176,7 @@ pub fn route(st: &mut MockState, method: &str, rest: &[&str], query: &str, heade
     }
     match (method, rest) {
         ("GET", ["providers"]) => Json(providers()).into_response(),
+        ("GET", ["capabilities"]) => Json(capabilities()).into_response(),
         ("GET", ["items"]) => {
             let archived = query.contains("archived=true");
             let list: Vec<Value> = st
@@ -148,8 +196,24 @@ pub fn route(st: &mut MockState, method: &str, rest: &[&str], query: &str, heade
             st.seq += 1;
             let id = format!("a{:07}-bacb-49c7-ad38-5727b4ae2c94", st.seq);
             let cwd = if body["workspaceId"].is_string() { "/home/nez/Projects/.worktrees/demo/fix-it" } else { cwd };
-            let mut s = snapshot(&id, "running", &body["labels"], cwd);
+            // agentd resolves "auto" to a provider it reports back, queues a run it cannot
+            // start at once, and labels the browser research it attached. The fake does the
+            // same when the request says so.
+            let mut labels = body["labels"].clone();
+            let queued = body["prompt"].as_str().is_some_and(|p| p.contains("queue"));
+            if queued {
+                labels["lucina.queued"] = json!("true");
+                labels["lucina.queue-position"] = json!("3");
+            }
+            if body["browser"] == true {
+                labels["lucina.browser"] = json!("true");
+            }
+            let mut s = snapshot(&id, if queued { "queued" } else { "running" }, &labels, cwd);
             s["currentModeId"] = body["modeId"].clone();
+            if body["provider"].as_str() == Some("auto") {
+                s["provider"] = json!("qoder");
+                s["model"] = json!("efficient");
+            }
             st.agents.push(s.clone());
             Json(s).into_response()
         }
@@ -161,8 +225,44 @@ pub fn route(st: &mut MockState, method: &str, rest: &[&str], query: &str, heade
         ("POST", ["permissions", ..]) | ("POST", [_, "permissions", ..]) => {
             err(StatusCode::FORBIDDEN, "PERMISSION_FORBIDDEN", "only the owner can")
         }
-        ("GET", ["workspaces"]) => Json(json!({"workspaces": [workspace()]})).into_response(),
+        ("GET", ["workspaces"]) => {
+            // agentd's `/workspaces` reads only `background`, so `?existing=true` (what
+            // workspaces_list sends) is ignored here and the MCP filters the gone
+            // directories itself; the query still reaches the daemon.
+            Json(json!({"workspaces": [workspace(), gone_workspace()]})).into_response()
+        }
         ("POST", ["workspaces"]) => Json(json!({"workspace": workspace(), "setupSkippedReason": null})).into_response(),
+        // A brand-new repository with its own worktree (agentd `/projects/init`).
+        ("POST", ["projects", "init"]) => {
+            let depth = headers.get("x-lucina-delegation-depth").and_then(|v| v.to_str().ok()).unwrap_or("0");
+            if depth != "0" {
+                return err(StatusCode::FORBIDDEN, "DELEGATION_DEPTH", "an MCP caller delegated by an agent cannot start a project");
+            }
+            let name = body["name"].as_str().unwrap_or("").trim();
+            if name.is_empty() {
+                return err(StatusCode::BAD_REQUEST, "INVALID_REQUEST", "A project needs a name");
+            }
+            if body["group"].as_str().unwrap_or("").is_empty() {
+                return err(StatusCode::BAD_REQUEST, "INVALID_REQUEST", "A project needs a group");
+            }
+            if name == "demo" && body["ifExists"].as_str() != Some("reuse") {
+                return err(StatusCode::CONFLICT, "PROJECT_EXISTS", "A project named demo already exists");
+            }
+            let reused = name == "demo";
+            let slug = name.to_lowercase().replace(' ', "-");
+            let mut v = json!({
+                "reused": reused,
+                "project": {"projectId": format!("prj_{slug}"), "name": name, "group": body["group"],
+                            "description": body["description"], "createdAt": "2026-12-15T08:37:32.713Z"},
+                "repoPath": format!("/home/nez/Projects/{slug}"),
+                "initialCommit": "6af0d2e4b1c9d0e2f3a4b5c6"});
+            if body["createWorkspace"] == true {
+                v["workspace"] = json!({"workspaceId": format!("wks_{slug}"), "branch": body["workspaceBranch"],
+                    "cwd": format!("/home/nez/Projects/.worktrees/{slug}/{}", body["workspaceBranch"]),
+                    "cwdExists": true});
+            }
+            Json(v).into_response()
+        }
         ("POST", ["workspaces", _, "archive"]) => err(StatusCode::FORBIDDEN, "OWNER_ONLY", "Only the owner can archive a workspace"),
         ("GET", ["workspaces", "wks_42a3dadd481e4d7f", "diff"]) => Json(json!({
             "cwd": "/home/nez/Projects/.worktrees/demo/fix-it", "diffTooLarge": false, "error": null,
@@ -321,7 +421,7 @@ pub fn route(st: &mut MockState, method: &str, rest: &[&str], query: &str, heade
         ("POST", ["pipeline", "merge"]) | ("POST", ["pipeline", "deploy"]) | ("POST", ["pipeline", "tasks", "adopt"]) => {
             err(StatusCode::FORBIDDEN, "OWNER_ONLY", "Only the owner merges, deploys and adopts")
         }
-        // Work runs (agentd `/work*`): the MCP's start is narrowed to the free qoder lane.
+        // Work runs (agentd `/work*`): the MCP's start is narrowed to a free lane.
         ("POST", ["work"]) => {
             let depth = headers.get("x-lucina-delegation-depth").and_then(|v| v.to_str().ok()).unwrap_or("0");
             if depth != "0" {
@@ -333,19 +433,31 @@ pub fn route(st: &mut MockState, method: &str, rest: &[&str], query: &str, heade
             if body["chain"].is_string() {
                 return err(StatusCode::FORBIDDEN, "PERMISSION_FORBIDDEN", "an MCP caller cannot start a chain");
             }
-            if body["lane"].as_str().unwrap_or("qoder") != "qoder" {
-                return err(StatusCode::FORBIDDEN, "PERMISSION_FORBIDDEN", "an MCP caller can only start a qoder run");
+            let lane = body["lane"].as_str().unwrap_or("qoder");
+            if !matches!(lane, "qoder" | "auto" | "qwen") {
+                return err(StatusCode::FORBIDDEN, "PERMISSION_FORBIDDEN", "an MCP caller can only start a free lane: qoder, auto or qwen");
             }
             if body["workspace"].as_str() == Some(MAIN_CHECKOUT) {
                 return err(StatusCode::FORBIDDEN, "PERMISSION_FORBIDDEN", "an MCP caller can only start work in a worktree");
             }
             st.seq += 1;
-            Json(work_job(&format!("la-r{}-qoder", st.seq), "starting")).into_response()
+            let mut job = work_job(&format!("la-r{}-{lane}", st.seq), "starting");
+            job["lane"] = json!(lane);
+            Json(job).into_response()
         }
         ("GET", ["work"]) => Json(json!({"jobs": [work_job("la-r47-qoder", "running"), work_job("la-r46-qoder", "done")],
             "leads": [{"lead": "TM", "open": 2}], "warning": null, "unparsed": 0, "hosts": []}))
             .into_response(),
         ("GET", ["work", id]) => Json(work_job(id, "running")).into_response(),
+        // A run from before the daemon kept per-run logs: work_logs falls back to work_show.
+        ("GET", ["work", "la-r46-qoder", "logs"]) => {
+            err(StatusCode::NOT_FOUND, "NO_LOG_ROUTE", "this daemon keeps no log for la-r46-qoder")
+        }
+        ("GET", ["work", job_id, "logs"]) => Json(json!({
+            "job": work_job(job_id, "running"),
+            "logPath": format!("/var/lib/lucina-agentd/work/{job_id}.log"),
+            "log": "$ cargo test\nrunning 2 tests\ntest fix_it ... ok\n\ntest results: ok. 2 passed; 0 failed\n"}))
+        .into_response(),
         ("POST", ["work", id, "wait"]) => Json(work_job(id, "done")).into_response(),
         ("POST", ["work", _, "resume"]) => err(StatusCode::FORBIDDEN, "OWNER_ONLY", "Only the owner resumes a run"),
         // agentd today: `/agents/schedules` reads as an agent id.

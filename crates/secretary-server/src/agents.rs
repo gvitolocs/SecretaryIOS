@@ -23,7 +23,7 @@
 //! keeps from MCP callers. Lucina's own service token is refused here.
 //!
 //! Paths: `/v1/agents` and `/v1/agents/{id}…` are the daemon's `/agents…`;
-//! `/v1/agents/{permissions,workspaces,projects,clone,providers,stream,commands,files,health,schedules,usage,terminals}…`
+//! `/v1/agents/{capabilities,catalog,commands,devices,files,health,ids,pipeline,permissions,projects,providers,schedules,stream,terminals,usage,work,workspaces,clone}…`
 //! are the daemon's top-level routes; `/v1/agents/items` and `/v1/agents/search` are `/agents/items` and
 //! `/agents/search`.
 //!
@@ -82,7 +82,7 @@ pub const STREAM_OPEN: &[u8] = b": connected\n\n";
 const LONG_POLL: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// The daemon's top-level routes.
-const TOP: [&str; 17] = ["permissions", "workspaces", "projects", "clone", "providers", "stream", "commands", "files", "health", "schedules", "usage", "terminals", "catalog", "pipeline", "devices", "work", "ids"];
+const TOP: [&str; 18] = ["capabilities", "permissions", "workspaces", "projects", "clone", "providers", "stream", "commands", "files", "health", "schedules", "usage", "terminals", "catalog", "pipeline", "devices", "work", "ids"];
 const PASS: [HeaderName; 3] = [header::CONTENT_TYPE, header::ACCEPT, HeaderName::from_static("last-event-id")];
 /// Also passed on to a workspace service (the dev server an agent started).
 const PASS_SERVICE: [&str; 5] = ["accept-language", "if-none-match", "if-modified-since", "range", "x-requested-with"];
@@ -333,9 +333,10 @@ pub fn allowed(caller: &Caller, method: &Method, daemon_path: &str) -> Result<()
 }
 
 /// What the owner's MCP may not do, beside answering permissions. Reads are always open,
-/// and so are the three safe starts (`POST /work`, `POST /ids`, `POST /pipeline/tasks`,
-/// each narrowed further by the daemon itself); a resume, a ledger edit, an adopt, a
-/// merge, a deploy and anything a pipeline job runs stay the owner's.
+/// and so are the safe starts (`POST /work`, `POST /ids`, `POST /pipeline/tasks`,
+/// `POST /projects/init`, each narrowed further by the daemon itself); a push, a PR,
+/// an archived workspace, a resume, a ledger edit, an adopt, a merge, a deploy and
+/// anything a pipeline job runs stay the owner's.
 fn mcp_forbidden(method: &Method, segs: &[&str]) -> bool {
     if *method != Method::POST {
         return false;
@@ -349,6 +350,9 @@ fn mcp_forbidden(method: &Method, segs: &[&str]) -> bool {
             | ["pipeline", "deploy"]
             | ["pipeline", "tasks", "adopt"]
             | ["pipeline", "jobs", ..]
+            | ["workspaces", _, "push"]
+            | ["workspaces", _, "pr"]
+            | ["workspaces", _, "archive"]
     )
 }
 
@@ -496,10 +500,12 @@ mod tests {
             ("/v1/agents/permissions/ext_1", "/permissions/ext_1"),
             ("/v1/agents/workspaces/wks_1/diff", "/workspaces/wks_1/diff"),
             ("/v1/agents/projects", "/projects"),
+            ("/v1/agents/projects/init", "/projects/init"),
             ("/v1/agents/clone", "/clone"),
             ("/v1/agents/pipeline/board", "/pipeline/board"),
             ("/v1/agents/work", "/work"),
             ("/v1/agents/work/la-r001-ids-writer", "/work/la-r001-ids-writer"),
+            ("/v1/agents/work/la-r001-ids-writer/logs", "/work/la-r001-ids-writer/logs"),
             ("/v1/agents/work/la-r001-ids-writer/wait", "/work/la-r001-ids-writer/wait"),
             ("/v1/agents/ids", "/ids"),
             ("/v1/agents/ids/LA-C001", "/ids/LA-C001"),
@@ -507,6 +513,7 @@ mod tests {
             ("/v1/agents/ids/trace/commit", "/ids/trace/commit"),
             ("/v1/agents/devices", "/devices"),
             ("/v1/agents/providers", "/providers"),
+            ("/v1/agents/capabilities", "/capabilities"),
             ("/v1/agents/stream", "/stream"),
             ("/v1/agents/commands", "/commands"),
             ("/v1/agents/files/download", "/files/download"),
@@ -603,6 +610,34 @@ mod tests {
         ] {
             assert!(allowed(&mcp, &m, p).is_err(), "the MCP may not {m} {p}");
             assert!(allowed(&dev, &m, p).is_ok(), "the owner may {m} {p}");
+        }
+    }
+
+    /// LA-C156's new routes: capability discovery, a brand-new project with its own
+    /// worktree and a run's log are the MCP's; pushing, a PR, an archive, a service
+    /// and a resume stay the owner's, exactly as the routes that finish work do.
+    #[test]
+    fn mcp_reads_capabilities_starts_projects_and_reads_logs() {
+        let mcp = Caller::Mcp("hermes".into());
+        let dev = Caller::Device("d".into());
+        for (m, p) in [
+            (Method::GET, "/capabilities"),
+            (Method::POST, "/projects/init"),
+            (Method::GET, "/work/job_1/logs"),
+        ] {
+            assert!(allowed(&mcp, &m, p).is_ok(), "{m} {p}");
+            assert!(allowed(&dev, &m, p).is_ok(), "the owner may {m} {p}");
+        }
+        for (m, p) in [
+            (Method::POST, "/workspaces/wks_1/push"),
+            (Method::POST, "/workspaces/wks_1/pr"),
+            (Method::POST, "/workspaces/wks_1/archive"),
+            (Method::POST, "/workspaces/wks_1/services/web/"),
+            (Method::GET, "/workspaces/wks_1/services/web/"),
+            (Method::POST, "/permissions/ext_1"),
+            (Method::POST, "/work/job_1/resume"),
+        ] {
+            assert!(allowed(&mcp, &m, p).is_err(), "the MCP may not {m} {p}");
         }
     }
 
