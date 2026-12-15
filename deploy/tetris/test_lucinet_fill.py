@@ -8,7 +8,7 @@ socket and stdin are stubs, and the two scripts are loaded by path because they 
 suffix. Every test checks the same promise the programs make — the secret value never reaches
 stdout, stderr, an argv or a log — through `no_secret`.
 """
-import base64, contextlib, io, json, os, subprocess, types, unittest
+import base64, contextlib, io, json, os, subprocess, sys, types, unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -79,11 +79,21 @@ def missing(_path):
 
 
 class Xdotool:
-    """Stands in for `xdotool`: records every call, answers `search`/`getwindowname` from a table."""
+    """Stands in for `xdotool`: records every call, answers `search`/`getwindowname` from a table.
 
-    def __init__(self, windows=(), typed_ok=True):
+    `windowactivate` records the id it activates, and `getactivewindow` reports it
+    back, so the helper's "did the window stay active" re-check passes by default.
+    `activate_ok`/`click_ok` make those calls fail; `active` overrides what
+    `getactivewindow` reports (a different id means the window did not stay active).
+    """
+
+    def __init__(self, windows=(), typed_ok=True, activate_ok=True, click_ok=True, active=None):
         self.windows = list(windows)
         self.typed_ok = typed_ok
+        self.activate_ok = activate_ok
+        self.click_ok = click_ok
+        self.active = active
+        self.activated = None
         self.calls = []
         self.typed_input = None
 
@@ -94,6 +104,14 @@ class Xdotool:
             return done("".join(f"{w}\n" for w, _ in self.windows))
         if what == "getwindowname":
             return done(dict(self.windows).get(argv[2], "") + "\n")
+        if what == "windowactivate":
+            self.activated = argv[3]
+            return done("", 0 if self.activate_ok else 1)
+        if what == "getactivewindow":
+            shown = self.active if self.active is not None else self.activated
+            return done((shown or "") + "\n")
+        if what == "mousemove":
+            return done("", 0 if self.click_ok else 1)
         if what == "type":
             self.typed_input = kw.get("input")
             return done("", 0 if self.typed_ok else 1)
@@ -264,6 +282,33 @@ class FillTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(out)["error"], "ambiguous_window")
 
+    def test_an_unexpected_error_from_subprocess_is_clean_json(self):
+        """The `__main__` guard: an OSError escaping main prints one JSON line, not a traceback.
+
+        Load the script under `__name__ == "__main__"` so its guard runs, with the
+        real `subprocess.run` raising, so we check the entry point and not a copy.
+        """
+
+        def boom(*args, **kw):
+            raise OSError("ssh is gone")
+
+        code, printed = None, ""
+        with mock.patch.object(subprocess, "run", boom), \
+             mock.patch.object(sys, "argv", ["lucinet-fill", f"--node={NODE}", f"--host={HOST}"]), \
+             mock.patch.dict(os.environ, {"LUCINA_SECRET": SECRET}, clear=True), \
+             redirect_stdout(io.StringIO()) as out:
+            try:
+                load(FILL, "__main__")
+            except SystemExit as e:
+                code = e.code
+            printed = out.getvalue()
+        self.assertEqual(code, 1, printed)
+        reply = json.loads(printed.strip().splitlines()[-1])
+        self.assertEqual(reply["ok"], False)
+        self.assertEqual(reply["error"], "internal")
+        self.assertEqual(reply["why"], "OSError")
+        no_secret(self, printed, "")
+
 
 class HelperWindowTest(unittest.TestCase):
     """`deploy/tetris/lucinet-fill-secret`, `--target=window`: the window match and the typing."""
@@ -271,8 +316,9 @@ class HelperWindowTest(unittest.TestCase):
     def setUp(self):
         self.helper = load(HELPER, "lucinet_fill_secret_under_test")
 
-    def run_window(self, argv, windows=(), typed_ok=True, root=False, owner=None, stdin=SECRET.encode() + b"\n"):
-        xd = Xdotool(windows, typed_ok=typed_ok)
+    def run_window(self, argv, windows=(), typed_ok=True, root=False, owner=None,
+                   activate_ok=True, click_ok=True, active=None, stdin=SECRET.encode() + b"\n"):
+        xd = Xdotool(windows, typed_ok=typed_ok, activate_ok=activate_ok, click_ok=click_ok, active=active)
         sleeps = []
         os_attrs = {"geteuid": lambda: 0 if root else 1000}
         if owner is None:
@@ -487,6 +533,36 @@ class HelperWindowTest(unittest.TestCase):
         self.assertEqual(json.loads(out)["target"], "window")
         self.assertEqual(xd.args_of("key"), [["key", "--clearmodifiers", "ctrl+a"]])
 
+    def test_a_failed_activate_never_types(self):
+        code, out, _, xd, _ = self.run_window(
+            ["--target=window", f"--window-b64={B64}"], windows=[("909", TITLE)], activate_ok=False
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["error"], "activate_failed")
+        self.assertEqual(json.loads(out)["target"], "window")
+        self.assertEqual(json.loads(out)["window"], TITLE)
+        self.assertEqual(xd.args_of("type"), [])
+
+    def test_a_window_that_did_not_stay_active_never_types(self):
+        code, out, _, xd, _ = self.run_window(
+            ["--target=window", f"--window-b64={B64}"], windows=[("909", TITLE)], active="111"
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["error"], "activate_failed")
+        self.assertEqual(json.loads(out)["why"], "the matched window did not stay active")
+        self.assertEqual(xd.args_of("type"), [])
+
+    def test_a_failed_click_never_types(self):
+        code, out, _, xd, _ = self.run_window(
+            ["--target=window", f"--window-b64={B64}", "--click=10:20"],
+            windows=[("909", TITLE)],
+            click_ok=False,
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["error"], "click_failed")
+        self.assertEqual(json.loads(out)["window"], TITLE)
+        self.assertEqual(xd.args_of("type"), [])
+
 
 class HelperLucinaNetTest(unittest.TestCase):
     """The `--target=lucinanet` half of `lucinet-fill-secret`, unchanged apart from `--no-clear`."""
@@ -553,6 +629,14 @@ class HelperLucinaNetTest(unittest.TestCase):
     def test_a_page_on_another_host_is_refused(self):
         code, out, _, xd = self.run_lucinanet(
             [f"--node={NODE}", f"--host={HOST}"], url="https://evil.example.com/signin"
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["error"], "host_mismatch")
+        self.assertEqual(xd.args_of("type"), [])
+
+    def test_a_subdomain_boundary_is_not_a_subdomain(self):
+        code, out, _, xd = self.run_lucinanet(
+            [f"--node={NODE}", "--host=microsoftonline.com"], url="https://notmicrosoftonline.com/signin"
         )
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(out)["error"], "host_mismatch")

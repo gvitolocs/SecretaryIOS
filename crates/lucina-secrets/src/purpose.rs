@@ -65,7 +65,12 @@ pub fn record(path: &Path, name: &str, purpose: &str, place: &str, saved_at: &st
         std::fs::create_dir_all(dir)?;
     }
     let text = serde_json::to_string_pretty(&all).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
+    // A temp name unique to this process and call, so concurrent writes never
+    // share one file and clobber each other's rename.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("secret-purposes.json");
+    let tmp = path.with_file_name(format!("{stem}.{}.{}.tmp", std::process::id(), seq));
     {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);

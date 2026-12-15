@@ -197,15 +197,20 @@ fn folder_ok(s: &str) -> bool {
         })
 }
 
-/// The host rule of `lucinet-fill`: `[a-z0-9][a-z0-9.-]{0,252}`.
+/// The host rule, aligned with `lucinet-fill-secret`: a real dotted hostname —
+/// no trailing dot, and at least one dot — except the two single-label hosts it
+/// also allows, `localhost` (the http://localhost page) and `data` (a data: test
+/// page). A bare label like `intranet` is refused, so a fill cannot name one.
 fn host_ok(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()
         && b.len() <= 253
         && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && !s.ends_with('.')
         && b[1..]
             .iter()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'-'))
+        && (s.contains('.') || s == "localhost" || s == "data")
 }
 
 /// The node rule of `lucinet-fill`: 16 lowercase hexadecimal digits.
@@ -690,6 +695,20 @@ mod tests {
         assert_eq!(wait(None), Duration::from_secs(45));
     }
 
+    /// A host must be a real dotted name, not a bare label or a trailing dot,
+    /// matching `lucinet-fill-secret`; `localhost` and `data` are the exceptions.
+    #[test]
+    fn a_host_must_be_a_dotted_name() {
+        assert!(host_ok("login.microsoftonline.com"));
+        assert!(host_ok("a.b-c"));
+        assert!(host_ok("localhost"));
+        assert!(host_ok("data"));
+        assert!(!host_ok("intranet"), "a bare label is refused");
+        assert!(!host_ok("example.com."), "a trailing dot is refused");
+        assert!(!host_ok(""));
+        assert!(!host_ok("Login.microsoftonline.com"));
+    }
+
     /// A valid lucinanet fill: settings only, and never a value.
     fn lucinanet() -> Value {
         json!({
@@ -839,6 +858,8 @@ mod tests {
             changed(&lucinanet(), "name", json!("A".repeat(256))),
             changed(&lucinanet(), "node", json!("0".repeat(15) + "f")),
             changed(&lucinanet(), "host", json!("a.b-c")),
+            changed(&lucinanet(), "host", json!("localhost")),
+            changed(&lucinanet(), "host", json!("data")),
             changed(&window(), "window_title", json!("ab")),
             changed(&window(), "window_title", json!("x".repeat(120))),
         ] {
@@ -862,6 +883,8 @@ mod tests {
             (changed(&lucinanet(), "node", json!("00000000000053A0")), "`node`"),
             (changed(&lucinanet(), "host", json!("Login.microsoftonline.com")), "`host`"),
             (changed(&lucinanet(), "host", json!("a b")), "`host`"),
+            (changed(&lucinanet(), "host", json!("intranet")), "`host`"),
+            (changed(&lucinanet(), "host", json!("example.com.")), "`host`"),
             (changed(&window(), "window_title", json!("a")), "`window_title`"),
             (changed(&window(), "window_title", json!("x".repeat(121))), "`window_title`"),
             (changed(&window(), "window_title", json!("Sign in\u{7}Outlook")), "`window_title`"),
@@ -1166,6 +1189,22 @@ mod tests {
         let out = m.call(window()).await.unwrap();
         assert!(out.contains("the window \"Sign in - Outlook\""), "{out}");
         assert!(out.contains("Enter was pressed"), "{out}");
+        // Honest wording: a window fill cannot read the field back, so it never
+        // claims the field is filled.
+        assert!(!out.contains("the field is filled"), "{out}");
+        assert!(out.contains("cannot read the field back"), "{out}");
+
+        // A stray stderr warning before the JSON line does not hide a good fill.
+        let noisy = json!({
+            "name": "AU_UNI_PASSWORD",
+            "exit": 0,
+            "output": "Xlib: warning: connection race condition\n{\"ok\":true,\"target\":\"lucinanet\",\"role\":\"password_input\",\"host\":\"login.microsoftonline.com\",\"filled\":true,\"submitted\":false}"
+        });
+        let m = Mock::start(200, noisy, json!({})).await;
+        let out = m.call(lucinanet()).await.unwrap();
+        assert!(out.contains("the field is filled"), "{out}");
+        assert!(out.contains("password_input"), "{out}");
+        assert!(!out.contains("no_answer"), "{out}");
 
         let silent = json!({"name": "AU_UNI_PASSWORD", "exit": 2, "output": "Connection closed"});
         let m = Mock::start(200, silent, json!({})).await;

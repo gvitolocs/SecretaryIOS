@@ -191,6 +191,8 @@ fn fill_error(code: &str) -> &str {
         "focus_unconfirmed" => "the page did not confirm the field has focus",
         "no_window" => "no visible window on the tetris desktop has that text in its title",
         "ambiguous_window" => "more than one visible window has that text in its title",
+        "activate_failed" => "xdotool could not bring the window to the front",
+        "click_failed" => "xdotool could not click the target point",
         "type_failed" => "xdotool could not type into the window",
         "no_value" => "the fill was not started through Lucina secrets",
         "timeout" => "tetris did not answer in time",
@@ -208,7 +210,15 @@ pub fn computer_lucina_secret(r: &Value) -> String {
     let name = s(r, "name").unwrap_or("?");
     let exit = r.get("exit").and_then(Value::as_i64).unwrap_or(1);
     let output = s(r, "output").unwrap_or("");
-    let fill: Value = serde_json::from_str(output.trim()).unwrap_or(Value::Null);
+    // The answer is the last JSON line; anything before it is stderr noise that
+    // must not turn a fill that worked into `no_answer`.
+    let fill: Value = output
+        .lines()
+        .filter(|l| l.starts_with('{'))
+        .last()
+        .and_then(|l| serde_json::from_str(l).ok())
+        .unwrap_or(Value::Null);
+    let is_window = s(&fill, "target") == Some("window");
     let place = match s(&fill, "target") {
         Some("window") => match s(&fill, "window") {
             Some(w) => format!("the window \"{}\"", clip(w, MAX_TITLE_TEXT)),
@@ -233,14 +243,24 @@ pub fn computer_lucina_secret(r: &Value) -> String {
              Nothing was filled, and the value never came back here."
         );
     }
-    let role = match s(&fill, "role") {
-        Some(field) => format!(" (its {field} field)"),
-        None => String::new(),
-    };
     let submitted = if fill.get("submitted") == Some(&Value::Bool(true)) {
         ", and Enter was pressed"
     } else {
         ""
+    };
+    // A window fill cannot read the field back: say only that it was typed, and
+    // ask the caller to look. A LucinaNet fill checks the DOM, so it can say filled.
+    if is_window {
+        return format!(
+            "Typed `{name}` into {place}{submitted}. Filling a window cannot read the field back, \
+             so this only means xdotool typed it: look at the desktop to see that it landed. \
+             Lucina secrets put the value only in that program's environment: it is not in this \
+             reply, not in the plan and not in any log."
+        );
+    }
+    let role = match s(&fill, "role") {
+        Some(field) => format!(" (its {field} field)"),
+        None => String::new(),
     };
     format!(
         "Typed `{name}` into {place}{role}; the field is filled{submitted}. \

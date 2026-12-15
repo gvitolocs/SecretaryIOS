@@ -138,4 +138,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:  # never echo stdin or env; the exception type is enough
+        say({"ok": False, "error": "internal", "why": type(e).__name__}, 1)
