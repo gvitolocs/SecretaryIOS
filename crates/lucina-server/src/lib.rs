@@ -92,6 +92,7 @@ pub mod voice_level;
 )]
 pub mod voice_rules;
 pub mod voice_thread;
+pub mod whatsapp;
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicUsize;
@@ -933,6 +934,9 @@ impl AppState {
         }
         if let Some(h) = about::spawn(self) {
             self.supervisor.watch("about you", h);
+        }
+        if let Some(h) = whatsapp::spawn(self) {
+            self.supervisor.watch("whatsapp responder", h);
         }
         if let Some(h) = secret_keep::spawn(self) {
             self.supervisor.watch("secret keep", h);
