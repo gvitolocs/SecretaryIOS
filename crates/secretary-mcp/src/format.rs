@@ -13,6 +13,8 @@ use crate::scope::Caller;
 use crate::App;
 
 const MAX_ITEM_TEXT: usize = 600;
+/// Longest window title a `computer_lucina_secret` answer shows.
+const MAX_TITLE_TEXT: usize = 120;
 
 fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
@@ -171,6 +173,79 @@ pub fn secret_run(r: &Value) -> String {
     let output = s(r, "output").unwrap_or("");
     format!(
         "Ran `{command}` for `{name}` in {place} (exit {exit}). Lucina secrets supplied the value; it is not in this reply.\n{output}"
+    )
+}
+
+/// Why the browser fill stopped, in words. `lucinet-fill` and
+/// `lucinet-fill-secret` answer one JSON line with `ok`, `target`, `role`,
+/// `host`, `window`, `filled`, `submitted`, `error` and `why` — and nothing else.
+fn fill_error(code: &str) -> &str {
+    match code {
+        "bad_args" => "the settings do not fit that target",
+        "bad_value" => "the value was empty, too long or held a control character",
+        "no_browser" => "LucinaNet is not running on tetris",
+        "host_mismatch" => "the tab is not on the expected host",
+        "no_node" => "no field with that node id is open",
+        "not_a_field" => "the node is not a text, email, search or password input",
+        "focus_refused" => "lucina-ax refused to focus the field",
+        "focus_unconfirmed" => "the page did not confirm the field has focus",
+        "no_window" => "no visible window on the tetris desktop has that text in its title",
+        "ambiguous_window" => "more than one visible window has that text in its title",
+        "type_failed" => "xdotool could not type into the window",
+        "no_value" => "the fill was not started through Lucina secrets",
+        "timeout" => "tetris did not answer in time",
+        "no_reply" | "no_answer" => "the tetris helper gave no answer",
+        "internal" => "the tetris helper failed",
+        _ => "the fill failed",
+    }
+}
+
+/// The answer to `computer_lucina_secret`: what the browser fill did, from the
+/// JSON line `lucinet-fill` printed inside `output`. Only the keys above are
+/// read, so neither a value nor its length can reach this text; `output` itself
+/// is never shown, only what the fill says about the field or the window.
+pub fn computer_lucina_secret(r: &Value) -> String {
+    let name = s(r, "name").unwrap_or("?");
+    let exit = r.get("exit").and_then(Value::as_i64).unwrap_or(1);
+    let output = s(r, "output").unwrap_or("");
+    let fill: Value = serde_json::from_str(output.trim()).unwrap_or(Value::Null);
+    let place = match s(&fill, "target") {
+        Some("window") => match s(&fill, "window") {
+            Some(w) => format!("the window \"{}\"", clip(w, MAX_TITLE_TEXT)),
+            None => "a window on the tetris desktop".to_owned(),
+        },
+        _ => match s(&fill, "host") {
+            Some(h) => format!("LucinaNet on {h}"),
+            None => "LucinaNet on tetris".to_owned(),
+        },
+    };
+    if fill.get("ok") != Some(&Value::Bool(true)) {
+        let code = s(&fill, "error").unwrap_or("no_answer");
+        let why = s(&fill, "why").unwrap_or("");
+        let tail = if why.is_empty() {
+            String::new()
+        } else {
+            format!(" {why}")
+        };
+        let reason = fill_error(code);
+        return format!(
+            "`{name}` was not typed into {place} (exit {exit}, {code}: {reason}).{tail} \
+             Nothing was filled, and the value never came back here."
+        );
+    }
+    let role = match s(&fill, "role") {
+        Some(field) => format!(" (its {field} field)"),
+        None => String::new(),
+    };
+    let submitted = if fill.get("submitted") == Some(&Value::Bool(true)) {
+        ", and Enter was pressed"
+    } else {
+        ""
+    };
+    format!(
+        "Typed `{name}` into {place}{role}; the field is filled{submitted}. \
+         Lucina secrets put the value only in that program's environment: it is not in this \
+         reply, not in the plan and not in any log."
     )
 }
 

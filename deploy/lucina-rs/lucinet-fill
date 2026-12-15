@@ -2,21 +2,38 @@
 """lucinet-fill: the nezopt half of Lucina's browser secret fill, started by secret_run.
 
     secret_run  name=AU_UNI_PASSWORD  run=["/home/nez/.local/bin/lucinet-fill",
-                                           "--node=<16-hex>", "--host=login.microsoftonline.com"]
+                                           "--target=lucinanet", "--node=<16-hex>",
+                                           "--host=login.microsoftonline.com"]
+
+Two targets, one path for the value:
+
+  --target=lucinanet (the default, what --node/--host alone meant before) types the value into
+      one field of LucinaNet on tetris, named by its 16-hex node id and the host of the page;
+  --target=window types the value into one visible window of the tetris desktop (:99), named by
+      a title substring carried as URL-safe base64 (--window-b64=<b64> [--click=<x>:<y>]).
 
 secret_run (lucina-secrets plan::run_command) places the value in $LUCINA_SECRET for this process
 only. This program takes it out of its own environment, starts a fixed command on tetris over
 ssh (Host tetris in ~/.ssh/config) and writes the value to that command's stdin. The value is not
 on any argv, not in the ssh child's environment, and not in what this prints: only the JSON line
-lucinet-fill-secret answers (ok, role, host, filled, submitted, error, why), re-checked here.
+lucinet-fill-secret answers (ok, target, role, host, window, filled, submitted, error, why),
+re-checked here and filtered to those keys.
 
-No shell runs on either side with the value: ssh's remote command is a fixed path plus arguments
-validated below. See deploy/tetris/lucinet-fill-secret for the checks on tetris.
+No shell runs on either side with the value: ssh's remote command is a fixed path plus one
+argument per flag, each matched against a strict pattern below and then quoted. See
+deploy/tetris/lucinet-fill-secret for the checks on tetris and deploy/tetris/test_lucinet_fill.py
+for both halves.
 """
-import json, os, re, subprocess, sys
+import base64, json, os, re, shlex, subprocess, sys
 
 REMOTE = "/usr/local/bin/lucinet-fill-secret"
-KEYS = {"ok", "role", "host", "filled", "submitted", "error", "why"}
+KEYS = {"ok", "target", "role", "host", "window", "filled", "submitted", "error", "why"}
+NODE = re.compile(r"[0-9a-f]{16}")
+HOST = re.compile(r"[a-z0-9][a-z0-9.-]{0,252}")
+TITLE_B64 = re.compile(r"[A-Za-z0-9_-]{3,160}")
+COORD = re.compile(r"[0-9]{1,4}")
+USAGE = ("use --target=lucinanet --node=<16-hex> --host=<host> or --target=window "
+         "--window-b64=<b64> [--click=<x>:<y>] [--no-clear] [--submit]")
 
 
 def say(obj, code):
@@ -24,27 +41,86 @@ def say(obj, code):
     sys.exit(code)
 
 
-def main():
-    value = os.environ.pop("LUCINA_SECRET", "")
-    args, node, host, submit = sys.argv[1:], "", "", False
+def decode_title(b64):
+    """3-160 URL-safe base64 characters, padding optional -> 2-120 printable ASCII, nothing else."""
+    try:
+        title = base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        say({"ok": False, "error": "bad_args", "why": "--window-b64 is not base64 of a title"}, 2)
+    if not 2 <= len(title) <= 120 or any(not 32 <= ord(c) <= 126 for c in title):
+        say({"ok": False, "error": "bad_args", "why": "the window title is 2-120 printable characters"}, 2)
+    return title
+
+
+def click_xy(text):
+    """`x:y`, two numbers 0-4096, or a refusal."""
+    parts = text.split(":")
+    if len(parts) != 2 or not all(COORD.fullmatch(p) for p in parts) or any(int(p) > 4096 for p in parts):
+        say({"ok": False, "error": "bad_args", "why": "--click is x:y, two numbers 0-4096"}, 2)
+    return [int(p) for p in parts]
+
+
+def build(args):
+    """The fixed remote command: `--target=…` plus one validated token per flag, and nothing else."""
+    target, node, host, b64, click, submit, clear = "lucinanet", "", "", "", "", False, True
     for a in args:
-        if a.startswith("--node="):
+        if a == "--submit":
+            submit = True
+        elif a == "--no-clear":
+            clear = False
+        elif a == "--clear":
+            clear = True
+        elif a.startswith("--target="):
+            target = a[9:].lower()
+        elif a.startswith("--node="):
             node = a[7:]
         elif a.startswith("--host="):
             host = a[7:].lower()
-        elif a == "--submit":
-            submit = True
+        elif a.startswith("--window-b64="):
+            b64 = a[13:]
+        elif a.startswith("--click="):
+            click = a[8:]
         else:
-            say({"ok": False, "error": "bad_args", "why": "use --node=<16-hex> --host=<host> [--submit]"}, 2)
-    if not re.fullmatch(r"[0-9a-f]{16}", node) or not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", host):
-        say({"ok": False, "error": "bad_args", "why": "--node is a 16-hex node id, --host a hostname"}, 2)
+            say({"ok": False, "error": "bad_args", "why": USAGE}, 2)
+    if target not in ("lucinanet", "window"):
+        say({"ok": False, "error": "bad_args", "why": "--target is lucinanet or window"}, 2)
+    if target == "lucinanet":
+        if not NODE.fullmatch(node) or not HOST.fullmatch(host):
+            say({"ok": False, "error": "bad_args", "why": "--node is a 16-hex node id, --host a hostname"}, 2)
+        if b64 or click:
+            say({"ok": False, "error": "bad_args", "why": "--window-b64 and --click are for --target=window"}, 2)
+    else:
+        if node or host:
+            say({"ok": False, "error": "bad_args", "why": "--target=window takes --window-b64, not --node or --host"}, 2)
+        if not TITLE_B64.fullmatch(b64):
+            say({"ok": False, "error": "bad_args", "why": "--window-b64 is URL-safe base64 of the window title"}, 2)
+        decode_title(b64)
+        if click:
+            click_xy(click)
+    remote = [REMOTE, "--target=" + target]
+    if target == "lucinanet":
+        remote += ["--node=" + node, "--host=" + host]
+    else:
+        remote.append("--window-b64=" + b64)
+        if click:
+            remote.append("--click=" + click)
+    if not clear:
+        remote.append("--no-clear")
+    if submit:
+        remote.append("--submit")
+    return remote
+
+
+def main():
+    value = os.environ.pop("LUCINA_SECRET", "")
+    remote = build(sys.argv[1:])
     if not value:
         say({"ok": False, "error": "no_value", "why": "start this through Lucina secrets (secret_run)"}, 2)
-    remote = [REMOTE, "--node", node, "--host", host] + (["--submit"] if submit else [])
     env = {k: v for k, v in os.environ.items() if not k.startswith("LUCINA_SECRET")}
+    command = " ".join(shlex.quote(t) for t in remote)
     try:
         p = subprocess.run(
-            ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "tetris", " ".join(remote)],
+            ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "tetris", command],
             input=value.encode() + b"\n", capture_output=True, env=env, timeout=22,
         )
     except subprocess.TimeoutExpired:
@@ -56,6 +132,8 @@ def main():
         reply = json.loads(lines[-1])
     except (IndexError, ValueError):
         say({"ok": False, "error": "no_reply", "why": f"tetris helper gave no answer (ssh exit {p.returncode})"}, 1)
+    if not isinstance(reply, dict):
+        say({"ok": False, "error": "no_reply", "why": "tetris helper answered something that is not a JSON object"}, 1)
     say(reply, 0 if reply.get("ok") is True else 1)
 
 

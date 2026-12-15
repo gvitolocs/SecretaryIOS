@@ -8,6 +8,11 @@
 //! - `computer_bash` / `computer_screenshot` / `computer_tools` /
 //!   `computer_call` on the desktop, and the same four as `android_*` on the
 //!   Android sandbox.
+//! - `computer_lucina_secret`: one secret of Lucina secrets, typed into one
+//!   field of LucinaNet or one window of the tetris desktop through
+//!   `/v1/secrets/run`, and asked for with `/v1/secrets/request` when it is not
+//!   there yet (docs/lucina-rust/BROWSER-SECRET-FILL.md). The value never comes
+//!   back here: only what the fill answers.
 //!
 //! Scope `computer`, which only the owner grants (consent page or
 //! `secretary-mcp token|oauth add-scope`); agent-scoped tokens never get it.
@@ -18,6 +23,8 @@
 
 use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::Method;
 use rmcp::model::{ContentBlock, JsonObject};
@@ -26,7 +33,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::backend::{BResult, Backend};
-use crate::tools::{ToolError, Tools};
+use crate::format;
+use crate::tools::{check_text, ToolError, Tools};
 
 /// Longest a single tool call waits on a job.
 pub const MAX_WAIT_SECS: u64 = 50;
@@ -93,6 +101,232 @@ pub struct CallArgs {
 #[serde(deny_unknown_fields)]
 pub struct NoArgs {}
 
+/// The program `secret_run` starts on nezopt (docs/lucina-rust/BROWSER-SECRET-FILL.md).
+const FILL: &str = "/home/nez/.local/bin/lucinet-fill";
+/// Longest window title `lucinet-fill-secret` decodes and matches.
+const MAX_TITLE: usize = 120;
+/// Longest click coordinate, pixels on the tetris desktop.
+const MAX_COORD: u32 = 4096;
+
+fn default_project() -> String {
+    "lucina".to_owned()
+}
+
+fn default_environment() -> String {
+    "prod".to_owned()
+}
+
+fn default_path() -> String {
+    "/".to_owned()
+}
+
+fn default_target() -> String {
+    "lucinanet".to_owned()
+}
+
+/// Arguments of `computer_lucina_secret`: one secret of Lucina secrets, typed
+/// into one place on tetris. Names and places only — there is no value field
+/// and none can be added, `deny_unknown_fields` refuses one.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ComputerLucinaSecretArgs {
+    /// Secret name (the Infisical key): letters, digits, _ . @ -, 1-256 characters, e.g. AU_UNI_PASSWORD.
+    pub name: String,
+    /// Infisical project slug or name; default "lucina".
+    #[serde(default = "default_project")]
+    pub project: String,
+    /// Environment slug, e.g. prod; default "prod".
+    #[serde(default = "default_environment")]
+    pub environment: String,
+    /// Folder in the environment, e.g. / or /work; default "/".
+    #[serde(default = "default_path")]
+    pub path: String,
+    /// Where the value goes: "lucinanet", one field of LucinaNet on tetris (the default), or "window", one visible window of the tetris desktop.
+    #[serde(default = "default_target")]
+    pub target: String,
+    /// For target lucinanet, required there: the host of the page, e.g. login.microsoftonline.com. Refused for target window.
+    #[serde(default)]
+    pub host: Option<String>,
+    /// For target lucinanet, required there: the 16 lowercase hexadecimal node id of the field, from `lucinet-ctl tree`. Refused for target window.
+    #[serde(default)]
+    pub node: Option<String>,
+    /// For target window, required there: text a window title contains, 2-120 printable ASCII characters. Matched literally and case-insensitively; more than one match is refused, never guessed. Refused for target lucinanet.
+    #[serde(default)]
+    pub window_title: Option<String>,
+    /// For target window: click there before typing, 0-4096. Both click_x and click_y, or neither. Refused for target lucinanet.
+    #[serde(default)]
+    pub click_x: Option<u32>,
+    /// For target window, with click_x: 0-4096.
+    #[serde(default)]
+    pub click_y: Option<u32>,
+    /// Select the field's current text before typing (default true).
+    #[serde(default)]
+    pub clear_first: Option<bool>,
+    /// Press Enter after typing (default false).
+    #[serde(default)]
+    pub submit: Option<bool>,
+    /// Why this fill happens, 1-500 characters, shown to the owner when the secret has to be requested. Never a value, never a token.
+    pub reason: String,
+    /// When Lucina secrets does not have the secret yet, ask the owner for it with a secret_request card (default true). False: answer with an error instead.
+    #[serde(default)]
+    pub request_if_missing: Option<bool>,
+    /// Your session or task name, up to 120 characters.
+    #[serde(default)]
+    pub from: Option<String>,
+}
+
+/// A secret name, a project or an environment: letters, digits, `_ . @ -`.
+fn name_ok(s: &str, max: usize) -> bool {
+    (1..=max).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'@' | b'-'))
+}
+
+/// A folder: `/`, `/a/b`, segments like names, at most 512 bytes.
+fn folder_ok(s: &str) -> bool {
+    let t = s.trim().trim_matches('/');
+    if t.is_empty() {
+        return true;
+    }
+    t.len() < 512
+        && t.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg != "."
+                && seg != ".."
+                && name_ok(seg, 128)
+        })
+}
+
+/// The host rule of `lucinet-fill`: `[a-z0-9][a-z0-9.-]{0,252}`.
+fn host_ok(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 253
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'-'))
+}
+
+/// The node rule of `lucinet-fill`: 16 lowercase hexadecimal digits.
+fn node_ok(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A window title: 2-120 printable ASCII characters, nothing else.
+fn title_ok(s: &str) -> bool {
+    (2..=MAX_TITLE).contains(&s.chars().count())
+        && s.chars()
+            .all(|c| (32..=126).contains(&(c as u32)))
+}
+
+/// URL-safe base64 without padding: `-` and `_` are both characters
+/// `plan::check_run` allows, so the title needs no loosening of that check.
+fn title_b64(title: &str) -> String {
+    URL_SAFE_NO_PAD.encode(title.as_bytes())
+}
+
+impl ComputerLucinaSecretArgs {
+    /// The settings, checked. The value is not among them and cannot be.
+    fn validate(&self) -> Result<(), ToolError> {
+        if !name_ok(&self.name, 256) {
+            return Err(bad("`name` is 1-256 letters, digits, _ . @ or -"));
+        }
+        if !name_ok(&self.project, 128) {
+            return Err(bad("`project` is 1-128 letters, digits, _ . @ or -"));
+        }
+        if !name_ok(&self.environment, 128) {
+            return Err(bad("`environment` is 1-128 letters, digits, _ . @ or -"));
+        }
+        if !folder_ok(&self.path) {
+            return Err(bad("`path` is a folder like / or /work"));
+        }
+        match self.target.as_str() {
+            "lucinanet" => {
+                if self.window_title.is_some() {
+                    return Err(bad("`window_title` is for target window"));
+                }
+                if self.click_x.is_some() || self.click_y.is_some() {
+                    return Err(bad("`click_x` and `click_y` are for target window"));
+                }
+                if !self.node.as_deref().is_some_and(node_ok) {
+                    return Err(bad("`node` is the 16 lowercase hexadecimal id of the field"));
+                }
+                if !self.host.as_deref().is_some_and(host_ok) {
+                    return Err(bad("`host` is the host of the page, e.g. login.microsoftonline.com"));
+                }
+            }
+            "window" => {
+                if self.node.is_some() || self.host.is_some() {
+                    return Err(bad("`node` and `host` are for target lucinanet"));
+                }
+                if !self.window_title.as_deref().is_some_and(title_ok) {
+                    return Err(bad("`window_title` is 2-120 printable characters"));
+                }
+                match (self.click_x, self.click_y) {
+                    (Some(x), Some(y)) if x <= MAX_COORD && y <= MAX_COORD => {}
+                    (None, None) => {}
+                    _ => return Err(bad("`click_x` and `click_y` go together, each 0-4096")),
+                }
+            }
+            _ => return Err(bad("`target` is lucinanet or window")),
+        }
+        let _ = check_text("reason", &self.reason, 500)?;
+        if let Some(f) = &self.from {
+            if f.chars().count() > 120 {
+                return Err(bad("`from` must be at most 120 characters"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The program and its arguments for `/v1/secrets/run`: `lucinet-fill` and
+    /// one validated token per setting, and nothing else.
+    fn argv(&self) -> Vec<String> {
+        let mut argv = vec![FILL.to_owned(), format!("--target={}", self.target)];
+        if self.target == "window" {
+            argv.push(format!(
+                "--window-b64={}",
+                title_b64(self.window_title.as_deref().unwrap_or(""))
+            ));
+            if let (Some(x), Some(y)) = (self.click_x, self.click_y) {
+                argv.push(format!("--click={x}:{y}"));
+            }
+        } else {
+            argv.push(format!("--node={}", self.node.as_deref().unwrap_or("")));
+            argv.push(format!("--host={}", self.host.as_deref().unwrap_or("")));
+        }
+        if self.clear_first == Some(false) {
+            argv.push("--no-clear".to_owned());
+        }
+        if self.submit == Some(true) {
+            argv.push("--submit".to_owned());
+        }
+        argv
+    }
+
+    /// The two steps `plan::check` wants: which secret to find, and the tool to
+    /// run. A name too long for a 240-character line, or one the redactor would
+    /// read as a token, gets the name-free step instead — a plan is never a
+    /// place for a value, and never a place to argue with the redactor.
+    fn plan(&self) -> String {
+        let target = if self.target == "window" {
+            "the owner's window on tetris"
+        } else {
+            "LucinaNet on tetris"
+        };
+        let run = format!(
+            "Run lucinet-fill to type it into {target}; the value goes only into its environment."
+        );
+        let plan = format!("1. Find {} in Lucina secrets.\n2. {run}", self.name);
+        if lucina_secrets::plan::check(&plan).is_ok() {
+            return plan;
+        }
+        let unnamed = "1. Find the secret this fill asks for in Lucina secrets.";
+        format!("{unnamed}\n2. {run}")
+    }
+}
+
 fn bad(msg: impl Into<String>) -> ToolError {
     ToolError(msg.into())
 }
@@ -126,6 +360,27 @@ fn refusal(e: crate::backend::BackendError) -> ToolError {
         "quota_exhausted" => bad("Lucina's computer-use model is out of quota right now; no task was run. Try again later, or drive the desktop yourself with computer_call."),
         "computer_use_disabled" | "not_enabled" => bad("Lucina's computer-use engine is switched off on this server."),
         "job_not_found" => bad("No such computer job (jobs are kept for an hour)."),
+        _ => e.into(),
+    }
+}
+
+/// A refusal of `/v1/secrets/*`, in words the model can act on. The message
+/// never carries a value: secretary-server redacts what it sends.
+fn fill_refusal(e: crate::backend::BackendError) -> ToolError {
+    match e.code.as_str() {
+        "denied" => bad(
+            "Lucina secrets refused this secret: it is outside her Infisical folder, or its name is refused (a login, sudo or root password). Nothing was typed.",
+        ),
+        "unauthorized" => bad(
+            "Infisical refused Lucina secrets' machine identity, so the secret could not be resolved. Nothing was typed; the owner has to fix the grant.",
+        ),
+        "secrets_unconfigured" => bad(
+            "Lucina secrets is not configured on this server, so no secret can be resolved. Nothing was typed.",
+        ),
+        "bad_plan" | "bad_request" => bad(format!(
+            "Lucina secrets refused the plan or the tool ({}). Nothing was typed.",
+            e.message
+        )),
         _ => e.into(),
     }
 }
@@ -315,7 +570,82 @@ impl Tools<'_> {
                 out.push(ContentBlock::text(clip(v["text"].as_str().unwrap_or("done"))));
                 Ok(out)
             }
+            "computer_lucina_secret" => {
+                let out = self.computer_lucina_secret(args).await?;
+                Ok(vec![ContentBlock::text(out)])
+            }
             _ => Err(bad(format!("unknown tool {name}"))),
+        }
+    }
+
+    /// `computer_lucina_secret`: one secret of Lucina secrets, typed into one
+    /// place on tetris. `/v1/secrets/run` resolves the value and starts
+    /// `lucinet-fill` with it in its environment only; when the secret is not
+    /// there yet and `request_if_missing` is set (the default), the owner is
+    /// asked for it with `/v1/secrets/request` instead. Nothing here holds a
+    /// value, not even its length.
+    pub async fn computer_lucina_secret(&self, args: &JsonObject) -> Result<String, ToolError> {
+        let a: ComputerLucinaSecretArgs = parse(args)?;
+        a.validate()?;
+        let plan = a.plan();
+        let run = a.argv();
+        lucina_secrets::plan::check(&plan).map_err(|e| bad(e.0))?;
+        lucina_secrets::plan::check_run(&run).map_err(|e| bad(e.0))?;
+        let mut body = json!({
+            "name": a.name,
+            "project": a.project,
+            "environment": a.environment,
+            "path": a.path,
+            "plan": plan,
+            "run": run,
+            "asking_client": self.caller.name,
+        });
+        if let Some(f) = &a.from {
+            body["from"] = json!(f);
+        }
+        let run_call = self
+            .app
+            .backend
+            .send_device(
+                Method::POST,
+                "/v1/secrets/run",
+                Some(&body),
+                Duration::from_secs(40),
+                HeaderMap::new(),
+            )
+            .await;
+        match run_call {
+            Ok(v) => Ok(format::computer_lucina_secret(&v)),
+            Err(e) if e.code == "secret_not_found" => {
+                if !a.request_if_missing.unwrap_or(true) {
+                    return Err(bad(format!(
+                        "`{}` is not in Lucina secrets yet, so nothing was typed. \
+                         Ask the owner for it with secret_request, or call this tool again \
+                         with request_if_missing.",
+                        a.name
+                    )));
+                }
+                let mut ask = body.clone();
+                ask["reason"] = json!(a.reason.trim());
+                let r = self
+                    .app
+                    .backend
+                    .send_device(
+                        Method::POST,
+                        "/v1/secrets/request",
+                        Some(&ask),
+                        Duration::from_secs(30),
+                        HeaderMap::new(),
+                    )
+                    .await?;
+                let asked = format::secret_request(&r);
+                Ok(format!(
+                    "`{}` is not in Lucina secrets yet, so nothing was typed. {asked} \
+                     Once the owner has saved it, call this tool again with the same settings.",
+                    a.name
+                ))
+            }
+            Err(e) => Err(fill_refusal(e)),
         }
     }
 }
@@ -323,6 +653,15 @@ impl Tools<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::sync::{Arc, Mutex};
+
+    use crate::scope::{Caller, CallerKind, Scopes};
+    use crate::{App, Config};
 
     #[test]
     fn jobs_read_well() {
@@ -349,5 +688,512 @@ mod tests {
         assert!(!job_id_ok(""));
         assert_eq!(wait(Some(500)), Duration::from_secs(MAX_WAIT_SECS));
         assert_eq!(wait(None), Duration::from_secs(45));
+    }
+
+    /// A valid lucinanet fill: settings only, and never a value.
+    fn lucinanet() -> Value {
+        json!({
+            "name": "AU_UNI_PASSWORD",
+            "host": "login.microsoftonline.com",
+            "node": "00000000000053a0",
+            "reason": "Sign the owner in to his university account."
+        })
+    }
+
+    /// The same secret into one window of the tetris desktop.
+    fn window() -> Value {
+        json!({
+            "name": "AU_UNI_PASSWORD",
+            "target": "window",
+            "window_title": "Sign in - Outlook",
+            "reason": "Sign the owner in to his university account."
+        })
+    }
+
+    fn parsed(v: &Value) -> ComputerLucinaSecretArgs {
+        parse(v.as_object().unwrap()).unwrap()
+    }
+
+    fn parse_err(v: &Value) -> String {
+        let res = parse::<ComputerLucinaSecretArgs>(v.as_object().unwrap());
+        res.unwrap_err().0
+    }
+
+    /// One setting of a valid fill, changed.
+    fn changed(base: &Value, field: &str, value: Value) -> Value {
+        let mut v = base.clone();
+        v[field] = value;
+        v
+    }
+
+    fn refused(v: &Value) -> String {
+        parsed(v).validate().unwrap_err().0
+    }
+
+    #[test]
+    fn a_fill_defaults_to_lucinanet() {
+        let a = parsed(&lucinanet());
+        assert_eq!(a.project, "lucina");
+        assert_eq!(a.environment, "prod");
+        assert_eq!(a.path, "/");
+        assert_eq!(a.target, "lucinanet");
+        assert_eq!(a.clear_first, None);
+        assert_eq!(a.submit, None);
+        assert_eq!(a.request_if_missing, None);
+        assert_eq!(a.from, None);
+        a.validate().unwrap();
+        assert_eq!(
+            a.argv(),
+            vec![
+                "/home/nez/.local/bin/lucinet-fill".to_owned(),
+                "--target=lucinanet".to_owned(),
+                "--node=00000000000053a0".to_owned(),
+                "--host=login.microsoftonline.com".to_owned(),
+            ]
+        );
+        lucina_secrets::plan::check_run(&a.argv()).unwrap();
+    }
+
+    #[test]
+    fn a_window_fill_carries_the_title_as_base64() {
+        let a = parsed(&window());
+        a.validate().unwrap();
+        assert_eq!(
+            a.argv(),
+            vec![
+                "/home/nez/.local/bin/lucinet-fill".to_owned(),
+                "--target=window".to_owned(),
+                "--window-b64=U2lnbiBpbiAtIE91dGxvb2s".to_owned(),
+            ]
+        );
+        lucina_secrets::plan::check_run(&a.argv()).unwrap();
+
+        let mut click = window();
+        click["click_x"] = json!(120);
+        click["click_y"] = json!(240);
+        click["clear_first"] = json!(false);
+        click["submit"] = json!(true);
+        let a = parsed(&click);
+        a.validate().unwrap();
+        assert_eq!(
+            a.argv(),
+            vec![
+                "/home/nez/.local/bin/lucinet-fill".to_owned(),
+                "--target=window".to_owned(),
+                "--window-b64=U2lnbiBpbiAtIE91dGxvb2s".to_owned(),
+                "--click=120:240".to_owned(),
+                "--no-clear".to_owned(),
+                "--submit".to_owned(),
+            ]
+        );
+        lucina_secrets::plan::check_run(&a.argv()).unwrap();
+    }
+
+    /// URL-safe base64 without padding: `-` and `_` are both characters
+    /// `plan::check_run` allows, so a title with punctuation in it stays a
+    /// single argument and needs no loosening of that check.
+    #[test]
+    fn a_title_is_carried_as_url_safe_base64() {
+        for title in [
+            "Sign in - Outlook",
+            "a-b_c.d/e+f",
+            "  x  ",
+            "Gmail - Inbox (12)",
+        ] {
+            assert!(title_ok(title), "{title}");
+            let b64 = title_b64(title);
+            assert!(
+                b64.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+                "{b64} carries only what plan::check_run allows"
+            );
+            let back = URL_SAFE_NO_PAD.decode(&b64).unwrap();
+            assert_eq!(String::from_utf8(back).unwrap(), title);
+        }
+        assert_eq!(title_b64("Sign in - Outlook"), "U2lnbiBpbiAtIE91dGxvb2s");
+    }
+
+    #[test]
+    fn good_settings_pass() {
+        let mut v = lucinanet();
+        v["project"] = json!("lucina");
+        v["environment"] = json!("dev");
+        v["path"] = json!("/work/lucina");
+        v["clear_first"] = json!(false);
+        v["submit"] = json!(true);
+        v["request_if_missing"] = json!(false);
+        v["from"] = json!("task-1");
+        assert!(parsed(&v).validate().is_ok(), "{v}");
+
+        let mut w = window();
+        w["click_x"] = json!(0);
+        w["click_y"] = json!(4096);
+        w["clear_first"] = json!(false);
+        w["submit"] = json!(true);
+        w["request_if_missing"] = json!(true);
+        assert!(parsed(&w).validate().is_ok(), "{w}");
+
+        for v in [
+            changed(&lucinanet(), "name", json!("A")),
+            changed(&lucinanet(), "name", json!("a@b.c-d_1")),
+            changed(&lucinanet(), "name", json!("A".repeat(256))),
+            changed(&lucinanet(), "node", json!("0".repeat(15) + "f")),
+            changed(&lucinanet(), "host", json!("a.b-c")),
+            changed(&window(), "window_title", json!("ab")),
+            changed(&window(), "window_title", json!("x".repeat(120))),
+        ] {
+            assert!(parsed(&v).validate().is_ok(), "{v}");
+        }
+    }
+
+    #[test]
+    fn bad_settings_are_refused() {
+        let cases = [
+            (changed(&lucinanet(), "name", json!("")), "`name`"),
+            (changed(&lucinanet(), "name", json!("a/b")), "`name`"),
+            (changed(&lucinanet(), "name", json!("AU UNI")), "`name`"),
+            (changed(&lucinanet(), "name", json!("A".repeat(257))), "`name`"),
+            (changed(&lucinanet(), "project", json!("lucina;rm")), "`project`"),
+            (changed(&lucinanet(), "environment", json!("")), "`environment`"),
+            (changed(&lucinanet(), "path", json!("/work/../etc")), "`path`"),
+            (changed(&lucinanet(), "path", json!("/a b")), "`path`"),
+            (changed(&lucinanet(), "target", json!("browser")), "`target`"),
+            (changed(&lucinanet(), "node", json!("53a0")), "`node`"),
+            (changed(&lucinanet(), "node", json!("00000000000053A0")), "`node`"),
+            (changed(&lucinanet(), "host", json!("Login.microsoftonline.com")), "`host`"),
+            (changed(&lucinanet(), "host", json!("a b")), "`host`"),
+            (changed(&window(), "window_title", json!("a")), "`window_title`"),
+            (changed(&window(), "window_title", json!("x".repeat(121))), "`window_title`"),
+            (changed(&window(), "window_title", json!("Sign in\u{7}Outlook")), "`window_title`"),
+            (changed(&window(), "window_title", json!("Sign in\u{2013}Outlook")), "`window_title`"),
+            (changed(&window(), "reason", json!("")), "`reason`"),
+            (changed(&window(), "reason", json!("why\u{1}")), "`reason`"),
+            (changed(&window(), "reason", json!("w".repeat(501))), "`reason`"),
+            (changed(&window(), "from", json!("f".repeat(121))), "`from`"),
+        ];
+        for (v, want) in cases {
+            let e = refused(&v);
+            assert!(e.contains(want), "{v} was refused with {e}, not with {want}");
+        }
+
+        // The two click coordinates go together, and neither is off the desktop.
+        let mut both = window();
+        both["click_x"] = json!(1);
+        both["click_y"] = json!(4097);
+        assert!(refused(&both).contains("`click_x`"));
+        let mut x = window();
+        x["click_x"] = json!(120);
+        assert!(refused(&x).contains("`click_y`"));
+
+        // Each target takes its own settings and refuses the other's.
+        let w_node = changed(&window(), "node", json!("00000000000053a0"));
+        assert!(refused(&w_node).contains("`node`"), "{w_node}");
+        let w_host = changed(&window(), "host", json!("a.b"));
+        assert!(refused(&w_host).contains("`host`"), "{w_host}");
+        let n_title = changed(&lucinanet(), "window_title", json!("Sign in"));
+        assert!(refused(&n_title).contains("`window_title`"), "{n_title}");
+        let n_click = changed(&lucinanet(), "click_x", json!(120));
+        assert!(refused(&n_click).contains("`click_x`"), "{n_click}");
+        let mut bare = lucinanet();
+        bare.as_object_mut().unwrap().remove("node");
+        assert!(refused(&bare).contains("`node`"));
+    }
+
+    /// There is no value field and none can be added: `deny_unknown_fields`
+    /// refuses one before anything is sent, and the refusal names no value.
+    #[test]
+    fn a_value_cannot_be_asked_for() {
+        for field in ["value", "secret", "password", "secret_value", "env"] {
+            let v = changed(&lucinanet(), field, json!("hunter2-canary"));
+            let e = parse_err(&v);
+            assert!(e.contains("Invalid arguments"), "{field}: {e}");
+            assert!(!e.contains("hunter2"), "{field}: {e}");
+        }
+        let mut no_name = lucinanet();
+        no_name.as_object_mut().unwrap().remove("name");
+        assert!(parse_err(&no_name).contains("Invalid arguments"));
+        let mut no_reason = window();
+        no_reason.as_object_mut().unwrap().remove("reason");
+        assert!(parse_err(&no_reason).contains("Invalid arguments"));
+        let mut wrong_type = window();
+        wrong_type["click_x"] = json!("120");
+        assert!(parse_err(&wrong_type).contains("Invalid arguments"));
+        wrong_type["click_x"] = json!(1.5);
+        assert!(parse_err(&wrong_type).contains("Invalid arguments"));
+    }
+
+    #[test]
+    fn the_plan_names_the_secret_and_the_tool() {
+        for v in [lucinanet(), window()] {
+            let p = parsed(&v).plan();
+            assert!(p.starts_with("1. "), "{p}");
+            assert!(p.contains("\n2. "), "{p}");
+            assert!(p.to_lowercase().contains("find"), "{p}");
+            assert!(p.to_lowercase().contains("run"), "{p}");
+            assert!(p.to_lowercase().contains("lucinet-fill"), "{p}");
+            assert!(p.lines().all(|l| l.chars().count() <= 240), "{p}");
+            lucina_secrets::plan::check(&p).unwrap();
+            for arg in parsed(&v).argv() {
+                assert!((1..=200).contains(&arg.len()), "{arg}");
+            }
+        }
+
+        // A name the redactor reads as a token, or too long for a line, gets the
+        // name-free step instead of an argument with the redactor.
+        const TOKEN: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let token = changed(&lucinanet(), "name", json!(TOKEN));
+        let p = parsed(&token).plan();
+        assert!(!p.contains("ghp_"), "{p}");
+        lucina_secrets::plan::check(&p).unwrap();
+        let long_name = "A".repeat(256);
+        let long = changed(&lucinanet(), "name", json!(long_name.as_str()));
+        let p = parsed(&long).plan();
+        assert!(!p.contains(&long_name), "{p}");
+        assert!(p.lines().all(|l| l.chars().count() <= 240), "{p}");
+        lucina_secrets::plan::check(&p).unwrap();
+    }
+
+    /// What the mock secretary-server was asked, and what it answers.
+    struct Seen {
+        calls: Vec<(String, Value)>,
+        run: (u16, Value),
+        request: (u16, Value),
+    }
+
+    impl Seen {
+        fn answer(&mut self, which: &str, body: Value) -> (u16, Value) {
+            self.calls.push((which.to_owned(), body));
+            if which == "run" {
+                self.run.clone()
+            } else {
+                self.request.clone()
+            }
+        }
+    }
+
+    async fn run_route(
+        State(seen): State<Arc<Mutex<Seen>>>,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        let (status, reply) = seen.lock().unwrap().answer("run", body);
+        (StatusCode::from_u16(status).unwrap(), Json(reply))
+    }
+
+    async fn request_route(
+        State(seen): State<Arc<Mutex<Seen>>>,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        let (status, reply) = seen.lock().unwrap().answer("request", body);
+        (StatusCode::from_u16(status).unwrap(), Json(reply))
+    }
+
+    /// A running mock secretary-server behind a real `Tools`, so the tool is
+    /// tested as it runs: no Lucina secrets, no tetris, no value anywhere.
+    struct Mock {
+        seen: Arc<Mutex<Seen>>,
+        app: Arc<App>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Mock {
+        /// A mock that answers `/v1/secrets/run` with `run_status` and
+        /// `run_reply`, and `/v1/secrets/request` with 200 and `asked`.
+        async fn start(run_status: u16, run_reply: Value, asked: Value) -> Mock {
+            let seen = Arc::new(Mutex::new(Seen {
+                calls: Vec::new(),
+                run: (run_status, run_reply),
+                request: (200, asked),
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = Router::new()
+                .route("/v1/secrets/run", post(run_route))
+                .route("/v1/secrets/request", post(request_route))
+                .with_state(seen.clone());
+            tokio::spawn(async move {
+                axum::serve(listener, server).await.unwrap();
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            let mut cfg = Config::new("https://getsecretary.tech", data).unwrap();
+            cfg.backend_url = format!("http://{addr}");
+            cfg.backend_token = Some("sec_test_device_token".to_owned());
+            Mock {
+                seen,
+                app: App::new(cfg).unwrap(),
+                _dir: dir,
+            }
+        }
+
+        fn calls(&self) -> Vec<(String, Value)> {
+            self.seen.lock().unwrap().calls.clone()
+        }
+
+        async fn call(&self, args: Value) -> Result<String, ToolError> {
+            let caller = Caller {
+                name: "claude-code".to_owned(),
+                kind: CallerKind::ServiceToken,
+                scopes: Scopes::parse_list("computer").unwrap(),
+                id: "t1".to_owned(),
+                depth: 0,
+            };
+            let app: &App = &self.app;
+            let tools = Tools {
+                app,
+                caller: &caller,
+            };
+            let args = args.as_object().unwrap().clone();
+            tools.computer_lucina_secret(&args).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fill_that_worked_is_answered_in_words() {
+        let filled = json!({
+            "name": "AU_UNI_PASSWORD",
+            "project": "lucina",
+            "environment": "prod",
+            "path": "/",
+            "command": "/home/nez/.local/bin/lucinet-fill",
+            "exit": 0,
+            "value": "hunter2-canary",
+            "output": "{\"ok\":true,\"target\":\"lucinanet\",\"role\":\"password_input\",\"host\":\"login.microsoftonline.com\",\"filled\":true,\"submitted\":false}"
+        });
+        let m = Mock::start(200, filled, json!({})).await;
+        let out = m.call(lucinanet()).await.unwrap();
+        assert!(out.contains("AU_UNI_PASSWORD"), "{out}");
+        assert!(out.contains("LucinaNet on login.microsoftonline.com"), "{out}");
+        assert!(out.contains("password_input"), "{out}");
+        assert!(out.contains("the field is filled"), "{out}");
+        assert!(!out.contains("Enter was pressed"), "{out}");
+        assert!(!out.contains("never came back"), "{out}");
+        assert!(!out.contains("hunter2"), "{out}");
+
+        let calls = m.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "run");
+        let body = &calls[0].1;
+        assert_eq!(body["name"], json!("AU_UNI_PASSWORD"));
+        assert_eq!(body["project"], json!("lucina"));
+        assert_eq!(body["environment"], json!("prod"));
+        assert_eq!(body["path"], json!("/"));
+        assert_eq!(body["asking_client"], json!("claude-code"));
+        assert_eq!(body["plan"], json!(parsed(&lucinanet()).plan()));
+        assert_eq!(body["run"][0], json!(FILL));
+        assert_eq!(body["run"][1], json!("--target=lucinanet"));
+        assert_eq!(body["run"][2], json!("--node=00000000000053a0"));
+        assert_eq!(body["run"][3], json!("--host=login.microsoftonline.com"));
+        let run = body["run"].as_array().unwrap();
+        assert_eq!(run.len(), 4);
+        assert!(body.get("reason").is_none(), "the run body carries no reason");
+        assert!(body.get("value").is_none());
+        assert!(body.get("env").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_missing_secret_is_asked_for() {
+        let missing = json!({"error": {"code": "secret_not_found", "message": "no such secret"}});
+        let asked = json!({
+            "name": "AU_UNI_PASSWORD",
+            "project": "lucina",
+            "environment": "prod",
+            "path": "/",
+            "status": "queued"
+        });
+        let m = Mock::start(404, missing, asked).await;
+        let out = m.call(lucinanet()).await.unwrap();
+        assert!(out.contains("AU_UNI_PASSWORD"), "{out}");
+        assert!(out.contains("not in Lucina secrets yet"), "{out}");
+        assert!(out.contains("Queued"), "{out}");
+        assert!(!out.contains("no such secret"), "{out}");
+
+        let calls = m.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "run");
+        assert_eq!(calls[1].0, "request");
+        let body = &calls[1].1;
+        assert_eq!(body["name"], json!("AU_UNI_PASSWORD"));
+        assert_eq!(body["project"], json!("lucina"));
+        assert_eq!(body["reason"], json!("Sign the owner in to his university account."));
+        assert_eq!(body["plan"], json!(parsed(&lucinanet()).plan()));
+        assert_eq!(body["run"][0], json!(FILL));
+        assert_eq!(body["asking_client"], json!("claude-code"));
+        assert!(body.get("value").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_missing_secret_can_be_refused_instead_of_asked_for() {
+        let missing = json!({"error": {"code": "secret_not_found", "message": "no such secret"}});
+        let m = Mock::start(404, missing, json!({})).await;
+        let args = changed(&lucinanet(), "request_if_missing", json!(false));
+        let e = m.call(args).await.unwrap_err();
+        assert!(e.0.contains("not in Lucina secrets yet"), "{}", e.0);
+        assert!(e.0.contains("secret_request"), "{}", e.0);
+        let calls = m.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "run");
+    }
+
+    #[tokio::test]
+    async fn a_fill_that_did_not_happen_is_reported() {
+        let ambiguous = json!({
+            "name": "AU_UNI_PASSWORD",
+            "exit": 1,
+            "output": "{\"ok\":false,\"target\":\"window\",\"error\":\"ambiguous_window\",\"why\":\"2 visible windows match that text\"}"
+        });
+        let m = Mock::start(200, ambiguous, json!({})).await;
+        let mut args = window();
+        args["click_x"] = json!(120);
+        args["click_y"] = json!(240);
+        let out = m.call(args).await.unwrap();
+        assert!(out.contains("ambiguous_window"), "{out}");
+        assert!(out.contains("more than one visible window"), "{out}");
+        assert!(out.contains("2 visible windows match that text"), "{out}");
+        assert!(out.contains("exit 1"), "{out}");
+        assert!(out.contains("never came back"), "{out}");
+        assert!(!out.contains("the field is filled"), "{out}");
+        let body = &m.calls()[0].1;
+        assert_eq!(body["run"][2], json!("--window-b64=U2lnbiBpbiAtIE91dGxvb2s"));
+        assert_eq!(body["run"][3], json!("--click=120:240"));
+
+        // A window the fill did find, and a helper that answered nothing at all.
+        let found = json!({
+            "name": "AU_UNI_PASSWORD",
+            "exit": 0,
+            "output": "{\"ok\":true,\"target\":\"window\",\"window\":\"Sign in - Outlook\",\"filled\":true,\"submitted\":true}"
+        });
+        let m = Mock::start(200, found, json!({})).await;
+        let out = m.call(window()).await.unwrap();
+        assert!(out.contains("the window \"Sign in - Outlook\""), "{out}");
+        assert!(out.contains("Enter was pressed"), "{out}");
+
+        let silent = json!({"name": "AU_UNI_PASSWORD", "exit": 2, "output": "Connection closed"});
+        let m = Mock::start(200, silent, json!({})).await;
+        let out = m.call(lucinanet()).await.unwrap();
+        assert!(out.contains("no_answer"), "{out}");
+        assert!(out.contains("exit 2"), "{out}");
+        assert!(out.contains("LucinaNet on tetris"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn another_refusal_is_words_the_model_can_act_on() {
+        let denied = json!({"error": {"code": "denied", "message": "outside her folder"}});
+        let m = Mock::start(403, denied, json!({})).await;
+        let e = m.call(lucinanet()).await.unwrap_err();
+        assert!(e.0.contains("Lucina secrets refused"), "{}", e.0);
+        assert!(e.0.contains("Nothing was typed"), "{}", e.0);
+        assert_eq!(m.calls().len(), 1);
+
+        let unauthorized = json!({"error": {"code": "unauthorized"}});
+        let m = Mock::start(401, unauthorized, json!({})).await;
+        let e = m.call(window()).await.unwrap_err();
+        assert!(e.0.contains("machine identity"), "{}", e.0);
+        assert_eq!(m.calls().len(), 1);
+
+        let unconfigured = json!({"error": {"code": "secrets_unconfigured"}});
+        let m = Mock::start(503, unconfigured, json!({})).await;
+        let e = m.call(lucinanet()).await.unwrap_err();
+        assert!(e.0.contains("not configured"), "{}", e.0);
+        assert_eq!(m.calls().len(), 1);
     }
 }
