@@ -25,7 +25,7 @@ use std::process::Stdio;
 use std::time::{Duration, SystemTime};
 
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UnixStream};
@@ -47,6 +47,9 @@ const SHOT_PATH: &str = "/run/lucina/net/browser-shot.png";
 pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 /// The longest one browser call waits.
 pub const MAX_TIMEOUT_MS: u64 = 60_000;
+/// The most one follow-up `status` probe waits for the active tab: a probe never
+/// holds up an action that already finished.
+const PROBE_BUDGET: Duration = Duration::from_millis(2_500);
 /// Added to a request's own timeout: connecting, and `ssh` logging in.
 const MARGIN: Duration = Duration::from_secs(10);
 /// `ssh` never waits for a prompt: with no user named, her PC's own
@@ -66,6 +69,399 @@ const KEYS: [&str; 9] = [
 ];
 /// Why nothing was sent when no endpoint is configured.
 const NO_ENDPOINT: &str = "no Lucinet endpoint: set LUCINA_BROWSER_SOCKET, LUCINA_BROWSER_ADDR or LUCINA_BROWSER_SSH";
+
+/// One tab as Lucinet reports it: its number, its title, its address and whether
+/// it is the one drawn (`shown`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabBrief {
+    /// The number `tabs_switch`/`tabs_close` take.
+    pub id: Option<u64>,
+    /// The tab's title, empty when Lucinet reported none.
+    pub title: String,
+    /// The tab's address, empty when Lucinet reported none.
+    pub url: String,
+    /// Whether this is the tab the user is looking at (`shown`/`active`).
+    pub active: bool,
+}
+
+/// The Lucinet tab a browser call happened on: what a failure must name and a
+/// success repeats, so every action points out the active tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LucinetTabContext {
+    /// The active tab's number, when Lucinet gave one.
+    pub active_tab_id: Option<u64>,
+    /// The active tab's title.
+    pub title: Option<String>,
+    /// The active tab's address.
+    pub url: Option<String>,
+    /// How many tabs are open, when the reply carried a tab list.
+    pub tab_count: Option<usize>,
+    /// Every tab, so a caller can pick one to switch to.
+    pub tabs: Vec<TabBrief>,
+    /// A one-line rendering of the active tab, e.g.
+    /// `Lucinet tab #3 "GitHub" (https://github.com/…) [4 tabs open]`.
+    pub summary: String,
+}
+
+impl LucinetTabContext {
+    /// Enough to name the tab without a follow-up `status`: an id or a url, and
+    /// a tab count. A reply that carries less is worth one cheap probe.
+    pub(crate) fn is_complete(&self) -> bool {
+        (self.active_tab_id.is_some() || self.url.is_some()) && self.tab_count.is_some()
+    }
+
+    /// The active tab as `lucina-ax` reports it. Understands a `status` reply
+    /// (`{url, title, tabs: [{id, title, url, shown}]}`), a `tabs`/`list` reply
+    /// (a bare `tabs` array), and a `navigate` reply (`navigated.url`); also
+    /// reads `active_tab` and a top-level `tab_id`. Returns `None` when the
+    /// reply names no tab at all, so a caller knows to ask for `status`.
+    pub fn from_lucinet_reply(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        let text = |val: Option<&Value>| -> Option<String> {
+            val.and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+        };
+        let number = |val: Option<&Value>| -> Option<u64> {
+            match val {
+                Some(Value::Number(n)) => n.as_u64(),
+                Some(Value::String(s)) => s.trim().parse().ok(),
+                _ => None,
+            }
+        };
+        let nested = |parent: &str, key: &str| -> Option<String> {
+            text(obj.get(parent).and_then(|p| p.get(key)))
+        };
+
+        let tabs: Vec<TabBrief> = obj
+            .get("tabs")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| {
+                        let active = t
+                            .get("shown")
+                            .and_then(Value::as_bool)
+                            .or_else(|| t.get("active").and_then(Value::as_bool))
+                            .unwrap_or(false);
+                        Some(TabBrief {
+                            id: number(t.get("id")),
+                            title: text(t.get("title")).unwrap_or_default(),
+                            url: text(t.get("url")).unwrap_or_default(),
+                            active,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tab_count = (!tabs.is_empty()).then_some(tabs.len());
+
+        let active_entry = obj.get("active_tab").filter(|a| a.is_object());
+        let shown = tabs.iter().find(|t| t.active);
+
+        let mut active_tab_id = number(active_entry.and_then(|a| a.get("id")))
+            .or_else(|| shown.and_then(|t| t.id))
+            .or_else(|| number(obj.get("tab_id")));
+        let mut title = text(active_entry.and_then(|a| a.get("title")))
+            .or_else(|| shown.map(|t| t.title.clone()).filter(|t| !t.is_empty()))
+            .or_else(|| text(obj.get("title")))
+            .or_else(|| nested("page_summary", "title"));
+        let mut url = text(active_entry.and_then(|a| a.get("url")))
+            .or_else(|| shown.map(|t| t.url.clone()).filter(|u| !u.is_empty()))
+            .or_else(|| text(obj.get("url")))
+            .or_else(|| nested("navigated", "url"))
+            .or_else(|| nested("page_summary", "url"));
+
+        // Nothing named a tab: fall back to the first one in the list.
+        if active_tab_id.is_none() && title.is_none() && url.is_none() {
+            if let Some(first) = tabs.first() {
+                active_tab_id = first.id;
+                title = (!first.title.is_empty()).then(|| first.title.clone());
+                url = (!first.url.is_empty()).then(|| first.url.clone());
+            }
+        }
+        if active_tab_id.is_none() && title.is_none() && url.is_none() && tabs.is_empty() {
+            return None;
+        }
+        let summary = format_tab_summary(active_tab_id, title.as_deref(), url.as_deref(), tab_count);
+        Some(Self {
+            active_tab_id,
+            title,
+            url,
+            tab_count,
+            tabs,
+            summary,
+        })
+    }
+}
+
+/// `Lucinet tab #3 "GitHub" (https://github.com/…) [4 tabs open]`, dropping the
+/// parts Lucinet did not report.
+fn format_tab_summary(
+    id: Option<u64>,
+    title: Option<&str>,
+    url: Option<&str>,
+    tab_count: Option<usize>,
+) -> String {
+    let mut s = match id {
+        Some(id) => format!("Lucinet tab #{id}"),
+        None => "Lucinet active tab".to_string(),
+    };
+    if let Some(t) = title {
+        s.push_str(&format!(" \"{t}\""));
+    }
+    if let Some(u) = url {
+        s.push_str(&format!(" ({u})"));
+    }
+    if let Some(c) = tab_count {
+        s.push_str(&format!(
+            " [{} {} open]",
+            c,
+            if c == 1 { "tab" } else { "tabs" }
+        ));
+    }
+    s
+}
+
+/// The tab from the action's own reply, filled in from a follow-up `status` when
+/// the action named less.
+fn merge_ctx(
+    base: Option<LucinetTabContext>,
+    probe: Option<LucinetTabContext>,
+) -> Option<LucinetTabContext> {
+    match (base, probe) {
+        (Some(b), None) | (None, Some(b)) => Some(b),
+        (None, None) => None,
+        (Some(b), Some(p)) => {
+            let active_tab_id = b.active_tab_id.or(p.active_tab_id);
+            let title = b.title.or(p.title);
+            let url = b.url.or(p.url);
+            let tab_count = b.tab_count.or(p.tab_count);
+            let tabs = if b.tabs.is_empty() { p.tabs } else { b.tabs };
+            let summary =
+                format_tab_summary(active_tab_id, title.as_deref(), url.as_deref(), tab_count);
+            Some(LucinetTabContext {
+                active_tab_id,
+                title,
+                url,
+                tab_count,
+                tabs,
+                summary,
+            })
+        }
+    }
+}
+
+/// A browser failure with the tab it happened on, so a caller sees which Lucinet
+/// tab was active at the moment of the error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserDiag {
+    /// The underlying refusal or transport failure.
+    pub base: Error,
+    /// The stable `UPPER_SNAKE_CASE` diagnostic code.
+    pub code: &'static str,
+    /// The active tab when the action failed.
+    pub tab: Option<LucinetTabContext>,
+    /// A concrete next step, when one is known.
+    pub hint: Option<String>,
+    /// What the call was expected to carry, when the arguments were wrong.
+    pub expected: Option<String>,
+    /// The bare reason, without the `[CODE]`/`in:`/`hint:` framing.
+    pub reason: String,
+}
+
+impl std::fmt::Display for BrowserDiag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.base)?;
+        if let Some(t) = &self.tab {
+            write!(f, "\nin: {}", t.summary)?;
+        }
+        Ok(())
+    }
+}
+
+/// The code a refusal of a request carries: a bad argument is a bad request, but
+/// a refused missing node/tab/timeout names its own cause.
+pub(crate) fn refusal_code(msg: &str) -> &'static str {
+    let l = msg.to_lowercase();
+    let gone = l.contains("no such")
+        || l.contains("not found")
+        || l.contains("does not exist")
+        || l.contains("stale");
+    if (l.contains("time") && (l.contains("out") || l.contains("exceed"))) || l.contains("timeout") {
+        "BROWSER_TIMEOUT"
+    } else if gone && l.contains("node") {
+        "BROWSER_NODE_NOT_FOUND"
+    } else if gone && l.contains("tab") {
+        "BROWSER_TAB_NOT_FOUND"
+    } else if l.contains("eval") {
+        "BROWSER_EVAL_ERROR"
+    } else {
+        "BROWSER_BAD_REQUEST"
+    }
+}
+
+/// The code a transport failure (a dead socket, a timeout) carries.
+pub(crate) fn transport_code(msg: &str) -> &'static str {
+    let l = msg.to_lowercase();
+    if l.contains("in time") || l.contains("timed out") || l.contains("timeout") || l.contains("wait")
+    {
+        "BROWSER_TIMEOUT"
+    } else if l.contains("eval") {
+        "BROWSER_EVAL_ERROR"
+    } else {
+        "BROWSER_UNAVAILABLE"
+    }
+}
+
+/// The `(expected, hint)` that repairs a refused request, keyed on the field its
+/// message names.
+pub(crate) fn request_repair(msg: &str) -> (Option<&'static str>, &'static str) {
+    let l = msg.to_lowercase();
+    let gone = l.contains("no such") || l.contains("not found") || l.contains("does not exist")
+        || l.contains("stale");
+    if l.contains("url") {
+        (
+            Some("`url`: a string starting with `http://` or `https://`"),
+            "Set `url` to a full address starting with http:// or https:// (for example `https://example.com`).",
+        )
+    } else if gone && l.contains("node") {
+        (
+            Some("`node_id`: a node still on the current page, straight from a fresh `tree`"),
+            "Re-read the tree with browser(action=\"tree\") and use a node_id from it; the page may have moved.",
+        )
+    } else if gone && l.contains("tab") {
+        (
+            Some("`tab_id`: a tab still open, taken from a fresh `tabs_list`"),
+            "Re-read the tabs with browser(action=\"tabs_list\") and use a tab_id from it.",
+        )
+    } else if l.contains("node_id") {
+        (
+            Some("`node_id`: 16 lowercase hex characters straight from a fresh `tree` or `find`"),
+            "Call browser(action=\"tree\") or browser(action=\"find\") and pass a node_id from that result; never guess one.",
+        )
+    } else if l.contains("node_action") {
+        (
+            Some("`node_action`: one of `click`, `type` or `focus`"),
+            "Set `node_action` to one of click, type or focus.",
+        )
+    } else if l.contains("tab") {
+        (
+            Some("`tab_id`: a numeric id taken from `tabs_list`"),
+            "Call browser(action=\"tabs_list\") and set `tab_id` to a numeric id from that result.",
+        )
+    } else if l.contains("key") {
+        (
+            Some("`key`: one of Enter, Escape, Tab, Backspace, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Space"),
+            "Set `key` to one of the supported keys (Enter, Escape, Tab, Backspace, the arrows, Space).",
+        )
+    } else if l.contains("limit") {
+        (
+            Some("`limit`: an integer in 1..=max (find/inspect 256, console 100)"),
+            "Set `limit` to a number within that action's range, or omit it.",
+        )
+    } else if l.contains("expr") {
+        (
+            Some("`expr`: a JavaScript expression to run in the page"),
+            "Set `expr` to the JavaScript expression you want evaluated.",
+        )
+    } else if l.contains("wait") {
+        (
+            Some("`wait_for` or `text`: what to wait for on the page"),
+            "Set `wait_for` (a selector or node) or `text` to wait until it appears.",
+        )
+    } else if l.contains("inspect") {
+        (
+            Some("`inspect`: x and y, a `selector`, or `overlays: true`"),
+            "Give `inspect` both x and y, a `selector`, or `overlays: true`.",
+        )
+    } else if l.contains("click_at") {
+        (
+            Some("`click_at`: both `x` and `y`"),
+            "Give `click_at` both x and y pixel coordinates.",
+        )
+    } else {
+        (
+            None,
+            "Reissue the browser call with arguments matching the `browser` tool schema.",
+        )
+    }
+}
+
+/// The next step for a transport failure, keyed on what went wrong.
+pub(crate) fn unavailable_hint(msg: &str) -> &'static str {
+    let l = msg.to_lowercase();
+    if l.contains("in time") || l.contains("timed out") || l.contains("timeout") {
+        "Lucinet did not answer before the deadline; retry with a larger `timeout_ms`, or check that Lucinet is running on tetris."
+    } else if l.contains("version") {
+        "Ask for a fresh tree (browser(action=\"tree\")) and issue the act on the same connection before the page changes."
+    } else if l.contains("closed") {
+        "Lucinet closed the connection; confirm it is running and the control socket (`LUCINA_BROWSER_SOCKET`) is correct, then retry."
+    } else if l.contains("endpoint") || l.contains("LUCINA_BROWSER_SOCKET") {
+        "Set LUCINA_BROWSER_SOCKET, LUCINA_BROWSER_ADDR or LUCINA_BROWSER_SSH so the server can reach Lucinet on tetris."
+    } else if l.contains("ssh") {
+        "Check that `ssh` reaches tetris (BatchMode, her `~/.ssh/config`) and that lucinet-ctl is installed there."
+    } else {
+        "Confirm Lucinet is running on tetris and its control socket is reachable, then retry."
+    }
+}
+
+/// A `status` request that inherits only the caller's timeout, for a tab probe.
+fn status_request(req: &BrowserRequest) -> BrowserRequest {
+    BrowserRequest {
+        action: BrowserAction::Status,
+        timeout_ms: req.timeout_ms,
+        url: None,
+        query: None,
+        role: None,
+        limit: None,
+        x: None,
+        y: None,
+        selector: None,
+        overlays: None,
+        wait_for: None,
+        text: None,
+        node_id: None,
+        node_action: None,
+        value: None,
+        tab_id: None,
+        key: None,
+        expr: None,
+    }
+}
+
+/// A probe waits a short beat, never the caller's whole budget.
+fn probe_limit(req: &BrowserRequest) -> Duration {
+    Duration::from_millis(req.timeout_ms().min(3_000) + 1_000)
+}
+
+/// Wrap a plain browser failure into one that carries the active tab, keeping the
+/// base variant (and so its `code()`) intact; without a tab it is the original.
+pub(crate) fn with_tab(e: Error, tab: Option<LucinetTabContext>) -> Error {
+    let Some(tab) = tab else { return e };
+    let code = e.diag_code();
+    let reason = match &e {
+        Error::BrowserBadRequest(m) | Error::BrowserUnavailable(m) => m.clone(),
+        _ => return e,
+    };
+    let (expected, hint) = match &e {
+        Error::BrowserBadRequest(m) => {
+            let (ex, h) = request_repair(m);
+            (ex.map(str::to_owned), Some(h.to_owned()))
+        }
+        Error::BrowserUnavailable(m) => (None, Some(unavailable_hint(m).to_owned())),
+        _ => (None, None),
+    };
+    Error::BrowserDiag(Box::new(BrowserDiag {
+        base: e,
+        code,
+        tab: Some(tab),
+        hint,
+        expected,
+        reason,
+    }))
+}
 
 /// Where Lucinet is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -577,7 +973,9 @@ impl BrowserRequest {
         ] {
             if let Some(s) = v {
                 if s.chars().any(char::is_control) {
-                    return Err(format!("{what} contains control characters"));
+                    return Err(format!(
+                        "{what} contains control characters; {what} must be plain text with no newline, tab or other control character"
+                    ));
                 }
             }
         }
@@ -594,7 +992,10 @@ impl BrowserRequest {
                 if id.len() != 16
                     || !id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                 {
-                    return Err("node_id must be 16 lowercase hex characters".to_string());
+                    return Err(
+                        "node_id must be 16 lowercase hex characters taken from a fresh tree or find"
+                            .to_string(),
+                    );
                 }
             }
             BrowserAction::Press => {
@@ -606,12 +1007,12 @@ impl BrowserRequest {
             BrowserAction::TabsSwitch | BrowserAction::TabsClose => {
                 need(&self.tab_id, "tab_id")?;
                 if self.tab_id_u64().is_none() {
-                    return Err("tab_id must be a number".to_string());
+                    return Err("tab_id must be a numeric id taken from tabs_list".to_string());
                 }
             }
             BrowserAction::ClickAt => {
                 if self.x.is_none() || self.y.is_none() {
-                    return Err("click_at needs x and y".to_string());
+                    return Err("click_at needs both x and y page pixels".to_string());
                 }
             }
             BrowserAction::Eval => {
@@ -621,7 +1022,10 @@ impl BrowserRequest {
                 if trimmed(self.wait_for.as_deref()).is_none()
                     && trimmed(self.text.as_deref()).is_none()
                 {
-                    return Err("wait needs wait_for or text".to_string());
+                    return Err(
+                        "wait needs wait_for (a selector or node) or text to wait until it appears"
+                            .to_string(),
+                    );
                 }
             }
             BrowserAction::Find => {
@@ -630,10 +1034,12 @@ impl BrowserRequest {
             BrowserAction::Inspect => {
                 if self.x.is_some() || self.y.is_some() {
                     if self.x.is_none() || self.y.is_none() {
-                        return Err("inspect needs both x and y".to_string());
+                        return Err("inspect needs both x and y (or neither)".to_string());
                     }
                 } else if self.selector.is_none() && self.overlays != Some(true) {
-                    return Err("inspect needs x and y, a selector, or overlays: true".to_string());
+                    return Err(
+                        "inspect needs x and y, a selector, or overlays: true".to_string(),
+                    );
                 }
                 check_limit(self.limit, 256)?;
             }
@@ -714,6 +1120,11 @@ fn check_limit(limit: Option<u32>, max: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// One round trip on an open `lucina-ax` connection: the reply value and the tab
+/// it named, or the failure and the tab that was known when it failed.
+type Answered =
+    Result<(Value, Option<LucinetTabContext>), (Error, Option<LucinetTabContext>)>;
+
 /// One direct browser call on her PC ([`run_browser_on`] on whatever the
 /// environment names).
 pub async fn run_browser(who: &str, req: &BrowserRequest) -> Result<Value, Error> {
@@ -752,46 +1163,98 @@ pub async fn run_browser_on(
                 .map_err(|e| Error::BrowserUnavailable(format!("{addr}: {e}")))?;
             on_socket(stream, req, limit).await
         }
-        BrowserEndpoint::Ssh { .. } => over_ssh(endpoint, &req.ctl_command(), limit).await,
+        BrowserEndpoint::Ssh { .. } => {
+            over_ssh(endpoint, &req.ctl_command(), req, limit).await
+        }
         BrowserEndpoint::Missing(why) => Err(Error::BrowserUnavailable(why.clone())),
     }
 }
 
-/// One `lucina-ax` connection. An `act` travels as two lines on it, because the
-/// `version` it must carry is the version of the `tree` that named its node.
+/// One `lucina-ax` connection, and the active tab reported around it. An `act`
+/// travels as two lines on it, because the `version` it must carry is the version
+/// of the `tree` that named its node. Whatever the action returned, the active
+/// Lucinet tab is pointed out: attached to `lucinet_tab` on success, and folded
+/// into the failure on error. A reply that did not already carry a full tab gets
+/// one cheap `status` probe on the same connection.
 async fn on_socket<T>(stream: T, req: &BrowserRequest, limit: Duration) -> Result<Value, Error>
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut buf = BufReader::new(reader);
-    if !matches!(req.action, BrowserAction::Act) {
-        return round_trip(&mut buf, &mut writer, &req.payload().to_string(), limit).await;
-    }
     // Two lines on one connection share the single timeout budget: both wait
     // only until this deadline, never a fresh `limit` each.
     let deadline = tokio::time::Instant::now() + limit;
     let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
-    let tree = round_trip(&mut buf, &mut writer, &json!({"op": "tree"}).to_string(), left()).await?;
-    let version = tree
-        .get("version")
-        .filter(|v| !v.is_null())
-        .cloned()
-        .ok_or_else(|| {
-            Error::BrowserUnavailable("Lucinet's tree carried no version for the act".to_string())
-        })?;
-    let mut act = req.payload();
-    act["version"] = version;
-    round_trip(&mut buf, &mut writer, &act.to_string(), left()).await
+    let res: Answered = if !matches!(req.action, BrowserAction::Act) {
+        round_trip(&mut buf, &mut writer, &req.payload().to_string(), left()).await
+    } else {
+        match round_trip(&mut buf, &mut writer, &json!({"op": "tree"}).to_string(), left()).await {
+            Ok((tree, _)) => match tree.get("version").filter(|v| !v.is_null()).cloned() {
+                Some(version) => {
+                    let mut act = req.payload();
+                    act["version"] = version;
+                    round_trip(&mut buf, &mut writer, &act.to_string(), left()).await
+                }
+                None => Err((
+                    Error::BrowserUnavailable(
+                        "Lucinet's tree carried no version for the act".to_string(),
+                    ),
+                    None,
+                )),
+            },
+            Err(e) => Err(e),
+        }
+    };
+    match res {
+        Ok((mut out, tab)) => {
+            if let Some(t) = finish_tab(&mut buf, &mut writer, req, tab, left).await {
+                if let Ok(v) = serde_json::to_value(&t) {
+                    out["lucinet_tab"] = v;
+                }
+            }
+            Ok(out)
+        }
+        Err((e, tab)) => {
+            let tab = finish_tab(&mut buf, &mut writer, req, tab, left).await;
+            Err(with_tab(e, tab))
+        }
+    }
 }
 
-/// One request on an open connection: the line out, the answer back.
+/// Fill in the tab a reply left out with one cheap `status` on the same
+/// connection. Best-effort: a peer that already closed the socket gives back
+/// whatever tab was known, and the action is never failed for the probe.
+async fn finish_tab<R, W>(
+    buf: &mut BufReader<R>,
+    writer: &mut W,
+    req: &BrowserRequest,
+    tab: Option<LucinetTabContext>,
+    left: impl Fn() -> Duration,
+) -> Option<LucinetTabContext>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    if tab.as_ref().is_some_and(|t| t.is_complete()) || matches!(req.action, BrowserAction::Status)
+    {
+        return tab;
+    }
+    let budget = left().min(PROBE_BUDGET);
+    match round_trip(buf, writer, &json!({"op": "status"}).to_string(), budget).await {
+        Ok((_, extra)) => merge_ctx(tab, extra),
+        Err(_) => tab,
+    }
+}
+
+/// One request on an open connection: the line out, the answer back, and the tab
+/// the answer named.
 async fn round_trip<R, W>(
     buf: &mut BufReader<R>,
     writer: &mut W,
     line: &str,
     limit: Duration,
-) -> Result<Value, Error>
+) -> Answered
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -800,22 +1263,25 @@ where
         writer
             .write_all(line.as_bytes())
             .await
-            .map_err(|e| Error::BrowserUnavailable(format!("Lucinet: {e}")))?;
+            .map_err(|e| (Error::BrowserUnavailable(format!("Lucinet: {e}")), None))?;
         writer
             .write_all(b"\n")
             .await
-            .map_err(|e| Error::BrowserUnavailable(format!("Lucinet: {e}")))?;
+            .map_err(|e| (Error::BrowserUnavailable(format!("Lucinet: {e}")), None))?;
         writer
             .flush()
             .await
-            .map_err(|e| Error::BrowserUnavailable(format!("Lucinet: {e}")))?;
+            .map_err(|e| (Error::BrowserUnavailable(format!("Lucinet: {e}")), None))?;
         let mut l = String::new();
         loop {
             l.clear();
             match buf.read_line(&mut l).await {
                 Ok(0) => {
-                    return Err(Error::BrowserUnavailable(
-                        "Lucinet closed the socket without answering".to_string(),
+                    return Err((
+                        Error::BrowserUnavailable(
+                            "Lucinet closed the socket without answering".to_string(),
+                        ),
+                        None,
                     ));
                 }
                 Ok(_) => {
@@ -825,24 +1291,33 @@ where
                     }
                     return parse_answer(t);
                 }
-                Err(e) => return Err(Error::BrowserUnavailable(format!("Lucinet: {e}"))),
+                Err(e) => {
+                    return Err((Error::BrowserUnavailable(format!("Lucinet: {e}")), None))
+                }
             }
         }
     };
     match timeout(limit, round).await {
-        Ok(inner) => inner,
-        Err(_) => Err(Error::BrowserUnavailable(
-            "Lucinet did not answer in time".to_string(),
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err((
+            Error::BrowserUnavailable("Lucinet did not answer in time".to_string()),
+            None,
         )),
     }
 }
 
-/// One answer line: Lucinet's JSON, or its refusal of the request. Lucinet
-/// refuses with `ok: false` and the reason under `error` or under `why`.
-fn parse_answer(line: &str) -> Result<Value, Error> {
+/// One answer line: Lucinet's JSON and the tab it named, or its refusal of the
+/// request with whatever tab the refusal carried. Lucinet refuses with
+/// `ok: false` and the reason under `error` or under `why`.
+fn parse_answer(line: &str) -> Answered {
     let v: Value = serde_json::from_str(line.trim()).map_err(|_| {
-        Error::BrowserUnavailable("Lucinet answered something that is not JSON".to_string())
+        (
+            Error::BrowserUnavailable("Lucinet answered something that is not JSON".to_string()),
+            None,
+        )
     })?;
+    let tab = LucinetTabContext::from_lucinet_reply(&v);
     if v.get("ok") == Some(&json!(false)) {
         let why = ["error", "why"]
             .into_iter()
@@ -853,26 +1328,71 @@ fn parse_answer(line: &str) -> Result<Value, Error> {
                 other => other.to_string(),
             })
             .unwrap_or_else(|| "Lucinet refused the request".to_string());
-        return Err(Error::BrowserBadRequest(why));
+        return Err((Error::BrowserBadRequest(why), tab));
     }
     if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
         let message = match err {
             Value::String(s) => s.clone(),
             other => other.to_string(),
         };
-        return Err(Error::BrowserBadRequest(message));
+        return Err((Error::BrowserBadRequest(message), tab));
     }
-    Ok(v)
+    Ok((v, tab))
 }
 
-/// Her PC over ssh: one `lucinet-ctl --json` subcommand, every argument either a
-/// number or single-quoted, so nothing in it can end the word.
+/// Her PC over ssh: one `lucinet-ctl --json` subcommand, and the active tab
+/// pointed out around its result.
 async fn over_ssh(
     endpoint: &BrowserEndpoint,
     command: &str,
+    req: &BrowserRequest,
     limit: Duration,
 ) -> Result<Value, Error> {
-    let dest = endpoint.ssh_destination()?;
+    match ssh_exec(endpoint, command, limit).await {
+        Ok((mut out, tab)) => {
+            let tab = if tab.as_ref().is_some_and(|t| t.is_complete()) {
+                tab
+            } else {
+                merge_ctx(tab, probe_ssh(endpoint, req).await)
+            };
+            if let Some(t) = tab {
+                if let Ok(v) = serde_json::to_value(&t) {
+                    out["lucinet_tab"] = v;
+                }
+            }
+            Ok(out)
+        }
+        Err((e, tab)) => {
+            let tab = if tab.is_some() { tab } else { probe_ssh(endpoint, req).await };
+            Err(with_tab(e, tab))
+        }
+    }
+}
+
+/// A best-effort `status` on a fresh ssh call for the active tab, never the one
+/// that just failed.
+async fn probe_ssh(
+    endpoint: &BrowserEndpoint,
+    req: &BrowserRequest,
+) -> Option<LucinetTabContext> {
+    if matches!(req.action, BrowserAction::Status) {
+        return None;
+    }
+    let status = status_request(req);
+    let limit = probe_limit(&status);
+    match ssh_exec(endpoint, &status.ctl_command(), limit).await {
+        Ok((_, tab)) => tab,
+        Err(_) => None,
+    }
+}
+
+/// The ssh run itself: one `lucinet-ctl --json` subcommand, every argument either
+/// a number or single-quoted, so nothing in it can end the word.
+async fn ssh_exec(endpoint: &BrowserEndpoint, command: &str, limit: Duration) -> Answered {
+    let dest = match endpoint.ssh_destination() {
+        Ok(d) => d,
+        Err(e) => return Err((e, None)),
+    };
     let mut cmd = Command::new("ssh");
     cmd.args(SSH_OPTS)
         .arg(dest)
@@ -887,12 +1407,16 @@ async fn over_ssh(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let out = timeout(limit, cmd.output())
-        .await
-        .map_err(|_| {
-            Error::BrowserUnavailable("lucinet-ctl over ssh did not answer in time".to_string())
-        })?
-        .map_err(|e| Error::BrowserUnavailable(format!("ssh: {e}")))?;
+    let out = match timeout(limit, cmd.output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return Err((Error::BrowserUnavailable(format!("ssh: {e}")), None)),
+        Err(_) => {
+            return Err((
+                Error::BrowserUnavailable("lucinet-ctl over ssh did not answer in time".to_string()),
+                None,
+            ))
+        }
+    };
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let first = err
@@ -901,16 +1425,25 @@ async fn over_ssh(
             .unwrap_or("")
             .chars().take(200)
             .collect::<String>();
-        return Err(Error::BrowserUnavailable(format!(
-            "lucinet-ctl over ssh failed: {first}"
-        )));
+        return Err((
+            Error::BrowserUnavailable(format!("lucinet-ctl over ssh failed: {first}")),
+            None,
+        ));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let line = stdout
+    let line = match stdout
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .ok_or_else(|| Error::BrowserUnavailable("lucinet-ctl printed nothing".to_string()))?;
+    {
+        Some(l) => l,
+        None => {
+            return Err((
+                Error::BrowserUnavailable("lucinet-ctl printed nothing".to_string()),
+                None,
+            ))
+        }
+    };
     parse_answer(line)
 }
 
@@ -1019,9 +1552,9 @@ mod tests {
         (handle, path)
     }
 
-    /// A Lucinet that answers the `tree` of an `act` with a version, then answers
-    /// with the `act` line it was sent.
-    async fn tree_then_act() -> (tokio::task::JoinHandle<Value>, std::net::SocketAddr) {
+    /// A Lucinet that answers the `tree` of an `act` with a version, echoes the
+    /// `act`, then answers the tab probe: three lines on one connection.
+    async fn tree_then_status_act() -> (tokio::task::JoinHandle<Value>, std::net::SocketAddr) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
@@ -1030,8 +1563,6 @@ mod tests {
             let mut buf = BufReader::new(reader);
             let mut line = String::new();
             buf.read_line(&mut line).await.unwrap();
-            let tree: Value = serde_json::from_str(line.trim()).unwrap();
-            assert_eq!(tree, json!({"op": "tree"}), "the tree comes first");
             writer
                 .write_all(b"{\"ok\": true, \"version\": 7}\n")
                 .await
@@ -1042,8 +1573,52 @@ mod tests {
                 .write_all(format!("{}\n", act.trim()).as_bytes())
                 .await
                 .unwrap();
+            // The engine asks for the tab on this same connection.
+            let mut probe = String::new();
+            buf.read_line(&mut probe).await.unwrap();
+            let asked: Value = serde_json::from_str(probe.trim()).unwrap();
+            assert_eq!(asked, json!({"op": "status"}));
+            writer
+                .write_all(
+                    b"{\"ok\": true, \"tabs\": [{\"id\": 1, \"url\": \"https://lucina.test/start\"}]}\n",
+                )
+                .await
+                .unwrap();
             writer.flush().await.unwrap();
             serde_json::from_str(act.trim()).unwrap()
+        });
+        (handle, addr)
+    }
+
+    /// A Lucinet that answers the first line with a reply that names no tab, and
+    /// the `status` probe on the same connection with the active tab.
+    async fn answer_then_status(first: &str, status: &str) -> (
+        tokio::task::JoinHandle<()>,
+        std::net::SocketAddr,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (first, status) = (first.to_owned(), status.to_owned());
+        let handle = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = tokio::io::split(stream);
+            let mut buf = BufReader::new(reader);
+            let mut line = String::new();
+            buf.read_line(&mut line).await.unwrap();
+            writer
+                .write_all(format!("{first}\n").as_bytes())
+                .await
+                .unwrap();
+            // The engine must come back for the tab on this same connection.
+            let mut probe = String::new();
+            buf.read_line(&mut probe).await.unwrap();
+            let asked: Value = serde_json::from_str(probe.trim()).unwrap();
+            assert_eq!(asked, json!({"op": "status"}), "the tab is read with a status probe");
+            writer
+                .write_all(format!("{status}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
         });
         (handle, addr)
     }
@@ -1174,9 +1749,12 @@ mod tests {
         let endpoint = BrowserEndpoint::Addr(addr.to_string());
         let go = req(json!({"action": "navigate", "url": "https://example.com"}));
         control().take(SandboxId::Workspace, "test");
-        assert_eq!(
-            run_browser_on(&endpoint, "lucina", &go).await.unwrap_err(),
-            Error::OwnerDriving
+        let owned = run_browser_on(&endpoint, "lucina", &go).await.unwrap_err();
+        assert_eq!(owned, Error::OwnerDriving);
+        assert_eq!(owned.diag_code(), "OWNER_DRIVING");
+        assert!(
+            owned.hint().unwrap().contains("read-only actions"),
+            "the hint must list the still-working reads: {owned:?}"
         );
         control().release(SandboxId::Workspace, "test");
         assert_eq!(
@@ -1552,7 +2130,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_act_is_two_lines_and_carries_the_version_of_the_tree() {
-        let (server, addr) = tree_then_act().await;
+        let (server, addr) = tree_then_status_act().await;
         let stream = TcpStream::connect(addr).await.unwrap();
         let act = req(json!({
             "action": "act",
@@ -1561,13 +2139,21 @@ mod tests {
         }));
         let out = on_socket(stream, &act, Duration::from_secs(20)).await.unwrap();
         assert_eq!(
-            out,
-            json!({
-                "op": "act",
-                "id": "0123456789abcdef",
-                "action": "click",
-                "version": 7
-            })
+            out["op"],
+            json!("act"),
+            "the engine echoes the act it ran"
+        );
+        assert_eq!(out["id"], json!("0123456789abcdef"));
+        assert_eq!(out["action"], json!("click"));
+        assert_eq!(
+            out["version"],
+            json!(7),
+            "the act carries the version of the tree"
+        );
+        assert_eq!(
+            out["lucinet_tab"]["summary"].as_str().unwrap(),
+            "Lucinet tab #1 (https://lucina.test/start) [1 tab open]",
+            "the tab is pointed out on every successful action"
         );
         server.await.unwrap();
     }
@@ -1827,7 +2413,186 @@ mod tests {
         }));
         let stream = TcpStream::connect(addr).await.unwrap();
         let e = on_socket(stream, &act, Duration::from_secs(20)).await.unwrap_err();
+        // The tab could not be read either, so the plain variant survives.
+        assert_eq!(
+            e,
+            Error::BrowserUnavailable("Lucinet's tree carried no version for the act".to_owned())
+        );
         assert_eq!(e.code(), "browser_unavailable");
+        assert_eq!(e.diag_code(), "BROWSER_UNAVAILABLE");
+        assert!(
+            e.hint().unwrap().contains("browser(action=\"tree\")"),
+            "the hint must name the repair: {e:?}"
+        );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn a_status_reply_becomes_a_full_tab_context() {
+        let reply = json!({
+            "ok": true,
+            "url": "https://github.com/trending",
+            "title": "Trending · GitHub",
+            "tabs": [
+                {"id": 3, "title": "Trending · GitHub", "url": "https://github.com/trending", "shown": true},
+                {"id": 4, "title": "Inbox", "url": "https://mail.example.com", "shown": false}
+            ]
+        });
+        let tab = LucinetTabContext::from_lucinet_reply(&reply).expect("a status names a tab");
+        assert_eq!(tab.active_tab_id, Some(3));
+        assert_eq!(tab.title.as_deref(), Some("Trending · GitHub"));
+        assert_eq!(tab.tab_count, Some(2));
+        assert_eq!(tab.tabs.len(), 2);
+        assert!(tab.tabs[0].active && !tab.tabs[1].active);
+        assert!(tab.is_complete());
+        assert_eq!(
+            tab.summary,
+            "Lucinet tab #3 \"Trending · GitHub\" (https://github.com/trending) [2 tabs open]"
+        );
+    }
+
+    #[test]
+    fn a_tabs_list_reply_names_the_tabs_it_sees() {
+        // A `tabs_list`/`tabs` reply has no shown tab: the first one stands in, so
+        // the action still points at a tab without a further probe.
+        let reply = json!({
+            "ok": true,
+            "tabs": [
+                {"id": 1, "title": "A", "url": "https://a.example"},
+                {"id": 2, "title": "B", "url": "https://b.example"}
+            ]
+        });
+        let tab = LucinetTabContext::from_lucinet_reply(&reply).expect("a tabs list names tabs");
+        assert_eq!(tab.tab_count, Some(2));
+        assert_eq!(tab.tabs.len(), 2);
+        assert_eq!(tab.active_tab_id, Some(1), "with no tab shown the first stands in");
+        assert!(tab.is_complete());
+    }
+
+    #[test]
+    fn a_bare_page_url_is_merged_with_a_probe_that_counts_the_tabs() {
+        // A reply that names the page but not the tab count is not enough on its
+        // own; a status probe supplies the count and the active id, while the page
+        // the action reported is kept.
+        let base =
+            LucinetTabContext::from_lucinet_reply(&json!({"ok": true, "url": "https://b.example", "title": "B"}))
+                .unwrap();
+        assert!(!base.is_complete(), "a bare url with no tab count needs a probe");
+        let probe = LucinetTabContext::from_lucinet_reply(&json!({
+            "ok": true,
+            "tabs": [{"id": 5, "url": "https://b.example"}]
+        }))
+        .unwrap();
+        let merged = merge_ctx(Some(base), Some(probe)).unwrap();
+        assert_eq!(merged.tab_count, Some(1));
+        assert_eq!(merged.active_tab_id, Some(5));
+        assert_eq!(merged.url.as_deref(), Some("https://b.example"));
+        assert_eq!(merged.title.as_deref(), Some("B"), "the action's own title wins");
+    }
+
+    #[test]
+    fn a_reply_with_no_page_and_no_tabs_carries_no_tab_context() {
+        assert!(LucinetTabContext::from_lucinet_reply(&json!({"ok": true, "version": 7})).is_none());
+        assert!(LucinetTabContext::from_lucinet_reply(&json!("not an object")).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_read_that_names_no_tab_is_probed_on_the_same_socket() {
+        // A `find` whose reply carries no tab: `run_browser_on` must still point
+        // the tab out, by asking for status on the same connection.
+        let (server, addr) = answer_then_status(
+            r#"{"ok": true, "op": "find", "nodes": []}"#,
+            r#"{"ok": true, "url": "https://lucina.test/start", "title": "Lucina", "tabs": [{"id": 12, "url": "https://lucina.test/start", "shown": true}, {"id": 13, "url": "https://b.example", "shown": false}, {"id": 14, "url": "https://c.example", "shown": false}]}"#,
+        )
+        .await;
+        let out = run_browser_on(
+            &BrowserEndpoint::Addr(addr.to_string()),
+            "lucina",
+            &req(json!({"action": "find", "query": "wolt"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out["lucinet_tab"]["summary"].as_str().unwrap(),
+            "Lucinet tab #12 \"Lucina\" (https://lucina.test/start) [3 tabs open]"
+        );
+        assert_eq!(out["lucinet_tab"]["tab_count"], json!(3));
+        // The action's own result is untouched by the probe.
+        assert_eq!(out["op"], json!("find"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failure_names_the_active_lucinet_tab() {
+        // The node is gone, but Lucinet is still showing tab #3: the failure must
+        // say so, and upgrade to a stable `[BROWSER_*]` code with a repair hint.
+        let (server, addr) = answer_then_status(
+            r#"{"ok": false, "error": "no such node 0123456789abcdef"}"#,
+            r#"{"ok": true, "url": "https://github.com/trending", "title": "Trending", "tabs": [{"id": 3, "url": "https://github.com/trending", "shown": true}]}"#,
+        )
+        .await;
+        let e = run_browser_on(
+            &BrowserEndpoint::Addr(addr.to_string()),
+            "lucina",
+            &req(json!({"action": "find", "query": "wolt"})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.diag_code(), "BROWSER_NODE_NOT_FOUND");
+        // The tab is named inside the error the caller reads.
+        assert!(e.to_string().contains("in: Lucinet tab #3"), "{e}");
+        // Framed as an AI-first diagnostic it also carries the stable code, the
+        // expectation and a repair hint that names the very next call.
+        let diag = e.to_diagnostic_json();
+        let message = diag["error"].as_str().unwrap();
+        assert!(message.starts_with("[BROWSER_NODE_NOT_FOUND]"), "{message}");
+        assert!(message.contains("in: Lucinet tab #3"), "{message}");
+        assert!(message.contains("browser(action=\"tree\")"), "{message}");
+        let tab = e.lucinet_tab().expect("the failure carries the tab");
+        assert_eq!(tab.active_tab_id, Some(3));
+        assert_eq!(diag["code"], json!("BROWSER_NODE_NOT_FOUND"));
+        assert_eq!(diag["lucinet_tab"]["active_tab_id"], json!(3));
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn a_browser_code_travels_as_ai_first_json() {
+        let e = Error::BrowserBadRequest("no such node 0123456789abcdef".to_owned());
+        assert_eq!(e.diag_code(), "BROWSER_NODE_NOT_FOUND");
+        assert_eq!(e.code(), "bad_request", "the wire code is unchanged");
+        let json = e.to_diagnostic_json();
+        let message = json["error"].as_str().unwrap();
+        assert!(message.starts_with("[BROWSER_NODE_NOT_FOUND]"), "{message}");
+        assert!(message.contains("expected:"), "{message}");
+        assert!(message.contains("hint:"), "{message}");
+        assert_eq!(json["code"], json!("BROWSER_NODE_NOT_FOUND"));
+        assert!(json["expected"].is_string());
+        assert!(json["hint"].is_string());
+        assert!(json.get("lucinet_tab").is_none(), "no tab was known here");
+    }
+
+    #[test]
+    fn the_browser_policy_hint_points_at_lucinet() {
+        let e = Error::BrowserPolicy;
+        assert_eq!(e.diag_code(), "SANDBOX_DENIED");
+        assert_eq!(e.code(), "bad_request", "the wire code is unchanged");
+        assert!(
+            e.hint()
+                .unwrap()
+                .contains("Use the `browser` tool to drive Lucinet"),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn a_status_reply_with_no_tab_list_summarises_the_page_alone() {
+        let tab = LucinetTabContext::from_lucinet_reply(&json!({
+            "ok": true,
+            "url": "https://lucina.test/start"
+        }))
+        .expect("a url is a tab");
+        assert_eq!(tab.active_tab_id, None);
+        assert_eq!(tab.tab_count, None);
+        assert_eq!(tab.summary, "Lucinet active tab (https://lucina.test/start)");
     }
 }

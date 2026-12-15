@@ -161,6 +161,13 @@ pub enum Error {
     /// Lucinet could not be reached: no endpoint, a dead socket, no answer.
     #[error("Lucinet's browser is not reachable: {0}")]
     BrowserUnavailable(String),
+    /// A browser action failed with the active Lucinet tab known: the tab is
+    /// named inside the message (`in: Lucinet tab …`), and a stable code, repair
+    /// hint and expectation travel with it. Kept separate from the plain
+    /// variants so `==` comparisons and the wire `code()` stay honest when no
+    /// tab was read.
+    #[error("{0}")]
+    BrowserDiag(Box<crate::browser::BrowserDiag>),
 }
 
 impl Error {
@@ -191,7 +198,131 @@ impl Error {
             Self::OwnerIdle => "owner_idle",
             Self::Viewer(_) => "viewer_unavailable",
             Self::BrowserUnavailable(_) => "browser_unavailable",
+            // A browser failure with its tab known reports the very code it would
+            // without the tab: the wire codes are unchanged.
+            Self::BrowserDiag(d) => d.base.code(),
         }
+    }
+
+    /// The stable `UPPER_SNAKE_CASE` diagnostic code, in the Blaze / Solid v2
+    /// `[CODE]` style an AI reads first. This is distinct from [`Error::code`],
+    /// the lowercase wire code every existing caller and API contract relies on,
+    /// which is never changed here.
+    pub fn diag_code(&self) -> &'static str {
+        match self {
+            Self::OwnerDriving => "OWNER_DRIVING",
+            Self::BrowserBadRequest(m) => crate::browser::refusal_code(m),
+            Self::BrowserUnavailable(m) => crate::browser::transport_code(m),
+            Self::BrowserDiag(d) => d.code,
+            Self::BrowserPolicy | Self::SecondBrowser | Self::Sandbox(_) => "SANDBOX_DENIED",
+            Self::BadRequest | Self::FocusUnverified => "COMPUTER_BAD_REQUEST",
+            Self::NotEnabled
+            | Self::Busy
+            | Self::LauncherUnavailable
+            | Self::RecoveryRequired
+            | Self::UnconfirmedCancel
+            | Self::GatewayStopFailed
+            | Self::QuotaExhausted
+            | Self::Viewer(_) => "COMPUTER_UNAVAILABLE",
+            Self::NotCompleted | Self::Failed | Self::InvalidStream => "COMPUTER_FAILED",
+            Self::Deadline => "COMPUTER_TIMEOUT",
+            Self::Cancelled => "COMPUTER_CANCELLED",
+            Self::NotDriving => "COMPUTER_NOT_DRIVING",
+            Self::OwnerIdle => "COMPUTER_OWNER_IDLE",
+            Self::OutputLimit => "COMPUTER_OUTPUT_LIMIT",
+        }
+    }
+
+    /// The active Lucinet tab, when a browser failure carried one, so the caller
+    /// learns which tab it happened on.
+    pub fn lucinet_tab(&self) -> Option<&crate::browser::LucinetTabContext> {
+        match self {
+            Self::BrowserDiag(d) => d.tab.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// One concrete next step that repairs this failure, in the AI's terms.
+    pub fn hint(&self) -> Option<String> {
+        Some(match self {
+            Self::OwnerDriving => "Giuseppe is currently driving the live view; read-only actions (`status`, `tree`, `find`, `tabs_list`, `screenshot`, `console`, `inspect`) still work, or wait until he releases control.".to_string(),
+            Self::BrowserBadRequest(m) => crate::browser::request_repair(m).1.to_string(),
+            Self::BrowserUnavailable(m) => crate::browser::unavailable_hint(m).to_string(),
+            Self::BrowserDiag(d) => match &d.hint {
+                Some(h) => h.clone(),
+                None => match &d.base {
+                    Self::BrowserBadRequest(m) => crate::browser::request_repair(m).1.to_string(),
+                    _ => crate::browser::unavailable_hint(&d.reason).to_string(),
+                },
+            },
+            Self::BrowserPolicy => "Use the `browser` tool to drive Lucinet instead of launching Firefox or Chromium.".to_string(),
+            Self::SecondBrowser => "Attach to the open Chromium window with get_window_state, click and type_text; never launch an isolated profile or a second browser.".to_string(),
+            Self::FocusUnverified => "Click the field first and confirm the click worked, or place focus yourself by passing element_token or both x and y with this call.".to_string(),
+            Self::Sandbox(m) => sandbox_hint(m),
+            Self::NotEnabled => "Enable Lucina's computer use (LUCINA_COMPUTER_USE_ENABLED=true) and set a valid launcher path.".to_string(),
+            Self::Busy => "Wait for the running computer task to finish, or ask to stop it, before starting another.".to_string(),
+            Self::NotDriving => "Take over the computer first (the live view or a takeover call), then send input.".to_string(),
+            Self::OwnerIdle => "The desktop went back to Lucina after the owner idled; take over again before driving it.".to_string(),
+            _ => return None,
+        })
+    }
+
+    /// What the arguments or preconditions were expected to be, when they were
+    /// wrong; `None` when nothing about the input was the problem.
+    pub fn expected(&self) -> Option<String> {
+        match self {
+            Self::BrowserBadRequest(m) => crate::browser::request_repair(m).0.map(str::to_owned),
+            Self::BrowserDiag(d) => match &d.expected {
+                Some(e) => Some(e.clone()),
+                None => match &d.base {
+                    Self::BrowserBadRequest(m) => {
+                        crate::browser::request_repair(m).0.map(str::to_owned)
+                    }
+                    _ => None,
+                },
+            },
+            _ => None,
+        }
+    }
+
+    /// The failure as an AI-first diagnostic object: a `[CODE] …` message that
+    /// already names the active Lucinet tab (`in: …`), what was expected and how
+    /// to repair it, alongside the same facts as structured fields.
+    pub fn to_diagnostic_json(&self) -> Value {
+        let mut message = format!("[{}] {self}", self.diag_code());
+        if let Some(e) = self.expected() {
+            message.push_str(&format!("\nexpected: {e}"));
+        }
+        if let Some(h) = self.hint() {
+            message.push_str(&format!("\nhint: {h}"));
+        }
+        let mut o = json!({"error": message, "code": self.diag_code()});
+        if let Some(e) = self.expected() {
+            o["expected"] = json!(e);
+        }
+        if let Some(h) = self.hint() {
+            o["hint"] = json!(h);
+        }
+        if let Some(t) = self.lucinet_tab() {
+            if let Ok(v) = serde_json::to_value(t) {
+                o["lucinet_tab"] = v;
+            }
+        }
+        o
+    }
+}
+
+/// The repair step for a sandbox (MCP proxy) failure, keyed on what it reported.
+fn sandbox_hint(msg: &str) -> String {
+    let l = msg.to_lowercase();
+    if l.contains("host") || l.contains("path") {
+        "Use an absolute path inside the sandbox; the host filesystem is never reachable from a computer tool.".to_string()
+    } else if l.contains("empty") {
+        "Give a non-empty value for this field.".to_string()
+    } else if l.contains("object") {
+        "Pass the tool arguments as a JSON object.".to_string()
+    } else {
+        "Confirm the Cua sandbox daemon is running and the space name is correct; a denied path or unknown space fails the same way.".to_string()
     }
 }
 

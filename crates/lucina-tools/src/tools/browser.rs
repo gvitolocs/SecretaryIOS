@@ -65,10 +65,42 @@ impl Tool for BrowserTool {
     }
 
     async fn call(&self, args: Value, _ctx: &Ctx) -> ToolResult {
-        let r: BrowserRequest = super::args(args)?;
-        let err = |e: lucina_computer_use::Error| ToolError::new(format!("{}: {e}", e.code()));
-        let out = run_browser("lucina", &r).await.map_err(err)?;
-        Ok(json!({"action": r.action.as_str(), "result": out}))
+        let r: BrowserRequest = super::args_for::<BrowserRequest>("browser", args)?;
+        let out = run_browser("lucina", &r)
+            .await
+            .map_err(|e| browser_error(&r, e))?;
+        Ok(success_json(&r, out))
+    }
+}
+
+/// A Lucinet failure as an AI-first `[CODE]` diagnostic: the stable code, the
+/// message (which already names the active tab), where it happened, and the
+/// expectation and hint that repair it.
+fn browser_error(r: &BrowserRequest, e: lucina_computer_use::Error) -> ToolError {
+    let mut err = ToolError::diag(e.diag_code(), e.to_string()).with_context(json!({
+        "tool": "browser",
+        "action": r.action.as_str(),
+        "lucinet_tab": e.lucinet_tab(),
+    }));
+    if let Some(expected) = e.expected() {
+        err = err.with_expected(expected);
+    }
+    if let Some(hint) = e.hint() {
+        err = err.with_hint(hint);
+    }
+    err
+}
+
+/// The tool result on success: the action, the Lucinet tab it ran on hoisted to
+/// the top so every call points the tab out, and the raw reply under `result`.
+fn success_json(r: &BrowserRequest, mut out: Value) -> Value {
+    match out.as_object_mut().and_then(|o| o.remove("lucinet_tab")) {
+        Some(tab) => json!({
+            "action": r.action.as_str(),
+            "lucinet_tab": tab,
+            "result": out,
+        }),
+        None => json!({"action": r.action.as_str(), "result": out}),
     }
 }
 
@@ -78,8 +110,9 @@ mod tests {
 
     use serde_json::{json, Value};
 
-    use super::BrowserTool;
+    use super::{browser_error, success_json, BrowserTool};
     use crate::{Ctx, SideEffect, Tool, ToolEnv, ToolResult};
+    use lucina_computer_use::browser::{BrowserRequest, LucinetTabContext};
 
     fn ctx(dir: &std::path::Path) -> Ctx {
         Ctx::new(Arc::new(ToolEnv::new(dir, chrono_tz::Europe::Rome)), "web", "s1")
@@ -178,13 +211,89 @@ mod tests {
     async fn a_request_that_is_not_ok_never_reaches_her_pc() {
         let dir = tempfile::tempdir().unwrap();
         let c = ctx(dir.path());
+        // A local refusal never opens a connection at all, and arrives as a
+        // structured `[BROWSER_*]` diagnostic that names what was expected.
         let e = call(json!({"action": "navigate"}), &c).await.unwrap_err();
-        assert!(e.0.contains("url is required"), "{}", e.0);
-        let e = call(json!({"action": "press", "key": "ctrl+c"}), &c).await.unwrap_err();
-        assert!(e.0.contains("bad_request"), "{}", e.0);
+        assert!(e.0.contains("[BROWSER_BAD_REQUEST]"), "{e}");
+        assert!(e.0.contains("url is required"), "{e}");
+        assert!(e.0.contains("expected:"), "{e}");
+        assert!(e.0.contains("hint:"), "{e}");
+        assert_eq!(e.code(), "BROWSER_BAD_REQUEST");
+        let e = call(
+            json!({"action": "act", "node_action": "click", "node_id": "zz"}),
+            &c,
+        )
+        .await
+        .unwrap_err();
+        assert!(e.0.contains("[BROWSER_BAD_REQUEST]"), "{e}");
+        assert!(e.0.contains("16 lowercase hex characters"), "{e}");
+        // A call that is not even a valid request is refused while parsing.
         let e = call(json!({"action": "status", "nope": true}), &c).await.unwrap_err();
-        assert!(e.0.contains("invalid arguments"), "{}", e.0);
+        assert!(e.0.contains("invalid arguments"), "{e}");
         let e = call(json!({}), &c).await.unwrap_err();
-        assert!(e.0.contains("invalid arguments"), "{}", e.0);
+        assert!(e.0.contains("invalid arguments"), "{e}");
+    }
+
+    #[test]
+    fn a_failure_is_handed_to_the_ai_with_the_tab_and_repair() {
+        let r = serde_json::from_value::<BrowserRequest>(json!({"action": "act"})).unwrap();
+        // A transport failure with no tab: still a stable code and a hint.
+        let plain = lucina_computer_use::Error::BrowserUnavailable(
+            "Lucinet did not answer in time".to_string(),
+        );
+        let e = browser_error(&r, plain);
+        assert_eq!(e.code(), "BROWSER_TIMEOUT");
+        assert!(e.0.contains("[BROWSER_TIMEOUT]"), "{e}");
+        assert!(e.0.contains("hint:"), "{e}");
+        assert!(e.to_json()["context"]["action"] == json!("act"));
+        assert!(e.to_json()["context"].get("lucinet_tab").is_some());
+    }
+
+    #[test]
+    fn a_failure_that_knows_the_tab_points_at_it() {
+        let r = serde_json::from_value::<BrowserRequest>(json!({"action": "act"})).unwrap();
+        let tab = LucinetTabContext {
+            active_tab_id: Some(3),
+            title: Some("Trending".to_string()),
+            url: Some("https://github.com/trending".to_string()),
+            tab_count: Some(2),
+            tabs: vec![],
+            summary: "Lucinet tab #3 \"Trending\" (https://github.com/trending) [2 tabs open]"
+                .to_string(),
+        };
+        let diag = lucina_computer_use::browser::BrowserDiag {
+            base: lucina_computer_use::Error::BrowserBadRequest(
+                "no such node 0123456789abcdef".to_string(),
+            ),
+            code: "BROWSER_NODE_NOT_FOUND",
+            tab: Some(tab),
+            hint: Some("Re-read the tree with browser(action=\"tree\")".to_string()),
+            expected: Some("`node_id`: a node still on the page".to_string()),
+            reason: "no such node 0123456789abcdef".to_string(),
+        };
+        let e = browser_error(&r, lucina_computer_use::Error::BrowserDiag(Box::new(diag)));
+        // The active tab reaches the model both in the message and as structured
+        // context, so it can point the failure at the very tab.
+        assert!(e.0.contains("in: Lucinet tab #3"), "{e}");
+        let j = e.to_json();
+        assert_eq!(j["context"]["lucinet_tab"]["active_tab_id"], json!(3));
+        assert_eq!(j["code"], json!("BROWSER_NODE_NOT_FOUND"));
+    }
+
+    #[test]
+    fn success_hoists_the_tab_and_keeps_every_field_of_the_reply() {
+        let r = serde_json::from_value::<BrowserRequest>(json!({"action": "find"})).unwrap();
+        let out = json!({
+            "ok": true,
+            "nodes": [{"id": "abc"}],
+            "lucinet_tab": {"active_tab_id": 3, "summary": "Lucinet tab #3 \"T\" [1 tab open]"},
+        });
+        let v = success_json(&r, out);
+        assert_eq!(v["action"], json!("find"));
+        assert_eq!(v["lucinet_tab"]["active_tab_id"], json!(3));
+        // The reply's own fields survive under `result`, minus the hoisted tab.
+        assert_eq!(v["result"]["ok"], json!(true));
+        assert_eq!(v["result"]["nodes"][0]["id"], json!("abc"));
+        assert!(v["result"].get("lucinet_tab").is_none());
     }
 }
