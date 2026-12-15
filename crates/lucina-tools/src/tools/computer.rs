@@ -7,6 +7,11 @@
 //! only browser is Chromium; the sandbox layer refuses Firefox launches and
 //! installs.
 //!
+//! Her PC (`tetris`) is not this desktop: it runs Lucinet, not Chromium, and is
+//! driven by the [`super::browser`] tool, straight over Lucinet's own control
+//! socket. Anything in the browser on `tetris` goes there, not through a shell
+//! command here.
+//!
 //! `task` hands a whole job to her computer-use engine (Hermes + Cua, capped at
 //! 200 s) and returns its receipts; the other actions call the sandbox directly.
 //! Nothing here touches the host: the sandboxes have no host mounts and guest
@@ -41,7 +46,7 @@ enum Which {
 
 #[derive(Deserialize, JsonSchema)]
 struct Args {
-    /// `task`: describe a whole job in words; your computer-use engine does it on your Linux desktop and reports what it did (best for browsing, downloads, multi-step work). `bash`: one shell command in the sandbox. `screenshot`: what is on the screen now (windows and their state). `tools`: list the desktop's driver tools. `tool`: call one driver tool (click, type_text, press_key, launch_app, get_accessibility_tree; for web pages use get_window_state, click and type_text on the open Chromium window; never open a second browser). Chromium only; never install or launch Firefox.
+    /// `task`: describe a whole job in words; your computer-use engine does it on your Linux desktop and reports what it did (best for browsing, downloads, multi-step work). `bash`: one shell command in the sandbox. `screenshot`: what is on the screen now (windows and their state). `tools`: list the desktop's driver tools. `tool`: call one driver tool (click, type_text, press_key, launch_app, get_accessibility_tree; for web pages use get_window_state, click and type_text on the open Chromium window; never open a second browser). Chromium only; never install or launch Firefox. A page on Giuseppe's PC (tetris) is Lucinet's, not this desktop's: use the `browser` tool for those.
     action: Action,
     /// For `task`: the job, e.g. "open example.com and tell me the page title".
     task: Option<String>,
@@ -78,7 +83,7 @@ impl Tool for ComputerTool {
     }
 
     fn description(&self) -> &'static str {
-        "Your own computers: a Linux desktop (with Chromium, a terminal and files) and an Android sandbox. Use it yourself whenever a request needs a real browser or desktop: visiting a website, downloading and inspecting a file, filling a web page, checking how something looks. Prefer action `task` for multi-step work; use `bash`, `screenshot` and `tool` for quick direct steps. Nothing here can reach Giuseppe's own machines or files. The desktop is a machine of your own, not Giuseppe's own computers. Its only browser is Chromium, one window already open and signed in to Giuseppe's accounts (Outlook, Google): for web pages use action `tool` with get_window_state on that window, then click, type_text and press_key. Never open a second browser window or an isolated profile, and never install or launch Firefox. In those signed-in sessions read and navigate freely, but never send email or messages, buy anything, accept terms or change account settings without Giuseppe's explicit OK."
+        "Your own computers: a Linux desktop (with Chromium, a terminal and files) and an Android sandbox. Use it yourself whenever a request needs a real browser or desktop: visiting a website, downloading and inspecting a file, filling a web page, checking how something looks. Prefer action `task` for multi-step work; use `bash`, `screenshot` and `tool` for quick direct steps. Nothing here can reach Giuseppe's own machines or files. The desktop is a machine of your own, not Giuseppe's own computers. Its only browser is Chromium, one window already open and signed in to Giuseppe's accounts (Outlook, Google): for web pages use action `tool` with get_window_state on that window, then click, type_text and press_key. Never open a second browser window or an isolated profile, and never install or launch Firefox. Giuseppe's PC (tetris) is not this desktop: it runs Lucinet, not Chromium, and has its own `browser` tool, driven directly over Lucinet's control socket. For anything in the browser on tetris use `browser` (status, find, tree, navigate, act, press, click_at) and never drive it from `bash` or `tool` here. In those signed-in sessions read and navigate freely, but never send email or messages, buy anything, accept terms or change account settings without Giuseppe's explicit OK."
     }
 
     fn parameters(&self) -> Value {

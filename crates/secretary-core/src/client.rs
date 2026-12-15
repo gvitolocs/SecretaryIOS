@@ -324,6 +324,15 @@ impl Call {
         c
     }
 
+    /// `POST /computer/browser`: `{action, ...}` — Lucinet on Lucina's PC
+    /// (`tetris`), driven directly over its own socket. One step per call, so it
+    /// runs under the chat's own deadline like [`Call::computer_call`].
+    pub fn computer_browser(body: Value) -> Self {
+        let mut c = Self::new(Method::POST, &["computer", "browser"]).with_body(body);
+        c.class = TimeoutClass::Chat;
+        c
+    }
+
     /// `GET /computer/screenshot?sandbox=`: PNG (use [`LucinaClient::bytes`]).
     pub fn computer_screenshot(sandbox: &str) -> Result<Self> {
         let mut c = Self::new(Method::GET, &["computer", "screenshot"]);
@@ -3452,5 +3461,24 @@ mod tests {
         ] {
             assert!(Call::mail_register_account(bad.clone()).is_err(), "{bad}");
         }
+    }
+
+    /// LS-C019: the direct browser on her PC (`tetris`) is one POST carrying the
+    /// caller's own body — no sandbox, no Cua space, no shell.
+    #[test]
+    fn the_browser_on_her_pc_is_one_post() {
+        let c = client("http://h:1");
+        let body = json!({"action": "navigate", "url": "https://example.com"});
+        let call = Call::computer_browser(body.clone());
+        assert_eq!(call.method(), &Method::POST);
+        assert_eq!(call.path(), "/api/secretary/computer/browser");
+        assert_eq!(
+            c.url(&call).as_str(),
+            "http://h:1/api/secretary/computer/browser"
+        );
+        assert_eq!(call.body(), Some(&body));
+        assert!(!call.path().contains("call"), "not a sandbox call");
+        let look = Call::computer_browser(json!({"action": "status"}));
+        assert_eq!(look.body(), Some(&json!({"action": "status"})));
     }
 }

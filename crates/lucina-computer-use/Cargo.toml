@@ -8,6 +8,7 @@ description = "Lucina's computer use: the Hermes/Cua sandbox engine and the Cua 
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+schemars = "1"
 lucina-jev = { path = "../lucina-jev" }
 lucina-llm = { path = "../lucina-llm" }
 chrono = { workspace = true }

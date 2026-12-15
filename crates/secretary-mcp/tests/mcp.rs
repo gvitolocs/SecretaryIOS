@@ -1680,6 +1680,9 @@ async fn computer_tools_need_the_computer_scope() {
         .await;
     assert!(err && text.contains("`computer` scope"), "{text}");
     assert!(h.mock.requests("/v1/computer/call").is_empty());
+    let (err, text) = h.call(&full, "browser_action", json!({"action": "status"})).await;
+    assert!(err && text.contains("`computer` scope"), "{text}");
+    assert!(h.mock.requests("/v1/computer/browser").is_empty());
 
     let owner = h.issue("claude", "read,computer");
     let r = h.rpc(&owner, "tools/list", json!({})).await;
@@ -1743,6 +1746,58 @@ async fn computer_tools_need_the_computer_scope() {
         h.mock.requests("/v1/computer/task")[0].body["task"],
         "open example.com"
     );
+}
+
+/// LS-C019: `browser_action` is Lucinet on her PC (`tetris`), one step per call
+/// over `POST /v1/computer/browser`, and it needs the `computer` scope.
+#[tokio::test]
+async fn browser_action_drives_lucinet_on_her_pc() {
+    let h = start().await;
+    let owner = h.issue("claude", "read,computer");
+    let names = h.tool_names(&owner).await;
+    assert!(names.contains(&"browser_action".to_owned()), "{names:?}");
+
+    let (err, text) = h
+        .call(
+            &owner,
+            "browser_action",
+            json!({"action": "navigate", "url": "https://example.com"}),
+        )
+        .await;
+    assert!(!err, "{text}");
+    assert!(text.contains("Example Domain"), "{text}");
+    let sent = h.mock.requests("/v1/computer/browser");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method, "POST");
+    assert_eq!(sent[0].body["action"], "navigate");
+    assert_eq!(sent[0].body["url"], "https://example.com");
+    assert!(sent[0].body.get("timeoutMs").is_none(), "{}", sent[0].body);
+    assert_eq!(sent[0].headers["x-secretary-caller"], "mcp:claude");
+
+    let (err, text) = h
+        .call(&owner, "browser_action", json!({"action": "find", "query": "more"}))
+        .await;
+    assert!(!err && text.contains("More information"), "{text}");
+    let sent = h.mock.requests("/v1/computer/browser");
+    assert_eq!(sent.last().unwrap().body["query"], "more");
+
+    let (err, text) = h
+        .call(
+            &owner,
+            "browser_action",
+            json!({"action": "navigate", "url": "https://down.example.com"}),
+        )
+        .await;
+    assert!(
+        err && text.contains("Lucinet") && text.contains("tetris"),
+        "{text}"
+    );
+
+    let (err, text) = h
+        .call(&owner, "browser_action", json!({"action": "act", "oops": 1}))
+        .await;
+    assert!(err && text.contains("Invalid arguments"), "{text}");
+    assert_eq!(h.mock.requests("/v1/computer/browser").len(), 3);
 }
 
 #[tokio::test]

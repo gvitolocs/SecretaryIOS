@@ -3,6 +3,7 @@
 pub mod about_me;
 pub mod au;
 pub mod avatar;
+pub mod browser;
 pub mod calculator;
 pub mod calendar;
 pub mod callers;

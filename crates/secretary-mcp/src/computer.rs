@@ -96,6 +96,112 @@ pub struct CallArgs {
     pub arguments: Option<JsonObject>,
 }
 
+/// Arguments of `browser_action`: one step in Lucinet on Lucina's PC (`tetris`).
+/// The fields are Lucinet's own (`lucina_computer_use::browser::BrowserRequest`);
+/// each one says the action it belongs to, and Lucina refuses what an action does
+/// not read.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserArgs {
+    /// What to do. Looking: status, tree, find, tabs_list, screenshot, console, inspect. Changing the page: navigate, back, forward, reload, wait, act, tabs_new, tabs_switch, tabs_close, press, click_at, eval.
+    pub action: String,
+    /// `navigate` (required) and `tabs_new`: the page address, http:// or https://.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// `find`: the words to look for in names and labels.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// `find`: only nodes of one role (button, link, textbox, …).
+    #[serde(default)]
+    pub role: Option<String>,
+    /// `find` (1-256) and `console` (1-100): how many results.
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// `inspect` and `click_at` (required): a pixel of the page.
+    #[serde(default)]
+    pub x: Option<i64>,
+    /// `inspect` and `click_at` (required): a pixel of the page.
+    #[serde(default)]
+    pub y: Option<i64>,
+    /// `inspect`: a CSS selector instead of a pixel.
+    #[serde(default)]
+    pub selector: Option<String>,
+    /// `inspect`: also report what is drawn over that point.
+    #[serde(default)]
+    pub overlays: Option<bool>,
+    /// `navigate`, `back`, `forward`, `reload`, `wait`: wait for this node or selector.
+    #[serde(default)]
+    pub wait_for: Option<String>,
+    /// `navigate`, `back`, `forward`, `reload`, `wait`: wait until this text is on the page.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// How long Lucinet may take, in milliseconds (1-60000, default 10000).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// `act` (required): the node id `tree` or `find` answered.
+    #[serde(default)]
+    pub node_id: Option<String>,
+    /// `act` (required): what to do with that node (click, type, focus, …).
+    #[serde(default)]
+    pub node_action: Option<String>,
+    /// `act`: the text `node_action` types or selects.
+    #[serde(default)]
+    pub value: Option<String>,
+    /// `tabs_switch` and `tabs_close` (required): the tab id `tabs_list` answered.
+    #[serde(default)]
+    pub tab_id: Option<String>,
+    /// `press` (required): Enter, Escape, Tab, Backspace, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Space.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// `eval` (required): the JavaScript expression to run in the page.
+    #[serde(default)]
+    pub expr: Option<String>,
+}
+
+/// One field of the body, as the caller set it: typed text is never trimmed or
+/// rewritten on the way.
+fn put(v: &mut Value, key: &str, s: Option<&str>) {
+    if let Some(s) = s {
+        v[key] = json!(s);
+    }
+}
+
+impl BrowserArgs {
+    /// The `POST /v1/computer/browser` body: the action and only what was set.
+    /// Lucina checks it again before anything reaches her PC.
+    fn body(&self) -> Value {
+        let mut v = json!({"action": self.action.trim()});
+        put(&mut v, "url", self.url.as_deref());
+        put(&mut v, "query", self.query.as_deref());
+        put(&mut v, "role", self.role.as_deref());
+        put(&mut v, "wait_for", self.wait_for.as_deref());
+        put(&mut v, "text", self.text.as_deref());
+        put(&mut v, "selector", self.selector.as_deref());
+        put(&mut v, "node_id", self.node_id.as_deref());
+        put(&mut v, "node_action", self.node_action.as_deref());
+        put(&mut v, "value", self.value.as_deref());
+        put(&mut v, "tab_id", self.tab_id.as_deref());
+        put(&mut v, "key", self.key.as_deref());
+        put(&mut v, "expr", self.expr.as_deref());
+        if let Some(l) = self.limit {
+            v["limit"] = json!(l);
+        }
+        if let Some(x) = self.x {
+            v["x"] = json!(x);
+        }
+        if let Some(y) = self.y {
+            v["y"] = json!(y);
+        }
+        if let Some(o) = self.overlays {
+            v["overlays"] = json!(o);
+        }
+        if let Some(t) = self.timeout_ms {
+            v["timeout_ms"] = json!(t.clamp(1, 60_000));
+        }
+        v
+    }
+}
+
 /// No arguments.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -367,6 +473,7 @@ fn refusal(e: crate::backend::BackendError) -> ToolError {
         "quota_exhausted" => bad("Lucina's computer-use model is out of quota right now; no task was run. Try again later, or drive the desktop yourself with computer_call."),
         "computer_use_disabled" | "not_enabled" => bad("Lucina's computer-use engine is switched off on this server."),
         "job_not_found" => bad("No such computer job (jobs are kept for an hour)."),
+        "browser_unavailable" => bad("Lucinet on Lucina's PC (tetris) is not reachable right now (no control socket, or it did not answer); nothing was done. Try again later, or look at her Linux desktop with computer_screenshot."),
         _ => e.into(),
     }
 }
@@ -499,7 +606,8 @@ impl Tools<'_> {
         }
     }
 
-    /// Every `computer_*` / `android_*` tool. `tick` reports progress while waiting.
+    /// Every `computer_*` / `android_*` tool, and `browser_action` on Lucinet.
+    /// `tick` reports progress while waiting.
     pub async fn computer(
         &self,
         name: &str,
