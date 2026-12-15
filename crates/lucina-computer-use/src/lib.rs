@@ -18,12 +18,15 @@
 //! - [`Sandbox`]: the stdio MCP proxy (`cua-mcp.sh` / `android-cua-mcp.sh`)
 //!   for the direct sandbox tools, so an outside agent can run a command or
 //!   click in the shared desktop without going through the model.
+//! - [`browser`]: Lucinet on her PC, spoken to straight over its `lucina-ax`
+//!   socket (`run_browser`), with no Cua daemon and no shell round-trip.
 //!
 //! Everything runs inside her computers: this crate never executes a host
 //! command, and the launcher refuses to start unless the Hermes profile is
 //! pinned to `local:lucina-workspace`.
 
 mod client;
+pub mod browser;
 pub mod jev_drive;
 pub mod control;
 pub mod input;
@@ -152,6 +155,12 @@ pub enum Error {
     /// A live-view ticket could not be minted.
     #[error("Live view unavailable: {0}")]
     Viewer(String),
+    /// A browser request her PC refused, before the call or by it.
+    #[error("Browser request refused: {0}")]
+    BrowserBadRequest(String),
+    /// Lucinet could not be reached: no endpoint, a dead socket, no answer.
+    #[error("Lucinet's browser is not reachable: {0}")]
+    BrowserUnavailable(String),
 }
 
 impl Error {
@@ -164,7 +173,10 @@ impl Error {
             Self::NotEnabled => "not_enabled",
             Self::RecoveryRequired => "recovery_required",
             Self::Busy => "busy",
-            Self::BadRequest | Self::BrowserPolicy | Self::SecondBrowser => "bad_request",
+            Self::BadRequest
+            | Self::BrowserPolicy
+            | Self::SecondBrowser
+            | Self::BrowserBadRequest(_) => "bad_request",
             Self::Cancelled => "cancelled",
             Self::Deadline => "deadline_exceeded",
             Self::OutputLimit => "output_limit",
@@ -178,6 +190,7 @@ impl Error {
             Self::NotDriving => "not_driving",
             Self::OwnerIdle => "owner_idle",
             Self::Viewer(_) => "viewer_unavailable",
+            Self::BrowserUnavailable(_) => "browser_unavailable",
         }
     }
 }

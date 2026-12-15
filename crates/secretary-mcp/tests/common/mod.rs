@@ -461,6 +461,17 @@ async fn handle(
             Some("bash") => Json(json!({"text": "hi\n", "image": null})).into_response(),
             _ => Json(json!({"text": "ok", "image": null})).into_response(),
         },
+        // Lucinet on her PC (tetris): one step per call, and no image.
+        ("POST", ["v1", "computer", "browser"]) if device_ok(&headers) => {
+            if body["url"] == "https://down.example.com" {
+                err(StatusCode::SERVICE_UNAVAILABLE, "browser_unavailable")
+            } else if body["action"] == "find" {
+                Json(json!({"matches": [{"role": "link", "name": "More information"}]}))
+                    .into_response()
+            } else {
+                Json(json!({"url": body["url"], "title": "Example Domain"})).into_response()
+            }
+        }
         ("GET", ["v1", "health"]) => {
             Json(json!({"ok": true, "version": "0.1.0", "lucina": {"reachable": true, "latencyMs": 12, "apiVersion": 1}}))
                 .into_response()

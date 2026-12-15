@@ -217,7 +217,7 @@ impl Capabilities {
         } else {
             add(self.secretary, format!("Lucina MCP: ChatGPT, Grok and Claude Code can ask me on Giuseppe's behalf. MCP guard: they may only {}; anything else waits for Giuseppe's own yes in the app or on Telegram.", Self::mcp_allowed_phrase()), None);
         }
-        add(self.computer_use, lucina_computer_use::with_space(concat!("My own computers (the `computer` tool): a Linux desktop with Chromium, a terminal and files, and an Android sandbox. I use them myself for real browsing, downloads, web forms and checking how things look: a whole job via action `task` (my computer-use engine, Hermes with the official Cua plugin), or direct steps (bash, screenshot, driver tools). These tools reach her computers only, never Giuseppe's own machines or files. Giuseppe can watch and take over the desktop from the Secretary apps. The desktop is a machine of my own, not Giuseppe's own computers. Its only browser is Chromium, one window already open and signed in to Giuseppe's accounts (Outlook, Google): for web pages I work in that window with get_window_state, click, type_text and press_key (action `tool`), and I never open a second browser or install or launch Firefox. ", lucina_intent::cua_space_note!(), " In those signed-in sessions I read and navigate, but never send email or messages, buy anything, accept terms or change account settings without Giuseppe's explicit OK.")).into_owned().into(), Some("My own computers are off on this runtime (LUCINA_COMPUTER_USE_ENABLED)."));
+        add(self.computer_use, lucina_computer_use::with_space(concat!("My own computers (the `computer` tool): a Linux desktop with Chromium, a terminal and files, and an Android sandbox. I use them myself for real browsing, downloads, web forms and checking how things look: a whole job via action `task` (my computer-use engine, Hermes with the official Cua plugin), or direct steps (bash, screenshot, driver tools). These tools reach her computers only, never Giuseppe's own machines or files. Giuseppe can watch and take over the desktop from the Secretary apps. The desktop is a machine of my own, not Giuseppe's own computers. Its only browser is Chromium, one window already open and signed in to Giuseppe's accounts (Outlook, Google): for web pages I work in that window with get_window_state, click, type_text and press_key (action `tool`), and I never open a second browser or install or launch Firefox. My PC (tetris) is not one of those computers and runs Lucinet, not Chromium: the `browser` tool drives it directly over Lucinet's own control socket (status, tree, find, tabs_list, screenshot, console, inspect, navigate, back, forward, reload, wait, act, tabs_new, tabs_switch, tabs_close, press, click_at, eval), one call per step, with no Cua daemon and no shell round-trip. For anything in the browser on tetris I use `browser` and look first (status, find, tree) before I act; while Giuseppe drives from the live view only looking is allowed. ", lucina_intent::cua_space_note!(), " In those signed-in sessions I read and navigate, but never send email or messages, buy anything, accept terms or change account settings without Giuseppe's explicit OK.")).into_owned().into(), Some("My own computers are off on this runtime (LUCINA_COMPUTER_USE_ENABLED)."));
         add(self.callers, "Caller screening with Jev: for any phone number that called Giuseppe (\"who called me from …\", a pasted list), I read the number's public caller-ID page (180.dk) first and quote it, then Jev gives P(spam), who is likely calling (person, business, telemarketing, scam, unknown) and P(pick up) from facts about the number only: its country and line type, his contacts, his own calls with it, his messages about it and those public reports (never guesses about who might call him); the `caller_screen` tool. His Android phone labels incoming unknown calls the same way, and his iPhone gets the labels through a Call Directory extension.".into(), Some("Caller screening is off on this runtime (LUCINA_CALLERS)."));
         add(self.au, "AU Find: Aarhus University people (position, building-room, email, phone), buildings and campus maps from AU Find (aufind); the `au_people_search`, `au_building` and `au_campus_map` tools.".into(), Some("AU Find is off on this runtime (LUCINA_AU)."));
         add(self.drive, format!("My own Google Drive ({}): list, search, read and write my files, make folders, rename, move and trash (the `drive` tool); the operator moves files in and out with `lucina drive get` / `lucina drive put`.", lucina_tools::google::DEFAULT_ACCOUNT), None);
@@ -378,6 +378,22 @@ mod tests {
         let b = caps(&[]).block();
         assert!(b.contains("Mail is LuciMail"), "{b}");
         assert!(!b.contains("no email API"), "{b}");
+    }
+
+    /// LS-C019: her PC (tetris) runs Lucinet, and the `browser` tool drives it
+    /// directly; that is only claimed while computer use is on.
+    #[test]
+    fn the_block_says_her_pc_runs_lucinet_and_she_has_the_browser_tool() {
+        let on = caps(&[("LUCINA_COMPUTER_USE_ENABLED", "true")]).block();
+        assert!(on.contains("My PC (tetris) is not one of those computers"), "{on}");
+        assert!(on.contains("runs Lucinet, not Chromium"), "{on}");
+        assert!(on.contains("the `browser` tool drives it directly"), "{on}");
+        assert!(on.contains("click_at, eval"), "{on}");
+        assert!(on.contains("look first (status, find, tree) before I act"), "{on}");
+        let off = caps(&[]).block();
+        assert!(!off.contains("Lucinet"), "{off}");
+        assert!(!off.contains("tetris"), "{off}");
+        assert!(off.contains("My own computers are off on this runtime"), "{off}");
     }
 
     #[test]
