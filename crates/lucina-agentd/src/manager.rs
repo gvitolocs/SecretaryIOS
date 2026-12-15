@@ -1146,7 +1146,7 @@ impl Manager {
         if gone {
             return;
         }
-        match self.activate(qa.id.clone(), qa.config, qa.prompt).await {
+        match self.activate(qa.id.clone(), qa.config.clone(), qa.prompt.clone()).await {
             Ok(()) => {
                 let mut agents = self.lock();
                 if let Some(agent) = agents.get_mut(&qa.id) {
@@ -1260,7 +1260,7 @@ impl Manager {
         }
         self.bump();
         if let Some(prompt) = prompt.filter(|p| !p.trim().is_empty()) {
-            self.start_turn(&id, prompt).await?;
+            self.start_turn(&id, &prompt).await?;
         }
         Ok(())
     }
@@ -1271,13 +1271,15 @@ impl Manager {
         use crate::capabilities as caps_mod;
         let trips = self.tripped_providers();
         let info_of = |id: &str| self.inner.providers.get(id).map(|p| p.info());
-        let agents = self.lock();
-        let live: usize = agents.values().filter(|a| breaker::is_capped(a)).count();
-        let queued: usize = agents
-            .values()
-            .filter(|a| a.record.labels.get("lucina.queued").is_some_and(|v| v == "true"))
-            .count();
-        drop(agents);
+        let (live, queued) = {
+            let agents = self.lock();
+            let live: usize = agents.values().filter(|a| breaker::is_capped(a)).count();
+            let queued: usize = agents
+                .values()
+                .filter(|a| a.record.labels.get("lucina.queued").is_some_and(|v| v == "true"))
+                .count();
+            (live, queued)
+        };
 
         let caps = self.inner.options.caps;
         let mut providers: Vec<caps_mod::ProviderCap> = Vec::new();
@@ -1291,8 +1293,13 @@ impl Manager {
             let (installed, executable_path, remote_online, mut trip) = match id {
                 "lucinacode" => {
                     // The local Qwen gateway: reachability decides, not a binary.
-                    let online =
-                        crate::hosts::probe("127.0.0.1:11436", Duration::from_millis(300)).await;
+                    let exec = executable_for("lucinacode");
+                    let installed = self.inner.providers.contains_key("lucinacode");
+                    let online = if installed {
+                        crate::hosts::probe("127.0.0.1:11436", Duration::from_millis(300)).await
+                    } else {
+                        false
+                    };
                     let trip = if online {
                         None
                     } else {
@@ -1303,7 +1310,7 @@ impl Manager {
                             until: None,
                         })
                     };
-                    (true, None, None, trip)
+                    (installed, exec.map(|e| e.display().to_string()), None, trip)
                 }
                 "control" => {
                     let on = crate::providers::control::ControlProvider::discover().is_some();

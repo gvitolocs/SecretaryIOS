@@ -1850,7 +1850,9 @@ impl Tools<'_> {
         match self.areq(Method::GET, "/capabilities", &[], None, CALL_TIMEOUT).await {
             Ok(v) if v.is_object() => Ok(v),
             Ok(v) => Ok(json!({"providers": v})),
-            Err(e) if route_missing(&e, "") => self.aget("/providers", &[]).map(|p| json!({"providers": p})),
+            Err(e) if route_missing(&e, "") => {
+                self.aget("/providers", &[]).await.map(|p| json!({"providers": p}))
+            }
             Err(e) => Err(refusal(e)),
         }
     }

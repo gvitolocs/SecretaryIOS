@@ -77,7 +77,18 @@ fn is_local_host(host: &str) -> bool {
         return true;
     }
     if let Ok(addr) = h.parse::<std::net::IpAddr>() {
-        return addr.is_loopback() || addr.is_private() || addr.is_link_local();
+        return match addr {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (seg0 & 0xfe00) == 0xfc00
+                    || (seg0 & 0xffc0) == 0xfe80
+            }
+        };
     }
     // Decimal and dotted forms that fall in the blocked ranges, spelled without a parse.
     let dotted = h.starts_with("127.")

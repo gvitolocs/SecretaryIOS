@@ -65,7 +65,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use lucina_agents::external::EventsBody;
 use lucina_agents::stream::Resume;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
