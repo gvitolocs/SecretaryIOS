@@ -24,13 +24,25 @@ const MAX_TEXT: usize = 12_000;
 /// The ssh connect timeout for a call.
 const CONNECT_TIMEOUT_SECS: u64 = 5;
 
-/// `LUCINA_BROWSER_SSH_HOST`, else `tetris`.
+/// `LUCINA_BROWSER_SSH_HOST`, else `tetris`. The value may only be an ssh host name:
+/// non-empty, at most 128 characters, never starting with `-`, and made of ASCII
+/// alphanumeric, `.`, `-` and `_`. Anything else falls back to `tetris`, so a bad
+/// environment value can never inject an ssh flag (N11).
 pub fn ssh_host() -> String {
     std::env::var("LUCINA_BROWSER_SSH_HOST")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|s| valid_ssh_host(s))
         .unwrap_or_else(|| "tetris".into())
+}
+
+/// Whether `s` is a plain ssh host name (N11).
+fn valid_ssh_host(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('-')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
 }
 
 /// The server entry for a given `lagent` path (next to `lucina-agents`).
@@ -77,7 +89,10 @@ pub fn check_url(url: &str) -> Result<String, String> {
     Ok(u.to_string())
 }
 
-/// Whether a bare host names something local, private or otherwise off-limits.
+/// Whether a bare host names something local, private or otherwise off-limits. Every
+/// spelling of a blocked address is refused (B2): literal and bracketed IPv4/IPv6,
+/// IPv4-mapped and IPv4-compatible IPv6, NAT64, carrier-grade NAT, multicast and
+/// broadcast, and the `inet_aton` integer/hex/octal/short forms that never parse.
 fn is_local_host(host: &str) -> bool {
     let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
     if h.is_empty() {
@@ -93,25 +108,55 @@ fn is_local_host(host: &str) -> bool {
     }
     if let Ok(addr) = h.parse::<std::net::IpAddr>() {
         return match addr {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
-            }
-            std::net::IpAddr::V6(v6) => {
-                let seg0 = v6.segments()[0];
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || (seg0 & 0xfe00) == 0xfc00
-                    || (seg0 & 0xffc0) == 0xfe80
-            }
+            std::net::IpAddr::V4(v4) => is_private_v4(&v4),
+            std::net::IpAddr::V6(v6) => is_private_v6(&v6),
         };
     }
+    // An `inet_aton` spelling (integer, hex, octal or short forms such as `2130706433`,
+    // `0x7f.0.0.1`, `0177.0.0.1`, `127.1`) resolves to an address without parsing as one:
+    // block every dot-separated label that starts with an ASCII digit. Real DNS names
+    // (`arxiv.org`, `en.wikipedia.org`) keep their letters and stay allowed.
+    if h.split('.')
+        .all(|l| l.starts_with(|c: char| c.is_ascii_digit()))
+    {
+        return true;
+    }
     // Decimal and dotted forms that fall in the blocked ranges, spelled without a parse.
-    let dotted = h.starts_with("127.")
+    h.starts_with("127.")
         || h.starts_with("10.")
         || h.starts_with("192.168.")
         || h.starts_with("169.254.")
-        || is_172_private(h);
-    dotted
+        || is_172_private(h)
+}
+
+/// Whether an IPv4 address is loopback, private, link-local, unspecified, multicast,
+/// broadcast or in the carrier-grade NAT range 100.64.0.0/10.
+fn is_private_v4(v4: &std::net::Ipv4Addr) -> bool {
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+}
+
+/// Whether an IPv6 address is loopback, unspecified, unique-local, link-local, NAT64
+/// (`64:ff9b::/96`, which also covers `64:ff9b:1::/48`), or carries a blocked IPv4
+/// address (mapped or compatible).
+fn is_private_v6(v6: &std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+        return is_private_v4(&v4);
+    }
+    let segments = v6.segments();
+    if segments[0] == 0x0064 && segments[1] == 0xff9b {
+        return true;
+    }
+    let seg0 = segments[0];
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || (seg0 & 0xfe00) == 0xfc00
+        || (seg0 & 0xffc0) == 0xfe80
 }
 
 /// The 172.16.0.0/12 private range (172.16. through 172.31.).
@@ -458,6 +503,54 @@ mod tests {
         assert!(is_local_host("::1"));
         assert!(!is_local_host("example.com"));
         assert!(!is_local_host("8.8.8.8"));
+    }
+
+    /// Every SSRF bypass the review named (B2): mapped and NAT64 IPv6, CGNAT, multicast,
+    /// and the `inet_aton` integer/hex/octal/short spellings, all refused; real DNS
+    /// names still allowed.
+    #[test]
+    fn ssrf_bypasses_are_rejected() {
+        for url in [
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://[64:ff9b::7f00:1]/",
+            "http://[64:ff9b:1::1]/",
+            "http://2130706433/",
+            "http://0x7f.0.0.1/",
+            "http://0177.0.0.1/",
+            "http://127.1/",
+            "http://100.64.0.1/",
+            "http://100.127.255.255/",
+            "http://224.0.0.1/",
+            "http://255.255.255.255/",
+            "http://[fc00::1]/",
+            "http://[fe80::1]/",
+        ] {
+            assert!(check_url(url).is_err(), "{url} was allowed");
+        }
+        assert!(is_local_host("[::ffff:127.0.0.1]"));
+        assert!(is_local_host("::ffff:169.254.169.254"));
+        assert!(is_local_host("64:ff9b::7f00:1"));
+        assert!(!is_local_host("arxiv.org"));
+        assert!(!is_local_host("en.wikipedia.org"));
+        assert!(check_url("https://arxiv.org/abs/2301.00001").is_ok());
+    }
+
+    /// The ssh host can never be an injected ssh flag (N11).
+    #[test]
+    fn the_ssh_host_is_a_plain_host_name() {
+        assert!(valid_ssh_host("tetris"));
+        assert!(valid_ssh_host("my-host_1.example.com"));
+        assert!(!valid_ssh_host(""));
+        assert!(!valid_ssh_host("-oProxyCommand=touch /tmp/pwned"));
+        assert!(!valid_ssh_host("host name"));
+        assert!(!valid_ssh_host("host\nname"));
+        assert!(!valid_ssh_host(&"h".repeat(129)));
+        assert!(valid_ssh_host(&"h".repeat(128)));
+        // Whatever the environment says, `ssh_host` yields a valid name.
+        assert!(valid_ssh_host(&ssh_host()));
+        assert!(!ssh_host().starts_with('-'));
+        assert!(ssh_host().len() <= 128);
     }
 
     #[test]

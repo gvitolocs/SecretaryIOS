@@ -53,14 +53,20 @@ pub fn find_bin() -> Option<PathBuf> {
     resolve_program("qodercli").or_else(|| resolve_program("~/.local/bin/qodercli"))
 }
 
-/// The active free model: the lane file's, trimmed, or [`FREE_MODEL`] when it is absent or
-/// empty.
+/// The active free model: the lane file's, trimmed, or [`FREE_MODEL`] when it is absent,
+/// empty, or not a free one. A paid value in the lane file is ignored, never run (B1).
 pub fn active_model() -> String {
-    if let Some(home) = std::env::var_os("HOME") {
+    active_model_at(std::env::var_os("HOME").as_deref())
+}
+
+/// [`active_model`] for a given home: the lane file's trimmed value when it is free,
+/// else [`FREE_MODEL`].
+fn active_model_at(home: Option<&std::ffi::OsStr>) -> String {
+    if let Some(home) = home {
         let p = PathBuf::from(home).join(MODEL_FILE);
         if let Ok(s) = std::fs::read_to_string(&p) {
             let t = s.trim();
-            if !t.is_empty() {
+            if !t.is_empty() && !paid_only(t) {
                 return t.to_string();
             }
         }
@@ -109,6 +115,13 @@ pub fn paid_only(m: &str) -> bool {
 /// one. A paid model is refused plainly rather than quietly run as something else.
 pub fn model_for(asked: Option<&str>, lane: Option<&str>) -> Result<String, ProviderError> {
     let active = active_model();
+    // Defense in depth (B1): a paid value in the lane file never leaves here, whatever
+    // `active_model` did with it.
+    let active = if paid_only(&active) {
+        FREE_MODEL.to_string()
+    } else {
+        active
+    };
     let wanted = asked
         .map(str::trim)
         .filter(|m| !m.is_empty())
@@ -139,23 +152,31 @@ pub fn model_for(asked: Option<&str>, lane: Option<&str>) -> Result<String, Prov
 pub fn settings_json(cwd: &str, browser: bool) -> Value {
     let canon = std::fs::canonicalize(cwd).unwrap_or_else(|_| PathBuf::from(cwd));
     let base = canon.display().to_string();
+    // qoder-lane's proven fence: the absolute path carries its own leading `/`, so the
+    // pattern reads `//…` (B1).
     let mut allow = vec![
-        format!("Read({base}/**)"),
+        format!("Read(/{base}/**)"),
         "Grep".into(),
         "Glob".into(),
-        format!("Edit({base}/**)"),
-        format!("Write({base}/**)"),
+        format!("Edit(/{base}/**)"),
+        format!("Write(/{base}/**)"),
     ];
     if browser {
         allow.push(format!("mcp__{}__*", crate::browser_mcp::SERVER));
     }
     let mut deny = Vec::new();
     for dir in DENY_DIRS {
-        deny.push(format!("Edit({base}/{dir}/**)"));
-        deny.push(format!("Write({base}/{dir}/**)"));
+        deny.push(format!("Edit(/{base}/{dir})"));
+        deny.push(format!("Edit(/{base}/{dir}/**)"));
+        deny.push(format!("Edit(/{base}/**/{dir}/**)"));
+        deny.push(format!("Write(/{base}/{dir})"));
+        deny.push(format!("Write(/{base}/{dir}/**)"));
+        deny.push(format!("Write(/{base}/**/{dir}/**)"));
     }
-    deny.push(format!("Edit({base}/{DENY_FILE})"));
-    deny.push(format!("Write({base}/{DENY_FILE})"));
+    deny.push(format!("Edit(/{base}/{DENY_FILE})"));
+    deny.push(format!("Edit(/{base}/**/{DENY_FILE})"));
+    deny.push(format!("Write(/{base}/{DENY_FILE})"));
+    deny.push(format!("Write(/{base}/**/{DENY_FILE})"));
     json!({
         "autoMemoryEnabled": false,
         "autoMemoryUserScopeEnabled": false,
@@ -205,6 +226,9 @@ pub fn call_args(
         args.extend(["--tools".into(), ALLOWED_TOOLS.into()]);
         args.extend(["--disallowed-tools".into(), "Bash".into()]);
     }
+    // No settings source but this call's own: the user's `~/.qoder/settings.json` must
+    // not leak into a headless MCP run (B1).
+    args.extend(["--setting-sources".into(), String::new()]);
     args.extend(["--settings".into(), settings_json(cwd, browser).to_string()]);
     args.extend(["--strict-mcp-config".into()]);
     if browser && crate::mcp::lagent_path().is_some() {
@@ -647,6 +671,34 @@ mod tests {
         assert!(paid_only("ultimate") && !paid_only("efficient") && !paid_only("auto-free"));
     }
 
+    /// A paid model in the lane file never becomes the active one (B1): `active_model`,
+    /// `model_for` and the model the CLI gets all fall back to [`FREE_MODEL`].
+    #[test]
+    fn a_paid_model_file_never_names_the_active_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let lane = dir.path().join(".config/qoder-lane");
+        std::fs::create_dir_all(&lane).unwrap();
+        let file = lane.join("model");
+        let saved = std::env::var_os("HOME");
+        std::env::set_var("HOME", dir.path());
+        for paid in ["ultimate", "performance", "auto"] {
+            std::fs::write(&file, format!("{paid}\n")).unwrap();
+            assert_eq!(active_model(), FREE_MODEL);
+            assert_eq!(model_for(None, None).unwrap(), FREE_MODEL);
+            assert_eq!(model_for(Some(FREE_MODEL), None).unwrap(), FREE_MODEL);
+            assert_eq!(model_for(None, Some("auto-free")).unwrap(), FREE_MODEL);
+            assert!(model_for(Some("ultimate"), None).is_err());
+            assert!(model_for(Some("performance"), None).is_err());
+        }
+        // A free value in the file is still the active model.
+        std::fs::write(&file, "efficient\n").unwrap();
+        assert_eq!(active_model(), "efficient");
+        match saved {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+
     #[test]
     fn a_call_is_sealed_and_names_its_mode() {
         let dir = tempfile::tempdir().unwrap();
@@ -673,8 +725,13 @@ mod tests {
         );
         assert!(j.contains("\u{1}--disallowed-tools\u{1}Bash"), "{j}");
         assert!(j.contains("--strict-mcp-config"), "{j}");
-        // The settings fence Read/Edit/Write to the cwd and deny the sensitive paths.
+        // `--setting-sources ""` precedes `--settings`, so the user's own settings file
+        // cannot leak into the run (B1).
+        let sources_idx = a.iter().position(|x| x == "--setting-sources").unwrap();
+        assert_eq!(a[sources_idx + 1], "");
         let settings_idx = a.iter().position(|x| x == "--settings").unwrap();
+        assert!(sources_idx < settings_idx, "{j}");
+        // The settings fence Read/Edit/Write to the cwd and deny the sensitive paths.
         let settings: Value = serde_json::from_str(&a[settings_idx + 1]).unwrap();
         let allow = settings["permissions"]["allow"].as_array().unwrap();
         assert!(
@@ -689,6 +746,33 @@ mod tests {
             deny.iter().any(|v| v.as_str().unwrap().contains(".git")),
             "{deny:?}"
         );
+        // The fence is qoder-lane's double-leading-slash pattern (B1): the absolute path
+        // carries its own leading `/`, and a denied directory is refused as itself, as its
+        // tree, and as a same-named path nested anywhere below the workspace.
+        let base = std::fs::canonicalize(&cwd).unwrap().display().to_string();
+        assert!(
+            allow
+                .iter()
+                .any(|v| v.as_str().unwrap() == format!("Read(/{base}/**)")),
+            "{allow:?}"
+        );
+        for pattern in [
+            format!("Edit(/{base}/.git)"),
+            format!("Edit(/{base}/.git/**)"),
+            format!("Edit(/{base}/**/.git/**)"),
+            format!("Write(/{base}/.git)"),
+            format!("Write(/{base}/.git/**)"),
+            format!("Write(/{base}/**/.git/**)"),
+            format!("Edit(/{base}/{DENY_FILE})"),
+            format!("Edit(/{base}/**/{DENY_FILE})"),
+            format!("Write(/{base}/{DENY_FILE})"),
+            format!("Write(/{base}/**/{DENY_FILE})"),
+        ] {
+            assert!(
+                deny.iter().any(|v| v.as_str().unwrap() == pattern.as_str()),
+                "{pattern} missing from {deny:?}"
+            );
+        }
         assert_eq!(settings["disableAllHooks"], json!(true));
         assert_eq!(settings["dream"]["enabled"], json!(false));
         assert_eq!(a.last().map(String::as_str), Some("do the thing"));

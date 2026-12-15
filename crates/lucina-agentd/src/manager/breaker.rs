@@ -325,6 +325,44 @@ pub fn is_auth_failure(text: &str) -> bool {
     text.to_lowercase().contains("failed to authenticate")
 }
 
+/// Whether a qoder failure is the provider refusing the sign-in (LA-C156, M6). Qoder's CLI
+/// reports an expired or missing login with many texts — not just "failed to authenticate" — so
+/// `auto` would otherwise keep routing to a provider that cannot run anything.
+pub fn is_qoder_auth_failure(text: &str) -> bool {
+    let t = text.to_lowercase();
+    [
+        "auth",
+        "login",
+        "log in",
+        "unauthoriz",
+        "credential",
+        "sign in",
+        "please sign",
+        "401",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
+}
+
+/// Whether a qoder failure is out of quota or rate-limited (LA-C156, M6), so `auto` falls
+/// through to lucinacode instead of piling up against a provider that is throttling or spent.
+pub fn is_qoder_quota_failure(text: &str) -> bool {
+    let t = text.to_lowercase();
+    [
+        "quota",
+        "rate limit",
+        "rate-limit",
+        "rate_limit",
+        "credits",
+        "usage limit",
+        "insufficient",
+        "billing",
+        "429",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
+}
+
 fn month_number(name: &str) -> Option<u32> {
     let n = name.to_lowercase();
     [
@@ -452,10 +490,15 @@ impl Manager {
             return;
         }
         let text = failure_text(agent);
-        let (reason, until) = if is_auth_failure(&text) {
+        // Qoder's failures carry many spellings of a dead login or a spent/throttled account
+        // (LA-C156, M6): read those too, so `provider: "auto"` falls through to lucinacode.
+        let qoder = r.provider == "qoder";
+        let auth = is_auth_failure(&text) || (qoder && is_qoder_auth_failure(&text));
+        let (reason, until) = if auth {
             ("authentication", None)
         } else {
             let quota = text.contains("code: quota")
+                || (qoder && is_qoder_quota_failure(&text))
                 || matches!(
                     self.inner
                         .lanes
@@ -645,6 +688,35 @@ mod tests {
             "Failed to authenticate: OAuth session expired and could not be refreshed"
         ));
         assert!(!is_auth_failure("You've hit your weekly limit"));
+    }
+
+    /// Qoder's own spellings of a dead login and a spent account (LA-C156, M6): both trip the
+    /// breaker so `provider: "auto"` falls through to lucinacode.
+    #[test]
+    fn qoder_auth_and_quota_failures_are_recognised() {
+        for text in [
+            "Error: not logged in — run `qoder login`",
+            "HTTP 401 unauthorized",
+            "session token is invalid, please sign in again",
+            "Failed to authenticate: OAuth session expired",
+        ] {
+            assert!(is_qoder_auth_failure(text), "{text}");
+            assert!(
+                is_auth_failure(text) || is_qoder_auth_failure(text),
+                "{text}"
+            );
+        }
+        for text in [
+            "You are out of credits: {\"code\":\"insufficient_quota\"}",
+            "HTTP 429 rate limit reached, retry after 30s",
+            "monthly usage limit reached",
+            "billing: payment required to continue",
+        ] {
+            assert!(is_qoder_quota_failure(text), "{text}");
+        }
+        // A task's own failure is neither, and never trips the breaker.
+        assert!(!is_qoder_auth_failure("error[E0308]: mismatched types"));
+        assert!(!is_qoder_quota_failure("error[E0308]: mismatched types"));
     }
 
     #[test]

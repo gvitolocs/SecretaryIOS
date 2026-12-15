@@ -176,6 +176,7 @@ pub fn breaker_availability(trip: &TripCap) -> &'static str {
     if trip.reason.eq_ignore_ascii_case("quota") {
         "quota_exhausted"
     } else if trip.reason.eq_ignore_ascii_case("auth")
+        || trip.reason.eq_ignore_ascii_case("authentication")
         || detail.contains("auth")
         || detail.contains("login")
         || detail.contains("logged in")
@@ -379,6 +380,15 @@ mod tests {
             until: None,
         };
         assert_eq!(breaker_availability(&auth), "auth_failed");
+        // The breaker's own reason string, spelled out (LA-C156, N5): an empty detail must not
+        // hide it.
+        let authn = TripCap {
+            reason: "authentication".into(),
+            detail: String::new(),
+            since: "s".into(),
+            until: None,
+        };
+        assert_eq!(breaker_availability(&authn), "auth_failed");
         let other = TripCap {
             reason: "server".into(),
             detail: "503".into(),

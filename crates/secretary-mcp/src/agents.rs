@@ -3280,13 +3280,9 @@ impl Tools<'_> {
                     )),
                 };
                 let lane = work_lane(a.lane.as_deref())?;
-                let cfg = &self.app.cfg;
-                if !self.app.agents.reserve(&c.id, cfg.agents_runs_per_hour) {
-                    return Err(bad(format!(
-                        "This connection started {} runs in the last hour, the limit. Try later.",
-                        cfg.agents_runs_per_hour
-                    )));
-                }
+                // Validate every optional argument before the hourly run budget is reserved
+                // (LA-C156, N10): a malformed `host`, `expect` or `title` must not consume a
+                // run the caller never got, so nothing here can fail after `reserve`.
                 let mut body = json!({
                     "lead": lead,
                     "change": change,
@@ -3296,21 +3292,27 @@ impl Tools<'_> {
                 });
                 if let Some(h) = a.host.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
                     if !word(h, 32, b"-_") || h.bytes().any(|ch| ch.is_ascii_uppercase()) {
-                        self.app.agents.release(&c.id);
                         return Err(bad(
                             "`host` is a host name from the board: nezopt, surya or s20",
                         ));
                     }
                     body["host"] = json!(h);
                 }
-                if let Some(c) = a.cost {
-                    body["cost"] = json!(c.as_str());
-                }
                 if let Some(e) = opt_text("expect", a.expect.as_deref(), 512)? {
                     body["expect"] = json!(rel_path(&e)?);
                 }
                 if let Some(t) = opt_text("title", a.title.as_deref(), 120)? {
                     body["title"] = json!(t);
+                }
+                if let Some(cost) = a.cost {
+                    body["cost"] = json!(cost.as_str());
+                }
+                let cfg = &self.app.cfg;
+                if !self.app.agents.reserve(&c.id, cfg.agents_runs_per_hour) {
+                    return Err(bad(format!(
+                        "This connection started {} runs in the last hour, the limit. Try later.",
+                        cfg.agents_runs_per_hour
+                    )));
                 }
                 let job = match self.apost("/work", &body).await {
                     Ok(j) => j,
@@ -3512,7 +3514,10 @@ fn provider_line(p: &Value) -> String {
     if let Some(e) = p["executablePath"].as_str().filter(|e| !e.is_empty()) {
         out.push_str(&format!(" · {e}"));
     }
-    let active = p["active"].as_u64().or_else(|| p["running"].as_u64());
+    let active = p["activeAgents"]
+        .as_u64()
+        .or_else(|| p["active"].as_u64())
+        .or_else(|| p["running"].as_u64());
     let max = p["maxConcurrent"].as_u64().or_else(|| p["max"].as_u64());
     match (active, max) {
         (Some(a), Some(m)) => out.push_str(&format!(" · {a}/{m} at once")),
@@ -3541,7 +3546,7 @@ fn provider_line(p: &Value) -> String {
 
 /// One scheduler lane. A lane is what a work run waits for, not a provider you talk to.
 fn lane_line(l: &Value) -> String {
-    let mut out = format!("- {}", str_of(l, "id"));
+    let mut out = format!("- {}", first_str(l, &["name", "id"]));
     let model = first_str(l, &["model", "defaultModelId"]);
     if !model.is_empty() {
         out.push_str(&format!(" · model {model}"));
@@ -3564,6 +3569,12 @@ fn lane_line(l: &Value) -> String {
         out.push_str(&format!(" · cooldown {} s", ms / 1000));
     } else if let Some(s) = l["cooldownSecs"].as_u64() {
         out.push_str(&format!(" · cooldown {s} s"));
+    }
+    if let Some(u) = l["cooldownUntil"].as_str().filter(|u| !u.is_empty()) {
+        out.push_str(&format!(" · cooldown until {u}"));
+    }
+    if let Some(r) = l["cooldownReason"].as_str().filter(|r| !r.is_empty()) {
+        out.push_str(&format!(" ({})", oneline(r, 160)));
     }
     out
 }
@@ -3607,6 +3618,8 @@ fn limits_text(v: &Value, cfg: &Config) -> String {
         "maxAgentsPerCaller",
         "maxQueuedPerCaller",
         "maxAgentsHost",
+        "activeAgents",
+        "queuedAgents",
         "qoderMaxConcurrent",
         "qwenMaxConcurrent",
         "laneLightSlots",
@@ -3665,13 +3678,19 @@ fn browser_text(v: &Value) -> String {
     if !engine.is_empty() {
         out.push_str(&format!(" Engine: {engine}."));
     }
-    match v["browser"]["supported"]
+    match v["browser"]["available"]
         .as_bool()
+        .or_else(|| v["browser"]["supported"].as_bool())
         .or_else(|| v["browser"]["enabled"].as_bool())
     {
         Some(true) => out.push_str(" The daemon reports it supported."),
         Some(false) => out.push_str(" The daemon does not report it as supported right now."),
         None => {}
+    }
+    if let Some(h) = first_str(v, &["browser/howToEnable"]) {
+        if !h.is_empty() {
+            out.push_str(&format!(" {}", oneline(h, 200)));
+        }
     }
     out.push('\n');
     out
@@ -4367,6 +4386,53 @@ mod tests {
         assert!(bare.contains("- claude"), "{bare}");
         assert!(!bare.contains("Not available right now"), "{bare}");
         assert!(capabilities_text(&json!({}), &cfg).contains("- (the daemon lists none)"));
+    }
+
+    /// `GET /capabilities` as agentd spells it today (LA-C156, N7): `activeAgents`, the lane
+    /// `name`, `cooldownUntil`/`cooldownReason`, the live `activeAgents`/`queuedAgents` and lane
+    /// slots in the limits, and `browser.available`/`browser.howToEnable`. The legacy keys keep
+    /// their fallback (the test above), so both daemons read as a report.
+    #[test]
+    fn capabilities_read_the_daemons_current_keys() {
+        let cfg = Config::new("https://getsecretary.tech", "/var/lib/secretary-mcp-test").unwrap();
+        let v = json!({
+            "defaultProvider": "qoder", "autoOrder": ["qoder", "lucinacode"],
+            "aliases": {"qwen": "lucinacode"},
+            "providers": [
+                {"id": "qoder", "label": "Qoder", "availabilityStatus": "available",
+                 "mcpSupported": true, "executablePath": "/usr/local/bin/qodercli",
+                 "activeAgents": 2, "maxConcurrent": 8, "models": ["efficient"]}
+            ],
+            "lanes": [
+                {"name": "qoder", "model": "efficient", "exclusive": false, "status": "open",
+                 "cooldownUntil": "2026-12-15T10:00:00Z", "cooldownReason": "weekly limit"}
+            ],
+            "hosts": [],
+            "limits": {"maxAgentsPerCaller": 8, "maxQueuedPerCaller": 24, "maxAgentsHost": 32,
+                       "activeAgents": 2, "queuedAgents": 5, "qoderMaxConcurrent": 8,
+                       "laneLightSlots": 3, "laneBuildSlots": 1},
+            "browser": {"available": true, "engine": "LucinaNet (tetris)",
+                        "howToEnable": "Set browser=true in agent_run."}
+        });
+        let t = capabilities_text(&v, &cfg);
+        // `activeAgents` drives the "at once" count.
+        assert!(
+            t.contains(
+                "- qoder · Qoder · available · MCP yes · /usr/local/bin/qodercli · 2/8 at once"
+            ),
+            "{t}"
+        );
+        // The lane's `name` and its cooldown reason and until.
+        assert!(
+            t.contains("- qoder · model efficient · shared · open · cooldown until 2026-12-15T10:00:00Z (weekly limit)"),
+            "{t}"
+        );
+        // The live counts and the lane slots are reported.
+        assert!(t.contains("activeAgents 2, queuedAgents 5"), "{t}");
+        assert!(t.contains("laneLightSlots 3, laneBuildSlots 1"), "{t}");
+        // `browser.available` reads as supported, and `howToEnable` is appended.
+        assert!(t.contains("The daemon reports it supported."), "{t}");
+        assert!(t.contains("Set browser=true in agent_run."), "{t}");
     }
 
     #[test]
