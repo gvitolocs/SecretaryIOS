@@ -43,11 +43,32 @@ struct Args {
 
 pub struct ParcelTool;
 
-fn need<'a>(v: &'a Option<String>, what: &str) -> Result<&'a str, ToolError> {
+fn need<'a>(v: &'a Option<String>, what: &str, action: &str) -> Result<&'a str, ToolError> {
     v.as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| ToolError::new(format!("this action needs {what}")))
+        .ok_or_else(|| {
+            ToolError::diag(
+                "MISSING_REQUIRED_ARG",
+                format!("parcel {action} needs {what}"),
+            )
+            .with_context(json!({"tool": "parcel", "action": action}))
+            .with_expected(format!("`{what}` as a non-empty string"))
+            .with_hint(if action == "add" {
+                "Call parcel(action=\"add\") with the tracking number exactly as Giuseppe wrote it; never ask him for the carrier first.".to_owned()
+            } else {
+                "Call parcel(action=\"list\") first: it returns the `id`, number and label of every parcel she follows.".to_owned()
+            })
+        })
+}
+
+/// `key` matches nothing in the store.
+fn no_parcel(action: &str, key: &str) -> ToolError {
+    ToolError::diag("NOT_FOUND", format!("no parcel matches {key:?}"))
+        .with_context(json!({"tool": "parcel", "action": action}))
+        .with_received(json!({"id": key}))
+        .with_expected("the id, tracking number or label of a parcel already being followed")
+        .with_hint("Call parcel(action=\"list\") and use one of the ids, numbers or labels it returns.")
 }
 
 fn cadence_name(c: Cadence) -> &'static str {
@@ -111,18 +132,23 @@ him for the carrier first."
         .to_owned()
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let a: Args = super::args(args)?;
+        let a: Args = super::args_for("parcel", args)?;
         let svc = ctx
             .env
             .parcels
             .clone()
-            .ok_or_else(|| ToolError::new("parcel tracking is off on this server"))?;
+            .ok_or_else(|| {
+                ToolError::diag("NOT_CONFIGURED", "parcel tracking is off on this server")
+                    .with_context(json!({"tool": "parcel"}))
+                    .with_expected("the parcel service enabled on the host (the owner's registry only)")
+                    .with_hint("Tell Giuseppe parcel tracking is not available here; ask for the tracking number only if he wants it checked another way.")
+            })?;
         let now = Utc::now();
         match a.action {
             Action::Add => {
                 let added = svc
                     .add(
-                        need(&a.number, "number")?,
+                        need(&a.number, "number", "add")?,
                         a.carrier.as_deref(),
                         a.label.as_deref(),
                         now,
@@ -152,15 +178,15 @@ him for the carrier first."
                 Ok(json!({ "parcels": items }))
             }
             Action::Status => {
-                let key = need(&a.id, "id (or number or label)")?;
+                let key = need(&a.id, "`id`, `number`, or `label` as a non-empty string", "status")?;
                 let p = svc
                     .store
                     .get(key)
-                    .ok_or_else(|| ToolError::new(format!("no parcel matches {key}")))?;
+                    .ok_or_else(|| no_parcel("status", key))?;
                 let (p, failed) = svc
                     .refresh_unless_fresh(&p.id, now)
                     .await
-                    .ok_or_else(|| ToolError::new(format!("no parcel matches {key}")))?;
+                    .ok_or_else(|| no_parcel("status", key))?;
                 let mut v = view(&svc, &p);
                 if let Some(e) = failed {
                     v["lookup"] = json!(format!("couldn't refresh: {}", text::failure_line(&e)));
@@ -168,11 +194,11 @@ him for the carrier first."
                 Ok(v)
             }
             Action::Remove => {
-                let key = need(&a.id, "id (or number or label)")?;
+                let key = need(&a.id, "`id`, `number`, or `label` as a non-empty string", "remove")?;
                 let p = svc
                     .store
                     .remove(key)
-                    .ok_or_else(|| ToolError::new(format!("no parcel matches {key}")))?;
+                    .ok_or_else(|| no_parcel("remove", key))?;
                 Ok(json!({ "removed": text::name(&p) }))
             }
         }
@@ -272,10 +298,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(gone["removed"], "Shoes");
-        assert!(ParcelTool
+        let e = ParcelTool
             .call(json!({"action": "status", "id": "shoes"}), &c)
             .await
-            .is_err());
+            .unwrap_err();
+        assert_eq!(e.code(), "NOT_FOUND");
+        assert!(
+            e.0.contains("hint: Call parcel(action=\"list\")"),
+            "{e}"
+        );
     }
 
     #[tokio::test]
@@ -321,9 +352,32 @@ mod tests {
     async fn off_without_a_service() {
         let env = crate::ToolEnv::new(std::env::temp_dir(), chrono_tz::Europe::Copenhagen);
         let c = Ctx::new(Arc::new(env), "web", "s1");
-        assert!(ParcelTool
+        let e = ParcelTool
             .call(json!({"action": "list"}), &c)
             .await
-            .is_err());
+            .unwrap_err();
+        assert_eq!(e.code(), "NOT_CONFIGURED");
+        assert!(e.0.contains("hint:"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_id_names_the_argument_and_the_call_that_fixes_it() {
+        let server = MockServer::start().await;
+        let (c, _dir) = ctx(&server).await;
+        let e = ParcelTool
+            .call(json!({"action": "remove"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "MISSING_REQUIRED_ARG");
+        let j = e.to_json();
+        assert_eq!(j["context"]["action"], "remove");
+        assert!(
+            j["expected"].as_str().unwrap_or_default().contains("`id`"),
+            "{j}"
+        );
+        assert!(
+            j["hint"].as_str().unwrap_or_default().contains("parcel(action=\"list\")"),
+            "{j}"
+        );
     }
 }

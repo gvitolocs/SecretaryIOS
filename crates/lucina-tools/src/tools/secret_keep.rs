@@ -26,13 +26,120 @@ pub trait SecretKeeper: Send + Sync {
     async fn project(&self, session_id: &str, body: Value) -> Result<Value, String>;
 }
 
-fn owner_only(ctx: &Ctx) -> Result<(), ToolError> {
+fn owner_only(tool: &str, ctx: &Ctx) -> Result<(), ToolError> {
     if ctx.origin != Origin::Owner {
-        return Err(ToolError::new(
-            "only the owner's own turns may move secrets",
-        ));
+        return Err(ToolError::diag(
+            "PERMISSION_DENIED",
+            format!("only the owner's own turns may move secrets with {tool}"),
+        )
+        .with_context(json!({"tool": tool, "origin": format!("{:?}", ctx.origin)}))
+        .with_expected("a turn that came from Giuseppe himself")
+        .with_hint("Do not retry from another channel: tell him the secret is waiting and let him ask you directly."));
     }
     Ok(())
+}
+
+/// A path to a file that holds secrets never goes back to the model: the local
+/// step's own text is names and fields, but an I/O failure can carry the path.
+fn scrub(s: &str) -> String {
+    s.split_whitespace()
+        .map(|w| {
+            let l = w.to_ascii_lowercase();
+            if l.starts_with('/')
+                || l.starts_with("~/")
+                || l.contains("/.ssh/")
+                || l.contains("/.config/")
+                || l.ends_with(".env")
+                || l.ends_with(".toml")
+                || l.ends_with(".pem")
+                || l.ends_with(".key")
+                || l.ends_with("id_rsa")
+                || l.ends_with("id_ed25519")
+            {
+                "[a path]"
+            } else {
+                w
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The local step's answer: it states a rule or a field, so the words stay
+/// (scrubbed); the code says what kind of stop it is and the hint what to do.
+fn keeper_err(tool: &str, msg: String) -> ToolError {
+    let shown = scrub(&msg);
+    let l = shown.to_ascii_lowercase();
+    let (code, expected, hint) = if l.contains("self-test") {
+        (
+            "PERMISSION_DENIED",
+            None::<String>,
+            "These runs never touch secrets: leave it for a turn of Giuseppe's own.",
+        )
+    } else if l.contains("not configured") || l.contains("_off") {
+        (
+            "NOT_CONFIGURED",
+            None::<String>,
+            "Moving secrets is off on this host: tell Giuseppe, and never ask him to paste a value into chat.",
+        )
+    } else if [
+        "source:", "name:", "keys:", "prefix:", "clear:", "project:", "environment:", "what:", "whole:", "dir:",
+    ]
+    .iter()
+    .any(|p| l.starts_with(p))
+        || l.contains("invalid")
+        || l.contains("at most")
+        || l.contains("must be")
+    {
+        (
+            "INVALID_ARG_VALUE",
+            Some(shown.clone()),
+            "Reissue the call with that argument the way the field says; never put a value in it.",
+        )
+    } else if l.contains("refused")
+        || l.contains("not one i may")
+        || l.contains("may not")
+        || l.contains("not allowed")
+        || l.contains("only")
+        || l.contains("never stored")
+    {
+        (
+            "PERMISSION_DENIED",
+            None::<String>,
+            "A rule stopped this on purpose: tell Giuseppe which source or name was refused; do not try another spelling.",
+        )
+    } else if l.contains("no such job") {
+        (
+            "NOT_FOUND",
+            Some("`job`: the id an earlier secret_keep answer returned".to_owned()),
+            "Tell Giuseppe the move cannot be found; queue it again only if he asks.",
+        )
+    } else if l.contains("exists") {
+        (
+            "PRECONDITION_FAILED",
+            Some("a name that is not in Infisical yet, or the same value under it".to_owned()),
+            "Call secrets_status to see the name, then tell Giuseppe it is already saved.",
+        )
+    } else if l.contains("unavailable") || l.contains("could not be read") || l.contains("timed out") {
+        (
+            "UPSTREAM_UNAVAILABLE",
+            None::<String>,
+            "His machine or the notes did not answer: tell him and try once later, do not loop.",
+        )
+    } else {
+        (
+            "UPSTREAM_ERROR",
+            None::<String>,
+            "The local step could not do this: tell Giuseppe what it answered; do not retry in a loop.",
+        )
+    };
+    let mut err = ToolError::diag(code, format!("{tool}: {shown}"))
+        .with_context(json!({"tool": tool}))
+        .with_hint(hint);
+    if let Some(e) = expected {
+        err = err.with_expected(e);
+    }
+    err
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -112,22 +219,43 @@ impl Tool for SecretKeepTool {
         )
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        owner_only(ctx)?;
-        let a: KeepArgs = super::args(args)?;
+        owner_only("secret_keep", ctx)?;
+        let a: KeepArgs = super::args_for("secret_keep", args)?;
         if let Some(job) = a.job {
-            return self.keeper.status(&job).await.map_err(ToolError::new);
+            return self
+                .keeper
+                .status(&job)
+                .await
+                .map_err(|e| keeper_err("secret_keep", e));
         }
-        let source = a
-            .source
-            .ok_or_else(|| ToolError::new("source is required: note:<slug>, chat:<item id>, file:<path> or env:<path>"))?;
+        let source = a.source.ok_or_else(|| {
+            ToolError::diag(
+                "MISSING_REQUIRED_ARG",
+                "secret_keep needs `source`: where the secret sits",
+            )
+            .with_context(json!({"tool": "secret_keep"}))
+            .with_expected("`source`: note:<slug>, chat:<item id>, file:<path>, env:<path> or juno:<path>")
+            .with_hint("Call secret_scan first: its answer is the `source` references to pass here.")
+        })?;
         let from_disk = source.starts_with("file:") || source.starts_with("env:");
         if from_disk && !ctx.owner_turn {
-            return Err(ToolError::new("only the owner's own message may move a file"));
+            return Err(ToolError::diag(
+                "PERMISSION_DENIED",
+                "only the owner's own message may move a file",
+            )
+            .with_context(json!({"tool": "secret_keep"}))
+            .with_expected("a file or .env source named by Giuseppe in this very turn")
+            .with_hint("Ask him in the chat which file he wants moved; do not guess a path yourself."));
         }
         let name = if source.starts_with("env:") {
             a.name.unwrap_or_default()
         } else {
-            a.name.ok_or_else(|| ToolError::new("name is required"))?
+            a.name.ok_or_else(|| {
+                ToolError::diag("MISSING_REQUIRED_ARG", "secret_keep needs `name`: the secret's name")
+                    .with_context(json!({"tool": "secret_keep", "action": "keep"}))
+                    .with_expected("`name`: UPPER_SNAKE, e.g. GLM_API_KEY — a name, never a value")
+                    .with_hint("Call secret_keep again with `name` set; with no project it is stored as KEPT_<name>.")
+            })?
         };
         let body = json!({
             "source": source, "name": name, "what": a.what.unwrap_or_default(),
@@ -139,7 +267,7 @@ impl Tool for SecretKeepTool {
             .keeper
             .keep(&ctx.session_id, body)
             .await
-            .map_err(ToolError::new)?;
+            .map_err(|e| keeper_err("secret_keep", e))?;
         out["note"] = json!("Queued. The local step runs in the background; a receipt appears in his chat. Tell him in one short sentence.");
         Ok(out)
     }
@@ -192,17 +320,26 @@ impl Tool for SecretProjectTool {
         format!("secret_project {}", args["dir"].as_str().unwrap_or(""))
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        owner_only(ctx)?;
+        owner_only("secret_project", ctx)?;
         if !ctx.owner_turn {
-            return Err(ToolError::new("only the owner's own message may look at a project's files"));
+            return Err(ToolError::diag(
+                "PERMISSION_DENIED",
+                "only the owner's own message may look at a project's files",
+            )
+            .with_context(json!({"tool": "secret_project", "owner_turn": ctx.owner_turn}))
+            .with_expected("a turn that is Giuseppe's own words, not yours or another agent's")
+            .with_hint("Ask him which project he wants set up; do not list a folder you picked yourself."));
         }
-        let a: ProjectArgs = super::args(args)?;
+        let a: ProjectArgs = super::args_for("secret_project", args)?;
         let body = json!({
             "dir": a.dir, "deposit": a.deposit, "project": a.project.unwrap_or_default(),
             "environment": a.environment.unwrap_or_default(), "path": a.path.unwrap_or_default(),
             "prefix": a.prefix.unwrap_or_default(),
         });
-        self.keeper.project(&ctx.session_id, body).await.map_err(ToolError::new)
+        self.keeper
+            .project(&ctx.session_id, body)
+            .await
+            .map_err(|e| keeper_err("secret_project", e))
     }
 }
 
@@ -234,11 +371,142 @@ impl Tool for SecretScanTool {
         "secret_scan".to_owned()
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        owner_only(ctx)?;
-        let _: ScanArgs = super::args(args)?;
+        owner_only("secret_scan", ctx)?;
+        let _: ScanArgs = super::args_for("secret_scan", args)?;
         self.keeper
             .scan(&ctx.session_id)
             .await
-            .map_err(ToolError::new)
+            .map_err(|e| keeper_err("secret_scan", e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ToolEnv;
+
+    /// A local step that always answers with the same failure text.
+    struct Refused(&'static str);
+
+    #[async_trait::async_trait]
+    impl SecretKeeper for Refused {
+        async fn keep(&self, _session: &str, _body: Value) -> Result<Value, String> {
+            Err(self.0.to_owned())
+        }
+        async fn status(&self, _job: &str) -> Result<Value, String> {
+            Err(self.0.to_owned())
+        }
+        async fn scan(&self, _session: &str) -> Result<Value, String> {
+            Err(self.0.to_owned())
+        }
+        async fn project(&self, _session: &str, _body: Value) -> Result<Value, String> {
+            Err(self.0.to_owned())
+        }
+    }
+
+    fn ctx(origin: Origin) -> Ctx {
+        let dir = tempfile::tempdir().unwrap();
+        Ctx::new(
+            Arc::new(ToolEnv::new(dir.path(), chrono_tz::Europe::Rome)),
+            "web",
+            "s",
+        )
+        .owner_turn()
+        .with_origin(origin)
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_is_not_his_is_stopped_by_name() {
+        let keeper: Arc<dyn SecretKeeper> = Arc::new(Refused("no such job"));
+        let tool = SecretScanTool { keeper };
+        let e = tool
+            .call(json!({}), &ctx(Origin::Mcp))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "PERMISSION_DENIED");
+        assert!(e.to_string().contains("secret_scan"), "{e}");
+        assert_eq!(e.to_json()["context"]["origin"], "Mcp");
+        assert!(
+            e.to_string()
+                .contains("hint: Do not retry from another channel"),
+            "{e}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_argument_names_the_call_that_supplies_it() {
+        let keeper: Arc<dyn SecretKeeper> = Arc::new(Refused("no such job"));
+        let tool = SecretKeepTool { keeper };
+        let his = ctx(Origin::Owner);
+        let e = tool.call(json!({"name": "APP_KEY"}), &his).await.unwrap_err();
+        assert_eq!(e.code(), "MISSING_REQUIRED_ARG");
+        assert!(
+            e.to_string()
+                .contains("expected: `source`: note:<slug>"),
+            "{e}"
+        );
+        assert!(
+            e.to_string()
+                .contains("hint: Call secret_scan first"),
+            "{e}"
+        );
+        let e = tool
+            .call(json!({"source": "note:telegram"}), &his)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "MISSING_REQUIRED_ARG");
+        assert!(e.to_string().contains("`name`"), "{e}");
+        // A job that is not there says where ids come from.
+        let e = tool.call(json!({"job": "j-1"}), &his).await.unwrap_err();
+        assert_eq!(e.code(), "NOT_FOUND");
+        assert!(
+            e.to_string()
+                .contains("expected: `job`: the id an earlier secret_keep answer returned"),
+            "{e}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_path_stays_a_refusal_and_loses_its_path() {
+        let keeper: Arc<dyn SecretKeeper> = Arc::new(Refused(
+            "cannot read /home/nez/.config/app/.env: no such file",
+        ));
+        let tool = SecretKeepTool { keeper };
+        let e = tool
+            .call(json!({"source": "file:/tmp/x", "name": "APP_KEY"}), &ctx(Origin::Owner))
+            .await
+            .unwrap_err();
+        let s = e.to_string();
+        assert!(!s.contains("/home/nez"), "{s}");
+        assert!(!s.contains(".env"), "{s}");
+        assert!(s.contains("[a path]"), "{s}");
+        assert_eq!(e.code(), "UPSTREAM_ERROR");
+        assert!(s.contains("hint: The local step could not do this"), "{s}");
+
+        let keeper: Arc<dyn SecretKeeper> =
+            Arc::new(Refused("that path is not one I may read"));
+        let tool = SecretProjectTool { keeper };
+        let e = tool
+            .call(json!({"dir": "projects/work"}), &ctx(Origin::Owner))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "PERMISSION_DENIED");
+        assert!(
+            e.to_string()
+                .contains("hint: A rule stopped this on purpose"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_field_the_step_rejected_is_named_as_an_argument() {
+        let e = keeper_err("secret_keep", "keys: only for an env: source, at most 200".into());
+        assert_eq!(e.code(), "INVALID_ARG_VALUE");
+        assert!(e.to_string().contains("keys: only for an env:"), "{e}");
+        assert!(
+            e.to_string()
+                .contains("hint: Reissue the call with that argument"),
+            "{e}"
+        );
     }
 }

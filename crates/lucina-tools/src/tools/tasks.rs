@@ -54,17 +54,40 @@ struct Args {
     date: Option<String>,
 }
 
+impl Action {
+    fn as_str(self) -> &'static str {
+        match self {
+            Action::List => "list",
+            Action::Add => "add",
+            Action::Complete => "complete",
+            Action::Reschedule => "reschedule",
+            Action::Delete => "delete",
+        }
+    }
+}
+
 pub struct TasksTool;
 
 fn server(ctx: &Ctx) -> Result<(String, String), ToolError> {
     server_of(&ctx.env).ok_or_else(|| {
-        ToolError::new("tasks are not configured (LUCINA_SECRETARY_SERVER_URL and LUCINA_SECRETARY_SERVICE_TOKEN_FILE)")
+        ToolError::diag(
+            "NOT_CONFIGURED",
+            "tasks are not configured (LUCINA_SECRETARY_SERVER_URL and LUCINA_SECRETARY_SERVICE_TOKEN_FILE)",
+        )
+        .with_context(json!({"tool": "tasks"}))
+        .with_expected("secretary-server's URL and a readable service token file starting with `svc_`")
+        .with_hint("Tasks are off on this host: tell the owner and answer without his task list. Do not retry this call.")
     })
 }
 
-async fn send(req: reqwest::RequestBuilder) -> Result<Value, ToolError> {
+async fn send(op: &str, req: reqwest::RequestBuilder) -> Result<Value, ToolError> {
     let resp = req.send().await.map_err(|e| {
-        ToolError::new(format!("secretary-server unreachable: {}", e.without_url()))
+        ToolError::diag(
+            "UPSTREAM_UNAVAILABLE",
+            format!("secretary-server unreachable: {}", e.without_url()),
+        )
+        .with_context(json!({"tool": "tasks", "op": op}))
+        .with_hint("The Secretary server is down or too slow: tell the owner, and retry once later instead of looping.")
     })?;
     let status = resp.status();
     let body: Value = resp.json().await.unwrap_or(Value::Null);
@@ -76,11 +99,25 @@ async fn send(req: reqwest::RequestBuilder) -> Result<Value, ToolError> {
         .as_str()
         .or_else(|| body["error"].as_str())
         .unwrap_or_default();
-    Err(ToolError::new(if message.is_empty() {
-        format!("secretary-server answered {}", status.as_u16())
-    } else {
-        message.to_owned()
-    }))
+    let code = super::http_status_code(status.as_u16());
+    let mut err = ToolError::diag(
+        code,
+        if message.is_empty() {
+            format!("secretary-server answered {}", status.as_u16())
+        } else {
+            message.to_owned()
+        },
+    )
+    .with_context(json!({"tool": "tasks", "op": op, "status": status.as_u16()}));
+    err = match code {
+        "AUTH_REQUIRED" => err.with_hint("Lucina's Secretary service token is refused: tell the owner to fix the Secretary login; do not retry."),
+        "NOT_FOUND" => err.with_hint("Call tasks(action=\"list\") to read the task ids, then use one of those."),
+        "PRECONDITION_FAILED" => err.with_hint("Call tasks(action=\"list\") for the task's current state: it may be done, gone, or not the owner's to change."),
+        "RATE_LIMITED" => err.with_hint("The Secretary server is throttling: wait before the next tasks call; do not loop."),
+        "UPSTREAM_UNAVAILABLE" => err.with_hint("Todoist or Secretary server failed to answer: tell the owner, and retry once later."),
+        _ => err.with_hint("Tell the owner what Secretary server refused; check tasks(action=\"list\") once before doing anything else."),
+    };
+    Err(err)
 }
 
 /// One task, compact for the model.
@@ -173,6 +210,7 @@ impl TasksTool {
             q.push(("query", x.to_owned()));
         }
         let v = send(
+            view,
             ctx.env
                 .http
                 .get(format!("{base}/v1/tasks/state"))
@@ -195,6 +233,7 @@ impl TasksTool {
             "command": command,
         });
         send(
+            command["type"].as_str().unwrap_or("command"),
             ctx.env
                 .http
                 .post(format!("{base}/v1/tasks/command"))
@@ -211,10 +250,18 @@ impl TasksTool {
         token: &str,
         ctx: &Ctx,
         a: &Args,
+        action: &str,
     ) -> Result<(String, String), ToolError> {
         if let Some(id) = a.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if id.len() > 128 || id.chars().any(|c| c.is_control() || c == '/') {
-                return Err(ToolError::new("id must be a task id from list"));
+                return Err(ToolError::diag(
+                    "INVALID_ARG_VALUE",
+                    "id must be a task id from list",
+                )
+                .with_context(json!({"tool": "tasks", "action": action, "argument": "id"}))
+                .with_received(json!({"id": id.chars().take(120).collect::<String>()}))
+                .with_expected("the exact `id` string tasks(action=\"list\") prints (digits, no spaces or slashes)")
+                .with_hint("Call tasks(action=\"list\") first and copy a task's `id` into this call."));
             }
             return Ok((id.to_owned(), String::new()));
         }
@@ -224,7 +271,13 @@ impl TasksTool {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
-                ToolError::new("give the task id (from list) or words of its title in query")
+                ToolError::diag(
+                    "MISSING_REQUIRED_ARG",
+                    format!("tasks {action} needs the task to act on: id or query"),
+                )
+                .with_context(json!({"tool": "tasks", "action": action}))
+                .with_expected("field `id`: a task id from tasks(action=\"list\"), or field `query`: words of its title")
+                .with_hint("Call tasks(action=\"list\") and pass the task's `id`, or a few words of its title as `query`.")
             })?;
         let today = Self::state(base, token, ctx, "today", None).await?;
         let mut hits = matches(&today, q);
@@ -233,16 +286,28 @@ impl TasksTool {
             hits = matches(&found, q);
         }
         match hits.len() {
-            0 => Err(ToolError::new(format!("no open task matches \"{q}\""))),
+            0 => Err(ToolError::diag(
+                "NOT_FOUND",
+                format!("no open task matches \"{q}\""),
+            )
+            .with_context(json!({"tool": "tasks", "action": action, "query": q}))
+            .with_expected("a task that is still open: a title match, or an id from tasks(action=\"list\")")
+            .with_hint(format!("Call tasks(action=\"list\", view=\"upcoming\"), or tasks(action=\"list\", view=\"search\", query=\"{q}\"), and use the id it shows; the task may already be done."))),
             1 => Ok(hits.remove(0)),
-            _ => Err(ToolError::new(format!(
-                "several tasks match \"{q}\": {}; ask which one, or use its id",
-                hits.iter()
-                    .take(6)
-                    .map(|(id, c)| format!("\"{c}\" ({id})"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))),
+            _ => Err(ToolError::diag(
+                "AMBIGUOUS_MATCH",
+                format!(
+                    "several tasks match \"{q}\": {}; ask which one, or use its id",
+                    hits.iter()
+                        .take(6)
+                        .map(|(id, c)| format!("\"{c}\" ({id})"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            )
+            .with_context(json!({"tool": "tasks", "action": action, "query": q}))
+            .with_expected("one task: pass its `id` instead of `query`")
+            .with_hint(format!("Ask Giuseppe which of those he means, then call tasks(action=\"{action}\", id=\"…\") with that id."))),
         }
     }
 }
@@ -285,7 +350,8 @@ impl Tool for TasksTool {
         }
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let a: Args = super::args(args)?;
+        let a: Args = super::args_for("tasks", args)?;
+        let action = a.action.as_str();
         let (base, token) = server(ctx)?;
         match a.action {
             Action::List => {
@@ -297,7 +363,13 @@ impl Tool for TasksTool {
                 };
                 let q = a.query.as_deref().map(str::trim).filter(|s| !s.is_empty());
                 if view == "search" && q.is_none() {
-                    return Err(ToolError::new("search needs query"));
+                    return Err(ToolError::diag(
+                        "MISSING_REQUIRED_ARG",
+                        "tasks list with view=\"search\" is missing required argument(s): query",
+                    )
+                    .with_context(json!({"tool": "tasks", "action": "list", "view": "search"}))
+                    .with_expected("field `query`: words of the task title, e.g. \"shadowing\"")
+                    .with_hint("Call tasks(action=\"list\", view=\"search\", query=\"…\"), or tasks(action=\"list\") to see today's tasks."));
                 }
                 let v = Self::state(&base, &token, ctx, view, q).await?;
                 let mut groups = Vec::new();
@@ -343,12 +415,26 @@ impl Tool for TasksTool {
                 Ok(out)
             }
             Action::Add => {
-                let text = a
-                    .text
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && s.chars().count() <= 800)
-                    .ok_or_else(|| ToolError::new("text is required (at most 800 characters)"))?;
+                let raw = a.text.as_deref().map(str::trim).unwrap_or_default();
+                if raw.is_empty() {
+                    return Err(ToolError::diag(
+                        "MISSING_REQUIRED_ARG",
+                        "tasks add is missing required argument(s): text",
+                    )
+                    .with_context(json!({"tool": "tasks", "action": "add"}))
+                    .with_expected("field `text`: the task in Todoist quick-add style, e.g. \"chiamare Marco domani alle 9 #Lavoro p1\"")
+                    .with_hint("Call tasks(action=\"add\", text=\"…\") with what he must do."));
+                }
+                if raw.chars().count() > 800 {
+                    return Err(ToolError::diag(
+                        "INVALID_ARG_VALUE",
+                        format!("tasks add: text is too long ({} characters)", raw.chars().count()),
+                    )
+                    .with_context(json!({"tool": "tasks", "action": "add"}))
+                    .with_expected("`text`: at most 800 characters")
+                    .with_hint("Shorten it to one task, or split it into two tasks(action=\"add\") calls."));
+                }
+                let text = raw;
                 let r = Self::command(
                     &base,
                     &token,
@@ -364,7 +450,7 @@ impl Tool for TasksTool {
                 }))
             }
             Action::Complete => {
-                let (id, content) = Self::target(&base, &token, ctx, &a).await?;
+                let (id, content) = Self::target(&base, &token, ctx, &a, action).await?;
                 Self::command(
                     &base,
                     &token,
@@ -396,7 +482,7 @@ impl Tool for TasksTool {
                         json!({"rescheduled": "all overdue", "date": date, "overdue_left": r["view"]["counts"]["overdue"]}),
                     );
                 }
-                let (id, content) = Self::target(&base, &token, ctx, &a).await?;
+                let (id, content) = Self::target(&base, &token, ctx, &a, action).await?;
                 Self::command(
                     &base,
                     &token,
@@ -407,7 +493,7 @@ impl Tool for TasksTool {
                 Ok(json!({"rescheduled": true, "id": id, "content": content, "date": date}))
             }
             Action::Delete => {
-                let (id, content) = Self::target(&base, &token, ctx, &a).await?;
+                let (id, content) = Self::target(&base, &token, ctx, &a, action).await?;
                 Self::command(&base, &token, ctx, json!({"type": "delete", "task_id": id})).await?;
                 Ok(
                     json!({"deleted": true, "id": id, "content": content, "undo": "Giuseppe can undo it in the app for a few seconds."}),
@@ -427,7 +513,7 @@ pub async fn today_context(env: &ToolEnv, now: DateTime<Utc>) -> Option<String> 
         .get(format!("{base}/v1/tasks/signals"))
         .bearer_auth(&token)
         .query(&[("timezone", env.time_zone.name())]);
-    let s = tokio::time::timeout(std::time::Duration::from_secs(3), send(req))
+    let s = tokio::time::timeout(std::time::Duration::from_secs(3), send("signals", req))
         .await
         .ok()?
         .ok()?;
@@ -613,5 +699,86 @@ mod tests {
             .unwrap_err()
             .0
             .contains("not configured"));
+    }
+
+    #[tokio::test]
+    async fn misuse_names_the_argument_and_the_call_that_recovers() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/tasks/state"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(view()))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/tasks/command"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(
+                json!({"ok": false, "code": "task_not_found", "error": "no such task"}),
+            ))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let e = env(&server, dir.path()).await;
+        let c = Ctx::new(e, "telegram", "s");
+
+        let err = TasksTool
+            .call(json!({"action": "complete"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "MISSING_REQUIRED_ARG", "{err}");
+        assert!(err.0.contains("needs the task to act on: id or query"), "{err}");
+        assert!(
+            err.0.contains("expected: field `id`: a task id from tasks(action=\"list\")"),
+            "{err}"
+        );
+        assert!(err.0.contains("hint: Call tasks(action=\"list\") and pass the task's `id`"), "{err}");
+
+        let err = TasksTool
+            .call(json!({"action": "complete", "id": "a/b"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "INVALID_ARG_VALUE", "{err}");
+        assert!(
+            err.0.contains("expected: the exact `id` string tasks(action=\"list\") prints"),
+            "{err}"
+        );
+        assert!(err.0.contains("hint: Call tasks(action=\"list\") first"), "{err}");
+
+        let err = TasksTool
+            .call(json!({"action": "complete", "query": "zzz"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "NOT_FOUND", "{err}");
+        assert!(err.0.contains("no open task matches \"zzz\""), "{err}");
+        assert!(
+            err.0.contains("hint: Call tasks(action=\"list\", view=\"upcoming\")"),
+            "{err}"
+        );
+
+        // Two tasks match: the model is told to ask, or to use an id.
+        let err = TasksTool
+            .call(json!({"action": "complete", "query": "min"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "AMBIGUOUS_MATCH", "{err}");
+        assert!(err.0.contains("expected: one task: pass its `id`"), "{err}");
+        assert!(
+            err.0.contains("hint: Ask Giuseppe which of those he means"),
+            "{err}"
+        );
+
+        // The server's own 404 keeps its code and still points at the list.
+        let err = TasksTool
+            .call(json!({"action": "complete", "id": "999"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "NOT_FOUND", "{err}");
+        assert!(err.0.contains("no such task"), "the server's words stay: {err}");
+        assert!(err.0.contains("hint: Call tasks(action=\"list\") to read the task ids"), "{err}");
+
+        let err = TasksTool
+            .call(json!({"action": "day_r18"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "UNKNOWN_ACTION", "{err}");
     }
 }

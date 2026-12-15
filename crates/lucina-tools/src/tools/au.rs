@@ -514,8 +514,32 @@ fn person_fields(hit: &Value, profile: &Value) -> Value {
 }
 
 fn client(ctx: &Ctx) -> Result<AuClient<'_>, ToolError> {
-    AuClient::from_env(&ctx.env)
-        .ok_or_else(|| ToolError::new("AU Find is turned off (LUCINA_AU=off)"))
+    AuClient::from_env(&ctx.env).ok_or_else(|| {
+        ToolError::diag("NOT_CONFIGURED", "AU Find is turned off (LUCINA_AU=off)")
+            .with_context(json!({"tool": "au"}))
+            .with_hint("AU lookups are switched off on this host: say so, and answer only from what you already know.")
+    })
+}
+
+/// An AU tool called without anything to search for.
+fn empty_query(tool: &str, expected: &str) -> ToolError {
+    ToolError::diag(
+        "MISSING_REQUIRED_ARG",
+        format!("{tool} was called with an empty `query`"),
+    )
+    .with_context(json!({"tool": tool}))
+    .with_expected(expected.to_owned())
+    .with_hint(format!("Call {tool} again with `query` set to what to look for."))
+}
+
+/// AU Find answered, but the answer cannot be turned into JSON.
+fn encode_err(tool: &str, e: String) -> ToolError {
+    ToolError::diag(
+        "UPSTREAM_ERROR",
+        format!("{tool}: the answer cannot be read: {e}"),
+    )
+    .with_context(json!({"tool": tool}))
+    .with_hint("AU Find returned something unreadable: report the lookup as failed for now.")
 }
 
 // ---------------------------------------------------------------- tools
@@ -552,16 +576,19 @@ impl Tool for AuPeopleSearchTool {
         SideEffect::None
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let a: PeopleArgs = super::args(args)?;
+        let a: PeopleArgs = super::args_for("au_people_search", args)?;
         if a.query.trim().is_empty() {
-            return Err(ToolError::new("query is empty"));
+            return Err(empty_query(
+                "au_people_search",
+                "`query`: a person's full name or part of it, e.g. \"Dennis Vittrup\" or \"Vittrup\"",
+            ));
         }
         let lang = match a.lang {
             Some(Lang::Da) => "da",
             _ => "en",
         };
         let r = client(ctx)?.people_search(&a.query, lang).await;
-        serde_json::to_value(r).map_err(|e| ToolError::new(e.to_string()))
+        serde_json::to_value(r).map_err(|e| encode_err("au_people_search", e.to_string()))
     }
 }
 
@@ -588,12 +615,15 @@ impl Tool for AuBuildingTool {
         SideEffect::None
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let a: BuildingArgs = super::args(args)?;
+        let a: BuildingArgs = super::args_for("au_building", args)?;
         if a.query.trim().is_empty() {
-            return Err(ToolError::new("query is empty"));
+            return Err(empty_query(
+                "au_building",
+                "`query`: an AU building number (\"1532\"), a building-room (\"1872-237\") or a name/address (\"Nobel Park\")",
+            ));
         }
         let r = client(ctx)?.building(&a.query).await;
-        serde_json::to_value(r).map_err(|e| ToolError::new(e.to_string()))
+        serde_json::to_value(r).map_err(|e| encode_err("au_building", e.to_string()))
     }
 }
 
@@ -642,15 +672,23 @@ impl Tool for AuCampusMapTool {
         SideEffect::None
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let a: MapArgs = super::args(args)?;
+        let a: MapArgs = super::args_for("au_campus_map", args)?;
         let building = a
             .building
             .as_deref()
             .map(str::trim)
             .filter(|b| !b.is_empty());
         let out = if let Some(b) = building {
-            let id = building_id_of(b)
-                .ok_or_else(|| ToolError::new(format!("\"{b}\" is not an AU building number")))?;
+            let id = building_id_of(b).ok_or_else(|| {
+                ToolError::diag(
+                    "INVALID_ARG_VALUE",
+                    format!("\"{b}\" is not an AU building number"),
+                )
+                .with_context(json!({"tool": "au_campus_map", "argument": "building"}))
+                .with_received(json!({"building": b}))
+                .with_expected("an AU building number: digits only, optionally after \"building\"/\"bygning\", e.g. \"1532\"")
+                .with_hint("Look the number up with au_building(query=\"<name or address>\") first, or leave `building` out for a map of the whole campus.")
+            })?;
             let z = clamp_zoom(a.zoom, BUILDING_ZOOM);
             let found = match client(ctx)?.building_by_id(&id).await {
                 Ok(f) => f,
@@ -672,12 +710,26 @@ impl Tool for AuCampusMapTool {
             match (a.latitude, a.longitude) {
                 (Some(lat), Some(lng)) => {
                     if !in_denmark(lat, lng) {
-                        return Err(ToolError::new("the coordinates are not in Denmark"));
+                        return Err(ToolError::diag(
+                            "INVALID_ARG_VALUE",
+                            "the coordinates are not in Denmark",
+                        )
+                        .with_context(json!({"tool": "au_campus_map"}))
+                        .with_received(json!({"latitude": lat, "longitude": lng}))
+                        .with_expected("latitude 54.0 to 58.0 and longitude 8.0 to 16.0")
+                        .with_hint("AU has no campus there: pass coordinates inside Denmark, or leave both out for the main campus map."));
                     }
                     map_answer(None, lat, lng, clamp_zoom(a.zoom, BUILDING_ZOOM))
                 }
                 (None, None) => map_answer(None, PARK.0, PARK.1, clamp_zoom(a.zoom, CAMPUS_ZOOM)),
-                _ => return Err(ToolError::new("give both latitude and longitude")),
+                _ => return Err(ToolError::diag(
+                    "MISSING_REQUIRED_ARG",
+                    "a point needs both coordinates",
+                )
+                .with_context(json!({"tool": "au_campus_map"}))
+                .with_received(json!({"latitude": a.latitude, "longitude": a.longitude}))
+                .with_expected("latitude and longitude together, or neither")
+                .with_hint("Call au_campus_map with both `latitude` and `longitude`, or with `building`, or with neither for the whole campus.")),
             }
         };
         let (alt, caption) = match out["building"]["id"].as_str() {
@@ -1010,16 +1062,47 @@ mod tests {
         assert_eq!(v["zoom"], 17);
         let v = t.call(json!({"building": "9999"}), &c).await.unwrap();
         assert_eq!(v["status"], "not_found");
-        assert!(t
+        let e = t
             .call(json!({"latitude": 40.0, "longitude": 10.0}), &c)
             .await
-            .is_err());
+            .unwrap_err();
+        assert_eq!(e.code(), "INVALID_ARG_VALUE");
+        assert!(
+            e.0.contains("expected: latitude 54.0 to 58.0 and longitude 8.0 to 16.0"),
+            "{e}"
+        );
+        let e = t.call(json!({"latitude": 56.17}), &c).await.unwrap_err();
+        assert_eq!(e.code(), "MISSING_REQUIRED_ARG");
+        assert!(e.0.contains("hint:"), "{e}");
         let images = c
             .effects()
             .into_iter()
             .filter(|e| matches!(e, Effect::Image { .. }))
             .count();
         assert_eq!(images, 4);
+    }
+
+    #[tokio::test]
+    async fn misuse_is_a_diagnostic_naming_the_call_to_repair() {
+        let s = server().await;
+        let c = ctx(&s.uri());
+        let e = AuPeopleSearchTool
+            .call(json!({"query": "   "}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "MISSING_REQUIRED_ARG");
+        let j = e.to_json();
+        assert_eq!(j["context"]["tool"], "au_people_search");
+        assert!(
+            j["hint"].as_str().unwrap_or_default().contains("query"),
+            "{j}"
+        );
+        let e = AuCampusMapTool
+            .call(json!({"building": "Nobel Park"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "INVALID_ARG_VALUE");
+        assert!(e.0.contains("au_building(query="), "{e}");
     }
 
     #[test]

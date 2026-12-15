@@ -325,15 +325,50 @@ fn key() -> Result<String, ToolError> {
         .ok()
         .filter(|k| !k.is_empty())
         .ok_or_else(|| {
-            ToolError::new("the media library is not configured (LUCINA_MEDIA_KEY_FILE)")
+            ToolError::diag(
+                "NOT_CONFIGURED",
+                "the media library is not configured (LUCINA_MEDIA_KEY_FILE)",
+            )
+            .with_context(json!({"tool": "media"}))
+            .with_expected("the upstream key file for the media library readable on this host")
+            .with_hint("Giuseppe's library cannot be read from here: say so. Never ask for or echo the key itself.")
         })
 }
 
+/// An argument one of the `media` actions cannot do without.
+fn missing_arg(action: &str, field: &str, expected: &str, hint: &str) -> ToolError {
+    ToolError::diag(
+        "MISSING_REQUIRED_ARG",
+        format!("media {action} needs {field}"),
+    )
+    .with_context(json!({"tool": "media", "action": action}))
+    .with_expected(expected.to_owned())
+    .with_hint(hint.to_owned())
+}
+
 fn unreachable(e: reqwest::Error) -> ToolError {
-    ToolError::new(format!(
-        "the media library is unreachable: {}",
-        e.without_url()
-    ))
+    ToolError::diag(
+        "UPSTREAM_UNAVAILABLE",
+        format!("the media library is unreachable: {}", e.without_url()),
+    )
+    .with_context(json!({"tool": "media"}))
+    .with_hint("The library service is not answering on this host: tell the owner, and do not retry in a loop.")
+}
+
+/// A non-success answer from the media library: the library's own `error`
+/// string stays in the message, the code and hint come from the status.
+fn library_err(msg: &str, status: u16) -> ToolError {
+    ToolError::diag(
+        super::http_status_code(status),
+        format!("media library: {msg} (HTTP {status})"),
+    )
+    .with_context(json!({"tool": "media"}))
+    .with_hint(match status {
+        401 | 403 => "The library rejects the upstream key: tell the owner to check it; retrying cannot help.".to_owned(),
+        404 => "Nothing there matches: search again with fewer or different words.".to_owned(),
+        429 => "The library is busy: wait before searching again.".to_owned(),
+        _ => "Report the library as unavailable for this request.".to_owned(),
+    })
 }
 
 async fn send(req: reqwest::RequestBuilder, key: &str) -> Result<Value, ToolError> {
@@ -346,10 +381,7 @@ async fn send(req: reqwest::RequestBuilder, key: &str) -> Result<Value, ToolErro
     let body: Value = resp.json().await.unwrap_or(Value::Null);
     if !status.is_success() {
         let msg = body["error"].as_str().unwrap_or("request failed");
-        return Err(ToolError::new(format!(
-            "media library: {msg} (HTTP {})",
-            status.as_u16()
-        )));
+        return Err(library_err(msg, status.as_u16()));
     }
     Ok(body)
 }
@@ -826,9 +858,13 @@ async fn read_item(
                 | "other"
         )
     {
-        return Err(ToolError::new(
+        return Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
             "read is for photos, documents, slides, spreadsheets, text and code; this item is a video or audio",
-        ));
+        )
+        .with_context(json!({"tool": "media", "action": "read", "item_id": id}))
+        .with_expected("an item of kind photo, pdf, document, spreadsheet, presentation, text, code, archive or other")
+        .with_hint("Films and recordings cannot be read: play them in the apps instead, or search for a document."));
     }
     let name = item["drive"]["name"]
         .as_str()
@@ -882,10 +918,10 @@ async fn read_item(
         })),
         s if !(200..300).contains(&s) => {
             let body: Value = resp.json().await.unwrap_or(Value::Null);
-            Err(ToolError::new(format!(
-                "media library: {} (HTTP {s})",
-                body["error"].as_str().unwrap_or("text unavailable")
-            )))
+            Err(library_err(
+                body["error"].as_str().unwrap_or("text unavailable"),
+                s,
+            ))
         }
         _ => {
             let body: Value = resp.json().await.unwrap_or(Value::Null);
@@ -989,7 +1025,7 @@ impl Tool for MediaTool {
         }
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let a: Args = super::args(args)?;
+        let a: Args = super::args_for("media", args)?;
         let http = &ctx.env.http;
         let b = base();
         let key = key()?;
@@ -1047,7 +1083,14 @@ impl Tool for MediaTool {
                     .as_deref()
                     .map(str::trim)
                     .filter(|t| !t.is_empty())
-                    .ok_or_else(|| ToolError::new("item_id is required (an id from a search)"))?;
+                    .ok_or_else(|| {
+                        missing_arg(
+                            "read",
+                            "item_id (an id from a search)",
+                            "`item_id`: the id of one item returned by a previous media search",
+                            "Call media(action=\"search\") first, then media(action=\"read\") with one of the ids it gave.",
+                        )
+                    })?;
                 let out = read_item(
                     http,
                     &b,
@@ -1083,7 +1126,14 @@ impl Tool for MediaTool {
                     .as_deref()
                     .map(str::trim)
                     .filter(|t| !t.is_empty())
-                    .ok_or_else(|| ToolError::new("title is required"))?;
+                    .ok_or_else(|| {
+                        missing_arg(
+                            "create_album",
+                            "title",
+                            "`title`: the name the new album should have",
+                            "Call media(action=\"create_album\") with `title`; media(action=\"albums\") lists the albums that already exist.",
+                        )
+                    })?;
                 let album = send(
                     http.post(format!("{b}/v1/media/albums")).json(
                         &json!({ "title": title, "item_ids": a.item_ids.unwrap_or_default() }),
@@ -1105,10 +1155,22 @@ impl Tool for MediaTool {
                     .as_deref()
                     .map(str::trim)
                     .filter(|t| !t.is_empty())
-                    .ok_or_else(|| ToolError::new("album is required"))?;
+                    .ok_or_else(|| {
+                        missing_arg(
+                            "add_to_album",
+                            "album",
+                            "`album`: an album id or title (existing or the name to create)",
+                            "Call media(action=\"albums\") to see the ids and titles, then repeat with one of them.",
+                        )
+                    })?;
                 let ids = a.item_ids.unwrap_or_default();
                 if ids.is_empty() {
-                    return Err(ToolError::new("item_ids is required (ids from a search)"));
+                    return Err(missing_arg(
+                        "add_to_album",
+                        "item_ids (ids from a search)",
+                        "`item_ids`: a non-empty list of ids returned by a previous media search",
+                        "Call media(action=\"search\") first, then add_to_album with those ids.",
+                    ));
                 }
                 let list = send(http.get(format!("{b}/v1/media/albums")), key).await?;
                 let found = list["albums"].as_array().into_iter().flatten().find(|x| {
@@ -1632,5 +1694,49 @@ mod tests {
     fn schema_is_an_object() {
         assert_eq!(MediaTool::new().parameters()["type"], "object");
         assert!(!crate::is_denied_name(MediaTool::new().name()));
+    }
+
+    #[tokio::test]
+    async fn a_word_the_schema_does_not_know_lists_the_ones_it_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Ctx::new(
+            Arc::new(crate::ToolEnv::new(dir.path(), TZ)),
+            "web",
+            "s1",
+        );
+        // Refused before the key is read or the library is contacted.
+        let e = MediaTool::new()
+            .call(json!({"action": "day_r18"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "UNKNOWN_ACTION", "{e}");
+        assert!(e.0.contains("invalid arguments for `media`"), "{e}");
+        assert!(e.0.contains("hint: Reissue the call"), "{e}");
+        assert_eq!(e.to_json()["context"]["tool"], "media");
+    }
+
+    #[test]
+    fn what_the_library_answers_becomes_the_next_search() {
+        for (status, code, needle) in [
+            (401u16, "AUTH_REQUIRED", "check it"),
+            (403, "PERMISSION_DENIED", "check it"),
+            (404, "NOT_FOUND", "search again with fewer"),
+            (429, "RATE_LIMITED", "wait before searching again"),
+            (503, "UPSTREAM_UNAVAILABLE", "Report the library as unavailable"),
+        ] {
+            let e = library_err("no album named Picks", status);
+            assert_eq!(e.code(), code, "{status}");
+            assert!(
+                e.0.contains(&format!("media library: no album named Picks (HTTP {status})")),
+                "the library's own words stay: {e}"
+            );
+            assert!(e.0.contains("\ncontext: "), "{e}");
+            assert!(e.hint().is_some_and(|h| h.contains(needle)), "{status}: {e}");
+        }
+        // The key itself never travels to the model, only the word that it is missing.
+        let e = missing_arg("read", "item_id", "field `item_id`: an id media(action=\"search\") printed", "Call media(action=\"search\", query=\"…\") first.");
+        assert_eq!(e.code(), "MISSING_REQUIRED_ARG", "{e}");
+        assert!(e.0.contains("media read needs item_id"), "{e}");
+        assert_eq!(e.to_json()["context"]["action"], "read");
     }
 }

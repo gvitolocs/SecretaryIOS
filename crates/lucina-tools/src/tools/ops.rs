@@ -118,17 +118,53 @@ struct Args {
 
 pub struct OpsTool;
 
+/// The tracker's own text stays (it names the field); the code and hint say
+/// what to do about it.
+fn ops_err(e: lucina_ops::OpsError) -> ToolError {
+    let (code, hint) = match e.code() {
+        "bad_request" => (
+            "INVALID_ARG_VALUE",
+            "Reissue ops(action=\"record\") with the field fixed as the message says.",
+        ),
+        "record_not_found" => (
+            "NOT_FOUND",
+            "Call ops(action=\"search\") with the project or a word from the title to find the id.",
+        ),
+        _ => (
+            "UPSTREAM_ERROR",
+            "The record could not be read or written on this host: tell Giuseppe, do not retry in a loop.",
+        ),
+    };
+    ToolError::diag(code, e.to_string())
+        .with_context(json!({"tool": "ops"}))
+        .with_hint(hint)
+}
+
 fn date(v: &Option<String>, field: &str) -> Result<Option<chrono::NaiveDate>, ToolError> {
     match v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(None),
         Some(s) => chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
             .map(Some)
-            .map_err(|_| ToolError::new(format!("{field} must be YYYY-MM-DD"))),
+            .map_err(|_| {
+                ToolError::diag(
+                    "INVALID_ARG_VALUE",
+                    format!("{field} must be YYYY-MM-DD"),
+                )
+                .with_context(json!({"tool": "ops", "argument": field}))
+                .with_received(json!({"value": s}))
+                .with_expected("a date as YYYY-MM-DD, e.g. \"2026-12-15\"")
+                .with_hint(format!("Call ops again with `{field}` as YYYY-MM-DD, or leave it out."))
+            }),
     }
 }
 
 fn record_json(a: &Args) -> Result<Value, ToolError> {
-    let kind = a.kind.ok_or_else(|| ToolError::new("record needs kind"))?;
+    let kind = a.kind.ok_or_else(|| {
+        ToolError::diag("MISSING_REQUIRED_ARG", "ops record needs `kind`")
+            .with_context(json!({"tool": "ops", "action": "record"}))
+            .with_expected("`kind`: incident, deploy, decision, status or finding")
+            .with_hint("Call ops(action=\"record\") again with `kind` set to one of those.")
+    })?;
     let mut v = json!({
         "kind": kind,
         "project": a.project.clone().unwrap_or_default(),
@@ -200,20 +236,29 @@ impl Tool for OpsTool {
         .to_owned()
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let a: Args = super::args(args)?;
+        let a: Args = super::args_for("ops", args)?;
         let ops = ctx
             .env
             .ops
             .clone()
-            .ok_or_else(|| ToolError::new("the ops record is off on this server"))?;
+            .ok_or_else(|| {
+                ToolError::diag("NOT_CONFIGURED", "the ops record is off on this server")
+                    .with_context(json!({"tool": "ops"}))
+                    .with_hint("The project record is not available here: tell Giuseppe, and keep the note in the chat instead.")
+            })?;
         match a.action {
             Action::Record => {
                 let new: lucina_ops::NewRecord = serde_json::from_value(record_json(&a)?)
-                    .map_err(|e| ToolError::new(format!("invalid record: {e}")))?;
-                let r = ops
-                    .record(new, "lucina")
-                    .await
-                    .map_err(|e| ToolError::new(e.to_string()))?;
+                    .map_err(|e| {
+                        ToolError::diag(
+                            "INVALID_ARG_VALUE",
+                            format!("invalid record: {e}"),
+                        )
+                        .with_context(json!({"tool": "ops", "action": "record"}))
+                        .with_expected("the fields ops documents: kind, project, title, body, links, timeline, follow_ups, severity, decided_by")
+                        .with_hint("Call ops(action=\"record\") again with only the documented fields.")
+                    })?;
+                let r = ops.record(new, "lucina").await.map_err(ops_err)?;
                 Ok(json!({
                     "id": r.id,
                     "duplicate": r.duplicate,
@@ -237,10 +282,7 @@ impl Tool for OpsTool {
                     until: date(&a.until, "until")?,
                     limit: Some(a.limit.unwrap_or(8).clamp(1, 20)),
                 };
-                let r = ops
-                    .search(q)
-                    .await
-                    .map_err(|e| ToolError::new(e.to_string()))?;
+                let r = ops.search(q).await.map_err(ops_err)?;
                 let items: Vec<Value> = r
                     .items
                     .iter()
@@ -269,14 +311,24 @@ impl Tool for OpsTool {
                 Ok(json!({"count": items.len(), "records": items}))
             }
             Action::Get => {
-                let id =
-                    a.id.as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| ToolError::new("get needs id"))?;
-                match ops.get(id).map_err(|e| ToolError::new(e.to_string()))? {
+                let id = a
+                    .id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ToolError::diag("MISSING_REQUIRED_ARG", "ops get needs `id`")
+                            .with_context(json!({"tool": "ops", "action": "get"}))
+                            .with_expected("`id`: the 16 hex characters of a record")
+                            .with_hint("Call ops(action=\"search\") first: every record it returns carries its `id`.")
+                    })?;
+                match ops.get(id).map_err(ops_err)? {
                     Some(r) => Ok(json!(r)),
-                    None => Err(ToolError::new("no such record")),
+                    None => Err(ToolError::diag("NOT_FOUND", format!("no ops record with id {id:?}"))
+                        .with_context(json!({"tool": "ops", "action": "get"}))
+                        .with_received(json!({"id": id}))
+                        .with_expected("the id of a record that exists: 16 hex characters, from ops(action=\"search\")")
+                        .with_hint("Call ops(action=\"search\") with the project or a word from the title.")),
                 }
             }
         }
@@ -339,6 +391,74 @@ mod tests {
             .call(json!({"action": "search", "nope": 1}), &ctx)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn misuse_names_the_argument_and_the_call_that_fixes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let ops = lucina_ops::Ops::open(
+            lucina_ops::OpsConfig::new(&vault, dir.path().join("state"), chrono_tz::Europe::Rome),
+            None,
+        )
+        .unwrap();
+        let mut env = ToolEnv::new(dir.path(), chrono_tz::Europe::Rome);
+        env.ops = Some(Arc::new(ops));
+        let ctx = Ctx::new(Arc::new(env), "ios", "s");
+
+        // `get` without an id says which argument is missing and who hands ids out.
+        let e = OpsTool
+            .call(json!({"action": "get"}), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "MISSING_REQUIRED_ARG");
+        assert_eq!(e.to_json()["context"]["action"], "get");
+        assert!(
+            e
+                .to_string()
+                .contains("expected: `id`: the 16 hex characters of a record"),
+            "{e}"
+        );
+        assert!(
+            e.to_string()
+                .contains("hint: Call ops(action=\"search\") first"),
+            "{e}"
+        );
+
+        // An id that is not there is named in what was received.
+        let e = OpsTool
+            .call(json!({"action": "get", "id": "0000000000000000"}), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "NOT_FOUND");
+        assert_eq!(e.to_json()["received"]["id"], "0000000000000000");
+        assert!(e.to_string().contains("hint: Call ops(action=\"search\")"), "{e}");
+
+        // A day that is not YYYY-MM-DD names the field it came in on.
+        let e = OpsTool
+            .call(json!({"action": "search", "since": "15/12/2026"}), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "INVALID_ARG_VALUE");
+        assert_eq!(e.to_json()["context"]["argument"], "since");
+        assert!(
+            e.to_string()
+                .contains("hint: Call ops again with `since` as YYYY-MM-DD"),
+            "{e}"
+        );
+
+        // A record needs its kind, and the error says which values it may take.
+        let e = OpsTool
+            .call(json!({"action": "record", "project": "pokoin", "title": "x"}), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "MISSING_REQUIRED_ARG");
+        assert!(
+            e.to_string()
+                .contains("expected: `kind`: incident, deploy, decision, status or finding"),
+            "{e}"
+        );
     }
 
     #[tokio::test]

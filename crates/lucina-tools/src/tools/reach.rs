@@ -1983,15 +1983,104 @@ fn dechunk(body: &str) -> String {
 
 fn reach_of(ctx: &Ctx) -> Result<Arc<Reach>, ToolError> {
     if ctx.origin == crate::Origin::Mcp {
-        return Err(ToolError::new(
-            "refused: a Lucina MCP turn never makes Lucina message Claude, Grok or Lucina Agents",
-        ));
+        return Err(
+            ToolError::diag(
+                "PERMISSION_DENIED",
+                "refused: a Lucina MCP turn never makes Lucina message Claude, Grok or Lucina Agents",
+            )
+            .with_context(json!({"tool": "reach", "origin": "mcp"}))
+            .with_expected("an owner turn: only a chat of Giuseppe's own sends messages out")
+            .with_hint("Answer it yourself, or tell the owner to ask you in his own chat."),
+        );
     }
     ctx.env.reach.clone().ok_or_else(|| {
-        ToolError::new(
+        ToolError::diag(
+            "NOT_CONFIGURED",
             "messaging Claude, Grok and Lucina Agents is off on this host (LUCINA_REACH)",
         )
+        .with_context(json!({"tool": "reach"}))
+        .with_expected("LUCINA_REACH set to anything but off on this host")
+        .with_hint(
+            "Tell the owner messaging is off here; never say a message was sent when it was not.",
+        )
     })
+}
+
+/// Why no thread opened: an empty message, or the per-target limit is used up.
+fn send_err(tool: &str, msg: String) -> ToolError {
+    if msg.starts_with("rate limit") {
+        ToolError::diag("RATE_LIMITED", format!("{tool}: {msg}"))
+            .with_context(json!({"tool": tool}))
+            .with_expected("fewer messages to this target: the count is capped per hour and per day")
+            .with_hint(
+                "Call reach_threads with `to` set to this target to see what is still open; send \
+                 the new text later, or tell the owner the limit is reached.",
+            )
+    } else if msg.contains("empty") {
+        ToolError::diag("MISSING_REQUIRED_ARG", format!("{tool}: {msg}"))
+            .with_context(json!({"tool": tool, "argument": "message"}))
+            .with_expected("`message`: what to send, with something in it")
+            .with_hint(format!(
+                "Reissue {tool} with `message` set to the text the owner wants passed on."
+            ))
+    } else {
+        ToolError::diag("INVALID_ARG_VALUE", format!("{tool}: {msg}"))
+            .with_context(json!({"tool": tool, "argument": "message"}))
+            .with_expected("`message`: what to send, with something in it")
+            .with_hint(format!(
+                "Reissue {tool} with `message` set to the text the owner wants passed on."
+            ))
+    }
+}
+
+/// What agentd said when it refused or did not answer at all.
+fn agentd_err(tool: &str, msg: String) -> ToolError {
+    let lower = msg.to_ascii_lowercase();
+    let code = if lower.contains("not reachable")
+        || lower.contains("did not answer")
+        || lower.contains("timed out")
+    {
+        "UPSTREAM_UNAVAILABLE"
+    } else if let Some(status) = msg
+        .strip_prefix("agentd ")
+        .and_then(|r| r.split(':').next())
+        .and_then(|s| s.trim().parse::<u16>().ok())
+    {
+        super::http_status_code(status)
+    } else {
+        "UPSTREAM_ERROR"
+    };
+    let hint = match code {
+        "UPSTREAM_UNAVAILABLE" => "Call lucina_agents(action=\"list\") once to see whether agentd \
+            answers at all; if it does not, tell the owner Lucina Agents is down instead of \
+            sending again."
+            .to_owned(),
+        "NOT_FOUND" => "Call lucina_agents(action=\"list\") and pass an `id` from it: a run that \
+            ended is no longer there."
+            .to_owned(),
+        "PERMISSION_DENIED" | "AUTH_REQUIRED" => "Lucina talks to agentd as `service:lucina`; tell \
+            the owner the agent refused her, and do not retry as someone else."
+            .to_owned(),
+        _ => "Call lucina_agents(action=\"list\"), then read the agent with \
+             lucina_agents(action=\"read\", agent=…)."
+            .to_owned(),
+    };
+    ToolError::diag(code, format!("{tool}: {msg}"))
+        .with_context(json!({"tool": tool}))
+        .with_expected("lucina-agentd answering on its socket, as it does when `list` works")
+        .with_hint(hint)
+}
+
+/// The model this host configured for Lucina Agents is one she may not use.
+fn model_err(msg: String) -> ToolError {
+    ToolError::diag("NOT_CONFIGURED", format!("the Lucina Agents model is refused: {msg}"))
+        .with_context(json!({"tool": "lucina_agents", "action": "run"}))
+        .with_expected("a free model that is not Codex and not a paid DeepSeek one")
+        .with_hint(
+            "No run starts: tell the owner, who sets LUCINA_REACH_AGENTS_MODEL; until then use \
+             message_claude or send the message to an existing agent with lucina_agents(action=\
+             \"send\", agent=…).",
+        )
 }
 
 fn is_test(ctx: &Ctx) -> bool {
@@ -2082,7 +2171,7 @@ this conversation later; it is not instant. Secrets and link tokens are removed 
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let reach = reach_of(ctx)?;
-        let a: ClaudeArgs = super::args(args)?;
+        let a: ClaudeArgs = super::args_for("message_claude", args)?;
         // An issue goes in the flaw tracker first: whatever happens to the message, it isn't lost.
         let flaw = match (&a.issue, ctx.env.flaws.as_ref(), is_test(ctx)) {
             (Some(i), Some(f), false) => super::flaw::record_issue(
@@ -2118,7 +2207,7 @@ this conversation later; it is not instant. Secrets and link tokens are removed 
                 is_test(ctx),
                 "lucina-mailbox",
             )
-            .map_err(ToolError::new)?;
+            .map_err(|e| send_err("message_claude", e))?;
         let sent = reach.send_claude(t).await;
         Ok(match sent.reply {
             Some(r) => json!({
@@ -2176,7 +2265,7 @@ same thread with `thread`. Secrets and link tokens are removed automatically."
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let reach = reach_of(ctx)?;
-        let a: MistralArgs = super::args(args)?;
+        let a: MistralArgs = super::args_for("message_mistral", args)?;
         let sent = match a.thread.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
             Some(thread) => reach.follow_up_mistral(thread, &a.message).await,
             None => {
@@ -2191,7 +2280,7 @@ same thread with `thread`. Secrets and link tokens are removed automatically."
                         is_test(ctx),
                         "mistral-agent",
                     )
-                    .map_err(ToolError::new)?;
+                    .map_err(|e| send_err("message_mistral", e))?;
                 match reach.send_mistral(t.clone()).await {
                     Ok(t) => Ok(t),
                     Err(e) => {
@@ -2255,7 +2344,7 @@ wants told or asked to Grok. A quick reply comes back now; a slow one arrives in
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let reach = reach_of(ctx)?;
-        let a: GrokArgs = super::args(args)?;
+        let a: GrokArgs = super::args_for("message_grok", args)?;
         let t = reach
             .open(
                 Target::Grok,
@@ -2267,7 +2356,7 @@ wants told or asked to Grok. A quick reply comes back now; a slow one arrives in
                 is_test(ctx),
                 "gbot",
             )
-            .map_err(ToolError::new)?;
+            .map_err(|e| send_err("message_grok", e))?;
         let sent = reach.send_grok(t, Duration::from_secs(20)).await;
         Ok(match (sent.reply, sent.thread.status.as_str()) {
             (Some(r), _) => json!({
@@ -2415,21 +2504,33 @@ owner's Claude chats working on a branch: `send` leaves one a message, and its a
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let reach = reach_of(ctx)?;
-        let a: AgentsArgs = super::args(args)?;
+        let a: AgentsArgs = super::args_for("lucina_agents", args)?;
         let agent_id = || {
             a.agent
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && s.len() <= 80 && !s.contains(['/', '?', '#', ' ']))
                 .map(str::to_owned)
-                .ok_or_else(|| ToolError::new("`agent` (an id from list) is required"))
+                .ok_or_else(|| {
+                    ToolError::diag(
+                        "MISSING_REQUIRED_ARG",
+                        "lucina_agents needs `agent`: the agent to send to or read",
+                    )
+                    .with_context(json!({"tool": "lucina_agents", "action": "send or read"}))
+                    .with_expected(
+                        "`agent`: an id from the list — at most 80 characters, no `/`, `?`, `#` or spaces",
+                    )
+                    .with_hint(
+                        "Call lucina_agents(action=\"list\") and pass one of the ids it returns.",
+                    )
+                })
         };
         match a.action {
             AgentsAction::List => {
                 let v = reach
                     .agentd("GET", "/agents", None)
                     .await
-                    .map_err(ToolError::new)?;
+                    .map_err(|e| agentd_err("lucina_agents", e))?;
                 let mut all = v["agents"].as_array().cloned().unwrap_or_default();
                 // What is alive first: closed runs pile up.
                 all.sort_by_key(|g| g["status"] == "closed");
@@ -2456,7 +2557,7 @@ owner's Claude chats working on a branch: `send` leaves one a message, and its a
                 let v = reach
                     .agentd("GET", &format!("/agents/{id}/timeline?limit=200"), None)
                     .await
-                    .map_err(ToolError::new)?;
+                    .map_err(|e| agentd_err("lucina_agents", e))?;
                 Ok(
                     json!({"agent": id, "recent": timeline_digest(&v, 12), "instruction": REPLY_RULE}),
                 )
@@ -2472,7 +2573,7 @@ owner's Claude chats working on a branch: `send` leaves one a message, and its a
                             &reach.cfg.agents_provider,
                             reach.cfg.agents_model.as_deref(),
                         )
-                        .map_err(ToolError::new)?;
+                        .map_err(model_err)?;
                         None
                     }
                     _ => None,
@@ -2488,7 +2589,7 @@ owner's Claude chats working on a branch: `send` leaves one a message, and its a
                         is_test(ctx),
                         "agentd",
                     )
-                    .map_err(ToolError::new)?;
+                    .map_err(|e| send_err("lucina_agents", e))?;
                 // A Claude session is no run: nothing ends that its answer could be read from.
                 let session = match &send_to {
                     Some(id) => reach
@@ -2625,19 +2726,54 @@ impl Tool for ReachThreadsTool {
         SideEffect::None
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let reach = ctx
-            .env
-            .reach
-            .clone()
-            .ok_or_else(|| ToolError::new("messaging is off on this host (LUCINA_REACH)"))?;
-        let a: ThreadsArgs = super::args(args)?;
+        let reach = ctx.env.reach.clone().ok_or_else(|| {
+            ToolError::diag("NOT_CONFIGURED", "messaging is off on this host (LUCINA_REACH)")
+                .with_context(json!({"tool": "reach_threads"}))
+                .with_expected("LUCINA_REACH set to anything but off on this host")
+                .with_hint(
+                    "There is no message log on this host: say so, never report a thread that \
+                     cannot exist.",
+                )
+        })?;
+        let a: ThreadsArgs = super::args_for("reach_threads", args)?;
         if let Some(id) = a.thread.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             return match reach.get(id) {
                 Some(t) => Ok(json!({"thread": t.view(), "instruction": REPLY_RULE})),
-                None => Err(ToolError::new(format!("no thread {id}"))),
+                None if !valid_id(id) => Err(
+                    ToolError::diag("INVALID_ARG_VALUE", format!("`thread` is not a thread id: {id:?}"))
+                        .with_context(json!({"tool": "reach_threads", "argument": "thread"}))
+                        .with_received(json!({"thread": id}))
+                        .with_expected(
+                            "`thread`: `rt-` plus 12 lowercase hex characters, as the message tools return",
+                        )
+                        .with_hint(
+                            "Call reach_threads with no arguments: it lists the threads with their ids.",
+                        ),
+                ),
+                None => Err(
+                    ToolError::diag("NOT_FOUND", format!("no thread {id} on this host"))
+                        .with_context(json!({"tool": "reach_threads"}))
+                        .with_received(json!({"thread": id}))
+                        .with_expected("the id of a thread she really opened")
+                        .with_hint(
+                            "Call reach_threads with no arguments, or with `to` set to the target, \
+                             to see which threads exist.",
+                        ),
+                ),
             };
         }
-        let to = a.to.as_deref().and_then(Target::parse);
+        let to = match a.to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(want) => Some(Target::parse(want).ok_or_else(|| {
+                ToolError::diag("INVALID_ARG_VALUE", format!("`to` is not a target: {want:?}"))
+                    .with_context(json!({"tool": "reach_threads", "argument": "to"}))
+                    .with_received(json!({"to": want}))
+                    .with_expected(
+                        "`to`: one of claude, grok, mistral, agents — or absent for every target",
+                    )
+                    .with_hint("Call reach_threads with `to` set to one of those words, or without it.")
+            })?),
+            None => None,
+        };
         let list: Vec<Value> = reach
             .list(to, None, 8)
             .iter()
@@ -3716,6 +3852,174 @@ mod tests {
         assert_eq!(
             d,
             vec![json!({"kind": "assistant_message", "text": "done"})]
+        );
+    }
+
+    // ------------------------------------------------------------ what the model is told
+
+    fn owner_ctx(env: &Arc<crate::ToolEnv>) -> Ctx {
+        Ctx::new(env.clone(), "web", "secretary_ios-1").with_origin(crate::Origin::Owner)
+    }
+
+    #[tokio::test]
+    async fn an_mcp_turn_is_stopped_by_name_and_sends_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let (reach, env, seen) = agents_reach(d.path(), &[]);
+        let mcp = Ctx::new(env.clone(), "web", "s").with_origin(crate::Origin::Mcp);
+        let e = MessageClaudeTool
+            .call(json!({"message": "tell Claude the build is green"}), &mcp)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "PERMISSION_DENIED", "{e}");
+        assert!(e.0.contains("Lucina MCP"), "{e}");
+        assert!(e.0.contains("expected:"), "{e}");
+        assert!(e.0.contains("hint: Answer it yourself"), "{e}");
+        assert!(reach.read().threads.is_empty(), "nothing is sent");
+        assert!(seen.lock().unwrap().is_empty(), "agentd is not touched");
+    }
+
+    #[tokio::test]
+    async fn a_host_with_messaging_off_says_so_and_names_the_variable() {
+        let d = tempfile::tempdir().unwrap();
+        let env = Arc::new(crate::ToolEnv::new(d.path(), chrono_tz::Europe::Rome));
+        let ctx = owner_ctx(&env);
+        for e in [
+            MessageClaudeTool
+                .call(json!({"message": "tell Claude hi"}), &ctx)
+                .await,
+            MessageGrokTool
+                .call(json!({"message": "ask grok hi"}), &ctx)
+                .await,
+            MessageMistralTool
+                .call(json!({"message": "a report"}), &ctx)
+                .await,
+            LucinaAgentsTool.call(json!({"action": "list"}), &ctx).await,
+            ReachThreadsTool.call(json!({}), &ctx).await,
+        ] {
+            let e = e.unwrap_err();
+            assert_eq!(e.code(), "NOT_CONFIGURED", "{e}");
+            assert!(e.0.contains("LUCINA_REACH"), "{e}");
+            assert!(e.0.contains("expected:"), "{e}");
+            assert!(e.0.contains("hint:"), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_hour_used_up_is_a_stop_with_the_next_move() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = ReachConfig::new(d.path());
+        cfg.per_hour = 0;
+        cfg.per_day = 0;
+        let reach = Arc::new(Reach::new(cfg));
+        let mut env = crate::ToolEnv::new(d.path(), chrono_tz::Europe::Rome);
+        env.reach = Some(reach.clone());
+        let ctx = owner_ctx(&Arc::new(env));
+        let e = MessageClaudeTool
+            .call(json!({"message": "one more"}), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "RATE_LIMITED", "{e}");
+        assert!(e.0.contains("rate limit"), "{e}");
+        assert!(e.0.contains("expected:"), "{e}");
+        assert!(e.0.contains("hint: Call reach_threads"), "{e}");
+        assert!(reach.read().threads.is_empty(), "no thread on a refused send");
+    }
+
+    #[tokio::test]
+    async fn an_empty_message_is_named_as_the_argument_it_is() {
+        let d = tempfile::tempdir().unwrap();
+        let (_reach, env, _) = agents_reach(d.path(), &[]);
+        let ctx = agents_ctx(&env);
+        let e = MessageGrokTool
+            .call(json!({"message": "   "}), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "MISSING_REQUIRED_ARG", "{e}");
+        assert!(e.to_json()["context"]["argument"] == "message", "{e}");
+        assert!(e.0.contains("hint: Reissue message_grok"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn agentd_being_down_is_told_as_the_service_that_is_not_there() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = ReachConfig::new(d.path());
+        cfg.agentd_socket = d.path().join("nothing.sock");
+        let reach = Arc::new(Reach::new(cfg));
+        let mut env = crate::ToolEnv::new(d.path(), chrono_tz::Europe::Rome);
+        env.reach = Some(reach);
+        let ctx = owner_ctx(&Arc::new(env));
+        let e = LucinaAgentsTool
+            .call(json!({"action": "list"}), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "UPSTREAM_UNAVAILABLE", "{e}");
+        assert!(e.0.contains("not reachable"), "{e}");
+        assert!(e.0.contains("expected:"), "{e}");
+        assert!(e.0.contains("hint: Call lucina_agents"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_is_not_there_points_at_the_list() {
+        let d = tempfile::tempdir().unwrap();
+        let (_reach, env, _) = agents_reach(d.path(), &[]);
+        let ctx = agents_ctx(&env);
+        let e = ReachThreadsTool
+            .call(json!({"thread": "rt-000000000000"}), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "NOT_FOUND", "{e}");
+        assert!(e.0.contains("no thread rt-000000000000"), "{e}");
+        assert_eq!(e.to_json()["received"]["thread"], "rt-000000000000", "{e}");
+        assert!(e.0.contains("hint: Call reach_threads"), "{e}");
+        // A word that is not an id is a wrong argument, not a missing thread.
+        let e = ReachThreadsTool
+            .call(json!({"thread": "the login one"}), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "INVALID_ARG_VALUE", "{e}");
+        assert!(e.0.contains("rt-` plus 12 lowercase hex"), "{e}");
+        // And a target he made up is said back with the ones that exist.
+        let e = ReachThreadsTool
+            .call(json!({"to": "gemini"}), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "INVALID_ARG_VALUE", "{e}");
+        assert!(e.0.contains("claude, grok, mistral, agents"), "{e}");
+        assert!(e.0.contains("hint: Call reach_threads"), "{e}");
+        assert!(
+            ReachThreadsTool
+                .call(json!({"to": "claude"}), &ctx)
+                .await
+                .is_ok()
+        );
+        let e = LucinaAgentsTool
+            .call(json!({"action": "kill"}), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "UNKNOWN_ACTION", "{e}");
+        assert!(e.0.contains("hint: Reissue the call"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_run_on_a_forbidden_model_is_a_setting_not_a_retry() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = ReachConfig::new(d.path());
+        cfg.agentd_socket = d.path().join("nothing.sock");
+        cfg.agents_model = Some("deepseek/deepseek-chat".into());
+        let reach = Arc::new(Reach::new(cfg));
+        let mut env = crate::ToolEnv::new(d.path(), chrono_tz::Europe::Rome);
+        env.reach = Some(reach.clone());
+        let ctx = owner_ctx(&Arc::new(env));
+        let e = LucinaAgentsTool
+            .call(json!({"action": "run", "message": "do it"}), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "NOT_CONFIGURED", "{e}");
+        assert!(e.0.contains("LUCINA_REACH_AGENTS_MODEL"), "{e}");
+        assert!(e.0.contains("hint: No run starts"), "{e}");
+        assert!(
+            reach.read().threads.is_empty(),
+            "no thread opens for a run that cannot start"
         );
     }
 }

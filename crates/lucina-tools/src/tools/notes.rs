@@ -64,6 +64,20 @@ enum Action {
     Labels,
 }
 
+impl Action {
+    fn as_str(self) -> &'static str {
+        match self {
+            Action::List => "list",
+            Action::Read => "read",
+            Action::Create => "create",
+            Action::Append => "append",
+            Action::Search => "search",
+            Action::Update => "update",
+            Action::Labels => "labels",
+        }
+    }
+}
+
 /// A checklist item to add: text, or text with its state.
 #[derive(Deserialize, JsonSchema)]
 #[serde(untagged)]
@@ -230,9 +244,66 @@ async fn send(req: reqwest::RequestBuilder) -> Result<(u16, Value), String> {
 fn server_err(status: u16, body: &Value) -> ToolError {
     let code = body["error"]["code"].as_str().unwrap_or_default();
     let message = body["error"]["message"].as_str().unwrap_or_default();
-    ToolError::new(format!(
-        "secretary-server answered {status} {code}: {message}"
-    ))
+    let stable: &'static str = match status {
+        400 | 413 | 422 => "INVALID_ARG_VALUE",
+        401 => "AUTH_REQUIRED",
+        403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        409 => "PRECONDITION_FAILED",
+        429 => "RATE_LIMITED",
+        500..=599 => "UPSTREAM_UNAVAILABLE",
+        _ => "UPSTREAM_ERROR",
+    };
+    let mut err = ToolError::diag(
+        stable,
+        format!("secretary-server answered {status} {code}: {message}"),
+    )
+    .with_context(json!({"tool": "notes", "status": status, "server_code": code}));
+    err = match status {
+        401 | 403 => err.with_hint(
+            "Lucina's Secretary service token is refused: tell the owner to reconnect the Secretary server; do not retry the note call.",
+        ),
+        404 => err.with_hint(
+            "Call notes(action=\"list\") or notes(action=\"search\", query=\"…\") to find the note's real slug.",
+        ),
+        409 => err.with_hint(
+            "Call notes(action=\"read\", slug=\"…\") for the current note, then repeat the change on it.",
+        ),
+        429 => err.with_hint("Wait a few seconds before the next notes call; do not loop."),
+        _ => err.with_hint("Tell the owner the Secretary server refused the call; retry once later."),
+    };
+    err
+}
+
+/// `title` or `slug` names the note: neither was usable.
+fn need_title_or_slug() -> ToolError {
+    ToolError::diag(
+        "MISSING_REQUIRED_ARG",
+        "title or slug is required to pick the note",
+    )
+    .with_context(json!({"tool": "notes"}))
+    .with_expected(
+        "field `slug`: a note slug like \"craftit-meeting\", or field `title`: the note's title",
+    )
+    .with_hint("Call notes(action=\"list\") or notes(action=\"search\", query=\"…\") to get a real slug, then retry.")
+}
+
+/// A note the server (or the local files) does not have.
+fn no_note(title: &str) -> ToolError {
+    ToolError::diag("NOT_FOUND", format!("no note titled {title:?}"))
+        .with_context(json!({"tool": "notes", "target": title}))
+        .with_expected("the slug or title of an existing note")
+        .with_hint("Call notes(action=\"list\") or notes(action=\"search\", query=\"…\") to find it before retrying.")
+}
+
+/// The note's content is over what the server stores.
+fn note_too_long() -> ToolError {
+    ToolError::diag("INVALID_ARG_VALUE", "note too long").with_context(json!({"tool": "notes"}))
+        .with_expected(format!(
+            "at most {} characters locally, {} UTF-8 bytes on the Secretary server",
+            MAX_NOTE_CHARS, SERVER_MAX_BYTES
+        ))
+        .with_hint("Shorten `content`, or split it over an append call.")
 }
 
 /// Key for `/v1/notes/{key}`: the slug, else one made from the title.
@@ -270,10 +341,13 @@ fn keep_color(c: &str) -> Result<String, ToolError> {
     if COLORS.contains(&c.as_str()) {
         Ok(c)
     } else {
-        Err(ToolError::new(format!(
-            "color must be one of {} (got {c:?})",
-            COLORS.join(", ")
-        )))
+        Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
+            format!("color must be one of {} (got {c:?})", COLORS.join(", ")),
+        )
+        .with_context(json!({"tool": "notes", "argument": "color"}))
+        .with_expected(format!("one of: {} (`grey` counts as `gray`)", COLORS.join(", ")))
+        .with_hint("Reissue the call with a colour from the list, or leave `color` out."))
     }
 }
 
@@ -282,9 +356,13 @@ fn label_name(s: &str) -> Result<String, ToolError> {
     let t = s.trim().trim_start_matches('#');
     let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
     if t.is_empty() || t.chars().count() > 50 || t.chars().any(|c| c.is_control() || c == ',') {
-        return Err(ToolError::new(format!(
-            "label {s:?} must be 1-50 characters, without commas"
-        )));
+        return Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
+            format!("label {s:?} must be 1-50 characters, without commas"),
+        )
+        .with_context(json!({"tool": "notes", "argument": "labels"}))
+        .with_expected("a label of 1-50 characters, no commas, no control characters")
+        .with_hint("Rewrite the label (e.g. \"GodLevel\") and repeat the call."));
     }
     Ok(t)
 }
@@ -292,7 +370,13 @@ fn label_name(s: &str) -> Result<String, ToolError> {
 fn label_names(labels: Option<&[String]>) -> Result<Vec<String>, ToolError> {
     let labels = labels.unwrap_or_default();
     if labels.len() > 50 {
-        return Err(ToolError::new("at most 50 labels"));
+        return Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
+            format!("{} labels given, at most 50 fit on one note", labels.len()),
+        )
+        .with_context(json!({"tool": "notes", "argument": "labels"}))
+        .with_expected("at most 50 labels")
+        .with_hint("Drop the least useful labels and repeat the call."));
     }
     labels.iter().map(|l| label_name(l)).collect()
 }
@@ -330,7 +414,13 @@ fn text_of(v: &Value, k: &str) -> String {
 /// Checklist items from the arguments: `{text, checked, indent: 0}`.
 fn items_json(items: &[ItemArg]) -> Result<Vec<Value>, ToolError> {
     if items.len() > 1000 {
-        return Err(ToolError::new("at most 1000 items"));
+        return Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
+            format!("{} items given, at most 1000 fit on one note", items.len()),
+        )
+        .with_context(json!({"tool": "notes", "argument": "items"}))
+        .with_expected("at most 1000 items per call")
+        .with_hint("Split them over two calls: add the first 1000, then update with add_items for the rest."));
     }
     items
         .iter()
@@ -341,7 +431,13 @@ fn items_json(items: &[ItemArg]) -> Result<Vec<Value>, ToolError> {
             };
             let text = text.trim();
             if text.is_empty() || text.chars().count() > 2000 {
-                return Err(ToolError::new("an item's text must be 1-2000 characters"));
+                return Err(ToolError::diag(
+                    "INVALID_ARG_VALUE",
+                    "an item's text must be 1-2000 characters",
+                )
+                .with_context(json!({"tool": "notes", "argument": "items"}))
+                .with_expected("each item's text: 1-2000 characters, not blank")
+                .with_hint("Drop the empty item or shorten it, then repeat the call."));
             }
             Ok(json!({"text": text, "checked": checked, "indent": 0}))
         })
@@ -388,11 +484,21 @@ fn numbered(items: &[Value]) -> String {
 fn resolve(items: &[Value], r: &ItemRef) -> Result<usize, ToolError> {
     match r {
         ItemRef::Number(n) if *n >= 1 && *n <= items.len() => Ok(*n - 1),
-        ItemRef::Number(n) => Err(ToolError::new(format!(
-            "no item number {n}: the list has {} item(s). Items: {}",
-            items.len(),
-            numbered(items)
-        ))),
+        ItemRef::Number(n) => Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
+            format!(
+                "no item number {n}: the list has {} item(s). Items: {}",
+                items.len(),
+                numbered(items)
+            ),
+        )
+        .with_context(json!({"tool": "notes", "argument": "check/uncheck/remove_items"}))
+        .with_expected(if items.is_empty() {
+            "an item number of a checklist that is still empty: add items first".to_owned()
+        } else {
+            format!("an item number in 1..={}", items.len())
+        })
+        .with_hint("Use one of the numbers listed here, or the item's exact text.")),
         ItemRef::Text(t) => {
             let want = t.trim().to_lowercase();
             let hits: Vec<usize> = items
@@ -403,18 +509,30 @@ fn resolve(items: &[Value], r: &ItemRef) -> Result<usize, ToolError> {
                 .collect();
             match hits.as_slice() {
                 [i] => Ok(*i),
-                [] => Err(ToolError::new(format!(
-                    "no item with the text {t:?}. Items: {}",
-                    numbered(items)
-                ))),
-                many => Err(ToolError::new(format!(
-                    "{} items have the text {t:?} (numbers {}); use the item number",
-                    many.len(),
-                    many.iter()
-                        .map(|i| (i + 1).to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ))),
+                [] => Err(ToolError::diag(
+                    "NOT_FOUND",
+                    format!(
+                        "no item with the text {t:?}. Items: {}",
+                        numbered(items)
+                    ),
+                )
+                .with_context(json!({"tool": "notes", "argument": "check/uncheck/remove_items"}))
+                .with_expected("the exact text of one listed item, or its number")
+                .with_hint("Pick one of the items listed here by number, or add it with add_items.")),
+                many => Err(ToolError::diag(
+                    "AMBIGUOUS_MATCH",
+                    format!(
+                        "{} items have the text {t:?} (numbers {}); use the item number",
+                        many.len(),
+                        many.iter()
+                            .map(|i| (i + 1).to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                )
+                .with_context(json!({"tool": "notes", "argument": "check/uncheck/remove_items"}))
+                .with_expected("one item number, since the text matches several items")
+                .with_hint("Repeat the call naming the item by the number given here.")),
             }
         }
     }
@@ -701,7 +819,7 @@ async fn remote(
             json!({"query": q.to_lowercase(), "results": results, "stored": "secretary"})
         }
         Action::Read => {
-            let key = key_of(a).ok_or_else(|| ToolError::new("title or slug is required"))?;
+            let key = key_of(a).ok_or_else(need_title_or_slug)?;
             let (mut s, mut v) = ask!(get(format!("/v1/notes/{}", enc(&key))));
             if s == 404 {
                 // A title that is not the slug: the best search hit.
@@ -715,10 +833,7 @@ async fn remote(
                 }
             }
             if s == 404 {
-                return Err(ToolError::new(format!(
-                    "no note titled {:?}",
-                    req_title.unwrap_or(&key)
-                )));
+                return Err(no_note(req_title.unwrap_or(key.as_str())));
             }
             if s != 200 {
                 return Err(server_err(s, &v));
@@ -778,7 +893,7 @@ async fn remote(
         Action::Create | Action::Append => {
             let content = content.unwrap_or_default();
             if content.len() > SERVER_MAX_BYTES {
-                return Err(ToolError::new("note too long"));
+                return Err(note_too_long());
             }
             let title = req_title.unwrap_or_default().to_owned();
             let explicit = a
@@ -807,13 +922,17 @@ async fn remote(
             let (s, v) = if a.action == Action::Create {
                 let (s, v) = ask!(create(explicit.clone()));
                 if s == 409 && v["error"]["code"] == "slug_taken" {
-                    return Err(ToolError::new(format!(
-                        "a note titled {title:?} exists; use append"
-                    )));
+                    return Err(ToolError::diag(
+                        "PRECONDITION_FAILED",
+                        format!("a note titled {title:?} exists; use append"),
+                    )
+                    .with_context(json!({"tool": "notes", "action": "create", "title": title}))
+                    .with_expected("a title no note has yet, or action \"append\" for the existing one")
+                    .with_hint("Call notes(action=\"append\", title=…, content=…) to add to it, or read it first with notes(action=\"read\", title=…)."));
                 }
                 (s, v)
             } else {
-                let key = key_of(a).ok_or_else(|| ToolError::new("title or slug is required"))?;
+                let key = key_of(a).ok_or_else(need_title_or_slug)?;
                 let (s, v) = ask!(post(
                     format!("/v1/notes/{}/append", enc(&key)),
                     json!({"content": content, "separator": "\n", "source": "lucina"})
@@ -827,7 +946,7 @@ async fn remote(
             };
             if !(200..300).contains(&s) {
                 if v["error"]["code"] == "note_too_large" {
-                    return Err(ToolError::new("note too long"));
+                    return Err(note_too_long());
                 }
                 return Err(server_err(s, &v));
             }
@@ -907,7 +1026,12 @@ async fn labels_remote(ctx: &Ctx) -> Result<Remote, ToolError> {
 
 /// What an update step can fail with after the server answered once.
 fn down(why: String) -> ToolError {
-    ToolError::new(format!("{why}; the note was not changed"))
+    ToolError::diag(
+        "UPSTREAM_UNAVAILABLE",
+        format!("{why}; the note was not changed"),
+    )
+    .with_context(json!({"tool": "notes", "action": "update"}))
+    .with_hint("The Secretary server went away mid-edit. Say so; nothing changed. Retry the update once it answers again.")
 }
 
 /// The `reminder` object to send for an update.
@@ -921,7 +1045,17 @@ fn reminder_value(a: &Args, cur: &Value) -> Result<Value, ToolError> {
         _ => cur_r
             .and_then(|r| r["at"].as_str())
             .map(str::to_owned)
-            .ok_or_else(|| ToolError::new("this note has no reminder yet: give reminder_at"))?,
+            .ok_or_else(|| {
+                ToolError::diag(
+                    "MISSING_REQUIRED_ARG",
+                    "this note has no reminder yet: give reminder_at",
+                )
+                .with_context(json!({"tool": "notes", "action": "update"}))
+                .with_expected(
+                    "`reminder_at`: RFC 3339 with an offset, e.g. 2026-11-03T09:00:00+01:00 (`null` clears it)",
+                )
+                .with_hint("Repeat the update with `reminder_at` set; `reminder_repeat` alone only changes an existing reminder.")
+            })?,
     };
     let repeat = match a.reminder_repeat {
         Some(Repeat::None) => None,
@@ -979,14 +1113,20 @@ async fn patch_note(
                 note = gv;
             }
             (409, Some("conflict")) => {
-                return Err(ToolError::new(
+                return Err(ToolError::diag(
+                    "PRECONDITION_FAILED",
                     "the note was changed by someone else while this edit was being made; read it again and repeat the change",
-                ))
+                )
+                .with_context(json!({"tool": "notes", "action": "update", "slug": slug}))
+                .with_hint("Call notes(action=\"read\", slug=…) for the current version, then apply the change again."))
             }
             (502, _) if body.get("reminder").is_some() => {
-                return Err(ToolError::new(
+                return Err(ToolError::diag(
+                    "UPSTREAM_UNAVAILABLE",
                     "the reminder could not be scheduled (Lucina unreachable); the note is unchanged",
-                ))
+                )
+                .with_context(json!({"tool": "notes", "action": "update", "slug": slug}))
+                .with_hint("The note itself is untouched: say the reminder could not be scheduled, and retry later."))
             }
             _ => return Err(server_err(st, &v)),
         }
@@ -1014,14 +1154,23 @@ async fn update_remote(ctx: &Ctx, a: &Args, req_title: Option<&str>) -> Result<R
         .filter(|t| !t.is_empty())
     {
         if t.chars().count() > 200 {
-            return Err(ToolError::new("new_title is longer than 200 characters"));
+            return Err(ToolError::diag(
+                "INVALID_ARG_VALUE",
+                format!(
+                    "new_title is longer than 200 characters ({} given)",
+                    t.chars().count()
+                ),
+            )
+            .with_context(json!({"tool": "notes", "action": "update", "argument": "new_title"}))
+            .with_expected("a title of at most 200 characters")
+            .with_hint("Shorten the title and repeat the update."));
         }
         fields["title"] = json!(t);
         changes.push("title".into());
     }
     if let Some(c) = a.content.as_deref().filter(|c| !c.trim().is_empty()) {
         if c.len() > SERVER_MAX_BYTES {
-            return Err(ToolError::new("note too long"));
+            return Err(note_too_long());
         }
         fields["content"] = json!(c);
         changes.push("content".into());
@@ -1056,15 +1205,23 @@ async fn update_remote(ctx: &Ctx, a: &Args, req_title: Option<&str>) -> Result<R
     let has_ops =
         !(check.is_empty() && uncheck.is_empty() && remove.is_empty() && add_items.is_empty());
     if has_ops && fields.get("content").is_some() {
-        return Err(ToolError::new(
+        return Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
             "give either content or the checklist operations (check, uncheck, add_items, remove_items), not both",
-        ));
+        )
+        .with_context(json!({"tool": "notes", "action": "update"}))
+        .with_expected("one edit style per call: `content` rewriting the note, or the checklist operations")
+        .with_hint("Send the checklist operations alone, or `content` alone — two calls if you need both."));
     }
     if let Some(Some(at)) = &a.reminder_at {
         if chrono::DateTime::parse_from_rfc3339(at).is_err() {
-            return Err(ToolError::new(
-                "reminder_at must be RFC 3339 with a UTC offset, e.g. 2026-11-03T09:00:00+01:00 (or null to clear)",
-            ));
+            return Err(ToolError::diag(
+                "INVALID_ARG_VALUE",
+                format!("reminder_at {at:?} is not an RFC 3339 date-time"),
+            )
+            .with_context(json!({"tool": "notes", "action": "update", "argument": "reminder_at"}))
+            .with_expected("RFC 3339 with a UTC offset, e.g. 2026-11-03T09:00:00+01:00 (or null to clear)")
+            .with_hint("Rewrite it as e.g. 2026-11-03T09:00:00+01:00 and repeat the update."));
         }
         changes.push(format!("reminder {at}"));
     } else if a.reminder_at.is_some() {
@@ -1080,13 +1237,17 @@ async fn update_remote(ctx: &Ctx, a: &Args, req_title: Option<&str>) -> Result<R
         && !labels_change
         && a.convert.is_none()
     {
-        return Err(ToolError::new(
-            "nothing to change: give at least one of new_title, content, color, pinned, archived, add_labels, remove_labels, reminder_at, check, uncheck, add_items, remove_items, convert",
-        ));
+        return Err(ToolError::diag(
+            "MISSING_REQUIRED_ARG",
+            "nothing to change: the update carries no field to change",
+        )
+        .with_context(json!({"tool": "notes", "action": "update"}))
+        .with_expected("at least one of new_title, content, color, pinned, archived, add_labels, remove_labels, reminder_at, check, uncheck, add_items, remove_items, convert")
+        .with_hint("Call notes(action=\"read\", slug=…) to see the note, then send the update with the field to change."));
     }
 
     // Find the note: by slug, else by title (best search hit).
-    let key = key_of(a).ok_or_else(|| ToolError::new("title or slug is required"))?;
+    let key = key_of(a).ok_or_else(need_title_or_slug)?;
     let (mut s, mut v) = match send(get(format!("/v1/notes/{}", enc(&key)))).await {
         Ok(r) => r,
         Err(why) => return Ok(Remote::Fallback(why)),
@@ -1102,10 +1263,7 @@ async fn update_remote(ctx: &Ctx, a: &Args, req_title: Option<&str>) -> Result<R
         }
     }
     if s == 404 {
-        return Err(ToolError::new(format!(
-            "no note titled {:?}",
-            req_title.unwrap_or(&key)
-        )));
+        return Err(no_note(req_title.unwrap_or(key.as_str())));
     }
     if s != 200 {
         return Err(server_err(s, &v));
@@ -1126,9 +1284,13 @@ async fn update_remote(ctx: &Ctx, a: &Args, req_title: Option<&str>) -> Result<R
     // The checklist edits, resolved once against the items as `read` showed them.
     let plan = if has_ops {
         let Some(items) = note["items"].as_array() else {
-            return Err(ToolError::new(
-                "this is a text note, not a checklist: use convert=\"list\" to make it one, or append to add text",
-            ));
+            return Err(ToolError::diag(
+                "PRECONDITION_FAILED",
+                "this is a text note, not a checklist: item operations need a checklist",
+            )
+            .with_context(json!({"tool": "notes", "action": "update", "slug": slug}))
+            .with_expected("a checklist note for check, uncheck, add_items and remove_items")
+            .with_hint("Call notes(action=\"update\", slug=…, convert=\"list\") first, or `append` to add text."));
         };
         let plan = Plan::new(items, &check, &uncheck, &remove, add_items)?;
         changes.extend(plan.summary());
@@ -1157,7 +1319,13 @@ async fn update_remote(ctx: &Ctx, a: &Args, req_title: Option<&str>) -> Result<R
             }
             if !plan.is_empty() {
                 let items = cur["items"].as_array().ok_or_else(|| {
-                    ToolError::new("the note is no longer a checklist; read it again")
+                    ToolError::diag(
+                        "PRECONDITION_FAILED",
+                        "the note is no longer a checklist; read it again",
+                    )
+                    .with_context(json!({"tool": "notes", "action": "update"}))
+                    .with_expected("a note whose `items` still exist")
+                    .with_hint("Call notes(action=\"read\", slug=…) to see what it holds now.")
                 })?;
                 body["items"] = json!(plan.apply(items));
             }
@@ -1192,7 +1360,13 @@ fn dir(ctx: &Ctx) -> PathBuf {
 fn path_for(ctx: &Ctx, title: &str) -> Result<PathBuf, ToolError> {
     let s = slug(title);
     if s.is_empty() {
-        return Err(ToolError::new("title is required"));
+        return Err(ToolError::diag(
+            "MISSING_REQUIRED_ARG",
+            "title is required: it names the note's file",
+        )
+        .with_context(json!({"tool": "notes"}))
+        .with_expected("a `title` with at least one letter or digit (its slug is made from it)")
+        .with_hint("Call notes(action=\"list\") to see the notes that exist, then retry with one of their titles."));
     }
     Ok(dir(ctx).join(format!("{s}.md")))
 }
@@ -1234,18 +1408,38 @@ fn local(a: &Args, ctx: &Ctx) -> ToolResult {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .ok_or_else(|| ToolError::new(format!("{what} is required")))
+            .ok_or_else(|| {
+                ToolError::diag(
+                    "MISSING_REQUIRED_ARG",
+                    format!("{what} is required"),
+                )
+                .with_context(json!({"tool": "notes", "action": a.action.as_str()}))
+                .with_expected(format!("field `{what}`: a non-empty string"))
+                .with_hint(format!(
+                    "Call notes(action=\"list\") to see what is there, then retry with `{what}` set."
+                ))
+            })
     };
     let title_or_slug = || req(&a.title, "title").or_else(|_| req(&a.slug, "title"));
     if let Some(arg) = keep_only_arg(a) {
-        return Err(ToolError::new(format!(
-            "`{arg}` needs the Secretary server (Keep notes), which is not reachable right now; only plain notes work offline"
-        )));
+        return Err(ToolError::diag(
+            "NOT_CONFIGURED",
+            format!(
+                "`{arg}` needs the Secretary server (Keep notes), which is not reachable right now; only plain notes work offline"
+            ),
+        )
+        .with_context(json!({"tool": "notes", "action": a.action.as_str(), "argument": arg}))
+        .with_expected(format!("`{arg}` only works while the Secretary server answers"))
+        .with_hint("Drop the Keep-only argument and retry, or tell the owner the Secretary server is unreachable."));
     }
     match a.action {
-        Action::Update | Action::Labels => Err(ToolError::new(
+        Action::Update | Action::Labels => Err(ToolError::diag(
+            "NOT_CONFIGURED",
             "labels, checklists, colours, archive and reminders on notes need the Secretary server, which is not reachable right now; only plain notes work offline",
-        )),
+        )
+        .with_context(json!({"tool": "notes", "action": a.action.as_str()}))
+        .with_expected("the Secretary server for Keep-style fields; plain title/content notes work offline")
+        .with_hint("Use create/append/search/list without the Keep fields, and tell the owner the server is down.")),
         Action::List => Ok(
             json!({"notes": list(ctx).into_iter().take(100).map(|(t, m, _)| json!({
             "title": t,
@@ -1255,8 +1449,7 @@ fn local(a: &Args, ctx: &Ctx) -> ToolResult {
         Action::Read => {
             let title = title_or_slug()?;
             let p = path_for(ctx, &title)?;
-            let text = std::fs::read_to_string(&p)
-                .map_err(|_| ToolError::new(format!("no note titled {title:?}")))?;
+            let text = std::fs::read_to_string(&p).map_err(|_| no_note(&title))?;
             let text = lucina_secrets::labelled::mask(&text).into_owned();
             Ok(json!({"title": title, "content": text.chars().take(8000).collect::<String>()}))
         }
@@ -1267,19 +1460,29 @@ fn local(a: &Args, ctx: &Ctx) -> ToolResult {
             let existing = std::fs::read_to_string(&p).ok();
             let text = match (a.action, existing) {
                 (Action::Create, Some(_)) => {
-                    return Err(ToolError::new(format!(
-                        "a note titled {title:?} exists; use append"
-                    )))
+                    return Err(ToolError::diag(
+                        "PRECONDITION_FAILED",
+                        format!("a note titled {title:?} exists; use append"),
+                    )
+                    .with_context(json!({"tool": "notes", "action": "create", "title": title}))
+                    .with_expected("a title no note has yet")
+                    .with_hint("Call notes(action=\"append\", title=…, content=…) to add to the existing note."))
                 }
                 (Action::Create, None) => format!("# {title}\n\n{content}\n"),
                 (_, Some(old)) => format!("{}\n{content}\n", old.trim_end()),
                 (_, None) => format!("# {title}\n\n{content}\n"),
             };
             if text.chars().count() > MAX_NOTE_CHARS {
-                return Err(ToolError::new("note too long"));
+                return Err(note_too_long());
             }
-            lucina_store::write_atomic(&p, text.as_bytes())
-                .map_err(|e| ToolError::new(format!("write failed: {e}")))?;
+            lucina_store::write_atomic(&p, text.as_bytes()).map_err(|e| {
+                ToolError::diag(
+                    "UPSTREAM_ERROR",
+                    format!("the note file could not be written: {e}"),
+                )
+                .with_context(json!({"tool": "notes", "action": a.action.as_str()}))
+                .with_hint("Her data directory is unwritable on this host: tell the owner instead of retrying.")
+            })?;
             ctx.push_effect(Effect::Note {
                 title: title.clone(),
                 slug: None,
@@ -1346,7 +1549,7 @@ impl Tool for NotesTool {
         .to_owned()
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let a: Args = super::args(args)?;
+        let a: Args = super::args_for("notes", args)?;
         let trimmed = |v: &Option<String>| {
             v.as_deref()
                 .map(str::trim)
@@ -1356,22 +1559,51 @@ impl Tool for NotesTool {
         let title = trimmed(&a.title);
         let content = trimmed(&a.content);
         let has_items = a.items.as_ref().is_some_and(|i| !i.is_empty());
+        let missing = |what: &str, expected: &str, hint: &str| {
+            ToolError::diag(
+                "MISSING_REQUIRED_ARG",
+                format!("notes {}: {what} is required", a.action.as_str()),
+            )
+            .with_context(json!({"tool": "notes", "action": a.action.as_str()}))
+            .with_expected(expected.to_owned())
+            .with_hint(hint.to_owned())
+        };
         match a.action {
             Action::Read | Action::Append | Action::Update
                 if title.is_none() && trimmed(&a.slug).is_none() =>
             {
-                return Err(ToolError::new("title is required"))
+                return Err(missing(
+                    "title or slug",
+                    "field `slug` (\"craftit-meeting\") or field `title`: one of the two names the note",
+                    "Call notes(action=\"list\") or notes(action=\"search\", query=\"…\") to get a real slug, then retry.",
+                ))
             }
-            Action::Create if title.is_none() => return Err(ToolError::new("title is required")),
+            Action::Create if title.is_none() => {
+                return Err(missing(
+                    "title",
+                    "field `title`: the note's title (its slug is made from it)",
+                    "Call notes(action=\"list\") to see how her notes are named, then create it with a title.",
+                ))
+            }
             Action::Create if content.is_none() && !has_items => {
-                return Err(ToolError::new("content is required"))
+                return Err(missing(
+                    "content",
+                    "field `content`: the note's markdown text, or non-empty `items` for a checklist",
+                    "Call notes(action=\"create\", title=…, content=\"…\") with the text, or with items=[\"…\"].",
+                ))
             }
             Action::Append if content.is_none() => {
-                return Err(ToolError::new("content is required"))
+                return Err(missing(
+                    "content",
+                    "field `content`: the text to add to the note",
+                    "Call notes(action=\"read\", slug=…) first, then append the text you want added.",
+                ))
             }
             Action::Search if trimmed(&a.query).is_none() && !has_filters(&a) => {
-                return Err(ToolError::new(
-                    "query or a filter (label, color, type) is required",
+                return Err(missing(
+                    "query or a filter",
+                    "field `query` with words to find, or one of `label`, `color`, `type`, `archive`",
+                    "Call notes(action=\"list\") for everything, or notes(action=\"search\", query=\"…\").",
                 ))
             }
             _ => {}
@@ -1386,5 +1618,99 @@ impl Tool for NotesTool {
                 local(&a, ctx)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod diag_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// A host with no Secretary server: notes are her local files, so every
+    /// diagnostic below is the one the model actually sees.
+    fn ctx() -> (tempfile::TempDir, Ctx) {
+        let dir = tempfile::tempdir().unwrap();
+        let env = crate::ToolEnv::new(dir.path(), chrono_tz::Europe::Rome);
+        (dir, Ctx::new(Arc::new(env), "web", "s1"))
+    }
+
+    #[tokio::test]
+    async fn a_call_naming_no_note_says_which_argument_was_missing() {
+        let (_d, c) = ctx();
+        let e = NotesTool.call(json!({"action": "read"}), &c).await.unwrap_err();
+        assert_eq!(e.code(), "MISSING_REQUIRED_ARG", "{e}");
+        assert!(
+            e.0.contains("expected: field `slug`"),
+            "the expected line names the two ways to pick a note: {e}"
+        );
+        assert!(e.0.contains("hint: Call notes(action=\"list\")"), "{e}");
+        assert_eq!(e.to_json()["context"]["tool"], "notes");
+        assert_eq!(e.to_json()["code"], "MISSING_REQUIRED_ARG");
+
+        let e = NotesTool.call(json!({"action": "search"}), &c).await.unwrap_err();
+        assert_eq!(e.code(), "MISSING_REQUIRED_ARG", "{e}");
+        assert!(e.0.contains("query or a filter"), "{e}");
+
+        // A word the schema does not know: the variants come back in `expected`.
+        let e = NotesTool
+            .call(json!({"action": "day_r18"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "UNKNOWN_ACTION", "{e}");
+        assert!(e.0.contains("expected: one of `list`"), "{e}");
+        assert!(e.0.contains("hint: Reissue the call"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_note_that_is_not_there_and_one_that_already_is_are_told_apart() {
+        let (_d, c) = ctx();
+        let e = NotesTool
+            .call(json!({"action": "read", "title": "Padel with Anna"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "NOT_FOUND", "{e}");
+        assert!(e.0.contains("no note titled"), "{e}");
+        assert!(e.0.contains("expected: the slug or title of an existing note"), "{e}");
+        assert!(e.0.contains("hint: Call notes(action=\"list\")"), "{e}");
+        assert_eq!(e.to_json()["context"]["target"], "Padel with Anna");
+
+        NotesTool
+            .call(
+                json!({"action": "create", "title": "Padel", "content": "Friday 18:00"}),
+                &c,
+            )
+            .await
+            .unwrap();
+        let e = NotesTool
+            .call(
+                json!({"action": "create", "title": "Padel", "content": "Friday 18:00"}),
+                &c,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "PRECONDITION_FAILED", "{e}");
+        assert!(e.0.contains("use append"), "{e}");
+        assert!(e.0.contains("hint: Call notes(action=\"append\""), "{e}");
+
+        // A title that slugs to nothing is a missing argument, not a lost note.
+        let e = NotesTool
+            .call(json!({"action": "create", "title": "???", "content": "x"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "MISSING_REQUIRED_ARG", "{e}");
+        assert!(e.0.contains("title is required"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn keep_fields_without_the_server_point_at_the_server() {
+        let (_d, c) = ctx();
+        let e = NotesTool
+            .call(json!({"action": "update", "title": "Padel"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "NOT_CONFIGURED", "{e}");
+        assert!(e.0.contains("Secretary server"), "{e}");
+        assert!(e.0.contains("expected: the Secretary server"), "{e}");
+        assert!(e.0.contains("hint: Use create/append/search/list"), "{e}");
     }
 }

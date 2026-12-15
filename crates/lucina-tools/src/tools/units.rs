@@ -363,6 +363,28 @@ struct Args {
 
 pub struct UnitConvertTool;
 
+/// `convert` fails only on bad arguments: name the offending unit and list the
+/// families the tool actually knows.
+fn convert_err(from: &str, to: &str, e: String) -> ToolError {
+    let (expected, hint) = if e.to_ascii_lowercase().starts_with("unknown unit") {
+        let bad = e.split('"').nth(1).unwrap_or(from);
+        (
+            "a unit of length (mm cm m km in ft yd mi nmi), mass (mg g kg t oz lb st), volume (ml cl dl l m3 tsp tbsp cup floz pt qt gal), area (m2 km2 ha acre ft2), speed (m/s km/h mph kn), time (s min h d wk), data (b kb mb gb tb kib mib gib), energy (j kj cal kcal wh kwh), pressure (pa hpa kpa bar psi atm) or temperature (C F K), in English or Italian".to_owned(),
+            format!("Call unit_convert again replacing {bad:?} with a name listed in `expected`."),
+        )
+    } else {
+        (
+            format!("two units of the same quantity, e.g. \"km\" -> \"mi\", \"lb\" -> \"kg\", \"°F\" -> \"C\""),
+            format!("`{from}` and `{to}` measure different quantities: choose the target unit in the same family as `{from}`."),
+        )
+    };
+    ToolError::diag("INVALID_ARG_VALUE", e)
+        .with_context(json!({"tool": "unit_convert"}))
+        .with_received(json!({"from": from, "to": to}))
+        .with_expected(expected)
+        .with_hint(hint)
+}
+
 #[async_trait::async_trait]
 impl Tool for UnitConvertTool {
     fn name(&self) -> &'static str {
@@ -378,8 +400,9 @@ impl Tool for UnitConvertTool {
         SideEffect::None
     }
     async fn call(&self, args: Value, _ctx: &Ctx) -> ToolResult {
-        let a: Args = super::args(args)?;
-        let (result, from, to) = convert(a.value, &a.from, &a.to).map_err(ToolError::new)?;
+        let a: Args = super::args_for("unit_convert", args)?;
+        let (result, from, to) =
+            convert(a.value, &a.from, &a.to).map_err(|e| convert_err(&a.from, &a.to, e))?;
         Ok(
             json!({"value": a.value, "from": from, "to": to, "result": result, "formatted": format!("{} {to}", format_number(result))}),
         )
@@ -405,5 +428,28 @@ mod tests {
         ));
         assert!(convert(1.0, "kg", "m").is_err());
         assert!(convert(1.0, "parsec", "m").is_err());
+    }
+
+    #[test]
+    fn bad_units_carry_a_full_diagnostic() {
+        let unknown = convert_err("parsec", "m", convert(1.0, "parsec", "m").unwrap_err());
+        assert!(
+            unknown.0.starts_with("[INVALID_ARG_VALUE] unknown unit \"parsec\""),
+            "{}",
+            unknown.0
+        );
+        assert!(unknown.0.contains("context: {\"tool\":\"unit_convert\"}"), "{unknown}");
+        assert!(unknown.0.contains("expected: a unit of length"), "{unknown}");
+        assert!(
+            unknown.0.contains("hint: Call unit_convert again replacing \"parsec\""),
+            "{unknown}"
+        );
+
+        let mixed = convert_err("kg", "m", convert(1.0, "kg", "m").unwrap_err());
+        assert!(mixed.0.contains("different quantities"), "{mixed}");
+        assert!(
+            mixed.0.contains("hint: `kg` and `m` measure different quantities"),
+            "{mixed}"
+        );
     }
 }

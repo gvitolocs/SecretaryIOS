@@ -498,6 +498,49 @@ fn output(expression: &str, v: &Number) -> Value {
     out
 }
 
+/// Every parse or arithmetic failure is a bad `expression`: keep the parser's
+/// text (it names the offending token) and add the grammar plus the repair.
+fn calc_err(src: &str, e: String) -> ToolError {
+    let shown: String = src.chars().take(120).collect();
+    let lower = e.to_ascii_lowercase();
+    let (expected, hint) = if lower.contains("division by zero") {
+        (
+            "a divisor that is not zero",
+            "The divisor is zero, so the ratio has no value: check which input came out as 0 and call calculator again.",
+        )
+    } else if lower.contains("negative") {
+        (
+            "a non-negative argument to sqrt",
+            "Use \"sqrt(abs(<value>))\" or drop the square root; the radicand is negative.",
+        )
+    } else if lower.contains("unknown function") {
+        (
+            "one of the operators + - * / ^ %, the constants pi and e, or a function sqrt radice abs round floor ceil ln log log10 log2 exp sin cos tan",
+            "Rewrite the call using only the functions and operators listed in `expected`.",
+        )
+    } else if lower.contains("empty") {
+        (
+            "a non-empty arithmetic expression, e.g. \"(1200 - 350) / 3\"",
+            "Call calculator with `expression` set to the arithmetic you want done.",
+        )
+    } else if lower.contains("too large") || lower.contains("too deep") || lower.contains("too long") {
+        (
+            "an expression under 500 characters whose intermediate values stay within 4096 bits",
+            "Split the calculation into shorter steps and call calculator once per step.",
+        )
+    } else {
+        (
+            "an arithmetic expression: numbers, + - * / ^, % for percent (17% * 230), parentheses, unary minus, the constants pi and e, and sqrt abs round floor ceil ln log log10 log2 exp sin cos tan",
+            "Call calculator again with a complete expression, e.g. \"(1200 - 350) / 3\".",
+        )
+    };
+    ToolError::diag("INVALID_ARG_VALUE", format!("cannot evaluate {shown:?}: {e}"))
+        .with_context(json!({"tool": "calculator"}))
+        .with_received(json!({"expression": shown}))
+        .with_expected(expected)
+        .with_hint(hint)
+}
+
 #[derive(Deserialize, JsonSchema)]
 struct Args {
     /// Arithmetic expression, e.g. "17% * 230" or "(1200 - 350) / 3".
@@ -521,8 +564,8 @@ impl Tool for CalculatorTool {
         SideEffect::None
     }
     async fn call(&self, args: Value, _ctx: &Ctx) -> ToolResult {
-        let a: Args = super::args(args)?;
-        let v = evaluate(&a.expression).map_err(ToolError::new)?;
+        let a: Args = super::args_for("calculator", args)?;
+        let v = evaluate(&a.expression).map_err(|e| calc_err(&a.expression, e))?;
         Ok(output(&a.expression, &v))
     }
 }
@@ -691,6 +734,49 @@ mod tests {
         assert_eq!(
             evaluate(&"1".repeat(501)).unwrap_err(),
             "expression too long"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expression_that_cannot_be_evaluated_says_what_fits() {
+        let c = Ctx::new(
+            std::sync::Arc::new(crate::ToolEnv::new(
+                std::env::temp_dir(),
+                chrono_tz::Europe::Rome,
+            )),
+            "web",
+            "s1",
+        );
+
+        // A name that is not one of hers: the answer lists the ones that are.
+        let e = CalculatorTool
+            .call(json!({"expression": "foo(2)"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "INVALID_ARG_VALUE", "{e}");
+        assert!(e.0.contains("cannot evaluate \"foo(2)\""), "{e}");
+        assert!(
+            e.0.contains("expected: one of the operators + - * / ^ %"),
+            "the expected line is the whole grammar: {e}"
+        );
+        assert!(e.0.contains("hint: Rewrite the call"), "{e}");
+        assert_eq!(e.to_json()["received"]["expression"], "foo(2)");
+
+        // Dividing by zero is the expression's fault, not something to retry.
+        let e = CalculatorTool
+            .call(json!({"expression": "1/0"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "INVALID_ARG_VALUE", "{e}");
+        assert!(e.0.contains("expected: a divisor that is not zero"), "{e}");
+        assert!(e.0.contains("hint: The divisor is zero"), "{e}");
+
+        // No expression at all is the missing argument it is.
+        let e = CalculatorTool.call(json!({}), &c).await.unwrap_err();
+        assert_eq!(e.code(), "MISSING_REQUIRED_ARG", "{e}");
+        assert!(
+            e.0.contains("hint: Reissue the call with `expression` set"),
+            "{e}"
         );
     }
 

@@ -54,36 +54,68 @@ struct Args {
 pub struct MemosTool;
 
 fn server(ctx: &Ctx) -> Result<(String, String), ToolError> {
-    let url = ctx
-        .env
-        .memo_url
-        .clone()
-        .ok_or_else(|| ToolError::new("voice memos are not configured (LUCINA_MEMO_URL)"))?;
+    let url = ctx.env.memo_url.clone().ok_or_else(|| {
+        ToolError::diag(
+            "NOT_CONFIGURED",
+            "voice memos are not configured (LUCINA_MEMO_URL)",
+        )
+        .with_context(json!({"tool": "memos"}))
+        .with_expected("LUCINA_MEMO_URL (lucina-memo's base URL, default http://127.0.0.1:8795)")
+        .with_hint("Memos are off on this host: tell the owner, and answer without his memos. Do not retry this call.")
+    })?;
     let file = ctx.env.memo_token_file.as_ref().ok_or_else(|| {
-        ToolError::new("voice memos are not configured (LUCINA_MEMO_SERVICE_TOKEN_FILE)")
+        ToolError::diag(
+            "NOT_CONFIGURED",
+            "voice memos are not configured (LUCINA_MEMO_SERVICE_TOKEN_FILE)",
+        )
+        .with_context(json!({"tool": "memos"}))
+        .with_expected("LUCINA_MEMO_SERVICE_TOKEN_FILE: a file holding lucina-memo's service token")
+        .with_hint("Memos cannot be read without that token: tell the owner; do not retry this call.")
     })?;
     let token = std::fs::read_to_string(file)
-        .map_err(|_| ToolError::new("voice memos: service token unreadable"))?
+        .map_err(|_| {
+            // The path is secret material's location: name it never.
+            ToolError::diag(
+                "SECRET_UNAVAILABLE",
+                "voice memos: service token unreadable",
+            )
+            .with_context(json!({"tool": "memos"}))
+            .with_expected("a readable file holding the lucina-memo service token")
+            .with_hint("Tell the owner lucina-memo's token file cannot be read; do not retry.")
+        })?
         .trim()
         .to_owned();
     Ok((url.trim_end_matches('/').to_owned(), token))
 }
 
-async fn send(req: reqwest::RequestBuilder) -> Result<Value, ToolError> {
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| ToolError::new(format!("lucina-memo unreachable: {}", e.without_url())))?;
+async fn send(op: &str, req: reqwest::RequestBuilder) -> Result<Value, ToolError> {
+    let resp = req.send().await.map_err(|e| {
+        ToolError::diag(
+            "UPSTREAM_UNAVAILABLE",
+            format!("lucina-memo unreachable: {}", e.without_url()),
+        )
+        .with_context(json!({"tool": "memos", "op": op}))
+        .with_hint("lucina-memo is not answering: tell the owner it is down, and retry once later instead of looping.")
+    })?;
     let status = resp.status();
     let body: Value = resp.json().await.unwrap_or(Value::Null);
     if status.is_success() {
         return Ok(body);
     }
     let message = body["error"]["message"].as_str().unwrap_or_default();
-    Err(ToolError::new(format!(
-        "lucina-memo answered {}: {message}",
-        status.as_u16()
-    )))
+    let mut err = ToolError::diag(
+        super::http_status_code(status.as_u16()),
+        format!("lucina-memo answered {}: {message}", status.as_u16()),
+    )
+    .with_context(json!({"tool": "memos", "op": op, "status": status.as_u16()}));
+    err = match status.as_u16() {
+        401 | 403 => err.with_hint("lucina-memo refuses the token: tell the owner to check LUCINA_MEMO_SERVICE_TOKEN_FILE; do not retry."),
+        404 => err.with_hint("Call memos(action=\"list\") or memos(action=\"search\", query=\"…\") to get a real memo id (mm_…)."),
+        429 => err.with_hint("lucina-memo is throttling: wait before the next memos call; do not loop."),
+        s if s >= 500 => err.with_hint("lucina-memo failed: tell the owner, and retry once later."),
+        _ => err.with_hint("Tell the owner what lucina-memo refused; call memos(action=\"list\") once to see what is there."),
+    };
+    Err(err)
 }
 
 fn valid_id(id: &str) -> bool {
@@ -134,22 +166,33 @@ impl Tool for MemosTool {
         .to_owned()
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let a: Args = super::args(args)?;
+        let a: Args = super::args_for("memos", args)?;
         let (base, token) = server(ctx)?;
         let http = &ctx.env.http;
+        let action = match a.action {
+            Action::List => "list",
+            Action::Search => "search",
+            Action::Read => "read",
+            Action::Resummarize => "resummarize",
+        };
         let id = || -> Result<String, ToolError> {
             let id = a.id.as_deref().map(str::trim).unwrap_or_default();
             if valid_id(id) {
                 Ok(id.to_owned())
             } else {
-                Err(ToolError::new(
-                    "id: a memo id like mm_0123456789abcdef (from list or search)",
-                ))
+                Err(ToolError::diag(
+                    "INVALID_ARG_VALUE",
+                    format!("memos {action} needs a real memo id, got {:?}", id),
+                )
+                .with_context(json!({"tool": "memos", "action": action, "argument": "id"}))
+                .with_expected("`id`: mm_ + 16 hex characters, e.g. mm_0123456789abcdef, exactly as memos(action=\"list\") prints it")
+                .with_hint("Call memos(action=\"list\") or memos(action=\"search\", query=\"…\") first and copy the memo's `id`."))
             }
         };
         match a.action {
             Action::List => {
                 let body = send(
+                    action,
                     http.get(format!("{base}/v1/memos"))
                         .bearer_auth(&token)
                         .query(&[("limit", "30")]),
@@ -189,6 +232,7 @@ impl Tool for MemosTool {
                     q.push(("days", d.to_string()));
                 }
                 let body = send(
+                    action,
                     http.get(format!("{base}/v1/memos/search"))
                         .bearer_auth(&token)
                         .query(&q),
@@ -202,11 +246,13 @@ impl Tool for MemosTool {
             Action::Read => {
                 let id = id()?;
                 let detail = send(
+                    action,
                     http.get(format!("{base}/v1/memos/{id}"))
                         .bearer_auth(&token),
                 )
                 .await?;
                 let transcript = send(
+                    action,
                     http.get(format!("{base}/v1/memos/{id}/transcript"))
                         .bearer_auth(&token),
                 )
@@ -244,6 +290,7 @@ impl Tool for MemosTool {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 let body = send(
+                    action,
                     http.post(format!("{base}/v1/memos/{id}/resummarize"))
                         .bearer_auth(&token)
                         .json(&json!({"instructions": instructions})),
@@ -274,5 +321,71 @@ mod tests {
                 .map(Vec::len),
             Some(4)
         );
+    }
+
+    #[tokio::test]
+    async fn memos_off_here_say_which_two_settings_are_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = crate::ToolEnv::new(dir.path(), chrono_tz::Europe::Rome);
+        let c = Ctx::new(std::sync::Arc::new(env), "ios", "s");
+        let e = MemosTool
+            .call(json!({"action": "list"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "NOT_CONFIGURED", "{e}");
+        assert!(e.0.contains("LUCINA_MEMO_URL"), "{e}");
+        assert!(
+            e.0.contains("expected: LUCINA_MEMO_URL"),
+            "the expected line names the setting: {e}"
+        );
+        assert!(e.0.contains("hint: Memos are off on this host"), "{e}");
+
+        // The token file is the second half, named without echoing its path.
+        let mut env = crate::ToolEnv::new(dir.path(), chrono_tz::Europe::Rome);
+        env.memo_url = Some("http://127.0.0.1:1".into());
+        let c = Ctx::new(std::sync::Arc::new(env), "ios", "s");
+        let e = MemosTool
+            .call(json!({"action": "list"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "NOT_CONFIGURED", "{e}");
+        assert!(
+            e.0.contains("LUCINA_MEMO_SERVICE_TOKEN_FILE"),
+            "the variable is named, never a file path: {e}"
+        );
+        assert!(e.0.contains("hint: Memos cannot be read without that token"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn an_id_that_cannot_be_a_memo_id_is_refused_before_the_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("memo.token");
+        std::fs::write(&token, "mm_service_token\n").unwrap();
+        let mut env = crate::ToolEnv::new(dir.path(), chrono_tz::Europe::Rome);
+        env.memo_url = Some("http://127.0.0.1:1".into());
+        env.memo_token_file = Some(token);
+        let c = Ctx::new(std::sync::Arc::new(env), "ios", "s");
+
+        let e = MemosTool
+            .call(json!({"action": "read", "id": "mm_../../etc"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "INVALID_ARG_VALUE", "{e}");
+        assert!(e.0.contains("needs a real memo id"), "{e}");
+        assert!(
+            e.0.contains("expected: `id`: mm_ + 16 hex characters"),
+            "{e}"
+        );
+        assert!(
+            e.0.contains("hint: Call memos(action=\"list\")"),
+            "the hint names the call that prints real ids: {e}"
+        );
+        assert!(!e.0.contains("mm_service_token"), "the token never travels: {e}");
+
+        let e = MemosTool
+            .call(json!({"action": "day_r18"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "UNKNOWN_ACTION", "{e}");
     }
 }

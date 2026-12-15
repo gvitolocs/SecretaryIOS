@@ -89,14 +89,20 @@ async fn run(
 ) -> ToolResult {
     // Hard limit: outside agents calling Lucina never make her delegate.
     if ctx.origin == crate::Origin::Mcp {
-        return Err(ToolError::new(
+        return Err(ToolError::diag(
+            "PERMISSION_DENIED",
             "refused: requests that come through Lucina MCP cannot start a delegation",
-        ));
+        )
+        .with_context(json!({"tool": "delegate", "origin": "Mcp"}))
+        .with_hint("Answer it yourself or tell the owner to ask you in his own chat; delegation is his channel only."));
     }
     let Some(d) = ctx.env.delegator.clone() else {
-        return Err(ToolError::new(
+        return Err(ToolError::diag(
+            "NOT_CONFIGURED",
             "delegation is not enabled on this host (LUCINA_DELEGATE)",
-        ));
+        )
+        .with_context(json!({"tool": "delegate"}))
+        .with_hint("No other agent is reachable from here: do the work yourself and say so."));
     };
     let req = Request {
         to,
@@ -185,7 +191,7 @@ macro_rules! ask_tool {
                 summarize($name, args)
             }
             async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-                let a: AskArgs = super::args(args)?;
+                let a: AskArgs = super::args_for($name, args)?;
                 run(
                     ctx,
                     Some($agent),
@@ -241,7 +247,7 @@ impl Tool for DelegateTool {
         summarize("delegate", args)
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let a: DelegateArgs = super::args(args)?;
+        let a: DelegateArgs = super::args_for("delegate", args)?;
         let to = match a.to.unwrap_or(ToArg::Auto) {
             ToArg::Auto => None,
             ToArg::Claude => Some(AgentId::Claude),
@@ -254,14 +260,21 @@ impl Tool for DelegateTool {
 
 fn delegator(ctx: &Ctx) -> Result<std::sync::Arc<lucina_delegate::Delegator>, ToolError> {
     if ctx.origin == crate::Origin::Mcp {
-        return Err(ToolError::new(
+        return Err(ToolError::diag(
+            "PERMISSION_DENIED",
             "refused: requests that come through Lucina MCP cannot see or stop delegations",
-        ));
+        )
+        .with_context(json!({"tool": "delegation", "origin": "Mcp"}))
+        .with_hint("Tell the owner to ask you in his own chat if he wants the agents listed or stopped."));
     }
-    ctx.env
-        .delegator
-        .clone()
-        .ok_or_else(|| ToolError::new("delegation is not enabled on this host (LUCINA_DELEGATE)"))
+    ctx.env.delegator.clone().ok_or_else(|| {
+        ToolError::diag(
+            "NOT_CONFIGURED",
+            "delegation is not enabled on this host (LUCINA_DELEGATE)",
+        )
+        .with_context(json!({"tool": "delegation"}))
+        .with_hint("There is nothing delegated from this host: say so instead of looking again.")
+    })
 }
 
 /// `HH:MM` in the owner's time zone from an RFC 3339 time.
@@ -353,7 +366,7 @@ impl Tool for DelegationCancelTool {
         format!("delegation_cancel {}", args["job"].as_str().unwrap_or(""))
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let a: CancelArgs = super::args(args)?;
+        let a: CancelArgs = super::args_for("delegation_cancel", args)?;
         let d = delegator(ctx)?;
         let id = a.job.trim();
         Ok(match d.cancel(id, "en").await {
@@ -370,6 +383,7 @@ impl Tool for DelegationCancelTool {
             Err(why) => json!({
                 "status": "not_cancelled",
                 "result": format!("Delegation {id} was not stopped: {why}."),
+                "hint": "Call delegation_jobs to see which jobs are still running.",
             }),
         })
     }
@@ -489,6 +503,39 @@ mod tests {
             .await
             .unwrap();
         assert!(out["result"].as_str().unwrap().contains("no such job"));
+        assert_eq!(out["hint"], "Call delegation_jobs to see which jobs are still running.");
+    }
+
+    #[tokio::test]
+    async fn a_task_argument_is_named_when_it_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, _seen) = ctx(dir.path(), crate::Origin::Owner);
+        let e = AskClaudeTool.call(json!({"kind": "code"}), &c).await.unwrap_err();
+        assert_eq!(e.code(), "MISSING_REQUIRED_ARG");
+        assert_eq!(e.to_json()["context"]["tool"], "ask_claude");
+        assert!(
+            e.0.contains("hint: Reissue the call with `task` set"),
+            "{e}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_without_delegation_says_so_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(
+            Arc::new(ToolEnv::new(dir.path(), chrono_tz::Europe::Rome)),
+            "web",
+            "s2",
+        );
+        let e = DelegateTool
+            .call(json!({"task": "news", "kind": "research"}), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "NOT_CONFIGURED");
+        assert!(e.0.contains("LUCINA_DELEGATE"), "{e}");
+        assert!(e.0.contains("hint: No other agent is reachable"), "{e}");
+        let e = DelegationJobsTool.call(json!({}), &ctx).await.unwrap_err();
+        assert_eq!(e.code(), "NOT_CONFIGURED");
     }
 
     #[tokio::test]
@@ -500,6 +547,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.0.contains("Lucina MCP"));
+        assert_eq!(err.code(), "PERMISSION_DENIED");
+        assert!(err.0.contains("hint: Answer it yourself"), "{err}");
         assert!(DelegationCancelTool
             .call(json!({"job": "abcdef"}), &c)
             .await

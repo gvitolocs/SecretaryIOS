@@ -58,6 +58,42 @@ struct Place {
     lon: f64,
 }
 
+/// Open-Meteo could not be reached at all.
+fn unreachable_err(service: &'static str, detail: String) -> ToolError {
+    ToolError::diag(
+        "UPSTREAM_UNAVAILABLE",
+        format!("{service} unreachable: {detail}"),
+    )
+    .with_context(json!({"tool": "weather", "service": service}))
+    .with_hint("Open-Meteo cannot be reached from this host: tell the owner the weather could not be read, and do not retry in a loop.")
+}
+
+/// Open-Meteo answered with an error status.
+fn status_err(service: &'static str, status: u16) -> ToolError {
+    ToolError::diag(
+        super::http_status_code(status),
+        format!("{service} HTTP {status}"),
+    )
+    .with_context(json!({"tool": "weather", "service": service}))
+    .with_hint(if status == 429 {
+        "The Open-Meteo rate limit is exhausted: wait before calling weather again."
+    } else if status == 401 || status == 403 {
+        "The commercial key in `secrets.toml` (`weather.api_key`) is missing or rejected: ask the owner to check it."
+    } else {
+        "Open-Meteo refused the request: report the weather as unavailable instead of repeating the same call."
+    })
+}
+
+/// Open-Meteo answered, but not with the JSON it documents.
+fn parse_err(service: &'static str, detail: String) -> ToolError {
+    ToolError::diag(
+        "UPSTREAM_ERROR",
+        format!("{service} response: {detail}"),
+    )
+    .with_context(json!({"tool": "weather", "service": service}))
+    .with_hint("Open-Meteo returned something unreadable: treat this forecast as unavailable for now.")
+}
+
 async fn geocode(ctx: &Ctx, query: &str) -> Result<Place, ToolError> {
     let (name, country) = match query.split_once(',') {
         Some((n, c)) => (
@@ -82,17 +118,14 @@ async fn geocode(ctx: &Ctx, query: &str) -> Result<Place, ToolError> {
         ])
         .send()
         .await
-        .map_err(|e| ToolError::new(format!("geocoding unreachable: {}", e.without_url())))?;
+        .map_err(|e| unreachable_err("geocoding", e.without_url().to_string()))?;
     if !resp.status().is_success() {
-        return Err(ToolError::new(format!(
-            "geocoding HTTP {}",
-            resp.status().as_u16()
-        )));
+        return Err(status_err("geocoding", resp.status().as_u16()));
     }
     let v: Value = resp
         .json()
         .await
-        .map_err(|e| ToolError::new(format!("geocoding response: {e}")))?;
+        .map_err(|e| parse_err("geocoding", e.to_string()))?;
     let results = v["results"].as_array().cloned().unwrap_or_default();
     let matches_country = |r: &Value| {
         country.as_ref().is_none_or(|c| {
@@ -107,17 +140,23 @@ async fn geocode(ctx: &Ctx, query: &str) -> Result<Place, ToolError> {
         .iter()
         .find(|r| matches_country(r))
         .or_else(|| results.first())
-        .ok_or_else(|| ToolError::new(format!("location not found: {query}")))?;
+        .ok_or_else(|| {
+            ToolError::diag("NOT_FOUND", format!("no place matches {query:?}"))
+                .with_context(json!({"tool": "weather"}))
+                .with_received(json!({"location": query}))
+                .with_expected("a real place name, optionally with a country: \"Copenhagen\", \"Roma, Italia\"")
+                .with_hint("Search the name with the `places` tool, or call weather without `location` to use the owner's home town.")
+        })?;
     Ok(Place {
         name: r["name"].as_str().unwrap_or(name).to_owned(),
         country: r["country"].as_str().map(str::to_owned),
         admin: r["admin1"].as_str().map(str::to_owned),
         lat: r["latitude"]
             .as_f64()
-            .ok_or_else(|| ToolError::new("geocoding: no latitude"))?,
+            .ok_or_else(|| parse_err("geocoding", "the match carries no latitude".into()))?,
         lon: r["longitude"]
             .as_f64()
-            .ok_or_else(|| ToolError::new("geocoding: no longitude"))?,
+            .ok_or_else(|| parse_err("geocoding", "the match carries no longitude".into()))?,
     })
 }
 
@@ -138,7 +177,7 @@ impl Tool for WeatherTool {
         SideEffect::None
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let a: Args = super::args(args)?;
+        let a: Args = super::args_for("weather", args)?;
         let days = a.days.unwrap_or(3).clamp(1, 7);
         let place = match a
             .location
@@ -183,17 +222,14 @@ impl Tool for WeatherTool {
         let resp = request
             .send()
             .await
-            .map_err(|e| ToolError::new(format!("forecast unreachable: {}", e.without_url())))?;
+            .map_err(|e| unreachable_err("forecast", e.without_url().to_string()))?;
         if !resp.status().is_success() {
-            return Err(ToolError::new(format!(
-                "forecast HTTP {}",
-                resp.status().as_u16()
-            )));
+            return Err(status_err("forecast", resp.status().as_u16()));
         }
         let v: Value = resp
             .json()
             .await
-            .map_err(|e| ToolError::new(format!("forecast response: {e}")))?;
+            .map_err(|e| parse_err("forecast", e.to_string()))?;
         let cur = &v["current"];
         let d = &v["daily"];
         let n = d["time"].as_array().map(Vec::len).unwrap_or(0);
@@ -226,5 +262,43 @@ impl Tool for WeatherTool {
             "daily": daily,
             "source": "Open-Meteo",
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_failures_carry_code_expected_and_hint() {
+        let down = unreachable_err("forecast", "Connection refused (os error 111)".into());
+        assert!(
+            down.0.starts_with("[UPSTREAM_UNAVAILABLE] forecast unreachable: Connection refused"),
+            "{down}"
+        );
+        assert_eq!(
+            down.to_json()["context"],
+            json!({"tool": "weather", "service": "forecast"})
+        );
+        assert!(
+            down.hint().unwrap_or_default().contains("do not retry"),
+            "{}",
+            down.hint().unwrap_or_default()
+        );
+
+        let limited = status_err("geocoding", 429);
+        assert_eq!(limited.code(), "RATE_LIMITED");
+        assert!(
+            limited.0.contains("hint: The Open-Meteo rate limit is exhausted"),
+            "{limited}"
+        );
+
+        let denied = status_err("forecast", 401);
+        assert_eq!(denied.code(), "AUTH_REQUIRED");
+        assert!(denied.0.contains("weather.api_key"), "{denied}");
+
+        let junk = parse_err("forecast", "expected value at line 1".into());
+        assert_eq!(junk.code(), "UPSTREAM_ERROR");
+        assert!(junk.0.contains("hint:"), "{junk}");
     }
 }

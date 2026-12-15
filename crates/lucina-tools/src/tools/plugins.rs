@@ -171,15 +171,23 @@ impl Default for Plugins {
 
 fn owner_only(ctx: &Ctx) -> Result<(), ToolError> {
     if ctx.origin == Origin::Mcp {
-        return Err(ToolError::new(
+        return Err(ToolError::diag(
+            "PERMISSION_DENIED",
             "Instagram and Pixiv are for the owner's own chat only",
-        ));
+        )
+        .with_context(json!({"tool": "plugins", "origin": "mcp"}))
+        .with_hint("Do not retry: answer from what you already know, or ask the owner to do it in his own chat."));
     }
     Ok(())
 }
 
 fn unavailable(svc: &Service, why: &str) -> ToolError {
-    ToolError::new(format!("{} is not available: {why}", svc.label))
+    ToolError::diag(
+        "NOT_CONFIGURED",
+        format!("{} is not available: {why}", svc.label),
+    )
+    .with_context(json!({"tool": svc.label}))
+    .with_hint("Tell the owner the plugin is not set up on this host; never ask for or echo the gateway secret.")
 }
 
 fn secret(svc: &Service) -> Result<String, ToolError> {
@@ -214,7 +222,12 @@ async fn send(
     }
     let resp = req.send().await.map_err(|e| {
         if e.is_timeout() {
-            ToolError::new(format!("{} did not answer in time, try again", svc.label))
+            ToolError::diag(
+                "UPSTREAM_UNAVAILABLE",
+                format!("{} did not answer in time, try again", svc.label),
+            )
+            .with_context(json!({"tool": svc.label, "path": path}))
+            .with_hint("The plugin gateway is slow: retry once later, and say so if it keeps failing.")
         } else {
             unavailable(svc, "the service is not running on this host")
         }
@@ -232,39 +245,59 @@ async fn send(
         .as_str()
         .or_else(|| body["error"]["message"].as_str())
         .unwrap_or_default();
-    Err(ToolError::new(match status.as_u16() {
-        401 | 403 if code == "adult_off" => {
-            format!(
-                "{}: adult content is switched off and stays off here",
-                svc.label
-            )
-        }
-        401 | 403 => format!(
-            "{} is not available: the service refused this host",
-            svc.label
+    let (diag_code, text, hint) = match status.as_u16() {
+        401 | 403 if code == "adult_off" => (
+            "PERMISSION_DENIED",
+            format!("{}: adult content is switched off and stays off here", svc.label),
+            "Do not retry and do not ask for the switch: adult content is refused on this host by policy.",
         ),
-        404 => format!("{}: not found", svc.label),
-        429 => match body["retryAfter"].as_u64() {
-            Some(s) => format!("{} is rate limited, try again in about {s} s", svc.label),
-            None => format!("{} is rate limited, try again in a minute", svc.label),
-        },
-        s => format!("{} answered {s}: {code} {message}", svc.label)
-            .trim()
-            .to_owned(),
-    }))
+        401 | 403 => (
+            "AUTH_REQUIRED",
+            format!("{} is not available: the service refused this host", svc.label),
+            "Tell the owner the gateway refused this host; retrying with the same arguments cannot work.",
+        ),
+        404 => (
+            "NOT_FOUND",
+            format!("{}: not found", svc.label),
+            "The profile or post is not there: check the username, or search again with other words.",
+        ),
+        429 => (
+            "RATE_LIMITED",
+            match body["retryAfter"].as_u64() {
+                Some(s) => format!("{} is rate limited, try again in about {s} s", svc.label),
+                None => format!("{} is rate limited, try again in a minute", svc.label),
+            },
+            "Wait out the rate limit: reuse what you already fetched instead of calling again now.",
+        ),
+        s => (
+            "UPSTREAM_ERROR",
+            format!("{} answered {s}: {code} {message}", svc.label)
+                .trim()
+                .to_owned(),
+            "The plugin failed this call: report it plainly, retry at most once.",
+        ),
+    };
+    Err(ToolError::diag(diag_code, text)
+        .with_context(json!({"tool": svc.label, "path": path}))
+        .with_hint(hint))
 }
 
 /// Instagram handles: letters, digits, `.` and `_`, at most 30; a leading `@` is dropped.
-fn username(raw: &str) -> Result<String, ToolError> {
+fn username(raw: &str, tool: &str) -> Result<String, ToolError> {
     let u = raw.trim().trim_start_matches('@');
     let ok = !u.is_empty()
         && u.len() <= 30
         && u.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_');
     if !ok {
-        return Err(ToolError::new(
+        return Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
             "that is not an Instagram username (letters, digits, . and _ only)",
-        ));
+        )
+        .with_context(json!({"tool": tool}))
+        .with_received(json!({"username": u.chars().take(60).collect::<String>()}))
+        .with_expected("a handle of at most 30 characters: letters, digits, `.` and `_`; a leading `@` is dropped")
+        .with_hint(format!("Call {tool} again with the handle as written on the profile (e.g. \"nasa\"), not a display name or a link.")));
     }
     Ok(u.to_owned())
 }
@@ -406,8 +439,8 @@ impl Tool for InstagramProfileTool {
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         owner_only(ctx)?;
-        let a: UserArgs = super::args(args)?;
-        let user = username(&a.username)?;
+        let a: UserArgs = super::args_for(self.name(), args)?;
+        let user = username(&a.username, self.name())?;
         let p = &ctx.env.plugins;
         let mut out = send(
             ctx,
@@ -446,8 +479,8 @@ impl Tool for InstagramStoriesTool {
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         owner_only(ctx)?;
-        let a: UserArgs = super::args(args)?;
-        let user = username(&a.username)?;
+        let a: UserArgs = super::args_for(self.name(), args)?;
+        let user = username(&a.username, self.name())?;
         let p = &ctx.env.plugins;
         let mut out = send(
             ctx,
@@ -506,7 +539,7 @@ impl Tool for InstagramWatchlistTool {
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         owner_only(ctx)?;
-        let _: NoArgs = super::args(args)?;
+        let _: NoArgs = super::args_for(self.name(), args)?;
         let mut out = send(
             ctx,
             &ctx.env.plugins.instagram,
@@ -563,8 +596,8 @@ impl Tool for InstagramWatchTool {
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         owner_only(ctx)?;
-        let a: WatchArgs = super::args(args)?;
-        let user = username(&a.username)?;
+        let a: WatchArgs = super::args_for(self.name(), args)?;
+        let user = username(&a.username, self.name())?;
         let body = match a.auto_save {
             Some(v) => json!({"autoSave": v}),
             None => json!({}),
@@ -606,8 +639,8 @@ impl Tool for InstagramUnwatchTool {
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         owner_only(ctx)?;
-        let a: UserArgs = super::args(args)?;
-        let user = username(&a.username)?;
+        let a: UserArgs = super::args_for(self.name(), args)?;
+        let user = username(&a.username, self.name())?;
         send(
             ctx,
             &ctx.env.plugins.instagram,
@@ -645,8 +678,8 @@ impl Tool for InstagramNewTool {
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         owner_only(ctx)?;
-        let a: UserArgs = super::args(args)?;
-        let user = username(&a.username)?;
+        let a: UserArgs = super::args_for(self.name(), args)?;
+        let user = username(&a.username, self.name())?;
         let mut out = send(
             ctx,
             &ctx.env.plugins.instagram,
@@ -714,8 +747,8 @@ impl Tool for InstagramSaveLatestTool {
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         owner_only(ctx)?;
-        let a: LatestArgs = super::args(args)?;
-        let user = username(&a.username)?;
+        let a: LatestArgs = super::args_for(self.name(), args)?;
+        let user = username(&a.username, self.name())?;
         let story = a.kind == Some(LatestKind::Story);
         let p = &ctx.env.plugins;
         let path = if story {
@@ -733,10 +766,24 @@ impl Tool for InstagramSaveLatestTool {
         let mut items = Vec::new();
         collect_items(scope, &user, &mut items);
         let item = newest(items).ok_or_else(|| {
-            ToolError::new(if story {
-                "that account has no stories right now"
+            ToolError::diag(
+                "NOT_FOUND",
+                if story {
+                    "that account has no stories right now"
+                } else {
+                    "no posts found on that account"
+                },
+            )
+            .with_context(json!({"tool": self.name(), "username": user.clone()}))
+            .with_expected(if story {
+                "an account with stories live at this moment: stories expire after 24 hours".to_owned()
             } else {
-                "no posts found on that account"
+                "an account with at least one public post".to_owned()
+            })
+            .with_hint(if story {
+                "Say the account has no stories now; try instagram_profile for what it has posted."
+            } else {
+                "The account is private or empty: say so, and check the handle with instagram_profile."
             })
         })?;
         let out = send(
@@ -818,10 +865,17 @@ impl Tool for PixivSearchTool {
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         owner_only(ctx)?;
-        let a: SearchArgs = super::args(args)?;
+        let a: SearchArgs = super::args_for(self.name(), args)?;
         let q = a.query.trim();
         if q.is_empty() || q.chars().count() > 200 {
-            return Err(ToolError::new("the search words must be 1-200 characters"));
+            return Err(ToolError::diag(
+                "INVALID_ARG_VALUE",
+                "the search words must be 1-200 characters",
+            )
+            .with_context(json!({"tool": self.name()}))
+            .with_received(json!({"query_chars": q.chars().count()}))
+            .with_expected("1 to 200 characters of words or a tag, e.g. \"forest\", \"original\"")
+            .with_hint("Call pixiv_search again with a short `query`; only safe artwork is searchable."));
         }
         let mut out = send(
             ctx,
@@ -897,7 +951,7 @@ impl Tool for PixivRankingTool {
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         owner_only(ctx)?;
-        let a: RankingArgs = super::args(args)?;
+        let a: RankingArgs = super::args_for(self.name(), args)?;
         let mode = a.mode.unwrap_or(RankingMode::Day).as_str();
         let mut out = send(
             ctx,
@@ -998,7 +1052,7 @@ impl Tool for SaveToGalleryTool {
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         owner_only(ctx)?;
-        let a: SaveArgs = super::args(args)?;
+        let a: SaveArgs = super::args_for(self.name(), args)?;
         let p = &ctx.env.plugins;
         let out = match a.source {
             Source::Pixiv => {
@@ -1007,9 +1061,14 @@ impl Tool for SaveToGalleryTool {
                         .map(str::trim)
                         .and_then(|s| s.parse().ok())
                         .ok_or_else(|| {
-                            ToolError::new(
+                            ToolError::diag(
+                                "MISSING_REQUIRED_ARG",
                                 "a Pixiv work needs its id (digits) from a search or ranking",
                             )
+                            .with_context(json!({"tool": self.name(), "source": "pixiv"}))
+                            .with_received(json!({"id": a.id.clone()}))
+                            .with_expected("`id`: the digits of a Pixiv work, e.g. \"12345678\"")
+                            .with_hint("Call pixiv_search or pixiv_ranking first, then save_to_gallery with that work's `id`.")
                         })?;
                 let mut body = json!({"id": id});
                 if let Some(pages) = a.pages.filter(|p| !p.is_empty()) {
@@ -1037,9 +1096,14 @@ impl Tool for SaveToGalleryTool {
                 }
                 for raw in wanted {
                     let rel = relative(&raw, &p.public_url).ok_or_else(|| {
-                        ToolError::new(
+                        ToolError::diag(
+                            "INVALID_ARG_VALUE",
                             "only an item url from an Instagram result can be saved (it starts with /v1/instagram/s/)",
                         )
+                        .with_context(json!({"tool": self.name(), "source": "instagram"}))
+                        .with_received(json!({"url": raw.chars().take(120).collect::<String>()}))
+                        .with_expected("the `url` or `thumbUrl` exactly as an instagram_profile / instagram_stories result gave it")
+                        .with_hint("Show the account first with instagram_profile or instagram_stories, then pass one of the `url` values it returned.")
                     })?;
                     if items.iter().any(|i| i["url"] == rel.as_str()) {
                         continue;
@@ -1048,11 +1112,26 @@ impl Tool for SaveToGalleryTool {
                         items.push(item_body(r));
                     } else {
                         let kind = a.kind.ok_or_else(|| {
-                            ToolError::new("that url is not from a recent result: say its kind (image or video) and username")
+                            ToolError::diag(
+                                "MISSING_REQUIRED_ARG",
+                                "that url is not from a recent result: say its kind (image or video) and username",
+                            )
+                            .with_context(json!({"tool": self.name(), "source": "instagram"}))
+                            .with_expected("`kind`: \"image\" or \"video\", together with `username`")
+                            .with_hint("Call save_to_gallery again with `kind` and `username` for that url, or with `all` after showing the account.")
                         })?;
-                        let user = username(a.username.as_deref().ok_or_else(|| {
-                            ToolError::new("that url is not from a recent result: say its username")
-                        })?)?;
+                        let user = username(
+                            a.username.as_deref().ok_or_else(|| {
+                                ToolError::diag(
+                                    "MISSING_REQUIRED_ARG",
+                                    "that url is not from a recent result: say its username",
+                                )
+                                .with_context(json!({"tool": self.name(), "source": "instagram"}))
+                                .with_expected("`username`: the handle the item is from")
+                                .with_hint("Call save_to_gallery again with the `username` that owns that url.")
+                            })?,
+                            self.name(),
+                        )?;
                         items.push(json!({
                             "url": rel,
                             "kind": match kind { Kind::Image => "image", Kind::Video => "video" },
@@ -1061,9 +1140,13 @@ impl Tool for SaveToGalleryTool {
                     }
                 }
                 if items.is_empty() {
-                    return Err(ToolError::new(
+                    return Err(ToolError::diag(
+                        "MISSING_REQUIRED_ARG",
                         "nothing to save: no Instagram result in this chat yet, or no url given",
-                    ));
+                    )
+                    .with_context(json!({"tool": self.name(), "source": "instagram"}))
+                    .with_expected("`url`/`urls` from a result just shown, or `all: true` after showing an account")
+                    .with_hint("Call instagram_profile or instagram_stories first; then save_to_gallery with `all: true` or one of the urls."));
                 }
                 items.truncate(MAX_SAVE);
                 send(
@@ -1109,10 +1192,22 @@ mod tests {
 
     #[test]
     fn usernames() {
-        assert_eq!(username("@some.user_1").unwrap(), "some.user_1");
+        assert_eq!(username("@some.user_1", "instagram_profile").unwrap(), "some.user_1");
         for bad in ["", "a b", "a/b", "../x", "x?y=1", &"a".repeat(31), "naïve"] {
-            assert!(username(bad).is_err(), "{bad}");
+            assert!(username(bad, "instagram_profile").is_err(), "{bad}");
         }
+        let e = username("a b", "instagram_stories").unwrap_err();
+        assert_eq!(e.code(), "INVALID_ARG_VALUE");
+        let j = e.to_json();
+        assert_eq!(j["context"]["tool"], "instagram_stories");
+        assert!(
+            j["expected"].as_str().unwrap_or_default().contains("30 characters"),
+            "{j}"
+        );
+        assert!(
+            j["hint"].as_str().unwrap_or_default().contains("instagram_stories again"),
+            "{j}"
+        );
     }
 
     #[test]
