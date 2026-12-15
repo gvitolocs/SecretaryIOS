@@ -4,6 +4,10 @@
 //! - A project is a directory the owner works in; a workspace is one place an agent
 //!   runs: a plain directory, a main checkout, or a worktree. One directory can back
 //!   several workspaces (Paseo's "Model B"), so every bare `lagent run` gets its own.
+//! - Projects nest: an umbrella directory (`Startup/Pokoin`) can hold plain directories,
+//!   repos of their own, and symlinks to checkouts that live elsewhere. A new project is
+//!   registered under the deepest one that encloses it, `organize_projects` does the same
+//!   for what the store already has, and `reparent_*` moves one by hand (never into itself).
 //! - Worktrees are made with the owner's `wt add <branch> [base]`, so they live in
 //!   `~/Projects/.worktrees/<Repo>/<branch with / as ->`, never next to the repo and
 //!   never in `~/.paseo`. Modes: branch-off (a new branch from a base), checkout-branch
@@ -32,7 +36,7 @@ use lucina_agents::workspace::{
     AutoName, ProjectRecord, SetupSnapshot, UntrustedSource, WorkspaceKind, WorkspaceRecord,
 };
 use lucina_agents::worktree_guard::{self as guard, RemoveFacts, StartFacts, Trigger};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::now_iso;
 use crate::store::{Store, StoreError};
@@ -121,6 +125,68 @@ fn child_of(path: &Path, base: &Path) -> Option<PathBuf> {
     let rel = path.strip_prefix(base).ok()?;
     let first = rel.components().next()?;
     Some(base.join(first))
+}
+
+/// How deep a path sits: the deeper of two enclosing roots is the nearer parent.
+fn path_depth(p: &Path) -> usize {
+    p.components().count()
+}
+
+/// Whether `dir` holds a symlink that resolves to `target`: an umbrella directory can keep a
+/// checkout that lives elsewhere (`Startup/Pokoin/pokoin-web -> /mnt/…/pokoin-web`).
+fn symlinked_child(dir: &Path, target: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.file_type().is_ok_and(|ft| ft.is_symlink())
+            && std::fs::canonicalize(e.path()).is_ok_and(|r| r == target)
+    })
+}
+
+/// The project that encloses `root`: the deepest root that is a strict ancestor of it, or
+/// that holds a symlink resolving to it (a plain ancestor wins at the same depth). `None`
+/// when `root` is top level; a root never encloses itself.
+fn enclosing<'a>(
+    projects: impl Iterator<Item = &'a ProjectRecord>,
+    root: &Path,
+) -> Option<(&'a ProjectRecord, &'static str)> {
+    let mut best: Option<((usize, bool), &'a ProjectRecord, &'static str)> = None;
+    for p in projects {
+        let parent = Path::new(&p.root_path);
+        if parent == root {
+            continue;
+        }
+        let via = if root.starts_with(parent) {
+            "path"
+        } else if symlinked_child(parent, root) {
+            "symlink"
+        } else {
+            continue;
+        };
+        let rank = (path_depth(parent), via == "path");
+        if best.as_ref().is_none_or(|(r, _, _)| rank > *r) {
+            best = Some((rank, p, via));
+        }
+    }
+    best.map(|(_, p, via)| (p, via))
+}
+
+/// Whether the parent chain from `start` reaches `id`, so `id` cannot take `start` as its
+/// parent. A chain that already cycles in the store ends at the repeat rather than looping.
+fn chain_reaches(id: &str, start: &str, parent_of: impl Fn(&str) -> Option<String>) -> bool {
+    let mut cur = Some(start.to_string());
+    let mut seen = HashSet::new();
+    while let Some(c) = cur {
+        if c == id {
+            return true;
+        }
+        if !seen.insert(c.clone()) {
+            return false;
+        }
+        cur = parent_of(&c);
+    }
+    false
 }
 
 /// The repository a git common dir names: the parent of a `.git` directory, or the dir itself (a bare repo).
@@ -265,6 +331,28 @@ pub struct CreateWorkspace {
     pub provider: Option<String>,
 }
 
+/// One project [`Registry::organize_projects`] moved under an umbrella.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrganizeUpdate {
+    pub project_id: String,
+    pub name: String,
+    pub parent_project_id: String,
+    pub parent_name: String,
+    /// `path` (the umbrella's root encloses it) or `symlink` (the umbrella links to it).
+    pub via: String,
+}
+
+/// What [`Registry::organize_projects`] found: the projects nested under an umbrella, and
+/// how many were left alone (already right, nothing enclosing them, or the link would
+/// close a cycle).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrganizeReport {
+    pub updated: Vec<OrganizeUpdate>,
+    pub skipped: usize,
+}
+
 #[derive(Default)]
 struct State {
     projects: BTreeMap<String, ProjectRecord>,
@@ -360,7 +448,8 @@ impl Registry {
 
     // -- projects ------------------------------------------------------------
 
-    /// The project rooted at `root`, made on first use.
+    /// The project rooted at `root`, made on first use. A new project under an existing
+    /// one (by path, or through a symlink in the umbrella directory) becomes its child.
     fn project_for(&self, root: &Path, is_git: bool) -> Result<ProjectRecord, WsError> {
         let root_s = root.display().to_string();
         if let Some(p) = self
@@ -371,6 +460,7 @@ impl Registry {
         {
             return Ok(p.clone());
         }
+        let parent_project_id = self.nearest_parent(root).map(|p| p.project_id);
         let now = now_iso();
         let p = ProjectRecord {
             project_id: new_id("prj"),
@@ -381,10 +471,22 @@ impl Registry {
             created_at: now.clone(),
             updated_at: now,
             archived_at: None,
+            parent_project_id,
+            environment_id: None,
         };
         self.inner.store.save_project(&p)?;
         self.lock().projects.insert(p.project_id.clone(), p.clone());
         Ok(p)
+    }
+
+    /// The active project `root` sits under, by path or through a symlink it holds.
+    fn nearest_parent(&self, root: &Path) -> Option<ProjectRecord> {
+        let state = self.lock();
+        enclosing(
+            state.projects.values().filter(|p| p.archived_at.is_none()),
+            root,
+        )
+        .map(|(p, _)| p.clone())
     }
 
     pub async fn create_project(&self, path: &str) -> Result<ProjectRecord, WsError> {
@@ -423,6 +525,108 @@ impl Registry {
         };
         self.inner.store.save_project(&p)?;
         Ok(p)
+    }
+
+    /// Put a project under `parent_id`, or back at the top level with `None`. The parent must
+    /// be another live project, and it must not already sit under this one: a project cannot
+    /// nest inside itself.
+    pub fn reparent_project(
+        &self,
+        id: &str,
+        parent_id: Option<String>,
+    ) -> Result<ProjectRecord, WsError> {
+        self.active_project(id)?;
+        if let Some(parent) = parent_id.as_deref() {
+            if parent == id {
+                return Err(WsError::Invalid(format!(
+                    "Project {id} cannot be its own parent"
+                )));
+            }
+            self.active_project(parent)?;
+            let state = self.lock();
+            if chain_reaches(id, parent, |c| {
+                state
+                    .projects
+                    .get(c)
+                    .and_then(|p| p.parent_project_id.clone())
+            }) {
+                return Err(WsError::Invalid(format!(
+                    "Project {parent} is already under {id}: that would make a cycle"
+                )));
+            }
+        }
+        self.set_project_parent(id, parent_id)
+    }
+
+    fn active_project(&self, id: &str) -> Result<ProjectRecord, WsError> {
+        self.project(id)
+            .filter(|p| p.archived_at.is_none())
+            .ok_or_else(|| WsError::NotFound(format!("Project not found: {id}")))
+    }
+
+    fn set_project_parent(
+        &self,
+        id: &str,
+        parent_id: Option<String>,
+    ) -> Result<ProjectRecord, WsError> {
+        let p = {
+            let mut state = self.lock();
+            let p = state
+                .projects
+                .get_mut(id)
+                .ok_or_else(|| WsError::NotFound(format!("Project not found: {id}")))?;
+            p.parent_project_id = parent_id;
+            p.updated_at = now_iso();
+            p.clone()
+        };
+        self.inner.store.save_project(&p)?;
+        Ok(p)
+    }
+
+    /// Nest every active project under the umbrella that encloses it on disk, so a tree like
+    /// `Startup/Pokoin` with a plain directory, a repo and a symlinked checkout inside it
+    /// groups itself. Shallowest first, so a chain nests correctly; an assignment that would
+    /// close a cycle is left alone. `dry_run` reports without saving.
+    pub fn organize_projects(&self, dry_run: bool) -> Result<OrganizeReport, WsError> {
+        let active: Vec<ProjectRecord> = self.projects();
+        let mut order: Vec<&ProjectRecord> = active.iter().collect();
+        order.sort_by_key(|p| (path_depth(Path::new(&p.root_path)), p.root_path.clone()));
+        let mut parents: BTreeMap<String, Option<String>> = active
+            .iter()
+            .map(|p| (p.project_id.clone(), p.parent_project_id.clone()))
+            .collect();
+        let mut report = OrganizeReport::default();
+        for p in order {
+            let Some((parent, via)) = enclosing(
+                active.iter().filter(|q| q.project_id != p.project_id),
+                Path::new(&p.root_path),
+            ) else {
+                report.skipped += 1;
+                continue;
+            };
+            if chain_reaches(&p.project_id, &parent.project_id, |c| {
+                parents.get(c).cloned().flatten()
+            }) {
+                report.skipped += 1;
+                continue;
+            }
+            if p.parent_project_id.as_deref() == Some(parent.project_id.as_str()) {
+                report.skipped += 1;
+                continue;
+            }
+            report.updated.push(OrganizeUpdate {
+                project_id: p.project_id.clone(),
+                name: p.name().to_string(),
+                parent_project_id: parent.project_id.clone(),
+                parent_name: parent.name().to_string(),
+                via: via.to_string(),
+            });
+            parents.insert(p.project_id.clone(), Some(parent.project_id.clone()));
+            if !dry_run {
+                self.set_project_parent(&p.project_id, Some(parent.project_id.clone()))?;
+            }
+        }
+        Ok(report)
     }
 
     /// A project's checkout moved on disk (renamed, regrouped): point the project at its new
@@ -529,21 +733,35 @@ impl Registry {
         Ok((p, moved, skipped))
     }
 
-    /// Remove a project; returns its active workspaces (the caller archives them).
+    /// Remove a project; returns its active workspaces (the caller archives them). A child of
+    /// it goes back to the top level rather than keeping a link to a project that is gone.
     pub fn delete_project(&self, id: &str) -> Result<Vec<String>, WsError> {
-        let ids: Vec<String> = {
+        let (ids, unnested): (Vec<String>, Vec<ProjectRecord>) = {
             let mut st = self.lock();
             if !st.projects.contains_key(id) {
                 return Err(WsError::NotFound(format!("Project not found: {id}")));
             }
             st.projects.remove(id);
-            st.workspaces
+            let mut unnested = Vec::new();
+            for p in st.projects.values_mut() {
+                if p.parent_project_id.as_deref() == Some(id) {
+                    p.parent_project_id = None;
+                    p.updated_at = now_iso();
+                    unnested.push(p.clone());
+                }
+            }
+            let ids = st
+                .workspaces
                 .values()
                 .filter(|w| w.project_id == id && w.archived_at.is_none())
                 .map(|w| w.workspace_id.clone())
-                .collect()
+                .collect();
+            (ids, unnested)
         };
         self.inner.store.delete_project(id)?;
+        for p in unnested {
+            self.inner.store.save_project(&p)?;
+        }
         Ok(ids)
     }
 
@@ -588,6 +806,43 @@ impl Registry {
     pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<WorkspaceRecord, WsError> {
         self.update(id, |w| w.pinned_at = pinned.then(now_iso))
             .ok_or_else(|| WsError::NotFound("Workspace not found".into()))
+    }
+
+    /// Put a workspace under `parent_id`, or back at the top level with `None`. The parent
+    /// must be another live workspace, and not one that already sits under this one.
+    pub fn reparent_workspace(
+        &self,
+        id: &str,
+        parent_id: Option<String>,
+    ) -> Result<WorkspaceRecord, WsError> {
+        self.active_workspace(id)?;
+        if let Some(parent) = parent_id.as_deref() {
+            if parent == id {
+                return Err(WsError::Invalid(format!(
+                    "Workspace {id} cannot be its own parent"
+                )));
+            }
+            self.active_workspace(parent)?;
+            let state = self.lock();
+            if chain_reaches(id, parent, |c| {
+                state
+                    .workspaces
+                    .get(c)
+                    .and_then(|w| w.parent_workspace_id.clone())
+            }) {
+                return Err(WsError::Invalid(format!(
+                    "Workspace {parent} is already under {id}: that would make a cycle"
+                )));
+            }
+        }
+        self.update(id, |w| w.parent_workspace_id = parent_id)
+            .ok_or_else(|| WsError::NotFound(format!("Workspace not found: {id}")))
+    }
+
+    fn active_workspace(&self, id: &str) -> Result<WorkspaceRecord, WsError> {
+        self.get(id)
+            .filter(|w| w.archived_at.is_none())
+            .ok_or_else(|| WsError::NotFound(format!("Workspace not found: {id}")))
     }
 
     /// Paseo label keys: whitespace collapsed, lowercased.
@@ -773,6 +1028,7 @@ impl Registry {
                     port: None,
                     auto_name: None,
                     removed_reason: None,
+                    parent_workspace_id: None,
                 };
                 self.lock()
                     .workspaces
@@ -965,6 +1221,7 @@ impl Registry {
                 placeholder_branch_name: branch.clone(),
             }),
             removed_reason: None,
+            parent_workspace_id: None,
         };
         self.lock()
             .workspaces
@@ -1345,6 +1602,7 @@ impl Registry {
             port: None,
             auto_name: None,
             removed_reason: None,
+            parent_workspace_id: None,
         };
         self.lock()
             .workspaces
@@ -1384,6 +1642,7 @@ impl Registry {
 mod tests {
     use super::*;
     use lucina_agents::worktree_guard::{check_start, Refusal};
+    use serde_json::json;
 
     fn registry(root: &Path) -> Registry {
         let store = Arc::new(Store::open(&root.join("state")).unwrap());
@@ -1663,5 +1922,421 @@ mod tests {
             })
         });
         assert_eq!(r.run_setup(&w.workspace_id).unwrap(), "already_allowed");
+    }
+
+    /// TC-C010: an umbrella project (`Startup/Pokoin`) holding a plain directory, a repo of
+    /// its own, and a symlink to a checkout that lives elsewhere.
+    #[tokio::test]
+    async fn an_umbrella_project_groups_what_sits_inside_it() {
+        let t = tempfile::tempdir().unwrap();
+        let r = registry(t.path());
+        let pokoin = t.path().join("proj/Startup/Pokoin");
+        std::fs::create_dir_all(&pokoin).unwrap();
+        let umbrella = r
+            .create_project(&pokoin.display().to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            umbrella.parent_project_id, None,
+            "the umbrella is top level"
+        );
+        // A child with no git at all.
+        std::fs::create_dir_all(pokoin.join("poko-youtube")).unwrap();
+        let youtube = r
+            .create_project(&pokoin.join("poko-youtube").display().to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            (youtube.kind.as_str(), youtube.parent_project_id.as_deref()),
+            ("non_git", Some(umbrella.project_id.as_str())),
+            "a plain directory nests and keeps its local isolation"
+        );
+        // A repository with its own .git.
+        repo(&pokoin.join("pokoin-scanner"));
+        let scanner = r
+            .create_project(&pokoin.join("pokoin-scanner").display().to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            (scanner.kind.as_str(), scanner.parent_project_id.as_deref()),
+            ("git", Some(umbrella.project_id.as_str()))
+        );
+        // A checkout that lives elsewhere, symlinked into the umbrella: its root is the
+        // canonical path, so only the link says where it belongs.
+        let web = t.path().join("mnt/mybook/pokoin-web");
+        repo(&web);
+        std::os::unix::fs::symlink(&web, pokoin.join("pokoin-web")).unwrap();
+        let linked = r
+            .create_project(&pokoin.join("pokoin-web").display().to_string())
+            .await
+            .unwrap();
+        assert_eq!(linked.root_path, git::canon(&web).display().to_string());
+        assert_eq!(
+            linked.parent_project_id.as_deref(),
+            Some(umbrella.project_id.as_str())
+        );
+        // Something outside the umbrella stays at the top.
+        std::fs::create_dir_all(t.path().join("proj/Elsewhere")).unwrap();
+        let other = r
+            .create_project(&t.path().join("proj/Elsewhere").display().to_string())
+            .await
+            .unwrap();
+        assert_eq!(other.parent_project_id, None);
+        // The nesting is stored, not recomputed.
+        {
+            let again = registry(t.path());
+            assert_eq!(
+                again
+                    .project(&linked.project_id)
+                    .unwrap()
+                    .parent_project_id
+                    .as_deref(),
+                Some(umbrella.project_id.as_str())
+            );
+        }
+        // The non-git child works as a workspace; only a worktree needs git.
+        let y_path = pokoin.join("poko-youtube").display().to_string();
+        let (w, skipped) = r
+            .create(CreateWorkspace {
+                isolation: "local".into(),
+                path: Some(y_path.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            (w.kind, w.project_id, skipped),
+            (WorkspaceKind::Directory, youtube.project_id.clone(), None)
+        );
+        let err = r
+            .create(CreateWorkspace {
+                isolation: "worktree".into(),
+                path: Some(y_path),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, WsError::Invalid(m) if m.contains("git repository")),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn organize_nests_what_was_registered_out_of_order() {
+        let t = tempfile::tempdir().unwrap();
+        let r = registry(t.path());
+        let pokoin = t.path().join("proj/Startup/Pokoin");
+        std::fs::create_dir_all(&pokoin).unwrap();
+        std::fs::create_dir_all(pokoin.join("poko-youtube")).unwrap();
+        let youtube = r
+            .create_project(&pokoin.join("poko-youtube").display().to_string())
+            .await
+            .unwrap();
+        repo(&pokoin.join("pokoin-scanner"));
+        let scanner = r
+            .create_project(&pokoin.join("pokoin-scanner").display().to_string())
+            .await
+            .unwrap();
+        let web = t.path().join("mnt/mybook/pokoin-web");
+        repo(&web);
+        std::os::unix::fs::symlink(&web, pokoin.join("pokoin-web")).unwrap();
+        let linked = r
+            .create_project(&pokoin.join("pokoin-web").display().to_string())
+            .await
+            .unwrap();
+        // The umbrella became a project last: nothing nested the children when they were made.
+        let umbrella = r
+            .create_project(&pokoin.display().to_string())
+            .await
+            .unwrap();
+        for p in [&youtube, &scanner, &linked] {
+            assert_eq!(
+                p.parent_project_id,
+                None,
+                "{} was registered first",
+                p.name()
+            );
+        }
+        let plan = r.organize_projects(true).unwrap();
+        let found = |id: &str| {
+            plan.updated.iter().find(|u| u.project_id == id).map(|u| {
+                (
+                    u.via.clone(),
+                    u.parent_name.clone(),
+                    u.parent_project_id.clone(),
+                )
+            })
+        };
+        assert_eq!(
+            found(&youtube.project_id),
+            Some(("path".into(), "Pokoin".into(), umbrella.project_id.clone()))
+        );
+        assert_eq!(found(&scanner.project_id).map(|u| u.0), Some("path".into()));
+        assert_eq!(
+            found(&linked.project_id).map(|u| u.0),
+            Some("symlink".into())
+        );
+        assert_eq!(plan.skipped, 1, "the umbrella has no parent to find");
+        for p in [&youtube, &scanner, &linked] {
+            assert_eq!(
+                r.project(&p.project_id).unwrap().parent_project_id,
+                None,
+                "a dry run saves nothing"
+            );
+        }
+        let done = r.organize_projects(false).unwrap();
+        assert_eq!(
+            done.updated
+                .iter()
+                .map(|u| u.project_id.clone())
+                .collect::<Vec<_>>(),
+            plan.updated
+                .iter()
+                .map(|u| u.project_id.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            r.project(&linked.project_id)
+                .unwrap()
+                .parent_project_id
+                .as_deref(),
+            Some(umbrella.project_id.as_str())
+        );
+        assert_eq!(
+            r.organize_projects(false).unwrap(),
+            OrganizeReport {
+                updated: vec![],
+                skipped: 4
+            },
+            "organizing again changes nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn organize_leaves_a_symlink_cycle_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let r = registry(t.path());
+        let (a, b) = (t.path().join("proj/a"), t.path().join("proj/b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::os::unix::fs::symlink(&b, a.join("link-to-b")).unwrap();
+        std::os::unix::fs::symlink(&a, b.join("link-to-a")).unwrap();
+        let pa = r.create_project(&a.display().to_string()).await.unwrap();
+        let pb = r.create_project(&b.display().to_string()).await.unwrap();
+        assert_eq!(
+            pb.parent_project_id.as_deref(),
+            Some(pa.project_id.as_str())
+        );
+        // Each root encloses the other through a link: the second link would close a cycle.
+        let report = r.organize_projects(false).unwrap();
+        assert_eq!(report.updated, vec![], "{report:?}");
+        assert_eq!(report.skipped, 2);
+        assert_eq!(r.project(&pa.project_id).unwrap().parent_project_id, None);
+        assert_eq!(
+            r.project(&pb.project_id)
+                .unwrap()
+                .parent_project_id
+                .as_deref(),
+            Some(pa.project_id.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_project_cannot_nest_inside_itself() {
+        let t = tempfile::tempdir().unwrap();
+        let r = registry(t.path());
+        let mut made = Vec::new();
+        for d in ["a", "b", "c"] {
+            std::fs::create_dir_all(t.path().join("proj").join(d)).unwrap();
+            made.push(
+                r.create_project(&t.path().join("proj").join(d).display().to_string())
+                    .await
+                    .unwrap(),
+            );
+        }
+        let (a, b, c) = (&made[0], &made[1], &made[2]);
+        r.reparent_project(&a.project_id, Some(b.project_id.clone()))
+            .unwrap();
+        let c = r
+            .reparent_project(&c.project_id, Some(a.project_id.clone()))
+            .unwrap();
+        assert_eq!(c.parent_project_id.as_deref(), Some(a.project_id.as_str()));
+        let own = r
+            .reparent_project(&b.project_id, Some(b.project_id.clone()))
+            .unwrap_err();
+        assert!(
+            matches!(&own, WsError::Invalid(m) if m.contains("its own parent")),
+            "{own}"
+        );
+        // b is two levels above c: c cannot become its parent.
+        let round = r
+            .reparent_project(&b.project_id, Some(c.project_id.clone()))
+            .unwrap_err();
+        assert!(
+            matches!(&round, WsError::Invalid(m) if m.contains("cycle")),
+            "{round}"
+        );
+        assert!(matches!(
+            r.reparent_project(&b.project_id, Some("prj_0000000000000000".into())),
+            Err(WsError::NotFound(_))
+        ));
+        assert!(matches!(
+            r.reparent_project("prj_0000000000000000", None),
+            Err(WsError::NotFound(_))
+        ));
+        let cleared = r.reparent_project(&b.project_id, None).unwrap();
+        assert_eq!(cleared.parent_project_id, None);
+        // An archived project is no one's parent.
+        r.lock()
+            .projects
+            .get_mut(&c.project_id)
+            .unwrap()
+            .archived_at = Some(now_iso());
+        assert!(matches!(
+            r.reparent_project(&b.project_id, Some(c.project_id.clone())),
+            Err(WsError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn workspaces_nest_and_refuse_a_cycle() {
+        let t = tempfile::tempdir().unwrap();
+        let r = registry(t.path());
+        let dir = t.path().join("proj/plain");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ids = Vec::new();
+        for n in 0..3 {
+            let (w, _) = r
+                .create(CreateWorkspace {
+                    isolation: "local".into(),
+                    path: Some(dir.display().to_string()),
+                    title: Some(format!("ws{n}")),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            ids.push(w.workspace_id);
+        }
+        let mid = r.reparent_workspace(&ids[1], Some(ids[0].clone())).unwrap();
+        assert_eq!(mid.parent_workspace_id.as_deref(), Some(ids[0].as_str()));
+        let own = r
+            .reparent_workspace(&ids[0], Some(ids[0].clone()))
+            .unwrap_err();
+        assert!(
+            matches!(&own, WsError::Invalid(m) if m.contains("its own parent")),
+            "{own}"
+        );
+        let round = r
+            .reparent_workspace(&ids[0], Some(ids[1].clone()))
+            .unwrap_err();
+        assert!(
+            matches!(&round, WsError::Invalid(m) if m.contains("cycle")),
+            "{round}"
+        );
+        assert!(matches!(
+            r.reparent_workspace(&ids[2], Some("wks_0000000000000000".into())),
+            Err(WsError::NotFound(_))
+        ));
+        assert!(matches!(
+            r.reparent_workspace("wks_0000000000000000", None),
+            Err(WsError::NotFound(_))
+        ));
+        assert_eq!(
+            r.reparent_workspace(&ids[1], None)
+                .unwrap()
+                .parent_workspace_id,
+            None
+        );
+        r.archive(&ids[2], false, Trigger::Archive, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            r.reparent_workspace(&ids[1], Some(ids[2].clone())),
+            Err(WsError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn deleting_an_umbrella_unnests_what_it_held() {
+        let t = tempfile::tempdir().unwrap();
+        let r = registry(t.path());
+        let pokoin = t.path().join("proj/Startup/Pokoin");
+        std::fs::create_dir_all(pokoin.join("poko-youtube")).unwrap();
+        let umbrella = r
+            .create_project(&pokoin.display().to_string())
+            .await
+            .unwrap();
+        let child = r
+            .create_project(&pokoin.join("poko-youtube").display().to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            child.parent_project_id.as_deref(),
+            Some(umbrella.project_id.as_str())
+        );
+        r.delete_project(&umbrella.project_id).unwrap();
+        assert_eq!(
+            r.project(&child.project_id).unwrap().parent_project_id,
+            None,
+            "no link to a project that is gone"
+        );
+    }
+
+    #[test]
+    fn records_written_before_the_nesting_still_read() {
+        let p: ProjectRecord = serde_json::from_value(json!({
+            "projectId": "prj_0000000000000001",
+            "rootPath": "/home/nez/Projects/Old",
+            "kind": "git",
+            "displayName": "Old",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(
+            (p.parent_project_id.as_deref(), p.environment_id.as_deref()),
+            (None, None)
+        );
+        let back = serde_json::to_value(&p).unwrap();
+        assert!(
+            back.get("parentProjectId").is_none() && back.get("environmentId").is_none(),
+            "{back}"
+        );
+        let nested: ProjectRecord = serde_json::from_value(json!({
+            "projectId": "prj_0000000000000002",
+            "rootPath": "/home/nez/Projects/Startup/Pokoin/pokoin-web",
+            "kind": "git",
+            "displayName": "pokoin-web",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "parentProjectId": "prj_0000000000000001",
+            "environmentId": "env_dev"
+        }))
+        .unwrap();
+        assert_eq!(
+            (
+                nested.parent_project_id.as_deref(),
+                nested.environment_id.as_deref()
+            ),
+            (Some("prj_0000000000000001"), Some("env_dev"))
+        );
+        let w: WorkspaceRecord = serde_json::from_value(json!({
+            "workspaceId": "wks_0000000000000001",
+            "projectId": "prj_0000000000000001",
+            "cwd": "/home/nez/Projects/Old",
+            "kind": "directory",
+            "displayName": "Old",
+            "ownedWorktree": false,
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "background": false
+        }))
+        .unwrap();
+        assert_eq!(w.parent_workspace_id, None);
+        assert!(serde_json::to_value(&w)
+            .unwrap()
+            .get("parentWorkspaceId")
+            .is_none());
     }
 }

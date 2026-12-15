@@ -22,6 +22,13 @@ pub struct ProjectRecord {
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<String>,
+    /// The umbrella project this one sits under (TC-C010): its `root_path` encloses this
+    /// one, directly or through a symlink in the umbrella directory. `None` is top level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_project_id: Option<String>,
+    /// The environment (an `env_*` id) this project belongs to, when one is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_id: Option<String>,
 }
 
 impl ProjectRecord {
@@ -127,6 +134,10 @@ pub struct WorkspaceRecord {
     /// Why agentd removed it (`merged into lucina-rs`), when it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removed_reason: Option<String>,
+    /// The workspace this one was made from, in a nested (umbrella) workspace tree
+    /// (TC-C010). `None` is top level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_workspace_id: Option<String>,
 }
 
 impl WorkspaceRecord {
