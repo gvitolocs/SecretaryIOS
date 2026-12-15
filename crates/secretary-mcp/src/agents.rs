@@ -2059,6 +2059,9 @@ impl Tools<'_> {
                     "prompt": prompt,
                     "labels": labels,
                     "idempotencyKey": uuid::Uuid::new_v4().to_string(),
+                    // A batch run waits in agentd's bounded FIFO queue instead of taking a 429
+                    // when the caps are full (LA-C156).
+                    "queue": true,
                 });
                 let optional = [
                     ("model", model.map(str::to_owned)),

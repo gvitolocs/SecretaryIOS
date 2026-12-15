@@ -21,6 +21,10 @@
 //!    pipeline's `lagent-job` units), `claude-session` and other external agents (nothing
 //!    is spawned), helper agents, and continuations of a hand-off. The caps never refuse
 //!    a work run, a merge or a deploy.
+//! 4. **The queue** ([`QueueConfig`], LA-C156): a create that asks to wait
+//!    (`CreateRequest::queue`, what `secretary-mcp`'s `agent_run` sends) is not refused when
+//!    the caps are full — it takes the next place in a bounded FIFO and starts when an
+//!    execution slot frees. Any other create keeps the caps' plain refusal.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -42,33 +46,31 @@ pub const CALLER_LABEL: &str = "lucina.created-by";
 /// The rolling window of the creates-per-caller cap.
 pub const WINDOW: Duration = Duration::from_secs(60);
 
+/// A cap read from the environment, falling back to the built-in default.
+fn num(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(default)
+}
+
 /// The create caps. `0` turns a cap off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CapsConfig {
-    /// Live spawned agents one caller may hold (`LUCINA_AGENTD_MAX_AGENTS_PER_CALLER`, 8).
+    /// Live spawned agents one caller may hold (`LUCINA_AGENTD_MAX_AGENTS_PER_CALLER`, 4).
     pub per_caller: usize,
-    /// Creates one caller may make in [`WINDOW`] (`LUCINA_AGENTD_MAX_CREATES_PER_MINUTE`, 60).
+    /// Creates one caller may make in [`WINDOW`] (`LUCINA_AGENTD_MAX_CREATES_PER_MINUTE`, 4).
     pub per_minute: usize,
-    /// Live spawned agents on the host (`LUCINA_AGENTD_MAX_AGENTS_HOST`, 16).
+    /// Live spawned agents on the host (`LUCINA_AGENTD_MAX_AGENTS_HOST`, 12).
     pub host: usize,
-    /// Queued (not yet started) agents one caller may hold before a create is refused with a
-    /// queue-full message (`LUCINA_AGENTD_MAX_QUEUED_PER_CALLER`, 64).
-    pub max_queued_per_caller: usize,
-    /// Concurrent `lucinacode` (local Qwen) agents the host runs (`LUCINA_AGENTD_QWEN_MAX_CONCURRENT`, 1).
-    pub qwen_max_concurrent: usize,
-    /// Concurrent `qoder` agents the host runs (`LUCINA_AGENTD_QODER_MAX_CONCURRENT`, 8).
-    pub qoder_max_concurrent: usize,
 }
 
 impl Default for CapsConfig {
     fn default() -> Self {
         CapsConfig {
-            per_caller: 8,
-            per_minute: 60,
-            host: 16,
-            max_queued_per_caller: 64,
-            qwen_max_concurrent: 1,
-            qoder_max_concurrent: 8,
+            per_caller: 4,
+            per_minute: 4,
+            host: 12,
         }
     }
 }
@@ -76,21 +78,51 @@ impl Default for CapsConfig {
 impl CapsConfig {
     pub fn from_env() -> Self {
         let d = CapsConfig::default();
-        let num = |name: &str, default: usize| {
-            std::env::var(name)
-                .ok()
-                .and_then(|s| s.trim().parse().ok())
-                .unwrap_or(default)
-        };
         CapsConfig {
             per_caller: num("LUCINA_AGENTD_MAX_AGENTS_PER_CALLER", d.per_caller),
             per_minute: num("LUCINA_AGENTD_MAX_CREATES_PER_MINUTE", d.per_minute),
             host: num("LUCINA_AGENTD_MAX_AGENTS_HOST", d.host),
+        }
+    }
+}
+
+/// The bounded FIFO queue's settings (LA-C156), for creates that ask to wait instead of
+/// getting a 429 ([`super::CreateRequest::queue`]). `0` turns a limit off, except
+/// `max_queued_per_caller`, which `0` switches the queue off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueueConfig {
+    /// Queued (not yet started) agents one caller may hold before a create is refused with a
+    /// queue-full message (`LUCINA_AGENTD_MAX_QUEUED_PER_CALLER`, 64).
+    pub max_queued_per_caller: usize,
+    /// Concurrent `lucinacode` (local Qwen) turns the host runs
+    /// (`LUCINA_AGENTD_QWEN_MAX_CONCURRENT`, 1).
+    pub qwen_max_concurrent: usize,
+    /// Concurrent `qoder` turns the host runs (`LUCINA_AGENTD_QODER_MAX_CONCURRENT`, 8).
+    pub qoder_max_concurrent: usize,
+}
+
+impl Default for QueueConfig {
+    fn default() -> Self {
+        QueueConfig {
+            max_queued_per_caller: 64,
+            qwen_max_concurrent: 1,
+            qoder_max_concurrent: 8,
+        }
+    }
+}
+
+impl QueueConfig {
+    pub fn from_env() -> Self {
+        let d = QueueConfig::default();
+        QueueConfig {
             max_queued_per_caller: num(
                 "LUCINA_AGENTD_MAX_QUEUED_PER_CALLER",
                 d.max_queued_per_caller,
             ),
-            qwen_max_concurrent: num("LUCINA_AGENTD_QWEN_MAX_CONCURRENT", d.qwen_max_concurrent),
+            qwen_max_concurrent: num(
+                "LUCINA_AGENTD_QWEN_MAX_CONCURRENT",
+                d.qwen_max_concurrent,
+            ),
             qoder_max_concurrent: num(
                 "LUCINA_AGENTD_QODER_MAX_CONCURRENT",
                 d.qoder_max_concurrent,
@@ -186,6 +218,14 @@ fn counts(a: &Agent) -> bool {
 /// Whether a live spawned agent counts toward the caps (used by `GET /capabilities`).
 pub(super) fn is_capped(a: &Agent) -> bool {
     counts(a)
+}
+
+/// Whether a live spawned agent runs a provider turn right now, so it holds an execution slot
+/// (LA-C156): a queued agent never took one, and one whose turn ended (`idle`, `error` or
+/// `closed`) has given it back. Unlike [`is_capped`], an idle agent counts as free — which is
+/// what lets a queued batch drain without first waiting for its finished agents to be archived.
+pub(super) fn is_executing(a: &Agent) -> bool {
+    counts(a) && matches!(a.k.status, AgentStatus::Initializing | AgentStatus::Running)
 }
 
 /// Why a provider is refused, and until when.

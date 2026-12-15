@@ -49,7 +49,7 @@ mod sessions;
 mod work;
 mod workspaces;
 
-pub use breaker::{Breaker, CapsConfig, Trip, CALLER_LABEL};
+pub use breaker::{Breaker, CapsConfig, QueueConfig, Trip, CALLER_LABEL};
 pub use gate::{GateConfig, GateRequest, CONFIG_FILE};
 pub use handoff::{
     CONTINUED_FROM_LABEL, CONTINUED_ON_LABEL, CONTINUED_PROVIDER_LABEL, HANDOFF_LABEL,
@@ -90,6 +90,10 @@ pub struct Options {
     /// The create caps (`LUCINA_AGENTD_MAX_AGENTS_PER_CALLER`, `LUCINA_AGENTD_MAX_CREATES_PER_MINUTE`,
     /// `LUCINA_AGENTD_MAX_AGENTS_HOST`); see [`breaker`].
     pub caps: CapsConfig,
+    /// The bounded FIFO queue a `queue: true` create waits in, and the per-provider execution
+    /// caps it drains against (`LUCINA_AGENTD_MAX_QUEUED_PER_CALLER`,
+    /// `LUCINA_AGENTD_QWEN_MAX_CONCURRENT`, `LUCINA_AGENTD_QODER_MAX_CONCURRENT`); see [`breaker`].
+    pub queue: QueueConfig,
     /// Where the provider breaker keeps its state (`<state>/provider-breaker.json`); `None`: memory only.
     pub breaker_file: Option<std::path::PathBuf>,
 }
@@ -109,6 +113,7 @@ impl Default for Options {
             devices: crate::devices::Config::default(),
             work: WorkConfig::default(),
             caps: CapsConfig::from_env(),
+            queue: QueueConfig::from_env(),
             breaker_file: None,
         }
     }
@@ -487,6 +492,11 @@ pub struct CreateRequest {
     /// marked `error` (clamped 0..=3).
     #[serde(default)]
     pub max_retries: u8,
+    /// What a create over the caps does (LA-C156): `false` (the raw API, a fork, a schedule
+    /// fire) refuses it with 429, `true` (`secretary-mcp`'s `agent_run`, a batch) waits in the
+    /// bounded FIFO queue and starts when an execution slot frees.
+    #[serde(default)]
+    pub queue: bool,
     /// Hidden helper agents (title and branch generation); never from the API.
     #[serde(skip)]
     pub internal: bool,
@@ -596,11 +606,12 @@ struct QueuedAgent {
     retries: u8,
 }
 
-/// The outcome of asking for a run slot at create time (LA-C156): a reservation, a place in the
-/// bounded FIFO queue, or a refusal because the caller's queue is full or the per-minute cap hit.
+/// The outcome of asking for a run slot at create time for a create that asked to wait
+/// (LA-C156): start now, take a place in the bounded FIFO queue, or be refused because that
+/// queue is full.
 enum SlotAcquire {
-    Reserved(breaker::Slot),
-    Queued,
+    Start,
+    Queue,
     Full(String),
 }
 
@@ -1024,93 +1035,101 @@ impl Manager {
         }
     }
 
-    /// How many live spawned agents `caller` holds, the host total, how many run on `provider`,
-    /// and how many `caller` has queued. Queued agents are not live, so they do not count here.
-    fn capacity_snapshot(&self, caller: &str, provider: &str) -> (usize, usize, usize, usize) {
+    /// How many agents run a provider turn right now: `caller`'s, the host total, and how many
+    /// on `provider`. A queued agent never took an execution slot, and one whose turn ended has
+    /// given it back. Locks only the agents table — never the queue (LA-C156).
+    fn live_execution_counts(&self, caller: &str, provider: &str) -> (usize, usize, usize) {
         let agents = self.lock();
         let mut mine = 0;
         let mut host = 0;
-        let mut provider_live = 0;
-        for a in agents.values() {
-            if !breaker::is_capped(a) {
-                continue;
-            }
+        let mut on_provider = 0;
+        for a in agents.values().filter(|a| breaker::is_executing(a)) {
             host += 1;
             if a.record.provider == provider {
-                provider_live += 1;
+                on_provider += 1;
             }
             if a.record.labels.get(CALLER_LABEL).is_some_and(|c| c == caller) {
                 mine += 1;
             }
         }
-        drop(agents);
-        let q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
-        let caller_queued = q
-            .iter()
-            .filter(|qa| qa.caller.as_deref() == Some(caller))
-            .count();
-        (mine, host, provider_live, caller_queued)
+        (mine, host, on_provider)
     }
 
-    /// Whether a queued agent may start now: the per-caller, host and per-provider caps allow it.
-    fn has_run_slot(&self, front: &QueuedAgent) -> bool {
-        let cfg = self.inner.options.caps;
-        let caller = front.caller.as_deref().unwrap_or("");
-        let (mine, host, provider_live, _) = self.capacity_snapshot(caller, &front.provider);
-        let per_caller_ok = cfg.per_caller == 0 || mine < cfg.per_caller;
-        let host_ok = cfg.host == 0 || host < cfg.host;
-        let provider_ok = match front.provider.as_str() {
-            "lucinacode" => cfg.qwen_max_concurrent == 0 || provider_live < cfg.qwen_max_concurrent,
-            "qoder" => cfg.qoder_max_concurrent == 0 || provider_live < cfg.qoder_max_concurrent,
+    /// Whether a run slot is free for `caller` on `provider`: fewer agents execute than the
+    /// per-caller, host and per-provider caps allow.
+    fn has_run_slot(&self, caller: &str, provider: &str) -> bool {
+        let caps = self.inner.options.caps;
+        let queue = self.inner.options.queue;
+        let (mine, host, on_provider) = self.live_execution_counts(caller, provider);
+        let provider_ok = match provider {
+            "lucinacode" => {
+                queue.qwen_max_concurrent == 0 || on_provider < queue.qwen_max_concurrent
+            }
+            "qoder" => {
+                queue.qoder_max_concurrent == 0 || on_provider < queue.qoder_max_concurrent
+            }
             _ => true,
         };
-        per_caller_ok && host_ok && provider_ok
+        (caps.per_caller == 0 || mine < caps.per_caller)
+            && (caps.host == 0 || host < caps.host)
+            && provider_ok
     }
 
-    /// Ask for a run slot at create time (LA-C156). A create that would exceed the per-caller,
-    /// host or per-provider cap is queued rather than refused; only a caller already at its queue
-    /// limit, or a per-minute rate limit, is refused with 429.
+    /// What a create that asked to wait (`queue: true`) does with `caller`'s caps (LA-C156): it
+    /// starts when an execution slot is free — the per-minute burst cap does not apply to a
+    /// batch, which is bounded by `max_queued_per_caller` and by the caller's own budget — and
+    /// otherwise takes the next place in the queue, unless that queue is full too.
     fn acquire_slot(&self, caller: &str, provider: &str) -> SlotAcquire {
-        let cfg = self.inner.options.caps;
-        let (mine, host, provider_live, caller_queued) = self.capacity_snapshot(caller, provider);
-        let provider_capped = match provider {
-            "lucinacode" => cfg.qwen_max_concurrent > 0 && provider_live >= cfg.qwen_max_concurrent,
-            "qoder" => cfg.qoder_max_concurrent > 0 && provider_live >= cfg.qoder_max_concurrent,
-            _ => false,
+        if self.has_run_slot(caller, provider) {
+            return SlotAcquire::Start;
+        }
+        let queue = self.inner.options.queue;
+        let caller_queued = {
+            let q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+            q.iter()
+                .filter(|qa| qa.caller.as_deref() == Some(caller))
+                .count()
         };
-        let over = (cfg.per_caller > 0 && mine >= cfg.per_caller)
-            || (cfg.host > 0 && host >= cfg.host)
-            || provider_capped;
-        if over {
-            if cfg.max_queued_per_caller > 0 && caller_queued >= cfg.max_queued_per_caller {
-                return SlotAcquire::Full(format!(
-                    "agent create refused: caller {caller} already has {caller_queued} agents queued (queue cap {}, LUCINA_AGENTD_MAX_QUEUED_PER_CALLER); wait for one to start",
-                    cfg.max_queued_per_caller
-                ));
-            }
-            return SlotAcquire::Queued;
+        if queue.max_queued_per_caller == 0 || caller_queued >= queue.max_queued_per_caller {
+            return SlotAcquire::Full(format!(
+                "Agent create refused: caller {caller} is at its caps and already has {caller_queued} agents queued (queue cap {}, LUCINA_AGENTD_MAX_QUEUED_PER_CALLER). Wait for one to start.",
+                queue.max_queued_per_caller
+            ));
         }
-        match self.reserve_slot(caller) {
-            Ok(s) => SlotAcquire::Reserved(s),
-            Err(e) => SlotAcquire::Full(e.to_string()),
-        }
+        SlotAcquire::Queue
     }
 
-    /// Drain the queue: start the front agent while a slot is free, refreshing the positions of
-    /// what is left. Each start is awaited, so the next sees the slot this one took or freed.
+    /// Drain the queue: start what a free run slot admits, earliest first, refreshing the
+    /// positions of what is left. The queue's lock and the agents' lock are never held at once
+    /// (LA-C156): the waiting agents are copied out, then each one's slot is looked up in the
+    /// agents table. Each start is awaited, so the next sees the slot this one took.
     async fn drain_queue(&self) {
         loop {
-            let next = {
-                let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
-                let Some(front) = q.front() else { return };
-                if !self.has_run_slot(front) {
-                    return;
-                }
-                q.pop_front().expect("queue front")
+            let waiting: Vec<QueuedAgent> = {
+                let q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+                q.iter().cloned().collect()
+            };
+            // Not only the front: a Qwen task waiting on Qwen's single slot must not hold up
+            // the Qoder task behind it.
+            let Some(next) = waiting.into_iter().find(|qa| {
+                self.has_run_slot(qa.caller.as_deref().unwrap_or(""), &qa.provider)
+            }) else {
+                return;
+            };
+            // It left the queue meanwhile (stopped, archived or deleted while it waited).
+            let Some(next) = self.take_queued(&next.id) else {
+                continue;
             };
             self.refresh_positions();
             self.start_queued(next).await;
         }
+    }
+
+    /// Take one waiting agent out of the queue by id; `None` when it left before this call.
+    fn take_queued(&self, id: &str) -> Option<QueuedAgent> {
+        let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+        let at = q.iter().position(|qa| qa.id == id)?;
+        q.remove(at)
     }
 
     /// Rewrite the `lucina.queue-position` label of every queued agent, front first.
@@ -1205,12 +1224,9 @@ impl Manager {
     /// Drop an agent from the queue (it was stopped, archived or deleted before it started) and
     /// renumber what is left (LA-C156).
     fn dequeue(&self, id: &str) {
-        let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(pos) = q.iter().position(|qa| qa.id == id) {
-            q.remove(pos);
+        if self.take_queued(id).is_some() {
+            self.refresh_positions();
         }
-        drop(q);
-        self.refresh_positions();
     }
 
     /// Start an agent's session and first turn, the tail of a create (LA-C156): used inline by
@@ -1276,18 +1292,19 @@ impl Manager {
             let live: usize = agents.values().filter(|a| breaker::is_capped(a)).count();
             let queued: usize = agents
                 .values()
-                .filter(|a| a.record.labels.get("lucina.queued").is_some_and(|v| v == "true"))
+                .filter(|a| a.record.labels.get(QUEUED_LABEL).is_some_and(|v| v == "true"))
                 .count();
             (live, queued)
         };
 
         let caps = self.inner.options.caps;
+        let queue = self.inner.options.queue;
         let mut providers: Vec<caps_mod::ProviderCap> = Vec::new();
         for k in caps_mod::KNOWN {
             let id = k.id;
             let max_concurrent = match id {
-                "qoder" => Some(caps.qoder_max_concurrent),
-                "lucinacode" => Some(caps.qwen_max_concurrent),
+                "qoder" => Some(queue.qoder_max_concurrent),
+                "lucinacode" => Some(queue.qwen_max_concurrent),
                 _ => k.max_concurrent,
             };
             let (installed, executable_path, remote_online, mut trip) = match id {
@@ -1352,11 +1369,11 @@ impl Manager {
         let hosts = self.host_caps().await;
         let limits = caps_mod::Limits {
             max_agents_per_caller: caps.per_caller,
-            max_queued_per_caller: caps.max_queued_per_caller,
+            max_queued_per_caller: queue.max_queued_per_caller,
             max_agents_host: caps.host,
             max_creates_per_minute: caps.per_minute,
-            qwen_max_concurrent: caps.qwen_max_concurrent,
-            qoder_max_concurrent: caps.qoder_max_concurrent,
+            qwen_max_concurrent: queue.qwen_max_concurrent,
+            qoder_max_concurrent: queue.qoder_max_concurrent,
             active_agents: live,
             queued_agents: queued,
             lane_light_slots: 0,
@@ -1780,6 +1797,7 @@ impl Manager {
         let Some(agent) = agents.get_mut(agent_id) else {
             return;
         };
+        let was = agent.k.status;
         let result = match event {
             StreamEvent::ThreadStarted { .. } => Ok(()),
             StreamEvent::TurnStarted { turn_id, .. } => {
@@ -1923,10 +1941,19 @@ impl Manager {
         if let Err(e) = result {
             tracing::debug!(agent = agent_id, error = %e, "ignored provider event in this state");
         }
+        // The run's end gives its execution slot back, so a waiting batch moves on (LA-C156).
+        let freed_slot = agent.k.status != was
+            && matches!(
+                agent.k.status,
+                AgentStatus::Idle | AgentStatus::Error | AgentStatus::Closed
+            );
         self.persist(agent);
         self.publish_state(agent);
         drop(agents);
         self.bump();
+        if freed_slot {
+            self.wake_queue();
+        }
     }
 
     fn spawn_pump(&self, agent_id: String, mut rx: mpsc::UnboundedReceiver<StreamEvent>) {
@@ -2097,20 +2124,24 @@ impl Manager {
             && !req.internal
             && provider_id != ext::PROVIDER
             && !ext::is_session(&provider_id);
-        // A create that would exceed a cap is queued, not refused (LA-C156): only a caller
-        // already at its queue limit, or a per-minute rate limit, gets a 429.
+        // A create that asked to wait is queued rather than refused when no execution slot is
+        // free (LA-C156); every other create keeps the caps' plain 429.
         let mut slot = None;
         let mut queued = false;
         if spawns {
             if let Some(caller) = req.created_by.clone() {
                 req.labels.insert(CALLER_LABEL.into(), caller.clone());
-                match self.acquire_slot(&caller, &provider_id) {
-                    SlotAcquire::Reserved(s) => slot = Some(s),
-                    SlotAcquire::Queued => {
-                        queued = true;
-                        req.labels.insert(QUEUED_LABEL.into(), "true".into());
+                if req.queue {
+                    match self.acquire_slot(&caller, &provider_id) {
+                        SlotAcquire::Start => {}
+                        SlotAcquire::Queue => {
+                            queued = true;
+                            req.labels.insert(QUEUED_LABEL.into(), "true".into());
+                        }
+                        SlotAcquire::Full(msg) => return Err(ManagerError::TooManyAgents(msg)),
                     }
-                    SlotAcquire::Full(msg) => return Err(ManagerError::TooManyAgents(msg)),
+                } else {
+                    slot = Some(self.reserve_slot(&caller)?);
                 }
             }
         }
@@ -2591,6 +2622,7 @@ impl Manager {
     pub async fn stop(&self, id: &str) -> Result<bool, ManagerError> {
         let stopped = self.stop_turn(id).await?;
         self.kill_agent_terminals(id).await;
+        self.wake_queue();
         Ok(stopped)
     }
 

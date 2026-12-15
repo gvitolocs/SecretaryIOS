@@ -227,6 +227,8 @@ async fn agent_run_uses_the_agents_token_and_a_safe_mode() {
     assert_eq!(b["labels"]["lucina.delegation-depth"], "1");
     assert_eq!(b["labels"]["lucina.origin"], "mcp:hermes");
     assert!(b["idempotencyKey"].is_string());
+    // A full host runs the batch in agentd's queue rather than refusing it (LA-C156).
+    assert_eq!(b["queue"], true);
     for k in ["verify", "env", "toolPolicy", "allowMainCheckout", "autoFix", "chain"] {
         assert!(b.get(k).is_none(), "create body carries {k}");
     }

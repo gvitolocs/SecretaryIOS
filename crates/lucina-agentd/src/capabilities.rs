@@ -118,7 +118,11 @@ pub fn breaker_availability(trip: &TripCap) -> &'static str {
     } else if trip.reason.eq_ignore_ascii_case("auth")
         || detail.contains("auth")
         || detail.contains("login")
+        || detail.contains("logged in")
+        || detail.contains("unauthori")
         || detail.contains("key")
+        || detail.contains("token")
+        || detail.contains("credential")
     {
         "auth_failed"
     } else {

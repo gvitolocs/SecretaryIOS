@@ -46,13 +46,21 @@ pub fn check_url(url: &str) -> Result<String, String> {
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return Err(format!("only http:// and https:// URLs are allowed, not {url:?}"));
     }
-    let rest = lower
-        .split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or("");
+    let rest = lower.split_once("://").map(|(_, r)| r).unwrap_or("");
     let hostport = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = hostport.rsplit_once('@').map(|(_, h)| h).unwrap_or(hostport);
-    let host = host.split(':').next().unwrap_or(host);
+    let hostport = hostport.rsplit_once('@').map(|(_, h)| h).unwrap_or(hostport);
+    // A bracketed IPv6 literal holds its own colons: read it whole, before the port is cut off.
+    let host = match hostport.strip_prefix('[') {
+        Some(b) => {
+            let Some(end) = b.find(']') else {
+                return Err(format!(
+                    "the URL {url:?} opens an IPv6 host but never closes its bracket"
+                ));
+            };
+            &b[..end]
+        }
+        None => hostport.split(':').next().unwrap_or(hostport),
+    };
     if host.is_empty() {
         return Err(format!("the URL {url:?} names no host"));
     }
@@ -251,12 +259,13 @@ fn readable_text(v: &Value) -> String {
 
 /// The provenance object for a read.
 fn provenance(url: &str, title: &str, text: &str) -> Value {
+    let total = text.chars().count();
     json!({
         "url": url,
         "title": title,
         "fetchedAt": fetched_at(),
-        "excerptChars": text.chars().count(),
-        "truncated": text.chars().count() >= MAX_TEXT,
+        "excerptChars": total.min(MAX_TEXT),
+        "truncated": total >= MAX_TEXT,
     })
 }
 

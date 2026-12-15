@@ -9,6 +9,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use common::Daemon;
 use serde_json::{json, Value};
@@ -39,38 +40,7 @@ impl Env {
     /// A repo at `root/proj/<name>` with one commit, and a worktree of it under
     /// `root/wt/<name>/tm`. Returns the two paths.
     fn repo(&self, name: &str) -> (PathBuf, PathBuf) {
-        let main = self.root.path().join("proj").join(name);
-        std::fs::create_dir_all(&main).unwrap();
-        git(&main, &["init", "-q", "-b", "main"]);
-        std::fs::write(main.join("README"), "hi\n").unwrap();
-        git(&main, &["add", "."]);
-        git(
-            &main,
-            &[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "commit",
-                "-q",
-                "-m",
-                "init",
-            ],
-        );
-        let wt = self.root.path().join("wt").join(name).join("tm");
-        std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
-        git(
-            &main,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "-b",
-                "tm",
-                &wt.display().to_string(),
-            ],
-        );
-        (main, wt)
+        repo_and_worktree(self.root.path(), name)
     }
 
     fn post(&self, path: &str, origin: &str, depth: Option<&str>, body: &Value) -> (u16, Value) {
@@ -148,6 +118,68 @@ fn work_body(workspace: &Path) -> Value {
         "spec": "Do the thing.",
         "cost": "build",
     })
+}
+
+/// A repo at `root/proj/<name>` with one commit, and a managed worktree of it under
+/// `root/wt/<name>/tm` (the only cwd the worktree guard lets an agent start in).
+/// Returns the main checkout and the worktree.
+fn repo_and_worktree(root: &Path, name: &str) -> (PathBuf, PathBuf) {
+    let main = root.join("proj").join(name);
+    std::fs::create_dir_all(&main).unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    std::fs::write(main.join("README"), "hi\n").unwrap();
+    git(&main, &["add", "."]);
+    git(
+        &main,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+    );
+    let wt = root.join("wt").join(name).join("tm");
+    std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "tm",
+            &wt.display().to_string(),
+        ],
+    );
+    (main, wt)
+}
+
+/// `POST /agents` as the owner.
+fn create(d: &Daemon, body: &Value) -> (u16, Value) {
+    http(
+        d.socket().as_path(),
+        "POST",
+        "/agents",
+        &[("X-Lucina-Origin".into(), "local".into())],
+        Some(body),
+    )
+}
+
+/// The agents the daemon holds, as `GET /agents` answers.
+fn agents(d: &Daemon) -> Vec<Value> {
+    let (status, out) = http(
+        d.socket().as_path(),
+        "GET",
+        "/agents",
+        &[("X-Lucina-Origin".into(), "local".into())],
+        None,
+    );
+    assert_eq!(status, 200, "{out}");
+    out["agents"].as_array().cloned().unwrap_or_default()
 }
 
 #[test]
@@ -381,40 +413,7 @@ fn work_logs_for_an_unknown_job_is_not_found() {
 #[test]
 fn a_caller_past_its_cap_queues_in_order() {
     let root = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(root.path().join("proj")).unwrap();
-    std::fs::create_dir_all(root.path().join("wt")).unwrap();
-    // A managed worktree, the only cwd the guard lets an agent start in.
-    let main = root.path().join("proj").join("Queue");
-    std::fs::create_dir_all(&main).unwrap();
-    git(&main, &["init", "-q", "-b", "main"]);
-    std::fs::write(main.join("README"), "hi\n").unwrap();
-    git(&main, &["add", "."]);
-    git(
-        &main,
-        &[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "commit",
-            "-q",
-            "-m",
-            "init",
-        ],
-    );
-    let wt = root.path().join("wt").join("Queue").join("tm");
-    std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
-    git(
-        &main,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "tm",
-            &wt.display().to_string(),
-        ],
-    );
+    let (_, wt) = repo_and_worktree(root.path(), "Queue");
 
     // Two agents per caller: the first two take the slots, the rest queue, bounded FIFO.
     let env = vec![
@@ -431,14 +430,15 @@ fn a_caller_past_its_cap_queues_in_order() {
     let mut live = 0;
     let mut queued = 0;
     for i in 0..5 {
-        let body = json!({"provider": "mock", "cwd": cwd});
-        let (status, out) = http(
-            d.socket().as_path(),
-            "POST",
-            "/agents",
-            &[("X-Lucina-Origin".into(), "local".into())],
-            Some(&body),
-        );
+        // A prompt, so the mock runs a long turn: only a running agent holds a slot, and a
+        // create that settled at once would leave nothing to queue behind.
+        let body = json!({
+            "provider": "mock",
+            "cwd": cwd,
+            "prompt": "five minutes of stream",
+            "queue": true,
+        });
+        let (status, out) = create(&d, &body);
         assert_eq!(status, 200, "{body}: {out}");
         if out["labels"]["lucina.queued"].as_str() == Some("true") {
             queued += 1;
@@ -453,4 +453,78 @@ fn a_caller_past_its_cap_queues_in_order() {
     }
     assert_eq!(live, 2, "the first two take the per-caller slots");
     assert_eq!(queued, 3, "the rest queue, bounded FIFO");
+}
+
+#[test]
+fn a_twenty_task_batch_queues_and_drains_to_idle() {
+    let root = tempfile::tempdir().unwrap();
+    let (_, wt) = repo_and_worktree(root.path(), "Batch");
+
+    // Twenty tasks against two run slots, in a queue with room for thirty: none is refused,
+    // none is dropped, and the queue empties by itself.
+    let env = vec![
+        ("WT_ROOT", root.path().join("wt").display().to_string()),
+        (
+            "WT_PROJECTS",
+            root.path().join("proj").display().to_string(),
+        ),
+        ("LUCINA_AGENTD_MAX_AGENTS_PER_CALLER", "2".to_string()),
+        ("LUCINA_AGENTD_MAX_QUEUED_PER_CALLER", "30".to_string()),
+    ];
+    let d = Daemon::start_with_env(&env);
+    let cwd = wt.display().to_string();
+    let mut ids = Vec::new();
+    let mut queued = 0;
+    for i in 0..20 {
+        // A quarter-second turn: the two running tasks still hold both slots while the rest of
+        // the batch is posted, and the whole queue empties in a few seconds.
+        let body = json!({
+            "provider": "mock",
+            "cwd": cwd,
+            "prompt": format!(
+                "delay synthetic user message by 250ms, then lucina mock write t{i}.txt=done"
+            ),
+            "queue": true,
+        });
+        let (status, out) = create(&d, &body);
+        assert_eq!(status, 200, "task {i} was refused: {out}");
+        let id = out["id"].as_str().unwrap_or_default().to_owned();
+        assert!(!id.is_empty(), "task {i} came back without an id: {out}");
+        if out["labels"]["lucina.queued"].as_str() == Some("true") {
+            queued += 1;
+            assert!(
+                out["labels"]["lucina.queue-position"].as_str().is_some(),
+                "a queued task knows its place: {out}"
+            );
+        }
+        ids.push(id);
+    }
+    assert!(queued >= 2, "a batch of twenty over two slots queues, got {queued}");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let list = agents(&d);
+        let waiting = list
+            .iter()
+            .filter(|a| a["labels"]["lucina.queued"].as_str() == Some("true"))
+            .count();
+        let settled = ids
+            .iter()
+            .filter(|id| {
+                list.iter().any(|a| {
+                    a["id"].as_str() == Some(id.as_str())
+                        && matches!(a["status"].as_str(), Some("idle") | Some("closed"))
+                })
+            })
+            .count();
+        if settled == ids.len() && waiting == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the queue stalled: {settled} of {} settled, {waiting} still waiting",
+            ids.len()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
