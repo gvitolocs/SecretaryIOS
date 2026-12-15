@@ -110,7 +110,11 @@ fn safe_bin(s: &str) -> bool {
 
 impl WhatsAppConfig {
     pub fn from_lookup(get: &impl Fn(&str) -> Option<String>, data_dir: &Path) -> Self {
-        let val = |k: &str| get(k).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        let val = |k: &str| {
+            get(k)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
         // A set string that passes `ok`, else the default.
         let keep = |k: &str, default: &str, ok: fn(&str) -> bool| -> String {
             match val(k) {
@@ -134,17 +138,28 @@ impl WhatsAppConfig {
         let home = val("HOME").unwrap_or_else(|| "/home/nez".into());
         let state = val("LUCINA_WHATSAPP_STATE_PATH").or_else(|| val("LUCINA_WHATSAPP_STATE"));
         Self {
-            enabled: val("LUCINA_WHATSAPP_ENABLED")
-                .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("on")),
+            enabled: val("LUCINA_WHATSAPP_ENABLED").is_some_and(|v| {
+                v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("on")
+            }),
             every: Duration::from_secs(every),
             max_age: Duration::from_secs(max_age_min * 60),
             adb_ssh_host: keep("LUCINA_WHATSAPP_ADB_SSH", DEFAULT_SSH_HOST, safe_ssh_host),
-            adb_serial: keep("LUCINA_WHATSAPP_ADB_SERIAL", DEFAULT_ADB_SERIAL, safe_serial),
+            adb_serial: keep(
+                "LUCINA_WHATSAPP_ADB_SERIAL",
+                DEFAULT_ADB_SERIAL,
+                safe_serial,
+            ),
             adb_bin: keep("LUCINA_WHATSAPP_ADB_BIN", DEFAULT_ADB_BIN, safe_bin),
-            lucinet_ssh_host: keep("LUCINA_WHATSAPP_LUCINET_SSH", DEFAULT_SSH_HOST, safe_ssh_host),
+            lucinet_ssh_host: keep(
+                "LUCINA_WHATSAPP_LUCINET_SSH",
+                DEFAULT_SSH_HOST,
+                safe_ssh_host,
+            ),
             allowed_path: val("LUCINA_WHATSAPP_ALLOWED_PATH")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(format!("{home}/.config/lucina-rs/whatsapp-allowed.toml"))),
+                .unwrap_or_else(|| {
+                    PathBuf::from(format!("{home}/.config/lucina-rs/whatsapp-allowed.toml"))
+                }),
             extra_allowed: val("LUCINA_WHATSAPP_ALLOWED_SENDERS")
                 .map(|v| {
                     v.split(',')
@@ -157,9 +172,11 @@ impl WhatsAppConfig {
             state_path: state
                 .map(PathBuf::from)
                 .unwrap_or_else(|| data_dir.join("whatsapp-seen.json")),
-            seed_existing: !val("LUCINA_WHATSAPP_SEED_EXISTING")
-                .is_some_and(|v| v.eq_ignore_ascii_case("false") || v == "0" || v.eq_ignore_ascii_case("off")),
-            repo_cwd: val("LUCINA_WHATSAPP_REPO_CWD").unwrap_or_else(|| DEFAULT_REPO_CWD.to_owned()),
+            seed_existing: !val("LUCINA_WHATSAPP_SEED_EXISTING").is_some_and(|v| {
+                v.eq_ignore_ascii_case("false") || v == "0" || v.eq_ignore_ascii_case("off")
+            }),
+            repo_cwd: val("LUCINA_WHATSAPP_REPO_CWD")
+                .unwrap_or_else(|| DEFAULT_REPO_CWD.to_owned()),
         }
     }
 }
@@ -245,8 +262,8 @@ impl Allowlist {
         let mut senders = if path.exists() {
             let text = std::fs::read_to_string(path)
                 .map_err(|e| format!("read {}: {e}", path.display()))?;
-            let file: AllowlistFile = toml::from_str(&text)
-                .map_err(|e| format!("parse {}: {e}", path.display()))?;
+            let file: AllowlistFile =
+                toml::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
             file.senders
         } else {
             Self::default_builtin().senders
@@ -288,7 +305,9 @@ impl Allowlist {
                 for p in &s.phones {
                     let pd = phone_digits(p);
                     if pd.len() >= 7
-                        && (pd == raw_digits || pd.ends_with(&raw_digits) || raw_digits.ends_with(&pd))
+                        && (pd == raw_digits
+                            || pd.ends_with(&raw_digits)
+                            || raw_digits.ends_with(&pd))
                     {
                         return Some(s);
                     }
@@ -335,7 +354,10 @@ impl WhatsAppNotification {
 
 /// The WhatsApp records of a `dumpsys notification --noredact` text, oldest noise removed.
 pub fn parse_dumpsys_notifications(dump: &str, now_ms: i64) -> Vec<WhatsAppNotification> {
-    let bounds: Vec<usize> = dump.match_indices("NotificationRecord(").map(|(i, _)| i).collect();
+    let bounds: Vec<usize> = dump
+        .match_indices("NotificationRecord(")
+        .map(|(i, _)| i)
+        .collect();
     let mut out: Vec<WhatsAppNotification> = Vec::new();
     for (idx, &start) in bounds.iter().enumerate() {
         let end = bounds.get(idx + 1).copied().unwrap_or(dump.len());
@@ -368,7 +390,8 @@ pub fn parse_dumpsys_notifications(dump: &str, now_ms: i64) -> Vec<WhatsAppNotif
         if sender.is_empty() || text.is_empty() || is_noise(&text) {
             continue;
         }
-        let conversation_title = field(block, "android.conversationTitle").map(|s| clip(s.trim(), 80));
+        let conversation_title =
+            field(block, "android.conversationTitle").map(|s| clip(s.trim(), 80));
         // Only WhatsApp's own flag says "group": a `conversationTitle` is set for plain chats too.
         let is_group = ["android.isGroupConversation"]
             .iter()
@@ -388,7 +411,7 @@ pub fn parse_dumpsys_notifications(dump: &str, now_ms: i64) -> Vec<WhatsAppNotif
             is_group,
             post_time_ms,
         };
-        if !out.iter().any(|x| *x == n) {
+        if !out.contains(&n) {
             out.push(n);
         }
     }
@@ -463,10 +486,12 @@ fn bracket_region(block: &str, marker: &str) -> Option<String> {
 
 /// WhatsApp's own status and system lines, which are never a message to answer.
 fn is_noise(text: &str) -> bool {
-    static FROM_CHATS: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^\s*\d+\s+messages?\s+from\s+\d+\s+chats?\s*$").unwrap());
-    static NEW_MESSAGES: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^\s*\d+\s+new\s+messages?\s*$").unwrap());
+    static FROM_CHATS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^\s*\d+\s+messages?\s+from\s+\d+\s+chats?\s*$").unwrap()
+    });
+    static NEW_MESSAGES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^\s*\d+\s+new\s+messages?\s*$").unwrap()
+    });
     let t = text.trim();
     let lower = t.to_lowercase();
     if t.is_empty() {
@@ -500,11 +525,19 @@ fn field(block: &str, key: &str) -> Option<String> {
         let start = at + i;
         let before = if start == 0 { b'\n' } else { bytes[start - 1] };
         at = start + pat.len();
-        if !matches!(before, b' ' | b'\t' | b'\n' | b'{' | b',' | b'[' | b'(' | b':') {
+        if !matches!(
+            before,
+            b' ' | b'\t' | b'\n' | b'{' | b',' | b'[' | b'(' | b':'
+        ) {
             continue;
         }
-        let Some(v) = value(&block[at..]) else { continue };
-        let v: String = v.chars().filter(|c| !c.is_control() || *c == '\n').collect();
+        let Some(v) = value(&block[at..]) else {
+            continue;
+        };
+        let v: String = v
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\n')
+            .collect();
         if !v.trim().is_empty() {
             return Some(v);
         }
@@ -644,8 +677,25 @@ fn is_trivial(text: &str) -> bool {
         return true;
     }
     const TRIVIAL: &[&str] = &[
-        "ok", "okay", "k", "kk", "ok.", "thanks", "thank you", "thx", "ty", "got it", "cool", "nice",
-        "lol", "haha", "👍", "👌", "🙏", "❤️", "✅",
+        "ok",
+        "okay",
+        "k",
+        "kk",
+        "ok.",
+        "thanks",
+        "thank you",
+        "thx",
+        "ty",
+        "got it",
+        "cool",
+        "nice",
+        "lol",
+        "haha",
+        "👍",
+        "👌",
+        "🙏",
+        "❤️",
+        "✅",
     ];
     let bare: String = t
         .chars()
@@ -812,7 +862,10 @@ impl LucinetWhatsAppSender {
         for t in tabs {
             let url = t.get("url").and_then(Value::as_str).unwrap_or("");
             if url.contains("web.whatsapp.com") {
-                let id = t.get("tab_id").and_then(Value::as_i64).or_else(|| t.get("id").and_then(Value::as_i64));
+                let id = t
+                    .get("tab_id")
+                    .and_then(Value::as_i64)
+                    .or_else(|| t.get("id").and_then(Value::as_i64));
                 let shown = t.get("shown").and_then(Value::as_bool).unwrap_or(false);
                 if let Some(id) = id {
                     return Some((id.to_string(), shown));
@@ -868,7 +921,9 @@ impl LucinetWhatsAppSender {
             "sent" => Ok(()),
             "no_search" => Err("WhatsApp Web search box was not found".into()),
             "no_chat" => Err(format!("no chat open for {recipient}")),
-            "chat_ambiguous" => Err(format!("more than one chat matches {recipient}, nothing was sent")),
+            "chat_ambiguous" => Err(format!(
+                "more than one chat matches {recipient}, nothing was sent"
+            )),
             "chat_header_mismatch" => Err(format!(
                 "the opened chat is not {recipient}, nothing was sent to anyone"
             )),
@@ -894,7 +949,8 @@ impl LucinetWhatsAppSender {
 impl WhatsAppSender for LucinetWhatsAppSender {
     async fn send_reply(&self, recipient: &str, text: &str) -> Result<(), String> {
         let status = self.ctl(&json!({"op": "status"})).await?;
-        let (tab_id, shown) = Self::whatsapp_tab(&status).ok_or("no web.whatsapp.com tab open in Lucinet")?;
+        let (tab_id, shown) =
+            Self::whatsapp_tab(&status).ok_or("no web.whatsapp.com tab open in Lucinet")?;
         if !shown {
             self.ctl(&json!({"op": "tabs", "action": "select", "tab_id": tab_id.as_str()}))
                 .await?;
@@ -963,7 +1019,9 @@ pub fn task_brief(req: &TaskRequest, repo_cwd: &str) -> String {
         SenderRole::Trusted => "a trusted sender",
     };
     let mut out = String::new();
-    out.push_str("You are an agent Lucina started on her own from a WhatsApp message sent to her.\n\n");
+    out.push_str(
+        "You are an agent Lucina started on her own from a WhatsApp message sent to her.\n\n",
+    );
     out.push_str(&format!("Sender: {who} ({}).\n", req.sender_name));
     if let Some(f) = &req.flaw_id {
         out.push_str(&format!("A bug was filed for it as flaw {f}.\n"));
@@ -1102,9 +1160,7 @@ pub enum HandleOutcome {
         agent_id: Option<String>,
     },
     /// A task was started. The sender got an ack.
-    HandledTask {
-        agent_id: String,
-    },
+    HandledTask { agent_id: String },
     /// The work behind the message failed: the owner was told, the external sender was sent nothing.
     FailedReportedToOwner,
 }
@@ -1257,7 +1313,9 @@ impl WhatsAppResponder {
         let flaw_id = match self.tracker.report_bug(&sender.name, &n.text).await {
             Ok(id) => id,
             Err(e) => {
-                self.notifier.notify_error("whatsapp bug report failed", &e).await;
+                self.notifier
+                    .notify_error("whatsapp bug report failed", &e)
+                    .await;
                 return HandleOutcome::FailedReportedToOwner;
             }
         };
@@ -1288,13 +1346,19 @@ impl WhatsAppResponder {
             None => format!("Got it — logged this bug ({flaw_id})."),
         };
         if let Err(e) = self.sender.send_reply(&n.sender, &ack).await {
-            self.notifier.notify_error("whatsapp ack reply failed", &e).await;
+            self.notifier
+                .notify_error("whatsapp ack reply failed", &e)
+                .await;
         }
         self.notifier
             .notify_activity(&format!(
                 "WhatsApp: bug {flaw_id} filed from {}{}",
                 sender.name,
-                if agent_id.is_some() { ", fix started" } else { "" }
+                if agent_id.is_some() {
+                    ", fix started"
+                } else {
+                    ""
+                }
             ))
             .await;
         HandleOutcome::HandledBug { flaw_id, agent_id }
@@ -1315,7 +1379,9 @@ impl WhatsAppResponder {
         let agent_id = match self.starter.start_task(req).await {
             Ok(id) => id,
             Err(e) => {
-                self.notifier.notify_error("whatsapp task start failed", &e).await;
+                self.notifier
+                    .notify_error("whatsapp task start failed", &e)
+                    .await;
                 return HandleOutcome::FailedReportedToOwner;
             }
         };
@@ -1324,7 +1390,9 @@ impl WhatsAppResponder {
             .send_reply(&n.sender, "Got it — started working on this.")
             .await
         {
-            self.notifier.notify_error("whatsapp ack reply failed", &e).await;
+            self.notifier
+                .notify_error("whatsapp ack reply failed", &e)
+                .await;
         }
         self.notifier
             .notify_activity(&format!(
@@ -1364,7 +1432,9 @@ impl WhatsAppResponder {
             }
         };
         if due {
-            self.notifier.notify_error("whatsapp poll failed", &error).await;
+            self.notifier
+                .notify_error("whatsapp poll failed", &error)
+                .await;
         }
     }
 
@@ -1378,7 +1448,10 @@ impl WhatsAppResponder {
             }
             drop(seen);
             self.save_seen();
-            tracing::info!(count = notes.len(), "whatsapp: seeded existing notifications, none answered");
+            tracing::info!(
+                count = notes.len(),
+                "whatsapp: seeded existing notifications, none answered"
+            );
             return;
         }
 
@@ -1436,8 +1509,7 @@ impl WhatsAppResponder {
             // A deleted file is a change when one was cached: reload, which falls back to the builtins plus
             // the extras, so the senders the owner removed lose access at once.
             None => {
-                !self.allowlist_path.exists()
-                    && self.last_allowlist_mtime.lock().unwrap().is_some()
+                !self.allowlist_path.exists() && self.last_allowlist_mtime.lock().unwrap().is_some()
             }
         };
         if !changed {
@@ -1462,7 +1534,10 @@ pub fn spawn(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
         return None;
     }
     let responder = Arc::new(WhatsAppResponder::live(state));
-    tracing::info!(every_secs = every.as_secs(), "whatsapp: the responder loop started");
+    tracing::info!(
+        every_secs = every.as_secs(),
+        "whatsapp: the responder loop started"
+    );
     let boot = responder.clone();
     Some(tokio::spawn(async move {
         boot.report_startup_error().await;
@@ -1654,9 +1729,18 @@ mod tests {
     #[test]
     fn allowlist_matches_names_and_phones() {
         let a = giuseppe();
-        assert_eq!(a.match_sender("giuseppe").map(|s| s.name.as_str()), Some("Giuseppe"));
-        assert_eq!(a.match_sender("  SHAKKO ").map(|s| s.role), Some(SenderRole::Trusted));
-        assert_eq!(a.match_sender("me").map(|s| s.name.as_str()), Some("Giuseppe"));
+        assert_eq!(
+            a.match_sender("giuseppe").map(|s| s.name.as_str()),
+            Some("Giuseppe")
+        );
+        assert_eq!(
+            a.match_sender("  SHAKKO ").map(|s| s.role),
+            Some(SenderRole::Trusted)
+        );
+        assert_eq!(
+            a.match_sender("me").map(|s| s.name.as_str()),
+            Some("Giuseppe")
+        );
         assert!(a.match_sender("some stranger").is_none());
         assert!(a.match_sender("").is_none());
 
@@ -1671,7 +1755,12 @@ mod tests {
             }],
         };
         // Digits-only matching: a formatted local number finds the same sender.
-        assert_eq!(with_phone.match_sender("4512345678").map(|s| s.name.as_str()), Some("Mor"));
+        assert_eq!(
+            with_phone
+                .match_sender("4512345678")
+                .map(|s| s.name.as_str()),
+            Some("Mor")
+        );
         assert!(with_phone.match_sender("0000000").is_none());
     }
 
@@ -1680,8 +1769,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("none.toml"); // absent → builtins
         let a = Allowlist::load(&path, &["Lena".into()]).unwrap();
-        assert_eq!(a.match_sender("Lena").map(|s| s.role), Some(SenderRole::Trusted));
-        assert_eq!(a.match_sender("shakko").map(|s| s.name.as_str()), Some("Shakko"));
+        assert_eq!(
+            a.match_sender("Lena").map(|s| s.role),
+            Some(SenderRole::Trusted)
+        );
+        assert_eq!(
+            a.match_sender("shakko").map(|s| s.name.as_str()),
+            Some("Shakko")
+        );
     }
 
     #[test]
@@ -1727,11 +1822,23 @@ postTime=1700000000500
 
     #[test]
     fn fingerprints_are_stable_and_distinct() {
-        assert_eq!(note("Giuseppe", "hi", 100).fingerprint(), note("Giuseppe", "hi", 100).fingerprint());
+        assert_eq!(
+            note("Giuseppe", "hi", 100).fingerprint(),
+            note("Giuseppe", "hi", 100).fingerprint()
+        );
         // Sender case and surrounding space are normalised away.
-        assert_eq!(note("  giuseppe ", "hi", 100).fingerprint(), note("Giuseppe", "hi", 100).fingerprint());
-        assert_ne!(note("Giuseppe", "hi", 100).fingerprint(), note("Giuseppe", "hi", 101).fingerprint());
-        assert_ne!(note("Giuseppe", "hi", 100).fingerprint(), note("Giuseppe", "ho", 100).fingerprint());
+        assert_eq!(
+            note("  giuseppe ", "hi", 100).fingerprint(),
+            note("Giuseppe", "hi", 100).fingerprint()
+        );
+        assert_ne!(
+            note("Giuseppe", "hi", 100).fingerprint(),
+            note("Giuseppe", "hi", 101).fingerprint()
+        );
+        assert_ne!(
+            note("Giuseppe", "hi", 100).fingerprint(),
+            note("Giuseppe", "ho", 100).fingerprint()
+        );
     }
 
     #[test]
@@ -1772,7 +1879,10 @@ postTime=1700000000500
             {"tab_id": 1, "url": "https://example.com", "shown": true},
             {"tab_id": 7, "url": "https://web.whatsapp.com/", "shown": false},
         ]});
-        assert_eq!(LucinetWhatsAppSender::whatsapp_tab(&status), Some(("7".into(), false)));
+        assert_eq!(
+            LucinetWhatsAppSender::whatsapp_tab(&status),
+            Some(("7".into(), false))
+        );
         let none = json!({"tabs": [{"tab_id": 1, "url": "https://example.com", "shown": true}]});
         assert_eq!(LucinetWhatsAppSender::whatsapp_tab(&none), None);
     }
@@ -1783,13 +1893,21 @@ postTime=1700000000500
     fn the_sender_script_verifies_the_chat_before_it_types() {
         let js = LucinetWhatsAppSender::sender_js("Shakko", "logged this bug (flaw-1)").unwrap();
         let click = js.find("chat.click()").expect("opens a chat");
-        let verified = js.find("chat_header_mismatch").expect("refuses a mismatched header");
+        let verified = js
+            .find("chat_header_mismatch")
+            .expect("refuses a mismatched header");
         let typed = js
             .find(r#"insertText',false,"logged this bug (flaw-1)""#)
             .expect("embeds the reply as a JSON literal");
         let sent = js.find("return 'sent'").expect("reports success last");
-        assert!(click < verified, "the header is checked only after the chat was opened");
-        assert!(verified < typed, "nothing is typed before the header matched the recipient");
+        assert!(
+            click < verified,
+            "the header is checked only after the chat was opened"
+        );
+        assert!(
+            verified < typed,
+            "nothing is typed before the header matched the recipient"
+        );
         assert!(typed < sent);
         // The search results are matched by exact title, and an ambiguous list is refused, not guessed.
         assert!(js.contains("matches.length===0)return 'no_chat'"));
@@ -1800,20 +1918,32 @@ postTime=1700000000500
     #[test]
     fn the_recipient_never_becomes_script() {
         let js = LucinetWhatsAppSender::sender_js("a\"b", "hi").unwrap();
-        assert!(js.contains(r#""a\"b""#), "the recipient is a JSON literal: {js}");
+        assert!(
+            js.contains(r#""a\"b""#),
+            "the recipient is a JSON literal: {js}"
+        );
         assert!(!js.contains("const q=a\"b;"));
     }
 
     #[test]
     fn an_unverified_chat_is_an_error_and_never_a_success() {
         assert!(LucinetWhatsAppSender::send_outcome("sent", "Shakko").is_ok());
-        for code in ["no_search", "no_chat", "chat_ambiguous", "chat_header_mismatch", "no_input", "weird"] {
+        for code in [
+            "no_search",
+            "no_chat",
+            "chat_ambiguous",
+            "chat_header_mismatch",
+            "no_input",
+            "weird",
+        ] {
             let e = LucinetWhatsAppSender::send_outcome(code, "Shakko").unwrap_err();
             assert!(!e.is_empty());
         }
-        assert!(LucinetWhatsAppSender::send_outcome("chat_header_mismatch", "Shakko")
-            .unwrap_err()
-            .contains("nothing was sent"));
+        assert!(
+            LucinetWhatsAppSender::send_outcome("chat_header_mismatch", "Shakko")
+                .unwrap_err()
+                .contains("nothing was sent")
+        );
     }
 
     // ---- the brief an agent gets (never tells it to answer the external sender)
@@ -1839,7 +1969,11 @@ postTime=1700000000500
     async fn a_stranger_is_dropped_in_silence() {
         let h = harness(giuseppe(), false);
         h.responder
-            .handle_notes(vec![note("some stranger", "bug: everything is broken", now_ms())])
+            .handle_notes(vec![note(
+                "some stranger",
+                "bug: everything is broken",
+                now_ms(),
+            )])
             .await;
         assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
         assert_eq!(h.shared.bugs.lock().unwrap().len(), 0);
@@ -1851,7 +1985,10 @@ postTime=1700000000500
     async fn a_trivial_message_is_not_answered() {
         let h = harness(giuseppe(), false);
         let r = row("Giuseppe", SenderRole::Owner, true, true);
-        let out = h.responder.process_notification(&note("Giuseppe", "👍", now_ms()), &r).await;
+        let out = h
+            .responder
+            .process_notification(&note("Giuseppe", "👍", now_ms()), &r)
+            .await;
         assert_eq!(out, HandleOutcome::IgnoredAck);
         assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
     }
@@ -1866,7 +2003,10 @@ postTime=1700000000500
             .await;
         assert_eq!(
             out,
-            HandleOutcome::HandledBug { flaw_id: "flaw-1".into(), agent_id: Some("agent-1".into()) }
+            HandleOutcome::HandledBug {
+                flaw_id: "flaw-1".into(),
+                agent_id: Some("agent-1".into())
+            }
         );
         assert_eq!(h.shared.bugs.lock().unwrap().len(), 1);
         assert_eq!(h.shared.tasks.lock().unwrap().len(), 1);
@@ -1922,7 +2062,10 @@ postTime=1700000000500
             .await;
         assert_eq!(
             out,
-            HandleOutcome::HandledBug { flaw_id: "flaw-1".into(), agent_id: None }
+            HandleOutcome::HandledBug {
+                flaw_id: "flaw-1".into(),
+                agent_id: None
+            }
         );
         // The bug WAS logged, so a short clean ack goes out — and it never mentions the failure.
         let replies = h.shared.replies.lock().unwrap();
@@ -1948,7 +2091,12 @@ postTime=1700000000500
             .process_notification(&note("Giuseppe", "book a flight", now_ms()), &r)
             .await;
         // The task DID start, so the outcome is handled even though the ack never landed.
-        assert_eq!(out, HandleOutcome::HandledTask { agent_id: "agent-1".into() });
+        assert_eq!(
+            out,
+            HandleOutcome::HandledTask {
+                agent_id: "agent-1".into()
+            }
+        );
         assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
         let errs = h.shared.errors.lock().unwrap();
         assert_eq!(errs.len(), 1);
@@ -1964,7 +2112,14 @@ postTime=1700000000500
             ],
         };
         let h = harness(allowed, false);
-        let nobugs = h.responder.allowed.lock().unwrap().match_sender("NoBugs").unwrap().clone();
+        let nobugs = h
+            .responder
+            .allowed
+            .lock()
+            .unwrap()
+            .match_sender("NoBugs")
+            .unwrap()
+            .clone();
         let out = h
             .responder
             .process_notification(&note("NoBugs", "bug: not for you", now_ms()), &nobugs)
@@ -1973,16 +2128,31 @@ postTime=1700000000500
         assert_eq!(h.shared.bugs.lock().unwrap().len(), 0);
         assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
 
-        let notasks = h.responder.allowed.lock().unwrap().match_sender("NoTasks").unwrap().clone();
+        let notasks = h
+            .responder
+            .allowed
+            .lock()
+            .unwrap()
+            .match_sender("NoTasks")
+            .unwrap()
+            .clone();
         let out = h
             .responder
             .process_notification(&note("NoTasks", "bug: only logged", now_ms()), &notasks)
             .await;
-        assert_eq!(out, HandleOutcome::HandledBug { flaw_id: "flaw-1".into(), agent_id: None });
+        assert_eq!(
+            out,
+            HandleOutcome::HandledBug {
+                flaw_id: "flaw-1".into(),
+                agent_id: None
+            }
+        );
         assert_eq!(h.shared.tasks.lock().unwrap().len(), 0); // no fix started
         let replies = h.shared.replies.lock().unwrap();
         assert_eq!(replies.len(), 1);
-        assert!(replies[0].1.contains("logged this bug") && !replies[0].1.contains("started working"));
+        assert!(
+            replies[0].1.contains("logged this bug") && !replies[0].1.contains("started working")
+        );
     }
 
     // ---- poll behaviour: dedup, seeding, rate-limited failure ----
@@ -2005,7 +2175,11 @@ postTime=1700000000500
             note("Shakko", "please call me", now_ms()),
         ];
         h.responder.handle_notes(notes.clone()).await;
-        assert_eq!(h.shared.replies.lock().unwrap().len(), 0, "seeding must not reply");
+        assert_eq!(
+            h.shared.replies.lock().unwrap().len(),
+            0,
+            "seeding must not reply"
+        );
         assert_eq!(h.shared.bugs.lock().unwrap().len(), 0);
         assert_eq!(h.shared.tasks.lock().unwrap().len(), 0);
         // A second poll answers none of them either: they are all marked seen.
@@ -2017,7 +2191,9 @@ postTime=1700000000500
     async fn a_stale_message_is_not_answered() {
         let h = harness(giuseppe(), false);
         let old = now_ms() - (2 * 60 * 60 * 1000); // 2 hours, past the 1-hour max_age
-        h.responder.handle_notes(vec![note("Giuseppe", "bug: ancient", old)]).await;
+        h.responder
+            .handle_notes(vec![note("Giuseppe", "bug: ancient", old)])
+            .await;
         assert_eq!(h.shared.bugs.lock().unwrap().len(), 0);
         assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
     }
@@ -2067,7 +2243,10 @@ postTime=1700000000500
 ";
         let got = parse_dumpsys_notifications(dump, now);
         assert_eq!(got.len(), 2, "{got:?}");
-        assert!(!got[0].is_group, "a conversation title alone is not a group");
+        assert!(
+            !got[0].is_group,
+            "a conversation title alone is not a group"
+        );
         assert!(got[1].is_group);
     }
 
@@ -2093,17 +2272,28 @@ postTime=1700000000500
     async fn a_startup_allowlist_failure_is_reported_to_the_owner_once() {
         let h = harness(giuseppe(), false);
         // The builtins are in force meanwhile; only Giuseppe hears about the broken file.
-        assert!(h.responder.allowed.lock().unwrap().match_sender("Shakko").is_some());
+        assert!(h
+            .responder
+            .allowed
+            .lock()
+            .unwrap()
+            .match_sender("Shakko")
+            .is_some());
         *h.responder.startup_allowlist_err.lock().unwrap() =
             Some("parse /etc/whatsapp-allowed.toml: expected `.`".into());
         h.responder.report_startup_error().await;
-        let errs = h.shared.errors.lock().unwrap();
-        assert_eq!(errs.len(), 1);
-        assert_eq!(errs[0].0, "whatsapp allowlist failed to load at startup");
-        assert!(errs[0].1.contains("whatsapp-allowed.toml"));
-        drop(errs);
+        {
+            let errs = h.shared.errors.lock().unwrap();
+            assert_eq!(errs.len(), 1);
+            assert_eq!(errs[0].0, "whatsapp allowlist failed to load at startup");
+            assert!(errs[0].1.contains("whatsapp-allowed.toml"));
+        }
         h.responder.report_startup_error().await;
-        assert_eq!(h.shared.errors.lock().unwrap().len(), 1, "reported once, not every poll");
+        assert_eq!(
+            h.shared.errors.lock().unwrap().len(),
+            1,
+            "reported once, not every poll"
+        );
         assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
     }
 
@@ -2114,14 +2304,22 @@ postTime=1700000000500
         std::fs::write(&path, "[[senders]]\nname = \"Lena\"\n").unwrap();
         assert!(h.responder.reload_allowlist().is_ok());
         assert_eq!(
-            h.responder.allowed.lock().unwrap().match_sender("Lena").map(|s| s.role),
+            h.responder
+                .allowed
+                .lock()
+                .unwrap()
+                .match_sender("Lena")
+                .map(|s| s.role),
             Some(SenderRole::Trusted)
         );
         // The owner deletes the file: the senders in it lose access at once, the builtins come back.
         std::fs::remove_file(&path).unwrap();
         assert!(h.responder.reload_allowlist().is_ok());
         let allowed = h.responder.allowed.lock().unwrap();
-        assert!(allowed.match_sender("Lena").is_none(), "a deleted allowlist must not keep access");
+        assert!(
+            allowed.match_sender("Lena").is_none(),
+            "a deleted allowlist must not keep access"
+        );
         assert!(allowed.match_sender("Shakko").is_some());
         drop(allowed);
         assert!(h.responder.last_allowlist_mtime.lock().unwrap().is_none());
@@ -2134,6 +2332,12 @@ postTime=1700000000500
         let path = h.responder.allowlist_path.clone();
         std::fs::write(&path, "this is = not = toml = [[").unwrap();
         assert!(h.responder.reload_allowlist().is_err());
-        assert!(h.responder.allowed.lock().unwrap().match_sender("Shakko").is_some());
+        assert!(h
+            .responder
+            .allowed
+            .lock()
+            .unwrap()
+            .match_sender("Shakko")
+            .is_some());
     }
 }
