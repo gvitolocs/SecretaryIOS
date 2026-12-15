@@ -5,13 +5,14 @@
 //! round-trip per step; Lucinet already answers structured requests itself, one
 //! JSON object per line on `/run/lucina/ax/<pid>.sock` (or, over a tunnel, on a
 //! TCP port, or through `lucinet-ctl --json` on her PC). This module is that
-//! transport: one line out, one line back, and nothing else.
+//! transport: one line out, one line back — two for an `act`, whose `version` is
+//! the one the `tree` on the same connection gave it.
 //!
 //! Where Lucinet is comes from the environment ([`BrowserEndpoint`]):
 //! `LUCINA_BROWSER_SOCKET`, `LUCINA_BROWSER_ADDR`, `LUCINA_BROWSER_SSH`, or a
 //! socket found locally. Nothing here runs a host command: the only process is
-//! `ssh` on the SSH route, and its remote command is one single-quoted argument,
-//! so no text from a caller can inject a shell token.
+//! `ssh` on the SSH route, and every word of its remote command is either a
+//! number or single-quoted, so no text from a caller can inject a shell token.
 //!
 //! A [`BrowserRequest`] is checked before anything is sent
 //! ([`BrowserRequest::validate`]), and every mutating action goes through
@@ -38,14 +39,19 @@ use crate::Error;
 pub const AX_DIR: &str = "/run/lucina/ax";
 /// The controller on her PC, used on the SSH route.
 pub const LUCINET_CTL: &str = "/usr/local/bin/lucinet-ctl";
-/// The ssh user of her PC when `LUCINA_BROWSER_SSH_USER` names none.
-pub const DEFAULT_SSH_USER: &str = "tetris";
+/// Where `screenshot` writes: Lucinet's own private `0700` runtime tmpfs on her
+/// PC. The `lucina-ax` op insists on a `.png` path, and a world-writable
+/// directory is not where her browser should leave a shot of the page.
+const SHOT_PATH: &str = "/run/lucina/net/browser-shot.png";
 /// `timeout_ms` of a request that does not say.
 pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 /// The longest one browser call waits.
 pub const MAX_TIMEOUT_MS: u64 = 60_000;
 /// Added to a request's own timeout: connecting, and `ssh` logging in.
 const MARGIN: Duration = Duration::from_secs(10);
+/// `ssh` never waits for a prompt: with no user named, her PC's own
+/// `~/.ssh/config` supplies the account and its key.
+const SSH_OPTS: [&str; 4] = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"];
 /// The keys `press` may send: nothing else reaches the page as a shortcut.
 const KEYS: [&str; 9] = [
     "Enter",
@@ -69,7 +75,9 @@ pub enum BrowserEndpoint {
     /// `LUCINA_BROWSER_ADDR`: a TCP `host:port` speaking `lucina-ax`.
     Addr(String),
     /// `LUCINA_BROWSER_SSH`: her PC, driven by `lucinet-ctl --json` over ssh.
-    Ssh { host: String, user: String },
+    /// With no user named, `ssh` is given the bare host: her PC's own
+    /// `~/.ssh/config` then supplies the account and the key that reach it.
+    Ssh { host: String, user: Option<String> },
     /// Nothing named and no socket found.
     Missing(String),
 }
@@ -97,13 +105,30 @@ impl BrowserEndpoint {
             return Self::Addr(addr);
         }
         if let Some(host) = env("LUCINA_BROWSER_SSH") {
-            let user =
-                env("LUCINA_BROWSER_SSH_USER").unwrap_or_else(|| DEFAULT_SSH_USER.to_owned());
-            return Self::Ssh { host, user };
+            return Self::Ssh {
+                host,
+                user: env("LUCINA_BROWSER_SSH_USER"),
+            };
         }
         match local_socket(&env) {
             Some(path) => Self::Socket(path),
             None => Self::Missing(NO_ENDPOINT.to_owned()),
+        }
+    }
+
+    /// Where `ssh` goes: `user@host` when `LUCINA_BROWSER_SSH_USER` names an
+    /// account, the bare host when it does not.
+    fn ssh_destination(&self) -> Result<String, Error> {
+        match self {
+            Self::Ssh { host, user: None } => Ok(ssh_word(host, "LUCINA_BROWSER_SSH")?),
+            Self::Ssh { host, user: Some(u) } => Ok(format!(
+                "{}@{}",
+                ssh_word(u, "LUCINA_BROWSER_SSH_USER")?,
+                ssh_word(host, "LUCINA_BROWSER_SSH")?
+            )),
+            _ => Err(Error::BrowserUnavailable(
+                "only the ssh route runs a command".to_owned(),
+            )),
         }
     }
 }
@@ -311,41 +336,217 @@ impl BrowserRequest {
         )
     }
 
-    /// The `lucina-ax` line: the action and only the fields this one sets.
+    /// The `lucina-ax` line: `op`, and only the fields that op reads. An `act`
+    /// carries no `version` here — over a socket it is added from the `tree` on
+    /// the same connection ([`on_socket`]).
     pub fn payload(&self) -> Value {
-        let mut v = json!({"action": self.action.as_str()});
-        put(&mut v, "url", self.url.as_deref());
-        put(&mut v, "query", self.query.as_deref());
-        put(&mut v, "role", self.role.as_deref());
-        put(&mut v, "wait_for", self.wait_for.as_deref());
-        put(&mut v, "text", self.text.as_deref());
-        put(&mut v, "selector", self.selector.as_deref());
-        put(&mut v, "node_id", self.node_id.as_deref());
-        put(&mut v, "node_action", self.node_action.as_deref());
-        put(&mut v, "value", self.value.as_deref());
-        put(&mut v, "tab_id", self.tab_id.as_deref());
-        put(&mut v, "key", self.key.as_deref());
-        put(&mut v, "expr", self.expr.as_deref());
-        v["timeoutMs"] = json!(self.timeout_ms());
-        if let Some(l) = self.limit {
-            v["limit"] = json!(l);
+        match self.action {
+            BrowserAction::Status => json!({"op": "status"}),
+            BrowserAction::Tree => json!({"op": "tree"}),
+            BrowserAction::Find => {
+                let mut v = json!({"op": "find"});
+                put(&mut v, "query", trimmed(self.query.as_deref()));
+                put(&mut v, "role", trimmed(self.role.as_deref()));
+                put_limit(&mut v, self.limit);
+                v
+            }
+            BrowserAction::TabsList => json!({"op": "tabs", "action": "list"}),
+            BrowserAction::TabsNew => {
+                let mut v = json!({"op": "tabs", "action": "new"});
+                put(&mut v, "url", trimmed(self.url.as_deref()));
+                v
+            }
+            BrowserAction::TabsSwitch | BrowserAction::TabsClose => {
+                let verb = if matches!(self.action, BrowserAction::TabsSwitch) {
+                    "switch"
+                } else {
+                    "close"
+                };
+                let mut v = json!({"op": "tabs", "action": verb});
+                if let Some(id) = self.tab_id_u64() {
+                    v["id"] = json!(id);
+                }
+                v
+            }
+            BrowserAction::Screenshot => json!({"op": "screenshot", "path": SHOT_PATH}),
+            BrowserAction::Console => {
+                let mut v = json!({"op": "console"});
+                put_limit(&mut v, self.limit);
+                v
+            }
+            BrowserAction::Inspect => {
+                if let (Some(x), Some(y)) = (self.x, self.y) {
+                    json!({"op": "inspect", "x": x, "y": y})
+                } else if let Some(selector) = trimmed(self.selector.as_deref()) {
+                    let mut v = json!({"op": "inspect", "selector": selector});
+                    put_limit(&mut v, self.limit);
+                    v
+                } else if self.overlays == Some(true) {
+                    json!({"op": "inspect", "overlays": true})
+                } else {
+                    json!({"op": "inspect"})
+                }
+            }
+            BrowserAction::Navigate => {
+                let wait_for = trimmed(self.wait_for.as_deref()).unwrap_or("load");
+                let mut v = json!({
+                    "op": "navigate",
+                    "url": self.url.as_deref().unwrap_or(""),
+                    "wait_for": wait_for,
+                    "timeout_ms": self.timeout_ms()
+                });
+                put(&mut v, "text", trimmed(self.text.as_deref()));
+                v
+            }
+            BrowserAction::Back | BrowserAction::Forward | BrowserAction::Reload => {
+                let mut v = json!({"op": self.action.as_str(), "timeout_ms": self.timeout_ms()});
+                put(&mut v, "wait_for", trimmed(self.wait_for.as_deref()));
+                put(&mut v, "text", trimmed(self.text.as_deref()));
+                v
+            }
+            BrowserAction::Wait => {
+                let mut v = json!({"op": "wait", "timeout_ms": self.timeout_ms()});
+                put(&mut v, "wait_for", trimmed(self.wait_for.as_deref()));
+                put(&mut v, "text", trimmed(self.text.as_deref()));
+                v
+            }
+            BrowserAction::Act => {
+                let mut v = json!({
+                    "op": "act",
+                    "id": self.node_id.as_deref().unwrap_or(""),
+                    "action": self.node_action.as_deref().unwrap_or("")
+                });
+                put(&mut v, "value", self.value.as_deref());
+                v
+            }
+            BrowserAction::Press => {
+                json!({"op": "press", "key": self.key.as_deref().unwrap_or("")})
+            }
+            BrowserAction::ClickAt => json!({
+                "op": "click_at",
+                "x": self.x.unwrap_or_default(),
+                "y": self.y.unwrap_or_default()
+            }),
+            BrowserAction::Eval => {
+                json!({"op": "eval", "expr": self.expr.as_deref().unwrap_or("")})
+            }
         }
-        if let Some(x) = self.x {
-            v["x"] = json!(x);
+    }
+
+    /// The one command her PC runs on the SSH route: `lucinet-ctl --json` with a
+    /// subcommand, every argument either a number or a single-quoted word. An
+    /// `act` takes no `version` here — `lucinet-ctl` resolves the node itself.
+    pub(crate) fn ctl_command(&self) -> String {
+        let mut out = String::from(LUCINET_CTL);
+        out.push_str(" --json");
+        match self.action {
+            BrowserAction::Status => out.push_str(" status"),
+            BrowserAction::Tree => out.push_str(" tree"),
+            BrowserAction::Find => {
+                out.push_str(&format!(" find {}", arg(self.query.as_deref())));
+                if let Some(role) = trimmed(self.role.as_deref()) {
+                    out.push_str(&format!(" --role {}", shell_quote(role)));
+                }
+                if let Some(limit) = self.limit {
+                    out.push_str(&format!(" --limit {limit}"));
+                }
+            }
+            BrowserAction::TabsList => out.push_str(" tabs list"),
+            BrowserAction::TabsNew => {
+                out.push_str(" tabs new");
+                if let Some(url) = trimmed(self.url.as_deref()) {
+                    out.push_str(&format!(" {}", shell_quote(url)));
+                }
+            }
+            BrowserAction::TabsSwitch | BrowserAction::TabsClose => {
+                let verb = if matches!(self.action, BrowserAction::TabsSwitch) {
+                    "switch"
+                } else {
+                    "close"
+                };
+                // A tab id is a number; anything else is quoted rather than
+                // handed to the shell as a word of its own.
+                let id = match self.tab_id_u64() {
+                    Some(id) => id.to_string(),
+                    None => shell_quote(self.tab_id.as_deref().unwrap_or("")),
+                };
+                out.push_str(&format!(" tabs {verb} {id}"));
+            }
+            BrowserAction::Screenshot => {
+                out.push_str(&format!(" screenshot {}", shell_quote(SHOT_PATH)));
+            }
+            BrowserAction::Console => {
+                out.push_str(" console");
+                if let Some(limit) = self.limit {
+                    out.push_str(&format!(" --limit {limit}"));
+                }
+            }
+            BrowserAction::Inspect => {
+                out.push_str(" inspect");
+                if let (Some(x), Some(y)) = (self.x, self.y) {
+                    out.push_str(&format!(" --at {x},{y}"));
+                } else if let Some(selector) = trimmed(self.selector.as_deref()) {
+                    out.push_str(&format!(" --selector {}", shell_quote(selector)));
+                    if let Some(limit) = self.limit {
+                        out.push_str(&format!(" --limit {limit}"));
+                    }
+                } else if self.overlays == Some(true) {
+                    out.push_str(" --overlays");
+                }
+            }
+            BrowserAction::Navigate
+            | BrowserAction::Back
+            | BrowserAction::Forward
+            | BrowserAction::Reload => {
+                out.push_str(&format!(" {}", self.action.as_str()));
+                if matches!(self.action, BrowserAction::Navigate) {
+                    out.push_str(&format!(" {}", arg(self.url.as_deref())));
+                }
+                if let Some(wait_for) = trimmed(self.wait_for.as_deref()) {
+                    out.push_str(&format!(" --wait {}", shell_quote(wait_for)));
+                }
+                if let Some(text) = trimmed(self.text.as_deref()) {
+                    out.push_str(&format!(" --text {}", shell_quote(text)));
+                }
+                if let Some(ms) = self.timeout_ms {
+                    out.push_str(&format!(" --timeout {ms}"));
+                }
+            }
+            BrowserAction::Wait => {
+                out.push_str(&format!(" wait {}", arg(self.wait_for.as_deref())));
+                if let Some(text) = trimmed(self.text.as_deref()) {
+                    out.push_str(&format!(" {}", shell_quote(text)));
+                }
+                if let Some(ms) = self.timeout_ms {
+                    out.push_str(&format!(" --timeout {ms}"));
+                }
+            }
+            BrowserAction::Act => {
+                out.push_str(&format!(
+                    " act {} {}",
+                    arg(self.node_id.as_deref()),
+                    arg(self.node_action.as_deref())
+                ));
+                if let Some(value) = self.value.as_deref() {
+                    out.push_str(&format!(" {}", shell_quote(value)));
+                }
+            }
+            BrowserAction::Press => out.push_str(&format!(" press {}", arg(self.key.as_deref()))),
+            BrowserAction::ClickAt => out.push_str(&format!(
+                " click-at {} {}",
+                self.x.unwrap_or_default(),
+                self.y.unwrap_or_default()
+            )),
+            BrowserAction::Eval => out.push_str(&format!(" eval {}", arg(self.expr.as_deref()))),
         }
-        if let Some(y) = self.y {
-            v["y"] = json!(y);
-        }
-        if let Some(o) = self.overlays {
-            v["overlays"] = json!(o);
-        }
-        v
+        out
     }
 
     /// Strict checks before anything is sent to her PC: the url's scheme, the
-    /// node id, the key, and no control characters in the text a locator holds.
-    /// Typed text (`value`, `text`) is data: it is escaped on the wire and never
-    /// read as a locator.
+    /// node id, the tab id's number, the key, what `inspect` needs to look at,
+    /// and no control characters in the text a locator holds. Typed text
+    /// (`value`, `text`) is data: it is escaped on the wire and never read as a
+    /// locator.
     pub fn validate(&self) -> Result<(), String> {
         for (what, v) in [
             ("query", &self.query),
@@ -383,10 +584,22 @@ impl BrowserRequest {
             }
             BrowserAction::TabsSwitch | BrowserAction::TabsClose => {
                 need(&self.tab_id, "tab_id")?;
+                if self.tab_id_u64().is_none() {
+                    return Err("tab_id must be a number".to_string());
+                }
             }
             BrowserAction::ClickAt => {
                 if self.x.is_none() || self.y.is_none() {
                     return Err("click_at needs x and y".to_string());
+                }
+            }
+            BrowserAction::Inspect => {
+                if self.x.is_some() || self.y.is_some() {
+                    if self.x.is_none() || self.y.is_none() {
+                        return Err("inspect needs both x and y".to_string());
+                    }
+                } else if self.selector.is_none() && self.overlays != Some(true) {
+                    return Err("inspect needs x and y, a selector, or overlays: true".to_string());
                 }
             }
             BrowserAction::Eval => {
@@ -398,7 +611,6 @@ impl BrowserRequest {
             | BrowserAction::TabsList
             | BrowserAction::Screenshot
             | BrowserAction::Console
-            | BrowserAction::Inspect
             | BrowserAction::Back
             | BrowserAction::Forward
             | BrowserAction::Reload
@@ -411,12 +623,35 @@ impl BrowserRequest {
     fn limit(&self) -> Duration {
         Duration::from_millis(self.timeout_ms()) + MARGIN
     }
+
+    /// The tab id as the number `lucina-ax` takes; `validate` refuses anything
+    /// that is not one.
+    fn tab_id_u64(&self) -> Option<u64> {
+        self.tab_id.as_deref().and_then(|t| t.trim().parse().ok())
+    }
 }
 
 fn put(v: &mut Value, key: &str, s: Option<&str>) {
     if let Some(s) = s {
         v[key] = json!(s);
     }
+}
+
+fn put_limit(v: &mut Value, limit: Option<u32>) {
+    if let Some(limit) = limit {
+        v["limit"] = json!(limit);
+    }
+}
+
+/// An optional field as written: trimmed, and unset when it holds only
+/// whitespace.
+fn trimmed(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|t| !t.is_empty())
+}
+
+/// One single-quoted argument of the ssh command.
+fn arg(s: Option<&str>) -> String {
+    shell_quote(s.unwrap_or(""))
 }
 
 fn need<'a>(v: &'a Option<String>, what: &str) -> Result<&'a str, String> {
@@ -454,7 +689,6 @@ pub async fn run_browser_on(
     if req.is_mutating() {
         control().agent_call(SandboxId::Workspace, who)?;
     }
-    let payload = req.payload().to_string();
     tracing::info!(
         target: "lucina_browser",
         action = req.action.as_str(),
@@ -468,27 +702,54 @@ pub async fn run_browser_on(
             let stream = UnixStream::connect(path)
                 .await
                 .map_err(|e| Error::BrowserUnavailable(format!("{}: {e}", path.display())))?;
-            exchange(stream, &payload, limit).await
+            on_socket(stream, req, limit).await
         }
         BrowserEndpoint::Addr(addr) => {
             let stream = TcpStream::connect(addr.as_str())
                 .await
                 .map_err(|e| Error::BrowserUnavailable(format!("{addr}: {e}")))?;
-            exchange(stream, &payload, limit).await
+            on_socket(stream, req, limit).await
         }
-        BrowserEndpoint::Ssh { host, user } => over_ssh(host, user, &payload, limit).await,
+        BrowserEndpoint::Ssh { .. } => over_ssh(endpoint, &req.ctl_command(), limit).await,
         BrowserEndpoint::Missing(why) => Err(Error::BrowserUnavailable(why.clone())),
     }
 }
 
-/// One newline-delimited JSON exchange: the request line out, the answer back.
-async fn exchange<T>(stream: T, line: &str, limit: Duration) -> Result<Value, Error>
+/// One `lucina-ax` connection. An `act` travels as two lines on it, because the
+/// `version` it must carry is the version of the `tree` that named its node.
+async fn on_socket<T>(stream: T, req: &BrowserRequest, limit: Duration) -> Result<Value, Error>
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
     let (reader, mut writer) = tokio::io::split(stream);
-    let mut lines = BufReader::new(reader).lines();
-    timeout(limit, async {
+    let mut buf = BufReader::new(reader);
+    if !matches!(req.action, BrowserAction::Act) {
+        return round_trip(&mut buf, &mut writer, &req.payload().to_string(), limit).await;
+    }
+    let tree =
+        round_trip(&mut buf, &mut writer, &json!({"op": "tree"}).to_string(), limit).await?;
+    let version = tree.get("version").cloned().ok_or_else(|| {
+        Error::BrowserUnavailable(
+            "Lucinet's tree carried no version for the act".to_string(),
+        )
+    })?;
+    let mut act = req.payload();
+    act["version"] = version;
+    round_trip(&mut buf, &mut writer, &act.to_string(), limit).await
+}
+
+/// One request on an open connection: the line out, the answer back.
+async fn round_trip<R, W>(
+    buf: &mut BufReader<R>,
+    writer: &mut W,
+    line: &str,
+    limit: Duration,
+) -> Result<Value, Error>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let round = async {
         writer
             .write_all(line.as_bytes())
             .await
@@ -501,31 +762,52 @@ where
             .flush()
             .await
             .map_err(|e| Error::BrowserUnavailable(format!("Lucinet: {e}")))?;
-        while let Some(l) = lines
-            .next_line()
-            .await
-            .map_err(|e| Error::BrowserUnavailable(format!("Lucinet: {e}")))?
-        {
-            if l.trim().is_empty() {
-                continue;
+        let mut l = String::new();
+        loop {
+            l.clear();
+            match buf.read_line(&mut l).await {
+                Ok(0) => {
+                    return Err(Error::BrowserUnavailable(
+                        "Lucinet closed the socket without answering".to_string(),
+                    ));
+                }
+                Ok(_) => {
+                    let t = l.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    return parse_answer(t);
+                }
+                Err(e) => return Err(Error::BrowserUnavailable(format!("Lucinet: {e}"))),
             }
-            return parse_answer(&l);
         }
-        Err(Error::BrowserUnavailable(
-            "Lucinet closed the socket without answering".to_string(),
-        ))
-    })
-    .await
-    .map_err(|_| {
-        Error::BrowserUnavailable("Lucinet did not answer in time".to_string())
-    })?
+    };
+    match timeout(limit, round).await {
+        Ok(inner) => inner,
+        Err(_) => Err(Error::BrowserUnavailable(
+            "Lucinet did not answer in time".to_string(),
+        )),
+    }
 }
 
-/// One answer line: Lucinet's JSON, or its refusal of the request.
+/// One answer line: Lucinet's JSON, or its refusal of the request. Lucinet
+/// refuses with `ok: false` and the reason under `error` or under `why`.
 fn parse_answer(line: &str) -> Result<Value, Error> {
     let v: Value = serde_json::from_str(line.trim()).map_err(|_| {
         Error::BrowserUnavailable("Lucinet answered something that is not JSON".to_string())
     })?;
+    if v.get("ok") == Some(&json!(false)) {
+        let why = ["error", "why"]
+            .into_iter()
+            .filter_map(|k| v.get(k).filter(|e| !e.is_null()))
+            .next()
+            .map(|e| match e {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_else(|| "Lucinet refused the request".to_string());
+        return Err(Error::BrowserBadRequest(why));
+    }
     if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
         let message = match err {
             Value::String(s) => s.clone(),
@@ -536,15 +818,18 @@ fn parse_answer(line: &str) -> Result<Value, Error> {
     Ok(v)
 }
 
-/// Her PC over ssh: `lucinet-ctl --json '<payload>'`, the payload as one
-/// single-quoted argument, so nothing in it can end the word.
-async fn over_ssh(host: &str, user: &str, payload: &str, limit: Duration) -> Result<Value, Error> {
-    let host = ssh_word(host, "LUCINA_BROWSER_SSH")?;
-    let user = ssh_word(user, "LUCINA_BROWSER_SSH_USER")?;
-    let remote = format!("{LUCINET_CTL} --json {}", shell_quote(payload));
+/// Her PC over ssh: one `lucinet-ctl --json` subcommand, every argument either a
+/// number or single-quoted, so nothing in it can end the word.
+async fn over_ssh(
+    endpoint: &BrowserEndpoint,
+    command: &str,
+    limit: Duration,
+) -> Result<Value, Error> {
+    let dest = endpoint.ssh_destination()?;
     let mut cmd = Command::new("ssh");
-    cmd.arg(format!("{user}@{host}"))
-        .arg(remote)
+    cmd.args(SSH_OPTS)
+        .arg(dest)
+        .arg(command)
         .env_clear()
         .env(
             "HOME",
@@ -641,7 +926,8 @@ mod tests {
         req(json!({"action": "status"}))
     }
 
-    /// A Lucinet on a TCP port: `times` calls, each answered with its own action.
+    /// A Lucinet on a TCP port: `times` calls, each answered with the request
+    /// line it was sent.
     async fn echo_tcp(times: usize) -> (tokio::task::JoinHandle<()>, std::net::SocketAddr) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -652,7 +938,7 @@ mod tests {
                 let mut line = String::new();
                 BufReader::new(reader).read_line(&mut line).await.unwrap();
                 let got: Value = serde_json::from_str(line.trim()).unwrap();
-                let answer = json!({"ok": true, "action": got["action"], "url": got["url"]});
+                let answer = json!({"ok": true, "request": got});
                 writer
                     .write_all(format!("{answer}\n").as_bytes())
                     .await
@@ -662,7 +948,8 @@ mod tests {
         (handle, addr)
     }
 
-    /// A Lucinet on a unix socket: `times` calls, each answered with its own action.
+    /// A Lucinet on a unix socket: `times` calls, each answered with the request
+    /// line it was sent.
     async fn echo_unix(dir: &Path, times: usize) -> (tokio::task::JoinHandle<()>, PathBuf) {
         let path = dir.join("ax.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
@@ -673,7 +960,7 @@ mod tests {
                 let mut line = String::new();
                 BufReader::new(reader).read_line(&mut line).await.unwrap();
                 let got: Value = serde_json::from_str(line.trim()).unwrap();
-                let answer = json!({"ok": true, "action": got["action"]});
+                let answer = json!({"ok": true, "request": got});
                 writer
                     .write_all(format!("{answer}\n").as_bytes())
                     .await
@@ -681,6 +968,30 @@ mod tests {
             }
         });
         (handle, path)
+    }
+
+    /// A Lucinet that answers the `tree` of an `act` with a version, then answers
+    /// with the `act` line it was sent.
+    async fn tree_then_act() -> (tokio::task::JoinHandle<Value>, std::net::SocketAddr) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = tokio::io::split(stream);
+            let mut buf = BufReader::new(reader);
+            let mut line = String::new();
+            buf.read_line(&mut line).await.unwrap();
+            let tree: Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(tree, json!({"op": "tree"}), "the tree comes first");
+            writer
+                .write_all(b"{\"ok\": true, \"version\": 7}\n")
+                .await
+                .unwrap();
+            let mut act = String::new();
+            buf.read_line(&mut act).await.unwrap();
+            serde_json::from_str(act.trim()).unwrap()
+        });
+        (handle, addr)
     }
 
     /// A Lucinet that reads the call and then closes without answering.
@@ -719,7 +1030,7 @@ mod tests {
             e,
             BrowserEndpoint::Ssh {
                 host: "tetris".to_owned(),
-                user: DEFAULT_SSH_USER.to_owned(),
+                user: None,
             }
         );
         let e = BrowserEndpoint::from_lookup(env(&[
@@ -780,7 +1091,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(out, json!({"ok": true, "action": "status", "url": null}));
+        assert_eq!(out["request"], json!({"op": "status"}));
         server.await.unwrap();
     }
 
@@ -795,7 +1106,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(out, json!({"ok": true, "action": "find"}));
+        assert_eq!(
+            out["request"],
+            json!({"op": "find", "query": "wolt", "role": "link", "limit": 12})
+        );
         server.await.unwrap();
     }
 
@@ -812,8 +1126,13 @@ mod tests {
         );
         control().release(SandboxId::Workspace, "test");
         assert_eq!(
-            run_browser_on(&endpoint, "lucina", &go).await.unwrap()["action"],
-            "navigate"
+            run_browser_on(&endpoint, "lucina", &go).await.unwrap()["request"],
+            json!({
+                "op": "navigate",
+                "url": "https://example.com",
+                "wait_for": "load",
+                "timeout_ms": DEFAULT_TIMEOUT_MS
+            })
         );
         server.await.unwrap();
     }
@@ -884,12 +1203,90 @@ mod tests {
     }
 
     #[test]
-    fn the_payload_carries_the_action_and_only_what_is_set() {
+    fn the_payload_is_the_lucina_ax_line_and_only_what_the_op_reads() {
+        assert_eq!(status().payload(), json!({"op": "status"}));
+        assert_eq!(req(json!({"action": "tree"})).payload(), json!({"op": "tree"}));
         assert_eq!(
-            req(json!({"action": "find", "query": "wolt", "limit": 30, "timeout_ms": 0}))
-                .payload(),
-            json!({"action": "find", "query": "wolt", "limit": 30, "timeoutMs": 1})
+            req(json!({"action": "screenshot"})).payload(),
+            json!({"op": "screenshot", "path": "/run/lucina/net/browser-shot.png"})
         );
+        assert_eq!(
+            req(json!({"action": "console", "limit": 20})).payload(),
+            json!({"op": "console", "limit": 20})
+        );
+        assert_eq!(
+            req(json!({"action": "find", "query": "wolt", "role": "link", "limit": 30}))
+                .payload(),
+            json!({"op": "find", "query": "wolt", "role": "link", "limit": 30})
+        );
+        // The tabs are one op with an action of its own, and numbered tabs.
+        assert_eq!(
+            req(json!({"action": "tabs_list"})).payload(),
+            json!({"op": "tabs", "action": "list"})
+        );
+        assert_eq!(
+            req(json!({"action": "tabs_new", "url": "https://example.com"})).payload(),
+            json!({"op": "tabs", "action": "new", "url": "https://example.com"})
+        );
+        assert_eq!(
+            req(json!({"action": "tabs_switch", "tab_id": "7"})).payload(),
+            json!({"op": "tabs", "action": "switch", "id": 7})
+        );
+        assert_eq!(
+            req(json!({"action": "tabs_close", "tab_id": " 9 "})).payload(),
+            json!({"op": "tabs", "action": "close", "id": 9})
+        );
+        // A navigate that says nothing waits for the load, and always says how
+        // long it may take.
+        assert_eq!(
+            req(json!({"action": "navigate", "url": "https://example.com"})).payload(),
+            json!({
+                "op": "navigate",
+                "url": "https://example.com",
+                "wait_for": "load",
+                "timeout_ms": DEFAULT_TIMEOUT_MS
+            })
+        );
+        assert_eq!(
+            req(json!({
+                "action": "reload",
+                "wait_for": "#main",
+                "text": "hei",
+                "timeout_ms": 0
+            }))
+            .payload(),
+            json!({"op": "reload", "wait_for": "#main", "text": "hei", "timeout_ms": 1})
+        );
+        assert_eq!(
+            req(json!({"action": "wait", "wait_for": "button", "timeout_ms": 2500})).payload(),
+            json!({"op": "wait", "wait_for": "button", "timeout_ms": 2500})
+        );
+        // One node, the pixels at a point, or what is drawn over that point.
+        assert_eq!(
+            req(json!({"action": "inspect", "x": 12, "y": 34})).payload(),
+            json!({"op": "inspect", "x": 12, "y": 34})
+        );
+        assert_eq!(
+            req(json!({"action": "inspect", "selector": "a", "limit": 5})).payload(),
+            json!({"op": "inspect", "selector": "a", "limit": 5})
+        );
+        assert_eq!(
+            req(json!({"action": "inspect", "overlays": true})).payload(),
+            json!({"op": "inspect", "overlays": true})
+        );
+        assert_eq!(
+            req(json!({"action": "click_at", "x": 1, "y": 2})).payload(),
+            json!({"op": "click_at", "x": 1, "y": 2})
+        );
+        assert_eq!(
+            req(json!({"action": "press", "key": "Enter"})).payload(),
+            json!({"op": "press", "key": "Enter"})
+        );
+        assert_eq!(
+            req(json!({"action": "eval", "expr": "document.title"})).payload(),
+            json!({"op": "eval", "expr": "document.title"})
+        );
+        // An act carries no version of its own: the tree on the connection does.
         let act = req(json!({
             "action": "act",
             "node_id": "0123456789abcdef",
@@ -899,11 +1296,10 @@ mod tests {
         assert_eq!(
             act.payload(),
             json!({
-                "action": "act",
-                "node_id": "0123456789abcdef",
-                "node_action": "type",
-                "value": "hei",
-                "timeoutMs": 10000
+                "op": "act",
+                "id": "0123456789abcdef",
+                "action": "type",
+                "value": "hei"
             })
         );
         assert_eq!(status().timeout_ms(), DEFAULT_TIMEOUT_MS);
@@ -913,30 +1309,31 @@ mod tests {
     }
 
     #[test]
-    fn every_action_name_is_the_one_on_the_wire() {
-        for name in [
-            "status",
-            "tree",
-            "find",
-            "tabs_list",
-            "screenshot",
-            "console",
-            "inspect",
-            "navigate",
-            "back",
-            "forward",
-            "reload",
-            "wait",
-            "act",
-            "tabs_new",
-            "tabs_switch",
-            "tabs_close",
-            "press",
-            "click_at",
-            "eval",
+    fn every_action_name_is_the_op_it_sends() {
+        for (name, op) in [
+            ("status", "status"),
+            ("tree", "tree"),
+            ("find", "find"),
+            ("tabs_list", "tabs"),
+            ("screenshot", "screenshot"),
+            ("console", "console"),
+            ("inspect", "inspect"),
+            ("navigate", "navigate"),
+            ("back", "back"),
+            ("forward", "forward"),
+            ("reload", "reload"),
+            ("wait", "wait"),
+            ("act", "act"),
+            ("tabs_new", "tabs"),
+            ("tabs_switch", "tabs"),
+            ("tabs_close", "tabs"),
+            ("press", "press"),
+            ("click_at", "click_at"),
+            ("eval", "eval"),
         ] {
             let r = req(json!({"action": name}));
-            assert_eq!(r.payload()["action"], json!(name));
+            assert_eq!(r.action.as_str(), name);
+            assert_eq!(r.payload()["op"], json!(op));
             assert_eq!(
                 r.is_mutating(),
                 matches!(
@@ -1040,7 +1437,29 @@ mod tests {
         let mut tabs = req(json!({"action": "tabs_switch"}));
         assert!(tabs.validate().is_err(), "tabs_switch needs a tab_id");
         tabs.tab_id = Some("t1".to_owned());
+        assert!(tabs.validate().is_err(), "a tab id is a number");
+        tabs.tab_id = Some("7".to_owned());
         assert!(tabs.validate().is_ok());
+        assert!(req(json!({"action": "tabs_close", "tab_id": "9"}))
+            .validate()
+            .is_ok());
+
+        let mut look = req(json!({"action": "inspect"}));
+        assert!(look.validate().is_err(), "inspect has nothing to look at");
+        look.x = Some(1);
+        assert!(look.validate().is_err(), "inspect needs both pixels");
+        look.y = Some(2);
+        assert!(look.validate().is_ok());
+        look.x = None;
+        look.y = None;
+        look.selector = Some("a".to_owned());
+        assert!(look.validate().is_ok());
+        look.selector = None;
+        look.overlays = Some(false);
+        assert!(look.validate().is_err(), "overlays: false looks at nothing");
+        look.overlays = Some(true);
+        assert!(look.validate().is_ok());
+
         let mut click = req(json!({"action": "click_at"}));
         click.x = Some(3);
         assert!(click.validate().is_err(), "click_at needs both pixels");
@@ -1075,5 +1494,209 @@ mod tests {
             shell_quote(r#"{"action":"press","key":"Enter"}"#),
             r#"'{"action":"press","key":"Enter"}'"#
         );
+    }
+
+    #[tokio::test]
+    async fn an_act_is_two_lines_and_carries_the_version_of_the_tree() {
+        let (server, addr) = tree_then_act().await;
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let act = req(json!({
+            "action": "act",
+            "node_id": "0123456789abcdef",
+            "node_action": "click"
+        }));
+        let out = on_socket(stream, &act, Duration::from_secs(20)).await.unwrap();
+        assert_eq!(
+            out,
+            json!({
+                "op": "act",
+                "id": "0123456789abcdef",
+                "action": "click",
+                "version": 7
+            })
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_only_says_ok_false_is_a_bad_request() {
+        for (answer, why) in [
+            (r#"{"ok": false, "error": "no such node"}"#, "no such node"),
+            (r#"{"ok": false, "why": "the page moved on"}"#, "the page moved on"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = tokio::io::split(stream);
+                let mut line = String::new();
+                BufReader::new(reader).read_line(&mut line).await.unwrap();
+                writer
+                    .write_all(format!("{answer}\n").as_bytes())
+                    .await
+                    .unwrap();
+            });
+            let e = run_browser_on(
+                &BrowserEndpoint::Addr(addr.to_string()),
+                "lucina",
+                &status(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(e, Error::BrowserBadRequest(why.to_owned()));
+            assert_eq!(e.code(), "bad_request");
+            server.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn the_ssh_route_runs_one_lucinet_ctl_subcommand() {
+        let cmd = |body: Value| req(body).ctl_command();
+        assert_eq!(
+            cmd(json!({"action": "status"})),
+            "/usr/local/bin/lucinet-ctl --json status"
+        );
+        assert_eq!(
+            cmd(json!({"action": "tree"})),
+            "/usr/local/bin/lucinet-ctl --json tree"
+        );
+        assert_eq!(
+            cmd(json!({"action": "find", "query": "wolt", "role": "link", "limit": 12})),
+            "/usr/local/bin/lucinet-ctl --json find 'wolt' --role 'link' --limit 12"
+        );
+        assert_eq!(
+            cmd(json!({"action": "find", "query": "wolt"})),
+            "/usr/local/bin/lucinet-ctl --json find 'wolt'"
+        );
+        assert_eq!(
+            cmd(json!({
+                "action": "act",
+                "node_id": "0123456789abcdef",
+                "node_action": "type",
+                "value": "hei"
+            })),
+            "/usr/local/bin/lucinet-ctl --json act '0123456789abcdef' 'type' 'hei'"
+        );
+        assert_eq!(
+            cmd(json!({
+                "action": "navigate",
+                "url": "https://example.com",
+                "wait_for": "#main",
+                "text": "hei",
+                "timeout_ms": 3000
+            })),
+            "/usr/local/bin/lucinet-ctl --json navigate 'https://example.com' --wait '#main' --text 'hei' --timeout 3000"
+        );
+        assert_eq!(
+            cmd(json!({"action": "reload"})),
+            "/usr/local/bin/lucinet-ctl --json reload"
+        );
+        assert_eq!(
+            cmd(json!({"action": "back", "timeout_ms": 1500})),
+            "/usr/local/bin/lucinet-ctl --json back --timeout 1500"
+        );
+        assert_eq!(
+            cmd(json!({"action": "wait", "wait_for": "button", "text": "hei", "timeout_ms": 2000})),
+            "/usr/local/bin/lucinet-ctl --json wait 'button' 'hei' --timeout 2000"
+        );
+        assert_eq!(
+            cmd(json!({"action": "tabs_list"})),
+            "/usr/local/bin/lucinet-ctl --json tabs list"
+        );
+        assert_eq!(
+            cmd(json!({"action": "tabs_new"})),
+            "/usr/local/bin/lucinet-ctl --json tabs new"
+        );
+        assert_eq!(
+            cmd(json!({"action": "tabs_new", "url": "https://example.com"})),
+            "/usr/local/bin/lucinet-ctl --json tabs new 'https://example.com'"
+        );
+        assert_eq!(
+            cmd(json!({"action": "tabs_switch", "tab_id": "7"})),
+            "/usr/local/bin/lucinet-ctl --json tabs switch 7"
+        );
+        assert_eq!(
+            cmd(json!({"action": "tabs_close", "tab_id": "7"})),
+            "/usr/local/bin/lucinet-ctl --json tabs close 7"
+        );
+        assert_eq!(
+            cmd(json!({"action": "press", "key": "Enter"})),
+            "/usr/local/bin/lucinet-ctl --json press 'Enter'"
+        );
+        assert_eq!(
+            cmd(json!({"action": "screenshot"})),
+            "/usr/local/bin/lucinet-ctl --json screenshot '/run/lucina/net/browser-shot.png'"
+        );
+        assert_eq!(
+            cmd(json!({"action": "eval", "expr": "document.title"})),
+            "/usr/local/bin/lucinet-ctl --json eval 'document.title'"
+        );
+        assert_eq!(
+            cmd(json!({"action": "inspect", "x": 12, "y": 34})),
+            "/usr/local/bin/lucinet-ctl --json inspect --at 12,34"
+        );
+        assert_eq!(
+            cmd(json!({"action": "inspect", "selector": "a", "limit": 5})),
+            "/usr/local/bin/lucinet-ctl --json inspect --selector 'a' --limit 5"
+        );
+        assert_eq!(
+            cmd(json!({"action": "inspect", "overlays": true})),
+            "/usr/local/bin/lucinet-ctl --json inspect --overlays"
+        );
+        assert_eq!(
+            cmd(json!({"action": "click_at", "x": 1, "y": 2})),
+            "/usr/local/bin/lucinet-ctl --json click-at 1 2"
+        );
+        assert_eq!(
+            cmd(json!({"action": "console", "limit": 20})),
+            "/usr/local/bin/lucinet-ctl --json console --limit 20"
+        );
+        // A quote in typed text cannot end the word it is in.
+        assert_eq!(
+            cmd(json!({"action": "eval", "expr": "'; shutdown now; '"})),
+            "/usr/local/bin/lucinet-ctl --json eval ''\\''; shutdown now; '\\''"
+        );
+    }
+
+    #[test]
+    fn ssh_goes_to_the_bare_host_when_no_user_is_named() {
+        // Her PC's own `~/.ssh/config` names the account and its key, so forcing
+        // `tetris@tetris` would fail the very host this is meant to reach.
+        let bare = BrowserEndpoint::Ssh {
+            host: "tetris".to_owned(),
+            user: None,
+        };
+        assert_eq!(bare.ssh_destination().unwrap(), "tetris");
+        let named = BrowserEndpoint::Ssh {
+            host: "tetris".to_owned(),
+            user: Some("nez".to_owned()),
+        };
+        assert_eq!(named.ssh_destination().unwrap(), "nez@tetris");
+        // With no user named the environment leaves the route bare too.
+        let e = BrowserEndpoint::from_lookup(env(&[("LUCINA_BROWSER_SSH", "tetris")]));
+        assert!(matches!(e, BrowserEndpoint::Ssh { user: None, .. }));
+        assert_eq!(e.ssh_destination().unwrap(), "tetris");
+        let e = BrowserEndpoint::from_lookup(env(&[
+            ("LUCINA_BROWSER_SSH", "tetris"),
+            ("LUCINA_BROWSER_SSH_USER", "nez"),
+        ]));
+        assert_eq!(e.ssh_destination().unwrap(), "nez@tetris");
+        // A name that is not a bare word is refused, not handed to the shell.
+        let bad_host = BrowserEndpoint::Ssh {
+            host: "tetris; rm -rf /".to_owned(),
+            user: None,
+        };
+        assert!(bad_host.ssh_destination().is_err());
+        let bad_user = BrowserEndpoint::Ssh {
+            host: "tetris".to_owned(),
+            user: Some("nez && id".to_owned()),
+        };
+        assert!(bad_user.ssh_destination().is_err());
+        // The other routes run no command at all.
+        assert!(BrowserEndpoint::Missing(NO_ENDPOINT.to_owned())
+            .ssh_destination()
+            .is_err());
     }
 }

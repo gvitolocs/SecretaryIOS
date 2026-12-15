@@ -974,7 +974,8 @@ mod tests {
         }))
         .unwrap();
         assert!(good.is_mutating());
-        assert_eq!(good.payload()["timeoutMs"], json!(5000));
+        assert_eq!(good.payload()["op"], json!("navigate"));
+        assert_eq!(good.payload()["timeout_ms"], json!(5000));
         for bad in [
             json!({"action": "navigate"}),
             json!({"action": "fly"}),
