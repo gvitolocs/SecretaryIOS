@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests of the two halves of the browser secret fill (docs/lucina-rust/BROWSER-SECRET-FILL.md).
 
-    python3 -m unittest deploy/tetris/test_lucinet_fill.py
+    python3 -m unittest deploy/lucina-rs/test_lucinet_fill.py
 
 Nothing here needs X11, ssh, LucinaNet or a value on disk: `xdotool`, `ssh`, the lucina-ax
 socket and stdin are stubs, and the two scripts are loaded by path because they carry no `.py`
@@ -15,7 +15,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 FILL = ROOT / "deploy" / "lucina-rs" / "lucinet-fill"
-HELPER = ROOT / "deploy" / "tetris" / "lucinet-fill-secret"
+HELPER = ROOT / "deploy" / "lucina-rs" / "lucinet-fill-secret"
 
 SECRET = "sup3r-s3cret-value-never-printed"
 NODE = "00000000000053a0"
@@ -311,7 +311,7 @@ class FillTest(unittest.TestCase):
 
 
 class HelperWindowTest(unittest.TestCase):
-    """`deploy/tetris/lucinet-fill-secret`, `--target=window`: the window match and the typing."""
+    """`deploy/lucina-rs/lucinet-fill-secret`, `--target=window`: the window match and the typing."""
 
     def setUp(self):
         self.helper = load(HELPER, "lucinet_fill_secret_under_test")

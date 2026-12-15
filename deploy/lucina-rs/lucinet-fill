@@ -21,7 +21,7 @@ re-checked here and filtered to those keys.
 
 No shell runs on either side with the value: ssh's remote command is a fixed path plus one
 argument per flag, each matched against a strict pattern below and then quoted. See
-deploy/tetris/lucinet-fill-secret for the checks on tetris and deploy/tetris/test_lucinet_fill.py
+deploy/lucina-rs/lucinet-fill-secret for the checks on tetris and deploy/lucina-rs/test_lucinet_fill.py
 for both halves.
 """
 import base64, json, os, re, shlex, subprocess, sys

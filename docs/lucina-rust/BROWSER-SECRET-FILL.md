@@ -70,7 +70,7 @@ through in words.
   (`/usr/local/bin/lucinet-fill-secret --target … …`), writing the value to that command's stdin.
   Every flag is matched against a strict pattern before `ssh` is started, and each is quoted
   separately, so the remote command is a program and its arguments.
-- `lucinet-fill-secret` (deploy/tetris/lucinet-fill-secret, installed root:root 0755 in
+- `lucinet-fill-secret` (deploy/lucina-rs/lucinet-fill-secret, installed root:root 0755 in
   /usr/local/bin) drops to the desktop user — the owner of `/run/voxl/Xauthority` or of a
   LucinaNet socket, else `tetris` — and checks, in order.
 
@@ -122,7 +122,7 @@ error code. Neither ever prints a value.
   a running mock secretary-server (filled, asked for, refused, reported).
 - `crates/lucina-secrets/src/plan.rs`: every `lucinet-fill` argv shape passes `check_run`, and a
   shell or a metacharacter in any flag still fails.
-- `deploy/tetris/test_lucinet_fill.py`: both scripts' CLI, title decoding, `no_window`,
+- `deploy/lucina-rs/test_lucinet_fill.py`: both scripts' CLI, title decoding, `no_window`,
   `ambiguous_window`, activation, click, clearing, typing, submit — and the value never appears in
   stdout or stderr, not even on an error.
 
