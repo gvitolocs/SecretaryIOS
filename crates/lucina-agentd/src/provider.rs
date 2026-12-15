@@ -24,6 +24,28 @@ impl ProviderError {
     }
 }
 
+/// Refuse a session whose provider executable is not there, before a process is spawned.
+/// The message names the missing path so the owner can see exactly what is absent.
+pub fn check_executable(bin: &std::path::Path) -> Result<(), ProviderError> {
+    if !bin.is_file() {
+        return Err(ProviderError::new(format!(
+            "MISSING_EXECUTABLE: executable not found at {}",
+            bin.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a session whose working directory is not there, before a process is spawned.
+pub fn check_workspace(cwd: &str) -> Result<(), ProviderError> {
+    if !std::path::Path::new(cwd).is_dir() {
+        return Err(ProviderError::new(format!(
+            "WORKSPACE_MISSING: working directory does not exist: {cwd}"
+        )));
+    }
+    Ok(())
+}
+
 /// What a session is started with.
 #[derive(Debug, Clone, Default)]
 pub struct SessionConfig {
@@ -40,6 +62,10 @@ pub struct SessionConfig {
     /// The agent opted into the Juno shell tool (`codecor.juno=bash`): the provider
     /// attaches `lagent juno-mcp` (`juno_bash`) beside its own MCP server.
     pub juno_tool: bool,
+    /// The agent opted into the browser research tool (`lucina.browser=true`): the provider
+    /// attaches the `lucina-browser` MCP server (`lagent browser-mcp`, backed by LucinaNet on
+    /// tetris) beside its own.
+    pub browser: bool,
 }
 
 /// What a rewind asks of a session (Paseo `revertConversation` / `revertFiles` /

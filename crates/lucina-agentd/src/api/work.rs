@@ -38,6 +38,7 @@ pub fn routes() -> Router<Manager> {
     Router::new()
         .route("/work", get(list).post(start))
         .route("/work/{id}", get(show))
+        .route("/work/{id}/logs", get(logs))
         .route("/work/{id}/wait", post(wait))
         .route("/work/{id}/resume", post(resume))
 }
@@ -99,6 +100,23 @@ async fn list(State(m): State<Manager>, Query(q): Query<ListQuery>) -> ApiResult
 
 async fn show(State(m): State<Manager>, Path(id): Path<String>) -> ApiResult {
     to_json(m.work_get(&id)?)
+}
+
+#[derive(Deserialize, Default)]
+struct LogsQuery {
+    #[serde(default)]
+    tail: Option<usize>,
+}
+
+/// The tail of a work job's lane log (LA-C156): `?tail=` is the number of lines, capped at 1000.
+/// A queued job with no log yet answers `text: ""`, not an error.
+async fn logs(
+    State(m): State<Manager>,
+    Path(id): Path<String>,
+    Query(q): Query<LogsQuery>,
+) -> ApiResult {
+    let tail = q.tail.unwrap_or(200).min(1000);
+    to_json(m.work_logs(&id, tail).await?)
 }
 
 #[derive(Deserialize, Default)]

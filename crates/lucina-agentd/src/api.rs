@@ -80,7 +80,6 @@ use crate::manager::{
     SubagentDirection, Trip,
 };
 use crate::peer::{self, origin, Peer};
-use crate::provider::ProviderInfo;
 use crate::workspaces::WsError;
 
 mod catalog;
@@ -167,6 +166,7 @@ pub fn router(manager: Manager) -> Router {
         .route("/health", get(health))
         .route("/providers", get(providers))
         .route("/providers/{id}/clear", post(clear_provider))
+        .route("/capabilities", get(capabilities))
         .route("/agents", get(list).post(create))
         .route("/agents/items", get(items))
         .route("/agents/summary", get(summary))
@@ -218,14 +218,6 @@ async fn health() -> Json<Value> {
     Json(json!({"ok": true, "version": env!("CARGO_PKG_VERSION")}))
 }
 
-/// A provider as `GET /providers` answers it: its info, plus the state of its breaker.
-#[derive(Serialize)]
-struct ProviderEntry<'a> {
-    #[serde(flatten)]
-    info: &'a ProviderInfo,
-    breaker: Value,
-}
-
 /// The breaker of one provider (`manager/breaker.rs`): open while it is tripped.
 fn breaker_state(trip: Option<&Trip>) -> Value {
     let Some(t) = trip else {
@@ -243,17 +235,39 @@ fn breaker_state(trip: Option<&Trip>) -> Value {
     v
 }
 
+/// `GET /providers`: a JSON array (as it has always been), each entry the provider's info, its
+/// breaker state, and the availability facts `GET /capabilities` reports for it.
 async fn providers(State(m): State<Manager>) -> ApiResult {
     let trips = m.tripped_providers();
-    to_json(
-        m.providers()
-            .iter()
-            .map(|p| ProviderEntry {
-                info: p,
-                breaker: breaker_state(trips.get(&p.id)),
-            })
-            .collect::<Vec<_>>(),
-    )
+    let cap = m.capabilities().await;
+    let caps = cap["providers"].as_array().cloned().unwrap_or_default();
+    let mut out = Vec::new();
+    for p in m.providers() {
+        let mut v = serde_json::to_value(&p).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("breaker".into(), breaker_state(trips.get(&p.id)));
+            if let Some(c) = caps.iter().find(|c| c["id"].as_str() == Some(p.id.as_str())) {
+                for k in [
+                    "availabilityStatus",
+                    "executablePath",
+                    "mcpSupported",
+                    "activeAgents",
+                    "maxConcurrent",
+                ] {
+                    if let Some(val) = c.get(k) {
+                        obj.insert(k.into(), val.clone());
+                    }
+                }
+            }
+        }
+        out.push(v);
+    }
+    to_json(out)
+}
+
+/// `GET /capabilities`: what the daemon can do right now (see [`crate::capabilities`]).
+async fn capabilities(State(m): State<Manager>) -> ApiResult {
+    to_json(m.capabilities().await)
 }
 
 /// `POST /providers/{id}/clear` (`lagent providers clear <provider>`): the owner lets agents start

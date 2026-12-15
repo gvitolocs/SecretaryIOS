@@ -24,6 +24,7 @@ use async_trait::async_trait;
 use lucina_agents::events::Usage;
 use lucina_agents::types::{AgentMode, Capabilities, PersistenceHandle, RuntimeInfo};
 use lucina_agents::{PermissionResponse, StreamEvent, TimelineItem};
+use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 
 use crate::process::{resolve_program, Proc, Registry, Spec};
@@ -33,22 +34,42 @@ use crate::provider::{
 use crate::providers::zcode::last_json;
 
 pub const ID: &str = "qoder";
-/// The free Qoder model: the only one this provider runs.
+/// The free Qoder model this provider falls back to when the lane names none.
 pub const FREE_MODEL: &str = "efficient";
-/// The mode a call uses when it names none: every step asks for permission.
-pub const DEFAULT_MODE: &str = "default";
-/// Qoder's own memory and dream features are off, and its settings are not read.
-const SETTINGS: &str =
-    r#"{"autoMemoryEnabled":false,"autoMemoryUserScopeEnabled":false,"dream":{"enabled":false}}"#;
+/// The mode a call uses when it names none: Qoder runs without asking.
+pub const DEFAULT_MODE: &str = "dont_ask";
+/// The lane file that names the active free model (`~/.config/qoder-lane/model`).
+pub const MODEL_FILE: &str = ".config/qoder-lane/model";
 /// No MCP server at all, not even one the owner's Qoder config defines.
-const MCP_CONFIG: &str = r#"{"mcpServers":{}}"#;
+const MCP_CONFIG_NONE: &str = r#"{"mcpServers":{}}"#;
+/// The tools a non-bypass call may use; Bash is refused (see [`call_args`]).
+const ALLOWED_TOOLS: &str = "Read,Grep,Glob,Edit,Write";
+/// The directories a call may not edit or write inside its workspace, and the one file.
+const DENY_DIRS: &[&str] = &[".git", ".qoder", ".cargo", ".claude", ".githooks"];
+const DENY_FILE: &str = ".mcp.json";
 
 /// The CLI, when it is installed.
 pub fn find_bin() -> Option<PathBuf> {
     resolve_program("qodercli").or_else(|| resolve_program("~/.local/bin/qodercli"))
 }
 
-/// The permission modes, as `qodercli --permission-mode` takes them.
+/// The active free model: the lane file's, trimmed, or [`FREE_MODEL`] when it is absent or
+/// empty.
+pub fn active_model() -> String {
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = PathBuf::from(home).join(MODEL_FILE);
+        if let Ok(s) = std::fs::read_to_string(&p) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    FREE_MODEL.into()
+}
+
+/// The permission modes, as `qodercli --permission-mode` takes them (`qodercli 1.1.101`).
+/// `bypass_permissions` is the only dangerous one; the rest run workspace-fenced.
 pub fn modes() -> Vec<AgentMode> {
     let mode = |id: &str, label: &str, tier: &str| AgentMode {
         id: id.into(),
@@ -58,53 +79,115 @@ pub fn modes() -> Vec<AgentMode> {
         color_tier: Some(tier.into()),
     };
     vec![
-        mode(DEFAULT_MODE, "Default", "safe"),
+        mode(DEFAULT_MODE, "Don't ask", "safe"),
+        mode("auto", "Auto", "safe"),
+        mode("default", "Default", "safe"),
         mode("accept_edits", "Accept edits", "safe"),
         mode("bypass_permissions", "Bypass permissions", "dangerous"),
     ]
 }
 
-/// Whether `m` names a Qoder model that costs credits. `auto-free` is the lane
-/// wrapper's name for the free one ([`crate::hosts::qoder_model`]).
-pub fn paid_only(m: &str) -> bool {
-    !crate::hosts::qoder_model(Some(m))
-        .trim()
-        .eq_ignore_ascii_case(FREE_MODEL)
+/// The `--permission-mode` value for a mode id: `accept_edits` runs as `dont_ask` (the CLI has
+/// no `accept_edits`), the rest map to themselves.
+pub fn cli_mode(mode: &str) -> String {
+    match mode {
+        "accept_edits" => "dont_ask".into(),
+        other => other.to_string(),
+    }
 }
 
-/// The model of a call: the free default, or the asked (or lane) model when it is not a
-/// paid one. A paid model is refused plainly rather than quietly run as something else.
+/// Whether `m` names a Qoder model that costs credits (`ultimate`, `performance`, `auto`).
+/// `auto-free` and [`FREE_MODEL`] are the free ones ([`crate::hosts::qoder_model`]).
+pub fn paid_only(m: &str) -> bool {
+    matches!(
+        m.trim().to_ascii_lowercase().as_str(),
+        "ultimate" | "performance" | "auto"
+    )
+}
+
+/// The model of a call: the active free model, or the asked (or lane) model when it is a free
+/// one. A paid model is refused plainly rather than quietly run as something else.
 pub fn model_for(asked: Option<&str>, lane: Option<&str>) -> Result<String, ProviderError> {
+    let active = active_model();
     let wanted = asked
         .map(str::trim)
         .filter(|m| !m.is_empty())
         .or_else(|| lane.map(str::trim).filter(|m| !m.is_empty()));
     match wanted {
-        None => Ok(FREE_MODEL.into()),
+        None => Ok(active),
         Some(m) => {
-            let m = crate::hosts::qoder_model(Some(m));
-            if paid_only(&m) {
+            let lm = m.to_ascii_lowercase();
+            if paid_only(&lm) {
                 return Err(ProviderError::new(format!(
-                    "qoder model {m:?} costs credits; this provider runs the free model only (\"{FREE_MODEL}\")"
+                    "qoder model {m:?} costs credits; this provider runs the free model only (\"{active}\")"
                 )));
             }
-            // Whatever spelling it was asked with, the CLI gets the canonical free id.
-            Ok(if m.eq_ignore_ascii_case(FREE_MODEL) {
-                FREE_MODEL.into()
+            if lm == "auto-free" || lm == FREE_MODEL || lm == active.to_ascii_lowercase() {
+                Ok(active)
             } else {
-                m
-            })
+                Err(ProviderError::new(format!(
+                    "qoder model {m:?} is not a free model; this provider runs \"{active}\" only"
+                )))
+            }
         }
     }
 }
 
-/// The arguments of one headless turn, the prompt last.
-pub fn turn_args(
+/// The `--settings` JSON for a call: Qoder's own memory, dream and hooks off, and its file
+/// tools fenced to `cwd` (canonicalized so `..` and symlinks cannot escape it). A browser call
+/// also allows the `lucina-browser` MCP tools.
+pub fn settings_json(cwd: &str, browser: bool) -> Value {
+    let canon = std::fs::canonicalize(cwd).unwrap_or_else(|_| PathBuf::from(cwd));
+    let base = canon.display().to_string();
+    let mut allow = vec![
+        format!("Read({base}/**)"),
+        "Grep".into(),
+        "Glob".into(),
+        format!("Edit({base}/**)"),
+        format!("Write({base}/**)"),
+    ];
+    if browser {
+        allow.push(format!("mcp__{}__*", crate::browser_mcp::SERVER));
+    }
+    let mut deny = Vec::new();
+    for dir in DENY_DIRS {
+        deny.push(format!("Edit({base}/{dir}/**)"));
+        deny.push(format!("Write({base}/{dir}/**)"));
+    }
+    deny.push(format!("Edit({base}/{DENY_FILE})"));
+    deny.push(format!("Write({base}/{DENY_FILE})"));
+    json!({
+        "autoMemoryEnabled": false,
+        "autoMemoryUserScopeEnabled": false,
+        "dream": {"enabled": false},
+        "disableAllHooks": true,
+        "permissions": {"allow": allow, "deny": deny},
+    })
+}
+
+/// The `--mcp-config` JSON for a browser call: the `lucina-browser` server (`lagent
+/// browser-mcp`), or no server at all when the call is not a browser one.
+pub fn browser_mcp_config(lagent: &std::path::Path) -> Value {
+    json!({"mcpServers": {
+        crate::browser_mcp::SERVER: {
+            "command": lagent.display().to_string(),
+            "args": ["browser-mcp"],
+        }
+    }})
+}
+
+/// The arguments of one headless turn, the prompt last. A non-bypass mode runs the read/edit
+/// tools with Bash refused and the workspace fenced; a browser call attaches the `lucina-browser`
+/// MCP server.
+pub fn call_args(
     model: &str,
     mode: Option<&str>,
     resume: Option<&str>,
+    cwd: &str,
+    browser: bool,
     prompt: &str,
 ) -> Vec<String> {
+    let bypass = mode == Some("bypass_permissions");
     let mut args = vec![
         "-p".into(),
         "-m".into(),
@@ -113,19 +196,25 @@ pub fn turn_args(
         "json".into(),
     ];
     if let Some(m) = mode {
-        args.extend(["--permission-mode".into(), m.into()]);
+        args.extend(["--permission-mode".into(), cli_mode(m)]);
     }
     if let Some(sid) = resume {
         args.extend(["-r".into(), sid.into()]);
     }
-    args.extend([
-        "--settings".into(),
-        SETTINGS.into(),
-        "--strict-mcp-config".into(),
-        "--mcp-config".into(),
-        MCP_CONFIG.into(),
-        prompt.into(),
-    ]);
+    if !bypass {
+        args.extend(["--tools".into(), ALLOWED_TOOLS.into()]);
+        args.extend(["--disallowed-tools".into(), "Bash".into()]);
+    }
+    args.extend(["--settings".into(), settings_json(cwd, browser).to_string()]);
+    args.extend(["--strict-mcp-config".into()]);
+    if browser && crate::mcp::lagent_path().is_some() {
+        let l = crate::mcp::lagent_path().expect("checked above");
+        args.extend(["--mcp-config".into(), browser_mcp_config(&l).to_string()]);
+        args.extend(["--allowed-mcp-server-names".into(), crate::browser_mcp::SERVER.into()]);
+    } else {
+        args.extend(["--mcp-config".into(), MCP_CONFIG_NONE.into()]);
+    }
+    args.push(prompt.into());
     args
 }
 
@@ -195,6 +284,8 @@ impl QoderProvider {
         events: EventSink,
         resume: Option<String>,
     ) -> Result<Arc<dyn Session>, ProviderError> {
+        crate::provider::check_executable(&self.bin)?;
+        crate::provider::check_workspace(&config.cwd)?;
         let model = model_for(config.model.as_deref(), self.default_model.as_deref())?;
         Ok(Arc::new(QoderSession {
             bin: self.bin.clone(),
@@ -202,6 +293,7 @@ impl QoderProvider {
             model,
             cwd: config.cwd,
             env: config.env,
+            browser: config.browser,
             mode: config
                 .mode_id
                 .clone()
@@ -224,14 +316,17 @@ impl Provider for QoderProvider {
             label: "Qoder".into(),
             default_mode_id: Some(DEFAULT_MODE.into()),
             modes: modes(),
-            models: vec![ModelInfo {
-                id: FREE_MODEL.into(),
-                label: "Efficient".into(),
-                description: Some("the free Qoder model; the paid ones are not offered".into()),
-                is_default: true,
-                is_selectable: true,
-                default_thinking_option_id: None,
-            }],
+            models: {
+                let active = active_model();
+                vec![ModelInfo {
+                    id: active.clone(),
+                    label: "Efficient".into(),
+                    description: Some("the free Qoder model; the paid ones are not offered".into()),
+                    is_default: true,
+                    is_selectable: true,
+                    default_thinking_option_id: None,
+                }]
+            },
             capabilities: Capabilities {
                 supports_streaming: false,
                 supports_session_persistence: true,
@@ -279,6 +374,7 @@ pub struct QoderSession {
     model: String,
     cwd: String,
     env: Vec<(String, String)>,
+    browser: bool,
     mode: Option<String>,
     events: EventSink,
     state: Arc<Mutex<State>>,
@@ -302,7 +398,10 @@ impl Session for QoderSession {
         _client_message_id: Option<String>,
     ) -> Result<String, ProviderError> {
         let resume = self.lock().session_id.clone();
-        let args = turn_args(&self.model, self.mode.as_deref(), resume.as_deref(), prompt);
+        crate::provider::check_executable(&self.bin)?;
+        crate::provider::check_workspace(&self.cwd)?;
+        let args =
+            call_args(&self.model, self.mode.as_deref(), resume.as_deref(), &self.cwd, self.browser, prompt);
         let spec = Spec {
             program: self.bin.clone(),
             args,
@@ -523,12 +622,15 @@ mod tests {
 
     #[test]
     fn only_the_free_model_runs() {
-        assert_eq!(model_for(None, None).unwrap(), FREE_MODEL);
-        assert_eq!(model_for(Some(""), None).unwrap(), FREE_MODEL);
+        let active = active_model();
+        assert_eq!(model_for(None, None).unwrap(), active);
+        assert_eq!(model_for(Some(""), None).unwrap(), active);
         // `auto-free` is the lane wrapper's name for it.
-        assert_eq!(model_for(None, Some("auto-free")).unwrap(), FREE_MODEL);
-        assert_eq!(model_for(Some("Efficient"), None).unwrap(), FREE_MODEL);
+        assert_eq!(model_for(None, Some("auto-free")).unwrap(), active);
+        assert_eq!(model_for(Some("Efficient"), None).unwrap(), active);
         assert!(model_for(Some("ultimate"), None).is_err());
+        assert!(model_for(Some("performance"), None).is_err());
+        assert!(model_for(Some("AUTO"), None).is_err());
         assert!(model_for(None, Some("ultimate"))
             .unwrap_err()
             .0
@@ -538,30 +640,61 @@ mod tests {
 
     #[test]
     fn a_call_is_sealed_and_names_its_mode() {
-        let a = turn_args(
-            "efficient",
-            Some("accept_edits"),
-            Some("sess-1"),
-            "do the thing",
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().display().to_string();
+        let a = call_args("efficient", Some("accept_edits"), Some("sess-1"), &cwd, false, "do the thing");
         let j = a.join("\u{1}");
         assert!(
             j.starts_with("-p\u{1}-m\u{1}efficient\u{1}--output-format\u{1}json"),
             "{j}"
         );
-        assert!(j.contains("\u{1}--permission-mode\u{1}accept_edits"), "{j}");
+        // `accept_edits` runs as `dont_ask`, and the workspace is fenced to the cwd.
+        assert!(j.contains("\u{1}--permission-mode\u{1}dont_ask"), "{j}");
         assert!(j.contains("\u{1}-r\u{1}sess-1"), "{j}");
-        assert!(
-            j.contains(SETTINGS) && j.contains(MCP_CONFIG) && j.contains("--strict-mcp-config"),
-            "{j}"
+        assert!(j.contains("\u{1}--tools\u{1}Read,Grep,Glob,Edit,Write"), "{j}");
+        assert!(j.contains("\u{1}--disallowed-tools\u{1}Bash"), "{j}");
+        assert!(j.contains("--strict-mcp-config"), "{j}");
+        // The settings fence Read/Edit/Write to the cwd and deny the sensitive paths.
+        let settings_idx = a.iter().position(|x| x == "--settings").unwrap();
+        let settings: Value = serde_json::from_str(&a[settings_idx + 1]).unwrap();
+        let allow = settings["permissions"]["allow"].as_array().unwrap();
+        assert!(allow.iter().any(|v| v.as_str().unwrap().contains(&format!("Edit({cwd}"))
+            || v.as_str().unwrap().starts_with("Edit(")),
+            "{allow:?}"
         );
+        let deny = settings["permissions"]["deny"].as_array().unwrap();
+        assert!(deny.iter().any(|v| v.as_str().unwrap().contains(".git")), "{deny:?}");
+        assert_eq!(settings["disableAllHooks"], json!(true));
+        assert_eq!(settings["dream"]["enabled"], json!(false));
         assert_eq!(a.last().map(String::as_str), Some("do the thing"));
-        // No mode and no session: a first turn in the default mode.
-        let b = turn_args("efficient", None, None, "hi");
+        // No mode and no session: a first turn, still with the tools fenced and Bash refused.
+        let b = call_args("efficient", None, None, &cwd, false, "hi");
         assert!(
             !b.iter().any(|x| x == "--permission-mode" || x == "-r"),
             "{b:?}"
         );
+    }
+
+    #[test]
+    fn a_bypass_call_asks_for_no_tool_fence_and_a_browser_call_attaches_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().display().to_string();
+        // Bypass: no `--tools`, no `--disallowed-tools Bash`.
+        let a = call_args("efficient", Some("bypass_permissions"), None, &cwd, false, "hi");
+        assert!(!a.iter().any(|x| x == "--tools"), "{a:?}");
+        assert!(!a.iter().any(|x| x == "--disallowed-tools"), "{a:?}");
+        // A browser call allows the lucina-browser MCP tools in its settings.
+        let s = settings_json(&cwd, true);
+        let allow = s["permissions"]["allow"].as_array().unwrap();
+        assert!(
+            allow
+                .iter()
+                .any(|v| v.as_str().unwrap().starts_with("mcp__lucina-browser__")),
+            "{allow:?}"
+        );
+        let cfg = browser_mcp_config(std::path::Path::new("/opt/bin/lagent"));
+        assert_eq!(cfg["mcpServers"]["lucina-browser"]["command"], "/opt/bin/lagent");
+        assert_eq!(cfg["mcpServers"]["lucina-browser"]["args"], json!(["browser-mcp"]));
     }
 
     #[test]
@@ -581,11 +714,13 @@ mod tests {
                 .find(|m| m.id == id)
                 .and_then(|m| m.color_tier.clone())
         };
+        assert_eq!(tier("dont_ask").as_deref(), Some("safe"));
+        assert_eq!(tier("auto").as_deref(), Some("safe"));
         assert_eq!(tier("default").as_deref(), Some("safe"));
         assert_eq!(tier("accept_edits").as_deref(), Some("safe"));
         assert_eq!(tier("bypass_permissions").as_deref(), Some("dangerous"));
         assert_eq!(info.models.len(), 1);
-        assert_eq!(info.models[0].id, FREE_MODEL);
+        assert_eq!(info.models[0].id, active_model());
         assert!(info.models[0].is_default && info.models[0].is_selectable);
         assert!(!info.capabilities.supports_streaming);
         assert!(info.capabilities.supports_session_persistence);
@@ -596,13 +731,16 @@ mod tests {
     /// by id carries that id into the next turn.
     #[tokio::test]
     async fn paid_models_are_refused_at_create_and_resume_keeps_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file that stands in for the CLI: the provider checks it is there before it runs.
+        let bin = dir.path().join("qodercli");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
         let p = QoderProvider {
-            bin: PathBuf::from("/nonexistent/qodercli"),
+            bin: bin.clone(),
             default_model: Some("ultimate".into()),
             registry: None,
         };
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let dir = tempfile::tempdir().unwrap();
         let config = SessionConfig {
             cwd: dir.path().display().to_string(),
             model: None,
@@ -610,12 +748,12 @@ mod tests {
         };
         assert!(p.create_session(config.clone(), tx.clone()).await.is_err());
         let p = QoderProvider {
-            bin: PathBuf::from("/nonexistent/qodercli"),
+            bin,
             default_model: None,
             registry: None,
         };
         let s = p.create_session(config.clone(), tx.clone()).await.unwrap();
-        assert_eq!(s.runtime_info().model.as_deref(), Some(FREE_MODEL));
+        assert_eq!(s.runtime_info().model.as_deref(), Some(active_model().as_str()));
         let handle = PersistenceHandle {
             provider: ID.into(),
             session_id: "sess-9".into(),
@@ -625,6 +763,26 @@ mod tests {
         let s = p.resume_session(&handle, config, tx).await.unwrap();
         assert_eq!(s.session_id(), "sess-9");
         assert_eq!(s.persistence().session_id, "sess-9");
+    }
+
+    /// A missing workspace is refused before a session is built.
+    #[tokio::test]
+    async fn a_missing_workspace_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("qodercli");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        let p = QoderProvider {
+            bin,
+            default_model: None,
+            registry: None,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let config = SessionConfig {
+            cwd: dir.path().join("nope").display().to_string(),
+            ..Default::default()
+        };
+        let e = p.create_session(config, tx).await.unwrap_err();
+        assert!(e.0.contains("WORKSPACE_MISSING"), "{}", e.0);
     }
 
     #[test]

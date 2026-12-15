@@ -39,6 +39,7 @@ use lucina_agents::worktree_guard::Trigger;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::pipeline::allow_mcp;
 use super::{to_json, ApiError, ApiResult};
 use crate::manager::{Manager, ManagerError};
 use crate::peer::{origin, Peer};
@@ -47,6 +48,7 @@ use crate::workspaces::{checkout, files, CreateWorkspace, WsError};
 pub fn routes() -> Router<Manager> {
     Router::new()
         .route("/projects", get(projects).post(create_project))
+        .route("/projects/init", post(init_project))
         .route("/projects/{id}", axum::routing::patch(rename_project).delete(delete_project))
         .route("/projects/{id}/move", post(move_project))
         .route("/workspaces", get(list).post(create))
@@ -84,6 +86,8 @@ pub fn view(m: &Manager, w: &WorkspaceRecord) -> Value {
     v["name"] = json!(w.name());
     v["projectDisplayName"] = json!(m.workspaces().project_name(w));
     v["isolation"] = json!(if w.kind == lucina_agents::workspace::WorkspaceKind::Worktree { "worktree" } else { "local" });
+    // Whether the checkout is still on disk: a workspace whose cwd is gone is a ghost (LA-C156).
+    v["cwdExists"] = json!(std::path::Path::new(&w.cwd).is_dir());
     v
 }
 
@@ -109,6 +113,245 @@ struct PathBody {
 async fn create_project(State(m): State<Manager>, Json(b): Json<PathBody>) -> ApiResult {
     let p = m.workspaces().create_project(&b.path).await.map_err(ManagerError::from)?;
     to_json(project_view(&p))
+}
+
+/// The groups a project may live under (`<projects_root>/<group>/<slug>`), LA-C156.
+const PROJECT_GROUPS: [&str; 9] = [
+    "Personal",
+    "Work",
+    "University",
+    "AI",
+    "Homelab",
+    "Startup",
+    "Lucina",
+    "Games",
+    "Commissioned",
+];
+
+/// Lowercase `[a-z0-9-]`: every run of other characters becomes one hyphen, edges trimmed.
+fn slugify(s: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            dash = false;
+        } else if !dash && !out.is_empty() {
+            out.push('-');
+            dash = true;
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+/// A git ref the worktree accepts: lowercase letters, digits, `-`, `_`, `/`, no traversal,
+/// no empty segment, no leading or trailing separator (LA-C156).
+fn valid_branch(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains("..")
+        && !s.starts_with('/')
+        && !s.ends_with('/')
+        && !s.contains("//")
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_' || c == '/')
+}
+
+/// `git -C <repo> <args>`, trimmed stdout, or a 400 with the stderr.
+async fn git(repo: &std::path::Path, args: &[&str]) -> Result<String, ApiError> {
+    let out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .map_err(|e| bad("GIT_FAILED", e.to_string()))?;
+    if !out.status.success() {
+        return Err(bad(
+            "GIT_FAILED",
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InitProjectBody {
+    name: String,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    create_workspace: Option<bool>,
+    #[serde(default)]
+    workspace_branch: Option<String>,
+    /// `"error"` (default) refuses an existing project; `"reuse"` registers it.
+    #[serde(default)]
+    if_exists: Option<String>,
+}
+
+/// Bootstrap a project (LA-C156): scaffold `<projects_root>/<group>/<slug>` with `git init`, a
+/// README and a .gitignore, one initial commit, register it, and optionally cut a worktree
+/// workspace. Open to the owner and a depth-0 MCP caller; an agent-delegated caller is refused.
+async fn init_project(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Json(b): Json<InitProjectBody>,
+) -> ApiResult {
+    allow_mcp(&m, &peer, &headers, false, "bootstrap a project")?;
+    let name = b.name.trim();
+    if name.is_empty() || name.chars().count() > 80 {
+        return Err(bad(
+            "INVALID_NAME",
+            "project name must be 1..=80 characters",
+        ));
+    }
+    let slug = slugify(name);
+    if slug.is_empty() || slug.contains("..") || slug.contains('/') {
+        return Err(bad(
+            "INVALID_NAME",
+            format!("\"{}\" does not reduce to a safe project name", b.name),
+        ));
+    }
+    let group = b
+        .group
+        .as_deref()
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .unwrap_or("Personal");
+    if !PROJECT_GROUPS.contains(&group) {
+        return Err(bad(
+            "INVALID_GROUP",
+            format!("group must be one of: {}", PROJECT_GROUPS.join(", ")),
+        ));
+    }
+    let description = b.description.as_deref().unwrap_or("").trim();
+    let create_workspace = b.create_workspace.unwrap_or(true);
+    let branch = b
+        .workspace_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("work-initial");
+    if !valid_branch(branch) {
+        return Err(bad(
+            "INVALID_BRANCH",
+            format!("\"{branch}\" is not a valid branch slug (lowercase letters, digits, - _ /)"),
+        ));
+    }
+    let reuse = b.if_exists.as_deref().map(str::trim) == Some("reuse");
+    let repo_dir = m
+        .workspaces()
+        .config()
+        .projects_root
+        .join(group)
+        .join(&slug);
+
+    if repo_dir.is_dir() {
+        let is_repo = repo_dir.join(".git").exists();
+        if !(reuse && is_repo) {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "PROJECT_EXISTS".into(),
+                format!("{} already exists; pass ifExists=\"reuse\" to adopt it", repo_dir.display()),
+            ));
+        }
+        let p = m
+            .workspaces()
+            .create_project(&repo_dir.display().to_string())
+            .await
+            .map_err(ManagerError::from)?;
+        let workspace = if create_workspace {
+            Some(make_project_workspace(&m, &repo_dir, name, branch).await?)
+        } else {
+            None
+        };
+        return to_json(json!({
+            "project": project_view(&p),
+            "repoPath": repo_dir.display().to_string(),
+            "created": false,
+            "initialCommit": null,
+            "workspace": workspace,
+        }));
+    }
+
+    std::fs::create_dir_all(&repo_dir).map_err(|e| {
+        bad(
+            "CREATE_FAILED",
+            format!("could not create {}: {e}", repo_dir.display()),
+        )
+    })?;
+    git(&repo_dir, &["init", "-b", "main"]).await?;
+    std::fs::write(repo_dir.join("README.md"), format!("# {name}\n\n{description}\n"))
+        .map_err(|e| bad("CREATE_FAILED", format!("README write failed: {e}")))?;
+    std::fs::write(repo_dir.join(".gitignore"), ".DS_Store\ntarget/\n*.tmp\n")
+        .map_err(|e| bad("CREATE_FAILED", format!(".gitignore write failed: {e}")))?;
+    git(&repo_dir, &["add", "README.md", ".gitignore"]).await?;
+    let commit = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args([
+            "-c",
+            "user.name=Lucina Agents",
+            "-c",
+            "user.email=agents@lucina.local",
+            "commit",
+            "-m",
+            "Initial project scaffold",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .map_err(|e| bad("GIT_FAILED", e.to_string()))?;
+    if !commit.status.success() {
+        return Err(bad(
+            "GIT_FAILED",
+            String::from_utf8_lossy(&commit.stderr).trim().to_string(),
+        ));
+    }
+    let initial = git(&repo_dir, &["rev-parse", "HEAD"]).await.ok();
+    let p = m
+        .workspaces()
+        .create_project(&repo_dir.display().to_string())
+        .await
+        .map_err(ManagerError::from)?;
+    let workspace = if create_workspace {
+        Some(make_project_workspace(&m, &repo_dir, name, branch).await?)
+    } else {
+        None
+    };
+    to_json(json!({
+        "project": project_view(&p),
+        "repoPath": repo_dir.display().to_string(),
+        "created": true,
+        "initialCommit": initial,
+        "workspace": workspace,
+    }))
+}
+
+/// Cut the worktree workspace for a bootstrapped project (LA-C156).
+async fn make_project_workspace(
+    m: &Manager,
+    repo_dir: &std::path::Path,
+    name: &str,
+    branch: &str,
+) -> Result<Value, ApiError> {
+    let (w, _skipped) = m
+        .create_workspace(CreateWorkspace {
+            isolation: "worktree".into(),
+            path: Some(repo_dir.display().to_string()),
+            mode: Some("branch-off".into()),
+            worktree_slug: Some(branch.to_string()),
+            title: Some(format!("{name} ({branch})")),
+            ..Default::default()
+        })
+        .await?;
+    Ok(view(m, &w))
 }
 
 #[derive(Deserialize)]
@@ -147,12 +390,20 @@ async fn delete_project(State(m): State<Manager>, ConnectInfo(peer): ConnectInfo
 struct ListQuery {
     #[serde(default)]
     background: bool,
+    /// `?existing=true` lists only workspaces whose cwd is still a directory on disk (LA-C156):
+    /// the ghost workspaces (cwd gone) are left out.
+    #[serde(default)]
+    existing: Option<bool>,
 }
 
 async fn list(State(m): State<Manager>, Query(q): Query<ListQuery>) -> ApiResult {
+    let existing_only = q.existing == Some(true);
     let mut out = Vec::new();
     for w in m.workspaces().list(q.background) {
         let w = m.workspaces().refresh(&w.workspace_id).await.unwrap_or(w);
+        if existing_only && !std::path::Path::new(&w.cwd).is_dir() {
+            continue;
+        }
         out.push(view(&m, &w));
     }
     to_json(json!({"workspaces": out}))

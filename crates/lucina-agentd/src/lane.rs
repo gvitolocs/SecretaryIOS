@@ -101,6 +101,7 @@ pub fn agentd_provider(name: &str, lane: &Lane) -> Option<(&'static str, Option<
         return Some((p, lane.model.clone()));
     }
     match lane.kind.as_str() {
+        "command" if name == "qoder" => Some(("qoder", Some("auto-free".to_string()))),
         "command" if name.starts_with("mistral-") => Some(("vibe", lane.model.clone())),
         "orchestra"
             if lane

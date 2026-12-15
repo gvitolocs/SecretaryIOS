@@ -668,6 +668,15 @@ fn tail_chars(s: &str, n: usize) -> String {
     s.chars().skip(count.saturating_sub(n)).collect()
 }
 
+/// The last `n` lines of `s`, joined (LA-C156): what `GET /work/{id}/logs?tail=` shows.
+fn tail_lines(s: &str, n: usize) -> String {
+    let lines: Vec<&str> = s.lines().collect();
+    if lines.len() <= n {
+        return s.to_string();
+    }
+    lines[lines.len() - n..].join("\n")
+}
+
 /// The seconds since the saved time. A clock that stands ahead of the stamp (a step back after
 /// the job was saved) gives zero: an age is never negative, which would otherwise hide a job
 /// from nothing and show it forever.
@@ -999,9 +1008,18 @@ impl Manager {
         match req.lane.as_deref().map(str::trim) {
             None => req.lane = Some(MCP_WORK_LANE.into()),
             Some(l) if l.eq_ignore_ascii_case(MCP_WORK_LANE) => req.lane = Some(MCP_WORK_LANE.into()),
+            // `auto` runs on the free qoder lane unless it is cooling down, then on qwen.
+            Some(l) if l.eq_ignore_ascii_case("auto") => {
+                req.lane = Some(if super::lane_cooldowns().get("qoder").is_some_and(|c| c.cooling) {
+                    "qwen".into()
+                } else {
+                    MCP_WORK_LANE.into()
+                });
+            }
+            Some(l) if l.eq_ignore_ascii_case("qwen") => req.lane = Some("qwen".into()),
             Some(l) => {
                 return Err(ManagerError::Forbidden(format!(
-                    "an MCP caller can only start a {MCP_WORK_LANE} run, not one on the lane \"{l}\""
+                    "an MCP caller can only start a {MCP_WORK_LANE}, auto or qwen run, not one on the lane \"{l}\""
                 )))
             }
         }
@@ -1479,6 +1497,41 @@ impl Manager {
             .find(|j| j.id == id)
             .cloned()
             .ok_or_else(|| ManagerError::WorkNotFound(id.to_string()))
+    }
+
+    /// The log of a work job (LA-C156): the tail of the lane run's output, read from the run's
+    /// directory. A job that has not started yet (queued) leaves no log; its answer carries empty
+    /// `text`, not an error. `tail` is the number of lines, capped at 1000.
+    pub async fn work_logs(&self, id: &str, tail: usize) -> Result<Value, ManagerError> {
+        let job = self.work_get(id)?;
+        let tail = tail.clamp(1, 1000);
+        let run_dir = self.work().cfg.dir.join(&job.id);
+        // `lane run` writes stdout to `run.out` and stderr to `run.err`; read whichever the run
+        // left, preferring the output.
+        let out = run_dir.join("run.out");
+        let err = run_dir.join("run.err");
+        let chosen = if out.is_file() {
+            Some(out)
+        } else if err.is_file() {
+            Some(err)
+        } else {
+            None
+        };
+        let (log_path, text) = match chosen {
+            Some(p) => {
+                let raw = std::fs::read_to_string(&p).unwrap_or_default();
+                (Some(p.display().to_string()), tail_lines(&raw, tail))
+            }
+            None => (None, String::new()),
+        };
+        Ok(serde_json::json!({
+            "jobId": job.id,
+            "runId": job.run_id,
+            "state": job.state,
+            "lane": job.final_lane.clone().or_else(|| job.lane.clone()),
+            "logPath": log_path,
+            "text": text,
+        }))
     }
 
     /// Returns when the job is final or the time is up; checks once a second.

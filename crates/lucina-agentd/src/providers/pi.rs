@@ -33,6 +33,8 @@ pub struct PiProvider {
 
 impl PiProvider {
     async fn start(&self, config: SessionConfig, events: EventSink, resume: Option<&str>) -> Result<Arc<dyn Session>, ProviderError> {
+        crate::provider::check_executable(&self.bin)?;
+        crate::provider::check_workspace(&config.cwd)?;
         let mut args = vec!["--mode".to_string(), "rpc".to_string()];
         if let Some(m) = &config.model {
             args.extend(["--model".into(), m.clone()]);

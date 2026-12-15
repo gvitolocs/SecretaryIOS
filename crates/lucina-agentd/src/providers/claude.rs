@@ -83,6 +83,8 @@ fn mcp_config(lagent: Option<&Path>, juno_tool: bool) -> Option<Value> {
 
 impl ClaudeProvider {
     async fn start(&self, config: SessionConfig, events: EventSink, resume: Option<&str>) -> Result<Arc<dyn Session>, ProviderError> {
+        crate::provider::check_executable(&self.bin)?;
+        crate::provider::check_workspace(&config.cwd)?;
         let mode = config.mode_id.clone().unwrap_or_else(|| DEFAULT_MODE.into());
         let cli = cli_mode(&mode).ok_or_else(|| ProviderError::new(format!("Invalid Claude mode \"{mode}\"")))?;
         let model = config.model.clone().or_else(|| self.default_model.clone());

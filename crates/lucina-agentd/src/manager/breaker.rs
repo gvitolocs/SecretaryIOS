@@ -45,20 +45,30 @@ pub const WINDOW: Duration = Duration::from_secs(60);
 /// The create caps. `0` turns a cap off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CapsConfig {
-    /// Live spawned agents one caller may hold (`LUCINA_AGENTD_MAX_AGENTS_PER_CALLER`, 4).
+    /// Live spawned agents one caller may hold (`LUCINA_AGENTD_MAX_AGENTS_PER_CALLER`, 8).
     pub per_caller: usize,
-    /// Creates one caller may make in [`WINDOW`] (`LUCINA_AGENTD_MAX_CREATES_PER_MINUTE`, 4).
+    /// Creates one caller may make in [`WINDOW`] (`LUCINA_AGENTD_MAX_CREATES_PER_MINUTE`, 60).
     pub per_minute: usize,
-    /// Live spawned agents on the host (`LUCINA_AGENTD_MAX_AGENTS_HOST`, 12).
+    /// Live spawned agents on the host (`LUCINA_AGENTD_MAX_AGENTS_HOST`, 16).
     pub host: usize,
+    /// Queued (not yet started) agents one caller may hold before a create is refused with a
+    /// queue-full message (`LUCINA_AGENTD_MAX_QUEUED_PER_CALLER`, 64).
+    pub max_queued_per_caller: usize,
+    /// Concurrent `lucinacode` (local Qwen) agents the host runs (`LUCINA_AGENTD_QWEN_MAX_CONCURRENT`, 1).
+    pub qwen_max_concurrent: usize,
+    /// Concurrent `qoder` agents the host runs (`LUCINA_AGENTD_QODER_MAX_CONCURRENT`, 8).
+    pub qoder_max_concurrent: usize,
 }
 
 impl Default for CapsConfig {
     fn default() -> Self {
         CapsConfig {
-            per_caller: 4,
-            per_minute: 4,
-            host: 12,
+            per_caller: 8,
+            per_minute: 60,
+            host: 16,
+            max_queued_per_caller: 64,
+            qwen_max_concurrent: 1,
+            qoder_max_concurrent: 8,
         }
     }
 }
@@ -76,6 +86,15 @@ impl CapsConfig {
             per_caller: num("LUCINA_AGENTD_MAX_AGENTS_PER_CALLER", d.per_caller),
             per_minute: num("LUCINA_AGENTD_MAX_CREATES_PER_MINUTE", d.per_minute),
             host: num("LUCINA_AGENTD_MAX_AGENTS_HOST", d.host),
+            max_queued_per_caller: num(
+                "LUCINA_AGENTD_MAX_QUEUED_PER_CALLER",
+                d.max_queued_per_caller,
+            ),
+            qwen_max_concurrent: num("LUCINA_AGENTD_QWEN_MAX_CONCURRENT", d.qwen_max_concurrent),
+            qoder_max_concurrent: num(
+                "LUCINA_AGENTD_QODER_MAX_CONCURRENT",
+                d.qoder_max_concurrent,
+            ),
         }
     }
 }
@@ -154,6 +173,7 @@ fn counts(a: &Agent) -> bool {
     !r.internal
         && !r.external
         && r.labels.contains_key(CALLER_LABEL)
+        && !r.labels.contains_key(super::QUEUED_LABEL)
         && r.archived_at.is_none()
         && !ext::is_session(&r.provider)
         && r.provider != ext::PROVIDER
@@ -161,6 +181,11 @@ fn counts(a: &Agent) -> bool {
             a.k.status,
             AgentStatus::Initializing | AgentStatus::Running | AgentStatus::Idle
         )
+}
+
+/// Whether a live spawned agent counts toward the caps (used by `GET /capabilities`).
+pub(super) fn is_capped(a: &Agent) -> bool {
+    counts(a)
 }
 
 /// Why a provider is refused, and until when.

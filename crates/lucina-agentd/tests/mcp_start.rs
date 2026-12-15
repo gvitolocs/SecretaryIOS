@@ -285,3 +285,172 @@ fn the_owner_only_routes_stay_owner_only() {
         );
     }
 }
+
+#[test]
+fn the_capabilities_endpoint_answers() {
+    let e = Env::start();
+    let (status, body) = http(
+        e.d.socket().as_path(),
+        "GET",
+        "/capabilities",
+        &[("X-Lucina-Origin".into(), "local".into())],
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["defaultProvider"], "qoder", "{body}");
+    assert_eq!(body["autoOrder"], json!(["qoder", "lucinacode"]), "{body}");
+    assert_eq!(body["aliases"]["qwen"], "lucinacode", "{body}");
+    let providers = body["providers"].as_array().expect("providers array");
+    assert!(
+        providers.iter().any(|p| p["id"] == "qoder"),
+        "qoder is named even when its binary is missing: {body}"
+    );
+    assert!(
+        body["limits"]["maxAgentsPerCaller"].is_number(),
+        "{body}"
+    );
+    assert!(body["browser"]["engine"].is_string(), "{body}");
+}
+
+#[test]
+fn projects_init_scaffolds_and_registers_a_project() {
+    let e = Env::start();
+    let body = json!({
+        "name": "My Test Project",
+        "group": "Work",
+        "description": "A scaffolded project.",
+        "createWorkspace": false,
+    });
+    let (status, out) = e.post("/projects/init", "local", None, &body);
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["created"], true, "{out}");
+    let repo = PathBuf::from(out["repoPath"].as_str().expect("repoPath"));
+    assert!(repo.is_dir(), "{out}");
+    let readme = std::fs::read_to_string(repo.join("README.md")).expect("README.md");
+    assert!(readme.starts_with("# My Test Project"), "{readme}");
+    assert!(repo.join(".gitignore").is_file(), "{out}");
+    assert!(repo.join(".git").exists(), "{out}");
+    assert_eq!(out["workspace"], Value::Null, "{out}");
+
+    // The same name again is a conflict, not a second scaffold.
+    let (status, out) = e.post("/projects/init", "local", None, &body);
+    assert_eq!(status, 409, "{out}");
+    assert_eq!(out["error"]["code"].as_str(), Some("PROJECT_EXISTS"), "{out}");
+
+    // A group outside the whitelist is refused.
+    let bad = json!({"name": "Other", "group": "Nope", "createWorkspace": false});
+    let (status, out) = e.post("/projects/init", "local", None, &bad);
+    assert_eq!(status, 400, "{out}");
+    assert_eq!(out["error"]["code"].as_str(), Some("INVALID_GROUP"), "{out}");
+
+    // An MCP caller delegated by an agent (depth 1) may not bootstrap.
+    let (status, out) = e.post("/projects/init", "mcp:test", Some("1"), &body);
+    assert_eq!(status, 403, "{out}");
+    assert_eq!(out["error"]["code"].as_str(), Some("DELEGATION_DEPTH"), "{out}");
+}
+
+#[test]
+fn a_missing_workspace_is_refused_before_a_slot_is_taken() {
+    let e = Env::start();
+    let ghost = e.root.path().join("ghost-workspace");
+    let body = json!({"provider": "mock", "cwd": ghost.display().to_string(), "prompt": "hi"});
+    let (status, out) = e.post("/agents", "local", None, &body);
+    assert_eq!(status, 400, "{out}");
+    assert!(
+        out["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("WORKSPACE_MISSING"),
+        "{out}"
+    );
+}
+
+#[test]
+fn work_logs_for_an_unknown_job_is_not_found() {
+    let e = Env::start();
+    let (status, out) = http(
+        e.d.socket().as_path(),
+        "GET",
+        "/work/no-such-job/logs",
+        &[("X-Lucina-Origin".into(), "local".into())],
+        None,
+    );
+    assert_eq!(status, 404, "{out}");
+}
+
+#[test]
+fn a_caller_past_its_cap_queues_in_order() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("proj")).unwrap();
+    std::fs::create_dir_all(root.path().join("wt")).unwrap();
+    // A managed worktree, the only cwd the guard lets an agent start in.
+    let main = root.path().join("proj").join("Queue");
+    std::fs::create_dir_all(&main).unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    std::fs::write(main.join("README"), "hi\n").unwrap();
+    git(&main, &["add", "."]);
+    git(
+        &main,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+    );
+    let wt = root.path().join("wt").join("Queue").join("tm");
+    std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "tm",
+            &wt.display().to_string(),
+        ],
+    );
+
+    // Two agents per caller: the first two take the slots, the rest queue, bounded FIFO.
+    let env = vec![
+        ("WT_ROOT", root.path().join("wt").display().to_string()),
+        (
+            "WT_PROJECTS",
+            root.path().join("proj").display().to_string(),
+        ),
+        ("LUCINA_AGENTD_MAX_AGENTS_PER_CALLER", "2".to_string()),
+        ("LUCINA_AGENTD_MAX_QUEUED_PER_CALLER", "10".to_string()),
+    ];
+    let d = Daemon::start_with_env(&env);
+    let cwd = wt.display().to_string();
+    let mut live = 0;
+    let mut queued = 0;
+    for i in 0..5 {
+        let body = json!({"provider": "mock", "cwd": cwd});
+        let (status, out) = http(
+            d.socket().as_path(),
+            "POST",
+            "/agents",
+            &[("X-Lucina-Origin".into(), "local".into())],
+            Some(&body),
+        );
+        assert_eq!(status, 200, "{body}: {out}");
+        if out["labels"]["lucina.queued"].as_str() == Some("true") {
+            queued += 1;
+            assert_eq!(
+                out["labels"]["lucina.queue-position"].as_str(),
+                Some(queued.to_string().as_str()),
+                "queue position for agent {i}: {out}"
+            );
+        } else {
+            live += 1;
+        }
+    }
+    assert_eq!(live, 2, "the first two take the per-caller slots");
+    assert_eq!(queued, 3, "the rest queue, bounded FIFO");
+}

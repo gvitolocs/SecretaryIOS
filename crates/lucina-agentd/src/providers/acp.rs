@@ -206,6 +206,8 @@ impl AcpProvider {
     }
 
     async fn start(&self, config: SessionConfig, events: EventSink, resume: Option<&str>) -> Result<Arc<dyn Session>, ProviderError> {
+        crate::provider::check_executable(&self.bin)?;
+        crate::provider::check_workspace(&config.cwd)?;
         let model = config.model.clone().or_else(|| self.default_model.clone());
         let spec = Spec {
             program: self.bin.clone(),

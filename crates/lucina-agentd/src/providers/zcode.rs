@@ -62,10 +62,14 @@ impl Provider for ZcodeProvider {
     }
 
     async fn create_session(&self, config: SessionConfig, events: EventSink) -> Result<Arc<dyn Session>, ProviderError> {
+        crate::provider::check_executable(&self.node)?;
+        crate::provider::check_workspace(&config.cwd)?;
         Ok(Arc::new(ZcodeSession::new(self, config, events, None)))
     }
 
     async fn resume_session(&self, handle: &PersistenceHandle, config: SessionConfig, events: EventSink) -> Result<Arc<dyn Session>, ProviderError> {
+        crate::provider::check_executable(&self.node)?;
+        crate::provider::check_workspace(&config.cwd)?;
         Ok(Arc::new(ZcodeSession::new(self, config, events, Some(handle.session_id.clone()))))
     }
 }
