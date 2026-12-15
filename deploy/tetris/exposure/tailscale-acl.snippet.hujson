@@ -1,6 +1,8 @@
 // TEMPLATE, applied by nobody: the pieces to MERGE into the tailnet policy file by hand (admin console, Access controls).
 // Placeholders: TETRIS_SSH_PORT is the port of tetris' sshd (exposure/tetris-sshd-push.conf) and it is NEVER 22. NEZOPT, P1 are the machines' tailnet addresses or host aliases in the owner's policy; FORWARD_SSH_PORT is the
 // port of the sshd that serves the forward user (deploy/tetris/exposure/nezopt-sshd-tetris-fwd.conf).
+// SURYA_AGENT_SSH_PORT and NESPC_AGENT_SSH_PORT are the ports of the dedicated sshd instances tetris would reach the owner's
+// other two machines on (surya, the phone, and nespc). They are placeholders in the commented rules below, and neither is 22.
 {
 	"tagOwners": {
 		"tag:tetris": ["autogroup:admin"],
@@ -9,6 +11,9 @@
 	"hosts": {
 		"nezopt": "NEZOPT_TAILNET_IP",
 		"p1":     "P1_TAILNET_IP",
+		// Only needed by the two commented rules below, and then filled with the same addresses the tests use.
+		// "surya": "SURYA_TAILNET_IP",
+		// "nespc": "NESPC_TAILNET_IP",
 	},
 
 	"acls": [
@@ -16,6 +21,22 @@
 		{"action": "accept", "src": ["tag:tetris"], "dst": ["nezopt:11436"]}, // Qwen gateway (key)
 		{"action": "accept", "src": ["tag:tetris"], "dst": ["nezopt:8830"]},  // media public API (key)
 		{"action": "accept", "src": ["tag:tetris"], "dst": ["nezopt:FORWARD_SSH_PORT"]}, // forward user: only 127.0.0.1:5432 and :8000
+		// tetris -> the owner's other two machines, each on an ssh port of its own. Commented, because every grant here is
+		// three destinations and no more: adding one of these means adding its hosts entry above and keeping its :22 deny
+		// below. Neither port may be 22 — a dedicated sshd instance per machine, the shape of
+		// deploy/surya/exposure/surya-sshd-push.conf, so the tailnet opens one port and not the login account.
+		// {"action": "accept", "src": ["tag:tetris"], "dst": ["surya:SURYA_AGENT_SSH_PORT"]},
+		// {"action": "accept", "src": ["tag:tetris"], "dst": ["nespc:NESPC_AGENT_SSH_PORT"]},
+		// nezopt's lucina-agentd is NOT a fourth destination, and no rule may open a port of it: its API is a unix socket in
+		// the daemon's runtime directory, and a phone reaching it goes through the forward user's SSH port above, the way
+		// Postgres and Honcho do. exposure/tetris-forward.service carries the commented `-L 127.0.0.1:6768:127.0.0.1:6768`
+		// line that would open it, and it needs the matching entry in exposure/nezopt-sshd-tetris-fwd.conf (commented there
+		// too) and on the forward key's permitopen list: deploy/tetris/test-tetris.sh compares those two sets entry for entry.
+		// agentd answers on that address only once it is started with --listen 127.0.0.1:6768 (deploy/lucina-agentd.service
+		// runs on the socket alone). What it answers with is the owner's business: every route on it is caller-checked, and
+		// of the provider auth pair only POST /providers/{id}/auth/login does anything, owner-only.
+		// A machine that runs its own agentd (surya, nespc) is reached the same way as nezopt's: over its own ssh port, to
+		// its own loopback. Nothing listens for a phone's agentd on the tailnet, on any of the three.
 		// Inbound to tetris, and nothing else: p1 -> the service ports (one rule per wave, listed below) and nezopt -> tetris'
 		// sshd port (TETRIS_SSH_PORT), where the push key can run one forced command (tetris-receive) and nothing else. The last
 		// rule is the only path by which binaries reach tetris; without it a deploy cannot work.
@@ -39,6 +60,13 @@
 		{"action": "accept", "src": ["p1"], "dst": ["tag:tetris:8871", "tag:tetris:8872"]},  // wave 2: secretary-instagram, secretary-pixiv
 		{"action": "accept", "src": ["p1"], "dst": ["tag:tetris:8790"]},                      // wave 3: lucina-rs (the lucina binary)
 		{"action": "accept", "src": ["p1"], "dst": ["tag:tetris:8800", "tag:tetris:8810"]},  // wave 4: secretary-server (getsecretary.tech), secretary-mcp (/mcp, /oauth/*)
+		// lucina-control, the control plane agentd can run agents through (crates/lucina-agentd/src/providers/control.rs):
+		// it answers on 127.0.0.1:32123 of the machine that runs it, so p1 cannot reach it today and no rule is needed until
+		// it listens for the tailnet. The plan's next service port is 8812; uncomment ONE of the two lines when the control
+		// plane is decided, with the port it actually listens on, and add it to the p1 test block below (the test list and
+		// the rules are compared port for port) and to the README's inbound table.
+		// {"action": "accept", "src": ["p1"], "dst": ["tag:tetris:8812"]},  // lucina-control (its service port, not 32123)
+		// {"action": "accept", "src": ["p1"], "dst": ["tag:tetris:32123"]},  // lucina-control, if it keeps its own port
 		{"action": "accept", "src": ["nezopt"], "dst": ["tag:tetris:TETRIS_SSH_PORT"]},
 	],
 
@@ -48,11 +76,15 @@
 	// These tests make the policy editor refuse a save that widens the above. Replace NEZOPT_TAILNET_IP / P1_TAILNET_IP.
 	// The nezopt:22 deny is the point: the forward user never authenticates on the shared sshd, only on FORWARD_SSH_PORT.
 	// The two tag:tetris:22 denies are the other half: the push port is never 22, and neither p1 nor nezopt gets it.
+	// SURYA_TAILNET_IP:22 and NESPC_TAILNET_IP:22 say the same about the two machines the commented outbound rules would
+	// open: tetris reaches them on their own agent ssh port or not at all. Both denies are inert while surya and nespc are
+	// not host aliases in the policy, and they refuse the save the moment anything grants tetris port 22 of either — the
+	// broad autogroup:member rule included, which is how a phone becomes SSH-accessible by accident.
 	"tests": [
 		{
 			"src": "tag:tetris",
 			"accept": ["NEZOPT_TAILNET_IP:11436", "NEZOPT_TAILNET_IP:8830", "NEZOPT_TAILNET_IP:FORWARD_SSH_PORT"],
-			"deny": ["NEZOPT_TAILNET_IP:5432", "NEZOPT_TAILNET_IP:8000", "NEZOPT_TAILNET_IP:22", "P1_TAILNET_IP:22", "P1_TAILNET_IP:443"],
+			"deny": ["NEZOPT_TAILNET_IP:5432", "NEZOPT_TAILNET_IP:8000", "NEZOPT_TAILNET_IP:22", "P1_TAILNET_IP:22", "P1_TAILNET_IP:443", "SURYA_TAILNET_IP:22", "NESPC_TAILNET_IP:22"],
 		},
 		{
 			// p1: the eight service ports of the plan, and no SSH, no database, no other port of the phone.

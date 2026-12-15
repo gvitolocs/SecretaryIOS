@@ -9,6 +9,7 @@
 //! | `pi` | `pi --mode rpc` (JSON lines) |
 //! | `zcode` | the ZCode CLI (`zcode.cjs --json`), one process per turn |
 //! | `control` | Lucina control plane (`lucina-control`), HTTP (`LUCINA_CONTROL_URL`, else `lucina-control` on PATH → `127.0.0.1:32123`) |
+//! | `qoder` (`qodercli`), `grokbuild` (`gbot`, Grok Bot) | none yet: neither CLI was seen to speak a transport agentd runs, so no session starts on them. They are first-class in [`auth`], which reports what is installed and signed in here and how a login starts, and answers for them on `/providers/{id}/auth` |
 //!
 //! **Rewind** (parity row A16): which modes a provider supports is its
 //! `supportsRewind{Conversation,Files,Both}` flags, and a session that sets one implements
@@ -28,6 +29,7 @@
 
 pub mod acp;
 mod acp_subagents;
+pub mod auth;
 pub mod claude;
 pub mod claude_subagents;
 pub mod codex;
