@@ -391,7 +391,7 @@ impl BrowserRequest {
                 let wait_for = trimmed(self.wait_for.as_deref()).unwrap_or("load");
                 let mut v = json!({
                     "op": "navigate",
-                    "url": self.url.as_deref().unwrap_or(""),
+                    "url": trimmed(self.url.as_deref()).unwrap_or(""),
                     "wait_for": wait_for,
                     "timeout_ms": self.timeout_ms()
                 });
@@ -413,14 +413,14 @@ impl BrowserRequest {
             BrowserAction::Act => {
                 let mut v = json!({
                     "op": "act",
-                    "id": self.node_id.as_deref().unwrap_or(""),
+                    "id": trimmed(self.node_id.as_deref()).unwrap_or(""),
                     "action": self.node_action.as_deref().unwrap_or("")
                 });
                 put(&mut v, "value", self.value.as_deref());
                 v
             }
             BrowserAction::Press => {
-                json!({"op": "press", "key": self.key.as_deref().unwrap_or("")})
+                json!({"op": "press", "key": trimmed(self.key.as_deref()).unwrap_or("")})
             }
             BrowserAction::ClickAt => json!({
                 "op": "click_at",
@@ -428,7 +428,7 @@ impl BrowserRequest {
                 "y": self.y.unwrap_or_default()
             }),
             BrowserAction::Eval => {
-                json!({"op": "eval", "expr": self.expr.as_deref().unwrap_or("")})
+                json!({"op": "eval", "expr": trimmed(self.expr.as_deref()).unwrap_or("")})
             }
         }
     }
@@ -443,7 +443,10 @@ impl BrowserRequest {
             BrowserAction::Status => out.push_str(" status"),
             BrowserAction::Tree => out.push_str(" tree"),
             BrowserAction::Find => {
-                out.push_str(&format!(" find {}", arg(self.query.as_deref())));
+                out.push_str(" find");
+                if let Some(query) = trimmed(self.query.as_deref()) {
+                    out.push_str(&format!(" {}", shell_quote(query)));
+                }
                 if let Some(role) = trimmed(self.role.as_deref()) {
                     out.push_str(&format!(" --role {}", shell_quote(role)));
                 }
@@ -500,7 +503,7 @@ impl BrowserRequest {
             | BrowserAction::Reload => {
                 out.push_str(&format!(" {}", self.action.as_str()));
                 if matches!(self.action, BrowserAction::Navigate) {
-                    out.push_str(&format!(" {}", arg(self.url.as_deref())));
+                    out.push_str(&format!(" {}", arg(trimmed(self.url.as_deref()))));
                 }
                 if let Some(wait_for) = trimmed(self.wait_for.as_deref()) {
                     out.push_str(&format!(" --wait {}", shell_quote(wait_for)));
@@ -508,36 +511,54 @@ impl BrowserRequest {
                 if let Some(text) = trimmed(self.text.as_deref()) {
                     out.push_str(&format!(" --text {}", shell_quote(text)));
                 }
-                if let Some(ms) = self.timeout_ms {
-                    out.push_str(&format!(" --timeout {ms}"));
+                if self.timeout_ms.is_some() {
+                    out.push_str(&format!(" --timeout {}", self.timeout_ms()));
                 }
             }
             BrowserAction::Wait => {
-                out.push_str(&format!(" wait {}", arg(self.wait_for.as_deref())));
-                if let Some(text) = trimmed(self.text.as_deref()) {
-                    out.push_str(&format!(" {}", shell_quote(text)));
+                let wait_for = trimmed(self.wait_for.as_deref());
+                let text = trimmed(self.text.as_deref());
+                // lucinet-ctl wait <load|idle|text> [text]: emit the mode
+                // positional only when one is set, defaulting to `text` when the
+                // caller waits on text alone (validate guarantees one of them).
+                let mode = match (wait_for, text) {
+                    (Some(w), _) => Some(w),
+                    (None, Some(_)) => Some("text"),
+                    (None, None) => None,
+                };
+                if let Some(mode) = mode {
+                    out.push_str(&format!(" wait {}", shell_quote(mode)));
+                    if let Some(text) = text {
+                        out.push_str(&format!(" {}", shell_quote(text)));
+                    }
+                } else {
+                    out.push_str(" wait");
                 }
-                if let Some(ms) = self.timeout_ms {
-                    out.push_str(&format!(" --timeout {ms}"));
+                if self.timeout_ms.is_some() {
+                    out.push_str(&format!(" --timeout {}", self.timeout_ms()));
                 }
             }
             BrowserAction::Act => {
                 out.push_str(&format!(
                     " act {} {}",
-                    arg(self.node_id.as_deref()),
+                    arg(trimmed(self.node_id.as_deref())),
                     arg(self.node_action.as_deref())
                 ));
                 if let Some(value) = self.value.as_deref() {
                     out.push_str(&format!(" {}", shell_quote(value)));
                 }
             }
-            BrowserAction::Press => out.push_str(&format!(" press {}", arg(self.key.as_deref()))),
+            BrowserAction::Press => {
+                out.push_str(&format!(" press {}", arg(trimmed(self.key.as_deref()))))
+            }
             BrowserAction::ClickAt => out.push_str(&format!(
                 " click-at {} {}",
                 self.x.unwrap_or_default(),
                 self.y.unwrap_or_default()
             )),
-            BrowserAction::Eval => out.push_str(&format!(" eval {}", arg(self.expr.as_deref()))),
+            BrowserAction::Eval => {
+                out.push_str(&format!(" eval {}", arg(trimmed(self.expr.as_deref()))))
+            }
         }
         out
     }
@@ -593,6 +614,19 @@ impl BrowserRequest {
                     return Err("click_at needs x and y".to_string());
                 }
             }
+            BrowserAction::Eval => {
+                need(&self.expr, "expr")?;
+            }
+            BrowserAction::Wait => {
+                if trimmed(self.wait_for.as_deref()).is_none()
+                    && trimmed(self.text.as_deref()).is_none()
+                {
+                    return Err("wait needs wait_for or text".to_string());
+                }
+            }
+            BrowserAction::Find => {
+                check_limit(self.limit, 256)?;
+            }
             BrowserAction::Inspect => {
                 if self.x.is_some() || self.y.is_some() {
                     if self.x.is_none() || self.y.is_none() {
@@ -601,20 +635,18 @@ impl BrowserRequest {
                 } else if self.selector.is_none() && self.overlays != Some(true) {
                     return Err("inspect needs x and y, a selector, or overlays: true".to_string());
                 }
+                check_limit(self.limit, 256)?;
             }
-            BrowserAction::Eval => {
-                need(&self.expr, "expr")?;
+            BrowserAction::Console => {
+                check_limit(self.limit, 100)?;
             }
             BrowserAction::Status
             | BrowserAction::Tree
-            | BrowserAction::Find
             | BrowserAction::TabsList
             | BrowserAction::Screenshot
-            | BrowserAction::Console
             | BrowserAction::Back
             | BrowserAction::Forward
-            | BrowserAction::Reload
-            | BrowserAction::Wait => {}
+            | BrowserAction::Reload => {}
         }
         Ok(())
     }
@@ -668,6 +700,16 @@ fn check_url(url: &str) -> Result<(), String> {
     }
     if t.chars().any(char::is_control) {
         return Err("url contains control characters".to_string());
+    }
+    Ok(())
+}
+
+/// A set `limit` must be within 1..=max, or unset.
+fn check_limit(limit: Option<u32>, max: u32) -> Result<(), String> {
+    if let Some(n) = limit {
+        if n == 0 || n > max {
+            return Err(format!("limit must be 1..={max} for this action"));
+        }
     }
     Ok(())
 }
@@ -726,16 +768,21 @@ where
     if !matches!(req.action, BrowserAction::Act) {
         return round_trip(&mut buf, &mut writer, &req.payload().to_string(), limit).await;
     }
-    let tree =
-        round_trip(&mut buf, &mut writer, &json!({"op": "tree"}).to_string(), limit).await?;
-    let version = tree.get("version").cloned().ok_or_else(|| {
-        Error::BrowserUnavailable(
-            "Lucinet's tree carried no version for the act".to_string(),
-        )
-    })?;
+    // Two lines on one connection share the single timeout budget: both wait
+    // only until this deadline, never a fresh `limit` each.
+    let deadline = tokio::time::Instant::now() + limit;
+    let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
+    let tree = round_trip(&mut buf, &mut writer, &json!({"op": "tree"}).to_string(), left()).await?;
+    let version = tree
+        .get("version")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .ok_or_else(|| {
+            Error::BrowserUnavailable("Lucinet's tree carried no version for the act".to_string())
+        })?;
     let mut act = req.payload();
     act["version"] = version;
-    round_trip(&mut buf, &mut writer, &act.to_string(), limit).await
+    round_trip(&mut buf, &mut writer, &act.to_string(), left()).await
 }
 
 /// One request on an open connection: the line out, the answer back.
@@ -867,11 +914,13 @@ async fn over_ssh(
     parse_answer(line)
 }
 
-/// An ssh destination is a bare word: letters, digits, `.` `_` and `-`, and
-/// nothing a shell could read as a token of its own.
+/// An ssh destination is a bare word: letters, digits, `.` `_` and `-`, never a
+/// leading `-` (which `ssh` would read as an option), and nothing a shell could
+/// read as a token of its own.
 fn ssh_word(s: &str, what: &str) -> Result<String, Error> {
     let t = s.trim();
     let ok = !t.is_empty()
+        && !t.starts_with('-')
         && t.len() <= 64
         && t
             .bytes()
@@ -1703,5 +1752,82 @@ mod tests {
         assert!(BrowserEndpoint::Missing(NO_ENDPOINT.to_owned())
             .ssh_destination()
             .is_err());
+    }
+
+    /// LS-R041: the ssh route passes the clamped timeout, never the raw value it
+    /// was handed, so a nonsense `--timeout 0` or a 999999 ms one is out of range
+    /// the same way the socket route reads it.
+    #[test]
+    fn ctl_timeout_is_clamped_to_lucinet_its_own_range() {
+        let cmd = |body: Value| req(body).ctl_command();
+        assert_eq!(
+            cmd(json!({"action": "navigate", "url": "https://example.com", "timeout_ms": 0})),
+            "/usr/local/bin/lucinet-ctl --json navigate 'https://example.com' --timeout 1"
+        );
+        assert_eq!(
+            cmd(json!({"action": "back", "timeout_ms": 999_999})),
+            "/usr/local/bin/lucinet-ctl --json back --timeout 60000"
+        );
+        // A wait that carries neither wait_for nor text is refused by validate.
+        assert!(req(json!({"action": "wait"})).validate().is_err());
+        // But a wait named only by its text still runs, defaulting the mode.
+        assert_eq!(
+            cmd(json!({"action": "wait", "text": "hei"})),
+            "/usr/local/bin/lucinet-ctl --json wait 'text' 'hei'"
+        );
+        // A find with nothing to look for runs without an empty positional arg.
+        assert_eq!(
+            cmd(json!({"action": "find"})),
+            "/usr/local/bin/lucinet-ctl --json find"
+        );
+    }
+
+    #[test]
+    fn a_limit_out_of_range_is_refused() {
+        assert!(req(json!({"action": "find", "limit": 0})).validate().is_err());
+        assert!(req(json!({"action": "find", "limit": 257})).validate().is_err());
+        assert!(req(json!({"action": "find", "limit": 256})).validate().is_ok());
+        assert!(req(json!({"action": "console", "limit": 0})).validate().is_err());
+        assert!(req(json!({"action": "console", "limit": 101})).validate().is_err());
+        assert!(req(json!({"action": "inspect", "x": 1, "y": 2, "limit": 0}))
+            .validate()
+            .is_err());
+        // Unset stays allowed.
+        assert!(req(json!({"action": "find", "query": "x"})).validate().is_ok());
+    }
+
+    #[test]
+    fn a_leading_hyphen_is_not_an_ssh_destination() {
+        // No host or user may be read by ssh as an option flag.
+        for word in ["-oProxyCommand=id", "-o", "-4", "-6"] {
+            assert!(ssh_word(word, "LUCINA_BROWSER_SSH").is_err(), "{word}");
+        }
+        // A hyphen inside the name is still a name.
+        assert_eq!(ssh_word("tetris-eu", "LUCINA_BROWSER_SSH").unwrap(), "tetris-eu");
+    }
+
+    #[tokio::test]
+    async fn a_tree_with_a_null_version_is_not_actable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = tokio::io::split(stream);
+            let mut line = String::new();
+            BufReader::new(reader).read_line(&mut line).await.unwrap();
+            writer
+                .write_all(b"{\"ok\": true, \"version\": null}\n")
+                .await
+                .unwrap();
+        });
+        let act = req(json!({
+            "action": "act",
+            "node_id": "0123456789abcdef",
+            "node_action": "click"
+        }));
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let e = on_socket(stream, &act, Duration::from_secs(20)).await.unwrap_err();
+        assert_eq!(e.code(), "browser_unavailable");
+        server.await.unwrap();
     }
 }

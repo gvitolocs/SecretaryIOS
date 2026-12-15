@@ -195,7 +195,7 @@ impl BrowserArgs {
             v["overlays"] = json!(o);
         }
         if let Some(t) = self.timeout_ms {
-            v["timeoutMs"] = json!(t.clamp(1, 60_000));
+            v["timeout_ms"] = json!(t.clamp(1, 60_000));
         }
         v
     }
@@ -492,7 +492,8 @@ mod tests {
         }));
         let b = typed.body();
         assert_eq!(b["value"], json!("first\nsecond"));
-        assert_eq!(b["timeoutMs"], json!(60000), "Lucinet's own cap");
+        assert_eq!(b["timeout_ms"], json!(60000), "Lucinet's own cap");
+        assert!(b.get("timeoutMs").is_none(), "camelCase is rejected by Lucinet");
         assert!(b.get("sandbox").is_none(), "Lucinet is not a Cua space");
         for bad in [
             json!({"action": "status", "nope": true}),
@@ -501,6 +502,65 @@ mod tests {
         ] {
             let r: Result<BrowserArgs, _> = serde_json::from_value(bad.clone());
             assert!(r.is_err(), "{bad}");
+        }
+    }
+
+    /// LS-R041: the body's keys are exactly the snake_case fields of
+    /// `lucina_computer_use::browser::BrowserRequest`, which sets
+    /// `#[serde(deny_unknown_fields)]`. `timeout_ms` travels under that name and
+    /// never as `timeoutMs`, or Lucinet refuses the whole call.
+    #[test]
+    fn the_body_uses_lucinet_snake_case_field_names() {
+        let a: BrowserArgs = serde_json::from_value(json!({
+            "action": "navigate",
+            "url": "https://example.com",
+            "query": "wolt",
+            "role": "link",
+            "limit": 5,
+            "x": 1,
+            "y": 2,
+            "selector": "a",
+            "overlays": true,
+            "wait_for": "#main",
+            "text": "hei",
+            "timeout_ms": 3000,
+            "node_id": "0123456789abcdef",
+            "node_action": "type",
+            "value": "typed",
+            "tab_id": "7",
+            "key": "Enter",
+            "expr": "document.title",
+        }))
+        .expect("valid arguments");
+        let b = a.body();
+        let obj = b.as_object().expect("a JSON object");
+        // Every key is one `BrowserRequest` declares (its own field list).
+        for field in [
+            "action",
+            "url",
+            "query",
+            "role",
+            "limit",
+            "x",
+            "y",
+            "selector",
+            "overlays",
+            "wait_for",
+            "text",
+            "timeout_ms",
+            "node_id",
+            "node_action",
+            "value",
+            "tab_id",
+            "key",
+            "expr",
+        ] {
+            assert!(obj.contains_key(field), "missing {field}");
+        }
+        assert_eq!(b["timeout_ms"], json!(3000));
+        // No camelCase twin of any snake_case field survives.
+        for camel in ["timeoutMs", "waitFor", "nodeId", "nodeAction", "tabId"] {
+            assert!(obj.get(camel).is_none(), "{camel} is not a BrowserRequest field");
         }
     }
 }
