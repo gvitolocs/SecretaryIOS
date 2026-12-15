@@ -300,6 +300,9 @@ pub fn run_command(
 
 #[cfg(test)]
 mod tests {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+
     use super::*;
 
     const PLAN: &str =
@@ -330,6 +333,81 @@ mod tests {
         assert!(check_env("LUCIMAIL_PASSWORD").is_ok());
         assert!(check_env("PATH").is_err());
         assert!(check_env("LD_PRELOAD").is_err());
+    }
+
+    /// The browser fill (docs/lucina-rust/BROWSER-SECRET-FILL.md) is a program secret_run may
+    /// start; the ssh it uses inside stays out of reach of `run`.
+    #[test]
+    fn the_browser_fill_is_a_tool_and_ssh_is_not() {
+        check_run(&[
+            "/home/nez/.local/bin/lucinet-fill".into(),
+            "--node=00000000000053a0".into(),
+            "--host=login.microsoftonline.com".into(),
+            "--submit".into(),
+        ])
+        .unwrap();
+        assert!(check_run(&["ssh".into(), "tetris".into()]).is_err());
+        assert!(check_run(&["/usr/bin/ssh".into(), "tetris".into()]).is_err());
+        assert!(check_run(&["sh".into(), "-c".into()]).is_err());
+        assert!(check_run(&[
+            "/home/nez/.local/bin/lucinet-fill".into(),
+            "--host=a.b; xdotool type x".into()
+        ])
+        .is_err());
+    }
+
+    /// Every shape `computer_lucina_secret` builds for `lucinet-fill`
+    /// (crates/secretary-mcp/src/computer.rs): both targets, the window title
+    /// as URL-safe base64 without padding, an optional click, and the two
+    /// optional flags. All of it stays a program and its arguments.
+    #[test]
+    fn every_browser_fill_argv_shape_passes() {
+        const FILL: &str = "/home/nez/.local/bin/lucinet-fill";
+        const NET: &str = "--target=lucinanet";
+        const WIN: &str = "--target=window";
+        const NODE: &str = "--node=00000000000053a0";
+        const HOST: &str = "--host=login.microsoftonline.com";
+        const TITLE: &str = "--window-b64=U2lnbiBpbiAtIE91dGxvb2s";
+        const CLICK: &str = "--click=120:240";
+        const NO_CLEAR: &str = "--no-clear";
+        const SUBMIT: &str = "--submit";
+
+        let ok = |args: &[&str]| {
+            let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            check_run(&argv).unwrap();
+        };
+        ok(&[FILL, NET, NODE, HOST]);
+        ok(&[FILL, NET, NODE, HOST, NO_CLEAR]);
+        ok(&[FILL, NET, NODE, HOST, NO_CLEAR, SUBMIT]);
+        ok(&[FILL, WIN, TITLE]);
+        ok(&[FILL, WIN, TITLE, CLICK, NO_CLEAR, SUBMIT]);
+        ok(&[FILL, WIN, TITLE, "--click=0:4096"]);
+
+        let title = URL_SAFE_NO_PAD.decode("U2lnbiBpbiAtIE91dGxvb2s").unwrap();
+        assert_eq!(String::from_utf8(title).unwrap(), "Sign in - Outlook");
+    }
+
+    /// A window title is base64, so its text is never shell text; a title given
+    /// plainly, or a flag with a metacharacter in it, is still refused.
+    #[test]
+    fn a_title_or_a_flag_carrying_a_shell_is_refused() {
+        const FILL: &str = "/home/nez/.local/bin/lucinet-fill";
+        let bad = |arg: &str| {
+            let argv = vec![FILL.to_owned(), arg.to_owned()];
+            assert!(check_run(&argv).is_err(), "{arg} must be refused");
+        };
+        bad("--window-title=Sign in - Outlook");
+        bad("--host=a.b; xdotool type hello");
+        bad("--node=$(id)");
+        bad("--click=1;2");
+        bad("--target=window|xdotool");
+        bad("--host=login.microsoftonline.com\n--submit");
+        bad("--window-b64=U2lnbi && rm -rf /home/nez");
+        bad("--host=a..b");
+        assert!(check_run(&["sh".into(), "-c".into()]).is_err());
+        assert!(check_run(&["/usr/bin/env".into(), "xdotool".into()]).is_err());
+        assert!(check_run(&["sudo".into(), "xdotool".into()]).is_err());
+        assert!(check_run(&["ssh".into(), "tetris".into()]).is_err());
     }
 
     #[test]

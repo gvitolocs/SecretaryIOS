@@ -58,6 +58,8 @@ pub mod log;
 #[cfg(feature = "client")]
 pub mod outbound;
 #[cfg(feature = "client")]
+pub mod purpose;
+#[cfg(feature = "client")]
 pub mod status;
 #[cfg(feature = "client")]
 pub mod store;

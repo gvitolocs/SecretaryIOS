@@ -324,7 +324,15 @@ pub async fn secrets_turn(
         ),
         _ => match store.status().await {
             Ok(items) => (
-                lucina_secrets::status::status_text(lang, &folder, &items),
+                lucina_secrets::status::status_text_with(
+                    lang,
+                    &folder,
+                    &items,
+                    &lucina_secrets::purpose::merged(
+                        &store.config().purposes,
+                        store.config().purposes_path().as_deref(),
+                    ),
+                ),
                 "secrets_status",
             ),
             Err(e) => (format!("Infisical: {e}"), "secrets_status"),
