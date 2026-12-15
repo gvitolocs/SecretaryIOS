@@ -989,6 +989,11 @@ mod tests {
                 .unwrap();
             let mut act = String::new();
             buf.read_line(&mut act).await.unwrap();
+            writer
+                .write_all(format!("{}\n", act.trim()).as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
             serde_json::from_str(act.trim()).unwrap()
         });
         (handle, addr)
@@ -1489,7 +1494,7 @@ mod tests {
         }
         assert_eq!(shell_quote("plain"), "'plain'");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
-        assert_eq!(shell_quote("'; shutdown now; '"), "''\\''; shutdown now; '\\''");
+        assert_eq!(shell_quote("'; shutdown now; '"), "''\\''; shutdown now; '\\'''");
         assert_eq!(
             shell_quote(r#"{"action":"press","key":"Enter"}"#),
             r#"'{"action":"press","key":"Enter"}'"#
@@ -1656,7 +1661,7 @@ mod tests {
         // A quote in typed text cannot end the word it is in.
         assert_eq!(
             cmd(json!({"action": "eval", "expr": "'; shutdown now; '"})),
-            "/usr/local/bin/lucinet-ctl --json eval ''\\''; shutdown now; '\\''"
+            "/usr/local/bin/lucinet-ctl --json eval ''\\''; shutdown now; '\\'''"
         );
     }
 
