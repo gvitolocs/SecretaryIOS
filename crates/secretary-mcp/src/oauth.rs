@@ -9,7 +9,10 @@
 //! - Authorization code + PKCE S256 only; `iss` in every authorization
 //!   response (RFC 9207); RFC 8707 `resource` must be this server's `/mcp`.
 //! - `redirect_uri`s: https and allowed only, plus, for CIMD clients, an
-//!   allowed loopback http callback on any port (RFC 8252 §7.3).
+//!   allowed loopback http callback on any port (RFC 8252 §7.3). A dynamically
+//!   registered client may also use an allowed loopback http callback prefix
+//!   (an entry ending in `/`) on any port — ZCode's — and it stays exact, port
+//!   included, from authorize to token.
 //! - The owner signs in with the Secretary email + password, checked by
 //!   secretary-server (`POST /v1/session`), with login rate limits here on
 //!   top of the server's own lockout.
@@ -674,13 +677,24 @@ fn is_loopback_http(u: &Url) -> bool {
             .any(|r| r.host() == u.host())
 }
 
-/// RFC 8252 §7.3: `uri` is an http loopback callback an allowed loopback entry
-/// names, on any port: same host, same path and query once the port is off.
-/// `redirect_allowed` stays https-only, so this is the only way an http
-/// callback ever passes, and `authorize_get` takes it for CIMD clients only.
-pub fn loopback_redirect_allowed(uri: &str, allow: &[String]) -> bool {
+/// How an allowed loopback entry covers a callback URI.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoopbackMatch {
+    /// The entry names this exact callback (its port never matters).
+    Exact,
+    /// The entry ends in `/`: it names its path and anything below it.
+    Prefix,
+}
+
+/// The kind of allowed loopback entry that covers `uri`, if any. `uri` must be
+/// a canonical http callback on a loopback host with no fragment and no
+/// userinfo; an entry covers it when the hosts are equal and the two URLs are
+/// identical once their ports are off (`Exact`), or — an entry ending in `/` —
+/// when the port-less `uri` runs below the entry with a non-empty tail that
+/// holds neither `?` nor `#` (`Prefix`).
+fn loopback_match(uri: &str, allow: &[String]) -> Option<LoopbackMatch> {
     let Ok(u) = Url::parse(uri) else {
-        return false;
+        return None;
     };
     if u.as_str() != uri
         || !is_loopback_http(&u)
@@ -688,21 +702,56 @@ pub fn loopback_redirect_allowed(uri: &str, allow: &[String]) -> bool {
         || !u.username().is_empty()
         || u.password().is_some()
     {
-        return false;
+        return None;
     }
-    let mut want = u.clone();
-    if want.set_port(None).is_err() {
-        return false;
+    let mut want_url = u.clone();
+    if want_url.set_port(None).is_err() {
+        return None;
     }
-    allow.iter().any(|a| {
-        let Some(mut e) = Url::parse(a).ok().filter(is_loopback_http) else {
-            return false;
+    let want = want_url.as_str();
+    let mut exact = false;
+    for a in allow {
+        let Some(mut entry_url) = Url::parse(a).ok().filter(is_loopback_http) else {
+            continue;
         };
-        if e.set_port(None).is_err() {
-            return false;
+        if entry_url.set_port(None).is_err() || entry_url.host() != u.host() {
+            continue;
         }
-        e.host() == u.host() && e.as_str() == want.as_str()
-    })
+        let entry = entry_url.as_str();
+        if entry == want {
+            exact = true;
+            continue;
+        }
+        if !a.ends_with('/') {
+            continue;
+        }
+        let Some(rest) = want.strip_prefix(entry) else {
+            continue;
+        };
+        if !rest.is_empty() && !rest.contains('?') && !rest.contains('#') {
+            return Some(LoopbackMatch::Prefix);
+        }
+    }
+    exact.then_some(LoopbackMatch::Exact)
+}
+
+/// RFC 8252 §7.3: `uri` is an http loopback callback an allowed loopback entry
+/// names, on any port: same host, same path and query once the port is off, or
+/// below an entry that ends in `/`. `redirect_allowed` stays https-only, so
+/// this is the only way an http callback ever passes, and `authorize_get` takes
+/// it for CIMD clients only.
+pub fn loopback_redirect_allowed(uri: &str, allow: &[String]) -> bool {
+    loopback_match(uri, allow).is_some()
+}
+
+/// The narrower rule for a dynamically registered client (no metadata
+/// document, so `register` and `authorize_get` take it): only an allowed
+/// loopback entry ending in `/` covers `uri`, any port. ZCode's
+/// `/oauth/callback/mcp/` prefix is such an entry; Claude Code's loopback
+/// entries do not end in `/`, so they stay out of reach for registered
+/// clients. The URI stays exact from authorize to token (`redirect_matches`).
+pub fn registered_loopback_redirect_allowed(uri: &str, allow: &[String]) -> bool {
+    matches!(loopback_match(uri, allow), Some(LoopbackMatch::Prefix))
 }
 
 /// Whether the client's registered `registered` covers the requested
@@ -830,11 +879,10 @@ pub async fn register(
             "1-5 redirect_uris are required",
         ));
     }
-    if let Some(bad) = req
-        .redirect_uris
-        .iter()
-        .find(|u| !redirect_allowed(u, &st.cfg.redirect_allow))
-    {
+    if let Some(bad) = req.redirect_uris.iter().find(|u| {
+        !(redirect_allowed(u, &st.cfg.redirect_allow)
+            || registered_loopback_redirect_allowed(u, &st.cfg.redirect_allow))
+    }) {
         // The address only, without its query, cut short: it comes from an unauthenticated client.
         let refused: String = bad
             .split('?')
@@ -1045,7 +1093,9 @@ pub async fn authorize_get(
             // the token endpoint compares it exactly.
             if client.redirect_uris.iter().any(|u| redirect_matches(u, r, client.from_cimd))
                 && (redirect_allowed(r, &cfg.redirect_allow)
-                    || (client.from_cimd && loopback_redirect_allowed(r, &cfg.redirect_allow))) =>
+                    || (client.from_cimd && loopback_redirect_allowed(r, &cfg.redirect_allow))
+                    || (!client.from_cimd
+                        && registered_loopback_redirect_allowed(r, &cfg.redirect_allow))) =>
         {
             r.to_owned()
         }
@@ -2178,6 +2228,110 @@ mod tests {
             "https://chatgpt.com/connector_platform_oauth_redirect",
             "https://chatgpt.com:8443/connector_platform_oauth_redirect",
             true
+        ));
+    }
+
+    /// A loopback entry that ends in `/` covers its path and anything below it,
+    /// on any port; without the `/` the entry stays exact, path and query
+    /// included.
+    #[test]
+    fn a_loopback_prefix_entry_covers_the_callbacks_below_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::new("https://getsecretary.tech", dir.path()).unwrap();
+        for ok in [
+            "http://127.0.0.1:41139/oauth/callback/mcp/lucina",
+            "http://127.0.0.1:65535/oauth/callback/mcp/a%20b",
+            "http://127.0.0.1/oauth/callback/mcp/lucina",
+            "http://127.0.0.1:41139/oauth/callback/mcp/",
+        ] {
+            assert!(loopback_redirect_allowed(ok, &cfg.redirect_allow), "{ok}");
+        }
+        for bad in [
+            "http://127.0.0.1:41139/oauth/callback/other/lucina",
+            "http://127.0.0.1:41139/oauth/callback/mcp",
+            "http://127.0.0.1:41139/oauth/callback/mcp/lucina?x=1",
+            "http://localhost:41139/oauth/callback/mcp/lucina",
+            "http://127.0.0.1:41139/OAuth/callback/mcp/lucina",
+            "not a url",
+        ] {
+            assert!(
+                !loopback_redirect_allowed(bad, &cfg.redirect_allow),
+                "{bad}"
+            );
+        }
+        // An entry without the trailing `/` matches its callback exactly.
+        let exact = vec!["http://127.0.0.1/callback".to_owned()];
+        assert!(loopback_redirect_allowed(
+            "http://127.0.0.1:9/callback",
+            &exact
+        ));
+        assert!(
+            !loopback_redirect_allowed("http://127.0.0.1:9/callback/x", &exact),
+            "an exact entry is no prefix"
+        );
+    }
+
+    /// ZCode has no metadata document: it registers dynamically with a loopback
+    /// callback under the allowed prefix, on a port it picks at run time. Only a
+    /// prefix entry gives a registered client that, and the URI stays exact
+    /// afterwards.
+    #[test]
+    fn a_registered_client_may_use_an_allowed_loopback_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::new("https://getsecretary.tech", dir.path()).unwrap();
+        for ok in [
+            "http://127.0.0.1:41139/oauth/callback/mcp/lucina",
+            "http://127.0.0.1/oauth/callback/mcp/lucina",
+            "http://127.0.0.1:1/oauth/callback/mcp/honcho",
+            "http://127.0.0.1:65535/oauth/callback/mcp/a%20b",
+        ] {
+            assert!(
+                registered_loopback_redirect_allowed(ok, &cfg.redirect_allow),
+                "{ok}"
+            );
+        }
+        for bad in [
+            "http://localhost:41139/oauth/callback/mcp/lucina",
+            "http://[::1]:41139/oauth/callback/mcp/lucina",
+            "http://127.0.0.1:53124/callback",
+            "http://localhost:53124/callback",
+            "http://127.0.0.1:41139/oauth/callback/mcp/",
+            "http://127.0.0.1:41139/oauth/callback/mcp",
+            "http://127.0.0.1:41139/oauth/callback/other/lucina",
+            "http://127.0.0.1:41139/OAuth/callback/mcp/lucina",
+            "http://127.0.0.1:41139/oauth/callback/mcp/lucina?x=1",
+            "http://127.0.0.1:41139/oauth/callback/mcp/lucina#x",
+            "http://127.0.0.1.nip.io:41139/oauth/callback/mcp/lucina",
+            "http://127.0.0.2:41139/oauth/callback/mcp/lucina",
+            "http://0.0.0.0:41139/oauth/callback/mcp/lucina",
+            "http://127.0.0.1:41139@evil.com/oauth/callback/mcp/lucina",
+            "http://user@127.0.0.1:41139/oauth/callback/mcp/lucina",
+            "https://127.0.0.1:41139/oauth/callback/mcp/lucina",
+            "http://0177.0.0.1:41139/oauth/callback/mcp/lucina",
+            "not a url",
+        ] {
+            assert!(
+                !registered_loopback_redirect_allowed(bad, &cfg.redirect_allow),
+                "{bad}"
+            );
+        }
+        // `register` still refuses it as an https callback: the loopback rule is
+        // the separate one, and the code stays bound to the URI it was asked for.
+        assert!(!redirect_allowed(
+            "http://127.0.0.1:41139/oauth/callback/mcp/lucina",
+            &cfg.redirect_allow
+        ));
+        assert!(!redirect_matches(
+            "http://127.0.0.1:41139/oauth/callback/mcp/lucina",
+            "http://127.0.0.1:42239/oauth/callback/mcp/lucina",
+            false
+        ));
+        // An operator who overrides the list without the prefix entry keeps
+        // registration https-only: Claude Code's loopback callbacks are exact.
+        let exact = vec!["http://127.0.0.1/callback".to_owned()];
+        assert!(!registered_loopback_redirect_allowed(
+            "http://127.0.0.1:41139/oauth/callback/mcp/lucina",
+            &exact
         ));
     }
 }
