@@ -905,14 +905,14 @@ mod tests {
     use super::*;
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        let pairs: Vec<(&str, String)> = pairs
+        let pairs: Vec<(String, String)> = pairs
             .iter()
-            .map(|(k, v)| (*k, (*v).to_owned()))
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
         move |k: &str| {
             pairs
                 .iter()
-                .find(|(key, _)| *key == k)
+                .find(|(key, _)| key == k)
                 .map(|(_, v)| v.clone())
         }
     }
