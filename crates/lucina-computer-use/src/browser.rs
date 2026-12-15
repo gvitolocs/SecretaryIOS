@@ -907,7 +907,7 @@ mod tests {
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let pairs: Vec<(&str, String)> = pairs
             .iter()
-            .map(|(k, v)| (*k, v.to_owned()))
+            .map(|(k, v)| (*k, (*v).to_owned()))
             .collect();
         move |k: &str| {
             pairs
@@ -1041,7 +1041,7 @@ mod tests {
             e,
             BrowserEndpoint::Ssh {
                 host: "tetris".to_owned(),
-                user: "nez".to_owned(),
+                user: Some("nez".to_owned()),
             }
         );
     }
