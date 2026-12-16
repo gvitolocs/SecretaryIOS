@@ -910,7 +910,8 @@ struct TradingClient: Sendable {
     }
 
     func strategies() async throws -> [TradingStrategy] {
-        try await load("strategies").strategies
+        let reply: TradingStrategiesResponse = try await load("strategies")
+        return reply.strategies
     }
 
     func meter(symbol: String, strategies: [String]) async throws -> TradingMeter {
@@ -921,10 +922,14 @@ struct TradingClient: Sendable {
         return try await load("meter", query: query)
     }
 
-    func signals() async throws -> [TradingSignalItem] { try await load("signals").items }
+    func signals() async throws -> [TradingSignalItem] {
+        let reply: TradingSignalsResponse = try await load("signals")
+        return reply.items
+    }
 
     func proposals(status: TradingProposalFilter) async throws -> [TradingProposal] {
-        try await load("proposals", query: [URLQueryItem(name: "status", value: status.rawValue)]).proposals
+        let reply: TradingProposalsResponse = try await load("proposals", query: [URLQueryItem(name: "status", value: status.rawValue)])
+        return reply.proposals
     }
 
     func refreshProposals(withProtectiveStop: Bool) async throws -> [TradingProposal] {
