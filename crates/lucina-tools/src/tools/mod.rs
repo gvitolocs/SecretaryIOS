@@ -153,7 +153,9 @@ fn arg_error(tool: &str, e: &serde_json::Error) -> crate::ToolError {
                 .as_deref()
                 .map(|f| format!("field `{f}` must be present")),
             match &field {
-                Some(f) => format!("Reissue the call with `{f}` set; it is a required field of {what}."),
+                Some(f) => {
+                    format!("Reissue the call with `{f}` set; it is a required field of {what}.")
+                }
                 None => format!("Reissue the call with every required field of {what}."),
             },
         )

@@ -523,7 +523,10 @@ fn calc_err(src: &str, e: String) -> ToolError {
             "a non-empty arithmetic expression, e.g. \"(1200 - 350) / 3\"",
             "Call calculator with `expression` set to the arithmetic you want done.",
         )
-    } else if lower.contains("too large") || lower.contains("too deep") || lower.contains("too long") {
+    } else if lower.contains("too large")
+        || lower.contains("too deep")
+        || lower.contains("too long")
+    {
         (
             "an expression under 500 characters whose intermediate values stay within 4096 bits",
             "Split the calculation into shorter steps and call calculator once per step.",
@@ -534,11 +537,14 @@ fn calc_err(src: &str, e: String) -> ToolError {
             "Call calculator again with a complete expression, e.g. \"(1200 - 350) / 3\".",
         )
     };
-    ToolError::diag("INVALID_ARG_VALUE", format!("cannot evaluate {shown:?}: {e}"))
-        .with_context(json!({"tool": "calculator"}))
-        .with_received(json!({"expression": shown}))
-        .with_expected(expected)
-        .with_hint(hint)
+    ToolError::diag(
+        "INVALID_ARG_VALUE",
+        format!("cannot evaluate {shown:?}: {e}"),
+    )
+    .with_context(json!({"tool": "calculator"}))
+    .with_received(json!({"expression": shown}))
+    .with_expected(expected)
+    .with_hint(hint)
 }
 
 #[derive(Deserialize, JsonSchema)]

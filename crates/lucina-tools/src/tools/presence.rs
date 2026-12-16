@@ -99,8 +99,14 @@ mod tests {
         let (_d, c) = ctx();
         // Nothing was ever watched: the answer says so, because "offline" and
         // "unknown" are different things for the owner.
-        let out = PresenceTool.call(json!({"history": true}), &c).await.unwrap();
-        assert_eq!((out["available"].as_bool(), out["fresh"].as_bool()), (Some(false), Some(false)));
+        let out = PresenceTool
+            .call(json!({"history": true}), &c)
+            .await
+            .unwrap();
+        assert_eq!(
+            (out["available"].as_bool(), out["fresh"].as_bool()),
+            (Some(false), Some(false))
+        );
         assert_eq!(out["timeZone"], "Europe/Rome");
     }
 }

@@ -58,11 +58,9 @@ fn open_err(msg: String) -> ToolError {
             None::<String>,
             "The cards are off here: tell him, and never ask him to write a value in chat.",
         )
-    } else if [
-        "name:", "project:", "environment:", "path:",
-    ]
-    .iter()
-    .any(|p| l.starts_with(p))
+    } else if ["name:", "project:", "environment:", "path:"]
+        .iter()
+        .any(|p| l.starts_with(p))
     {
         (
             "INVALID_ARG_VALUE",
@@ -123,7 +121,9 @@ impl Tool for SecretCardTool {
             )
             .with_context(json!({"tool": "secret_tile", "origin": format!("{:?}", ctx.origin)}))
             .with_expected("a turn that came from Giuseppe himself")
-            .with_hint("Do not open a card from here: tell him to ask you for the secret in his own chat."));
+            .with_hint(
+                "Do not open a card from here: tell him to ask you for the secret in his own chat.",
+            ));
         }
         let a: Args = super::args_for("secret_tile", args)?;
         let body = json!({
@@ -181,8 +181,7 @@ mod tests {
         assert_eq!(e.code(), "PERMISSION_DENIED");
         assert_eq!(e.to_json()["context"]["origin"], "Mcp");
         assert!(
-            e.to_string()
-                .contains("hint: Do not open a card from here"),
+            e.to_string().contains("hint: Do not open a card from here"),
             "{e}"
         );
     }
@@ -229,7 +228,8 @@ mod tests {
         .unwrap_err();
         assert_eq!(e.code(), "MISSING_REQUIRED_ARG");
         assert!(
-            e.to_string().contains("hint: Reissue the call with `name` set"),
+            e.to_string()
+                .contains("hint: Reissue the call with `name` set"),
             "{e}"
         );
     }

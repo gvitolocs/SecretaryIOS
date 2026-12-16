@@ -437,9 +437,18 @@ impl Tool for CalendarTool {
                 {
                     Ok(v) if v["event"].is_object() => v,
                     Ok(_) => {
-                        return propose(ctx, &base, &token, body, Some("secretary-server returned no event".into())).await
+                        return propose(
+                            ctx,
+                            &base,
+                            &token,
+                            body,
+                            Some("secretary-server returned no event".into()),
+                        )
+                        .await
                     }
-                    Err(e) => return propose(ctx, &base, &token, body, Some(e.1.message)).await,
+                    Err(e) => {
+                        return propose(ctx, &base, &token, body, Some(e.1.message.clone())).await
+                    }
                 };
                 let event = v["event"].clone();
                 ctx.push_effect(Effect::CalendarEvents {
@@ -489,7 +498,10 @@ impl Tool for CalendarTool {
             Action::Delete => {
                 let id = event_id(action, a.id.as_deref())?;
                 let undo = !ctx.confirmed;
-                if undo && !(ctx.owner_turn && undo_session(&id).as_deref() == Some(ctx.session_id.as_str())) {
+                if undo
+                    && !(ctx.owner_turn
+                        && undo_session(&id).as_deref() == Some(ctx.session_id.as_str()))
+                {
                     return Err(ToolError::diag(
                         "CONFIRMATION_REQUIRED",
                         "delete needs the owner's explicit yes (only an event created in this chat in the last 10 minutes can be undone without it)",
@@ -522,7 +534,11 @@ async fn propose(
     mut body: Value,
     reason: Option<String>,
 ) -> ToolResult {
-    let channel = if ctx.channel.is_empty() { "chat" } else { ctx.channel.as_str() };
+    let channel = if ctx.channel.is_empty() {
+        "chat"
+    } else {
+        ctx.channel.as_str()
+    };
     body["from"] = json!(match ctx.origin {
         crate::Origin::Mcp => "lucina-mcp".to_owned(),
         crate::Origin::Owner => format!("lucina:{channel}"),
@@ -764,15 +780,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(c["created"], true);
-        assert_eq!(c["undo"], json!({"action": "delete", "id": "google:abc", "minutes": 10}));
+        assert_eq!(
+            c["undo"],
+            json!({"action": "delete", "id": "google:abc", "minutes": 10})
+        );
         assert!(
-            c["instruction"].as_str().unwrap().contains("Added to your calendar: Dentist, Fri 23 Oct 09:30"),
+            c["instruction"]
+                .as_str()
+                .unwrap()
+                .contains("Added to your calendar: Dentist, Fri 23 Oct 09:30"),
             "{c}"
         );
-        assert!(ctx
-            .effects()
-            .iter()
-            .any(|e| matches!(e, Effect::CalendarCreated { event } if event["id"] == "google:abc")));
+        assert!(ctx.effects().iter().any(
+            |e| matches!(e, Effect::CalendarCreated { event } if event["id"] == "google:abc")
+        ));
         CalendarTool
             .call(
                 json!({"action": "move", "id": "google:abc", "start": "2026-10-23T11:00:00+02:00"}),
@@ -881,7 +902,8 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
         let e = env(&server, dir.path()).await;
-        let padel = json!({"action": "create", "title": "Padel", "start": "2026-10-24T10:00:00+02:00"});
+        let padel =
+            json!({"action": "create", "title": "Padel", "start": "2026-10-24T10:00:00+02:00"});
 
         // An agent through Lucina MCP: a proposal, not a refusal, and never a Google write.
         let mcp = Ctx::new(e.clone(), "web", "m").with_origin(crate::Origin::Mcp);
@@ -890,7 +912,14 @@ mod tests {
         let gate = crate::agent::call_gate(&reg, "calendar", &padel, crate::Origin::Mcp);
         assert_eq!(gate, crate::agent::CallGate::Execute);
         let p = CalendarTool.call(padel.clone(), &mcp).await.unwrap();
-        assert_eq!((p["created"].as_bool(), p["proposed"].as_bool(), p["proposalId"].as_str()), (Some(false), Some(true), Some("prop_mcp")));
+        assert_eq!(
+            (
+                p["created"].as_bool(),
+                p["proposed"].as_bool(),
+                p["proposalId"].as_str()
+            ),
+            (Some(false), Some(true), Some("prop_mcp"))
+        );
         assert!(p["reason"].is_null());
         assert!(mcp.effects().is_empty());
 
@@ -905,10 +934,22 @@ mod tests {
             .call(json!({"action": "create", "title": "Dentist", "start": "2026-10-24T10:00:00+02:00"}), &owner)
             .await
             .unwrap();
-        assert_eq!((p["created"].as_bool(), p["proposalId"].as_str()), (Some(false), Some("prop_fail")));
-        assert!(p["reason"].as_str().unwrap().contains("reconnecting"), "{p}");
-        assert!(p["instruction"].as_str().unwrap().contains("Secretary → Links"));
-        assert!(!owner.effects().iter().any(|e| matches!(e, Effect::CalendarCreated { .. })));
+        assert_eq!(
+            (p["created"].as_bool(), p["proposalId"].as_str()),
+            (Some(false), Some("prop_fail"))
+        );
+        assert!(
+            p["reason"].as_str().unwrap().contains("reconnecting"),
+            "{p}"
+        );
+        assert!(p["instruction"]
+            .as_str()
+            .unwrap()
+            .contains("Secretary → Links"));
+        assert!(!owner
+            .effects()
+            .iter()
+            .any(|e| matches!(e, Effect::CalendarCreated { .. })));
     }
 
     #[tokio::test]
@@ -926,7 +967,10 @@ mod tests {
             err.0.contains("expected: secretary-server's URL"),
             "the expected line says what makes a calendar call possible: {err}"
         );
-        assert!(err.0.contains("hint: The calendar is off on this host"), "{err}");
+        assert!(
+            err.0.contains("hint: The calendar is off on this host"),
+            "{err}"
+        );
 
         // A word the schema does not know lists the ones it does.
         let err = CalendarTool
@@ -950,11 +994,14 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), "MISSING_REQUIRED_ARG", "{err}");
         assert!(
-            err.0.contains("calendar create is missing required argument(s): start"),
+            err.0
+                .contains("calendar create is missing required argument(s): start"),
             "{err}"
         );
         assert!(
-            err.0.contains("expected: field `start`: a non-empty string, e.g. \"2026-10-23T09:30:00+02:00\""),
+            err.0.contains(
+                "expected: field `start`: a non-empty string, e.g. \"2026-10-23T09:30:00+02:00\""
+            ),
             "{err}"
         );
         assert!(
@@ -970,10 +1017,15 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), "INVALID_ARG_VALUE", "{err}");
         assert!(
-            err.0.contains("expected: the exact `id` string from calendar(action=\"list\")"),
+            err.0
+                .contains("expected: the exact `id` string from calendar(action=\"list\")"),
             "{err}"
         );
-        assert!(err.0.contains("hint: Call calendar(action=\"list\", range=\"week\")"), "{err}");
+        assert!(
+            err.0
+                .contains("hint: Call calendar(action=\"list\", range=\"week\")"),
+            "{err}"
+        );
 
         // No id at all: the hint is the call that lists them.
         let err = CalendarTool
@@ -981,7 +1033,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), "MISSING_REQUIRED_ARG", "{err}");
-        assert!(err.0.contains("hint: Call calendar(action=\"list\") first"), "{err}");
+        assert!(
+            err.0.contains("hint: Call calendar(action=\"list\") first"),
+            "{err}"
+        );
 
         // A real id, but no yes from the owner yet: a wait, not a failure to retry.
         let err = CalendarTool
@@ -993,7 +1048,10 @@ mod tests {
             err.0.contains("expected: the owner's own yes"),
             "the expected line says what unlocks the call: {err}"
         );
-        assert!(err.0.contains("hint: Ask Giuseppe to confirm the delete"), "{err}");
+        assert!(
+            err.0.contains("hint: Ask Giuseppe to confirm the delete"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -1022,13 +1080,18 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), "NOT_FOUND", "{err}");
-        assert!(err.0.contains("event_not_found"), "the server's own code stays: {err}");
         assert!(
-            err.0.contains("expected: `id`: an event id calendar(action=\"list\") prints"),
+            err.0.contains("event_not_found"),
+            "the server's own code stays: {err}"
+        );
+        assert!(
+            err.0
+                .contains("expected: `id`: an event id calendar(action=\"list\") prints"),
             "{err}"
         );
         assert!(
-            err.0.contains("hint: Call calendar(action=\"list\") to read the event ids"),
+            err.0
+                .contains("hint: Call calendar(action=\"list\") to read the event ids"),
             "{err}"
         );
 
@@ -1041,10 +1104,15 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), "PRECONDITION_FAILED", "{err}");
         assert!(
-            err.0.contains("expected: an event that is editable from here"),
+            err.0
+                .contains("expected: an event that is editable from here"),
             "{err}"
         );
-        assert!(err.0.contains("hint: Call calendar(action=\"list\") for the event's current state"), "{err}");
+        assert!(
+            err.0
+                .contains("hint: Call calendar(action=\"list\") for the event's current state"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -1054,7 +1122,9 @@ mod tests {
                           "end": "2026-10-30T23:00:00.000Z", "allDay": false, "url": "https://calendar.google.com/event?eid=undo1"});
         Mock::given(method("POST"))
             .and(path("/v1/calendar/events"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"created": true, "event": made})))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(json!({"created": true, "event": made})),
+            )
             .mount(&server)
             .await;
         Mock::given(method("DELETE"))
@@ -1072,7 +1142,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(c["link"], "https://calendar.google.com/event?eid=undo1");
-        assert!(c["instruction"].as_str().unwrap().contains("Added to your calendar: Claude Max 5x si sblocca, Fri 30 Oct 23:00"), "{c}");
+        assert!(
+            c["instruction"]
+                .as_str()
+                .unwrap()
+                .contains("Added to your calendar: Claude Max 5x si sblocca, Fri 30 Oct 23:00"),
+            "{c}"
+        );
         let undo = json!({"action": "delete", "id": "google:undo1"});
         assert!(!CalendarTool.needs_confirmation(&undo));
         // Another chat, or a turn that is not the owner's, cannot use the undo.
@@ -1082,7 +1158,10 @@ mod tests {
         assert!(CalendarTool.call(undo.clone(), &not_owner).await.is_err());
         let next = Ctx::new(e, "ios", "chat-1").owner_turn();
         let d = CalendarTool.call(undo.clone(), &next).await.unwrap();
-        assert_eq!((d["deleted"].as_bool(), d["undone"].as_bool()), (Some(true), Some(true)));
+        assert_eq!(
+            (d["deleted"].as_bool(), d["undone"].as_bool()),
+            (Some(true), Some(true))
+        );
         assert!(CalendarTool.needs_confirmation(&undo));
     }
 }

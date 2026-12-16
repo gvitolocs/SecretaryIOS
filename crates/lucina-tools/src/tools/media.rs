@@ -751,7 +751,10 @@ async fn read_photo(
     question: Option<&str>,
 ) -> Result<DocumentText, String> {
     let resp = http
-        .get(format!("{base}/v1/media/items/{}/thumb", encode_segment(id)))
+        .get(format!(
+            "{base}/v1/media/items/{}/thumb",
+            encode_segment(id)
+        ))
         .query(&[("size", "1024")])
         .header("X-Media-Upstream-Key", key)
         .timeout(HANDLERS_BUDGET)
@@ -761,14 +764,27 @@ async fn read_photo(
     if !resp.status().is_success() {
         return Err(format!("picture: HTTP {}", resp.status().as_u16()));
     }
-    let bytes = resp.bytes().await.map_err(|e| e.without_url().to_string())?;
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
     let dir = std::env::temp_dir()
         .join("lucina-media-read")
         .join(uuid::Uuid::new_v4().to_string());
-    tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
-    let jpg = format!("{}.jpg", Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("photo"));
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| e.to_string())?;
+    let jpg = format!(
+        "{}.jpg",
+        Path::new(name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("photo")
+    );
     let file = TempFile(dir.join(safe_name(&jpg)));
-    tokio::fs::write(&file.0, &bytes).await.map_err(|e| e.to_string())?;
+    tokio::fs::write(&file.0, &bytes)
+        .await
+        .map_err(|e| e.to_string())?;
     reader
         .read(DocumentRequest {
             item_id: id,
@@ -817,7 +833,10 @@ async fn read_item(
     let kind = item["kind"].as_str().unwrap_or("");
     let ty = item["drive"]["type"].as_str().unwrap_or("");
     if kind == "photo" || ty == "image" {
-        let name = item["title"].as_str().or(item["drive"]["name"].as_str()).unwrap_or("photo");
+        let name = item["title"]
+            .as_str()
+            .or(item["drive"]["name"].as_str())
+            .unwrap_or("photo");
         let read = match reader {
             Some(r) => tokio::time::timeout(
                 PHOTO_BUDGET,
@@ -1064,7 +1083,8 @@ impl Tool for MediaTool {
                     });
                 }
                 let tz = ctx.env.time_zone;
-                let mut found: Vec<Value> = items.iter().take(MAX_LIST).map(|i| brief(i, tz)).collect();
+                let mut found: Vec<Value> =
+                    items.iter().take(MAX_LIST).map(|i| brief(i, tz)).collect();
                 add_categories(http, &b, key, &mut found).await;
                 let mut out = json!({
                     "count": items.len(),
@@ -1562,7 +1582,10 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/v1/media/items/itm_ph1/details"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"category": {"category": "photo", "confidence": 0.9}})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"category": {"category": "photo", "confidence": 0.9}})),
+            )
             .expect(1)
             .mount(&server)
             .await;
@@ -1596,21 +1619,46 @@ mod tests {
             .mount(&server)
             .await;
         let http = reqwest::Client::new();
-        let reader = Arc::new(FakeReader { seen: Mutex::new(None), fail: false });
-        let out = read_item(&http, &server.uri(), "k", Some(reader.as_ref()), "itm_ph1", None, TZ)
-            .await
-            .unwrap();
+        let reader = Arc::new(FakeReader {
+            seen: Mutex::new(None),
+            fail: false,
+        });
+        let out = read_item(
+            &http,
+            &server.uri(),
+            "k",
+            Some(reader.as_ref()),
+            "itm_ph1",
+            None,
+            TZ,
+        )
+        .await
+        .unwrap();
         assert_eq!(out["source"], "picture");
         let seen = reader.seen.lock().unwrap().take().unwrap();
-        assert_eq!(seen.1, b"\xff\xd8jpeg", "the rendition, never the HEIC original");
+        assert_eq!(
+            seen.1, b"\xff\xd8jpeg",
+            "the rendition, never the HEIC original"
+        );
         assert_eq!(seen.2, "IMG_7761.jpg");
         assert_eq!(seen.3, "image/jpeg");
 
         // When she cannot look, she says so; it is not an error about file types.
-        let failing = Arc::new(FakeReader { seen: Mutex::new(None), fail: true });
-        let out = read_item(&http, &server.uri(), "k", Some(failing.as_ref()), "itm_ph1", None, TZ)
-            .await
-            .unwrap();
+        let failing = Arc::new(FakeReader {
+            seen: Mutex::new(None),
+            fail: true,
+        });
+        let out = read_item(
+            &http,
+            &server.uri(),
+            "k",
+            Some(failing.as_ref()),
+            "itm_ph1",
+            None,
+            TZ,
+        )
+        .await
+        .unwrap();
         assert_eq!(out["state"], "unread");
         assert!(out["note"].as_str().unwrap().contains("could not look"));
     }
@@ -1699,11 +1747,7 @@ mod tests {
     #[tokio::test]
     async fn a_word_the_schema_does_not_know_lists_the_ones_it_does() {
         let dir = tempfile::tempdir().unwrap();
-        let c = Ctx::new(
-            Arc::new(crate::ToolEnv::new(dir.path(), TZ)),
-            "web",
-            "s1",
-        );
+        let c = Ctx::new(Arc::new(crate::ToolEnv::new(dir.path(), TZ)), "web", "s1");
         // Refused before the key is read or the library is contacted.
         let e = MediaTool::new()
             .call(json!({"action": "day_r18"}), &c)
@@ -1722,19 +1766,33 @@ mod tests {
             (403, "PERMISSION_DENIED", "check it"),
             (404, "NOT_FOUND", "search again with fewer"),
             (429, "RATE_LIMITED", "wait before searching again"),
-            (503, "UPSTREAM_UNAVAILABLE", "Report the library as unavailable"),
+            (
+                503,
+                "UPSTREAM_UNAVAILABLE",
+                "Report the library as unavailable",
+            ),
         ] {
             let e = library_err("no album named Picks", status);
             assert_eq!(e.code(), code, "{status}");
             assert!(
-                e.0.contains(&format!("media library: no album named Picks (HTTP {status})")),
+                e.0.contains(&format!(
+                    "media library: no album named Picks (HTTP {status})"
+                )),
                 "the library's own words stay: {e}"
             );
             assert!(e.0.contains("\ncontext: "), "{e}");
-            assert!(e.hint().is_some_and(|h| h.contains(needle)), "{status}: {e}");
+            assert!(
+                e.hint().is_some_and(|h| h.contains(needle)),
+                "{status}: {e}"
+            );
         }
         // The key itself never travels to the model, only the word that it is missing.
-        let e = missing_arg("read", "item_id", "field `item_id`: an id media(action=\"search\") printed", "Call media(action=\"search\", query=\"…\") first.");
+        let e = missing_arg(
+            "read",
+            "item_id",
+            "field `item_id`: an id media(action=\"search\") printed",
+            "Call media(action=\"search\", query=\"…\") first.",
+        );
         assert_eq!(e.code(), "MISSING_REQUIRED_ARG", "{e}");
         assert!(e.0.contains("media read needs item_id"), "{e}");
         assert_eq!(e.to_json()["context"]["action"], "read");

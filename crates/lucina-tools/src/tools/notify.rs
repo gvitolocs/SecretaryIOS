@@ -292,11 +292,17 @@ mod tests {
         let j = bad_category.to_json();
         assert_eq!(j["context"]["tool"], "notify");
         assert!(
-            j["expected"].as_str().unwrap_or_default().contains("lucina_message"),
+            j["expected"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("lucina_message"),
             "{j}"
         );
         assert!(
-            j["hint"].as_str().unwrap_or_default().contains("notify again"),
+            j["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("notify again"),
             "{j}"
         );
     }

@@ -227,7 +227,9 @@ async fn send(
                 format!("{} did not answer in time, try again", svc.label),
             )
             .with_context(json!({"tool": svc.label, "path": path}))
-            .with_hint("The plugin gateway is slow: retry once later, and say so if it keeps failing.")
+            .with_hint(
+                "The plugin gateway is slow: retry once later, and say so if it keeps failing.",
+            )
         } else {
             unavailable(svc, "the service is not running on this host")
         }
@@ -875,7 +877,9 @@ impl Tool for PixivSearchTool {
             .with_context(json!({"tool": self.name()}))
             .with_received(json!({"query_chars": q.chars().count()}))
             .with_expected("1 to 200 characters of words or a tag, e.g. \"forest\", \"original\"")
-            .with_hint("Call pixiv_search again with a short `query`; only safe artwork is searchable."));
+            .with_hint(
+                "Call pixiv_search again with a short `query`; only safe artwork is searchable.",
+            ));
         }
         let mut out = send(
             ctx,
@@ -1192,7 +1196,10 @@ mod tests {
 
     #[test]
     fn usernames() {
-        assert_eq!(username("@some.user_1", "instagram_profile").unwrap(), "some.user_1");
+        assert_eq!(
+            username("@some.user_1", "instagram_profile").unwrap(),
+            "some.user_1"
+        );
         for bad in ["", "a b", "a/b", "../x", "x?y=1", &"a".repeat(31), "naïve"] {
             assert!(username(bad, "instagram_profile").is_err(), "{bad}");
         }
@@ -1201,11 +1208,17 @@ mod tests {
         let j = e.to_json();
         assert_eq!(j["context"]["tool"], "instagram_stories");
         assert!(
-            j["expected"].as_str().unwrap_or_default().contains("30 characters"),
+            j["expected"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("30 characters"),
             "{j}"
         );
         assert!(
-            j["hint"].as_str().unwrap_or_default().contains("instagram_stories again"),
+            j["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("instagram_stories again"),
             "{j}"
         );
     }

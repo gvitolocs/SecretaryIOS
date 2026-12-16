@@ -83,7 +83,16 @@ fn keeper_err(tool: &str, msg: String) -> ToolError {
             "Moving secrets is off on this host: tell Giuseppe, and never ask him to paste a value into chat.",
         )
     } else if [
-        "source:", "name:", "keys:", "prefix:", "clear:", "project:", "environment:", "what:", "whole:", "dir:",
+        "source:",
+        "name:",
+        "keys:",
+        "prefix:",
+        "clear:",
+        "project:",
+        "environment:",
+        "what:",
+        "whole:",
+        "dir:",
     ]
     .iter()
     .any(|p| l.starts_with(p))
@@ -120,7 +129,10 @@ fn keeper_err(tool: &str, msg: String) -> ToolError {
             Some("a name that is not in Infisical yet, or the same value under it".to_owned()),
             "Call secrets_status to see the name, then tell Giuseppe it is already saved.",
         )
-    } else if l.contains("unavailable") || l.contains("could not be read") || l.contains("timed out") {
+    } else if l.contains("unavailable")
+        || l.contains("could not be read")
+        || l.contains("timed out")
+    {
         (
             "UPSTREAM_UNAVAILABLE",
             None::<String>,
@@ -234,8 +246,12 @@ impl Tool for SecretKeepTool {
                 "secret_keep needs `source`: where the secret sits",
             )
             .with_context(json!({"tool": "secret_keep"}))
-            .with_expected("`source`: note:<slug>, chat:<item id>, file:<path>, env:<path> or juno:<path>")
-            .with_hint("Call secret_scan first: its answer is the `source` references to pass here.")
+            .with_expected(
+                "`source`: note:<slug>, chat:<item id>, file:<path>, env:<path> or juno:<path>",
+            )
+            .with_hint(
+                "Call secret_scan first: its answer is the `source` references to pass here.",
+            )
         })?;
         let from_disk = source.starts_with("file:") || source.starts_with("env:");
         if from_disk && !ctx.owner_turn {
@@ -245,7 +261,9 @@ impl Tool for SecretKeepTool {
             )
             .with_context(json!({"tool": "secret_keep"}))
             .with_expected("a file or .env source named by Giuseppe in this very turn")
-            .with_hint("Ask him in the chat which file he wants moved; do not guess a path yourself."));
+            .with_hint(
+                "Ask him in the chat which file he wants moved; do not guess a path yourself.",
+            ));
         }
         let name = if source.starts_with("env:") {
             a.name.unwrap_or_default()
@@ -328,7 +346,9 @@ impl Tool for SecretProjectTool {
             )
             .with_context(json!({"tool": "secret_project", "owner_turn": ctx.owner_turn}))
             .with_expected("a turn that is Giuseppe's own words, not yours or another agent's")
-            .with_hint("Ask him which project he wants set up; do not list a folder you picked yourself."));
+            .with_hint(
+                "Ask him which project he wants set up; do not list a folder you picked yourself.",
+            ));
         }
         let a: ProjectArgs = super::args_for("secret_project", args)?;
         let body = json!({
@@ -419,10 +439,7 @@ mod tests {
     async fn a_turn_that_is_not_his_is_stopped_by_name() {
         let keeper: Arc<dyn SecretKeeper> = Arc::new(Refused("no such job"));
         let tool = SecretScanTool { keeper };
-        let e = tool
-            .call(json!({}), &ctx(Origin::Mcp))
-            .await
-            .unwrap_err();
+        let e = tool.call(json!({}), &ctx(Origin::Mcp)).await.unwrap_err();
         assert_eq!(e.code(), "PERMISSION_DENIED");
         assert!(e.to_string().contains("secret_scan"), "{e}");
         assert_eq!(e.to_json()["context"]["origin"], "Mcp");
@@ -438,16 +455,17 @@ mod tests {
         let keeper: Arc<dyn SecretKeeper> = Arc::new(Refused("no such job"));
         let tool = SecretKeepTool { keeper };
         let his = ctx(Origin::Owner);
-        let e = tool.call(json!({"name": "APP_KEY"}), &his).await.unwrap_err();
+        let e = tool
+            .call(json!({"name": "APP_KEY"}), &his)
+            .await
+            .unwrap_err();
         assert_eq!(e.code(), "MISSING_REQUIRED_ARG");
         assert!(
-            e.to_string()
-                .contains("expected: `source`: note:<slug>"),
+            e.to_string().contains("expected: `source`: note:<slug>"),
             "{e}"
         );
         assert!(
-            e.to_string()
-                .contains("hint: Call secret_scan first"),
+            e.to_string().contains("hint: Call secret_scan first"),
             "{e}"
         );
         let e = tool
@@ -473,7 +491,10 @@ mod tests {
         ));
         let tool = SecretKeepTool { keeper };
         let e = tool
-            .call(json!({"source": "file:/tmp/x", "name": "APP_KEY"}), &ctx(Origin::Owner))
+            .call(
+                json!({"source": "file:/tmp/x", "name": "APP_KEY"}),
+                &ctx(Origin::Owner),
+            )
             .await
             .unwrap_err();
         let s = e.to_string();
@@ -483,8 +504,7 @@ mod tests {
         assert_eq!(e.code(), "UPSTREAM_ERROR");
         assert!(s.contains("hint: The local step could not do this"), "{s}");
 
-        let keeper: Arc<dyn SecretKeeper> =
-            Arc::new(Refused("that path is not one I may read"));
+        let keeper: Arc<dyn SecretKeeper> = Arc::new(Refused("that path is not one I may read"));
         let tool = SecretProjectTool { keeper };
         let e = tool
             .call(json!({"dir": "projects/work"}), &ctx(Origin::Owner))
@@ -500,7 +520,10 @@ mod tests {
 
     #[test]
     fn a_field_the_step_rejected_is_named_as_an_argument() {
-        let e = keeper_err("secret_keep", "keys: only for an env: source, at most 200".into());
+        let e = keeper_err(
+            "secret_keep",
+            "keys: only for an env: source, at most 200".into(),
+        );
         assert_eq!(e.code(), "INVALID_ARG_VALUE");
         assert!(e.to_string().contains("keys: only for an env:"), "{e}");
         assert!(

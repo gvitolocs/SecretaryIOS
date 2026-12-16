@@ -352,10 +352,7 @@ mod tests {
         let err = t.call(knight.clone(), &c).await.unwrap_err();
         assert!(err.0.contains("explicit yes"), "{err}");
         assert_eq!(err.code(), "CONFIRMATION_REQUIRED");
-        assert!(
-            err.0.contains("hint: Call meshy(action=\"plan\")"),
-            "{err}"
-        );
+        assert!(err.0.contains("hint: Call meshy(action=\"plan\")"), "{err}");
         assert_eq!(err.to_json()["context"]["credits"], 41);
         assert_eq!(m.creates("/openapi/v2/text-to-3d"), 0);
         // confirmed: a background job starts
@@ -380,7 +377,8 @@ mod tests {
         assert!(err.0.contains("30-credit limit"), "{err}");
         assert_eq!(err.code(), "PRECONDITION_FAILED");
         assert!(
-            err.0.contains("hint: Call meshy(action=\"plan\") again with a cheaper plan"),
+            err.0
+                .contains("hint: Call meshy(action=\"plan\") again with a cheaper plan"),
             "{err}"
         );
         assert_eq!(m.creates("/openapi/v2/text-to-3d"), 0);

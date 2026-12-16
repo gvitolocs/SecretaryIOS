@@ -69,7 +69,9 @@ async fn server_error(resp: reqwest::Response) -> ToolError {
         return ToolError::diag("INVALID_ARG_VALUE", message.to_owned())
             .with_context(json!({"tool": "avatar_outfit"}))
             .with_expected("an outfit or hair id from the wardrobe, or \"auto\" for the outfit")
-            .with_hint("Call avatar_outfit without arguments: it lists the wardrobe ids to choose from.");
+            .with_hint(
+                "Call avatar_outfit without arguments: it lists the wardrobe ids to choose from.",
+            );
     }
     ToolError::diag(
         super::http_status_code(status),

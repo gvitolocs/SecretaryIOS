@@ -1649,14 +1649,13 @@ impl From<BackendError> for ToolError {
     fn from(e: BackendError) -> Self {
         // A refusal Lucina rendered herself (LS-C020): her code, her text with its
         // `expected:` and `hint:` lines, and the Lucinet tab it happened on.
-        let rendered = e.diag_code.clone().filter(|c| !c.is_empty());
-        if let Some(code) = rendered {
-            let mut d = Diag::from_rendered(&code, &e.message, e.lucinet_tab.clone());
+        if let Some(code) = e.diag_code().filter(|c| !c.is_empty()) {
+            let mut d = Diag::from_rendered(code, &e.message, e.lucinet_tab().map(str::to_owned));
             if d.expected.is_none() {
-                d.expected = e.expected.clone();
+                d.expected = e.expected().map(str::to_owned);
             }
             if d.hint.is_none() {
-                d.hint = e.hint.clone();
+                d.hint = e.hint().map(str::to_owned);
             }
             return ToolError(d);
         }
@@ -1700,14 +1699,14 @@ impl From<BackendError> for ToolError {
         if let Some(hint) = hint {
             t = t.with_hint(hint);
         }
-        if let Some(tab) = &e.lucinet_tab {
-            t = t.with_context(tab.clone());
+        if let Some(tab) = e.lucinet_tab() {
+            t = t.with_context(tab);
         }
-        if let Some(expected) = &e.expected {
-            t = t.with_expected(expected.clone());
+        if let Some(expected) = e.expected() {
+            t = t.with_expected(expected);
         }
-        if let Some(hint) = &e.hint {
-            t = t.with_hint(hint.clone());
+        if let Some(hint) = e.hint() {
+            t = t.with_hint(hint);
         }
         t
     }

@@ -242,14 +242,20 @@ mod tests {
         use lucina_approvals::ApprovalError as E;
         let e = approval_err(E::NotConfigured("no pinned key".into()));
         assert_eq!(e.code(), "NOT_CONFIGURED");
-        let e = approval_err(E::Server { status: 403, code: "denied".into() });
+        let e = approval_err(E::Server {
+            status: 403,
+            code: "denied".into(),
+        });
         assert_eq!(e.code(), "PERMISSION_DENIED");
         assert!(
             e.to_string()
                 .contains("hint: This host is not allowed to ask for approvals"),
             "{e}"
         );
-        let e = approval_err(E::Server { status: 404, code: "gone".into() });
+        let e = approval_err(E::Server {
+            status: 404,
+            code: "gone".into(),
+        });
         assert_eq!(e.code(), "NOT_FOUND");
         let e = approval_err(E::Http("connection refused".into()));
         assert_eq!(e.code(), "UPSTREAM_UNAVAILABLE");

@@ -161,7 +161,9 @@ fn tool_err(e: google::GoogleError) -> ToolError {
         .with_context(json!({"tool": "drive"}))
         .with_hint(hint);
     if code == "AUTH_REQUIRED" {
-        err = err.with_expected("a live Drive grant for Lucina's own Google account (`lucina google-auth drive`)");
+        err = err.with_expected(
+            "a live Drive grant for Lucina's own Google account (`lucina google-auth drive`)",
+        );
     }
     err
 }
@@ -325,7 +327,8 @@ impl Tool for DriveTool {
                             "Call drive(action=\"list\") first and copy the file's id.",
                         )
                     })?;
-                    google::file_id_of(&raw).ok_or_else(|| bad_id(action, "file_id", &raw, "file id"))
+                    google::file_id_of(&raw)
+                        .ok_or_else(|| bad_id(action, "file_id", &raw, "file id"))
                 };
                 let name = || {
                     trimmed(&a.name).ok_or_else(|| {
@@ -545,9 +548,11 @@ mod tests {
         let e = env(&srv).await;
         Mock::given(method("GET"))
             .and(path("/drive/v3/files/GONE"))
-            .respond_with(ResponseTemplate::new(404).set_body_json(
-                json!({"error": {"code": 404, "message": "File not found: GONE"}}),
-            ))
+            .respond_with(
+                ResponseTemplate::new(404).set_body_json(
+                    json!({"error": {"code": 404, "message": "File not found: GONE"}}),
+                ),
+            )
             .mount(&srv)
             .await;
         let c = Ctx::new(e, "ios", "s");
@@ -556,7 +561,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.code(), "NOT_FOUND", "{e}");
-        assert!(e.0.contains("File not found"), "Google's own words stay: {e}");
+        assert!(
+            e.0.contains("File not found"),
+            "Google's own words stay: {e}"
+        );
         assert!(
             e.0.contains("hint: Call drive(action=\"list\")"),
             "the hint names the call that lists real ids: {e}"
@@ -566,14 +574,42 @@ mod tests {
     #[test]
     fn a_googles_line_becomes_a_code_and_the_next_move() {
         let cases = [
-            ("http 401: invalid_grant", "AUTH_REQUIRED", "lucina google-auth drive"),
+            (
+                "http 401: invalid_grant",
+                "AUTH_REQUIRED",
+                "lucina google-auth drive",
+            ),
             ("the grant is read-only", "PERMISSION_DENIED", "full grant"),
-            ("http 403: permission_denied", "PERMISSION_DENIED", "tell the owner"),
-            ("http 429: rate limit exceeded", "RATE_LIMITED", "wait a few seconds"),
-            ("file too large: 400 MB", "PRECONDITION_FAILED", "open it in Drive"),
-            ("http 503: backend error", "UPSTREAM_UNAVAILABLE", "retry once later"),
-            ("an unexpected reply came back", "UPSTREAM_ERROR", "retry once later"),
-            ("something new", "UPSTREAM_ERROR", "drive(action=\"list\") once"),
+            (
+                "http 403: permission_denied",
+                "PERMISSION_DENIED",
+                "tell the owner",
+            ),
+            (
+                "http 429: rate limit exceeded",
+                "RATE_LIMITED",
+                "wait a few seconds",
+            ),
+            (
+                "file too large: 400 MB",
+                "PRECONDITION_FAILED",
+                "open it in Drive",
+            ),
+            (
+                "http 503: backend error",
+                "UPSTREAM_UNAVAILABLE",
+                "retry once later",
+            ),
+            (
+                "an unexpected reply came back",
+                "UPSTREAM_ERROR",
+                "retry once later",
+            ),
+            (
+                "something new",
+                "UPSTREAM_ERROR",
+                "drive(action=\"list\") once",
+            ),
         ];
         for (line, code, needle) in cases {
             let e = tool_err(google::GoogleError(line.into()));
@@ -603,7 +639,10 @@ mod tests {
         let c = Ctx::new(e, "ios", "s");
 
         // No file named at all: the field, its shape, and the call that lists ids.
-        let e = DriveTool.call(json!({"action": "read"}), &c).await.unwrap_err();
+        let e = DriveTool
+            .call(json!({"action": "read"}), &c)
+            .await
+            .unwrap_err();
         assert_eq!(e.code(), "MISSING_REQUIRED_ARG", "{e}");
         assert!(
             e.0.contains("drive read is missing required argument(s): file_id"),
@@ -622,12 +661,18 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.code(), "INVALID_ARG_VALUE", "{e}");
-        assert!(e.0.contains("file_id is not a Drive file id or link"), "{e}");
+        assert!(
+            e.0.contains("file_id is not a Drive file id or link"),
+            "{e}"
+        );
         assert!(
             e.0.contains("expected: file_id: the id drive(action=\"list\") prints"),
             "{e}"
         );
-        assert!(e.0.contains("hint: Call drive(action=\"list\", query=\"…\")"), "{e}");
+        assert!(
+            e.0.contains("hint: Call drive(action=\"list\", query=\"…\")"),
+            "{e}"
+        );
         assert_eq!(e.to_json()["received"]["argument"], "file_id");
 
         // A folder of the same shape: the message names the field to fix.

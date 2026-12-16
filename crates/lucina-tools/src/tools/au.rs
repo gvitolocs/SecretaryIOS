@@ -529,7 +529,9 @@ fn empty_query(tool: &str, expected: &str) -> ToolError {
     )
     .with_context(json!({"tool": tool}))
     .with_expected(expected.to_owned())
-    .with_hint(format!("Call {tool} again with `query` set to what to look for."))
+    .with_hint(format!(
+        "Call {tool} again with `query` set to what to look for."
+    ))
 }
 
 /// AU Find answered, but the answer cannot be turned into JSON.

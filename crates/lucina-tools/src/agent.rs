@@ -1242,7 +1242,10 @@ mod diag_tests {
             SideEffect::None
         }
         async fn call(&self, _: Value, _: &Ctx) -> ToolResult {
-            Err(ToolError::diag("UPSTREAM_ERROR", "the fake upstream said no"))
+            Err(ToolError::diag(
+                "UPSTREAM_ERROR",
+                "the fake upstream said no",
+            ))
         }
     }
 
@@ -1271,13 +1274,21 @@ mod diag_tests {
         let mut reg = Registry::new();
         reg.register(Arc::new(Fail)).unwrap();
         reg.register(Arc::new(Hang)).unwrap();
-        reg.register(Arc::new(crate::tools::time::TimeTool)).unwrap();
+        reg.register(Arc::new(crate::tools::time::TimeTool))
+            .unwrap();
         reg
     }
 
     #[tokio::test]
     async fn empty_tool_name_is_a_code_not_a_paragraph() {
-        let (ok, out, _) = execute(&diag_registry(), "", json!({}), &ctx(), Duration::from_secs(5)).await;
+        let (ok, out, _) = execute(
+            &diag_registry(),
+            "",
+            json!({}),
+            &ctx(),
+            Duration::from_secs(5),
+        )
+        .await;
         assert!(!ok);
         assert_eq!(out["code"], "EMPTY_TOOL_NAME");
         let err = out["error"].as_str().unwrap();
@@ -1288,7 +1299,14 @@ mod diag_tests {
 
     #[tokio::test]
     async fn unknown_tool_names_the_closest_tools_and_the_full_list() {
-        let (ok, out, _) = execute(&diag_registry(), "timee", json!({}), &ctx(), Duration::from_secs(5)).await;
+        let (ok, out, _) = execute(
+            &diag_registry(),
+            "timee",
+            json!({}),
+            &ctx(),
+            Duration::from_secs(5),
+        )
+        .await;
         assert!(!ok);
         assert_eq!(out["code"], "UNKNOWN_TOOL");
         assert_eq!(out["context"]["tool"], "timee");
@@ -1298,16 +1316,29 @@ mod diag_tests {
         let suggestions = out["suggestions"].as_array().unwrap();
         assert!(!suggestions.is_empty() && suggestions.len() <= 3);
         assert_eq!(suggestions[0], "time");
-        assert!(out["hint"].as_str().unwrap().contains("Did you mean"), "{}", out["hint"]);
+        assert!(
+            out["hint"].as_str().unwrap().contains("Did you mean"),
+            "{}",
+            out["hint"]
+        );
     }
 
     #[tokio::test]
     async fn tool_errors_and_timeouts_come_back_structured() {
-        let (ok, out, _) =
-            execute(&diag_registry(), "diag_fail", json!({}), &ctx(), Duration::from_secs(5)).await;
+        let (ok, out, _) = execute(
+            &diag_registry(),
+            "diag_fail",
+            json!({}),
+            &ctx(),
+            Duration::from_secs(5),
+        )
+        .await;
         assert!(!ok);
         assert_eq!(out["code"], "UPSTREAM_ERROR");
-        assert!(out["error"].as_str().unwrap().starts_with("[UPSTREAM_ERROR]"));
+        assert!(out["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("[UPSTREAM_ERROR]"));
 
         let (ok, out, _) = execute(
             &diag_registry(),
@@ -1321,19 +1352,33 @@ mod diag_tests {
         assert_eq!(out["code"], "TOOL_TIMEOUT");
         assert_eq!(out["context"]["tool"], "diag_hang");
         assert_eq!(out["context"]["action"], "wait");
-        assert!(out["error"].as_str().unwrap().contains("cut off"), "{}", out["error"]);
+        assert!(
+            out["error"].as_str().unwrap().contains("cut off"),
+            "{}",
+            out["error"]
+        );
         assert!(out["hint"].is_string());
     }
 
     #[tokio::test]
     async fn schema_failures_name_the_missing_argument_and_the_code() {
         let reg = Registry::builtin(&ToolSelection::All);
-        let (ok, out, _) = execute(&reg, "calculator", json!({}), &ctx(), Duration::from_secs(5)).await;
+        let (ok, out, _) = execute(
+            &reg,
+            "calculator",
+            json!({}),
+            &ctx(),
+            Duration::from_secs(5),
+        )
+        .await;
         assert!(!ok);
         assert_eq!(out["code"], "MISSING_REQUIRED_ARG");
         assert_eq!(out["missing"], json!(["expression"]));
         let err = out["error"].as_str().unwrap();
-        assert!(err.contains("is missing required argument(s): expression"), "{err}");
+        assert!(
+            err.contains("is missing required argument(s): expression"),
+            "{err}"
+        );
         assert!(err.contains("The tool was NOT run"), "{err}");
         assert!(out["hint"].as_str().unwrap().contains("`expression`"));
         let (ok, out, _) = execute(

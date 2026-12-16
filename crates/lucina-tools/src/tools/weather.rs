@@ -86,12 +86,11 @@ fn status_err(service: &'static str, status: u16) -> ToolError {
 
 /// Open-Meteo answered, but not with the JSON it documents.
 fn parse_err(service: &'static str, detail: String) -> ToolError {
-    ToolError::diag(
-        "UPSTREAM_ERROR",
-        format!("{service} response: {detail}"),
-    )
-    .with_context(json!({"tool": "weather", "service": service}))
-    .with_hint("Open-Meteo returned something unreadable: treat this forecast as unavailable for now.")
+    ToolError::diag("UPSTREAM_ERROR", format!("{service} response: {detail}"))
+        .with_context(json!({"tool": "weather", "service": service}))
+        .with_hint(
+            "Open-Meteo returned something unreadable: treat this forecast as unavailable for now.",
+        )
 }
 
 async fn geocode(ctx: &Ctx, query: &str) -> Result<Place, ToolError> {
@@ -273,7 +272,8 @@ mod tests {
     fn upstream_failures_carry_code_expected_and_hint() {
         let down = unreachable_err("forecast", "Connection refused (os error 111)".into());
         assert!(
-            down.0.starts_with("[UPSTREAM_UNAVAILABLE] forecast unreachable: Connection refused"),
+            down.0
+                .starts_with("[UPSTREAM_UNAVAILABLE] forecast unreachable: Connection refused"),
             "{down}"
         );
         assert_eq!(
@@ -289,7 +289,9 @@ mod tests {
         let limited = status_err("geocoding", 429);
         assert_eq!(limited.code(), "RATE_LIMITED");
         assert!(
-            limited.0.contains("hint: The Open-Meteo rate limit is exhausted"),
+            limited
+                .0
+                .contains("hint: The Open-Meteo rate limit is exhausted"),
             "{limited}"
         );
 

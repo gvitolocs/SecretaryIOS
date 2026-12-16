@@ -374,7 +374,7 @@ fn convert_err(from: &str, to: &str, e: String) -> ToolError {
         )
     } else {
         (
-            format!("two units of the same quantity, e.g. \"km\" -> \"mi\", \"lb\" -> \"kg\", \"°F\" -> \"C\""),
+            "two units of the same quantity, e.g. \"km\" -> \"mi\", \"lb\" -> \"kg\", \"°F\" -> \"C\"".to_owned(),
             format!("`{from}` and `{to}` measure different quantities: choose the target unit in the same family as `{from}`."),
         )
     };
@@ -434,21 +434,33 @@ mod tests {
     fn bad_units_carry_a_full_diagnostic() {
         let unknown = convert_err("parsec", "m", convert(1.0, "parsec", "m").unwrap_err());
         assert!(
-            unknown.0.starts_with("[INVALID_ARG_VALUE] unknown unit \"parsec\""),
+            unknown
+                .0
+                .starts_with("[INVALID_ARG_VALUE] unknown unit \"parsec\""),
             "{}",
             unknown.0
         );
-        assert!(unknown.0.contains("context: {\"tool\":\"unit_convert\"}"), "{unknown}");
-        assert!(unknown.0.contains("expected: a unit of length"), "{unknown}");
         assert!(
-            unknown.0.contains("hint: Call unit_convert again replacing \"parsec\""),
+            unknown.0.contains("context: {\"tool\":\"unit_convert\"}"),
+            "{unknown}"
+        );
+        assert!(
+            unknown.0.contains("expected: a unit of length"),
+            "{unknown}"
+        );
+        assert!(
+            unknown
+                .0
+                .contains("hint: Call unit_convert again replacing \"parsec\""),
             "{unknown}"
         );
 
         let mixed = convert_err("kg", "m", convert(1.0, "kg", "m").unwrap_err());
         assert!(mixed.0.contains("different quantities"), "{mixed}");
         assert!(
-            mixed.0.contains("hint: `kg` and `m` measure different quantities"),
+            mixed
+                .0
+                .contains("hint: `kg` and `m` measure different quantities"),
             "{mixed}"
         );
     }

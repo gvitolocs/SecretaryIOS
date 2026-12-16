@@ -25,11 +25,11 @@
 //! command, and the launcher refuses to start unless the Hermes profile is
 //! pinned to `local:lucina-workspace`.
 
-mod client;
 pub mod browser;
-pub mod jev_drive;
+mod client;
 pub mod control;
 pub mod input;
+pub mod jev_drive;
 mod sandbox;
 pub mod viewer;
 

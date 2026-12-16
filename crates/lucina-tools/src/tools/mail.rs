@@ -128,7 +128,8 @@ fn need<'a>(v: &'a Option<String>, what: &str, action: &str) -> Result<&'a str, 
 /// message; it never carries a token (`public_failure` strips those).
 fn mail_err(action: &str, err: String) -> ToolError {
     let l = err.to_ascii_lowercase();
-    let (code, hint, expected): (&'static str, String, Option<String>) = if l.contains("not available")
+    let (code, hint, expected): (&'static str, String, Option<String>) = if l
+        .contains("not available")
         || l.contains("no such file")
     {
         (
@@ -139,7 +140,8 @@ fn mail_err(action: &str, err: String) -> ToolError {
     } else if l.contains("took too long") {
         (
             "TOOL_TIMEOUT",
-            "The mailbox did not answer in time. Say so; retry once later rather than in a loop.".to_owned(),
+            "The mailbox did not answer in time. Say so; retry once later rather than in a loop."
+                .to_owned(),
             None,
         )
     } else if l.contains("not signed in") {
@@ -182,7 +184,10 @@ fn mail_err(action: &str, err: String) -> ToolError {
         (
             "INVALID_ARG_VALUE",
             "Pass one plain recipient address in `to`, e.g. \"name@example.com\".".to_owned(),
-            Some("`to`: a single RFC-shaped email address, no display name, commas or angles".to_owned()),
+            Some(
+                "`to`: a single RFC-shaped email address, no display name, commas or angles"
+                    .to_owned(),
+            ),
         )
     } else if l.contains("subject") {
         (
@@ -199,7 +204,8 @@ fn mail_err(action: &str, err: String) -> ToolError {
     } else {
         (
             "UPSTREAM_ERROR",
-            format!("Call mail(action=\"accounts\") to see what the desk allows, then retry once."),
+            "Call mail(action=\"accounts\") to see what the desk allows, then retry once."
+                .to_owned(),
             None,
         )
     };
@@ -429,7 +435,10 @@ mod tests {
 
         let e = need(&None, "to", "send").unwrap_err();
         assert_eq!(e.code(), "MISSING_REQUIRED_ARG", "{e}");
-        assert!(e.0.contains("send is missing required argument(s): to"), "{e}");
+        assert!(
+            e.0.contains("send is missing required argument(s): to"),
+            "{e}"
+        );
         assert!(e.0.contains("account=\"…\", to=\"…\""), "{e}");
         let e = need(&Some("  ".to_owned()), "file", "attachment").unwrap_err();
         assert!(
@@ -443,16 +452,35 @@ mod tests {
         for (line, code, needle) in [
             ("the address is not signed in", "AUTH_REQUIRED", "accounts"),
             ("this address may not send", "PERMISSION_DENIED", "accounts"),
-            ("foo@example.com is not one of the lucimail addresses", "NOT_FOUND", "accounts"),
-            ("which address should this come from?", "AMBIGUOUS_MATCH", "account"),
+            (
+                "foo@example.com is not one of the lucimail addresses",
+                "NOT_FOUND",
+                "accounts",
+            ),
+            (
+                "which address should this come from?",
+                "AMBIGUOUS_MATCH",
+                "account",
+            ),
             ("no address can do that", "NOT_CONFIGURED", "LuciMail desk"),
-            ("lucimail is not available on this host", "UPSTREAM_UNAVAILABLE", "tell the owner"),
+            (
+                "lucimail is not available on this host",
+                "UPSTREAM_UNAVAILABLE",
+                "tell the owner",
+            ),
             ("the call took too long", "TOOL_TIMEOUT", "retry once later"),
-            ("to is not an email address", "INVALID_ARG_VALUE", "recipient"),
+            (
+                "to is not an email address",
+                "INVALID_ARG_VALUE",
+                "recipient",
+            ),
         ] {
             let e = mail_err("send", line.to_owned());
             assert_eq!(e.code(), code, "{line}");
-            assert!(e.0.starts_with(&format!("[{code}] lucimail send failed: ")), "{e}");
+            assert!(
+                e.0.starts_with(&format!("[{code}] lucimail send failed: ")),
+                "{e}"
+            );
             assert!(e.0.contains("hint: "), "{e}");
             assert!(e.hint().is_some_and(|h| h.contains(needle)), "{line}: {e}");
         }

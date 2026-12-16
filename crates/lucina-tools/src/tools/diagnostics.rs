@@ -51,18 +51,14 @@ struct Args {
 pub struct DiagnosticsTool;
 
 fn server(ctx: &Ctx) -> Result<(String, String), ToolError> {
-    let url = ctx
-        .env
-        .diagnostics_url
-        .clone()
-        .ok_or_else(|| {
-            ToolError::diag(
-                "NOT_CONFIGURED",
-                "diagnostics are not configured (LUCINA_DIAGNOSTICS_URL)",
-            )
-            .with_context(json!({"tool": "diagnostics"}))
-            .with_hint("The crash reports are off here: tell Giuseppe, and answer from what he saw.")
-        })?;
+    let url = ctx.env.diagnostics_url.clone().ok_or_else(|| {
+        ToolError::diag(
+            "NOT_CONFIGURED",
+            "diagnostics are not configured (LUCINA_DIAGNOSTICS_URL)",
+        )
+        .with_context(json!({"tool": "diagnostics"}))
+        .with_hint("The crash reports are off here: tell Giuseppe, and answer from what he saw.")
+    })?;
     let file = ctx.env.diagnostics_token_file.as_ref().ok_or_else(|| {
         ToolError::diag(
             "NOT_CONFIGURED",
@@ -93,7 +89,9 @@ async fn send(req: reqwest::RequestBuilder) -> Result<reqwest::Response, ToolErr
             format!("lucina-diagnostics unreachable: {}", e.without_url()),
         )
         .with_context(json!({"tool": "diagnostics"}))
-        .with_hint("The crash-report service is down: tell Giuseppe and try once later, do not loop.")
+        .with_hint(
+            "The crash-report service is down: tell Giuseppe and try once later, do not loop.",
+        )
     })?;
     let status = resp.status();
     if status.is_success() {
@@ -102,32 +100,32 @@ async fn send(req: reqwest::RequestBuilder) -> Result<reqwest::Response, ToolErr
     let body: Value = resp.json().await.unwrap_or(Value::Null);
     let message = body["error"]["message"].as_str().unwrap_or_default();
     let hint = match status.as_u16() {
-        401 | 403 => "The token this host presents was refused: tell Giuseppe; do not retry in a loop.".to_owned(),
+        401 | 403 => {
+            "The token this host presents was refused: tell Giuseppe; do not retry in a loop."
+                .to_owned()
+        }
         404 => "Call diagnostics(action=\"recent\") to read the ids that do exist.".to_owned(),
         429 => "Wait before the next call: the service asked for a pause.".to_owned(),
-        s if s >= 500 => "The service failed on its side: tell Giuseppe and try once later.".to_owned(),
-        _ => "Reissue the call the way `expected` says, or tell Giuseppe what it answered.".to_owned(),
+        s if s >= 500 => {
+            "The service failed on its side: tell Giuseppe and try once later.".to_owned()
+        }
+        _ => "Reissue the call the way `expected` says, or tell Giuseppe what it answered."
+            .to_owned(),
     };
-    Err(
-        ToolError::diag(super::http_status_code(status.as_u16()), format!("lucina-diagnostics answered {}: {message}", status.as_u16()))
-            .with_context(json!({"tool": "diagnostics"}))
-            .with_hint(hint),
+    Err(ToolError::diag(
+        super::http_status_code(status.as_u16()),
+        format!("lucina-diagnostics answered {}: {message}", status.as_u16()),
     )
+    .with_context(json!({"tool": "diagnostics"}))
+    .with_hint(hint))
 }
 
 async fn json_of(req: reqwest::RequestBuilder) -> Result<Value, ToolError> {
-    send(req)
-        .await?
-        .json()
-        .await
-        .map_err(|_| {
-            ToolError::diag(
-                "UPSTREAM_ERROR",
-                "lucina-diagnostics: unreadable answer",
-            )
+    send(req).await?.json().await.map_err(|_| {
+        ToolError::diag("UPSTREAM_ERROR", "lucina-diagnostics: unreadable answer")
             .with_context(json!({"tool": "diagnostics"}))
             .with_hint("The service answered but not as JSON: tell Giuseppe; one retry at most.")
-        })
+    })
 }
 
 fn valid_id(id: &str) -> bool {

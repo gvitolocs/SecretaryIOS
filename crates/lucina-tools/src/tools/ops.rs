@@ -146,14 +146,13 @@ fn date(v: &Option<String>, field: &str) -> Result<Option<chrono::NaiveDate>, To
         Some(s) => chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
             .map(Some)
             .map_err(|_| {
-                ToolError::diag(
-                    "INVALID_ARG_VALUE",
-                    format!("{field} must be YYYY-MM-DD"),
-                )
-                .with_context(json!({"tool": "ops", "argument": field}))
-                .with_received(json!({"value": s}))
-                .with_expected("a date as YYYY-MM-DD, e.g. \"2026-12-15\"")
-                .with_hint(format!("Call ops again with `{field}` as YYYY-MM-DD, or leave it out."))
+                ToolError::diag("INVALID_ARG_VALUE", format!("{field} must be YYYY-MM-DD"))
+                    .with_context(json!({"tool": "ops", "argument": field}))
+                    .with_received(json!({"value": s}))
+                    .with_expected("a date as YYYY-MM-DD, e.g. \"2026-12-15\"")
+                    .with_hint(format!(
+                        "Call ops again with `{field}` as YYYY-MM-DD, or leave it out."
+                    ))
             }),
     }
 }
@@ -415,8 +414,7 @@ mod tests {
         assert_eq!(e.code(), "MISSING_REQUIRED_ARG");
         assert_eq!(e.to_json()["context"]["action"], "get");
         assert!(
-            e
-                .to_string()
+            e.to_string()
                 .contains("expected: `id`: the 16 hex characters of a record"),
             "{e}"
         );
@@ -433,7 +431,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.code(), "NOT_FOUND");
         assert_eq!(e.to_json()["received"]["id"], "0000000000000000");
-        assert!(e.to_string().contains("hint: Call ops(action=\"search\")"), "{e}");
+        assert!(
+            e.to_string().contains("hint: Call ops(action=\"search\")"),
+            "{e}"
+        );
 
         // A day that is not YYYY-MM-DD names the field it came in on.
         let e = OpsTool
@@ -450,7 +451,10 @@ mod tests {
 
         // A record needs its kind, and the error says which values it may take.
         let e = OpsTool
-            .call(json!({"action": "record", "project": "pokoin", "title": "x"}), &ctx)
+            .call(
+                json!({"action": "record", "project": "pokoin", "title": "x"}),
+                &ctx,
+            )
             .await
             .unwrap_err();
         assert_eq!(e.code(), "MISSING_REQUIRED_ARG");

@@ -153,11 +153,17 @@ mod tests {
         let j = e.to_json();
         assert_eq!(j["context"]["tool"], "places");
         assert!(
-            j["expected"].as_str().unwrap_or_default().contains("pharmacy"),
+            j["expected"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("pharmacy"),
             "{j}"
         );
         assert!(
-            j["hint"].as_str().unwrap_or_default().contains("places again"),
+            j["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("places again"),
             "{j}"
         );
     }

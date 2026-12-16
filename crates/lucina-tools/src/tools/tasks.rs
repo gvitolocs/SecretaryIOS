@@ -428,11 +428,16 @@ impl Tool for TasksTool {
                 if raw.chars().count() > 800 {
                     return Err(ToolError::diag(
                         "INVALID_ARG_VALUE",
-                        format!("tasks add: text is too long ({} characters)", raw.chars().count()),
+                        format!(
+                            "tasks add: text is too long ({} characters)",
+                            raw.chars().count()
+                        ),
                     )
                     .with_context(json!({"tool": "tasks", "action": "add"}))
                     .with_expected("`text`: at most 800 characters")
-                    .with_hint("Shorten it to one task, or split it into two tasks(action=\"add\") calls."));
+                    .with_hint(
+                        "Shorten it to one task, or split it into two tasks(action=\"add\") calls.",
+                    ));
                 }
                 let text = raw;
                 let r = Self::command(
@@ -725,12 +730,20 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), "MISSING_REQUIRED_ARG", "{err}");
-        assert!(err.0.contains("needs the task to act on: id or query"), "{err}");
         assert!(
-            err.0.contains("expected: field `id`: a task id from tasks(action=\"list\")"),
+            err.0.contains("needs the task to act on: id or query"),
             "{err}"
         );
-        assert!(err.0.contains("hint: Call tasks(action=\"list\") and pass the task's `id`"), "{err}");
+        assert!(
+            err.0
+                .contains("expected: field `id`: a task id from tasks(action=\"list\")"),
+            "{err}"
+        );
+        assert!(
+            err.0
+                .contains("hint: Call tasks(action=\"list\") and pass the task's `id`"),
+            "{err}"
+        );
 
         let err = TasksTool
             .call(json!({"action": "complete", "id": "a/b"}), &c)
@@ -738,10 +751,14 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), "INVALID_ARG_VALUE", "{err}");
         assert!(
-            err.0.contains("expected: the exact `id` string tasks(action=\"list\") prints"),
+            err.0
+                .contains("expected: the exact `id` string tasks(action=\"list\") prints"),
             "{err}"
         );
-        assert!(err.0.contains("hint: Call tasks(action=\"list\") first"), "{err}");
+        assert!(
+            err.0.contains("hint: Call tasks(action=\"list\") first"),
+            "{err}"
+        );
 
         let err = TasksTool
             .call(json!({"action": "complete", "query": "zzz"}), &c)
@@ -750,7 +767,8 @@ mod tests {
         assert_eq!(err.code(), "NOT_FOUND", "{err}");
         assert!(err.0.contains("no open task matches \"zzz\""), "{err}");
         assert!(
-            err.0.contains("hint: Call tasks(action=\"list\", view=\"upcoming\")"),
+            err.0
+                .contains("hint: Call tasks(action=\"list\", view=\"upcoming\")"),
             "{err}"
         );
 
@@ -772,8 +790,15 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), "NOT_FOUND", "{err}");
-        assert!(err.0.contains("no such task"), "the server's words stay: {err}");
-        assert!(err.0.contains("hint: Call tasks(action=\"list\") to read the task ids"), "{err}");
+        assert!(
+            err.0.contains("no such task"),
+            "the server's words stay: {err}"
+        );
+        assert!(
+            err.0
+                .contains("hint: Call tasks(action=\"list\") to read the task ids"),
+            "{err}"
+        );
 
         let err = TasksTool
             .call(json!({"action": "day_r18"}), &c)

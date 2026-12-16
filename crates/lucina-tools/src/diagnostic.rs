@@ -8,7 +8,8 @@
 //! `ToolError.0` stays the fully formatted diagnostic string (`[CODE]
 //! <message>` plus the `context:` / `expected:` / `hint:` lines that are set),
 //! so every existing reader of the message keeps working; `ToolError.1`
-//! ([`Diag`]) carries the same facts as structured fields for machine
+//! (a boxed [`Diag`] — kept boxed so `ToolError` stays small enough to return
+//! by value) carries the same facts as structured fields for machine
 //! consumption ([`ToolError::to_json`]).
 
 use std::borrow::Cow;
@@ -66,7 +67,7 @@ fn compact(v: &Value) -> String {
 /// callers reading `.0`).
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{0}")]
-pub struct ToolError(pub String, pub Diag);
+pub struct ToolError(pub String, pub Box<Diag>);
 
 impl ToolError {
     /// A failure from a plain message: a leading `[CODE]` becomes the code and
@@ -92,31 +93,35 @@ impl ToolError {
 
     fn build(diag: Diag) -> Self {
         let rendered = diag.render();
-        Self(rendered, diag)
+        Self(rendered, Box::new(diag))
     }
 
     /// Where it failed (tool, action, active Lucinet tab, ...).
     pub fn with_context(mut self, v: Value) -> Self {
         self.1.context = Some(v);
-        Self::build(self.1.clone())
+        self.0 = self.1.render();
+        self
     }
 
     /// What was passed (never a secret value).
     pub fn with_received(mut self, v: Value) -> Self {
         self.1.received = Some(v);
-        Self::build(self.1.clone())
+        self.0 = self.1.render();
+        self
     }
 
     /// What was expected: valid variants, type, range, format.
     pub fn with_expected(mut self, e: impl Into<String>) -> Self {
         self.1.expected = Some(e.into());
-        Self::build(self.1.clone())
+        self.0 = self.1.render();
+        self
     }
 
     /// The concrete next call that repairs it.
     pub fn with_hint(mut self, h: impl Into<String>) -> Self {
         self.1.hint = Some(h.into());
-        Self::build(self.1.clone())
+        self.0 = self.1.render();
+        self
     }
 
     /// The stable diagnostic code.
@@ -225,17 +230,26 @@ mod tests {
         assert_eq!(e.code(), "BROWSER_NODE_NOT_FOUND");
         assert_eq!(e.1.message, "no node with that id on the current tab");
         assert!(e.0.starts_with("[BROWSER_NODE_NOT_FOUND] "));
-        assert_eq!(ToolError::new("the tool timed out after 30s").code(), "TOOL_TIMEOUT");
+        assert_eq!(
+            ToolError::new("the tool timed out after 30s").code(),
+            "TOOL_TIMEOUT"
+        );
         assert_eq!(
             ToolError::new("unknown tool no_such_tool").code(),
             "UNKNOWN_TOOL"
         );
         assert_eq!(
-            ToolError::new("invalid arguments: unknown variant `day_r18`, expected one of `day`, `week`").code(),
+            ToolError::new(
+                "invalid arguments: unknown variant `day_r18`, expected one of `day`, `week`"
+            )
+            .code(),
             "UNKNOWN_ACTION"
         );
         assert_eq!(ToolError::new("no such record").code(), "NOT_FOUND");
-        assert_eq!(ToolError::new("something else entirely").code(), "TOOL_ERROR");
+        assert_eq!(
+            ToolError::new("something else entirely").code(),
+            "TOOL_ERROR"
+        );
     }
 
     #[test]
@@ -248,7 +262,9 @@ mod tests {
         .with_received(json!({}))
         .with_expected("field `expression`: a string with the arithmetic expression")
         .with_hint("Call calculator again with {\"expression\": \"1+1\"}.");
-        assert!(e.0.starts_with("[MISSING_REQUIRED_ARG] calculator is missing"));
+        assert!(e
+            .0
+            .starts_with("[MISSING_REQUIRED_ARG] calculator is missing"));
         assert!(e.0.contains("\ncontext: "));
         assert!(e.0.contains("\nexpected: field `expression`"));
         assert!(e.0.contains("\nhint: Call calculator again"));

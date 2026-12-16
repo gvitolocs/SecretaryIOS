@@ -71,7 +71,8 @@ struct Planned {
 impl Planned {
     /// The grocery `add` op for this item (before the gate adds a catalog link).
     fn op(&self) -> Value {
-        let mut op = json!({"opId": uuid::Uuid::new_v4().to_string(), "type": "add", "text": self.name});
+        let mut op =
+            json!({"opId": uuid::Uuid::new_v4().to_string(), "type": "add", "text": self.name});
         if let Some(q) = self.quantity.filter(|q| q.is_finite() && *q > 0.0) {
             op["quantity"] = json!(q);
         }
@@ -164,12 +165,9 @@ fn grocery_err(action: &str, e: lucina_grocery::GroceryError) -> ToolError {
             "Tell the owner the shopping list refused the change; check shopping(action=\"list\") once before doing anything else.",
         ),
     };
-    let mut err = ToolError::diag(
-        stable,
-        format!("shopping {action} failed: {code}: {msg}"),
-    )
-    .with_context(json!({"tool": "shopping", "action": action, "grocery_code": code}))
-    .with_hint(hint);
+    let mut err = ToolError::diag(stable, format!("shopping {action} failed: {code}: {msg}"))
+        .with_context(json!({"tool": "shopping", "action": action, "grocery_code": code}))
+        .with_hint(hint);
     if code == "bad_request" {
         err = err.with_expected(
             "`items`: an array of names (\"latte\") or {name, quantity, unit, spec}; `list`: a list id or name from shopping(action=\"list\")",
@@ -289,12 +287,19 @@ impl Tool for ShoppingTool {
                 let lang = lucina_grocery::message_language(&items.join(", "), None);
                 let mut ops = Vec::new();
                 for p in plan_items(&idx, &args_items) {
-                    let g = crate::shopping_gate::check(lucina_jev::shared(), &idx, &p.name, lang).await;
+                    let g = crate::shopping_gate::check(lucina_jev::shared(), &idx, &p.name, lang)
+                        .await;
                     let mut op = p.op();
                     if g.apply_to(&mut op) {
                         ops.push(op);
-                    } else if let crate::shopping_gate::Gate::Ask { question, suggestion } = g {
-                        asks.push(json!({"item": p.name, "question": question, "suggestion": suggestion}));
+                    } else if let crate::shopping_gate::Gate::Ask {
+                        question,
+                        suggestion,
+                    } = g
+                    {
+                        asks.push(
+                            json!({"item": p.name, "question": question, "suggestion": suggestion}),
+                        );
                     }
                 }
                 if ops.is_empty() {
@@ -368,8 +373,11 @@ mod tests {
     use lucina_grocery::CatalogIndex;
 
     fn catalog() -> CatalogIndex {
-        let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/catalog/catalog.v1.json"))
-            .expect("catalog");
+        let raw = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/catalog/catalog.v1.json"
+        ))
+        .expect("catalog");
         CatalogIndex::build(&serde_json::from_str(&raw).expect("catalog json"))
     }
 
@@ -382,11 +390,19 @@ mod tests {
         let idx = catalog();
         let plan = plan_items(
             &idx,
-            &args(json!(["Add to shopping list patatine fritte, ricotta, redbull, mortadella e 4 baguettes."])),
+            &args(json!([
+                "Add to shopping list patatine fritte, ricotta, redbull, mortadella e 4 baguettes."
+            ])),
         );
         let got: Vec<(&str, Option<f64>, Option<&str>)> = plan
             .iter()
-            .map(|p| (p.name.as_str(), p.quantity, idx.find(&p.name).map(|i| i.id.as_str())))
+            .map(|p| {
+                (
+                    p.name.as_str(),
+                    p.quantity,
+                    idx.find(&p.name).map(|i| i.id.as_str()),
+                )
+            })
             .collect();
         assert_eq!(
             got,
@@ -408,12 +424,20 @@ mod tests {
         let idx = catalog();
         let plan = plan_items(
             &idx,
-            &args(json!([{"name": "baguette", "quantity": 4}, {"name": "latte, uova", "spec": "bio"}, "  "])),
+            &args(
+                json!([{"name": "baguette", "quantity": 4}, {"name": "latte, uova", "spec": "bio"}, "  "]),
+            ),
         );
         assert_eq!(plan.len(), 2);
         let op = plan[0].op();
-        assert_eq!((op["text"].clone(), op["quantity"].clone()), (json!("baguette"), json!(4.0)));
-        assert_eq!(plan[1].name, "latte, uova", "a detailed name is the owner's own label");
+        assert_eq!(
+            (op["text"].clone(), op["quantity"].clone()),
+            (json!("baguette"), json!(4.0))
+        );
+        assert_eq!(
+            plan[1].name, "latte, uova",
+            "a detailed name is the owner's own label"
+        );
         assert_eq!(plan[1].op()["spec"], "bio");
     }
 
@@ -422,7 +446,14 @@ mod tests {
         let idx = catalog();
         let plan = plan_items(&idx, &args(json!(["500 g burro"])));
         let op = plan[0].op();
-        assert_eq!((op["text"].clone(), op["quantity"].clone(), op["unit"].clone()), (json!("burro"), json!(500.0), json!("g")));
+        assert_eq!(
+            (
+                op["text"].clone(),
+                op["quantity"].clone(),
+                op["unit"].clone()
+            ),
+            (json!("burro"), json!(500.0), json!("g"))
+        );
     }
 
     #[test]
@@ -431,7 +462,10 @@ mod tests {
         for t in ["Redbul", "Pane di segale tostato", "organic milk"] {
             assert!(idx.find(t).is_none(), "{t}");
         }
-        assert_eq!(idx.find("Red Bull").map(|i| i.id.as_str()), Some("energy-drink"));
+        assert_eq!(
+            idx.find("Red Bull").map(|i| i.id.as_str()),
+            Some("energy-drink")
+        );
     }
 
     #[tokio::test]
@@ -489,7 +523,10 @@ mod tests {
             e.0.contains("expected: `items`: an array of names"),
             "the shape of `items` is spelled out: {e}"
         );
-        assert!(e.0.contains("hint: Send the items as `expected` says"), "{e}");
+        assert!(
+            e.0.contains("hint: Send the items as `expected` says"),
+            "{e}"
+        );
 
         let e = grocery_err("purchase", bad("item_not_found"));
         assert_eq!(e.code(), "NOT_FOUND", "{e}");
@@ -497,10 +534,16 @@ mod tests {
 
         let e = grocery_err("add", bad("revision_conflict"));
         assert_eq!(e.code(), "PRECONDITION_FAILED", "{e}");
-        assert!(e.0.contains("hint: The list changed while Lucina was writing"), "{e}");
+        assert!(
+            e.0.contains("hint: The list changed while Lucina was writing"),
+            "{e}"
+        );
 
         let e = grocery_err("add", bad("default_list"));
         assert_eq!(e.code(), "PRECONDITION_FAILED", "{e}");
-        assert!(e.0.contains("hint: The default list itself cannot be changed"), "{e}");
+        assert!(
+            e.0.contains("hint: The default list itself cannot be changed"),
+            "{e}"
+        );
     }
 }

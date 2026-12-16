@@ -128,7 +128,10 @@ impl Tool for AboutMeTool {
 /// carries a secret value; only its code or short reason.
 fn memory_err(action: &str, msg: String) -> ToolError {
     let l = msg.to_ascii_lowercase();
-    let (code, hint) = if l.contains("not found") || l.contains("no such") || l.contains("unknown fact") {
+    let (code, hint) = if l.contains("not found")
+        || l.contains("no such")
+        || l.contains("unknown fact")
+    {
         (
             "NOT_FOUND",
             "Call about_me(action=\"lookup\") to read the facts and their ids, then use one of those ids.".to_string(),
@@ -146,9 +149,14 @@ fn memory_err(action: &str, msg: String) -> ToolError {
     } else if l.contains("only the owner") || l.contains("forbidden") || l.contains("denied") {
         (
             "PERMISSION_DENIED",
-            "This turn may not change his memory: ask Giuseppe in his own chat instead.".to_string(),
+            "This turn may not change his memory: ask Giuseppe in his own chat instead."
+                .to_string(),
         )
-    } else if l.contains("required") || l.contains("needed") || l.contains("missing") || l.contains("empty") {
+    } else if l.contains("required")
+        || l.contains("needed")
+        || l.contains("missing")
+        || l.contains("empty")
+    {
         (
             "MISSING_REQUIRED_ARG",
             format!("Call about_me(action=\"{action}\") again with the argument the message names; about_me(action=\"lookup\") shows what exists."),
@@ -166,7 +174,10 @@ fn memory_err(action: &str, msg: String) -> ToolError {
     };
     ToolError::diag(
         code,
-        format!("about_me {action} failed: {}", msg.chars().take(300).collect::<String>()),
+        format!(
+            "about_me {action} failed: {}",
+            msg.chars().take(300).collect::<String>()
+        ),
     )
     .with_context(json!({"tool": "about_me", "action": action}))
     .with_hint(hint)
@@ -189,7 +200,9 @@ mod tests {
     fn tool(err: &'static str, origin: Origin) -> (AboutMeTool, Ctx) {
         let env = crate::ToolEnv::new(std::env::temp_dir(), chrono_tz::Europe::Rome);
         (
-            AboutMeTool { memory: Arc::new(Server(err)) },
+            AboutMeTool {
+                memory: Arc::new(Server(err)),
+            },
             Ctx::new(Arc::new(env), "web", "s1").with_origin(origin),
         )
     }
@@ -198,12 +211,18 @@ mod tests {
     async fn a_turn_that_is_not_the_owners_is_closed_and_says_what_unlocks_it() {
         let (t, c) = tool("never reached", Origin::Mcp);
         let e = t
-            .call(json!({"action": "add", "text": "He studies chemistry."}), &c)
+            .call(
+                json!({"action": "add", "text": "He studies chemistry."}),
+                &c,
+            )
             .await
             .unwrap_err();
         assert_eq!(e.code(), "PERMISSION_DENIED", "{e}");
         assert!(e.0.contains("only the owner's own turns"), "{e}");
-        assert!(e.0.contains("expected: an `about_me` call made in one of Giuseppe's own turns"), "{e}");
+        assert!(
+            e.0.contains("expected: an `about_me` call made in one of Giuseppe's own turns"),
+            "{e}"
+        );
         assert!(e.0.contains("hint: Ask Giuseppe directly"), "{e}");
         assert_eq!(e.to_json()["context"]["origin"], "Mcp");
     }
@@ -212,17 +231,44 @@ mod tests {
     async fn what_the_memory_server_refuses_becomes_the_next_call() {
         let cases = [
             ("no such fact", "NOT_FOUND", "about_me(action=\"lookup\")"),
-            ("that fact is already in his memory", "PRECONDITION_FAILED", "update the existing one"),
-            ("a secret may not be stored", "PERMISSION_DENIED", "secrets tools"),
-            ("only the owner may change this", "PERMISSION_DENIED", "ask Giuseppe in his own chat"),
-            ("text is required", "MISSING_REQUIRED_ARG", "the argument the message names"),
-            ("category must be one of identity, work", "INVALID_ARG_VALUE", "the valid ids, categories and dates"),
-            ("the memory service closed the socket", "UPSTREAM_ERROR", "lookup\") once"),
+            (
+                "that fact is already in his memory",
+                "PRECONDITION_FAILED",
+                "update the existing one",
+            ),
+            (
+                "a secret may not be stored",
+                "PERMISSION_DENIED",
+                "secrets tools",
+            ),
+            (
+                "only the owner may change this",
+                "PERMISSION_DENIED",
+                "ask Giuseppe in his own chat",
+            ),
+            (
+                "text is required",
+                "MISSING_REQUIRED_ARG",
+                "the argument the message names",
+            ),
+            (
+                "category must be one of identity, work",
+                "INVALID_ARG_VALUE",
+                "the valid ids, categories and dates",
+            ),
+            (
+                "the memory service closed the socket",
+                "UPSTREAM_ERROR",
+                "lookup\") once",
+            ),
         ];
         for (line, code, needle) in cases {
             let (t, c) = tool(line, Origin::Owner);
             let e = t
-                .call(json!({"action": "add", "text": "He studies chemistry."}), &c)
+                .call(
+                    json!({"action": "add", "text": "He studies chemistry."}),
+                    &c,
+                )
                 .await
                 .unwrap_err();
             assert_eq!(e.code(), code, "{line}");
@@ -231,10 +277,7 @@ mod tests {
                 "the server's own line stays in the message: {e}"
             );
             assert!(e.0.contains("\ncontext: "), "{e}");
-            assert!(
-                e.hint().is_some_and(|h| h.contains(needle)),
-                "{line}: {e}"
-            );
+            assert!(e.hint().is_some_and(|h| h.contains(needle)), "{line}: {e}");
         }
     }
 
@@ -248,14 +291,14 @@ mod tests {
 
         // `deny_unknown_fields`: a field that is not in the schema is named.
         let e = t
-            .call(
-                json!({"action": "lookup", "colour": "blue"}),
-                &c,
-            )
+            .call(json!({"action": "lookup", "colour": "blue"}), &c)
             .await
             .unwrap_err();
         assert_eq!(e.code(), "INVALID_ARG_VALUE", "{e}");
         assert!(e.0.contains("unknown field `colour`"), "{e}");
-        assert!(e.0.contains("hint: Reissue the call without `colour`"), "{e}");
+        assert!(
+            e.0.contains("hint: Reissue the call without `colour`"),
+            "{e}"
+        );
     }
 }

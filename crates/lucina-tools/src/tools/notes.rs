@@ -298,7 +298,8 @@ fn no_note(title: &str) -> ToolError {
 
 /// The note's content is over what the server stores.
 fn note_too_long() -> ToolError {
-    ToolError::diag("INVALID_ARG_VALUE", "note too long").with_context(json!({"tool": "notes"}))
+    ToolError::diag("INVALID_ARG_VALUE", "note too long")
+        .with_context(json!({"tool": "notes"}))
         .with_expected(format!(
             "at most {} characters locally, {} UTF-8 bytes on the Secretary server",
             MAX_NOTE_CHARS, SERVER_MAX_BYTES
@@ -346,7 +347,10 @@ fn keep_color(c: &str) -> Result<String, ToolError> {
             format!("color must be one of {} (got {c:?})", COLORS.join(", ")),
         )
         .with_context(json!({"tool": "notes", "argument": "color"}))
-        .with_expected(format!("one of: {} (`grey` counts as `gray`)", COLORS.join(", ")))
+        .with_expected(format!(
+            "one of: {} (`grey` counts as `gray`)",
+            COLORS.join(", ")
+        ))
         .with_hint("Reissue the call with a colour from the list, or leave `color` out."))
     }
 }
@@ -511,14 +515,13 @@ fn resolve(items: &[Value], r: &ItemRef) -> Result<usize, ToolError> {
                 [i] => Ok(*i),
                 [] => Err(ToolError::diag(
                     "NOT_FOUND",
-                    format!(
-                        "no item with the text {t:?}. Items: {}",
-                        numbered(items)
-                    ),
+                    format!("no item with the text {t:?}. Items: {}", numbered(items)),
                 )
                 .with_context(json!({"tool": "notes", "argument": "check/uncheck/remove_items"}))
                 .with_expected("the exact text of one listed item, or its number")
-                .with_hint("Pick one of the items listed here by number, or add it with add_items.")),
+                .with_hint(
+                    "Pick one of the items listed here by number, or add it with add_items.",
+                )),
                 many => Err(ToolError::diag(
                     "AMBIGUOUS_MATCH",
                     format!(
@@ -864,7 +867,9 @@ async fn remote(
                 mask_strings(&mut listed);
                 out["items"] = listed;
             } else {
-                let text = lucina_secrets::labelled::mask(v["content"].as_str().unwrap_or_default()).into_owned();
+                let text =
+                    lucina_secrets::labelled::mask(v["content"].as_str().unwrap_or_default())
+                        .into_owned();
                 let total = text.chars().count();
                 out["content"] = json!(text.chars().take(READ_CHARS).collect::<String>());
                 if total > READ_CHARS {
@@ -1220,7 +1225,9 @@ async fn update_remote(ctx: &Ctx, a: &Args, req_title: Option<&str>) -> Result<R
                 format!("reminder_at {at:?} is not an RFC 3339 date-time"),
             )
             .with_context(json!({"tool": "notes", "action": "update", "argument": "reminder_at"}))
-            .with_expected("RFC 3339 with a UTC offset, e.g. 2026-11-03T09:00:00+01:00 (or null to clear)")
+            .with_expected(
+                "RFC 3339 with a UTC offset, e.g. 2026-11-03T09:00:00+01:00 (or null to clear)",
+            )
             .with_hint("Rewrite it as e.g. 2026-11-03T09:00:00+01:00 and repeat the update."));
         }
         changes.push(format!("reminder {at}"));
@@ -1637,7 +1644,10 @@ mod diag_tests {
     #[tokio::test]
     async fn a_call_naming_no_note_says_which_argument_was_missing() {
         let (_d, c) = ctx();
-        let e = NotesTool.call(json!({"action": "read"}), &c).await.unwrap_err();
+        let e = NotesTool
+            .call(json!({"action": "read"}), &c)
+            .await
+            .unwrap_err();
         assert_eq!(e.code(), "MISSING_REQUIRED_ARG", "{e}");
         assert!(
             e.0.contains("expected: field `slug`"),
@@ -1647,7 +1657,10 @@ mod diag_tests {
         assert_eq!(e.to_json()["context"]["tool"], "notes");
         assert_eq!(e.to_json()["code"], "MISSING_REQUIRED_ARG");
 
-        let e = NotesTool.call(json!({"action": "search"}), &c).await.unwrap_err();
+        let e = NotesTool
+            .call(json!({"action": "search"}), &c)
+            .await
+            .unwrap_err();
         assert_eq!(e.code(), "MISSING_REQUIRED_ARG", "{e}");
         assert!(e.0.contains("query or a filter"), "{e}");
 
@@ -1670,7 +1683,10 @@ mod diag_tests {
             .unwrap_err();
         assert_eq!(e.code(), "NOT_FOUND", "{e}");
         assert!(e.0.contains("no note titled"), "{e}");
-        assert!(e.0.contains("expected: the slug or title of an existing note"), "{e}");
+        assert!(
+            e.0.contains("expected: the slug or title of an existing note"),
+            "{e}"
+        );
         assert!(e.0.contains("hint: Call notes(action=\"list\")"), "{e}");
         assert_eq!(e.to_json()["context"]["target"], "Padel with Anna");
 
@@ -1694,7 +1710,10 @@ mod diag_tests {
 
         // A title that slugs to nothing is a missing argument, not a lost note.
         let e = NotesTool
-            .call(json!({"action": "create", "title": "???", "content": "x"}), &c)
+            .call(
+                json!({"action": "create", "title": "???", "content": "x"}),
+                &c,
+            )
             .await
             .unwrap_err();
         assert_eq!(e.code(), "MISSING_REQUIRED_ARG", "{e}");

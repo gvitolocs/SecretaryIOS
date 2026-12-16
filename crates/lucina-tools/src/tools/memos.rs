@@ -70,7 +70,9 @@ fn server(ctx: &Ctx) -> Result<(String, String), ToolError> {
         )
         .with_context(json!({"tool": "memos"}))
         .with_expected("LUCINA_MEMO_SERVICE_TOKEN_FILE: a file holding lucina-memo's service token")
-        .with_hint("Memos cannot be read without that token: tell the owner; do not retry this call.")
+        .with_hint(
+            "Memos cannot be read without that token: tell the owner; do not retry this call.",
+        )
     })?;
     let token = std::fs::read_to_string(file)
         .map_err(|_| {
@@ -353,7 +355,10 @@ mod tests {
             e.0.contains("LUCINA_MEMO_SERVICE_TOKEN_FILE"),
             "the variable is named, never a file path: {e}"
         );
-        assert!(e.0.contains("hint: Memos cannot be read without that token"), "{e}");
+        assert!(
+            e.0.contains("hint: Memos cannot be read without that token"),
+            "{e}"
+        );
     }
 
     #[tokio::test]
@@ -380,7 +385,10 @@ mod tests {
             e.0.contains("hint: Call memos(action=\"list\")"),
             "the hint names the call that prints real ids: {e}"
         );
-        assert!(!e.0.contains("mm_service_token"), "the token never travels: {e}");
+        assert!(
+            !e.0.contains("mm_service_token"),
+            "the token never travels: {e}"
+        );
 
         let e = MemosTool
             .call(json!({"action": "day_r18"}), &c)

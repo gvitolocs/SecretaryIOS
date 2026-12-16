@@ -15,6 +15,22 @@ use serde_json::{json, Value};
 pub const CHAT_TIMEOUT: Duration = Duration::from_secs(125);
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Lucina's own diagnostic on a refusal, kept in one box so [`BackendError`]
+/// stays small enough to return by value (LS-C020).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackendDiag {
+    /// Lucina's own diagnostic code, as secretary-server passes it (`diagCode`),
+    /// e.g. `BROWSER_UNAVAILABLE`.
+    pub diag_code: Option<String>,
+    /// What the call had to carry, in Lucina's words (`expected`).
+    pub expected: Option<String>,
+    /// What to do next, in Lucina's words (`hint`).
+    pub hint: Option<String>,
+    /// The Lucinet tab the refusal happened on, as Lucina's one-line summary
+    /// (`Lucinet tab #3 "GitHub" (https://…) [4 tabs open]`).
+    pub lucinet_tab: Option<String>,
+}
+
 /// A failed backend call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendError {
@@ -27,16 +43,8 @@ pub struct BackendError {
     pub message: String,
     /// `Retry-After` seconds on a 429.
     pub retry_after: Option<u64>,
-    /// Lucina's own diagnostic code, as secretary-server passes it (`diagCode`),
-    /// e.g. `BROWSER_UNAVAILABLE`; `None` when she sent no diagnostic (LS-C020).
-    pub diag_code: Option<String>,
-    /// What the call had to carry, in Lucina's words (`expected`).
-    pub expected: Option<String>,
-    /// What to do next, in Lucina's words (`hint`).
-    pub hint: Option<String>,
-    /// The Lucinet tab the refusal happened on, as Lucina's one-line summary
-    /// (`Lucinet tab #3 "GitHub" (https://…) [4 tabs open]`).
-    pub lucinet_tab: Option<String>,
+    /// Lucina's diagnostic when she sent one, `None` when she sent none (LS-C020).
+    pub diag: Option<Box<BackendDiag>>,
 }
 
 impl BackendError {
@@ -46,11 +54,28 @@ impl BackendError {
             code: code.into(),
             message: message.into(),
             retry_after: None,
-            diag_code: None,
-            expected: None,
-            hint: None,
-            lucinet_tab: None,
+            diag: None,
         }
+    }
+
+    /// Lucina's own diagnostic code (`diagCode`), when she sent one.
+    pub fn diag_code(&self) -> Option<&str> {
+        self.diag.as_ref().and_then(|d| d.diag_code.as_deref())
+    }
+
+    /// What the call had to carry, in Lucina's words.
+    pub fn expected(&self) -> Option<&str> {
+        self.diag.as_ref().and_then(|d| d.expected.as_deref())
+    }
+
+    /// What to do next, in Lucina's words.
+    pub fn hint(&self) -> Option<&str> {
+        self.diag.as_ref().and_then(|d| d.hint.as_deref())
+    }
+
+    /// The Lucinet tab the refusal happened on, as Lucina states it.
+    pub fn lucinet_tab(&self) -> Option<&str> {
+        self.diag.as_ref().and_then(|d| d.lucinet_tab.as_deref())
     }
 
     /// v2 shopping missing on this deployment (route or Lucina side), as
@@ -440,10 +465,7 @@ impl Backend {
                 code: "media_error".into(),
                 message: format!("the media library answered HTTP {}", status.as_u16()),
                 retry_after: None,
-                diag_code: None,
-                expected: None,
-                hint: None,
-                lucinet_tab: None,
+                diag: None,
             });
         }
         let content_type = resp
@@ -620,10 +642,7 @@ impl Backend {
                 code: "qr_image".into(),
                 message: "no QR image".into(),
                 retry_after: None,
-                diag_code: None,
-                expected: None,
-                hint: None,
-                lucinet_tab: None,
+                diag: None,
             });
         }
         Ok(body)
@@ -794,15 +813,22 @@ fn error_from(status: StatusCode, v: &Value) -> BackendError {
     // Lucina's own AI-first diagnostic, when she sent one (LS-C020): her code
     // (`diagCode`), what she expected and her hint, and the tab the refusal
     // happened on. The model gets her wording instead of a bare HTTP status.
+    let diag = BackendDiag {
+        diag_code: diag_text(v, "diagCode"),
+        expected: diag_text(v, "expected"),
+        hint: diag_text(v, "hint"),
+        lucinet_tab: diag_tab(v),
+    };
+    let sent = diag.diag_code.is_some()
+        || diag.expected.is_some()
+        || diag.hint.is_some()
+        || diag.lucinet_tab.is_some();
     BackendError {
         status: status.as_u16(),
         code: code.unwrap_or_else(|| format!("http_{}", status.as_u16())),
         message: message.unwrap_or_else(|| status.canonical_reason().unwrap_or("error").to_owned()),
         retry_after: None,
-        diag_code: diag_text(v, "diagCode"),
-        expected: diag_text(v, "expected"),
-        hint: diag_text(v, "hint"),
-        lucinet_tab: diag_tab(v),
+        diag: sent.then(|| Box::new(diag)),
     }
 }
 

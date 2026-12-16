@@ -963,7 +963,7 @@ const BROWSER_CONTEXT: &str = "Lucinet on Lucina's PC (tetris), browser_action";
 /// Lucina sent a structured diagnostic for this refusal: her own code, or the
 /// tab it happened on. Both are hers, so both are kept as they are (LS-C020).
 fn has_diagnostic(e: &crate::backend::BackendError) -> bool {
-    e.diag_code.as_deref().is_some_and(|c| !c.is_empty()) || e.lucinet_tab.is_some()
+    e.diag_code().is_some_and(|c| !c.is_empty()) || e.lucinet_tab().is_some()
 }
 
 /// A refusal of a browser step: Lucina's own code, her `expected` and her `hint`
@@ -1473,10 +1473,12 @@ mod tests {
                 "[BROWSER_TIMEOUT] Lucinet did not answer in time.\nin: {tab}\nexpected: Lucinet to answer within `timeout_ms`\nhint: Retry with a larger `timeout_ms`."
             ),
             retry_after: None,
-            diag_code: Some("BROWSER_TIMEOUT".to_owned()),
-            expected: Some("Lucinet to answer within `timeout_ms`".to_owned()),
-            hint: Some("Retry with a larger `timeout_ms`.".to_owned()),
-            lucinet_tab: Some(tab.to_owned()),
+            diag: Some(Box::new(crate::backend::BackendDiag {
+                diag_code: Some("BROWSER_TIMEOUT".to_owned()),
+                expected: Some("Lucinet to answer within `timeout_ms`".to_owned()),
+                hint: Some("Retry with a larger `timeout_ms`.".to_owned()),
+                lucinet_tab: Some(tab.to_owned()),
+            })),
         };
         let t = browser_refusal(e);
         // Her code survives the bridge, not the generic `BROWSER_UNAVAILABLE`.
@@ -1512,10 +1514,7 @@ mod tests {
             code: "browser_unavailable".to_owned(),
             message: "browser_unavailable".to_owned(),
             retry_after: None,
-            diag_code: None,
-            expected: None,
-            hint: None,
-            lucinet_tab: None,
+            diag: None,
         };
         let t = browser_refusal(e);
         assert_eq!(t.0.code, "BROWSER_UNAVAILABLE");

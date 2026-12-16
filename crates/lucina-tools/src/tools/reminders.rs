@@ -36,7 +36,10 @@ enum Scope {
 /// …) stays in the message so readers keep matching it.
 fn writer_err(action: &str, msg: String) -> ToolError {
     let l = msg.to_ascii_lowercase();
-    let code = if l.contains("disabled") || l.contains("unconfigured") || l.contains("not configured") {
+    let code = if l.contains("disabled")
+        || l.contains("unconfigured")
+        || l.contains("not configured")
+    {
         "NOT_CONFIGURED"
     } else if l.contains("due_in_past") || l.contains("in the past") || l.contains("unparseable") {
         "INVALID_ARG_VALUE"
@@ -51,11 +54,8 @@ fn writer_err(action: &str, msg: String) -> ToolError {
     } else {
         "UPSTREAM_ERROR"
     };
-    let mut err = ToolError::diag(
-        code,
-        format!("reminders {action} failed: {msg}"),
-    )
-    .with_context(json!({"tool": "reminders", "action": action}));
+    let mut err = ToolError::diag(code, format!("reminders {action} failed: {msg}"))
+        .with_context(json!({"tool": "reminders", "action": action}));
     err = match code {
         "NOT_CONFIGURED" => err.with_hint("Reminders are switched off or the owner's chat is missing on this host: tell the owner; do not retry."),
         "INVALID_ARG_VALUE" => err.with_hint("Call reminders(action=\"create\") with a `dueAt` in the future (RFC 3339 with offset, e.g. 2026-10-22T09:30:00+02:00)."),
@@ -371,8 +371,9 @@ mod tests {
         e.owner_chat_id = Some("42".into());
         e.reminders_enabled = writes;
         if writes {
-            e.reminder_writer =
-                Some(Arc::new(crate::reminder_writer::LocalWriter(e.reminders.clone().unwrap())));
+            e.reminder_writer = Some(Arc::new(crate::reminder_writer::LocalWriter(
+                e.reminders.clone().unwrap(),
+            )));
         }
         Arc::new(e)
     }
@@ -393,7 +394,9 @@ mod tests {
         assert_eq!(e.code(), "NOT_CONFIGURED", "{e}");
         assert!(e.0.contains("reminders are not configured"), "{e}");
         assert!(
-            e.0.contains("expected: a readable reminders store on this host (LUCINA_REMINDERS_FILE)"),
+            e.0.contains(
+                "expected: a readable reminders store on this host (LUCINA_REMINDERS_FILE)"
+            ),
             "{e}"
         );
         assert!(e.0.contains("hint: Reminders are off here"), "{e}");
@@ -466,7 +469,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.code(), "INVALID_ARG_VALUE", "{e}");
         assert!(e.0.contains("could not parse the reminder"), "{e}");
-        assert!(e.0.contains("hint: Call reminders(action=\"create\""), "{e}");
+        assert!(
+            e.0.contains("hint: Call reminders(action=\"create\""),
+            "{e}"
+        );
     }
 
     #[tokio::test]
@@ -479,7 +485,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.code(), "MISSING_REQUIRED_ARG", "{e}");
-        assert!(e.0.contains("cancel is missing required argument(s): id"), "{e}");
+        assert!(
+            e.0.contains("cancel is missing required argument(s): id"),
+            "{e}"
+        );
         assert!(e.0.contains("expected: field `id`: a reminder id"), "{e}");
         assert!(e.0.contains("hint: Call reminders(action=\"list\")"), "{e}");
 
@@ -489,7 +498,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.code(), "NOT_FOUND", "{e}");
         assert!(e.0.contains("reminder_not_found"), "{e}");
-        assert!(e.0.contains("expected: an `id` from reminders(action=\"list\")"), "{e}");
+        assert!(
+            e.0.contains("expected: an `id` from reminders(action=\"list\")"),
+            "{e}"
+        );
         assert!(
             e.0.contains("hint: Call reminders(action=\"list\") to read the reminder ids"),
             "{e}"
@@ -511,13 +523,37 @@ mod tests {
     #[test]
     fn the_writers_own_codes_become_the_next_call() {
         for (line, code, needle) in [
-            ("reminders_disabled (off on this host)", "NOT_CONFIGURED", "tell the owner"),
-            ("due_in_past (it was yesterday)", "INVALID_ARG_VALUE", "dueAt"),
-            ("already_sent (the owner was told)", "PRECONDITION_FAILED", "already delivered"),
+            (
+                "reminders_disabled (off on this host)",
+                "NOT_CONFIGURED",
+                "tell the owner",
+            ),
+            (
+                "due_in_past (it was yesterday)",
+                "INVALID_ARG_VALUE",
+                "dueAt",
+            ),
+            (
+                "already_sent (the owner was told)",
+                "PRECONDITION_FAILED",
+                "already delivered",
+            ),
             ("not_found", "NOT_FOUND", "reminders(action=\"list\")"),
-            ("unauthorized (bad token)", "AUTH_REQUIRED", "tell the owner to fix"),
-            ("reminders unreachable", "UPSTREAM_UNAVAILABLE", "did not change"),
-            ("something the writer never said before", "UPSTREAM_ERROR", "check reminders(action=\"list\") once"),
+            (
+                "unauthorized (bad token)",
+                "AUTH_REQUIRED",
+                "tell the owner to fix",
+            ),
+            (
+                "reminders unreachable",
+                "UPSTREAM_UNAVAILABLE",
+                "did not change",
+            ),
+            (
+                "something the writer never said before",
+                "UPSTREAM_ERROR",
+                "check reminders(action=\"list\") once",
+            ),
         ] {
             let e = writer_err("cancel", line.to_owned());
             assert_eq!(e.code(), code, "{line}");
@@ -526,10 +562,7 @@ mod tests {
                 "the writer's own line stays in the message: {e}"
             );
             assert!(e.0.contains("\ncontext: "), "{e}");
-            assert!(
-                e.hint().is_some_and(|h| h.contains(needle)),
-                "{line}: {e}"
-            );
+            assert!(e.hint().is_some_and(|h| h.contains(needle)), "{line}: {e}");
         }
     }
 }

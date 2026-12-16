@@ -265,7 +265,9 @@ fn delegator(ctx: &Ctx) -> Result<std::sync::Arc<lucina_delegate::Delegator>, To
             "refused: requests that come through Lucina MCP cannot see or stop delegations",
         )
         .with_context(json!({"tool": "delegation", "origin": "Mcp"}))
-        .with_hint("Tell the owner to ask you in his own chat if he wants the agents listed or stopped."));
+        .with_hint(
+            "Tell the owner to ask you in his own chat if he wants the agents listed or stopped.",
+        ));
     }
     ctx.env.delegator.clone().ok_or_else(|| {
         ToolError::diag(
@@ -503,14 +505,20 @@ mod tests {
             .await
             .unwrap();
         assert!(out["result"].as_str().unwrap().contains("no such job"));
-        assert_eq!(out["hint"], "Call delegation_jobs to see which jobs are still running.");
+        assert_eq!(
+            out["hint"],
+            "Call delegation_jobs to see which jobs are still running."
+        );
     }
 
     #[tokio::test]
     async fn a_task_argument_is_named_when_it_is_missing() {
         let dir = tempfile::tempdir().unwrap();
         let (c, _seen) = ctx(dir.path(), crate::Origin::Owner);
-        let e = AskClaudeTool.call(json!({"kind": "code"}), &c).await.unwrap_err();
+        let e = AskClaudeTool
+            .call(json!({"kind": "code"}), &c)
+            .await
+            .unwrap_err();
         assert_eq!(e.code(), "MISSING_REQUIRED_ARG");
         assert_eq!(e.to_json()["context"]["tool"], "ask_claude");
         assert!(

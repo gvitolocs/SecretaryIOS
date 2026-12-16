@@ -68,7 +68,9 @@ fn no_parcel(action: &str, key: &str) -> ToolError {
         .with_context(json!({"tool": "parcel", "action": action}))
         .with_received(json!({"id": key}))
         .with_expected("the id, tracking number or label of a parcel already being followed")
-        .with_hint("Call parcel(action=\"list\") and use one of the ids, numbers or labels it returns.")
+        .with_hint(
+            "Call parcel(action=\"list\") and use one of the ids, numbers or labels it returns.",
+        )
 }
 
 fn cadence_name(c: Cadence) -> &'static str {
@@ -178,11 +180,12 @@ him for the carrier first."
                 Ok(json!({ "parcels": items }))
             }
             Action::Status => {
-                let key = need(&a.id, "`id`, `number`, or `label` as a non-empty string", "status")?;
-                let p = svc
-                    .store
-                    .get(key)
-                    .ok_or_else(|| no_parcel("status", key))?;
+                let key = need(
+                    &a.id,
+                    "`id`, `number`, or `label` as a non-empty string",
+                    "status",
+                )?;
+                let p = svc.store.get(key).ok_or_else(|| no_parcel("status", key))?;
                 let (p, failed) = svc
                     .refresh_unless_fresh(&p.id, now)
                     .await
@@ -194,7 +197,11 @@ him for the carrier first."
                 Ok(v)
             }
             Action::Remove => {
-                let key = need(&a.id, "`id`, `number`, or `label` as a non-empty string", "remove")?;
+                let key = need(
+                    &a.id,
+                    "`id`, `number`, or `label` as a non-empty string",
+                    "remove",
+                )?;
                 let p = svc
                     .store
                     .remove(key)
@@ -303,10 +310,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.code(), "NOT_FOUND");
-        assert!(
-            e.0.contains("hint: Call parcel(action=\"list\")"),
-            "{e}"
-        );
+        assert!(e.0.contains("hint: Call parcel(action=\"list\")"), "{e}");
     }
 
     #[tokio::test]
@@ -376,7 +380,10 @@ mod tests {
             "{j}"
         );
         assert!(
-            j["hint"].as_str().unwrap_or_default().contains("parcel(action=\"list\")"),
+            j["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("parcel(action=\"list\")"),
             "{j}"
         );
     }

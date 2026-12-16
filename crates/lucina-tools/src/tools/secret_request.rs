@@ -59,11 +59,9 @@ fn ask_err(msg: String) -> ToolError {
             None::<String>,
             "The cards are off here: tell him, and never ask him to write a value in chat.",
         )
-    } else if [
-        "name:", "project:", "environment:", "path:", "reason:",
-    ]
-    .iter()
-    .any(|p| l.starts_with(p))
+    } else if ["name:", "project:", "environment:", "path:", "reason:"]
+        .iter()
+        .any(|p| l.starts_with(p))
     {
         (
             "INVALID_ARG_VALUE",
@@ -136,7 +134,9 @@ impl Tool for SecretRequestTool {
             Some("already_asked") => "He already has this card (or just answered it). Don't ask again.",
             _ => "The card is in his chat in the app. Tell him so in one short sentence; don't ask for the value.",
         };
-        Ok(json!({"status": answer["status"], "projectKnown": answer["projectKnown"], "note": note}))
+        Ok(
+            json!({"status": answer["status"], "projectKnown": answer["projectKnown"], "note": note}),
+        )
     }
 }
 
@@ -191,7 +191,8 @@ mod tests {
     #[tokio::test]
     async fn a_rejected_or_missing_field_names_the_call_that_fixes_it() {
         let good = |reason: Option<&str>| {
-            let mut a = json!({"name": "GBGO_WIFI_PSK", "project": "personal", "environment": "prod"});
+            let mut a =
+                json!({"name": "GBGO_WIFI_PSK", "project": "personal", "environment": "prod"});
             if let Some(r) = reason {
                 a["reason"] = json!(r);
             }

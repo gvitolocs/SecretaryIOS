@@ -312,10 +312,7 @@ async fn reminders_local_and_forwarded_to_node() {
     )
     .await;
     assert!(!ok);
-    assert!(out["error"]
-        .as_str()
-        .unwrap()
-        .contains("already_sent"));
+    assert!(out["error"].as_str().unwrap().contains("already_sent"));
     assert_eq!(std::fs::read(store.path()).unwrap(), before);
     // no token: a clear error, nothing sent
     let mut e = env(dir.path(), None);

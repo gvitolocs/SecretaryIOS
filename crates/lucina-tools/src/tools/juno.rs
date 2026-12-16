@@ -426,15 +426,16 @@ fn clean_json(v: &mut Value) {
 
 fn link(ctx: &Ctx) -> Result<&Arc<dyn JunoLink>, ToolError> {
     ctx.env.juno.as_ref().ok_or_else(|| {
-        ToolError::diag("NOT_CONFIGURED", "the Juno bridge is not running on this server")
-            .with_context(json!({"tool": "juno"}))
-            .with_expected(
-                "the Juno bridge running here (LUCINA_JUNO_TOOLS) and the laptop polling it",
-            )
-            .with_hint(
-                "No juno_* tool can work on this server: tell Giuseppe to sign in on Juno so it \
+        ToolError::diag(
+            "NOT_CONFIGURED",
+            "the Juno bridge is not running on this server",
+        )
+        .with_context(json!({"tool": "juno"}))
+        .with_expected("the Juno bridge running here (LUCINA_JUNO_TOOLS) and the laptop polling it")
+        .with_hint(
+            "No juno_* tool can work on this server: tell Giuseppe to sign in on Juno so it \
                  reaches this server, and never say a call on the laptop ran.",
-            )
+        )
     })
 }
 
@@ -627,15 +628,18 @@ async fn ask_first(
         })
         .await
         .map_err(|e| {
-            ToolError::diag("UPSTREAM_ERROR", format!("could not ask for a decision: {e}"))
-                .with_context(json!({"tool": "juno_call", "device_tool": tool}))
-                .with_expected(
-                    "the decision flow taking the question (it is how a risky Juno call is asked)",
-                )
-                .with_hint(
-                    "Nothing is waiting on Giuseppe and nothing was sent: tell him the call and why \
+            ToolError::diag(
+                "UPSTREAM_ERROR",
+                format!("could not ask for a decision: {e}"),
+            )
+            .with_context(json!({"tool": "juno_call", "device_tool": tool}))
+            .with_expected(
+                "the decision flow taking the question (it is how a risky Juno call is asked)",
+            )
+            .with_hint(
+                "Nothing is waiting on Giuseppe and nothing was sent: tell him the call and why \
                      you wanted it.",
-                )
+            )
         })?;
     Ok(json!({
         "tool": tool,
@@ -704,21 +708,19 @@ async fn guarded(
         let device = CallEffect::parse(s(&r, "effect")).unwrap_or(CallEffect::Destructive);
         let effect = device.max(class.effect());
         if effect == CallEffect::OwnerOnly {
-            return Err(
-                ToolError::diag(
-                    "PERMISSION_DENIED",
-                    format!(
-                        "Juno says {} is for Giuseppe alone (owner_only); it was not run",
-                        driver_summary(tool, &args)
-                    ),
-                )
-                .with_context(json!({"tool": "juno_call", "device_tool": tool}))
-                .with_expected("a call Lucina may make on his laptop; this one he does himself")
-                .with_hint(
-                    "Tell Giuseppe the call and why you wanted it; he does it on the laptop — no \
-                     decision makes this one runnable.",
+            return Err(ToolError::diag(
+                "PERMISSION_DENIED",
+                format!(
+                    "Juno says {} is for Giuseppe alone (owner_only); it was not run",
+                    driver_summary(tool, &args)
                 ),
-            );
+            )
+            .with_context(json!({"tool": "juno_call", "device_tool": tool}))
+            .with_expected("a call Lucina may make on his laptop; this one he does himself")
+            .with_hint(
+                "Tell Giuseppe the call and why you wanted it; he does it on the laptop — no \
+                     decision makes this one runnable.",
+            ));
         }
         if decision_id.is_some() {
             return Err(ToolError::diag(
@@ -1090,7 +1092,9 @@ fn check_args(ctx: &Ctx, tool: &str, args: &Value) -> Result<(), ToolError> {
         ));
         return Err(ToolError::diag("INVALID_ARG_VALUE", shown)
             .with_context(json!({"tool": "juno_call", "device_tool": tool}))
-            .with_expected(clean_text(&format!("arguments matching the schema it takes: {takes}")))
+            .with_expected(clean_text(&format!(
+                "arguments matching the schema it takes: {takes}"
+            )))
             .with_hint(format!(
                 "Call juno_tools with `name` set to \"{tool}\" for the exact fields, then \
                  juno_call again with only those."
@@ -1324,7 +1328,10 @@ impl Tool for JunoCallTool {
         if !tool_name_ok(tool) {
             return Err(ToolError::diag(
                 "INVALID_ARG_VALUE",
-                format!("`tool` is not a driver tool name: {:?}", tool.chars().take(80).collect::<String>()),
+                format!(
+                    "`tool` is not a driver tool name: {:?}",
+                    tool.chars().take(80).collect::<String>()
+                ),
             )
             .with_context(json!({"tool": "juno_call", "argument": "tool"}))
             .with_expected(
@@ -1441,7 +1448,10 @@ impl Tool for JunoBashTool {
         if cmd.len() > 8000 {
             return Err(ToolError::diag(
                 "INVALID_ARG_VALUE",
-                format!("`command` is {} bytes; juno_bash takes at most 8000", cmd.len()),
+                format!(
+                    "`command` is {} bytes; juno_bash takes at most 8000",
+                    cmd.len()
+                ),
             )
             .with_context(json!({"tool": "juno_bash", "argument": "command"}))
             .with_expected("`command`: one shell command, 1-8000 bytes")
@@ -1866,7 +1876,9 @@ fn needed<'a>(v: &'a Option<String>, what: &str) -> Result<&'a str, ToolError> {
                 format!("juno_browser needs `{what}` for this op"),
             )
             .with_context(json!({"tool": BROWSER, "argument": what}))
-            .with_expected(format!("`{what}`: what this op works on, with something in it"))
+            .with_expected(format!(
+                "`{what}`: what this op works on, with something in it"
+            ))
             .with_hint(hint)
         })
 }
@@ -3141,7 +3153,8 @@ mod tests {
         assert!(takes.ends_with('…'), "not clipped: {takes}");
         assert!(takes.chars().count() <= 1530, "{}", takes.chars().count());
         assert!(
-            e.1.hint.as_deref()
+            e.1.hint
+                .as_deref()
                 .unwrap_or("")
                 .starts_with("Call juno_call again with `app` set"),
             "{e}"
@@ -3199,7 +3212,10 @@ mod tests {
         let f = fake(json!({"text": "ok"}));
         *f.fail.lock().unwrap() = Some("the laptop is busy with another call".into());
         let e = JunoCallTool
-            .call(json!({"tool": "list_apps"}), &ctx(&f, "secretary_juno-busy"))
+            .call(
+                json!({"tool": "list_apps"}),
+                &ctx(&f, "secretary_juno-busy"),
+            )
             .await
             .unwrap_err();
         assert_eq!(e.code(), "RATE_LIMITED", "{e}");
@@ -3348,7 +3364,10 @@ mod browser_tests {
         assert_eq!(e.code(), "MISSING_REQUIRED_ARG", "{e}");
         assert!(e.0.contains("juno_browser needs `id`"), "{e}");
         assert!(e.0.contains("expected:"), "{e}");
-        assert!(e.0.contains("hint: Call juno_browser with op \"read\""), "{e}");
+        assert!(
+            e.0.contains("hint: Call juno_browser with op \"read\""),
+            "{e}"
+        );
         assert!(l.tools().is_empty(), "nothing is sent");
 
         let e = run_op(&l, json!({"op": "type", "id": "n1"}))
@@ -3363,7 +3382,10 @@ mod browser_tests {
             .unwrap_err();
         assert_eq!(e.code(), "INVALID_ARG_VALUE", "{e}");
         assert!(e.0.contains("http or https"), "{e}");
-        assert!(e.0.contains("hint: Call juno_browser with op \"open\""), "{e}");
+        assert!(
+            e.0.contains("hint: Call juno_browser with op \"open\""),
+            "{e}"
+        );
 
         let e = run_op(&l, json!({"op": "wait", "for": "sleep"}))
             .await
@@ -3390,7 +3412,10 @@ mod browser_tests {
             .unwrap_err();
         assert_eq!(e.code(), "PRECONDITION_FAILED", "{e}");
         assert!(e.0.contains("without a version"), "{e}");
-        assert!(e.0.contains("hint: Call juno_browser with op \"read\""), "{e}");
+        assert!(
+            e.0.contains("hint: Call juno_browser with op \"read\""),
+            "{e}"
+        );
         assert_eq!(l.tools(), ["ui_tree"], "the act is never sent");
     }
 
