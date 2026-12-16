@@ -27,7 +27,7 @@ use lucina_phone_core::caller::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
@@ -1019,7 +1019,7 @@ impl Tool for CallerScreenTool {
         SideEffect::None
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let a: ScreenArgs = super::args(args)?;
+        let a: ScreenArgs = super::args_for("caller_screen", args)?;
         let req = ScreenRequest {
             numbers: a.numbers,
             lang: a.lang.map(|l| caller::lang(&l).to_owned()),
@@ -1043,9 +1043,33 @@ impl Tool for CallerScreenTool {
             &|_| Vec::new(),
         )
         .await
-        .map_err(ToolError::new)?;
-        serde_json::to_value(r).map_err(|e| ToolError::new(e.to_string()))
+        .map_err(screen_err)?;
+        serde_json::to_value(r).map_err(|e| {
+            ToolError::diag(
+                "UPSTREAM_ERROR",
+                format!("the screening result cannot be read: {e}"),
+            )
+            .with_context(json!({"tool": "caller_screen"}))
+            .with_hint("The screening came back malformed: say the numbers could not be screened right now.")
+        })
     }
+}
+
+/// `screen` only fails on the request itself: the numbers, `lang` or the call
+/// context are wrong.
+fn screen_err(e: String) -> ToolError {
+    let lower = e.to_ascii_lowercase();
+    let expected = if lower.starts_with("numbers") {
+        "numbers: 1 to 20 phone numbers, each at most 40 characters, as the caller wrote them"
+    } else if lower.contains("lang") {
+        "lang: \"en\", \"it\" or \"da\""
+    } else {
+        "numbers of 1-40 characters, lang of en|it|da, and at most one number in `call`"
+    };
+    ToolError::diag("INVALID_ARG_VALUE", e)
+        .with_context(json!({"tool": "caller_screen"}))
+        .with_expected(expected)
+        .with_hint("Call caller_screen again with the arguments shaped as `expected` — one number is enough.")
 }
 
 #[cfg(test)]
@@ -1095,6 +1119,20 @@ mod tests {
         }))
         .unwrap();
         assert!(r.validate().is_ok());
+    }
+
+    #[test]
+    fn invalid_requests_become_full_diagnostics() {
+        for bad in [req(&[]), req(&["x".repeat(41).as_str()])] {
+            let e = screen_err(bad.validate().unwrap_err());
+            assert_eq!(e.code(), "INVALID_ARG_VALUE");
+            assert!(e.0.contains("hint: Call caller_screen again"), "{e}");
+            assert!(e.0.contains("context: {\"tool\":\"caller_screen\"}"), "{e}");
+        }
+        let mut r = req(&["1"]);
+        r.lang = Some("fr".into());
+        let e = screen_err(r.validate().unwrap_err());
+        assert!(e.0.contains("expected: lang:"), "{e}");
     }
 
     #[tokio::test]

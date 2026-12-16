@@ -23,6 +23,61 @@ struct Args {
 
 pub struct RootExecTool;
 
+/// What stopped the approval from being asked for. The approvals crate's text is
+/// about the request, never a secret, so it stays.
+fn approval_err(e: lucina_approvals::ApprovalError) -> ToolError {
+    use lucina_approvals::ApprovalError as E;
+    let (code, expected, hint) = match &e {
+        E::NotConfigured(_) => (
+            "NOT_CONFIGURED",
+            None,
+            "Root approvals are not set up on this host: tell Giuseppe; change nothing yourself.",
+        ),
+        E::Invalid(_) => (
+            "INVALID_ARG_VALUE",
+            Some("each command as an argv array: the program first, then every argument as its own string (no shell, no pipes)"),
+            "Reissue root_exec with the commands as argv arrays, and a `reason` he can read on the prompt.",
+        ),
+        E::Server { status, .. } if matches!(*status, 401 | 403) => (
+            "PERMISSION_DENIED",
+            None,
+            "This host is not allowed to ask for approvals: tell Giuseppe, do not retry in a loop.",
+        ),
+        E::Server { status, .. } => (
+            super::http_status_code(*status),
+            None,
+            "secretary-server refused the approval: tell Giuseppe what it answered.",
+        ),
+        E::Http(_) | E::Io(_) => (
+            "UPSTREAM_UNAVAILABLE",
+            None,
+            "secretary-server did not answer: tell Giuseppe no approval was asked for, and try once later.",
+        ),
+        E::NotFound => (
+            "NOT_FOUND",
+            None,
+            "That approval is gone: tell Giuseppe and, if he still wants it, ask for it again with root_exec.",
+        ),
+        E::NoGrant => (
+            "PRECONDITION_FAILED",
+            None,
+            "He approved without a grant coming with it: tell him to approve again from the app.",
+        ),
+        E::Grant(_) => (
+            "PERMISSION_DENIED",
+            None,
+            "The grant covers other commands: tell Giuseppe which ones were refused; do not try another spelling.",
+        ),
+    };
+    let mut err = ToolError::diag(code, e.to_string())
+        .with_context(json!({"tool": "root_exec"}))
+        .with_hint(hint);
+    if let Some(x) = expected {
+        err = err.with_expected(x);
+    }
+    err
+}
+
 #[async_trait::async_trait]
 impl Tool for RootExecTool {
     fn name(&self) -> &'static str {
@@ -47,9 +102,14 @@ impl Tool for RootExecTool {
         )
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let a: Args = super::args(args)?;
+        let a: Args = super::args_for("root_exec", args)?;
         let approvals = ctx.env.approvals.clone().ok_or_else(|| {
-            ToolError::new("root commands are not set up on this host (no approvals configuration)")
+            ToolError::diag(
+                "NOT_CONFIGURED",
+                "root commands are not set up on this host (no approvals configuration)",
+            )
+            .with_context(json!({"tool": "root_exec"}))
+            .with_hint("Root commands cannot be approved here: tell Giuseppe and stop; never run them another way.")
         })?;
         let who = lucina_approvals::Who::lucina(format!(
             "root_exec from chat (channel {}, session {})",
@@ -61,7 +121,7 @@ impl Tool for RootExecTool {
                 notifier.send(&report).await;
             })
             .await
-            .map_err(|e| ToolError::new(e.to_string()))?;
+            .map_err(approval_err)?;
         Ok(json!({
             "status": if spawned.already_waiting { "already_waiting_for_approval" } else { "awaiting_owner_approval" },
             "approvalId": spawned.id,
@@ -138,5 +198,73 @@ impl Notifier {
         {
             tracing::warn!(error = %e.without_url(), "root_exec result notification failed");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn a_host_without_approvals_says_so_and_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(
+            Arc::new(crate::ToolEnv::new(dir.path(), chrono_tz::Europe::Rome)),
+            "web",
+            "s",
+        );
+        let e = RootExecTool
+            .call(
+                json!({"reason": "restart the unit", "commands": [["systemctl", "restart", "lucina"]]}),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "NOT_CONFIGURED");
+        assert!(e.to_string().contains("no approvals configuration"), "{e}");
+        assert!(
+            e.to_string()
+                .contains("hint: Root commands cannot be approved here"),
+            "{e}"
+        );
+        // A command list that is not argv arrays never reaches the approvals service.
+        let e = RootExecTool
+            .call(json!({"reason": "restart"}), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "MISSING_REQUIRED_ARG");
+        assert_eq!(e.to_json()["context"]["tool"], "root_exec");
+    }
+
+    #[test]
+    fn the_kinds_of_stop_are_told_apart() {
+        use lucina_approvals::ApprovalError as E;
+        let e = approval_err(E::NotConfigured("no pinned key".into()));
+        assert_eq!(e.code(), "NOT_CONFIGURED");
+        let e = approval_err(E::Server {
+            status: 403,
+            code: "denied".into(),
+        });
+        assert_eq!(e.code(), "PERMISSION_DENIED");
+        assert!(
+            e.to_string()
+                .contains("hint: This host is not allowed to ask for approvals"),
+            "{e}"
+        );
+        let e = approval_err(E::Server {
+            status: 404,
+            code: "gone".into(),
+        });
+        assert_eq!(e.code(), "NOT_FOUND");
+        let e = approval_err(E::Http("connection refused".into()));
+        assert_eq!(e.code(), "UPSTREAM_UNAVAILABLE");
+        let e = approval_err(E::Invalid("empty command".into()));
+        assert_eq!(e.code(), "INVALID_ARG_VALUE");
+        assert!(
+            e.to_string()
+                .contains("expected: each command as an argv array"),
+            "{e}"
+        );
     }
 }

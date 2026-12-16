@@ -132,7 +132,10 @@ async fn time_calculator_units_and_notes() {
     );
     let (ok, out) = call(&r, &ctx, "calculator", json!({"expression": "1/0"})).await;
     assert!(!ok);
-    assert_eq!(out["error"], "division by zero");
+    assert!(
+        out["error"].as_str().unwrap().contains("division by zero"),
+        "{out}"
+    );
     assert_eq!(
         call(
             &r,
@@ -309,7 +312,7 @@ async fn reminders_local_and_forwarded_to_node() {
     )
     .await;
     assert!(!ok);
-    assert!(out["error"].as_str().unwrap().starts_with("already_sent"));
+    assert!(out["error"].as_str().unwrap().contains("already_sent"));
     assert_eq!(std::fs::read(store.path()).unwrap(), before);
     // no token: a clear error, nothing sent
     let mut e = env(dir.path(), None);
@@ -757,11 +760,13 @@ async fn missing_required_argument_is_named_with_the_schema() {
     assert!(error.contains("The tool was NOT run"), "{error}");
     assert!(out["parameters"].is_object());
     assert!(out["hint"].is_string());
-    // A wrong type (nothing missing) keeps the validator's own message.
+    // A wrong type (nothing missing) keeps the validator's own message, now
+    // behind its AI-first code (LS-C020).
     let (ok, out) = call(&r, &ctx, "calculator", json!({"expression": 3})).await;
     assert!(!ok);
     let error = out["error"].as_str().unwrap();
-    assert!(error.starts_with("invalid arguments"), "{error}");
+    assert!(error.contains("invalid arguments"), "{error}");
+    assert!(error.starts_with("[INVALID_ARG_VALUE]"), "{error}");
     assert!(error.ends_with("The tool was NOT run."), "{error}");
 }
 

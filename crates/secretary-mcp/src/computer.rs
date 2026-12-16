@@ -37,7 +37,7 @@ use serde_json::{json, Value};
 
 use crate::backend::{BResult, Backend};
 use crate::format;
-use crate::tools::{check_text, ToolError, Tools};
+use crate::tools::{check_text, read_message, ToolError, Tools};
 
 /// Longest a single tool call waits on a job.
 pub const MAX_WAIT_SECS: u64 = 50;
@@ -97,6 +97,547 @@ pub struct CallArgs {
     /// The tool's arguments. Most take the pid and window_id that a screenshot lists.
     #[serde(default)]
     pub arguments: Option<JsonObject>,
+}
+
+/// Arguments of `browser_action`: one step in Lucinet on Lucina's PC (`tetris`).
+/// The fields are Lucinet's own (`lucina_computer_use::browser::BrowserRequest`);
+/// each one says the action it belongs to, and Lucina refuses what an action does
+/// not read.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserArgs {
+    /// What to do. Looking: status, tree, find, tabs_list, screenshot, console, inspect. Changing the page: navigate, back, forward, reload, wait, act, tabs_new, tabs_switch, tabs_close, press, click_at, eval.
+    pub action: String,
+    /// `navigate` (required) and `tabs_new`: the page address, http:// or https://.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// `find`: the words to look for in names and labels.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// `find`: only nodes of one role (button, link, textbox, …).
+    #[serde(default)]
+    pub role: Option<String>,
+    /// `find` (1-256) and `console` (1-100): how many results.
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// `inspect` and `click_at` (required): a pixel of the page.
+    #[serde(default)]
+    pub x: Option<i64>,
+    /// `inspect` and `click_at` (required): a pixel of the page.
+    #[serde(default)]
+    pub y: Option<i64>,
+    /// `inspect`: a CSS selector instead of a pixel.
+    #[serde(default)]
+    pub selector: Option<String>,
+    /// `inspect`: also report what is drawn over that point.
+    #[serde(default)]
+    pub overlays: Option<bool>,
+    /// `navigate`, `back`, `forward`, `reload`, `wait`: wait for this node or selector.
+    #[serde(default)]
+    pub wait_for: Option<String>,
+    /// `navigate`, `back`, `forward`, `reload`, `wait`: wait until this text is on the page.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// How long Lucinet may take, in milliseconds (1-60000, default 10000).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// `act` (required): the node id `tree` or `find` answered.
+    #[serde(default)]
+    pub node_id: Option<String>,
+    /// `act` (required): what to do with that node (click, type, focus, …).
+    #[serde(default)]
+    pub node_action: Option<String>,
+    /// `act`: the text `node_action` types or selects.
+    #[serde(default)]
+    pub value: Option<String>,
+    /// `tabs_switch` and `tabs_close` (required): the tab id `tabs_list` answered.
+    #[serde(default)]
+    pub tab_id: Option<String>,
+    /// `press` (required): Enter, Escape, Tab, Backspace, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Space.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// `eval` (required): the JavaScript expression to run in the page.
+    #[serde(default)]
+    pub expr: Option<String>,
+}
+
+/// One field of the body, as the caller set it: typed text is never trimmed or
+/// rewritten on the way.
+fn put(v: &mut Value, key: &str, s: Option<&str>) {
+    if let Some(s) = s {
+        v[key] = json!(s);
+    }
+}
+
+impl BrowserArgs {
+    /// The `POST /v1/computer/browser` body: the action and only what was set.
+    /// Lucina checks it again before anything reaches her PC.
+    fn body(&self) -> Value {
+        let mut v = json!({"action": self.action.trim()});
+        put(&mut v, "url", self.url.as_deref());
+        put(&mut v, "query", self.query.as_deref());
+        put(&mut v, "role", self.role.as_deref());
+        put(&mut v, "wait_for", self.wait_for.as_deref());
+        put(&mut v, "text", self.text.as_deref());
+        put(&mut v, "selector", self.selector.as_deref());
+        put(&mut v, "node_id", self.node_id.as_deref());
+        put(&mut v, "node_action", self.node_action.as_deref());
+        put(&mut v, "value", self.value.as_deref());
+        put(&mut v, "tab_id", self.tab_id.as_deref());
+        put(&mut v, "key", self.key.as_deref());
+        put(&mut v, "expr", self.expr.as_deref());
+        if let Some(l) = self.limit {
+            v["limit"] = json!(l);
+        }
+        if let Some(x) = self.x {
+            v["x"] = json!(x);
+        }
+        if let Some(y) = self.y {
+            v["y"] = json!(y);
+        }
+        if let Some(o) = self.overlays {
+            v["overlays"] = json!(o);
+        }
+        if let Some(t) = self.timeout_ms {
+            v["timeout_ms"] = json!(t.clamp(1, 60_000));
+        }
+        v
+    }
+
+    /// The action and its fields, checked the way Lucina checks them, so a call
+    /// that could not work is refused here with what was expected instead of
+    /// after a round trip to her PC (LS-C020). Nothing is sent when this fails.
+    fn checked(&self) -> Result<(), ToolError> {
+        let action = self.action.trim();
+        if !BROWSER_ACTIONS.contains(&action) {
+            return Err(ToolError::diag(
+                "BROWSER_UNKNOWN_ACTION",
+                format!("`{action}` is not a browser action; nothing was sent to Lucinet."),
+            )
+            .with_context(format!("browser_action action={action}"))
+            .with_expected(BROWSER_EXPECTED)
+            .with_hint(
+                "Send one of those as `action`, with only the fields that action reads. \
+                 browser_action(action=\"status\") first names the active Lucinet tab.",
+            ));
+        }
+        // Text a locator holds is plain text: Lucinet refuses a control character
+        // in it, so the call is refused here with the same words.
+        for (field, v) in [
+            ("query", self.query.as_deref()),
+            ("role", self.role.as_deref()),
+            ("node_action", self.node_action.as_deref()),
+            ("selector", self.selector.as_deref()),
+        ] {
+            if let Some(s) = v {
+                if s.chars().any(char::is_control) {
+                    return Err(browser_bad(
+                        field,
+                        action,
+                        "plain text with no newline, tab or other control character",
+                    ));
+                }
+            }
+        }
+        match action {
+            "navigate" => {
+                let url = browser_need(
+                    "url",
+                    action,
+                    self.url.as_deref(),
+                    "the page address, http:// or https://",
+                )?;
+                browser_url_ok(&url, action)?;
+            }
+            "tabs_new" => {
+                if let Some(url) = self.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+                    browser_url_ok(url, action)?;
+                }
+            }
+            "act" => {
+                let id = browser_need(
+                    "node_id",
+                    action,
+                    self.node_id.as_deref(),
+                    "the 16 lowercase hex characters `tree` or `find` answered",
+                )?;
+                if id.len() != 16
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(browser_bad(
+                        "node_id",
+                        action,
+                        "16 lowercase hex characters taken from a fresh browser_action(action=\"tree\") or \"find\"",
+                    ));
+                }
+                browser_need(
+                    "node_action",
+                    action,
+                    self.node_action.as_deref(),
+                    "what to do with that node (click, type, focus, …)",
+                )?;
+            }
+            "press" => {
+                let key = browser_need(
+                    "key",
+                    action,
+                    self.key.as_deref(),
+                    &format!("one of {}", BROWSER_KEYS.join(", ")),
+                )?;
+                if !BROWSER_KEYS.contains(&key.as_str()) {
+                    return Err(browser_bad(
+                        "key",
+                        action,
+                        &format!("one of {}", BROWSER_KEYS.join(", ")),
+                    ));
+                }
+            }
+            "tabs_switch" | "tabs_close" => {
+                let id = browser_need(
+                    "tab_id",
+                    action,
+                    self.tab_id.as_deref(),
+                    "the numeric id `tabs_list` answered",
+                )?;
+                if id.parse::<u64>().is_err() {
+                    return Err(browser_bad(
+                        "tab_id",
+                        action,
+                        "a numeric id, e.g. \"3\", taken from browser_action(action=\"tabs_list\")",
+                    ));
+                }
+            }
+            "click_at" => {
+                if self.x.is_none() || self.y.is_none() {
+                    return Err(browser_bad(
+                        "x and y",
+                        action,
+                        "both page pixels, e.g. taken from browser_action(action=\"tree\")",
+                    ));
+                }
+            }
+            "eval" => {
+                browser_need(
+                    "expr",
+                    action,
+                    self.expr.as_deref(),
+                    "the JavaScript expression to run in the page",
+                )?;
+            }
+            "wait" => {
+                let has = |v: Option<&str>| v.map(str::trim).is_some_and(|s| !s.is_empty());
+                if !has(self.wait_for.as_deref()) && !has(self.text.as_deref()) {
+                    return Err(ToolError::diag(
+                        "MISSING_REQUIRED_ARG",
+                        "`wait` needs `wait_for` or `text`; nothing was sent to Lucinet.",
+                    )
+                    .with_context(format!("browser_action action={action}"))
+                    .with_expected("`wait_for` (a selector or a node id) or `text` to wait until it appears")
+                    .with_hint(
+                        "Send one of the two; browser_action(action=\"tree\") gives the node ids and \
+                         selectors to wait for.",
+                    ));
+                }
+            }
+            "find" | "inspect" => {
+                if let Some(l) = self.limit {
+                    if !(1..=256).contains(&l) {
+                        return Err(browser_bad("limit", action, "1-256"));
+                    }
+                }
+            }
+            "console" => {
+                if let Some(l) = self.limit {
+                    if !(1..=100).contains(&l) {
+                        return Err(browser_bad("limit", action, "1-100"));
+                    }
+                }
+            }
+            _ => {}
+        }
+        // `inspect` looks at one thing: a pixel pair, a selector, or what is drawn
+        // over a pixel.
+        if action == "inspect" {
+            if self.x.is_some() || self.y.is_some() {
+                if self.x.is_none() || self.y.is_none() {
+                    return Err(browser_bad(
+                        "x and y",
+                        action,
+                        "both page pixels, or neither",
+                    ));
+                }
+            } else if self.selector.is_none() && self.overlays != Some(true) {
+                return Err(browser_bad(
+                    "x, y, selector or overlays",
+                    action,
+                    "x and y, a `selector`, or `overlays: true`",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The actions `browser_action` takes, as Lucinet reads them.
+const BROWSER_ACTIONS: [&str; 19] = [
+    "status",
+    "tree",
+    "find",
+    "tabs_list",
+    "screenshot",
+    "console",
+    "inspect",
+    "navigate",
+    "back",
+    "forward",
+    "reload",
+    "wait",
+    "act",
+    "tabs_new",
+    "tabs_switch",
+    "tabs_close",
+    "press",
+    "click_at",
+    "eval",
+];
+
+/// The keys `press` may send: nothing else reaches the page as a shortcut.
+const BROWSER_KEYS: [&str; 9] = [
+    "Enter",
+    "Escape",
+    "Tab",
+    "Backspace",
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "Space",
+];
+
+/// What `action` has to be, as Lucina states it.
+const BROWSER_EXPECTED: &str = "`action` is one of status, tree, find, tabs_list, screenshot, console, inspect, navigate, back, forward, reload, wait, act, tabs_new, tabs_switch, tabs_close, press, click_at or eval, plus only the fields that action reads";
+
+/// A field `browser_action` needs for one action, trimmed.
+fn browser_need(
+    field: &str,
+    action: &str,
+    given: Option<&str>,
+    what: &str,
+) -> Result<String, ToolError> {
+    match given.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => Ok(s.to_owned()),
+        None => Err(ToolError::diag(
+            "MISSING_REQUIRED_ARG",
+            format!("`{field}` is required for `{action}`; nothing was sent to Lucinet."),
+        )
+        .with_context(format!("browser_action action={action}"))
+        .with_expected(format!("`{field}`: {what}"))
+        .with_hint(format!(
+            "Send `{field}` with {what}. browser_action(action=\"status\") first names the tab \
+             the call would act on."
+        ))),
+    }
+}
+
+/// A field of `browser_action` whose value Lucinet would refuse.
+fn browser_bad(field: &str, action: &str, expected: &str) -> ToolError {
+    ToolError::diag(
+        "BROWSER_BAD_REQUEST",
+        format!("`{field}` is not a value `{action}` accepts; nothing was sent to Lucinet."),
+    )
+    .with_context(format!("browser_action action={action}"))
+    .with_expected(expected)
+    .with_hint(format!(
+        "Send `{field}` as {expected}, then one action per call: browser_action(action=\"status\") \
+         shows the tab and what the page holds."
+    ))
+}
+
+/// The address an action may open: http or https, and plain text.
+fn browser_url_ok(url: &str, action: &str) -> Result<(), ToolError> {
+    if url.chars().any(char::is_control) {
+        return Err(browser_bad(
+            "url",
+            action,
+            "a plain-text address with no control character",
+        ));
+    }
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err(browser_bad(
+            "url",
+            action,
+            "an address that starts with http:// or https://",
+        ));
+    }
+    Ok(())
+}
+
+/// The Lucinet tab a browser answer happened on, as one line the model reads
+/// first: `Lucinet tab #3: "GitHub" — https://github.com/… (4 tabs open)`. Every
+/// action names it (LS-C020), so the model always knows which page it acted on.
+fn tab_header(tab: &Value) -> Option<String> {
+    let id = tab.get("active_tab_id").and_then(Value::as_u64);
+    let title = tab
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let url = tab
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|u| !u.is_empty());
+    let count = tab.get("tab_count").and_then(Value::as_u64);
+    if id.is_none() && title.is_none() && url.is_none() && count.is_none() {
+        // Nothing but Lucina's own one-liner: `Lucinet tab #3 "GitHub" (…) [4 tabs open]`.
+        return tab
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    let mut out = match id {
+        Some(id) => format!("Lucinet tab #{id}"),
+        None => "Lucinet active tab".to_owned(),
+    };
+    if let Some(title) = title {
+        out.push_str(&format!(": \"{title}\""));
+    }
+    if let Some(url) = url {
+        out.push_str(&format!(" — {url}"));
+    }
+    if let Some(count) = count {
+        out.push_str(&format!(
+            " ({count} {} open)",
+            if count == 1 { "tab" } else { "tabs" }
+        ));
+    }
+    Some(out)
+}
+
+/// The open tabs, one line each and the active one marked with `*`: what the
+/// actions that name a tab answer, so the next `tab_id` is right there.
+fn tab_lines(tab: &Value) -> Option<String> {
+    let tabs = tab.get("tabs").and_then(Value::as_array)?;
+    if tabs.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for t in tabs.iter().take(20) {
+        let id = t.get("id").and_then(Value::as_u64);
+        let title = t
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let url = t
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mark = if t.get("active").and_then(Value::as_bool).unwrap_or(false) {
+            "*"
+        } else {
+            " "
+        };
+        let mut line = match id {
+            Some(id) => format!("{mark} #{id}"),
+            None => format!("{mark} tab"),
+        };
+        if let Some(title) = title {
+            line.push_str(&format!(" \"{title}\""));
+        }
+        if let Some(url) = url {
+            line.push_str(&format!(" — {url}"));
+        }
+        out.push(line);
+    }
+    if tabs.len() > 20 {
+        out.push(format!("  … {} more tabs", tabs.len() - 20));
+    }
+    Some(out.join("\n"))
+}
+
+/// What `find` matched, one line each: the role, the name, and the node id `act`
+/// takes.
+fn find_lines(v: &Value) -> Option<String> {
+    let hits = v
+        .get("matches")
+        .and_then(Value::as_array)
+        .or_else(|| v.get("nodes").and_then(Value::as_array))?;
+    if hits.is_empty() {
+        return Some("Nothing on the page matched.".to_owned());
+    }
+    let mut out = Vec::new();
+    for h in hits.iter().take(20) {
+        let role = h.get("role").and_then(Value::as_str).unwrap_or("?");
+        let name = h
+            .get("name")
+            .and_then(Value::as_str)
+            .or_else(|| h.get("text").and_then(Value::as_str))
+            .unwrap_or("");
+        let id = h
+            .get("node_id")
+            .and_then(Value::as_str)
+            .or_else(|| h.get("nodeId").and_then(Value::as_str));
+        let mut line = format!("- {role}");
+        if !name.is_empty() {
+            line.push_str(&format!(" \"{name}\""));
+        }
+        if let Some(id) = id {
+            line.push_str(&format!(" (node {id})"));
+        }
+        out.push(line);
+    }
+    if hits.len() > 20 {
+        out.push(format!("  … {} more matches", hits.len() - 20));
+    }
+    Some(out.join("\n"))
+}
+
+/// The rest of Lucinet's reply as JSON. The tab is left out — the header above
+/// names it — and so is a picture, which is a picture block of its own.
+fn reply_json(v: &Value) -> String {
+    let mut v = v.clone();
+    if let Some(o) = v.as_object_mut() {
+        o.remove("lucinet_tab");
+        o.remove("image");
+        if o.is_empty() {
+            return String::new();
+        }
+    }
+    serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
+}
+
+/// What Lucinet answered, in words: the tabs of the actions that name one, what
+/// `find` matched, and otherwise the reply itself.
+fn browser_text(action: &str, v: &Value) -> String {
+    let mut out: Vec<String> = Vec::new();
+    if matches!(
+        action,
+        "status" | "tabs_list" | "tabs_new" | "tabs_switch" | "tabs_close"
+    ) {
+        if let Some(lines) = v.get("lucinet_tab").and_then(tab_lines) {
+            out.push(lines);
+        }
+    }
+    if action == "find" {
+        if let Some(lines) = find_lines(v) {
+            out.push(lines);
+        }
+    }
+    let rest = reply_json(v);
+    if !rest.is_empty() {
+        out.push(rest);
+    }
+    if out.is_empty() {
+        return "Done.".to_owned();
+    }
+    out.join("\n")
 }
 
 /// No arguments.
@@ -337,7 +878,7 @@ impl ComputerLucinaSecretArgs {
 }
 
 pub(crate) fn bad(msg: impl Into<String>) -> ToolError {
-    ToolError(msg.into())
+    ToolError(read_message(msg.into()))
 }
 
 pub(crate) fn parse<T: serde::de::DeserializeOwned>(args: &JsonObject) -> Result<T, ToolError> {
@@ -360,37 +901,110 @@ fn wait(v: Option<u64>) -> Duration {
     Duration::from_secs(v.unwrap_or(45).min(MAX_WAIT_SECS))
 }
 
-/// A refusal the model can act on.
+/// A refusal the model can act on: what the call has to be and what to do
+/// instead, so it does not simply repeat it (LS-C020). A refusal that already
+/// arrived with Lucina's own diagnostic keeps her code, her `expected` and her
+/// `hint` and the tab it happened on; only one with nothing structured in it is
+/// answered with the paragraph below.
 fn refusal(e: crate::backend::BackendError) -> ToolError {
+    if has_diagnostic(&e) {
+        return ToolError::from(e);
+    }
     match e.code.as_str() {
-        "owner_driving" => bad(
+        "owner_driving" => ToolError::diag(
+            "OWNER_DRIVING",
             "The owner is driving this computer from the Secretary app's live view right now. Nothing was done; try again after they give it back (computer_screenshot still works).",
+        )
+        .with_expected("the sandbox to be free of the apps' live view")
+        .with_hint(
+            "computer_screenshot still works while the owner drives; every mutating call waits for the give-back.",
         ),
-        "busy" => bad("Lucina's desktop is already running another computer task; wait for it (computer_task_status) or cancel it."),
-        "quota_exhausted" => bad("Lucina's computer-use model is out of quota right now; no task was run. Try again later, or drive the desktop yourself with computer_call."),
-        "computer_use_disabled" | "not_enabled" => bad("Lucina's computer-use engine is switched off on this server."),
-        "job_not_found" => bad("No such computer job (jobs are kept for an hour)."),
+        "busy" => ToolError::diag(
+            "BUSY",
+            "Lucina's desktop is already running another computer task; wait for it (computer_task_status) or cancel it.",
+        )
+        .with_expected("no other computer task to be running on the desktop")
+        .with_hint("computer_task_status with the job id, or computer_task_cancel to stop it."),
+        "quota_exhausted" => ToolError::diag(
+            "QUOTA_EXHAUSTED",
+            "Lucina's computer-use model is out of quota right now; no task was run. Try again later, or drive the desktop yourself with computer_call.",
+        )
+        .with_expected("computer-use quota on Lucina's account")
+        .with_hint("computer_call drives the desktop directly and does not spend the model's quota."),
+        "computer_use_disabled" | "not_enabled" => ToolError::diag(
+            "COMPUTER_USE_DISABLED",
+            "Lucina's computer-use engine is switched off on this server.",
+        )
+        .with_expected("the computer-use engine to be enabled on the server")
+        .with_hint("Ask the owner to enable it; computer_call and computer_screenshot still work."),
+        "job_not_found" => ToolError::diag(
+            "JOB_NOT_FOUND",
+            "No such computer job (jobs are kept for an hour).",
+        )
+        .with_expected("a job id computer_task answered within the last hour")
+        .with_hint("computer_task starts a new job and answers with its job id."),
+        "browser_unavailable" => ToolError::diag(
+            "BROWSER_UNAVAILABLE",
+            "Lucinet on Lucina's PC (tetris) is not reachable right now (no control socket, or it did not answer); nothing was done. Try again later, or look at her Linux desktop with computer_screenshot.",
+        )
+        .with_expected("Lucinet's control socket on tetris to be reachable")
+        .with_hint(
+            "computer_screenshot looks at her Linux desktop instead; try browser_action again later.",
+        ),
         _ => e.into(),
     }
+}
+
+/// Where a browser step runs, for a refusal that names no tab of its own.
+const BROWSER_CONTEXT: &str = "Lucinet on Lucina's PC (tetris), browser_action";
+
+/// Lucina sent a structured diagnostic for this refusal: her own code, or the
+/// tab it happened on. Both are hers, so both are kept as they are (LS-C020).
+fn has_diagnostic(e: &crate::backend::BackendError) -> bool {
+    e.diag_code().is_some_and(|c| !c.is_empty()) || e.lucinet_tab().is_some()
+}
+
+/// A refusal of a browser step: Lucina's own code, her `expected` and her `hint`
+/// when she sent them, and the Lucinet tab it happened on beside them (LS-C020).
+fn browser_refusal(e: crate::backend::BackendError) -> ToolError {
+    let mut t = refusal(e);
+    if t.0.context.is_none() {
+        t = t.with_context(BROWSER_CONTEXT);
+    }
+    t
 }
 
 /// A refusal of `/v1/secrets/*`, in words the model can act on. The message
 /// never carries a value: secretary-server redacts what it sends.
 fn fill_refusal(e: crate::backend::BackendError) -> ToolError {
     match e.code.as_str() {
-        "denied" => bad(
+        "denied" => ToolError::diag(
+            "SECRETS_DENIED",
             "Lucina secrets refused this secret: it is outside her Infisical folder, or its name is refused (a login, sudo or root password). Nothing was typed.",
-        ),
-        "unauthorized" => bad(
+        )
+        .with_expected("a secret name inside Lucina's Infisical folder that is not a login password")
+        .with_hint("secret_run lists what is there; ask the owner for a value the folder allows."),
+        "unauthorized" => ToolError::diag(
+            "SECRETS_UNAUTHORIZED",
             "Infisical refused Lucina secrets' machine identity, so the secret could not be resolved. Nothing was typed; the owner has to fix the grant.",
-        ),
-        "secrets_unconfigured" => bad(
+        )
+        .with_expected("Lucina secrets' machine identity to be accepted by Infisical")
+        .with_hint("Nothing to retry until the owner fixes the grant; tell him Infisical refused it."),
+        "secrets_unconfigured" => ToolError::diag(
+            "SECRETS_UNCONFIGURED",
             "Lucina secrets is not configured on this server, so no secret can be resolved. Nothing was typed.",
-        ),
-        "bad_plan" | "bad_request" => bad(format!(
-            "Lucina secrets refused the plan or the tool ({}). Nothing was typed.",
-            e.message
-        )),
+        )
+        .with_expected("Lucina secrets to be configured on the server")
+        .with_hint("The owner has to configure it; no call of this tool can work until then."),
+        "bad_plan" | "bad_request" => ToolError::diag(
+            "SECRETS_BAD_PLAN",
+            format!(
+                "Lucina secrets refused the plan or the tool ({}). Nothing was typed.",
+                e.message
+            ),
+        )
+        .with_expected("a plan and a run this tool builds from its own arguments")
+        .with_hint("Send the settings the tool's schema names; the plan is built from them, never typed."),
         _ => e.into(),
     }
 }
@@ -503,7 +1117,8 @@ impl Tools<'_> {
         }
     }
 
-    /// Every `computer_*` / `android_*` tool. `tick` reports progress while waiting.
+    /// Every `computer_*` / `android_*` tool, and `browser_action` on Lucinet.
+    /// `tick` reports progress while waiting.
     pub async fn computer(
         &self,
         name: &str,
@@ -517,7 +1132,13 @@ impl Tools<'_> {
                 let a: TaskArgs = parse(args)?;
                 let task = a.task.trim();
                 if task.is_empty() || task.chars().count() > 16_000 {
-                    return Err(bad("`task` must be 1-16000 characters"));
+                    return Err(bad("`task` must be 1-16000 characters")
+                        .with_context("arguments.task")
+                        .with_expected("the whole job in words, 1-16000 characters")
+                        .with_hint(
+                            "One job per call: say what to do and how the model should know it is done. \
+                             wait_seconds (0-50) says how long to wait for the answer.",
+                        ));
                 }
                 let v = self
                     .computer_req(
@@ -529,14 +1150,29 @@ impl Tools<'_> {
                 let id = v["jobId"]
                     .as_str()
                     .filter(|i| job_id_ok(i))
-                    .ok_or_else(|| bad("Lucina returned no job id"))?;
+                    .ok_or_else(|| {
+                        ToolError::diag(
+                            "BAD_RESPONSE",
+                            "Lucina returned no job id, so the task cannot be waited for.",
+                        )
+                        .with_expected("a job id from POST /v1/computer/task")
+                        .with_hint(
+                            "computer_screenshot shows what the desktop is doing; try the task again.",
+                        )
+                    })?;
                 let v = self.wait_job(id, wait(a.wait_seconds), tick).await?;
                 text(format_job(&v))
             }
             "computer_task_status" | "computer_task_cancel" => {
                 let a: JobArgs = parse(args)?;
                 if !job_id_ok(&a.job_id) {
-                    return Err(bad("`job_id` is the id computer_task returned"));
+                    return Err(bad("`job_id` is the id computer_task returned")
+                        .with_context(format!("arguments.job_id={}", a.job_id))
+                        .with_expected("1-64 letters or digits, the id computer_task answered")
+                        .with_hint(
+                            "computer_task starts a job and answers with its id; \
+                             computer_task_status with that id waits for it.",
+                        ));
                 }
                 let v = if name == "computer_task_cancel" {
                     self.computer_req(
@@ -556,7 +1192,12 @@ impl Tools<'_> {
                 let a: BashArgs = parse(args)?;
                 let cmd = a.command.trim();
                 if cmd.is_empty() || cmd.len() > 8000 {
-                    return Err(bad("`command` must be 1-8000 bytes"));
+                    return Err(bad("`command` must be 1-8000 bytes")
+                        .with_context(format!("{} sandbox", sandbox))
+                        .with_expected("one shell command, 1-8000 bytes, run as user `cua`")
+                        .with_hint(
+                            "Split a longer job into several calls; timeout_seconds (1-110) caps one command.",
+                        ));
                 }
                 let mut body = json!({"sandbox": sandbox, "op": "bash", "command": cmd});
                 if let Some(t) = a.timeout_seconds {
@@ -593,7 +1234,13 @@ impl Tools<'_> {
                 let mut body = json!({"sandbox": sandbox, "op": "tools"});
                 if let Some(n) = a.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
                     if n.len() > 64 {
-                        return Err(bad("`name` is a short substring"));
+                        return Err(bad("`name` is a short substring")
+                            .with_context(format!("{} sandbox", sandbox))
+                            .with_expected("at most 64 characters, a substring of a tool name")
+                            .with_hint(
+                                "Leave `name` out to get every tool with its input schema, or \
+                                 search for a shorter substring.",
+                            ));
                     }
                     body["tool"] = json!(n);
                 }
@@ -609,7 +1256,15 @@ impl Tools<'_> {
                     || tool.len() > 64
                     || !tool.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 {
-                    return Err(bad("`tool` is a driver tool name from computer_tools"));
+                    return Err(bad("`tool` is a driver tool name from computer_tools")
+                        .with_context(format!("{} sandbox", sandbox))
+                        .with_expected(
+                            "1-64 letters, digits or underscores, a name computer_tools listed",
+                        )
+                        .with_hint(
+                            "computer_tools (or android_tools here) lists the driver tools with their \
+                             input schemas; most take the pid and window_id a screenshot shows.",
+                        ));
                 }
                 let body = json!({
                     "sandbox": sandbox,
@@ -636,13 +1291,49 @@ impl Tools<'_> {
                 let out = self.computer_lucina_secret(args).await?;
                 Ok(vec![ContentBlock::text(out)])
             }
+            "browser_action" => self.browser_action(args).await,
             // LucinaPhone (crate::android_phone): the same transport, but the
             // phone's own accessibility tree instead of a screenshot.
             "android_ui_tree" | "android_act" | "android_notifications" | "android_mfa" => {
                 crate::android_phone::run(self, name, args).await
             }
-            _ => Err(bad(format!("unknown tool {name}"))),
+            _ => Err(crate::tools::unknown_tool(name)),
         }
+    }
+
+    /// `browser_action`: one step in Lucinet on Lucina's PC (`tetris`), over
+    /// `POST /v1/computer/browser`. Every answer names the active Lucinet tab
+    /// first — the owner wants it pointed out on every browser action — and every
+    /// refusal says what was expected and what to call next (LS-C020).
+    pub async fn browser_action(&self, args: &JsonObject) -> Result<Vec<ContentBlock>, ToolError> {
+        let a: BrowserArgs = parse(args)?;
+        a.checked()?;
+        let v = self
+            .app
+            .backend
+            .computer(
+                Method::POST,
+                "/v1/computer/browser",
+                Some(&a.body()),
+                &self.caller.name,
+            )
+            .await
+            .map_err(browser_refusal)?;
+        let mut out = Vec::new();
+        if let Some(data) = v["image"]["data"].as_str() {
+            out.push(ContentBlock::image(
+                data,
+                v["image"]["mimeType"].as_str().unwrap_or("image/png"),
+            ));
+        }
+        // The tab first, on every success, before what the action answered.
+        let mut text = String::new();
+        if let Some(header) = v.get("lucinet_tab").and_then(tab_header) {
+            text.push_str(&format!("[{header}]\n"));
+        }
+        text.push_str(&browser_text(a.action.trim(), &v));
+        out.push(ContentBlock::text(clip(&text)));
+        Ok(out)
     }
 
     /// `computer_lucina_secret`: one secret of Lucina secrets, typed into one
@@ -685,12 +1376,22 @@ impl Tools<'_> {
             Ok(v) => Ok(format::computer_lucina_secret(&v)),
             Err(e) if e.code == "secret_not_found" => {
                 if !a.request_if_missing.unwrap_or(true) {
-                    return Err(bad(format!(
-                        "`{}` is not in Lucina secrets yet, so nothing was typed. \
-                         Ask the owner for it with secret_request, or call this tool again \
-                         with request_if_missing.",
-                        a.name
-                    )));
+                    return Err(ToolError::diag(
+                        "SECRET_NOT_FOUND",
+                        format!(
+                            "`{}` is not in Lucina secrets yet, so nothing was typed. \
+                             Ask the owner for it with secret_request, or call this tool again \
+                             with request_if_missing.",
+                            a.name
+                        ),
+                    )
+                    .with_context(format!("arguments.name={}", a.name))
+                    .with_expected(
+                        "a secret Lucina already holds, or `request_if_missing` to ask the owner for it",
+                    )
+                    .with_hint(
+                        "Call secret_request with the reason, then run this again once the owner has answered.",
+                    ));
                 }
                 let mut ask = body.clone();
                 ask["reason"] = json!(a.reason.trim());
@@ -757,6 +1458,74 @@ mod tests {
         assert_eq!(wait(None), Duration::from_secs(45));
     }
 
+    /// LS-C020 (F2): a browser refusal that already arrived with Lucina's own
+    /// diagnostic keeps her code, her `expected` and her `hint`, and the tab it
+    /// happened on, instead of being flattened into the generic paragraph.
+    #[test]
+    fn a_browser_refusal_keeps_lucinas_diagnostic_and_tab() {
+        let tab = "Lucinet tab #3 \"GitHub\" (https://github.com/nexu/SecretaryIOS) [4 tabs open]";
+        let e = crate::backend::BackendError {
+            status: 503,
+            code: "browser_unavailable".to_owned(),
+            message: format!(
+                "[BROWSER_TIMEOUT] Lucinet did not answer in time.\nin: {tab}\nexpected: Lucinet to answer within `timeout_ms`\nhint: Retry with a larger `timeout_ms`."
+            ),
+            retry_after: None,
+            diag: Some(Box::new(crate::backend::BackendDiag {
+                diag_code: Some("BROWSER_TIMEOUT".to_owned()),
+                expected: Some("Lucinet to answer within `timeout_ms`".to_owned()),
+                hint: Some("Retry with a larger `timeout_ms`.".to_owned()),
+                lucinet_tab: Some(tab.to_owned()),
+            })),
+        };
+        let t = browser_refusal(e);
+        // Her code survives the bridge, not the generic `BROWSER_UNAVAILABLE`.
+        assert_eq!(t.0.code, "BROWSER_TIMEOUT");
+        assert!(t.0.message.contains("Lucinet did not answer in time"));
+        // The tab stays visible, and her own wording is not replaced.
+        assert!(
+            t.0.render().contains("in: Lucinet tab #3"),
+            "{}",
+            t.0.render()
+        );
+        assert_eq!(
+            t.0.expected.as_deref(),
+            Some("Lucinet to answer within `timeout_ms`")
+        );
+        assert_eq!(
+            t.0.hint.as_deref(),
+            Some("Retry with a larger `timeout_ms`.")
+        );
+        assert!(
+            !t.0.message.contains("not reachable right now"),
+            "the generic paragraph must not be substituted: {}",
+            t.0.render()
+        );
+    }
+
+    /// A refusal that arrived with no diagnostic of hers is still answered with
+    /// the paragraph that says what to do about it.
+    #[test]
+    fn a_browser_refusal_without_a_diagnostic_is_answered_in_words() {
+        let e = crate::backend::BackendError {
+            status: 503,
+            code: "browser_unavailable".to_owned(),
+            message: "browser_unavailable".to_owned(),
+            retry_after: None,
+            diag: None,
+        };
+        let t = browser_refusal(e);
+        assert_eq!(t.0.code, "BROWSER_UNAVAILABLE");
+        assert!(
+            t.0.message.contains("not reachable right now"),
+            "{}",
+            t.0.render()
+        );
+        assert_eq!(t.0.context.as_deref(), Some(BROWSER_CONTEXT));
+        assert!(t.0.expected.is_some());
+        assert!(t.0.hint.is_some());
+    }
+
     /// A host must be a real dotted name, not a bare label or a trailing dot,
     /// matching `lucinet-fill-secret`; `localhost` and `data` are the exceptions.
     #[test]
@@ -797,7 +1566,7 @@ mod tests {
 
     fn parse_err(v: &Value) -> String {
         let res = parse::<ComputerLucinaSecretArgs>(v.as_object().unwrap());
-        res.unwrap_err().0
+        res.unwrap_err().0.message
     }
 
     /// One setting of a valid fill, changed.
@@ -808,7 +1577,7 @@ mod tests {
     }
 
     fn refused(v: &Value) -> String {
-        parsed(v).validate().unwrap_err().0
+        parsed(v).validate().unwrap_err().0.message
     }
 
     #[test]
@@ -1263,8 +2032,8 @@ mod tests {
         let m = Mock::start(404, missing, json!({})).await;
         let args = changed(&lucinanet(), "request_if_missing", json!(false));
         let e = m.call(args).await.unwrap_err();
-        assert!(e.0.contains("not in Lucina secrets yet"), "{}", e.0);
-        assert!(e.0.contains("secret_request"), "{}", e.0);
+        assert!(e.0.message.contains("not in Lucina secrets yet"), "{}", e.0);
+        assert!(e.0.message.contains("secret_request"), "{}", e.0);
         let calls = m.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "run");
@@ -1335,20 +2104,20 @@ mod tests {
         let denied = json!({"error": {"code": "denied", "message": "outside her folder"}});
         let m = Mock::start(403, denied, json!({})).await;
         let e = m.call(lucinanet()).await.unwrap_err();
-        assert!(e.0.contains("Lucina secrets refused"), "{}", e.0);
-        assert!(e.0.contains("Nothing was typed"), "{}", e.0);
+        assert!(e.0.message.contains("Lucina secrets refused"), "{}", e.0);
+        assert!(e.0.message.contains("Nothing was typed"), "{}", e.0);
         assert_eq!(m.calls().len(), 1);
 
         let unauthorized = json!({"error": {"code": "unauthorized"}});
         let m = Mock::start(401, unauthorized, json!({})).await;
         let e = m.call(window()).await.unwrap_err();
-        assert!(e.0.contains("machine identity"), "{}", e.0);
+        assert!(e.0.message.contains("machine identity"), "{}", e.0);
         assert_eq!(m.calls().len(), 1);
 
         let unconfigured = json!({"error": {"code": "secrets_unconfigured"}});
         let m = Mock::start(503, unconfigured, json!({})).await;
         let e = m.call(lucinanet()).await.unwrap_err();
-        assert!(e.0.contains("not configured"), "{}", e.0);
+        assert!(e.0.message.contains("not configured"), "{}", e.0);
         assert_eq!(m.calls().len(), 1);
     }
 }

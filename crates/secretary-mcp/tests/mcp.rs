@@ -192,6 +192,13 @@ async fn scopes_are_enforced() {
         .await;
     assert!(err);
     assert!(text.contains("lacks the `write` scope"), "{text}");
+    // LS-C020: which scope, what the connection has, and the command that adds it.
+    assert!(text.contains("[SCOPE_REQUIRED]"), "{text}");
+    assert!(text.contains("expected: the `write` scope"), "{text}");
+    assert!(
+        text.contains("secretary-mcp token add-scope grok write"),
+        "{text}"
+    );
     let (err, text) = h.call(&read, "ask_lucina", json!({"message": "hi"})).await;
     assert!(err && text.contains("`chat` scope"), "{text}");
     let (err, _) = h.call(&read, "reminder_cancel", json!({"id": "r1"})).await;
@@ -227,6 +234,8 @@ async fn scopes_are_enforced() {
         .await;
     assert_eq!(status, 200);
     assert!(v["error"].is_object(), "{v}");
+    // LS-C020: a diagnostic with a code, not a bare "unknown tool rm_rf".
+    assert!(v.to_string().contains("UNKNOWN_TOOL"), "{v}");
 }
 
 #[tokio::test]
@@ -1680,6 +1689,11 @@ async fn computer_tools_need_the_computer_scope() {
         .await;
     assert!(err && text.contains("`computer` scope"), "{text}");
     assert!(h.mock.requests("/v1/computer/call").is_empty());
+    let (err, text) = h
+        .call(&full, "browser_action", json!({"action": "status"}))
+        .await;
+    assert!(err && text.contains("`computer` scope"), "{text}");
+    assert!(h.mock.requests("/v1/computer/browser").is_empty());
 
     let owner = h.issue("claude", "read,computer");
     let r = h.rpc(&owner, "tools/list", json!({})).await;
@@ -1743,6 +1757,200 @@ async fn computer_tools_need_the_computer_scope() {
         h.mock.requests("/v1/computer/task")[0].body["task"],
         "open example.com"
     );
+}
+
+/// LS-C019: `browser_action` is Lucinet on her PC (`tetris`), one step per call
+/// over `POST /v1/computer/browser`, and it needs the `computer` scope.
+#[tokio::test]
+async fn browser_action_drives_lucinet_on_her_pc() {
+    let h = start().await;
+    let owner = h.issue("claude", "read,computer");
+    let names = h.tool_names(&owner).await;
+    assert!(names.contains(&"browser_action".to_owned()), "{names:?}");
+
+    let (err, text) = h
+        .call(
+            &owner,
+            "browser_action",
+            json!({"action": "navigate", "url": "https://example.com"}),
+        )
+        .await;
+    assert!(!err, "{text}");
+    assert!(text.contains("Example Domain"), "{text}");
+    let sent = h.mock.requests("/v1/computer/browser");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method, "POST");
+    assert_eq!(sent[0].body["action"], "navigate");
+    assert_eq!(sent[0].body["url"], "https://example.com");
+    assert!(sent[0].body.get("timeoutMs").is_none(), "{}", sent[0].body);
+    assert_eq!(sent[0].headers["x-secretary-caller"], "mcp:claude");
+
+    let (err, text) = h
+        .call(
+            &owner,
+            "browser_action",
+            json!({"action": "find", "query": "more"}),
+        )
+        .await;
+    assert!(!err && text.contains("More information"), "{text}");
+    let sent = h.mock.requests("/v1/computer/browser");
+    assert_eq!(sent.last().unwrap().body["query"], "more");
+
+    let (err, text) = h
+        .call(
+            &owner,
+            "browser_action",
+            json!({"action": "navigate", "url": "https://down.example.com"}),
+        )
+        .await;
+    assert!(
+        err && text.contains("Lucinet") && text.contains("tetris"),
+        "{text}"
+    );
+
+    let (err, text) = h
+        .call(
+            &owner,
+            "browser_action",
+            json!({"action": "act", "oops": 1}),
+        )
+        .await;
+    assert!(err && text.contains("Invalid arguments"), "{text}");
+    assert_eq!(h.mock.requests("/v1/computer/browser").len(), 3);
+}
+
+/// LS-C020: every browser action points out the active Lucinet tab — on success
+/// and on failure — and a call that could not work is answered with a diagnostic
+/// that says what was expected and what to call next, without a round trip.
+#[tokio::test]
+async fn browser_action_names_the_tab_and_diagnoses_a_wrong_call() {
+    let h = start().await;
+    let owner = h.issue("claude", "read,computer");
+
+    // Success: the tab is the first line, before what the action answered.
+    let (err, text) = h
+        .call(&owner, "browser_action", json!({"action": "status"}))
+        .await;
+    assert!(!err, "{text}");
+    assert_eq!(
+        text.lines().next(),
+        Some("[Lucinet tab #3: \"GitHub\" — https://github.com/nexu/SecretaryIOS (4 tabs open)]"),
+        "{text}"
+    );
+    assert!(text.contains("Example Domain"), "{text}");
+
+    // The actions that name a tab list them, the active one marked with `*`.
+    let (err, text) = h
+        .call(&owner, "browser_action", json!({"action": "tabs_list"}))
+        .await;
+    assert!(!err, "{text}");
+    assert!(text.contains("* #3 \"GitHub\""), "{text}");
+    assert!(text.contains("#1 \"New Tab\" — chrome://newtab/"), "{text}");
+
+    // What `find` matched is one line each.
+    let (err, text) = h
+        .call(
+            &owner,
+            "browser_action",
+            json!({"action": "find", "query": "more"}),
+        )
+        .await;
+    assert!(
+        !err && text.contains("- link \"More information\""),
+        "{text}"
+    );
+
+    // A refusal Lucina rendered herself keeps her code, her words and the tab.
+    let (err, text) = h
+        .call(
+            &owner,
+            "browser_action",
+            json!({"action": "act", "node_id": "0123456789abcdef", "node_action": "click"}),
+        )
+        .await;
+    assert!(err, "{text}");
+    assert!(text.contains("[BROWSER_NODE_NOT_FOUND]"), "{text}");
+    assert!(text.contains("in: Lucinet tab #3"), "{text}");
+    assert!(text.contains("expected: a node_id from a fresh"), "{text}");
+    assert!(
+        text.contains("hint: Call browser_action(action=\"tree\")"),
+        "{text}"
+    );
+
+    // LS-C020 (F2): a refusal that arrived with a diagnostic of Lucina's own keeps
+    // her code (`BROWSER_TIMEOUT`, not the flattened `BROWSER_UNAVAILABLE`), her
+    // `expected` and `hint`, and the tab it happened on.
+    let (err, text) = h
+        .call(
+            &owner,
+            "browser_action",
+            json!({"action": "navigate", "url": "https://slow.example.com"}),
+        )
+        .await;
+    assert!(err, "{text}");
+    assert!(text.contains("[BROWSER_TIMEOUT]"), "{text}");
+    assert!(text.contains("in: Lucinet tab #3"), "{text}");
+    assert!(
+        text.contains("expected: Lucinet to answer within"),
+        "{text}"
+    );
+    assert!(text.contains("hint: Retry with a larger"), "{text}");
+    assert!(
+        !text.contains("not reachable right now"),
+        "the generic paragraph must not be substituted: {text}"
+    );
+
+    // A call that could not work is refused here, with what was expected and a
+    // hint, and never reaches her PC.
+    let before = h.mock.requests("/v1/computer/browser").len();
+    for (args, want) in [
+        (json!({"action": "nope"}), "[BROWSER_UNKNOWN_ACTION]"),
+        (json!({"action": "navigate"}), "[MISSING_REQUIRED_ARG]"),
+        (
+            json!({"action": "navigate", "url": "example.com"}),
+            "[BROWSER_BAD_REQUEST]",
+        ),
+        (json!({"action": "act"}), "[MISSING_REQUIRED_ARG]"),
+        (
+            json!({"action": "press", "key": "F1"}),
+            "[BROWSER_BAD_REQUEST]",
+        ),
+        (
+            json!({"action": "tabs_switch", "tab_id": "three"}),
+            "[BROWSER_BAD_REQUEST]",
+        ),
+        (
+            json!({"action": "click_at", "x": 1}),
+            "[BROWSER_BAD_REQUEST]",
+        ),
+        (json!({"action": "wait"}), "[MISSING_REQUIRED_ARG]"),
+        (
+            json!({"action": "find", "limit": 300}),
+            "[BROWSER_BAD_REQUEST]",
+        ),
+        (json!({"action": "inspect"}), "[BROWSER_BAD_REQUEST]"),
+    ] {
+        let (err, text) = h.call(&owner, "browser_action", args.clone()).await;
+        assert!(err, "{args}: {text}");
+        assert!(text.contains(want), "{args}: {text}");
+        assert!(text.contains("expected:"), "{args}: {text}");
+        assert!(text.contains("hint:"), "{args}: {text}");
+    }
+    assert_eq!(h.mock.requests("/v1/computer/browser").len(), before);
+
+    // A field the schema does not have is refused before the round trip, too.
+    let (err, text) = h
+        .call(
+            &owner,
+            "browser_action",
+            json!({"action": "status", "oops": 1}),
+        )
+        .await;
+    assert!(
+        err && text.contains("[UNKNOWN_FIELD]") && text.contains("Drop `oops`"),
+        "{text}"
+    );
+    assert_eq!(h.mock.requests("/v1/computer/browser").len(), before);
 }
 
 #[tokio::test]

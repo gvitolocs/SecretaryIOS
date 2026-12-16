@@ -38,7 +38,7 @@ impl Tool for PresenceTool {
         SideEffect::None
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let a: Args = super::args(args)?;
+        let a: Args = super::args_for("presence", args)?;
         let env = &ctx.env;
         let report = PresenceReport::build(
             &env.presence_dir,
@@ -53,5 +53,60 @@ impl Tool for PresenceTool {
             out["todayHistory"] = serde_json::to_value(events).unwrap_or_default();
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn ctx() -> (tempfile::TempDir, Ctx) {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        (
+            dir,
+            Ctx::new(
+                Arc::new(crate::ToolEnv::new(data_dir, chrono_tz::Europe::Rome)),
+                "web",
+                "s1",
+            ),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_value_of_the_wrong_type_names_the_field_and_the_shape() {
+        let (_d, c) = ctx();
+        let e = PresenceTool
+            .call(json!({"history": "yes"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "INVALID_ARG_TYPE", "{e}");
+        assert!(e.0.contains("invalid arguments for `presence`"), "{e}");
+        assert!(
+            e.0.contains("expected: a boolean"),
+            "the type is the thing to fix: {e}"
+        );
+        assert!(
+            e.0.contains("hint: Reissue the call with the value typed the way `expected` says for `presence`"),
+            "{e}"
+        );
+        assert_eq!(e.to_json()["context"]["tool"], "presence");
+    }
+
+    #[tokio::test]
+    async fn a_host_that_never_saw_the_watcher_answers_rather_than_fails() {
+        let (_d, c) = ctx();
+        // Nothing was ever watched: the answer says so, because "offline" and
+        // "unknown" are different things for the owner.
+        let out = PresenceTool
+            .call(json!({"history": true}), &c)
+            .await
+            .unwrap();
+        assert_eq!(
+            (out["available"].as_bool(), out["fresh"].as_bool()),
+            (Some(false), Some(false))
+        );
+        assert_eq!(out["timeZone"], "Europe/Rome");
     }
 }

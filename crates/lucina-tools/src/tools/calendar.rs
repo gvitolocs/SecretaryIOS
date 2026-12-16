@@ -40,6 +40,18 @@ enum Action {
     Delete,
 }
 
+impl Action {
+    fn as_str(self) -> &'static str {
+        match self {
+            Action::List => "list",
+            Action::Free => "free",
+            Action::Create => "create",
+            Action::Move => "move",
+            Action::Delete => "delete",
+        }
+    }
+}
+
 #[derive(Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Range {
@@ -112,14 +124,29 @@ pub fn server_of(env: &ToolEnv) -> Option<(String, String)> {
 
 fn server(ctx: &Ctx) -> Result<(String, String), ToolError> {
     server_of(&ctx.env).ok_or_else(|| {
-        ToolError::new("the calendar is not configured (LUCINA_SECRETARY_SERVER_URL and LUCINA_SECRETARY_SERVICE_TOKEN_FILE)")
+        ToolError::diag(
+            "NOT_CONFIGURED",
+            "the calendar is not configured (LUCINA_SECRETARY_SERVER_URL and LUCINA_SECRETARY_SERVICE_TOKEN_FILE)",
+        )
+        .with_context(json!({"tool": "calendar"}))
+        .with_expected("secretary-server's URL and a readable service token file starting with `svc_`")
+        .with_hint("The calendar is off on this host: tell the owner, and answer without calendar data. Do not retry this call.")
     })
 }
 
-async fn send(env: &ToolEnv, req: reqwest::RequestBuilder) -> Result<Value, ToolError> {
+async fn send(
+    env: &ToolEnv,
+    action: &str,
+    req: reqwest::RequestBuilder,
+) -> Result<Value, ToolError> {
     let _ = env;
     let resp = req.send().await.map_err(|e| {
-        ToolError::new(format!("secretary-server unreachable: {}", e.without_url()))
+        ToolError::diag(
+            "UPSTREAM_UNAVAILABLE",
+            format!("secretary-server unreachable: {}", e.without_url()),
+        )
+        .with_context(json!({"tool": "calendar", "action": action}))
+        .with_hint("The Secretary server is down or too slow: tell the owner and retry once later; do not loop.")
     })?;
     let status = resp.status();
     let body: Value = resp.json().await.unwrap_or(Value::Null);
@@ -128,12 +155,42 @@ async fn send(env: &ToolEnv, req: reqwest::RequestBuilder) -> Result<Value, Tool
     }
     let code = body["error"]["code"].as_str().unwrap_or_default();
     let message = body["error"]["message"].as_str().unwrap_or_default();
-    Err(ToolError::new(match code {
-        "google_reconnect_needed" => "Google Calendar needs reconnecting: ask the owner to open Secretary → Links and tap Reconnect.".to_owned(),
-        "google_not_connected" => "Google Calendar is not connected: the owner can connect it in Secretary → Links.".to_owned(),
-        "" => format!("secretary-server answered {}", status.as_u16()),
-        _ => format!("{code}: {message}"),
-    }))
+    let mut err = match code {
+        "google_reconnect_needed" => ToolError::diag(
+            "AUTH_REQUIRED",
+            "Google Calendar needs reconnecting: ask the owner to open Secretary → Links and tap Reconnect.",
+        )
+        .with_context(json!({"tool": "calendar", "action": action, "server_code": code})),
+        "google_not_connected" => ToolError::diag(
+            "NOT_CONFIGURED",
+            "Google Calendar is not connected: the owner can connect it in Secretary → Links.",
+        )
+        .with_context(json!({"tool": "calendar", "action": action, "server_code": code})),
+        "" => ToolError::diag(
+            super::http_status_code(status.as_u16()),
+            format!("secretary-server answered {}", status.as_u16()),
+        )
+        .with_context(json!({"tool": "calendar", "action": action, "status": status.as_u16()})),
+        _ => ToolError::diag(
+            super::http_status_code(status.as_u16()),
+            format!("{code}: {message}"),
+        )
+        .with_context(json!({"tool": "calendar", "action": action, "status": status.as_u16(), "server_code": code})),
+    };
+    err = match status.as_u16() {
+        401 => err.with_hint("Lucina's Secretary service token is refused: tell the owner to check the server's token, and do not retry."),
+        403 => err.with_hint("The Secretary server refuses this for the owner's calendar: say so; do not retry."),
+        404 => err
+            .with_expected("`id`: an event id calendar(action=\"list\") prints for an event that is still on one of his calendars")
+            .with_hint("Call calendar(action=\"list\") to read the event ids, and use one of those for move or delete."),
+        409 => err
+            .with_expected("an event that is editable from here: a lucina:… or Google event, not an iPhone or read-only calendar one")
+            .with_hint("Call calendar(action=\"list\") for the event's current state, or ask the owner; a read-only or iPhone event cannot be changed here."),
+        429 => err.with_hint("The Secretary server is throttling: wait before the next calendar call; do not loop."),
+        s if s >= 500 => err.with_hint("Secretary server failed to answer properly: tell the owner, and retry once later."),
+        _ => err.with_hint("Tell the owner what the Secretary server refused; if you are unsure of the id, call calendar(action=\"list\") first."),
+    };
+    Err(err)
 }
 
 fn local_day(now: DateTime<Utc>, tz: Tz, offset: i64) -> NaiveDate {
@@ -189,21 +246,50 @@ fn compact(events: &[Value], tz: Tz) -> Vec<Value> {
         .collect()
 }
 
-fn need(field: &str, v: Option<&str>) -> Result<String, ToolError> {
+fn need(action: &str, field: &str, v: Option<&str>) -> Result<String, ToolError> {
     v.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .ok_or_else(|| ToolError::new(format!("{field} is required")))
+        .ok_or_else(|| {
+            ToolError::diag(
+                "MISSING_REQUIRED_ARG",
+                format!("calendar {action} is missing required argument(s): {field}"),
+            )
+            .with_context(json!({"tool": "calendar", "action": action, "argument": field}))
+            .with_expected(format!(
+                "field `{}`: a non-empty string{}",
+                field,
+                if field == "start" || field == "end" {
+                    ", e.g. \"2026-10-23T09:30:00+02:00\" (or \"2026-10-23\" for all day)"
+                } else {
+                    ""
+                }
+            ))
+            .with_hint(match field {
+                "id" => "Call calendar(action=\"list\") first and pass the `id` it prints (e.g. \"google:abc123\").".to_owned(),
+                "title" => format!("Call calendar(action=\"{action}\", title=\"…\", start=\"…\") with both title and start."),
+                "start" if action == "create" => "Call calendar(action=\"create\", title=\"…\", start=\"…\") with both title and start.".to_owned(),
+                "start" => "Call calendar(action=\"move\", id=\"…\", start=\"…\") with the event's id and the new start.".to_owned(),
+                other => format!("Call calendar(action=\"{action}\") again with `{other}` set."),
+            })
+        })
 }
 
-fn event_id(v: Option<&str>) -> Result<String, ToolError> {
-    let id = need("id", v)?;
+fn event_id(action: &str, v: Option<&str>) -> Result<String, ToolError> {
+    let id = need(action, "id", v)?;
     if id.len() > 1100
         || id
             .chars()
             .any(|c| c.is_control() || c == '/' || c == '?' || c == '#')
     {
-        return Err(ToolError::new("id must be an event id from list"));
+        return Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
+            "id must be an event id from list",
+        )
+        .with_context(json!({"tool": "calendar", "action": action, "argument": "id"}))
+        .with_received(json!({"id": id.chars().take(120).collect::<String>()}))
+        .with_expected("the exact `id` string from calendar(action=\"list\"), e.g. \"google:abc123\" or \"lucina:42\"; no slashes, spaces or control characters")
+        .with_hint("Call calendar(action=\"list\", range=\"week\") and copy an event's `id` into this call."));
     }
     Ok(id)
 }
@@ -267,16 +353,18 @@ impl Tool for CalendarTool {
         }
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let a: Args = super::args(args)?;
+        let a: Args = super::args_for("calendar", args)?;
         let (base, token) = server(ctx)?;
         let env = &ctx.env;
         let tz = env.time_zone;
         let http = &env.http;
+        let action = a.action.as_str();
         match a.action {
             Action::List => {
                 let (from, to) = bounds(&a, ctx.now, tz);
                 let v = send(
                     env,
+                    action,
                     http.get(format!("{base}/v1/calendar/events"))
                         .bearer_auth(&token)
                         .query(&[("from", from.as_str()), ("to", to.as_str())]),
@@ -301,6 +389,7 @@ impl Tool for CalendarTool {
                 let minutes = a.minutes.unwrap_or(60).clamp(5, 1440).to_string();
                 let v = send(
                     env,
+                    action,
                     http.get(format!("{base}/v1/calendar/free"))
                         .bearer_auth(&token)
                         .query(&[
@@ -322,8 +411,8 @@ impl Tool for CalendarTool {
             }
             Action::Create => {
                 let mut body = json!({
-                    "title": need("title", a.title.as_deref())?,
-                    "start": need("start", a.start.as_deref())?,
+                    "title": need(action, "title", a.title.as_deref())?,
+                    "start": need(action, "start", a.start.as_deref())?,
                 });
                 for (k, v) in [
                     ("end", &a.end),
@@ -339,6 +428,7 @@ impl Tool for CalendarTool {
                 }
                 let v = match send(
                     env,
+                    action,
                     http.post(format!("{base}/v1/calendar/events"))
                         .bearer_auth(&token)
                         .json(&body),
@@ -347,9 +437,18 @@ impl Tool for CalendarTool {
                 {
                     Ok(v) if v["event"].is_object() => v,
                     Ok(_) => {
-                        return propose(ctx, &base, &token, body, Some("secretary-server returned no event".into())).await
+                        return propose(
+                            ctx,
+                            &base,
+                            &token,
+                            body,
+                            Some("secretary-server returned no event".into()),
+                        )
+                        .await
                     }
-                    Err(e) => return propose(ctx, &base, &token, body, Some(e.0)).await,
+                    Err(e) => {
+                        return propose(ctx, &base, &token, body, Some(e.1.message.clone())).await
+                    }
                 };
                 let event = v["event"].clone();
                 ctx.push_effect(Effect::CalendarEvents {
@@ -375,14 +474,15 @@ impl Tool for CalendarTool {
                 }))
             }
             Action::Move => {
-                let id = event_id(a.id.as_deref())?;
+                let id = event_id(action, a.id.as_deref())?;
                 let mut body =
-                    json!({"confirm": true, "start": need("start", a.start.as_deref())?});
+                    json!({"confirm": true, "start": need(action, "start", a.start.as_deref())?});
                 if let Some(e) = a.end.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     body["end"] = json!(e);
                 }
                 let v = send(
                     env,
+                    action,
                     http.patch(format!("{base}/v1/calendar/events/{}", seg(&id)))
                         .bearer_auth(&token)
                         .json(&body),
@@ -396,13 +496,23 @@ impl Tool for CalendarTool {
                 Ok(json!({"moved": true, "event": compact(&[v["event"].clone()], tz).first()}))
             }
             Action::Delete => {
-                let id = event_id(a.id.as_deref())?;
+                let id = event_id(action, a.id.as_deref())?;
                 let undo = !ctx.confirmed;
-                if undo && !(ctx.owner_turn && undo_session(&id).as_deref() == Some(ctx.session_id.as_str())) {
-                    return Err(ToolError::new("delete needs the owner's explicit yes (only an event created in this chat in the last 10 minutes can be undone without it)"));
+                if undo
+                    && !(ctx.owner_turn
+                        && undo_session(&id).as_deref() == Some(ctx.session_id.as_str()))
+                {
+                    return Err(ToolError::diag(
+                        "CONFIRMATION_REQUIRED",
+                        "delete needs the owner's explicit yes (only an event created in this chat in the last 10 minutes can be undone without it)",
+                    )
+                    .with_context(json!({"tool": "calendar", "action": action, "id": id}))
+                    .with_expected("the owner's own yes (the pending action runs confirmed), or the `undo` of an event Lucina created in this chat within 10 minutes")
+                    .with_hint("Ask Giuseppe to confirm the delete with the yes button; do not call calendar(action=\"delete\") again before he answers."));
                 }
                 send(
                     env,
+                    action,
                     http.delete(format!("{base}/v1/calendar/events/{}", seg(&id)))
                         .bearer_auth(&token)
                         .query(&[("confirm", "true")]),
@@ -424,7 +534,11 @@ async fn propose(
     mut body: Value,
     reason: Option<String>,
 ) -> ToolResult {
-    let channel = if ctx.channel.is_empty() { "chat" } else { ctx.channel.as_str() };
+    let channel = if ctx.channel.is_empty() {
+        "chat"
+    } else {
+        ctx.channel.as_str()
+    };
     body["from"] = json!(match ctx.origin {
         crate::Origin::Mcp => "lucina-mcp".to_owned(),
         crate::Origin::Owner => format!("lucina:{channel}"),
@@ -434,6 +548,7 @@ async fn propose(
     }
     let p = send(
         &ctx.env,
+        "create",
         ctx.env
             .http
             .post(format!("{base}/v1/calendar/proposals"))
@@ -442,7 +557,15 @@ async fn propose(
     )
     .await
     .map_err(|e| match &reason {
-        Some(r) => ToolError::new(format!("not created ({r}) and the proposal failed too: {}", e.0)),
+        Some(r) => {
+            let (code, cause) = (e.code().to_owned(), e.1.message.clone());
+            ToolError::diag(
+                code,
+                format!("not created ({r}) and the proposal failed too: {cause}"),
+            )
+            .with_context(json!({"tool": "calendar", "action": "create"}))
+            .with_hint("Neither the event nor its proposal reached Secretary server: tell the owner, and offer to add it himself in Secretary → Calendar.")
+        }
         None => e,
     })?;
     let instruction = match &reason {
@@ -469,7 +592,7 @@ pub async fn today_context(env: &ToolEnv, now: DateTime<Utc>) -> Option<String> 
         .get(format!("{base}/v1/calendar/events"))
         .bearer_auth(&token)
         .query(&[("from", day.as_str()), ("to", day.as_str())]);
-    let v = tokio::time::timeout(std::time::Duration::from_secs(3), send(env, req))
+    let v = tokio::time::timeout(std::time::Duration::from_secs(3), send(env, "list", req))
         .await
         .ok()?
         .ok()?;
@@ -657,15 +780,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(c["created"], true);
-        assert_eq!(c["undo"], json!({"action": "delete", "id": "google:abc", "minutes": 10}));
+        assert_eq!(
+            c["undo"],
+            json!({"action": "delete", "id": "google:abc", "minutes": 10})
+        );
         assert!(
-            c["instruction"].as_str().unwrap().contains("Added to your calendar: Dentist, Fri 23 Oct 09:30"),
+            c["instruction"]
+                .as_str()
+                .unwrap()
+                .contains("Added to your calendar: Dentist, Fri 23 Oct 09:30"),
             "{c}"
         );
-        assert!(ctx
-            .effects()
-            .iter()
-            .any(|e| matches!(e, Effect::CalendarCreated { event } if event["id"] == "google:abc")));
+        assert!(ctx.effects().iter().any(
+            |e| matches!(e, Effect::CalendarCreated { event } if event["id"] == "google:abc")
+        ));
         CalendarTool
             .call(
                 json!({"action": "move", "id": "google:abc", "start": "2026-10-23T11:00:00+02:00"}),
@@ -774,7 +902,8 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
         let e = env(&server, dir.path()).await;
-        let padel = json!({"action": "create", "title": "Padel", "start": "2026-10-24T10:00:00+02:00"});
+        let padel =
+            json!({"action": "create", "title": "Padel", "start": "2026-10-24T10:00:00+02:00"});
 
         // An agent through Lucina MCP: a proposal, not a refusal, and never a Google write.
         let mcp = Ctx::new(e.clone(), "web", "m").with_origin(crate::Origin::Mcp);
@@ -783,7 +912,14 @@ mod tests {
         let gate = crate::agent::call_gate(&reg, "calendar", &padel, crate::Origin::Mcp);
         assert_eq!(gate, crate::agent::CallGate::Execute);
         let p = CalendarTool.call(padel.clone(), &mcp).await.unwrap();
-        assert_eq!((p["created"].as_bool(), p["proposed"].as_bool(), p["proposalId"].as_str()), (Some(false), Some(true), Some("prop_mcp")));
+        assert_eq!(
+            (
+                p["created"].as_bool(),
+                p["proposed"].as_bool(),
+                p["proposalId"].as_str()
+            ),
+            (Some(false), Some(true), Some("prop_mcp"))
+        );
         assert!(p["reason"].is_null());
         assert!(mcp.effects().is_empty());
 
@@ -798,10 +934,185 @@ mod tests {
             .call(json!({"action": "create", "title": "Dentist", "start": "2026-10-24T10:00:00+02:00"}), &owner)
             .await
             .unwrap();
-        assert_eq!((p["created"].as_bool(), p["proposalId"].as_str()), (Some(false), Some("prop_fail")));
-        assert!(p["reason"].as_str().unwrap().contains("reconnecting"), "{p}");
-        assert!(p["instruction"].as_str().unwrap().contains("Secretary → Links"));
-        assert!(!owner.effects().iter().any(|e| matches!(e, Effect::CalendarCreated { .. })));
+        assert_eq!(
+            (p["created"].as_bool(), p["proposalId"].as_str()),
+            (Some(false), Some("prop_fail"))
+        );
+        assert!(
+            p["reason"].as_str().unwrap().contains("reconnecting"),
+            "{p}"
+        );
+        assert!(p["instruction"]
+            .as_str()
+            .unwrap()
+            .contains("Secretary → Links"));
+        assert!(!owner
+            .effects()
+            .iter()
+            .any(|e| matches!(e, Effect::CalendarCreated { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_host_without_the_server_names_the_two_settings_it_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = ToolEnv::new(dir.path(), chrono_tz::Europe::Rome);
+        let c = Ctx::new(Arc::new(env), "ios", "s");
+        let err = CalendarTool
+            .call(json!({"action": "list"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "NOT_CONFIGURED", "{err}");
+        assert!(err.0.contains("LUCINA_SECRETARY_SERVER_URL"), "{err}");
+        assert!(
+            err.0.contains("expected: secretary-server's URL"),
+            "the expected line says what makes a calendar call possible: {err}"
+        );
+        assert!(
+            err.0.contains("hint: The calendar is off on this host"),
+            "{err}"
+        );
+
+        // A word the schema does not know lists the ones it does.
+        let err = CalendarTool
+            .call(json!({"action": "day_r18"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "UNKNOWN_ACTION", "{err}");
+        assert!(err.0.contains("hint: Reissue the call"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_write_argument_names_the_field_and_its_shape() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let e = env(&server, dir.path()).await;
+        let c = Ctx::new(e.clone(), "ios", "s").owner_turn();
+
+        let err = CalendarTool
+            .call(json!({"action": "create", "title": "Padel"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "MISSING_REQUIRED_ARG", "{err}");
+        assert!(
+            err.0
+                .contains("calendar create is missing required argument(s): start"),
+            "{err}"
+        );
+        assert!(
+            err.0.contains(
+                "expected: field `start`: a non-empty string, e.g. \"2026-10-23T09:30:00+02:00\""
+            ),
+            "{err}"
+        );
+        assert!(
+            err.0.contains("hint: Call calendar(action=\"create\", title=\"…\", start=\"…\") with both title and start."),
+            "{err}"
+        );
+        assert_eq!(err.to_json()["context"]["argument"], "start");
+
+        // An id that could not be a path segment never reaches the server.
+        let err = CalendarTool
+            .call(json!({"action": "delete", "id": "google:../../x"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "INVALID_ARG_VALUE", "{err}");
+        assert!(
+            err.0
+                .contains("expected: the exact `id` string from calendar(action=\"list\")"),
+            "{err}"
+        );
+        assert!(
+            err.0
+                .contains("hint: Call calendar(action=\"list\", range=\"week\")"),
+            "{err}"
+        );
+
+        // No id at all: the hint is the call that lists them.
+        let err = CalendarTool
+            .call(json!({"action": "delete"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "MISSING_REQUIRED_ARG", "{err}");
+        assert!(
+            err.0.contains("hint: Call calendar(action=\"list\") first"),
+            "{err}"
+        );
+
+        // A real id, but no yes from the owner yet: a wait, not a failure to retry.
+        let err = CalendarTool
+            .call(json!({"action": "delete", "id": "google:abc"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "CONFIRMATION_REQUIRED", "{err}");
+        assert!(
+            err.0.contains("expected: the owner's own yes"),
+            "the expected line says what unlocks the call: {err}"
+        );
+        assert!(
+            err.0.contains("hint: Ask Giuseppe to confirm the delete"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_event_the_server_does_not_have_points_at_the_list() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/calendar/events/google:none"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(
+                json!({"error": {"code": "event_not_found", "message": "no such event"}}),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/v1/calendar/events/google:ro"))
+            .respond_with(ResponseTemplate::new(409).set_body_json(
+                json!({"error": {"code": "read_only_calendar", "message": "iPhone events change on the phone"}}),
+            ))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let e = env(&server, dir.path()).await;
+        let c = Ctx::new(e.clone(), "ios", "s").confirmed().owner_turn();
+
+        let err = CalendarTool
+            .call(json!({"action": "delete", "id": "google:none"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "NOT_FOUND", "{err}");
+        assert!(
+            err.0.contains("event_not_found"),
+            "the server's own code stays: {err}"
+        );
+        assert!(
+            err.0
+                .contains("expected: `id`: an event id calendar(action=\"list\") prints"),
+            "{err}"
+        );
+        assert!(
+            err.0
+                .contains("hint: Call calendar(action=\"list\") to read the event ids"),
+            "{err}"
+        );
+
+        let err = CalendarTool
+            .call(
+                json!({"action": "move", "id": "google:ro", "start": "2026-10-23T11:00:00+02:00"}),
+                &c,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "PRECONDITION_FAILED", "{err}");
+        assert!(
+            err.0
+                .contains("expected: an event that is editable from here"),
+            "{err}"
+        );
+        assert!(
+            err.0
+                .contains("hint: Call calendar(action=\"list\") for the event's current state"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -811,7 +1122,9 @@ mod tests {
                           "end": "2026-10-30T23:00:00.000Z", "allDay": false, "url": "https://calendar.google.com/event?eid=undo1"});
         Mock::given(method("POST"))
             .and(path("/v1/calendar/events"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"created": true, "event": made})))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(json!({"created": true, "event": made})),
+            )
             .mount(&server)
             .await;
         Mock::given(method("DELETE"))
@@ -829,7 +1142,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(c["link"], "https://calendar.google.com/event?eid=undo1");
-        assert!(c["instruction"].as_str().unwrap().contains("Added to your calendar: Claude Max 5x si sblocca, Fri 30 Oct 23:00"), "{c}");
+        assert!(
+            c["instruction"]
+                .as_str()
+                .unwrap()
+                .contains("Added to your calendar: Claude Max 5x si sblocca, Fri 30 Oct 23:00"),
+            "{c}"
+        );
         let undo = json!({"action": "delete", "id": "google:undo1"});
         assert!(!CalendarTool.needs_confirmation(&undo));
         // Another chat, or a turn that is not the owner's, cannot use the undo.
@@ -839,7 +1158,10 @@ mod tests {
         assert!(CalendarTool.call(undo.clone(), &not_owner).await.is_err());
         let next = Ctx::new(e, "ios", "chat-1").owner_turn();
         let d = CalendarTool.call(undo.clone(), &next).await.unwrap();
-        assert_eq!((d["deleted"].as_bool(), d["undone"].as_bool()), (Some(true), Some(true)));
+        assert_eq!(
+            (d["deleted"].as_bool(), d["undone"].as_bool()),
+            (Some(true), Some(true))
+        );
         assert!(CalendarTool.needs_confirmation(&undo));
     }
 }

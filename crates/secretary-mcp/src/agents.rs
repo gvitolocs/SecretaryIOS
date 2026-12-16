@@ -62,7 +62,7 @@ use crate::backend::{seg, BackendError};
 use crate::config::Config;
 use crate::scope::{Caller, CallerKind};
 use crate::store::{rfc3339, sha256_hex, unix_now};
-use crate::tools::{ToolError, Tools};
+use crate::tools::{read_message, ToolError, Tools};
 
 /// Deepest delegation allowed: the owner's clients are 0, a run they start is 1,
 /// and a caller at 1 starts nothing (lucina-delegate's `max_depth`).
@@ -729,7 +729,7 @@ pub fn audit(
 // -- validation -----------------------------------------------------------------
 
 fn bad(msg: impl Into<String>) -> ToolError {
-    ToolError(msg.into())
+    ToolError(read_message(msg.into()))
 }
 
 fn parse<T: serde::de::DeserializeOwned>(args: &JsonObject) -> Result<T, ToolError> {
@@ -907,7 +907,9 @@ fn rel_path(s: &str) -> Result<String, ToolError> {
 fn provider_id(s: &str) -> Result<&str, ToolError> {
     let s = s.trim();
     if !word(s, 32, b"-") || !s.starts_with(|c: char| c.is_ascii_lowercase()) {
-        return Err(bad("`provider` is a provider id such as qoder, lucinacode, claude, codex, opencode, cursor or copilot"));
+        return Err(bad(
+            "`provider` is a provider id such as qoder, lucinacode, claude, codex, opencode, cursor or copilot",
+        ));
     }
     if UNSUPERVISED.contains(&s) {
         return Err(bad(format!(
@@ -3412,7 +3414,7 @@ impl Tools<'_> {
                     target: Some(id),
                 })
             }
-            _ => Err(bad(format!("unknown tool {name}"))),
+            _ => Err(crate::tools::unknown_tool(name)),
         }
     }
 }
@@ -3913,7 +3915,8 @@ mod tests {
         );
         let e = pick_mode(&claude(), Some("bypassPermissions"))
             .unwrap_err()
-            .0;
+            .0
+            .message;
         assert!(
             e.contains("skips permission prompts") && e.contains("plan, default"),
             "{e}"
@@ -3921,6 +3924,7 @@ mod tests {
         assert!(pick_mode(&claude(), Some("yolo"))
             .unwrap_err()
             .0
+            .message
             .contains("no mode"));
         // A dangerous default (the mock's load-test) is passed over for a safe one.
         let mock = json!({"id": "mock", "defaultModeId": "load-test", "modes": [
@@ -3946,6 +3950,7 @@ mod tests {
         assert!(provider_id("zcode")
             .unwrap_err()
             .0
+            .message
             .contains("without permission prompts"));
         assert!(provider_id("pi").is_err());
         assert!(provider_id("Claude").is_err());
@@ -3974,7 +3979,8 @@ mod tests {
         );
         let e = pick_mode(&qoder(), Some("bypass_permissions"))
             .unwrap_err()
-            .0;
+            .0
+            .message;
         assert!(e.contains("skips permission prompts"), "{e}");
         // agent_run names it and says what it costs; work_start is the qoder lane alone.
         let specs = crate::tools::specs();
@@ -4085,7 +4091,7 @@ mod tests {
             assert_eq!(work_lane(asked).unwrap(), want);
         }
         for paid in ["paid", "expensive", "claude", "deploy"] {
-            let e = work_lane(Some(paid)).unwrap_err().0;
+            let e = work_lane(Some(paid)).unwrap_err().0.message;
             assert!(e.contains("qoder") && e.contains("paid"), "{paid}: {e}");
         }
         // References are one token long, so nothing is smuggled in as a path.
@@ -4103,6 +4109,7 @@ mod tests {
         assert!(may_delegate(&caller(1))
             .unwrap_err()
             .0
+            .message
             .contains("depth is limited to 1"));
         let l = run_labels(&caller(0), None).unwrap();
         assert_eq!(l[LABEL_DEPTH], "1");
@@ -4265,6 +4272,7 @@ mod tests {
         assert!(run_provider(Some("zcode"))
             .unwrap_err()
             .0
+            .message
             .contains("permission prompts"));
         assert!(run_provider(Some("Claude")).is_err());
     }
@@ -4280,6 +4288,7 @@ mod tests {
         assert!(project_group(Some("nope"))
             .unwrap_err()
             .0
+            .message
             .contains("Personal"));
 
         let v = json!({"reused": false,

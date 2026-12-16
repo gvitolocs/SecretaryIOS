@@ -123,10 +123,6 @@ pub struct FileArgs {
     pub max_chars: Option<u32>,
 }
 
-fn bad(m: impl Into<String>) -> ToolError {
-    ToolError(m.into())
-}
-
 fn valid_id(id: &str) -> bool {
     id.len() == 19
         && id.starts_with("dg_")
@@ -211,7 +207,13 @@ impl Diagnostics {
         query: &[(&str, String)],
     ) -> Result<reqwest::Response, ToolError> {
         let token = self.token.as_deref().ok_or_else(|| {
-            bad("Diagnostics are not configured (SECRETARY_MCP_DIAGNOSTICS_TOKEN_FILE).")
+            ToolError::diag(
+                "DIAGNOSTICS_NOT_CONFIGURED",
+                "Diagnostics are not configured (SECRETARY_MCP_DIAGNOSTICS_TOKEN_FILE).",
+            )
+            .with_hint(
+                "The owner sets SECRETARY_MCP_DIAGNOSTICS_URL and its token file and restarts the service; no argument of the call can fix this.",
+            )
         })?;
         let resp = self
             .http
@@ -221,14 +223,22 @@ impl Diagnostics {
             .send()
             .await
             .map_err(|e| {
-                bad(format!(
-                    "The diagnostics service is not reachable right now ({}). Try again later.",
-                    if e.is_timeout() {
-                        "timeout"
-                    } else {
-                        "connection failed"
-                    }
-                ))
+                ToolError::diag(
+                    "UPSTREAM_UNAVAILABLE",
+                    format!(
+                        "The diagnostics service is not reachable right now ({}). Try again later.",
+                        if e.is_timeout() {
+                            "timeout"
+                        } else {
+                            "connection failed"
+                        }
+                    ),
+                )
+                .with_context(path)
+                .with_expected("the diagnostics service to answer")
+                .with_hint(
+                    "The link failed, not the arguments: wait a moment and call it once more.",
+                )
             })?;
         let status = resp.status();
         if status.is_success() {
@@ -236,11 +246,30 @@ impl Diagnostics {
         }
         let body: Value = resp.json().await.unwrap_or(Value::Null);
         let msg = body["error"]["message"].as_str().unwrap_or("");
-        Err(bad(match status.as_u16() {
-            404 => format!("Not found: {msg}. diagnostics_recent lists the reports."),
-            400 => format!("The diagnostics service refused the request: {msg}"),
-            s => format!("The diagnostics service answered {s}: {msg}"),
-        }))
+        let (code, hint) = match status.as_u16() {
+            404 => (
+                "NOT_FOUND",
+                "Call diagnostics_recent and pass an id it lists; a report is kept for only 90 days.",
+            ),
+            400 => (
+                "DIAGNOSTICS_BAD_REQUEST",
+                "The service read the call and refused it: fix what its message names.",
+            ),
+            _ => (
+                "DIAGNOSTICS_ERROR",
+                "The diagnostics service failed: tell the owner instead of retrying.",
+            ),
+        };
+        Err(ToolError::diag(
+            code,
+            match status.as_u16() {
+                404 => format!("Not found: {msg}. diagnostics_recent lists the reports."),
+                400 => format!("The diagnostics service refused the request: {msg}"),
+                s => format!("The diagnostics service answered {s}: {msg}"),
+            },
+        )
+        .with_context(path)
+        .with_hint(hint))
     }
 
     async fn json(&self, path: &str, query: &[(&str, String)]) -> Result<Value, ToolError> {
@@ -248,7 +277,13 @@ impl Diagnostics {
             .await?
             .json()
             .await
-            .map_err(|_| bad("The diagnostics service sent an unreadable answer."))
+            .map_err(|_| {
+                ToolError::diag("BAD_RESPONSE", "The diagnostics service sent an unreadable answer.")
+                    .with_context(path)
+                    .with_hint(
+                        "The service answered with something that is not JSON: report it rather than retrying.",
+                    )
+            })
     }
 
     /// A text attachment (or its end); returns the text and the file's full size.
@@ -269,10 +304,13 @@ impl Diagnostics {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
-        let t = r
-            .text()
-            .await
-            .map_err(|_| bad("The attachment could not be read."))?;
+        let t = r.text().await.map_err(|_| {
+            ToolError::diag("BAD_RESPONSE", "The attachment could not be read.")
+                .with_context(format!("GET /v1/diagnostics/reports/{id}/files/{name}"))
+                .with_hint(
+                    "The report lists the attachment but its text did not arrive: call diagnostics_get again, or read another file of the report.",
+                )
+        })?;
         Ok((t, full))
     }
 
@@ -287,13 +325,31 @@ impl Diagnostics {
         }
         if let Some(s) = a.since.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if s.len() > 40 {
-                return Err(bad("`since`: like 24h, 7d, 2026-10-26 or an RFC 3339 time"));
+                return Err(ToolError::diag(
+                    "INVALID_ARG_VALUE",
+                    "`since`: like 24h, 7d, 2026-10-26 or an RFC 3339 time",
+                )
+                .with_context("arguments.since")
+                .with_expected("a span like 24h or 7d, a day, or an RFC 3339 time, up to 40 characters")
+                .with_hint(
+                    "Send no `since` for everything kept (90 days); a longer span is what the service has.",
+                ));
             }
             q.push(("since", s.to_owned()));
         }
         if let Some(b) = a.before.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if b.len() > 40 || !b.bytes().all(|c| c.is_ascii_digit() || c == b'_') {
-                return Err(bad("`before`: the `next` value of the previous page"));
+                return Err(ToolError::diag(
+                    "INVALID_ARG_VALUE",
+                    "`before`: the `next` value of the previous page",
+                )
+                .with_context("arguments.before")
+                .with_expected(
+                    "the digits and '_' of the `next` cursor diagnostics_recent answered",
+                )
+                .with_hint(
+                    "Pass the cursor of the page you just read; a date or a word is not one.",
+                ));
             }
             q.push(("before", b.to_owned()));
         }
@@ -304,8 +360,14 @@ impl Diagnostics {
     pub async fn get(&self, a: GetArgs, tz: Tz) -> ToolResult {
         let id = a.id.trim();
         if !valid_id(id) {
-            return Err(bad(
+            return Err(ToolError::diag(
+                "INVALID_ARG_VALUE",
                 "`id`: a report id like dg_0123456789abcdef (from diagnostics_recent)",
+            )
+            .with_context("arguments.id")
+            .with_expected("`dg_` followed by 16 lowercase hexadecimal digits")
+            .with_hint(
+                "Call diagnostics_recent and pass one of the ids it lists; a crash dump has no other name here.",
             ));
         }
         let log_chars = a.log_tail.unwrap_or(GET_LOG_CHARS as u32).min(20_000) as usize;
@@ -335,11 +397,23 @@ impl Diagnostics {
         let id = a.id.trim();
         let name = a.name.trim();
         if !valid_id(id) {
-            return Err(bad("`id`: a report id like dg_0123456789abcdef"));
+            return Err(ToolError::diag(
+                "INVALID_ARG_VALUE",
+                "`id`: a report id like dg_0123456789abcdef",
+            )
+            .with_context("arguments.id")
+            .with_expected("`dg_` followed by 16 lowercase hexadecimal digits")
+            .with_hint("Call diagnostics_recent and pass one of the ids it lists."));
         }
         if !valid_name(name) {
-            return Err(bad(
+            return Err(ToolError::diag(
+                "INVALID_ARG_VALUE",
                 "`name`: an attachment name as diagnostics_get lists it",
+            )
+            .with_context("arguments.name")
+            .with_expected("the file name diagnostics_get listed for this report")
+            .with_hint(
+                "Call diagnostics_get with the report id; its attachments are the only files readable here.",
             ));
         }
         let max = a
@@ -353,13 +427,31 @@ impl Diagnostics {
         let att = meta["attachments"]
             .as_array()
             .and_then(|l| l.iter().find(|x| x["name"] == name))
-            .ok_or_else(|| bad(format!("Report {id} has no attachment {name:?}.")))?;
+            .ok_or_else(|| {
+                ToolError::diag(
+                    "NOT_FOUND",
+                    format!("Report {id} has no attachment {name:?}."),
+                )
+                .with_context(format!("attachments of {id}"))
+                .with_expected("a file name diagnostics_get lists for this report")
+                .with_hint(
+                    "Call diagnostics_get with the id; a report keeps only the files it captured.",
+                )
+            })?;
         if att["text"] != Value::Bool(true) {
-            return Err(bad(format!(
-                "{name} is a binary attachment (e.g. a minidump, {} bytes); it is not readable here. \
-                 Download it from GET /v1/diagnostics/reports/{id}/files/{name} and open it with a minidump tool.",
-                att["size"]
-            )));
+            return Err(ToolError::diag(
+                "BINARY_ATTACHMENT",
+                format!(
+                    "{name} is a binary attachment (e.g. a minidump, {} bytes); it is not readable here. \
+                     Download it from GET /v1/diagnostics/reports/{id}/files/{name} and open it with a minidump tool.",
+                    att["size"]
+                ),
+            )
+            .with_context(format!("attachments of {id}"))
+            .with_expected("a text attachment, as diagnostics_get marks it")
+            .with_hint(
+                "Ask for another file of the report, or hand this one to the owner to open with a minidump tool.",
+            ));
         }
         let (t, full) = self.text(id, name, from_end, max * 4).await?;
         let t = if from_end {

@@ -50,9 +50,12 @@ fn server(ctx: &Ctx) -> Result<(String, String), ToolError> {
         .filter(|t| t.starts_with("svc_"));
     match (url, token) {
         (Some(u), Some(t)) => Ok((u, t)),
-        _ => Err(ToolError::new(
+        _ => Err(ToolError::diag(
+            "NOT_CONFIGURED",
             "the wardrobe is not configured (LUCINA_SECRETARY_SERVER_URL and LUCINA_SECRETARY_SERVICE_TOKEN_FILE)",
-        )),
+        )
+        .with_context(json!({"tool": "avatar_outfit"}))
+        .with_hint("Lucina cannot reach her own wardrobe from this host: say so, and do not retry.")),
     }
 }
 
@@ -63,9 +66,19 @@ async fn server_error(resp: reqwest::Response) -> ToolError {
     let code = body["error"]["code"].as_str().unwrap_or_default();
     let message = body["error"]["message"].as_str().unwrap_or_default();
     if code == "unknown_outfit" {
-        return ToolError::new(message.to_owned());
+        return ToolError::diag("INVALID_ARG_VALUE", message.to_owned())
+            .with_context(json!({"tool": "avatar_outfit"}))
+            .with_expected("an outfit or hair id from the wardrobe, or \"auto\" for the outfit")
+            .with_hint(
+                "Call avatar_outfit without arguments: it lists the wardrobe ids to choose from.",
+            );
     }
-    ToolError::new(format!("secretary-server answered {status} {code}"))
+    ToolError::diag(
+        super::http_status_code(status),
+        format!("secretary-server answered {status} {code}"),
+    )
+    .with_context(json!({"tool": "avatar_outfit"}))
+    .with_hint("The apps refused the change: Lucina keeps what she wears now. Report it; retry at most once.")
 }
 
 async fn get_json(ctx: &Ctx, url: &str, token: &str) -> Result<Value, ToolError> {
@@ -76,13 +89,27 @@ async fn get_json(ctx: &Ctx, url: &str, token: &str) -> Result<Value, ToolError>
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|e| ToolError::new(format!("secretary-server unreachable: {e}")))?;
+        .map_err(|e| {
+            ToolError::diag(
+                "UPSTREAM_UNAVAILABLE",
+                format!("secretary-server unreachable: {e}"),
+            )
+            .with_context(json!({"tool": "avatar_outfit"}))
+            .with_hint("The Secretary server is down: the wardrobe is unreadable right now. Tell the owner.")
+        })?;
     if !resp.status().is_success() {
         return Err(server_error(resp).await);
     }
     resp.json()
         .await
-        .map_err(|e| ToolError::new(format!("secretary-server: bad JSON: {e}")))
+        .map_err(|e| {
+            ToolError::diag(
+                "UPSTREAM_ERROR",
+                format!("secretary-server: bad JSON: {e}"),
+            )
+            .with_context(json!({"tool": "avatar_outfit"}))
+            .with_hint("The server answered something unreadable: treat the wardrobe as unavailable for now.")
+        })
 }
 
 #[async_trait::async_trait]
@@ -114,7 +141,7 @@ impl Tool for AvatarOutfitTool {
         }
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let a: Args = super::args(args)?;
+        let a: Args = super::args_for("avatar_outfit", args)?;
         let (base, token) = server(ctx)?;
         let norm = |v: Option<String>| {
             v.map(|s| s.trim().to_ascii_lowercase())
@@ -150,9 +177,14 @@ impl Tool for AvatarOutfitTool {
         let auto = outfit.as_deref() == Some(AUTO);
         for id in [&outfit, &hair].into_iter().flatten() {
             if !(valid_outfit_id(id) || (auto && id == AUTO)) {
-                return Err(ToolError::new(
-                    "outfit and hair must be wardrobe ids ([a-z0-9][a-z0-9_-]*); outfit may be \"auto\"",
-                ));
+                return Err(ToolError::diag(
+                    "INVALID_ARG_VALUE",
+                    format!("{id:?} is not a wardrobe id"),
+                )
+                .with_context(json!({"tool": "avatar_outfit"}))
+                .with_received(json!({"id": id}))
+                .with_expected("outfit and hair must be wardrobe ids ([a-z0-9][a-z0-9_-]*); outfit may be \"auto\"")
+                .with_hint("Call avatar_outfit without arguments to list the ids, then repeat the choice with one of them."));
             }
         }
         let body = if auto {
@@ -175,7 +207,14 @@ impl Tool for AvatarOutfitTool {
             .json(&body)
             .send()
             .await
-            .map_err(|e| ToolError::new(format!("secretary-server unreachable: {e}")))?;
+            .map_err(|e| {
+                ToolError::diag(
+                    "UPSTREAM_UNAVAILABLE",
+                    format!("secretary-server unreachable: {e}"),
+                )
+                .with_context(json!({"tool": "avatar_outfit"}))
+                .with_hint("The Secretary server is down: the outfit was not changed. Tell the owner instead of retrying.")
+            })?;
         if !resp.status().is_success() {
             return Err(server_error(resp).await);
         }
@@ -191,7 +230,11 @@ impl Tool for AvatarOutfitTool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::valid_outfit_id;
+    use super::*;
+    use crate::ToolEnv;
 
     #[test]
     fn ids() {
@@ -200,5 +243,22 @@ mod tests {
         for bad in ["", "Maid", "-x", "a b", "../x", &"a".repeat(41)] {
             assert!(!valid_outfit_id(bad), "{bad:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_unconfigured_wardrobe_is_reported_as_such() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(
+            Arc::new(ToolEnv::new(dir.path(), chrono_tz::Europe::Rome)),
+            "web",
+            "s1",
+        );
+        let e = AvatarOutfitTool
+            .call(json!({"outfit": "gym"}), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "NOT_CONFIGURED");
+        assert!(e.0.contains("LUCINA_SECRETARY_SERVER_URL"), "{e}");
+        assert!(e.0.contains("hint:"), "{e}");
     }
 }

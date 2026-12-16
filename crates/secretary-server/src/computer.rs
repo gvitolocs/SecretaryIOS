@@ -13,6 +13,9 @@
 //! - `POST /v1/computer/task`             `{task}` → 202 `{jobId}` (always a job: tasks run up to 200 s)
 //! - `GET  /v1/computer/task/{id}`        the job; `POST …/{id}/cancel` stops it
 //! - `POST /v1/computer/call`             `{sandbox?, op, ...}` direct sandbox call
+//! - `POST /v1/computer/browser`          `{action, ...}`: Lucinet on her PC (`tetris`),
+//!   driven directly over its own socket — no sandbox, no shell (crate
+//!   `lucina_computer_use::browser`, reached as `/api/secretary/computer/browser`)
 //! - `GET  /v1/computer/screenshot?sandbox=` PNG
 //! - `GET|POST /v1/computer/control`      takeover state / `{sandbox, action: take|release|heartbeat}`
 //! - `POST /v1/computer/input`            `{sandbox, events}` (fallback view input)
@@ -193,6 +196,74 @@ async fn call(
         Call::computer_call(Value::Object(m)).with_caller(&caller(&headers)),
     )
     .await
+}
+
+/// `POST /v1/computer/browser`: one step in Lucinet on her PC (`tetris`), driven
+/// directly over its own control socket. The body is the request itself: no
+/// sandbox is invented, since Lucinet is not a Cua space.
+///
+/// The answer goes through verbatim (LS-C020): a success keeps the active
+/// `lucinet_tab` Lucina points out on every action, and a failure keeps her own
+/// diagnostic — `hint`, `expected` and the tab it happened on — which the typed
+/// calls drop along with everything but the code and the message.
+async fn browser(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    JsonBody(body): JsonBody<Value>,
+) -> ApiResult {
+    let m = object(body)?;
+    let call = Call::computer_browser(Value::Object(m)).with_caller(&caller(&headers));
+    let (status, answer) = st.lucina()?.raw(&call).await?;
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    if status.is_success() {
+        // Lucina's `{ok, data}` envelope, unwrapped like every other call. A 2xx
+        // carrying `ok: false` is a refusal too (`decode_response` reads it as
+        // 502), so it is reported as one instead of an empty success.
+        if answer.get("ok").and_then(Value::as_bool) == Some(false) {
+            return Err(lucina_browser_error(StatusCode::BAD_GATEWAY, &answer));
+        }
+        return Ok((
+            status,
+            Json(answer.get("data").cloned().unwrap_or(Value::Null)),
+        ));
+    }
+    Err(lucina_browser_error(status, &answer))
+}
+
+/// Lucina's refusal of a browser step, as it is: her wire `code`, her rendered
+/// `[CODE] …` message, and the diagnostic fields beside them (`diagCode`,
+/// `hint`, `expected`, `lucinet_tab`) into the `error` object.
+fn lucina_browser_error(status: StatusCode, answer: &Value) -> ApiError {
+    let code = answer
+        .get("error")
+        .and_then(|e| e.as_str().or_else(|| e.get("code").and_then(Value::as_str)))
+        .filter(|c| !c.is_empty())
+        .unwrap_or("lucina_error")
+        .to_owned();
+    let message = answer
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            status
+                .canonical_reason()
+                .unwrap_or("Lucina refused the request")
+                .to_owned()
+        });
+    let mut detail = serde_json::Map::new();
+    if let Some(diag) = answer.get("code").and_then(Value::as_str) {
+        detail.insert("diagCode".to_owned(), json!(diag));
+    }
+    for key in ["hint", "expected", "lucinet_tab"] {
+        if let Some(v) = answer.get(key) {
+            detail.insert(key.to_owned(), v.clone());
+        }
+    }
+    if detail.is_empty() {
+        return ApiError::new(status, code, message);
+    }
+    ApiError::with_detail(status, code, message, Value::Object(detail))
 }
 
 async fn screenshot(
@@ -377,6 +448,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/computer/task/{id}", get(job))
         .route("/v1/computer/task/{id}/cancel", post(job_cancel))
         .route("/v1/computer/call", post(call))
+        .route("/v1/computer/browser", post(browser))
         .route("/v1/computer/screenshot", get(screenshot))
         .route("/v1/computer/control", get(control_state).post(control))
         .route("/v1/computer/input", post(input))
@@ -945,5 +1017,18 @@ mod tests {
         assert_eq!(caller(&h), "app", "only MCP clients name themselves");
         h.insert(CALLER_HEADER, HeaderValue::from_static("mcp:Bad Name"));
         assert_eq!(caller(&h), "app");
+    }
+
+    /// LS-C019: Lucinet is not a Cua space, so `POST /v1/computer/browser` carries
+    /// the caller's own request and no sandbox of its own.
+    #[test]
+    fn a_browser_request_is_forwarded_as_it_is() {
+        assert!(object(json!({"action": "status"})).is_ok());
+        assert!(object(json!("status")).is_err(), "the body is an object");
+        let body = json!({"action": "navigate", "url": "https://example.com"});
+        let call = Call::computer_browser(body.clone());
+        assert_eq!(call.path(), "/api/secretary/computer/browser");
+        assert_eq!(call.body(), Some(&body));
+        assert!(!call.path().contains("call"), "not a sandbox call");
     }
 }

@@ -558,6 +558,10 @@ impl AppState {
             registry
                 .register(Arc::new(lucina_tools::tools::computer::ComputerTool))
                 .expect("computer tool registers");
+            // Lucinet on her PC (tetris), driven straight over its own socket.
+            registry
+                .register(Arc::new(lucina_tools::tools::browser::BrowserTool))
+                .expect("browser tool registers");
         }
         // The ops record: owner channels and MCP turns alike (every agent reports).
         if env.ops.is_some() && cfg.tools.allows("ops") {

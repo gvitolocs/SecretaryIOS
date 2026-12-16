@@ -36,6 +36,118 @@ fn spends(args: &Value) -> bool {
         .is_some_and(Action::spends)
 }
 
+/// What stopped a Meshy call. The service's own words stay (they never carry the
+/// key or a signed URL); the code says what kind of stop it is and the hint what
+/// to do in the next turn.
+fn meshy_err(msg: String) -> ToolError {
+    let l = msg.to_ascii_lowercase();
+    let (code, hint) = if l.contains("meshy is not configured")
+        || l.contains("api_key_file")
+        || l.contains("cannot be read")
+        || l.contains("chmod")
+    {
+        (
+            "NOT_CONFIGURED",
+            "Meshy has no usable key on this host: tell Giuseppe; never ask him to paste one into chat.",
+        )
+    } else if l.contains("(401)") || l.contains("rejected the api key") {
+        (
+            "AUTH_REQUIRED",
+            "The key was refused or revoked: tell Giuseppe to renew it; do not retry the call.",
+        )
+    } else if l.contains("not enough meshy credits") || l.contains("(402)") {
+        (
+            "PERMISSION_DENIED",
+            "His Meshy plan has no credits for this: offer a cheaper plan (fewer clips, low_poly, no textures).",
+        )
+    } else if l.contains("(403)") {
+        (
+            "PERMISSION_DENIED",
+            "Meshy does not allow this for his plan: tell him and stop; do not try another route.",
+        )
+    } else if l.contains("(404)") || l.contains("no such task or model") {
+        (
+            "NOT_FOUND",
+            "Call meshy(action=\"list\") for the models that are there; a job id comes from a started run.",
+        )
+    } else if l.contains("(409)") {
+        (
+            "PRECONDITION_FAILED",
+            "It collides with a task still running: tell Giuseppe and wait for that one.",
+        )
+    } else if l.contains("(422)") || l.contains("could not process") {
+        (
+            "UPSTREAM_ERROR",
+            "Meshy could not work with that input (an unreadable photo, a pose it cannot see): change it and try once.",
+        )
+    } else if l.contains("rate limit") || l.contains("queue for this account is full") {
+        (
+            "RATE_LIMITED",
+            "Wait the seconds the answer names before calling again; do not loop.",
+        )
+    } else if l.contains("unreachable") || l.contains("server error") {
+        (
+            "UPSTREAM_UNAVAILABLE",
+            "Meshy is unreachable: tell Giuseppe. After a create, check meshy(action=\"list\") before sending anything again — the task may exist and be charged.",
+        )
+    } else if l.contains("still running after") {
+        (
+            "UPSTREAM_UNAVAILABLE",
+            "It is still running at Meshy: tell him to wait and call meshy(action=\"status\") later; do not start it again.",
+        )
+    } else if l.contains("task") && l.contains("failed") {
+        (
+            "UPSTREAM_ERROR",
+            "The task failed at Meshy: tell him what it said and change the prompt or the image before trying again.",
+        )
+    } else if l.contains("refused to download") || l.contains("download larger than") {
+        (
+            "UPSTREAM_ERROR",
+            "The result could not be brought here; the model stays in his gallery: tell Giuseppe.",
+        )
+    } else if l.contains("unexpected answer") {
+        (
+            "UPSTREAM_ERROR",
+            "Meshy answered in a way we cannot read: tell Giuseppe; do not retry in a loop.",
+        )
+    } else {
+        (
+            "INVALID_ARG_VALUE",
+            "Call meshy(action=\"plan\") with the argument the message names; nothing was created or charged.",
+        )
+    };
+    ToolError::diag(code, msg)
+        .with_context(json!({"tool": "meshy"}))
+        .with_hint(hint)
+}
+
+/// The plan's own arguments: what Meshy was asked for, before any request.
+fn args_err(msg: String) -> ToolError {
+    let l = msg.to_ascii_lowercase();
+    let (code, expected) = if l.starts_with("action:") || l.contains("for_action:") {
+        (
+            "UNKNOWN_ACTION",
+            "`action`: one of plan, text_to_3d, image_to_3d, remesh, texture, rig, animate, export, status, list",
+        )
+    } else {
+        (
+            "INVALID_ARG_VALUE",
+            "the fields meshy documents: action, prompt, image_url or model_id, animations, formats, target_polycount, topology",
+        )
+    };
+    ToolError::diag(code, format!("meshy: {msg}"))
+        .with_context(json!({"tool": "meshy"}))
+        .with_expected(expected)
+        .with_hint("Call meshy(action=\"plan\") with the same arguments first: it spends nothing and shows what the call would do.")
+}
+
+fn limit_err(e: lucina_meshy::budget::LimitError) -> ToolError {
+    ToolError::diag("PRECONDITION_FAILED", e.to_string())
+        .with_context(json!({"tool": "meshy"}))
+        .with_expected("a plan that fits the per-plan and daily credit limits")
+        .with_hint("Call meshy(action=\"plan\") again with a cheaper plan (fewer clips, low_poly, texture false) and show it to Giuseppe.")
+}
+
 #[async_trait::async_trait]
 impl Tool for MeshyTool {
     fn name(&self) -> &'static str {
@@ -73,32 +185,42 @@ impl Tool for MeshyTool {
         }
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let a = Args::from_value(&args).map_err(ToolError::new)?;
-        let action = a.action().map_err(ToolError::new)?;
+        let a = Args::from_value(&args).map_err(args_err)?;
+        let action = a.action().map_err(args_err)?;
         if ctx.origin == TurnOrigin::Mcp && !action.mcp_allowed() {
-            return Err(ToolError::new(
+            return Err(ToolError::diag(
+                "PERMISSION_DENIED",
                 "refused: via Lucina MCP, Meshy can only plan and list. Spending credits needs Giuseppe's own yes in the Secretary app or on Telegram.",
-            ));
+            )
+            .with_context(json!({"tool": "meshy", "action": args["action"].as_str().unwrap_or("?").to_owned()}))
+            .with_hint("Call meshy(action=\"plan\") and show him the plan here; he starts it himself in the app."));
         }
         let svc = &self.svc;
         match action {
             Action::List => {
-                let models = svc
-                    .list(a.limit.unwrap_or(10))
-                    .await
-                    .map_err(ToolError::new)?;
+                let models = svc.list(a.limit.unwrap_or(10)).await.map_err(meshy_err)?;
                 Ok(json!({"models": models, "count": models.len()}))
             }
             Action::Status => {
                 let id = a
                     .job_id
                     .as_deref()
-                    .ok_or_else(|| ToolError::new("job_id is required"))?;
-                svc.job(id)
-                    .ok_or_else(|| ToolError::new("no Meshy job with that id"))
+                    .ok_or_else(|| {
+                        ToolError::diag("MISSING_REQUIRED_ARG", "meshy status needs `job_id`")
+                            .with_context(json!({"tool": "meshy", "action": "status"}))
+                            .with_expected("`job_id`: the id meshy returned when the job started")
+                            .with_hint("Use the jobId from the call that started it, or call meshy(action=\"list\") for the gallery.")
+                    })?;
+                svc.job(id).ok_or_else(|| {
+                    ToolError::diag("NOT_FOUND", format!("no Meshy job with id {id:?}"))
+                        .with_context(json!({"tool": "meshy", "action": "status"}))
+                        .with_received(json!({"job_id": id}))
+                        .with_expected("`job_id`: a job this host started and still remembers")
+                        .with_hint("Call meshy(action=\"list\"): the model is in the gallery even when the job record is gone.")
+                })
             }
             Action::Plan => {
-                let plan = svc.plan(&a).await.map_err(ToolError::new)?;
+                let plan = svc.plan(&a).await.map_err(meshy_err)?;
                 let limit = svc.check(&plan).err().map(|e| e.to_string());
                 Ok(json!({
                     "plan": plan.to_json(),
@@ -115,13 +237,16 @@ impl Tool for MeshyTool {
                 }))
             }
             _ => {
-                let plan = svc.plan(&a).await.map_err(ToolError::new)?;
-                svc.check(&plan)
-                    .map_err(|e| ToolError::new(e.to_string()))?;
+                let plan = svc.plan(&a).await.map_err(meshy_err)?;
+                svc.check(&plan).map_err(limit_err)?;
                 if !ctx.confirmed {
-                    return Err(ToolError::new(
+                    return Err(ToolError::diag(
+                        "CONFIRMATION_REQUIRED",
                         "not started: spending Meshy credits needs Giuseppe's explicit yes first",
-                    ));
+                    )
+                    .with_context(json!({"tool": "meshy", "credits": plan.total}))
+                    .with_expected("his yes in the Secretary app or on the Telegram button, then the same call again")
+                    .with_hint("Call meshy(action=\"plan\") with these arguments, show him the plan and ask; only after his yes repeat this call."));
                 }
                 let job = svc
                     .start(
@@ -134,7 +259,7 @@ impl Tool for MeshyTool {
                         },
                     )
                     .await
-                    .map_err(ToolError::new)?;
+                    .map_err(meshy_err)?;
                 Ok(json!({
                     "status": "started",
                     "jobId": job.id,
@@ -226,6 +351,9 @@ mod tests {
         // unconfirmed spending never reaches Meshy
         let err = t.call(knight.clone(), &c).await.unwrap_err();
         assert!(err.0.contains("explicit yes"), "{err}");
+        assert_eq!(err.code(), "CONFIRMATION_REQUIRED");
+        assert!(err.0.contains("hint: Call meshy(action=\"plan\")"), "{err}");
+        assert_eq!(err.to_json()["context"]["credits"], 41);
         assert_eq!(m.creates("/openapi/v2/text-to-3d"), 0);
         // confirmed: a background job starts
         let ok = t.call(knight, &ctx(dir.path()).confirmed()).await.unwrap();
@@ -247,6 +375,12 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.0.contains("30-credit limit"), "{err}");
+        assert_eq!(err.code(), "PRECONDITION_FAILED");
+        assert!(
+            err.0
+                .contains("hint: Call meshy(action=\"plan\") again with a cheaper plan"),
+            "{err}"
+        );
         assert_eq!(m.creates("/openapi/v2/text-to-3d"), 0);
     }
 
@@ -259,6 +393,8 @@ mod tests {
         for a in [knight.clone(), json!({"action": "status", "job_id": "x"})] {
             let err = t.call(a, &mcp()).await.unwrap_err();
             assert!(err.0.contains("only plan and list"), "{err}");
+            assert_eq!(err.code(), "PERMISSION_DENIED");
+            assert!(err.0.contains("hint: Call meshy(action=\"plan\")"), "{err}");
         }
         assert!(t
             .call(json!({"action": "plan", "prompt": "a knight"}), &mcp())
@@ -291,5 +427,29 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("41 credits"));
+    }
+
+    #[tokio::test]
+    async fn a_status_without_a_job_says_where_ids_come_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let (t, _m) = tool(dir.path(), Limits::new(60, 60)).await;
+        let c = ctx(dir.path());
+        let e = t.call(json!({"action": "status"}), &c).await.unwrap_err();
+        assert_eq!(e.code(), "MISSING_REQUIRED_ARG");
+        assert_eq!(e.to_json()["context"]["action"], "status");
+        assert!(
+            e.0.contains("expected: `job_id`: the id meshy returned when the job started"),
+            "{e}"
+        );
+        let e = t
+            .call(json!({"action": "status", "job_id": "j-nope"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "NOT_FOUND");
+        assert!(e.0.contains("hint: Call meshy(action=\"list\")"), "{e}");
+        // An action that is not one of theirs is named as such.
+        let e = t.call(json!({"action": "sculpt"}), &c).await.unwrap_err();
+        assert_eq!(e.code(), "UNKNOWN_ACTION");
+        assert!(e.0.contains("expected: `action`: one of plan"), "{e}");
     }
 }

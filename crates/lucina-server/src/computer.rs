@@ -1,4 +1,4 @@
-//! Lucina's own two computers for the apps and the MCP (`/api/secretary/computer/*`).
+//! Lucina's own computers for the apps and the MCP (`/api/secretary/computer/*`).
 //!
 //! A Linux desktop and an Android sandbox, reached as Cua spaces (crate
 //! `lucina_computer_use`): by default the containers `lucina-workspace` and
@@ -7,12 +7,19 @@
 //! direct calls go to the Cua MCP proxy, and guest paths that name host locations
 //! are refused.
 //!
+//! Lucinet on her PC (`tetris`) is not a Cua space: `browser` speaks to it
+//! directly over its own `lucina-ax` socket (crate `lucina_computer_use::browser`),
+//! one JSON line out and one back, so a step on her PC costs no daemon call and no
+//! shell.
+//!
 //! - `GET  /computer`                  status (task engine, sandboxes, who drives each)
 //! - `POST /computer/task`             `{task, async?}`: Lucina's engine does the whole task;
 //!   with `async: true` it answers 202 `{jobId}` at once (MCP clients time out long before 200 s)
 //! - `GET  /computer/task/{id}`        a job's state and, once done, its receipts
 //! - `POST /computer/task/{id}/cancel` stop a job
 //! - `POST /computer/call`             `{sandbox?, op, ...}`: `spaces`, `bash`, `write`, `tools`, `tool`, `screenshot`
+//! - `POST /computer/browser`          `{action, ...}`: Lucinet on her PC (`tetris`), driven directly over its own
+//!   `lucina-ax` socket, with no Cua daemon and no shell round-trip
 //! - `GET  /computer/screenshot?sandbox=` the current screen as PNG (the apps' fallback view)
 //! - `GET  /computer/control?sandbox=` who drives, plus the recent takeover/input log
 //! - `POST /computer/control`          `{sandbox, action: take|release|heartbeat, device}`
@@ -89,20 +96,55 @@ fn sandbox(id: SandboxId) -> Sandbox {
     }
 }
 
+/// A computer-use failure as an AI-first diagnostic (LS-C020): the status and
+/// the lowercase wire `code` every caller already reads stay as they were, while
+/// the message becomes the `[CODE] …` rendering of the failure and the body
+/// carries the same facts beside it (`diagCode`, `expected`, `hint`, and the
+/// active `lucinet_tab` a browser failure happened on). No secret is in any of
+/// them: `lucina_computer_use::Error` never carries one.
 pub(crate) fn cu_error(e: lucina_computer_use::Error) -> ApiError {
     let status = match e.code() {
         "not_enabled"
         | "launcher_unavailable"
         | "sandbox_unavailable"
         | "recovery_required"
-        | "viewer_unavailable" => 503,
+        | "viewer_unavailable"
+        | "browser_unavailable" => 503,
         "bad_request" | "output_limit" => 400,
         "focus_unverified" | "busy" | "owner_driving" | "not_driving" | "owner_idle" => 409,
         "quota_exhausted" => 429,
         "deadline_exceeded" => 504,
         _ => 502,
     };
-    ApiError::new(status, e.code(), e.to_string())
+    let diag = e.to_diagnostic_json();
+    let message = diag
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| e.to_string());
+    let mut err = ApiError::new(status, e.code(), message);
+    let mut extra = serde_json::Map::new();
+    for key in ["code", "expected", "hint", "lucinet_tab"] {
+        if let Some(v) = diag.get(key) {
+            extra.insert(key.to_owned(), v.clone());
+        }
+    }
+    if !extra.is_empty() {
+        err.extra = Some(Value::Object(extra));
+    }
+    err
+}
+
+/// A `POST /computer/browser` body that is not a `BrowserRequest`: what the body
+/// has to be, and the cheapest call that shows the agent where it is.
+fn browser_body_error(e: serde_json::Error) -> ApiError {
+    let mut err = ApiError::bad_request(format!("invalid browser request: {e}"));
+    err.extra = Some(json!({
+        "code": "BROWSER_BAD_REQUEST",
+        "expected": "`action` is one of status, tree, find, tabs_list, screenshot, console, inspect, navigate, back, forward, reload, wait, act, tabs_new, tabs_switch, tabs_close, press, click_at or eval, plus only the fields that action reads",
+        "hint": "Send {\"action\": \"status\"} first to see the active Lucinet tab, then one action per call with the fields of the `browser` tool schema.",
+    }));
+    err
 }
 
 /// `clipboard_read` / `clipboard_write`: owner actions that are not input.
@@ -173,7 +215,10 @@ pub async fn hand_over(st: &crate::AppState, h: lucina_computer_use::jev_drive::
     if let Some(b64) = &h.screenshot_b64 {
         if let Ok(png) = base64::engine::general_purpose::STANDARD.decode(b64) {
             let dir = st.cfg.data_dir.join("lucina-rs/checkout");
-            let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+            let ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
             let path = dir.join(format!("{ms}.png"));
             if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&path, png).is_ok() {
                 shot = Some(path.display().to_string());
@@ -191,8 +236,12 @@ pub async fn hand_over(st: &crate::AppState, h: lucina_computer_use::jev_drive::
         "asking_client": "lucina",
     });
     match crate::decide::create(st, &body).await {
-        Ok(d) => tracing::info!(target: "lucina_jev::drive", decision = %d.decision_id, owner_only = d.owner_only, "checkout handed to the owner"),
-        Err(e) => tracing::warn!(target: "lucina_jev::drive", error = ?e, "checkout decision failed; notifying only"),
+        Ok(d) => {
+            tracing::info!(target: "lucina_jev::drive", decision = %d.decision_id, owner_only = d.owner_only, "checkout handed to the owner")
+        }
+        Err(e) => {
+            tracing::warn!(target: "lucina_jev::drive", error = ?e, "checkout decision failed; notifying only")
+        }
     }
     let note = json!({
         "category": "lucina_message",
@@ -216,7 +265,9 @@ async fn screen(sb: &Sandbox) -> Result<(Option<(String, String)>, String), ApiE
 pub(crate) async fn her_tools(registry: &lucina_tools::Registry) -> String {
     let chat = registry.names().join(", ");
     if !lucina_computer_use::shared_client().ready() {
-        return format!("In this chat: {chat}.\n\nMy own computer is switched off on this runtime.");
+        return format!(
+            "In this chat: {chat}.\n\nMy own computer is switched off on this runtime."
+        );
     }
     let sb = Sandbox::workspace();
     // What the desktop says of itself: kernel, user, hostname, and whether sudo asks no password.
@@ -652,6 +703,24 @@ pub async fn computer(
                 "image": image_of(&r).map(|(mime, data)| json!({"mimeType": mime, "data": data})),
             })))
         }
+        (Some("browser"), None, _, 1) => {
+            only(Method::POST)?;
+            let v = read_json(body, BODY_LIMIT).await?;
+            let req: lucina_computer_use::browser::BrowserRequest =
+                serde_json::from_value(v).map_err(browser_body_error)?;
+            let who = caller(headers);
+            tracing::info!(
+                who = %who,
+                action = req.action.as_str(),
+                mutating = req.is_mutating(),
+                "browser call on her PC"
+            );
+            // Lucinet answers itself: no Cua space, no shell, one line out and back.
+            let out = lucina_computer_use::browser::run_browser(&who, &req)
+                .await
+                .map_err(cu_error)?;
+            Ok(ok(out))
+        }
         (Some("lan"), None, _, 1) => {
             // The home-network door (lan.rs): where it is and which public IP the house has,
             // so secretary-server can offer it to the owner when they are at home.
@@ -916,5 +985,50 @@ mod tests {
         assert_eq!(caller(&h), "mcp:claude");
         h.insert("x-lucina-caller", HeaderValue::from_static("Evil Name"));
         assert_eq!(caller(&h), "app");
+    }
+
+    /// LS-C019: Lucinet on her PC is a service that may be down, and a request it
+    /// refuses is the caller's fault: neither is a bad gateway.
+    #[test]
+    fn a_browser_error_is_mapped_like_the_rest() {
+        let down = cu_error(lucina_computer_use::Error::BrowserUnavailable(
+            "no Lucinet endpoint".into(),
+        ));
+        assert_eq!(down.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(down.code, "browser_unavailable");
+        let refused = cu_error(lucina_computer_use::Error::BrowserBadRequest(
+            "key must be one of Enter, Escape".into(),
+        ));
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert_eq!(refused.code, "bad_request");
+        let driving = cu_error(lucina_computer_use::Error::OwnerDriving);
+        assert_eq!(driving.status, StatusCode::CONFLICT);
+        assert_eq!(driving.code, "owner_driving");
+    }
+
+    /// The body of `POST /computer/browser` is a `BrowserRequest`: what Lucinet
+    /// accepts is checked before anything is sent to her PC.
+    #[test]
+    fn a_browser_body_is_a_request_before_it_is_sent() {
+        let good: lucina_computer_use::browser::BrowserRequest = serde_json::from_value(json!({
+            "action": "navigate",
+            "url": "https://example.com",
+            "timeout_ms": 5000,
+        }))
+        .unwrap();
+        assert!(good.is_mutating());
+        assert_eq!(good.payload()["op"], json!("navigate"));
+        assert_eq!(good.payload()["timeout_ms"], json!(5000));
+        for bad in [
+            json!({"action": "navigate"}),
+            json!({"action": "fly"}),
+            json!({"action": "press", "key": "ctrl+c"}),
+            json!({"action": "status", "nope": true}),
+        ] {
+            let parsed: Result<lucina_computer_use::browser::BrowserRequest, _> =
+                serde_json::from_value(bad.clone());
+            let ok = parsed.is_ok_and(|r| r.validate().is_ok());
+            assert!(!ok, "{bad} must be refused");
+        }
     }
 }

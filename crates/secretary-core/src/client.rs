@@ -324,6 +324,15 @@ impl Call {
         c
     }
 
+    /// `POST /computer/browser`: `{action, ...}` — Lucinet on Lucina's PC
+    /// (`tetris`), driven directly over its own socket. One step per call, so it
+    /// runs under the chat's own deadline like [`Call::computer_call`].
+    pub fn computer_browser(body: Value) -> Self {
+        let mut c = Self::new(Method::POST, &["computer", "browser"]).with_body(body);
+        c.class = TimeoutClass::Chat;
+        c
+    }
+
     /// `GET /computer/screenshot?sandbox=`: PNG (use [`LucinaClient::bytes`]).
     pub fn computer_screenshot(sandbox: &str) -> Result<Self> {
         let mut c = Self::new(Method::GET, &["computer", "screenshot"]);
@@ -2018,6 +2027,38 @@ impl LucinaClient {
         Ok((content_type, body.to_vec()))
     }
 
+    /// The whole answer of `call` — `(status, the body as it arrived)` — for a
+    /// route whose answer carries more than `data` and `error.code`: the computer
+    /// browser answers a success with the active Lucinet tab and a failure with a
+    /// `hint`, an `expected` and that same tab (LS-C020), which [`Self::call`]
+    /// would drop. A transport failure is still [`Error::Unreachable`] /
+    /// [`Error::Timeout`]; a body that is not JSON comes back as `Value::Null`.
+    pub async fn raw(&self, call: &Call) -> Result<(u16, Value)> {
+        let timeout = match call.class {
+            TimeoutClass::Chat => self.timeouts.chat,
+            TimeoutClass::Default => self.timeouts.default,
+        };
+        let mut req = self
+            .http
+            .request(call.method.clone(), self.url(call))
+            .bearer_auth(&self.token)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .timeout(timeout);
+        if let Some(caller) = &call.caller {
+            req = req.header("x-lucina-caller", caller);
+        }
+        if let Some(body) = &call.body {
+            req = req.json(body);
+        }
+        let resp = req.send().await.map_err(Error::from_reqwest)?;
+        let status = resp.status().as_u16();
+        let bytes = resp.bytes().await.map_err(Error::from_reqwest)?;
+        Ok((
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        ))
+    }
+
     async fn send<T: DeserializeOwned>(&self, call: &Call, timeout: Duration) -> Result<(u16, T)> {
         let mut req = self
             .http
@@ -3452,5 +3493,24 @@ mod tests {
         ] {
             assert!(Call::mail_register_account(bad.clone()).is_err(), "{bad}");
         }
+    }
+
+    /// LS-C019: the direct browser on her PC (`tetris`) is one POST carrying the
+    /// caller's own body — no sandbox, no Cua space, no shell.
+    #[test]
+    fn the_browser_on_her_pc_is_one_post() {
+        let c = client("http://h:1");
+        let body = json!({"action": "navigate", "url": "https://example.com"});
+        let call = Call::computer_browser(body.clone());
+        assert_eq!(call.method(), &Method::POST);
+        assert_eq!(call.path(), "/api/secretary/computer/browser");
+        assert_eq!(
+            c.url(&call).as_str(),
+            "http://h:1/api/secretary/computer/browser"
+        );
+        assert_eq!(call.body(), Some(&body));
+        assert!(!call.path().contains("call"), "not a sandbox call");
+        let look = Call::computer_browser(json!({"action": "status"}));
+        assert_eq!(look.body(), Some(&json!({"action": "status"})));
     }
 }

@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use crate::backend::seg;
 use crate::computer::caller_headers;
 use crate::format;
-use crate::tools::{ToolError, ToolResult, Tools};
+use crate::tools::{read_message, ToolError, ToolResult, Tools};
 
 /// Characters of a message shown per line of the inbox listing.
 const LIST_TEXT: usize = 400;
@@ -113,7 +113,7 @@ pub struct ReplyArgs {
 }
 
 fn bad(msg: impl Into<String>) -> ToolError {
-    ToolError(msg.into())
+    ToolError(read_message(msg.into()))
 }
 
 fn parse<T: serde::de::DeserializeOwned>(args: &JsonObject) -> Result<T, ToolError> {
@@ -134,8 +134,14 @@ fn check_thread(id: &str) -> Result<(), ToolError> {
     if thread_ok(id) {
         Ok(())
     } else {
-        Err(bad(
+        Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
             "`thread` is rt- and 12 lowercase hex digits, the id lucina_inbox showed (e.g. rt-0123456789ab)",
+        )
+        .with_context("arguments.thread")
+        .with_expected("`rt-` followed by 12 lowercase hexadecimal digits")
+        .with_hint(
+            "Call lucina_inbox and pass the `rt-…` id it lists; a decision id (dc-…) or a note slug is not a thread.",
         ))
     }
 }
@@ -150,8 +156,14 @@ enum InboxRequest {
 fn inbox_request(a: &InboxArgs) -> Result<InboxRequest, ToolError> {
     if let Some(id) = a.thread.as_deref() {
         if a.to.is_some() || a.status.is_some() || a.limit.is_some() {
-            return Err(bad(
+            return Err(ToolError::diag(
+                "INVALID_ARGUMENTS",
                 "`thread` reads one message; give it alone, without `to`, `status` or `limit`",
+            )
+            .with_context("arguments.thread")
+            .with_expected("`thread` alone")
+            .with_hint(
+                "One call either lists the mailbox or reads one message: drop the filters, or the thread id.",
             ));
         }
         check_thread(id)?;
@@ -159,7 +171,13 @@ fn inbox_request(a: &InboxArgs) -> Result<InboxRequest, ToolError> {
     }
     let limit = a.limit.unwrap_or(DEFAULT_LIMIT);
     if !(1..=MAX_LIMIT).contains(&limit) {
-        return Err(bad(format!("`limit` must be 1-{MAX_LIMIT}")));
+        return Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
+            format!("`limit` must be 1-{MAX_LIMIT}"),
+        )
+        .with_context("arguments.limit")
+        .with_expected(format!("how many threads to list, 1-{MAX_LIMIT}"))
+        .with_hint("Send no limit for the default, or filter by `to` and `status` instead."));
     }
     Ok(InboxRequest::List(vec![
         ("to", a.to.unwrap_or(Target::Claude).as_str().to_owned()),
@@ -176,24 +194,58 @@ fn reply_body(a: &ReplyArgs) -> Result<Value, ToolError> {
     check_thread(&a.thread)?;
     let text = a.text.trim();
     if text.is_empty() {
-        return Err(bad("`text` must not be empty"));
+        return Err(
+            ToolError::diag("MISSING_REQUIRED_ARG", "`text` must not be empty")
+                .with_context("arguments.text")
+                .with_expected("the answer, as text")
+                .with_hint("Say what Lucina asked for; an empty reply is refused, not sent."),
+        );
     }
     if text.chars().count() > REPLY_MAX {
-        return Err(bad(format!("`text` is longer than {REPLY_MAX} characters")));
+        return Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
+            format!("`text` is longer than {REPLY_MAX} characters"),
+        )
+        .with_context("arguments.text")
+        .with_expected(format!("at most {REPLY_MAX} characters"))
+        .with_hint(format!(
+            "Shorten the answer to {REPLY_MAX} characters, or save the rest as a note and name its slug."
+        )));
     }
     if text
         .chars()
         .any(|c| c.is_control() && c != '\n' && c != '\t')
     {
-        return Err(bad("`text` must not contain control characters"));
+        return Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
+            "`text` must not contain control characters",
+        )
+        .with_context("arguments.text")
+        .with_expected("printable text (newlines and tabs are fine)")
+        .with_hint("Take the control characters out of the answer and send it again."));
     }
     let mut body = json!({ "text": text });
     if let Some(from) = a.from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if from.chars().count() > FROM_MAX {
-            return Err(bad(format!("`from` is longer than {FROM_MAX} characters")));
+            return Err(ToolError::diag(
+                "INVALID_ARG_VALUE",
+                format!("`from` is longer than {FROM_MAX} characters"),
+            )
+            .with_context("arguments.from")
+            .with_expected(format!("a session name of at most {FROM_MAX} characters"))
+            .with_hint(
+                "Send no `from` for the client's own name; it is only a label beside the reply.",
+            ));
         }
         if from.chars().any(char::is_control) {
-            return Err(bad("`from` must be one line"));
+            return Err(
+                ToolError::diag("INVALID_ARG_VALUE", "`from` must be one line")
+                    .with_context("arguments.from")
+                    .with_expected("a single line of text")
+                    .with_hint(
+                        "Send the session name on one line; the reply's text carries the rest.",
+                    ),
+            );
         }
         body["from"] = json!(from);
     }
@@ -326,10 +378,24 @@ fn format_replied(thread: &str, r: &Value) -> String {
 /// A refusal the model can act on.
 fn refusal(e: crate::backend::BackendError) -> ToolError {
     match e.code.as_str() {
-        "reach_disabled" => {
-            bad("Lucina's messaging is switched off on this host; there is no mailbox.")
-        }
-        "thread_not_found" => bad("No such message (lucina_inbox lists the ids)."),
+        "reach_disabled" => ToolError::diag(
+            "MESSAGING_DISABLED",
+            "Lucina's messaging is switched off on this host; there is no mailbox.",
+        )
+        .with_context("Lucina's mailbox (/v1/lucina/reach)")
+        .with_expected("the owner to enable Lucina's messaging on this host")
+        .with_hint(
+            "This is the host's setting, not the message: tell the owner and do not retry.",
+        ),
+        "thread_not_found" => ToolError::diag(
+            "THREAD_NOT_FOUND",
+            "No such message (lucina_inbox lists the ids).",
+        )
+        .with_context("arguments.thread")
+        .with_expected("a thread id lucina_inbox showed (`rt-` + 12 lowercase hex digits)")
+        .with_hint(
+            "Call lucina_inbox again and pass the `rt-…` id it lists; a thread is answered once and then closed.",
+        ),
         _ => e.into(),
     }
 }
@@ -390,7 +456,7 @@ impl Tools<'_> {
                     .await?;
                 Ok(format_replied(&a.thread, &v))
             }
-            _ => Err(bad(format!("unknown tool {name}"))),
+            _ => Err(crate::tools::unknown_tool(name)),
         }
     }
 }
@@ -408,7 +474,7 @@ mod tests {
     }
 
     fn err(r: Result<impl std::fmt::Debug, ToolError>) -> String {
-        r.unwrap_err().0
+        r.unwrap_err().0.message
     }
 
     #[test]

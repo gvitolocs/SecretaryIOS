@@ -54,9 +54,13 @@ fn server(ctx: &Ctx) -> Result<(String, String), ToolError> {
         .filter(|t| t.starts_with("svc_"));
     match (url, token) {
         (Some(u), Some(t)) => Ok((u, t)),
-        _ => Err(ToolError::new(
+        _ => Err(ToolError::diag(
+            "NOT_CONFIGURED",
             "app notifications are not configured (LUCINA_SECRETARY_SERVER_URL and LUCINA_SECRETARY_SERVICE_TOKEN_FILE)",
-        )),
+        )
+        .with_context(json!({"tool": "notify"}))
+        .with_expected("both the Secretary server URL and a readable service token file set on this host")
+        .with_hint("Tell the owner notifications are not set up here; deliver the message in the chat instead, and do not retry.")),
     }
 }
 
@@ -86,24 +90,39 @@ impl Tool for NotifyTool {
         )
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let a: Args = super::args(args)?;
+        let a: Args = super::args_for("notify", args)?;
         let body = a.body.trim();
         if body.is_empty() || body.chars().count() > 500 {
-            return Err(ToolError::new("body: 1 to 500 characters"));
+            return Err(ToolError::diag(
+                "INVALID_ARG_VALUE",
+                "body: 1 to 500 characters",
+            )
+            .with_context(json!({"tool": "notify"}))
+            .with_received(json!({"body_chars": body.chars().count()}))
+            .with_expected("a non-empty notification text of at most 500 characters")
+            .with_hint("Call notify again with the message in `body`, shortened to fit 500 characters."));
         }
         let category = a.category.as_deref().unwrap_or("lucina_message");
         if !CATEGORIES.contains(&category) {
-            return Err(ToolError::new(format!(
-                "category: one of {}",
-                CATEGORIES.join(", ")
-            )));
+            return Err(ToolError::diag(
+                "INVALID_ARG_VALUE",
+                format!("category {category:?} is not one Lucina may send"),
+            )
+            .with_context(json!({"tool": "notify"}))
+            .with_received(json!({"category": category}))
+            .with_expected(format!("one of {}", CATEGORIES.join(", ")))
+            .with_hint("Call notify again with one of the categories in `expected`; `lucina_message` is the default."));
         }
         let route = a.route.as_deref().unwrap_or("/");
         if !ROUTES.contains(&route) {
-            return Err(ToolError::new(format!(
-                "route: one of {}",
-                ROUTES.join(", ")
-            )));
+            return Err(ToolError::diag(
+                "INVALID_ARG_VALUE",
+                format!("route {route:?} is not a screen the apps open"),
+            )
+            .with_context(json!({"tool": "notify"}))
+            .with_received(json!({"route": route}))
+            .with_expected(format!("one of {}", ROUTES.join(", ")))
+            .with_hint("Call notify again with a route from `expected`, or leave `route` out for the chat (\"/\")."));
         }
         let mut payload =
             json!({"category": category, "body": body, "route": route, "channel": ctx.channel});
@@ -137,14 +156,28 @@ impl Tool for NotifyTool {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| ToolError::new(format!("secretary-server unreachable: {e}")))?;
+            .map_err(|e| {
+                ToolError::diag(
+                    "UPSTREAM_UNAVAILABLE",
+                    format!("secretary-server unreachable: {}", e.without_url()),
+                )
+                .with_context(json!({"tool": "notify"}))
+                .with_hint("The Secretary server is down: the notification was not sent. Tell the owner and deliver it in the chat if it cannot wait.")
+            })?;
         let status = resp.status().as_u16();
         let answer: Value = resp.json().await.unwrap_or(Value::Null);
         if !(200..300).contains(&status) {
             let code = answer["error"]["code"].as_str().unwrap_or_default();
-            return Err(ToolError::new(format!(
-                "secretary-server answered {status} {code}"
-            )));
+            return Err(ToolError::diag(
+                super::http_status_code(status),
+                format!("secretary-server answered {status} {code}"),
+            )
+            .with_context(json!({"tool": "notify", "category": category}))
+            .with_hint(match status {
+                401 | 403 => "The service token is not accepted: ask the owner to check the Secretary server's token file; do not retry.".to_owned(),
+                429 => "The server is rate-limiting notifications: wait, and send only what truly needs a push.".to_owned(),
+                _ => format!("The notification was not delivered: report it, and retry at most once against the same {status} answer."),
+            }));
         }
         // created | duplicate | disabled (the owner turned the category off) | present (he is in the app)
         Ok(json!({
@@ -241,11 +274,36 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.0.contains("401 unauthorized"), "{err}");
+        assert!(err.0.starts_with("[AUTH_REQUIRED]"), "{err}");
+        assert!(err.0.contains("hint:"), "{err}");
         let unconfigured = ctx(dir.path(), None);
         let err = NotifyTool
             .call(json!({"body": "ciao"}), &unconfigured)
             .await
             .unwrap_err();
         assert!(err.0.contains("not configured"));
+        assert_eq!(err.code(), "NOT_CONFIGURED");
+
+        let bad_category = NotifyTool
+            .call(json!({"body": "ciao", "category": "device_confirm"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(bad_category.code(), "INVALID_ARG_VALUE");
+        let j = bad_category.to_json();
+        assert_eq!(j["context"]["tool"], "notify");
+        assert!(
+            j["expected"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("lucina_message"),
+            "{j}"
+        );
+        assert!(
+            j["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("notify again"),
+            "{j}"
+        );
     }
 }

@@ -37,12 +37,15 @@
 pub mod agent;
 pub mod carry;
 pub mod coerce;
+pub mod diagnostic;
 pub mod google;
 pub mod mail;
 pub mod pending;
 pub mod reminder_writer;
 pub mod shopping_gate;
 pub mod tools;
+
+pub use diagnostic::ToolError;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -82,17 +85,6 @@ impl SideEffect {
             SideEffect::Device => "device",
             SideEffect::Delegate => "delegate",
         }
-    }
-}
-
-/// A tool failure, returned to the model as `{"error": ...}`.
-#[derive(Debug, Clone, thiserror::Error)]
-#[error("{0}")]
-pub struct ToolError(pub String);
-
-impl ToolError {
-    pub fn new(msg: impl Into<String>) -> Self {
-        Self(msg.into())
     }
 }
 
@@ -416,7 +408,28 @@ impl Ctx {
         store
             .resolve_setting(setting, tool)
             .await
-            .map_err(|e| ToolError::new(format!("secret for {setting} unavailable: {e}")))
+            .map_err(|e| {
+                // The setting name is safe to show; the underlying text can
+                // carry config paths or response bodies, so only its code is
+                // kept. A secret value never appears here.
+                let code = match e {
+                    lucina_secrets::SecretError::NotConfigured(_)
+                    | lucina_secrets::SecretError::NotFound(_) => "NOT_CONFIGURED",
+                    lucina_secrets::SecretError::Denied(..)
+                    | lucina_secrets::SecretError::OutOfScope(_) => "PERMISSION_DENIED",
+                    lucina_secrets::SecretError::Unauthorized(_) => "AUTH_REQUIRED",
+                    lucina_secrets::SecretError::Http(..)
+                    | lucina_secrets::SecretError::Network(_) => "UPSTREAM_UNAVAILABLE",
+                    _ => "SECRET_UNAVAILABLE",
+                };
+                ToolError::diag(
+                    code,
+                    format!("no secret is available for the setting `{setting}` of `{tool}`"),
+                )
+                .with_context(serde_json::json!({"tool": tool, "setting": setting}))
+                .with_expected("the setting mapped to a secret ref in the secrets config, and that ref readable by this tool")
+                .with_hint("Tell the owner which setting is missing by name (never a value) and ask them to configure it in the secrets skill; do not retry the call.")
+            })
     }
 
     pub fn effects(&self) -> Vec<Effect> {

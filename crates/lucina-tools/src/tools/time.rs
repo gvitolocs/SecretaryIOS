@@ -30,16 +30,23 @@ impl Tool for TimeTool {
         SideEffect::None
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let a: Args = super::args(args)?;
+        let a: Args = super::args_for("time", args)?;
         let tz: Tz = match a
             .timezone
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(name) => name
-                .parse()
-                .map_err(|_| ToolError::new(format!("unknown time zone {name:?}")))?,
+            Some(name) => name.parse().map_err(|_| {
+                ToolError::diag(
+                    "INVALID_ARG_VALUE",
+                    format!("unknown time zone {name:?}"),
+                )
+                .with_context(json!({"tool": "time", "argument": "timezone"}))
+                .with_received(json!({"timezone": name}))
+                .with_expected("an IANA zone name, e.g. \"Europe/Copenhagen\", \"Europe/Rome\", \"America/New_York\", \"UTC\"")
+                .with_hint("Use the owner's zone (leave `timezone` out), or pass an IANA name like \"Europe/Copenhagen\".")
+            })?,
             None => ctx.env.time_zone,
         };
         let local = ctx.now.with_timezone(&tz);
@@ -50,5 +57,38 @@ impl Tool for TimeTool {
             "utcOffset": local.format("%:z").to_string(),
             "iso": local.to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn ctx() -> Ctx {
+        let env = crate::ToolEnv::new(std::env::temp_dir(), chrono_tz::Europe::Copenhagen);
+        Ctx::new(Arc::new(env), "web", "s1")
+    }
+
+    #[tokio::test]
+    async fn a_zone_that_does_not_exist_is_the_argument_and_says_what_fits() {
+        let c = ctx();
+        let e = TimeTool
+            .call(json!({"timezone": "Mars/Olympus_Mons"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "INVALID_ARG_VALUE", "{e}");
+        assert!(e.0.contains("unknown time zone"), "{e}");
+        assert!(
+            e.0.contains("expected: an IANA zone name"),
+            "the expected line gives the shape: {e}"
+        );
+        assert!(e.0.contains("hint: Use the owner's zone"), "{e}");
+        assert_eq!(e.to_json()["received"]["timezone"], "Mars/Olympus_Mons");
+        assert_eq!(e.to_json()["context"]["argument"], "timezone");
+
+        // The owner's own zone still works with no argument at all.
+        let ok = TimeTool.call(json!({}), &c).await.unwrap();
+        assert_eq!(ok["timezone"], "Europe/Copenhagen");
     }
 }

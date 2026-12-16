@@ -10,7 +10,7 @@ use axum::Json;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ApiError {
     pub status: StatusCode,
     pub code: String,
@@ -19,6 +19,11 @@ pub struct ApiError {
     pub retry_after: Option<u64>,
     /// `attemptsLeft` in the error body (a wrong approval PIN).
     pub attempts_left: Option<u32>,
+    /// Fields of Lucina's own diagnostic passed on beside `code` and `message`
+    /// (LS-C020): a `hint`, an `expected`, the active `lucinet_tab`, ... They go
+    /// into the `error` object, so an agent reading the body sees what failed,
+    /// what it was expected to be and what to call next.
+    pub detail: Option<serde_json::Value>,
 }
 
 impl ApiError {
@@ -29,6 +34,20 @@ impl ApiError {
             message: message.into(),
             retry_after: None,
             attempts_left: None,
+            detail: None,
+        }
+    }
+
+    /// [`Self::new`] with Lucina's own diagnostic fields beside the code.
+    pub fn with_detail(
+        status: StatusCode,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        detail: serde_json::Value,
+    ) -> Self {
+        Self {
+            detail: Some(detail),
+            ..Self::new(status, code, message)
         }
     }
 
@@ -60,6 +79,15 @@ impl IntoResponse for ApiError {
         let mut error = json!({"code": self.code, "message": self.message});
         if let Some(n) = self.attempts_left {
             error["attemptsLeft"] = json!(n);
+        }
+        // Lucina's own diagnostic fields (a hint, an expected, the active
+        // lucinet_tab) beside the code and the message (LS-C020).
+        if let Some(serde_json::Value::Object(extra)) = &self.detail {
+            for (k, v) in extra {
+                if k != "code" && k != "message" {
+                    error[k] = v.clone();
+                }
+            }
         }
         let body = Json(json!({ "error": error }));
         let mut resp = (self.status, body).into_response();

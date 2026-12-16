@@ -3336,6 +3336,7 @@ dependencies = [
  "libc",
  "lucina-jev",
  "lucina-llm",
+ "schemars",
  "serde",
  "serde_json",
  "tempfile",

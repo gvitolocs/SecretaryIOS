@@ -68,6 +68,22 @@ struct Args {
 
 pub struct DriveTool;
 
+impl Action {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Action::List => "list",
+            Action::Search => "search",
+            Action::Read => "read",
+            Action::Write => "write",
+            Action::Update => "update",
+            Action::CreateFolder => "create_folder",
+            Action::Rename => "rename",
+            Action::Move => "move",
+            Action::Trash => "trash",
+        }
+    }
+}
+
 /// Ids go out labelled (`gdrive:<id>`) so the redactor lets them through.
 fn drive_ref(id: &str) -> String {
     format!("{}{id}", lucina_secrets::redact::DRIVE_REF_PREFIX)
@@ -88,7 +104,107 @@ fn file_json(f: &DriveFile) -> Value {
 }
 
 fn tool_err(e: google::GoogleError) -> ToolError {
-    ToolError::new(e.0)
+    let raw = scrub_paths(&e.0);
+    let l = raw.to_ascii_lowercase();
+    let (code, hint) = if l.contains("http 401")
+        || l.contains("invalid_grant")
+        || l.contains("token refresh")
+        || l.contains("reconnect")
+        || l.contains("consent")
+    {
+        (
+            "AUTH_REQUIRED",
+            "Google refused Lucina's Drive credentials: tell the owner to re-run `lucina google-auth drive`; do not retry the call.",
+        )
+    } else if l.contains("read-only") {
+        (
+            "PERMISSION_DENIED",
+            "Her Drive grant is read-only: only list, search and read work. Ask the owner for a full grant before writing.",
+        )
+    } else if l.contains("http 403") || l.contains("permission_denied") {
+        (
+            "PERMISSION_DENIED",
+            "Google refuses this for Lucina's Drive grant: tell the owner; do not retry the write.",
+        )
+    } else if l.contains("http 404") || l.contains("not found") {
+        (
+            "NOT_FOUND",
+            "Call drive(action=\"list\") or drive(action=\"search\", text=\"…\") to get a file id that exists.",
+        )
+    } else if l.contains("http 429") || l.contains("rate limit") {
+        (
+            "RATE_LIMITED",
+            "Google is throttling Drive: wait a few seconds before the next drive call; do not loop.",
+        )
+    } else if l.contains("file too large") {
+        (
+            "PRECONDITION_FAILED",
+            "The file is bigger than Lucina downloads: tell the owner to open it in Drive himself.",
+        )
+    } else if l.contains("http 5") || l.contains("unreachable") || l.contains("connection") {
+        (
+            "UPSTREAM_UNAVAILABLE",
+            "Google or the network did not answer: tell the owner, and retry once later instead of looping.",
+        )
+    } else if l.contains("unexpected reply") {
+        (
+            "UPSTREAM_ERROR",
+            "Google answered in a shape Lucina did not expect: tell the owner; retry once later.",
+        )
+    } else {
+        (
+            "UPSTREAM_ERROR",
+            "Tell the owner what Drive refused; call drive(action=\"list\") once to see what is there.",
+        )
+    };
+    let mut err = ToolError::diag(code, format!("drive: {raw}"))
+        .with_context(json!({"tool": "drive"}))
+        .with_hint(hint);
+    if code == "AUTH_REQUIRED" {
+        err = err.with_expected(
+            "a live Drive grant for Lucina's own Google account (`lucina google-auth drive`)",
+        );
+    }
+    err
+}
+
+/// Google's own line, with any absolute path removed: where a token file lives
+/// is secret material and never reaches the model.
+fn scrub_paths(msg: &str) -> String {
+    if !msg.contains('/') {
+        return msg.to_owned();
+    }
+    msg.split_whitespace()
+        .map(|w| if w.starts_with('/') { "<path>" } else { w })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A missing argument of `drive`.
+fn need_arg(action: &str, field: &str, expected: &str, hint: &str) -> ToolError {
+    ToolError::diag(
+        "MISSING_REQUIRED_ARG",
+        format!("drive {action} is missing required argument(s): {field}"),
+    )
+    .with_context(json!({"tool": "drive", "action": action, "argument": field}))
+    .with_expected(expected.to_owned())
+    .with_hint(hint.to_owned())
+}
+
+/// An id that is not a Drive file/folder id.
+fn bad_id(action: &str, field: &str, got: &str, kind: &str) -> ToolError {
+    ToolError::diag(
+        "INVALID_ARG_VALUE",
+        format!("drive {action}: {field} is not a Drive {kind}"),
+    )
+    .with_context(json!({"tool": "drive", "action": action, "argument": field}))
+    .with_received(json!({"argument": field, "value": got.chars().take(120).collect::<String>()}))
+    .with_expected(format!(
+        "{field}: the id drive(action=\"list\") prints (\"gdrive:…\") or the full Drive link, nothing else"
+    ))
+    .with_hint(format!(
+        "Call drive(action=\"list\", query=\"…\") first and copy the `{field}` it returns."
+    ))
 }
 
 #[async_trait::async_trait]
@@ -106,11 +222,16 @@ impl Tool for DriveTool {
         SideEffect::Local
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let a: Args = super::args(args)?;
+        let a: Args = super::args_for("drive", args)?;
+        let action = a.action.as_str();
         let Some(drive) = ctx.env.drive.clone() else {
-            return Err(ToolError::new(
+            return Err(ToolError::diag(
+                "NOT_CONFIGURED",
                 "Google Drive is not connected on this host (LUCINA_DRIVE)",
-            ));
+            )
+            .with_context(json!({"tool": "drive", "action": action}))
+            .with_expected("LUCINA_DRIVE=true and a Drive grant (`lucina google-auth drive`)")
+            .with_hint("Drive is off here: tell the owner, and answer without his files. Do not retry this call."));
         };
         let trimmed = |o: &Option<String>| {
             o.as_deref()
@@ -125,7 +246,14 @@ impl Tool for DriveTool {
                     Action::Search => Some(
                         trimmed(&a.text)
                             .or_else(|| trimmed(&a.query))
-                            .ok_or_else(|| ToolError::new("search needs text"))?,
+                            .ok_or_else(|| {
+                                need_arg(
+                                    "search",
+                                    "text",
+                                    "field `text`: the words to find in file names and contents",
+                                    "Call drive(action=\"search\", text=\"…\"), or drive(action=\"list\", query=\"…\") to match names only.",
+                                )
+                            })?,
                     ),
                     _ => None,
                 };
@@ -148,10 +276,16 @@ impl Tool for DriveTool {
                 }))
             }
             Action::Read => {
-                let raw =
-                    trimmed(&a.file_id).ok_or_else(|| ToolError::new("read needs file_id"))?;
+                let raw = trimmed(&a.file_id).ok_or_else(|| {
+                    need_arg(
+                        action,
+                        "file_id",
+                        "field `file_id`: the id drive(action=\"list\") prints (\"gdrive:…\") or the Drive link",
+                        "Call drive(action=\"list\") or drive(action=\"search\", text=\"…\") first and copy the file's id.",
+                    )
+                })?;
                 let id = google::file_id_of(&raw)
-                    .ok_or_else(|| ToolError::new("not a Drive file id or link"))?;
+                    .ok_or_else(|| bad_id(action, "file_id", &raw, "file id or link"))?;
                 let f = drive.get(&id).await.map_err(tool_err)?;
                 if !google::is_text(&f) {
                     return Ok(json!({
@@ -185,15 +319,31 @@ impl Tool for DriveTool {
             | Action::Move
             | Action::Trash => {
                 let id_of = || -> Result<String, ToolError> {
-                    let raw = trimmed(&a.file_id).ok_or_else(|| ToolError::new("needs file_id"))?;
+                    let raw = trimmed(&a.file_id).ok_or_else(|| {
+                        need_arg(
+                            action,
+                            "file_id",
+                            "field `file_id`: the id drive(action=\"list\") prints (\"gdrive:…\") or the Drive link",
+                            "Call drive(action=\"list\") first and copy the file's id.",
+                        )
+                    })?;
                     google::file_id_of(&raw)
-                        .ok_or_else(|| ToolError::new("not a Drive file id or link"))
+                        .ok_or_else(|| bad_id(action, "file_id", &raw, "file id"))
                 };
-                let name = || trimmed(&a.name).ok_or_else(|| ToolError::new("needs name"));
+                let name = || {
+                    trimmed(&a.name).ok_or_else(|| {
+                        need_arg(
+                            action,
+                            "name",
+                            "field `name`: the file or folder name, e.g. \"notes-on-rust.md\"",
+                            "Call drive(action=\"list\") to see what exists, then pass a `name`.",
+                        )
+                    })
+                };
                 let folder = trimmed(&a.folder_id)
                     .map(|f| {
                         google::file_id_of(&f)
-                            .ok_or_else(|| ToolError::new("not a Drive folder id"))
+                            .ok_or_else(|| bad_id(action, "folder_id", &f, "folder id"))
                     })
                     .transpose()?;
                 let (verb, f) = match a.action {
@@ -214,10 +364,14 @@ impl Tool for DriveTool {
                     }
                     Action::Update => {
                         let id = id_of()?;
-                        let content = a
-                            .content
-                            .clone()
-                            .ok_or_else(|| ToolError::new("update needs content"))?;
+                        let content = a.content.clone().ok_or_else(|| {
+                            need_arg(
+                                action,
+                                "content",
+                                "field `content`: the new text of the file (an empty string empties it)",
+                                "Call drive(action=\"read\", file_id=\"…\") first, then drive(action=\"update\", file_id=\"…\", content=\"…\").",
+                            )
+                        })?;
                         let current = drive.get(&id).await.map_err(tool_err)?;
                         let mime = if current
                             .mime_type
@@ -241,7 +395,14 @@ impl Tool for DriveTool {
                         drive.modify(&id_of()?, Some(&name()?), None, None).await,
                     ),
                     Action::Move => {
-                        let to = folder.ok_or_else(|| ToolError::new("move needs folder_id"))?;
+                        let to = folder.ok_or_else(|| {
+                            need_arg(
+                                action,
+                                "folder_id",
+                                "field `folder_id`: a Drive folder id (from drive(action=\"list\"), where folders have mimeType application/vnd.google-apps.folder)",
+                                "Call drive(action=\"list\") to find the folder, or drive(action=\"create_folder\", name=\"…\") to make one.",
+                            )
+                        })?;
                         (
                             "moved",
                             drive.modify(&id_of()?, None, Some(&to), None).await,
@@ -355,6 +516,176 @@ mod tests {
 
     fn google_fields() -> &'static str {
         "id,name,mimeType,modifiedTime,size,parents,webViewLink,md5Checksum,sha256Checksum"
+    }
+
+    #[tokio::test]
+    async fn drive_off_here_names_the_setting_and_stops_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = ToolEnv::new(dir.path(), chrono_tz::Europe::Rome);
+        let c = Ctx::new(Arc::new(env), "ios", "s");
+        let e = DriveTool
+            .call(json!({"action": "list"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "NOT_CONFIGURED", "{e}");
+        assert!(e.0.contains("LUCINA_DRIVE"), "{e}");
+        assert!(
+            e.0.contains("expected: LUCINA_DRIVE=true and a Drive grant"),
+            "the expected line names how it is turned on: {e}"
+        );
+        assert!(e.0.contains("hint: Drive is off here"), "{e}");
+
+        let e = DriveTool
+            .call(json!({"action": "day_r18"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "UNKNOWN_ACTION", "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_file_google_does_not_have_points_at_the_list() {
+        let srv = MockServer::start().await;
+        let e = env(&srv).await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files/GONE"))
+            .respond_with(
+                ResponseTemplate::new(404).set_body_json(
+                    json!({"error": {"code": 404, "message": "File not found: GONE"}}),
+                ),
+            )
+            .mount(&srv)
+            .await;
+        let c = Ctx::new(e, "ios", "s");
+        let e = DriveTool
+            .call(json!({"action": "read", "file_id": "gdrive:GONE"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "NOT_FOUND", "{e}");
+        assert!(
+            e.0.contains("File not found"),
+            "Google's own words stay: {e}"
+        );
+        assert!(
+            e.0.contains("hint: Call drive(action=\"list\")"),
+            "the hint names the call that lists real ids: {e}"
+        );
+    }
+
+    #[test]
+    fn a_googles_line_becomes_a_code_and_the_next_move() {
+        let cases = [
+            (
+                "http 401: invalid_grant",
+                "AUTH_REQUIRED",
+                "lucina google-auth drive",
+            ),
+            ("the grant is read-only", "PERMISSION_DENIED", "full grant"),
+            (
+                "http 403: permission_denied",
+                "PERMISSION_DENIED",
+                "tell the owner",
+            ),
+            (
+                "http 429: rate limit exceeded",
+                "RATE_LIMITED",
+                "wait a few seconds",
+            ),
+            (
+                "file too large: 400 MB",
+                "PRECONDITION_FAILED",
+                "open it in Drive",
+            ),
+            (
+                "http 503: backend error",
+                "UPSTREAM_UNAVAILABLE",
+                "retry once later",
+            ),
+            (
+                "an unexpected reply came back",
+                "UPSTREAM_ERROR",
+                "retry once later",
+            ),
+            (
+                "something new",
+                "UPSTREAM_ERROR",
+                "drive(action=\"list\") once",
+            ),
+        ];
+        for (line, code, needle) in cases {
+            let e = tool_err(google::GoogleError(line.into()));
+            assert_eq!(e.code(), code, "{line}");
+            assert!(e.0.starts_with(&format!("[{code}] drive: ")), "{e}");
+            assert!(e.0.contains("\ncontext: "), "{e}");
+            assert!(e.hint().is_some_and(|h| h.contains(needle)), "{line}: {e}");
+        }
+        // Only the auth one has an `expected`: it is the grant that is wrong.
+        assert!(tool_err(google::GoogleError("http 401: x".into()))
+            .0
+            .contains("expected: a live Drive grant"));
+
+        // Where a token file lives never travels to the model.
+        let e = tool_err(google::GoogleError(
+            "cannot read /home/nez/.config/lucina/drive-token.json: permission denied".into(),
+        ));
+        assert!(!e.0.contains("/home/nez"), "{e}");
+        assert!(e.0.contains("<path>"), "{e}");
+        assert_eq!(e.code(), "UPSTREAM_ERROR", "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_bogus_argument_is_named_with_its_shape() {
+        let srv = MockServer::start().await;
+        let e = env(&srv).await;
+        let c = Ctx::new(e, "ios", "s");
+
+        // No file named at all: the field, its shape, and the call that lists ids.
+        let e = DriveTool
+            .call(json!({"action": "read"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "MISSING_REQUIRED_ARG", "{e}");
+        assert!(
+            e.0.contains("drive read is missing required argument(s): file_id"),
+            "{e}"
+        );
+        assert!(
+            e.0.contains("expected: field `file_id`: the id drive(action=\"list\") prints"),
+            "{e}"
+        );
+        assert!(e.0.contains("hint: Call drive(action=\"list\")"), "{e}");
+        assert_eq!(e.to_json()["context"]["argument"], "file_id");
+
+        // Words that cannot be an id are refused before Google is asked.
+        let e = DriveTool
+            .call(json!({"action": "read", "file_id": "not an id at all"}), &c)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "INVALID_ARG_VALUE", "{e}");
+        assert!(
+            e.0.contains("file_id is not a Drive file id or link"),
+            "{e}"
+        );
+        assert!(
+            e.0.contains("expected: file_id: the id drive(action=\"list\") prints"),
+            "{e}"
+        );
+        assert!(
+            e.0.contains("hint: Call drive(action=\"list\", query=\"…\")"),
+            "{e}"
+        );
+        assert_eq!(e.to_json()["received"]["argument"], "file_id");
+
+        // A folder of the same shape: the message names the field to fix.
+        let e = DriveTool
+            .call(
+                json!({"action": "move", "file_id": "gdrive:N1", "folder_id": "zz z"}),
+                &c,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "INVALID_ARG_VALUE", "{e}");
+        assert!(e.0.contains("folder_id is not a Drive folder id"), "{e}");
+        assert_eq!(e.to_json()["context"]["argument"], "folder_id");
     }
 
     #[tokio::test]

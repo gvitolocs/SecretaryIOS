@@ -51,15 +51,32 @@ struct Args {
 pub struct DiagnosticsTool;
 
 fn server(ctx: &Ctx) -> Result<(String, String), ToolError> {
-    let url =
-        ctx.env.diagnostics_url.clone().ok_or_else(|| {
-            ToolError::new("diagnostics are not configured (LUCINA_DIAGNOSTICS_URL)")
-        })?;
+    let url = ctx.env.diagnostics_url.clone().ok_or_else(|| {
+        ToolError::diag(
+            "NOT_CONFIGURED",
+            "diagnostics are not configured (LUCINA_DIAGNOSTICS_URL)",
+        )
+        .with_context(json!({"tool": "diagnostics"}))
+        .with_hint("The crash reports are off here: tell Giuseppe, and answer from what he saw.")
+    })?;
     let file = ctx.env.diagnostics_token_file.as_ref().ok_or_else(|| {
-        ToolError::new("diagnostics are not configured (LUCINA_DIAGNOSTICS_SERVICE_TOKEN_FILE)")
+        ToolError::diag(
+            "NOT_CONFIGURED",
+            "diagnostics are not configured (LUCINA_DIAGNOSTICS_SERVICE_TOKEN_FILE)",
+        )
+        .with_context(json!({"tool": "diagnostics"}))
+        .with_hint("The service has no token for this host: tell Giuseppe; never ask him for a token value.")
     })?;
     let token = std::fs::read_to_string(file)
-        .map_err(|_| ToolError::new("diagnostics: service token unreadable"))?
+        .map_err(|_| {
+            ToolError::diag(
+                "NOT_CONFIGURED",
+                "diagnostics: service token unreadable",
+            )
+            .with_context(json!({"tool": "diagnostics"}))
+            .with_expected("the token file named by LUCINA_DIAGNOSTICS_SERVICE_TOKEN_FILE to exist and be readable")
+            .with_hint("Tell Giuseppe the diagnostics token cannot be read on this host; do not retry the call.")
+        })?
         .trim()
         .to_owned();
     Ok((url.trim_end_matches('/').to_owned(), token))
@@ -67,10 +84,14 @@ fn server(ctx: &Ctx) -> Result<(String, String), ToolError> {
 
 async fn send(req: reqwest::RequestBuilder) -> Result<reqwest::Response, ToolError> {
     let resp = req.send().await.map_err(|e| {
-        ToolError::new(format!(
-            "lucina-diagnostics unreachable: {}",
-            e.without_url()
-        ))
+        ToolError::diag(
+            "UPSTREAM_UNAVAILABLE",
+            format!("lucina-diagnostics unreachable: {}", e.without_url()),
+        )
+        .with_context(json!({"tool": "diagnostics"}))
+        .with_hint(
+            "The crash-report service is down: tell Giuseppe and try once later, do not loop.",
+        )
     })?;
     let status = resp.status();
     if status.is_success() {
@@ -78,18 +99,33 @@ async fn send(req: reqwest::RequestBuilder) -> Result<reqwest::Response, ToolErr
     }
     let body: Value = resp.json().await.unwrap_or(Value::Null);
     let message = body["error"]["message"].as_str().unwrap_or_default();
-    Err(ToolError::new(format!(
-        "lucina-diagnostics answered {}: {message}",
-        status.as_u16()
-    )))
+    let hint = match status.as_u16() {
+        401 | 403 => {
+            "The token this host presents was refused: tell Giuseppe; do not retry in a loop."
+                .to_owned()
+        }
+        404 => "Call diagnostics(action=\"recent\") to read the ids that do exist.".to_owned(),
+        429 => "Wait before the next call: the service asked for a pause.".to_owned(),
+        s if s >= 500 => {
+            "The service failed on its side: tell Giuseppe and try once later.".to_owned()
+        }
+        _ => "Reissue the call the way `expected` says, or tell Giuseppe what it answered."
+            .to_owned(),
+    };
+    Err(ToolError::diag(
+        super::http_status_code(status.as_u16()),
+        format!("lucina-diagnostics answered {}: {message}", status.as_u16()),
+    )
+    .with_context(json!({"tool": "diagnostics"}))
+    .with_hint(hint))
 }
 
 async fn json_of(req: reqwest::RequestBuilder) -> Result<Value, ToolError> {
-    send(req)
-        .await?
-        .json()
-        .await
-        .map_err(|_| ToolError::new("lucina-diagnostics: unreadable answer"))
+    send(req).await?.json().await.map_err(|_| {
+        ToolError::diag("UPSTREAM_ERROR", "lucina-diagnostics: unreadable answer")
+            .with_context(json!({"tool": "diagnostics"}))
+            .with_hint("The service answered but not as JSON: tell Giuseppe; one retry at most.")
+    })
 }
 
 fn valid_id(id: &str) -> bool {
@@ -175,17 +211,22 @@ impl Tool for DiagnosticsTool {
         .to_owned()
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
-        let a: Args = super::args(args)?;
+        let a: Args = super::args_for("diagnostics", args)?;
         let (base, token) = server(ctx)?;
         let http = &ctx.env.http;
         let id = || -> Result<String, ToolError> {
-            let id = a.id.as_deref().map(str::trim).unwrap_or_default();
-            if valid_id(id) {
-                Ok(id.to_owned())
+            let raw = a.id.as_deref().map(str::trim).unwrap_or_default();
+            if valid_id(raw) {
+                Ok(raw.to_owned())
             } else {
-                Err(ToolError::new(
-                    "id: a report id like dg_0123456789abcdef (from recent)",
-                ))
+                Err(ToolError::diag(
+                    "INVALID_ARG_VALUE",
+                    format!("{raw:?} is not a diagnostics report id"),
+                )
+                .with_context(json!({"tool": "diagnostics", "action": format!("{:?}", a.action).to_ascii_lowercase()}))
+                .with_received(json!({"id": raw}))
+                .with_expected("`id`: like dg_0123456789abcdef — dg_ and 16 hex characters, from the recent list")
+                .with_hint("Call diagnostics(action=\"recent\") first: every report it lists carries its `id`."))
             }
         };
         match a.action {
@@ -273,7 +314,14 @@ impl Tool for DiagnosticsTool {
                 let id = id()?;
                 let name = a.name.as_deref().map(str::trim).unwrap_or_default();
                 if !valid_name(name) {
-                    return Err(ToolError::new("name: an attachment name from get"));
+                    return Err(ToolError::diag(
+                        "INVALID_ARG_VALUE",
+                        "diagnostics file needs an attachment `name`",
+                    )
+                    .with_context(json!({"tool": "diagnostics", "action": "file"}))
+                    .with_received(json!({"name": name.chars().take(100).collect::<String>()}))
+                    .with_expected("`name`: one of the attachment names `get` lists (letters, digits, . - _), e.g. \"main.log\"")
+                    .with_hint("Call diagnostics(action=\"get\", id=...) first: its `attachments` are the only names that exist."));
                 }
                 let from_start = a.from_start.unwrap_or(false);
                 let resp = send(
@@ -290,10 +338,14 @@ impl Tool for DiagnosticsTool {
                     .get("x-full-size")
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.parse::<u64>().ok());
-                let t = resp
-                    .text()
-                    .await
-                    .map_err(|_| ToolError::new("attachment unreadable"))?;
+                let t = resp.text().await.map_err(|_| {
+                    ToolError::diag(
+                        "UPSTREAM_ERROR",
+                        format!("the attachment {name:?} could not be read"),
+                    )
+                    .with_context(json!({"tool": "diagnostics", "action": "file"}))
+                    .with_hint("Tell Giuseppe this attachment came through broken; `get` still gives the stack and the log end.")
+                })?;
                 let text = if from_start {
                     t.chars().take(FILE_CHARS).collect()
                 } else {
@@ -308,6 +360,78 @@ impl Tool for DiagnosticsTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn off_without_a_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(
+            Arc::new(crate::ToolEnv::new(dir.path(), chrono_tz::Europe::Rome)),
+            "web",
+            "s",
+        );
+        let e = DiagnosticsTool
+            .call(json!({"action": "recent"}), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "NOT_CONFIGURED");
+        assert!(e.to_string().contains("LUCINA_DIAGNOSTICS_URL"), "{e}");
+        assert!(
+            e.to_string()
+                .contains("hint: The crash reports are off here"),
+            "{e}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bad_id_is_refused_before_the_service_is_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "t\n").unwrap();
+        let mut env = crate::ToolEnv::new(dir.path(), chrono_tz::Europe::Rome);
+        env.diagnostics_url = Some("http://127.0.0.1:1".into());
+        env.diagnostics_token_file = Some(token);
+        let ctx = Ctx::new(Arc::new(env), "web", "s");
+
+        let e = DiagnosticsTool
+            .call(json!({"action": "get", "id": "dg_../../etc/passw"}), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "INVALID_ARG_VALUE");
+        assert_eq!(e.to_json()["context"]["action"], "get");
+        assert!(
+            e.to_string()
+                .contains("expected: `id`: like dg_0123456789abcdef"),
+            "{e}"
+        );
+        assert!(
+            e.to_string()
+                .contains("hint: Call diagnostics(action=\"recent\") first"),
+            "{e}"
+        );
+
+        let e = DiagnosticsTool
+            .call(
+                json!({"action": "file", "id": "dg_0123456789abcdef", "name": "../index.sqlite"}),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "INVALID_ARG_VALUE");
+        assert!(
+            e.to_string()
+                .contains("hint: Call diagnostics(action=\"get\""),
+            "{e}"
+        );
+
+        // The service itself being down is an upstream stop, not a bad call.
+        let e = DiagnosticsTool
+            .call(json!({"action": "recent"}), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "UPSTREAM_UNAVAILABLE");
+        assert!(e.to_string().contains("hint:"), "{e}");
+    }
 
     #[test]
     fn ids_names_and_schema() {
