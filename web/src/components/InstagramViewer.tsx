@@ -26,26 +26,33 @@ function reasonOf(code: string): string {
 
 export default function InstagramViewer(props: {
   slides: Slide[];
-  start: number;
+  /**
+   * The slide shown, by its stable key (IGW-06). The owner (InstagramOpened) keeps this across slides changes, so a
+   * `mergeFirstPage` prepend stays anchored on the same picture instead of jumping by the count added in front. When the
+   * key is no longer in `slides` (a shrink), `slide()` is undefined and the viewer shows a clean removed state.
+   */
+  selectedKey: string;
+  /** The visible slide changed (a swipe, an arrow): report its key. */
+  onKey: (key: string) => void;
   username: string;
   /** Items already in the Gallery (the Archive): no save buttons. */
   archived?: boolean;
   onClose: () => void;
   /** Called when the viewer gets near the end of the slides, so the page can load more. */
   onNearEnd?: () => void;
-  /** The slide shown changed (so the tiles can come back on it). */
-  onIndex?: (index: number) => void;
   /** Back to the tiles (the top bar's grid button and G); without it there is no grid button. */
   onGrid?: () => void;
   /** Stories and highlights: no panel, the info as an overlay with the controls. */
   story?: boolean;
 }) {
-  const [index, setIndex] = createSignal(Math.max(0, Math.min(props.start, props.slides.length - 1)));
   const [saves, setSaves] = createSignal<Record<string, SaveState>>({});
   const [toast, setToast] = createSignal("");
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
-  const slide = createMemo(() => props.slides[index()]);
+  // The shown slide by key, not by a frozen position: it survives a prepend (same key → new, larger index) and a shrink
+  // (key gone → -1 → the removed state below) instead of pointing at a different picture or an undefined slot.
+  const pos = createMemo(() => props.slides.findIndex((s) => s.key === props.selectedKey));
+  const slide = createMemo(() => (pos() >= 0 ? props.slides[pos()] : undefined));
   const total = () => props.slides.length;
   const stateOf = (key: string): SaveState => saves()[key] ?? "idle";
   const siblings = createMemo(() => {
@@ -66,7 +73,8 @@ export default function InstagramViewer(props: {
   );
   // The slide on screen and its neighbours are never shown on an expired link.
   createEffect(() => {
-    const i = index();
+    const i = pos();
+    if (i < 0) return;
     for (const s of props.slides.slice(Math.max(0, i - 1), i + 2)) {
       for (const url of [s.url, s.thumbUrl]) {
         if (!url || !isExpired(url) || untrack(signed)[url]) continue;
@@ -117,8 +125,15 @@ export default function InstagramViewer(props: {
 
   onCleanup(() => clearTimeout(toastTimer));
 
-  createEffect(on(index, (i) => total() - i <= 3 && props.onNearEnd?.()));
-  createEffect(on(index, (i) => props.onIndex?.(i), { defer: true }));
+  createEffect(on(pos, (i) => i >= 0 && total() - i <= 3 && props.onNearEnd?.()));
+
+  /** Move to a slide position (clamped), reported back to the owner by key. */
+  function goTo(i: number): void {
+    const n = props.slides.length;
+    if (n === 0) return;
+    const key = props.slides[Math.max(0, Math.min(i, n - 1))]!.key;
+    if (key !== props.selectedKey) props.onKey(key);
+  }
 
   function onKeyDown(e: KeyboardEvent): boolean {
     if ((e.key !== "g" && e.key !== "G") || !props.onGrid || e.metaKey || e.ctrlKey || e.altKey) return false;
@@ -199,37 +214,51 @@ export default function InstagramViewer(props: {
 
   return (
     <>
-      <PhotoViewer
-        class={props.story ? "ig-story-viewer" : undefined}
-        overlay={props.story ? <StoryOverlay /> : undefined}
-        items={items()}
-        index={index()}
-        onIndex={setIndex}
-        onClose={() => props.onClose()}
-        label={(n, count) => t("instagram.position", { n, total: count })}
-        onKeyDown={onKeyDown}
-        toolbar={<Toolbar />}
-        panel={!props.story && hasPanel() ? <Panel /> : undefined}
-        renderVideo={({ item, current }) =>
-          current ? (
-            <video
-              class="pv-video"
-              src={item.src ?? undefined}
-              poster={item.poster ?? undefined}
-              controls
-              autoplay
-              loop
-              playsinline
-              preload="auto"
-              ref={(el) => {
-                el.muted = true;
-              }}
-            />
-          ) : (
-            <Show when={item.poster}>{(poster) => <img class="pv-img" src={poster()} alt="" draggable={false} />}</Show>
-          )
+      <Show
+        when={pos() >= 0}
+        fallback={
+          <Portal>
+            <div class="ig-removed" role="dialog" aria-modal="true" aria-label={t("instagram.title")}>
+              <p class="ig-removed__msg">{t("instagram.itemRemoved")}</p>
+              <button type="button" class="pv-btn ig-removed__close" onClick={() => props.onClose()}>
+                {t("instagram.close")}
+              </button>
+            </div>
+          </Portal>
         }
-      />
+      >
+        <PhotoViewer
+          class={props.story ? "ig-story-viewer" : undefined}
+          overlay={props.story ? <StoryOverlay /> : undefined}
+          items={items()}
+          index={pos()}
+          onIndex={goTo}
+          onClose={() => props.onClose()}
+          label={(n, count) => t("instagram.position", { n, total: count })}
+          onKeyDown={onKeyDown}
+          toolbar={<Toolbar />}
+          panel={!props.story && hasPanel() ? <Panel /> : undefined}
+          renderVideo={({ item, current }) =>
+            current ? (
+              <video
+                class="pv-video"
+                src={item.src ?? undefined}
+                poster={item.poster ?? undefined}
+                controls
+                autoplay
+                loop
+                playsinline
+                preload="auto"
+                ref={(el) => {
+                  el.muted = true;
+                }}
+              />
+            ) : (
+              <Show when={item.poster}>{(poster) => <img class="pv-img" src={poster()} alt="" draggable={false} />}</Show>
+            )
+          }
+        />
+      </Show>
       <Portal>
         <div class="ig-toast" role="status" aria-live="polite">
           {toast()}
