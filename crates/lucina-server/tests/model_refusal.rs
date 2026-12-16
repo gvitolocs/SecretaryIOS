@@ -8,7 +8,9 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use common::{harness, script, H};
@@ -354,27 +356,58 @@ async fn a_share_out_of_credit_says_the_credit_sentence() {
     says_nothing_of_the_provider(done["reply"].as_str().unwrap());
 }
 
-/// The harness (dsh-remote) is a JSON-RPC server, which the fake DeepSeek is not, so a job that runs
-/// gets this little one: every call is a task that finished with a short result.
-async fn harness_server() -> String {
-    async fn call(axum::Json(v): axum::Json<Value>) -> axum::Json<Value> {
-        axum::Json(json!({
-            "jsonrpc": "2.0",
-            "id": v["id"],
-            "result": {"content": [{"type": "text", "text": json!({"status": "completed", "output": "the logs look fine"}).to_string()}]}
-        }))
-    }
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            axum::Router::new().route("/", axum::routing::post(call)),
-        )
-        .await
-        .unwrap()
-    });
-    format!("http://{addr}")
+/// The DeepSeek Harness is retired: a `cursor_task` job runs as a Lucina Agents run, so a queued job
+/// gets a stand-in daemon on a private unix socket (the live daemon is never touched) and a workspace
+/// a test may write to. Every agent it is asked for is one that already finished.
+fn agentd() -> &'static std::path::Path {
+    static ONCE: OnceLock<std::path::PathBuf> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        // Leaked: the socket lives as long as the process, shared by every harness of this binary.
+        let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+        let socket = dir.path().join("agentd.sock");
+        std::env::set_var("LUCINA_WORK_WORKSPACE", dir.path().join("workspace"));
+        std::env::set_var("LUCINA_AGENTD_SOCKET", &socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { continue };
+                std::thread::spawn(move || {
+                    let mut rd = BufReader::new(conn.try_clone().unwrap());
+                    let mut line = String::new();
+                    if rd.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut words = line.split_whitespace();
+                    let method = words.next().unwrap_or("").to_owned();
+                    let path = words.next().unwrap_or("").to_owned();
+                    loop {
+                        let mut h = String::new();
+                        if rd.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    let tail = path.split('?').next().unwrap_or("");
+                    let out = match (method.as_str(), tail) {
+                        ("POST", "/agents") => json!({"id": "ag-1", "status": "running"}),
+                        (_, p) if p.ends_with("/wait") => json!({
+                            "status": "idle",
+                            "lastMessage": "the logs look fine"
+                        }),
+                        _ => json!({"id": "ag-1", "status": "idle"}),
+                    };
+                    let text = out.to_string();
+                    let _ = conn.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                            text.len()
+                        )
+                        .as_bytes(),
+                    );
+                });
+            }
+        });
+        socket
+    })
 }
 
 /// The job record once its own task has settled it.
@@ -390,24 +423,18 @@ async fn settled_job(h: &H, id: &str) -> (String, Option<String>) {
     panic!("job {id} never finished");
 }
 
-/// A queued job: the harness ran, and the call that has to tell the owner about it is refused. This
+/// A queued job: the agent ran, and the call that has to tell the owner about it is refused. This
 /// text reaches the job record, his timeline and his phone, so it is the class of the failure — the
 /// provider's body went to `e.to_string()`, which is what used to be written here.
 #[tokio::test]
 async fn a_queued_job_that_cannot_report_says_the_class_of_the_failure() {
-    let dsh = harness_server().await;
+    let _agentd = agentd();
     let h = harness(
         script(planned_reply(
             r#"{"action":"cursor_task","prompt":"check the build logs"}"#,
             402,
         )),
-        |c| {
-            c.dsh.enabled = true;
-            c.dsh.token = Some("t".into());
-            c.dsh.url = dsh.clone();
-            c.dsh.poll = Duration::from_millis(20);
-            c.dsh.timeout = Duration::from_secs(10);
-        },
+        |_| {},
     )
     .await;
     let data = h
@@ -430,7 +457,7 @@ async fn a_queued_job_that_cannot_report_says_the_class_of_the_failure() {
         .map(|i| i["text"].as_str().unwrap_or("").to_owned())
         .collect();
     assert!(
-        texts.contains(&format!("Harness task failed: {CREDIT_EN}")),
+        texts.contains(&format!("Lucina Agents task failed: {CREDIT_EN}")),
         "{texts:?}"
     );
 }
@@ -440,19 +467,13 @@ async fn a_queued_job_that_cannot_report_says_the_class_of_the_failure() {
 /// no known class is the plain sentence, not the provider's words.
 #[tokio::test]
 async fn a_queued_job_says_its_failure_in_the_language_of_its_turn() {
-    let dsh = harness_server().await;
+    let _agentd = agentd();
     let h = harness(
         script(planned_reply(
             r#"{"action":"cursor_task","prompt":"check the build logs"}"#,
             422,
         )),
-        |c| {
-            c.dsh.enabled = true;
-            c.dsh.token = Some("t".into());
-            c.dsh.url = dsh.clone();
-            c.dsh.poll = Duration::from_millis(20);
-            c.dsh.timeout = Duration::from_secs(10);
-        },
+        |_| {},
     )
     .await;
     let data = h.chat("kan du lige tjekke build-logfilerne").await;

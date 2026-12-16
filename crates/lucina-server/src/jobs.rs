@@ -2,14 +2,18 @@
 //! `src/secretary-api.js`): long planner actions run in the background and
 //! report on the timeline and `GET /jobs/:id`.
 //!
-//! - `cursor_task` and `spreadsheet_update_task` run on the DeepSeek
-//!   Harness through dsh-remote (`src/dsh-remote-client.js`), as on
-//!   lucina-nez. `LUCINA_JOBS=false` (shadow mode) makes Harness "not
-//!   ready", so these answer with Node's blocker text and start nothing.
+//! - `cursor_task` and `spreadsheet_update_task` run through Lucina Agents
+//!   (`crate::act`): the DeepSeek Harness (dsh-remote) is retired, so the
+//!   blocker reads the agentd socket. `LUCINA_JOBS=false` (shadow mode) makes
+//!   these answer with the blocker text and start nothing.
 //! - `generate_image`: ComfyUI is not configured on this host (Node blocker).
 //! - `oracle_monitor_task`: disabled on nezopt (Node's fixed reply).
 //! - `graph_task` and `social_post_task` stay with the Node Lucina (rclone,
 //!   Poko tokens); the job fails with a clear reason (port plan Q3/Q4).
+//!
+//! [`sanitize_task_prompt`] and [`spreadsheet_prompt`] are the prompts the agents get;
+//! [`run_harness`] and [`DshConfig`] are the retired dsh-remote transport, kept and tested
+//! (`tests/harness.rs`) but no route calls them.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -31,7 +35,7 @@ pub const ASYNC_ACTIONS: [&str; 9] = [
 /// `asyncActionLabel`.
 pub fn label(action: &str) -> &'static str {
     match action {
-        "cursor_task" => "Harness task",
+        "cursor_task" => "Lucina Agents task",
         "oracle_monitor_task" => "Oracle monitor task",
         "spreadsheet_update_task" => "spreadsheet update",
         "graph_task" => "graph task",
@@ -112,25 +116,16 @@ impl DshConfig {
             h => format!("su {h}"),
         }
     }
-
-    /// `projectWorkSkillName`.
-    pub fn skill_name(&self) -> &'static str {
-        if self.ready() {
-            "Harness project work"
-        } else {
-            "Cursor project work"
-        }
-    }
 }
 
 /// `asyncActionBlocker`: why the action cannot start, or `None`.
 pub fn blocker(plan: &Value, dsh: &DshConfig) -> Option<String> {
     match plan["action"].as_str().unwrap_or("") {
-        "cursor_task" | "spreadsheet_update_task" if !dsh.ready() => Some(format!(
-            "{} is not ready {}, so I cannot run that action yet.",
-            dsh.skill_name(),
+        "cursor_task" | "spreadsheet_update_task" if !dsh.enabled => Some(format!(
+            "Project work is off on this runtime {}, so I cannot run that action yet.",
             dsh.host_phrase()
         )),
+        "cursor_task" | "spreadsheet_update_task" => crate::act::blocker(),
         "computer_task" if !lucina_computer_use::shared_client().ready() => {
             Some("My own computer is switched off on this runtime.".into())
         }
@@ -397,15 +392,28 @@ mod tests {
     fn blockers_and_sanitizer() {
         let get = |k: &str| (k == "DSH_REMOTE_TOKEN").then(|| "t".to_owned());
         let off = DshConfig::from_lookup(&get, false, "nezopt");
+        let expected =
+            "Project work is off on this runtime su nezopt (server AI), so I cannot run that action yet.";
+        assert_eq!(blocker(&json!({"action": "cursor_task"}), &off).unwrap(), expected);
         assert_eq!(
-            blocker(&json!({"action": "cursor_task"}), &off).unwrap(),
-            "Cursor project work is not ready su nezopt (server AI), so I cannot run that action yet."
+            blocker(&json!({"action": "spreadsheet_update_task"}), &off).unwrap(),
+            expected
         );
         let on = DshConfig::from_lookup(&get, true, "nezopt");
-        assert!(blocker(&json!({"action": "cursor_task"}), &on).is_none());
+        // Jobs on: a dsh-remote token no longer decides; the agents' daemon does. Whatever
+        // `act::blocker` says here is what the owner is told (its own cases are in tests/harness.rs).
+        assert_eq!(
+            blocker(&json!({"action": "cursor_task"}), &on),
+            crate::act::blocker()
+        );
+        assert_eq!(
+            blocker(&json!({"action": "spreadsheet_update_task"}), &on),
+            crate::act::blocker()
+        );
         assert!(blocker(&json!({"action": "generate_image"}), &on)
             .unwrap()
             .starts_with("ComfyUI"));
+        assert!(blocker(&json!({"action": "graph_task"}), &on).is_none());
         assert_eq!(sanitize_task_prompt("a\u{200B}b").unwrap(), "ab");
         assert!(sanitize_task_prompt("a\u{202E}b").is_err());
         assert!(spreadsheet_prompt("patrimony", "x", "y", "").contains("drive:patrimony.xlsx"));

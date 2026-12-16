@@ -178,6 +178,8 @@ pub struct Config {
     pub tasks_enabled: bool,
     pub outfit_enabled: bool,
     pub app_notify: bool,
+    /// `LUCINA_JOBS` (default true): app jobs run at all (`false` is shadow mode).
+    pub jobs_enabled: bool,
     /// dsh-remote for app jobs (`DSH_REMOTE_*`; `LUCINA_JOBS=false` turns
     /// Harness jobs off, e.g. in shadow mode).
     pub dsh: crate::jobs::DshConfig,
@@ -380,7 +382,7 @@ impl std::fmt::Debug for Config {
             .field("calendar", &self.calendar_enabled)
             .field("tasks", &self.tasks_enabled)
             .field("outfit", &self.outfit_enabled)
-            .field("jobs", &self.dsh.enabled)
+            .field("jobs", &self.jobs_enabled)
             .field("secrets_config", &self.secrets_config)
             .field("bitvavo", &self.bitvavo.bin.is_some())
             .field("meshy", &self.meshy.enabled)
@@ -619,6 +621,7 @@ impl Config {
             tasks_enabled: flag("LUCINA_TASKS", false),
             outfit_enabled: flag("LUCINA_AVATAR_OUTFIT", false),
             app_notify: flag("LUCINA_APP_NOTIFY", false),
+            jobs_enabled,
             dsh: crate::jobs::DshConfig::from_lookup(&get, jobs_enabled, &host_label),
             image_jobs: get("IMAGE_PROVIDER").as_deref().map(str::trim) == Some("comfyui")
                 && get("COMFYUI_BASE_URL").is_some(),

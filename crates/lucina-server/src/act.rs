@@ -5,6 +5,9 @@
 //! - [`brief`]: the agent's prompt, from his words and the device he asked from. Pure.
 //! - [`run`]: start the agent, poll it until it finishes or the time cap, read its final message
 //!   through agentd (`POST /agents/{id}/wait` has it as `lastMessage`), word it for the owner.
+//! - [`project`], [`spreadsheet`], [`bot_hospital_repair`]: the jobs that work in his project or on
+//!   his Drive (`cursor_task`, `spreadsheet_update_task`) and the Bot Hospital's repair run through
+//!   the same agent in [`workspace`], not through the retired dsh-remote Harness.
 //! - [`crate::config::ActConfig`]: what she runs it with (`LUCINA_ACT_*`): a free opencode model
 //!   and a mode that doesn't ask, never the flaw dispatcher's Claude policy.
 //! - [`Hands`]: what [`run`] does to the world, so a test can stand in for agentd.
@@ -253,6 +256,18 @@ where
     Ok((reply, raw))
 }
 
+/// The owner is told the class of the model's refusal, never the provider's own words: this text
+/// reaches the job record, the timeline and his phone, so the provider's body goes to the log only.
+fn reply_failed(st: &AppState, job_id: &str, e: &lucina_llm::LlmError) -> String {
+    tracing::error!(job_id = %job_id, error = %e, "act job reply call failed");
+    crate::planner::model_error_text_with(
+        e,
+        &crate::planner::turn_lang(),
+        crate::planner::CardHolder::read(st),
+    )
+    .to_owned()
+}
+
 /// The job body of an `agent_task`: [`run`] over agentd, worded by the planner.
 pub async fn job(
     st: &AppState,
@@ -283,17 +298,7 @@ pub async fn job(
                 "Answer in 1-3 short sentences. Say what the agent did, or what blocked it. No raw logs.",
             )
             .await
-            .map_err(|e| {
-                // This text is what the owner reads about the job: the class of the model's refusal,
-                // never the provider's own words, which go to the log.
-                tracing::error!(job_id = %job_id, error = %e, "agent job reply call failed");
-                crate::planner::model_error_text_with(
-                    &e,
-                    &crate::planner::turn_lang(),
-                    crate::planner::CardHolder::read(st),
-                )
-                .to_owned()
-            })
+            .map_err(|e| reply_failed(st, job_id, &e))
     })
     .await
 }
@@ -308,6 +313,116 @@ pub fn blocker() -> Option<String> {
                 .into(),
         )
     }
+}
+
+// ------------------------------------------------- project and spreadsheet work
+
+/// Where project work runs: `LUCINA_WORK_WORKSPACE`, else the workspace of [`crate::jobs::DshConfig`]
+/// (`DSH_REMOTE_WORKSPACE`, then `HERMES_HARNESS_WORKSPACE`, then the SecretaryIOS checkout).
+pub fn workspace(st: &AppState) -> std::path::PathBuf {
+    std::env::var_os("LUCINA_WORK_WORKSPACE")
+        .map(std::path::PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::PathBuf::from(&st.cfg.dsh.workspace))
+}
+
+/// One task of the workspace through Lucina Agents: the prompt, sanitized, to an agent in
+/// [`workspace`], and the planner's wording of what it did (`skill`, `instruction`).
+async fn workspace_task(
+    st: &AppState,
+    t: &crate::planner::TurnInput<'_>,
+    prompt: &str,
+    skill: &str,
+    instruction: &str,
+    job_id: &str,
+) -> Result<(String, String), String> {
+    let prompt = crate::jobs::sanitize_task_prompt(prompt)?;
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        return Err("Lucina Agents task prompt is empty".into());
+    }
+    let act = &st.cfg.act;
+    let cwd = workspace(st);
+    let title = format!("Lucina Agents: {}", clip(prompt, 60));
+    run(&AgentdHands, act, prompt, &title, &cwd, Timing::of(act), |answer| async move {
+        st.planner
+            .generate_skill_reply(t, skill, &answer, instruction)
+            .await
+            .map_err(|e| reply_failed(st, job_id, &e))
+    })
+    .await
+}
+
+/// The `cursor_task` job body: the planner's prompt for the project, through Lucina Agents.
+pub async fn project(
+    st: &AppState,
+    t: &crate::planner::TurnInput<'_>,
+    prompt: &str,
+    job_id: &str,
+) -> Result<(String, String), String> {
+    workspace_task(
+        st,
+        t,
+        prompt,
+        "Lucina Agents",
+        "Answer in 1-3 short sentences. Say what was done or found. Do not dump raw logs.",
+        job_id,
+    )
+    .await
+}
+
+/// The `spreadsheet_update_task` job body: [`crate::jobs::spreadsheet_prompt`] through Lucina
+/// Agents, and a reply that says "updated" only on the agent's own `Verification: PASS`.
+pub async fn spreadsheet(
+    st: &AppState,
+    t: &crate::planner::TurnInput<'_>,
+    spreadsheet_name: &str,
+    instruction: &str,
+    user_text: &str,
+    memory: &str,
+    job_id: &str,
+) -> Result<(String, String), String> {
+    let prompt = crate::jobs::spreadsheet_prompt(spreadsheet_name, instruction, user_text, memory);
+    workspace_task(
+        st,
+        t,
+        &prompt,
+        "Google Drive spreadsheet update through Lucina Agents",
+        "Answer in 1-3 short sentences. Say updated only if the result contains \"Verification: PASS\"; otherwise say it was not confirmed.",
+        job_id,
+    )
+    .await
+}
+
+/// The Bot Hospital repair: `None` when there is nothing to run it with (jobs off, or no agentd),
+/// else the agent's own answer to the repair prompt.
+pub async fn bot_hospital_repair(st: &AppState, prompt: &str) -> Option<Result<String, String>> {
+    if !st.cfg.jobs_enabled || !crate::agentd::socket_path().exists() {
+        return None;
+    }
+    let prompt = match crate::jobs::sanitize_task_prompt(prompt) {
+        Ok(p) => {
+            let p = p.trim();
+            if p.is_empty() {
+                return Some(Err("Bot Hospital repair prompt is empty".into()));
+            }
+            p.to_owned()
+        }
+        Err(e) => return Some(Err(e)),
+    };
+    let act = &st.cfg.act;
+    let cwd = workspace(st);
+    let out = run(
+        &AgentdHands,
+        act,
+        &prompt,
+        "Bot Hospital repair",
+        &cwd,
+        Timing::of(act),
+        |answer| async move { Ok::<String, String>(answer) },
+    )
+    .await;
+    Some(out.map(|(_, answer)| answer))
 }
 
 #[cfg(test)]

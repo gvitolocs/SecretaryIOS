@@ -75,7 +75,7 @@ pub struct Capabilities {
     pub presence: bool,
     pub outfit: bool,
     pub secretary_server: bool,
-    /// `HERMES_HARNESS_ENABLED` or `DSH_REMOTE_ENABLED` (default true).
+    /// Lucina Agents' daemon is up, or `HERMES_HARNESS_ENABLED` / `DSH_REMOTE_ENABLED` (default true).
     pub project_work: bool,
     /// `COMFYUI_BASE_URL` set.
     pub images: bool,
@@ -124,7 +124,9 @@ impl Capabilities {
             outfit: is_true("LUCINA_AVATAR_OUTFIT"),
             secretary_server: get("LUCINA_SECRETARY_SERVER_URL")
                 .is_some_and(|u| !u.trim().is_empty()),
-            project_work: is_true("HERMES_HARNESS_ENABLED") || not_false("DSH_REMOTE_ENABLED"),
+            project_work: crate::agentd::socket_path().exists()
+                || is_true("HERMES_HARNESS_ENABLED")
+                || not_false("DSH_REMOTE_ENABLED"),
             images: get("COMFYUI_BASE_URL").is_some_and(|u| !u.trim().is_empty()),
             web: not_false("LUCINA_WEB_CRAWL_ENABLED"),
             oracle_monitor: is_true("LUCINA_ORACLE_MONITOR_ENABLED"),
@@ -267,7 +269,7 @@ impl Capabilities {
             "Long-term memory in Honcho across sessions, plus the recent turns of each chat.",
             None,
         );
-        add(self.project_work, "Project work on nezopt through DeepSeek Harness: code, logs, checks (runs as a background job).", None);
+        add(self.project_work, "Project work on nezopt through Lucina Agents: code, logs, checks (runs as a background job).", None);
         add(self.images, "Image generation with ComfyUI.", None);
         add(
             true,
