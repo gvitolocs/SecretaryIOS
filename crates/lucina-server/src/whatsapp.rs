@@ -3848,10 +3848,10 @@ mod tests {
         // No invented acknowledgement: there was no work behind it to acknowledge.
         assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
         assert_eq!(h.shared.activity.lock().unwrap().len(), 0);
-        let errs = h.shared.errors.lock().unwrap();
+        // Cloned, not borrowed: the assertions below wait on a second responder.
+        let errs = h.shared.errors.lock().unwrap().clone();
         assert_eq!(errs.len(), 1);
         assert_eq!(errs[0].0, "whatsapp reasoning failed");
-        drop(errs);
         // And a responder with no reasoning at all is the same story, told the same way.
         let bare = harness(giuseppe());
         assert_eq!(
@@ -3987,7 +3987,7 @@ mod tests {
     #[test]
     fn one_sender_is_one_session_whatever_they_are_titled() {
         assert_eq!(sender_slug("+45 66 77 87 02"), "4566778702");
-        assert_eq!(sender_slug("ShakkiHo"), "shakkoho");
+        assert_eq!(sender_slug("ShakkiHo"), "shakkiho");
         assert_eq!(sender_slug("  Mor. "), "mor");
         assert_eq!(sender_slug("👍 ❗"), "user", "nothing to key on");
     }
@@ -4086,7 +4086,7 @@ mod tests {
            </hierarchy>"#;
         // Case and spacing are WhatsApp's, not ours.
         assert_eq!(
-            find_chat_row_center(xml, WA_PKG, " shakkoho "),
+            find_chat_row_center(xml, WA_PKG, " shakkiho "),
             Some((200, 650))
         );
         assert_eq!(find_chat_row_center(xml, WA_PKG, "LENA"), Some((200, 380)));
@@ -4103,7 +4103,7 @@ mod tests {
         let reply = "Got it — logged this bug (flaw-1).";
         let url = whatsapp_deep_link("4566778702", reply).unwrap();
         assert!(url.starts_with("https://api.whatsapp.com/send?phone=4566778702&text="));
-        assert!(url.chars().all(|c| c.is_ascii()), "{url}");
+        assert!(url.is_ascii(), "{url}");
         assert!(!url.contains(' '), "a URL holds no raw space");
         // The one `&` is the separator we wrote ourselves.
         assert_eq!(url.matches('&').count(), 1, "{url}");
