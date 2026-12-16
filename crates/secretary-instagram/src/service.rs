@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
@@ -189,10 +190,22 @@ fn media_error(e: UpstreamError) -> ServiceError {
     }
 }
 
+/// A saved item's original that did not arrive: the Gallery is the upstream, and a broken fetch is
+/// never the item being gone (only its 404 says that).
+fn gallery_failed<E>(_: E) -> SignedError {
+    SignedError::Service(ServiceError::Upstream)
+}
+
 pub struct ServiceConfig {
     pub spool_dir: PathBuf,
     /// lucina-media's loopback base, e.g. `http://127.0.0.1:8830`.
     pub ingest_url: String,
+    /// lucina-media's `X-Media-Upstream-Key`, set when this service and the Gallery live on
+    /// different machines. A saved item with no local copy is then fetched over
+    /// `GET /v1/media/items/{id}/original` and cached here: the loopback `/internal/v1/…/path`
+    /// only the Gallery's own machine can answer, and it names a file this one does not have.
+    /// Unset: the co-located setup, where that path is followed and the file is read directly.
+    pub media_upstream_key: Option<String>,
     /// Where the watch list and the archive index live.
     pub state_dir: PathBuf,
     /// secretary-server's base URL and the file holding Lucina's `svc_…` token, for the owner's
@@ -235,6 +248,7 @@ impl ServiceConfig {
         ServiceConfig {
             spool_dir,
             ingest_url,
+            media_upstream_key: None,
             state_dir,
             notify_url: None,
             notify_token_file: None,
@@ -2413,7 +2427,10 @@ impl Service {
         Ok(json!({"items": items, "nextCursor": next.map(|n| n.to_string())}))
     }
 
-    /// The file of a saved item, read from where lucina-media keeps it (its loopback tells us).
+    /// The file of a saved item. What this machine has is what is served: the save left its own
+    /// copy in the cache, and that copy is the item. Only without one does the Gallery come in —
+    /// over HTTP where its key is configured (another machine), over the loopback path where the
+    /// two services share a disk.
     pub async fn archive_file(
         &self,
         exp: i64,
@@ -2427,6 +2444,28 @@ impl Service {
             .archive
             .find(media_id)
             .ok_or(SignedError::Service(ServiceError::NotFound))?;
+        let local_key = saved
+            .cache_key
+            .clone()
+            .unwrap_or_else(|| cache_key(&format!("archive:{media_id}")));
+        if let Some(f) = self.cached_media(&local_key) {
+            return Ok(f);
+        }
+        if let Some(up_key) = self.cfg.media_upstream_key.as_deref() {
+            // One fetch per key at a time: two views of the same story must not both put the
+            // Gallery on the wire, and the second takes what the first committed.
+            let slot = register(&self.inflight, &local_key);
+            let flight = slot.flight.clone();
+            let guard = flight.owner.lock().await;
+            let r = match self.cached_media(&local_key) {
+                Some(f) => Ok(f),
+                None => self.fetch_gallery_file(media_id, &saved, &local_key, up_key).await,
+            };
+            drop(guard);
+            drop(slot);
+            return r;
+        }
+        // Co-located: lucina-media's loopback says where the item's file is.
         let resp = self
             .http
             .get(format!(
@@ -2454,6 +2493,68 @@ impl Service {
             .len();
         let ctype = ctype_for_ext(ext_for_ctype(&saved.mime).unwrap_or(""))
             .unwrap_or("application/octet-stream");
+        Ok(MediaFile { path, ctype, len })
+    }
+
+    /// The Gallery's original over HTTP, into the cache under `key`, pinned as the others are.
+    async fn fetch_gallery_file(
+        &self,
+        media_id: &str,
+        saved: &Saved,
+        key: &str,
+        up_key: &str,
+    ) -> Result<MediaFile, SignedError> {
+        let mut resp = self
+            .http
+            .get(format!(
+                "{}/v1/media/items/{media_id}/original",
+                self.cfg.ingest_url.trim_end_matches('/')
+            ))
+            .header("x-media-upstream-key", up_key)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .map_err(gallery_failed)?;
+        let status = resp.status().as_u16();
+        if status == 404 || status == 410 {
+            return Err(SignedError::Service(ServiceError::NotFound));
+        }
+        if !resp.status().is_success() {
+            return Err(SignedError::Service(ServiceError::Upstream));
+        }
+        let answered = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        // The extension is the name the cache keeps the file under, and `DiskCache::find_media`
+        // only looks for the ones `MEDIA_TYPES` has: an answer of another type is filed under the
+        // kind the archive index recorded for it, or the next view misses its own copy.
+        let ext = ext_for_ctype(&answered)
+            .or_else(|| ext_for_ctype(&saved.mime))
+            .unwrap_or(if saved.kind == "video" { "mp4" } else { "jpg" });
+        // A name of its own for every write, so two fetches of one key cannot truncate each other's
+        // file; the guard takes a half file with it on any error (IGB-06). Kept from before it
+        // lands, as elsewhere, so its own arrival cannot evict it.
+        self.cache.pin(key);
+        let tmp = self.cache.tmp_media(key);
+        let mut part = crate::cache::PartGuard::new(tmp.clone());
+        let mut f = tokio::fs::File::create(&tmp).await.map_err(gallery_failed)?;
+        let mut written: u64 = 0;
+        while let Some(chunk) = resp.chunk().await.map_err(gallery_failed)? {
+            written += chunk.len() as u64;
+            f.write_all(&chunk).await.map_err(gallery_failed)?;
+        }
+        f.flush().await.map_err(gallery_failed)?;
+        drop(f);
+        if written == 0 {
+            return Err(SignedError::Service(ServiceError::Upstream));
+        }
+        let path = self.cache.commit_media(&tmp, key, ext).map_err(gallery_failed)?;
+        part.disarm();
+        let len = std::fs::metadata(&path).map_err(gallery_failed)?.len();
+        let ctype = ctype_for_ext(ext).unwrap_or("application/octet-stream");
         Ok(MediaFile { path, ctype, len })
     }
 

@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use common::*;
+use secretary_instagram::archive::Saved;
+use secretary_instagram::media::cache_key;
 use secretary_instagram::service::{TickOutcome, WatchConfig};
 use serde_json::{json, Value};
-use wiremock::matchers::{method, path, path_regex};
+use wiremock::matchers::{header, method, path, path_regex};
 use wiremock::{Mock, Request as MockRequest, Respond, ResponseTemplate};
 
 /// lucina-media's ingest: numbers the items it creates.
@@ -1079,7 +1081,19 @@ async fn the_archive_lists_saved_items_and_serves_them_from_the_gallery() {
     let url = items[1]["url"].as_str().unwrap().to_string();
     assert!(url.starts_with("/v1/instagram/a/"), "{url}");
 
-    // The signed URL needs no gateway header, serves the Gallery's file, and takes Range.
+    // The signed URL needs no gateway header, serves the Gallery's file, and takes Range. The
+    // story's own cached copy is dropped first: a saved item is served from the local disk when
+    // this machine still has it (see `a_saved_item_already_on_disk…`), and what is left for the
+    // Gallery to answer is this file.
+    let media_dir = e.st.service.cache.root().join("media");
+    let s2 = e.st
+        .service
+        .archive
+        .find("itm_2")
+        .unwrap()
+        .cache_key
+        .unwrap();
+    std::fs::remove_file(media_dir.join(format!("{s2}.jpg"))).unwrap();
     let r = send(&e.app, "GET", &url, None, None, &[]).await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.bytes, b"GALLERY-FILE-2-0123456789");
@@ -1152,5 +1166,106 @@ async fn the_archive_lists_saved_items_and_serves_them_from_the_gallery() {
     assert_eq!(
         get(&e.app, "/v1/instagram/watch").await.json["data"][0]["archived"],
         3
+    );
+}
+
+/// An archive entry for an item that lives in the Gallery. `cache_key` is the local copy this
+/// service kept when it saved it, if any.
+fn saved_item(id: &str, cache_key: Option<String>) -> Saved {
+    Saved {
+        media_id: id.into(),
+        ig_id: None,
+        kind: "image".into(),
+        mime: "image/jpeg".into(),
+        taken_at: Some(1_700_000_000),
+        saved_at: 1_700_000_001,
+        caption: None,
+        auto: true,
+        cache_key,
+    }
+}
+
+/// The save left its copy here: that file is the item, and lucina-media is never asked for it.
+#[tokio::test]
+async fn a_saved_item_already_on_disk_needs_no_call_to_the_gallery() {
+    let e = env().await;
+    let key = cache_key("https://scontent-gmp1-1.cdninstagram.com/v/t51/on-disk.jpg");
+    let tmp = e.st.service.cache.tmp_media(&key);
+    std::fs::write(&tmp, JPEG).unwrap();
+    e.st.service.cache.commit_media(&tmp, &key, "jpg").unwrap();
+    e.st.service
+        .archive
+        .add("natgeo", saved_item("itm_local", Some(key)));
+
+    let url = e.st.service.signer.archive_url("itm_local");
+    let r = send(&e.app, "GET", &url, None, None, &[]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.bytes, JPEG);
+    assert_eq!(r.headers["content-type"], "image/jpeg");
+    let r = send(&e.app, "GET", &url, None, None, &[("range", "bytes=4-8")]).await;
+    assert_eq!(r.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r.bytes, &JPEG[4..9]);
+    // Neither the loopback path nor the Gallery's original route was asked.
+    assert_eq!(e.server.received_requests().await.unwrap().len(), 0);
+}
+
+/// The Gallery on another machine: the original comes over HTTP with the upstream key, is kept and
+/// pinned here, and the next view of it is the disk.
+#[tokio::test]
+async fn a_saved_item_on_another_machine_is_fetched_over_http_and_cached() {
+    let e = env_with(Opts {
+        media_upstream_key: Some("upstream-key-for-tests".into()),
+        ..Default::default()
+    })
+    .await;
+    let body = b"GALLERY-ORIGINAL-0123456789".to_vec();
+    Mock::given(method("GET"))
+        .and(path("/v1/media/items/itm_remote/original"))
+        .and(header("x-media-upstream-key", "upstream-key-for-tests"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "image/jpeg")
+                .set_body_bytes(body.clone()),
+        )
+        .mount(&e.server)
+        .await;
+    // Saved elsewhere: the index has no local copy of it.
+    e.st.service
+        .archive
+        .add("natgeo", saved_item("itm_remote", None));
+    let url = e.st.service.signer.archive_url("itm_remote");
+
+    let r = send(&e.app, "GET", &url, None, None, &[]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.bytes, body);
+    assert_eq!(r.headers["content-type"], "image/jpeg");
+    assert_eq!(r.headers["accept-ranges"], "bytes");
+    let r = send(&e.app, "GET", &url, None, None, &[("range", "bytes=8-15")]).await;
+    assert_eq!(r.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r.bytes, b"ORIGINAL");
+    assert_eq!(r.headers["content-range"], "bytes 8-15/27");
+
+    // On disk under the key of the item, filed for the type it came with, and kept.
+    let key = cache_key("archive:itm_remote");
+    assert!(e.st.service.cache.has_media(&key));
+    assert!(e.st.service.cache.is_pinned(&key));
+    assert!(e.st
+        .service
+        .cache
+        .root()
+        .join("media")
+        .join(format!("{key}.jpg"))
+        .is_file());
+    assert_eq!(count(&e.server, "/internal/").await, 0);
+
+    // Asked once; the copy answers the second view on its own.
+    assert_eq!(count(&e.server, "/v1/media/items/").await, 1);
+    let r = send(&e.app, "GET", &url, None, None, &[]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.bytes, body);
+    assert_eq!(
+        count(&e.server, "/v1/media/items/").await,
+        1,
+        "what is cached is not fetched a second time"
     );
 }
