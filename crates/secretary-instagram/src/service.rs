@@ -883,8 +883,17 @@ impl Service {
         });
         let local = |u: &str| self.has_local(u);
         self.store.update_feed(FeedKind::Posts, user, |f| {
-            if f.fetched_at == 0 {
-                f.next_cursor = bundle.posts.next_cursor.clone();
+            // A feed cached while the backend sent no cursor at all picks one up now that it does.
+            // A feed that already holds more than page 1 and no cursor was walked to its end: page
+            // 1's cursor would send the backfill back over what is known.
+            if f.fetched_at == 0
+                || (f.next_cursor.is_none()
+                    && f.items.len() <= bundle.posts.items.len()
+                    && bundle.posts.next_cursor
+                        .as_deref()
+                        .is_some_and(|c| !c.is_empty()))
+            {
+                f.next_cursor = bundle.posts.next_cursor.clone().filter(|c| !c.is_empty());
             }
             f.merge_front(&bundle.posts.items, &local);
             f.fetched_at = now;
@@ -904,7 +913,11 @@ impl Service {
     fn absorb_first(&self, kind: FeedKind, owner: &str, items: &[MediaItem], next: Option<String>) {
         let local = |u: &str| self.has_local(u);
         self.store.update_feed(kind, owner, |f| {
-            if f.fetched_at == 0 {
+            // As in [`Service::absorb_bundle`]: a missing cursor is picked up once the backend sends
+            // one, but never over the end of a feed that was already walked past page 1.
+            if f.fetched_at == 0
+                || (f.next_cursor.is_none() && f.items.len() <= items.len() && next.is_some())
+            {
                 f.next_cursor = next;
             }
             f.merge_front(items, &local);
@@ -1312,10 +1325,10 @@ impl Service {
         self.cache.put(&Self::first_page_key(username), &ids);
     }
 
-    /// Posts, from the store. The backend's `/users/{u}/posts` ignores `cursor` (observed
-    /// 2026-10-28: the same twelve posts come back whatever the cursor, though `next_cursor` keeps
-    /// changing). A cursor page that is just the first page again is reported as the end of the
-    /// list, and the store stops offering the cursor.
+    /// Posts, from the store. `/users/{u}/posts` paginates for real now; it answered the first page
+    /// whatever the cursor until 2026-12 (observed 2026-10-28: the same twelve posts come back,
+    /// though `next_cursor` keeps changing). A cursor page that is just the first page again is
+    /// still reported as the end of the list, and the store stops offering the cursor.
     pub async fn posts(
         self: &Arc<Self>,
         raw_username: &str,
@@ -1368,6 +1381,7 @@ impl Service {
                     }
                 }
                 self.absorb_older(FeedKind::Posts, &username, c, &page);
+                self.mirror_items(&username, &page.items);
                 Ok(self.page_json(&page))
             }
         }
@@ -1947,6 +1961,14 @@ impl Service {
             }
             if doc.gone || doc.profile.as_ref().is_none_or(|p| p.is_private) {
                 continue;
+            }
+            // The posts first: what the owner reads is what the day's calls are worth.
+            let posts = self.store.feed(FeedKind::Posts, &user);
+            if let (true, Some(c)) = (posts.fetched_at > 0, posts.next_cursor.as_deref()) {
+                let path = users_path(&user, "/posts", Some(c));
+                self.backfill_page(FeedKind::Posts, &user, &user, c, &path)
+                    .await;
+                return true;
             }
             let reels = self.store.feed(FeedKind::Reels, &user);
             if let (true, Some(c)) = (reels.fetched_at > 0, reels.next_cursor.as_deref()) {
