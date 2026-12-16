@@ -2610,6 +2610,11 @@ use lucina_tools::tools::whatsapp::{
     WhatsAppBridge, WhatsAppContact, WhatsAppRecentItem, WhatsAppSendResult, WhatsAppStatus,
 };
 
+/// How `recent` scans the timeline: the store caps one read at 200 items, so `recent` walks back over
+/// [`RECENT_PAGES`] of them and stops as soon as it has what was asked for.
+const RECENT_PAGE_SIZE: usize = 200;
+const RECENT_PAGES: usize = 5;
+
 /// The `whatsapp` tool's server side: the same responder the webhook drives, seen
 /// through Lucina's tool. It reads the allowlist hot, lists the people she may
 /// message, reads her recent WhatsApp off the timeline, and sends a message to an
@@ -2681,36 +2686,51 @@ impl WhatsAppBridge for ServerWhatsAppBridge {
 
     async fn recent(&self, limit: usize) -> Result<Vec<WhatsAppRecentItem>, String> {
         let want = limit.clamp(1, 20);
-        let (items, _) = self.timeline.list(None, 200).map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        for item in items {
-            let Ok(v) = serde_json::from_str::<Value>(&item.raw) else {
-                continue;
-            };
-            if v.get("channel").and_then(Value::as_str) != Some("whatsapp") {
-                continue;
+        let mut before: Option<String> = None;
+        // Paged, not one head read: 200 messages of another channel on top must not hide her WhatsApp
+        // ones, so the scan walks back with the `before` cursor until it has what was asked for.
+        for _ in 0..RECENT_PAGES {
+            let (items, next) = self
+                .timeline
+                .list(before.as_deref(), RECENT_PAGE_SIZE)
+                .map_err(|e| e.to_string())?;
+            for item in items {
+                let Ok(v) = serde_json::from_str::<Value>(&item.raw) else {
+                    continue;
+                };
+                if v.get("channel").and_then(Value::as_str) != Some("whatsapp") {
+                    continue;
+                }
+                out.push(WhatsAppRecentItem {
+                    id: v.get("id").and_then(Value::as_str).unwrap_or("").to_owned(),
+                    at: v.get("ts").and_then(Value::as_str).unwrap_or("").to_owned(),
+                    role: v
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    sender: v
+                        .get("meta")
+                        .and_then(|m| m.get("chatTitle"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    text: v
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                });
+                if out.len() >= want {
+                    break;
+                }
             }
-            out.push(WhatsAppRecentItem {
-                id: v.get("id").and_then(Value::as_str).unwrap_or("").to_owned(),
-                at: v.get("ts").and_then(Value::as_str).unwrap_or("").to_owned(),
-                role: v
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                sender: v
-                    .get("meta")
-                    .and_then(|m| m.get("chatTitle"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                text: v
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-            });
             if out.len() >= want {
                 break;
+            }
+            match next {
+                Some(cursor) => before = Some(cursor),
+                None => break,
             }
         }
         Ok(out)
@@ -2724,7 +2744,9 @@ impl WhatsAppBridge for ServerWhatsAppBridge {
             allowed.match_sender(to).cloned()
         };
         let target = match matched {
-            Some(sender) => ReplyTarget::for_message(to, &sender),
+            // The allowlist row's own name, never the alias `to` was typed as: `WaydroidWhatsAppSender`
+            // finds the chat by the name the list shows, and `shakko` is on it as `ShakkiHo`.
+            Some(sender) => ReplyTarget::for_message(&sender.name, &sender),
             None => {
                 let digits = phone_digits(to);
                 if (MIN_PHONE_DIGITS..=15).contains(&digits.len()) {
@@ -2762,6 +2784,9 @@ impl WhatsAppBridge for ServerWhatsAppBridge {
             text: text.to_owned(),
             meta: Some(Meta {
                 is_dm: Some(true),
+                // The same name the sender was looked up by, so `recent` shows her own messages as
+                // coming from that chat rather than from nobody.
+                chat_title: Some(target.display.clone()),
                 ..Meta::kind("whatsapp")
             }),
             ..Default::default()
@@ -4531,7 +4556,37 @@ mod tests {
         let recent = f.bridge.recent(10).await.unwrap();
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].role, "lucina");
+        assert_eq!(recent[0].sender.as_deref(), Some("Giuseppe"));
         assert_eq!(recent[0].text, "hello");
+    }
+
+    #[tokio::test]
+    async fn bridge_send_resolves_an_alias_to_the_contacts_own_name() {
+        // The chat list on the phone shows `ShakkiHo`: an alias typed by Lucina must never become the
+        // display the sender searches (and the timeline records) by.
+        let allowed = Allowlist {
+            senders: vec![AllowedSender {
+                name: "ShakkiHo".into(),
+                aliases: vec!["shakko".into()],
+                phones: vec![],
+                role: SenderRole::Trusted,
+                can_report_bugs: true,
+                can_trigger_tasks: true,
+            }],
+        };
+        let f = bridge_fix(allowed);
+        let r = f.bridge.send("shakko", "hello there").await.unwrap();
+        assert_eq!(r.to, "shakko");
+        assert_eq!(r.display, "ShakkiHo");
+        assert_eq!(r.phone, None);
+        // The canonical name is what reached the sender.
+        assert_eq!(f.shared.replies.lock().unwrap()[0].0, "ShakkiHo");
+        // And her own outgoing message is attributed to that chat.
+        let recent = f.bridge.recent(10).await.unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].role, "lucina");
+        assert_eq!(recent[0].sender.as_deref(), Some("ShakkiHo"));
+        assert_eq!(recent[0].text, "hello there");
     }
 
     #[tokio::test]
@@ -4568,5 +4623,34 @@ mod tests {
         let items = f.bridge.recent(10).await.unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].text, "wa");
+    }
+
+    #[tokio::test]
+    async fn bridge_recent_pages_past_another_channels_traffic() {
+        let f = bridge_fix(Allowlist::default_builtin());
+        // Oldest first: the WhatsApp item is buried under 450 newer ones, which no single
+        // 200-item head read would ever reach.
+        let _ = f.timeline.record(NewItem {
+            channel: "whatsapp".into(),
+            role: "user".into(),
+            text: "buried".into(),
+            meta: Some(Meta {
+                chat_title: Some("ShakkiHo".into()),
+                ..Meta::kind("whatsapp")
+            }),
+            ..Default::default()
+        });
+        for i in 0..450 {
+            let _ = f.timeline.record(NewItem {
+                channel: "telegram".into(),
+                role: "user".into(),
+                text: format!("noise {i}"),
+                ..Default::default()
+            });
+        }
+        let items = f.bridge.recent(10).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "buried");
+        assert_eq!(items[0].sender.as_deref(), Some("ShakkiHo"));
     }
 }

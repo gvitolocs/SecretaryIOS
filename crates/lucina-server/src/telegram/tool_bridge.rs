@@ -18,6 +18,11 @@ use lucina_tools::tools::telegram::{
     TelegramBridge, TelegramRecentItem, TelegramSendRequest, TelegramSendResult, TelegramStatus,
 };
 
+/// How `recent` scans the timeline: the store caps one read at 200 items, so `recent` walks back over
+/// [`RECENT_PAGES`] of them and stops as soon as it has what was asked for.
+const RECENT_PAGE_SIZE: usize = 200;
+const RECENT_PAGES: usize = 5;
+
 pub struct ServerTelegramBridge {
     api: BotApi,
     owner_chat_id: Option<String>,
@@ -89,36 +94,51 @@ impl TelegramBridge for ServerTelegramBridge {
 
     async fn recent(&self, limit: usize) -> Result<Vec<TelegramRecentItem>, String> {
         let want = limit.clamp(1, 20);
-        let (items, _) = self.timeline.list(None, 200).map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        for item in items {
-            let Ok(v) = serde_json::from_str::<Value>(&item.raw) else {
-                continue;
-            };
-            if v.get("channel").and_then(Value::as_str) != Some("telegram") {
-                continue;
+        let mut before: Option<String> = None;
+        // Paged, not one head read: 200 messages of another channel on top must not hide her Telegram
+        // ones, so the scan walks back with the `before` cursor until it has what was asked for.
+        for _ in 0..RECENT_PAGES {
+            let (items, next) = self
+                .timeline
+                .list(before.as_deref(), RECENT_PAGE_SIZE)
+                .map_err(|e| e.to_string())?;
+            for item in items {
+                let Ok(v) = serde_json::from_str::<Value>(&item.raw) else {
+                    continue;
+                };
+                if v.get("channel").and_then(Value::as_str) != Some("telegram") {
+                    continue;
+                }
+                out.push(TelegramRecentItem {
+                    id: v.get("id").and_then(Value::as_str).unwrap_or("").to_owned(),
+                    at: v.get("ts").and_then(Value::as_str).unwrap_or("").to_owned(),
+                    role: v
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    chat_id: v
+                        .get("meta")
+                        .and_then(|m| m.get("chatTitle"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    text: v
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                });
+                if out.len() >= want {
+                    break;
+                }
             }
-            out.push(TelegramRecentItem {
-                id: v.get("id").and_then(Value::as_str).unwrap_or("").to_owned(),
-                at: v.get("ts").and_then(Value::as_str).unwrap_or("").to_owned(),
-                role: v
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                chat_id: v
-                    .get("meta")
-                    .and_then(|m| m.get("chatTitle"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                text: v
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-            });
             if out.len() >= want {
                 break;
+            }
+            match next {
+                Some(cursor) => before = Some(cursor),
+                None => break,
             }
         }
         Ok(out)
@@ -159,21 +179,22 @@ impl TelegramBridge for ServerTelegramBridge {
         })
     }
 
-    async fn delete(&self, chat_id: Option<&str>, message_id: i64) -> Result<(), String> {
+    async fn delete(&self, chat_id: Option<&str>, message_id: i64) -> Result<String, String> {
         let chat = self.resolve(chat_id)?;
         self.api
             .delete_message(&chat, message_id)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        Ok(chat)
     }
 
-    async fn typing(&self, chat_id: Option<&str>) -> Result<(), String> {
+    async fn typing(&self, chat_id: Option<&str>) -> Result<String, String> {
         let chat = self.resolve(chat_id)?;
         self.api
             .send_chat_action(&chat, "typing")
             .await
             .map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(chat)
     }
 }
 
@@ -330,14 +351,57 @@ mod tests {
             .respond_with(ok(json!(true)))
             .mount(&f._server)
             .await;
-        f.bridge.delete(Some("77"), 5).await.unwrap();
-        f.bridge.typing(None).await.unwrap();
+        assert_eq!(f.bridge.delete(Some("77"), 5).await.unwrap(), "77");
+        // No chat named: the owner's chat is resolved and reported back, not `null`.
+        assert_eq!(f.bridge.typing(None).await.unwrap(), "42");
     }
 
     #[tokio::test]
     async fn delete_without_a_chat_or_owner_errors() {
         let f = fix(None).await;
         assert!(f.bridge.delete(Some(""), 5).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn recent_pages_past_another_channels_traffic() {
+        let f = fix(Some("42")).await;
+        // Oldest first: the telegram item is buried under 450 newer ones, which no single
+        // 200-item head read would ever reach.
+        let _ = f.timeline.record(NewItem {
+            channel: "telegram".into(),
+            role: "user".into(),
+            text: "buried".into(),
+            ..Default::default()
+        });
+        for i in 0..450 {
+            let channel = if i % 2 == 0 { "whatsapp" } else { "discord" };
+            let _ = f.timeline.record(NewItem {
+                channel: channel.to_owned(),
+                role: "user".into(),
+                text: format!("noise {i}"),
+                ..Default::default()
+            });
+        }
+        let items = f.bridge.recent(10).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "buried");
+    }
+
+    #[tokio::test]
+    async fn recent_stops_at_the_limit_it_was_asked_for() {
+        let f = fix(Some("42")).await;
+        for i in 0..5 {
+            let _ = f.timeline.record(NewItem {
+                channel: "telegram".into(),
+                role: "user".into(),
+                text: format!("tg {i}"),
+                ..Default::default()
+            });
+        }
+        let items = f.bridge.recent(2).await.unwrap();
+        assert_eq!(items.len(), 2);
+        // Newest first.
+        assert_eq!(items[0].text, "tg 4");
     }
 
     #[tokio::test]

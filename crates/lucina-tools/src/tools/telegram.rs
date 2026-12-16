@@ -78,8 +78,10 @@ pub trait TelegramBridge: Send + Sync {
     async fn status(&self) -> Result<TelegramStatus, String>;
     async fn recent(&self, limit: usize) -> Result<Vec<TelegramRecentItem>, String>;
     async fn send(&self, req: TelegramSendRequest) -> Result<TelegramSendResult, String>;
-    async fn delete(&self, chat_id: Option<&str>, message_id: i64) -> Result<(), String>;
-    async fn typing(&self, chat_id: Option<&str>) -> Result<(), String>;
+    /// Both return the chat the action actually reached: the bridge names the
+    /// owner's chat when `chat_id` is absent, and the tool reports that back.
+    async fn delete(&self, chat_id: Option<&str>, message_id: i64) -> Result<String, String>;
+    async fn typing(&self, chat_id: Option<&str>) -> Result<String, String>;
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -356,24 +358,24 @@ The text is secret-redacted before it leaves. Only the owner's turns get this to
                 if message_id <= 0 {
                     return Err(invalid_message_id(message_id));
                 }
-                bridge
+                let resolved = bridge
                     .delete(chat.as_deref(), message_id)
                     .await
                     .map_err(|e| bridge_err("delete", e))?;
                 Ok(json!({
                     "action": "delete",
                     "deleted": true,
-                    "chat_id": chat,
+                    "chat_id": resolved,
                     "message_id": message_id,
                 }))
             }
             "typing" => {
                 let chat = resolve_chat(&a)?;
-                bridge
+                let resolved = bridge
                     .typing(chat.as_deref())
                     .await
                     .map_err(|e| bridge_err("typing", e))?;
-                Ok(json!({ "action": "typing", "sent": true, "chat_id": chat }))
+                Ok(json!({ "action": "typing", "sent": true, "chat_id": resolved }))
             }
             other => Err(unknown_action(other)),
         }
@@ -438,21 +440,21 @@ mod tests {
                 chunks: if n > 4096 { 2 } else { 1 },
             })
         }
-        async fn delete(&self, chat_id: Option<&str>, message_id: i64) -> Result<(), String> {
+        async fn delete(&self, chat_id: Option<&str>, message_id: i64) -> Result<String, String> {
             self.state
                 .lock()
                 .unwrap()
                 .deletes
                 .push((chat_id.map(str::to_owned), message_id));
-            Ok(())
+            Ok(chat_id.unwrap_or("42").to_owned())
         }
-        async fn typing(&self, chat_id: Option<&str>) -> Result<(), String> {
+        async fn typing(&self, chat_id: Option<&str>) -> Result<String, String> {
             self.state
                 .lock()
                 .unwrap()
                 .typings
                 .push(chat_id.map(str::to_owned));
-            Ok(())
+            Ok(chat_id.unwrap_or("42").to_owned())
         }
     }
 
@@ -510,6 +512,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(v["deleted"], true);
+        assert_eq!(v["chat_id"], "42");
         assert_eq!(
             b.state.lock().unwrap().deletes,
             vec![(Some("42".into()), 7)]
@@ -521,6 +524,27 @@ mod tests {
             .unwrap();
         assert_eq!(v["action"], "typing");
         assert_eq!(b.state.lock().unwrap().typings, vec![None]);
+    }
+
+    #[tokio::test]
+    async fn delete_and_typing_report_the_resolved_owner_chat() {
+        let (b, c) = ctx();
+        // Neither names a chat: the bridge resolved the owner's, and that is what
+        // the tool answers — never `null`.
+        let v = TelegramTool
+            .call(json!({"action": "delete", "message_id": 3}), &c)
+            .await
+            .unwrap();
+        assert_eq!(v["chat_id"], "42");
+        let v = TelegramTool
+            .call(json!({"action": "typing"}), &c)
+            .await
+            .unwrap();
+        assert_eq!(v["chat_id"], "42");
+        // The requests still carried no chat for the bridge to resolve.
+        let st = b.state.lock().unwrap();
+        assert_eq!(st.deletes, vec![(None, 3)]);
+        assert_eq!(st.typings, vec![None]);
     }
 
     #[tokio::test]
@@ -557,7 +581,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_chat_id_and_ids_and_text() {
-        let (b, c) = ctx();
+        let (_b, c) = ctx();
         for bad in ["not a chat", "12 34", "@ab", "abc123", "+45"] {
             let e = TelegramTool
                 .call(json!({"action": "send", "chat_id": bad, "text": "hi"}), &c)
@@ -664,10 +688,10 @@ mod tests {
             async fn send(&self, _r: TelegramSendRequest) -> Result<TelegramSendResult, String> {
                 unreachable!()
             }
-            async fn delete(&self, _c: Option<&str>, _m: i64) -> Result<(), String> {
+            async fn delete(&self, _c: Option<&str>, _m: i64) -> Result<String, String> {
                 unreachable!()
             }
-            async fn typing(&self, _c: Option<&str>) -> Result<(), String> {
+            async fn typing(&self, _c: Option<&str>) -> Result<String, String> {
                 unreachable!()
             }
         }
