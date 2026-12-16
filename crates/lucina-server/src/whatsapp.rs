@@ -90,6 +90,10 @@ const WEBHOOK_BYTES: usize = 64 * 1024;
 const MIN_PHONE_DIGITS: usize = 7;
 /// Lucina's own answer, as it is sent to a chat app on a phone.
 const REPLY_MAX: usize = 600;
+/// The longest body the owner's error card carries. `/v1/notify` refuses anything past 2000 characters, and
+/// a refused card means Giuseppe never hears about the failure at all, so an error that carries a whole
+/// stack trace is cut short of it instead.
+const OWNER_BODY_MAX: usize = 1800;
 /// Where the Waydroid UI was dumped over the old `sudo waydroid shell -- uiautomator dump` path. That path
 /// is `Killed` inside the LXC container, so the sender now dumps over ADB instead ([`ADB_DUMP_PATH`]); this
 /// is kept only so the command builder stays under test.
@@ -419,7 +423,8 @@ impl WhatsAppNotification {
     /// sha256 hex of the same message with **no** time: what Android posts twice within a second of
     /// itself, however many milliseconds apart the two copies carry.
     pub fn content_key(&self) -> String {
-        let mut parts = Vec::with_capacity(self.package.len() + self.text.len() + 8);
+        let hint = self.package.len() + self.sender.len() + self.text.len() + 8;
+        let mut parts = Vec::with_capacity(hint);
         parts.extend_from_slice(self.package.as_bytes());
         parts.push(0u8);
         parts.extend_from_slice(self.sender.trim().to_lowercase().as_bytes());
@@ -1253,6 +1258,11 @@ const WA_DUMP_ATTEMPTS: u8 = 3;
 const WA_DUMP_RETRY_WAIT: Duration = Duration::from_millis(750);
 /// One more look at the conversation header before giving up, for a chat that was still opening.
 const WA_HEADER_RETRY_WAIT: Duration = Duration::from_millis(1200);
+/// How long one remote command is allowed to take. `ssh` can hold a connection open forever on a dead host,
+/// and `waydroid`/`adb` can hang with it, so every command is bounded: an unbounded one would hold
+/// [`WaydroidWhatsAppSender`]'s send lock for the rest of the server's life and no reply would ever go out
+/// again.
+const WA_SSH_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Waydroid's own container IPv4, read from `sudo waydroid status` (the `IP address:\t192.168.240.112` line).
 ///
@@ -1306,7 +1316,8 @@ pub struct WaydroidWhatsAppSender {
     /// One screen, one send at a time: two concurrent replies (a webhook pair, or a webhook and a `whatsapp`
     /// tool call) would otherwise open, dump and send Home over each other, and each would read the other's
     /// screen. Held across the awaits on purpose, which is why this is a `tokio` mutex and not a std one.
-    send_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The sender itself is shared as one `Arc`, so the lock needs no sharing of its own.
+    send_lock: tokio::sync::Mutex<()>,
 }
 
 impl WaydroidWhatsAppSender {
@@ -1315,7 +1326,7 @@ impl WaydroidWhatsAppSender {
         (safe_ssh_host(ssh_host) && safe_package(package)).then(|| Self {
             ssh_host: ssh_host.to_owned(),
             package: package.to_owned(),
-            send_lock: Arc::new(tokio::sync::Mutex::new(())),
+            send_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -1323,7 +1334,7 @@ impl WaydroidWhatsAppSender {
         Self::new(&cfg.waydroid_ssh_host, &cfg.outgoing_package).unwrap_or_else(|| Self {
             ssh_host: DEFAULT_SSH_HOST.to_owned(),
             package: DEFAULT_OUTGOING_PACKAGE.to_owned(),
-            send_lock: Arc::new(tokio::sync::Mutex::new(())),
+            send_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -1372,7 +1383,7 @@ impl WaydroidWhatsAppSender {
     }
 
     async fn run(&self, what: &str, remote: &str) -> Result<String, String> {
-        let out = tokio::process::Command::new("ssh")
+        let child = tokio::process::Command::new("ssh")
             .args([
                 "-o",
                 "BatchMode=yes",
@@ -1385,10 +1396,20 @@ impl WaydroidWhatsAppSender {
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| format!("ssh {host}: {e}", host = self.ssh_host))?
-            .wait_with_output()
-            .await
-            .map_err(|e| format!("ssh {}: {e}", self.ssh_host))?;
+            .map_err(|e| format!("ssh {host}: {e}", host = self.ssh_host))?;
+        // Bounded, and the child is dropped (so killed) when the timeout fires: `send_reply` holds the send
+        // lock across every command here, so one hung `ssh`, `adb` or `waydroid` would otherwise stop every
+        // further reply for as long as the process runs.
+        let out = match tokio::time::timeout(WA_SSH_TIMEOUT, child.wait_with_output()).await {
+            Ok(r) => r.map_err(|e| format!("ssh {}: {e}", self.ssh_host))?,
+            Err(_) => {
+                return Err(format!(
+                    "whatsapp: {what} timed out on {host} after {secs}s",
+                    host = self.ssh_host,
+                    secs = WA_SSH_TIMEOUT.as_secs()
+                ));
+            }
+        };
         if !out.status.success() {
             return Err(format!(
                 "whatsapp: {what} failed on {host} ({status}): {err}",
@@ -1409,10 +1430,22 @@ impl WaydroidWhatsAppSender {
     /// A dump that holds no view nodes, or fails outright, is retried [`WA_DUMP_ATTEMPTS`] times: the screen
     /// can still be mid-transition after `am start`, and an empty one is not evidence that WhatsApp is not
     /// open — it is a reason to look again before anything is given up on.
+    ///
+    /// A frozen container answers `adb` with nothing at all, so it is unfrozen and looked at once more
+    /// before the send is given up on: the freeze is Waydroid's own doing and clears from a nudge, which is
+    /// the only way a reply is ever sent again after one.
     async fn dump_ui(&self) -> Result<String, String> {
-        let status = self.run("waydroid status", "sudo waydroid status").await?;
-        let ip = parse_waydroid_ip(&status)
-            .ok_or("waydroid container IP not found in waydroid status")?;
+        let mut status = self.run("waydroid status", "sudo waydroid status").await?;
+        let mut ip = parse_waydroid_ip(&status);
+        if ip.is_none() || status.to_uppercase().contains("FROZEN") {
+            let _ = self
+                .run("waydroid unfreeze", "sudo waydroid container unfreeze")
+                .await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            status = self.run("waydroid status", "sudo waydroid status").await?;
+            ip = parse_waydroid_ip(&status);
+        }
+        let ip = ip.ok_or("waydroid container IP not found in waydroid status")?;
         let cmd = cmd_adb_dump_ui(&ip)?;
         let mut last = "the Waydroid UI dump held no view nodes".to_owned();
         for attempt in 0..WA_DUMP_ATTEMPTS {
@@ -1461,7 +1494,8 @@ impl WaydroidWhatsAppSender {
         };
         self.run("input tap", &self.cmd_tap(x, y)).await?;
         tokio::time::sleep(WA_SEND_WAIT).await;
-        self.press_home().await;
+        // No Home key here: `send_reply` sends the phone Home whatever the send returned, and this is only
+        // ever reached from there.
         Ok(())
     }
 
@@ -1713,13 +1747,20 @@ pub trait OwnerNotifier: Send + Sync {
 }
 
 /// The owner's error card. `category` must be one the app's `/v1/notify` accepts
-/// (`lucina_message`, `reminder`, `calendar`, `device_confirm`, `agent`, `shopping`, `presence`, `system`):
-/// anything else is refused with a `400 bad_request` and the owner never hears about the failure.
+/// (`lucina_message`, `reminder`, `calendar`, `device_confirm`, `agent`, `shopping`, `presence`, `system`)
+/// *and* one that is on until Giuseppe turns it off: `system` is accepted but default-off, so a card carrying
+/// it was admitted as `Skip(Disabled)` and he never heard about the failure. `agent` is both accepted and
+/// default-on.
 fn owner_error_push(context: &str, error: &str) -> Value {
+    let mut body = format!("{context}: {error}");
+    if body.chars().count() > OWNER_BODY_MAX {
+        body = body.chars().take(OWNER_BODY_MAX - 1).collect();
+        body.push('…');
+    }
     json!({
-        "category": "system",
+        "category": "agent",
         "title": "WhatsApp responder error",
-        "body": format!("{context}: {error}"),
+        "body": body,
         "route": "/",
         "channel": "whatsapp",
     })
@@ -3707,6 +3748,46 @@ mod tests {
         assert!(matches!(h.responder.take_on(&b), Decision::Act(_)));
     }
 
+    /// What `take_on` keeps of every notification it takes on is bounded: past [`CONTENT_DEDUP_CAP`] the
+    /// oldest content is evicted, so a burst of distinct messages cannot grow the server's memory without
+    /// limit while the ones that only just arrived still dedup.
+    #[test]
+    fn the_content_cache_is_bounded_past_its_cap() {
+        let h = harness(giuseppe());
+        let at = 1_700_000_000_000;
+        let count = CONTENT_DEDUP_CAP + 100;
+        for i in 0..count {
+            let mut p = msg("Giuseppe", &format!("bug: the {i}th message"));
+            // All of them inside the retain window: only the cap evicts, never sheer age.
+            p.timestamp_ms = Some(at + i as i64);
+            assert!(
+                matches!(h.responder.take_on(&p), Decision::Act(_)),
+                "message {i} was not taken on"
+            );
+        }
+        let recent = h.responder.recent_content.lock().unwrap();
+        assert_eq!(
+            recent.len(),
+            CONTENT_DEDUP_CAP,
+            "the cache is pinned to its cap, not merely bounded by it"
+        );
+        let newest = note(
+            "Giuseppe",
+            &format!("bug: the {}th message", count - 1),
+            at + count as i64 - 1,
+        );
+        assert!(
+            recent.contains_key(&newest.content_key()),
+            "the content that only just arrived is still remembered"
+        );
+        drop(recent);
+        let oldest = note("Giuseppe", "bug: the 0th message", at);
+        assert!(
+            !h.responder.content_is_recent(&oldest),
+            "the evicted end of the burst is no longer held"
+        );
+    }
+
     #[tokio::test]
     async fn an_unknown_sender_is_never_unlocked_by_a_later_allowlist_edit() {
         let h = harness(giuseppe());
@@ -4709,11 +4790,13 @@ mod tests {
     // ---- the owner's error card
 
     /// `"alert"` is not a category `/v1/notify` accepts, so the card came back `400 bad_request` and the
-    /// owner never heard about the failure at all.
+    /// owner never heard about the failure at all. `"system"` is accepted but default-**off**, which is the
+    /// same silence by another route: the notify kernel admits it as `Skip(Disabled)`. `agent` is accepted
+    /// and default-on.
     #[test]
     fn the_owner_error_card_uses_a_category_the_app_accepts() {
         let push = owner_error_push("whatsapp ack reply failed", "ssh tetris failed");
-        assert_eq!(push["category"], json!("system"), "{push}");
+        assert_eq!(push["category"], json!("agent"), "{push}");
         assert_eq!(push["title"], json!("WhatsApp responder error"));
         assert_eq!(
             push["body"],
@@ -4721,6 +4804,28 @@ mod tests {
         );
         assert_eq!(push["route"], json!("/"));
         assert_eq!(push["channel"], json!("whatsapp"));
+    }
+
+    /// A body past 2000 characters is refused outright by `/v1/notify`, which would cost Giuseppe the whole
+    /// card: an error carrying a stack trace is cut to what fits instead.
+    #[test]
+    fn a_long_error_is_cut_to_what_the_app_takes() {
+        let push = owner_error_push("whatsapp bug report failed", &"x".repeat(3000));
+        let body = push["body"].as_str().expect("a body");
+        assert!(
+            body.chars().count() <= OWNER_BODY_MAX,
+            "the card carries {} characters",
+            body.chars().count()
+        );
+        assert!(body.ends_with('…'), "the cut is said: {body}");
+        // Cut on a character boundary, never through one.
+        let accented = owner_error_push("whatsapp task start failed", &"é".repeat(3000));
+        let acc = accented["body"].as_str().unwrap();
+        assert_eq!(acc.chars().count(), OWNER_BODY_MAX);
+        // A normal error is left exactly as it was.
+        let short = owner_error_push("whatsapp reply failed", "no chat open for Shakko");
+        let want = "whatsapp reply failed: no chat open for Shakko";
+        assert_eq!(short["body"], json!(want));
     }
 
     // -------------------------------------------------- LS-C030: the tool bridge
