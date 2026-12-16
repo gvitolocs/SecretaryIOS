@@ -960,7 +960,7 @@ impl UiNode {
         let y = i64::from(y1) + i64::from(y2);
         let (x, y) = (x / 2, y / 2);
         (x >= 0 && y >= 0 && x <= i64::from(i32::MAX) && y <= i64::from(i32::MAX))
-            .then(|| (x as i32, y as i32))
+            .then_some((x as i32, y as i32))
     }
 }
 
@@ -983,13 +983,10 @@ pub fn ui_nodes(xml: &str) -> Vec<UiNode> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < b.len() {
-        let after = b.get(i + 5).copied();
         let is_node = b[i] == b'<'
-            && i + 5 <= b.len()
+            && i + 5 < b.len()
             && &b[i + 1..i + 5] == b"node"
-            && after.map_or(true, |c| {
-                c.is_ascii_whitespace() || matches!(c, b'>' | b'/')
-            });
+            && (b[i + 5].is_ascii_whitespace() || matches!(b[i + 5], b'>' | b'/'));
         if is_node {
             if let Some((n, next)) = parse_node(b, i) {
                 out.push(n);
@@ -3943,9 +3940,10 @@ mod tests {
         drop(errs);
         let activity = h.shared.activity.lock().unwrap();
         assert_eq!(activity.len(), 1);
+        let said = activity[0].as_str();
         assert!(
             activity[0].contains("did not reach WhatsApp"),
-            "the owner's timeline says the send failed: {activity[0]}"
+            "the owner's timeline says the send failed: {said}"
         );
     }
 
