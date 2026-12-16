@@ -667,7 +667,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let sent = &b.state.lock().unwrap().sends[0].text;
+        let sent = b.state.lock().unwrap().sends[0].text.clone();
         assert!(!sent.contains("sk-ABCDEFGHIJKLMNOPQRSTUV"), "{sent}");
         // Returned recent text is redacted too.
         struct Leak;
