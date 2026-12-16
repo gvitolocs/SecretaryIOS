@@ -364,7 +364,7 @@ async fn health(State(st): State<AppState>) -> Response {
             "timelinePath": c.timeline_path.display().to_string(),
             "intent": {"fastChat": c.intent.fast_chat, "router": c.intent.intent_router, "capabilityHints": c.capability_hints},
             "bridges": {"notes": c.notes_enabled, "calendar": c.calendar_enabled, "outfit": c.outfit_enabled, "appNotify": c.app_notify, "secretaryServer": c.secretary_url.is_some()},
-            "jobs": {"harness": c.dsh.ready(), "enabled": c.dsh.enabled},
+            "jobs": {"harness": crate::agentd::socket_path().exists(), "enabled": c.jobs_enabled},
             "planner": match c.planner { crate::PlannerMode::Json => "json", crate::PlannerMode::Tools => "tools" },
             "tools": st.registry.names(),
             "memory": {"provider": "honcho", "mode": st.memory.mode().as_str(), "workspace": c.honcho.workspace_id},

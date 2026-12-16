@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use common::{harness, script};
 use lucina_server::act;
+use lucina_server::bot_hospital::{Live, Notifier};
 use lucina_server::jobs::{self, DshConfig};
 use lucina_server::planner::TurnInput;
 use serde_json::{json, Value};
@@ -134,7 +135,7 @@ fn state(
     (dir, lucina_server::AppState::build(cfg, None).unwrap())
 }
 
-fn turn(text: &str) -> TurnInput<'static> {
+fn turn<'a>(text: &'a str) -> TurnInput<'a> {
     TurnInput {
         user_text: text,
         memory: "",
@@ -149,8 +150,9 @@ const NO_AGENTD: &str =
 
 /// The project task, the spreadsheet task and the Bot Hospital repair are Lucina Agents runs in the
 /// workspace on the planner's sanitized prompt — and without the daemon (or with jobs off) they are
-/// blocked and start nothing. One case: it moves the process-wide `LUCINA_AGENTD_SOCKET` and
-/// `LUCINA_WORK_WORKSPACE`, so no other case of this binary runs beside it.
+/// blocked and start nothing. The Bot Hospital's live notifier (`Live::harness`) is the repair route
+/// the audit calls, so it is covered here too. One case: it moves the process-wide
+/// `LUCINA_AGENTD_SOCKET` and `LUCINA_WORK_WORKSPACE`, so no other case of this binary runs beside it.
 #[tokio::test]
 async fn the_workspace_jobs_go_through_lucina_agents() {
     let d = agentd();
@@ -263,20 +265,11 @@ async fn the_workspace_jobs_go_through_lucina_agents() {
     .await
     .unwrap_err();
     assert!(e.contains("hidden Unicode"), "{e}");
-    assert_eq!(d.started().len(), 2, "nothing else was started");
-
-    // `LUCINA_JOBS=false` (shadow mode): the jobs are off, whatever the daemon says.
-    let (_dir, off) = state(|c| {
-        c.jobs_enabled = false;
-        c.dsh.enabled = false;
-    });
-    let b = jobs::blocker(&json!({"action": "cursor_task"}), &off).unwrap();
-    assert!(
-        b.starts_with("Project work is off on this runtime"),
-        "{b}"
+    assert_eq!(
+        d.started().len(),
+        3,
+        "only the project, spreadsheet and repair runs above were started"
     );
-    assert!(b.ends_with("so I cannot run that action yet."), "{b}");
-    assert_eq!(act::bot_hospital_repair(&off, "repair Poko").await, None);
 
     // The workspace: `LUCINA_WORK_WORKSPACE` wins, an empty one falls back to the configured one.
     assert_eq!(act::workspace(&st), dir.path().join("work"));
@@ -288,6 +281,43 @@ async fn the_workspace_jobs_go_through_lucina_agents() {
         act::workspace(&cfgd),
         PathBuf::from("/configured/workspace")
     );
+
+    // `LUCINA_JOBS=false` (shadow mode): the jobs are off, whatever the daemon says. The stand-in
+    // daemon is live again here, so the flag alone is what blocks both actions and the repair.
+    d.use_now();
+    let (_dir, off) = state(|c| {
+        c.jobs_enabled = false;
+        c.dsh.enabled = false;
+    });
+    let b = jobs::blocker(&json!({"action": "cursor_task"}), &off.cfg.dsh).unwrap();
+    assert!(
+        b.starts_with("Project work is off on this runtime"),
+        "{b}"
+    );
+    assert!(b.ends_with("so I cannot run that action yet."), "{b}");
+    assert_eq!(
+        jobs::blocker(&json!({"action": "spreadsheet_update_task"}), &off.cfg.dsh).unwrap(),
+        b
+    );
+    assert_eq!(act::bot_hospital_repair(&off, "repair Poko").await, None);
+    let started_off = d.started().len();
+
+    // The Bot Hospital's own notifier: `Live::harness` is the route the audit calls, and with jobs
+    // on it starts the repair agent like `bot_hospital_repair` does.
+    let (_dir, on) = state(|c| {
+        c.jobs_enabled = true;
+        c.dsh.enabled = true;
+    });
+    let live = Live {
+        st: on,
+        alert_chat_id: None,
+    };
+    assert_eq!(
+        live.harness("repair Poko\u{200B}").await,
+        Some(Ok("the logs look fine".to_owned())),
+        "the live notifier's repair is the agent's own answer"
+    );
+    assert_eq!(d.started().len(), started_off + 1, "one agent for the repair");
 }
 
 // ------------------------------------------------- the retired dsh-remote transport

@@ -286,6 +286,8 @@ pub async fn job(
         .map(str::to_owned)
         .filter(|b| !b.trim().is_empty())
         .unwrap_or_else(|| brief(message, channel));
+    // Whatever produced the brief, the prompt an agent runs with is sanitized like the other three.
+    let prompt = crate::jobs::sanitize_task_prompt(&prompt)?;
     let act = &st.cfg.act;
     let cwd = st.cfg.data_dir.join("act").join(job_id);
     let title = format!("Lucina act: {}", clip(message, 60));
