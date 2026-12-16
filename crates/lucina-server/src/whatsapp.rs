@@ -1535,14 +1535,17 @@ mod tests {
     #[test]
     fn the_config_defaults_and_refuses_an_unsafe_host() {
         let none = |_: &str| None;
-        let c = WhatsAppConfig::from_lookup(&none, Path::new("/tmp/data"));
+        let c = WhatsAppConfig::from_lookup(&none, Path::new("/var/lib/lucina-test/data"));
         assert!(
             !c.enabled,
             "a chat app that answers on its own is off until asked"
         );
         assert_eq!(c.lucinet_ssh_host, DEFAULT_SSH_HOST);
         assert_eq!(c.repo_cwd, DEFAULT_REPO_CWD);
-        assert_eq!(c.state_path, PathBuf::from("/tmp/data/whatsapp-seen.json"));
+        assert_eq!(
+            c.state_path,
+            PathBuf::from("/var/lib/lucina-test/data/whatsapp-seen.json")
+        );
 
         let set = |k: &str| -> Option<String> {
             match k {
@@ -1552,7 +1555,7 @@ mod tests {
                 _ => None,
             }
         };
-        let c = WhatsAppConfig::from_lookup(&set, Path::new("/tmp/data"));
+        let c = WhatsAppConfig::from_lookup(&set, Path::new("/var/lib/lucina-test/data"));
         assert!(c.enabled);
         // Shell metacharacters never reach ssh: the default stands.
         assert_eq!(c.lucinet_ssh_host, DEFAULT_SSH_HOST);
