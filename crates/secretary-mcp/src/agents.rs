@@ -3687,7 +3687,8 @@ fn browser_text(v: &Value) -> String {
         Some(false) => out.push_str(" The daemon does not report it as supported right now."),
         None => {}
     }
-    if let Some(h) = first_str(v, &["browser/howToEnable"]) {
+    let h = first_str(v, &["browser/howToEnable"]);
+    if !h.is_empty() {
         if !h.is_empty() {
             out.push_str(&format!(" {}", oneline(h, 200)));
         }
