@@ -2027,6 +2027,38 @@ impl LucinaClient {
         Ok((content_type, body.to_vec()))
     }
 
+    /// The whole answer of `call` — `(status, the body as it arrived)` — for a
+    /// route whose answer carries more than `data` and `error.code`: the computer
+    /// browser answers a success with the active Lucinet tab and a failure with a
+    /// `hint`, an `expected` and that same tab (LS-C020), which [`Self::call`]
+    /// would drop. A transport failure is still [`Error::Unreachable`] /
+    /// [`Error::Timeout`]; a body that is not JSON comes back as `Value::Null`.
+    pub async fn raw(&self, call: &Call) -> Result<(u16, Value)> {
+        let timeout = match call.class {
+            TimeoutClass::Chat => self.timeouts.chat,
+            TimeoutClass::Default => self.timeouts.default,
+        };
+        let mut req = self
+            .http
+            .request(call.method.clone(), self.url(call))
+            .bearer_auth(&self.token)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .timeout(timeout);
+        if let Some(caller) = &call.caller {
+            req = req.header("x-lucina-caller", caller);
+        }
+        if let Some(body) = &call.body {
+            req = req.json(body);
+        }
+        let resp = req.send().await.map_err(Error::from_reqwest)?;
+        let status = resp.status().as_u16();
+        let bytes = resp.bytes().await.map_err(Error::from_reqwest)?;
+        Ok((
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        ))
+    }
+
     async fn send<T: DeserializeOwned>(&self, call: &Call, timeout: Duration) -> Result<(u16, T)> {
         let mut req = self
             .http

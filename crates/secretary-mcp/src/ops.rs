@@ -22,7 +22,7 @@ use serde_json::Value;
 use crate::backend::seg;
 use crate::computer::caller_headers;
 use crate::format;
-use crate::tools::{ToolError, ToolResult, Tools};
+use crate::tools::{read_message, ToolError, ToolResult, Tools};
 
 /// Characters of a record body shown per search hit.
 const SEARCH_BODY: usize = 600;
@@ -170,7 +170,7 @@ pub struct IngestNowArgs {
 }
 
 fn bad(msg: impl Into<String>) -> ToolError {
-    ToolError(msg.into())
+    ToolError(read_message(msg.into()))
 }
 
 fn parse<T: serde::de::DeserializeOwned>(args: &JsonObject) -> Result<T, ToolError> {
@@ -198,14 +198,32 @@ fn id_ok(s: &str) -> bool {
 
 fn max_chars(field: &str, s: &str, max: usize) -> Result<(), ToolError> {
     if s.chars().count() > max {
-        return Err(bad(format!("`{field}` is longer than {max} characters")));
+        return Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
+            format!("`{field}` is longer than {max} characters"),
+        )
+        .with_context(format!("arguments.{field}"))
+        .with_expected(format!("at most {max} characters"))
+        .with_hint(format!(
+            "Shorten `{field}` to {max} characters; the rest of the record goes in `body`."
+        )));
     }
     Ok(())
 }
 
 fn max_items(field: &str, v: &[String], items: usize, chars: usize) -> Result<(), ToolError> {
     if v.len() > items {
-        return Err(bad(format!("`{field}` takes at most {items} entries")));
+        return Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
+            format!("`{field}` takes at most {items} entries"),
+        )
+        .with_context(format!("arguments.{field}"))
+        .with_expected(format!(
+            "at most {items} entries of at most {chars} characters"
+        ))
+        .with_hint(format!(
+            "Keep the {items} most important entries; the rest belongs in `body`."
+        )));
     }
     for (i, s) in v.iter().enumerate() {
         max_chars(&format!("{field}[{i}]"), s, chars)?;
@@ -216,18 +234,39 @@ fn max_items(field: &str, v: &[String], items: usize, chars: usize) -> Result<()
 fn date(field: &str, s: &str) -> Result<(), ToolError> {
     NaiveDate::parse_from_str(s, "%Y-%m-%d")
         .map(|_| ())
-        .map_err(|_| bad(format!("`{field}` must be a date YYYY-MM-DD")))
+        .map_err(|_| {
+            ToolError::diag(
+                "INVALID_ARG_VALUE",
+                format!("`{field}` must be a date YYYY-MM-DD"),
+            )
+            .with_context(format!("arguments.{field}"))
+            .with_expected("one calendar day, written YYYY-MM-DD")
+            .with_hint(
+                "Send the day of the range as YYYY-MM-DD in the owner's time zone; ops_search reads no other form.",
+            )
+        })
 }
 
 /// The checks Lucina would make that need no round trip.
 fn check_record(a: &RecordArgs) -> Result<(), ToolError> {
     if !slug_ok(&a.project) {
-        return Err(bad(
+        return Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
             "`project` must be a short slug: lowercase letters, digits and '-', starting with a letter or digit, up to 48 (e.g. lucina-agents)",
+        )
+        .with_context("arguments.project")
+        .with_expected("the project's slug, as ops_search lists it")
+        .with_hint(
+            "Lucina files the record under that slug; an unknown project is refused rather than filed nowhere.",
         ));
     }
     if a.title.trim().is_empty() {
-        return Err(bad("`title` must not be empty"));
+        return Err(
+            ToolError::diag("MISSING_REQUIRED_ARG", "`title` must not be empty")
+                .with_context("arguments.title")
+                .with_expected("a one-line title of 1-200 characters")
+                .with_hint("Say what happened in one line; the detail goes in `body`."),
+        );
     }
     max_chars("title", &a.title, 200)?;
     if let Some(b) = &a.body {
@@ -236,7 +275,15 @@ fn check_record(a: &RecordArgs) -> Result<(), ToolError> {
     max_items("links", &a.links, 20, 500)?;
     if let Some(c) = &a.commit {
         if !(7..=40).contains(&c.len()) || !lower_hex(c) {
-            return Err(bad("`commit` must be 7-40 lowercase hex digits"));
+            return Err(ToolError::diag(
+                "INVALID_ARG_VALUE",
+                "`commit` must be 7-40 lowercase hex digits",
+            )
+            .with_context("arguments.commit")
+            .with_expected("a git hash of 7-40 lowercase hexadecimal digits")
+            .with_hint(
+                "Pass what `git rev-parse HEAD` printed, in lowercase; a longer hash is refused, not shortened.",
+            ));
         }
     }
     if let Some(h) = &a.host {
@@ -245,8 +292,14 @@ fn check_record(a: &RecordArgs) -> Result<(), ToolError> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
         {
-            return Err(bad(
+            return Err(ToolError::diag(
+                "INVALID_ARG_VALUE",
                 "`host` must be 1-64 letters, digits, '.', '_' or '-' (e.g. nezopt)",
+            )
+            .with_context("arguments.host")
+            .with_expected("a host name of letters, digits, '.', '_' or '-'")
+            .with_hint(
+                "Send the machine's name as the catalog knows it (nezopt, p1); no spaces or paths.",
             ));
         }
     }
@@ -260,8 +313,14 @@ fn check_record(a: &RecordArgs) -> Result<(), ToolError> {
     max_items("follow_ups", &a.follow_ups, 20, 4000)?;
     if let Some(at) = &a.at {
         if DateTime::parse_from_rfc3339(at).is_err() {
-            return Err(bad(
+            return Err(ToolError::diag(
+                "INVALID_ARG_VALUE",
                 "`at` must be an RFC 3339 time with offset, e.g. 2026-10-28T09:30:00+01:00",
+            )
+            .with_context("arguments.at")
+            .with_expected("an RFC 3339 time carrying its offset")
+            .with_hint(
+                "Send no `at` for now, or the moment it happened with its offset; a bare date is refused.",
             ));
         }
     }
@@ -280,10 +339,22 @@ fn check_record(a: &RecordArgs) -> Result<(), ToolError> {
 /// A refusal the model can act on.
 fn refusal(e: crate::backend::BackendError) -> ToolError {
     match e.code.as_str() {
-        "ops_disabled" => {
-            bad("Lucina's ops record is switched off on this server; nothing was recorded.")
-        }
-        "record_not_found" => bad("No record with that id (ops_search finds records)."),
+        "ops_disabled" => ToolError::diag(
+            "RECORDING_DISABLED",
+            "Lucina's ops record is switched off on this server; nothing was recorded.",
+        )
+        .with_context("POST /v1/ops/records")
+        .with_expected("the owner to enable ops_record on this server")
+        .with_hint(
+            "This is the server's setting, not the record: tell the owner and do not retry.",
+        ),
+        "record_not_found" => ToolError::diag(
+            "RECORD_NOT_FOUND",
+            "No record with that id (ops_search finds records).",
+        )
+        .with_context("arguments.id")
+        .with_expected("an id ops_record or ops_search returned (16 lowercase hex digits)")
+        .with_hint("Call ops_search with the project or words again and pass the `id` it lists."),
         _ => e.into(),
     }
 }
@@ -450,7 +521,12 @@ impl Tools<'_> {
             "ops_record" => {
                 let a: RecordArgs = parse(args)?;
                 check_record(&a)?;
-                let body = serde_json::to_value(&a).map_err(|e| bad(e.to_string()))?;
+                let body = serde_json::to_value(&a).map_err(|e| {
+                    ToolError::diag("BAD_RESPONSE", format!("the record could not be encoded: {e}"))
+                        .with_hint(
+                            "The arguments passed the checks; this is a fault of the tool, not of the call.",
+                        )
+                })?;
                 let r = self
                     .ops_req(Method::POST, "/v1/ops/records", &[], Some(&body))
                     .await?;
@@ -465,7 +541,15 @@ impl Tools<'_> {
                 }
                 if let Some(p) = a.project.as_deref() {
                     if !slug_ok(p) {
-                        return Err(bad("`project` is a project slug, e.g. p1"));
+                        return Err(ToolError::diag(
+                            "INVALID_ARG_VALUE",
+                            "`project` is a project slug, e.g. p1",
+                        )
+                        .with_context("arguments.project")
+                        .with_expected("the project's lowercase slug, as ops_record files it")
+                        .with_hint(
+                            "Send no project to search across all of them; ops_search answers with each project's slug.",
+                        ));
                     }
                     q.push(("project", p.to_owned()));
                 }
@@ -480,7 +564,12 @@ impl Tools<'_> {
                 }
                 if let Some(n) = a.limit {
                     if !(1..=50).contains(&n) {
-                        return Err(bad("`limit` must be 1-50"));
+                        return Err(ToolError::diag("INVALID_ARG_VALUE", "`limit` must be 1-50")
+                            .with_context("arguments.limit")
+                            .with_expected("how many records to list, 1-50")
+                            .with_hint(
+                                "Send no limit for the default, or narrow the search instead.",
+                            ));
                     }
                     q.push(("limit", n.to_string()));
                 }
@@ -492,8 +581,14 @@ impl Tools<'_> {
             "ops_get" => {
                 let a: GetArgs = parse(args)?;
                 if !id_ok(&a.id) {
-                    return Err(bad(
+                    return Err(ToolError::diag(
+                        "INVALID_ARG_VALUE",
                         "`id` is the 16 lowercase hex digits ops_record or ops_search returned",
+                    )
+                    .with_context("arguments.id")
+                    .with_expected("16 lowercase hexadecimal digits, no prefix")
+                    .with_hint(
+                        "Call ops_search again and pass the `id` it lists; ops_get reads one record.",
                     ));
                 }
                 let v = self
@@ -525,7 +620,7 @@ impl Tools<'_> {
                     format!("Not started: {}.", str_of(&v, "reason"))
                 })
             }
-            _ => Err(bad(format!("unknown tool {name}"))),
+            _ => Err(crate::tools::unknown_tool(name)),
         }
     }
 }
@@ -642,7 +737,7 @@ mod tests {
         let with = |k: &str, v: Value| {
             let mut b = base.clone();
             b[k] = v;
-            record(b).err().map(|e| e.0).unwrap_or_default()
+            record(b).err().map(|e| e.0.message).unwrap_or_default()
         };
         for slug in ["P1", "-p1", "", "p_1", &"a".repeat(49)] {
             assert!(with("project", json!(slug)).contains("`project`"), "{slug}");
@@ -731,8 +826,14 @@ mod tests {
             "{s}"
         );
         assert!(s.contains("Next try: 2026-11-01 10:15"), "{s}");
-        assert!(s.contains("Vault: ssh:pi-cursor:/home/nes/Obsidian."), "{s}");
-        assert!(s.contains("unreachable since 2026-11-01 09:30 (pi-cursor: No route to host)"), "{s}");
+        assert!(
+            s.contains("Vault: ssh:pi-cursor:/home/nes/Obsidian."),
+            "{s}"
+        );
+        assert!(
+            s.contains("unreachable since 2026-11-01 09:30 (pi-cursor: No route to host)"),
+            "{s}"
+        );
         assert!(s.contains("waiting for: Qwen is busy"), "{s}");
         assert!(
             s.contains("Repo lucina-rs (origin/main): last commit seen 0123456789ab."),

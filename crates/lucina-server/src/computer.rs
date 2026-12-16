@@ -96,6 +96,12 @@ fn sandbox(id: SandboxId) -> Sandbox {
     }
 }
 
+/// A computer-use failure as an AI-first diagnostic (LS-C020): the status and
+/// the lowercase wire `code` every caller already reads stay as they were, while
+/// the message becomes the `[CODE] …` rendering of the failure and the body
+/// carries the same facts beside it (`diagCode`, `expected`, `hint`, and the
+/// active `lucinet_tab` a browser failure happened on). No secret is in any of
+/// them: `lucina_computer_use::Error` never carries one.
 pub(crate) fn cu_error(e: lucina_computer_use::Error) -> ApiError {
     let status = match e.code() {
         "not_enabled"
@@ -110,7 +116,35 @@ pub(crate) fn cu_error(e: lucina_computer_use::Error) -> ApiError {
         "deadline_exceeded" => 504,
         _ => 502,
     };
-    ApiError::new(status, e.code(), e.to_string())
+    let diag = e.to_diagnostic_json();
+    let message = diag
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| e.to_string());
+    let mut err = ApiError::new(status, e.code(), message);
+    let mut extra = serde_json::Map::new();
+    for key in ["code", "expected", "hint", "lucinet_tab"] {
+        if let Some(v) = diag.get(key) {
+            extra.insert(key.to_owned(), v.clone());
+        }
+    }
+    if !extra.is_empty() {
+        err.extra = Some(Value::Object(extra));
+    }
+    err
+}
+
+/// A `POST /computer/browser` body that is not a `BrowserRequest`: what the body
+/// has to be, and the cheapest call that shows the agent where it is.
+fn browser_body_error(e: serde_json::Error) -> ApiError {
+    let mut err = ApiError::bad_request(format!("invalid browser request: {e}"));
+    err.extra = Some(json!({
+        "code": "BROWSER_BAD_REQUEST",
+        "expected": "`action` is one of status, tree, find, tabs_list, screenshot, console, inspect, navigate, back, forward, reload, wait, act, tabs_new, tabs_switch, tabs_close, press, click_at or eval, plus only the fields that action reads",
+        "hint": "Send {\"action\": \"status\"} first to see the active Lucinet tab, then one action per call with the fields of the `browser` tool schema.",
+    }));
+    err
 }
 
 /// `clipboard_read` / `clipboard_write`: owner actions that are not input.
@@ -181,7 +215,10 @@ pub async fn hand_over(st: &crate::AppState, h: lucina_computer_use::jev_drive::
     if let Some(b64) = &h.screenshot_b64 {
         if let Ok(png) = base64::engine::general_purpose::STANDARD.decode(b64) {
             let dir = st.cfg.data_dir.join("lucina-rs/checkout");
-            let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+            let ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
             let path = dir.join(format!("{ms}.png"));
             if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&path, png).is_ok() {
                 shot = Some(path.display().to_string());
@@ -199,8 +236,12 @@ pub async fn hand_over(st: &crate::AppState, h: lucina_computer_use::jev_drive::
         "asking_client": "lucina",
     });
     match crate::decide::create(st, &body).await {
-        Ok(d) => tracing::info!(target: "lucina_jev::drive", decision = %d.decision_id, owner_only = d.owner_only, "checkout handed to the owner"),
-        Err(e) => tracing::warn!(target: "lucina_jev::drive", error = ?e, "checkout decision failed; notifying only"),
+        Ok(d) => {
+            tracing::info!(target: "lucina_jev::drive", decision = %d.decision_id, owner_only = d.owner_only, "checkout handed to the owner")
+        }
+        Err(e) => {
+            tracing::warn!(target: "lucina_jev::drive", error = ?e, "checkout decision failed; notifying only")
+        }
     }
     let note = json!({
         "category": "lucina_message",
@@ -224,7 +265,9 @@ async fn screen(sb: &Sandbox) -> Result<(Option<(String, String)>, String), ApiE
 pub(crate) async fn her_tools(registry: &lucina_tools::Registry) -> String {
     let chat = registry.names().join(", ");
     if !lucina_computer_use::shared_client().ready() {
-        return format!("In this chat: {chat}.\n\nMy own computer is switched off on this runtime.");
+        return format!(
+            "In this chat: {chat}.\n\nMy own computer is switched off on this runtime."
+        );
     }
     let sb = Sandbox::workspace();
     // What the desktop says of itself: kernel, user, hostname, and whether sudo asks no password.
@@ -663,8 +706,8 @@ pub async fn computer(
         (Some("browser"), None, _, 1) => {
             only(Method::POST)?;
             let v = read_json(body, BODY_LIMIT).await?;
-            let req: lucina_computer_use::browser::BrowserRequest = serde_json::from_value(v)
-                .map_err(|e| ApiError::bad_request(format!("invalid browser request: {e}")))?;
+            let req: lucina_computer_use::browser::BrowserRequest =
+                serde_json::from_value(v).map_err(browser_body_error)?;
             let who = caller(headers);
             tracing::info!(
                 who = %who,

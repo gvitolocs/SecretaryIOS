@@ -1158,25 +1158,523 @@ pub fn spec(name: &str) -> Option<ToolSpec> {
 
 // -- implementation ----------------------------------------------------------------
 
+/// A failure the model should read (returned as `isError: true`), in the Blaze
+/// shape Lucina and secretary-server already answer a computer call with (LS-C020):
+/// a stable `[CODE]`, the message, and then what the call had `in`, what it
+/// `expected` and the `hint` that gets it right next time.
+///
+/// The fields are `pub`, so a module that knows more than the message says adds
+/// one with [`ToolError::with_context`], [`ToolError::with_expected`] or
+/// [`ToolError::with_hint`], or builds the whole thing with [`ToolError::diag`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Diag {
+    /// Stable `UPPER_SNAKE_CASE`, e.g. `MISSING_REQUIRED_ARG`; empty when the
+    /// message carries no code of its own.
+    pub code: String,
+    /// What went wrong, in words. The wording the call already had, never rewritten.
+    pub message: String,
+    /// Where it happened: an argument, a Lucinet tab, a job.
+    pub context: Option<String>,
+    /// What the call has to carry instead.
+    pub expected: Option<String>,
+    /// What to do next: which tool to call, which field to drop, which value to pass.
+    pub hint: Option<String>,
+}
+
+impl Diag {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            context: None,
+            expected: None,
+            hint: None,
+        }
+    }
+
+    pub fn with_context(mut self, context: impl Into<String>) -> Self {
+        self.context = Some(context.into());
+        self
+    }
+
+    pub fn with_expected(mut self, expected: impl Into<String>) -> Self {
+        self.expected = Some(expected.into());
+        self
+    }
+
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    /// `[CODE] message`, then `in:`, `expected:` and `hint:` when they are known.
+    /// A message that already starts with its own `[CODE]` keeps it, so a
+    /// diagnostic that arrived rendered is never doubled.
+    pub fn render(&self) -> String {
+        let mut out =
+            if !self.code.is_empty() && !self.message.starts_with(&format!("[{}]", self.code)) {
+                format!("[{}] {}", self.code, self.message)
+            } else {
+                self.message.clone()
+            };
+        for (label, v) in [
+            ("in", &self.context),
+            ("expected", &self.expected),
+            ("hint", &self.hint),
+        ] {
+            if let Some(v) = v {
+                out.push_str(&format!("\n{label}: {v}"));
+            }
+        }
+        out
+    }
+
+    /// The same failure for a machine that would rather read fields: `code` and
+    /// `message`, plus `context`, `expected` and `hint` when they are known.
+    pub fn to_json(&self) -> Value {
+        let mut o = serde_json::Map::new();
+        o.insert("code".into(), json!(self.code));
+        o.insert("message".into(), json!(self.message));
+        for (key, v) in [
+            ("context", &self.context),
+            ("expected", &self.expected),
+            ("hint", &self.hint),
+        ] {
+            if let Some(v) = v {
+                o.insert(key.into(), json!(v));
+            }
+        }
+        Value::Object(o)
+    }
+
+    /// A refusal that arrived already rendered — `[CODE] message` with its
+    /// `expected:` and `hint:` lines, as Lucina and secretary-server send them.
+    /// It is taken apart into the fields and rendered again, so the tab it
+    /// happened on can be named without doubling anything.
+    pub fn from_rendered(code: &str, message: &str, context: Option<String>) -> Self {
+        let (head, rest) = match message.find('\n') {
+            Some(i) => (&message[..i], &message[i + 1..]),
+            None => (message, ""),
+        };
+        // The message's own bracket wins: it is the code Lucina chose for it.
+        let mut code = code.to_owned();
+        let mut head = head.to_owned();
+        if head.starts_with('[') {
+            if let Some(end) = head.find(']') {
+                let own = head[1..end].trim();
+                if !own.is_empty() && !own.contains(char::is_whitespace) {
+                    code = own.to_owned();
+                    head = head[end + 1..].trim().to_owned();
+                }
+            }
+        }
+        let mut d = Diag::new(code, head);
+        let mut other = Vec::new();
+        for line in rest.lines() {
+            let line = line.trim();
+            let (key, val) = match line.split_once(':') {
+                Some((k, v)) => (k.trim(), v.trim()),
+                None => (line, ""),
+            };
+            match key {
+                "expected" if !val.is_empty() => d.expected = Some(val.to_owned()),
+                "hint" if !val.is_empty() => d.hint = Some(val.to_owned()),
+                "in" if !val.is_empty() => d.context = Some(val.to_owned()),
+                _ if !line.is_empty() => other.push(line.to_owned()),
+                _ => {}
+            }
+        }
+        // The tab a refusal happened on, unless Lucina's own message already
+        // names it (`in: Lucinet tab #3 …`).
+        if d.context.is_none() {
+            d.context = context;
+        }
+        if !other.is_empty() {
+            d.message.push('\n');
+            d.message.push_str(&other.join("\n"));
+        }
+        d
+    }
+}
+
+impl std::fmt::Display for Diag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.render())
+    }
+}
+
 /// A tool failure the model should read (returned as `isError: true`).
-#[derive(Debug)]
-pub struct ToolError(pub String);
+#[derive(Debug, Clone)]
+pub struct ToolError(pub Diag);
+
+impl From<Diag> for ToolError {
+    fn from(d: Diag) -> Self {
+        Self(d)
+    }
+}
+
+/// A message written before codes existed: [`read_message`] reads a code out of
+/// it, so every `bad(...)` and `parse(...)` in the crate answers with one too.
+impl From<String> for Diag {
+    fn from(message: String) -> Self {
+        read_message(message)
+    }
+}
+
+impl From<&str> for Diag {
+    fn from(message: &str) -> Self {
+        read_message(message.to_owned())
+    }
+}
+
+impl ToolError {
+    /// A failure with a code of its own: `ToolError::diag("SCOPE_REQUIRED", "…")`.
+    pub fn diag(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self(Diag::new(code, message))
+    }
+
+    pub fn with_context(self, context: impl Into<String>) -> Self {
+        Self(self.0.with_context(context))
+    }
+
+    pub fn with_expected(self, expected: impl Into<String>) -> Self {
+        Self(self.0.with_expected(expected))
+    }
+
+    pub fn with_hint(self, hint: impl Into<String>) -> Self {
+        Self(self.0.with_hint(hint))
+    }
+
+    /// The code a machine acts on (`""` when the message carries none).
+    pub fn code(&self) -> &str {
+        &self.0.code
+    }
+
+    /// `[CODE] message` with its `in:`, `expected:` and `hint:` lines.
+    pub fn render(&self) -> String {
+        self.0.render()
+    }
+
+    /// The same, for a machine.
+    pub fn to_json(&self) -> Value {
+        self.0.to_json()
+    }
+}
+
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.render())
+    }
+}
+
+/// A message written before codes existed, read into a diagnostic: the code comes
+/// out of what the message says, and a wrong argument also gets its `expected`
+/// and `hint`, since serde's own wording was the only thing to go on.
+pub(crate) fn read_message(message: String) -> Diag {
+    let code = code_of(&message);
+    let mut d = Diag::new(code, message);
+    let is_arg = matches!(
+        d.code.as_str(),
+        "MISSING_REQUIRED_ARG" | "UNKNOWN_FIELD" | "INVALID_ARG_VALUE" | "INVALID_ARG_TYPE"
+    );
+    if is_arg && d.message.starts_with("Invalid arguments") {
+        // serde's own wording ("Invalid arguments: missing field `query` …"):
+        // all `args_detail` has to go on.
+        let (expected, hint) = args_detail(&d.message);
+        d.expected = expected;
+        d.hint = hint;
+    } else if is_arg {
+        // The crate's own wording for a wrong argument: "`agent_id` is an id …".
+        if let Some(field) = d
+            .message
+            .strip_prefix('`')
+            .and_then(|r| r.split('`').next())
+            .filter(|f| !f.is_empty())
+        {
+            d.context = Some(format!("arguments.{field}"));
+        }
+    }
+    d
+}
+
+/// The code of a message: what the caller got wrong, in `UPPER_SNAKE_CASE`.
+fn code_of(message: &str) -> &'static str {
+    let m = message.to_lowercase();
+    if m.starts_with("invalid arguments") {
+        return if m.contains("missing field") {
+            "MISSING_REQUIRED_ARG"
+        } else if m.contains("unknown field") {
+            "UNKNOWN_FIELD"
+        } else if m.contains("unknown variant") || m.contains("invalid value") {
+            "INVALID_ARG_VALUE"
+        } else if m.contains("invalid type") {
+            "INVALID_ARG_TYPE"
+        } else {
+            "INVALID_ARGUMENTS"
+        };
+    }
+    if m.contains("unknown tool") {
+        return "UNKNOWN_TOOL";
+    }
+    if m == "cancelled" {
+        return "CANCELLED";
+    }
+    if m.contains("must not be empty")
+        || m.contains("is missing")
+        || m.contains("must be given")
+        || m.contains("is required")
+        || m.contains(" needs ")
+        || m.starts_with("give ")
+    {
+        return "MISSING_REQUIRED_ARG";
+    }
+    // The crate's own wording for a wrong argument: "`agent_id` is an id from …".
+    if m.starts_with('`') {
+        return "INVALID_ARG_VALUE";
+    }
+    if m.contains("is longer than")
+        || m.contains("must be")
+        || m.contains("contains control characters")
+        || m.contains("is not a ")
+        || m.contains("at most")
+        || m.contains("is over")
+    {
+        return "INVALID_ARG_VALUE";
+    }
+    if m.contains("not found")
+        || m.contains("no such")
+        || m.contains("no notes")
+        || m.contains("no list")
+    {
+        return "NOT_FOUND";
+    }
+    if m.contains("refused")
+        || m.contains("denied")
+        || m.contains("forbidden")
+        || m.contains("only the owner")
+        || m.contains("lacks the")
+    {
+        return "TOOL_FORBIDDEN";
+    }
+    if m.contains("not reachable")
+        || m.contains("unreachable")
+        || m.contains("did not answer")
+        || m.contains("timed out")
+        || m.contains("unavailable")
+        || m.contains("not available")
+        || m.contains("switched off")
+    {
+        return "UPSTREAM_UNAVAILABLE";
+    }
+    "TOOL_ERROR"
+}
+
+/// What a wrong argument has to be, and what to do instead, read from serde's own
+/// wording ("Invalid arguments: missing field `query` at line 1 column 20").
+fn args_detail(message: &str) -> (Option<String>, Option<String>) {
+    let m = message
+        .strip_prefix("Invalid arguments: ")
+        .unwrap_or(message);
+    // serde lists what it wanted: "unknown field `oops`, expected one of `a`, `b`".
+    let listed: Option<String> = m
+        .split("expected ")
+        .nth(1)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let named = |kind: &str| {
+        m.strip_prefix(kind)?
+            .split('`')
+            .nth(1)
+            .map(str::to_owned)
+            .filter(|s| !s.is_empty())
+    };
+    if let Some(f) = named("missing field ") {
+        return (
+            Some(format!("the arguments carry `{f}`")),
+            Some(format!(
+                "`{f}` is required: send it with the call, as the tool's input schema says (tools/list)."
+            )),
+        );
+    }
+    if let Some(f) = named("unknown field ") {
+        return (
+            listed,
+            Some(format!(
+                "Drop `{f}`: this tool's schema has no such field, and a field it does not read is refused."
+            )),
+        );
+    }
+    if m.starts_with("invalid type")
+        || m.starts_with("invalid value")
+        || m.starts_with("unknown variant")
+    {
+        return (
+            listed,
+            Some(
+                "Pass the field as the type or value the schema says (tools/list gives it)."
+                    .to_owned(),
+            ),
+        );
+    }
+    (
+        listed,
+        Some(
+            "Send only the arguments the tool's input schema allows (tools/list gives it)."
+                .to_owned(),
+        ),
+    )
+}
+
+/// The tools whose names are closest to a call that named no such tool, so the
+/// model can pick the one it meant instead of guessing again.
+pub fn closest_tools(name: &str) -> Vec<&'static str> {
+    let mut close: Vec<(u32, &'static str)> = specs()
+        .iter()
+        .filter_map(|s| {
+            let d = name_distance(name, s.name);
+            (d <= 3).then_some((d, s.name))
+        })
+        .collect();
+    close.sort();
+    close.into_iter().map(|(_, n)| n).take(3).collect()
+}
+
+/// How far two tool names are: 0 for the same name, 1 for a typo or a prefix,
+/// `u32::MAX` when they have nothing to do with each other.
+fn name_distance(a: &str, b: &str) -> u32 {
+    if a == b {
+        return 0;
+    }
+    if a.chars().count() >= 4 && (b.contains(a) || a.contains(b)) {
+        return 1;
+    }
+    edit_distance(a, b)
+}
+
+/// Levenshtein distance, on characters (tool names are ASCII).
+fn edit_distance(a: &str, b: &str) -> u32 {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<u32> = (0..=b.len() as u32).collect();
+    let mut cur: Vec<u32> = vec![0; b.len() + 1];
+    for i in 0..a.len() {
+        cur[0] = i as u32 + 1;
+        for j in 0..b.len() {
+            let cost = if a[i] == b[j] { 0 } else { 1 };
+            cur[j + 1] = (prev[j] + cost).min(cur[j] + 1).min(prev[j + 1] + 1);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+/// A tool name that does not exist: what was expected, and the three closest
+/// names, so the model calls the tool it meant instead of trying again.
+pub fn unknown_tool(name: &str) -> ToolError {
+    let name = name.trim();
+    let e = ToolError::diag(
+        "UNKNOWN_TOOL",
+        format!("No tool is named `{name}`; nothing was run."),
+    )
+    .with_context(format!("tools/call name={name}"))
+    .with_expected("the name of a tool tools/list offered");
+    match closest_tools(name).as_slice() {
+        [] => e.with_hint(
+            "Call tools/list and pick a name from it; no tool of this server is close to that one.",
+        ),
+        close => e.with_hint(format!(
+            "Did you mean {}? Call one of those; tools/list gives every tool's input schema.",
+            close
+                .iter()
+                .map(|c| format!("`{c}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// A wire code that is already a diagnostic code (`UPPER_SNAKE_CASE`), used as
+/// one; anything else becomes `TOOL_ERROR`, since a lower-case code is a name and
+/// not something the model can act on.
+fn diag_code_of(wire: &str) -> String {
+    if !wire.is_empty()
+        && wire.starts_with(|c: char| c.is_ascii_uppercase())
+        && wire
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    {
+        wire.to_owned()
+    } else {
+        "TOOL_ERROR".to_owned()
+    }
+}
 
 impl From<BackendError> for ToolError {
     fn from(e: BackendError) -> Self {
-        ToolError(match e.code.as_str() {
-            "backend_unreachable" | "backend_timeout" => {
-                format!("Secretary is not reachable right now ({e}). Try again later.")
+        // A refusal Lucina rendered herself (LS-C020): her code, her text with its
+        // `expected:` and `hint:` lines, and the Lucinet tab it happened on.
+        let rendered = e.diag_code.clone().filter(|c| !c.is_empty());
+        if let Some(code) = rendered {
+            let mut d = Diag::from_rendered(&code, &e.message, e.lucinet_tab.clone());
+            if d.expected.is_none() {
+                d.expected = e.expected.clone();
             }
-            "lucina_unreachable" | "lucina_timeout" | "lucina_error" | "lucina_not_configured" => {
-                format!("Lucina is not available right now ({e}). Try again later.")
+            if d.hint.is_none() {
+                d.hint = e.hint.clone();
             }
-            "rate_limited" => format!(
-                "Too many requests; retry in {} s.",
-                e.retry_after.unwrap_or(30)
+            return ToolError(d);
+        }
+        let (code, message, hint) = match e.code.as_str() {
+            "backend_unreachable" | "backend_timeout" => (
+                "SECRETARY_UNREACHABLE".to_owned(),
+                format!("Secretary is not reachable right now ({e}). Try again later."),
+                Some(
+                    "The link to secretary-server failed, not the arguments: wait a moment and call it once more.".to_owned(),
+                ),
             ),
-            _ => format!("Secretary refused the request: {e}"),
-        })
+            "lucina_unreachable" | "lucina_timeout" | "lucina_error" | "lucina_not_configured" => (
+                "LUCINA_UNAVAILABLE".to_owned(),
+                format!("Lucina is not available right now ({e}). Try again later."),
+                Some(
+                    "Lucina is down or not configured on this deployment: tell the owner instead of retrying.".to_owned(),
+                ),
+            ),
+            "backend_not_configured" | "agents_not_configured" => (
+                "BACKEND_NOT_CONFIGURED".to_owned(),
+                format!("Secretary has no token for that call ({e}); nothing was sent."),
+                Some(
+                    "The owner sets the token file this service reads and restarts it; no argument of the call can fix this.".to_owned(),
+                ),
+            ),
+            "rate_limited" => (
+                "RATE_LIMITED".to_owned(),
+                format!(
+                    "Too many requests; retry in {} s.",
+                    e.retry_after.unwrap_or(30)
+                ),
+                Some("Wait the seconds it names, then call it once more.".to_owned()),
+            ),
+            _ => (
+                diag_code_of(&e.code),
+                format!("Secretary refused the request: {e}"),
+                None,
+            ),
+        };
+        let mut t = ToolError::diag(code, message);
+        if let Some(hint) = hint {
+            t = t.with_hint(hint);
+        }
+        if let Some(tab) = &e.lucinet_tab {
+            t = t.with_context(tab.clone());
+        }
+        if let Some(expected) = &e.expected {
+            t = t.with_expected(expected.clone());
+        }
+        if let Some(hint) = &e.hint {
+            t = t.with_hint(hint.clone());
+        }
+        t
     }
 }
 
@@ -1327,7 +1825,7 @@ fn protocols_text(v: &Value) -> String {
 }
 
 fn bad(msg: impl Into<String>) -> ToolError {
-    ToolError(msg.into())
+    ToolError(read_message(msg.into()))
 }
 
 fn parse<T: serde::de::DeserializeOwned>(args: &JsonObject) -> Result<T, ToolError> {
@@ -1338,13 +1836,26 @@ fn parse<T: serde::de::DeserializeOwned>(args: &JsonObject) -> Result<T, ToolErr
 pub(crate) fn check_text(field: &str, s: &str, max: usize) -> Result<String, ToolError> {
     let t = s.trim();
     if t.is_empty() {
-        return Err(bad(format!("`{field}` must not be empty")));
+        return Err(bad(format!("`{field}` must not be empty"))
+            .with_context(format!("arguments.{field}"))
+            .with_expected(format!("`{field}` carries text, 1-{max} characters"))
+            .with_hint(format!(
+                "Send `{field}` with what the call needs; this tool's schema requires it."
+            )));
     }
     if t.chars().count() > max {
-        return Err(bad(format!("`{field}` is longer than {max} characters")));
+        return Err(bad(format!("`{field}` is longer than {max} characters"))
+            .with_context(format!("arguments.{field}"))
+            .with_expected(format!("at most {max} characters"))
+            .with_hint(format!(
+                "Shorten `{field}` to {max} characters, or split the work into several calls."
+            )));
     }
     if t.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
-        return Err(bad(format!("`{field}` contains control characters")));
+        return Err(bad(format!("`{field}` contains control characters"))
+            .with_context(format!("arguments.{field}"))
+            .with_expected("printable text (newlines and tabs are fine)")
+            .with_hint("Take the control characters out of the value and send it again."));
     }
     Ok(t.to_owned())
 }
@@ -1560,7 +2071,15 @@ fn turn_answer(id: &str, seen: crate::turns::Seen) -> ToolResult {
         ),
         Seen::Done(Err(e)) => Err(e.into()),
         Seen::Working => Ok(crate::turns::still_working(id)),
-        Seen::Unknown => Err(bad("Unknown turn id: answers are kept for an hour, for the client that asked.")),
+        Seen::Unknown => Err(ToolError::diag(
+            "JOB_NOT_FOUND",
+            "Unknown turn id: answers are kept for an hour, for the client that asked.",
+        )
+        .with_context(format!("job_id={id}"))
+        .with_expected("the job_id this server answered with, read by the client that asked")
+        .with_hint(
+            "A turn lives for an hour and only its own client can read it: call lucina_job_status again with the id it gave, or read lucina_timeline for her reply.",
+        )),
     }
 }
 
@@ -1805,19 +2324,35 @@ impl Tools<'_> {
             });
         match found.and_then(|l| l.get("id")).and_then(Value::as_str) {
             Some(id) => Ok(Ok(id.to_owned())),
-            None => Err(bad(format!(
-                "No shopping list called {want:?}. Lists: {}",
-                format::list_names(&arr)
-            ))),
+            None => Err(ToolError::diag(
+                "LIST_NOT_FOUND",
+                format!(
+                    "No shopping list called {want:?}. Lists: {}",
+                    format::list_names(&arr)
+                ),
+            )
+            .with_context(format!("arguments.list={want}"))
+            .with_expected("the name of one of the lists it prints")
+            .with_hint(
+                "Call shopping_list with no `list` for the default one, then pass a name from the list it prints.",
+            )),
         }
     }
 
     async fn legacy_ok(&self, list: Option<&str>, e: BackendError) -> Result<(), ToolError> {
         match list.map(str::trim).filter(|l| !l.is_empty()) {
             None | Some("default") => Ok(()),
-            Some(_) => Err(ToolError(format!(
-                "Named lists need the v2 shopping API, which is not available here ({e})."
-            ))),
+            Some(want) => Err(ToolError::diag(
+                "SHOPPING_V2_UNAVAILABLE",
+                format!(
+                    "Named lists need the v2 shopping API, which is not available here ({e})."
+                ),
+            )
+            .with_context(format!("arguments.list={want}"))
+            .with_expected("no `list`, or the `default` one")
+            .with_hint(
+                "Call it again without `list` for the default list; named lists need the v2 shopping API, which the owner has not enabled here.",
+            )),
         }
     }
 
@@ -1940,10 +2475,17 @@ impl Tools<'_> {
                         i.get("status").and_then(Value::as_str) == Some("recent")
                     });
                     match recent {
-                        Ok(r) => bad(format!(
-                            "{} is already marked as bought.",
-                            r.get("name").and_then(Value::as_str).unwrap_or(&want)
-                        )),
+                        Ok(r) => ToolError::diag(
+                            "ALREADY_BOUGHT",
+                            format!(
+                                "{} is already marked as bought.",
+                                r.get("name").and_then(Value::as_str).unwrap_or(&want)
+                            ),
+                        )
+                        .with_expected("an item that is not bought yet")
+                        .with_hint(
+                            "Call shopping_list to see what is on the list; nothing was changed, so no call is needed.",
+                        ),
                         Err(_) => bad(m),
                     }
                 })?;
@@ -2030,12 +2572,20 @@ impl Tools<'_> {
         match self.app.backend.post("/v1/reminders", &body).await {
             Ok(r) => Ok(format::created_reminder(&r, self.app.cfg.timezone)),
             Err(e) if matches!(e.code.as_str(), "unparseable_reminder" | "due_in_past" | "bad_request") => {
-                Err(bad(format!(
-                    "Lucina could not use that time ({}: {}). Send `when` as an ISO 8601 timestamp with offset in the future. {}",
-                    e.code,
-                    e.message,
-                    format::now_line(self.app.cfg.timezone)
-                )))
+                Err(ToolError::diag(
+                    "INVALID_ARG_VALUE",
+                    format!(
+                        "Lucina could not use that time ({}: {}). Send `when` as an ISO 8601 timestamp with offset in the future. {}",
+                        e.code,
+                        e.message,
+                        format::now_line(self.app.cfg.timezone)
+                    ),
+                )
+                .with_context("arguments.when")
+                .with_expected("an ISO 8601 timestamp with its offset, in the future")
+                .with_hint(
+                    "Write the moment the owner meant with its offset (2026-12-16T09:30:00+01:00); a time in the past is refused, so ask him for the right one.",
+                ))
             }
             Err(e) => Err(e.into()),
         }
@@ -2124,11 +2674,19 @@ impl Tools<'_> {
                 format::local_time(body.get("start"), self.app.cfg.timezone),
                 p.get("id").and_then(Value::as_str).unwrap_or("?")
             )),
-            Err(e) if e.code == "bad_request" => Err(bad(format!(
-                "Secretary refused the event ({}). Use RFC 3339 times with offset or YYYY-MM-DD dates. {}",
-                e.message,
-                format::now_line(self.app.cfg.timezone)
-            ))),
+            Err(e) if e.code == "bad_request" => Err(ToolError::diag(
+                "INVALID_ARG_VALUE",
+                format!(
+                    "Secretary refused the event ({}). Use RFC 3339 times with offset or YYYY-MM-DD dates. {}",
+                    e.message,
+                    format::now_line(self.app.cfg.timezone)
+                ),
+            )
+            .with_context("POST /v1/calendar/proposals")
+            .with_expected("RFC 3339 times with an offset, or YYYY-MM-DD dates")
+            .with_hint(
+                "Send the start and end as the owner wrote them in his own time zone; a bare time or a date with no offset is refused.",
+            )),
             Err(e) => Err(e.into()),
         }
     }
@@ -2240,9 +2798,17 @@ impl Tools<'_> {
                 }
                 match hits.len() {
                     0 => {
-                        return Err(bad(format!(
-                            "No open task matches \"{words}\". tasks_list shows them with ids."
-                        )))
+                        return Err(ToolError::diag(
+                            "TASK_NOT_FOUND",
+                            format!(
+                                "No open task matches \"{words}\". tasks_list shows them with ids."
+                            ),
+                        )
+                        .with_context(format!("words={words}"))
+                        .with_expected("words of the title of an open task, or its id")
+                        .with_hint(
+                            "Call tasks_list and pass the id it prints; a completed task is not matched here.",
+                        ))
                     }
                     1 => hits.remove(0).0,
                     _ => {
@@ -2251,10 +2817,18 @@ impl Tools<'_> {
                             .take(8)
                             .map(|(id, c)| format!("\"{c}\" [id {id}]"))
                             .collect();
-                        return Err(bad(format!(
-                            "Several tasks match \"{words}\": {}. Call again with the id.",
-                            list.join(", ")
-                        )));
+                        return Err(ToolError::diag(
+                            "AMBIGUOUS_TASK",
+                            format!(
+                                "Several tasks match \"{words}\": {}. Call again with the id.",
+                                list.join(", ")
+                            ),
+                        )
+                        .with_context(format!("words={words}"))
+                        .with_expected("one task id, from the list it prints")
+                        .with_hint(
+                            "Pass the `id` of the task the owner meant; tasks_list shows every open task with its id.",
+                        ));
                     }
                 }
             }
@@ -2399,9 +2973,15 @@ impl Tools<'_> {
                         .and_then(|n| n.get("title").and_then(Value::as_str))
                         .map(|t| format!(" (\"{t}\")"))
                         .unwrap_or_default();
-                    return Err(bad(format!(
-                        "A note named \"{slug}\"{what} already exists. Call note_save again with replace=true to overwrite it, use note_append (or note_update) to add to it, or pick another slug."
-                    )));
+                    return Err(ToolError::diag(
+                        "CONFLICT",
+                        format!("A note named \"{slug}\"{what} already exists. Call note_save again with replace=true to overwrite it, use note_append (or note_update) to add to it, or pick another slug.")
+                    )
+                    .with_context(format!("arguments.slug={slug}"))
+                    .with_expected("a slug no note has yet, or `replace`: true")
+                    .with_hint(
+                        "note_save refuses to overwrite by default: pass replace=true to overwrite it, or note_append to add to what is there.",
+                    ));
                 }
                 let mut patch = json!({"title": body["title"], "source": self.caller.name});
                 if let Some(c) = &content {
@@ -2434,11 +3014,24 @@ impl Tools<'_> {
             .await
         {
             Ok(n) => Ok(self.note_saved("Appended to", &n)),
-            Err(e) if e.code == "note_not_found" => Err(bad(format!(
-                "No note \"{key}\". Create it with note_save first (notes_search lists the existing ones)."
-            ))),
-            Err(e) if e.code == "note_too_large" => Err(bad(
+            Err(e) if e.code == "note_not_found" => Err(ToolError::diag(
+                "NOTE_NOT_FOUND",
+                format!(
+                    "No note \"{key}\". Create it with note_save first (notes_search lists the existing ones)."
+                ),
+            )
+            .with_context(format!("arguments.slug={key}"))
+            .with_expected("the slug of a note that exists")
+            .with_hint(
+                "Call note_save with that slug to create it, or notes_search to find the note the owner meant.",
+            )),
+            Err(e) if e.code == "note_too_large" => Err(ToolError::diag(
+                "NOTE_TOO_LARGE",
                 "That would make the note larger than 256 KB; start a second note (e.g. slug \"<name>-2\") for the rest.",
+            )
+            .with_expected("a note that stays under 256 KB")
+            .with_hint(
+                "note_append adds to what is there until the 256 KB limit; split the rest into a second note.",
             )),
             Err(e) => Err(e.into()),
         }
@@ -2453,9 +3046,17 @@ impl Tools<'_> {
             .await
         {
             Ok(n) => Ok(n),
-            Err(e) if e.code == "note_not_found" => Err(bad(format!(
-                "No note \"{key}\". notes_search finds notes by words or lists the latest ones."
-            ))),
+            Err(e) if e.code == "note_not_found" => Err(ToolError::diag(
+                "NOTE_NOT_FOUND",
+                format!(
+                    "No note \"{key}\". notes_search finds notes by words or lists the latest ones."
+                ),
+            )
+            .with_context(format!("arguments.slug={key}"))
+            .with_expected("the slug or id of a note that exists")
+            .with_hint(
+                "Call notes_search to find it, or note_save to create it; nothing was read.",
+            )),
             Err(e) => Err(e.into()),
         }
     }
@@ -3532,6 +4133,52 @@ mod library_tests {
             &json!({"book":{"id":"bk_a","title":"Book","status":"unknown","progress":null}})
         )
         .contains("progress unknown"));
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_reading_tests {
+    use super::*;
+    #[test]
+    fn a_message_that_predates_codes_gets_one() {
+        // The crate's wording for a wrong argument names the field, so the
+        // diagnostic can say where the call went wrong.
+        let d = read_message(
+            "`agent_id` is an agent id (or a unique prefix) from agents_list".to_owned(),
+        );
+        assert_eq!(d.code, "INVALID_ARG_VALUE");
+        assert_eq!(d.context.as_deref(), Some("arguments.agent_id"));
+        assert_eq!(
+            d.render(),
+            "[INVALID_ARG_VALUE] `agent_id` is an agent id (or a unique prefix) from agents_list\nin: arguments.agent_id"
+        );
+        // serde's wording: what it wanted, and what to send instead.
+        let d = read_message(
+            "Invalid arguments: unknown field `oops`, expected one of `action`, `url`".to_owned(),
+        );
+        assert_eq!(d.code, "UNKNOWN_FIELD");
+        assert_eq!(d.expected.as_deref(), Some("one of `action`, `url`"));
+        assert!(
+            d.hint.as_deref().unwrap().contains("Drop `oops`"),
+            "{:?}",
+            d.hint
+        );
+        let d =
+            read_message("Invalid arguments: missing field `query` at line 1 column 20".to_owned());
+        assert_eq!(d.code, "MISSING_REQUIRED_ARG");
+        assert_eq!(d.expected.as_deref(), Some("the arguments carry `query`"));
+        // What the call got wrong, read out of the words alone.
+        assert_eq!(
+            code_of("`wait` needs `wait_for` or `text`"),
+            "MISSING_REQUIRED_ARG"
+        );
+        assert_eq!(code_of("unknown tool shopping_lst"), "UNKNOWN_TOOL");
+        assert_eq!(code_of("That item is not a photo."), "INVALID_ARG_VALUE");
+        assert_eq!(
+            code_of("Lucina is not available right now."),
+            "UPSTREAM_UNAVAILABLE"
+        );
+        assert_eq!(code_of("No note \"craftit\"."), "TOOL_ERROR");
     }
 }
 

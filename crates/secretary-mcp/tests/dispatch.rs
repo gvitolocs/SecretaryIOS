@@ -32,7 +32,7 @@ async fn every_listed_tool_is_dispatched() {
     let mut undispatched = Vec::new();
     for name in &names {
         let (err, text) = h.call(&t, name, json!({})).await;
-        if err && text.contains("unknown tool") {
+        if err && text.contains("UNKNOWN_TOOL") {
             undispatched.push(format!("{name}: {text}"));
         }
     }
@@ -56,6 +56,6 @@ async fn flaw_tools_reach_the_flaw_backend() {
     // `flaw_matrix` takes no arguments: the call must arrive at the tracker.
     let (err, text) = h.call(&t, "flaw_matrix", json!({})).await;
     assert_eq!(h.mock.requests("/v1/flaws/matrix").len(), 1, "{text}");
-    // The mock server has no tracker: a refusal is fine, "unknown tool" is not.
-    assert!(err && !text.contains("unknown tool"), "{text}");
+    // The mock server has no tracker: a refusal is fine, `[UNKNOWN_TOOL]` is not.
+    assert!(err && !text.contains("UNKNOWN_TOOL"), "{text}");
 }

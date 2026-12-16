@@ -37,10 +37,6 @@ pub struct Args {
     pub limit: Option<u32>,
 }
 
-fn bad(m: impl Into<String>) -> ToolError {
-    ToolError(m.into())
-}
-
 /// `2026-11-01T09:00:00.250Z` → `10:00:00.250` (or `2026-11-01 10:00:00.250` when `day`).
 fn clock(ts: &str, tz: Tz, day: bool) -> String {
     match DateTime::parse_from_rfc3339(ts) {
@@ -136,7 +132,15 @@ pub fn format(v: &Value, a: &Args, tz: Tz) -> String {
 pub async fn query(backend: &Backend, a: Args, tz: Tz) -> ToolResult {
     let limit = a.limit.unwrap_or(DEFAULT_LIMIT);
     if !(1..=MAX_LIMIT).contains(&limit) {
-        return Err(bad(format!("`limit` must be 1-{MAX_LIMIT}")));
+        return Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
+            format!("`limit` must be 1-{MAX_LIMIT}"),
+        )
+        .with_context("arguments.limit")
+        .with_expected(format!("how many events to list, 1-{MAX_LIMIT}"))
+        .with_hint(
+            "Send no limit for the default, or narrow the call with `since`, `type` or `device`.",
+        ));
     }
     let mut q = vec![("limit", limit.to_string())];
     for (name, v) in [
@@ -147,7 +151,15 @@ pub async fn query(backend: &Backend, a: Args, tz: Tz) -> ToolResult {
     ] {
         if let Some(v) = v.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
             if v.chars().count() > 128 {
-                return Err(bad(format!("`{name}` is too long")));
+                return Err(ToolError::diag(
+                    "INVALID_ARG_VALUE",
+                    format!("`{name}` is too long"),
+                )
+                .with_context(format!("arguments.{name}"))
+                .with_expected("at most 128 characters")
+                .with_hint(
+                    "Send the filter as it is written in the events: a device id, a type like ui.tap, or a time.",
+                ));
             }
             q.push((name, v.to_owned()));
         }

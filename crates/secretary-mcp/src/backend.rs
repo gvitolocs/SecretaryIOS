@@ -27,6 +27,16 @@ pub struct BackendError {
     pub message: String,
     /// `Retry-After` seconds on a 429.
     pub retry_after: Option<u64>,
+    /// Lucina's own diagnostic code, as secretary-server passes it (`diagCode`),
+    /// e.g. `BROWSER_UNAVAILABLE`; `None` when she sent no diagnostic (LS-C020).
+    pub diag_code: Option<String>,
+    /// What the call had to carry, in Lucina's words (`expected`).
+    pub expected: Option<String>,
+    /// What to do next, in Lucina's words (`hint`).
+    pub hint: Option<String>,
+    /// The Lucinet tab the refusal happened on, as Lucina's one-line summary
+    /// (`Lucinet tab #3 "GitHub" (https://…) [4 tabs open]`).
+    pub lucinet_tab: Option<String>,
 }
 
 impl BackendError {
@@ -36,6 +46,10 @@ impl BackendError {
             code: code.into(),
             message: message.into(),
             retry_after: None,
+            diag_code: None,
+            expected: None,
+            hint: None,
+            lucinet_tab: None,
         }
     }
 
@@ -426,6 +440,10 @@ impl Backend {
                 code: "media_error".into(),
                 message: format!("the media library answered HTTP {}", status.as_u16()),
                 retry_after: None,
+                diag_code: None,
+                expected: None,
+                hint: None,
+                lucinet_tab: None,
             });
         }
         let content_type = resp
@@ -602,6 +620,10 @@ impl Backend {
                 code: "qr_image".into(),
                 message: "no QR image".into(),
                 retry_after: None,
+                diag_code: None,
+                expected: None,
+                hint: None,
+                lucinet_tab: None,
             });
         }
         Ok(body)
@@ -728,6 +750,34 @@ fn session_cookie(headers: &HeaderMap) -> Option<String> {
     })
 }
 
+/// One diagnostic field of a refusal, from the `error` object or beside it:
+/// secretary-server puts Lucina's inside `error`, an engine's at the top level.
+fn diag_field<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    v.get("error")
+        .and_then(|e| e.get(key))
+        .or_else(|| v.get(key))
+}
+
+fn diag_text(v: &Value, key: &str) -> Option<String> {
+    diag_field(v, key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// The Lucinet tab a refusal happened on, as Lucina states it:
+/// `Lucinet tab #3 "GitHub" (https://…) [4 tabs open]`.
+fn diag_tab(v: &Value) -> Option<String> {
+    let t = diag_field(v, "lucinet_tab")?;
+    let s = match t {
+        Value::String(s) => s.as_str(),
+        other => other.get("summary").and_then(Value::as_str)?,
+    };
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_owned())
+}
+
 fn error_from(status: StatusCode, v: &Value) -> BackendError {
     // secretary-server: {"error": {"code", "message"}}; engines: {ok:false, code, error}.
     let (code, message) = match v.get("error") {
@@ -741,11 +791,18 @@ fn error_from(status: StatusCode, v: &Value) -> BackendError {
         ),
         _ => (None, None),
     };
+    // Lucina's own AI-first diagnostic, when she sent one (LS-C020): her code
+    // (`diagCode`), what she expected and her hint, and the tab the refusal
+    // happened on. The model gets her wording instead of a bare HTTP status.
     BackendError {
         status: status.as_u16(),
         code: code.unwrap_or_else(|| format!("http_{}", status.as_u16())),
         message: message.unwrap_or_else(|| status.canonical_reason().unwrap_or("error").to_owned()),
         retry_after: None,
+        diag_code: diag_text(v, "diagCode"),
+        expected: diag_text(v, "expected"),
+        hint: diag_text(v, "hint"),
+        lucinet_tab: diag_tab(v),
     }
 }
 

@@ -102,17 +102,69 @@ fn audit(what: &str, name: &str, c: &Caller, started: Instant, ok: bool) {
     );
 }
 
+/// A call the client cancelled before Lucina answered: what the model should do
+/// with it, so it does not read the cancellation as a failure of the tool.
+fn cancelled() -> ToolError {
+    ToolError::diag(
+        "CANCELLED",
+        "The client cancelled this call before Lucina answered; nothing was completed.",
+    )
+    .with_expected("the call to run to the end, or a job that can be polled afterwards")
+    .with_hint(
+        "The long calls (computer_task, agent_run, lucina_decision_status) answer with a job \
+         or decision id: call one again with a short wait, then poll that id.",
+    )
+}
+
 impl LucinaMcp {
     /// Tools of optional backends exist only when the backend is configured.
     fn offered(&self, name: &str) -> bool {
         !name.starts_with("diagnostics_") || self.app.diagnostics.is_some()
     }
 
+    /// A tool this connection has no scope for: which scope, what the connection
+    /// has instead, and the one command that adds it (LS-C020). Nothing was run.
     fn insufficient(&self, c: &Caller, need: Scope, name: &str) -> CallToolResult {
-        let mut r = CallToolResult::error(vec![ContentBlock::text(format!(
-            "This connection ({}) lacks the `{need}` scope needed for {name}. Reconnect with that permission, or issue a token with it.",
-            c.name
-        ))]);
+        let have = c
+            .scopes
+            .iter()
+            .map(|s| format!("`{}`", s.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let how = if c.kind == CallerKind::OAuth {
+            format!(
+                "The owner adds it on the consent page, or runs \
+                 `secretary-mcp oauth add-scope <grant or client id> {}`.",
+                need.as_str()
+            )
+        } else {
+            format!(
+                "The owner runs `secretary-mcp token add-scope {} {}`, \
+                 or the client reconnects with that permission.",
+                c.name,
+                need.as_str()
+            )
+        };
+        let mut r = CallToolResult::error(vec![ContentBlock::text(
+            ToolError::diag(
+                "SCOPE_REQUIRED",
+                format!(
+                    "This connection ({}) lacks the `{need}` scope needed for {name}. Nothing was run.",
+                    c.name
+                ),
+            )
+            .with_context(format!("tools/call {name}"))
+            .with_expected(format!("the `{}` scope", need.as_str()))
+            .with_hint(format!(
+                "This connection has {} for now. {how}",
+                if have.is_empty() {
+                    "no scope at all".to_owned()
+                } else {
+                    have
+                }
+            ))
+            .render(),
+        )]);
         if c.kind == CallerKind::OAuth {
             // ChatGPT's tool-level auth challenge (Apps SDK auth docs).
             let challenge = format!(
@@ -162,7 +214,7 @@ impl LucinaMcp {
                         ).await;
                     }
                 }
-                _ = ctx.ct.cancelled() => break Err(ToolError("cancelled".into())),
+                _ = ctx.ct.cancelled() => break Err(cancelled()),
             }
         }
     }
@@ -197,13 +249,13 @@ impl LucinaMcp {
                         ).await;
                     }
                 }
-                _ = ctx.ct.cancelled() => break Err(ToolError("cancelled".into())),
+                _ = ctx.ct.cancelled() => break Err(cancelled()),
             }
         };
         let dir = &self.app.cfg.data_dir;
         match &out {
             Ok(o) => agents::audit(dir, name, c, args, Ok(o.target.as_deref())),
-            Err(e) => agents::audit(dir, name, c, args, Err(&e.0)),
+            Err(e) => agents::audit(dir, name, c, args, Err(&e.0.render())),
         }
         out.map(|o| o.text)
     }
@@ -239,7 +291,7 @@ impl LucinaMcp {
                                 ).await;
                             }
                         }
-                        _ = ctx.ct.cancelled() => break Err(ToolError("cancelled".into())),
+                        _ = ctx.ct.cancelled() => break Err(cancelled()),
                     }
                 }
             }
@@ -262,7 +314,7 @@ impl LucinaMcp {
                                 ).await;
                             }
                         }
-                        _ = ctx.ct.cancelled() => break Err(ToolError("cancelled".into())),
+                        _ = ctx.ct.cancelled() => break Err(cancelled()),
                     }
                 }
             }
@@ -309,7 +361,7 @@ impl LucinaMcp {
             "mail_register_start" => t.mail_register_start(args).await,
             "mail_register_finish" => t.mail_register_finish(args).await,
             "debug_events" => t.debug_events(args).await,
-            _ => Err(ToolError(format!("unknown tool {name}"))),
+            _ => Err(tools::unknown_tool(&name)),
         }
     }
 
@@ -328,7 +380,7 @@ impl LucinaMcp {
                 ))
             }
         };
-        r.map_err(|e| McpError::internal_error(e.0, None))
+        r.map_err(|e| McpError::internal_error(e.0.render(), None))
     }
 
     async fn briefing(&self, date: Option<&str>) -> Result<GetPromptResult, McpError> {
@@ -336,7 +388,16 @@ impl LucinaMcp {
         let mut q = Vec::new();
         if let Some(d) = date {
             if chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_err() {
-                return Err(McpError::invalid_params("date must be YYYY-MM-DD", None));
+                return Err(McpError::invalid_params(
+                    ToolError::diag("INVALID_ARG_VALUE", "`date` must be YYYY-MM-DD")
+                        .with_context("prompts/get daily_briefing date")
+                        .with_expected("one calendar day, written YYYY-MM-DD")
+                        .with_hint(
+                            "Send no date for today's briefing, or pass the day the agenda should cover.",
+                        )
+                        .render(),
+                    None,
+                ));
             }
             q.push(("date", d.to_owned()));
         }
@@ -433,7 +494,7 @@ impl ServerHandler for LucinaMcp {
         let Some(spec) = tools::spec(&name).filter(|s| self.offered(s.name)) else {
             audit("tool_call", &name, &c, started, false);
             return Err(McpError::invalid_params(
-                format!("unknown tool {name}"),
+                tools::unknown_tool(&name).render(),
                 None,
             ));
         };
@@ -490,7 +551,7 @@ impl ServerHandler for LucinaMcp {
         audit("tool_call", &name, &c, started, out.is_ok());
         Ok(match out {
             Ok(blocks) => CallToolResult::success(blocks),
-            Err(e) => CallToolResult::error(vec![ContentBlock::text(e.0)]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(e.0.render())]),
         }
         .into())
     }
@@ -535,7 +596,20 @@ impl ServerHandler for LucinaMcp {
         if !c.has(Scope::Read) {
             audit("resource_read", &uri, &c, started, false);
             return Err(McpError::invalid_request(
-                "the read scope is required",
+                ToolError::diag(
+                    "SCOPE_REQUIRED",
+                    format!(
+                        "This connection ({}) lacks the `read` scope needed to read {uri}. Nothing was returned.",
+                        c.name
+                    ),
+                )
+                .with_context(format!("resources/read {uri}"))
+                .with_expected("the `read` scope")
+                .with_hint(format!(
+                    "The owner runs `secretary-mcp token add-scope {} read`, or the client reconnects with that permission.",
+                    c.name
+                ))
+                .render(),
                 None,
             ));
         }
@@ -584,14 +658,39 @@ impl ServerHandler for LucinaMcp {
         let c = caller(&ctx)?;
         if request.name != "daily_briefing" {
             return Err(McpError::invalid_params(
-                format!("unknown prompt {}", request.name),
+                ToolError::diag(
+                    "UNKNOWN_PROMPT",
+                    format!(
+                        "No prompt is named `{}`; nothing was rendered.",
+                        request.name
+                    ),
+                )
+                .with_context(format!("prompts/get name={}", request.name))
+                .with_expected("the name of a prompt prompts/list offered")
+                .with_hint(
+                    "Call prompts/list and ask for one of its names; this server offers `daily_briefing` alone.",
+                )
+                .render(),
                 None,
             ));
         }
         if !c.has(Scope::Read) {
             audit("prompt_get", &request.name, &c, started, false);
             return Err(McpError::invalid_request(
-                "the read scope is required",
+                ToolError::diag(
+                    "SCOPE_REQUIRED",
+                    format!(
+                        "This connection ({}) lacks the `read` scope needed for the `{}` prompt. Nothing was rendered.",
+                        c.name, request.name
+                    ),
+                )
+                .with_context(format!("prompts/get {}", request.name))
+                .with_expected("the `read` scope")
+                .with_hint(format!(
+                    "The owner runs `secretary-mcp token add-scope {} read`, or the client reconnects with that permission.",
+                    c.name
+                ))
+                .render(),
                 None,
             ));
         }

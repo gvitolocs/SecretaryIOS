@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::computer::caller_headers;
-use crate::tools::{ToolError, Tools};
+use crate::tools::{read_message, ToolError, Tools};
 
 /// Footer of every people / building answer.
 pub const SOURCE: &str =
@@ -78,7 +78,7 @@ pub struct MapArgs {
 }
 
 fn bad(msg: impl Into<String>) -> ToolError {
-    ToolError(msg.into())
+    ToolError(read_message(msg.into()))
 }
 
 fn parse<T: serde::de::DeserializeOwned>(args: &JsonObject) -> Result<T, ToolError> {
@@ -89,14 +89,22 @@ fn parse<T: serde::de::DeserializeOwned>(args: &JsonObject) -> Result<T, ToolErr
 fn query(q: &str) -> Result<String, ToolError> {
     let q = q.trim();
     if q.is_empty() || q.chars().count() > 200 || q.chars().any(char::is_control) {
-        return Err(bad("`query` must be 1-200 characters"));
+        return Err(ToolError::diag("INVALID_ARG_VALUE", "`query` must be 1-200 characters")
+            .with_context("arguments.query")
+            .with_expected("a name, email or phone of 1-200 characters, on one line")
+            .with_hint(
+                "Send the words to look for as they are; an empty query and control characters are refused.",
+            ));
     }
     Ok(q.to_owned())
 }
 
 fn refusal(e: crate::backend::BackendError) -> ToolError {
     match e.code.as_str() {
-        "au_unavailable" => bad(FALLBACK),
+        "au_unavailable" => ToolError::diag("UPSTREAM_UNAVAILABLE", FALLBACK)
+            .with_context("AU Find (aufind.au.dk) through secretary-server")
+            .with_expected("AU Find to answer the search")
+            .with_hint("AU Find is down, not the query: do not rephrase and retry more than once."),
         _ => e.into(),
     }
 }
@@ -113,7 +121,12 @@ pub struct MapRequest {
 pub fn map_request(a: &MapArgs) -> Result<MapRequest, ToolError> {
     if let Some(z) = a.zoom {
         if !(14..=18).contains(&z) {
-            return Err(bad("`zoom` must be 14-18"));
+            return Err(ToolError::diag("INVALID_ARG_VALUE", "`zoom` must be 14-18")
+                .with_context("arguments.zoom")
+                .with_expected("a whole number from 14 to 18")
+                .with_hint(
+                    "Send no zoom for the default (17 for a building, 15 for the AU park).",
+                ));
         }
     }
     let building = a
@@ -124,8 +137,14 @@ pub fn map_request(a: &MapArgs) -> Result<MapRequest, ToolError> {
     match (building, a.latitude, a.longitude) {
         (Some(b), None, None) => {
             if b.len() > 6 || !b.bytes().all(|c| c.is_ascii_alphanumeric()) {
-                return Err(bad(
+                return Err(ToolError::diag(
+                    "INVALID_ARG_VALUE",
                     "`building` is an AU building id: 1-6 letters or digits, e.g. 1532",
+                )
+                .with_context("arguments.building")
+                .with_expected("the AU building id au_building answers with")
+                .with_hint(
+                    "Call au_building with the name or address to get the id, then pass it as `building`.",
                 ));
             }
             let zoom = a.zoom.unwrap_or(BUILDING_ZOOM);
@@ -137,8 +156,14 @@ pub fn map_request(a: &MapArgs) -> Result<MapRequest, ToolError> {
         }
         (None, Some(lat), Some(lng)) => {
             if !(54.0..=58.0).contains(&lat) || !(8.0..=16.0).contains(&lng) {
-                return Err(bad(
+                return Err(ToolError::diag(
+                    "INVALID_ARG_VALUE",
                     "`latitude` must be 54-58 and `longitude` 8-16 (Denmark)",
+                )
+                .with_context("arguments.latitude, arguments.longitude")
+                .with_expected("a centre in Denmark: latitude 54-58, longitude 8-16")
+                .with_hint(
+                    "Pass `building` instead for an AU building; the map only covers the Aarhus area.",
                 ));
             }
             let zoom = a.zoom.unwrap_or(BUILDING_ZOOM);
@@ -165,10 +190,24 @@ pub fn map_request(a: &MapArgs) -> Result<MapRequest, ToolError> {
                 zoom,
             })
         }
-        (Some(_), _, _) => Err(bad(
+        (Some(_), _, _) => Err(ToolError::diag(
+            "INVALID_ARGUMENTS",
             "Give either `building` or `latitude` and `longitude`, not both",
+        )
+        .with_context("arguments.building, arguments.latitude, arguments.longitude")
+        .with_expected("`building` alone, or `latitude` and `longitude` together")
+        .with_hint(
+            "The map is centred on one place: drop the coordinates and keep `building`, or the other way round.",
         )),
-        _ => Err(bad("`latitude` and `longitude` go together")),
+        _ => Err(ToolError::diag(
+            "MISSING_REQUIRED_ARG",
+            "`latitude` and `longitude` go together",
+        )
+        .with_context("arguments.latitude, arguments.longitude")
+        .with_expected("both `latitude` and `longitude`")
+        .with_hint(
+            "Send the two together (latitude 54-58, longitude 8-16), or `building` alone.",
+        )),
     }
 }
 
@@ -385,7 +424,12 @@ impl Tools<'_> {
                         _ => refusal(e),
                     })?;
                 if !content_type.starts_with("image/png") || png.is_empty() {
-                    return Err(bad("secretary-server sent no PNG map"));
+                    return Err(ToolError::diag("BAD_RESPONSE", "secretary-server sent no PNG map")
+                        .with_context("GET /v1/au/map.png")
+                        .with_expected("a PNG image of the map")
+                        .with_hint(
+                            "The arguments were fine: the map service answered with something else. Report it instead of retrying.",
+                        ));
                 }
                 Ok(vec![
                     ContentBlock::image(STANDARD.encode(&png), "image/png"),
@@ -395,7 +439,7 @@ impl Tools<'_> {
                     )),
                 ])
             }
-            _ => Err(bad(format!("unknown tool {name}"))),
+            _ => Err(crate::tools::unknown_tool(name)),
         }
     }
 }
@@ -442,7 +486,10 @@ mod tests {
             ),
             (json!({"floor": 2}), "unknown field"),
         ] {
-            let e = map(args.clone()).err().map(|e| e.0).unwrap_or_default();
+            let e = map(args.clone())
+                .err()
+                .map(|e| e.0.message)
+                .unwrap_or_default();
             assert!(e.contains(want), "{args}: {e}");
         }
     }

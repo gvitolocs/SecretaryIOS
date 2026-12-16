@@ -213,6 +213,48 @@ fn err(status: StatusCode, code: &str) -> Response {
         .into_response()
 }
 
+/// The active Lucinet tab Lucina reports around every browser action (LS-C020):
+/// tab #3 "GitHub", with 4 tabs open.
+pub(crate) fn lucinet_tab() -> Value {
+    json!({
+        "active_tab_id": 3,
+        "title": "GitHub",
+        "url": "https://github.com/nexu/SecretaryIOS",
+        "tab_count": 4,
+        "tabs": [
+            {"id": 1, "title": "New Tab", "url": "chrome://newtab/", "active": false},
+            {"id": 2, "title": "AU Find", "url": "https://aufind.au.dk", "active": false},
+            {"id": 3, "title": "GitHub", "url": "https://github.com/nexu/SecretaryIOS", "active": true},
+            {"id": 4, "title": "Lucina", "url": "https://lucina.test/start", "active": false}
+        ],
+        "summary": "Lucinet tab #3 \"GitHub\" (https://github.com/nexu/SecretaryIOS) [4 tabs open]"
+    })
+}
+
+/// A refusal Lucina rendered herself, as secretary-server passes it on (LS-C020):
+/// her `diagCode`, her `expected` and her `hint`, and the tab it happened on.
+fn lucina_diag(
+    status: StatusCode,
+    code: &str,
+    message: &str,
+    diag_code: &str,
+    expected: &str,
+    hint: &str,
+) -> Response {
+    (
+        status,
+        Json(json!({"error": {
+            "code": code,
+            "message": message,
+            "diagCode": diag_code,
+            "expected": expected,
+            "hint": hint,
+            "lucinet_tab": lucinet_tab()
+        }})),
+    )
+        .into_response()
+}
+
 pub(crate) fn device_ok(h: &HeaderMap) -> bool {
     h.get("authorization").and_then(|v| v.to_str().ok()) == Some(&format!("Bearer {DEVICE_TOKEN}"))
 }
@@ -461,15 +503,27 @@ async fn handle(
             Some("bash") => Json(json!({"text": "hi\n", "image": null})).into_response(),
             _ => Json(json!({"text": "ok", "image": null})).into_response(),
         },
-        // Lucinet on her PC (tetris): one step per call, and no image.
+        // Lucinet on her PC (tetris): one step per call, no image, and the active
+        // tab around every answer (LS-C020).
         ("POST", ["v1", "computer", "browser"]) if device_ok(&headers) => {
             if body["url"] == "https://down.example.com" {
                 err(StatusCode::SERVICE_UNAVAILABLE, "browser_unavailable")
+            } else if body["action"] == "act" && body["node_id"] == "0123456789abcdef" {
+                // A refusal Lucina rendered herself: her code, her words, the tab.
+                lucina_diag(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "[BROWSER_NODE_NOT_FOUND] No node 0123456789abcdef on the page; nothing was clicked.\nin: Lucinet tab #3 \"GitHub\" (https://github.com/nexu/SecretaryIOS)\nexpected: a node_id from a fresh browser_action(action=\"tree\")\nhint: Call browser_action(action=\"tree\") again; node ids change with every navigation.",
+                    "BROWSER_NODE_NOT_FOUND",
+                    "a node_id from a fresh browser_action(action=\"tree\")",
+                    "Call browser_action(action=\"tree\") again; node ids change with every navigation.",
+                )
             } else if body["action"] == "find" {
-                Json(json!({"matches": [{"role": "link", "name": "More information"}]}))
+                Json(json!({"matches": [{"role": "link", "name": "More information"}], "lucinet_tab": lucinet_tab()}))
                     .into_response()
             } else {
-                Json(json!({"url": body["url"], "title": "Example Domain"})).into_response()
+                Json(json!({"url": body["url"], "title": "Example Domain", "lucinet_tab": lucinet_tab()}))
+                    .into_response()
             }
         }
         ("GET", ["v1", "health"]) => {

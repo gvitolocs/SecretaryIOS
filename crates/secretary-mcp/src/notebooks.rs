@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use crate::backend::{seg, CHAT_TIMEOUT};
 use crate::computer::caller_headers;
 use crate::format;
-use crate::tools::{ToolError, ToolResult, Tools};
+use crate::tools::{read_message, ToolError, ToolResult, Tools};
 
 /// Characters of a pasted text source (Lucina's own limit applies too).
 const MAX_TEXT: usize = 1_000_000;
@@ -186,7 +186,7 @@ pub struct PodcastArgs {
 }
 
 fn bad(msg: impl Into<String>) -> ToolError {
-    ToolError(msg.into())
+    ToolError(read_message(msg.into()))
 }
 
 fn parse<T: serde::de::DeserializeOwned>(args: &JsonObject) -> Result<T, ToolError> {
@@ -204,8 +204,16 @@ fn hex_id(field: &str, s: &str, prefix: &str, example: &str, from: &str) -> Resu
     if ok {
         Ok(())
     } else {
-        Err(bad(format!(
-            "`{field}` is `{prefix}` + hex digits, e.g. {example}, as {from} returned it"
+        Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
+            format!(
+                "`{field}` is `{prefix}` + hex digits, e.g. {example}, as {from} returned it"
+            ),
+        )
+        .with_context(format!("arguments.{field}"))
+        .with_expected(format!("`{prefix}` followed by 6-32 lowercase hexadecimal digits"))
+        .with_hint(format!(
+            "Call {from} and pass the id it lists; a citation marker like [source:<source id>-<n>] is not an id."
         )))
     }
 }
@@ -224,8 +232,14 @@ fn transformation_id(s: &str) -> Result<(), ToolError> {
     if ok {
         Ok(())
     } else {
-        Err(bad(
+        Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
             "`transformation_id` is `t-` + a name, e.g. t-dense-summary (call notebook_transform without it to list them)",
+        )
+        .with_context("arguments.transformation_id")
+        .with_expected("`t-` followed by 1-64 lowercase letters, digits or '-'")
+        .with_hint(
+            "Call notebook_transform without `transformation_id` to list the saved ones, then pass the `t-…` id.",
         ))
     }
 }
@@ -241,15 +255,37 @@ fn slug_ok(s: &str) -> bool {
 fn text(field: &str, s: &str, max: usize) -> Result<String, ToolError> {
     let t = s.trim();
     if t.is_empty() {
-        return Err(bad(format!("`{field}` must not be empty")));
+        return Err(ToolError::diag(
+            "MISSING_REQUIRED_ARG",
+            format!("`{field}` must not be empty"),
+        )
+        .with_context(format!("arguments.{field}"))
+        .with_expected(format!("text of 1-{max} characters"))
+        .with_hint(format!(
+            "Send `{field}` with what the call needs; an empty value is refused."
+        )));
     }
     if t.chars().count() > max {
-        return Err(bad(format!("`{field}` is longer than {max} characters")));
+        return Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
+            format!("`{field}` is longer than {max} characters"),
+        )
+        .with_context(format!("arguments.{field}"))
+        .with_expected(format!("at most {max} characters"))
+        .with_hint(format!(
+            "Shorten `{field}` to {max} characters, or split the work into several calls."
+        )));
     }
     if t.chars()
         .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
     {
-        return Err(bad(format!("`{field}` contains control characters")));
+        return Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
+            format!("`{field}` contains control characters"),
+        )
+        .with_context(format!("arguments.{field}"))
+        .with_expected("printable text (newlines and tabs are fine)")
+        .with_hint("Take the control characters out of the value and send it again."));
     }
     Ok(t.to_owned())
 }
@@ -268,15 +304,36 @@ fn chat_title(q: &str) -> String {
 /// A refusal the model can act on.
 fn refusal(e: crate::backend::BackendError) -> ToolError {
     match (e.status, e.code.as_str()) {
-        (404, "not_found") => bad(format!("Not found: {}", e.message)),
-        (_, "unavailable") => bad(
+        (404, "not_found") => ToolError::diag("NOT_FOUND", format!("Not found: {}", e.message))
+            .with_context("Lucina Notebooks (/v1/notebooks)")
+            .with_expected("an id notebook_list, notebook_get or notebook_add_source returned")
+            .with_hint(
+                "Call notebook_list again and pass one of the ids it lists; a stale id is not retried.",
+            ),
+        (_, "unavailable") => ToolError::diag(
+            "NOTEBOOKS_UNAVAILABLE",
             "Lucina's notebooks are not available right now (the model or the embedder is busy or off). Try again later.",
+        )
+        .with_context("Lucina Notebooks (/v1/notebooks)")
+        .with_expected("the model or the embedder to answer")
+        .with_hint(
+            "Nothing was read or written: wait, or ask the question in chat with ask_lucina instead.",
         ),
-        (_, "conflict") => bad(format!("Conflict: {}", e.message)),
-        (_, "bad_request") => bad(format!(
-            "Lucina's notebooks refused the request: {}",
-            e.message
-        )),
+        (_, "conflict") => ToolError::diag("CONFLICT", format!("Conflict: {}", e.message))
+            .with_context("Lucina Notebooks (/v1/notebooks)")
+            .with_expected("the notebook to be in the state this call needs")
+            .with_hint(
+                "Read it again with notebook_get; a source is still being read right after notebook_add_source.",
+            ),
+        (_, "bad_request") => ToolError::diag(
+            "NOTEBOOK_BAD_REQUEST",
+            format!("Lucina's notebooks refused the request: {}", e.message),
+        )
+        .with_context("Lucina Notebooks (/v1/notebooks)")
+        .with_expected("what a notebook call carries, as the tool's schema says")
+        .with_hint(
+            "Lucina read the arguments and refused them: fix what her message names instead of sending it again.",
+        ),
         _ => e.into(),
     }
 }
@@ -353,7 +410,12 @@ impl Tools<'_> {
                 let mut query = vec![("q", q.clone())];
                 if let Some(n) = a.limit {
                     if !(1..=50).contains(&n) {
-                        return Err(bad("`limit` must be 1-50"));
+                        return Err(ToolError::diag("INVALID_ARG_VALUE", "`limit` must be 1-50")
+                            .with_context("arguments.limit")
+                            .with_expected("how many passages to list, 1-50")
+                            .with_hint(
+                                "Send no limit for the default, or narrow `query` instead.",
+                            ));
                     }
                     query.push(("limit", n.to_string()));
                 }
@@ -371,7 +433,7 @@ impl Tools<'_> {
             }
             "notebook_transform" => self.transform(parse(args)?).await,
             "notebook_podcast" => self.podcast(parse(args)?).await,
-            _ => Err(bad(format!("unknown tool {name}"))),
+            _ => Err(crate::tools::unknown_tool(name)),
         }
     }
 
@@ -384,12 +446,27 @@ impl Tools<'_> {
             a.note_slug.is_some(),
         ];
         if given.iter().filter(|g| **g).count() != 1 {
-            return Err(bad(
+            return Err(ToolError::diag(
+                "INVALID_ARGUMENTS",
                 "Give exactly one of `url`, `text`, `sandbox_path` or `note_slug`",
+            )
+            .with_context(
+                "arguments.url, arguments.text, arguments.sandbox_path, arguments.note_slug",
+            )
+            .with_expected("one of the four fields, and no other")
+            .with_hint(
+                "A source has one origin: send the link, the text, the path on Lucina's desktop or the note's slug.",
             ));
         }
         if a.title.is_some() && a.text.is_none() {
-            return Err(bad("`title` goes with `text`"));
+            return Err(
+                ToolError::diag("INVALID_ARGUMENTS", "`title` goes with `text`")
+                    .with_context("arguments.title")
+                    .with_expected("`text` alongside it")
+                    .with_hint(
+                        "A title names a pasted text; a link, a path or a note carries its own.",
+                    ),
+            );
         }
         let mut body = if let Some(u) = &a.url {
             let u = u.trim();
@@ -397,8 +474,14 @@ impl Tools<'_> {
                 || u.len() > 2048
                 || u.chars().any(|c| c.is_whitespace() || c.is_control())
             {
-                return Err(bad(
+                return Err(ToolError::diag(
+                    "INVALID_ARG_VALUE",
                     "`url` must be an http(s) address without spaces, up to 2048 characters",
+                )
+                .with_context("arguments.url")
+                .with_expected("an http:// or https:// address of at most 2048 characters")
+                .with_hint(
+                    "Send the page's own address; anything else (ftp, javascript, a space) is not a source.",
                 ));
             }
             json!({"kind": "url", "url": u})
@@ -415,23 +498,43 @@ impl Tools<'_> {
                 || p.split('/').any(|s| s == "..")
                 || p.chars().any(char::is_control)
             {
-                return Err(bad(
+                return Err(ToolError::diag(
+                    "INVALID_ARG_VALUE",
                     "`sandbox_path` is an absolute path on Lucina's desktop sandbox, without `..`",
+                )
+                .with_context("arguments.sandbox_path")
+                .with_expected("an absolute path inside the sandbox, e.g. /home/cua/report.pdf")
+                .with_hint(
+                    "Lucina reads the file from her own sandbox; a path outside it, or one that climbs out with `..`, is refused.",
                 ));
             }
             json!({"kind": "sandbox", "path": p})
         } else {
             let slug = a.note_slug.as_deref().unwrap_or("").trim();
             if !slug_ok(slug) {
-                return Err(bad(
+                return Err(ToolError::diag(
+                    "INVALID_ARG_VALUE",
                     "`note_slug` is a note's slug (lowercase letters, digits and '-'), as notes_search returned it",
+                )
+                .with_context("arguments.note_slug")
+                .with_expected("a note's slug: lowercase letters, digits and '-', at most 64")
+                .with_hint(
+                    "Call notes_search to find the note and pass the `slug` it lists; note_save returns it too.",
                 ));
             }
             json!({"kind": "note", "slug": slug})
         };
         if let Some(ts) = &a.transformations {
             if ts.len() > 10 {
-                return Err(bad("`transformations` takes at most 10 ids"));
+                return Err(ToolError::diag(
+                    "INVALID_ARG_VALUE",
+                    "`transformations` takes at most 10 ids",
+                )
+                .with_context("arguments.transformations")
+                .with_expected("at most 10 `t-…` transformation ids")
+                .with_hint(
+                    "Keep the transformations that matter; the rest can be run on the source afterwards.",
+                ));
             }
             ts.iter().try_for_each(|t| transformation_id(t))?;
             body["transformations"] = json!(ts);
@@ -475,7 +578,15 @@ impl Tools<'_> {
                     )
                     .await?;
                 v["id"].as_str().map(str::to_owned).ok_or_else(|| {
-                    bad("Lucina's notebooks made a chat but sent no id; nothing was asked.")
+                    ToolError::diag(
+                        "BAD_RESPONSE",
+                        "Lucina's notebooks made a chat but sent no id; nothing was asked.",
+                    )
+                    .with_context("POST /v1/notebooks/{notebook_id}/chats")
+                    .with_expected("a chat id (`c…`) in the answer")
+                    .with_hint(
+                        "The chat exists but its id did not arrive: call notebook_get to find it instead of asking again.",
+                    )
                 })?
             }
         };
@@ -489,9 +600,17 @@ impl Tools<'_> {
             .send_device(Method::POST, &format!("/v1/notebooks/chats/{}/messages", seg(&chat)), Some(&body), CHAT_TIMEOUT, caller_headers(&self.caller.name))
             .await
             .map_err(|e| match e.code.as_str() {
-                "backend_timeout" => bad(format!(
-                    "The answer did not arrive in time. Chat {chat} may still receive it; ask again with chat_id={chat}, or try model=deepseek."
-                )),
+                "backend_timeout" => ToolError::diag(
+                    "NOTEBOOK_TIMEOUT",
+                    format!(
+                        "The answer did not arrive in time. Chat {chat} may still receive it; ask again with chat_id={chat}, or try model=deepseek."
+                    ),
+                )
+                .with_context(format!("POST /v1/notebooks/chats/{chat}/messages"))
+                .with_expected("the model to answer inside the call's deadline")
+                .with_hint(
+                    "The question may still be answered: read the chat with notebook_get before asking again.",
+                ),
                 _ => refusal(e),
             })?;
         Ok(format::notebook_answer(&chat, &v["reply"]))
@@ -571,16 +690,25 @@ impl Tools<'_> {
                                 .bytes()
                                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
                         {
-                            return Err(bad(format!(
-                                "`{field}` is a profile name (letters, digits, '-' and '_')"
-                            )));
+                            return Err(ToolError::diag(
+                                "INVALID_ARG_VALUE",
+                                format!("`{field}` is a profile name (letters, digits, '-' and '_')"),
+                            )
+                            .with_context(format!("arguments.{field}"))
+                            .with_expected("a name of at most 64 letters, digits, '-' or '_'")
+                            .with_hint(
+                                "Send the profile's name, not a path or a sentence; Lucina matches it against the saved profiles.",
+                            ));
                         }
                         body[field] = json!(p);
                     }
                 }
                 if let Some(m) = a.minutes {
                     if !(2..=60).contains(&m) {
-                        return Err(bad("`minutes` must be 2-60"));
+                        return Err(ToolError::diag("INVALID_ARG_VALUE", "`minutes` must be 2-60")
+                            .with_context("arguments.minutes")
+                            .with_expected("the episode's length in whole minutes, 2-60")
+                            .with_hint("Send no minutes for the default length of an episode."));
                     }
                     body["minutes"] = json!(m);
                 }
@@ -597,8 +725,14 @@ impl Tools<'_> {
                     format::notebook_podcast(&v)
                 ))
             }
-            _ => Err(bad(
+            _ => Err(ToolError::diag(
+                "INVALID_ARGUMENTS",
                 "Give `notebook_id` to start a podcast, or `podcast_id` to read one's status (not both)",
+            )
+            .with_context("arguments.notebook_id, arguments.podcast_id")
+            .with_expected("`notebook_id` alone, or `podcast_id` alone")
+            .with_hint(
+                "One call either starts an episode or reads one: notebook_podcast answers with the `p…` id to follow.",
             )),
         }
     }
@@ -633,7 +767,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            e.0.contains("source_id") && e.0.contains("notebook_get"),
+            e.0.message.contains("source_id") && e.0.message.contains("notebook_get"),
             "{}",
             e.0
         );

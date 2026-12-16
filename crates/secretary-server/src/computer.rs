@@ -201,17 +201,69 @@ async fn call(
 /// `POST /v1/computer/browser`: one step in Lucinet on her PC (`tetris`), driven
 /// directly over its own control socket. The body is the request itself: no
 /// sandbox is invented, since Lucinet is not a Cua space.
+///
+/// The answer goes through verbatim (LS-C020): a success keeps the active
+/// `lucinet_tab` Lucina points out on every action, and a failure keeps her own
+/// diagnostic — `hint`, `expected` and the tab it happened on — which the typed
+/// calls drop along with everything but the code and the message.
 async fn browser(
     State(st): State<AppState>,
     headers: HeaderMap,
     JsonBody(body): JsonBody<Value>,
 ) -> ApiResult {
     let m = object(body)?;
-    forward(
-        &st,
-        Call::computer_browser(Value::Object(m)).with_caller(&caller(&headers)),
-    )
-    .await
+    let call = Call::computer_browser(Value::Object(m)).with_caller(&caller(&headers));
+    let (status, answer) = st.lucina()?.raw(&call).await?;
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    if status.is_success() {
+        // Lucina's `{ok, data}` envelope, unwrapped like every other call. A 2xx
+        // carrying `ok: false` is a refusal too (`decode_response` reads it as
+        // 502), so it is reported as one instead of an empty success.
+        if answer.get("ok").and_then(Value::as_bool) == Some(false) {
+            return Err(lucina_browser_error(StatusCode::BAD_GATEWAY, &answer));
+        }
+        return Ok((
+            status,
+            Json(answer.get("data").cloned().unwrap_or(Value::Null)),
+        ));
+    }
+    Err(lucina_browser_error(status, &answer))
+}
+
+/// Lucina's refusal of a browser step, as it is: her wire `code`, her rendered
+/// `[CODE] …` message, and the diagnostic fields beside them (`diagCode`,
+/// `hint`, `expected`, `lucinet_tab`) into the `error` object.
+fn lucina_browser_error(status: StatusCode, answer: &Value) -> ApiError {
+    let code = answer
+        .get("error")
+        .and_then(|e| e.as_str().or_else(|| e.get("code").and_then(Value::as_str)))
+        .filter(|c| !c.is_empty())
+        .unwrap_or("lucina_error")
+        .to_owned();
+    let message = answer
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            status
+                .canonical_reason()
+                .unwrap_or("Lucina refused the request")
+                .to_owned()
+        });
+    let mut detail = serde_json::Map::new();
+    if let Some(diag) = answer.get("code").and_then(Value::as_str) {
+        detail.insert("diagCode".to_owned(), json!(diag));
+    }
+    for key in ["hint", "expected", "lucinet_tab"] {
+        if let Some(v) = answer.get(key) {
+            detail.insert(key.to_owned(), v.clone());
+        }
+    }
+    if detail.is_empty() {
+        return ApiError::new(status, code, message);
+    }
+    ApiError::with_detail(status, code, message, Value::Object(detail))
 }
 
 async fn screenshot(

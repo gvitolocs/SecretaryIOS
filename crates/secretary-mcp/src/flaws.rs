@@ -11,10 +11,10 @@ use serde_json::{json, Value};
 
 use crate::backend::seg;
 use crate::computer::caller_headers;
-use crate::tools::{ToolError, ToolResult, Tools};
+use crate::tools::{read_message, ToolError, ToolResult, Tools};
 
 fn bad(msg: impl Into<String>) -> ToolError {
-    ToolError(msg.into())
+    ToolError(read_message(msg.into()))
 }
 
 fn parse<T: serde::de::DeserializeOwned>(args: &JsonObject) -> Result<T, ToolError> {
@@ -34,8 +34,14 @@ fn check_id(id: &str) -> Result<(), ToolError> {
     if id_ok(id) {
         Ok(())
     } else {
-        Err(bad(
+        Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
             "`id` is `fl-` and 8 lowercase hex digits (flaw_search finds it)",
+        )
+        .with_context("arguments.id")
+        .with_expected("`fl-` followed by 8 lowercase hexadecimal digits")
+        .with_hint(
+            "Call flaw_search with the words or the platform and pass the `fl-…` id it lists.",
         ))
     }
 }
@@ -157,13 +163,45 @@ pub struct DispatchArgs {
 
 fn refusal(e: crate::backend::BackendError) -> ToolError {
     match e.code.as_str() {
-        "flaws_disabled" => bad("Lucina's flaw tracker is switched off on this server; nothing was recorded."),
-        "flaw_not_found" => bad("No flaw with that id (flaw_search finds them)."),
-        "dispatcher_busy" => bad(format!("{} Nothing was started.", e.message)),
-        "evidence_required" => bad(format!(
-            "Refused: {}. Show it on an installed build, then call flaw_target again with that evidence.",
-            e.message
-        )),
+        "flaws_disabled" => ToolError::diag(
+            "TRACKER_DISABLED",
+            "Lucina's flaw tracker is switched off on this server; nothing was recorded.",
+        )
+        .with_context("Lucina's flaw tracker (/v1/flaws)")
+        .with_expected("the owner to enable the flaw tracker on this server")
+        .with_hint(
+            "This is the server's setting, not the report: tell the owner and do not retry.",
+        ),
+        "flaw_not_found" => ToolError::diag(
+            "FLAW_NOT_FOUND",
+            "No flaw with that id (flaw_search finds them).",
+        )
+        .with_context("arguments.id")
+        .with_expected("an id flaw_search or flaw_report returned (`fl-` + 8 lowercase hex digits)")
+        .with_hint(
+            "Call flaw_search again and pass the `fl-…` id it lists; nothing was changed.",
+        ),
+        "dispatcher_busy" => ToolError::diag(
+            "DISPATCHER_BUSY",
+            format!("{} Nothing was started.", e.message),
+        )
+        .with_context("POST /v1/flaws/{id}/dispatch")
+        .with_expected("the dispatcher to be free")
+        .with_hint(
+            "Another task is running on that platform: wait for it, or work on the flaw with flaw_target.",
+        ),
+        "evidence_required" => ToolError::diag(
+            "EVIDENCE_REQUIRED",
+            format!(
+                "Refused: {}. Show it on an installed build, then call flaw_target again with that evidence.",
+                e.message
+            ),
+        )
+        .with_context("PUT /v1/flaws/{id}/targets/{platform}")
+        .with_expected("evidence of the flaw on an installed build")
+        .with_hint(
+            "Nothing was recorded: reproduce it first, then pass what you saw as the evidence.",
+        ),
         _ => e.into(),
     }
 }
@@ -234,9 +272,22 @@ impl Tools<'_> {
             "flaw_report" => {
                 let a: ReportArgs = parse(args)?;
                 if a.words.trim().is_empty() {
-                    return Err(bad("`words` is the owner's report, in his words"));
+                    return Err(ToolError::diag(
+                        "MISSING_REQUIRED_ARG",
+                        "`words` is the owner's report, in his words",
+                    )
+                    .with_context("arguments.words")
+                    .with_expected("what the owner said, up to 8000 characters, unedited")
+                    .with_hint(
+                        "Paste his words as they are; a summary of his own report is not one.",
+                    ));
                 }
-                let body = serde_json::to_value(&a).map_err(|e| bad(e.to_string()))?;
+                let body = serde_json::to_value(&a).map_err(|e| {
+                    ToolError::diag("BAD_RESPONSE", format!("the call could not be encoded: {e}"))
+                        .with_hint(
+                            "The arguments passed the checks; this is a fault of the tool, not of the call.",
+                        )
+                })?;
                 let r = self
                     .flaw_req(Method::POST, "/v1/flaws", &[], Some(&body))
                     .await?;
@@ -267,7 +318,10 @@ impl Tools<'_> {
                 }
                 if let Some(n) = a.limit {
                     if !(1..=200).contains(&n) {
-                        return Err(bad("`limit` must be 1-200"));
+                        return Err(ToolError::diag("INVALID_ARG_VALUE", "`limit` must be 1-200")
+                            .with_context("arguments.limit")
+                            .with_expected("how many flaws to list, 1-200")
+                            .with_hint("Send no limit for the default, or narrow `q`, `state` or `platform`."));
                     }
                     q.push(("limit", n.to_string()));
                 }
@@ -297,7 +351,12 @@ impl Tools<'_> {
             "flaw_target" => {
                 let a: TargetArgs = parse(args)?;
                 check_id(&a.id)?;
-                let body = serde_json::to_value(&a).map_err(|e| bad(e.to_string()))?;
+                let body = serde_json::to_value(&a).map_err(|e| {
+                    ToolError::diag("BAD_RESPONSE", format!("the call could not be encoded: {e}"))
+                        .with_hint(
+                            "The arguments passed the checks; this is a fault of the tool, not of the call.",
+                        )
+                })?;
                 let v = self
                     .flaw_req(
                         Method::PUT,
@@ -327,7 +386,7 @@ impl Tools<'_> {
                     v["agent"].as_str().unwrap_or("?")
                 ))
             }
-            _ => Err(bad(format!("unknown tool {name}"))),
+            _ => Err(crate::tools::unknown_tool(name)),
         }
     }
 }

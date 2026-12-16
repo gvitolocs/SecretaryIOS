@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::computer::caller_headers;
-use crate::tools::{ToolError, Tools};
+use crate::tools::{read_message, ToolError, Tools};
 
 /// Footer of every answer.
 pub const SOURCE: &str = "Source: Jev (TypeSafe) through Lucina, from facts about each number only (country, line type, his contacts and calls with it, public caller-ID reports from 180.dk, quoted with their URL). Show the table as is.";
@@ -40,7 +40,7 @@ pub struct ScreenArgs {
 }
 
 fn bad(msg: impl Into<String>) -> ToolError {
-    ToolError(msg.into())
+    ToolError(read_message(msg.into()))
 }
 
 /// The request body for secretary-server, or why the arguments are wrong.
@@ -54,8 +54,14 @@ pub fn body(args: &JsonObject) -> Result<Value, ToolError> {
             .iter()
             .any(|n| n.is_empty() || n.chars().count() > 40)
     {
-        return Err(bad(
+        return Err(ToolError::diag(
+            "INVALID_ARG_VALUE",
             "`numbers` must hold 1-20 phone numbers of 1-40 characters",
+        )
+        .with_context("arguments.numbers")
+        .with_expected("1-20 numbers as written, each of 1-40 characters")
+        .with_hint(
+            "Send the numbers the owner asked about, as he wrote them; screen them one call at a time when there are more than 20.",
         ));
     }
     let lang = match a.lang.unwrap_or(Lang::En) {
@@ -82,9 +88,15 @@ impl Tools<'_> {
             )
             .await
             .map_err(|e| match e.code.as_str() {
-                "callers_unavailable" => {
-                    bad("Caller screening is unreachable right now (Lucina is down); do not guess.")
-                }
+                "callers_unavailable" => ToolError::diag(
+                    "UPSTREAM_UNAVAILABLE",
+                    "Caller screening is unreachable right now (Lucina is down); do not guess.",
+                )
+                .with_context("POST /v1/callers/screen (180.dk and Jev through Lucina)")
+                .with_expected("Lucina to answer the screening")
+                .with_hint(
+                    "Say the number could not be screened and why; never fill the table in from memory.",
+                ),
                 _ => e.into(),
             })?;
         let table = v["table"].as_str().unwrap_or("").to_owned();
