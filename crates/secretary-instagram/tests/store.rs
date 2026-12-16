@@ -8,12 +8,14 @@ use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use common::*;
+use secretary_instagram::media::cache_key;
 use secretary_instagram::service::{MirrorConfig, MirrorOutcome};
 use secretary_instagram::store::{FeedKind, Store};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, ResponseTemplate};
 
+const POSTS: &str = "/api/v1/users/natgeo/posts";
 const REELS: &str = "/api/v1/users/natgeo/reels";
 
 /// Everything an account's first visit asks, all there.
@@ -514,9 +516,17 @@ async fn an_account_watched_before_the_store_existed_is_filled_by_the_backfill()
         ),
         "its media is on the queue"
     );
-    // The tray's highlight is the next call, then nothing is left, and the dead name stays alone.
-    assert!(svc.backfill_tick().await);
+    // The posts' cursor is walked first: `/posts?cursor=` is not mocked here, and the 404 ends that
+    // feed's backfill. The tray's highlight is the call after it, then nothing is left, and the dead
+    // name stays alone.
+    assert!(svc.backfill_tick().await, "the posts' cursor");
+    assert!(svc.backfill_tick().await, "the tray's highlight");
     assert!(!svc.backfill_tick().await);
+    assert_eq!(
+        svc.store.feed(FeedKind::Posts, "natgeo").next_cursor,
+        None,
+        "a cursor the backend does not take ends the posts' backfill"
+    );
     assert_eq!(count(&e.server, "/api/v1/users/aaa_dead/bundle").await, 1);
 }
 
@@ -529,6 +539,15 @@ async fn the_backfill_walks_older_pages_and_stops_when_nothing_is_new() {
         b
     })
     .await;
+    // The posts' cursor is walked first. The backend answers the first page again — the same posts
+    // whatever the cursor, though `next_cursor` keeps changing — so the posts' backfill ends at
+    // once and leaves the reels' to walk.
+    Mock::given(method("GET"))
+        .and(path(POSTS))
+        .and(query_param("cursor", "CUR1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(page(posts_items(), Some("CUR2"))))
+        .mount(&e.server)
+        .await;
     Mock::given(method("GET"))
         .and(path(REELS))
         .and(query_param_is_missing("cursor"))
@@ -559,6 +578,7 @@ async fn the_backfill_walks_older_pages_and_stops_when_nothing_is_new() {
     e.st.service.watch_put("natgeo", Some(false)).unwrap();
     settled(&e.app, "natgeo").await;
     let svc = &e.st.service;
+    assert!(svc.backfill_tick().await, "the posts' first page again");
     assert!(svc.backfill_tick().await, "C1");
     assert!(svc.backfill_tick().await, "C2");
     assert!(
@@ -569,6 +589,185 @@ async fn the_backfill_walks_older_pages_and_stops_when_nothing_is_new() {
     let got: Vec<&str> = feed.items.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(got, ["r3", "r2"]);
     assert_eq!(feed.next_cursor, None);
+    assert_eq!(
+        svc.store.feed(FeedKind::Posts, "natgeo").next_cursor,
+        None,
+        "a page that brought nothing new ends the feed"
+    );
+}
+
+/// The backfill walks the posts' older pages as well: each one is stored behind page 1, its media
+/// goes on the download queue, and the walk ends at the first page that brings nothing new.
+#[tokio::test]
+async fn the_backfill_walks_older_posts_pages_and_stops_when_nothing_is_new() {
+    let e = env().await;
+    let svc = &e.st.service;
+    svc.watch_put("natgeo", Some(false)).unwrap();
+    mount_json(&e.server, "/api/v1/users/natgeo/bundle", {
+        let mut b = bundle();
+        b["highlights"] = json!([]);
+        b["posts"] = page(vec![item("p1", "image", "p1.jpg", &[])], Some("CUR1"));
+        b
+    })
+    .await;
+    Mock::given(method("GET"))
+        .and(path(POSTS))
+        .and(query_param("cursor", "CUR1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(page(
+                    vec![item("p2", "image", "p2.jpg", &[]), item("p3", "image", "p3.jpg", &[])],
+                    Some("P2"),
+                )),
+        )
+        .mount(&e.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(POSTS))
+        .and(query_param("cursor", "P2"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(page(
+                vec![item("p3", "image", "p3.jpg", &[]), item("p4", "image", "p4.jpg", &[])],
+                Some("P3"),
+            )),
+        )
+        .mount(&e.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(POSTS))
+        .and(query_param("cursor", "P3"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(page(vec![item("p4", "image", "p4.jpg", &[])], Some("P4"))),
+        )
+        .mount(&e.server)
+        .await;
+    for f in ["p1.jpg", "p2.jpg", "p3.jpg", "p4.jpg"] {
+        mount_media(&e.server, f, JPEG, "image/jpeg").await;
+    }
+    settled(&e.app, "natgeo").await;
+    assert!(svc.backfill_tick().await, "CUR1");
+    assert!(svc.backfill_tick().await, "P2");
+    assert!(svc.backfill_tick().await, "P3");
+    assert!(!svc.backfill_tick().await, "the cursor goes on, the items do not");
+    let feed = svc.store.feed(FeedKind::Posts, "natgeo");
+    let got: Vec<&str> = feed.items.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(got, ["p1", "p2", "p3", "p4"], "the older pages go behind page 1");
+    assert_eq!(feed.next_cursor, None);
+    mirror_until_idle(&e).await;
+    for f in ["p2.jpg", "p3.jpg", "p4.jpg"] {
+        assert!(
+            svc.cache.has_media(&cache_key(&cdn(f))),
+            "the older pages' media was never downloaded"
+        );
+    }
+}
+
+/// A feed cached while the backend sent no cursor at all is not left without one: a later bundle
+/// that does send one puts it back, and the backfill can walk from there.
+#[tokio::test]
+async fn a_refresh_recovers_a_posts_cursor_the_backend_only_now_sends() {
+    let e = env().await;
+    let svc = &e.st.service;
+    let without = {
+        let mut b = bundle();
+        b["highlights"] = json!([]);
+        b["posts"]["next_cursor"] = json!(null);
+        b
+    };
+    mount_json(&e.server, "/api/v1/users/natgeo/bundle", without).await;
+    settled(&e.app, "natgeo").await;
+    let feed = svc.store.feed(FeedKind::Posts, "natgeo");
+    assert_eq!(feed.items.len(), 3);
+    assert_eq!(feed.next_cursor, None, "the backend sent no cursor");
+    assert!(feed.fetched_at > 0);
+
+    // The same page 1, now with a cursor: the refresh behind the answer picks it up.
+    e.server.reset().await;
+    let mut b = bundle();
+    b["highlights"] = json!([]);
+    mount_json(&e.server, "/api/v1/users/natgeo/bundle", b).await;
+    age_everything(&e);
+    svc.refresh_account("natgeo").await.unwrap();
+    let feed = svc.store.feed(FeedKind::Posts, "natgeo");
+    assert_eq!(feed.next_cursor.as_deref(), Some("CUR1"));
+    assert_eq!(feed.items.len(), 3, "the page is the one already there");
+}
+
+/// The other half of the rule: a feed that already holds older items and no cursor was walked to
+/// its end, and page 1's cursor must not send the backfill back over what is known.
+#[tokio::test]
+async fn a_posts_feed_walked_to_the_end_is_not_put_back_by_a_refresh() {
+    let e = env().await;
+    let svc = &e.st.service;
+    let mut b = bundle();
+    b["highlights"] = json!([]);
+    b["posts"]["next_cursor"] = json!(null);
+    mount_json(&e.server, "/api/v1/users/natgeo/bundle", b).await;
+    mount_json(
+        &e.server,
+        POSTS,
+        page(vec![item("p4", "image", "p4.jpg", &[])], None),
+    )
+    .await;
+    settled(&e.app, "natgeo").await;
+    // An older page asked for interactively: the feed now holds more than page 1 and no cursor.
+    let r = get(&e.app, "/v1/instagram/posts/natgeo?cursor=CUR1").await;
+    assert_eq!(ids(&r.json["data"]), ["p4"]);
+    let feed = svc.store.feed(FeedKind::Posts, "natgeo");
+    assert_eq!(feed.items.len(), 4);
+    assert_eq!(feed.next_cursor, None);
+
+    e.server.reset().await;
+    let mut b = bundle();
+    b["highlights"] = json!([]);
+    mount_json(&e.server, "/api/v1/users/natgeo/bundle", b).await;
+    age_everything(&e);
+    svc.refresh_account("natgeo").await.unwrap();
+    let feed = svc.store.feed(FeedKind::Posts, "natgeo");
+    assert_eq!(
+        feed.next_cursor, None,
+        "the end of the feed is not traded for page 1's cursor"
+    );
+    assert_eq!(feed.items.len(), 4);
+}
+
+/// An older page asked for interactively is downloaded in the background too, as the reels' is.
+#[tokio::test]
+async fn an_older_posts_page_is_mirrored_for_a_watched_account() {
+    let e = env().await;
+    let svc = &e.st.service;
+    svc.watch_put("natgeo", Some(false)).unwrap();
+    let mut b = bundle();
+    b["highlights"] = json!([]);
+    b["posts"] = page(vec![item("p1", "image", "p1.jpg", &[])], Some("CUR1"));
+    mount_json(&e.server, "/api/v1/users/natgeo/bundle", b).await;
+    Mock::given(method("GET"))
+        .and(path(POSTS))
+        .and(query_param("cursor", "CUR1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(page(vec![item("p2", "image", "p2.jpg", &[])], Some("P2"))),
+        )
+        .mount(&e.server)
+        .await;
+    for f in ["p1.jpg", "p2.jpg"] {
+        mount_media(&e.server, f, JPEG, "image/jpeg").await;
+    }
+    settled(&e.app, "natgeo").await;
+    mirror_until_idle(&e).await;
+    assert!(svc.cache.has_media(&cache_key(&cdn("p1.jpg"))));
+    let before = count(&e.server, "/cdn/").await;
+
+    let r = get(&e.app, "/v1/instagram/posts/natgeo?cursor=CUR1").await;
+    assert_eq!(ids(&r.json["data"]), ["p2"]);
+    assert_eq!(r.json["data"]["nextCursor"], "P2");
+    mirror_until_idle(&e).await;
+    assert!(
+        svc.cache.has_media(&cache_key(&cdn("p2.jpg"))),
+        "the older page's media was never queued"
+    );
+    assert!(count(&e.server, "/cdn/").await > before);
 }
 
 #[tokio::test]
