@@ -367,7 +367,7 @@ impl LucinaMcp {
             "mail_register_start" => t.mail_register_start(args).await,
             "mail_register_finish" => t.mail_register_finish(args).await,
             "debug_events" => t.debug_events(args).await,
-            _ => Err(tools::unknown_tool(&name)),
+            _ => Err(tools::unknown_tool(name)),
         }
     }
 

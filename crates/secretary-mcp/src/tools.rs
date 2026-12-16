@@ -1593,10 +1593,10 @@ fn edit_distance(a: &str, b: &str) -> u32 {
     let b: Vec<char> = b.chars().collect();
     let mut prev: Vec<u32> = (0..=b.len() as u32).collect();
     let mut cur: Vec<u32> = vec![0; b.len() + 1];
-    for i in 0..a.len() {
+    for (i, &ac) in a.iter().enumerate() {
         cur[0] = i as u32 + 1;
-        for j in 0..b.len() {
-            let cost = if a[i] == b[j] { 0 } else { 1 };
+        for (j, &bc) in b.iter().enumerate() {
+            let cost = if ac == bc { 0 } else { 1 };
             cur[j + 1] = (prev[j] + cost).min(cur[j] + 1).min(prev[j + 1] + 1);
         }
         std::mem::swap(&mut prev, &mut cur);

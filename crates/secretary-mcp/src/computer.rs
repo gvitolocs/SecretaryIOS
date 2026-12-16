@@ -331,9 +331,7 @@ impl BrowserArgs {
                 if !has(self.wait_for.as_deref()) && !has(self.text.as_deref()) {
                     return Err(ToolError::diag(
                         "MISSING_REQUIRED_ARG",
-                        format!(
-                            "`wait` needs `wait_for` or `text`; nothing was sent to Lucinet."
-                        ),
+                        "`wait` needs `wait_for` or `text`; nothing was sent to Lucinet.",
                     )
                     .with_context(format!("browser_action action={action}"))
                     .with_expected("`wait_for` (a selector or a node id) or `text` to wait until it appears")

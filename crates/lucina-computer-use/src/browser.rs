@@ -140,18 +140,18 @@ impl LucinetTabContext {
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|t| {
+                    .map(|t| {
                         let active = t
                             .get("shown")
                             .and_then(Value::as_bool)
                             .or_else(|| t.get("active").and_then(Value::as_bool))
                             .unwrap_or(false);
-                        Some(TabBrief {
+                        TabBrief {
                             id: number(t.get("id")),
                             title: text(t.get("title")).unwrap_or_default(),
                             url: text(t.get("url")).unwrap_or_default(),
                             active,
-                        })
+                        }
                     })
                     .collect()
             })
@@ -580,7 +580,7 @@ fn newest_sockets(dir: &Path) -> Vec<PathBuf> {
             (at.unwrap_or(SystemTime::UNIX_EPOCH), p)
         })
         .collect();
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.sort_by_key(|e| std::cmp::Reverse(e.0));
     found.into_iter().map(|(_, p)| p).collect()
 }
 
@@ -1132,8 +1132,17 @@ fn check_limit(limit: Option<u32>, max: u32) -> Result<(), String> {
 }
 
 /// One round trip on an open `lucina-ax` connection: the reply value and the tab
-/// it named, or the failure and the tab that was known when it failed.
-type Answered = Result<(Value, Option<LucinetTabContext>), (Error, Option<LucinetTabContext>)>;
+/// it named, or [`Failure`] and the tab that was known when it failed.
+type Answered = Result<(Value, Option<LucinetTabContext>), Failure>;
+
+/// The failure half of [`Answered`], boxed so a round trip stays small enough to
+/// hand back by value.
+type Failure = Box<(Error, Option<LucinetTabContext>)>;
+
+/// One [`Failure`]: the error, and the tab that was known when it failed.
+fn failure(e: Error, tab: Option<LucinetTabContext>) -> Failure {
+    Box::new((e, tab))
+}
 
 /// One direct browser call on her PC ([`run_browser_on`] on whatever the
 /// environment names).
@@ -1211,7 +1220,7 @@ where
                     act["version"] = version;
                     round_trip(&mut buf, &mut writer, &act.to_string(), left()).await
                 }
-                None => Err((
+                None => Err(failure(
                     Error::BrowserUnavailable(
                         "Lucinet's tree carried no version for the act".to_string(),
                     ),
@@ -1230,7 +1239,8 @@ where
             }
             Ok(out)
         }
-        Err((e, tab)) => {
+        Err(failed) => {
+            let (e, tab) = *failed;
             let tab = finish_tab(&mut buf, &mut writer, req, tab, left).await;
             Err(with_tab(e, tab))
         }
@@ -1278,21 +1288,21 @@ where
         writer
             .write_all(line.as_bytes())
             .await
-            .map_err(|e| (Error::BrowserUnavailable(format!("Lucinet: {e}")), None))?;
+            .map_err(|e| failure(Error::BrowserUnavailable(format!("Lucinet: {e}")), None))?;
         writer
             .write_all(b"\n")
             .await
-            .map_err(|e| (Error::BrowserUnavailable(format!("Lucinet: {e}")), None))?;
+            .map_err(|e| failure(Error::BrowserUnavailable(format!("Lucinet: {e}")), None))?;
         writer
             .flush()
             .await
-            .map_err(|e| (Error::BrowserUnavailable(format!("Lucinet: {e}")), None))?;
+            .map_err(|e| failure(Error::BrowserUnavailable(format!("Lucinet: {e}")), None))?;
         let mut l = String::new();
         loop {
             l.clear();
             match buf.read_line(&mut l).await {
                 Ok(0) => {
-                    return Err((
+                    return Err(failure(
                         Error::BrowserUnavailable(
                             "Lucinet closed the socket without answering".to_string(),
                         ),
@@ -1306,14 +1316,19 @@ where
                     }
                     return parse_answer(t);
                 }
-                Err(e) => return Err((Error::BrowserUnavailable(format!("Lucinet: {e}")), None)),
+                Err(e) => {
+                    return Err(failure(
+                        Error::BrowserUnavailable(format!("Lucinet: {e}")),
+                        None,
+                    ));
+                }
             }
         }
     };
     match timeout(limit, round).await {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => Err(e),
-        Err(_) => Err((
+        Err(_) => Err(failure(
             Error::BrowserUnavailable("Lucinet did not answer in time".to_string()),
             None,
         )),
@@ -1325,7 +1340,7 @@ where
 /// `ok: false` and the reason under `error` or under `why`.
 fn parse_answer(line: &str) -> Answered {
     let v: Value = serde_json::from_str(line.trim()).map_err(|_| {
-        (
+        failure(
             Error::BrowserUnavailable("Lucinet answered something that is not JSON".to_string()),
             None,
         )
@@ -1341,14 +1356,14 @@ fn parse_answer(line: &str) -> Answered {
                 other => other.to_string(),
             })
             .unwrap_or_else(|| "Lucinet refused the request".to_string());
-        return Err((Error::BrowserBadRequest(why), tab));
+        return Err(failure(Error::BrowserBadRequest(why), tab));
     }
     if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
         let message = match err {
             Value::String(s) => s.clone(),
             other => other.to_string(),
         };
-        return Err((Error::BrowserBadRequest(message), tab));
+        return Err(failure(Error::BrowserBadRequest(message), tab));
     }
     Ok((v, tab))
 }
@@ -1375,7 +1390,8 @@ async fn over_ssh(
             }
             Ok(out)
         }
-        Err((e, tab)) => {
+        Err(failed) => {
+            let (e, tab) = *failed;
             let tab = if tab.is_some() {
                 tab
             } else {
@@ -1405,7 +1421,7 @@ async fn probe_ssh(endpoint: &BrowserEndpoint, req: &BrowserRequest) -> Option<L
 async fn ssh_exec(endpoint: &BrowserEndpoint, command: &str, limit: Duration) -> Answered {
     let dest = match endpoint.ssh_destination() {
         Ok(d) => d,
-        Err(e) => return Err((e, None)),
+        Err(e) => return Err(failure(e, None)),
     };
     let mut cmd = Command::new("ssh");
     cmd.args(SSH_OPTS)
@@ -1423,9 +1439,14 @@ async fn ssh_exec(endpoint: &BrowserEndpoint, command: &str, limit: Duration) ->
         .kill_on_drop(true);
     let out = match timeout(limit, cmd.output()).await {
         Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err((Error::BrowserUnavailable(format!("ssh: {e}")), None)),
+        Ok(Err(e)) => {
+            return Err(failure(
+                Error::BrowserUnavailable(format!("ssh: {e}")),
+                None,
+            ))
+        }
         Err(_) => {
-            return Err((
+            return Err(failure(
                 Error::BrowserUnavailable(
                     "lucinet-ctl over ssh did not answer in time".to_string(),
                 ),
@@ -1442,7 +1463,7 @@ async fn ssh_exec(endpoint: &BrowserEndpoint, command: &str, limit: Duration) ->
             stderr = %String::from_utf8_lossy(&out.stderr),
             "lucinet-ctl over ssh failed"
         );
-        return Err((
+        return Err(failure(
             Error::BrowserUnavailable(format!(
                 "lucinet-ctl over ssh failed (exit {})",
                 out.status
@@ -1456,7 +1477,7 @@ async fn ssh_exec(endpoint: &BrowserEndpoint, command: &str, limit: Duration) ->
     let line = match stdout.lines().map(str::trim).find(|l| !l.is_empty()) {
         Some(l) => l,
         None => {
-            return Err((
+            return Err(failure(
                 Error::BrowserUnavailable("lucinet-ctl printed nothing".to_string()),
                 None,
             ))
