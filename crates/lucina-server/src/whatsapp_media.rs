@@ -676,10 +676,11 @@ impl WhatsAppMediaFetcher for WaydroidMediaFetcher {
         if bytes.is_empty() {
             return Err("the WhatsApp media file came back empty".into());
         }
+        let filename = filename_for(&row, &mime);
         Ok(Some(FetchedMedia {
             bytes,
             mime,
-            filename: filename_for(&row, &mime),
+            filename,
             kind,
             caption: hint.caption.clone(),
         }))
