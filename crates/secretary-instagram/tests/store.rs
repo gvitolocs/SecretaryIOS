@@ -760,13 +760,17 @@ async fn a_cancelled_backfill_pass_releases_the_refresh_claim() {
         let svc = svc.clone();
         tokio::spawn(async move { svc.backfill_tick().await })
     };
+    let mut asked = 0;
     while count(&e.server, slow).await == 0 {
+        asked += 1;
+        assert!(asked < 200, "the pass never asked for the account");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     pass.abort();
     assert!(tokio::time::timeout(Duration::from_secs(2), pass)
         .await
         .expect("an aborted pass ends")
+        .unwrap_err()
         .is_cancelled());
     assert!(
         !svc.refresh_running("aaa_slow"),

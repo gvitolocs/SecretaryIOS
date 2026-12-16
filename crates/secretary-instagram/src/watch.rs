@@ -266,6 +266,7 @@ struct State {
     settings: Settings,
 }
 
+#[derive(Debug)]
 pub struct WatchStore {
     path: Option<PathBuf>,
     state: Mutex<State>,

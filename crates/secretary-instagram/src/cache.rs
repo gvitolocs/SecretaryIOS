@@ -57,11 +57,13 @@ fn sync_dir(dir: &Path) {
 
 /// Writes a whole file so a crash leaves either the old copy or the new one: a uniquely named
 /// temporary file, the bytes flushed to the disk, the rename, then the directory flushed.
-fn write_via_tmp(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// The two flushes are what `durable` buys (about two eMMC barriers): a cache file a later miss
+/// recovers does not pay them, and keeps only the atomicity of the rename.
+fn write_via_tmp(path: &Path, bytes: &[u8], durable: bool) -> std::io::Result<()> {
     use std::io::Write;
     let (tmp, mut f) = temp_create(path)?;
     let mut r = f.write_all(bytes);
-    if r.is_ok() {
+    if r.is_ok() && durable {
         r = f.sync_all();
     }
     drop(f);
@@ -73,19 +75,21 @@ fn write_via_tmp(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    sync_dir(path.parent().unwrap_or(Path::new(".")));
+    if durable {
+        sync_dir(path.parent().unwrap_or(Path::new(".")));
+    }
     Ok(())
 }
 
 /// Writes a file only the owner may read: a state file, a signing key. Whether it landed is the
 /// caller's to report — a watch list that did not persist is not a small thing.
 pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_via_tmp(path, bytes)
+    write_via_tmp(path, bytes, true)
 }
 
 /// The same, for cache files: a write that did not land is only a cache miss later.
 pub fn write_atomic(path: &Path, bytes: &[u8]) {
-    let _ = write_via_tmp(path, bytes);
+    let _ = write_via_tmp(path, bytes, false);
 }
 
 /// A state file that is there but unreadable is not an empty one: its bytes go to
@@ -642,7 +646,7 @@ mod tests {
     }
 
     fn age(path: &Path, d: Duration) {
-        let opts = std::fs::OpenOptions::new();
+        let mut opts = std::fs::OpenOptions::new();
         let f = opts.append(true).open(path).unwrap();
         f.set_modified(SystemTime::now() - d).unwrap();
     }

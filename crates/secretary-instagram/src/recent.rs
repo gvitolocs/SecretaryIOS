@@ -24,7 +24,8 @@ pub struct RecentEntry {
 pub struct Recent {
     path: PathBuf,
     entries: Mutex<Vec<RecentEntry>>,
-    /// The one writer of the file, held without the list's lock (IGB-10).
+    /// The one writer of the file: taken with the list still locked, and the list back before the
+    /// disk is touched, so the files land in the order the list had them (IGB-10).
     disk: Mutex<()>,
 }
 
@@ -52,32 +53,32 @@ impl Recent {
     }
 
     pub fn add(&self, entry: RecentEntry) {
-        let bytes = {
-            let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            g.retain(|e| e.username != entry.username);
-            g.insert(0, entry);
-            g.truncate(MAX_RECENT);
-            serde_json::to_vec(&*g)
-        };
+        let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|e| e.username != entry.username);
+        g.insert(0, entry);
+        g.truncate(MAX_RECENT);
+        let bytes = serde_json::to_vec(&*g);
+        // The file lock is taken while the list is still held, so two changes reach the file in the
+        // order they reached the list; the list's lock goes before the disk is touched (IGB-10).
+        let _d = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        drop(g);
         self.save(&bytes);
     }
 
     pub fn remove(&self, username: &str) {
-        let bytes = {
-            let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            g.retain(|e| e.username != username);
-            serde_json::to_vec(&*g)
-        };
+        let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|e| e.username != username);
+        let bytes = serde_json::to_vec(&*g);
+        let _d = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        drop(g);
         self.save(&bytes);
     }
 
-    /// The list is complete, and its lock is back: the file is written under a lock of its own, so
-    /// opening a profile never waits on the disk for another one's write (IGB-10).
+    /// The bytes of a list already complete, written under the file lock its caller holds.
     fn save(&self, bytes: &Result<Vec<u8>, serde_json::Error>) {
         let Ok(bytes) = bytes else {
             return;
         };
-        let _d = self.disk.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(e) = crate::cache::write_private_atomic(&self.path, bytes) {
             tracing::warn!(error = %e, "instagram: the recent list was not written");
         }

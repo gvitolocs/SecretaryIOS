@@ -1283,6 +1283,7 @@ async fn watch_delete_answers_before_repining() {
         "the media a watched account shows is kept"
     );
 
+    let t0 = Instant::now();
     let r = send(
         &e.app,
         "DELETE",
@@ -1293,14 +1294,15 @@ async fn watch_delete_answers_before_repining() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK);
-    assert!(svc.watch.get("natgeo").is_none());
     assert!(
-        svc.cache.is_pinned(&key),
-        "the answer came back before the kept media was gone over again"
+        t0.elapsed() < Duration::from_millis(500),
+        "the unwatch is answered by the removal alone, not by the going-over of the kept media"
     );
+    assert!(svc.watch.get("natgeo").is_none());
 
     // The going-over does happen, on its own: the picture is eviction material again, and it stays
-    // on disk until the cap asks for it.
+    // on disk until the cap asks for it. It is waited for rather than checked once, since a re-pin
+    // already finished is just as good an answer as one still owed.
     for _ in 0..200 {
         if !svc.cache.is_pinned(&key) {
             break;
