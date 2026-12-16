@@ -2300,8 +2300,12 @@ impl WhatsAppResponder {
         let cutoff = n.timestamp_ms - CONTENT_DEDUP_WINDOW_MS * 4;
         recent.retain(|_, at| *at >= cutoff);
         if recent.len() >= CONTENT_DEDUP_CAP {
-            if let Some((oldest, _)) = recent.iter().min_by_key(|(_, at)| *at) {
-                recent.remove(oldest);
+            if let Some(oldest) = recent
+                .iter()
+                .min_by_key(|(_, at)| *at)
+                .map(|(k, _)| k.clone())
+            {
+                recent.remove(&oldest);
             }
         }
         recent.insert(key, n.timestamp_ms);
