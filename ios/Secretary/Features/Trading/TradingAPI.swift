@@ -60,7 +60,7 @@ private extension KeyedDecodingContainer where K == TradingKey {
     func number(_ name: String) -> Double? { real(name) }
 
     /// A list of rows. Left out, written as null, or not a list at all: an empty list.
-    func rows<T: Decodable>(_ type: [T].Type, _ names: String...) -> [T] {
+    func rows<T: Decodable>(_ type: T.Type, _ names: String...) -> [T] {
         for name in names {
             let value: [T]? = (try? decodeIfPresent([T].self, forKey: TradingKey(name))) ?? nil
             if let value { return value }
@@ -78,8 +78,12 @@ private extension KeyedDecodingContainer where K == TradingKey {
 enum TradingDate {
     static func parse(_ raw: String?) -> Date? {
         guard let text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
-        if let date = Date(iso8601String: text) { return date }
-        return Date(iso8601String: text, formatOptions: [.withInternetDateTime, .withFractionalSeconds])
+        let frac = ISO8601DateFormatter()
+        frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = frac.date(from: text) { return date }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: text)
     }
 
     /// "11 Dec 2026 at 09:14", and an em dash for a time that never came.
@@ -679,9 +683,7 @@ struct TradingConfirmRequest: Encodable, Equatable, Sendable {
 }
 
 /// A call the server asks a body for that says nothing: `{}`.
-struct TradingEmptyBody: Encodable, Sendable {
-    private enum CodingKeys: String, CodingKey {}
-}
+struct TradingEmptyBody: Encodable, Sendable {}
 
 /// `POST api/proposals/{id}/approve`.
 struct TradingApproveResponse: Decodable, Equatable, Sendable {
