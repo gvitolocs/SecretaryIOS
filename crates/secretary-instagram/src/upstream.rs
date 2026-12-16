@@ -4,7 +4,9 @@
 //!   (env, default and floor 1000 ms). 429 and 5xx are retried with exponential backoff plus
 //!   jitter, honouring `Retry-After`; when the retries run out on a 429 the service refuses to
 //!   call the backend again until the `Retry-After` (or a default) has passed, and the client
-//!   gets a clean `429 rate_limited`.
+//!   gets a clean `429 rate_limited`. A background request (`api_get_low`) gives way to the
+//!   owner's, but only for `yield_max`, and the gate is never held across a retry's wait: the
+//!   owner never waits behind a refresh that is only sitting out a `Retry-After`.
 //! - **Media** (Instagram CDN): only `*.cdninstagram.com` and `*.fbcdn.net`, https, no
 //!   redirects, a small concurrency and a spacing of its own (a CDN is not the rate-limited
 //!   API; one request per second would make a profile page take a minute). Streams to a file
@@ -39,6 +41,10 @@ pub struct UpstreamConfig {
     pub backoff_cap: Duration,
     /// How long to refuse the backend after a 429 with no usable `Retry-After`.
     pub default_block: Duration,
+    /// How long a background request gives way to the owner's requests before asking anyway. Long
+    /// enough that an owner reloading a page keeps the lane, short enough that a refresh is not
+    /// held off the wire for ever (IGB-02).
+    pub yield_max: Duration,
     pub max_image_bytes: u64,
     pub max_video_bytes: u64,
 }
@@ -58,6 +64,7 @@ impl Default for UpstreamConfig {
             backoff_base: Duration::from_secs(2),
             backoff_cap: Duration::from_secs(30),
             default_block: Duration::from_secs(60),
+            yield_max: Duration::from_secs(5),
             max_image_bytes: 32 * 1024 * 1024,
             max_video_bytes: 256 * 1024 * 1024,
         }
@@ -110,19 +117,22 @@ impl Limiter {
 pub struct Upstream {
     cfg: UpstreamConfig,
     http: reqwest::Client,
-    /// Earliest start of the next API request; held for a whole request (and its retries) so
-    /// there is never more than one in flight.
+    /// Earliest start of the next API request; held across one request and its body, so there is
+    /// never more than one in flight. Never held across a retry's wait (IGB-01).
     api_gate: Mutex<Instant>,
     blocked_until: std::sync::Mutex<Option<Instant>>,
     media_limiter: Limiter,
     media_slots: Semaphore,
     /// Requests from the owner that are waiting for (or holding) the API gate; the warmer yields
-    /// to them.
+    /// to them, for `yield_max` at most.
     users_waiting: AtomicUsize,
     pub api_requests: AtomicU64,
 }
 
 const MAX_JSON: usize = 8 * 1024 * 1024;
+
+/// How often a background request looks to see whether the owner is done.
+const YIELD_STEP: Duration = Duration::from_millis(100);
 
 fn jitter_ms(max: u64) -> u64 {
     let mut b = [0u8; 8];
@@ -190,13 +200,21 @@ impl Upstream {
         self.api_get_inner(path_and_query).await
     }
 
-    /// The same request for the background warmer: yields to any owner request, and shares the
-    /// one gate, spacing, backoff and 429 block.
+    /// The same request for the background warmer: yields to any owner request, and shares the one
+    /// gate, spacing, backoff and 429 block. The yielding has a deadline: an owner who keeps
+    /// reloading a page must not hold a refresh off the wire for ever, and a refresh that never
+    /// asks is a refresh that never ends (IGB-02).
     pub async fn api_get_low(&self, path_and_query: &str) -> Result<String, UpstreamError> {
-        while self.users_waiting.load(Ordering::SeqCst) > 0 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        let until = Instant::now() + self.cfg.yield_max;
+        while self.users_waiting.load(Ordering::SeqCst) > 0 && Instant::now() < until {
+            tokio::time::sleep(YIELD_STEP).await;
         }
         self.api_get_inner(path_and_query).await
+    }
+
+    /// How long a media download may take: a `.part` file older than this belongs to no request.
+    pub fn media_timeout(&self) -> Duration {
+        self.cfg.media_timeout
     }
 
     /// The request, and one log line with how long it took (the queue for the gate included):
@@ -238,13 +256,16 @@ impl Upstream {
             return Err(UpstreamError::RateLimited(s));
         }
         let url = format!("{}{}", self.cfg.base.trim_end_matches('/'), path_and_query);
-        let mut gate = self.api_gate.lock().await;
-        // Another caller may have hit a 429 while this one waited for the gate.
-        if let Some(s) = self.blocked_for() {
-            return Err(UpstreamError::RateLimited(s));
-        }
         let mut attempt = 0u32;
         loop {
+            // One attempt, one holding of the gate: the request and its body, never the wait for
+            // the next attempt. An owner request must not queue behind a background refresh that
+            // is only sitting out a Retry-After (IGB-01).
+            let mut gate = self.api_gate.lock().await;
+            // Another caller may have hit a 429 while this one waited for the gate.
+            if let Some(s) = self.blocked_for() {
+                return Err(UpstreamError::RateLimited(s));
+            }
             tokio::time::sleep_until(*gate).await;
             self.api_requests.fetch_add(1, Ordering::Relaxed);
             *sent_count += 1;
@@ -286,8 +307,10 @@ impl Upstream {
                 };
                 // A Retry-After beyond the cap is not waited out inside a request.
                 if wait <= self.cfg.backoff_cap {
-                    *gate = (*gate).max(Instant::now() + wait);
                     attempt += 1;
+                    drop(gate);
+                    drop(resp);
+                    tokio::time::sleep(wait).await;
                     continue;
                 }
             }
@@ -324,15 +347,18 @@ impl Upstream {
     }
 
     /// Download an allowlisted CDN URL into `dest`. Returns the content type
-    /// (`image/…`/`video/…` only) and the byte count. On any error `dest` is removed.
+    /// (`image/…`/`video/…` only) and the byte count. Whatever the outcome — an error, a timeout,
+    /// a caller that gave up and dropped this future — no half-written file is left at `dest`.
     pub async fn media_to_file(
         &self,
         cdn: &str,
         dest: &Path,
     ) -> Result<(&'static str, u64), UpstreamError> {
+        let mut part = crate::cache::PartGuard::new(dest.to_path_buf());
         let r = self.media_inner(cdn, dest).await;
-        if r.is_err() {
-            let _ = tokio::fs::remove_file(dest).await;
+        if r.is_ok() {
+            // Whose file it is now: the caller moves it to its real name.
+            part.disarm();
         }
         r
     }
@@ -416,5 +442,77 @@ impl Upstream {
             return Err(UpstreamError::Network);
         }
         Ok((ctype, written))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn asked(server: &MockServer, p: &str) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == p)
+            .count()
+    }
+
+    /// A background refresh parks itself in front of the owner's requests so it cannot take the one
+    /// gate from them. Two things must follow: an owner request still goes at once, and the parked
+    /// refresh asks before long — a refresh that waits for the owner for ever is an account that
+    /// stays "refreshing" for ever (IGB-01, IGB-02).
+    #[tokio::test]
+    async fn an_owner_call_is_not_blocked_by_a_low_call_yielding_to_another_owner() {
+        let server = MockServer::start().await;
+        for p in ["/api/v1/users/warm/bundle", "/api/v1/users/open/bundle"] {
+            Mock::given(method("GET"))
+                .and(path(p))
+                .respond_with(ResponseTemplate::new(200))
+                .mount(&server)
+                .await;
+        }
+        let up = Arc::new(
+            Upstream::new(UpstreamConfig {
+                base: server.uri(),
+                api_interval: Duration::from_millis(1),
+                yield_max: Duration::from_millis(1_500),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        // An owner request is pending, and the warmer has stopped in front of it.
+        up.users_waiting.fetch_add(1, Ordering::SeqCst);
+        let low = {
+            let up = up.clone();
+            tokio::spawn(async move { up.api_get_low("/api/v1/users/warm/bundle").await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(asked(&server, "/api/v1/users/warm/bundle").await, 0);
+
+        let t = Instant::now();
+        up.api_get("/api/v1/users/open/bundle").await.unwrap();
+        let took = t.elapsed();
+        assert!(
+            took < Duration::from_millis(300),
+            "the owner waited behind the parked refresh: {took:?}"
+        );
+        assert_eq!(
+            asked(&server, "/api/v1/users/warm/bundle").await,
+            0,
+            "the refresh is still parked, and the owner never noticed it"
+        );
+
+        // That owner is still pending: the refresh asks anyway once its yield is up.
+        let r = tokio::time::timeout(Duration::from_secs(8), low)
+            .await
+            .expect("the refresh was starved by the owner")
+            .expect("the refresh task died");
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(asked(&server, "/api/v1/users/warm/bundle").await, 1);
     }
 }

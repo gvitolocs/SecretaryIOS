@@ -2,12 +2,14 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use common::*;
-use secretary_instagram::service::MirrorOutcome;
-use secretary_instagram::store::FeedKind;
+use secretary_instagram::service::{MirrorConfig, MirrorOutcome};
+use secretary_instagram::store::{FeedKind, Store};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, ResponseTemplate};
@@ -208,8 +210,13 @@ async fn long_feeds_page_through_the_store_then_the_backend() {
     get(&e.app, "/v1/instagram/reels/natgeo").await;
     let r = get(&e.app, "/v1/instagram/reels/natgeo").await;
     assert_eq!(ids(&r.json["data"]).len(), 48);
-    assert_eq!(r.json["data"]["nextCursor"], "d48");
+    assert_eq!(
+        r.json["data"]["nextCursor"], "id:r47",
+        "a page of the store names the item it ended with"
+    );
     let before = count(&e.server, REELS).await;
+    // The cursor this service no longer writes still pages: an answer or a client from before
+    // carries it.
     let r = get(&e.app, "/v1/instagram/reels/natgeo?cursor=d48").await;
     assert_eq!(ids(&r.json["data"]).len(), 12);
     assert_eq!(r.json["data"]["nextCursor"], "TAIL");
@@ -586,4 +593,195 @@ async fn a_known_account_that_went_away_keeps_what_is_there_and_says_so() {
         get(&e.app, "/v1/instagram/profile/ghost").await.status,
         StatusCode::NOT_FOUND
     );
+}
+
+// ---- what the store and the background passes owe on their own ----
+
+/// Past the map's cap: everything nobody is reading goes back to the disk, which is exactly the
+/// moment a read can land between the two times a key is locked.
+fn storm(store: &Store) {
+    for i in 0..700 {
+        drop(store.feed(FeedKind::Highlight, &format!("h{i}")));
+    }
+}
+
+/// A writer and a reader that keeps what it read until it reads again. The reader's copy is in the
+/// map the whole time, so its next read finds the write that is there: a disk read must never put an
+/// older copy of a feed back in a newer one's place, and an entry somebody is holding must never be
+/// dropped to make room (IGB-03).
+#[test]
+fn a_store_read_never_rolls_back_a_concurrent_write() {
+    const WRITES: i64 = 120;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path().join("profiles")).unwrap());
+
+    store.update_feed(FeedKind::Reels, "natgeo", |f| f.fetched_at = 1);
+    let held = store.feed(FeedKind::Reels, "natgeo");
+    storm(&store);
+    assert!(
+        Arc::ptr_eq(&held, &store.feed(FeedKind::Reels, "natgeo")),
+        "the copy a reader is holding stays in the map"
+    );
+    assert_eq!(held.fetched_at, 1);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (store, stop) = (store.clone(), stop.clone());
+        std::thread::spawn(move || {
+            for _ in 0..WRITES {
+                store.update_feed(FeedKind::Reels, "natgeo", |f| f.fetched_at += 1);
+            }
+            stop.store(true, Ordering::SeqCst);
+        })
+    };
+    let reader = {
+        let (store, stop) = (store.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut last = 0;
+            let mut held = store.feed(FeedKind::Reels, "natgeo");
+            while !stop.load(Ordering::SeqCst) {
+                storm(&store);
+                let next = store.feed(FeedKind::Reels, "natgeo");
+                assert!(
+                    next.fetched_at >= last,
+                    "a read took the feed back from {last} to {}",
+                    next.fetched_at
+                );
+                last = next.fetched_at;
+                held = next;
+            }
+            held.fetched_at
+        })
+    };
+    writer.join().unwrap();
+    let seen = reader.join().unwrap();
+    assert_eq!(
+        store.feed(FeedKind::Reels, "natgeo").fetched_at,
+        WRITES + 1,
+        "every write of it is there in the end"
+    );
+    assert!((1..=WRITES + 1).contains(&seen), "{seen}");
+}
+
+/// Waits for the refresh the last answer started behind it.
+async fn no_refresh_running(e: &Env, user: &str) {
+    for _ in 0..300 {
+        if !e.st.service.refresh_running(user) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the refresh of {user} never ended");
+}
+
+/// The next page starts at the item the cursor names, not at a count of items: a refresh that moved
+/// new ones to the front of the feed skips nothing and repeats nothing (IGB-12).
+#[tokio::test]
+async fn a_page_cursor_survives_a_refresh_between_pages() {
+    let e = env().await;
+    let items: Vec<Value> = (0..60)
+        .map(|i| item(&format!("r{i}"), "video", "r.mp4", &[]))
+        .collect();
+    mount_json(&e.server, "/api/v1/users/natgeo/bundle", bundle()).await;
+    mount_json(&e.server, REELS, page(items, None)).await;
+    get(&e.app, "/v1/instagram/reels/natgeo").await;
+    let first = get(&e.app, "/v1/instagram/reels/natgeo").await;
+    assert_eq!(ids(&first.json["data"]).len(), 48);
+    let cursor = first.json["data"]["nextCursor"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(cursor, "id:r47", "it names the page's last item");
+    no_refresh_running(&e, "natgeo").await;
+
+    // Two new reels come in while the owner is reading the first page.
+    age_everything(&e);
+    e.server.reset().await;
+    mount_json(&e.server, "/api/v1/users/natgeo/bundle", bundle()).await;
+    mount_json(
+        &e.server,
+        REELS,
+        page(
+            vec![
+                item("r61", "video", "r.mp4", &[]),
+                item("r60", "video", "r.mp4", &[]),
+                item("r59", "video", "r.mp4", &[]),
+            ],
+            Some("TAIL"),
+        ),
+    )
+    .await;
+    let svc = &e.st.service;
+    svc.refresh_account("natgeo").await.unwrap();
+    assert_eq!(svc.store.feed(FeedKind::Reels, "natgeo").items.len(), 62);
+
+    let asked = count(&e.server, REELS).await;
+    let next = format!("/v1/instagram/reels/natgeo?cursor={cursor}");
+    let r = get(&e.app, &next).await;
+    assert_eq!(
+        ids(&r.json["data"]),
+        (48..60).map(|i| format!("r{i}")).collect::<Vec<_>>(),
+        "nothing skipped, nothing twice"
+    );
+    assert_eq!(
+        count(&e.server, REELS).await,
+        asked,
+        "a page of the store asks nobody"
+    );
+}
+
+/// A backfill pass that is ended half way releases the refresh claim it held and is charged for
+/// nothing, so what the day allows is not eaten by a pass that never answered (IGB-05).
+#[tokio::test]
+async fn a_cancelled_backfill_pass_releases_the_refresh_claim() {
+    let e = env_with(Opts {
+        mirror: MirrorConfig {
+            backfill_daily_calls: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    let svc = e.st.service.clone();
+    let slow = "/api/v1/users/aaa_slow/bundle";
+    Mock::given(method("GET"))
+        .and(path(slow))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(bundle())
+                .set_delay(Duration::from_secs(30)),
+        )
+        .mount(&e.server)
+        .await;
+    // It is the only account watched: the pass can only take it.
+    svc.watch_put("aaa_slow", Some(false)).unwrap();
+
+    let pass = {
+        let svc = svc.clone();
+        tokio::spawn(async move { svc.backfill_tick().await })
+    };
+    let mut asked = 0;
+    while count(&e.server, slow).await == 0 {
+        asked += 1;
+        assert!(asked < 200, "the pass never asked for the account");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    pass.abort();
+    assert!(tokio::time::timeout(Duration::from_secs(2), pass)
+        .await
+        .expect("an aborted pass ends")
+        .unwrap_err()
+        .is_cancelled());
+    assert!(
+        !svc.refresh_running("aaa_slow"),
+        "the account is free to be filled again"
+    );
+
+    // The pass that never answered was charged nothing, so the next account of the day is still
+    // filled. The one above is skipped: it was tried a moment ago.
+    svc.watch_put("natgeo", Some(false)).unwrap();
+    mount_json(&e.server, "/api/v1/users/natgeo/bundle", bundle()).await;
+    assert!(svc.backfill_tick().await, "natgeo is still filled");
+    assert_eq!(count(&e.server, "/api/v1/users/natgeo/bundle").await, 1);
+    assert!(!svc.backfill_tick().await, "the day is spent");
 }

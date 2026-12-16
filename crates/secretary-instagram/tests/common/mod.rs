@@ -12,7 +12,7 @@ use secretary_instagram::cache::DiskCache;
 use secretary_instagram::http::{router, Http};
 use secretary_instagram::media::Signer;
 use secretary_instagram::recent::Recent;
-use secretary_instagram::service::{Service, ServiceConfig, WatchConfig};
+use secretary_instagram::service::{MirrorConfig, Service, ServiceConfig, WatchConfig};
 use secretary_instagram::upstream::{Upstream, UpstreamConfig};
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -36,6 +36,12 @@ pub struct Opts {
     pub max_retries: u32,
     pub backoff_base: Duration,
     pub default_block: Duration,
+    /// How long a background call gives way to the owner's before asking anyway.
+    pub yield_max: Duration,
+    /// How long one refresh of an account may take as a whole.
+    pub refresh_budget: Duration,
+    /// The background download and the backfill's caps.
+    pub mirror: MirrorConfig,
     /// Tests of the warmer: a cap, intervals, a notify token.
     pub watch: WatchConfig,
     pub notify: bool,
@@ -49,6 +55,9 @@ impl Default for Opts {
             max_retries: 2,
             backoff_base: Duration::from_millis(10),
             default_block: Duration::from_secs(2),
+            yield_max: Duration::from_secs(5),
+            refresh_budget: Duration::from_secs(120),
+            mirror: MirrorConfig::default(),
             watch: WatchConfig {
                 first_check_jitter: Duration::ZERO,
                 ..WatchConfig::default()
@@ -76,12 +85,14 @@ pub async fn env_with(o: Opts) -> Env {
         backoff_base: o.backoff_base,
         backoff_cap: Duration::from_secs(5),
         default_block: o.default_block,
+        yield_max: o.yield_max,
         ..Default::default()
     })
     .unwrap();
+    let cache = DiskCache::new(dir.path().join("cache"), o.cache_max).unwrap();
     let service = Service::new(
         up,
-        DiskCache::new(dir.path().join("cache"), o.cache_max).unwrap(),
+        cache,
         Recent::open(dir.path().join("recent.json")),
         Signer::new(KEY.to_vec()),
         {
@@ -96,6 +107,8 @@ pub async fn env_with(o: Opts) -> Env {
                 c.notify_token_file = Some(dir.path().join("notify.token"));
             }
             c.watch = o.watch.clone();
+            c.mirror = o.mirror;
+            c.refresh_budget = o.refresh_budget;
             c
         },
     )

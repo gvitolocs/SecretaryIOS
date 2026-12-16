@@ -29,18 +29,26 @@ pub struct Saved {
 pub struct Archive {
     path: Option<PathBuf>,
     users: Mutex<BTreeMap<String, Vec<Saved>>>,
+    /// The one writer of the index file, held without the index lock (IGB-10).
+    disk: Mutex<()>,
 }
 
 impl Archive {
     pub fn open(path: Option<PathBuf>) -> Archive {
-        let users = path
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        // A file that cannot be read is kept aside where it can still be looked at (IGB-04). The
+        // index is a list of what the Gallery already holds, so this far the service does start.
+        let users = match &path {
+            Some(p) => crate::cache::read_state::<BTreeMap<String, Vec<Saved>>>(p, "archive")
+                .unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "instagram: the archive index starts empty");
+                    BTreeMap::new()
+                }),
+            None => BTreeMap::new(),
+        };
         Archive {
             path,
             users: Mutex::new(users),
+            disk: Mutex::new(()),
         }
     }
 
@@ -52,8 +60,16 @@ impl Archive {
             return;
         }
         list.insert(0, item);
-        if let (Some(path), Ok(bytes)) = (&self.path, serde_json::to_vec(&*g)) {
-            crate::cache::write_private_atomic(path, &bytes);
+        let bytes = serde_json::to_vec(&*g);
+        // The index is whole from here; the file is written with the index lock back, so no other
+        // account's save waits on an eMMC (IGB-10).
+        let _d = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        drop(g);
+        let (Some(path), Ok(bytes)) = (&self.path, bytes) else {
+            return;
+        };
+        if let Err(e) = crate::cache::write_private_atomic(path, &bytes) {
+            tracing::warn!(error = %e, "instagram: the archive index was not written");
         }
     }
 
