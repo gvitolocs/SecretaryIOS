@@ -56,6 +56,8 @@ pub struct Capabilities {
     /// (`LUCINA_SYSTEM_TELEGRAM` / `LUCINA_SYSTEM_DISCORD`, written by
     /// `env-from-node` from the Node container without the tokens).
     pub telegram: bool,
+    /// `LUCINA_WHATSAPP_ENABLED=true`: the WhatsApp responder and `whatsapp` tool.
+    pub whatsapp: bool,
     pub discord: bool,
     pub secretary: bool,
     /// `ALEXA_LUCINA_ENABLED`.
@@ -105,7 +107,8 @@ impl Capabilities {
                 .map(|m| m.trim().to_owned())
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| "deepseek-flash".into()),
-            telegram: is_true("LUCINA_SYSTEM_TELEGRAM"),
+            telegram: is_true("LUCINA_SYSTEM_TELEGRAM") || is_true("LUCINA_TELEGRAM_ENABLED"),
+            whatsapp: is_true("LUCINA_WHATSAPP_ENABLED"),
             discord: is_true("LUCINA_SYSTEM_DISCORD"),
             secretary: is_true("SECRETARY_API_ENABLED"),
             alexa: is_true("ALEXA_LUCINA_ENABLED"),
@@ -203,7 +206,12 @@ impl Capabilities {
         };
         add(
             self.telegram,
-            "Telegram chat with Giuseppe (text, voice notes, photos with vision).".into(),
+            "Telegram chat with Giuseppe (text, voice notes, photos with vision). The `telegram` tool reads its status and recent messages and sends, deletes or shows typing on demand.".into(),
+            None,
+        );
+        add(
+            self.whatsapp,
+            "WhatsApp Business on my own phone (the `whatsapp` tool): status, the allowlisted contacts, my recent WhatsApp messages, and sending a message to an allowed person by name or number.".into(),
             None,
         );
         add(
@@ -353,6 +361,28 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         Capabilities::from_lookup(&|k: &str| env.get(k).cloned())
+    }
+
+    /// LS-C030: `LUCINA_TELEGRAM_ENABLED` also reads as Telegram, and
+    /// `LUCINA_WHATSAPP_ENABLED` turns on the WhatsApp capability and tool.
+    #[test]
+    fn telegram_and_whatsapp_flags() {
+        let telegram = caps(&[("LUCINA_TELEGRAM_ENABLED", "true")]);
+        assert!(telegram.telegram);
+        assert!(telegram
+            .block()
+            .contains("Telegram chat with Giuseppe (text, voice notes, photos with vision). The `telegram` tool"));
+
+        let whatsapp = caps(&[("LUCINA_WHATSAPP_ENABLED", "true")]);
+        assert!(whatsapp.whatsapp);
+        let b = whatsapp.block();
+        assert!(b.contains("WhatsApp Business on my own phone"), "{b}");
+        assert!(b.contains("the `whatsapp` tool"), "{b}");
+
+        let off = caps(&[]);
+        assert!(!off.telegram);
+        assert!(!off.whatsapp);
+        assert!(!off.block().contains("WhatsApp Business"));
     }
 
     #[test]

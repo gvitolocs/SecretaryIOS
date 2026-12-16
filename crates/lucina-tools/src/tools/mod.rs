@@ -33,10 +33,12 @@ pub mod secret_tile;
 pub mod secrets;
 pub mod shopping;
 pub mod tasks;
+pub mod telegram;
 pub mod time;
 pub mod units;
 pub mod weather;
 pub mod web;
+pub mod whatsapp;
 
 use std::sync::Arc;
 

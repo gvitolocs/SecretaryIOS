@@ -268,6 +268,10 @@ pub struct ToolEnv {
     pub callers_public_url: Option<String>,
     /// Juno, the owner's laptop (`juno_*` tools, lucina-server's `JunoBridge`); `None`: off.
     pub juno: Option<Arc<dyn tools::juno::JunoLink>>,
+    /// The WhatsApp responder (lucina-server's `ServerWhatsAppBridge`); `None`: off.
+    pub whatsapp: Option<Arc<dyn tools::whatsapp::WhatsAppBridge>>,
+    /// The Telegram bot (lucina-server's `ServerTelegramBridge`); `None`: off.
+    pub telegram: Option<Arc<dyn tools::telegram::TelegramBridge>>,
 }
 
 impl ToolEnv {
@@ -326,6 +330,8 @@ impl ToolEnv {
             callers: None,
             callers_public_url: None,
             juno: None,
+            whatsapp: None,
+            telegram: None,
         }
     }
 }
@@ -574,6 +580,9 @@ pub const OWNER_ONLY_TOOLS: &[&str] = &[
     "message_mistral",
     "lucina_agents",
     "reach_threads",
+    // The owner's WhatsApp and Telegram senders: his own channels, never an MCP caller's.
+    "whatsapp",
+    "telegram",
 ];
 
 /// The two owner-only tools a trusted owner relay does get: running and reading his Lucina Agents
@@ -620,6 +629,9 @@ pub const NO_MCP_TOOLS: &[&str] = &[
     "message_mistral",
     "lucina_agents",
     "reach_threads",
+    // Owner-only channels, so never for an MCP caller either.
+    "whatsapp",
+    "telegram",
     // Root commands (owner approval): never for a guarded MCP caller.
     "root_exec",
 ];
@@ -840,6 +852,18 @@ mod tests {
             let p = spec.function.parameters.to_string();
             assert!(p.contains("\"type\":\"object\""), "{}", spec.function.name);
             assert!(!p.contains("$ref"), "{}: {p}", spec.function.name);
+        }
+    }
+
+    /// LS-C030: the WhatsApp and Telegram tools are gated as owner-only. They
+    /// are registered by lucina-server, not `builtin()`, so the built-in counts
+    /// above never move; the lists still exclude them from every MCP path.
+    #[test]
+    fn whatsapp_and_telegram_are_owner_only() {
+        for n in ["whatsapp", "telegram"] {
+            assert!(OWNER_ONLY_TOOLS.contains(&n), "{n} owner-only");
+            assert!(NO_MCP_TOOLS.contains(&n), "{n} no-MCP");
+            assert!(trusted_mcp_owner_only().contains(&n), "{n} relay excluded");
         }
     }
 }

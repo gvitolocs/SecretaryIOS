@@ -39,6 +39,9 @@ pub struct SendOptions {
     /// Node's OTP replies: the client may not forward or save the message.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub protect_content: bool,
+    /// Deliver without a notification sound (`disable_notification`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub disable_notification: bool,
 }
 
 #[derive(Deserialize)]
