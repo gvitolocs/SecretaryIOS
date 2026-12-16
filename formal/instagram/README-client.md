@@ -1,0 +1,68 @@
+# InstagramClient — TLA+ model of the Lucina Instagram clients (LS-C025 / LS-R064)
+
+`InstagramClient.tla` models the five overlap / race / starvation mechanisms audited across the Web
+client (`web/src/`) and the iOS client (`ios/Secretary/Features/Instagram/`). The boolean constants
+are the fix knobs: `FALSE` = the buggy code today, `TRUE` = fixed. Domains are tiny on purpose
+(one tab, seq `0..2`, gen `1..2`, grid items `1..2`, retries capped by `MaxRetries`), so
+every cfg finishes in seconds well under 50k states.
+
+Run a cfg with `java -cp tla2tools.jar TLC InstagramClient_fixed.cfg` from this directory.
+
+## Fix knobs and findings
+
+| Knob | FALSE (bug) | TRUE (fix) | Findings |
+|---|---|---|---|
+| `BadgeSeqGuarded` | overlapping `GET /badges` / `GET /watch` responses overwrite a newer `POST /opened` / `changeWatch` / `reset` | responses carry their issue seq; stale ones are dropped | IGW-04, IGI-01, IGI-02 |
+| `CancelReleasesLoadLock` | a cancelled `load` keeps `loading[tab]` held; the re-opened tab load is dropped, tab stranded empty | cancel releases the lock; the re-open loads | IGI-03 |
+| `PollRespectsOrdinal` | the background `refreshing` poll bypasses the generation guard and overwrites a newer profile / drops appended page-2 items | stale poll responses are dropped by ordinal | IGW-02, IGW-03, IGI-05 |
+| `ResignBoundedAndCapped` | unbounded image re-sign retry loop under 503/410 never reaches terminal `Failed` | attempts capped at `MaxRetries`, terminal `failed` | IGW-05, IGI-08 |
+| `ViewerKeyAnchored` | positional viewer index shifts to the wrong item or out of range on prepend/prune | selection anchored on the item key, reactive clamp / missing state | IGW-06, IGI-05 |
+
+## Cfgs
+
+| Cfg | Expectation | Checks | Findings |
+|---|---|---|---|
+| `InstagramClient_fixed.cfg` | MUST PASS | all safety invariants + both liveness properties | all five mechanisms fixed |
+| `InstagramClient_badge_watch_bug.cfg` | MUST FAIL | `BadgeStaysCleared`, `WatchMatchesLastIntent` | IGW-04, IGI-01, IGI-02 |
+| `InstagramClient_tab_starvation_bug.cfg` | MUST FAIL LIVENESS | `TabEventuallyLoads` | IGI-03 |
+| `InstagramClient_poll_overwrite_bug.cfg` | MUST FAIL | `NoStaleProfileOrAppendLoss` | IGW-02, IGW-03, IGI-05 |
+| `InstagramClient_resign_storm_bug.cfg` | MUST FAIL LIVENESS | `ImageEventuallyTerminates` | IGW-05, IGI-08 |
+| `InstagramClient_viewer_shift_bug.cfg` | MUST FAIL | `ViewerTracksOpenedItem` | IGW-06, IGI-05 |
+| `InstagramClient_ooo_badge_witness.cfg` | MUST FAIL | `NeverOutOfOrderBadge` (the stale poll really arrives and is dropped) | IGW-04, IGI-01 |
+| `InstagramClient_cancel_reopen_witness.cfg` | MUST FAIL | `NeverCancelAndReopenTab` (cancel + re-open really happens and loads) | IGI-03 |
+| `InstagramClient_viewer_prepend_witness.cfg` | MUST FAIL | `NeverPrependDuringViewer` (prepend really happens under the open viewer, selection stays anchored) | IGW-06, IGI-05 |
+| `InstagramClient_resign_fail_witness.cfg` | MUST FAIL | `NeverResignTerminalFail` (terminal `failed` really reached) | IGW-05, IGI-08 |
+
+## Invariants, liveness properties, witnesses — code citations
+
+| Model element | Meaning | Web citation | iOS citation | Findings |
+|---|---|---|---|---|
+| `BadgeStaysCleared` | a stale badge poll never resurrects the badge after `POST /opened` cleared it | `web/src/state/instagramBadge.ts:57-59` (`refreshInstagramBadges` applies `GET /badges` with no seq guard), `:73-76` (poll on start, every 2 min, and on focus — overlapping responses), `:43-46` (`apply` writes the signal + shell badge) | `ios/Secretary/Features/Instagram/InstagramStore.swift:130-134` (`refreshWatching` re-reads `badges`), `:157` (`api.opened(username)` result re-reads `badges`), `:118` (only `CancellationError` is ignored — a slow response still lands) | IGW-04, IGI-01 |
+| `WatchMatchesLastIntent` | an older `watchList` response never reverts the owner's toggle | `web/src/state/instagramBadge.ts:19-21` (`refreshInstagramWatched` overwrites `watched`), `:65-67` (`resetInstagramBadges`), `:52-54` (`setInstagramBadges` after opening) | `InstagramStore.swift:229-235` (`watch`/`unwatch` mutate `watched`, then `api.badges()`), `:238-240` (`setWatchSettings` re-reads `watchList`) | IGI-02 |
+| `NeverOutOfOrderBadge` | the out-of-order badge response really arrives after `POST /opened` and is cleanly dropped | `instagramBadge.ts:57-59` + `:73-76` (a poll in flight when the owner opens lands after the clear) | `InstagramStore.swift:157` (the `opened` answer races the concurrent `badges` read at `:133`) | IGW-04, IGI-01 |
+| `TabEventuallyLoads` | a requested tab (even after cancel + re-open) never stays stranded empty | `web/src/lib/swr.ts:77-80` (`createEffect(on(key, ...))` + `onCleanup` bumping `generation` — the cancel/invalidate side), `:55-63` (`loading` set only while a copy is missing) | `InstagramStore.swift:101` (`loading: Set<String>`), `:182-185` (`guard !loading.contains(key) else { return }` — the re-open dropped), `:188-201` (`loading.insert(key)` / `defer remove`), `InstagramScreen.swift:224` (`.task(id: tab)` re-fires `store.load` on tab switch), `:197-198` (spinner while `loading.contains(tab)`) | IGI-03 |
+| `NeverCancelAndReopenTab` | cancel-while-loading + immediate re-open really happens and still loads | `swr.ts:34-37` (`mine = ++generation`, `stale()`), `:66` (stale answer dropped) | `InstagramStore.swift:118` (cancelled task guard), `InstagramScreen.swift:224` (re-open on tab change) | IGI-03 |
+| `NoStaleProfileOrAppendLoss` | an older poll never overwrites the newer profile generation or drops appended page-2 items | `web/src/views/Instagram.tsx:119-124` (`refreshing` poll loop with `MAX_POLLS` at `:73`), `:100-103` + `:112-113` (`absorb`/`mergeFirstPage`, the stale-copy guard), `:151-158` (refresh absorb path), `:161-163` (append page filter); `swr.ts:30-37`, `:66` (generation guard the poll bypasses) | `InstagramStore.swift:108` (`generation`), `:138-142` + `:145`, `:156` (`mine == generation` guards), `:163-174` (`settle` polling while `refreshing`), `:198-216` (paged `load` with cursor append) | IGW-02, IGW-03, IGI-05 |
+| `ViewerTracksOpenedItem` | while open on an existing item, the viewer resolves to that key and stays in range | `web/src/components/InstagramViewer.tsx:43` (`index` clamped once at init), `:48` (`slide = props.slides[index()]` positional), `web/src/views/Instagram.tsx:827` (`slideIndexOf(f().items(), i())` opens by position) | `InstagramViewer.swift:31-42` (`startIndex`/`startID`/`index(of:)` — the key-anchored selection), `:54-56` (`selectedID` state + `selection` memo), `InstagramScreen.swift:190` (viewer request built from `start: index`) | IGW-06, IGI-05 |
+| `NeverPrependDuringViewer` | a refresh prepend really happens while the viewer is open and the selection stays anchored | `Instagram.tsx:481-497` (the refreshing profile bundle folds new posts in under the open viewer) | `InstagramStore.swift:161-174` (`settle` refresh lands new items while the viewer is up), `InstagramViewer.swift:25` (comment: new slides must not move the viewer) | IGW-06, IGI-05 |
+| `ResignAttemptsBounded` / `ImageEventuallyTerminates` | the re-sign retry loop is capped and reaches terminal `failed` under persistent 503/410 | `web/src/lib/instagramImages.ts:55` (`RETRY_MS`), `:59-62` (`retrying`/`failed`, "it keeps being asked"), `:76`, `:105-114` (`attempts`, `failed` at `attempts === 2` but retries continue) | `InstagramStore.swift:178-180` (`resigned` re-sign), `ios/Secretary/Shared/SignedImage.swift:74-79` (`.task(id: url)` reload — no cap, no terminal state on the iOS side) | IGW-05, IGI-08 |
+| `NeverResignTerminalFail` | persistent failure really reaches the terminal `failed` | `instagramImages.ts:105-114` | `SignedImage.swift:74-79`, `InstagramStore.swift:178-180` | IGW-05, IGI-08 |
+
+Findings not part of the five mechanisms modeled here (audited separately): IGW-01, IGW-07,
+IGI-04, IGI-06, IGI-07, IGI-09, IGI-10.
+
+## Model notes
+
+- One shared issue counter `seq` (`0..2`) for the badge and the watch poll: a race (poll + `opened`,
+  or poll + `changeWatch`) fits in two issues.
+- `cancels` is bounded by `MaxCancels` so the cancel/re-open cycle cannot run forever and
+  `TabEventuallyLoads` is provable under `WF_vars` fairness (`Spec == Init /\ [][Next]_vars /\ Fairness`).
+- `TryCap = MaxRetries + 2` bounds the retry counter in unbounded (buggy) mode so the state space
+  stays finite; in capped mode `tries` never exceeds `MaxRetries`.
+- The grid starts at page 1 (`<<1>>`) at gen 1; `ServerPost` advances gen once (1→2), `LoadMore`
+  appends key 2 (page 2), a refresh `Prepend`s it at the top, `Prune` removes any position — exactly
+  the mutations that shift a positional viewer index. A background refresh poll issued while the
+  server has not advanced yet records `greq.g = gen >= 1` (`greq.g = 0` means none in flight), so the
+  generation advance makes its response stale.
+- Liveness properties are wrapped in `[]` so the "started image / left-idle tab" precondition is
+  checked at every state of every fair behavior.
