@@ -1692,7 +1692,7 @@ async fn computer_tools_need_the_computer_scope() {
                 || t["name"].as_str().unwrap().starts_with("android_")
         })
         .collect();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
     for t in &tools {
         assert_eq!(t["annotations"]["destructiveHint"], false, "{t}");
     }

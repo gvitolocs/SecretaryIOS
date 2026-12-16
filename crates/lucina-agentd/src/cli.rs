@@ -176,6 +176,20 @@ pub enum ProjectCommand {
     },
     /// Delete a project and its workspaces
     Delete { id: String },
+    /// Nest the projects that sit inside an umbrella project, in the store
+    Organize {
+        /// Print what would change, change nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Put a project under an umbrella project, or back at the top with --clear
+    Parent {
+        id: String,
+        /// The umbrella project to nest it under
+        parent: Option<String>,
+        #[arg(long)]
+        clear: bool,
+    },
 }
 
 #[derive(Args, Debug, Default)]

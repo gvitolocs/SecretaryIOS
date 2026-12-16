@@ -3,10 +3,11 @@
 //! | Method | Path | Body / query | Returns |
 //! |---|---|---|---|
 //! | GET/POST | `/projects` | `{path}` | `{projects}` / project |
-//! | PATCH/DELETE | `/projects/{id}` | `{name}` (null resets) | project / `{projectId, removedWorkspaceIds}` |
+//! | POST | `/projects/organize` | `{dryRun}` | `{updated: [{projectId, name, parentProjectId, parentName, via}], skipped}` (owner) |
+//! | PATCH/DELETE | `/projects/{id}` | `{name, parentProjectId}` (null resets / unnests) | project / `{projectId, removedWorkspaceIds}` |
 //! | POST | `/projects/{id}/move` | `{path, name}` | `{project, moved, skipped}` (the checkout moved on disk) |
 //! | GET/POST | `/workspaces` | `?background=true` / create request | `{workspaces}` / `{workspace, setupSkippedReason}` |
-//! | GET/PATCH | `/workspaces/{id}` | `{title, pinned}` | workspace |
+//! | GET/PATCH | `/workspaces/{id}` | `{title, pinned, parentWorkspaceId}` | workspace |
 //! | POST | `/workspaces/{id}/labels` | `{label, assigned}` | workspace |
 //! | POST | `/workspaces/{id}/archive` | | `{workspaceId, archivedAt}` |
 //! | POST | `/workspaces/{id}/setup` | | `{workspaceId, status}` |
@@ -22,8 +23,9 @@
 //! | GET/POST | `/workspaces/{id}/pr` | `{title, body, baseRef}` | PR status / `{url}` |
 //! | POST | `/clone` | `{repo, dir, protocol}` | `{repo, checkoutPath, project}` |
 //!
-//! Pushing, opening a PR, allowing an untrusted workspace's scripts, archiving and
-//! deleting a project need the owner (not an MCP token or an agent's process).
+//! Pushing, opening a PR, allowing an untrusted workspace's scripts, archiving,
+//! deleting a project and organizing the project tree need the owner (not an MCP token
+//! or an agent's process).
 
 use std::path::PathBuf;
 
@@ -49,6 +51,7 @@ pub fn routes() -> Router<Manager> {
     Router::new()
         .route("/projects", get(projects).post(create_project))
         .route("/projects/init", post(init_project))
+        .route("/projects/organize", post(organize))
         .route(
             "/projects/{id}",
             axum::routing::patch(rename_project).delete(delete_project),
@@ -101,6 +104,7 @@ pub fn view(m: &Manager, w: &WorkspaceRecord) -> Value {
     );
     // Whether the checkout is still on disk: a workspace whose cwd is gone is a ghost (LA-C156).
     v["cwdExists"] = json!(std::path::Path::new(&w.cwd).is_dir());
+    v["parentWorkspaceId"] = json!(w.parent_workspace_id);
     v
 }
 
@@ -116,6 +120,7 @@ fn workspace(m: &Manager, id: &str) -> Result<WorkspaceRecord, ApiError> {
 fn project_view(p: &lucina_agents::workspace::ProjectRecord) -> Value {
     let mut v = serde_json::to_value(p).unwrap_or(Value::Null);
     v["name"] = json!(p.name());
+    v["parentProjectId"] = json!(p.parent_project_id);
     v
 }
 
@@ -386,9 +391,14 @@ async fn make_project_workspace(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct NameBody {
-    #[serde(default)]
-    name: Option<String>,
+    /// A string sets the name, null resets it; absent leaves it.
+    #[serde(default, with = "serde_with_absent")]
+    name: Option<Option<String>>,
+    /// A project id nests this project under it, null puts it back at the top; absent leaves it.
+    #[serde(default, with = "serde_with_absent")]
+    parent_project_id: Option<Option<String>>,
 }
 
 async fn rename_project(
@@ -396,11 +406,50 @@ async fn rename_project(
     Path(id): Path<String>,
     Json(b): Json<NameBody>,
 ) -> ApiResult {
-    let p = m
+    let mut p = m
         .workspaces()
-        .rename_project(&id, b.name.filter(|n| !n.trim().is_empty()))
-        .map_err(ManagerError::from)?;
+        .project(&id)
+        .filter(|p| p.archived_at.is_none())
+        .ok_or_else(|| ManagerError::from(WsError::NotFound(format!("Project not found: {id}"))))?;
+    if let Some(name) = b.name {
+        p = m
+            .workspaces()
+            .rename_project(&id, name.filter(|n| !n.trim().is_empty()))
+            .map_err(ManagerError::from)?;
+    }
+    if let Some(parent) = b.parent_project_id {
+        p = m
+            .workspaces()
+            .reparent_project(&id, parent)
+            .map_err(ManagerError::from)?;
+    }
+
     to_json(project_view(&p))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OrganizeBody {
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// `POST /projects/organize`: nest the projects that sit inside an umbrella, or report what
+/// that would do (`dryRun`).
+async fn organize(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    body: Option<Json<OrganizeBody>>,
+) -> ApiResult {
+    owner_only(&m, &peer, &headers, "organize projects")?;
+    let dry_run = body.is_some_and(|Json(b)| b.dry_run);
+    let report = m
+        .workspaces()
+        .organize_projects(dry_run)
+        .map_err(ManagerError::from)?;
+    let v = serde_json::to_value(report).map_err(|e| bad("ORGANIZE_FAILED", e.to_string()))?;
+    to_json(v)
 }
 
 #[derive(Deserialize)]
@@ -489,12 +538,16 @@ async fn inspect(State(m): State<Manager>, Path(id): Path<String>) -> ApiResult 
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct UpdateBody {
     /// A string sets the title, null resets it; absent leaves it.
     #[serde(default, with = "serde_with_absent")]
     title: Option<Option<String>>,
     #[serde(default)]
     pinned: Option<bool>,
+    /// A workspace id nests this one under it, null puts it back at the top; absent leaves it.
+    #[serde(default, with = "serde_with_absent")]
+    parent_workspace_id: Option<Option<String>>,
 }
 
 mod serde_with_absent {
@@ -523,6 +576,12 @@ async fn update(
         w = m
             .workspaces()
             .set_pinned(&id, p)
+            .map_err(ManagerError::from)?;
+    }
+    if let Some(parent) = b.parent_workspace_id {
+        w = m
+            .workspaces()
+            .reparent_workspace(&id, parent)
             .map_err(ManagerError::from)?;
     }
     to_json(view(&m, &w))

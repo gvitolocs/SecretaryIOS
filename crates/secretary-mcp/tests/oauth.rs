@@ -1018,3 +1018,188 @@ async fn qr_denied_and_expired() {
     assert_eq!(query_param(loc, "error").as_deref(), Some("access_denied"));
     assert_eq!(query_param(loc, "code"), None);
 }
+
+/// Authorize the registered ZCode client with `redirect`, log in and consent:
+/// the code that comes back.
+async fn zcode_code(h: &Harness, client_id: &str, redirect: &str, state: &str) -> String {
+    let ch = challenge(VERIFIER);
+    let (s, html, loc) = authorize(
+        h,
+        &[
+            ("response_type", "code"),
+            ("client_id", client_id),
+            ("redirect_uri", redirect),
+            ("state", state),
+            ("scope", "read chat"),
+            ("code_challenge", &ch),
+            ("code_challenge_method", "S256"),
+            ("resource", RESOURCE),
+        ],
+    )
+    .await;
+    assert_eq!(s, 200, "{html}");
+    assert!(loc.is_none());
+    assert!(html.contains("Connect ZCode to Lucina"), "{html}");
+    let rid = request_id(&html);
+    let (s, body, loc) = submit(
+        h,
+        &[
+            ("request_id", &rid),
+            ("email", OWNER_EMAIL),
+            ("password", OWNER_PASSWORD),
+            ("decision", "approve"),
+            ("scope_read", "1"),
+            ("scope_chat", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(s, 303, "{body}");
+    let loc = loc.expect("the redirect back to the client");
+    assert!(loc.starts_with(&format!("{redirect}?")), "{loc}");
+    assert_eq!(query_param(&loc, "state").as_deref(), Some(state), "{loc}");
+    assert_eq!(
+        query_param(&loc, "iss").as_deref(),
+        Some("https://getsecretary.tech"),
+        "{loc}"
+    );
+    query_param(&loc, "code").expect("a code in the redirect")
+}
+
+/// ZCode has no metadata document: it registers dynamically with a loopback
+/// callback under the allowed prefix, on a port it picks at run time. From
+/// there the flow is the usual one, and the code stays bound to the exact URI.
+#[tokio::test]
+async fn registered_loopback_prefix_register_login_token() {
+    let h = start().await;
+    let callback = "http://127.0.0.1:41139/oauth/callback/mcp/lucina";
+    let (s, v) = register(
+        &h,
+        json!({"client_name": "ZCode", "redirect_uris": [callback],
+               "token_endpoint_auth_method": "none",
+               "grant_types": ["authorization_code", "refresh_token"],
+               "response_types": ["code"]}),
+    )
+    .await;
+    assert_eq!(s, 201, "{v}");
+    assert!(v.get("client_secret").is_none(), "{v}");
+    assert_eq!(v["redirect_uris"][0], callback);
+    let client_id = v["client_id"].as_str().expect("a client_id").to_owned();
+    assert!(client_id.starts_with("mcpc_"), "{client_id}");
+
+    let code = zcode_code(&h, &client_id, callback, "st-zcode").await;
+    let (s, tok) = token(
+        &h,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", callback),
+            ("client_id", &client_id),
+            ("code_verifier", VERIFIER),
+            ("resource", RESOURCE),
+        ],
+    )
+    .await;
+    assert_eq!(s, 200, "{tok}");
+    assert_eq!(tok["scope"], "read chat");
+    let access = tok["access_token"].as_str().unwrap();
+    assert!(access.starts_with("mcpa_"), "{tok}");
+
+    // a fresh code asked for 41139 is not redeemed with another port
+    let code = zcode_code(&h, &client_id, callback, "st-zcode-2").await;
+    let (s, v) = token(
+        &h,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            (
+                "redirect_uri",
+                "http://127.0.0.1:42239/oauth/callback/mcp/lucina",
+            ),
+            ("client_id", &client_id),
+            ("code_verifier", VERIFIER),
+            ("resource", RESOURCE),
+        ],
+    )
+    .await;
+    assert_eq!((s, v["error"].as_str()), (400, Some("invalid_grant")));
+    assert!(
+        v["error_description"]
+            .as_str()
+            .unwrap()
+            .contains("redirect_uri does not match"),
+        "{v}"
+    );
+}
+
+/// What the opened path does not cover: the registered URI stays exact, port
+/// included, PKCE is still required, and every other loopback callback is still
+/// refused by `register`.
+#[tokio::test]
+async fn registered_loopback_prefix_is_narrow() {
+    let h = start().await;
+    let callback = "http://127.0.0.1:41139/oauth/callback/mcp/lucina";
+    let (s, v) = register(
+        &h,
+        json!({"client_name": "ZCode", "redirect_uris": [callback],
+               "token_endpoint_auth_method": "none"}),
+    )
+    .await;
+    assert_eq!(s, 201, "{v}");
+    let client_id = v["client_id"].as_str().unwrap().to_owned();
+
+    let ch = challenge(VERIFIER);
+    let (s, body, loc) = authorize(
+        &h,
+        &[
+            ("response_type", "code"),
+            ("client_id", &client_id),
+            (
+                "redirect_uri",
+                "http://127.0.0.1:42239/oauth/callback/mcp/lucina",
+            ),
+            ("code_challenge", &ch),
+            ("code_challenge_method", "S256"),
+        ],
+    )
+    .await;
+    assert_eq!(s, 400, "{body}");
+    assert!(loc.is_none());
+    assert!(body.contains("redirect_uri does not match"), "{body}");
+
+    // the accepted URI still goes through the PKCE check
+    let (s, _, loc) = authorize(
+        &h,
+        &[
+            ("response_type", "code"),
+            ("client_id", &client_id),
+            ("redirect_uri", callback),
+        ],
+    )
+    .await;
+    assert_eq!(s, 303, "{loc:?}");
+    assert_eq!(
+        query_param(loc.as_deref().unwrap(), "error").as_deref(),
+        Some("invalid_request")
+    );
+
+    for bad in [
+        "http://127.0.0.1:53124/callback",
+        "http://localhost:3000/callback",
+        "http://127.0.0.1:53124/oauth/callback/mcp/",
+        "http://127.0.0.1:53124/oauth/callback/other/lucina",
+        "http://127.0.0.1.evil.com:53124/oauth/callback/mcp/lucina",
+        "https://127.0.0.1:53124/oauth/callback/mcp/lucina",
+    ] {
+        let (s, v) = register(
+            &h,
+            json!({"client_name": "x", "redirect_uris": [bad],
+                   "token_endpoint_auth_method": "none"}),
+        )
+        .await;
+        assert_eq!(
+            (s, v["error"].as_str()),
+            (400, Some("invalid_redirect_uri")),
+            "{bad}"
+        );
+    }
+}
