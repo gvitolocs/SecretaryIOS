@@ -2068,6 +2068,12 @@ pub struct WhatsAppResponder {
     last_allowlist_mtime: Mutex<Option<SystemTime>>,
     /// What only an async caller can report to the owner: a broken allowlist, each error once.
     owner_errors: Mutex<Vec<(String, String)>>,
+    /// `LUCINA_WHATSAPP_ENABLED=true` on this instance: whether the `whatsapp` tool's bridge works.
+    enabled: bool,
+    /// Which app an outgoing reply is typed into (for the tool's `status`/`send`).
+    outgoing_backend: OutgoingSender,
+    /// The package an outgoing reply goes through (`com.whatsapp` or `com.whatsapp.w4b`).
+    waydroid_package: String,
 }
 
 impl WhatsAppResponder {
@@ -2097,6 +2103,10 @@ impl WhatsAppResponder {
             state_path,
             last_allowlist_mtime: Mutex::new(None),
             owner_errors: Mutex::new(Vec::new()),
+            // A bare responder (a test harness) is off until `live` fills this in.
+            enabled: false,
+            outgoing_backend: OutgoingSender::default(),
+            waydroid_package: DEFAULT_OUTGOING_PACKAGE.to_owned(),
         }
     }
 
@@ -2135,7 +2145,7 @@ impl WhatsAppResponder {
                 (Allowlist::default_builtin(), Some(e))
             }
         };
-        let responder = WhatsAppResponder::new(
+        let mut responder = WhatsAppResponder::new(
             match cfg.outgoing {
                 OutgoingSender::Waydroid => Arc::new(WaydroidWhatsAppSender::from_config(cfg)),
                 OutgoingSender::Lucinet => Arc::new(LucinetWhatsAppSender {
@@ -2155,6 +2165,9 @@ impl WhatsAppResponder {
             cfg.state_path.clone(),
         )
         .with_recent(Arc::new(RecentChat::new(Some(cfg.recent_path.clone()))));
+        responder.enabled = cfg.enabled;
+        responder.outgoing_backend = cfg.outgoing;
+        responder.waydroid_package = cfg.outgoing_package.clone();
         if let Some(e) = startup_err {
             let ctx = "whatsapp allowlist failed to load at startup";
             responder.push_owner_error(ctx, &e);
@@ -2588,6 +2601,177 @@ impl WhatsAppResponder {
 
     pub fn seen_count(&self) -> usize {
         self.seen.lock().unwrap().order.len()
+    }
+}
+
+// ---------------------------------------------------------------- the tool bridge
+
+use lucina_tools::tools::whatsapp::{
+    WhatsAppBridge, WhatsAppContact, WhatsAppRecentItem, WhatsAppSendResult, WhatsAppStatus,
+};
+
+/// The `whatsapp` tool's server side: the same responder the webhook drives, seen
+/// through Lucina's tool. It reads the allowlist hot, lists the people she may
+/// message, reads her recent WhatsApp off the timeline, and sends a message to an
+/// allowlisted name or a valid number — recording the send best-effort.
+///
+/// The outbound text arrives already secret-redacted (the tool redacts before
+/// calling). Nothing here ever exposes a token, a phone of a stranger, or the
+/// seen state.
+pub struct ServerWhatsAppBridge {
+    responder: Arc<WhatsAppResponder>,
+    timeline: Arc<TimelineStore>,
+}
+
+impl ServerWhatsAppBridge {
+    pub fn new(responder: Arc<WhatsAppResponder>, timeline: Arc<TimelineStore>) -> Self {
+        Self {
+            responder,
+            timeline,
+        }
+    }
+}
+
+/// `"waydroid"` or `"lucinet"`, as the tool reports the backend.
+fn backend_str(b: OutgoingSender) -> &'static str {
+    match b {
+        OutgoingSender::Waydroid => "waydroid",
+        OutgoingSender::Lucinet => "lucinet",
+    }
+}
+
+/// `"owner"` or `"trusted"`.
+fn role_str(r: SenderRole) -> &'static str {
+    match r {
+        SenderRole::Owner => "owner",
+        SenderRole::Trusted => "trusted",
+    }
+}
+
+#[async_trait::async_trait]
+impl WhatsAppBridge for ServerWhatsAppBridge {
+    async fn status(&self) -> Result<WhatsAppStatus, String> {
+        Ok(WhatsAppStatus {
+            enabled: self.responder.enabled,
+            backend: backend_str(self.responder.outgoing_backend).to_owned(),
+            package: self.responder.waydroid_package.clone(),
+            allowlist_count: self.responder.allowlist_count(),
+            seen_count: self.responder.seen_count(),
+        })
+    }
+
+    async fn contacts(&self) -> Result<Vec<WhatsAppContact>, String> {
+        // Best-effort hot reload: a broken file keeps the last good list.
+        let _ = self.responder.reload_allowlist();
+        // No await while this guard is held: the list is copied into owned items first.
+        let allowed = self.responder.allowed.lock().unwrap();
+        Ok(allowed
+            .senders
+            .iter()
+            .map(|s| WhatsAppContact {
+                name: s.name.clone(),
+                aliases: s.aliases.clone(),
+                phones: s.phones.clone(),
+                role: role_str(s.role).to_owned(),
+                can_report_bugs: s.can_report_bugs,
+                can_trigger_tasks: s.can_trigger_tasks,
+            })
+            .collect())
+    }
+
+    async fn recent(&self, limit: usize) -> Result<Vec<WhatsAppRecentItem>, String> {
+        let want = limit.clamp(1, 20);
+        let (items, _) = self.timeline.list(None, 200).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for item in items {
+            let Ok(v) = serde_json::from_str::<Value>(&item.raw) else {
+                continue;
+            };
+            if v.get("channel").and_then(Value::as_str) != Some("whatsapp") {
+                continue;
+            }
+            out.push(WhatsAppRecentItem {
+                id: v.get("id").and_then(Value::as_str).unwrap_or("").to_owned(),
+                at: v.get("ts").and_then(Value::as_str).unwrap_or("").to_owned(),
+                role: v
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                sender: v
+                    .get("meta")
+                    .and_then(|m| m.get("chatTitle"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                text: v
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+            });
+            if out.len() >= want {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    async fn send(&self, to: &str, text: &str) -> Result<WhatsAppSendResult, String> {
+        let _ = self.responder.reload_allowlist();
+        // Resolve the target without holding the guard across the send.
+        let matched = {
+            let allowed = self.responder.allowed.lock().unwrap();
+            allowed.match_sender(to).cloned()
+        };
+        let target = match matched {
+            Some(sender) => ReplyTarget::for_message(to, &sender),
+            None => {
+                let digits = phone_digits(to);
+                if (MIN_PHONE_DIGITS..=15).contains(&digits.len()) {
+                    ReplyTarget {
+                        display: to.trim().to_owned(),
+                        phone: Some(digits),
+                    }
+                } else {
+                    let names: Vec<String> = self
+                        .responder
+                        .allowed
+                        .lock()
+                        .unwrap()
+                        .senders
+                        .iter()
+                        .map(|s| s.name.clone())
+                        .collect();
+                    let known = if names.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        names.join(", ")
+                    };
+                    return Err(format!(
+                        "`{to}` is not an allowlisted WhatsApp sender and is not a valid number. \
+                         Known contacts: {known}"
+                    ));
+                }
+            }
+        };
+        self.responder.sender.send_reply(&target, text).await?;
+        // Best-effort: remember her own outgoing message on the WhatsApp timeline.
+        let _ = self.timeline.record(NewItem {
+            channel: "whatsapp".into(),
+            role: "lucina".into(),
+            text: text.to_owned(),
+            meta: Some(Meta {
+                is_dm: Some(true),
+                ..Meta::kind("whatsapp")
+            }),
+            ..Default::default()
+        });
+        Ok(WhatsAppSendResult {
+            to: to.to_owned(),
+            display: target.display.clone(),
+            phone: target.phone.clone(),
+            backend: backend_str(self.responder.outgoing_backend).to_owned(),
+        })
     }
 }
 
@@ -4282,5 +4466,107 @@ mod tests {
         assert!(cmd_adb_dump_ui("evil.host").is_err());
         assert!(cmd_adb_dump_ui("1.2.3.4; reboot").is_err());
         assert!(cmd_adb_dump_ui("").is_err());
+    }
+
+    // -------------------------------------------------- LS-C030: the tool bridge
+
+    struct BridgeFix {
+        bridge: ServerWhatsAppBridge,
+        shared: Arc<Shared>,
+        #[allow(dead_code)]
+        timeline: Arc<TimelineStore>,
+        _dir: tempfile::TempDir,
+    }
+
+    fn bridge_fix(allowed: Allowlist) -> BridgeFix {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(Shared::default());
+        let mut responder = build(&shared, allowed, dir.path());
+        responder.enabled = true;
+        responder.outgoing_backend = OutgoingSender::Waydroid;
+        responder.waydroid_package = "com.whatsapp.w4b".into();
+        let timeline = Arc::new(TimelineStore::new(
+            dir.path().join("tl.jsonl"),
+            1024 * 1024,
+            true,
+        ));
+        let bridge = ServerWhatsAppBridge::new(Arc::new(responder), timeline.clone());
+        BridgeFix {
+            bridge,
+            shared,
+            timeline,
+            _dir: dir,
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_status_reports_the_responder() {
+        let f = bridge_fix(Allowlist::default_builtin());
+        let s = f.bridge.status().await.unwrap();
+        assert!(s.enabled);
+        assert_eq!(s.backend, "waydroid");
+        assert_eq!(s.package, "com.whatsapp.w4b");
+        assert_eq!(s.allowlist_count, 2);
+    }
+
+    #[tokio::test]
+    async fn bridge_contacts_lists_the_allowlist() {
+        let f = bridge_fix(Allowlist::default_builtin());
+        let c = f.bridge.contacts().await.unwrap();
+        assert_eq!(c.len(), 2);
+        let g = c.iter().find(|x| x.name == "Giuseppe").unwrap();
+        assert_eq!(g.role, "owner");
+        assert!(g.can_report_bugs && g.can_trigger_tasks);
+        assert!(c.iter().any(|x| x.role == "trusted"));
+    }
+
+    #[tokio::test]
+    async fn bridge_send_to_a_named_contact_records_the_timeline() {
+        let f = bridge_fix(Allowlist::default_builtin());
+        let r = f.bridge.send("Giuseppe", "hello").await.unwrap();
+        assert_eq!(r.display, "Giuseppe");
+        assert_eq!(r.phone, None);
+        assert_eq!(r.backend, "waydroid");
+        assert_eq!(f.shared.replies.lock().unwrap().len(), 1);
+        let recent = f.bridge.recent(10).await.unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].role, "lucina");
+        assert_eq!(recent[0].text, "hello");
+    }
+
+    #[tokio::test]
+    async fn bridge_send_normalizes_a_valid_number() {
+        let f = bridge_fix(Allowlist::default_builtin());
+        let r = f.bridge.send("+45 12 34 56 78", "hi").await.unwrap();
+        assert_eq!(r.phone.as_deref(), Some("4512345678"));
+        assert_eq!(r.display, "+45 12 34 56 78");
+    }
+
+    #[tokio::test]
+    async fn bridge_send_refuses_an_unknown_person() {
+        let f = bridge_fix(Allowlist::default_builtin());
+        let e = f.bridge.send("Mallory", "hi").await.unwrap_err();
+        assert!(e.contains("not an allowlisted"), "{e}");
+        assert!(e.contains("Giuseppe"), "lists the known names: {e}");
+    }
+
+    #[tokio::test]
+    async fn bridge_recent_filters_to_the_whatsapp_channel() {
+        let f = bridge_fix(Allowlist::default_builtin());
+        let _ = f.timeline.record(NewItem {
+            channel: "telegram".into(),
+            role: "user".into(),
+            text: "tg".into(),
+            ..Default::default()
+        });
+        let _ = f.timeline.record(NewItem {
+            channel: "whatsapp".into(),
+            role: "user".into(),
+            text: "wa".into(),
+            ..Default::default()
+        });
+        let items = f.bridge.recent(10).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "wa");
     }
 }

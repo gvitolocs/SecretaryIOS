@@ -516,6 +516,50 @@ impl AppState {
             named_models.mistral.clone(),
         );
         env.delegator = delegator.clone();
+        // LS-C030: the WhatsApp responder and the Telegram health are built here —
+        // before the tool environment is frozen and before any registry — so the
+        // owner's `whatsapp` / `telegram` tools can be attached to `env`, registered
+        // in the owner registry, and gated out of every MCP registry like the other
+        // owner-only tools.
+        let telegram_health: lucina_telegram::poller::SharedHealth = Default::default();
+        // Built once, before `AppState` exists: the responder needs no loop, only
+        // state that outlives one webhook — hence the notifier holding the parts it
+        // uses instead of the whole state.
+        let whatsapp = Arc::new(whatsapp::WhatsAppResponder::live(
+            &cfg.whatsapp,
+            &cfg.act,
+            flaws.clone(),
+            Arc::new(whatsapp::ServerOwnerNotifier {
+                timeline: timeline.clone(),
+                secretary: bridges::Secretary {
+                    http: env_http.clone(),
+                    url: cfg.secretary_url.clone(),
+                    token_file: cfg.secretary_service_token_file.clone(),
+                },
+                app_notify: cfg.app_notify,
+            }),
+        ));
+        if cfg.whatsapp.enabled {
+            env.whatsapp = Some(Arc::new(whatsapp::ServerWhatsAppBridge::new(
+                whatsapp.clone(),
+                timeline.clone(),
+            )));
+        }
+        if let Some(token) = cfg.telegram_token.clone() {
+            let owner_chat_id = cfg
+                .telegram
+                .operator_chat_id
+                .clone()
+                .or_else(|| cfg.owner_chat_id.clone());
+            env.telegram = Some(Arc::new(telegram::tool_bridge::ServerTelegramBridge::new(
+                lucina_telegram::BotApi::new(token),
+                owner_chat_id,
+                cfg.telegram.allowed_chat_ids.len(),
+                telegram_health.clone(),
+                timeline.clone(),
+                cfg.telegram.enabled,
+            )));
+        }
         let mut registry = Registry::builtin(&cfg.tools);
         if !cfg.au_enabled {
             registry = registry.without(lucina_tools::tools::au::NAMES);
@@ -598,6 +642,18 @@ impl AppState {
             only.register(tool).expect("meshy tool registers");
             Arc::new(only)
         });
+        // LS-C030: the owner's messaging tools, registered before the MCP
+        // registries are built so OWNER_ONLY_TOOLS / NO_MCP_TOOLS exclude them.
+        if env.whatsapp.is_some() && cfg.tools.allows("whatsapp") {
+            registry
+                .register(Arc::new(lucina_tools::tools::whatsapp::WhatsAppTool))
+                .expect("whatsapp tool registers");
+        }
+        if env.telegram.is_some() && cfg.tools.allows("telegram") {
+            registry
+                .register(Arc::new(lucina_tools::tools::telegram::TelegramTool))
+                .expect("telegram tool registers");
+        }
         // MCP turns: no owner-only tools and no delegation, ever.
         let mcp_registry = Arc::new(registry.without(lucina_tools::NO_MCP_TOOLS));
         let trusted_mcp_registry = Arc::new(registry.without(lucina_tools::OWNER_ONLY_TOOLS));
@@ -703,22 +759,6 @@ impl AppState {
             .maps_geocode
             .clone()
             .map(|c| Arc::new(geocode::Geocoder::new(c)));
-        // Built once, before `AppState` exists: the responder needs no loop, only state that outlives one
-        // webhook — hence the notifier holding the parts it uses instead of the whole state.
-        let whatsapp = Arc::new(whatsapp::WhatsAppResponder::live(
-            &cfg.whatsapp,
-            &cfg.act,
-            flaws.clone(),
-            Arc::new(whatsapp::ServerOwnerNotifier {
-                timeline: timeline.clone(),
-                secretary: bridges::Secretary {
-                    http: env_http.clone(),
-                    url: cfg.secretary_url.clone(),
-                    token_file: cfg.secretary_service_token_file.clone(),
-                },
-                app_notify: cfg.app_notify,
-            }),
-        ));
         let inner = Inner {
             model_is_local,
             geocoder,
@@ -807,7 +847,7 @@ impl AppState {
                 enabled: cfg.scheduler && cfg.reminders_writer == WriterKind::Local,
                 ..Default::default()
             })),
-            telegram_health: Default::default(),
+            telegram_health,
             telegram_recent: Arc::new(RecentChat::new(Some(cfg.telegram.recent_path.clone()))),
             discord_health: Arc::new(Mutex::new(lucina_discord::session::SessionHealth {
                 state: "off".into(),
@@ -1022,4 +1062,55 @@ pub fn connect_grocery(cfg: &Config) -> anyhow::Result<Option<GroceryRepo>> {
 /// The full router.
 pub fn app(state: AppState) -> axum::Router {
     api::router(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// LS-C030: with both bridges live, the owner registry gets `whatsapp` and `telegram`,
+    /// and every MCP registry excludes them (OWNER_ONLY_TOOLS / NO_MCP_TOOLS).
+    #[tokio::test]
+    async fn messaging_tools_are_owner_only_in_every_mcp_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_data_dir(dir.path());
+        cfg.tools = lucina_tools::ToolSelection::All;
+        cfg.whatsapp.enabled = true;
+        cfg.telegram.enabled = true;
+        cfg.telegram_token = Some("123:TEST".into());
+        let st = AppState::build(cfg, None).unwrap();
+
+        for name in ["whatsapp", "telegram"] {
+            assert!(st.registry.get(name).is_some(), "{name} is an owner tool");
+            assert!(
+                st.mcp_registry.get(name).is_none(),
+                "{name} leaks into mcp_registry"
+            );
+            assert!(
+                st.trusted_mcp_registry.get(name).is_none(),
+                "{name} leaks into trusted_mcp_registry"
+            );
+            assert!(
+                st.owner_relay_mcp_registry.get(name).is_none(),
+                "{name} leaks into owner_relay_mcp_registry"
+            );
+        }
+    }
+
+    /// Without a live bridge the tools are not registered at all, owner registry included.
+    #[tokio::test]
+    async fn messaging_tools_stay_out_when_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_data_dir(dir.path());
+        cfg.tools = lucina_tools::ToolSelection::All;
+        cfg.whatsapp.enabled = false;
+        cfg.telegram_token = None;
+        let st = AppState::build(cfg, None).unwrap();
+        for name in ["whatsapp", "telegram"] {
+            assert!(
+                st.registry.get(name).is_none(),
+                "{name} registered while off"
+            );
+        }
+    }
 }

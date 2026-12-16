@@ -25,6 +25,7 @@
 //! with "cannot run yet".
 pub mod format;
 pub mod status;
+pub mod tool_bridge;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};

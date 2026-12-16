@@ -28,8 +28,8 @@ use crate::timeutil::{clip_utf16, iso_ms, js_trim, now_ms, parse_js_date};
 use crate::ulid::{is_timeline_id, new_id};
 use crate::{Result, StoreError};
 
-pub const CHANNELS: [&str; 9] = [
-    "telegram", "discord", "web", "ios", "dsi", "mac", "alexa", "voice", "other",
+pub const CHANNELS: [&str; 10] = [
+    "telegram", "discord", "web", "ios", "dsi", "mac", "alexa", "voice", "whatsapp", "other",
 ];
 pub const ROLES: [&str; 2] = ["user", "lucina"];
 pub const MAX_TEXT_CHARS: usize = 8000;
@@ -1968,6 +1968,20 @@ mod tests {
         assert!(s.append(item("   ")).is_err());
         let long = "é".repeat(9000);
         assert_eq!(s.append(item(&long)).unwrap().text.chars().count(), 8000);
+    }
+
+    #[test]
+    fn whatsapp_is_a_known_channel() {
+        assert!(CHANNELS.contains(&"whatsapp"));
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path(), DEFAULT_MAX_BYTES);
+        let item = s
+            .append(NewItem {
+                channel: "whatsapp".into(),
+                ..item("hi")
+            })
+            .expect("whatsapp normalizes");
+        assert_eq!(item.channel, "whatsapp");
     }
 
     #[test]
