@@ -1,74 +1,74 @@
 //! Lucina's WhatsApp responder: what arrives on her own number from a sender she trusts, acknowledged
 //! back to them and turned into a bug report and a started task (`LUCINA_WHATSAPP_ENABLED`).
 //!
-//! The owner authorised this on 2026-12-15: Lucina is signed in to WhatsApp on her phone and on
-//! Lucinet (WhatsApp Web), a notification may trigger a short reply that only acknowledges the task,
-//! a small bug may be fixed by her independently, an allowlisted sender may report bugs and start a
-//! task, and **any error goes to Giuseppe and never to the external user**.
+//! The owner authorised this, and then asked for the smallest thing that works: Lucina is signed in to
+//! WhatsApp on her phone and on Lucinet (WhatsApp Web), a notification may trigger a short reply that only
+//! acknowledges the task, a small bug may be fixed by her independently, an allowlisted sender may report
+//! bugs and start a task, and **any error goes to Giuseppe and never to the external user**.
 //!
-//! One loop ([`spawn`], watched by `/health` as "whatsapp responder"). Every `LUCINA_WHATSAPP_POLL_SECS`
-//! it reads her Android sandbox's notification dump over ssh/adb
-//! ([`AdbNotificationSource`], `dumpsys notification --noredact`), keeps the WhatsApp records
-//! ([`parse_dumpsys_notifications`]), and for each message it has not seen before, that is younger than
-//! `LUCINA_WHATSAPP_MAX_AGE_MINUTES` and **from an allowlisted sender in a private chat** (a group is
-//! marked seen and skipped, so nothing is ever typed into a room), classifies it
-//! ([`classify_message`]) and acts:
+//! There is no loop and no polling. The phone's Waydroid session forwards each notification as it arrives,
+//! as JSON, to `POST /api/secretary/whatsapp/webhook` ([`route`], behind the Secretary bearer token). One
+//! [`WhatsAppWebhookPayload`] is one notification: her WhatsApp, the sender's name or number in `sender`,
+//! the message in `text`, and the posting time in `timestamp_ms`.
 //!
-//! - a bug report is filed with the flaw tracker ([`BugTracker`] → `lucina_flaws::Flaws`) and, when the
-//!   sender may trigger tasks, a Lucina Agents run is started to fix it ([`TaskStarter`] →
-//!   [`crate::act`]);
-//! - a task request starts a run;
-//! - either way a *short, plain* acknowledgement goes back over WhatsApp Web ([`WhatsAppSender`] →
-//!   `lucinet-ctl`), and the owner is told on his timeline ([`OwnerNotifier`]).
+//! The webhook does the cheap half on the caller's thread — reload the allowlist if its file changed,
+//! drop another app's notification, a call or sync status, a summary line or a group, and a message this
+//! server has already taken on ([`SeenStore`]), then match the sender ([`Allowlist`]) and sort the message
+//! ([`classify_message`]) — and answers `200 OK` there, so Waydroid's own thread is never held up. The
+//! slow half runs in the background ([`WhatsAppResponder::process_notification`]): a bug report is filed
+//! with the flaw tracker ([`BugTracker`] → `lucina_flaws::Flaws`), a Lucina Agents run is started to fix it
+//! ([`TaskStarter`] → [`crate::act`]), a *short, plain* acknowledgement goes back over WhatsApp Web
+//! ([`WhatsAppSender`] → `lucinet-ctl`), and the owner is told on his timeline ([`OwnerNotifier`]).
 //!
-//! Everything that can fail is isolated from the external user: a failed poll, bug filing, task start,
-//! reply or state write is reported **only to Giuseppe** ([`OwnerNotifier::notify_error`]); the WhatsApp
-//! reply is never an error, never carries a failure word, and is not sent at all when the work behind it
-//! did not happen. A non-allowlisted sender is silently dropped: no reply, no bug, no task, no error.
+//! Everything that can fail is isolated from the external user: a failed bug filing, task start, reply or
+//! state write is reported **only to Giuseppe** ([`OwnerNotifier::notify_error`]); the WhatsApp reply is
+//! never an error, never carries a failure word, and is not sent at all when the work behind it did not
+//! happen. A non-allowlisted sender is silently dropped: no reply, no bug, no task, no error.
 //!
-//! State — which messages were already handled — is `<data>/whatsapp-seen.json`
-//! (`LUCINA_WHATSAPP_STATE_PATH`): fingerprints, bounded, written atomically, so a restart does not
-//! repeat an answer.
+//! State — which messages were already taken on — is `<data>/whatsapp-seen.json`
+//! (`LUCINA_WHATSAPP_STATE_PATH`): fingerprints, bounded, written atomically, so neither a restart nor a
+//! redelivery of the same notification answers it twice.
+
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::SystemTime;
 
-use lucina_computer_use::{control, SandboxId};
+use axum::body::Body;
+use axum::http::Method;
+use axum::response::Response;
 use lucina_store::timeline::{Meta, NewItem};
+use lucina_store::TimelineStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::api::{ok, read_json, ApiError};
+use crate::bridges;
 use crate::config::ActConfig;
 use crate::AppState;
 
 /// The WhatsApp packages whose notifications are read: the personal app and Business for Work.
 const PACKAGES: &[&str] = &["com.whatsapp", "com.whatsapp.w4b"];
+/// The package of a notification that names none: the forwarder is Lucina's own phone.
+const DEFAULT_PACKAGE: &str = "com.whatsapp";
 const DEFAULT_SSH_HOST: &str = "tetris";
-const DEFAULT_ADB_SERIAL: &str = "192.168.240.112:5555";
-const DEFAULT_ADB_BIN: &str = "adb";
 const DEFAULT_REPO_CWD: &str = "/home/nez/Projects/Lucina/SecretaryIOS";
 /// Seen fingerprints kept in the state file.
 const SEEN_CAP: usize = 1000;
-/// A failing poll is reported to the owner at most once per this window.
-const POLL_ERR_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+/// A sender is searched in WhatsApp Web by name: a title that long is not one person.
+const SENDER_MAX: usize = 80;
+/// The longest body that is filed, acked or typed.
+const TEXT_MAX: usize = 1500;
+/// One notification is a small JSON object; more than this is not one.
+const WEBHOOK_BYTES: usize = 64 * 1024;
 
 /// `LUCINA_WHATSAPP*`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WhatsAppConfig {
-    /// `LUCINA_WHATSAPP_ENABLED=true`. Off by default: this answers a chat app.
+    /// `LUCINA_WHATSAPP_ENABLED=true`. Off by default: this answers a chat app. When off, the webhook
+    /// answers `200 {"ok":true,"outcome":"disabled"}` and reads nothing.
     pub enabled: bool,
-    /// `LUCINA_WHATSAPP_POLL_SECS` (alias `LUCINA_WHATSAPP_EVERY_SECONDS`) (10, clamped 2..=300).
-    pub every: Duration,
-    /// `LUCINA_WHATSAPP_MAX_AGE_MINUTES` (60, at least 1): an older message is left alone.
-    pub max_age: Duration,
-    /// `LUCINA_WHATSAPP_ADB_SSH` (tetris): the host the adb dump is read over. A safe ssh hostname.
-    pub adb_ssh_host: String,
-    /// `LUCINA_WHATSAPP_ADB_SERIAL` (192.168.240.112:5555): Lucina's device. A safe serial.
-    pub adb_serial: String,
-    /// `LUCINA_WHATSAPP_ADB_BIN` (adb): the adb program on that host. A safe path/name.
-    pub adb_bin: String,
     /// `LUCINA_WHATSAPP_LUCINET_SSH` (tetris): the host `lucinet-ctl` answers on. A safe hostname.
     pub lucinet_ssh_host: String,
     /// `LUCINA_WHATSAPP_ALLOWED_PATH` (`<HOME>/.config/lucina-rs/whatsapp-allowed.toml`): the allowlist.
@@ -77,9 +77,6 @@ pub struct WhatsAppConfig {
     pub extra_allowed: Vec<String>,
     /// `LUCINA_WHATSAPP_STATE_PATH` (alias `LUCINA_WHATSAPP_STATE`) (`<data>/whatsapp-seen.json`).
     pub state_path: PathBuf,
-    /// `LUCINA_WHATSAPP_SEED_EXISTING` (true): on the first poll, mark the messages already visible as
-    /// seen without replying, so a restart (or the first run) does not answer old messages.
-    pub seed_existing: bool,
     /// `LUCINA_WHATSAPP_REPO_CWD` (`/home/nez/Projects/Lucina/SecretaryIOS`): where a fix agent starts.
     pub repo_cwd: String,
 }
@@ -90,22 +87,6 @@ fn safe_ssh_host(s: &str) -> bool {
         && !s.starts_with('-')
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-}
-
-/// An adb serial (`host:port`, `emulator-5554`, a device id): no shell metacharacters, never a leading dash.
-fn safe_serial(s: &str) -> bool {
-    !s.is_empty()
-        && !s.starts_with('-')
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
-}
-
-/// An adb program path/name: `[A-Za-z0-9._/-]`, never a leading dash (no option smuggling).
-fn safe_bin(s: &str) -> bool {
-    !s.is_empty()
-        && !s.starts_with('-')
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
 }
 
 impl WhatsAppConfig {
@@ -126,30 +107,12 @@ impl WhatsAppConfig {
                 None => default.to_owned(),
             }
         };
-        let every = val("LUCINA_WHATSAPP_POLL_SECS")
-            .or_else(|| val("LUCINA_WHATSAPP_EVERY_SECONDS"))
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(10)
-            .clamp(2, 300);
-        let max_age_min = val("LUCINA_WHATSAPP_MAX_AGE_MINUTES")
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(60)
-            .max(1);
         let home = val("HOME").unwrap_or_else(|| "/home/nez".into());
         let state = val("LUCINA_WHATSAPP_STATE_PATH").or_else(|| val("LUCINA_WHATSAPP_STATE"));
         Self {
             enabled: val("LUCINA_WHATSAPP_ENABLED").is_some_and(|v| {
                 v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("on")
             }),
-            every: Duration::from_secs(every),
-            max_age: Duration::from_secs(max_age_min * 60),
-            adb_ssh_host: keep("LUCINA_WHATSAPP_ADB_SSH", DEFAULT_SSH_HOST, safe_ssh_host),
-            adb_serial: keep(
-                "LUCINA_WHATSAPP_ADB_SERIAL",
-                DEFAULT_ADB_SERIAL,
-                safe_serial,
-            ),
-            adb_bin: keep("LUCINA_WHATSAPP_ADB_BIN", DEFAULT_ADB_BIN, safe_bin),
             lucinet_ssh_host: keep(
                 "LUCINA_WHATSAPP_LUCINET_SSH",
                 DEFAULT_SSH_HOST,
@@ -172,9 +135,6 @@ impl WhatsAppConfig {
             state_path: state
                 .map(PathBuf::from)
                 .unwrap_or_else(|| data_dir.join("whatsapp-seen.json")),
-            seed_existing: !val("LUCINA_WHATSAPP_SEED_EXISTING").is_some_and(|v| {
-                v.eq_ignore_ascii_case("false") || v == "0" || v.eq_ignore_ascii_case("off")
-            }),
             repo_cwd: val("LUCINA_WHATSAPP_REPO_CWD")
                 .unwrap_or_else(|| DEFAULT_REPO_CWD.to_owned()),
         }
@@ -320,25 +280,22 @@ impl Allowlist {
 
 // ---------------------------------------------------------------- notifications
 
-/// One WhatsApp message read out of the notification dump.
+/// The one WhatsApp message a notification carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WhatsAppNotification {
-    /// The notification's own key.
-    pub key: String,
     /// `com.whatsapp` or `com.whatsapp.w4b`.
     pub package: String,
-    /// `android.title`: the sender's name or number.
+    /// The notification's title: the sender's name or number.
     pub sender: String,
     /// The message body.
     pub text: String,
-    pub conversation_title: Option<String>,
     pub is_group: bool,
-    /// `postTime` (the poll's own time when the dump said none).
-    pub post_time_ms: i64,
+    /// When it was posted (now, when the forwarder said nothing).
+    pub timestamp_ms: i64,
 }
 
 impl WhatsAppNotification {
-    /// sha256 hex of (package, normalised sender, trimmed text, postTime): one message, one key.
+    /// sha256 hex of (package, normalised sender, trimmed text, time): one message, one key.
     pub fn fingerprint(&self) -> String {
         let mut h = Sha256::new();
         h.update(self.package.as_bytes());
@@ -347,141 +304,70 @@ impl WhatsAppNotification {
         h.update([0u8]);
         h.update(self.text.trim().as_bytes());
         h.update([0u8]);
-        h.update(self.post_time_ms.to_le_bytes());
+        h.update(self.timestamp_ms.to_le_bytes());
         h.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
 }
 
-/// The WhatsApp records of a `dumpsys notification --noredact` text, oldest noise removed.
-pub fn parse_dumpsys_notifications(dump: &str, now_ms: i64) -> Vec<WhatsAppNotification> {
-    let bounds: Vec<usize> = dump
-        .match_indices("NotificationRecord(")
-        .map(|(i, _)| i)
-        .collect();
-    let mut out: Vec<WhatsAppNotification> = Vec::new();
-    for (idx, &start) in bounds.iter().enumerate() {
-        let end = bounds.get(idx + 1).copied().unwrap_or(dump.len());
-        let block = &dump[start..end];
-        let Some(package) = PACKAGES.iter().find(|p| has_package(block, p)).copied() else {
-            continue;
-        };
-        // WhatsApp's own group summary is not a message.
-        if is_group_summary(block) {
-            continue;
-        }
-        let Some(sender) = field(block, "android.title").map(|s| clip(s.trim(), 80)) else {
-            continue;
-        };
-        let messages = messaging_texts(block);
-        // Only the notification-level body keys. A bare `text=` is deliberately NOT searched: it would
-        // match the `text=` of each `android.messages` entry and steal the MessagingStyle fallback below.
-        let text = ["android.text", "android.bigText"]
-            .iter()
-            .find_map(|k| field(block, k))
-            .or_else(|| {
-                if messages.is_empty() {
-                    None
-                } else {
-                    Some(messages.join("\n"))
-                }
-            })
-            .map(|t| clip(t.trim(), 1500));
-        let Some(text) = text else { continue };
-        if sender.is_empty() || text.is_empty() || is_noise(&text) {
-            continue;
-        }
-        let conversation_title =
-            field(block, "android.conversationTitle").map(|s| clip(s.trim(), 80));
-        // Only WhatsApp's own flag says "group": a `conversationTitle` is set for plain chats too.
-        let is_group = ["android.isGroupConversation"]
-            .iter()
-            .find_map(|k| field(block, k))
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
-        let post_time_ms = field(block, "postTime")
-            .and_then(|v| v.trim().parse::<i64>().ok())
-            .filter(|t| *t > 0 && *t <= now_ms)
-            .unwrap_or(now_ms);
-        let key = field(block, "key").unwrap_or_default();
-        let n = WhatsAppNotification {
-            key,
-            package: package.to_owned(),
-            sender,
-            text,
-            conversation_title,
-            is_group,
-            post_time_ms,
-        };
-        if !out.contains(&n) {
-            out.push(n);
-        }
-    }
-    out
+/// The body of `POST /api/secretary/whatsapp/webhook`: one notification as Waydroid's listener shows it.
+///
+/// `app_name`, `replaces_id` and `category` are taken and set aside: the listener updates a live
+/// notification by replacing its id, and an update is the same noise filter as the first post.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WhatsAppWebhookPayload {
+    #[serde(default = "default_package")]
+    pub package: String,
+    #[serde(default)]
+    pub app_name: Option<String>,
+    /// The notification's title: a contact name or a phone number.
+    pub sender: String,
+    /// The notification's body: the message itself.
+    pub text: String,
+    #[serde(default)]
+    pub is_group: bool,
+    #[serde(default)]
+    pub replaces_id: Option<u32>,
+    #[serde(default)]
+    pub category: Option<String>,
+    /// An ongoing notification — a call in progress, a sync — which is never a message.
+    #[serde(default)]
+    pub resident: bool,
+    /// `postTime`. Omitted means now, which makes a forwarder that sends no time re-deliverable only
+    /// once, so the listener is asked to send it.
+    #[serde(default)]
+    pub timestamp_ms: Option<i64>,
 }
 
-/// `pkg=` of this block is `package`.
-fn has_package(block: &str, package: &str) -> bool {
-    block.split("pkg=").skip(1).any(|rest| {
-        let token: String = rest
-            .chars()
-            .take_while(|c| !c.is_whitespace() && !matches!(c, ')' | ',' | ':'))
-            .collect();
-        token == package
-    })
+fn default_package() -> String {
+    DEFAULT_PACKAGE.to_owned()
 }
 
-/// The group-summary row (`FLAG_GROUP_SUMMARY`, the `0x200` bit) — a count, not a message.
-fn is_group_summary(block: &str) -> bool {
-    let Some(flags) = field(block, "flags") else {
-        return block.contains("FLAG_GROUP_SUMMARY");
-    };
-    let f = flags.trim();
-    if f.contains("FLAG_GROUP_SUMMARY") {
-        return true;
-    }
-    if let Some(hex) = f.strip_prefix("0x").or_else(|| f.strip_prefix("0X")) {
-        let digits: String = hex.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
-        if let Ok(n) = u64::from_str_radix(&digits, 16) {
-            return n & 0x200 != 0;
+impl WhatsAppWebhookPayload {
+    /// The message this notification carries, with the bounds the responder has always kept: a sender
+    /// short enough to search WhatsApp Web for, and a body short enough to file and answer.
+    fn notification(&self) -> WhatsAppNotification {
+        let named = self.package.trim();
+        WhatsAppNotification {
+            package: if named.is_empty() {
+                DEFAULT_PACKAGE.to_owned()
+            } else {
+                named.to_owned()
+            },
+            sender: clip(self.sender.trim(), SENDER_MAX),
+            text: clip(self.text.trim(), TEXT_MAX),
+            is_group: self.is_group || group_hint(&self.sender),
+            timestamp_ms: self
+                .timestamp_ms
+                .filter(|t| *t > 0)
+                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis()),
         }
     }
-    false
 }
 
-/// The bodies of a `MessagingStyle` notification: every `text=` inside `android.messages=[…]`.
-fn messaging_texts(block: &str) -> Vec<String> {
-    let Some(region) = bracket_region(block, "android.messages=") else {
-        return Vec::new();
-    };
-    region
-        .split("Bundle[")
-        .skip(1)
-        .filter_map(|chunk| field(chunk, "text"))
-        .map(|t| t.trim().to_owned())
-        .filter(|t| !t.is_empty())
-        .collect()
-}
-
-/// The balanced `[...]` that starts where `marker`'s value begins.
-fn bracket_region(block: &str, marker: &str) -> Option<String> {
-    let at = block.find(marker)? + marker.len();
-    let rest = &block[at..];
-    if !rest.starts_with('[') {
-        return None;
-    }
-    let mut depth = 0usize;
-    for (i, c) in rest.char_indices() {
-        match c {
-            '[' => depth += 1,
-            ']' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(rest[..=i].to_owned());
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+/// A title shaped `Name: …` or `Name @ …` is one member's line in a room, not a person's name: nothing is
+/// ever typed into a group, so a title that reads like one is treated as one even if the flag is missing.
+fn group_hint(sender: &str) -> bool {
+    sender.contains(": ") || sender.contains(" @ ")
 }
 
 /// WhatsApp's own status and system lines, which are never a message to answer.
@@ -516,88 +402,11 @@ fn is_noise(text: &str) -> bool {
     NOISE.iter().any(|n| lower == *n) || FROM_CHATS.is_match(t) || NEW_MESSAGES.is_match(t)
 }
 
-/// A `key=` of a notification block: a `String (…)` / `SpannableString (…)` value, or a bare one.
-fn field(block: &str, key: &str) -> Option<String> {
-    let pat = format!("{key}=");
-    let bytes = block.as_bytes();
-    let mut at = 0usize;
-    while let Some(i) = block[at..].find(&pat) {
-        let start = at + i;
-        let before = if start == 0 { b'\n' } else { bytes[start - 1] };
-        at = start + pat.len();
-        if !matches!(
-            before,
-            b' ' | b'\t' | b'\n' | b'{' | b',' | b'[' | b'(' | b':'
-        ) {
-            continue;
-        }
-        let Some(v) = value(&block[at..]) else {
-            continue;
-        };
-        let v: String = v
-            .chars()
-            .filter(|c| !c.is_control() || *c == '\n')
-            .collect();
-        if !v.trim().is_empty() {
-            return Some(v);
-        }
-    }
-    None
-}
-
-fn value(raw: &str) -> Option<String> {
-    for wrapper in ["String (", "SpannableString (", "CharSequence ("] {
-        if let Some(rest) = raw.strip_prefix(wrapper) {
-            // A raw newline ends the record: an unclosed wrapper was never a full value.
-            let mut depth = 1usize;
-            for (i, c) in rest.char_indices() {
-                match c {
-                    '(' => depth += 1,
-                    ')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            return Some(unescape(&rest[..i]));
-                        }
-                    }
-                    '\n' => return Some(unescape(&rest[..i])),
-                    _ => {}
-                }
-            }
-            return Some(unescape(rest.trim_end()));
-        }
-    }
-    let bytes = raw.as_bytes();
-    let mut depth = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'{' | b'[' | b'(' => depth += 1,
-            b'}' | b']' | b')' if depth == 0 => break,
-            b'}' | b']' | b')' => depth -= 1,
-            b',' if depth == 0 && bytes.get(i + 1) == Some(&b' ') => break,
-            b'\n' => break,
-            _ => {}
-        }
-        i += 1;
-    }
-    Some(unescape(&raw[..i]))
-}
-
-/// A dumpsys value: `\n` and `\t` as text, a wrapping pair of quotes gone.
-fn unescape(s: &str) -> String {
-    let s = s.replace("\\n", "\n").replace("\\t", " ");
-    let s = s.trim();
-    s.strip_prefix('"')
-        .and_then(|t| t.strip_suffix('"'))
-        .unwrap_or(s)
-        .to_owned()
-}
-
 fn clip(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
-/// The fingerprints already answered, oldest dropped past [`SEEN_CAP`]; survives a restart on disk.
+/// The fingerprints already taken on, oldest dropped past [`SEEN_CAP`]; survives a restart on disk.
 #[derive(Debug, Default)]
 pub struct SeenStore {
     order: VecDeque<String>,
@@ -620,10 +429,8 @@ impl SeenStore {
         }
     }
 
-    /// `(store, file_existed)`: a missing or unreadable file is an empty store that did not exist, which
-    /// is what makes a cold-start seed answer nothing.
-    pub fn load_or_new(path: &Path) -> (Self, bool) {
-        let existed = path.is_file();
+    /// A missing or unreadable file is an empty store: nothing was taken on yet.
+    pub fn load_or_new(path: &Path) -> Self {
         let list = std::fs::read(path)
             .ok()
             .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
@@ -632,7 +439,7 @@ impl SeenStore {
         for fp in list {
             s.mark(fp);
         }
-        (s, existed)
+        s
     }
 
     /// Write via a temp file in the same directory and a rename, so a crash never leaves a half state.
@@ -750,58 +557,17 @@ pub fn classify_message(text: &str) -> MessageKind {
     MessageKind::TaskRequest
 }
 
-// ---------------------------------------------------------------- the world, as traits
-
-/// Where her notifications come from.
-#[async_trait::async_trait]
-pub trait NotificationSource: Send + Sync {
-    async fn poll(&self) -> Result<Vec<WhatsAppNotification>, String>;
-}
-
-/// The real source: `adb … shell dumpsys notification --noredact` over ssh, parsed here.
-pub struct AdbNotificationSource {
-    pub ssh_host: String,
-    pub adb_serial: String,
-    pub adb_bin: String,
-}
-
-#[async_trait::async_trait]
-impl NotificationSource for AdbNotificationSource {
-    async fn poll(&self) -> Result<Vec<WhatsAppNotification>, String> {
-        // Every part is a validated token; the remote command is a program and its fixed arguments,
-        // never text interpolated from a notification.
-        let cmd = format!(
-            "{} -s {} shell dumpsys notification --noredact",
-            self.adb_bin, self.adb_serial
-        );
-        let out = tokio::process::Command::new("ssh")
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=10",
-                self.ssh_host.as_str(),
-                cmd.as_str(),
-            ])
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|e| format!("ssh {host}: {e}", host = self.ssh_host))?;
-        if !out.status.success() {
-            return Err(format!(
-                "adb dump failed ({}): {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        let now = chrono::Utc::now().timestamp_millis();
-        Ok(parse_dumpsys_notifications(
-            &String::from_utf8_lossy(&out.stdout),
-            now,
-        ))
+/// Whether this sender may ask for this: a bug they may not report and a task they may not start are
+/// dropped in the same silence as a stranger.
+fn sender_may(sender: &AllowedSender, kind: MessageKind) -> bool {
+    match kind {
+        MessageKind::BugReport => sender.can_report_bugs,
+        MessageKind::TaskRequest => sender.can_trigger_tasks,
+        MessageKind::IgnoreAck => true,
     }
 }
+
+// ---------------------------------------------------------------- the world, as traits
 
 /// How an acknowledgement reaches the sender: WhatsApp Web, driven through `lucinet-ctl`.
 #[async_trait::async_trait]
@@ -1094,16 +860,19 @@ pub trait OwnerNotifier: Send + Sync {
     async fn notify_activity(&self, summary: &str);
 }
 
-/// The real notifier: the owner's timeline, and (for an error) one owner-only app card.
+/// The real notifier: the owner's timeline, and (for an error) one owner-only app card. It holds the
+/// parts of the server state it needs, so the responder exists before `AppState` does.
 pub struct ServerOwnerNotifier {
-    pub st: AppState,
+    pub timeline: Arc<TimelineStore>,
+    pub secretary: bridges::Secretary,
+    pub app_notify: bool,
 }
 
 #[async_trait::async_trait]
 impl OwnerNotifier for ServerOwnerNotifier {
     async fn notify_error(&self, context: &str, error: &str) {
         tracing::error!(context, error, "whatsapp responder error");
-        self.st.timeline.record(NewItem {
+        self.timeline.record(NewItem {
             channel: "whatsapp".into(),
             role: "lucina".into(),
             text: format!("{context}: {error}"),
@@ -1113,7 +882,7 @@ impl OwnerNotifier for ServerOwnerNotifier {
             }),
             ..Default::default()
         });
-        if !self.st.cfg.app_notify {
+        if !self.app_notify {
             return;
         }
         let mut push = json!({
@@ -1124,14 +893,14 @@ impl OwnerNotifier for ServerOwnerNotifier {
             "channel": "whatsapp",
         });
         lucina_secrets::redactor().redact_json(&mut push);
-        let r = crate::bridges::notify(&self.st.secretary, &push).await;
+        let r = bridges::notify(&self.secretary, &push).await;
         if !r.ok {
             tracing::warn!(status = r.status, code = %r.code, "whatsapp: the owner's error card did not reach the app");
         }
     }
 
     async fn notify_activity(&self, summary: &str) {
-        self.st.timeline.record(NewItem {
+        self.timeline.record(NewItem {
             channel: "whatsapp".into(),
             role: "lucina".into(),
             text: summary.to_owned(),
@@ -1144,12 +913,20 @@ impl OwnerNotifier for ServerOwnerNotifier {
     }
 }
 
-// ---------------------------------------------------------------- the coordinator
+// ---------------------------------------------------------------- the responder
 
 /// What one notification ended as. `FailedReportedToOwner` means the sender was sent nothing and the
 /// owner alone was told — the whole point of the isolation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HandleOutcome {
+    /// Another app's notification: the forwarder sends everything, only WhatsApp is read.
+    IgnoredPackage,
+    /// A call, a sync status, a summary line or an empty body: never a message to answer.
+    IgnoredNoise,
+    /// A group chat: a name is never searched into, and nothing is ever typed into, a room.
+    IgnoredGroup,
+    /// A message this server already took on — the same notification posted twice.
+    Duplicate,
     /// Not on the allowlist, or the sender may not do what they asked: dropped in silence.
     IgnoredUnauthorized,
     /// A trivial acknowledgement: nothing to do (answering it would only start a loop).
@@ -1165,35 +942,74 @@ pub enum HandleOutcome {
     FailedReportedToOwner,
 }
 
-/// The loop: read notifications, act on the allowlisted ones, keep every failure away from the sender.
+impl HandleOutcome {
+    /// The word this outcome is answered with, for the webhook's JSON and the log.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HandleOutcome::IgnoredPackage => "ignored_package",
+            HandleOutcome::IgnoredNoise => "ignored_noise",
+            HandleOutcome::IgnoredGroup => "ignored_group",
+            HandleOutcome::Duplicate => "duplicate",
+            HandleOutcome::IgnoredUnauthorized => "unauthorized",
+            HandleOutcome::IgnoredAck => "ignored_trivial",
+            HandleOutcome::HandledBug { .. } => "handled_bug",
+            HandleOutcome::HandledTask { .. } => "handled_task",
+            HandleOutcome::FailedReportedToOwner => "failed_reported_to_owner",
+        }
+    }
+}
+
+/// A message the allowlist and the classifier accepted: everything the slow half needs, nothing else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingMessage {
+    pub notification: WhatsAppNotification,
+    pub sender: AllowedSender,
+    pub kind: MessageKind,
+}
+
+impl PendingMessage {
+    /// `bug` or `task`: the word the webhook answers with, so the phone can log what Lucina took on.
+    pub fn kind_label(&self) -> &'static str {
+        match self.kind {
+            MessageKind::BugReport => "bug",
+            MessageKind::TaskRequest => "task",
+            MessageKind::IgnoreAck => "trivial",
+        }
+    }
+}
+
+/// The cheap half of a webhook: the answer it owes, and whether anything has still to be done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// Settled here and now: nothing is filed, started or sent.
+    Skip(HandleOutcome),
+    /// An allowlisted message to file, start and acknowledge — off the caller's thread.
+    Act(PendingMessage),
+}
+
+/// The responder: the allowlist it re-reads from disk, the messages it already took on, and the errors it
+/// owes the owner. One of these lives in `AppState` for the whole server, which is what makes a webhook
+/// need no background loop: the dedup state and the hot-reloaded list are simply kept.
 pub struct WhatsAppResponder {
-    source: Arc<dyn NotificationSource>,
     sender: Arc<dyn WhatsAppSender>,
     tracker: Arc<dyn BugTracker>,
     starter: Arc<dyn TaskStarter>,
     notifier: Arc<dyn OwnerNotifier>,
-    /// Reloaded from disk each poll, so the owner can add a sender without a restart.
+    /// Re-read when its file changes or disappears, so the owner can add or remove a sender on the fly.
     allowlist_path: PathBuf,
     extra_allowed: Vec<String>,
     allowed: Mutex<Allowlist>,
-    seen: Arc<Mutex<SeenStore>>,
+    seen: Mutex<SeenStore>,
     state_path: PathBuf,
-    /// When this store started with no file, the first poll marks what is already there as seen and
-    /// answers none of it, so Lucina does not reply to hours of old messages at once.
-    seed_pending: Mutex<bool>,
-    max_age: Duration,
-    /// When a poll failure was last reported to the owner, so a down phone does not fill his log.
-    last_poll_err: Mutex<Option<Instant>>,
-    /// A startup `Allowlist::load` failure, held until the first loop iteration can tell the owner.
-    startup_allowlist_err: Mutex<Option<String>>,
     /// This instance's last seen allowlist mtime: `None` while the file is gone.
     last_allowlist_mtime: Mutex<Option<SystemTime>>,
+    /// What only an async caller can report to the owner: a broken allowlist, each error once.
+    owner_errors: Mutex<Vec<(String, String)>>,
 }
 
 impl WhatsAppResponder {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        source: Arc<dyn NotificationSource>,
         sender: Arc<dyn WhatsAppSender>,
         tracker: Arc<dyn BugTracker>,
         starter: Arc<dyn TaskStarter>,
@@ -1202,12 +1018,9 @@ impl WhatsAppResponder {
         allowlist_path: PathBuf,
         extra_allowed: Vec<String>,
         seen: SeenStore,
-        seed: bool,
         state_path: PathBuf,
-        max_age: Duration,
     ) -> Self {
         WhatsAppResponder {
-            source,
             sender,
             tracker,
             starter,
@@ -1215,67 +1028,65 @@ impl WhatsAppResponder {
             allowlist_path,
             extra_allowed,
             allowed: Mutex::new(allowed),
-            seen: Arc::new(Mutex::new(seen)),
+            seen: Mutex::new(seen),
             state_path,
-            seed_pending: Mutex::new(seed),
-            max_age,
-            last_poll_err: Mutex::new(None),
-            startup_allowlist_err: Mutex::new(None),
             last_allowlist_mtime: Mutex::new(None),
+            owner_errors: Mutex::new(Vec::new()),
         }
     }
 
-    /// The live responder: everything real, wired from the server state. A startup allowlist failure is
-    /// kept and reported to the owner alone by [`Self::report_startup_error`]; the builtins answer until then.
-    pub fn live(st: &AppState) -> Self {
-        let cfg = &st.cfg.whatsapp;
-        let mut startup_err = None;
-        let allowed = match Allowlist::load(&cfg.allowed_path, &cfg.extra_allowed) {
-            Ok(a) => a,
+    /// The live responder: everything real but the owner's channel, built once by `AppState::build`. A
+    /// startup allowlist failure is kept for [`Self::report_owner_errors`]; the builtins answer until then.
+    pub fn live(
+        cfg: &WhatsAppConfig,
+        act: &ActConfig,
+        flaws: Option<Arc<lucina_flaws::Flaws>>,
+        notifier: Arc<dyn OwnerNotifier>,
+    ) -> Self {
+        let (allowed, startup_err) = match Allowlist::load(&cfg.allowed_path, &cfg.extra_allowed) {
+            Ok(a) => (a, None),
             Err(e) => {
                 tracing::warn!(error = %e, "whatsapp: the allowlist did not load, using the builtins");
-                startup_err = Some(e);
-                Allowlist::default_builtin()
+                (Allowlist::default_builtin(), Some(e))
             }
         };
-        let (seen, existed) = SeenStore::load_or_new(&cfg.state_path);
         let responder = WhatsAppResponder::new(
-            Arc::new(AdbNotificationSource {
-                ssh_host: cfg.adb_ssh_host.clone(),
-                adb_serial: cfg.adb_serial.clone(),
-                adb_bin: cfg.adb_bin.clone(),
-            }),
             Arc::new(LucinetWhatsAppSender {
                 ssh_host: cfg.lucinet_ssh_host.clone(),
             }),
-            Arc::new(FlawsBugTracker {
-                flaws: st.flaws.clone(),
-            }),
+            Arc::new(FlawsBugTracker { flaws }),
             Arc::new(AgentdTaskStarter {
-                act: st.cfg.act.clone(),
+                act: act.clone(),
                 repo_cwd: cfg.repo_cwd.clone(),
             }),
-            Arc::new(ServerOwnerNotifier { st: st.clone() }),
+            notifier,
             allowed,
             cfg.allowed_path.clone(),
             cfg.extra_allowed.clone(),
-            seen,
-            cfg.seed_existing && !existed,
+            SeenStore::load_or_new(&cfg.state_path),
             cfg.state_path.clone(),
-            cfg.max_age,
         );
-        *responder.startup_allowlist_err.lock().unwrap() = startup_err;
+        if let Some(e) = startup_err {
+            let ctx = "whatsapp allowlist failed to load at startup";
+            responder.push_owner_error(ctx, &e);
+        }
         responder
     }
 
-    /// Tell Giuseppe once that the startup allowlist load failed, so a broken `whatsapp-allowed.toml` is
-    /// never invisible to him. The builtins stay in force either way; the sender is never told.
-    pub async fn report_startup_error(&self) {
-        let err = std::mem::take(&mut *self.startup_allowlist_err.lock().unwrap());
-        if let Some(err) = err {
-            self.notifier
-                .notify_error("whatsapp allowlist failed to load at startup", &err)
-                .await;
+    /// An error only an async caller can report. Kept, never dropped, and told once.
+    fn push_owner_error(&self, context: &str, error: &str) {
+        self.owner_errors
+            .lock()
+            .unwrap()
+            .push((context.to_owned(), error.to_owned()));
+    }
+
+    /// Tell Giuseppe whatever the synchronous half gathered — a broken or vanished allowlist, the failure
+    /// it started with — each one time. The sender is never told, and the builtins stay in force.
+    pub async fn report_owner_errors(&self) {
+        let errs = std::mem::take(&mut *self.owner_errors.lock().unwrap());
+        for (context, error) in errs {
+            self.notifier.notify_error(&context, &error).await;
         }
     }
 
@@ -1283,6 +1094,78 @@ impl WhatsAppResponder {
         let seen = self.seen.lock().unwrap();
         if let Err(e) = seen.save_atomic(&self.state_path) {
             tracing::warn!(error = %e, "whatsapp: the seen state was not written");
+        }
+    }
+
+    /// One message settled for good: its fingerprint is kept and written atomically, so neither a
+    /// restart nor a second POST of the same notification takes it on again.
+    fn mark_seen(&self, fp: &str) {
+        self.seen.lock().unwrap().mark(fp.to_owned());
+        self.save_seen();
+    }
+
+    /// The half that costs nothing, done inline so the phone's POST returns at once: the reload, the
+    /// filters, the dedup and the allowlist. Nothing here waits on ssh, a model, agentd or the network.
+    ///
+    /// A message is marked seen *before* anything is done with it: two POSTs of one notification that
+    /// arrive together must file one bug, and a name the owner adds later must not unlock an old message.
+    pub fn take_on(&self, payload: &WhatsAppWebhookPayload) -> Decision {
+        if let Err(e) = self.reload_allowlist() {
+            let ctx = "whatsapp allowlist did not reload";
+            self.push_owner_error(ctx, &e);
+        }
+        let n = payload.notification();
+        if !PACKAGES.contains(&n.package.as_str()) {
+            return Decision::Skip(HandleOutcome::IgnoredPackage);
+        }
+        // An ongoing notification is a call in progress or a sync, not a message.
+        if payload.resident {
+            return Decision::Skip(HandleOutcome::IgnoredNoise);
+        }
+        if n.is_group {
+            return Decision::Skip(HandleOutcome::IgnoredGroup);
+        }
+        // An empty body is noise, and so is every status line WhatsApp posts as if it were one.
+        if is_noise(&n.text) {
+            return Decision::Skip(HandleOutcome::IgnoredNoise);
+        }
+        let fp = n.fingerprint();
+        if self.seen.lock().unwrap().contains(&fp) {
+            return Decision::Skip(HandleOutcome::Duplicate);
+        }
+        let matched = {
+            let allowed = self.allowed.lock().unwrap();
+            allowed.match_sender(&n.sender).cloned()
+        };
+        let Some(sender) = matched else {
+            return self.settle(&fp, HandleOutcome::IgnoredUnauthorized);
+        };
+        let kind = classify_message(&n.text);
+        if kind == MessageKind::IgnoreAck {
+            return self.settle(&fp, HandleOutcome::IgnoredAck);
+        }
+        if !sender_may(&sender, kind) {
+            return self.settle(&fp, HandleOutcome::IgnoredUnauthorized);
+        }
+        self.mark_seen(&fp);
+        Decision::Act(PendingMessage {
+            notification: n,
+            sender,
+            kind,
+        })
+    }
+
+    fn settle(&self, fp: &str, outcome: HandleOutcome) -> Decision {
+        self.mark_seen(fp);
+        Decision::Skip(outcome)
+    }
+
+    /// One webhook end to end: [`Self::take_on`] and then the answer awaited here rather than in a
+    /// background task. This is what the tests drive.
+    pub async fn handle_incoming(&self, payload: WhatsAppWebhookPayload) -> HandleOutcome {
+        match self.take_on(&payload) {
+            Decision::Skip(outcome) => outcome,
+            Decision::Act(p) => self.process_notification(&p.notification, &p.sender).await,
         }
     }
 
@@ -1295,7 +1178,7 @@ impl WhatsAppResponder {
     ) -> HandleOutcome {
         // A group is never a private chat to answer: no search for its title, no task context leaked into it.
         if n.is_group {
-            return HandleOutcome::IgnoredUnauthorized;
+            return HandleOutcome::IgnoredGroup;
         }
         match classify_message(&n.text) {
             MessageKind::IgnoreAck => HandleOutcome::IgnoredAck,
@@ -1403,100 +1286,6 @@ impl WhatsAppResponder {
         HandleOutcome::HandledTask { agent_id }
     }
 
-    /// One poll: skip while the owner drives the phone, read the notifications, then seed or act,
-    /// keeping every failure on the owner's side of the wall.
-    pub async fn poll_once(&self) {
-        if control().owner_driving(SandboxId::Android) {
-            return;
-        }
-        match self.source.poll().await {
-            Ok(notes) => {
-                // A good poll clears the cooldown, so the next failure is reported at once again.
-                *self.last_poll_err.lock().unwrap() = None;
-                self.handle_notes(notes).await;
-            }
-            Err(e) => self.handle_poll_err(e).await,
-        }
-    }
-
-    /// A poll that failed: told to the owner at most once per window, never to the external sender.
-    async fn handle_poll_err(&self, error: String) {
-        let due = {
-            let mut last = self.last_poll_err.lock().unwrap();
-            match *last {
-                Some(t) if t.elapsed() < POLL_ERR_COOLDOWN => false,
-                _ => {
-                    *last = Some(Instant::now());
-                    true
-                }
-            }
-        };
-        if due {
-            self.notifier
-                .notify_error("whatsapp poll failed", &error)
-                .await;
-        }
-    }
-
-    /// The notifications of one good poll: seed a cold start, then act on each unseen, fresh, allowed
-    /// message exactly once.
-    async fn handle_notes(&self, notes: Vec<WhatsAppNotification>) {
-        if std::mem::take(&mut *self.seed_pending.lock().unwrap()) {
-            let mut seen = self.seen.lock().unwrap();
-            for n in &notes {
-                seen.mark(n.fingerprint());
-            }
-            drop(seen);
-            self.save_seen();
-            tracing::info!(
-                count = notes.len(),
-                "whatsapp: seeded existing notifications, none answered"
-            );
-            return;
-        }
-
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let max_age_ms = self.max_age.as_millis() as i64;
-        for n in notes {
-            let fp = n.fingerprint();
-            {
-                let seen = self.seen.lock().unwrap();
-                if seen.contains(&fp) {
-                    continue;
-                }
-            }
-            // A group is marked seen and skipped: its name is never searched in WhatsApp Web, and no task
-            // context is ever typed into a room.
-            if n.is_group {
-                self.seen.lock().unwrap().mark(fp);
-                self.save_seen();
-                continue;
-            }
-            let sender = {
-                let allowed = self.allowed.lock().unwrap();
-                allowed.match_sender(&n.sender).cloned()
-            };
-            let matched = match sender {
-                Some(s) => s,
-                // An unknown sender still marks its fingerprint, so it is never matched later.
-                None => {
-                    self.seen.lock().unwrap().mark(fp);
-                    self.save_seen();
-                    continue;
-                }
-            };
-            // A stale message is acknowledged as seen but never answered, however fresh the poll found it.
-            if n.post_time_ms > 0 && now_ms - n.post_time_ms > max_age_ms {
-                self.seen.lock().unwrap().mark(fp);
-                self.save_seen();
-                continue;
-            }
-            self.process_notification(&n, &matched).await;
-            self.seen.lock().unwrap().mark(fp);
-            self.save_seen();
-        }
-    }
-
     /// Re-read the allowlist if its file changed **or disappeared**, so the owner can add or remove a
     /// sender without a restart. `Err` on a broken file: the caller reports it to the owner alone and the
     /// last good list is kept.
@@ -1524,34 +1313,80 @@ impl WhatsAppResponder {
             Err(e) => Err(e),
         }
     }
+
+    pub fn allowlist_count(&self) -> usize {
+        self.allowed.lock().unwrap().senders.len()
+    }
+
+    pub fn seen_count(&self) -> usize {
+        self.seen.lock().unwrap().order.len()
+    }
 }
 
-/// Start the responder. `None` (nothing spawned) unless the owner turned it on.
-pub fn spawn(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
-    let every = state.cfg.whatsapp.every;
-    if !state.cfg.whatsapp.enabled {
-        tracing::info!("whatsapp: disabled (LUCINA_WHATSAPP_ENABLED is off), nothing started");
-        return None;
-    }
-    let responder = Arc::new(WhatsAppResponder::live(state));
-    tracing::info!(
-        every_secs = every.as_secs(),
-        "whatsapp: the responder loop started"
-    );
-    let boot = responder.clone();
-    Some(tokio::spawn(async move {
-        boot.report_startup_error().await;
-        loop {
-            tokio::time::sleep(every).await;
-            if let Err(e) = responder.reload_allowlist() {
-                responder
-                    .notifier
-                    .notify_error("whatsapp allowlist did not reload", &e)
-                    .await;
-            }
-            responder.poll_once().await;
+// ---------------------------------------------------------------- the webhook
+
+/// The WhatsApp endpoints: `POST /api/secretary/whatsapp/webhook`, the notification Waydroid forwards as
+/// it arrives, and `GET /api/secretary/whatsapp/status` for a smoke test. Reached through the Secretary
+/// bearer token, so the phone needs nothing else.
+pub async fn route(
+    st: &AppState,
+    method: &Method,
+    parts: &[String],
+    body: Body,
+) -> Result<Response, ApiError> {
+    let only = |allowed: &[&str]| -> Result<(), ApiError> {
+        if allowed.contains(&method.as_str()) {
+            Ok(())
+        } else {
+            Err(ApiError::method_not_allowed(allowed))
         }
-    }))
+    };
+    match parts.first().map(String::as_str) {
+        Some("webhook") => {
+            only(&["POST"])?;
+            if !st.cfg.whatsapp.enabled {
+                // Turned off is not an error to the phone: it is told so plainly and keeps posting.
+                return Ok(ok(json!({"ok": true, "outcome": "disabled"})));
+            }
+            let v = read_json(body, WEBHOOK_BYTES).await?;
+            let payload: WhatsAppWebhookPayload = serde_json::from_value(v)
+                .map_err(|e| ApiError::bad_request(format!("not a WhatsApp notification: {e}")))?;
+            let (outcome, pending) = match st.whatsapp.take_on(&payload) {
+                Decision::Skip(o) => (o.as_str(), None),
+                Decision::Act(p) => ("accepted", Some(p)),
+            };
+            let kind = pending.as_ref().map(PendingMessage::kind_label);
+            // The filing, the agent and the reply all wait on ssh and agentd, so they leave this thread:
+            // Waydroid's POST is answered as soon as the message is known, and its own thread never
+            // blocks on Lucina's work.
+            let w = st.whatsapp.clone();
+            tokio::spawn(async move {
+                w.report_owner_errors().await;
+                if let Some(p) = pending {
+                    let out = w.process_notification(&p.notification, &p.sender).await;
+                    tracing::info!(
+                        sender = %p.sender.name,
+                        kind = p.kind_label(),
+                        outcome = out.as_str(),
+                        "whatsapp: the notification was handled"
+                    );
+                }
+            });
+            Ok(ok(match kind {
+                Some(k) => json!({"ok": true, "outcome": outcome, "kind": k}),
+                None => json!({"ok": true, "outcome": outcome}),
+            }))
+        }
+        Some("status") => {
+            only(&["GET"])?;
+            Ok(ok(json!({
+                "enabled": st.cfg.whatsapp.enabled,
+                "allowlist_count": st.whatsapp.allowlist_count(),
+                "seen_count": st.whatsapp.seen_count(),
+            })))
+        }
+        _ => Err(ApiError::not_found()),
+    }
 }
 
 #[cfg(test)]
@@ -1561,27 +1396,14 @@ mod tests {
 
     #[derive(Default)]
     struct Shared {
-        notes: Mutex<Vec<WhatsAppNotification>>,
         replies: Mutex<Vec<(String, String)>>,
         bugs: Mutex<Vec<(String, String)>>,
         tasks: Mutex<Vec<TaskRequest>>,
         errors: Mutex<Vec<(String, String)>>,
         activity: Mutex<Vec<String>>,
-        poll_fail: AtomicBool,
         reply_fail: AtomicBool,
         bug_fail: AtomicBool,
         task_fail: AtomicBool,
-    }
-
-    struct MockSource(Arc<Shared>);
-    #[async_trait::async_trait]
-    impl NotificationSource for MockSource {
-        async fn poll(&self) -> Result<Vec<WhatsAppNotification>, String> {
-            if self.0.poll_fail.load(Ordering::SeqCst) {
-                return Err("device offline".into());
-            }
-            Ok(self.0.notes.lock().unwrap().clone())
-        }
     }
 
     struct MockSender(Arc<Shared>);
@@ -1647,23 +1469,26 @@ mod tests {
         _dir: tempfile::TempDir,
     }
 
-    fn harness(allowed: Allowlist, seed: bool) -> Harness {
-        let dir = tempfile::tempdir().unwrap();
-        let shared = Arc::new(Shared::default());
-        let responder = WhatsAppResponder::new(
-            Arc::new(MockSource(shared.clone())),
+    /// A responder over one directory, so a second built over the same one is a restart.
+    fn build(shared: &Arc<Shared>, allowed: Allowlist, dir: &Path) -> WhatsAppResponder {
+        let state_path = dir.join("seen.json");
+        WhatsAppResponder::new(
             Arc::new(MockSender(shared.clone())),
             Arc::new(MockTracker(shared.clone())),
             Arc::new(MockStarter(shared.clone())),
             Arc::new(MockNotifier(shared.clone())),
             allowed,
-            dir.path().join("allowed.toml"),
+            dir.join("allowed.toml"),
             vec![],
-            SeenStore::default(),
-            seed,
-            dir.path().join("seen.json"),
-            Duration::from_secs(60 * 60),
-        );
+            SeenStore::load_or_new(&state_path),
+            state_path,
+        )
+    }
+
+    fn harness(allowed: Allowlist) -> Harness {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(Shared::default());
+        let responder = build(&shared, allowed, dir.path());
         Harness {
             shared,
             responder,
@@ -1682,24 +1507,114 @@ mod tests {
         }
     }
 
-    fn note(sender: &str, text: &str, post_time_ms: i64) -> WhatsAppNotification {
-        WhatsAppNotification {
-            key: format!("k-{sender}"),
-            package: "com.whatsapp".into(),
-            sender: sender.into(),
-            text: text.into(),
-            conversation_title: None,
-            is_group: false,
-            post_time_ms,
-        }
-    }
-
     fn now_ms() -> i64 {
         chrono::Utc::now().timestamp_millis()
     }
 
+    /// A notification as Waydroid's listener posts it.
+    fn msg(sender: &str, text: &str) -> WhatsAppWebhookPayload {
+        WhatsAppWebhookPayload {
+            package: "com.whatsapp".into(),
+            app_name: Some("WhatsApp".into()),
+            sender: sender.into(),
+            text: text.into(),
+            is_group: false,
+            replaces_id: None,
+            category: None,
+            resident: false,
+            timestamp_ms: Some(now_ms()),
+        }
+    }
+
     fn giuseppe() -> Allowlist {
         Allowlist::default_builtin()
+    }
+
+    // ---- config
+
+    #[test]
+    fn the_config_defaults_and_refuses_an_unsafe_host() {
+        let none = |_: &str| None;
+        let c = WhatsAppConfig::from_lookup(&none, Path::new("/tmp/data"));
+        assert!(
+            !c.enabled,
+            "a chat app that answers on its own is off until asked"
+        );
+        assert_eq!(c.lucinet_ssh_host, DEFAULT_SSH_HOST);
+        assert_eq!(c.repo_cwd, DEFAULT_REPO_CWD);
+        assert_eq!(c.state_path, PathBuf::from("/tmp/data/whatsapp-seen.json"));
+
+        let set = |k: &str| -> Option<String> {
+            match k {
+                "LUCINA_WHATSAPP_ENABLED" => Some("true".into()),
+                "LUCINA_WHATSAPP_LUCINET_SSH" => Some("tetris; rm -rf /".into()),
+                "LUCINA_WHATSAPP_ALLOWED_SENDERS" => Some("Lena, Mor".into()),
+                _ => None,
+            }
+        };
+        let c = WhatsAppConfig::from_lookup(&set, Path::new("/tmp/data"));
+        assert!(c.enabled);
+        // Shell metacharacters never reach ssh: the default stands.
+        assert_eq!(c.lucinet_ssh_host, DEFAULT_SSH_HOST);
+        assert_eq!(c.extra_allowed, vec!["Lena".to_string(), "Mor".to_string()]);
+    }
+
+    // ---- the webhook body
+
+    #[test]
+    fn a_minimal_body_is_a_whatsapp_message() {
+        let raw = r#"{"sender":"Giuseppe","text":"bug: crash"}"#;
+        let p: WhatsAppWebhookPayload = serde_json::from_str(raw).unwrap();
+        assert_eq!(p.package, DEFAULT_PACKAGE);
+        assert!(!p.is_group);
+        assert!(!p.resident);
+        assert!(p.timestamp_ms.is_none());
+        let n = p.notification();
+        assert_eq!(n.package, "com.whatsapp");
+        assert_eq!(n.sender, "Giuseppe");
+        assert_eq!(n.text, "bug: crash");
+        assert!(!n.is_group);
+        assert!(n.timestamp_ms > 0, "an omitted time becomes now");
+    }
+
+    #[test]
+    fn every_waydroid_field_is_read() {
+        let v = json!({
+            "package": "com.whatsapp.w4b",
+            "app_name": "WhatsApp Business",
+            "sender": "Shakko",
+            "text": "call me",
+            "is_group": true,
+            "replaces_id": 17,
+            "category": "msg",
+            "resident": true,
+            "timestamp_ms": 1700000000000i64,
+        });
+        let p: WhatsAppWebhookPayload = serde_json::from_value(v).unwrap();
+        assert_eq!(p.package, "com.whatsapp.w4b");
+        assert_eq!(p.app_name.as_deref(), Some("WhatsApp Business"));
+        assert_eq!(p.replaces_id, Some(17));
+        assert_eq!(p.category.as_deref(), Some("msg"));
+        assert!(p.resident);
+        let n = p.notification();
+        assert!(n.is_group);
+        assert_eq!(n.timestamp_ms, 1_700_000_000_000);
+    }
+
+    #[test]
+    fn a_blank_package_is_still_whatsapp() {
+        let raw = r#"{"package":"","sender":"Giuseppe","text":"hi"}"#;
+        let p: WhatsAppWebhookPayload = serde_json::from_str(raw).unwrap();
+        assert_eq!(p.notification().package, DEFAULT_PACKAGE);
+    }
+
+    #[test]
+    fn a_long_sender_or_body_is_clipped() {
+        let mut p = msg("Giuseppe", &"u".repeat(TEXT_MAX + 500));
+        p.sender = "S".repeat(SENDER_MAX + 40);
+        let n = p.notification();
+        assert_eq!(n.sender.chars().count(), SENDER_MAX);
+        assert_eq!(n.text.chars().count(), TEXT_MAX);
     }
 
     // ---- classification
@@ -1787,37 +1702,123 @@ mod tests {
         assert!(Allowlist::load(&path, &[]).is_err());
     }
 
-    // ---- notifications, fingerprints, seen store
+    #[test]
+    fn deleting_the_allowlist_file_revokes_what_it_removed() {
+        let h = harness(giuseppe());
+        let path = h.responder.allowlist_path.clone();
+        std::fs::write(&path, "[[senders]]\nname = \"Lena\"\n").unwrap();
+        assert!(h.responder.reload_allowlist().is_ok());
+        assert_eq!(
+            h.responder
+                .allowed
+                .lock()
+                .unwrap()
+                .match_sender("Lena")
+                .map(|s| s.role),
+            Some(SenderRole::Trusted)
+        );
+        // The owner deletes the file: the senders in it lose access at once, the builtins come back.
+        std::fs::remove_file(&path).unwrap();
+        assert!(h.responder.reload_allowlist().is_ok());
+        let allowed = h.responder.allowed.lock().unwrap();
+        assert!(
+            allowed.match_sender("Lena").is_none(),
+            "a deleted allowlist must not keep access"
+        );
+        assert!(allowed.match_sender("Shakko").is_some());
+        drop(allowed);
+        assert!(h.responder.last_allowlist_mtime.lock().unwrap().is_none());
+        assert_eq!(h.shared.errors.lock().unwrap().len(), 0);
+    }
 
     #[test]
-    fn parses_only_real_whatsapp_messages() {
-        let now = 1_800_000_000_000i64;
-        let dump = "\
-NotificationRecord(0x00000001: pkg=com.whatsapp userId=0
-  notification=Notification(pri=2 extras=Bundle[{android.title=String (Giuseppe), android.text=String (bug: login crashes)}])
-postTime=1700000000000
-;
-NotificationRecord(0x00000002: pkg=com.facebook.orca userId=0
-  notification=Notification(extras=Bundle[{android.title=String (Messenger), android.text=String (not whatsapp)}])
-;
-NotificationRecord(0x00000003: pkg=com.whatsapp
-  notification=Notification(extras=Bundle[{android.title=String (Chats), android.text=String (3 messages from 2 chats)}]) flags=0x200
-;
-NotificationRecord(0x00000004: pkg=com.whatsapp
-  notification=Notification(extras=Bundle[{android.title=String (WhatsApp), android.text=String (Checking for new messages)}])
-;
-NotificationRecord(0x00000005: pkg=com.whatsapp
-  notification=Notification(extras=Bundle[{android.title=String (Shakko), android.messages=[Bundle[{text=String (hey there)}], Bundle[{text=String (are you ok)}]]}])
-postTime=1700000000500
-;
-";
-        let got = parse_dumpsys_notifications(dump, now);
-        assert_eq!(got.len(), 2, "only the two real messages survive: {got:?}");
-        assert_eq!(got[0].sender, "Giuseppe");
-        assert_eq!(got[0].text, "bug: login crashes");
-        assert_eq!(got[0].post_time_ms, 1_700_000_000_000);
-        // The MessagingStyle body is joined into one text.
-        assert_eq!(got[1].text, "hey there\nare you ok");
+    fn a_broken_allowlist_reload_keeps_the_last_good_list() {
+        let h = harness(giuseppe());
+        let path = h.responder.allowlist_path.clone();
+        std::fs::write(&path, "this is = not = toml = [[").unwrap();
+        assert!(h.responder.reload_allowlist().is_err());
+        assert!(h
+            .responder
+            .allowed
+            .lock()
+            .unwrap()
+            .match_sender("Shakko")
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn a_broken_allowlist_is_told_to_the_owner_once() {
+        let h = harness(giuseppe());
+        let path = h.responder.allowlist_path.clone();
+        std::fs::write(&path, "this is = not = toml = [[").unwrap();
+        // The fast half cannot report anything itself: it queues it, and the async half says it once.
+        let d = h.responder.take_on(&msg("Giuseppe", "please call me"));
+        assert!(
+            matches!(d, Decision::Act(_)),
+            "the last good list still answers: {d:?}"
+        );
+        h.responder.report_owner_errors().await;
+        {
+            let errs = h.shared.errors.lock().unwrap();
+            assert_eq!(errs.len(), 1);
+            assert_eq!(errs[0].0, "whatsapp allowlist did not reload");
+            assert!(errs[0].1.contains("allowed.toml"));
+        }
+        h.responder.report_owner_errors().await;
+        assert_eq!(
+            h.shared.errors.lock().unwrap().len(),
+            1,
+            "an error is told once, not every webhook"
+        );
+        // The last good list is still in force, and the sender was sent nothing.
+        assert!(h
+            .responder
+            .allowed
+            .lock()
+            .unwrap()
+            .match_sender("Shakko")
+            .is_some());
+        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_startup_allowlist_failure_is_told_to_the_owner_once() {
+        let h = harness(giuseppe());
+        // The builtins are in force meanwhile; only Giuseppe hears about the broken file.
+        assert!(h
+            .responder
+            .allowed
+            .lock()
+            .unwrap()
+            .match_sender("Shakko")
+            .is_some());
+        h.responder
+            .push_owner_error("whatsapp allowlist failed to load at startup", "parse x");
+        h.responder.report_owner_errors().await;
+        {
+            let errs = h.shared.errors.lock().unwrap();
+            assert_eq!(errs.len(), 1);
+            assert_eq!(errs[0].0, "whatsapp allowlist failed to load at startup");
+        }
+        h.responder.report_owner_errors().await;
+        assert_eq!(
+            h.shared.errors.lock().unwrap().len(),
+            1,
+            "reported once, not every webhook"
+        );
+        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
+    }
+
+    // ---- fingerprints and the seen store
+
+    fn note(sender: &str, text: &str, timestamp_ms: i64) -> WhatsAppNotification {
+        WhatsAppNotification {
+            package: "com.whatsapp".into(),
+            sender: sender.into(),
+            text: text.into(),
+            is_group: false,
+            timestamp_ms,
+        }
     }
 
     #[test]
@@ -1856,22 +1857,426 @@ postTime=1700000000500
     }
 
     #[test]
-    fn seen_store_roundtrips_and_reports_existence() {
+    fn seen_store_roundtrips() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("seen.json");
-        let (empty, existed) = SeenStore::load_or_new(&path);
-        assert!(!existed, "no file yet, so a cold-start seed is expected");
-        assert!(!empty.contains("one"));
+        assert!(!SeenStore::load_or_new(&path).contains("one"));
         let mut s = SeenStore::default();
         s.mark("one".into());
         s.mark("two".into());
         s.save_atomic(&path).unwrap();
-        let (loaded, existed) = SeenStore::load_or_new(&path);
-        assert!(existed);
+        let loaded = SeenStore::load_or_new(&path);
         assert!(loaded.contains("one") && loaded.contains("two"));
+        // Both marks survived the file, the oldest still first.
+        assert_eq!(loaded.order.len(), 2);
+        assert_eq!(loaded.order.front().map(String::as_str), Some("one"));
     }
 
-    // ---- sender tab selection (no ssh: a pure helper)
+    // ---- what is never a message
+
+    #[tokio::test]
+    async fn another_apps_notification_is_ignored() {
+        let h = harness(giuseppe());
+        let mut p = msg("Giuseppe", "bug: everything is broken");
+        p.package = "com.facebook.orca".into();
+        assert_eq!(
+            h.responder.handle_incoming(p).await,
+            HandleOutcome::IgnoredPackage
+        );
+        assert_eq!(h.shared.bugs.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.errors.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_resident_notification_is_not_a_message() {
+        let h = harness(giuseppe());
+        let mut p = msg("Giuseppe", "bug: everything is broken");
+        p.resident = true; // an ongoing call or a sync status
+        assert_eq!(
+            h.responder.handle_incoming(p).await,
+            HandleOutcome::IgnoredNoise
+        );
+        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.bugs.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn whats_own_status_lines_are_never_answered() {
+        let h = harness(giuseppe());
+        for text in [
+            "Checking for new messages",
+            "WhatsApp Web is currently active",
+            "Backup in progress",
+            "Ongoing voice call",
+            "Missed voice call",
+            "3 messages from 2 chats",
+            "2 new messages",
+            "   ",
+            "",
+        ] {
+            let out = h.responder.handle_incoming(msg("Giuseppe", text)).await;
+            assert_eq!(out, HandleOutcome::IgnoredNoise, "{text:?} → {out:?}");
+        }
+        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.bugs.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.tasks.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.errors.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_group_is_never_answered() {
+        let h = harness(giuseppe());
+        // Flagged by the listener.
+        let mut p = msg("Giuseppe", "bug: crash in the group");
+        p.is_group = true;
+        assert_eq!(
+            h.responder.handle_incoming(p).await,
+            HandleOutcome::IgnoredGroup
+        );
+        // And a title that reads like one member's line in a room, even unflagged.
+        let out = h
+            .responder
+            .handle_incoming(msg("Family group: Hans", "the app is broken"))
+            .await;
+        assert_eq!(out, HandleOutcome::IgnoredGroup);
+        // Nothing is searched, filed, started, answered or reported.
+        assert_eq!(h.shared.bugs.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.tasks.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.errors.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.activity.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_group_never_reaches_the_answer_path() {
+        let h = harness(giuseppe());
+        let n = WhatsAppNotification {
+            is_group: true,
+            ..note("Giuseppe", "bug: crash", now_ms())
+        };
+        let r = row("Giuseppe", SenderRole::Owner, true, true);
+        assert_eq!(
+            h.responder.process_notification(&n, &r).await,
+            HandleOutcome::IgnoredGroup
+        );
+    }
+
+    // ---- dedup
+
+    #[tokio::test]
+    async fn the_same_notification_is_answered_once() {
+        let h = harness(giuseppe());
+        let p = msg("Giuseppe", "bug: once only");
+        let first = h.responder.handle_incoming(p.clone()).await;
+        assert!(
+            matches!(first, HandleOutcome::HandledBug { .. }),
+            "{first:?}"
+        );
+        // The same notification posted again — a retried POST of one Waydroid event — does nothing at all.
+        assert_eq!(
+            h.responder.handle_incoming(p).await,
+            HandleOutcome::Duplicate
+        );
+        assert_eq!(h.shared.bugs.lock().unwrap().len(), 1);
+        assert_eq!(h.shared.replies.lock().unwrap().len(), 1);
+        assert_eq!(h.responder.seen_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_restart_does_not_repeat_an_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(Shared::default());
+        let p = msg("Giuseppe", "bug: crash after a restart");
+        build(&shared, giuseppe(), dir.path())
+            .handle_incoming(p.clone())
+            .await;
+        // A responder built over the same state file is what a restart gives: the state was on disk.
+        let out = build(&shared, giuseppe(), dir.path())
+            .handle_incoming(p)
+            .await;
+        assert_eq!(out, HandleOutcome::Duplicate);
+        assert_eq!(shared.bugs.lock().unwrap().len(), 1);
+        assert_eq!(shared.replies.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn two_messages_from_one_sender_are_two_answers() {
+        let h = harness(giuseppe());
+        let mut a = msg("Shakko", "bug: the first one");
+        let mut b = msg("Shakko", "bug: the second one");
+        a.timestamp_ms = Some(1_700_000_000_000);
+        b.timestamp_ms = Some(1_700_000_000_001);
+        h.responder.handle_incoming(a).await;
+        h.responder.handle_incoming(b).await;
+        assert_eq!(h.shared.bugs.lock().unwrap().len(), 2);
+        assert_eq!(h.shared.replies.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_sender_is_never_unlocked_by_a_later_allowlist_edit() {
+        let h = harness(giuseppe());
+        let p = msg("Stranger", "bug: broken for me too");
+        assert_eq!(
+            h.responder.handle_incoming(p.clone()).await,
+            HandleOutcome::IgnoredUnauthorized
+        );
+        // The owner adds the name afterwards: the message he had already passed by stays passed by.
+        std::fs::write(
+            &h.responder.allowlist_path,
+            "[[senders]]\nname = \"Stranger\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            h.responder.handle_incoming(p).await,
+            HandleOutcome::Duplicate
+        );
+        assert_eq!(h.shared.bugs.lock().unwrap().len(), 0);
+    }
+
+    // ---- the answer path
+
+    #[tokio::test]
+    async fn a_stranger_is_dropped_in_silence() {
+        let h = harness(giuseppe());
+        let out = h
+            .responder
+            .handle_incoming(msg("some stranger", "bug: everything is broken"))
+            .await;
+        assert_eq!(out, HandleOutcome::IgnoredUnauthorized);
+        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.bugs.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.tasks.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.errors.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.activity.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_trivial_message_is_not_answered() {
+        let h = harness(giuseppe());
+        assert_eq!(
+            h.responder
+                .handle_incoming(msg("Giuseppe", "thanks!"))
+                .await,
+            HandleOutcome::IgnoredAck
+        );
+        h.responder.handle_incoming(msg("Shakko", "👍")).await;
+        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.tasks.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.errors.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn shakkos_bug_is_filed_fixed_acked_and_logged() {
+        let h = harness(giuseppe());
+        let out = h
+            .responder
+            .handle_incoming(msg("shakko", "bug: login crashes"))
+            .await;
+        assert_eq!(
+            out,
+            HandleOutcome::HandledBug {
+                flaw_id: "flaw-1".into(),
+                agent_id: Some("agent-1".into())
+            }
+        );
+        let bugs = h.shared.bugs.lock().unwrap();
+        assert_eq!(bugs.len(), 1);
+        assert_eq!(bugs[0].0, "Shakko"); // the allowlist row, not the raw title
+        assert_eq!(bugs[0].1, "bug: login crashes");
+        let tasks = h.shared.tasks.lock().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].sender_role, SenderRole::Trusted);
+        assert_eq!(tasks[0].flaw_id.as_deref(), Some("flaw-1"));
+        // The ack goes to the number or name the notification carried, and says only what was done.
+        let replies = h.shared.replies.lock().unwrap();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].0, "shakko");
+        assert!(replies[0].1.contains("flaw-1") && replies[0].1.contains("started working on it"));
+        assert_eq!(h.shared.errors.lock().unwrap().len(), 0);
+        let activity = h.shared.activity.lock().unwrap();
+        assert_eq!(activity.len(), 1);
+        assert!(activity[0].contains("Shakko") && activity[0].contains("fix started"));
+    }
+
+    #[tokio::test]
+    async fn giuseppes_task_is_started_and_acked() {
+        let h = harness(giuseppe());
+        let out = h
+            .responder
+            .handle_incoming(msg("Giuseppe", "can you book me a table"))
+            .await;
+        assert_eq!(
+            out,
+            HandleOutcome::HandledTask {
+                agent_id: "agent-1".into()
+            }
+        );
+        assert_eq!(h.shared.bugs.lock().unwrap().len(), 0);
+        let replies = h.shared.replies.lock().unwrap();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].0, "Giuseppe");
+        assert_eq!(replies[0].1, "Got it — started working on this.");
+        assert_eq!(h.shared.errors.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.activity.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rights_are_enforced_per_sender() {
+        let allowed = Allowlist {
+            senders: vec![
+                row("NoBugs", SenderRole::Trusted, false, true),
+                row("NoTasks", SenderRole::Trusted, true, false),
+            ],
+        };
+        let h = harness(allowed);
+        assert_eq!(
+            h.responder
+                .handle_incoming(msg("NoBugs", "bug: not for you"))
+                .await,
+            HandleOutcome::IgnoredUnauthorized
+        );
+        assert_eq!(h.shared.bugs.lock().unwrap().len(), 0);
+
+        let out = h
+            .responder
+            .handle_incoming(msg("NoTasks", "bug: only logged"))
+            .await;
+        assert_eq!(
+            out,
+            HandleOutcome::HandledBug {
+                flaw_id: "flaw-1".into(),
+                agent_id: None
+            }
+        );
+        assert_eq!(h.shared.tasks.lock().unwrap().len(), 0); // no fix started
+        let replies = h.shared.replies.lock().unwrap();
+        assert_eq!(replies.len(), 1);
+        assert!(
+            replies[0].1.contains("logged this bug") && !replies[0].1.contains("started working")
+        );
+    }
+
+    // ---- error isolation: the sender never hears it, the owner never misses it
+
+    #[tokio::test]
+    async fn a_bug_that_cannot_be_filed_sends_nothing() {
+        let h = harness(giuseppe());
+        h.shared.bug_fail.store(true, Ordering::SeqCst);
+        let out = h
+            .responder
+            .handle_incoming(msg("Shakko", "bug: crash"))
+            .await;
+        assert_eq!(out, HandleOutcome::FailedReportedToOwner);
+        // The external user is sent nothing at all; only the owner is told, with the real reason.
+        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
+        let errs = h.shared.errors.lock().unwrap();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].0, "whatsapp bug report failed");
+        assert!(errs[0].1.contains("flaws db is locked"));
+    }
+
+    #[tokio::test]
+    async fn a_task_that_cannot_start_sends_no_promise() {
+        let h = harness(giuseppe());
+        h.shared.task_fail.store(true, Ordering::SeqCst);
+        let out = h
+            .responder
+            .handle_incoming(msg("Giuseppe", "please book a table"))
+            .await;
+        assert_eq!(out, HandleOutcome::FailedReportedToOwner);
+        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
+        let errs = h.shared.errors.lock().unwrap();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].0, "whatsapp task start failed");
+    }
+
+    #[tokio::test]
+    async fn a_bug_still_acks_cleanly_when_the_fix_fails_to_start() {
+        let h = harness(giuseppe());
+        h.shared.task_fail.store(true, Ordering::SeqCst);
+        let out = h
+            .responder
+            .handle_incoming(msg("Giuseppe", "bug: crash on open"))
+            .await;
+        assert_eq!(
+            out,
+            HandleOutcome::HandledBug {
+                flaw_id: "flaw-1".into(),
+                agent_id: None
+            }
+        );
+        // The bug WAS logged, so a short clean ack goes out — and it never mentions the failure.
+        let replies = h.shared.replies.lock().unwrap();
+        assert_eq!(replies.len(), 1);
+        let ack = &replies[0].1;
+        assert!(ack.contains("logged this bug") && ack.contains("flaw-1"));
+        let lower = ack.to_lowercase();
+        for banned in ["fail", "error", "agentd", "down", "crash on open"] {
+            assert!(!lower.contains(banned), "ack leaked {banned:?}: {ack}");
+        }
+        let errs = h.shared.errors.lock().unwrap();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].0, "whatsapp auto-task start failed");
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_fails_to_send_is_reported_to_the_owner_only() {
+        let h = harness(giuseppe());
+        h.shared.reply_fail.store(true, Ordering::SeqCst);
+        let out = h
+            .responder
+            .handle_incoming(msg("Giuseppe", "book a flight"))
+            .await;
+        // The task DID start, so the outcome is handled even though the ack never landed.
+        assert_eq!(
+            out,
+            HandleOutcome::HandledTask {
+                agent_id: "agent-1".into()
+            }
+        );
+        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
+        let errs = h.shared.errors.lock().unwrap();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].0, "whatsapp ack reply failed");
+    }
+
+    #[tokio::test]
+    async fn every_failure_at_once_stays_between_lucina_and_giuseppe() {
+        let h = harness(giuseppe());
+        h.shared.bug_fail.store(true, Ordering::SeqCst);
+        h.shared.task_fail.store(true, Ordering::SeqCst);
+        h.shared.reply_fail.store(true, Ordering::SeqCst);
+        let out = h
+            .responder
+            .handle_incoming(msg("Shakko", "the app is broken again"))
+            .await;
+        assert_eq!(out, HandleOutcome::FailedReportedToOwner);
+        // Shakko is sent nothing, and nothing that was sent could have carried a failure word.
+        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.activity.lock().unwrap().len(), 0);
+        let errs = h.shared.errors.lock().unwrap();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].0, "whatsapp bug report failed");
+    }
+
+    // ---- the brief an agent gets (never tells it to answer the external sender)
+
+    #[test]
+    fn the_brief_carries_the_sender_and_keeps_errors_from_them() {
+        let req = TaskRequest {
+            sender_name: "Giuseppe".into(),
+            sender_role: SenderRole::Owner,
+            kind: MessageKind::BugReport,
+            text: "bug: crash".into(),
+            flaw_id: Some("flaw-1".into()),
+        };
+        let b = task_brief(&req, "/repo");
+        assert!(b.contains("Giuseppe") && b.contains("flaw-1") && b.contains("/repo"));
+        assert!(b.contains("NEVER edit or push"));
+        assert!(b.contains("NEVER send anything back to the WhatsApp sender"));
+    }
+
+    // ---- the sender: tab selection and the script that must verify the chat
 
     #[test]
     fn finds_the_whatsapp_tab_and_its_shown_flag() {
@@ -1944,400 +2349,5 @@ postTime=1700000000500
                 .unwrap_err()
                 .contains("nothing was sent")
         );
-    }
-
-    // ---- the brief an agent gets (never tells it to answer the external sender)
-
-    #[test]
-    fn the_brief_carries_the_sender_and_keeps_errors_from_them() {
-        let req = TaskRequest {
-            sender_name: "Giuseppe".into(),
-            sender_role: SenderRole::Owner,
-            kind: MessageKind::BugReport,
-            text: "bug: crash".into(),
-            flaw_id: Some("flaw-1".into()),
-        };
-        let b = task_brief(&req, "/repo");
-        assert!(b.contains("Giuseppe") && b.contains("flaw-1") && b.contains("/repo"));
-        assert!(b.contains("NEVER edit or push"));
-        assert!(b.contains("NEVER send anything back to the WhatsApp sender"));
-    }
-
-    // ---- core error isolation ----
-
-    #[tokio::test]
-    async fn a_stranger_is_dropped_in_silence() {
-        let h = harness(giuseppe(), false);
-        h.responder
-            .handle_notes(vec![note(
-                "some stranger",
-                "bug: everything is broken",
-                now_ms(),
-            )])
-            .await;
-        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
-        assert_eq!(h.shared.bugs.lock().unwrap().len(), 0);
-        assert_eq!(h.shared.tasks.lock().unwrap().len(), 0);
-        assert_eq!(h.shared.errors.lock().unwrap().len(), 0);
-    }
-
-    #[tokio::test]
-    async fn a_trivial_message_is_not_answered() {
-        let h = harness(giuseppe(), false);
-        let r = row("Giuseppe", SenderRole::Owner, true, true);
-        let out = h
-            .responder
-            .process_notification(&note("Giuseppe", "👍", now_ms()), &r)
-            .await;
-        assert_eq!(out, HandleOutcome::IgnoredAck);
-        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
-    }
-
-    #[tokio::test]
-    async fn a_bug_files_acks_and_starts_a_fix() {
-        let h = harness(giuseppe(), false);
-        let r = row("Giuseppe", SenderRole::Owner, true, true);
-        let out = h
-            .responder
-            .process_notification(&note("Giuseppe", "bug: login crashes", now_ms()), &r)
-            .await;
-        assert_eq!(
-            out,
-            HandleOutcome::HandledBug {
-                flaw_id: "flaw-1".into(),
-                agent_id: Some("agent-1".into())
-            }
-        );
-        assert_eq!(h.shared.bugs.lock().unwrap().len(), 1);
-        assert_eq!(h.shared.tasks.lock().unwrap().len(), 1);
-        let replies = h.shared.replies.lock().unwrap();
-        assert_eq!(replies.len(), 1);
-        assert!(replies[0].1.contains("flaw-1") && replies[0].1.contains("started working on it"));
-        assert_eq!(h.shared.errors.lock().unwrap().len(), 0);
-        assert_eq!(h.shared.activity.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_bug_that_cannot_be_filed_sends_nothing() {
-        let h = harness(giuseppe(), false);
-        h.shared.bug_fail.store(true, Ordering::SeqCst);
-        let r = row("Giuseppe", SenderRole::Owner, true, true);
-        let out = h
-            .responder
-            .process_notification(&note("Giuseppe", "bug: crash", now_ms()), &r)
-            .await;
-        assert_eq!(out, HandleOutcome::FailedReportedToOwner);
-        // The external user is sent nothing at all; only the owner is told, with the real reason.
-        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
-        let errs = h.shared.errors.lock().unwrap();
-        assert_eq!(errs.len(), 1);
-        assert_eq!(errs[0].0, "whatsapp bug report failed");
-        assert!(errs[0].1.contains("flaws db is locked"));
-    }
-
-    #[tokio::test]
-    async fn a_task_that_cannot_start_sends_no_promise() {
-        let h = harness(giuseppe(), false);
-        h.shared.task_fail.store(true, Ordering::SeqCst);
-        let r = row("Giuseppe", SenderRole::Owner, false, true); // a task request, not a bug
-        let out = h
-            .responder
-            .process_notification(&note("Giuseppe", "please book a table", now_ms()), &r)
-            .await;
-        assert_eq!(out, HandleOutcome::FailedReportedToOwner);
-        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
-        let errs = h.shared.errors.lock().unwrap();
-        assert_eq!(errs.len(), 1);
-        assert_eq!(errs[0].0, "whatsapp task start failed");
-    }
-
-    #[tokio::test]
-    async fn a_bug_still_acks_cleanly_when_the_fix_fails_to_start() {
-        let h = harness(giuseppe(), false);
-        h.shared.task_fail.store(true, Ordering::SeqCst);
-        let r = row("Giuseppe", SenderRole::Owner, true, true);
-        let out = h
-            .responder
-            .process_notification(&note("Giuseppe", "bug: crash on open", now_ms()), &r)
-            .await;
-        assert_eq!(
-            out,
-            HandleOutcome::HandledBug {
-                flaw_id: "flaw-1".into(),
-                agent_id: None
-            }
-        );
-        // The bug WAS logged, so a short clean ack goes out — and it never mentions the failure.
-        let replies = h.shared.replies.lock().unwrap();
-        assert_eq!(replies.len(), 1);
-        let ack = &replies[0].1;
-        assert!(ack.contains("logged this bug") && ack.contains("flaw-1"));
-        let lower = ack.to_lowercase();
-        for banned in ["fail", "error", "agentd", "down", "crash on open"] {
-            assert!(!lower.contains(banned), "ack leaked {banned:?}: {ack}");
-        }
-        let errs = h.shared.errors.lock().unwrap();
-        assert_eq!(errs.len(), 1);
-        assert_eq!(errs[0].0, "whatsapp auto-task start failed");
-    }
-
-    #[tokio::test]
-    async fn a_reply_that_fails_to_send_is_reported_to_the_owner_only() {
-        let h = harness(giuseppe(), false);
-        h.shared.reply_fail.store(true, Ordering::SeqCst);
-        let r = row("Giuseppe", SenderRole::Owner, false, true);
-        let out = h
-            .responder
-            .process_notification(&note("Giuseppe", "book a flight", now_ms()), &r)
-            .await;
-        // The task DID start, so the outcome is handled even though the ack never landed.
-        assert_eq!(
-            out,
-            HandleOutcome::HandledTask {
-                agent_id: "agent-1".into()
-            }
-        );
-        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
-        let errs = h.shared.errors.lock().unwrap();
-        assert_eq!(errs.len(), 1);
-        assert_eq!(errs[0].0, "whatsapp ack reply failed");
-    }
-
-    #[tokio::test]
-    async fn rights_are_enforced_per_sender() {
-        let allowed = Allowlist {
-            senders: vec![
-                row("NoBugs", SenderRole::Trusted, false, true),
-                row("NoTasks", SenderRole::Trusted, true, false),
-            ],
-        };
-        let h = harness(allowed, false);
-        let nobugs = h
-            .responder
-            .allowed
-            .lock()
-            .unwrap()
-            .match_sender("NoBugs")
-            .unwrap()
-            .clone();
-        let out = h
-            .responder
-            .process_notification(&note("NoBugs", "bug: not for you", now_ms()), &nobugs)
-            .await;
-        assert_eq!(out, HandleOutcome::IgnoredUnauthorized);
-        assert_eq!(h.shared.bugs.lock().unwrap().len(), 0);
-        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
-
-        let notasks = h
-            .responder
-            .allowed
-            .lock()
-            .unwrap()
-            .match_sender("NoTasks")
-            .unwrap()
-            .clone();
-        let out = h
-            .responder
-            .process_notification(&note("NoTasks", "bug: only logged", now_ms()), &notasks)
-            .await;
-        assert_eq!(
-            out,
-            HandleOutcome::HandledBug {
-                flaw_id: "flaw-1".into(),
-                agent_id: None
-            }
-        );
-        assert_eq!(h.shared.tasks.lock().unwrap().len(), 0); // no fix started
-        let replies = h.shared.replies.lock().unwrap();
-        assert_eq!(replies.len(), 1);
-        assert!(
-            replies[0].1.contains("logged this bug") && !replies[0].1.contains("started working")
-        );
-    }
-
-    // ---- poll behaviour: dedup, seeding, rate-limited failure ----
-
-    #[tokio::test]
-    async fn a_message_is_answered_once_across_polls() {
-        let h = harness(giuseppe(), false);
-        let n = note("Giuseppe", "bug: once only", now_ms());
-        h.responder.handle_notes(vec![n.clone()]).await;
-        h.responder.handle_notes(vec![n]).await;
-        assert_eq!(h.shared.bugs.lock().unwrap().len(), 1);
-        assert_eq!(h.shared.replies.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_cold_start_seeds_without_answering() {
-        let h = harness(giuseppe(), true);
-        let notes = vec![
-            note("Giuseppe", "bug: crash", now_ms()),
-            note("Shakko", "please call me", now_ms()),
-        ];
-        h.responder.handle_notes(notes.clone()).await;
-        assert_eq!(
-            h.shared.replies.lock().unwrap().len(),
-            0,
-            "seeding must not reply"
-        );
-        assert_eq!(h.shared.bugs.lock().unwrap().len(), 0);
-        assert_eq!(h.shared.tasks.lock().unwrap().len(), 0);
-        // A second poll answers none of them either: they are all marked seen.
-        h.responder.handle_notes(notes).await;
-        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
-    }
-
-    #[tokio::test]
-    async fn a_stale_message_is_not_answered() {
-        let h = harness(giuseppe(), false);
-        let old = now_ms() - (2 * 60 * 60 * 1000); // 2 hours, past the 1-hour max_age
-        h.responder
-            .handle_notes(vec![note("Giuseppe", "bug: ancient", old)])
-            .await;
-        assert_eq!(h.shared.bugs.lock().unwrap().len(), 0);
-        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
-    }
-
-    #[tokio::test]
-    async fn a_failing_poll_is_rate_limited_and_resets_on_success() {
-        let h = harness(giuseppe(), false);
-        let err = || "device offline".to_owned();
-        h.responder.handle_poll_err(err()).await; // 1st failure → reported
-        h.responder.handle_poll_err(err()).await; // inside the window → silenced
-        assert_eq!(h.shared.errors.lock().unwrap().len(), 1);
-        assert_eq!(h.shared.errors.lock().unwrap()[0].0, "whatsapp poll failed");
-        // Force the cooldown to expire: the next failure is reported again.
-        *h.responder.last_poll_err.lock().unwrap() =
-            Some(Instant::now() - POLL_ERR_COOLDOWN - Duration::from_secs(1));
-        h.responder.handle_poll_err(err()).await;
-        assert_eq!(h.shared.errors.lock().unwrap().len(), 2);
-        // A good poll clears the cooldown (poll_once sets it to None on success); the next failure then
-        // reports at once.
-        *h.responder.last_poll_err.lock().unwrap() = None;
-        h.responder.handle_poll_err(err()).await;
-        assert_eq!(h.shared.errors.lock().unwrap().len(), 3);
-    }
-
-    // ---- groups are never answered (F5)
-
-    fn group_note(sender: &str, text: &str) -> WhatsAppNotification {
-        WhatsAppNotification {
-            is_group: true,
-            conversation_title: Some("Family group".into()),
-            ..note(sender, text, now_ms())
-        }
-    }
-
-    #[test]
-    fn only_whats_own_flag_makes_a_group() {
-        let now = 1_800_000_000_000i64;
-        let dump = "\
-NotificationRecord(0x1 pkg=com.whatsapp userId=0
-  notification=Notification(extras=Bundle[{android.title=String (Giuseppe), android.conversationTitle=String (Giuseppe), android.text=String (bug: x)}])
-postTime=1700000000000
-;
-NotificationRecord(0x2 pkg=com.whatsapp userId=0
-  notification=Notification(extras=Bundle[{android.title=String (Family), android.conversationTitle=String (Family), android.isGroupConversation=true, android.text=String (bug: y)}])
-postTime=1700000000500
-;
-";
-        let got = parse_dumpsys_notifications(dump, now);
-        assert_eq!(got.len(), 2, "{got:?}");
-        assert!(
-            !got[0].is_group,
-            "a conversation title alone is not a group"
-        );
-        assert!(got[1].is_group);
-    }
-
-    #[tokio::test]
-    async fn a_group_message_is_never_answered() {
-        let h = harness(giuseppe(), false);
-        let n = group_note("Giuseppe", "bug: crash in the group");
-        let r = row("Giuseppe", SenderRole::Owner, true, true);
-        let out = h.responder.process_notification(&n, &r).await;
-        assert_eq!(out, HandleOutcome::IgnoredUnauthorized);
-        // And a poll never searches the sender's name, files a bug, or replies into the room.
-        h.responder.handle_notes(vec![n]).await;
-        assert_eq!(h.shared.bugs.lock().unwrap().len(), 0);
-        assert_eq!(h.shared.tasks.lock().unwrap().len(), 0);
-        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
-        assert_eq!(h.shared.errors.lock().unwrap().len(), 0);
-        assert_eq!(h.shared.activity.lock().unwrap().len(), 0);
-    }
-
-    // ---- the owner is told about every allowlist failure (F2, F3)
-
-    #[tokio::test]
-    async fn a_startup_allowlist_failure_is_reported_to_the_owner_once() {
-        let h = harness(giuseppe(), false);
-        // The builtins are in force meanwhile; only Giuseppe hears about the broken file.
-        assert!(h
-            .responder
-            .allowed
-            .lock()
-            .unwrap()
-            .match_sender("Shakko")
-            .is_some());
-        *h.responder.startup_allowlist_err.lock().unwrap() =
-            Some("parse /etc/whatsapp-allowed.toml: expected `.`".into());
-        h.responder.report_startup_error().await;
-        {
-            let errs = h.shared.errors.lock().unwrap();
-            assert_eq!(errs.len(), 1);
-            assert_eq!(errs[0].0, "whatsapp allowlist failed to load at startup");
-            assert!(errs[0].1.contains("whatsapp-allowed.toml"));
-        }
-        h.responder.report_startup_error().await;
-        assert_eq!(
-            h.shared.errors.lock().unwrap().len(),
-            1,
-            "reported once, not every poll"
-        );
-        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
-    }
-
-    #[test]
-    fn deleting_the_allowlist_file_revokes_what_it_removed() {
-        let h = harness(giuseppe(), false);
-        let path = h.responder.allowlist_path.clone();
-        std::fs::write(&path, "[[senders]]\nname = \"Lena\"\n").unwrap();
-        assert!(h.responder.reload_allowlist().is_ok());
-        assert_eq!(
-            h.responder
-                .allowed
-                .lock()
-                .unwrap()
-                .match_sender("Lena")
-                .map(|s| s.role),
-            Some(SenderRole::Trusted)
-        );
-        // The owner deletes the file: the senders in it lose access at once, the builtins come back.
-        std::fs::remove_file(&path).unwrap();
-        assert!(h.responder.reload_allowlist().is_ok());
-        let allowed = h.responder.allowed.lock().unwrap();
-        assert!(
-            allowed.match_sender("Lena").is_none(),
-            "a deleted allowlist must not keep access"
-        );
-        assert!(allowed.match_sender("Shakko").is_some());
-        drop(allowed);
-        assert!(h.responder.last_allowlist_mtime.lock().unwrap().is_none());
-        assert_eq!(h.shared.errors.lock().unwrap().len(), 0);
-    }
-
-    #[test]
-    fn a_broken_allowlist_reload_keeps_the_last_good_list() {
-        let h = harness(giuseppe(), false);
-        let path = h.responder.allowlist_path.clone();
-        std::fs::write(&path, "this is = not = toml = [[").unwrap();
-        assert!(h.responder.reload_allowlist().is_err());
-        assert!(h
-            .responder
-            .allowed
-            .lock()
-            .unwrap()
-            .match_sender("Shakko")
-            .is_some());
     }
 }

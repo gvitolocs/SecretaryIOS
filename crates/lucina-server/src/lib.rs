@@ -197,6 +197,9 @@ pub struct Inner {
     pub ops: Option<Arc<lucina_ops::Ops>>,
     /// The flaw tracker (crate::flaws); `None`: `LUCINA_FLAWS=off`.
     pub flaws: Option<Arc<lucina_flaws::Flaws>>,
+    /// The WhatsApp responder (crate::whatsapp): the allowlist, the seen state and the errors owed to the
+    /// owner live here for the whole server, which is why the webhook needs no background loop.
+    pub whatsapp: Arc<whatsapp::WhatsAppResponder>,
     /// The Obsidian ingest (`LUCINA_VAULT_INGEST=on`, crate::ops); `None`: off.
     pub ingest: Option<Arc<lucina_vault_ingest::Ingest>>,
     /// The Jev client of the voice fast path when the config sets one (tests); `None`: the shared client.
@@ -696,6 +699,22 @@ impl AppState {
             .maps_geocode
             .clone()
             .map(|c| Arc::new(geocode::Geocoder::new(c)));
+        // Built once, before `AppState` exists: the responder needs no loop, only state that outlives one
+        // webhook — hence the notifier holding the parts it uses instead of the whole state.
+        let whatsapp = Arc::new(whatsapp::WhatsAppResponder::live(
+            &cfg.whatsapp,
+            &cfg.act,
+            flaws.clone(),
+            Arc::new(whatsapp::ServerOwnerNotifier {
+                timeline: timeline.clone(),
+                secretary: bridges::Secretary {
+                    http: env_http.clone(),
+                    url: cfg.secretary_url.clone(),
+                    token_file: cfg.secretary_service_token_file.clone(),
+                },
+                app_notify: cfg.app_notify,
+            }),
+        ));
         let inner = Inner {
             model_is_local,
             geocoder,
@@ -767,6 +786,7 @@ impl AppState {
             supervisor: Arc::default(),
             ops,
             flaws,
+            whatsapp,
             ingest,
             juno,
             voice_jev: cfg
@@ -935,9 +955,8 @@ impl AppState {
         if let Some(h) = about::spawn(self) {
             self.supervisor.watch("about you", h);
         }
-        if let Some(h) = whatsapp::spawn(self) {
-            self.supervisor.watch("whatsapp responder", h);
-        }
+        // The WhatsApp responder has no loop: Waydroid posts each notification it hears to
+        // `POST /api/secretary/whatsapp/webhook` (crate::whatsapp::route).
         if let Some(h) = secret_keep::spawn(self) {
             self.supervisor.watch("secret keep", h);
         }
