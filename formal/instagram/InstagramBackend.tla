@@ -15,15 +15,18 @@
 (*   "lane"  the owner request vs the low-priority refresh  (IGB-01/02/05) *)
 (*   "feed"  the store entry vs a write vs client paging    (IGB-03/12)   *)
 (*   "cache" downloads, pins, .part garbage and `full`      (IGB-06/08)   *)
-(* Every knob is FALSE/TRUE per finding; see README-backend.md.           *)
+(*                                                                         *)
+(* .part and `full` have separate knobs (PartCleanOnAbort, StickyFullBug),  *)
+(* so IGB-06 and IGB-08 are validated independently; see README-backend.md. *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS OwnerWaitsOnLowFlight, LowYieldBounded, ClaimRaiiGuard, StoreDoubleChecked,
-          StickyFullBug, AnchoredCursor, MaxYield, MaxItems, PageSize, Cap, MaxDls
+          StickyFullBug, PartCleanOnAbort, AnchoredCursor, MaxYield, MaxItems,
+          PageSize, Cap, MaxDls
 
-(* The whole state is one record: 7 lane fields, 10 feed fields, 8 cache fields.
-   Declared here, above the operators that read it. *)
+(* The whole state is one record: 7 lane fields, 10 feed fields, 9 cache
+   fields. Declared here, above the operators that read it. *)
 VARIABLES s
 vars == <<s>>
 
@@ -35,6 +38,9 @@ Stages == {"lane", "feed", "cache"}
 OwnerP == {"idle", "blk", "gate", "snd", "ok"}
 RefP == {"idle", "yld", "snd", "abs", "fin"}
 DlP == {"idle", "down"}
+\* The .part of the one cache key this model downloads: absent, in flight
+\* (DlStart opens it, DlOk renames it away), or left behind by an abort.
+PartP == {"none", "active", "orphan"}
 BusyRef == {"yld", "snd", "abs"}  \* the refresh holds the flight lock (service.rs:717)
 WaitReq == {"blk", "gate", "snd"} \* an owner request registered in users_waiting
 DoneReq == {"idle", "ok"}
@@ -51,9 +57,10 @@ NoDup(q) == \A i \in 1..Len(q) : \A j \in 1..(i - 1) : q[i] # q[j]
 usersWaiting == IF s.req \in WaitReq THEN 1 ELSE 0
 \* The JSON flight lock of the refresh's cache key (service.rs:713-717).
 flightHeld == s.ref \in BusyRef
-\* Bytes of the half-written download still on disk: counted in the total
-\* (cache.rs:238) and never deleted (cache.rs:259).
-garbage == IF s.part THEN 1 ELSE 0
+\* Bytes of an orphaned .part still on disk: counted in the total
+\* (cache.rs:238), skipped by eviction (cache.rs:259), and never reclaimed -
+\* the in-flight download's own .part is not garbage, it becomes the file.
+garbage == IF s.part = "orphan" THEN 1 ELSE 0
 \* cache.rs:272: `full` is what eviction could not get under the cap.
 Over(m) == (Cardinality(m) + garbage) > Cap
 \* cache.rs:253-271: everything that is pinned (or the profile store) stays.
@@ -65,8 +72,9 @@ Init ==
          yl |-> 0, aborted |-> FALSE,
          feed |-> <<>>, mem |-> 0, rdr |-> FALSE, got |-> {}, offs |-> 0,
          anch |-> 0, paged |-> FALSE, cbad |-> FALSE, mid |-> FALSE, race |-> FALSE,
-         media |-> {}, pins |-> {}, part |-> FALSE, full |-> FALSE,
-         dl |-> "idle", dls |-> 0, badEvict |-> FALSE, recovered |-> FALSE]
+         media |-> {}, pins |-> {}, part |-> "none", full |-> FALSE,
+         dl |-> "idle", dls |-> 0, badEvict |-> FALSE, recovered |-> FALSE,
+         abortClean |-> FALSE]
 
 (* ---- phase "lane": the owner request and the detached refresh (IGB-01, IGB-02) ----
    fetch_cached serves the stale copy and spawns the refresh at Priority::Low
@@ -202,30 +210,36 @@ LetGo ==
                   !.media = m1,
                   !.full = IF StickyFullBug THEN @ ELSE Over(m1),
                   !.recovered = @ \/ (s.full /\ ~Over(m1)),
-                  !.badEvict = @ \/ (s.part /\ m1 # s.media)]
+                  !.badEvict = @ \/ (garbage > 0 /\ m1 # s.media)]
 
 \* mirror_tick gives way while the cache is full (service.rs:1567-1569), so a
 \* write - the only thing that runs eviction (cache.rs:226-231) - cannot happen.
+\* The download opens its .part on disk (cache.rs:210-215).
 DlStart ==
     /\ s.stage = "cache" /\ s.dl = "idle" /\ ~s.full /\ s.dls < MaxDls
-    /\ s' = [s EXCEPT !.dl = "down", !.dls = @ + 1]
+    /\ s' = [s EXCEPT !.dl = "down", !.dls = @ + 1,
+             !.part = IF s.part = "orphan" THEN @ ELSE "active"]
 
-\* IGB-06: the download's future is dropped, so media_to_file's remove_file
-\* (upstream.rs:331-338) never runs and the .part of tmp_media (cache.rs:210-215)
-\* is left behind until the next start (cache.rs:143-151).
+\* IGB-06: media_to_file's remove_file (upstream.rs:331-338) is what deletes the
+\* .part; it is only awaited, so dropping the download's future leaves the file
+\* on disk (cache.rs:143-151) unless the abort cleans up (PartCleanOnAbort).
 DlAbort ==
-    /\ s.stage = "cache" /\ s.dl = "down" /\ ~s.part
+    /\ s.stage = "cache" /\ s.dl = "down"
     /\ s' = [s EXCEPT !.dl = "idle",
-             !.part = IF StickyFullBug THEN TRUE ELSE FALSE]
+             !.part = IF s.part = "orphan" THEN "orphan"
+                      ELSE IF PartCleanOnAbort THEN "none" ELSE "orphan",
+             !.abortClean = @ \/ (s.part = "active" /\ PartCleanOnAbort)]
 
-\* commit_media -> account -> evict_if_needed (cache.rs:218-231, 234-283).
+\* commit_media renames the .part onto the final path -> account ->
+\* evict_if_needed (cache.rs:218-231, 234-283).
 DlOk(k) ==
     /\ s.stage = "cache" /\ s.dl = "down" /\ k \in Keys \ s.media
     /\ LET m1 == Squeezed(s.media \cup {k}, s.pins)
        IN s' = [s EXCEPT !.dl = "idle",
                 !.media = m1,
+                !.part = IF s.part = "orphan" THEN @ ELSE "none",
                 !.full = Over(m1),
-                !.badEvict = @ \/ (s.part /\ m1 # (s.media \cup {k}))]
+                !.badEvict = @ \/ (garbage > 0 /\ m1 # (s.media \cup {k}))]
 
 Next ==
     \/ ReqArrive \/ ReqUnblocked \/ ReqSend \/ ReqDone
@@ -251,15 +265,19 @@ TypeOK ==
     /\ s.paged \in BOOLEAN /\ s.cbad \in BOOLEAN /\ s.mid \in BOOLEAN
     /\ s.race \in BOOLEAN
     /\ s.media \in SUBSET Keys /\ s.pins \in SUBSET Keys
-    /\ s.part \in BOOLEAN /\ s.full \in BOOLEAN
+    /\ s.part \in PartP /\ s.full \in BOOLEAN
     /\ s.dl \in DlP /\ s.dls \in 0..MaxDls
     /\ s.badEvict \in BOOLEAN /\ s.recovered \in BOOLEAN
+    /\ s.abortClean \in BOOLEAN
 
 \* The api_gate mutex is held for a whole request: one call on the lane at a
 \* time (upstream.rs:113-115, 241).
 OneApiInFlight == Cardinality(s.api) <= 1
 
 \* IGB-01: the owner must not sit on a flight that the warmer is holding open.
+\* In the fixed model this is structural - OwnerWaitsOnLowFlight = FALSE keeps the
+\* request out of "blk" - so the property below, not this invariant, is the real
+\* check; the two starvation cfgs show neither is vacuous.
 OwnerNotStuckBehindLow == ~(s.req = "blk" /\ s.ref = "yld")
 
 \* IGB-05: no task left, but the key still marked as refreshing.
@@ -271,12 +289,16 @@ StoreMonotone == s.mem = Len(s.feed)
 \* IGB-12: a page never re-shows (nor steps over) an item across a prepend.
 NoCursorSkipOnRefresh == ~s.cbad
 
-\* IGB-06: leftover .part bytes must not push a real file out of the cache.
+\* IGB-06: an orphaned .part's bytes must not push a real file out of the cache.
+\* Not vacuous: every download really does create a .part (NeverPartCreated), and
+\* with PartCleanOnAbort = FALSE the leftover does force such an eviction.
 NoPartEvictsGoodMedia == ~s.badEvict
 
 (* ---- liveness (the starvation findings) ---- *)
 
-\* IGB-01/IGB-02: a request that is on its way is answered.
+\* IGB-01/IGB-02: a request that is on its way is answered. This is the check that
+\* carries IGB-01 in the fixed model, where OwnerNotStuckBehindLow holds by
+\* construction; the liveness cfg shows it fails when the queueing is put back.
 OwnerEventuallyServed ==
     []((s.req \in WaitReq) => <>(s.req = "ok"))
 
@@ -291,5 +313,9 @@ NeverContended == ~(s.req # "idle" /\ s.ref # "idle")
 NeverAbortedRefresh == ~s.aborted
 NeverConcurrentStoreReadWrite == ~s.race
 NeverFullRecovered == ~s.recovered
+\* witness: a download really creates its .part (MUST FAIL in the fixed cfgs)
+NeverPartCreated == s.part = "none"
+\* witness: a download really creates its .part and an abort really removes it
+NeverCleanAbort == ~s.abortClean
 NeverRefreshDuringPaging == ~s.mid
 =============================================================================
