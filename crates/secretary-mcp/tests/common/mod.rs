@@ -181,6 +181,10 @@ pub struct MockState {
     /// LucinaPhone (crate::android_phone): the Authenticator's number-matching
     /// prompt is up until its Yes button is tapped, then the code list shows.
     pub phone_prompt: bool,
+    /// Optional foreground override for LucinaPhone `dumpsys window` responses.
+    pub phone_foreground: Option<String>,
+    /// When true, a pull-to-refresh swipe brings up the number-matching prompt.
+    pub phone_refresh_opens_prompt: bool,
 }
 
 #[derive(Clone)]
@@ -272,8 +276,12 @@ fn android_sandbox(command: &str, st: &mut MockState) -> Option<String> {
         } else {
             PHONE_CODES
         };
+        let fg = st
+            .phone_foreground
+            .as_deref()
+            .unwrap_or("com.azure.authenticator/com.microsoft.identity.clientui.MainActivity");
         return Some(format!(
-            "@@LUCINA_DUMP@@\n{screen}\n@@LUCINA_FOCUS@@\n  mCurrentFocus=Window{{7ffce4 u0 com.azure.authenticator/com.microsoft.identity.clientui.MainActivity}}\n"
+            "@@LUCINA_DUMP@@\n{screen}\n@@LUCINA_FOCUS@@\n  mCurrentFocus=Window{{7ffce4 u0 {fg}}}\n"
         ));
     }
     if command.contains("dumpsys notification") {
@@ -288,6 +296,9 @@ fn android_sandbox(command: &str, st: &mut MockState) -> Option<String> {
     if command.contains("input tap 300 1170") {
         // The prompt's Yes button: answering it leaves the prompt.
         st.phone_prompt = false;
+    }
+    if command.contains("input swipe") && st.phone_refresh_opens_prompt {
+        st.phone_prompt = true;
     }
     if command.contains("input ") || command.contains("am ") {
         return Some(String::new());

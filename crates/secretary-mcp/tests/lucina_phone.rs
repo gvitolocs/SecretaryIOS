@@ -116,13 +116,13 @@ async fn actions_are_one_round_trip_and_never_a_guess() {
     assert!(text.contains("1. tapped \"Yes\" at (300,1170)"), "{text}");
     assert!(text.contains("2. pressed key 4"), "{text}");
 
-    // The guard, the tree, and both actions in one script.
+    // The guard, the tree, and both actions in one script (with settle pause).
     let sent = commands(&h);
     assert_eq!(sent.len(), 3);
     assert!(sent[1].contains("uiautomator dump"), "{}", sent[1]);
     assert_eq!(
         sent[2],
-        format!("{ADB} -s {SERIAL} shell 'input tap 300 1170; input keyevent 4'")
+        format!("{ADB} -s {SERIAL} shell 'input tap 300 1170; sleep 0.25; input keyevent 4'")
     );
 
     // An element that is not there refuses the whole batch: nothing is tapped.
@@ -332,4 +332,91 @@ async fn the_phone_tools_need_the_computer_scope() {
         assert!(text.contains("`computer` scope"), "{text}");
     }
     assert!(h.mock.requests("/v1/computer/call").is_empty());
+}
+
+#[tokio::test]
+async fn multi_screen_act_dumps_fresh_tree_after_mutation() {
+    let h = start().await;
+    let owner = h.issue("claude", "read,computer");
+    // Action 1 taps "Yes" (dismissing the prompt to the code list); Action 2
+    // targets "nez@example.com", which only exists on the NEW screen.
+    let (err, text) = h
+        .call(
+            &owner,
+            "android_act",
+            json!({"actions": [
+                {"type": "tap_text", "text": "Yes"},
+                {"type": "tap_text", "text": "nez@example.com"}
+            ], "return_tree": false}),
+        )
+        .await;
+    assert!(!err, "{text}");
+    assert!(text.contains("1. tapped \"Yes\" at (300,1170)"), "{text}");
+    assert!(
+        text.contains("2. tapped \"nez@example.com\" at (540,250)"),
+        "{text}"
+    );
+    let sent = commands(&h);
+    let dumps = sent
+        .iter()
+        .filter(|c| c.contains("@@LUCINA_DUMP@@"))
+        .count();
+    assert_eq!(dumps, 2, "must re-dump before resolving action 2: {sent:?}");
+}
+
+#[tokio::test]
+async fn mfa_refuses_wrong_foreground_and_swipes_on_screen() {
+    let h = start().await;
+    let owner = h.issue("claude", "read,computer");
+
+    // Wrong foreground app: refuse both approve_microsoft and read_codes without typing.
+    h.mock.state.lock().unwrap().phone_foreground = Some("com.whatsapp/.HomeActivity".to_owned());
+    let (err, text) = h
+        .call(
+            &owner,
+            "android_mfa",
+            json!({"action": "approve_microsoft", "code": "42"}),
+        )
+        .await;
+    assert!(err && text.contains("com.whatsapp/.HomeActivity"), "{text}");
+    let (err, text) = h
+        .call(
+            &owner,
+            "android_mfa",
+            json!({"action": "read_codes", "app": "microsoft"}),
+        )
+        .await;
+    assert!(err && text.contains("com.whatsapp/.HomeActivity"), "{text}");
+    assert!(
+        commands(&h)
+            .iter()
+            .all(|c| !device_view(c).contains("input text")),
+        "must never type into another app"
+    );
+
+    // Pull-to-refresh swipe coordinates stay strictly inside the 1080x1920 screen (never 2048).
+    {
+        let mut st = h.mock.state.lock().unwrap();
+        st.phone_foreground = None;
+        st.phone_prompt = false;
+        st.phone_refresh_opens_prompt = true;
+    }
+    let (err, text) = h
+        .call(
+            &owner,
+            "android_mfa",
+            json!({"action": "approve_microsoft", "code": "42"}),
+        )
+        .await;
+    assert!(!err, "{text}");
+    let swipe = commands(&h)
+        .into_iter()
+        .find(|c| c.contains("input swipe"))
+        .expect("pull-to-refresh swipe");
+    let view = device_view(&swipe);
+    assert!(!view.contains("2048"), "off-screen swipe: {view}");
+    assert!(
+        view.contains("input swipe 520 "),
+        "expected x=520 from 1040px bounds: {view}"
+    );
 }

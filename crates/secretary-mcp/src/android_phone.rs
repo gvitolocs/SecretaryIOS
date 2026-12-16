@@ -70,6 +70,12 @@ const MAX_COORD: u32 = 4096;
 const M_PROPS: &str = "@@LUCINA_PROPS@@";
 const M_DUMP: &str = "@@LUCINA_DUMP@@";
 const M_FOCUS: &str = "@@LUCINA_FOCUS@@";
+/// Echoed by the dump script in place of the tree when `uiautomator dump` did not
+/// write one, so a failed dump is an error and never the XML of an older screen.
+const M_DUMP_FAIL: &str = "@@LUCINA_DUMP_FAILED@@";
+/// What the device script waits between two actions of one batch, so the phone
+/// has settled before the next one is tapped into it.
+const SETTLE: &str = "sleep 0.25";
 /// The properties that say whether a device is Lucina's phone.
 const PROPS_SCRIPT: &str = "getprop ro.product.model; getprop ro.product.manufacturer";
 /// Microsoft and Google Authenticator, the two apps `android_mfa` knows.
@@ -223,6 +229,9 @@ impl TargetError {
                 "Lucina's phone is connected but offline or not authorized in adb, so nothing was done."
                     .to_owned()
             }
+            TargetError::NotPhone(m) if m.as_str() == "unknown" => format!(
+                "Neither `adb devices -l` nor the device's own properties reported a model, so the connected device cannot be verified as Lucina's phone and nothing was done. Check Waydroid on tetris (`waydroid status`) and {SERIAL_ENV}."
+            ),
             TargetError::NotPhone(m) => format!(
                 "The device adb answered is not Lucina's Waydroid phone (model {m:?}), so nothing was done: these tools never touch another phone."
             ),
@@ -251,7 +260,7 @@ fn after<'a>(out: &'a str, marker: &str) -> &'a str {
         return "";
     };
     let rest = &out[i + marker.len()..];
-    let stop = [M_PROPS, M_DUMP, M_FOCUS]
+    let stop = [M_PROPS, M_DUMP, M_DUMP_FAIL, M_FOCUS]
         .iter()
         .filter_map(|m| rest.find(*m))
         .min()
@@ -284,13 +293,17 @@ pub fn resolve(configured: Option<&str>, out: &str) -> Result<String, TargetErro
                 Some(d) => d,
             };
             // `adb devices -l` does not always report a model over TCP; the
-            // properties decide then. Either way: never another phone.
-            let known = if !model.is_empty() {
-                model
-            } else {
+            // properties decide then. When neither of them answers, the device is
+            // not verified, and an unverified device is never driven.
+            let known = if model.is_empty() {
                 d.model.as_str()
+            } else {
+                model
             };
-            if !known.is_empty() && (is_other_phone(known) || !is_lucina_phone(known)) {
+            if known.is_empty() {
+                return Err(TargetError::NotPhone("unknown".to_owned()));
+            }
+            if is_other_phone(known) || !is_lucina_phone(known) {
                 return Err(TargetError::NotPhone(known.to_owned()));
             }
             Ok(want.to_owned())
@@ -298,7 +311,8 @@ pub fn resolve(configured: Option<&str>, out: &str) -> Result<String, TargetErro
         None => {
             let phones: Vec<String> = all
                 .iter()
-                .filter(|d| d.state == "device" && is_lucina_phone(&d.model))
+                .filter(|d| d.state == "device" && safe_serial(&d.serial))
+                .filter(|d| is_lucina_phone(&d.model))
                 .map(|d| d.serial.clone())
                 .collect();
             if phones.is_empty() {
@@ -690,17 +704,48 @@ fn pkg_of(block: &str) -> Option<String> {
     None
 }
 
+/// Slice `dumpsys notification` to the active notification records only,
+/// stopping before historical, archived, recent, or snoozed sections so
+/// dismissed notifications are never reported as active (LS-R070 F8).
+fn active_notifications_slice(dump: &str) -> &str {
+    const STOP_HEADERS: &[&str] = &[
+        "historical",
+        "archived",
+        "recent",
+        "snoozed",
+        "notification history",
+        "marchive",
+        "mhistory",
+    ];
+    let mut offset = 0usize;
+    for line in dump.split_inclusive('\n') {
+        let trimmed = line.trim_start().to_ascii_lowercase();
+        if STOP_HEADERS.iter().any(|h| {
+            trimmed.starts_with(h)
+                && matches!(
+                    trimmed.as_bytes().get(h.len()),
+                    None | Some(b' ' | b':' | b'(' | b'=' | b'\r' | b'\n')
+                )
+        }) {
+            return &dump[..offset];
+        }
+        offset += line.len();
+    }
+    dump
+}
+
 /// The active notifications of a `dumpsys notification --noredact` text, newest
 /// blocks first as the dump lists them, at most `MAX_NOTES`.
 pub fn parse_notifications(dump: &str, max: usize) -> Vec<Note> {
-    let bounds: Vec<usize> = dump
+    let active = active_notifications_slice(dump);
+    let bounds: Vec<usize> = active
         .match_indices("NotificationRecord")
         .map(|(i, _)| i)
         .collect();
     let mut out: Vec<Note> = Vec::new();
     for (idx, &start) in bounds.iter().enumerate() {
-        let end = bounds.get(idx + 1).copied().unwrap_or(dump.len());
-        let block = &dump[start..end];
+        let end = bounds.get(idx + 1).copied().unwrap_or(active.len());
+        let block = &active[start..end];
         let Some(package) = pkg_of(block) else {
             continue;
         };
@@ -715,8 +760,7 @@ pub fn parse_notifications(dump: &str, max: usize) -> Vec<Note> {
         let subtext = field(block, "android.subText").unwrap_or_default();
         let when_ms = ["postTime", "when"]
             .iter()
-            .find_map(|k| field(block, k))
-            .and_then(|v| v.trim().parse::<i64>().ok())
+            .find_map(|k| field(block, k).and_then(|v| v.trim().parse::<i64>().ok()))
             .unwrap_or(0);
         let n = Note {
             package: take(&package, 80),
@@ -1355,26 +1399,59 @@ async fn target(t: &Tools<'_>) -> Result<String, ToolError> {
 /// The screen: its nodes and its foreground `package/activity`.
 async fn dump_tree(t: &Tools<'_>, serial: &str) -> Result<(Vec<Node>, Option<String>), ToolError> {
     let out = run_command(t, &dump_command(serial), 40).await?;
+    if out.contains(M_DUMP_FAIL) {
+        // A dump that failed left the file of an older screen behind, at worst:
+        // the tree is refused here rather than read back as if it were now.
+        let why = after(&out, M_DUMP_FAIL);
+        let why = if why.is_empty() {
+            "the phone gave no reason".to_owned()
+        } else {
+            clip(why)
+        };
+        return Err(bad(format!(
+            "LucinaPhone ({serial}): `uiautomator dump` wrote no window tree ({why}), so the screen was not read and nothing was acted on. The phone may be asleep or busy; try android_screenshot."
+        )));
+    }
     Ok((
         parse_nodes(after(&out, M_DUMP)),
         parse_foreground(after(&out, M_FOCUS)),
     ))
 }
 
+/// The tree of the screen as it is now: the one `cached` holds when nothing has
+/// changed the screen since it was dumped, and a fresh dump otherwise (LS-R070
+/// F4) — an element is never tapped at the coordinates of a screen that is gone.
+async fn tree_for<'a>(
+    t: &Tools<'_>,
+    serial: &str,
+    cached: &'a mut Option<Vec<Node>>,
+) -> Result<&'a [Node], ToolError> {
+    if cached.is_none() {
+        *cached = Some(dump_tree(t, serial).await?.0);
+    }
+    Ok(cached.as_deref().unwrap_or(&[]))
+}
+
 /// The dump command: the tree, then the foreground activity, each section
 /// echoed as a marker so the one round-trip can be told apart.
+///
+/// The file is removed *before* `uiautomator dump` and its own marker is checked
+/// before a single byte of it is read back: a dump that fails leaves the file of
+/// the previous screen where it is, and that stale XML must never pass for the
+/// screen the phone shows now. `pkill` is gone: it matched its own shell command
+/// line, and the dump of another call running at the same time.
 fn dump_command(serial: &str) -> String {
-    let dump = format!(
-        "{}; {} >/dev/null 2>&1; {ADB} -s {serial} exec-out cat {DUMP} 2>/dev/null; {} >/dev/null 2>&1",
-        adb_call(serial, "pkill -f uiautomator"),
-        adb_call(serial, &format!("timeout 12 uiautomator dump {DUMP}")),
-        adb_call(serial, &format!("rm -f {DUMP}")),
-    );
+    let clean = adb_call(serial, &format!("rm -f {DUMP}"));
+    let dump = adb_call(serial, &format!("timeout 12 uiautomator dump {DUMP}"));
+    let cat = format!("{ADB} -s {serial} exec-out cat {DUMP} 2>/dev/null");
     let focus = adb_call(
         serial,
         "dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -3",
     );
-    format!("echo {M_DUMP}; {dump}; echo {M_FOCUS}; {focus}")
+    let tree = format!(
+        "{clean} >/dev/null 2>&1; d=$({dump} 2>&1); case \"$d\" in *'UI hierarchy dumped to'*) {cat};; *) echo {M_DUMP_FAIL} \"$d\";; esac; {clean} >/dev/null 2>&1"
+    );
+    format!("echo {M_DUMP}; {tree}; echo {M_FOCUS}; {focus}")
 }
 
 /// Open an app: its main launcher activity, resolved on the phone.
@@ -1429,19 +1506,19 @@ async fn wait_for_text(
     serial: &str,
     text: &str,
     timeout: Duration,
-) -> Result<bool, ToolError> {
+) -> Result<Option<Vec<Node>>, ToolError> {
     let deadline = Instant::now() + timeout;
     for _ in 0..MAX_POLLS {
         let (nodes, _) = dump_tree(t, serial).await?;
         if nodes.iter().any(|n| mentions(n, text)) {
-            return Ok(true);
+            return Ok(Some(nodes));
         }
         if Instant::now() >= deadline {
-            return Ok(false);
+            return Ok(None);
         }
         tokio::time::sleep(Duration::from_millis(700)).await;
     }
-    Ok(false)
+    Ok(None)
 }
 
 // ------------------------------------------------------------------- tools
@@ -1476,7 +1553,10 @@ async fn ui_tree(t: &Tools<'_>, args: &JsonObject) -> Result<Vec<ContentBlock>, 
     Ok(vec![ContentBlock::text(clip(&text))])
 }
 
-/// `android_act`: a batch of deterministic actions, looked up before any of them runs.
+/// `android_act`: a batch of deterministic actions. Arguments are validated
+/// upfront, consecutive pure-device commands are batched in one round-trip with
+/// a brief settle, and any tree-dependent action after a screen-mutating step
+/// flushes pending input and dumps a fresh tree (LS-R070 F4).
 async fn act(t: &Tools<'_>, args: &JsonObject) -> Result<Vec<ContentBlock>, ToolError> {
     let a: ActArgs = parse(args)?;
     if a.actions.is_empty() || a.actions.len() > MAX_ACTIONS {
@@ -1488,42 +1568,46 @@ async fn act(t: &Tools<'_>, args: &JsonObject) -> Result<Vec<ContentBlock>, Tool
         check_action(action).map_err(|e| bad(format!("action {}: {}", i + 1, e.0)))?;
     }
     let serial = target(t).await?;
-    let nodes = if a.actions.iter().any(needs_tree) {
-        dump_tree(t, &serial).await?.0
-    } else {
-        Vec::new()
-    };
-    let mut steps: Vec<Step> = Vec::new();
-    for (i, action) in a.actions.iter().enumerate() {
-        match plan(action, &nodes) {
-            Ok(step) => steps.push(step),
-            Err(e) => return Err(bad(format!("action {}: {e}", i + 1))),
-        }
-    }
+    let mut cached: Option<Vec<Node>> = None;
     let mut report: Vec<String> = Vec::new();
     let mut pending = String::new();
-    for (i, step) in steps.iter().enumerate() {
+    for (i, action) in a.actions.iter().enumerate() {
+        let step = if needs_tree(action) {
+            if !pending.is_empty() {
+                flush(t, &serial, &mut pending).await?;
+                cached = None;
+            }
+            let nodes = tree_for(t, &serial, &mut cached).await?;
+            plan(action, nodes).map_err(|e| bad(format!("action {}: {e}", i + 1)))?
+        } else {
+            plan(action, &[]).map_err(|e| bad(format!("action {}: {e}", i + 1)))?
+        };
         match step {
             Step::Device { script, say } => {
                 if !pending.is_empty() {
                     pending.push_str("; ");
+                    pending.push_str(SETTLE);
+                    pending.push_str("; ");
                 }
-                pending.push_str(script);
+                pending.push_str(&script);
+                cached = None;
                 report.push(format!("{}. {say}", i + 1));
             }
             Step::App(AppOp::Launch(package)) => {
                 flush(t, &serial, &mut pending).await?;
-                launch(t, &serial, package).await?;
+                launch(t, &serial, &package).await?;
+                cached = None;
                 report.push(format!("{}. opened {package}", i + 1));
             }
             Step::App(AppOp::Stop(package)) => {
                 flush(t, &serial, &mut pending).await?;
                 run_command(
                     t,
-                    &adb_call(&serial, &format!("am force-stop {}", sh_quote(package))),
+                    &adb_call(&serial, &format!("am force-stop {}", sh_quote(&package))),
                     20,
                 )
                 .await?;
+                cached = None;
                 report.push(format!("{}. stopped {package}", i + 1));
             }
             Step::App(AppOp::List(filter)) => {
@@ -1547,7 +1631,9 @@ async fn act(t: &Tools<'_>, args: &JsonObject) -> Result<Vec<ContentBlock>, Tool
             }
             Step::Wait { text, timeout } => {
                 flush(t, &serial, &mut pending).await?;
-                let seen = wait_for_text(t, &serial, text, *timeout).await?;
+                let found = wait_for_text(t, &serial, &text, timeout).await?;
+                let seen = found.is_some();
+                cached = found;
                 report.push(if seen {
                     format!("{}. \"{text}\" is on the screen", i + 1)
                 } else {
@@ -1562,7 +1648,7 @@ async fn act(t: &Tools<'_>, args: &JsonObject) -> Result<Vec<ContentBlock>, Tool
         }
     }
     flush(t, &serial, &mut pending).await?;
-    let mut out = format!("LucinaPhone ({serial}): {} action(s).\n", steps.len());
+    let mut out = format!("LucinaPhone ({serial}): {} action(s).\n", a.actions.len());
     out.push_str(&report.join("\n"));
     if a.return_tree.unwrap_or(true) {
         let (nodes, foreground) = dump_tree(t, &serial).await?;
@@ -1619,30 +1705,73 @@ async fn mfa(t: &Tools<'_>, args: &JsonObject) -> Result<Vec<ContentBlock>, Tool
     }
 }
 
+/// Verify the expected Authenticator app is actually in the foreground before
+/// typing a 2-digit approval code or scraping 6-digit codes (LS-R070 F5).
+fn check_foreground(
+    serial: &str,
+    foreground: Option<&str>,
+    expected_pkg: &str,
+) -> Result<(), ToolError> {
+    let ok = foreground.is_some_and(|f| {
+        f.starts_with(expected_pkg)
+            && matches!(f.as_bytes().get(expected_pkg.len()), None | Some(b'/'))
+    });
+    if ok {
+        return Ok(());
+    }
+    let seen = foreground.unwrap_or("unknown");
+    Err(bad(format!(
+        "LucinaPhone ({serial}): expected {expected_pkg} in the foreground, but saw {seen} — refused to act so nothing is typed into or read from another app."
+    )))
+}
+
+/// Derive an on-screen vertical pull-to-refresh swipe `(x, y1, x, y2)` from the
+/// parsed tree's bounds, falling back to `(270, 300) -> (270, 720)` when no
+/// bounds are available (LS-R070 F6).
+fn pull_refresh_swipe(nodes: &[Node]) -> (i32, i32, i32, i32) {
+    let mut max_x = 0i32;
+    let mut max_y = 0i32;
+    for n in nodes {
+        let nums: Vec<i32> = n
+            .bounds
+            .split(|c: char| !c.is_ascii_digit() && c != '-')
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        if nums.len() == 4 {
+            max_x = max_x.max(nums[2]);
+            max_y = max_y.max(nums[3]);
+        }
+    }
+    if max_x < 40 || max_y < 80 {
+        return (270, 300, 270, 720);
+    }
+    let mid_x = (max_x / 2).clamp(1, max_x - 1);
+    let y1 = (max_y / 4).clamp(1, max_y - 2);
+    let y2 = (max_y * 3 / 5).clamp(y1 + 1, max_y - 1);
+    (mid_x, y1, mid_x, y2)
+}
+
 /// Answer a Microsoft Authenticator number-matching prompt: the code is typed
 /// into the prompt and never reported, logged or stored.
 async fn approve_microsoft(t: &Tools<'_>, code: &str) -> Result<Vec<ContentBlock>, ToolError> {
     let serial = target(t).await?;
     launch(t, &serial, MS_AUTHENTICATOR).await?;
-    let mut nodes = dump_tree(t, &serial).await?.0;
+    let (mut nodes, mut foreground) = dump_tree(t, &serial).await?;
+    check_foreground(&serial, foreground.as_deref(), MS_AUTHENTICATOR)?;
     let asks = prompt(&nodes).is_some();
     if !asks {
-        // Number matching is a dialog; one pull-to-refresh brings it up.
+        // Number matching is a dialog; one on-screen pull-to-refresh brings it up.
+        let (x1, y1, x2, y2) = pull_refresh_swipe(&nodes);
         run_command(
             t,
-            &adb_call(
-                &serial,
-                &format!(
-                    "input swipe {} 400 {} 1100 600",
-                    MAX_COORD / 2,
-                    MAX_COORD / 2
-                ),
-            ),
+            &adb_call(&serial, &format!("input swipe {x1} {y1} {x2} {y2} 600")),
             20,
         )
         .await?;
         tokio::time::sleep(Duration::from_millis(1200)).await;
-        nodes = dump_tree(t, &serial).await?.0;
+        (nodes, foreground) = dump_tree(t, &serial).await?;
+        check_foreground(&serial, foreground.as_deref(), MS_AUTHENTICATOR)?;
     }
     let Some(field) = prompt(&nodes) else {
         return Ok(vec![ContentBlock::text(format!(
@@ -1675,7 +1804,8 @@ async fn read_codes(t: &Tools<'_>, app: MfaApp) -> Result<Vec<ContentBlock>, Too
         MfaApp::Google => GOOGLE_AUTHENTICATOR,
     };
     launch(t, &serial, package).await?;
-    let (nodes, _) = dump_tree(t, &serial).await?;
+    let (nodes, foreground) = dump_tree(t, &serial).await?;
+    check_foreground(&serial, foreground.as_deref(), package)?;
     let codes = totp_codes(&nodes);
     if codes.is_empty() {
         return Ok(vec![ContentBlock::text(format!(
@@ -2249,6 +2379,8 @@ mod tests {
         let c = dump_command("192.168.240.112:5555");
         assert_eq!(c.matches("-s 192.168.240.112:5555").count(), 5);
         assert!(c.contains(M_DUMP) && c.contains(M_FOCUS), "{c}");
+        assert!(c.contains(M_DUMP_FAIL), "{c}");
+        assert!(!c.contains("pkill"), "pkill must not be used: {c}");
         assert!(c.contains("uiautomator dump /sdcard/lucina-phone.xml"));
         assert!(c.contains("rm -f /sdcard/lucina-phone.xml"));
         assert!(c.contains("exec-out cat /sdcard/lucina-phone.xml"));
@@ -2259,5 +2391,71 @@ mod tests {
         assert!(g.contains("getprop ro.product.model"));
         assert!(g.contains(M_PROPS));
         assert!(!guard_command(None).contains(M_PROPS));
+    }
+
+    #[test]
+    fn unverified_or_unsafe_devices_are_refused() {
+        // Configured serial with empty adb model and empty getprop fails closed (F2).
+        let blank = format!(
+            "List of devices attached\n{DEFAULT_SERIAL} device transport_id:1\n{M_PROPS}\n\n\n"
+        );
+        assert_eq!(
+            resolve(Some(DEFAULT_SERIAL), &blank),
+            Err(TargetError::NotPhone("unknown".to_owned()))
+        );
+        // Discovery branch skips unsafe serials even if their model matches (F1).
+        let unsafe_dev = "List of devices attached\n\
+            bad;serial device product:waydroid_x86_64 model:Nothing_CMF_Phone_1\n";
+        assert_eq!(resolve(None, unsafe_dev), Err(TargetError::NoDevices));
+    }
+
+    #[test]
+    fn historical_notifications_are_excluded_and_when_falls_back() {
+        let dump = "Current Notification Manager (pid 1234)\n \
+          NotificationRecord: key=0|com.whatsapp|1|100|null|10033\n \
+            pkg=com.whatsapp user=UserHandle{0} id=1 tag=null\n \
+            android.title=String (Active)\n \
+            android.text=String (Hello)\n \
+            postTime=2025-12-15T09:51:00Z\n \
+            when=1765792260000\n \
+          Historical Notifications:\n \
+          NotificationRecord: key=0|com.whatsapp|2|100|null|10033\n \
+            pkg=com.whatsapp user=UserHandle{0} id=2 tag=null\n \
+            android.title=String (Dismissed)\n \
+            android.text=String (Old)\n \
+            postTime=1765792000000\n";
+        let notes = parse_notifications(dump, MAX_NOTES);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].title, "Active");
+        assert_eq!(notes[0].when_ms, 1_765_792_260_000);
+    }
+
+    #[test]
+    fn pull_refresh_swipe_stays_inside_screen_bounds() {
+        let n = nodes(PROMPT);
+        let (x1, y1, x2, y2) = pull_refresh_swipe(&n);
+        assert_eq!(x1, x2);
+        assert!(x1 > 0 && x1 < 1080, "x={x1}");
+        assert!(y1 > 0 && y1 < y2 && y2 < 1920, "y1={y1}, y2={y2}");
+        // Fallback when nodes are empty stays strictly inside a 540x1200 phone screen.
+        assert_eq!(pull_refresh_swipe(&[]), (270, 300, 270, 720));
+    }
+
+    #[test]
+    fn foreground_check_matches_exact_package() {
+        assert!(check_foreground(
+            "s",
+            Some("com.azure.authenticator/com.microsoft.Main"),
+            MS_AUTHENTICATOR
+        )
+        .is_ok());
+        assert!(check_foreground("s", Some("com.whatsapp/.Home"), MS_AUTHENTICATOR).is_err());
+        assert!(check_foreground(
+            "s",
+            Some("com.azure.authenticator.evil/.Main"),
+            MS_AUTHENTICATOR
+        )
+        .is_err());
+        assert!(check_foreground("s", None, MS_AUTHENTICATOR).is_err());
     }
 }
