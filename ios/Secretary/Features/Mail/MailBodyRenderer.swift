@@ -525,7 +525,7 @@ enum MailBodyRenderer {
     private static func injectingHead(into html: String, head: String) -> String {
         if let after = endOfTag(matching: "<head[^>]*>", in: html) {
             // First in the head: everything the letter says for itself comes after and wins.
-            return html[..<after] + head + html[after...]
+            return String(html[..<after]) + head + String(html[after...])
         }
         if let after = endOfTag(matching: "<html[^>]*>", in: html) {
             return html[..<after] + "<head>" + head + "</head>" + html[after...]

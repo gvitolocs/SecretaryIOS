@@ -26,10 +26,15 @@ struct Plugin: Identifiable {
     }
 
     /// The tile's icon: the manifest's own symbol when it names one this app can draw, a puzzle piece otherwise.
+    /// The trading desk is drawn by this app, so it is a chart whatever its manifest asked for.
     static func glyph(for plugin: DynamicPlugin) -> String {
+        if isTrading(plugin.id) || plugin.icon == "chart" { return "chart.line.uptrend.xyaxis" }
         guard let icon = plugin.icon, Plugin.isSymbol(icon) else { return "puzzlepiece.extension" }
         return icon
     }
+
+    /// The plugin this app draws as its own screen instead of a web page in a pane.
+    static func isTrading(_ id: String) -> Bool { id == "lucina-trading" || id == "trading" }
 
     /// An SF Symbol is a bare word of letters, digits, dots and dashes; an asset address is not.
     static func isSymbol(_ icon: String) -> Bool {
@@ -133,7 +138,13 @@ struct PluginsView: View {
         .lucinaScreen("Plugins")
         .refreshable { await plugins.load() }
         .task { if !AppModel.isUnitTestHost { await plugins.load() } }
-        .navigationDestination(item: $openPlugin) { plugin in PluginPaneView(plugin: plugin) }
+        .navigationDestination(item: $openPlugin) { plugin in
+            if Plugin.isTrading(plugin.id) {
+                TradingScreen(plugin: plugin)
+            } else {
+                PluginPaneView(plugin: plugin)
+            }
+        }
         .navigationDestination(isPresented: $showStore) { PluginStoreView(openPlugin: $openPlugin) }
         .modifier(ConfirmPluginRemoval(removing: $removing) { removeNow($0) })
         // The Server tile's badge ("2 need attention"): one look when the tab first shows.
