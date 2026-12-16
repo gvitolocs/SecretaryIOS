@@ -3690,7 +3690,7 @@ fn browser_text(v: &Value) -> String {
     let h = first_str(v, &["browser/howToEnable"]);
     if !h.is_empty() {
         if !h.is_empty() {
-            out.push_str(&format!(" {}", oneline(h, 200)));
+            out.push_str(&format!(" {}", oneline(&h, 200)));
         }
     }
     out.push('\n');
