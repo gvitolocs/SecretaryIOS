@@ -120,6 +120,52 @@ pub fn port_brief(
     md
 }
 
+/// The brief for a `command` source upstream whose news are Pokoin new sets
+/// (`cardtrader-expansions`): what was detected, and the checklist to integrate it.
+pub fn new_set_brief(up: &Upstream, cs: &ChangeSet, workspace_cwd: &str) -> String {
+    let latest = cs.latest.as_deref().unwrap_or("the latest check");
+    let checked = cs.commits.first().map(|c| c.date.as_str()).unwrap_or("?");
+    let mut md = format!(
+        "# Pokoin New-Set Integration Brief: {name} {latest}\n\n\
+         **Goal:** integrate the new CardTrader expansions into Pokoin ({ours}).\n\n\
+         - Upstream: {url}\n- Checked: {checked}\n- Workspace: `{workspace_cwd}`\n",
+        name = up.name,
+        ours = up.ours_label(),
+        url = up.url,
+        checked = checked,
+    );
+    if !up.rely_on.is_empty() {
+        md.push_str(&format!("- Games: {}\n", up.rely_on.join(", ")));
+    }
+
+    if !cs.commits.is_empty() {
+        md.push_str(&format!(
+            "\n## Detected expansions ({})\n\n{}\n",
+            cs.commits_total,
+            cs.commits
+                .iter()
+                .map(|c| format!("- {}", c.subject))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    } else {
+        md.push_str("\n## Detected expansions\n\nNothing detected in this check.\n");
+    }
+
+    md.push_str(
+        "\n## Checklist\n\n\
+         1. Follow `docs/NEW_SET_IMPORT.md`: verify each detected expansion is imported into the \
+         Pokoin Postgres DBs and that its blueprints exist.\n\
+         2. Add the expansion symbol PNG for every new set.\n\
+         3. Update the vocabulary when a set brings new card names or artists.\n\
+         4. For Pokémon sets, run `pokoin-newset` to do OCR, artists, layout and Cardmarket links.\n\
+         5. Verify the public API and CDN with `scripts/check-new-set.sh`.\n\
+         6. Open a PR with the changes — never push directly to `main`.\n\
+         7. Record completion with `ops_record` under `project = \"pokoin\"`.\n",
+    );
+    md
+}
+
 /// The draft plan for contributing one of our improvements back.
 pub fn contrib_brief(up: &Upstream, c: &Contrib) -> String {
     let base = up.url.trim_end_matches('/');
@@ -190,5 +236,37 @@ mod tests {
         assert!(md.contains("https://github.com/a/x/blob/main/CONTRIBUTING.md"));
         assert_eq!(md.to_lowercase().matches("push").count(), 1, "{md}");
         assert!(md.contains("Do not push"));
+    }
+
+    #[test]
+    fn new_set_brief_lists_the_expansions() {
+        use crate::fetch::{ChangeSet, Commit};
+        let up = upstream();
+        let cs = ChangeSet {
+            id: "cardtrader-expansions".into(),
+            latest: Some("ct-abc123def456".into()),
+            commits_total: 1,
+            commits_known: true,
+            commits: vec![Commit {
+                sha7: "ct42".into(),
+                date: "2026-12-14T10:00:00Z".into(),
+                subject: "[pokemon] SV10 — Prismatic Evolutions (ct_id=42)".into(),
+            }],
+            ..ChangeSet::default()
+        };
+        let md = new_set_brief(&up, &cs, "/w/new-sets");
+        assert!(md.starts_with("# Pokoin New-Set Integration Brief: X ct-abc123def456"));
+        assert!(md.contains("docs/NEW_SET_IMPORT.md"));
+        assert!(md.contains("scripts/check-new-set.sh"));
+        assert!(md.contains("pokoin-newset"));
+        assert!(md.contains("[pokemon] SV10 — Prismatic Evolutions (ct_id=42)"));
+        assert!(md.contains("never push directly to `main`"));
+        assert!(md.contains("ops_record"));
+        assert!(md.contains("`project = \"pokoin\"`"));
+        assert!(md.contains("2026-12-14T10:00:00Z"));
+
+        let empty = ChangeSet::default();
+        let md = new_set_brief(&up, &empty, "/w/new-sets");
+        assert!(md.contains("Nothing detected in this check."));
     }
 }

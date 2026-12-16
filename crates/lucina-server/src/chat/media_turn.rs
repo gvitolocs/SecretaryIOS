@@ -274,7 +274,10 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
     // search, maybe a second search, read, answer; a read shows up to 12 000 characters.
     let cfg = AgentConfig {
         // Looking at a photo can wait for the GPU and a cold model load.
-        deadline: st.cfg.turn_deadline.max(std::time::Duration::from_secs(420)),
+        deadline: st
+            .cfg
+            .turn_deadline
+            .max(std::time::Duration::from_secs(420)),
         max_rounds: 5,
         max_tool_output_chars: 20_000,
         ..AgentConfig::default()

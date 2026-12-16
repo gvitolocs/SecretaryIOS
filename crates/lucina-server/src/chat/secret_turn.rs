@@ -13,8 +13,8 @@ use std::sync::Arc;
 use lucina_llm::Message;
 use lucina_store::timeline::Meta;
 use lucina_tools::agent::{self, AgentConfig, ToolRecord};
-use lucina_tools::tools::secret_tile::SecretCardTool;
 use lucina_tools::tools::secret_keep::{SecretKeepTool, SecretProjectTool, SecretScanTool};
+use lucina_tools::tools::secret_tile::SecretCardTool;
 use lucina_tools::{Ctx, Origin, Registry};
 
 use super::{Finish, Turn};
@@ -49,15 +49,33 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
         return None;
     }
     let mut reg = Registry::new();
-    reg.register(Arc::new(SecretCardTool { opener: st.secret_cards.clone() })).ok()?;
+    reg.register(Arc::new(SecretCardTool {
+        opener: st.secret_cards.clone(),
+    }))
+    .ok()?;
     if st.secret_keep.cfg.enabled && !selftest {
-        reg.register(Arc::new(SecretKeepTool { keeper: st.secret_keep.clone() })).ok()?;
-        reg.register(Arc::new(SecretScanTool { keeper: st.secret_keep.clone() })).ok()?;
-        reg.register(Arc::new(SecretProjectTool { keeper: st.secret_keep.clone() })).ok()?;
+        reg.register(Arc::new(SecretKeepTool {
+            keeper: st.secret_keep.clone(),
+        }))
+        .ok()?;
+        reg.register(Arc::new(SecretScanTool {
+            keeper: st.secret_keep.clone(),
+        }))
+        .ok()?;
+        reg.register(Arc::new(SecretProjectTool {
+            keeper: st.secret_keep.clone(),
+        }))
+        .ok()?;
     }
     // `try_turn` returned early for anything but the owner's own surface.
-    let ctx = Ctx::new(st.tool_env.clone(), &t.channel, &t.session).with_origin(Origin::Owner).owner_turn();
-    let extra = format!("{} {GUIDE} {}", t.extra_system, st.secret_cards.guide(&t.session));
+    let ctx = Ctx::new(st.tool_env.clone(), &t.channel, &t.session)
+        .with_origin(Origin::Owner)
+        .owner_turn();
+    let extra = format!(
+        "{} {GUIDE} {}",
+        t.extra_system,
+        st.secret_cards.guide(&t.session)
+    );
     let system = st.planner.prompts.agent_system(
         t.platform_label(),
         &t.message,
@@ -77,11 +95,24 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
         ..AgentConfig::default()
     };
     let on_tool = |_: &ToolRecord| {};
-    match agent::run(st.model.as_ref(), &reg, msgs, &ctx, &st.pending, &cfg, &on_tool).await {
+    match agent::run(
+        st.model.as_ref(),
+        &reg,
+        msgs,
+        &ctx,
+        &st.pending,
+        &cfg,
+        &on_tool,
+    )
+    .await
+    {
         Ok(out) if !out.text.is_empty() => {
             let calls = out.records.len();
             tracing::info!(calls, "secret turn");
-            Some(Finish::reply(out.text.clone(), ACTION).with(format!("[secret request: {calls} call(s)]"), Some(Meta::kind("secret_turn"))))
+            Some(Finish::reply(out.text.clone(), ACTION).with(
+                format!("[secret request: {calls} call(s)]"),
+                Some(Meta::kind("secret_turn")),
+            ))
         }
         Ok(_) => None,
         Err(e) => {
