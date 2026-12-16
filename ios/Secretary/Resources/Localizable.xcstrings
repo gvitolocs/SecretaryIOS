@@ -15535,6 +15535,22 @@
         }
       }
     },
+    "Open highlight cover" : {
+      "localizations" : {
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Åbn højdepunktsomslag"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apri la copertina della storia in evidenza"
+          }
+        }
+      }
+    },
     "Open iOS Settings" : {
       "localizations" : {
         "da" : {
