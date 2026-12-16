@@ -215,9 +215,9 @@ pub fn decrypt_whatsapp_media(
     let mut buf = ciphertext.to_vec();
     let mut decryptor = cbc::Decryptor::<aes::Aes256>::new_from_slices(&cipher_key, &iv)
         .map_err(|_| "the derived WhatsApp media key was rejected")?;
-    decryptor
-        .decrypt_blocks_mut(&mut buf)
-        .map_err(|_| "the WhatsApp media ciphertext could not be decrypted")?;
+    for chunk in buf.chunks_exact_mut(16) {
+        decryptor.decrypt_block_mut(chunk.into());
+    }
     unpad(buf)
 }
 
@@ -257,21 +257,22 @@ pub struct MsgstoreRow {
 
 /// The rows around one notification: the six nearest messages that carry media, however the notification's
 /// own time relates to the row's. Every text field comes back `hex(...)`, so nothing inside a caption can
-/// end the field or the row.
+/// end the field or the row. The SQL holds no single quotes at all: `sudo waydroid shell --` strips the
+/// ones inside a quoted argument before sqlite3 ever sees them.
 pub fn msgstore_query(ts_min: i64, ts_max: i64, ts: i64) -> String {
     format!(
         "SELECT m._id, m.timestamp, m.message_type, \
-hex(COALESCE(mm.mime_type, '')), \
-hex(COALESCE(mm.file_path, '')), \
-hex(COALESCE(mm.media_key, '')), \
-hex(COALESCE(mm.direct_path, '')), \
-hex(COALESCE(mm.media_name, '')), \
-hex(COALESCE(m.text_data, '')) \
+hex(mm.mime_type), \
+hex(mm.file_path), \
+hex(mm.media_key), \
+hex(mm.direct_path), \
+hex(mm.media_name), \
+hex(m.text_data) \
 FROM message m \
 JOIN message_media mm ON mm.message_row_id = m._id \
 WHERE m.from_me = 0 \
 AND m.timestamp BETWEEN {ts_min} AND {ts_max} \
-AND (mm.file_path != '' OR (mm.direct_path != '' AND length(mm.media_key) = 32)) \
+AND (length(mm.file_path) > 0 OR (length(mm.direct_path) > 0 AND length(mm.media_key) = 32)) \
 ORDER BY abs(m.timestamp - {ts}) ASC, m._id DESC \
 LIMIT {ROW_LIMIT};"
     )
@@ -287,7 +288,7 @@ fn parse_msgstore_row(line: &str) -> Option<MsgstoreRow> {
     if fields.len() != 9 {
         return None;
     }
-    let number = |s: &str| s.trim().parse::<i64>().ok()?;
+    let number = |s: &str| s.trim().parse::<i64>().ok();
     Some(MsgstoreRow {
         row_id: number(fields[0])?,
         timestamp: number(fields[1])?,
@@ -324,7 +325,7 @@ fn unhex_bytes(field: &str) -> Option<Vec<u8>> {
 
 /// The row that is this notification's file: the one whose text is the caption, else the one whose kind the
 /// row matches, else the nearest.
-pub fn select_best_row(rows: &[MsgstoreRow], hint: &MediaHint) -> Option<&MsgstoreRow> {
+pub fn select_best_row<'a>(rows: &'a [MsgstoreRow], hint: &MediaHint) -> Option<&'a MsgstoreRow> {
     let caption = hint.caption.trim();
     if !caption.is_empty() {
         if let Some(row) = rows
@@ -382,9 +383,8 @@ fn mime_for_kind(kind: MediaKind) -> &'static str {
 
 /// The extension a name gets from its mime.
 fn ext_for_mime(mime: &str) -> &'static str {
-    let subtype = mime
-        .trim()
-        .to_ascii_lowercase()
+    let lower = mime.trim().to_ascii_lowercase();
+    let subtype = lower
         .split('/')
         .nth(1)
         .unwrap_or("")
@@ -470,7 +470,7 @@ pub fn is_safe_rel_path(p: &str) -> bool {
         && !p.starts_with('/')
         && !p.contains("..")
         && p.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | ' ' | '-'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | ' ' | '-' | '_'))
 }
 
 /// A `direct_path`: an absolute path on the CDN, with nothing a URL could not hold.
@@ -703,9 +703,9 @@ mod tests {
         buf.extend(std::iter::repeat_n(pad as u8, pad));
         let mut encryptor = cbc::Encryptor::<aes::Aes256>::new_from_slices(&cipher_key, &iv)
             .expect("the derived key is a valid AES-256 key");
-        encryptor
-            .encrypt_blocks_mut(&mut buf)
-            .expect("the padded buffer is a whole number of blocks");
+        for chunk in buf.chunks_exact_mut(16) {
+            encryptor.encrypt_block_mut(chunk.into());
+        }
         let mut mac = Hmac::<Sha256>::new_from_slice(&mac_key).expect("the derived key is valid");
         mac.update(&iv);
         mac.update(&buf);
@@ -892,7 +892,9 @@ mod tests {
         buf[14] = 7;
         let mut encryptor = cbc::Encryptor::<aes::Aes256>::new_from_slices(&cipher_key, &iv)
             .expect("the derived key is valid");
-        encryptor.encrypt_blocks_mut(&mut buf).unwrap();
+        for chunk in buf.chunks_exact_mut(16) {
+            encryptor.encrypt_block_mut(chunk.into());
+        }
         let mut mac = Hmac::<Sha256>::new_from_slice(&mac_key).unwrap();
         mac.update(&iv);
         mac.update(&buf);
@@ -900,6 +902,13 @@ mod tests {
         enc.extend_from_slice(&mac.finalize().into_bytes()[..10]);
         let err = decrypt_whatsapp_media(&enc, &key(3), MediaKind::Image).unwrap_err();
         assert!(err.contains("PKCS#7"), "{err}");
+    }
+
+    #[test]
+    fn msgstore_query_never_holds_a_single_quote() {
+        // `sudo waydroid shell --` strips `''` inside the SQL before sqlite3 sees it, so no quote may
+        // ever creep back into it.
+        assert!(!msgstore_query(1, 2, 1).contains('\''));
     }
 
     #[test]
@@ -963,6 +972,9 @@ mod tests {
         assert!(!is_safe_rel_path("Media/../../etc/shadow"));
         assert!(!is_safe_rel_path("Media/$(whoami).jpg"));
         assert!(is_safe_rel_path("Media/WhatsApp Business Images/IMG.jpg"));
+        assert!(is_safe_rel_path(
+            "WhatsApp Documents/2026-11/WA_20261216_WA0001.jpg"
+        ));
         assert!(is_safe_rel_path("WhatsApp Documents/2026-11/report-1.pdf"));
         assert!(!is_safe_direct_path("v/t62.abc"));
         assert!(!is_safe_direct_path("/v/t62 abc"));
