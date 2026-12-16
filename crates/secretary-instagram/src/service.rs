@@ -36,13 +36,16 @@ const TTL_POSTS: Duration = Duration::from_secs(300);
 const TTL_STORIES: Duration = Duration::from_secs(120);
 const TTL_HIGHLIGHTS: Duration = Duration::from_secs(600);
 const TTL_EMPTY_TRAY: Duration = Duration::from_secs(60);
+/// How long a name the backend answered 404 for is answered from the store: an app that retries a
+/// dead profile must not put the backend through it for ever (IGB-11).
+const TTL_NOT_FOUND: Duration = TTL_EMPTY_TRAY;
 const TTL_RESOLVE: Duration = Duration::from_secs(600);
 const TTL_FIRST_PAGE: Duration = Duration::from_secs(24 * 3600);
 /// How old a cached answer may be and still be shown while a fresh one is fetched behind it.
 /// More than the warmer's 23 h, so a watched account always opens at once. (Instagram's CDN URLs
 /// in it stay valid for days; media already fetched is served from the disk cache anyway.)
 const STALE_MAX: Duration = Duration::from_secs(2 * 24 * 3600);
-/// Items in one answer from the store; the next ones are `d<offset>` cursors.
+/// Items in one answer from the store; the next ones are asked for with the id the page ended with.
 const DISK_PAGE: usize = 48;
 /// A refresh that failed is not tried again sooner.
 const REFRESH_RETRY_SECS: i64 = 60;
@@ -52,15 +55,61 @@ const MAX_REFRESH_PAGES: usize = 5;
 /// A download that failed for good (its CDN link has expired) is left alone this long; a refresh
 /// meanwhile brings a fresh link only for an item still up.
 const MIRROR_RETRY_SECS: i64 = 6 * 3600;
-/// What a first fill costs the backfill's daily budget: bundle, stories, reels, tray.
-const SEED_CALLS: usize = 4;
 const STORY_LIFE_SECS: i64 = 24 * 3600;
 /// `fetched_at` of a first answer that may have come from an older JSON copy: asked, and out of
 /// date, so the refresh behind it runs (it costs no backend call if a fresh answer is in the cache).
 const ASK_AGAIN: i64 = 1;
 
-/// Per cache key, the lock a backend fetch holds ([`Service::fetch_shared`]).
-type Flights = Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+/// One key's fetches, on two lanes ([`Service::fetch_shared`]): an owner's request never queues
+/// behind a background refresh of the same key, and a refresh never waits behind an owner. One lock
+/// shared between them is what let a refresh that is only sitting out its yield hold up the owner
+/// (IGB-01). Two lanes can then fetch one key at the same time: the answer is the same, and the one
+/// gate in `upstream` still keeps the backend at its spacing.
+///
+/// `waiters` counts who is registered on it, which is when the entry may go (IGB-07).
+#[derive(Default)]
+struct Flight {
+    owner: tokio::sync::Mutex<()>,
+    background: tokio::sync::Mutex<()>,
+    waiters: AtomicUsize,
+}
+
+/// One key's lanes, shared so the last waiter can take the entry out of the map.
+type Slots = Arc<std::sync::Mutex<HashMap<String, Arc<Flight>>>>;
+
+/// A registered waiter on one key's lanes, held for the whole fetch — the waiting and the asking.
+/// A request the client gave up on leaves nothing behind in the map either (IGB-07).
+struct Slot {
+    slots: Slots,
+    key: String,
+    flight: Arc<Flight>,
+}
+
+fn register(slots: &Slots, key: &str) -> Slot {
+    let mut m = slots.lock().unwrap_or_else(|e| e.into_inner());
+    let flight = m.entry(key.to_string()).or_default().clone();
+    // Counted here, under the map's lock: a waiter is never missed by the one that leaves.
+    flight.waiters.fetch_add(1, Ordering::SeqCst);
+    Slot {
+        slots: slots.clone(),
+        key: key.to_string(),
+        flight,
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut m = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        // Ours was the last name on those lanes. A newer entry for the same key belongs to its own
+        // waiters and stays.
+        if self.flight.waiters.fetch_sub(1, Ordering::SeqCst) == 1
+            && m.get(&self.key)
+                .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
+        {
+            m.remove(&self.key);
+        }
+    }
+}
 
 /// Whose fetch it is: the owner waits for it; a refresh behind a cached copy yields to the owner.
 #[derive(Clone, Copy)]
@@ -82,9 +131,30 @@ fn nonempty_tray(text: &str) -> bool {
 const MAX_SAVE_ITEMS: usize = 50;
 const MAX_RESIGN: usize = 500;
 
+/// Where a page of the store starts: after an item that was named (IGB-12), or, for a cursor
+/// written before 2026-12, at an offset into the feed.
+enum Anchor {
+    Id(String),
+    Offset(usize),
+}
+
 /// The offset in a `d<offset>` cursor (a page of the store, not of the backend).
 fn disk_offset(cursor: &str) -> Option<usize> {
     cursor.strip_prefix('d')?.parse().ok()
+}
+
+/// A store cursor: `id:<item id>` is what this service writes, `d<offset>` what older answers and
+/// older clients still carry. Anything else is the backend's own cursor.
+fn store_cursor(c: &str) -> Option<Anchor> {
+    if let Some(id) = c.strip_prefix("id:") {
+        return (!id.is_empty()).then(|| Anchor::Id(id.to_string()));
+    }
+    disk_offset(c).map(Anchor::Offset)
+}
+
+/// The cursor naming the item a store page ended with.
+fn disk_cursor(id: &str) -> String {
+    format!("id:{id}")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -131,6 +201,9 @@ pub struct ServiceConfig {
     pub notify_token_file: Option<PathBuf>,
     pub watch: WatchConfig,
     pub mirror: MirrorConfig,
+    /// How long one refresh of an account may take, from its first request to its last: past it the
+    /// kinds that are left wait for the next pass, so `refreshing` always settles (IGB-02).
+    pub refresh_budget: Duration,
 }
 
 /// The slow background download of what opened and watched profiles show.
@@ -167,6 +240,7 @@ impl ServiceConfig {
             notify_token_file: None,
             watch: WatchConfig::default(),
             mirror: MirrorConfig::default(),
+            refresh_budget: Duration::from_secs(120),
         }
     }
 }
@@ -183,7 +257,8 @@ struct MirrorQueue {
     day: String,
     day_bytes: u64,
     backfill_day: String,
-    backfill_calls: u32,
+    /// Calls that actually reached the backend, charged as they were made (IGB-05).
+    backfill_calls: u64,
     /// Files fetched and bytes since the last log line.
     done: u64,
     done_bytes: u64,
@@ -307,15 +382,17 @@ pub struct Service {
     cfg: ServiceConfig,
     http: reqwest::Client,
     notifier: Notifier,
-    inflight: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// The same for backend JSON: one fetch per cache key at a time ([`Service::fetch_shared`]).
-    json_flights: Flights,
+    /// One download per media key at a time ([`Service::media_file`]).
+    inflight: Slots,
+    /// The same for backend JSON ([`Service::fetch_shared`]).
+    json_slots: Slots,
     /// The warmer does nothing until then (a 429 sets it).
     warmer_paused_until: std::sync::Mutex<Option<tokio::time::Instant>>,
     /// Wakes the warmer (a newly watched account).
     pub wake: Notify,
-    /// Accounts and highlights being refreshed, and when each was last tried.
-    refreshes: std::sync::Mutex<(HashSet<String>, HashMap<String, i64>)>,
+    /// Accounts and highlights being refreshed, and when each was last tried. Shared with the
+    /// claims, which end a refresh whether or not it came back ([`RefreshClaim`], IGB-05).
+    refreshes: Arc<std::sync::Mutex<(HashSet<String>, HashMap<String, i64>)>>,
     mirror: std::sync::Mutex<MirrorQueue>,
     /// Wakes the background download (something was queued).
     mirror_wake: Notify,
@@ -336,6 +413,24 @@ impl<'a> OwnerMedia<'a> {
 impl Drop for OwnerMedia<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A refresh under way, for an account or a highlight. The claim is the refresh's task's to keep:
+/// whatever ends the pass — an answer, an error, a future that was dropped on a restart — the key
+/// is free again, so a stuck claim cannot leave an account saying `refreshing` for ever (IGB-05).
+struct RefreshClaim {
+    refreshes: Arc<std::sync::Mutex<(HashSet<String>, HashMap<String, i64>)>>,
+    key: String,
+}
+
+impl Drop for RefreshClaim {
+    fn drop(&mut self) {
+        self.refreshes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .remove(&self.key);
     }
 }
 
@@ -435,6 +530,23 @@ fn shortcode_of(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// Where a store cursor points: behind the item it names. A name that is no longer in the list (the
+/// feed grew past its cap, a story went) is the end of what is known, so the page comes out empty
+/// and the backend's own cursor takes over (IGB-12).
+fn store_start<T, F>(items: &[T], cursor: Option<&str>, id_of: F) -> usize
+where
+    F: Fn(&T) -> &str,
+{
+    match cursor.and_then(store_cursor) {
+        None => 0,
+        Some(Anchor::Offset(o)) => o.min(items.len()),
+        Some(Anchor::Id(id)) => items
+            .iter()
+            .position(|m| id_of(m) == id.as_str())
+            .map_or(items.len(), |i| i + 1),
+    }
+}
+
 impl Service {
     pub fn new(
         up: Upstream,
@@ -472,7 +584,9 @@ impl Service {
             cache: Arc::new(cache),
             recent,
             signer,
-            watch: WatchStore::open(Some(cfg.state_dir.join("watch.json"))),
+            // A watch list that cannot be read is not started over: the owner's whole reason for
+            // this service is the accounts on it (IGB-04).
+            watch: WatchStore::open(Some(cfg.state_dir.join("watch.json")))?,
             archive: Archive::open(Some(cfg.state_dir.join("archive.json"))),
             notifier: Notifier {
                 url: cfg.notify_url.clone(),
@@ -481,8 +595,8 @@ impl Service {
             },
             cfg,
             http,
-            inflight: std::sync::Mutex::new(HashMap::new()),
-            json_flights: Flights::default(),
+            inflight: Slots::default(),
+            json_slots: Slots::default(),
             warmer_paused_until: std::sync::Mutex::new(None),
             wake: Notify::new(),
             refreshes: Default::default(),
@@ -583,15 +697,15 @@ impl Service {
         })
     }
 
-    /// One page of a feed from the store: `DISK_PAGE` items from `offset`. Past the end of what is
+    /// One page of a feed from the store: `DISK_PAGE` items from `cursor`. Past the end of what is
     /// known the cursor is the backend's own, where its older items start.
-    fn feed_json(&self, feed: &Feed, offset: usize, refreshing: bool) -> Value {
-        let end = (offset + DISK_PAGE).min(feed.items.len());
-        let slice = feed.items.get(offset..end).unwrap_or(&[]);
-        let next = if end < feed.items.len() {
-            Some(format!("d{end}"))
-        } else {
-            feed.next_cursor.clone().filter(|c| !c.is_empty())
+    fn feed_page(&self, feed: &Feed, cursor: Option<&str>, refreshing: bool) -> Value {
+        let start = store_start(&feed.items, cursor, |m| m.id.as_str());
+        let end = (start + DISK_PAGE).min(feed.items.len());
+        let slice = feed.items.get(start..end).unwrap_or(&[]);
+        let next = match slice.last() {
+            Some(m) if end < feed.items.len() => Some(disk_cursor(&m.id)),
+            _ => feed.next_cursor.clone().filter(|c| !c.is_empty()),
         };
         json!({
             "items": slice.iter().filter_map(|m| self.item_json(m)).collect::<Vec<_>>(),
@@ -603,31 +717,34 @@ impl Service {
 
     /// Stories from the store: the ones up now first, then the expired ones that still have their
     /// local copy (`expired: true`).
-    fn stories_json(&self, feed: &Feed, offset: usize, refreshing: bool) -> Value {
+    fn stories_json(&self, feed: &Feed, cursor: Option<&str>, refreshing: bool) -> Value {
         let now = now_secs();
-        let items: Vec<Value> = feed
-            .items
-            .iter()
-            .filter_map(|m| {
-                // Not in the last answer; or a day old, with no answer since to say it is still up.
-                let expired = !feed.is_live(&m.id)
-                    || m.taken_at.is_some_and(|t| {
-                        now - t > STORY_LIFE_SECS && feed.fetched_at - t <= STORY_LIFE_SECS
-                    });
-                if expired && !self.has_local(&m.media_url) {
-                    return None;
-                }
-                let mut v = self.item_json(m)?;
-                if expired {
-                    v["expired"] = json!(true);
-                }
-                Some(v)
-            })
-            .collect();
-        let end = (offset + DISK_PAGE).min(items.len());
-        let next = (end < items.len()).then(|| format!("d{end}"));
+        let mut ids: Vec<&str> = Vec::new();
+        let mut items: Vec<Value> = Vec::new();
+        for m in &feed.items {
+            // Not in the last answer; or a day old, with no answer since to say it is still up.
+            let expired = !feed.is_live(&m.id)
+                || m.taken_at.is_some_and(|t| {
+                    now - t > STORY_LIFE_SECS && feed.fetched_at - t <= STORY_LIFE_SECS
+                });
+            if expired && !self.has_local(&m.media_url) {
+                continue;
+            }
+            let mut v = match self.item_json(m) {
+                Some(v) => v,
+                None => continue,
+            };
+            if expired {
+                v["expired"] = json!(true);
+            }
+            ids.push(m.id.as_str());
+            items.push(v);
+        }
+        let start = store_start(&ids, cursor, |id| *id);
+        let end = (start + DISK_PAGE).min(items.len());
+        let next = (end < items.len()).then(|| disk_cursor(ids[end - 1]));
         json!({
-            "items": items.get(offset..end).unwrap_or(&[]),
+            "items": items.get(start..end).unwrap_or(&[]),
             "nextCursor": next,
             "updatedAt": feed.fetched_at,
             "refreshing": refreshing,
@@ -694,9 +811,9 @@ impl Service {
         }
     }
 
-    /// One backend fetch per cache key at a time, in a task of its own: a request that arrives
-    /// while one is under way waits for it and takes its answer from the cache, and a client that
-    /// gives up (the web's timeout, a closed tab) does not throw the answer away.
+    /// One backend fetch per cache key and per lane at a time, in a task of its own: a request that
+    /// arrives while one is under way waits for it and takes its answer from the cache, and a client
+    /// that gives up (the web's timeout, a closed tab) does not throw the answer away.
     fn fetch_shared(
         &self,
         path: &str,
@@ -707,14 +824,18 @@ impl Service {
     ) -> tokio::task::JoinHandle<Result<String, UpstreamError>> {
         let up = self.up.clone();
         let cache = self.cache.clone();
-        let flights = self.json_flights.clone();
+        let slots = self.json_slots.clone();
         let path = path.to_string();
         tokio::spawn(async move {
-            let lock = {
-                let mut m = flights.lock().unwrap_or_else(|e| e.into_inner());
-                m.entry(key.clone()).or_default().clone()
+            // The key's lanes, held for the whole fetch: the owner's request and the refresh behind
+            // an answer never wait on each other (IGB-01), and the entry goes with the last waiter
+            // whoever left first (IGB-07).
+            let slot = register(&slots, &key);
+            let flight = slot.flight.clone();
+            let guard = match priority {
+                Priority::Owner => flight.owner.lock().await,
+                Priority::Low => flight.background.lock().await,
             };
-            let guard = lock.lock().await;
             let result = match cache.get::<String>(&key, ttl).filter(|s| keep(s)) {
                 Some(s) => Ok(s),
                 None => {
@@ -733,14 +854,8 @@ impl Service {
                     r
                 }
             };
-            {
-                let mut m = flights.lock().unwrap_or_else(|e| e.into_inner());
-                // The map's copy and ours: nobody else is waiting on this key.
-                if Arc::strong_count(&lock) <= 2 {
-                    m.remove(&key);
-                }
-            }
             drop(guard);
+            drop(slot);
             result
         })
     }
@@ -759,6 +874,8 @@ impl Service {
             d.profile = Some(bundle.profile.clone());
             d.fetched_at = now;
             d.gone = false;
+            // It answered: the name is alive again, and the next 404 starts its own window.
+            d.not_found_at = None;
             if !bundle.highlights.is_empty() {
                 d.highlights = bundle.highlights.clone();
                 d.highlights_at = now;
@@ -843,26 +960,40 @@ impl Service {
         Self::stale(doc.highlights_at, ttl)
     }
 
-    /// May a refresh of `key` start? Marks it running when it may.
-    fn claim_refresh(&self, key: &str) -> bool {
+    /// May a refresh of `key` start? Its claim, when it may: the key is marked running for as long
+    /// as the claim lives, and nothing else (IGB-05).
+    fn claim_refresh(&self, key: &str) -> Option<RefreshClaim> {
         let now = now_secs();
         let mut g = self.refreshes.lock().unwrap_or_else(|e| e.into_inner());
         if g.0.contains(key) || g.1.get(key).is_some_and(|t| now - t < REFRESH_RETRY_SECS) {
-            return false;
+            return None;
         }
         g.0.insert(key.to_string());
         g.1.insert(key.to_string(), now);
-        true
+        drop(g);
+        Some(RefreshClaim {
+            refreshes: self.refreshes.clone(),
+            key: key.to_string(),
+        })
     }
 
-    fn refresh_running(&self, key: &str) -> bool {
+    pub fn refresh_running(&self, key: &str) -> bool {
         let g = self.refreshes.lock().unwrap_or_else(|e| e.into_inner());
         g.0.contains(key)
     }
 
-    fn refresh_done(&self, key: &str) {
-        let mut g = self.refreshes.lock().unwrap_or_else(|e| e.into_inner());
-        g.0.remove(key);
+    /// A name the backend 404ed for lately: the store answers it, and the profile route says so
+    /// without asking again within the window (IGB-11).
+    fn not_found_recently(&self, user: &str) -> bool {
+        self.store
+            .profile(user)
+            .not_found_at
+            .is_some_and(|t| !Self::stale(t, TTL_NOT_FOUND))
+    }
+
+    fn mark_not_found(&self, user: &str) {
+        self.store
+            .update_profile(user, |d| d.not_found_at = Some(now_secs()));
     }
 
     /// Start what is out of date for this account, behind the answer. Says whether a refresh is
@@ -871,15 +1002,19 @@ impl Service {
         if self.refresh_running(user) {
             return true;
         }
-        if !self.account_needs_refresh(user) || !self.claim_refresh(user) {
+        if !self.account_needs_refresh(user) {
             return false;
         }
+        let Some(claim) = self.claim_refresh(user) else {
+            return false;
+        };
         let svc = self.clone();
         let user = user.to_string();
         tokio::spawn(async move {
             let started = Instant::now();
+            // The pass owns the claim: it ends with the pass, however the pass ends (IGB-05).
+            let _claim = claim;
             let r = svc.refresh_account(&user).await;
-            svc.refresh_done(&user);
             let ms = started.elapsed().as_millis() as u64;
             match r {
                 Ok(()) => tracing::info!(ms, "instagram refresh"),
@@ -906,8 +1041,31 @@ impl Service {
         }
     }
 
+    /// [`Service::low_text`] inside a refresh's own deadline: a kind that did not get to ask in
+    /// time waits for the next pass, and `refreshing` settles (IGB-02).
+    async fn low_text_until(
+        &self,
+        path: &str,
+        ttl: Duration,
+        keep: fn(&str) -> bool,
+        until: Instant,
+    ) -> Result<String, UpstreamError> {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(UpstreamError::Network);
+        }
+        match tokio::time::timeout(left, self.low_text(path, ttl, keep)).await {
+            Ok(r) => r,
+            Err(_) => {
+                tracing::warn!("instagram refresh: out of time; the rest waits for the next pass");
+                Err(UpstreamError::Network)
+            }
+        }
+    }
+
     /// What is out of date for one account: the bundle, the stories, the reels down to the first
-    /// known item, the tray. A kind that fails costs that kind; a 429 ends the pass.
+    /// known item, the tray. A kind that fails costs that kind; a 429 ends the pass. The pass has a
+    /// deadline of its own, so what it says it is doing is what it got done (IGB-02).
     pub async fn refresh_account(&self, user: &str) -> Result<(), UpstreamError> {
         fn soft(r: Result<(), UpstreamError>, what: &'static str) -> Result<(), UpstreamError> {
             match r {
@@ -919,22 +1077,28 @@ impl Service {
                 Ok(()) => Ok(()),
             }
         }
+        let until = Instant::now() + self.cfg.refresh_budget;
         if Self::stale(self.store.profile(user).fetched_at, TTL_PROFILE) {
             let path = rel(core_url::user_bundle_url(user));
-            match self.low_text(&path, TTL_PROFILE, keep_any).await {
+            match self
+                .low_text_until(&path, TTL_PROFILE, keep_any, until)
+                .await
+            {
                 Ok(text) => match parse_profile_bundle(&text) {
                     Some(b) => self.absorb_bundle(user, &b),
                     None => tracing::warn!("instagram refresh: a bundle did not parse"),
                 },
                 Err(UpstreamError::Status(404)) => {
                     // Known before: what is here is what is left. Never known: there is no such
-                    // account, and the profile route says so.
+                    // account, and the profile route says so — once per window, not once per
+                    // request (IGB-11).
                     if self.store.profile(user).profile.is_some() {
                         self.store.update_profile(user, |d| {
                             d.gone = true;
                             d.fetched_at = now_secs();
                         });
                     }
+                    self.mark_not_found(user);
                     return Ok(());
                 }
                 Err(e) => soft(Err(e), "bundle")?,
@@ -950,7 +1114,10 @@ impl Service {
             TTL_STORIES,
         ) {
             let path = rel(core_url::user_stories_url(user, None, None));
-            match self.low_text(&path, TTL_STORIES, keep_any).await {
+            match self
+                .low_text_until(&path, TTL_STORIES, keep_any, until)
+                .await
+            {
                 Ok(text) => {
                     if let Some(p) = parse_media_page(&text) {
                         self.absorb_stories(user, &p);
@@ -960,11 +1127,14 @@ impl Service {
             }
         }
         if Self::stale(self.store.feed(FeedKind::Reels, user).fetched_at, TTL_POSTS) {
-            soft(self.refresh_reels(user).await, "reels")?;
+            soft(self.refresh_reels(user, until).await, "reels")?;
         }
         if Self::tray_stale(&self.store.profile(user)) {
             let path = rel(core_url::user_highlights_url(user));
-            match self.low_text(&path, TTL_HIGHLIGHTS, nonempty_tray).await {
+            match self
+                .low_text_until(&path, TTL_HIGHLIGHTS, nonempty_tray, until)
+                .await
+            {
                 Ok(text) => {
                     let tray = parse_highlights(&text).unwrap_or_default();
                     self.store.update_profile(user, |d| {
@@ -984,8 +1154,8 @@ impl Service {
     }
 
     /// New reels: page by page until a known one comes up. The first time, one page; the older
-    /// ones come through the backfill.
-    async fn refresh_reels(&self, user: &str) -> Result<(), UpstreamError> {
+    /// ones come through the backfill. Out of the refresh's time, the pages stop there.
+    async fn refresh_reels(&self, user: &str, until: Instant) -> Result<(), UpstreamError> {
         let feed = self.store.feed(FeedKind::Reels, user);
         let known: HashSet<&str> = feed.items.iter().map(|m| m.id.as_str()).collect();
         let mut fresh: Vec<MediaItem> = Vec::new();
@@ -993,7 +1163,9 @@ impl Service {
         let mut tail = None;
         for _ in 0..MAX_REFRESH_PAGES {
             let path = users_path(user, "/reels", cursor.as_deref());
-            let text = self.low_text(&path, TTL_POSTS, keep_any).await?;
+            let text = self
+                .low_text_until(&path, TTL_POSTS, keep_any, until)
+                .await?;
             let page = parse_media_page(&text).ok_or(UpstreamError::Network)?;
             let met_known = page.items.iter().any(|m| known.contains(m.id.as_str()));
             tail = page.next_cursor.clone().filter(|c| !c.is_empty());
@@ -1018,14 +1190,22 @@ impl Service {
             return true;
         }
         let feed = self.store.feed(FeedKind::Highlight, id);
-        if !Self::stale(feed.fetched_at, TTL_HIGHLIGHTS) || !self.claim_refresh(&key) {
+        if !Self::stale(feed.fetched_at, TTL_HIGHLIGHTS) {
             return false;
         }
+        let Some(claim) = self.claim_refresh(&key) else {
+            return false;
+        };
         let svc = self.clone();
         let id = id.to_string();
         tokio::spawn(async move {
+            let _claim = claim;
+            let until = Instant::now() + svc.cfg.refresh_budget;
             let path = rel(core_url::highlight_items_url(&id, None));
-            match svc.low_text(&path, TTL_HIGHLIGHTS, keep_any).await {
+            match svc
+                .low_text_until(&path, TTL_HIGHLIGHTS, keep_any, until)
+                .await
+            {
                 Ok(text) => {
                     if let Some(p) = parse_media_page(&text) {
                         let next = p.next_cursor.clone().filter(|c| !c.is_empty());
@@ -1035,7 +1215,6 @@ impl Service {
                 }
                 Err(e) => tracing::warn!(error = %e, "instagram refresh: a highlight failed"),
             }
-            svc.refresh_done(&Self::highlight_refresh_key(&id));
         });
         true
     }
@@ -1061,12 +1240,19 @@ impl Service {
         let started = Instant::now();
         let on_disk = self.store.profile(&username).profile.is_some();
         if !on_disk {
+            // A name that was answered 404 for a moment ago is answered again from there (IGB-11).
+            if self.not_found_recently(&username) {
+                return Err(ServiceError::NotFound);
+            }
             let asked = self
                 .fetch_text(&rel(core_url::user_bundle_url(&username)), TTL_PROFILE)
                 .await;
             let text = match asked {
                 Ok(t) => t,
-                Err(ServiceError::NotFound) => return Err(ServiceError::NotFound),
+                Err(ServiceError::NotFound) => {
+                    self.mark_not_found(&username);
+                    return Err(ServiceError::NotFound);
+                }
                 Err(e) => {
                     // The backend timed out or refused: keep asking behind the error, so the
                     // owner's "Try again" finds it.
@@ -1096,7 +1282,7 @@ impl Service {
         let posts = self.store.feed(FeedKind::Posts, &username);
         Ok(json!({
             "profile": self.profile_json(profile),
-            "posts": self.feed_json(&posts, 0, refreshing),
+            "posts": self.feed_page(&posts, None, refreshing),
             "highlights": self.highlights_json(&doc.highlights),
             "updatedAt": doc.fetched_at,
             "refreshing": refreshing,
@@ -1144,7 +1330,7 @@ impl Service {
             None if feed.fetched_at > 0 => {
                 let refreshing = self.refresh_behind(&username);
                 Self::page_log("posts", true, started, refreshing);
-                Ok(self.feed_json(&feed, 0, refreshing))
+                Ok(self.feed_page(&feed, None, refreshing))
             }
             None => {
                 let page = self
@@ -1157,11 +1343,13 @@ impl Service {
                     .update_feed(FeedKind::Posts, &username, |f| f.fetched_at = ASK_AGAIN);
                 let refreshing = self.refresh_behind(&username);
                 Self::page_log("posts", false, started, refreshing);
-                Ok(self.feed_json(&self.store.feed(FeedKind::Posts, &username), 0, refreshing))
+                Ok(self.feed_page(
+                    &self.store.feed(FeedKind::Posts, &username),
+                    None,
+                    refreshing,
+                ))
             }
-            Some(c) if disk_offset(c).is_some() => {
-                Ok(self.feed_json(&feed, disk_offset(c).unwrap_or(0), false))
-            }
+            Some(c) if store_cursor(c).is_some() => Ok(self.feed_page(&feed, Some(c), false)),
             Some(c) => {
                 let page = self
                     .fetch_page(&users_path(&username, "/posts", Some(c)), TTL_POSTS)
@@ -1201,7 +1389,7 @@ impl Service {
             None if feed.fetched_at > 0 => {
                 let refreshing = self.refresh_behind(&username);
                 Self::page_log("reels", true, started, refreshing);
-                Ok(self.feed_json(&feed, 0, refreshing))
+                Ok(self.feed_page(&feed, None, refreshing))
             }
             None => {
                 let page = self
@@ -1213,11 +1401,13 @@ impl Service {
                     .update_feed(FeedKind::Reels, &username, |f| f.fetched_at = ASK_AGAIN);
                 let refreshing = self.refresh_behind(&username);
                 Self::page_log("reels", false, started, refreshing);
-                Ok(self.feed_json(&self.store.feed(FeedKind::Reels, &username), 0, refreshing))
+                Ok(self.feed_page(
+                    &self.store.feed(FeedKind::Reels, &username),
+                    None,
+                    refreshing,
+                ))
             }
-            Some(c) if disk_offset(c).is_some() => {
-                Ok(self.feed_json(&feed, disk_offset(c).unwrap_or(0), false))
-            }
+            Some(c) if store_cursor(c).is_some() => Ok(self.feed_page(&feed, Some(c), false)),
             Some(c) => {
                 let page = self
                     .fetch_page(&users_path(&username, "/reels", Some(c)), TTL_POSTS)
@@ -1241,8 +1431,8 @@ impl Service {
         let cursor = valid_cursor(cursor)?;
         let started = Instant::now();
         let feed = self.store.feed(FeedKind::Stories, &username);
-        if let Some(offset) = cursor.and_then(disk_offset) {
-            return Ok(self.stories_json(&feed, offset, false));
+        if cursor.is_some_and(|c| store_cursor(c).is_some()) {
+            return Ok(self.stories_json(&feed, cursor, false));
         }
         let on_disk = feed.fetched_at > 0;
         if !on_disk {
@@ -1262,7 +1452,7 @@ impl Service {
         Self::page_log("stories", on_disk, started, refreshing);
         Ok(self.stories_json(
             &self.store.feed(FeedKind::Stories, &username),
-            0,
+            None,
             refreshing,
         ))
     }
@@ -1311,7 +1501,7 @@ impl Service {
             None if feed.fetched_at > 0 => {
                 let refreshing = self.refresh_highlight_behind(id);
                 Self::page_log("highlight", true, started, refreshing);
-                Ok(self.feed_json(&feed, 0, refreshing))
+                Ok(self.feed_page(&feed, None, refreshing))
             }
             None => {
                 let page = self
@@ -1327,11 +1517,9 @@ impl Service {
                 self.mirror_highlight(id, &page.items);
                 let refreshing = self.refresh_highlight_behind(id);
                 Self::page_log("highlight", false, started, refreshing);
-                Ok(self.feed_json(&self.store.feed(FeedKind::Highlight, id), 0, refreshing))
+                Ok(self.feed_page(&self.store.feed(FeedKind::Highlight, id), None, refreshing))
             }
-            Some(c) if disk_offset(c).is_some() => {
-                Ok(self.feed_json(&feed, disk_offset(c).unwrap_or(0), false))
-            }
+            Some(c) if store_cursor(c).is_some() => Ok(self.feed_page(&feed, Some(c), false)),
             Some(c) => {
                 let page = self
                     .fetch_page(
@@ -1397,20 +1585,14 @@ impl Service {
         if let Some(f) = self.cached_media(&key) {
             return Ok(f);
         }
-        let lock = {
-            let mut m = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            m.entry(key.clone()).or_default().clone()
-        };
-        let guard = lock.lock().await;
+        // One download per key at a time, and the key leaves the map with the last waiter: a client
+        // that gave up on a picture used to leave its entry behind for ever (IGB-07).
+        let slot = register(&self.inflight, &key);
+        let flight = slot.flight.clone();
+        let guard = flight.owner.lock().await;
         let result = self.fetch_media(cdn, &key).await;
-        {
-            let mut m = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            // The map's copy and ours: nobody else is waiting on this key.
-            if Arc::strong_count(&lock) <= 2 {
-                m.remove(&key);
-            }
-        }
         drop(guard);
+        drop(slot);
         result
     }
 
@@ -1425,6 +1607,9 @@ impl Service {
             return Ok(f);
         }
         let tmp = self.cache.tmp_media(key);
+        // From the first byte to the rename: a type this service does not keep, a disk that will not
+        // take it, or a caller that went away, and the half file leaves with this future (IGB-06).
+        let mut part = crate::cache::PartGuard::new(tmp.clone());
         let started = Instant::now();
         let fetched = self.up.media_to_file(cdn, &tmp).await;
         let ms = started.elapsed().as_millis() as u64;
@@ -1443,6 +1628,7 @@ impl Service {
             .cache
             .commit_media(&tmp, key, ext)
             .map_err(|_| ServiceError::Upstream)?;
+        part.disarm();
         let len = std::fs::metadata(&path)
             .map_err(|_| ServiceError::Upstream)?
             .len();
@@ -1631,6 +1817,19 @@ impl Service {
         }
     }
 
+    /// The cache's own chores, on the blocking pool: the half files no request is writing any more,
+    /// the JSON no answer would use again, and the walk that makes room — which is what recomputes
+    /// `full`. None of it belongs on a worker thread, where a slow eMMC would hold up every request
+    /// that shares it (IGB-09).
+    async fn sweep_cache(&self) {
+        let cache = self.cache.clone();
+        let parts = self.up.media_timeout();
+        let r = tokio::task::spawn_blocking(move || cache.sweep(parts, STALE_MAX));
+        if let Err(e) = r.await {
+            tracing::warn!(error = %e, "instagram cache: the sweep did not run");
+        }
+    }
+
     /// The download's loop: slow, and quiet when there is nothing to do.
     pub async fn run_mirror(&self, mut stop: tokio::sync::watch::Receiver<bool>) {
         let mut last_pin = Instant::now();
@@ -1644,7 +1843,13 @@ impl Service {
             };
             if last_pin.elapsed() > Duration::from_secs(600) {
                 last_pin = Instant::now();
+                self.sweep_cache().await;
                 self.pin_kept_media();
+            }
+            // Bytes over the cap, or less that must stay: the walk settles both, and `full` with
+            // them (IGB-08).
+            if self.cache.take_evict() {
+                self.sweep_cache().await;
             }
             let rest = match outcome {
                 MirrorOutcome::Fetched | MirrorOutcome::Failed => self.cfg.mirror.interval,
@@ -1718,7 +1923,7 @@ impl Service {
                 g.backfill_day = day;
                 g.backfill_calls = 0;
             }
-            if g.backfill_calls >= self.cfg.mirror.backfill_daily_calls {
+            if g.backfill_calls >= u64::from(self.cfg.mirror.backfill_daily_calls) {
                 return false;
             }
         }
@@ -1726,14 +1931,15 @@ impl Service {
             let doc = self.store.profile(&user);
             // Watched before the store existed: fill it now, not at the next check.
             if doc.profile.is_none() && !doc.gone {
-                if !self.seed_due(&user) || !self.claim_refresh(&user) {
+                if !self.seed_due(&user) {
                     continue;
                 }
-                for _ in 0..SEED_CALLS {
-                    self.count_backfill_call();
-                }
+                let Some(_claim) = self.claim_refresh(&user) else {
+                    continue;
+                };
+                let asked = self.backend_calls();
                 let r = self.refresh_account(&user).await;
-                self.refresh_done(&user);
+                self.count_backfill_calls(self.backend_calls().saturating_sub(asked));
                 if let Err(e) = r {
                     self.backfill_failed(e, FeedKind::Reels, &user, Some(""));
                 }
@@ -1753,7 +1959,7 @@ impl Service {
                 let feed = self.store.feed(FeedKind::Highlight, &h.id);
                 if feed.fetched_at == 0 {
                     let path = rel(core_url::highlight_items_url(&h.id, None));
-                    self.count_backfill_call();
+                    let asked = self.backend_calls();
                     match self.low_text(&path, TTL_HIGHLIGHTS, keep_any).await {
                         Ok(text) => {
                             if let Some(p) = parse_media_page(&text) {
@@ -1766,6 +1972,7 @@ impl Service {
                             self.backfill_failed(e, FeedKind::Highlight, &h.id, None);
                         }
                     }
+                    self.count_backfill_calls(self.backend_calls().saturating_sub(asked));
                     return true;
                 }
                 if let Some(c) = feed.next_cursor.as_deref() {
@@ -1779,9 +1986,20 @@ impl Service {
         false
     }
 
-    fn count_backfill_call(&self) {
+    /// Requests this service made to the backend, whoever asked for them.
+    fn backend_calls(&self) -> u64 {
+        self.up.api_requests.load(Ordering::Relaxed)
+    }
+
+    /// The backfill pays for the calls it made — an answer out of the JSON cache is nothing to
+    /// account for — and pays after the pass, so a pass that was cancelled cost only what it sent
+    /// (IGB-05).
+    fn count_backfill_calls(&self, calls: u64) {
+        if calls == 0 {
+            return;
+        }
         let mut g = self.mirror.lock().unwrap_or_else(|e| e.into_inner());
-        g.backfill_calls += 1;
+        g.backfill_calls += calls;
     }
 
     async fn backfill_page(
@@ -1792,8 +2010,10 @@ impl Service {
         cursor: &str,
         path: &str,
     ) {
-        self.count_backfill_call();
-        match self.low_text(path, TTL_POSTS, keep_any).await {
+        let asked = self.backend_calls();
+        let r = self.low_text(path, TTL_POSTS, keep_any).await;
+        self.count_backfill_calls(self.backend_calls().saturating_sub(asked));
+        match r {
             Ok(text) => {
                 if let Some(p) = parse_media_page(&text) {
                     self.absorb_older(kind, owner, cursor, &p);
@@ -2031,15 +2251,25 @@ impl Service {
         Ok(self.watch_json(&acc))
     }
 
-    pub fn watch_delete(&self, raw: &str) -> Result<(), ServiceError> {
+    /// Unwatch an account. The answer is the removal; what it costs the disk is left to a task of
+    /// its own, so the owner's DELETE is never the one waiting on an eMMC (IGB-10).
+    pub fn watch_delete(self: &Arc<Self>, raw: &str) -> Result<(), ServiceError> {
         let user = normalize_username(raw).ok_or(ServiceError::BadRequest("username"))?;
-        if self.watch.remove(&user) {
-            // Its media goes back to the ordinary cache; the queue drops what is left of it.
-            self.pin_kept_media();
-            Ok(())
-        } else {
-            Err(ServiceError::NotFound)
+        if !self.watch.remove(&user) {
+            return Err(ServiceError::NotFound);
         }
+        // Its media goes back to the ordinary cache; the queue drops what is left of it. Re-pinning
+        // asks for the walk that clears `full`, if it was set, and wakes the download to take the
+        // walk from here (IGB-08).
+        let svc = self.clone();
+        tokio::spawn(async move {
+            let pinned = svc.clone();
+            if let Err(e) = tokio::task::spawn_blocking(move || pinned.pin_kept_media()).await {
+                tracing::warn!(error = %e, "instagram: the kept media was not gone over again");
+            }
+            svc.mirror_wake.notify_one();
+        });
+        Ok(())
     }
 
     /// The interval in force: the owner's choice, else the configured one.
@@ -2516,6 +2746,17 @@ pub enum SignedError {
 }
 
 #[cfg(test)]
+impl Service {
+    /// How many media keys have a download registered: the bookkeeping IGB-07 is about.
+    fn inflight_keys(&self) -> usize {
+        self.inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2558,5 +2799,79 @@ mod tests {
         );
         assert!(valid_cursor(&Some("a b".into())).is_err());
         assert!(valid_cursor(&Some("x".repeat(2000))).is_err());
+    }
+
+    /// A store cursor points behind the item it names, so a refresh between two pages repeats
+    /// nothing and drops nothing (IGB-12). An offset from an older answer still decodes; a backend
+    /// cursor is not the store's to read.
+    #[test]
+    fn a_store_cursor_names_an_item_and_an_older_offset_still_works() {
+        let ids: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(store_start(&ids, None, String::as_str), 0);
+        assert_eq!(store_start(&ids, Some("id:b"), String::as_str), 2);
+        assert_eq!(store_start(&ids, Some("d1"), String::as_str), 1);
+        // Named, but no longer in the list: the end of what is known, not a guess in the middle.
+        assert_eq!(store_start(&ids, Some("id:zz"), String::as_str), 3);
+        assert_eq!(store_start(&ids, Some("d99"), String::as_str), 3);
+        assert!(store_cursor("AQHT-_x").is_none());
+        assert!(store_cursor("id:").is_none());
+        assert!(matches!(
+            store_cursor("id:b"),
+            Some(Anchor::Id(i)) if i == "b"
+        ));
+        assert_eq!(disk_cursor("b"), "id:b");
+    }
+
+    /// A download the owner gave up on leaves neither a key in the map of names being fetched nor
+    /// a half file on disk. Counting the waiters, rather than guessing at one `Arc`'s references,
+    /// is what does it (IGB-06, IGB-07).
+    #[tokio::test]
+    async fn cancelled_media_waiters_do_not_leak_the_inflight_map() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/jpeg")
+                    .set_body_bytes(vec![7u8; 4096])
+                    .set_delay(Duration::from_secs(5)),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let svc = Service::new(
+            Upstream::new(crate::upstream::UpstreamConfig {
+                base: server.uri(),
+                media_base_override: Some(format!("{}/cdn", server.uri())),
+                media_interval: Duration::ZERO,
+                ..Default::default()
+            })
+            .unwrap(),
+            DiskCache::new(dir.path().join("cache"), 1 << 20).unwrap(),
+            Recent::open(dir.path().join("recent.json")),
+            Signer::new(vec![7u8; 32]),
+            ServiceConfig::new(
+                dir.path().join("spool"),
+                server.uri(),
+                dir.path().join("state"),
+            ),
+        )
+        .unwrap();
+        let cdn = "https://scontent-gmp1-1.cdninstagram.com/v/t51/x.jpg?oe=2";
+        for _ in 0..3 {
+            let wait = Duration::from_millis(150);
+            let r = tokio::time::timeout(wait, svc.media_file(cdn)).await;
+            assert!(r.is_err(), "the download was not cancelled");
+        }
+        assert_eq!(
+            svc.inflight_keys(),
+            0,
+            "a waiter that went away left its key behind"
+        );
+        let left: Vec<String> = std::fs::read_dir(dir.path().join("cache/media"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(left.is_empty(), "and a half file: {left:?}");
     }
 }

@@ -269,34 +269,49 @@ struct State {
 pub struct WatchStore {
     path: Option<PathBuf>,
     state: Mutex<State>,
+    /// The one writer of the file, held without the state lock (IGB-10).
+    disk: Mutex<()>,
 }
 
 impl WatchStore {
-    pub fn open(path: Option<PathBuf>) -> WatchStore {
-        let state = path
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        WatchStore {
+    /// `Err` when the file is there but cannot be read: a service that starts on an empty list
+    /// forgets every watched account, so it does not start at all. The bytes are kept aside first,
+    /// where they can be looked at and put back (IGB-04). A file that is simply not there is a
+    /// clean first start, and says so with an empty list.
+    pub fn open(path: Option<PathBuf>) -> std::io::Result<WatchStore> {
+        let state = match &path {
+            Some(p) => crate::cache::read_state::<State>(p, "watch")?,
+            None => State::default(),
+        };
+        Ok(WatchStore {
             path,
             state: Mutex::new(state),
-        }
+            disk: Mutex::new(()),
+        })
     }
 
+    /// Changes the state under its lock, then writes it with that lock back: a warmer pass that
+    /// takes its time on the disk must not hold the owner's `/watch` route behind it (IGB-10). The
+    /// file lock is taken while the state is still held, so the files land in the order the state
+    /// had them.
     fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let r = f(&mut g);
-        self.save(&g);
+        let bytes = serde_json::to_vec(&*g);
+        let _d = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        drop(g);
+        self.save(&bytes);
         r
     }
 
-    fn save(&self, state: &State) {
-        let Some(path) = &self.path else { return };
-        let Ok(bytes) = serde_json::to_vec(state) else {
+    fn save(&self, bytes: &Result<Vec<u8>, serde_json::Error>) {
+        let (Some(path), Ok(bytes)) = (&self.path, bytes) else {
             return;
         };
-        crate::cache::write_private_atomic(path, &bytes);
+        if let Err(e) = crate::cache::write_private_atomic(path, bytes) {
+            // The list the owner keeps is the one thing here that cannot be fetched again.
+            tracing::error!(error = %e, "instagram: the watch list was not written");
+        }
     }
 
     pub fn list(&self) -> Vec<Account> {
@@ -590,12 +605,12 @@ mod tests {
             r#"{"accounts":{"a":{"username":"a","nextDue":5}},"notices":[]}"#,
         )
         .unwrap();
-        let s = WatchStore::open(Some(p.clone()));
+        let s = WatchStore::open(Some(p.clone())).unwrap();
         assert_eq!(s.list().len(), 1);
         assert_eq!(s.settings().interval_hours, None);
         s.set_interval_hours(Some(12));
         assert_eq!(
-            WatchStore::open(Some(p)).settings().interval_hours,
+            WatchStore::open(Some(p)).unwrap().settings().interval_hours,
             Some(12)
         );
     }
@@ -604,7 +619,7 @@ mod tests {
     fn the_store_persists_privately_and_counts_badges() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("watch.json");
-        let s = WatchStore::open(Some(p.clone()));
+        let s = WatchStore::open(Some(p.clone())).unwrap();
         s.put("a", None, 100, 100);
         s.put("b", Some(false), 100, 200);
         assert!(s.get("a").unwrap().auto_save);
@@ -621,7 +636,7 @@ mod tests {
                 0o600
             );
         }
-        let again = WatchStore::open(Some(p));
+        let again = WatchStore::open(Some(p)).unwrap();
         assert_eq!(again.list().len(), 2);
         assert_eq!(again.notices().len(), 1);
         assert_eq!(again.notices()[0].text, "@a is now public");
@@ -629,5 +644,36 @@ mod tests {
         assert!(again.notices().is_empty());
         assert!(again.remove("a"));
         assert!(!again.remove("a"));
+    }
+
+    /// The file the owner's whole watch list lives in, unreadable: keeping it and saying so beats
+    /// starting over on an empty list, which would look like the owner had deleted everything
+    /// (IGB-04).
+    #[test]
+    fn a_corrupt_state_file_is_kept_and_reported_not_silently_emptied() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("watch.json");
+        std::fs::write(&p, b"{ this is not json").unwrap();
+        let e = WatchStore::open(Some(p.clone()))
+            .expect_err("a corrupt watch list is not an empty one");
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+        assert!(!p.exists(), "it is moved aside, not written over");
+        let kept: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let name = kept
+            .iter()
+            .find(|n| n.starts_with("watch.json.corrupt-"))
+            .unwrap_or_else(|| panic!("nothing kept of {kept:?}"));
+        let left = std::fs::read(dir.path().join(name)).unwrap();
+        assert_eq!(left, b"{ this is not json");
+        // A file that is simply not there is a first start, and not damage.
+        let other = dir.path().join("other.json");
+        let fresh = WatchStore::open(Some(other)).unwrap();
+        assert!(fresh.list().is_empty());
+        // Nothing is written while the state is unknown: the empty list stays in memory.
+        assert!(!dir.path().join("other.json").exists());
     }
 }

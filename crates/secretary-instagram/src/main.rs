@@ -65,20 +65,9 @@ fn signing_key(path: &PathBuf) -> anyhow::Result<Vec<u8>> {
     }
     let mut k = vec![0u8; 32];
     getrandom::fill(&mut k).map_err(|e| anyhow::anyhow!("getrandom: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        f.write_all(&k)?;
-    }
-    #[cfg(not(unix))]
-    std::fs::write(path, &k)?;
+    // 0600, written whole: a key caught half-written would sign URLs nobody can open again.
+    secretary_instagram::cache::write_private_atomic(path, &k)
+        .map_err(|e| anyhow::anyhow!("writing the signing key to {path:?}: {e}"))?;
     Ok(k)
 }
 

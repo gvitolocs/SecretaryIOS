@@ -24,17 +24,23 @@ pub struct RecentEntry {
 pub struct Recent {
     path: PathBuf,
     entries: Mutex<Vec<RecentEntry>>,
+    /// The one writer of the file, held without the list's lock (IGB-10).
+    disk: Mutex<()>,
 }
 
 impl Recent {
     pub fn open(path: PathBuf) -> Recent {
-        let entries = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        // A file that cannot be read is kept aside where it can still be looked at (IGB-04); a
+        // list of names the owner typed is worth starting over.
+        let entries =
+            crate::cache::read_state::<Vec<RecentEntry>>(&path, "recent").unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "instagram: the recent list starts empty");
+                Vec::new()
+            });
         Recent {
             path,
             entries: Mutex::new(entries),
+            disk: Mutex::new(()),
         }
     }
 
@@ -46,22 +52,34 @@ impl Recent {
     }
 
     pub fn add(&self, entry: RecentEntry) {
-        let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        g.retain(|e| e.username != entry.username);
-        g.insert(0, entry);
-        g.truncate(MAX_RECENT);
-        self.save(&g);
+        let bytes = {
+            let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            g.retain(|e| e.username != entry.username);
+            g.insert(0, entry);
+            g.truncate(MAX_RECENT);
+            serde_json::to_vec(&*g)
+        };
+        self.save(&bytes);
     }
 
     pub fn remove(&self, username: &str) {
-        let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        g.retain(|e| e.username != username);
-        self.save(&g);
+        let bytes = {
+            let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            g.retain(|e| e.username != username);
+            serde_json::to_vec(&*g)
+        };
+        self.save(&bytes);
     }
 
-    fn save(&self, entries: &[RecentEntry]) {
-        if let Ok(bytes) = serde_json::to_vec(entries) {
-            crate::cache::write_private_atomic(&self.path, &bytes);
+    /// The list is complete, and its lock is back: the file is written under a lock of its own, so
+    /// opening a profile never waits on the disk for another one's write (IGB-10).
+    fn save(&self, bytes: &Result<Vec<u8>, serde_json::Error>) {
+        let Ok(bytes) = bytes else {
+            return;
+        };
+        let _d = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = crate::cache::write_private_atomic(&self.path, bytes) {
+            tracing::warn!(error = %e, "instagram: the recent list was not written");
         }
     }
 }

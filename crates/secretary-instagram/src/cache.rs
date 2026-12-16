@@ -4,12 +4,14 @@
 //! - `media/<key>.<ext>`: proxied images and videos. The extension encodes the content type, so
 //!   one file per media item is enough.
 //!
-//! - `profiles/`: the profile store (`store.rs`), never evicted.
+//! - `profiles/`: the profile store (`store.rs`), never evicted and measured apart: it is small,
+//!   it cannot be deleted to make room, and counting it would let it squeeze the media out.
 //!
-//! The cap (`INSTAGRAM_CACHE_MAX_BYTES`, default 2 GiB) covers all of it. When a write pushes the
-//! total over the cap, the oldest files (by modification time; a cache hit refreshes it) are
-//! deleted until the total is at 90 % of the cap. Pinned media (watched accounts, saved items) is
-//! never deleted.
+//! The cap (`INSTAGRAM_CACHE_MAX_BYTES`, default 2 GiB) covers the media and the cached JSON.
+//! When a write pushes the total over the cap, the oldest files (by modification time; a cache hit
+//! refreshes it) are deleted until the total is at 90 % of the cap. Pinned media (watched
+//! accounts, saved items) is never deleted, so `full` says when what must stay is over the cap;
+//! every path that frees bytes or unpins media asks for the walk that recomputes it.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -19,6 +21,151 @@ use std::time::{Duration, SystemTime};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+/// Names for the temporary files of every writer in this process, so two writers of one file can
+/// never rename each other's half-written copy into place (IGB-04).
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A file's own name with a suffix unique to this process and this write.
+fn temp_for(path: &Path) -> PathBuf {
+    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = path.file_name().and_then(|s| s.to_str()).unwrap_or("tmp");
+    path.with_file_name(format!("{base}.tmp.{}.{n}", std::process::id()))
+}
+
+/// A new temporary file for `path`, readable only by the owner, refusing a name that is somehow
+/// already taken.
+fn temp_create(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let tmp = temp_for(path);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let f = o.open(&tmp)?;
+    Ok((tmp, f))
+}
+
+/// The directory entry a rename made. Without this a crash can undo the rename.
+fn sync_dir(dir: &Path) {
+    if let Ok(f) = std::fs::File::open(dir) {
+        let _ = f.sync_all();
+    }
+}
+
+/// Writes a whole file so a crash leaves either the old copy or the new one: a uniquely named
+/// temporary file, the bytes flushed to the disk, the rename, then the directory flushed.
+fn write_via_tmp(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let (tmp, mut f) = temp_create(path)?;
+    let mut r = f.write_all(bytes);
+    if r.is_ok() {
+        r = f.sync_all();
+    }
+    drop(f);
+    if let Err(e) = r {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    sync_dir(path.parent().unwrap_or(Path::new(".")));
+    Ok(())
+}
+
+/// Writes a file only the owner may read: a state file, a signing key. Whether it landed is the
+/// caller's to report — a watch list that did not persist is not a small thing.
+pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_via_tmp(path, bytes)
+}
+
+/// The same, for cache files: a write that did not land is only a cache miss later.
+pub fn write_atomic(path: &Path, bytes: &[u8]) {
+    let _ = write_via_tmp(path, bytes);
+}
+
+/// A state file that is there but unreadable is not an empty one: its bytes go to
+/// `<file>.corrupt-<unix seconds>` where they can still be looked at, and the loss is said.
+pub fn quarantine(path: &Path) {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let kept = path.with_file_name(format!("{name}.corrupt-{}", chrono::Utc::now().timestamp()));
+    match std::fs::rename(path, &kept) {
+        Ok(()) => {
+            tracing::error!(
+                file = name,
+                kept = %kept.display(),
+                "instagram: an unreadable state file is kept aside"
+            )
+        }
+        Err(e) => {
+            tracing::error!(
+                file = name,
+                error = %e,
+                "instagram: an unreadable state file could not be kept aside"
+            )
+        }
+    }
+}
+
+/// Reads a state file into `T`. `T::default()` when the file simply is not there — a clean first
+/// start, not damage — and `Err` when it is there but is not the JSON it should be: the bytes are
+/// kept aside first, and the caller refuses to run rather than replace the owner's state with
+/// nothing (IGB-04).
+pub fn read_state<T: DeserializeOwned + Default>(path: &Path, what: &str) -> std::io::Result<T> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(e),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            tracing::error!(
+                what,
+                error = %e,
+                file = %path.display(),
+                "instagram: this state file cannot be read, and the service will not start on an empty one"
+            );
+            quarantine(path);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unreadable state file",
+            ))
+        }
+    }
+}
+
+/// A download's half-written file: gone when the guard goes, unless the finished file was moved
+/// into its place first. A request the caller gave up on used to leave its `.part` behind (IGB-06).
+pub struct PartGuard {
+    pub path: PathBuf,
+    kept: bool,
+}
+
+impl PartGuard {
+    pub fn new(path: PathBuf) -> PartGuard {
+        PartGuard { path, kept: false }
+    }
+
+    /// The file is where it belongs now: nothing left to clean up.
+    pub fn disarm(&mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for PartGuard {
+    fn drop(&mut self) {
+        if !self.kept {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
 
 /// `(extension, content type)` of every media type the service stores.
 pub const MEDIA_TYPES: &[(&str, &str)] = &[
@@ -54,6 +201,9 @@ pub struct DiskCache {
     pinned: Mutex<HashSet<String>>,
     /// Pinned files alone are over the cap: nothing more can be evicted.
     full: AtomicBool,
+    /// A disk walk is owed: a write went over the cap, or what must stay became smaller. The
+    /// mirror loop answers it on the blocking pool, never on a worker thread (IGB-09).
+    needs_evict: AtomicBool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -99,9 +249,10 @@ impl DiskCache {
             tmp_counter: AtomicU64::new(0),
             pinned: Mutex::new(HashSet::new()),
             full: AtomicBool::new(false),
+            needs_evict: AtomicBool::new(false),
         };
         c.sweep_partials();
-        c.approx_used.store(c.total_bytes(), Ordering::Relaxed);
+        c.approx_used.store(c.budget_bytes(), Ordering::Relaxed);
         c.evict_if_needed();
         Ok(c)
     }
@@ -114,9 +265,11 @@ impl DiskCache {
         self.max_bytes
     }
 
-    /// Replace the set of media keys eviction must leave alone.
+    /// Replace the set of media keys eviction must leave alone. What was only kept because an
+    /// account was watched can go now, so the walk that finds out is asked for (IGB-08).
     pub fn set_pinned(&self, keys: HashSet<String>) {
         *self.pinned.lock().unwrap_or_else(|e| e.into_inner()) = keys;
+        self.needs_evict.store(true, Ordering::Relaxed);
     }
 
     /// One more media key eviction must leave alone.
@@ -127,15 +280,42 @@ impl DiskCache {
             .insert(key.to_string());
     }
 
+    /// Whether eviction is leaving this media key alone.
+    pub fn is_pinned(&self, key: &str) -> bool {
+        self.pinned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key)
+    }
+
     /// Whether the last eviction could not get under the cap (too much is pinned).
     pub fn is_full(&self) -> bool {
         self.full.load(Ordering::Relaxed)
     }
 
-    /// Exact size of everything under the root.
+    /// A walk of the cache is owed; the mirror loop takes it from here.
+    pub fn request_evict(&self) {
+        self.needs_evict.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a walk is owed, taking the request.
+    pub fn take_evict(&self) -> bool {
+        self.needs_evict.swap(false, Ordering::Relaxed)
+    }
+
+    /// Exact size of everything under the root, the profile store included.
     pub fn total_bytes(&self) -> u64 {
         let mut files = Vec::new();
         walk(&self.root, &mut files);
+        files.iter().map(|(_, n, _)| *n).sum()
+    }
+
+    /// What counts against the cap: the media and the cached JSON. The store is never evictable,
+    /// so counting it would only squeeze media out of the cache (IGB-09).
+    pub fn budget_bytes(&self) -> u64 {
+        let mut files = Vec::new();
+        walk(&self.root.join("media"), &mut files);
+        walk(&self.root.join("json"), &mut files);
         files.iter().map(|(_, n, _)| *n).sum()
     }
 
@@ -148,6 +328,35 @@ impl DiskCache {
                 let _ = std::fs::remove_file(p);
             }
         }
+    }
+
+    /// Deletes the files of `sub` carrying `ext` that are older than `older`. Returns how many went.
+    fn remove_older(&self, sub: &str, ext: &str, older: Duration) -> usize {
+        let cut = SystemTime::now()
+            .checked_sub(older)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let mut files = Vec::new();
+        walk(&self.root.join(sub), &mut files);
+        let mut gone = 0;
+        for (p, _, m) in files {
+            if p.extension().is_some_and(|e| e == ext)
+                && m <= cut
+                && std::fs::remove_file(&p).is_ok()
+            {
+                gone += 1;
+            }
+        }
+        gone
+    }
+
+    /// The periodic tidy-up, for the mirror loop's blocking thread: downloads abandoned by a
+    /// killed or cancelled request, cached JSON no answer would use any more, then the cap. That
+    /// last step is what recomputes `full`, so freeing bytes anywhere unfreezes the downloads.
+    pub fn sweep(&self, parts_older: Duration, json_older: Duration) -> usize {
+        let gone = self.remove_older("media", "part", parts_older)
+            + self.remove_older("json", "json", json_older);
+        self.evict_if_needed();
+        gone
     }
 
     // ---- JSON ----
@@ -226,15 +435,23 @@ impl DiskCache {
     fn account(&self, added: u64) {
         let used = self.approx_used.fetch_add(added, Ordering::Relaxed) + added;
         if used > self.max_bytes {
+            // The cap holds before the next file lands, so this one walk stays here; the sweeps
+            // that nothing waits on go to the blocking pool.
+            self.needs_evict.store(true, Ordering::Relaxed);
             self.evict_if_needed();
         }
     }
 
-    /// Delete the oldest files until the total is at 90 % of the cap. Returns how many went.
+    /// Delete the oldest files of the budget until the total is at 90 % of the cap. Returns how
+    /// many went. Only the media and the cached JSON are walked: the store cannot be evicted, and
+    /// counting it would say `full` while there is room for media.
     pub fn evict_if_needed(&self) -> usize {
         let _g = self.evict_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // This walk is the walk that was owed, so the mirror is not asked for it again.
+        self.needs_evict.store(false, Ordering::Relaxed);
         let mut files = Vec::new();
-        walk(&self.root, &mut files);
+        walk(&self.root.join("media"), &mut files);
+        walk(&self.root.join("json"), &mut files);
         let mut total: u64 = files.iter().map(|(_, n, _)| *n).sum();
         if total <= self.max_bytes {
             self.full.store(false, Ordering::Relaxed);
@@ -247,17 +464,14 @@ impl DiskCache {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let store = self.root.join("profiles");
         files.sort_by_key(|(_, _, m)| *m);
         let mut removed = 0;
         for (p, n, _) in files {
             if total <= target {
                 break;
             }
-            // Never delete a download that is still being written, the profile store or a file
-            // that must stay.
+            // Never delete a download that is still being written, or a file that must stay.
             if p.extension().is_some_and(|e| e == "part")
-                || p.starts_with(&store)
                 || p.file_stem()
                     .and_then(|s| s.to_str())
                     .is_some_and(|s| pinned.contains(s))
@@ -286,38 +500,6 @@ impl DiskCache {
 fn touch(p: &Path) {
     if let Ok(f) = std::fs::OpenOptions::new().append(true).open(p) {
         let _ = f.set_modified(SystemTime::now());
-    }
-}
-
-/// Write a file that only the owner may read (state files: watch list, archive index).
-pub fn write_private_atomic(path: &Path, bytes: &[u8]) {
-    let tmp = path.with_extension("tmp");
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp);
-        if let Ok(mut f) = f {
-            if f.write_all(bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, path);
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    if std::fs::write(&tmp, bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    }
-}
-
-pub fn write_atomic(path: &Path, bytes: &[u8]) {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    if std::fs::write(&tmp, bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
     }
 }
 
@@ -413,10 +595,106 @@ mod tests {
             let c = DiskCache::new(dir.path(), 10_000).unwrap();
             put_media(&c, "x", 4_000);
             put_media(&c, "y", 4_000);
-            std::fs::write(dir.path().join("media/zzz.1.0.part"), b"half").unwrap();
+            let part = dir.path().join("media/zzz.1.0.part");
+            std::fs::write(&part, b"half").unwrap();
         }
         let c = DiskCache::new(dir.path(), 5_000).unwrap();
         assert!(!dir.path().join("media/zzz.1.0.part").exists());
         assert!(c.total_bytes() <= 5_000);
+    }
+
+    /// Two writers of one file, and the name each writes through: one name for both is one
+    /// clobbered file, and the loser's rename would put the winner's bytes where the loser's were.
+    #[test]
+    fn one_writer_gets_one_temporary_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("watch.json");
+        let a = temp_for(&p);
+        let b = temp_for(&p);
+        assert_ne!(a, b, "the same name twice is the same file twice");
+        let mine = format!("watch.json.tmp.{}.", std::process::id());
+        assert!(a.file_name().unwrap().to_str().unwrap().starts_with(&mine));
+        // Both writers land, and nothing of theirs is left to be found again.
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let p = p.clone();
+                std::thread::spawn(move || {
+                    let bytes = vec![b'0' + i; 4_000];
+                    write_private_atomic(&p, &bytes).unwrap();
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let bytes = std::fs::read(&p).unwrap();
+        assert_eq!(bytes.len(), 4_000, "a whole file, not a mix of two");
+        assert!(
+            bytes.iter().all(|b| *b == bytes[0]),
+            "one writer's bytes, not a splice"
+        );
+        let left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["watch.json".to_string()]);
+    }
+
+    fn age(path: &Path, d: Duration) {
+        let opts = std::fs::OpenOptions::new();
+        let f = opts.append(true).open(path).unwrap();
+        f.set_modified(SystemTime::now() - d).unwrap();
+    }
+
+    /// The cap is about the media. A store that outgrew it would say "full" forever and stop every
+    /// download for files eviction is never allowed to delete (IGB-09), and cached JSON nobody
+    /// will answer from again has no business sitting there (IGB-08).
+    #[test]
+    fn expired_json_is_swept_and_the_store_does_not_consume_the_media_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = DiskCache::new(dir.path(), 5_000).unwrap();
+        std::fs::create_dir_all(dir.path().join("profiles")).unwrap();
+        let doc = dir.path().join("profiles/doc.json");
+        std::fs::write(&doc, vec![b'x'; 4_000]).unwrap();
+        let day = Duration::from_secs(24 * 3600);
+        c.put_aged(&"old".to_string(), &"{}".to_string(), 3 * day);
+        age(&dir.path().join("json/old.json"), 3 * day);
+        c.put("fresh", &"{}".to_string());
+        put_media(&c, "m", 1_000);
+        assert!(
+            c.budget_bytes() < 2_000,
+            "the store is not part of the media's budget"
+        );
+        assert!(c.total_bytes() > 5_000, "but it is still on the disk");
+        assert!(!c.is_full(), "the store alone fills nothing");
+        assert_eq!(c.sweep(Duration::from_secs(600), day), 1);
+        assert!(!dir.path().join("json/old.json").exists());
+        assert!(dir.path().join("json/fresh.json").exists());
+        assert!(doc.exists(), "the store is nobody to evict");
+        assert!(c.has_media("m"));
+        assert!(!c.take_evict(), "the sweep settled what it found");
+    }
+
+    /// `full` stops the warmer, so it has to go when there is room again — not only the next time
+    /// something is written (IGB-08).
+    #[test]
+    fn full_flag_clears_after_space_is_freed() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = DiskCache::new(dir.path(), 2_000).unwrap();
+        let all: HashSet<String> = ["a", "b", "c"].iter().map(|k| k.to_string()).collect();
+        c.set_pinned(all);
+        for k in ["a", "b", "c"] {
+            put_media(&c, k, 1_000);
+        }
+        assert!(c.is_full(), "3000 of pinned files under a 2000 cap");
+        // The account was unwatched: what was kept for it can go.
+        c.set_pinned(HashSet::from(["a".to_string()]));
+        assert!(c.take_evict(), "unpinning asks for the walk");
+        assert!(c.is_full(), "only the walk clears it");
+        c.sweep(Duration::from_secs(600), Duration::from_secs(3600));
+        assert!(!c.is_full());
+        assert!(c.budget_bytes() <= 2_000);
+        assert!(c.has_media("a"), "what must still stay, stays");
     }
 }

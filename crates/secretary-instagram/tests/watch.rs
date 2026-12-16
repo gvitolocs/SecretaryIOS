@@ -342,7 +342,8 @@ async fn the_saved_ids_survive_a_restart() {
     e.st.service.check_account("natgeo").await.unwrap();
     assert_eq!(requests_to(&e, "/internal/v1/ingest").await.len(), 1);
     let reopened =
-        secretary_instagram::watch::WatchStore::open(Some(e.dir.path().join("state/watch.json")));
+        secretary_instagram::watch::WatchStore::open(Some(e.dir.path().join("state/watch.json")))
+            .unwrap();
     assert_eq!(reopened.get("natgeo").unwrap().saved_stories, vec!["s1"]);
 }
 
@@ -695,6 +696,72 @@ async fn the_warmer_spaces_accounts_with_jitter_and_does_nothing_when_none_is_du
     );
 }
 
+/// A refresh whose backend stops answering ends inside the budget the pass was given, and the
+/// owner's polls in the meantime are answered from what is already known (IGB-02).
+#[tokio::test]
+async fn a_refresh_finishes_while_the_owner_keeps_polling() {
+    let e = env_with(Opts {
+        refresh_budget: Duration::from_secs(2),
+        yield_max: Duration::from_millis(150),
+        ..Default::default()
+    })
+    .await;
+    mount_json(&e.server, "/api/v1/users/natgeo/bundle", bundle()).await;
+    for p in ["/api/v1/users/natgeo/stories", "/api/v1/users/natgeo/reels"] {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(page(vec![], None))
+                    .set_delay(Duration::from_secs(60)),
+            )
+            .mount(&e.server)
+            .await;
+    }
+
+    let svc = e.st.service.clone();
+    let first = get(&e.app, "/v1/instagram/profile/natgeo").await;
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(
+        first.json["data"]["refreshing"], true,
+        "the account is filled behind the answer"
+    );
+
+    let started = Instant::now();
+    let mut polls = 0;
+    let mut slowest = Duration::ZERO;
+    let ended = loop {
+        let t = Instant::now();
+        let r = get(&e.app, "/v1/instagram/profile/natgeo").await;
+        slowest = slowest.max(t.elapsed());
+        polls += 1;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(r.json["data"]["profile"]["username"], "natgeo");
+        if !svc.refresh_running("natgeo") {
+            break started.elapsed();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "a refresh that never gets an answer still ends"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+    assert!(
+        ended < Duration::from_secs(8),
+        "the pass took {ended:?} on a two second budget"
+    );
+    assert!(polls > 3, "{polls} answers while it was on");
+    assert!(
+        slowest < Duration::from_millis(500),
+        "one answer took {slowest:?}"
+    );
+    assert_eq!(
+        requests_to(&e, "/api/v1/users/natgeo/bundle").await.len(),
+        1,
+        "the bundle was asked once: the polls come from the cache"
+    );
+}
+
 #[tokio::test]
 async fn by_default_an_account_is_checked_again_after_about_23_hours() {
     let e = env().await;
@@ -793,7 +860,8 @@ async fn the_owner_chooses_the_interval_and_it_applies_to_the_next_check() {
     );
 
     let reopened =
-        secretary_instagram::watch::WatchStore::open(Some(e.dir.path().join("state/watch.json")));
+        secretary_instagram::watch::WatchStore::open(Some(e.dir.path().join("state/watch.json")))
+            .unwrap();
     assert_eq!(reopened.settings().interval_hours, Some(12));
     assert_eq!(reopened.get("natgeo").unwrap().next_due, due);
 }

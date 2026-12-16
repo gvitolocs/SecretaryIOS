@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use common::*;
-use secretary_instagram::media::Signer;
+use secretary_instagram::media::{cache_key, Signer};
+use secretary_instagram::service::TickOutcome;
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, ResponseTemplate};
@@ -914,6 +915,73 @@ async fn the_cache_cap_evicts_the_oldest_media() {
     assert_eq!(count(&e.server, "/cdn/").await, 5);
 }
 
+/// A download that does not finish — the client went away, or the CDN answered with nothing — leaves
+/// no file behind, charges nothing and costs the cache no other item (IGB-06).
+#[tokio::test]
+async fn a_cancelled_media_download_leaves_no_temp_file_and_evicts_nothing_extra() {
+    // Two pictures of 1000 fit; the cache is nearly full, so an eviction would be felt.
+    let e = env_with(Opts {
+        cache_max: 2_500,
+        ..Default::default()
+    })
+    .await;
+    let signer = &e.st.service.signer;
+    let media = e.dir.path().join("cache/media");
+    mount_media(&e.server, "keep.jpg", &vec![7u8; 1000], "image/jpeg").await;
+    let keep = signer.url_for(&cdn("keep.jpg"));
+    let r = send(&e.app, "GET", &keep, None, None, &[]).await;
+    assert_eq!(r.bytes.len(), 1000);
+    let bytes = e.st.service.cache.total_bytes();
+
+    // The owner gives up while the picture is still on its way.
+    Mock::given(method("GET"))
+        .and(path_regex("^/cdn/.*/slow.jpg$"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "image/jpeg")
+                .set_delay(Duration::from_millis(600))
+                .set_body_bytes(vec![8u8; 1000]),
+        )
+        .mount(&e.server)
+        .await;
+    let slow = signer.url_for(&cdn("slow.jpg"));
+    let gave_up = tokio::time::timeout(
+        Duration::from_millis(100),
+        send(&e.app, "GET", &slow, None, None, &[]),
+    )
+    .await;
+    assert!(gave_up.is_err(), "the CDN was still thinking");
+
+    // A picture the CDN opens a connection for and then sends no bytes of: the file it had already
+    // opened is the one that must not survive.
+    mount_media(&e.server, "empty.jpg", &[], "image/jpeg").await;
+    let empty = signer.url_for(&cdn("empty.jpg"));
+    assert_eq!(
+        send(&e.app, "GET", &empty, None, None, &[]).await.status,
+        StatusCode::BAD_GATEWAY
+    );
+
+    let left: Vec<String> = std::fs::read_dir(&media)
+        .unwrap()
+        .flatten()
+        .map(|f| f.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(left.len(), 1, "only what finished is on disk: {left:?}");
+    assert_eq!(
+        e.st.service.cache.total_bytes(),
+        bytes,
+        "a download that never finished is charged nothing"
+    );
+    // What was there before is still there, and still answers without asking the CDN again.
+    let r = send(&e.app, "GET", &keep, None, None, &[]).await;
+    assert_eq!(r.bytes.len(), 1000);
+    assert_eq!(
+        count(&e.server, "/cdn/").await,
+        3,
+        "nothing was fetched a second time"
+    );
+}
+
 // ---- rate limits ----------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1182,4 +1250,111 @@ async fn save_validates_the_request() {
         assert_eq!(r.status, StatusCode::BAD_REQUEST);
     }
     assert_eq!(count(&e.server, "/internal/").await, 0);
+}
+
+// ---- what watching and a dead name cost ------------------------------------------------------
+
+/// The owner's unwatch is answered by the removal alone: going over the media the account used to
+/// keep is a task of its own, so a slow disk cannot hold the DELETE hostage (IGB-10).
+#[tokio::test]
+async fn watch_delete_answers_before_repining() {
+    let e = env().await;
+    let svc = e.st.service.clone();
+    mount_json(&e.server, "/api/v1/users/natgeo/bundle", bundle()).await;
+    mount_media(&e.server, "p1.jpg", JPEG, "image/jpeg").await;
+    let key = cache_key(&cdn("p1.jpg"));
+
+    get(&e.app, "/v1/instagram/profile/natgeo").await;
+    let signed = svc.signer.url_for(&cdn("p1.jpg"));
+    let r = send(&e.app, "GET", &signed, None, None, &[]).await;
+    assert_eq!(r.bytes.len(), JPEG.len());
+    send(
+        &e.app,
+        "PUT",
+        "/v1/instagram/watch/natgeo",
+        Some(SECRET),
+        Some(json!({})),
+        &[],
+    )
+    .await;
+    svc.pin_kept_media();
+    assert!(
+        svc.cache.is_pinned(&key),
+        "the media a watched account shows is kept"
+    );
+
+    let r = send(
+        &e.app,
+        "DELETE",
+        "/v1/instagram/watch/natgeo",
+        Some(SECRET),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(svc.watch.get("natgeo").is_none());
+    assert!(
+        svc.cache.is_pinned(&key),
+        "the answer came back before the kept media was gone over again"
+    );
+
+    // The going-over does happen, on its own: the picture is eviction material again, and it stays
+    // on disk until the cap asks for it.
+    for _ in 0..200 {
+        if !svc.cache.is_pinned(&key) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!svc.cache.is_pinned(&key), "not kept any more");
+    assert!(svc.cache.has_media(&key), "nothing was thrown away");
+}
+
+/// A name the backend answers 404 for is asked about once per window: the store gives the answer,
+/// and only the warmer asks again (IGB-11).
+#[tokio::test]
+async fn a_dead_username_is_asked_once_per_window_and_the_warmer_still_runs() {
+    let e = env().await;
+    let svc = e.st.service.clone();
+    let dead = "/api/v1/users/ghost/bundle";
+    Mock::given(method("GET"))
+        .and(path(dead))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&e.server)
+        .await;
+
+    for _ in 0..4 {
+        let r = get(&e.app, "/v1/instagram/profile/ghost").await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+        assert_eq!(r.json["error"], "not_found");
+    }
+    assert_eq!(count(&e.server, dead).await, 1, "once per window");
+    assert!(svc.store.profile("ghost").not_found_at.is_some());
+    // Nothing was remembered about a name that never answered.
+    let recent = get(&e.app, "/v1/instagram/recent").await.json;
+    assert_eq!(recent["data"]["items"].as_array().unwrap().len(), 0);
+
+    // The warmer still goes round it: a watched account is checked, and the check is what asks.
+    send(
+        &e.app,
+        "PUT",
+        "/v1/instagram/watch/ghost",
+        Some(SECRET),
+        Some(json!({})),
+        &[],
+    )
+    .await;
+    svc.watch.update("ghost", |a| a.next_due = 0);
+    let tick = svc.watch_tick().await;
+    assert_eq!(tick, TickOutcome::Checked("ghost".into()));
+    assert_eq!(count(&e.server, dead).await, 2, "the check asks");
+    let list = get(&e.app, "/v1/instagram/watch").await.json;
+    assert_eq!(list["data"][0]["status"], "not_found");
+    // Inside the new window the owner's visits cost nothing again.
+    assert_eq!(
+        get(&e.app, "/v1/instagram/profile/ghost").await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(count(&e.server, dead).await, 2);
 }

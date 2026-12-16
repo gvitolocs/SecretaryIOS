@@ -166,21 +166,38 @@ pub struct ProfileDoc {
     pub highlights_at: i64,
     /// The backend answered 404 since it last answered: what is here is what is left.
     pub gone: bool,
+    /// Unix seconds of the last 404 for a name that was never here. Within the negative cache's
+    /// window the store answers the 404 itself, so a dead name is not asked about twice (IGB-11).
+    #[serde(default)]
+    pub not_found_at: Option<i64>,
 }
 
 pub struct Store {
     dir: PathBuf,
     feeds: Mutex<HashMap<String, Arc<Feed>>>,
     profiles: Mutex<HashMap<String, Arc<ProfileDoc>>>,
-    /// Read, change and write one at a time; readers never wait for the disk.
+    /// One read-change-write of a document at a time. Never held across the disk (IGB-10).
     write: Mutex<()>,
+    /// The state files, one at a time: a slow eMMC cannot leave two writers of one file landing
+    /// their copies in the wrong order.
+    disk: Mutex<()>,
 }
 
 fn load<T: DeserializeOwned + Default>(path: &PathBuf) -> T {
-    std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    let Ok(bytes) = std::fs::read(path) else {
+        // Not there, or not readable this instant: the key starts empty, the file is left alone.
+        return T::default();
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            // An unreadable document is kept where it can be looked at, not quietly replaced by
+            // the empty one that would be written back over it (IGB-04).
+            tracing::error!(error = %e, file = %path.display(), "instagram store: a profile file cannot be read");
+            crate::cache::quarantine(path);
+            T::default()
+        }
+    }
 }
 
 fn cached<T: DeserializeOwned + Default>(
@@ -191,10 +208,18 @@ fn cached<T: DeserializeOwned + Default>(
     if let Some(v) = map.lock().unwrap_or_else(|e| e.into_inner()).get(key) {
         return v.clone();
     }
+    // The disk is read with no lock held, which leaves room for a writer to put this key in the
+    // map meanwhile.
     let v: Arc<T> = Arc::new(load(&path));
     let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    // That copy is the newer one and stays: reading the disk must never roll a write back.
+    if let Some(x) = g.get(key) {
+        return x.clone();
+    }
     if g.len() >= MAX_IN_MEMORY {
-        g.clear();
+        // What nobody holds any more can be re-read from the disk later; what a caller is still
+        // holding stays in the map, where its writer will replace it.
+        g.retain(|_, x| Arc::strong_count(x) > 1);
     }
     g.insert(key.to_string(), v.clone());
     v
@@ -213,6 +238,7 @@ impl Store {
             feeds: Mutex::new(HashMap::new()),
             profiles: Mutex::new(HashMap::new()),
             write: Mutex::new(()),
+            disk: Mutex::new(()),
         })
     }
 
@@ -236,34 +262,46 @@ impl Store {
     }
 
     pub fn update_feed<R>(&self, kind: FeedKind, owner: &str, f: impl FnOnce(&mut Feed) -> R) -> R {
-        let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        let w = self.write.lock().unwrap_or_else(|e| e.into_inner());
         let mut feed = (*self.feed(kind, owner)).clone();
         let r = f(&mut feed);
         let key = format!("{}:{owner}", kind.name());
-        self.save(&key, &feed);
+        let bytes = serde_json::to_vec(&feed);
         self.feeds
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key, Arc::new(feed));
+            .insert(key.clone(), Arc::new(feed));
+        // The file lock is taken while the change lock is still held, and the change lock goes
+        // before the disk is touched: two updates of one document reach the file in the order they
+        // reached the map, and no other document waits on an eMMC to change (IGB-10).
+        let _d = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        drop(w);
+        self.sync(&key, &bytes);
         r
     }
 
     pub fn update_profile<R>(&self, user: &str, f: impl FnOnce(&mut ProfileDoc) -> R) -> R {
-        let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        let w = self.write.lock().unwrap_or_else(|e| e.into_inner());
         let mut doc = (*self.profile(user)).clone();
         let r = f(&mut doc);
         let key = format!("profile:{user}");
-        self.save(&key, &doc);
+        let bytes = serde_json::to_vec(&doc);
         self.profiles
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key, Arc::new(doc));
+            .insert(key.clone(), Arc::new(doc));
+        let _d = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        drop(w);
+        self.sync(&key, &bytes);
         r
     }
 
-    fn save<T: Serialize>(&self, key: &str, value: &T) {
-        if let Ok(bytes) = serde_json::to_vec(value) {
-            crate::cache::write_private_atomic(&self.path(key), &bytes);
+    fn sync(&self, key: &str, bytes: &Result<Vec<u8>, serde_json::Error>) {
+        let Ok(bytes) = bytes else {
+            return;
+        };
+        if let Err(e) = crate::cache::write_private_atomic(&self.path(key), bytes) {
+            tracing::warn!(error = %e, "instagram store: a state file was not written");
         }
     }
 }
