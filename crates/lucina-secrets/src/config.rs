@@ -1,5 +1,5 @@
 //! `secrets.toml` (`LUCINA_SECRETS_CONFIG`). No values in it, ever: only
-//! where Infisical is (one url, or several in failover order), which folder
+//! where Infisical is (one url, or several in failover order), which folders
 //! Lucina may read, the policy, and which secret each tool uses (by
 //! reference).
 //!
@@ -15,11 +15,26 @@
 //!
 //! [projects]                       # alias in refs -> Infisical project id
 //! lucina = "00000000-0000-0000-0000-000000000000"
+//! pokoin = "11111111-1111-1111-1111-111111111111"
 //!
-//! [scope]                          # the one folder Lucina may read
+//! [scope]                          # the first folder Lucina may read
 //! project = "lucina"
 //! environment = "prod"
 //! path = "/lucina"
+//!
+//! # [[scopes]]                     # more folders, configured up front
+//! # project = "pokoin"
+//! # environment = "prod"
+//! # path = "/app"
+//!
+//! # [[grants]]                     # a folder the owner or JEV approved, with
+//! #                                # the approval it came from and an expiry
+//! # project = "pokoin"
+//! # environment = "prod"
+//! # path = "/reports"
+//! # source = "jev"                 # "owner" | "jev"
+//! # approval_id = "jev-1"
+//! # expires_at = "2026-12-31T23:00:00Z"
 //!
 //! [cache]
 //! ttl_secs = 600
@@ -34,7 +49,7 @@
 //! path = "/home/nez/.local/state/lucina-rs/secrets-audit.jsonl"
 //!
 //! [redaction]
-//! preload = true                   # learn every value in the folder at start
+//! preload = true                   # learn every value in the folders at start
 //!
 //! [refs]                           # tool settings -> secret refs
 //! "weather.api_key" = "secret://lucina/prod/lucina#OPEN_METEO_API_KEY"
@@ -46,7 +61,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::policy::{Policy, Scope};
+use crate::policy::{GrantSource, Policy, Scope, ScopeGrant};
 use crate::{SecretError, SecretRef};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
@@ -138,6 +153,32 @@ pub struct ScopeConfig {
     pub path: String,
 }
 
+impl ScopeConfig {
+    /// The folder as the policy holds it: no trailing slash.
+    pub(crate) fn to_scope(&self) -> Scope {
+        Scope {
+            project: self.project.clone(),
+            environment: self.environment.clone(),
+            path: self.path.trim_end_matches('/').to_owned(),
+        }
+    }
+}
+
+/// One `[[grants]]` entry: a folder the owner or JEV approved, named by the
+/// approval it came from. `expires_at` is optional (RFC 3339); without it the
+/// grant stays open until it is revoked.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantConfig {
+    pub project: String,
+    pub environment: String,
+    pub path: String,
+    pub source: GrantSource,
+    pub approval_id: String,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CacheConfig {
@@ -212,7 +253,16 @@ impl Default for RedactionConfig {
 #[serde(deny_unknown_fields)]
 pub struct SecretsConfig {
     pub infisical: InfisicalConfig,
-    pub scope: ScopeConfig,
+    /// The primary folder. Optional on its own: `[scope]` and `[[scopes]]`
+    /// together are the folders Lucina may read, and at least one is required.
+    #[serde(default)]
+    pub scope: Option<ScopeConfig>,
+    /// Folders configured beside `[scope]`.
+    #[serde(default)]
+    pub scopes: Vec<ScopeConfig>,
+    /// Folders opened by an owner or JEV approval, written here or at runtime.
+    #[serde(default)]
+    pub grants: Vec<GrantConfig>,
     #[serde(default)]
     pub projects: BTreeMap<String, String>,
     #[serde(default)]
@@ -258,6 +308,20 @@ impl SecretsConfig {
         Self::from_toml(&text)
     }
 
+    /// Every folder the config opens: `[scope]` first, then `[[scopes]]`.
+    pub fn all_scopes(&self) -> Vec<&ScopeConfig> {
+        self.scope.iter().chain(self.scopes.iter()).collect()
+    }
+
+    /// The folders Lucina may read, as one line for a log or the owner.
+    pub fn scope_summary(&self) -> String {
+        self.all_scopes()
+            .into_iter()
+            .map(|s| s.to_scope().label())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     fn validate(&self) -> Result<(), SecretError> {
         let urls = self.infisical.effective_urls();
         if urls.is_empty() {
@@ -275,14 +339,55 @@ impl SecretsConfig {
                 )));
             }
         }
-        if !self.scope.path.starts_with('/') {
-            return Err(SecretError::Config("scope.path must start with /".into()));
+        let scopes = self.all_scopes();
+        if scopes.is_empty() {
+            return Err(SecretError::Config(
+                "at least one [scope] or [[scopes]] entry is required".into(),
+            ));
         }
-        if !self.projects.contains_key(&self.scope.project) {
-            return Err(SecretError::Config(format!(
-                "scope.project \"{}\" has no entry in [projects]",
-                self.scope.project
-            )));
+        for s in scopes {
+            if !s.path.starts_with('/') {
+                return Err(SecretError::Config(format!(
+                    "scope \"{}\" path must start with /",
+                    s.project
+                )));
+            }
+            if !self.projects.contains_key(&s.project) {
+                return Err(SecretError::Config(format!(
+                    "scope.project \"{}\" has no entry in [projects]",
+                    s.project
+                )));
+            }
+        }
+        for g in &self.grants {
+            if !g.path.starts_with('/') {
+                return Err(SecretError::Config(format!(
+                    "grant \"{}\" path must start with /",
+                    g.project
+                )));
+            }
+            if !self.projects.contains_key(&g.project) {
+                return Err(SecretError::Config(format!(
+                    "grant.project \"{}\" has no entry in [projects]",
+                    g.project
+                )));
+            }
+            if g.approval_id.trim().is_empty() {
+                return Err(SecretError::Config(format!(
+                    "grant on \"{}/{}{}\" needs the approval_id it came from",
+                    g.project, g.environment, g.path
+                )));
+            }
+            if let Some(ts) = &g.expires_at {
+                let dt = chrono::DateTime::parse_from_rfc3339(ts).map_err(|_| {
+                    SecretError::Config(format!("grant.expires_at {ts:?} is not RFC 3339"))
+                })?;
+                if dt.timestamp() < 0 {
+                    return Err(SecretError::Config(
+                        "grant.expires_at is before 1970 (it would never have opened)".into(),
+                    ));
+                }
+            }
         }
         let policy = self.policy();
         for (setting, r) in &self.refs {
@@ -294,12 +399,39 @@ impl SecretsConfig {
         Ok(())
     }
 
+    /// `expires_at` as a unix second. A stamp that does not parse, or lands
+    /// before 1970, is `0`: the grant is dead rather than open forever.
+    fn grant_expiry(expires_at: Option<&str>) -> Option<u64> {
+        expires_at.map(|ts| {
+            chrono::DateTime::parse_from_rfc3339(ts)
+                .ok()
+                .filter(|d| d.timestamp() >= 0)
+                .map_or(0, |d| d.timestamp() as u64)
+        })
+    }
+
     pub fn policy(&self) -> Policy {
-        let mut p = Policy::new(Scope {
-            project: self.scope.project.clone(),
-            environment: self.scope.environment.clone(),
-            path: self.scope.path.trim_end_matches('/').to_owned(),
+        let mut scopes = self.all_scopes().into_iter().map(ScopeConfig::to_scope);
+        // `validate` insists on at least one; a config that never got there
+        // matches no project and so opens nothing.
+        let primary = scopes.next().unwrap_or_else(|| Scope {
+            project: String::new(),
+            environment: String::new(),
+            path: "/".into(),
         });
+        let mut p = Policy::with_scopes(primary, scopes.collect());
+        for g in &self.grants {
+            p.add_grant(ScopeGrant::new(
+                Scope {
+                    project: g.project.clone(),
+                    environment: g.environment.clone(),
+                    path: g.path.trim_end_matches('/').to_owned(),
+                },
+                g.source,
+                g.approval_id.clone(),
+                Self::grant_expiry(g.expires_at.as_deref()),
+            ));
+        }
         if let Some(d) = &self.policy.deny {
             p.deny = d.iter().map(|s| s.to_lowercase()).collect();
         }
@@ -424,13 +556,263 @@ path = "/lucina"
     fn the_deploy_example_parses() {
         let text = include_str!("../../../deploy/lucina-secrets/secrets.example.toml");
         let c = SecretsConfig::from_toml(text).unwrap();
-        assert_eq!(c.scope.path, "/lucina");
+        assert_eq!(c.scope.as_ref().unwrap().path, "/lucina");
         assert!(c.redaction.preload);
         let with_ref = text.replace("# \"weather.api_key\"", "\"weather.api_key\"");
         assert!(SecretsConfig::from_toml(&with_ref)
             .unwrap()
             .reference("weather.api_key")
             .is_some());
+    }
+
+    /// A config over both projects; `body` names the folders and the refs, in
+    /// TOML order: `[scope]`, `[[scopes]]`, `[[grants]]`, `[refs]`.
+    fn scoped(body: &str) -> Result<SecretsConfig, SecretError> {
+        SecretsConfig::from_toml(&format!(
+            r#"
+[infisical]
+url = "https://secrets.pokoin.com"
+
+[projects]
+lucina = "p-123"
+pokoin = "p-456"
+{body}
+"#
+        ))
+    }
+
+    const ONE: &str = r#"[scope]
+project = "lucina"
+environment = "prod"
+path = "/lucina""#;
+
+    /// `ONE` plus one `[[scopes]]` or `[[grants]]` entry of these fields.
+    fn more(kind: &str, fields: &[&str]) -> String {
+        let mut text = format!("{ONE}\n\n[[{kind}]]\n");
+        for f in fields {
+            text.push_str(f);
+            text.push('\n');
+        }
+        text
+    }
+
+    #[test]
+    fn a_single_scope_reads_exactly_as_before() {
+        let c = scoped(ONE).unwrap();
+        assert_eq!(c.all_scopes().len(), 1);
+        assert_eq!(c.scope_summary(), "lucina/prod/lucina");
+        let p = c.policy();
+        assert_eq!(p.scope.project, "lucina");
+        assert_eq!(p.scope.path, "/lucina");
+        assert!(p.extra_scopes.is_empty());
+        assert!(p.grants.is_empty());
+    }
+
+    #[test]
+    fn a_primary_scope_and_more_scopes() {
+        let c = scoped(
+            r#"[scope]
+project = "lucina"
+environment = "prod"
+path = "/lucina"
+
+[[scopes]]
+project = "pokoin"
+environment = "prod"
+path = "/app/"
+"#,
+        )
+        .unwrap();
+        assert_eq!(c.scope_summary(), "lucina/prod/lucina, pokoin/prod/app");
+        let p = c.policy();
+        assert_eq!(p.scope.project, "lucina");
+        assert_eq!(
+            p.extra_scopes,
+            vec![Scope {
+                project: "pokoin".into(),
+                environment: "prod".into(),
+                path: "/app".into(),
+            }]
+        );
+        assert!(p
+            .check(&SecretRef::parse("secret://pokoin/prod/app/deep#POKO_TOKEN").unwrap())
+            .is_ok());
+        assert!(p
+            .check(&SecretRef::parse("secret://pokoin/prod/application#POKO_TOKEN").unwrap())
+            .is_err());
+    }
+
+    #[test]
+    fn scopes_alone_are_enough() {
+        let c = scoped(
+            r#"[[scopes]]
+project = "pokoin"
+environment = "prod"
+path = "/app"
+
+[[scopes]]
+project = "lucina"
+environment = "prod"
+path = "/lucina"
+"#,
+        )
+        .unwrap();
+        assert!(c.scope.is_none());
+        assert_eq!(c.scope_summary(), "pokoin/prod/app, lucina/prod/lucina");
+        let p = c.policy();
+        assert_eq!(p.scope.project, "pokoin");
+        assert_eq!(p.extra_scopes.len(), 1);
+    }
+
+    #[test]
+    fn owner_and_jev_grants_are_parsed_into_the_policy() {
+        let c = scoped(
+            r#"[scope]
+project = "lucina"
+environment = "prod"
+path = "/lucina"
+
+[[grants]]
+project = "pokoin"
+environment = "prod"
+path = "/reports"
+source = "owner"
+approval_id = "owner-9"
+
+[[grants]]
+project = "pokoin"
+environment = "prod"
+path = "/exports"
+source = "jev"
+approval_id = "jev-3"
+expires_at = "2099-01-01T00:00:00Z"
+"#,
+        )
+        .unwrap();
+        assert_eq!(c.grants.len(), 2);
+        assert_eq!(c.grants[0].source, GrantSource::Owner);
+        assert_eq!(c.grants[1].source, GrantSource::Jev);
+        let p = c.policy();
+        assert_eq!(p.grants.len(), 2);
+        assert_eq!(p.grants[0].approval_id, "owner-9");
+        assert_eq!(p.grants[0].expires_at_unix, None);
+        assert!(p.grants[1].expires_at_unix.unwrap() > 4_000_000_000);
+        assert!(p
+            .check(&SecretRef::parse("secret://pokoin/prod/reports#REPORT_KEY").unwrap())
+            .is_ok());
+        assert!(p
+            .check(&SecretRef::parse("secret://pokoin/prod/exports#EXPORT_KEY").unwrap())
+            .is_ok());
+        // a folder no scope and no grant opened
+        assert!(p
+            .check(&SecretRef::parse("secret://pokoin/prod/other#OTHER_KEY").unwrap())
+            .is_err());
+    }
+
+    /// A ref may live in a folder only a grant opened; without the grant the
+    /// same config is refused at load time.
+    #[test]
+    fn a_ref_may_live_in_a_granted_folder() {
+        let body = r#"[scope]
+project = "lucina"
+environment = "prod"
+path = "/lucina"
+
+[refs]
+"poko.token" = "secret://pokoin/prod/app#POKO_TOKEN"
+"#;
+        assert!(scoped(body).is_err(), "no scope and no grant opened pokoin");
+        let granted = scoped(&body.replace(
+            "[refs]",
+            r#"[[grants]]
+project = "pokoin"
+environment = "prod"
+path = "/app"
+source = "owner"
+approval_id = "owner-1"
+
+[refs]"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            granted.reference("poko.token").unwrap().key,
+            "POKO_TOKEN",
+            "the grant makes the ref legal"
+        );
+    }
+
+    #[test]
+    fn refuses_a_config_without_any_scope() {
+        let e = scoped("").unwrap_err();
+        assert!(e.to_string().contains("at least one [scope]"), "{e}");
+    }
+
+    #[test]
+    fn refuses_an_unknown_project_in_scopes_and_grants() {
+        let in_scope = scoped(&more(
+            "scopes",
+            &[
+                "project = \"vesta\"",
+                "environment = \"prod\"",
+                "path = \"/ops\"",
+            ],
+        ));
+        assert!(in_scope.is_err(), "vesta has no entry in [projects]");
+        let in_grant = scoped(&more(
+            "grants",
+            &[
+                "project = \"vesta\"",
+                "environment = \"prod\"",
+                "path = \"/ops\"",
+                "source = \"jev\"",
+                "approval_id = \"jev-1\"",
+            ],
+        ));
+        assert!(in_grant.is_err(), "the same project as a grant");
+    }
+
+    #[test]
+    fn refuses_a_bad_path_approval_or_expiry() {
+        let scope = more(
+            "scopes",
+            &[
+                "project = \"pokoin\"",
+                "environment = \"prod\"",
+                "path = \"app\"",
+            ],
+        );
+        assert!(scoped(&scope).is_err(), "a scope path starts with /");
+        let grant = more(
+            "grants",
+            &[
+                "project = \"pokoin\"",
+                "environment = \"prod\"",
+                "path = \"app\"",
+                "source = \"owner\"",
+                "approval_id = \"owner-1\"",
+            ],
+        );
+        assert!(scoped(&grant).is_err(), "a grant path starts with /");
+        for tail in [
+            "source = \"owner\"\napproval_id = \"\"",
+            "source = \"owner\"\napproval_id = \"   \"",
+            "source = \"owner\"\napproval_id = \"owner-1\"\nexpires_at = \"tomorrow\"",
+            "source = \"owner\"\napproval_id = \"owner-1\"\nexpires_at = \"1969-07-20T20:17:00Z\"",
+            "source = \"boss\"\napproval_id = \"owner-1\"",
+            "approval_id = \"owner-1\"",
+        ] {
+            let mut bad = more(
+                "grants",
+                &[
+                    "project = \"pokoin\"",
+                    "environment = \"prod\"",
+                    "path = \"/app\"",
+                ],
+            );
+            bad.push_str(tail);
+            bad.push('\n');
+            assert!(scoped(&bad).is_err(), "{tail}");
+        }
     }
 
     #[test]

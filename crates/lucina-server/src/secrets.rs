@@ -170,7 +170,7 @@ pub fn open_store(cfg: &Config) -> Option<Arc<SecretStore>> {
     let store = SecretsConfig::load(path).and_then(SecretStore::from_config);
     match store {
         Ok(s) => {
-            tracing::info!(config = %path.display(), scope = ?s.config().scope, "secrets: Infisical store ready");
+            tracing::info!(config = %path.display(), scopes = %s.config().scope_summary(), "secrets: Infisical store ready");
             Some(Arc::new(s))
         }
         Err(e) => {
@@ -222,8 +222,7 @@ async fn owner_approval(
 ) -> Result<(), (String, &'static str)> {
     use lucina_approvals::{client::clip, NewApproval, Outcome, RequesterInfo};
     let kind = if ask == Ask::Audit { "audit" } else { "status" };
-    let scope = &store.config().scope;
-    let folder = format!("{}/{}{}", scope.project, scope.environment, scope.path);
+    let folder = store.config().scope_summary();
     // The question is the "why"; it is redacted like every sink, one line, short.
     let mut why = text.split_whitespace().collect::<Vec<_>>().join(" ");
     redactor().redact_string(&mut why);
@@ -315,8 +314,7 @@ pub async fn secrets_turn(
             "secrets_status",
         ));
     };
-    let scope = &store.config().scope;
-    let folder = format!("{}/{}{}", scope.project, scope.environment, scope.path);
+    let folder = store.config().scope_summary();
     Some(match ask {
         Ask::Audit => (
             lucina_secrets::status::audit_text(lang, &store.audit_entries(15, None, None)),
