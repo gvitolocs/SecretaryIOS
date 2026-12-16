@@ -34,7 +34,8 @@
 (*                            bare positional index shifts or goes out of     *)
 (*                            range (IGW-06, IGI-05).                         *)
 (*                                                                          *)
-(* Tiny bounded domains on purpose: every cfg stays far below 50k states.    *)
+(* Bounded domains: the two largest runs still check in seconds - fixed      *)
+(* 141,561 distinct states, resign_storm_bug 212,121; all 12 cfgs in ~2 min. *)
 (* See README-client.md for the per-finding file:line citations.             *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets, Sequences
