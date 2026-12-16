@@ -59,7 +59,7 @@ use lucina_store::recent::RecentChat;
 use lucina_store::timeline::{Attachment, Meta, NewItem};
 use lucina_store::TimelineStore;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::api::{ok, read_json, ApiError};
@@ -1731,6 +1731,37 @@ pub fn task_brief(req: &TaskRequest, repo_cwd: &str) -> String {
     out
 }
 
+/// The labels tagging a WhatsApp-triggered agentd run. `agentd` reads them as
+/// `HashMap<String, String>`, so a key is only present when it has a value: an explicit `null`
+/// makes the whole request body fail to deserialize.
+pub fn task_labels(req: &TaskRequest) -> Value {
+    let role = match req.sender_role {
+        SenderRole::Owner => "owner",
+        SenderRole::Trusted => "trusted",
+    };
+    let kind = match req.kind {
+        MessageKind::BugReport => "bug",
+        MessageKind::TaskRequest => "task",
+        MessageKind::Chat => "chat",
+        MessageKind::IgnoreAck => "ack",
+    };
+    let mut labels = Map::new();
+    labels.insert("source".into(), json!("whatsapp"));
+    labels.insert("sender".into(), json!(req.sender_name));
+    labels.insert("role".into(), json!(role));
+    labels.insert("kind".into(), json!(kind));
+    if let Some(flaw_id) = &req.flaw_id {
+        labels.insert("flaw_id".into(), json!(flaw_id));
+    }
+    if let Some(path) = req.media_path.as_ref() {
+        labels.insert("media_path".into(), json!(path.display().to_string()));
+    }
+    if let Some(mime) = &req.media_mime {
+        labels.insert("media_mime".into(), json!(mime));
+    }
+    Value::Object(labels)
+}
+
 /// The real starter: an agentd run through [`crate::act`], in the repo's directory.
 pub struct AgentdTaskStarter {
     pub act: ActConfig,
@@ -1745,25 +1776,7 @@ impl TaskStarter for AgentdTaskStarter {
             "Lucina WhatsApp: {}",
             req.text.chars().take(60).collect::<String>()
         );
-        let role = match req.sender_role {
-            SenderRole::Owner => "owner",
-            SenderRole::Trusted => "trusted",
-        };
-        let kind = match req.kind {
-            MessageKind::BugReport => "bug",
-            MessageKind::TaskRequest => "task",
-            MessageKind::Chat => "chat",
-            MessageKind::IgnoreAck => "ack",
-        };
-        let labels = json!({
-            "source": "whatsapp",
-            "sender": req.sender_name,
-            "role": role,
-            "kind": kind,
-            "flaw_id": req.flaw_id,
-            "media_path": req.media_path.as_ref().map(|p| p.display().to_string()),
-            "media_mime": req.media_mime,
-        });
+        let labels = task_labels(&req);
         crate::act::Hands::start_agent(
             &crate::act::AgentdHands,
             &self.act,
@@ -4468,6 +4481,65 @@ mod tests {
         let file_at = b.find("Attached file from WhatsApp").expect("the file");
         let rules_at = b.find("Rules:").expect("the rules");
         assert!(msg_at < file_at && file_at < rules_at, "{b}");
+    }
+
+    // ---- the labels tagging an agentd run (agentd reads them as HashMap<String, String>)
+
+    #[test]
+    fn task_labels_are_all_strings_and_leave_out_the_absent_optional_ones() {
+        let bare = TaskRequest {
+            sender_name: "Shakko".into(),
+            sender_role: SenderRole::Trusted,
+            kind: MessageKind::Chat,
+            text: "ciao".into(),
+            flaw_id: None,
+            media_path: None,
+            media_mime: None,
+        };
+        let bare_labels = task_labels(&bare);
+        assert!(bare_labels.is_object());
+        assert!(
+            bare_labels
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|v| v.is_string()),
+            "agentd rejects a null label: {bare_labels}"
+        );
+        for key in ["flaw_id", "media_path", "media_mime"] {
+            assert!(
+                bare_labels.get(key).is_none(),
+                "{key} was absent, so it must not be a label at all: {bare_labels}"
+            );
+        }
+        assert_eq!(bare_labels["source"], json!("whatsapp"));
+        assert_eq!(bare_labels["sender"], json!("Shakko"));
+        assert_eq!(bare_labels["role"], json!("trusted"));
+        assert_eq!(bare_labels["kind"], json!("chat"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("1700000000000-IMG-2026-11-03.jpg");
+        let full = TaskRequest {
+            sender_name: "Giuseppe".into(),
+            sender_role: SenderRole::Owner,
+            kind: MessageKind::BugReport,
+            text: "bug: crash".into(),
+            flaw_id: Some("flaw-1".into()),
+            media_path: Some(path.clone()),
+            media_mime: Some("image/jpeg".into()),
+        };
+        let full_labels = task_labels(&full);
+        assert!(
+            full_labels
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|v| v.is_string()),
+            "agentd rejects a null label: {full_labels}"
+        );
+        assert_eq!(full_labels["flaw_id"], json!("flaw-1"));
+        assert_eq!(full_labels["media_path"], json!(path.display().to_string()));
+        assert_eq!(full_labels["media_mime"], json!("image/jpeg"));
     }
 
     // ---- the sender: tab selection and the script that must verify the chat
