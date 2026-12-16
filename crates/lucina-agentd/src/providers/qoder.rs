@@ -46,7 +46,7 @@ pub const DEFAULT_MODE: &str = "dont_ask";
 pub const MODEL_FILE: &str = ".config/qoder-lane/model";
 /// No MCP server at all, not even one the owner's Qoder config defines.
 const MCP_CONFIG_NONE: &str = r#"{"mcpServers":{}}"#;
-/// The tools a non-bypass call may use; Bash is refused (see [`call_args`]).
+/// The tools a non-bypass call may use; Bash is refused (see [`call_args_with`]).
 const ALLOWED_TOOLS: &str = "Read,Grep,Glob,Edit,Write";
 /// The directories a call may not edit or write inside its workspace, and the one file.
 const DENY_DIRS: &[&str] = &[".git", ".qoder", ".cargo", ".claude", ".githooks"];
@@ -55,6 +55,14 @@ const DENY_FILE: &str = ".mcp.json";
 /// The CLI, when it is installed.
 pub fn find_bin() -> Option<PathBuf> {
     resolve_program("qodercli").or_else(|| resolve_program("~/.local/bin/qodercli"))
+}
+
+/// The `lagent` binary beside the running daemon, whatever `LUCINA_AGENTD_MCP` says (M2): a
+/// browser call's `lucina-browser` server must not vanish just because subagent MCP was turned
+/// off, so this checks only for the file, not the switch [`crate::mcp::lagent_path`] honors.
+fn lagent_binary() -> Option<PathBuf> {
+    let p = std::env::current_exe().ok()?.parent()?.join("lagent");
+    p.is_file().then_some(p)
 }
 
 /// The active free model: the lane file's, trimmed, or [`FREE_MODEL`] when it is absent,
@@ -195,21 +203,19 @@ pub fn settings_json(cwd: &str, agents_mcp: bool, browser_mcp: bool) -> Value {
 }
 
 /// The `--mcp-config` JSON for a browser call: the `lucina-browser` server (`lagent
-/// browser-mcp`), or no server at all when the call is not a browser one.
+/// browser-mcp`), built by [`crate::browser_mcp::attach_with`] so it is the single source of
+/// truth for that entry (M3).
 pub fn browser_mcp_config(lagent: &std::path::Path) -> Value {
     json!({"mcpServers": {
-        crate::browser_mcp::SERVER: {
-            "command": lagent.display().to_string(),
-            "args": ["browser-mcp"],
-        }
+        crate::browser_mcp::SERVER: crate::browser_mcp::attach_with(lagent)
     }})
 }
 
 /// Puts `LUCINA_AGENT_ID` onto the `lucina-agents` server entry's env, keeping whatever is
 /// already there (the socket). A missing or empty id leaves the entry untouched. `lagent mcp`
 /// reads it to mark a caller's own subagents (`me = Some(id)` in `list_agents`) even where
-/// `qodercli` filters the ambient environment; [`crate::peer::calling_agent`] still
-/// authenticates the caller through `/proc/<qodercli_pid>/environ` regardless.
+/// `qodercli` filters the ambient environment; `Manager::calling_agent` still authenticates
+/// the caller through `/proc/<qodercli_pid>/environ` regardless.
 fn with_agent_id(mut entry: Value, agent_id: Option<&str>) -> Value {
     let Some(id) = agent_id.filter(|s| !s.is_empty()) else {
         return entry;
@@ -222,12 +228,29 @@ fn with_agent_id(mut entry: Value, agent_id: Option<&str>) -> Value {
 }
 
 /// The `lucina-agents` server entry for a call, or `None` when attaching is off
-/// (`LUCINA_AGENTD_MCP=0`) or the server is unavailable. The launch env's `LUCINA_AGENT_ID`
-/// is carried onto the entry.
-fn agents_mcp_entry(env: &[(String, String)]) -> Option<Value> {
-    let entry = crate::mcp::attach()?;
-    let id = env.iter().rfind(|(k, _)| k == "LUCINA_AGENT_ID");
-    Some(with_agent_id(entry, id.map(|(_, v)| v.as_str())))
+/// (`LUCINA_AGENTD_MCP=0`) or the server is unavailable. `LUCINA_AGENT_ID` is carried onto the
+/// entry from `agent_id` when set, else from the launch env's last such entry.
+fn agents_mcp_entry(agent_id: Option<&str>, env: &[(String, String)]) -> Option<Value> {
+    agents_entry_for(agent_id, env, crate::mcp::attach())
+}
+
+/// The pure seam behind [`agents_mcp_entry`] (M1): `attach` is whatever [`crate::mcp::attach`]
+/// would hand back (already gated by `LUCINA_AGENTD_MCP` and the daemon socket), `agent_id`
+/// wins over the launch env's `LUCINA_AGENT_ID` when non-empty, and duplicate env entries pick
+/// the last one (`rfind`). A non-object `attach` (e.g. `Value::Null`) is dropped rather than
+/// spliced into `--mcp-config` (N7).
+fn agents_entry_for(
+    agent_id: Option<&str>,
+    env: &[(String, String)],
+    attach: Option<Value>,
+) -> Option<Value> {
+    let entry = attach.filter(Value::is_object)?;
+    let id = agent_id.filter(|s| !s.is_empty()).or_else(|| {
+        env.iter()
+            .rfind(|(k, _)| k == "LUCINA_AGENT_ID")
+            .map(|(_, v)| v.as_str())
+    });
+    Some(with_agent_id(entry, id))
 }
 
 /// The `--mcp-config` JSON and its `--allowed-mcp-server-names` for whichever servers a call
@@ -237,6 +260,8 @@ pub fn mcp_config(
     agents_entry: Option<Value>,
     browser_lagent: Option<&std::path::Path>,
 ) -> Option<(Value, Vec<&'static str>)> {
+    // N7: a non-object `agents_entry` (e.g. `Value::Null`) must never reach `--mcp-config`.
+    let agents_entry = agents_entry.filter(Value::is_object);
     let mut servers = serde_json::Map::new();
     let mut names = Vec::new();
     if let Some(entry) = agents_entry {
@@ -246,7 +271,7 @@ pub fn mcp_config(
     if let Some(lagent) = browser_lagent {
         servers.insert(
             crate::browser_mcp::SERVER.to_string(),
-            json!({"command": lagent.display().to_string(), "args": ["browser-mcp"]}),
+            crate::browser_mcp::attach_with(lagent),
         );
         names.push(crate::browser_mcp::SERVER);
     }
@@ -271,6 +296,9 @@ pub fn call_args_with(
     browser_lagent: Option<&std::path::Path>,
     prompt: &str,
 ) -> Vec<String> {
+    // N7: guard the shape here too, so a malformed `agents_entry` never spuriously
+    // preapproves `mcp__lucina-agents__*` via `settings_json`'s `has_agents` flag.
+    let agents_entry = agents_entry.filter(Value::is_object);
     let has_agents = agents_entry.is_some();
     let has_browser = browser_lagent.is_some();
     let bypass = mode == Some("bypass_permissions");
@@ -412,6 +440,7 @@ impl QoderProvider {
             model,
             cwd: config.cwd,
             env: config.env,
+            agent_id: config.agent_id,
             browser: config.browser,
             mode: config
                 .mode_id
@@ -493,6 +522,7 @@ pub struct QoderSession {
     model: String,
     cwd: String,
     env: Vec<(String, String)>,
+    agent_id: Option<String>,
     browser: bool,
     mode: Option<String>,
     events: EventSink,
@@ -519,13 +549,27 @@ impl Session for QoderSession {
         let resume = self.lock().session_id.clone();
         crate::provider::check_executable(&self.bin)?;
         crate::provider::check_workspace(&self.cwd)?;
-        let browser_lagent = self.browser.then(crate::mcp::lagent_path).flatten();
+        // M2: `lucina-browser` is decoupled from `LUCINA_AGENTD_MCP` — use `lagent_binary`
+        // (file presence only) rather than `crate::mcp::lagent_path` (which also honors the
+        // subagent-MCP switch), so `LUCINA_AGENTD_MCP=0` cannot silently strip the browser
+        // server from an explicitly `lucina.browser=true` run.
+        let browser_lagent = if self.browser {
+            let p = lagent_binary();
+            if p.is_none() {
+                tracing::warn!(
+                    "lucina-browser MCP server is not offered: lagent binary not found beside daemon"
+                );
+            }
+            p
+        } else {
+            None
+        };
         let args = call_args_with(
             &self.model,
             self.mode.as_deref(),
             resume.as_deref(),
             &self.cwd,
-            agents_mcp_entry(&self.env),
+            agents_mcp_entry(self.agent_id.as_deref(), &self.env),
             browser_lagent.as_deref(),
             prompt,
         );
@@ -695,6 +739,7 @@ impl Session for QoderSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::write_exec;
 
     const RESULT: &str = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"PONG","total_cost_usd":0,"usage":{"input_tokens":7,"cache_read_input_tokens":3,"output_tokens":2},"session_id":"85ad4f1d-3eca-445e-9850-93355539b11f"}"#;
 
@@ -820,7 +865,7 @@ mod tests {
             "{j}"
         );
         assert!(j.contains("\u{1}--disallowed-tools\u{1}Bash"), "{j}");
-        assert!(j.contains("--strict-mcp-config"), "{j}");
+        assert!(a.iter().any(|x| x == "--strict-mcp-config"), "{a:?}");
         // `--setting-sources ""` precedes `--settings`, so the user's own settings file
         // cannot leak into the run (B1).
         let sources_idx = a.iter().position(|x| x == "--setting-sources").unwrap();
@@ -901,7 +946,7 @@ mod tests {
             "{j}"
         );
         assert!(j.contains("\u{1}--disallowed-tools\u{1}Bash"), "{j}");
-        assert!(j.contains("--strict-mcp-config"), "{j}");
+        assert!(a.iter().any(|x| x == "--strict-mcp-config"), "{a:?}");
         let sources_idx = a.iter().position(|x| x == "--setting-sources").unwrap();
         assert_eq!(a[sources_idx + 1], "");
         let settings_idx = a.iter().position(|x| x == "--settings").unwrap();
@@ -933,6 +978,7 @@ mod tests {
         assert!(allow.iter().any(|v| v == "mcp__lucina-browser__*"));
         assert!(!allow.iter().any(|v| v == "mcp__lucina-agents__*"));
         let cfg = browser_mcp_config(std::path::Path::new("/opt/bin/lagent"));
+        assert_eq!(cfg["mcpServers"]["lucina-browser"]["type"], "stdio");
         assert_eq!(
             cfg["mcpServers"]["lucina-browser"]["command"],
             "/opt/bin/lagent"
@@ -943,7 +989,48 @@ mod tests {
         );
     }
 
+    /// Bypass permissions with the `lucina-agents` server still attached (N13): no tool fence
+    /// at all, but the server is named, its tool glob is preapproved, and `--mcp-config`
+    /// carries it — turning off the fence must not silently drop the MCP server too.
+    #[test]
+    fn a_bypass_call_with_the_agents_server_still_asks_for_no_tool_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().display().to_string();
+        let agents = json!({
+            "type": "stdio",
+            "command": "/opt/bin/lagent",
+            "args": ["mcp"],
+            "env": {"LUCINA_AGENTD_SOCKET": "/run/agentd.sock", "LUCINA_AGENT_ID": "agent-9"},
+        });
+        let a = call_args_with(
+            "efficient",
+            Some("bypass_permissions"),
+            None,
+            &cwd,
+            Some(agents),
+            None,
+            "go",
+        );
+        assert!(!a.iter().any(|x| x == "--tools"), "{a:?}");
+        assert!(!a.iter().any(|x| x == "--disallowed-tools"), "{a:?}");
+        assert_eq!(allowed_names(&a), vec!["lucina-agents"]);
+        let cfg = mcp_config_json(&a);
+        let servers = cfg["mcpServers"].as_object().unwrap();
+        assert!(servers.contains_key("lucina-agents"), "{servers:?}");
+        assert!(!servers.contains_key("lucina-browser"), "{servers:?}");
+        let allow = perm(&settings_of(&a), "allow");
+        assert!(allow.iter().any(|v| v == "mcp__lucina-agents__*"));
+        assert!(!allow.iter().any(|v| v == "mcp__lucina-browser__*"));
+    }
+
     fn mcp_config_json(a: &[String]) -> Value {
+        // N12: exactly one `--mcp-config` flag, so a stray duplicate can never hide a second,
+        // different server set behind the first.
+        assert_eq!(
+            a.iter().filter(|x| *x == "--mcp-config").count(),
+            1,
+            "{a:?}"
+        );
         let i = a.iter().position(|x| x == "--mcp-config").unwrap();
         serde_json::from_str(&a[i + 1]).unwrap()
     }
@@ -989,11 +1076,15 @@ mod tests {
         assert!(servers.contains_key("lucina-agents"), "{servers:?}");
         assert!(!servers.contains_key("lucina-browser"), "{servers:?}");
         let entry = &servers["lucina-agents"];
+        assert_eq!(entry["type"], "stdio");
         assert_eq!(entry["command"], "/opt/bin/lagent");
         assert_eq!(entry["args"], json!(["mcp"]));
         assert_eq!(entry["env"]["LUCINA_AGENTD_SOCKET"], "/run/agentd.sock");
         assert_eq!(entry["env"]["LUCINA_AGENT_ID"], "agent-9");
         assert_eq!(allowed_names(&a), vec!["lucina-agents"]);
+        let sources_idx = a.iter().position(|x| x == "--setting-sources").unwrap();
+        assert_eq!(a[sources_idx + 1], "");
+        assert!(a.iter().any(|x| x == "--strict-mcp-config"), "{a:?}");
         let allow = perm(&settings_of(&a), "allow");
         assert!(allow.iter().any(|v| v == "mcp__lucina-agents__*"));
         assert!(!allow.iter().any(|v| v == "mcp__lucina-browser__*"));
@@ -1025,6 +1116,7 @@ mod tests {
         let servers = cfg["mcpServers"].as_object().unwrap();
         assert!(servers.contains_key("lucina-agents"), "{servers:?}");
         assert!(servers.contains_key("lucina-browser"), "{servers:?}");
+        assert_eq!(servers["lucina-browser"]["type"], "stdio");
         assert_eq!(servers["lucina-browser"]["args"], json!(["browser-mcp"]));
         let names = allowed_names(&a);
         assert!(names.contains(&"lucina-agents"), "{names:?}");
@@ -1035,8 +1127,16 @@ mod tests {
         assert!(allow.iter().any(|v| v == "mcp__lucina-agents__*"));
         assert!(allow.iter().any(|v| v == "mcp__lucina-browser__*"));
         // The fence is untouched by the servers: Bash refused, sensitive paths denied.
-        assert!(a.iter().any(|x| x == "--disallowed-tools"), "{a:?}");
-        assert!(a.iter().any(|x| x == "Bash"), "{a:?}");
+        // N13: `--disallowed-tools` must be immediately followed by `Bash`, not merely both
+        // present somewhere in the argv (a stray `Bash` elsewhere would pass the old check).
+        assert!(
+            a.windows(2)
+                .any(|w| w[0] == "--disallowed-tools" && w[1] == "Bash"),
+            "{a:?}"
+        );
+        let sources_idx = a.iter().position(|x| x == "--setting-sources").unwrap();
+        assert_eq!(a[sources_idx + 1], "");
+        assert!(a.iter().any(|x| x == "--strict-mcp-config"), "{a:?}");
         let deny = perm(&s, "deny");
         assert!(deny.iter().any(|v| v.contains(".git")));
         assert!(deny.iter().any(|v| v.contains(DENY_FILE)));
@@ -1056,6 +1156,9 @@ mod tests {
         assert!(servers.is_empty(), "{servers:?}");
         // No allowed name at all: the flag is absent entirely.
         assert!(allowed_names(&a).is_empty(), "{a:?}");
+        let sources_idx = a.iter().position(|x| x == "--setting-sources").unwrap();
+        assert_eq!(a[sources_idx + 1], "");
+        assert!(a.iter().any(|x| x == "--strict-mcp-config"), "{a:?}");
         let allow = perm(&settings_of(&a), "allow");
         assert!(!allow.iter().any(|v| v.starts_with("mcp__")));
     }
@@ -1085,6 +1188,39 @@ mod tests {
         });
         assert_eq!(with_agent_id(untouched.clone(), None), untouched);
         assert_eq!(with_agent_id(untouched.clone(), Some("")), untouched);
+    }
+
+    /// `agents_entry_for` is the pure seam behind `agents_mcp_entry` (M1): it drops `attach`
+    /// when there is nothing there or it is not an object, prefers `agent_id` over the launch
+    /// env's `LUCINA_AGENT_ID`, and picks the last of duplicate env entries (`rfind`).
+    #[test]
+    fn the_agents_entry_is_built_from_what_attaches_and_the_ids_it_is_given() {
+        let attach = json!({"command": "/opt/bin/lagent", "args": ["mcp"]});
+
+        // Nothing attaches at all, even with an id: `None`, never a server with no entry.
+        assert!(agents_entry_for(Some("agent-1"), &[], None).is_none());
+        assert!(agents_entry_for(None, &[], None).is_none());
+
+        // A non-object `attach` (e.g. `Value::Null`) is dropped, not spliced in (N7).
+        assert!(agents_entry_for(Some("agent-1"), &[], Some(Value::Null)).is_none());
+        assert!(agents_entry_for(None, &[], Some(json!("lucina-agents"))).is_none());
+
+        // `config.agent_id` wins over the launch env.
+        let env = vec![("LUCINA_AGENT_ID".to_string(), "env-agent".to_string())];
+        let out = agents_entry_for(Some("config-agent"), &env, Some(attach.clone())).unwrap();
+        assert_eq!(out["env"]["LUCINA_AGENT_ID"], "config-agent");
+
+        // No `agent_id`: the env's value is used, and duplicates pick the last one (`rfind`).
+        let dup_env = vec![
+            ("LUCINA_AGENT_ID".to_string(), "first".to_string()),
+            ("LUCINA_AGENT_ID".to_string(), "last".to_string()),
+        ];
+        let out = agents_entry_for(None, &dup_env, Some(attach.clone())).unwrap();
+        assert_eq!(out["env"]["LUCINA_AGENT_ID"], "last");
+
+        // An empty `agent_id` falls through to the env, like a missing one.
+        let out = agents_entry_for(Some(""), &env, Some(attach)).unwrap();
+        assert_eq!(out["env"]["LUCINA_AGENT_ID"], "env-agent");
     }
 
     #[test]
@@ -1180,6 +1316,86 @@ mod tests {
             .err()
             .expect("expected error");
         assert!(e.0.contains("WORKSPACE_MISSING"), "{}", e.0);
+    }
+
+    /// A session-level `start_turn` against a stub `qodercli` (M2/N6): the stub records its
+    /// argv to a file and prints a valid success JSON result, so this asserts the real flags a
+    /// turn sends — `--strict-mcp-config`, `--setting-sources ""`, `--settings`, `--mcp-config`
+    /// — that `TurnCompleted` actually fires, and that the CLI's `session_id` is captured.
+    /// `lagent` may not sit beside the test binary under `cargo test`, so `lucina-agents` is
+    /// only checked when it is present in `--mcp-config`.
+    #[tokio::test]
+    async fn a_real_session_turn_invokes_the_cli_and_captures_its_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let argv_file = dir.path().join("argv.log");
+        let bin = dir.path().join("qodercli");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" > '{argv}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"OK","session_id":"s-1"}}'
+"#,
+            argv = argv_file.display()
+        );
+        write_exec(&bin, &script);
+
+        let p = QoderProvider {
+            bin,
+            default_model: None,
+            registry: None,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let config = SessionConfig {
+            cwd: dir.path().display().to_string(),
+            agent_id: Some("agent-live-1".into()),
+            ..Default::default()
+        };
+        let session = p.create_session(config, tx).await.unwrap();
+        let turn_id = session.start_turn("hello", None).await.unwrap();
+        assert!(!turn_id.is_empty());
+
+        let mut events = Vec::new();
+        loop {
+            let event = match tokio::time::timeout(Duration::from_secs(20), rx.recv()).await {
+                Ok(Some(event)) => event,
+                other => panic!("no terminal event after {events:?}: {other:?}"),
+            };
+            let done = matches!(
+                event,
+                StreamEvent::TurnCompleted { .. }
+                    | StreamEvent::TurnCanceled { .. }
+                    | StreamEvent::TurnFailed { .. }
+            );
+            events.push(event);
+            if done {
+                break;
+            }
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::TurnCompleted { .. })),
+            "{events:?}"
+        );
+        assert_eq!(session.session_id(), "s-1");
+
+        let argv: Vec<String> = std::fs::read_to_string(&argv_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(argv.iter().any(|x| x == "--strict-mcp-config"), "{argv:?}");
+        let sources_idx = argv.iter().position(|x| x == "--setting-sources").unwrap();
+        assert_eq!(argv[sources_idx + 1], "");
+        let settings_idx = argv.iter().position(|x| x == "--settings").unwrap();
+        let settings: Value = serde_json::from_str(&argv[settings_idx + 1]).unwrap();
+        assert_eq!(settings["disableAllHooks"], json!(true));
+        let cfg = mcp_config_json(&argv);
+        if let Some(servers) = cfg["mcpServers"].as_object() {
+            if let Some(entry) = servers.get("lucina-agents") {
+                assert_eq!(entry["env"]["LUCINA_AGENT_ID"], "agent-live-1");
+            }
+        }
+        assert_eq!(argv.last().map(String::as_str), Some("hello"));
     }
 
     #[test]
