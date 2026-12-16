@@ -284,6 +284,8 @@ pub struct Config {
     pub discord: crate::discord::DiscordConfig,
     /// `DISCORD_BOT_TOKEN_LUCINA`, else `LUCINA_DISCORD_TOKEN_FILE` (never logged).
     pub discord_token: Option<String>,
+    /// The WhatsApp responder (`crate::whatsapp`).
+    pub whatsapp: crate::whatsapp::WhatsAppConfig,
     // discord presence (watcher: `lucina presence-watch`)
     pub owner_discord_user_id: Option<String>,
     pub presence_dir: PathBuf,
@@ -391,6 +393,7 @@ impl std::fmt::Debug for Config {
             .field("mcp_owner_clients", &self.mcp_owner_clients)
             .field("telegram", &self.telegram.enabled)
             .field("discord", &self.discord.enabled)
+            .field("whatsapp", &self.whatsapp.enabled)
             .field("maps_geocode", &self.maps_geocode.is_some())
             .finish_non_exhaustive()
     }
@@ -829,6 +832,7 @@ impl Config {
                 }),
             telegram: crate::telegram::TelegramConfig::from_lookup(&get, &data_dir),
             discord: crate::discord::DiscordConfig::from_lookup(&get, &data_dir),
+            whatsapp: crate::whatsapp::WhatsAppConfig::from_lookup(&get, &data_dir),
             discord_token: crate::discord::token_from_lookup(&get),
             ops: crate::ops::OpsSettings::from_lookup(&get, &data_dir),
             flaws: crate::flaws::FlawSettings::from_lookup(&get, &data_dir)

@@ -516,6 +516,10 @@ async fn route(
     if resource == Some("flaws") && parts.len() <= 4 {
         return crate::flaws::route(st, method, uri, headers, &parts[1..], body).await;
     }
+    // The WhatsApp responder (crate::whatsapp): Waydroid posts each notification here, no polling.
+    if resource == Some("whatsapp") && parts.len() <= 2 {
+        return crate::whatsapp::route(st, method, &parts[1..], body).await;
+    }
     // The Juno bridge (crate::juno): the laptop's long poll and results, and the screenshots it sent.
     if resource == Some("device") && id == Some("juno") && parts.len() == 3 {
         return crate::juno::device_route(st, method, extra, body).await;

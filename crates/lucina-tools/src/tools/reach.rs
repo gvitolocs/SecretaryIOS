@@ -80,7 +80,7 @@ const MAX_TEXT: usize = 6000;
 /// Longest reply kept.
 const MAX_REPLY: usize = 8000;
 
-/// Who Lucina writes to.
+/// Who Lucina writes to (and, for Poko, who writes to her).
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum Target {
@@ -88,6 +88,8 @@ pub enum Target {
     Grok,
     Agents,
     Mistral,
+    /// The Poko bot's handoffs inbound to Lucina.
+    Poko,
 }
 
 impl Target {
@@ -97,6 +99,7 @@ impl Target {
             Target::Grok => "grok",
             Target::Agents => "agents",
             Target::Mistral => "mistral",
+            Target::Poko => "poko",
         }
     }
 
@@ -106,6 +109,7 @@ impl Target {
             Target::Grok => "Grok",
             Target::Agents => "Lucina Agents",
             Target::Mistral => "Mistral",
+            Target::Poko => "Poko",
         }
     }
 
@@ -115,6 +119,7 @@ impl Target {
             "grok" => Some(Target::Grok),
             "agents" | "lucina-agents" | "lucina_agents" => Some(Target::Agents),
             "mistral" => Some(Target::Mistral),
+            "poko" | "poko-bot" => Some(Target::Poko),
             _ => None,
         }
     }
@@ -187,6 +192,8 @@ pub trait ReachSink: Send + Sync {
     async fn deliver(&self, thread: &Thread, reply: &Reply);
     /// What she just sent on a thread, for a target with a conversation of its own in the app.
     async fn sent(&self, _thread: &Thread, _text: &str) {}
+    /// A handoff that came in (Poko): shown as information, never as a phone call.
+    async fn received(&self, _thread: &Thread) {}
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -946,6 +953,7 @@ impl Reach {
             ),
             Target::Grok => "Just answer here; Lucina reads your reply from this thread.".into(),
             Target::Agents | Target::Mistral => "Your final answer is read back from this run's timeline.".into(),
+            Target::Poko => "A Poko handoff: Lucina reads it from this thread and acts on it here.".into(),
         });
         let kind = if t.kind == "issue" {
             "issue report"
@@ -1007,6 +1015,49 @@ impl Reach {
             session_url: None,
         };
         self.save(&t);
+        Ok(t)
+    }
+
+    /// A handoff that came in (Poko → Lucina): persisted as a thread and handed to the sink.
+    /// Inbound, so no rate-limit slot is taken; the text is redacted and clipped like a reply.
+    pub async fn record_inbound(
+        &self,
+        target: Target,
+        from: &str,
+        subject: &str,
+        text: &str,
+        channel: &str,
+    ) -> Result<Thread, String> {
+        let subject = clip(subject.trim(), 160);
+        if subject.is_empty() {
+            return Err("the subject is empty".into());
+        }
+        if text.trim().is_empty() {
+            return Err("the message is empty".into());
+        }
+        let mut clean = clip(text.trim(), MAX_REPLY);
+        lucina_secrets::redactor().redact_string(&mut clean);
+        let from = clip(from.trim(), 80);
+        let t = Thread {
+            id: new_id(),
+            to: target,
+            kind: "handoff".into(),
+            subject,
+            text: clean,
+            channel: channel.into(),
+            session: String::new(),
+            created: Utc::now(),
+            status: "answered".into(),
+            route: "inbound".into(),
+            detail: if from.is_empty() { None } else { Some(from) },
+            replies: Vec::new(),
+            test: false,
+            session_url: None,
+        };
+        self.save(&t);
+        if let Some(sink) = self.sink.get() {
+            sink.received(&t).await;
+        }
         Ok(t)
     }
 
@@ -2704,7 +2755,7 @@ struct ThreadsArgs {
     /// One thread by id (rt-…); otherwise the recent ones.
     #[serde(default)]
     thread: Option<String>,
-    /// claude, grok or agents.
+    /// claude, grok, agents, mistral or poko.
     #[serde(default)]
     to: Option<String>,
 }
@@ -2973,6 +3024,69 @@ mod tests {
         let sent = r.send_grok(t, Duration::from_secs(5)).await;
         assert_eq!(sent.thread.status, "failed");
         assert!(sent.thread.detail.unwrap().contains("not found"));
+    }
+
+    #[test]
+    fn poko_is_a_target() {
+        assert_eq!(Target::Poko.as_str(), "poko");
+        assert_eq!(Target::Poko.label(), "Poko");
+        assert_eq!(Target::parse("poko"), Some(Target::Poko));
+        assert_eq!(Target::parse("POKO-BOT"), Some(Target::Poko));
+        assert_eq!(Target::parse(" pokO "), Some(Target::Poko));
+        assert_eq!(Target::parse("nope"), None);
+    }
+
+    struct Inbound(Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl ReachSink for Inbound {
+        async fn deliver(&self, _t: &Thread, _r: &Reply) {}
+        async fn received(&self, t: &Thread) {
+            self.0.lock().unwrap().push(t.id.clone());
+        }
+    }
+
+    #[tokio::test]
+    async fn record_inbound_persists_and_notifies_without_taking_a_slot() {
+        let d = tempfile::tempdir().unwrap();
+        let r = Arc::new(reach_in(d.path()));
+        let sink = Arc::new(Inbound(Mutex::new(Vec::new())));
+        r.set_sink(sink.clone());
+        let t = r
+            .record_inbound(
+                Target::Poko,
+                "poko",
+                "New expansions",
+                "3 new sets on CardTrader.",
+                "other",
+            )
+            .await
+            .unwrap();
+        assert_eq!(t.to, Target::Poko);
+        assert_eq!(t.kind, "handoff");
+        assert_eq!(t.status, "answered");
+        assert_eq!(t.route, "inbound");
+        assert_eq!(t.detail.as_deref(), Some("poko"));
+        let back = r.get(&t.id).unwrap();
+        assert_eq!(back.text, "3 new sets on CardTrader.");
+        assert_eq!(
+            sink.0.lock().unwrap().as_slice(),
+            std::slice::from_ref(&t.id)
+        );
+        // Inbound: the outbound rate limit is untouched.
+        assert!(r.take_slot(Target::Claude, Utc::now()).is_ok());
+        assert!(r
+            .list(Some(Target::Poko), Some("all"), 10)
+            .iter()
+            .any(|x| x.id == t.id));
+        assert!(r
+            .record_inbound(Target::Poko, "poko", "", "x", "other")
+            .await
+            .is_err());
+        assert!(r
+            .record_inbound(Target::Poko, "poko", "s", "   ", "other")
+            .await
+            .is_err());
     }
 
     #[tokio::test]

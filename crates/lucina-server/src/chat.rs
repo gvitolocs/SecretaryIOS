@@ -47,6 +47,7 @@ mod act_turn;
 mod au_turn;
 pub mod callers_turn;
 pub mod drive_turn;
+pub mod expansions_turn;
 mod flaw_turn;
 mod juno_turn;
 pub mod media_turn;
@@ -2176,6 +2177,12 @@ async fn json_turn(
 
     // "That's wrong, …", "remember that I …": the memory about him, now (crate::about).
     if let Some(f) = about_turn::try_turn(t, memory).await {
+        return f;
+    }
+
+    // New CardTrader/Pokoin expansions ("are there new pokoin sets?"): factual answers from the
+    // local snapshot, the upstream-watch state and the ops record — never a live check.
+    if let Some(f) = expansions_turn::try_turn(t, memory, Utc::now()).await {
         return f;
     }
 

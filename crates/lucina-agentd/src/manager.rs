@@ -5,7 +5,7 @@
 //! session and are applied in order by a pump task. State lives behind one mutex
 //! that is never held across an await; provider calls run outside it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -21,8 +21,8 @@ use lucina_agents::{
     PermissionResponse, StreamEvent, TimelineItem, TimelineRow,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
-use tokio::sync::{mpsc, watch};
+use serde_json::{json, Map, Value};
+use tokio::sync::{mpsc, watch, Notify};
 
 use crate::external::{Commands, ExternalProvider};
 use crate::journal::Journal;
@@ -49,7 +49,7 @@ mod sessions;
 mod work;
 mod workspaces;
 
-pub use breaker::{Breaker, CapsConfig, Trip, CALLER_LABEL};
+pub use breaker::{Breaker, CapsConfig, QueueConfig, Trip, CALLER_LABEL};
 pub use gate::{GateConfig, GateRequest, CONFIG_FILE};
 pub use handoff::{
     CONTINUED_FROM_LABEL, CONTINUED_ON_LABEL, CONTINUED_PROVIDER_LABEL, HANDOFF_LABEL,
@@ -90,6 +90,10 @@ pub struct Options {
     /// The create caps (`LUCINA_AGENTD_MAX_AGENTS_PER_CALLER`, `LUCINA_AGENTD_MAX_CREATES_PER_MINUTE`,
     /// `LUCINA_AGENTD_MAX_AGENTS_HOST`); see [`breaker`].
     pub caps: CapsConfig,
+    /// The bounded FIFO queue a `queue: true` create waits in, and the per-provider execution
+    /// caps it drains against (`LUCINA_AGENTD_MAX_QUEUED_PER_CALLER`,
+    /// `LUCINA_AGENTD_QWEN_MAX_CONCURRENT`, `LUCINA_AGENTD_QODER_MAX_CONCURRENT`); see [`breaker`].
+    pub queue: QueueConfig,
     /// Where the provider breaker keeps its state (`<state>/provider-breaker.json`); `None`: memory only.
     pub breaker_file: Option<std::path::PathBuf>,
 }
@@ -109,6 +113,7 @@ impl Default for Options {
             devices: crate::devices::Config::default(),
             work: WorkConfig::default(),
             caps: CapsConfig::from_env(),
+            queue: QueueConfig::from_env(),
             breaker_file: None,
         }
     }
@@ -119,6 +124,12 @@ pub const PARENT_LABEL: &str = "lucina.parent-agent-id";
 
 /// The owner started this run on one of his devices (set by the API from the caller's origin).
 pub const STARTED_ON_DEVICE_LABEL: &str = "lucina.started-on-device";
+
+/// The label that marks an agent accepted into the bounded FIFO queue but not yet started
+/// (LA-C156): it holds a queue slot, not a run slot, until the dispatcher wakes it.
+pub const QUEUED_LABEL: &str = "lucina.queued";
+/// The 1-based position of a queued agent in the FIFO, refreshed as the queue drains.
+pub const QUEUE_POSITION_LABEL: &str = "lucina.queue-position";
 
 /// The agent label that opts into the Juno shell tool: `codecor.juno=bash` gives a
 /// Claude agent the `juno_bash` tool (server `juno`, `lagent juno-mcp`; see
@@ -136,6 +147,19 @@ pub fn juno_tool(labels: &std::collections::BTreeMap<String, String>) -> bool {
     labels
         .get(JUNO_LABEL)
         .is_some_and(|v| v == JUNO_LABEL_VALUE)
+}
+
+/// The agent label that opts into the browser research tool: `lucina.browser=true` gives a
+/// Qoder agent the `lucina-browser` MCP server (`lagent browser-mcp`, backed by LucinaNet on
+/// tetris; see [`crate::browser_mcp`]).
+pub const BROWSER_LABEL: &str = "lucina.browser";
+pub const BROWSER_LABEL_VALUE: &str = "true";
+
+/// Whether these labels opt into the browser research tool.
+pub fn browser(labels: &std::collections::BTreeMap<String, String>) -> bool {
+    labels
+        .get(BROWSER_LABEL)
+        .is_some_and(|v| v == BROWSER_LABEL_VALUE)
 }
 
 /// Refuse the Juno shell tool unless the agent is a Claude agent; in ask mode
@@ -416,7 +440,8 @@ impl BusEvent {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateRequest {
-    /// `provider` or `provider/model`.
+    /// `provider` or `provider/model`. Empty or `auto` routes qoder-first with a qwen fallback.
+    #[serde(default)]
     pub provider: String,
     #[serde(default)]
     pub model: Option<String>,
@@ -459,6 +484,19 @@ pub struct CreateRequest {
     /// from the owner (the API clears it for other callers).
     #[serde(default)]
     pub allow_main_checkout: bool,
+    /// The agent opts into the browser research tool (`lucina.browser=true`): a Qoder agent
+    /// gets the `lucina-browser` MCP server (see [`crate::browser_mcp`]).
+    #[serde(default)]
+    pub browser: bool,
+    /// How many times a queued agent's start may be retried on a transient error before it is
+    /// marked `error` (clamped 0..=3).
+    #[serde(default)]
+    pub max_retries: u8,
+    /// What a create over the caps does (LA-C156): `false` (the raw API, a fork, a schedule
+    /// fire) refuses it with 429, `true` (`secretary-mcp`'s `agent_run`, a batch) waits in the
+    /// bounded FIFO queue and starts when an execution slot frees.
+    #[serde(default)]
+    pub queue: bool,
     /// Hidden helper agents (title and branch generation); never from the API.
     #[serde(skip)]
     pub internal: bool,
@@ -554,11 +592,73 @@ impl Agent {
     }
 }
 
+/// An agent accepted into the bounded FIFO queue but not yet started (LA-C156): the dispatcher
+/// wakes it when a run slot frees, starts its session and sends its prompt. `retries` counts the
+/// transient start failures already spent on it, up to `max_retries`.
+#[derive(Clone)]
+struct QueuedAgent {
+    id: String,
+    provider: String,
+    caller: Option<String>,
+    config: SessionConfig,
+    prompt: Option<String>,
+    max_retries: u8,
+    retries: u8,
+}
+
+/// The outcome of asking for a run slot at create time for a create that asked to wait
+/// (LA-C156): start now — holding an in-flight reservation until the agent is in the table
+/// (M2) — take a place in the bounded FIFO queue, or be refused because that queue is full.
+enum SlotAcquire {
+    Start(StartReservation),
+    Queue,
+    Full(String),
+}
+
+/// An in-flight execution reservation (LA-C156, M2): taken when the caps check passes and
+/// held until the agent is in the table (or its start ends), so two concurrent `queue: true`
+/// creates or drains cannot both take the last slot. The `(caller, provider)` entry leaves
+/// [`Inner::inflight_starts`] on drop.
+struct StartReservation {
+    inner: Arc<Inner>,
+    entry: Option<(String, String)>,
+}
+
+impl StartReservation {
+    /// Give the reservation back (an early exit, before the agent is in the table).
+    fn release(&mut self) {
+        if let Some(entry) = self.entry.take() {
+            let mut v = self
+                .inner
+                .inflight_starts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(at) = v.iter().position(|e| *e == entry) {
+                v.remove(at);
+            }
+        }
+    }
+}
+
+impl Drop for StartReservation {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 struct Inner {
     store: Arc<Store>,
     providers: HashMap<String, Arc<dyn Provider>>,
     lanes: LaneConfig,
     agents: Mutex<HashMap<String, Agent>>,
+    /// The bounded FIFO of agents waiting for a run slot (LA-C156).
+    queue: Mutex<VecDeque<QueuedAgent>>,
+    /// The `(caller, provider)` of every start whose caps check passed but whose agent is not
+    /// executing in the table yet (M2). Claimed and counted atomically by
+    /// [`Manager::try_reserve_start`].
+    inflight_starts: Mutex<Vec<(String, String)>>,
+    /// Notified whenever a run slot may have freed, so the dispatcher drains the queue.
+    queue_wake: Notify,
     bus: Journal,
     commands: Arc<Commands>,
     /// Set at shutdown: open streams end, so the server's graceful drain does not wait on them.
@@ -590,6 +690,90 @@ fn split_provider(spec: &str, model: Option<String>) -> (String, Option<String>)
         Some((p, m)) if !m.is_empty() => (p.to_string(), model.or_else(|| Some(m.to_string()))),
         _ => (spec.to_string(), model),
     }
+}
+
+/// The installed binary of a provider id, when agentd can name one (for `GET /capabilities`).
+fn executable_for(id: &str) -> Option<PathBuf> {
+    use crate::process::resolve_program;
+    let home = |rel: &str| {
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(rel))
+            .filter(|p| p.is_file())
+    };
+    let found = |name: &str| resolve_program(name).or_else(|| home(&format!(".local/bin/{name}")));
+    match id {
+        "qoder" => crate::providers::qoder::find_bin(),
+        "codex" => found("codex"),
+        "claude" => found("claude"),
+        "opencode" => found("opencode"),
+        "cursor" => found("cursor-agent"),
+        "copilot" => found("copilot"),
+        "pi" => found("pi"),
+        _ => None,
+    }
+}
+
+/// One lane's cooldown, read from `~/.cache/lane/cooldowns/<lane>.json`.
+#[derive(Debug, Clone, Default)]
+struct Cooldown {
+    cooling: bool,
+    quota: bool,
+    until: Option<String>,
+    reason: Option<String>,
+}
+
+/// The lane cooldowns on disk. A file agentd cannot read is skipped; the directory is
+/// `~/.cache/lane/cooldowns`, and a lane's file is named `<lane>.json`.
+fn lane_cooldowns() -> std::collections::BTreeMap<String, Cooldown> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(home) = std::env::var_os("HOME") else {
+        return out;
+    };
+    let dir = PathBuf::from(home).join(".cache/lane/cooldowns");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return out;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        let Some(name) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let until = v
+            .get("until")
+            .or_else(|| v.get("cooldownUntil"))
+            .or_else(|| v.get("expiresAt"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let reason = v.get("reason").and_then(Value::as_str).map(str::to_string);
+        let quota = v.get("quota").and_then(Value::as_bool).unwrap_or_else(|| {
+            reason
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("quota"))
+        });
+        // Cooling while the file names a future reset, or when it carries no time and lane's
+        // own marker says so.
+        let cooling = until.is_some() || v.get("cooling").and_then(Value::as_bool).unwrap_or(true);
+        out.insert(
+            name,
+            Cooldown {
+                cooling,
+                quota,
+                until,
+                reason,
+            },
+        );
+    }
+    out
 }
 
 /// The shared cargo target agentd hands an agent working in a worktree of a Rust repo:
@@ -628,6 +812,7 @@ fn session_config(record: &AgentRecord, env: Vec<(String, String)>) -> SessionCo
         agent_id: Some(record.id.clone()),
         owner_device_id: record.owner_device_id.clone(),
         juno_tool: juno_tool(&record.labels),
+        browser: browser(&record.labels),
     }
 }
 
@@ -742,6 +927,9 @@ impl Manager {
                 ids,
                 breaker,
                 caps: Default::default(),
+                queue: Mutex::new(VecDeque::new()),
+                inflight_starts: Mutex::new(Vec::new()),
+                queue_wake: Notify::new(),
                 store,
                 providers,
                 lanes,
@@ -809,6 +997,12 @@ impl Manager {
             };
             manager.lock().insert(agent.record.id.clone(), agent);
         }
+        // The queue dispatcher (LA-C156): drains the bounded FIFO when a run slot frees. Started
+        // only when a runtime is present, so a synchronous `Manager::open` in a test does not panic.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let dispatcher = manager.clone();
+            tokio::spawn(async move { dispatcher.run_queue_dispatcher().await });
+        }
         Ok(manager)
     }
 
@@ -842,6 +1036,578 @@ impl Manager {
             .collect();
         v.sort_by(|a, b| a.id.cmp(&b.id));
         v
+    }
+
+    /// How many live spawned agents run a provider turn right now (for `GET /capabilities`):
+    /// the same predicate `create` admits a queue against, so "busy" agrees with admission
+    /// (LA-C156, N4).
+    fn active_on(&self, provider: &str) -> usize {
+        self.lock()
+            .values()
+            .filter(|a| breaker::is_executing(a) && a.record.provider == provider)
+            .count()
+    }
+
+    /// Whether `auto` routing may pick `id`: it is registered and its breaker is closed. The
+    /// string says why not, for the `lucina.routing-reason` label and the refusal.
+    fn provider_ready(&self, id: &str) -> (bool, String) {
+        if !self.inner.providers.contains_key(id) {
+            return (false, format!("provider {id} is not installed"));
+        }
+        match self.check_breaker(id) {
+            Ok(()) => (true, String::new()),
+            Err(e) => (false, e.to_string()),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Bounded FIFO queue (LA-C156)
+    // -----------------------------------------------------------------------
+
+    /// Wake the queue dispatcher: a run slot may have freed.
+    fn wake_queue(&self) {
+        self.inner.queue_wake.notify_one();
+    }
+
+    /// The dispatcher loop: on every wake, drain what the caps allow, front first.
+    async fn run_queue_dispatcher(&self) {
+        loop {
+            self.inner.queue_wake.notified().await;
+            self.drain_queue().await;
+        }
+    }
+
+    /// How many agents execute right now for `caller` on `provider`: `caller`'s, the host total,
+    /// and how many on `provider`. A queued agent never took an execution slot, and one whose
+    /// turn ended has given it back. In-flight reservations (M2) are *not* counted here —
+    /// [`Manager::try_reserve_start`] adds them atomically. Locks only the agents table
+    /// (LA-C156).
+    fn executing_counts(&self, caller: &str, provider: &str) -> (usize, usize, usize) {
+        let agents = self.lock();
+        let mut mine = 0;
+        let mut host = 0;
+        let mut on_provider = 0;
+        for a in agents.values().filter(|a| breaker::is_executing(a)) {
+            host += 1;
+            if a.record.provider == provider {
+                on_provider += 1;
+            }
+            if a.record
+                .labels
+                .get(CALLER_LABEL)
+                .is_some_and(|c| c == caller)
+            {
+                mine += 1;
+            }
+        }
+        (mine, host, on_provider)
+    }
+
+    /// Check the caps for `caller` on `provider` and, when an execution slot is free, claim it
+    /// atomically with an in-flight reservation (M2): the check and the claim happen under one
+    /// reservation lock, so two concurrent creates or drains can never both take the last slot and
+    /// overrun the cap. A reservation is a start about to happen, so the total it claims must not
+    /// exceed the cap (`<=`): filling the last slot exactly is allowed. A cap of `0` means no
+    /// limit. Locks the agents table, then the reservation map — never both at once (LA-C156).
+    fn try_reserve_start(&self, caller: &str, provider: &str) -> Option<StartReservation> {
+        let caps = self.inner.options.caps;
+        let queue = self.inner.options.queue;
+        // The executing counts now (agents lock taken and dropped above, before the reservation
+        // lock, so the two are never held at once).
+        let (e_mine, e_host, e_provider) = self.executing_counts(caller, provider);
+        let entry = (caller.to_string(), provider.to_string());
+        let mut v = self
+            .inner
+            .inflight_starts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // The reservations already in flight, counted exactly as executing agents are.
+        let (mut i_mine, mut i_host, mut i_provider) = (0, 0, 0);
+        for (c, p) in v.iter() {
+            i_host += 1;
+            if p == provider {
+                i_provider += 1;
+            }
+            if c == caller {
+                i_mine += 1;
+            }
+        }
+        // This reservation counts against all three dimensions.
+        let mine = e_mine + i_mine + 1;
+        let host = e_host + i_host + 1;
+        let on_provider = e_provider + i_provider + 1;
+        let provider_cap = match provider {
+            "lucinacode" => queue.qwen_max_concurrent,
+            "qoder" => queue.qoder_max_concurrent,
+            _ => 0,
+        };
+        let provider_ok = provider_cap == 0 || on_provider <= provider_cap;
+        let fits = (caps.per_caller == 0 || mine <= caps.per_caller)
+            && (caps.host == 0 || host <= caps.host)
+            && provider_ok;
+        if !fits {
+            return None;
+        }
+        v.push(entry.clone());
+        Some(StartReservation {
+            inner: self.inner.clone(),
+            entry: Some(entry),
+        })
+    }
+
+    /// What a create that asked to wait (`queue: true`) does with `caller`'s caps (LA-C156): it
+    /// starts when an execution slot is free — the per-minute burst cap does not apply to a
+    /// batch, which is bounded by `max_queued_per_caller` and by the caller's own budget — and
+    /// otherwise takes the next place in the queue, unless that queue is full too.
+    fn acquire_slot(&self, caller: &str, provider: &str) -> SlotAcquire {
+        if let Some(reservation) = self.try_reserve_start(caller, provider) {
+            return SlotAcquire::Start(reservation);
+        }
+        let queue = self.inner.options.queue;
+        let caller_queued = {
+            let q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+            q.iter()
+                .filter(|qa| qa.caller.as_deref() == Some(caller))
+                .count()
+        };
+        if queue.max_queued_per_caller == 0 || caller_queued >= queue.max_queued_per_caller {
+            return SlotAcquire::Full(format!(
+                "Agent create refused: caller {caller} is at its caps and already has {caller_queued} agents queued (queue cap {}, LUCINA_AGENTD_MAX_QUEUED_PER_CALLER). Wait for one to start.",
+                queue.max_queued_per_caller
+            ));
+        }
+        SlotAcquire::Queue
+    }
+
+    /// Drain the queue: start what a free run slot admits, earliest first, refreshing the
+    /// positions of what is left. The queue's lock and the agents' lock are never held at once
+    /// (LA-C156): the waiting agents are copied out, then each one's slot is reserved (M2) and
+    /// it is taken out of the queue. Each start runs in its own task, so one slow provider does
+    /// not serialize the queue behind it (M3); the reservation keeps a concurrent drain from
+    /// starting more agents than the caps allow.
+    async fn drain_queue(&self) {
+        loop {
+            let waiting: Vec<QueuedAgent> = {
+                let q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+                q.iter().cloned().collect()
+            };
+            // Not only the front: a Qwen task waiting on Qwen's single slot must not hold up
+            // the Qoder task behind it.
+            let Some((next, reservation)) = waiting.into_iter().find_map(|qa| {
+                // The reservation (M2) and the take are one step: whoever reserves first owns
+                // the start, and a slot that is gone by then is skipped, not retried in a loop.
+                let reservation =
+                    self.try_reserve_start(qa.caller.as_deref().unwrap_or(""), &qa.provider)?;
+                // It left the queue meanwhile (stopped, archived or deleted while it waited);
+                // the reservation goes back with it.
+                let next = self.take_queued(&qa.id)?;
+                Some((next, reservation))
+            }) else {
+                return;
+            };
+            self.refresh_positions();
+            let manager = self.clone();
+            tokio::spawn(async move {
+                manager.start_queued(next, reservation).await;
+            });
+        }
+    }
+
+    /// Take one waiting agent out of the queue by id; `None` when it left before this call.
+    fn take_queued(&self, id: &str) -> Option<QueuedAgent> {
+        let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+        let at = q.iter().position(|qa| qa.id == id)?;
+        q.remove(at)
+    }
+
+    /// Rewrite the `lucina.queue-position` label of every queued agent, front first.
+    fn refresh_positions(&self) {
+        let q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+        let ids: Vec<(String, usize)> = q
+            .iter()
+            .enumerate()
+            .map(|(i, qa)| (qa.id.clone(), i + 1))
+            .collect();
+        drop(q);
+        let mut agents = self.lock();
+        for (id, pos) in ids {
+            if let Some(agent) = agents.get_mut(&id) {
+                agent
+                    .record
+                    .labels
+                    .insert(QUEUE_POSITION_LABEL.into(), pos.to_string());
+                self.persist(agent);
+            }
+        }
+    }
+
+    /// Start one queued agent: activate its session, and isolate a start failure to this agent
+    /// (retrying a transient one up to `max_retries`, else leaving it `error`). An agent stopped,
+    /// archived or deleted while queued is left closed. The queued labels stay until it starts, so
+    /// a queued agent never counts against the run caps (LA-C156). The in-flight reservation (M2)
+    /// is held until the activate ends, and the activate is bounded (M3): a hung provider
+    /// handshake reads as the transient failure it is, not as a queue that never drains.
+    async fn start_queued(&self, qa: QueuedAgent, reservation: StartReservation) {
+        let gone = {
+            let agents = self.lock();
+            match agents.get(&qa.id) {
+                None => true,
+                Some(a) => a.record.archived_at.is_some() || a.k.deleted,
+            }
+        };
+        if gone {
+            return;
+        }
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            self.activate(qa.id.clone(), qa.config.clone(), qa.prompt.clone()),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(ManagerError::Provider(
+                "the provider did not answer within 60 s".into(),
+            ))
+        });
+        match result {
+            Ok(()) => {
+                let mut agents = self.lock();
+                if let Some(agent) = agents.get_mut(&qa.id) {
+                    agent.record.labels.remove(QUEUED_LABEL);
+                    agent.record.labels.remove(QUEUE_POSITION_LABEL);
+                    self.persist(agent);
+                    self.publish_state(agent);
+                }
+            }
+            Err(e) => {
+                let transient = matches!(
+                    e,
+                    ManagerError::Provider(_) | ManagerError::ProviderUnavailable(_)
+                );
+                if transient && qa.retries < qa.max_retries {
+                    // Put it back at the end of the queue and reset the record so the next try
+                    // starts clean; activate marked it error on this failed attempt (LA-C156).
+                    let mut again = qa.clone();
+                    again.retries = qa.retries + 1;
+                    {
+                        let mut agents = self.lock();
+                        if let Some(agent) = agents.get_mut(&qa.id) {
+                            agent.record.last_error = None;
+                            agent.k.status = AgentStatus::Initializing;
+                            agent
+                                .record
+                                .labels
+                                .insert(QUEUED_LABEL.into(), "true".into());
+                            self.persist(agent);
+                        }
+                    }
+                    {
+                        let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+                        q.push_back(again);
+                    }
+                    // Give the reservation back before waking: the drain this wake triggers must
+                    // see the freed slot and retry this agent, not strand it (M2/M3).
+                    drop(reservation);
+                    self.refresh_positions();
+                    self.wake_queue();
+                    return;
+                }
+                // Exhausted or not transient: activate already marked this agent error. Its
+                // queued labels come off (M4), and its place is freed for the next one (LA-C156).
+                {
+                    let mut agents = self.lock();
+                    if let Some(agent) = agents.get_mut(&qa.id) {
+                        agent.record.labels.remove(QUEUED_LABEL);
+                        agent.record.labels.remove(QUEUE_POSITION_LABEL);
+                        self.persist(agent);
+                        self.publish_state(agent);
+                    }
+                }
+                drop(reservation);
+                self.bump();
+                self.wake_queue();
+            }
+        }
+    }
+
+    /// Set the queue-position label of one agent (for a re-queued agent).
+    fn set_position(&self, id: &str, pos: usize) {
+        let mut agents = self.lock();
+        if let Some(agent) = agents.get_mut(id) {
+            agent
+                .record
+                .labels
+                .insert(QUEUE_POSITION_LABEL.into(), pos.to_string());
+            self.persist(agent);
+            self.publish_state(agent);
+        }
+    }
+
+    /// Drop an agent from the queue (it was stopped, archived or deleted before it started) and
+    /// renumber what is left (LA-C156). Its queued labels come off too (M4): it left the queue,
+    /// so it is no longer queued, whatever its record says.
+    fn dequeue(&self, id: &str) {
+        if !self.take_queued(id).is_some() {
+            return;
+        }
+        self.refresh_positions();
+        let mut agents = self.lock();
+        if let Some(agent) = agents.get_mut(id) {
+            let removed = agent.record.labels.remove(QUEUED_LABEL).is_some()
+                | agent.record.labels.remove(QUEUE_POSITION_LABEL).is_some();
+            if removed {
+                self.persist(agent);
+                self.publish_state(agent);
+            }
+        }
+    }
+
+    /// Start an agent's session and first turn, the tail of a create (LA-C156): used inline by
+    /// `create` and by the queue dispatcher. The agent must already be in the table.
+    async fn activate(
+        &self,
+        id: String,
+        config: SessionConfig,
+        prompt: Option<String>,
+    ) -> Result<(), ManagerError> {
+        let provider_id = {
+            let agents = self.lock();
+            agents
+                .get(&id)
+                .map(|a| a.record.provider.clone())
+                .ok_or_else(|| ManagerError::NotFound(id.clone()))?
+        };
+        let provider = self
+            .inner
+            .providers
+            .get(&provider_id)
+            .cloned()
+            .ok_or_else(|| ManagerError::UnknownProvider(provider_id))?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        match provider.create_session(config, tx).await {
+            Ok(session) => {
+                self.spawn_pump(id.clone(), rx);
+                let mut agents = self.lock();
+                if let Some(agent) = agents.get_mut(&id) {
+                    agent.session = Some(session);
+                    self.transition(agent, Event::HandshakeDone, None)?;
+                    self.persist(agent);
+                    self.publish_state(agent);
+                }
+            }
+            Err(e) => {
+                let mut agents = self.lock();
+                if let Some(agent) = agents.get_mut(&id) {
+                    self.transition(agent, Event::LoadFailed, Some(&e.0))?;
+                    self.persist(agent);
+                    self.publish_state(agent);
+                }
+                drop(agents);
+                self.bump();
+                return Err(ManagerError::Provider(e.0));
+            }
+        }
+        self.bump();
+        if let Some(prompt) = prompt.filter(|p| !p.trim().is_empty()) {
+            self.start_turn(&id, &prompt).await?;
+        }
+        Ok(())
+    }
+
+    /// The whole `GET /capabilities` answer: providers (registered and expected), lanes, chains,
+    /// hosts, the caps in force and the browser tool (see [`crate::capabilities`]).
+    pub async fn capabilities(&self) -> Value {
+        use crate::capabilities as caps_mod;
+        let trips = self.tripped_providers();
+        let info_of = |id: &str| self.inner.providers.get(id).map(|p| p.info());
+        let (live, queued) = {
+            let agents = self.lock();
+            let live: usize = agents.values().filter(|a| breaker::is_capped(a)).count();
+            let queued: usize = agents
+                .values()
+                .filter(|a| {
+                    a.record
+                        .labels
+                        .get(QUEUED_LABEL)
+                        .is_some_and(|v| v == "true")
+                })
+                .count();
+            (live, queued)
+        };
+
+        let caps = self.inner.options.caps;
+        let queue = self.inner.options.queue;
+        let mut providers: Vec<caps_mod::ProviderCap> = Vec::new();
+        for k in caps_mod::KNOWN {
+            let id = k.id;
+            let max_concurrent = match id {
+                "qoder" => Some(queue.qoder_max_concurrent),
+                "lucinacode" => Some(queue.qwen_max_concurrent),
+                _ => k.max_concurrent,
+            };
+            let (installed, executable_path, remote_online, mut trip) = match id {
+                "lucinacode" => {
+                    // The local Qwen gateway: reachability decides, not a binary.
+                    let exec = executable_for("lucinacode");
+                    let installed = self.inner.providers.contains_key("lucinacode");
+                    let online = if installed {
+                        crate::hosts::probe("127.0.0.1:11436", Duration::from_millis(300)).await
+                    } else {
+                        false
+                    };
+                    let trip = if online {
+                        None
+                    } else {
+                        Some(caps_mod::TripCap {
+                            reason: "unavailable".into(),
+                            detail: "local Qwen gateway 127.0.0.1:11436 unreachable".into(),
+                            since: now_iso(),
+                            until: None,
+                        })
+                    };
+                    (installed, exec.map(|e| e.display().to_string()), None, trip)
+                }
+                "control" => {
+                    let on = crate::providers::control::ControlProvider::discover().is_some();
+                    (on, None, None, None)
+                }
+                _ => {
+                    let exec = executable_for(id);
+                    let installed = self.inner.providers.contains_key(id) && exec.is_some();
+                    (installed, exec.map(|e| e.display().to_string()), None, None)
+                }
+            };
+            if let Some(t) = trips.get(id) {
+                trip = Some(caps_mod::TripCap {
+                    reason: t.reason.clone(),
+                    detail: t.detail.clone(),
+                    since: t.since.clone(),
+                    until: t.until.clone(),
+                });
+            }
+            let models = info_of(id)
+                .map(|i| i.models.iter().map(|m| m.id.clone()).collect())
+                .unwrap_or_default();
+            providers.push(caps_mod::ProviderCap {
+                id: id.to_string(),
+                label: k.label.to_string(),
+                installed,
+                executable_path,
+                mcp_supported: k.mcp_supported,
+                active_agents: self.active_on(id),
+                max_concurrent,
+                trip,
+                remote_online,
+                models,
+            });
+        }
+
+        let lanes = self.lane_caps();
+        let chains = self.chain_map();
+        let hosts = self.host_caps().await;
+        let limits = caps_mod::Limits {
+            max_agents_per_caller: caps.per_caller,
+            max_queued_per_caller: queue.max_queued_per_caller,
+            max_agents_host: caps.host,
+            max_creates_per_minute: caps.per_minute,
+            qwen_max_concurrent: queue.qwen_max_concurrent,
+            qoder_max_concurrent: queue.qoder_max_concurrent,
+            active_agents: live,
+            queued_agents: queued,
+            // The owner's chains.toml `[defaults]` block (LA-C156, N3): the slots he keeps
+            // there, reported as-is and never enforced by agentd.
+            lane_light_slots: self.inner.lanes.defaults.light_slots.unwrap_or(0),
+            lane_build_slots: self.inner.lanes.defaults.max_concurrent_runs.unwrap_or(0),
+        };
+        let browser_available = crate::mcp::lagent_path().is_some();
+        caps_mod::build(
+            &providers,
+            &lanes,
+            &chains,
+            &hosts,
+            &limits,
+            browser_available,
+        )
+    }
+
+    /// The lanes from the lane config, each with its cooldown status (`~/.cache/lane/cooldowns`).
+    fn lane_caps(&self) -> Vec<crate::capabilities::LaneCap> {
+        let cooldowns = lane_cooldowns();
+        self.inner
+            .lanes
+            .lanes
+            .iter()
+            .filter(|(name, l)| !crate::lane::is_forbidden(name, l))
+            .map(|(name, l)| {
+                let provider = crate::lane::agentd_provider(name, l).map(|(p, _)| p.to_string());
+                let cd = cooldowns.get(name.as_str());
+                let (status, until, reason) = match cd {
+                    Some(c) if c.cooling => (
+                        if c.quota {
+                            "quota_exhausted"
+                        } else {
+                            "temporarily_unavailable"
+                        },
+                        c.until.clone(),
+                        c.reason.clone(),
+                    ),
+                    _ => ("available", None, None),
+                };
+                crate::capabilities::LaneCap {
+                    name: name.clone(),
+                    kind: l.kind.clone(),
+                    model: l.model.clone(),
+                    provider,
+                    exclusive: l.worker.as_deref().is_some_and(|w| w == "exclusive"),
+                    max_concurrent: None,
+                    status: status.to_string(),
+                    cooldown_until: until,
+                    cooldown_reason: reason,
+                }
+            })
+            .collect()
+    }
+
+    /// The chain categories, as a map of category to lane names.
+    fn chain_map(&self) -> Value {
+        let mut m = serde_json::Map::new();
+        for (cat, names) in &self.inner.lanes.categories {
+            m.insert(cat.clone(), json!(names));
+        }
+        Value::Object(m)
+    }
+
+    /// The local host plus the remote hosts of the table, each probed for reachability.
+    async fn host_caps(&self) -> Vec<crate::capabilities::HostCap> {
+        let mut out = vec![crate::capabilities::HostCap {
+            name: "nezopt".into(),
+            role: "local".into(),
+            status: "available".into(),
+            online: true,
+            runs: 0,
+            max_runs: 0,
+            tools: vec![],
+        }];
+        let file = self.inner.options.work.hosts_file.clone();
+        if let Ok(table) = crate::hosts::HostTable::load(&file) {
+            for h in &table.hosts {
+                let online = crate::hosts::probe(&h.probe, Duration::from_millis(600)).await;
+                out.push(crate::capabilities::HostCap {
+                    name: h.name.clone(),
+                    role: "remote".into(),
+                    status: if online {
+                        "remote_host"
+                    } else {
+                        "temporarily_unavailable"
+                    }
+                    .into(),
+                    online,
+                    runs: 0,
+                    max_runs: h.max_runs as usize,
+                    tools: vec!["timeout".into(), "sha256sum".into(), "wc".into()],
+                });
+            }
+        }
+        out
     }
 
     fn bump(&self) {
@@ -1185,6 +1951,7 @@ impl Manager {
         let Some(agent) = agents.get_mut(agent_id) else {
             return;
         };
+        let was = agent.k.status;
         let result = match event {
             StreamEvent::ThreadStarted { .. } => Ok(()),
             StreamEvent::TurnStarted { turn_id, .. } => {
@@ -1254,6 +2021,7 @@ impl Manager {
                     }
                     self.breaker_observe_failure(agent);
                     self.release_if_errored(agent);
+                    self.wake_queue();
                 }
                 r
             }
@@ -1327,10 +2095,19 @@ impl Manager {
         if let Err(e) = result {
             tracing::debug!(agent = agent_id, error = %e, "ignored provider event in this state");
         }
+        // The run's end gives its execution slot back, so a waiting batch moves on (LA-C156).
+        let freed_slot = agent.k.status != was
+            && matches!(
+                agent.k.status,
+                AgentStatus::Idle | AgentStatus::Error | AgentStatus::Closed
+            );
         self.persist(agent);
         self.publish_state(agent);
         drop(agents);
         self.bump();
+        if freed_slot {
+            self.wake_queue();
+        }
     }
 
     fn spawn_pump(&self, agent_id: String, mut rx: mpsc::UnboundedReceiver<StreamEvent>) {
@@ -1411,6 +2188,37 @@ impl Manager {
             }
             return self.snapshot(&snap.id);
         }
+        // Provider normalization and auto-routing (LA-C156): `qwen` is `lucinacode`; an empty
+        // or `auto` provider tries qoder first and falls back to lucinacode, recording why.
+        if req.provider.eq_ignore_ascii_case("qwen") {
+            req.provider = "lucinacode".into();
+        }
+        if req.provider.trim().is_empty() || req.provider.eq_ignore_ascii_case("auto") {
+            let qoder_ready = self.provider_ready("qoder");
+            let qwen_ready = self.provider_ready("lucinacode");
+            if qoder_ready.0 {
+                req.provider = "qoder".into();
+                req.labels.insert("lucina.routing".into(), "auto".into());
+                req.labels
+                    .insert("lucina.fallback-provider".into(), "lucinacode".into());
+            } else if qwen_ready.0 {
+                req.provider = "lucinacode".into();
+                req.labels.insert("lucina.routing".into(), "auto".into());
+                req.labels
+                    .insert("lucina.fallback-from".into(), "qoder".into());
+                // The reason under both names (LA-C156, N9): secretary-mcp displays
+                // `lucina.fallback-reason`, and `routing-reason` stays for the diff read.
+                req.labels
+                    .insert("lucina.routing-reason".into(), qoder_ready.1.clone());
+                req.labels
+                    .insert("lucina.fallback-reason".into(), qoder_ready.1);
+            } else {
+                return Err(ManagerError::ProviderUnavailable(format!(
+                    "neither qoder nor lucinacode (qwen) can run this: qoder — {}; lucinacode — {}",
+                    qoder_ready.1, qwen_ready.1
+                )));
+            }
+        }
         let (provider_id, model) = split_provider(&req.provider, req.model.clone());
         if !req.claude_session
             && (req.external || provider_id == ext::PROVIDER || ext::is_session(&provider_id))
@@ -1443,6 +2251,25 @@ impl Manager {
                 )));
             }
         }
+        // A workspace agent whose cwd is gone is refused before a slot is reserved or a process
+        // is spawned (LA-C156): the ghost workspace is not started into.
+        if !req.external
+            && !req.claude_session
+            && !ext::is_session(&provider_id)
+            && !std::path::Path::new(&req.cwd).is_dir()
+        {
+            return Err(ManagerError::Invalid(format!(
+                "WORKSPACE_MISSING: workspace directory does not exist on disk: {}. Create a fresh workspace with workspace_create or bootstrap a new project with project_create.",
+                req.cwd
+            )));
+        }
+        // The browser research tool (LA-C156): `browser=true` labels the agent so its session
+        // config attaches the `lucina-browser` MCP server.
+        if req.browser {
+            req.labels
+                .insert(BROWSER_LABEL.into(), BROWSER_LABEL_VALUE.into());
+        }
+        let retries = req.max_retries.min(3);
         let provider = self
             .inner
             .providers
@@ -1458,13 +2285,29 @@ impl Manager {
             && !req.internal
             && provider_id != ext::PROVIDER
             && !ext::is_session(&provider_id);
-        let mut slot = match (&req.created_by, spawns) {
-            (Some(caller), true) => {
+        // A create that asked to wait is queued rather than refused when no execution slot is
+        // free (LA-C156); every other create keeps the caps' plain 429.
+        let mut slot = None;
+        // The in-flight start reservation (M2), held until the agent is in the table below.
+        let mut in_flight: Option<StartReservation> = None;
+        let mut queued = false;
+        if spawns {
+            if let Some(caller) = req.created_by.clone() {
                 req.labels.insert(CALLER_LABEL.into(), caller.clone());
-                Some(self.reserve_slot(caller)?)
+                if req.queue {
+                    match self.acquire_slot(&caller, &provider_id) {
+                        SlotAcquire::Start(reservation) => in_flight = Some(reservation),
+                        SlotAcquire::Queue => {
+                            queued = true;
+                            req.labels.insert(QUEUED_LABEL.into(), "true".into());
+                        }
+                        SlotAcquire::Full(msg) => return Err(ManagerError::TooManyAgents(msg)),
+                    }
+                } else {
+                    slot = Some(self.reserve_slot(&caller)?);
+                }
             }
-            _ => None,
-        };
+        }
         let info = provider.info();
         // The Juno shell tool only ever attaches to a Claude agent in a mode that
         // asks before each call, with no juno tool preapproved (fork lands here too).
@@ -1541,6 +2384,7 @@ impl Manager {
         };
         self.inner.store.save(&record)?;
         let id = record.id.clone();
+        let provider_for_queue = record.provider.clone();
         let mut env: Vec<(String, String)> = req.env.clone().into_iter().collect();
         // A nested `lagent run` inside the agent reuses its workspace (Paseo: PASEO_WORKSPACE_ID).
         env.push(("LUCINA_AGENT_ID".into(), id.clone()));
@@ -1592,34 +2436,31 @@ impl Manager {
                 slot.commit();
             }
         }
-        let (tx, rx) = mpsc::unbounded_channel();
-        match provider.create_session(config, tx).await {
-            Ok(session) => {
-                self.spawn_pump(id.clone(), rx);
-                let mut agents = self.lock();
-                if let Some(agent) = agents.get_mut(&id) {
-                    agent.session = Some(session);
-                    self.transition(agent, Event::HandshakeDone, None)?;
-                    self.persist(agent);
-                    self.publish_state(agent);
-                }
-            }
-            Err(e) => {
-                let mut agents = self.lock();
-                if let Some(agent) = agents.get_mut(&id) {
-                    self.transition(agent, Event::LoadFailed, Some(&e.0))?;
-                    self.persist(agent);
-                    self.publish_state(agent);
-                }
-                drop(agents);
-                self.bump();
-                return Err(ManagerError::Provider(e.0));
-            }
+        // The start reservation (M2) goes back outside the agents lock: the reservation map is
+        // taken after the agents lock is dropped, never under it (LA-C156). From here the agent
+        // counts as executing and the reservation no longer does.
+        drop(in_flight);
+        if queued {
+            // Hold the agent in the bounded FIFO queue; the dispatcher starts it when a slot frees
+            // (LA-C156). The snapshot already carries `lucina.queued` and `lucina.queue-position`.
+            let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+            q.push_back(QueuedAgent {
+                id: id.clone(),
+                provider: provider_for_queue,
+                caller: req.created_by.clone(),
+                config,
+                prompt: req.prompt.clone(),
+                max_retries: retries,
+                retries: 0,
+            });
+            let pos = q.len();
+            drop(q);
+            self.set_position(&id, pos);
+            self.wake_queue();
+            return self.snapshot(&id);
         }
-        self.bump();
-        if let Some(prompt) = req.prompt.as_deref().filter(|p| !p.trim().is_empty()) {
-            self.start_turn(&id, prompt).await?;
-        }
+        self.activate(id.clone(), config, req.prompt.clone())
+            .await?;
         self.snapshot(&id)
     }
 
@@ -1830,6 +2671,7 @@ impl Manager {
                     if failed {
                         self.breaker_observe_failure(agent);
                         self.release_if_errored(agent);
+                        self.wake_queue();
                     }
                     self.persist(agent);
                     self.publish_state(agent);
@@ -1948,6 +2790,7 @@ impl Manager {
     pub async fn stop(&self, id: &str) -> Result<bool, ManagerError> {
         let stopped = self.stop_turn(id).await?;
         self.kill_agent_terminals(id).await;
+        self.wake_queue();
         Ok(stopped)
     }
 
@@ -2060,6 +2903,8 @@ impl Manager {
                 }
             }
         }
+        self.dequeue(id);
+        self.wake_queue();
         self.bump();
         Ok(archived_at)
     }
@@ -2099,6 +2944,8 @@ impl Manager {
         let _ = self.inner.bus.send(BusEvent::AgentDeleted {
             agent_id: id.to_string(),
         });
+        self.dequeue(id);
+        self.wake_queue();
         self.bump();
         Ok(())
     }
@@ -2378,6 +3225,7 @@ impl Manager {
         if let Some(a) = self.lock().get_mut(&id) {
             a.chain_active = false;
             self.release_if_errored(a);
+            self.wake_queue();
         }
         self.bump();
     }

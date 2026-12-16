@@ -51,6 +51,8 @@ pub enum Source {
     Github,
     Git,
     Debian,
+    /// A local command printing JSON on stdout (e.g. `pokoin-newset upstream --json`).
+    Command,
     Frozen,
     Manual,
 }
@@ -143,6 +145,15 @@ pub struct Upstream {
     pub suite: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local: Option<String>,
+    /// argv of the command a `command` source runs; its stdout is JSON.
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// Where the command's snapshot JSON lives (for the chat factual answers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_path: Option<String>,
+    /// The ops project this upstream's work is recorded under (`lucina` when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ops_project: Option<String>,
     #[serde(default)]
     pub contrib: Vec<Contrib>,
 }
@@ -306,6 +317,11 @@ impl Registry {
                 Source::Debian => {
                     if u.package.as_deref().is_none_or(|p| p.trim().is_empty()) {
                         push(Level::Error, id, "debian needs package".into());
+                    }
+                }
+                Source::Command => {
+                    if u.command.is_empty() || u.command.iter().all(|a| a.trim().is_empty()) {
+                        push(Level::Error, id, "command needs at least one argv".into());
                     }
                 }
                 Source::Frozen | Source::Manual => {}
@@ -485,6 +501,43 @@ ours = "crates/foo/src/parse.rs"
             let r = Registry::parse(&t).unwrap();
             assert!(r.validate().is_empty(), "{source}: {:?}", r.validate());
         }
+    }
+
+    #[test]
+    fn command_source() {
+        let with_cmd = SMALL
+            .replace("source = \"github\"", "source = \"command\"")
+            .replace("repo = \"acme/foo\"\n", "")
+            .replace(
+                "pin = \"v1.2.0\"\n",
+                "command = [\"pokoin-newset\", \"upstream\", \"--json\"]\n\
+                 snapshot_path = \"/var/lib/lucina/ct.json\"\n\
+                 ops_project = \"pokoin\"\n",
+            );
+        let r = Registry::parse(&with_cmd).unwrap();
+        let u = &r.upstream[0];
+        assert_eq!(u.source, Source::Command);
+        assert_eq!(u.command, ["pokoin-newset", "upstream", "--json"]);
+        assert_eq!(u.snapshot_path.as_deref(), Some("/var/lib/lucina/ct.json"));
+        assert_eq!(u.ops_project.as_deref(), Some("pokoin"));
+        assert!(r.errors().is_empty(), "{:?}", r.errors());
+        assert!(r.validate().is_empty(), "{:?}", r.validate());
+
+        let without = SMALL
+            .replace("source = \"github\"", "source = \"command\"")
+            .replace("repo = \"acme/foo\"\n", "")
+            .replace("pin = \"v1.2.0\"\n", "");
+        let r = Registry::parse(&without).unwrap();
+        assert!(r
+            .errors()
+            .iter()
+            .any(|p| p.id == "foo" && p.message.contains("command needs at least one argv")));
+
+        // Defaults for the other sources.
+        let r = Registry::parse(SMALL).unwrap();
+        assert!(r.upstream[0].command.is_empty());
+        assert_eq!(r.upstream[0].snapshot_path, None);
+        assert_eq!(r.upstream[0].ops_project, None);
     }
 
     #[test]

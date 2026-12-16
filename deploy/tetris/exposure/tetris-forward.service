@@ -6,6 +6,21 @@
 # deploy/surya/vault/surya-vault.target); its drop-ins, not part of this change, apply to this unit too.
 # A user manager knows no system units, so there is no After= on the network or tailscaled here: Restart=on-failure
 # below retries every 10 s until the tailnet is up.
+#
+# Optional third forward, left commented because this unit's grant is exactly two ports and deploy/tetris/test-tetris.sh
+# counts them: nezopt's lucina-agentd, so that `lagent` and an agent on the phone can reach the daemon's API.
+#
+#     -L 127.0.0.1:6768:127.0.0.1:6768 \
+#
+# Three files have to say the same thing for that line to do anything, and adding it alone changes nothing:
+#   - agentd answers on that address only when it is started with --listen 127.0.0.1:6768 (the unit on nezopt,
+#     deploy/lucina-agentd.service, runs the unix socket alone, so the forward would hold open a port nothing serves);
+#   - the sshd serving the forward user must allow that destination, and its PermitOpen line is in
+#     exposure/nezopt-sshd-tetris-fwd.conf, commented there for the same reason;
+#   - the forward key itself must carry permitopen for it: exposure/authorized_keys.template holds one entry per
+#     forwarded port, and the two files are compared entry for entry by the test.
+# Open all three or none. What the phone gets at the other end is the daemon's own API with its own caller checks, so
+# this is a path into the owner's agents from a phone, which is what a phone under the owner's control is for.
 [Unit]
 Description=Forward nezopt 127.0.0.1:5432 and :8000 to tetris 127.0.0.1 (ssh, restricted key)
 After=tetris-vault.target

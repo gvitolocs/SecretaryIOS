@@ -15,7 +15,11 @@ const ROUTE_MIN: f64 = 0.6;
 
 pub(super) fn try_turn(t: &Turn<'_>, routed_intent: &str, confidence: f64) -> Option<Finish> {
     let flaws = t.st.flaws.clone()?;
-    if t.guarded || t.mcp.is_some() || !t.surface.is_owner() || crate::selftest::is_session(&t.session) {
+    if t.guarded
+        || t.mcp.is_some()
+        || !t.surface.is_owner()
+        || crate::selftest::is_session(&t.session)
+    {
         return None;
     }
     let explicit = lucina_intent::flaw::is_report(&t.message);
@@ -44,10 +48,16 @@ pub(super) fn try_turn(t: &Turn<'_>, routed_intent: &str, confidence: f64) -> Op
     let lang = crate::rich::guess_language(&t.message, &t.message);
     let same = r.possible_duplicates.first().map(|f| f.id.as_str());
     let reply = match (lang, same) {
-        ("da", None) => format!("Noteret ({id}). Jeg tager mig af det og fortæller, hvordan det gik."),
-        ("da", Some(s)) => format!("Noteret ({id}). Det ligner {s}: jeg tjekker. Jeg fortæller, hvordan det gik."),
+        ("da", None) => {
+            format!("Noteret ({id}). Jeg tager mig af det og fortæller, hvordan det gik.")
+        }
+        ("da", Some(s)) => {
+            format!("Noteret ({id}). Det ligner {s}: jeg tjekker. Jeg fortæller, hvordan det gik.")
+        }
         (_, None) => format!("Noted ({id}). I'll take care of it and tell you how it went."),
-        (_, Some(s)) => format!("Noted ({id}). It looks like {s}: I'll check. I'll tell you how it went."),
+        (_, Some(s)) => {
+            format!("Noted ({id}). It looks like {s}: I'll check. I'll tell you how it went.")
+        }
     };
     Some(Finish::reply(reply, ACTION).with(format!("[flaw {id}]"), Some(Meta::kind("flaw_turn"))))
 }

@@ -3,10 +3,11 @@
 //! | Method | Path | Body / query | Returns |
 //! |---|---|---|---|
 //! | GET/POST | `/projects` | `{path}` | `{projects}` / project |
-//! | PATCH/DELETE | `/projects/{id}` | `{name}` (null resets) | project / `{projectId, removedWorkspaceIds}` |
+//! | POST | `/projects/organize` | `{dryRun}` | `{updated: [{projectId, name, parentProjectId, parentName, via}], skipped}` (owner) |
+//! | PATCH/DELETE | `/projects/{id}` | `{name, parentProjectId}` (null resets / unnests) | project / `{projectId, removedWorkspaceIds}` |
 //! | POST | `/projects/{id}/move` | `{path, name}` | `{project, moved, skipped}` (the checkout moved on disk) |
 //! | GET/POST | `/workspaces` | `?background=true` / create request | `{workspaces}` / `{workspace, setupSkippedReason}` |
-//! | GET/PATCH | `/workspaces/{id}` | `{title, pinned}` | workspace |
+//! | GET/PATCH | `/workspaces/{id}` | `{title, pinned, parentWorkspaceId}` | workspace |
 //! | POST | `/workspaces/{id}/labels` | `{label, assigned}` | workspace |
 //! | POST | `/workspaces/{id}/archive` | | `{workspaceId, archivedAt}` |
 //! | POST | `/workspaces/{id}/setup` | | `{workspaceId, status}` |
@@ -22,8 +23,9 @@
 //! | GET/POST | `/workspaces/{id}/pr` | `{title, body, baseRef}` | PR status / `{url}` |
 //! | POST | `/clone` | `{repo, dir, protocol}` | `{repo, checkoutPath, project}` |
 //!
-//! Pushing, opening a PR, allowing an untrusted workspace's scripts, archiving and
-//! deleting a project need the owner (not an MCP token or an agent's process).
+//! Pushing, opening a PR, allowing an untrusted workspace's scripts, archiving,
+//! deleting a project and organizing the project tree need the owner (not an MCP token
+//! or an agent's process).
 
 use std::path::PathBuf;
 
@@ -39,6 +41,7 @@ use lucina_agents::worktree_guard::Trigger;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::pipeline::allow_mcp;
 use super::{to_json, ApiError, ApiResult};
 use crate::manager::{Manager, ManagerError};
 use crate::peer::{origin, Peer};
@@ -47,7 +50,12 @@ use crate::workspaces::{checkout, files, CreateWorkspace, WsError};
 pub fn routes() -> Router<Manager> {
     Router::new()
         .route("/projects", get(projects).post(create_project))
-        .route("/projects/{id}", axum::routing::patch(rename_project).delete(delete_project))
+        .route("/projects/init", post(init_project))
+        .route("/projects/organize", post(organize))
+        .route(
+            "/projects/{id}",
+            axum::routing::patch(rename_project).delete(delete_project),
+        )
         .route("/projects/{id}/move", post(move_project))
         .route("/workspaces", get(list).post(create))
         .route("/workspaces/sweep", post(sweep))
@@ -74,7 +82,11 @@ fn bad(code: &str, message: impl Into<String>) -> ApiError {
 fn owner_only(m: &Manager, peer: &Peer, headers: &HeaderMap, what: &str) -> Result<(), ApiError> {
     match origin(peer, headers, &m.provider_pids()) {
         Origin::Local | Origin::OwnerDevice => Ok(()),
-        _ => Err(ApiError(StatusCode::FORBIDDEN, "OWNER_ONLY".into(), format!("Only the owner can {what}"))),
+        _ => Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "OWNER_ONLY".into(),
+            format!("Only the owner can {what}"),
+        )),
     }
 }
 
@@ -83,22 +95,39 @@ pub fn view(m: &Manager, w: &WorkspaceRecord) -> Value {
     let mut v = serde_json::to_value(w).unwrap_or(Value::Null);
     v["name"] = json!(w.name());
     v["projectDisplayName"] = json!(m.workspaces().project_name(w));
-    v["isolation"] = json!(if w.kind == lucina_agents::workspace::WorkspaceKind::Worktree { "worktree" } else { "local" });
+    v["isolation"] = json!(
+        if w.kind == lucina_agents::workspace::WorkspaceKind::Worktree {
+            "worktree"
+        } else {
+            "local"
+        }
+    );
+    // Whether the checkout is still on disk: a workspace whose cwd is gone is a ghost (LA-C156).
+    v["cwdExists"] = json!(std::path::Path::new(&w.cwd).is_dir());
+    v["parentWorkspaceId"] = json!(w.parent_workspace_id);
     v
 }
 
 fn workspace(m: &Manager, id: &str) -> Result<WorkspaceRecord, ApiError> {
-    m.workspaces().get(id).filter(|w| w.archived_at.is_none()).ok_or_else(|| ManagerError::from(WsError::NotFound(format!("Workspace not found: {id}"))).into())
+    m.workspaces()
+        .get(id)
+        .filter(|w| w.archived_at.is_none())
+        .ok_or_else(|| {
+            ManagerError::from(WsError::NotFound(format!("Workspace not found: {id}"))).into()
+        })
 }
 
 fn project_view(p: &lucina_agents::workspace::ProjectRecord) -> Value {
     let mut v = serde_json::to_value(p).unwrap_or(Value::Null);
     v["name"] = json!(p.name());
+    v["parentProjectId"] = json!(p.parent_project_id);
     v
 }
 
 async fn projects(State(m): State<Manager>) -> ApiResult {
-    to_json(json!({"projects": m.workspaces().projects().iter().map(project_view).collect::<Vec<_>>()}))
+    to_json(
+        json!({"projects": m.workspaces().projects().iter().map(project_view).collect::<Vec<_>>()}),
+    )
 }
 
 #[derive(Deserialize)]
@@ -107,19 +136,320 @@ struct PathBody {
 }
 
 async fn create_project(State(m): State<Manager>, Json(b): Json<PathBody>) -> ApiResult {
-    let p = m.workspaces().create_project(&b.path).await.map_err(ManagerError::from)?;
+    let p = m
+        .workspaces()
+        .create_project(&b.path)
+        .await
+        .map_err(ManagerError::from)?;
+    to_json(project_view(&p))
+}
+
+/// The groups a project may live under (`<projects_root>/<group>/<slug>`), LA-C156.
+const PROJECT_GROUPS: [&str; 9] = [
+    "Personal",
+    "Work",
+    "University",
+    "AI",
+    "Homelab",
+    "Startup",
+    "Lucina",
+    "Games",
+    "Commissioned",
+];
+
+/// Lowercase `[a-z0-9-]`: every run of other characters becomes one hyphen, edges trimmed.
+fn slugify(s: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            dash = false;
+        } else if !dash && !out.is_empty() {
+            out.push('-');
+            dash = true;
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+/// A git ref the worktree accepts: lowercase letters, digits, `-`, `_`, `/`, no traversal,
+/// no empty segment, no leading or trailing separator (LA-C156).
+fn valid_branch(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains("..")
+        && !s.starts_with('/')
+        && !s.ends_with('/')
+        && !s.contains("//")
+        && s.chars().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_' || c == '/'
+        })
+}
+
+/// `git -C <repo> <args>`, trimmed stdout, or a 400 with the stderr.
+async fn git(repo: &std::path::Path, args: &[&str]) -> Result<String, ApiError> {
+    let out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .map_err(|e| bad("GIT_FAILED", e.to_string()))?;
+    if !out.status.success() {
+        return Err(bad(
+            "GIT_FAILED",
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InitProjectBody {
+    name: String,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    create_workspace: Option<bool>,
+    #[serde(default)]
+    workspace_branch: Option<String>,
+    /// `"error"` (default) refuses an existing project; `"reuse"` registers it.
+    #[serde(default)]
+    if_exists: Option<String>,
+}
+
+/// Bootstrap a project (LA-C156): scaffold `<projects_root>/<group>/<slug>` with `git init`, a
+/// README and a .gitignore, one initial commit, register it, and optionally cut a worktree
+/// workspace. Open to the owner and a depth-0 MCP caller; an agent-delegated caller is refused.
+async fn init_project(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Json(b): Json<InitProjectBody>,
+) -> ApiResult {
+    allow_mcp(&m, &peer, &headers, false, "bootstrap a project")?;
+    let name = b.name.trim();
+    if name.is_empty() || name.chars().count() > 80 {
+        return Err(bad(
+            "INVALID_NAME",
+            "project name must be 1..=80 characters",
+        ));
+    }
+    let slug = slugify(name);
+    if slug.is_empty() || slug.contains("..") || slug.contains('/') {
+        return Err(bad(
+            "INVALID_NAME",
+            format!("\"{}\" does not reduce to a safe project name", b.name),
+        ));
+    }
+    let group = b
+        .group
+        .as_deref()
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .unwrap_or("Personal");
+    if !PROJECT_GROUPS.contains(&group) {
+        return Err(bad(
+            "INVALID_GROUP",
+            format!("group must be one of: {}", PROJECT_GROUPS.join(", ")),
+        ));
+    }
+    let description = b.description.as_deref().unwrap_or("").trim();
+    let create_workspace = b.create_workspace.unwrap_or(true);
+    let branch = b
+        .workspace_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("work-initial");
+    if !valid_branch(branch) {
+        return Err(bad(
+            "INVALID_BRANCH",
+            format!("\"{branch}\" is not a valid branch slug (lowercase letters, digits, - _ /)"),
+        ));
+    }
+    let reuse = b.if_exists.as_deref().map(str::trim) == Some("reuse");
+    let repo_dir = m
+        .workspaces()
+        .config()
+        .projects_root
+        .join(group)
+        .join(&slug);
+
+    if repo_dir.is_dir() {
+        let is_repo = repo_dir.join(".git").exists();
+        if !(reuse && is_repo) {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "PROJECT_EXISTS".into(),
+                format!(
+                    "{} already exists; pass ifExists=\"reuse\" to adopt it",
+                    repo_dir.display()
+                ),
+            ));
+        }
+        let p = m
+            .workspaces()
+            .create_project(&repo_dir.display().to_string())
+            .await
+            .map_err(ManagerError::from)?;
+        let workspace = if create_workspace {
+            Some(make_project_workspace(&m, &repo_dir, name, branch).await?)
+        } else {
+            None
+        };
+        return to_json(json!({
+            "project": project_view(&p),
+            "repoPath": repo_dir.display().to_string(),
+            "created": false,
+            "initialCommit": null,
+            "workspace": workspace,
+        }));
+    }
+
+    std::fs::create_dir_all(&repo_dir).map_err(|e| {
+        bad(
+            "CREATE_FAILED",
+            format!("could not create {}: {e}", repo_dir.display()),
+        )
+    })?;
+    git(&repo_dir, &["init", "-b", "main"]).await?;
+    std::fs::write(
+        repo_dir.join("README.md"),
+        format!("# {name}\n\n{description}\n"),
+    )
+    .map_err(|e| bad("CREATE_FAILED", format!("README write failed: {e}")))?;
+    std::fs::write(repo_dir.join(".gitignore"), ".DS_Store\ntarget/\n*.tmp\n")
+        .map_err(|e| bad("CREATE_FAILED", format!(".gitignore write failed: {e}")))?;
+    git(&repo_dir, &["add", "README.md", ".gitignore"]).await?;
+    let commit = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args([
+            "-c",
+            "user.name=Lucina Agents",
+            "-c",
+            "user.email=agents@lucina.local",
+            "commit",
+            "-m",
+            "Initial project scaffold",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .map_err(|e| bad("GIT_FAILED", e.to_string()))?;
+    if !commit.status.success() {
+        return Err(bad(
+            "GIT_FAILED",
+            String::from_utf8_lossy(&commit.stderr).trim().to_string(),
+        ));
+    }
+    let initial = git(&repo_dir, &["rev-parse", "HEAD"]).await.ok();
+    let p = m
+        .workspaces()
+        .create_project(&repo_dir.display().to_string())
+        .await
+        .map_err(ManagerError::from)?;
+    let workspace = if create_workspace {
+        Some(make_project_workspace(&m, &repo_dir, name, branch).await?)
+    } else {
+        None
+    };
+    to_json(json!({
+        "project": project_view(&p),
+        "repoPath": repo_dir.display().to_string(),
+        "created": true,
+        "initialCommit": initial,
+        "workspace": workspace,
+    }))
+}
+
+/// Cut the worktree workspace for a bootstrapped project (LA-C156).
+async fn make_project_workspace(
+    m: &Manager,
+    repo_dir: &std::path::Path,
+    name: &str,
+    branch: &str,
+) -> Result<Value, ApiError> {
+    let (w, _skipped) = m
+        .create_workspace(CreateWorkspace {
+            isolation: "worktree".into(),
+            path: Some(repo_dir.display().to_string()),
+            mode: Some("branch-off".into()),
+            worktree_slug: Some(branch.to_string()),
+            title: Some(format!("{name} ({branch})")),
+            ..Default::default()
+        })
+        .await?;
+    Ok(view(m, &w))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NameBody {
+    /// A string sets the name, null resets it; absent leaves it.
+    #[serde(default, with = "serde_with_absent")]
+    name: Option<Option<String>>,
+    /// A project id nests this project under it, null puts it back at the top; absent leaves it.
+    #[serde(default, with = "serde_with_absent")]
+    parent_project_id: Option<Option<String>>,
+}
+
+async fn rename_project(
+    State(m): State<Manager>,
+    Path(id): Path<String>,
+    Json(b): Json<NameBody>,
+) -> ApiResult {
+    let mut p = m
+        .workspaces()
+        .project(&id)
+        .filter(|p| p.archived_at.is_none())
+        .ok_or_else(|| ManagerError::from(WsError::NotFound(format!("Project not found: {id}"))))?;
+    if let Some(name) = b.name {
+        p = m
+            .workspaces()
+            .rename_project(&id, name.filter(|n| !n.trim().is_empty()))
+            .map_err(ManagerError::from)?;
+    }
+    if let Some(parent) = b.parent_project_id {
+        p = m
+            .workspaces()
+            .reparent_project(&id, parent)
+            .map_err(ManagerError::from)?;
+    }
+
     to_json(project_view(&p))
 }
 
 #[derive(Deserialize)]
-struct NameBody {
+#[serde(rename_all = "camelCase")]
+struct OrganizeBody {
     #[serde(default)]
-    name: Option<String>,
+    dry_run: bool,
 }
 
-async fn rename_project(State(m): State<Manager>, Path(id): Path<String>, Json(b): Json<NameBody>) -> ApiResult {
-    let p = m.workspaces().rename_project(&id, b.name.filter(|n| !n.trim().is_empty())).map_err(ManagerError::from)?;
-    to_json(project_view(&p))
+/// `POST /projects/organize`: nest the projects that sit inside an umbrella, or report what
+/// that would do (`dryRun`).
+async fn organize(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    body: Option<Json<OrganizeBody>>,
+) -> ApiResult {
+    owner_only(&m, &peer, &headers, "organize projects")?;
+    let dry_run = body.is_some_and(|Json(b)| b.dry_run);
+    let report = m
+        .workspaces()
+        .organize_projects(dry_run)
+        .map_err(ManagerError::from)?;
+    let v = serde_json::to_value(report).map_err(|e| bad("ORGANIZE_FAILED", e.to_string()))?;
+    to_json(v)
 }
 
 #[derive(Deserialize)]
@@ -129,14 +459,28 @@ struct MoveBody {
     name: Option<String>,
 }
 
-async fn move_project(State(m): State<Manager>, ConnectInfo(peer): ConnectInfo<Peer>, headers: HeaderMap, Path(id): Path<String>, Json(b): Json<MoveBody>) -> ApiResult {
+async fn move_project(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<MoveBody>,
+) -> ApiResult {
     owner_only(&m, &peer, &headers, "move a project")?;
     to_json(m.move_project(&id, &b.path, b.name)?)
 }
 
-async fn delete_project(State(m): State<Manager>, ConnectInfo(peer): ConnectInfo<Peer>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+async fn delete_project(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
     owner_only(&m, &peer, &headers, "delete a project")?;
-    let ids = m.workspaces().delete_project(&id).map_err(ManagerError::from)?;
+    let ids = m
+        .workspaces()
+        .delete_project(&id)
+        .map_err(ManagerError::from)?;
     for w in &ids {
         m.archive_workspace(w, Trigger::Archive, None).await?;
     }
@@ -147,55 +491,98 @@ async fn delete_project(State(m): State<Manager>, ConnectInfo(peer): ConnectInfo
 struct ListQuery {
     #[serde(default)]
     background: bool,
+    /// `?existing=true` lists only workspaces whose cwd is still a directory on disk (LA-C156):
+    /// the ghost workspaces (cwd gone) are left out.
+    #[serde(default)]
+    existing: Option<bool>,
 }
 
 async fn list(State(m): State<Manager>, Query(q): Query<ListQuery>) -> ApiResult {
+    let existing_only = q.existing == Some(true);
     let mut out = Vec::new();
     for w in m.workspaces().list(q.background) {
         let w = m.workspaces().refresh(&w.workspace_id).await.unwrap_or(w);
+        if existing_only && !std::path::Path::new(&w.cwd).is_dir() {
+            continue;
+        }
         out.push(view(&m, &w));
     }
     to_json(json!({"workspaces": out}))
 }
 
-async fn create(State(m): State<Manager>, ConnectInfo(peer): ConnectInfo<Peer>, headers: HeaderMap, Json(req): Json<CreateWorkspace>) -> ApiResult {
+async fn create(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Json(req): Json<CreateWorkspace>,
+) -> ApiResult {
     let (mut w, skipped) = m.create_workspace(req).await?;
     // An MCP token's workspaces carry `mcp:<token>`: its scripts may run there.
-    if let super::terminals::Principal::Mcp(token) = super::terminals::principal(&m, &peer, &headers) {
-        w = m.workspaces().set_label(&w.workspace_id, &super::terminals::mcp_label(&token), true).map_err(ManagerError::from)?;
+    if let super::terminals::Principal::Mcp(token) =
+        super::terminals::principal(&m, &peer, &headers)
+    {
+        w = m
+            .workspaces()
+            .set_label(&w.workspace_id, &super::terminals::mcp_label(&token), true)
+            .map_err(ManagerError::from)?;
     }
     to_json(json!({"workspace": view(&m, &w), "setupSkippedReason": skipped}))
 }
 
 async fn inspect(State(m): State<Manager>, Path(id): Path<String>) -> ApiResult {
-    let w = m.workspaces().get(&id).ok_or_else(|| ManagerError::from(WsError::NotFound("Workspace not found".into())))?;
+    let w = m
+        .workspaces()
+        .get(&id)
+        .ok_or_else(|| ManagerError::from(WsError::NotFound("Workspace not found".into())))?;
     to_json(view(&m, &w))
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct UpdateBody {
     /// A string sets the title, null resets it; absent leaves it.
     #[serde(default, with = "serde_with_absent")]
     title: Option<Option<String>>,
     #[serde(default)]
     pinned: Option<bool>,
+    /// A workspace id nests this one under it, null puts it back at the top; absent leaves it.
+    #[serde(default, with = "serde_with_absent")]
+    parent_workspace_id: Option<Option<String>>,
 }
 
 mod serde_with_absent {
     use serde::{Deserialize, Deserializer};
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<Option<String>>, D::Error> {
         Ok(Some(Option::<String>::deserialize(d)?))
     }
 }
 
-async fn update(State(m): State<Manager>, Path(id): Path<String>, Json(b): Json<UpdateBody>) -> ApiResult {
+async fn update(
+    State(m): State<Manager>,
+    Path(id): Path<String>,
+    Json(b): Json<UpdateBody>,
+) -> ApiResult {
     let mut w = workspace(&m, &id)?;
     if let Some(title) = b.title {
-        w = m.workspaces().rename(&id, title).map_err(ManagerError::from)?;
+        w = m
+            .workspaces()
+            .rename(&id, title)
+            .map_err(ManagerError::from)?;
     }
     if let Some(p) = b.pinned {
-        w = m.workspaces().set_pinned(&id, p).map_err(ManagerError::from)?;
+        w = m
+            .workspaces()
+            .set_pinned(&id, p)
+            .map_err(ManagerError::from)?;
+    }
+    if let Some(parent) = b.parent_workspace_id {
+        w = m
+            .workspaces()
+            .reparent_workspace(&id, parent)
+            .map_err(ManagerError::from)?;
     }
     to_json(view(&m, &w))
 }
@@ -206,30 +593,54 @@ struct LabelBody {
     assigned: bool,
 }
 
-async fn label(State(m): State<Manager>, ConnectInfo(peer): ConnectInfo<Peer>, headers: HeaderMap, Path(id): Path<String>, Json(b): Json<LabelBody>) -> ApiResult {
+async fn label(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<LabelBody>,
+) -> ApiResult {
     workspace(&m, &id)?;
     // `mcp:<token>` gives a token the workspace's scripts: only the owner sets it by hand.
     if b.label.trim().to_lowercase().starts_with("mcp:") {
         owner_only(&m, &peer, &headers, "set mcp: labels")?;
     }
-    let w = m.workspaces().set_label(&id, &b.label, b.assigned).map_err(ManagerError::from)?;
+    let w = m
+        .workspaces()
+        .set_label(&id, &b.label, b.assigned)
+        .map_err(ManagerError::from)?;
     to_json(view(&m, &w))
 }
 
-async fn archive(State(m): State<Manager>, ConnectInfo(peer): ConnectInfo<Peer>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+async fn archive(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
     owner_only(&m, &peer, &headers, "archive a workspace")?;
     let w = m.archive_workspace(&id, Trigger::Archive, None).await?;
     to_json(json!({"workspaceId": id, "archivedAt": w.archived_at, "note": w.removed_reason}))
 }
 
-async fn setup(State(m): State<Manager>, ConnectInfo(peer): ConnectInfo<Peer>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+async fn setup(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
     owner_only(&m, &peer, &headers, "allow and run a workspace's setup")?;
     let status = m.workspaces().run_setup(&id).map_err(ManagerError::from)?;
     to_json(json!({"workspaceId": id, "status": status}))
 }
 
 async fn sweep(State(m): State<Manager>) -> ApiResult {
-    let removed: Vec<Value> = m.sweep().await.into_iter().map(|(id, reason)| json!({"workspaceId": id, "reason": reason})).collect();
+    let removed: Vec<Value> = m
+        .sweep()
+        .await
+        .into_iter()
+        .map(|(id, reason)| json!({"workspaceId": id, "reason": reason}))
+        .collect();
     to_json(json!({"removed": removed}))
 }
 
@@ -244,19 +655,40 @@ struct DiffQuery {
     ignore_whitespace: bool,
 }
 
-async fn diff(State(m): State<Manager>, Path(id): Path<String>, Query(q): Query<DiffQuery>) -> ApiResult {
+async fn diff(
+    State(m): State<Manager>,
+    Path(id): Path<String>,
+    Query(q): Query<DiffQuery>,
+) -> ApiResult {
     let w = workspace(&m, &id)?;
     let mode = q.mode.unwrap_or_else(|| "all".into());
     let dir = PathBuf::from(&w.cwd);
-    match checkout::diff(&dir, &mode, q.base_ref.as_deref(), w.base_ref.as_deref(), q.ignore_whitespace).await {
-        Ok(d) => to_json(json!({"cwd": w.cwd, "files": d.files, "diffTooLarge": d.too_large, "error": null})),
+    match checkout::diff(
+        &dir,
+        &mode,
+        q.base_ref.as_deref(),
+        w.base_ref.as_deref(),
+        q.ignore_whitespace,
+    )
+    .await
+    {
+        Ok(d) => to_json(
+            json!({"cwd": w.cwd, "files": d.files, "diffTooLarge": d.too_large, "error": null}),
+        ),
         Err(e) => Err(bad("DIFF_FAILED", e)),
     }
 }
 
 async fn status(State(m): State<Manager>, Path(id): Path<String>) -> ApiResult {
     let w = workspace(&m, &id)?;
-    to_json(checkout::status(std::path::Path::new(&w.cwd), w.base_ref.as_deref(), w.owned_worktree).await)
+    to_json(
+        checkout::status(
+            std::path::Path::new(&w.cwd),
+            w.base_ref.as_deref(),
+            w.owned_worktree,
+        )
+        .await,
+    )
 }
 
 #[derive(Deserialize, Default)]
@@ -270,18 +702,37 @@ struct FileQuery {
     accept_binary: bool,
 }
 
-async fn list_files(State(m): State<Manager>, Path(id): Path<String>, Query(q): Query<FileQuery>) -> ApiResult {
+async fn list_files(
+    State(m): State<Manager>,
+    Path(id): Path<String>,
+    Query(q): Query<FileQuery>,
+) -> ApiResult {
     let w = workspace(&m, &id)?;
     let rel = q.path.unwrap_or_default();
     let rel = if rel == "." { String::new() } else { rel };
-    let (path, entries) = files::list(std::path::Path::new(&w.cwd), &rel).map_err(|e| bad("FILES_FAILED", e))?;
+    let (path, entries) =
+        files::list(std::path::Path::new(&w.cwd), &rel).map_err(|e| bad("FILES_FAILED", e))?;
     to_json(json!({"path": path, "entries": entries}))
 }
 
-async fn read_file(State(m): State<Manager>, Path(id): Path<String>, Query(q): Query<FileQuery>) -> ApiResult {
+async fn read_file(
+    State(m): State<Manager>,
+    Path(id): Path<String>,
+    Query(q): Query<FileQuery>,
+) -> ApiResult {
     let w = workspace(&m, &id)?;
-    let rel = q.path.ok_or_else(|| bad("MISSING_PATH", "path is required"))?;
-    to_json(files::read(std::path::Path::new(&w.cwd), &rel, q.max_bytes, q.accept_binary).map_err(|e| bad("FILES_FAILED", e))?)
+    let rel = q
+        .path
+        .ok_or_else(|| bad("MISSING_PATH", "path is required"))?;
+    to_json(
+        files::read(
+            std::path::Path::new(&w.cwd),
+            &rel,
+            q.max_bytes,
+            q.accept_binary,
+        )
+        .map_err(|e| bad("FILES_FAILED", e))?,
+    )
 }
 
 #[derive(Deserialize)]
@@ -293,15 +744,37 @@ struct WriteBody {
     expected_revision: Option<String>,
 }
 
-async fn write_file(State(m): State<Manager>, Path(id): Path<String>, Json(b): Json<WriteBody>) -> ApiResult {
+async fn write_file(
+    State(m): State<Manager>,
+    Path(id): Path<String>,
+    Json(b): Json<WriteBody>,
+) -> ApiResult {
     let w = workspace(&m, &id)?;
-    to_json(files::write(std::path::Path::new(&w.cwd), &b.path, &b.content, b.expected_revision.as_deref()).map_err(|e| bad("FILES_FAILED", e))?)
+    to_json(
+        files::write(
+            std::path::Path::new(&w.cwd),
+            &b.path,
+            &b.content,
+            b.expected_revision.as_deref(),
+        )
+        .map_err(|e| bad("FILES_FAILED", e))?,
+    )
 }
 
-async fn download_token(State(m): State<Manager>, Path(id): Path<String>, Json(b): Json<PathBody>) -> ApiResult {
+async fn download_token(
+    State(m): State<Manager>,
+    Path(id): Path<String>,
+    Json(b): Json<PathBody>,
+) -> ApiResult {
     let w = workspace(&m, &id)?;
-    let token = m.workspaces().tokens().create(std::path::Path::new(&w.cwd), &b.path).map_err(|e| bad("FILES_FAILED", e))?;
-    to_json(json!({"token": token, "url": format!("/files/download?token={token}"), "expiresInSec": 60}))
+    let token = m
+        .workspaces()
+        .tokens()
+        .create(std::path::Path::new(&w.cwd), &b.path)
+        .map_err(|e| bad("FILES_FAILED", e))?;
+    to_json(
+        json!({"token": token, "url": format!("/files/download?token={token}"), "expiresInSec": 60}),
+    )
 }
 
 #[derive(Deserialize)]
@@ -315,14 +788,27 @@ async fn download(State(m): State<Manager>, Query(q): Query<TokenQuery>) -> Resp
     };
     match tokio::fs::read(&path).await {
         Ok(bytes) => {
-            let name = path.file_name().map(|n| n.to_string_lossy().replace('"', "")).unwrap_or_default();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().replace('"', ""))
+                .unwrap_or_default();
             (
-                [(header::CONTENT_TYPE, "application/octet-stream".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\""))],
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"{name}\""),
+                    ),
+                ],
                 Body::from(bytes),
             )
                 .into_response()
         }
-        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error": {"code": "FILES_FAILED", "message": e.to_string()}}))).into_response(),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"code": "FILES_FAILED", "message": e.to_string()}})),
+        )
+            .into_response(),
     }
 }
 
@@ -343,22 +829,46 @@ struct Author {
     email: String,
 }
 
-async fn commit(State(m): State<Manager>, Path(id): Path<String>, Json(b): Json<CommitBody>) -> ApiResult {
+async fn commit(
+    State(m): State<Manager>,
+    Path(id): Path<String>,
+    Json(b): Json<CommitBody>,
+) -> ApiResult {
     let w = workspace(&m, &id)?;
-    let sha = checkout::commit(std::path::Path::new(&w.cwd), &b.message, b.add_all, b.author.as_ref().map(|a| (a.name.as_str(), a.email.as_str()))).await.map_err(|e| bad("COMMIT_FAILED", e))?;
+    let sha = checkout::commit(
+        std::path::Path::new(&w.cwd),
+        &b.message,
+        b.add_all,
+        b.author
+            .as_ref()
+            .map(|a| (a.name.as_str(), a.email.as_str())),
+    )
+    .await
+    .map_err(|e| bad("COMMIT_FAILED", e))?;
     to_json(json!({"workspaceId": id, "sha": sha}))
 }
 
-async fn push(State(m): State<Manager>, ConnectInfo(peer): ConnectInfo<Peer>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+async fn push(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
     owner_only(&m, &peer, &headers, "push")?;
     let w = workspace(&m, &id)?;
-    let branch = checkout::push(std::path::Path::new(&w.cwd)).await.map_err(|e| bad("PUSH_FAILED", e))?;
+    let branch = checkout::push(std::path::Path::new(&w.cwd))
+        .await
+        .map_err(|e| bad("PUSH_FAILED", e))?;
     to_json(json!({"workspaceId": id, "branch": branch}))
 }
 
 async fn pr_status(State(m): State<Manager>, Path(id): Path<String>) -> ApiResult {
     let w = workspace(&m, &id)?;
-    to_json(checkout::pr_status(std::path::Path::new(&w.cwd)).await.map_err(|e| bad("PR_FAILED", e))?)
+    to_json(
+        checkout::pr_status(std::path::Path::new(&w.cwd))
+            .await
+            .map_err(|e| bad("PR_FAILED", e))?,
+    )
 }
 
 #[derive(Deserialize)]
@@ -371,10 +881,25 @@ struct PrBody {
     base_ref: Option<String>,
 }
 
-async fn pr_create(State(m): State<Manager>, ConnectInfo(peer): ConnectInfo<Peer>, headers: HeaderMap, Path(id): Path<String>, Json(b): Json<PrBody>) -> ApiResult {
+async fn pr_create(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<PrBody>,
+) -> ApiResult {
     owner_only(&m, &peer, &headers, "open a pull request")?;
     let w = workspace(&m, &id)?;
-    to_json(checkout::pr_create(std::path::Path::new(&w.cwd), &b.title, &b.body, b.base_ref.as_deref()).await.map_err(|e| bad("PR_FAILED", e))?)
+    to_json(
+        checkout::pr_create(
+            std::path::Path::new(&w.cwd),
+            &b.title,
+            &b.body,
+            b.base_ref.as_deref(),
+        )
+        .await
+        .map_err(|e| bad("PR_FAILED", e))?,
+    )
 }
 
 #[derive(Deserialize)]
@@ -388,15 +913,26 @@ struct CloneBody {
 /// `owner/repo` or a URL into a clone URL.
 fn clone_url(repo: &str, protocol: Option<&str>) -> Result<(String, String), String> {
     let repo = repo.trim().trim_end_matches('/');
-    let name = repo.rsplit(['/', ':']).next().unwrap_or(repo).trim_end_matches(".git").to_string();
+    let name = repo
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap_or(repo)
+        .trim_end_matches(".git")
+        .to_string();
     if name.is_empty() || name.starts_with('.') || name.contains("..") {
         return Err(format!("Invalid repository: {repo}"));
     }
     if repo.contains("://") || repo.starts_with("git@") {
         return Ok((repo.to_string(), name));
     }
-    let (owner, rname) = repo.split_once('/').ok_or_else(|| format!("Expected owner/repo or a URL, got {repo}"))?;
-    let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    let (owner, rname) = repo
+        .split_once('/')
+        .ok_or_else(|| format!("Expected owner/repo or a URL, got {repo}"))?;
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
     if !ok(owner) || !ok(rname) {
         return Err(format!("Invalid repository: {repo}"));
     }
@@ -407,14 +943,18 @@ fn clone_url(repo: &str, protocol: Option<&str>) -> Result<(String, String), Str
 }
 
 async fn clone(State(m): State<Manager>, Json(b): Json<CloneBody>) -> ApiResult {
-    let (url, name) = clone_url(&b.repo, b.protocol.as_deref()).map_err(|e| bad("CLONE_FAILED", e))?;
+    let (url, name) =
+        clone_url(&b.repo, b.protocol.as_deref()).map_err(|e| bad("CLONE_FAILED", e))?;
     let parent = PathBuf::from(&b.dir);
     if !parent.is_dir() {
         return Err(bad("CLONE_FAILED", format!("Not a directory: {}", b.dir)));
     }
     let dest = parent.join(&name);
     if dest.exists() {
-        return Err(bad("CLONE_FAILED", format!("{} already exists", dest.display())));
+        return Err(bad(
+            "CLONE_FAILED",
+            format!("{} already exists", dest.display()),
+        ));
     }
     let out = tokio::process::Command::new("git")
         .args(["clone", "--", &url])
@@ -425,10 +965,19 @@ async fn clone(State(m): State<Manager>, Json(b): Json<CloneBody>) -> ApiResult 
         .await
         .map_err(|e| bad("CLONE_FAILED", e.to_string()))?;
     if !out.status.success() {
-        return Err(bad("CLONE_FAILED", String::from_utf8_lossy(&out.stderr).trim().to_string()));
+        return Err(bad(
+            "CLONE_FAILED",
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
     }
-    let project = m.workspaces().create_project(&dest.display().to_string()).await.map_err(ManagerError::from)?;
-    to_json(json!({"repo": b.repo, "checkoutPath": dest.display().to_string(), "project": project_view(&project)}))
+    let project = m
+        .workspaces()
+        .create_project(&dest.display().to_string())
+        .await
+        .map_err(ManagerError::from)?;
+    to_json(
+        json!({"repo": b.repo, "checkoutPath": dest.display().to_string(), "project": project_view(&project)}),
+    )
 }
 
 #[cfg(test)]
@@ -437,9 +986,21 @@ mod tests {
 
     #[test]
     fn clone_urls() {
-        assert_eq!(clone_url("gvitolocs/pokoin", None).unwrap(), ("https://github.com/gvitolocs/pokoin.git".into(), "pokoin".into()));
-        assert_eq!(clone_url("gvitolocs/pokoin", Some("ssh")).unwrap().0, "git@github.com:gvitolocs/pokoin.git");
-        assert_eq!(clone_url("https://example.com/a/b.git", None).unwrap().1, "b");
+        assert_eq!(
+            clone_url("gvitolocs/pokoin", None).unwrap(),
+            (
+                "https://github.com/gvitolocs/pokoin.git".into(),
+                "pokoin".into()
+            )
+        );
+        assert_eq!(
+            clone_url("gvitolocs/pokoin", Some("ssh")).unwrap().0,
+            "git@github.com:gvitolocs/pokoin.git"
+        );
+        assert_eq!(
+            clone_url("https://example.com/a/b.git", None).unwrap().1,
+            "b"
+        );
         assert!(clone_url("../../etc", None).is_err());
         assert!(clone_url("a b/c", None).is_err());
     }

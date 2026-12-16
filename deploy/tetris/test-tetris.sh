@@ -120,7 +120,7 @@ check 'acl: the p1 rules name the eight services, not numbers alone' sh -c "for 
 check 'acl: nezopt reaches only TETRIS_SSH_PORT' has '"src": \["nezopt"\], "dst": \["tag:tetris:TETRIS_SSH_PORT"\]' "$scratch/acl"
 check 'acl: nothing is granted to "*" or autogroup:member as src' hasnt '"src": \["\*"\]\|"src": \["autogroup:member"' "$scratch/acl"
 check 'acl: no rule accepts nezopt:22 (the forward uses its own sshd)' hasnt '"dst": \["nezopt:22' "$scratch/acl"
-check 'acl: the tests deny tag:tetris -> nezopt:22, :5432, :8000 and p1:22' sh -c "for e in NEZOPT_TAILNET_IP:22 NEZOPT_TAILNET_IP:5432 NEZOPT_TAILNET_IP:8000 P1_TAILNET_IP:22; do grep -q \"\$e\" '$scratch/t_self_den' || exit 1; done"
+check 'acl: the tests deny tag:tetris -> nezopt:22, :5432, :8000, p1:22, and 22 of the two machines the commented rules would open' sh -c "for e in NEZOPT_TAILNET_IP:22 NEZOPT_TAILNET_IP:5432 NEZOPT_TAILNET_IP:8000 P1_TAILNET_IP:22 SURYA_TAILNET_IP:22 NESPC_TAILNET_IP:22; do grep -q \"\$e\" '$scratch/t_self_den' || exit 1; done"
 check 'acl: the tests accept tag:tetris the three nezopt ports and no others' sh -c "[ \"\$(grep -o 'NEZOPT_TAILNET_IP:[A-Z0-9_]*' '$scratch/t_self_acc' | wc -l)\" -eq 3 ] && grep -q 'NEZOPT_TAILNET_IP:FORWARD_SSH_PORT' '$scratch/t_self_acc'"
 check 'acl: the tests accept p1 exactly what its rules accept' [ "$(ports_in "$scratch/t_p1_acc")" = "$p1_rules" ]
 check 'acl: the tests deny p1 the phone ssh port, 5432 and 8000' sh -c "for e in tag:tetris:22 tag:tetris:5432 tag:tetris:8000; do grep -q \"\$e\" '$scratch/t_p1_den' || exit 1; done"

@@ -2,7 +2,7 @@
 //!
 //! | Method | Path | Body / query | Returns |
 //! |---|---|---|---|
-//! | POST | `/ids` | `{kind, lead \| area \| code, title, by?, spec?, where?, base?, result?, refs?, state?, lane?, model?, chain?, repo?, workspace?, branch?, agent?}` | the row (owner only) |
+//! | POST | `/ids` | `{kind, lead \| area \| code, title, by?, spec?, where?, base?, result?, refs?, state?, lane?, model?, chain?, repo?, workspace?, branch?, agent?}` | the row (owner; MCP only a run, change or finding) |
 //! | POST | `/ids/{id}/state` | `{state, result?, refs?, title?, by?, spec?, where?, base?, …}` | the new row (owner only) |
 //! | POST | `/ids/import` | `{tsv, areas?, file?, dryRun?}` | `{imported, annotations, titleEdits, skipped}` (owner only) |
 //! | GET | `/ids` | `?lead=&kind=&state=&q=` | `{ids, chainBrokenAt, readOnly}` |
@@ -11,13 +11,16 @@
 //! | GET | `/ids/trace/commit` | `?repo=&sha=` | what the commit says about its run |
 
 use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use lucina_agents::ids::Kind;
+use lucina_agents::permission_gate::Origin;
 use serde::Deserialize;
 
-use super::pipeline::allow;
-use super::{to_json, ApiResult};
+use super::caller;
+use super::pipeline::{allow, allow_mcp};
+use super::{to_json, who, ApiError, ApiResult};
 use crate::manager::{ImportIds, Manager, NewId, StateId};
 use crate::peer::Peer;
 
@@ -35,9 +38,29 @@ async fn issue(
     State(m): State<Manager>,
     ConnectInfo(peer): ConnectInfo<Peer>,
     headers: HeaderMap,
-    Json(req): Json<NewId>,
+    Json(mut req): Json<NewId>,
 ) -> ApiResult {
-    allow(&m, &peer, &headers, false, "issue an id")?;
+    if caller(&m, &peer, &headers) == Origin::Mcp {
+        // An MCP caller may write a run, a change or a finding into the ledger, and
+        // nothing else: leads, areas and versions are the owner's to mint. It signs the
+        // row with its own origin when it does not say who stands behind it.
+        allow_mcp(&m, &peer, &headers, false, "issue an id")?;
+        if !matches!(req.kind, Kind::Run | Kind::Change | Kind::Finding) {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                "OWNER_ONLY".into(),
+                format!(
+                    "an MCP caller can issue a run, a change or a finding, not a {}",
+                    req.kind.as_str()
+                ),
+            ));
+        }
+        if req.by.trim().is_empty() {
+            req.by = who(&m, &peer, &headers).origin();
+        }
+    } else {
+        allow(&m, &peer, &headers, false, "issue an id")?;
+    }
     to_json(m.ids_new(req)?)
 }
 

@@ -37,6 +37,12 @@
 
 pub mod api;
 pub mod approvals_bridge;
+/// `lagent browser-mcp`: the read-only browser research tools (LucinaNet on tetris) an agent
+/// with `lucina.browser=true` gets attached.
+pub mod browser_mcp;
+/// What the daemon can do right now: which providers are installed and reachable, their breakers,
+/// lanes, hosts and limits (`GET /capabilities`).
+pub mod capabilities;
 pub mod cli;
 pub mod client;
 pub mod config;

@@ -21,6 +21,10 @@
 //!    pipeline's `lagent-job` units), `claude-session` and other external agents (nothing
 //!    is spawned), helper agents, and continuations of a hand-off. The caps never refuse
 //!    a work run, a merge or a deploy.
+//! 4. **The queue** ([`QueueConfig`], LA-C156): a create that asks to wait
+//!    (`CreateRequest::queue`, what `secretary-mcp`'s `agent_run` sends) is not refused when
+//!    the caps are full — it takes the next place in a bounded FIFO and starts when an
+//!    execution slot frees. Any other create keeps the caps' plain refusal.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -41,6 +45,14 @@ pub const CALLER_LABEL: &str = "lucina.created-by";
 
 /// The rolling window of the creates-per-caller cap.
 pub const WINDOW: Duration = Duration::from_secs(60);
+
+/// A cap read from the environment, falling back to the built-in default.
+fn num(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(default)
+}
 
 /// The create caps. `0` turns a cap off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,16 +78,49 @@ impl Default for CapsConfig {
 impl CapsConfig {
     pub fn from_env() -> Self {
         let d = CapsConfig::default();
-        let num = |name: &str, default: usize| {
-            std::env::var(name)
-                .ok()
-                .and_then(|s| s.trim().parse().ok())
-                .unwrap_or(default)
-        };
         CapsConfig {
             per_caller: num("LUCINA_AGENTD_MAX_AGENTS_PER_CALLER", d.per_caller),
             per_minute: num("LUCINA_AGENTD_MAX_CREATES_PER_MINUTE", d.per_minute),
             host: num("LUCINA_AGENTD_MAX_AGENTS_HOST", d.host),
+        }
+    }
+}
+
+/// The bounded FIFO queue's settings (LA-C156), for creates that ask to wait instead of
+/// getting a 429 ([`super::CreateRequest::queue`]). `0` turns a limit off, except
+/// `max_queued_per_caller`, which `0` switches the queue off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueueConfig {
+    /// Queued (not yet started) agents one caller may hold before a create is refused with a
+    /// queue-full message (`LUCINA_AGENTD_MAX_QUEUED_PER_CALLER`, 64).
+    pub max_queued_per_caller: usize,
+    /// Concurrent `lucinacode` (local Qwen) turns the host runs
+    /// (`LUCINA_AGENTD_QWEN_MAX_CONCURRENT`, 1).
+    pub qwen_max_concurrent: usize,
+    /// Concurrent `qoder` turns the host runs (`LUCINA_AGENTD_QODER_MAX_CONCURRENT`, 8).
+    pub qoder_max_concurrent: usize,
+}
+
+impl Default for QueueConfig {
+    fn default() -> Self {
+        QueueConfig {
+            max_queued_per_caller: 64,
+            qwen_max_concurrent: 1,
+            qoder_max_concurrent: 8,
+        }
+    }
+}
+
+impl QueueConfig {
+    pub fn from_env() -> Self {
+        let d = QueueConfig::default();
+        QueueConfig {
+            max_queued_per_caller: num(
+                "LUCINA_AGENTD_MAX_QUEUED_PER_CALLER",
+                d.max_queued_per_caller,
+            ),
+            qwen_max_concurrent: num("LUCINA_AGENTD_QWEN_MAX_CONCURRENT", d.qwen_max_concurrent),
+            qoder_max_concurrent: num("LUCINA_AGENTD_QODER_MAX_CONCURRENT", d.qoder_max_concurrent),
         }
     }
 }
@@ -154,6 +199,7 @@ fn counts(a: &Agent) -> bool {
     !r.internal
         && !r.external
         && r.labels.contains_key(CALLER_LABEL)
+        && !r.labels.contains_key(super::QUEUED_LABEL)
         && r.archived_at.is_none()
         && !ext::is_session(&r.provider)
         && r.provider != ext::PROVIDER
@@ -161,6 +207,19 @@ fn counts(a: &Agent) -> bool {
             a.k.status,
             AgentStatus::Initializing | AgentStatus::Running | AgentStatus::Idle
         )
+}
+
+/// Whether a live spawned agent counts toward the caps (used by `GET /capabilities`).
+pub(super) fn is_capped(a: &Agent) -> bool {
+    counts(a)
+}
+
+/// Whether a live spawned agent runs a provider turn right now, so it holds an execution slot
+/// (LA-C156): a queued agent never took one, and one whose turn ended (`idle`, `error` or
+/// `closed`) has given it back. Unlike [`is_capped`], an idle agent counts as free — which is
+/// what lets a queued batch drain without first waiting for its finished agents to be archived.
+pub(super) fn is_executing(a: &Agent) -> bool {
+    counts(a) && matches!(a.k.status, AgentStatus::Initializing | AgentStatus::Running)
 }
 
 /// Why a provider is refused, and until when.
@@ -264,6 +323,44 @@ impl Breaker {
 /// Whether a failure is the provider refusing the login.
 pub fn is_auth_failure(text: &str) -> bool {
     text.to_lowercase().contains("failed to authenticate")
+}
+
+/// Whether a qoder failure is the provider refusing the sign-in (LA-C156, M6). Qoder's CLI
+/// reports an expired or missing login with many texts — not just "failed to authenticate" — so
+/// `auto` would otherwise keep routing to a provider that cannot run anything.
+pub fn is_qoder_auth_failure(text: &str) -> bool {
+    let t = text.to_lowercase();
+    [
+        "auth",
+        "login",
+        "log in",
+        "unauthoriz",
+        "credential",
+        "sign in",
+        "please sign",
+        "401",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
+}
+
+/// Whether a qoder failure is out of quota or rate-limited (LA-C156, M6), so `auto` falls
+/// through to lucinacode instead of piling up against a provider that is throttling or spent.
+pub fn is_qoder_quota_failure(text: &str) -> bool {
+    let t = text.to_lowercase();
+    [
+        "quota",
+        "rate limit",
+        "rate-limit",
+        "rate_limit",
+        "credits",
+        "usage limit",
+        "insufficient",
+        "billing",
+        "429",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
 }
 
 fn month_number(name: &str) -> Option<u32> {
@@ -393,10 +490,15 @@ impl Manager {
             return;
         }
         let text = failure_text(agent);
-        let (reason, until) = if is_auth_failure(&text) {
+        // Qoder's failures carry many spellings of a dead login or a spent/throttled account
+        // (LA-C156, M6): read those too, so `provider: "auto"` falls through to lucinacode.
+        let qoder = r.provider == "qoder";
+        let auth = is_auth_failure(&text) || (qoder && is_qoder_auth_failure(&text));
+        let (reason, until) = if auth {
             ("authentication", None)
         } else {
             let quota = text.contains("code: quota")
+                || (qoder && is_qoder_quota_failure(&text))
                 || matches!(
                     self.inner
                         .lanes
@@ -586,6 +688,35 @@ mod tests {
             "Failed to authenticate: OAuth session expired and could not be refreshed"
         ));
         assert!(!is_auth_failure("You've hit your weekly limit"));
+    }
+
+    /// Qoder's own spellings of a dead login and a spent account (LA-C156, M6): both trip the
+    /// breaker so `provider: "auto"` falls through to lucinacode.
+    #[test]
+    fn qoder_auth_and_quota_failures_are_recognised() {
+        for text in [
+            "Error: not logged in — run `qoder login`",
+            "HTTP 401 unauthorized",
+            "session token is invalid, please sign in again",
+            "Failed to authenticate: OAuth session expired",
+        ] {
+            assert!(is_qoder_auth_failure(text), "{text}");
+            assert!(
+                is_auth_failure(text) || is_qoder_auth_failure(text),
+                "{text}"
+            );
+        }
+        for text in [
+            "You are out of credits: {\"code\":\"insufficient_quota\"}",
+            "HTTP 429 rate limit reached, retry after 30s",
+            "monthly usage limit reached",
+            "billing: payment required to continue",
+        ] {
+            assert!(is_qoder_quota_failure(text), "{text}");
+        }
+        // A task's own failure is neither, and never trips the breaker.
+        assert!(!is_qoder_auth_failure("error[E0308]: mismatched types"));
+        assert!(!is_qoder_quota_failure("error[E0308]: mismatched types"));
     }
 
     #[test]
