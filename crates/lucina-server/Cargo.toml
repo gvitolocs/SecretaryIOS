@@ -64,6 +64,11 @@ clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 async-trait = { workspace = true }
 sha2 = { workspace = true }
+# WhatsApp media (src/whatsapp_media.rs): HKDF-SHA256 over the row's media key, then AES-256-CBC.
+aes = "0.8"
+cbc = { version = "0.1", features = ["std"] }
+hkdf = "0.12"
+hmac = "0.12"
 regex = "1"
 reqwest = { workspace = true, features = ["stream"] }
 http-body-util = "0.1"

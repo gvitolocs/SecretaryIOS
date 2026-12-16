@@ -51,7 +51,7 @@ use axum::http::Method;
 use axum::response::Response;
 use lucina_memory::{TurnFacts, TurnSurface};
 use lucina_store::recent::RecentChat;
-use lucina_store::timeline::{Meta, NewItem};
+use lucina_store::timeline::{Attachment, Meta, NewItem};
 use lucina_store::TimelineStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -61,15 +61,18 @@ use crate::api::{ok, read_json, ApiError};
 use crate::bridges;
 use crate::chat::ChannelOrigin;
 use crate::config::ActConfig;
+use crate::whatsapp_media::{
+    detect_media_hint, FetchedMedia, MediaKind, WaydroidMediaFetcher, WhatsAppMediaFetcher,
+};
 use crate::AppState;
 
 /// The WhatsApp packages whose notifications are read: the personal app and Business for Work.
 const PACKAGES: &[&str] = &["com.whatsapp", "com.whatsapp.w4b"];
 /// The package of a notification that names none: the forwarder is Lucina's own phone.
 const DEFAULT_PACKAGE: &str = "com.whatsapp";
-const DEFAULT_SSH_HOST: &str = "tetris";
+pub(crate) const DEFAULT_SSH_HOST: &str = "tetris";
 /// Where Lucina is signed in on the phone, which is what an outgoing reply is typed into.
-const DEFAULT_OUTGOING_PACKAGE: &str = "com.whatsapp.w4b";
+pub(crate) const DEFAULT_OUTGOING_PACKAGE: &str = "com.whatsapp.w4b";
 const DEFAULT_REPO_CWD: &str = "/home/nez/Projects/Lucina/SecretaryIOS";
 /// Seen fingerprints kept in the state file.
 const SEEN_CAP: usize = 1000;
@@ -153,7 +156,7 @@ impl OutgoingSender {
 }
 
 /// An ssh hostname: printable, no shell or option metacharacters, never a leading dash.
-fn safe_ssh_host(s: &str) -> bool {
+pub(crate) fn safe_ssh_host(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with('-')
         && s.bytes()
@@ -162,7 +165,7 @@ fn safe_ssh_host(s: &str) -> bool {
 
 /// An Android package name: dotted ASCII labels, none empty or starting with a digit. Anything else is
 /// never typed into a `sudo waydroid shell` command line.
-fn safe_package(s: &str) -> bool {
+pub(crate) fn safe_package(s: &str) -> bool {
     let mut parts = s.split('.');
     let n = parts.clone().count();
     n >= 2
@@ -708,7 +711,12 @@ pub fn classify_message(text: &str) -> MessageKind {
     if is_trivial(text) {
         return MessageKind::IgnoreAck;
     }
-    let lower = text.trim().to_lowercase();
+    // A file arrives as an emoji prefix and the sender's own words behind it, so what she is asked to make
+    // of it is those words: "📷 bug: the login button is cut off" is still a bug report.
+    let lower = crate::whatsapp_media::detect_media_hint(text)
+        .map(|h| h.caption)
+        .unwrap_or_else(|| text.trim().to_owned())
+        .to_lowercase();
     if looks_like_bug(&lower) {
         return MessageKind::BugReport;
     }
@@ -1827,6 +1835,9 @@ pub struct ReasonContext {
     pub flaw_id: Option<String>,
     /// Set when a Lucina Agents run was started for it.
     pub agent_id: Option<String>,
+    /// The file behind the notification, when the notification announced one and the fetcher found it: a
+    /// photo, a document, a voice note or a sticker, already decrypted.
+    pub media: Option<crate::whatsapp_media::FetchedMedia>,
 }
 
 /// Whose words the sender actually gets. Kept apart from the responder so a test can hand it anything, and
@@ -2001,6 +2012,104 @@ impl ChannelTurnReasoner {
         }
         out
     }
+
+    /// Read the file behind a message before the turn: a voice note becomes its transcript, and a photo, a
+    /// document or a video becomes the text that was read out of it. The work directory is dropped as soon
+    /// as that text is in hand, so nothing of the sender's file outlives the turn.
+    async fn read_media(&self, ctx: &ReasonContext) -> Result<MediaTurn, String> {
+        let Some(media) = ctx.media.clone() else {
+            return Ok(MediaTurn {
+                user_text: ctx.text.clone(),
+                ..Default::default()
+            });
+        };
+        let dir = tempfile::Builder::new()
+            .prefix("lucina-wa-")
+            .tempdir()
+            .map_err(|e| format!("the media work directory could not be opened: {e}"))?;
+        let path = dir.path().join(crate::share::sanitize(&media.filename));
+        tokio::fs::write(&path, &media.bytes)
+            .await
+            .map_err(|e| format!("the media file could not be written out: {e}"))?;
+        let mut turn = MediaTurn {
+            user_text: ctx.text.clone(),
+            timeline_text: Some(ctx.text.clone()),
+            ..Default::default()
+        };
+        if media.kind == MediaKind::Audio {
+            match crate::share::transcribe_local(&self.st, &path).await {
+                Ok(t) if !t.trim().is_empty() => {
+                    let transcript = t.trim();
+                    turn.user_text = if media.caption.trim().is_empty() {
+                        format!("[transcript:voice] {transcript}")
+                    } else {
+                        format!(
+                            "The sender's note: {}\n[transcript:voice] {transcript}",
+                            media.caption.trim()
+                        )
+                    };
+                    turn.attachments = vec![Attachment {
+                        kind: "voice".into(),
+                        ..Attachment::default()
+                    }];
+                }
+                Ok(_) => tracing::warn!("whatsapp: the voice note came back with no transcript"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "whatsapp: the voice note could not be transcribed")
+                }
+            }
+        } else {
+            let (section, _) = crate::share::read_local_file(
+                &self.st,
+                dir.path(),
+                &path,
+                &media.filename,
+                &media.mime,
+            )
+            .await;
+            turn.user_text = crate::share::turn_message(&media.caption, "en", &section);
+            turn.share_note = whatsapp_share_note();
+            turn.attachments = vec![Attachment {
+                kind: if matches!(media.kind, MediaKind::Image | MediaKind::Sticker) {
+                    "image"
+                } else {
+                    "file"
+                }
+                .into(),
+                name: Some(media.filename.clone()),
+                ..Attachment::default()
+            }];
+            turn.share = ctx.sender_role == SenderRole::Owner;
+        }
+        drop(dir);
+        Ok(turn)
+    }
+}
+
+/// What the file behind a message contributes to its turn.
+#[derive(Default)]
+struct MediaTurn {
+    /// The words the model is asked about: the sender's own text, or her note beside what was read out of
+    /// the file.
+    user_text: String,
+    /// The share rules appended to the instruction, when a file was read.
+    share_note: String,
+    /// The attachment on the timeline item.
+    attachments: Vec<Attachment>,
+    /// What the item says instead of the file's content.
+    timeline_text: Option<String>,
+    /// Whether the turn reads and writes the owner's own memory, which a file only does for the owner.
+    share: bool,
+}
+
+/// The share rules of a file that arrived on WhatsApp: [`crate::share::SHARE_SYSTEM`] adapted to a chat
+/// sender, with the one-to-three-sentence rule of a phone screen kept on top of it.
+fn whatsapp_share_note() -> String {
+    let base = crate::share::SHARE_SYSTEM.replace(
+        "owner share from the Secretary app",
+        "WhatsApp share from a chat sender",
+    );
+    format!("\n\n{base}\n\nOn WhatsApp the answer is a phone message: 1 to 3 short plain-text sentences, and nothing of Lucina's own infrastructure.")
 }
 
 #[async_trait::async_trait]
@@ -2017,11 +2126,13 @@ impl WhatsAppReasoner for ChannelTurnReasoner {
             .clone()
             .or_else(|| self.st.cfg.owner_chat_id.clone())
             .unwrap_or_default();
+        // The file behind the message is read before the turn, so she is asked about what is in it.
+        let turn = self.read_media(&ctx).await?;
         let origin = ChannelOrigin {
             planner_platform: "whatsapp",
             platform_label: "WhatsApp",
             user_label: ctx.sender_name.clone(),
-            extra_system: Self::instructions(&ctx),
+            extra_system: format!("{}{}", Self::instructions(&ctx), turn.share_note),
             peer_id: self.peer(owner, &slug),
             recent: self.recent.clone(),
             recent_key: session.clone(),
@@ -2034,8 +2145,8 @@ impl WhatsAppReasoner for ChannelTurnReasoner {
                 is_dm: Some(true),
                 ..Meta::kind("whatsapp")
             }),
-            timeline_text: None,
-            user_attachments: Vec::new(),
+            timeline_text: turn.timeline_text,
+            user_attachments: turn.attachments,
             reminder_chat_id: reminder_chat,
             reminder_source: "whatsapp",
             reminders_refused: (!owner).then(|| {
@@ -2045,13 +2156,13 @@ impl WhatsAppReasoner for ChannelTurnReasoner {
                 )
             }),
             owner,
-            share: false,
+            share: turn.share,
             on_job_done: None,
             channel_actions: None,
         };
         let out = crate::chat::channel_turn(
             self.st.clone(),
-            ctx.text.clone(),
+            turn.user_text,
             session,
             "whatsapp".into(),
             self.surface(owner),
@@ -2166,6 +2277,10 @@ pub struct WhatsAppResponder {
     /// a test that has not injected one: a bug or a task is then answered with the plain acknowledgement,
     /// and a chat message is not answered at all rather than with something invented for it.
     reasoner: Option<Arc<dyn WhatsAppReasoner>>,
+    /// Where the file behind a media notification is read from. `None` unless the phone that sent the
+    /// notification is the one Lucina can reach, and in a test that has not injected one: a message then goes
+    /// on without its file, exactly as before.
+    media_fetcher: Option<Arc<dyn WhatsAppMediaFetcher>>,
     /// Her memory of each sender's WhatsApp thread, handed to the reasoner [`route`] builds.
     recent: Arc<RecentChat>,
     /// Re-read when its file changes or disappears, so the owner can add or remove a sender on the fly.
@@ -2209,6 +2324,7 @@ impl WhatsAppResponder {
             starter,
             notifier,
             reasoner: None,
+            media_fetcher: None,
             recent: Arc::new(RecentChat::new(None)),
             allowlist_path,
             extra_allowed,
@@ -2237,6 +2353,14 @@ impl WhatsAppResponder {
     #[must_use]
     pub fn with_recent(mut self, recent: Arc<RecentChat>) -> Self {
         self.recent = recent;
+        self
+    }
+
+    /// Where the file behind a media notification is read from. A test injects its own; the server wires
+    /// [`WaydroidMediaFetcher`] in [`Self::live`].
+    #[must_use]
+    pub fn with_media_fetcher(mut self, fetcher: Arc<dyn WhatsAppMediaFetcher>) -> Self {
+        self.media_fetcher = Some(fetcher);
         self
     }
 
@@ -2283,6 +2407,11 @@ impl WhatsAppResponder {
         responder.enabled = cfg.enabled;
         responder.outgoing_backend = cfg.outgoing;
         responder.waydroid_package = cfg.outgoing_package.clone();
+        // The file behind a media notification is read off the same phone the reply is typed into: the
+        // notifications come from there, and so does its `msgstore.db`.
+        if cfg.outgoing == OutgoingSender::Waydroid {
+            responder.media_fetcher = Some(Arc::new(WaydroidMediaFetcher::from_config(cfg)));
+        }
         if let Some(e) = startup_err {
             let ctx = "whatsapp allowlist failed to load at startup";
             responder.push_owner_error(ctx, &e);
@@ -2431,7 +2560,7 @@ impl WhatsAppResponder {
         sender: &AllowedSender,
     ) -> HandleOutcome {
         let reasoner = self.reasoner.as_deref();
-        self.answer(n, sender, reasoner).await
+        self.answer(n, sender, reasoner, None).await
     }
 
     /// The webhook's path: this message, answered by the reasoning the caller handed in.
@@ -2441,7 +2570,11 @@ impl WhatsAppResponder {
         sender: &AllowedSender,
         reasoner: Arc<dyn WhatsAppReasoner>,
     ) -> HandleOutcome {
-        let out = self.answer(n, sender, Some(&*reasoner)).await;
+        // A photo, a document or a voice note is read before the turn, so what Lucina is asked about is the
+        // file itself and not only the line Android put on the notification. Nothing here can stop the
+        // message: a file that cannot be read goes on without it, and only the owner hears about that.
+        let media = self.fetch_media(n).await;
+        let out = self.answer(n, sender, Some(&*reasoner), media).await;
         tracing::info!(
             sender = %sender.name,
             outcome = out.as_str(),
@@ -2450,11 +2583,41 @@ impl WhatsAppResponder {
         out
     }
 
+    /// The file behind a media notification: `None` when the notification announces none, when no row of the
+    /// phone's database matched it, or when the fetch failed — the last of those is the owner's to hear
+    /// about, and the message goes on without the file either way.
+    async fn fetch_media(&self, n: &WhatsAppNotification) -> Option<FetchedMedia> {
+        let hint = detect_media_hint(&n.text)?;
+        let fetcher = self.media_fetcher.as_ref()?;
+        match fetcher.fetch(n, &hint).await {
+            Ok(Some(m)) => {
+                tracing::info!(
+                    kind = ?m.kind,
+                    mime = %m.mime,
+                    bytes = m.bytes.len(),
+                    "whatsapp: fetched incoming media for reasoning"
+                );
+                Some(m)
+            }
+            Ok(None) => {
+                tracing::warn!("whatsapp: media notification had no matching msgstore row");
+                None
+            }
+            Err(e) => {
+                self.notifier
+                    .notify_error("whatsapp media fetch failed", &e)
+                    .await;
+                None
+            }
+        }
+    }
+
     async fn answer(
         &self,
         n: &WhatsAppNotification,
         sender: &AllowedSender,
         reasoner: Option<&dyn WhatsAppReasoner>,
+        media: Option<FetchedMedia>,
     ) -> HandleOutcome {
         // A group is never a private chat to answer: no search for its title, no task context leaked into it.
         if n.is_group {
@@ -2462,9 +2625,9 @@ impl WhatsAppResponder {
         }
         match classify_message(&n.text) {
             MessageKind::IgnoreAck => HandleOutcome::IgnoredAck,
-            MessageKind::BugReport => self.on_bug(n, sender, reasoner).await,
-            MessageKind::TaskRequest => self.on_task(n, sender, reasoner).await,
-            MessageKind::Chat => self.on_chat(n, sender, reasoner).await,
+            MessageKind::BugReport => self.on_bug(n, sender, reasoner, media).await,
+            MessageKind::TaskRequest => self.on_task(n, sender, reasoner, media).await,
+            MessageKind::Chat => self.on_chat(n, sender, reasoner, media).await,
         }
     }
 
@@ -2474,6 +2637,7 @@ impl WhatsAppResponder {
         kind: MessageKind,
         flaw_id: Option<String>,
         agent_id: Option<String>,
+        media: Option<FetchedMedia>,
     ) -> ReasonContext {
         ReasonContext {
             sender_name: sender.name.clone(),
@@ -2482,6 +2646,7 @@ impl WhatsAppResponder {
             kind,
             flaw_id,
             agent_id,
+            media,
         }
     }
 
@@ -2533,6 +2698,7 @@ impl WhatsAppResponder {
         n: &WhatsAppNotification,
         sender: &AllowedSender,
         reasoner: Option<&dyn WhatsAppReasoner>,
+        media: Option<FetchedMedia>,
     ) -> HandleOutcome {
         if !sender.can_report_bugs {
             return HandleOutcome::IgnoredUnauthorized;
@@ -2577,6 +2743,7 @@ impl WhatsAppResponder {
             MessageKind::BugReport,
             Some(flaw_id.clone()),
             agent_id.clone(),
+            media,
         );
         let reply = self.reasoned_or_ack(&ctx, reasoner, &ack).await;
         let target = ReplyTarget::for_message(&n.sender, sender);
@@ -2604,6 +2771,7 @@ impl WhatsAppResponder {
         n: &WhatsAppNotification,
         sender: &AllowedSender,
         reasoner: Option<&dyn WhatsAppReasoner>,
+        media: Option<FetchedMedia>,
     ) -> HandleOutcome {
         if !sender.can_trigger_tasks {
             return HandleOutcome::IgnoredUnauthorized;
@@ -2632,6 +2800,7 @@ impl WhatsAppResponder {
             MessageKind::TaskRequest,
             None,
             Some(agent_id.clone()),
+            media,
         );
         let reply = self.reasoned_or_ack(&ctx, reasoner, &ack).await;
         let target = ReplyTarget::for_message(&n.sender, sender);
@@ -2657,8 +2826,9 @@ impl WhatsAppResponder {
         n: &WhatsAppNotification,
         sender: &AllowedSender,
         reasoner: Option<&dyn WhatsAppReasoner>,
+        media: Option<FetchedMedia>,
     ) -> HandleOutcome {
-        let ctx = Self::reason_ctx(n, sender, MessageKind::Chat, None, None);
+        let ctx = Self::reason_ctx(n, sender, MessageKind::Chat, None, None, media);
         let owner = ctx.sender_role == SenderRole::Owner;
         let Some(r) = reasoner else {
             self.notifier
@@ -3048,6 +3218,11 @@ mod tests {
         bug_fail: AtomicBool,
         task_fail: AtomicBool,
         reason_fail: AtomicBool,
+        /// What the media fetcher was asked for, in order: the caption behind each marker.
+        media_asks: Mutex<Vec<String>>,
+        /// The file the fetcher hands back, for every message. `None` is "no row matched".
+        media: Mutex<Option<FetchedMedia>>,
+        media_fail: AtomicBool,
     }
 
     struct MockSender(Arc<Shared>);
@@ -3131,6 +3306,24 @@ mod tests {
         _dir: tempfile::TempDir,
     }
 
+    /// The phone's media, as a test can control it: what it was asked for, and the file it hands back.
+    struct MockMediaFetcher(Arc<Shared>);
+    #[async_trait::async_trait]
+    impl WhatsAppMediaFetcher for MockMediaFetcher {
+        async fn fetch(
+            &self,
+            _n: &WhatsAppNotification,
+            hint: &crate::whatsapp_media::MediaHint,
+        ) -> Result<Option<FetchedMedia>, String> {
+            self.0.media_asks.lock().unwrap().push(hint.caption.clone());
+            if self.0.media_fail.load(Ordering::SeqCst) {
+                return Err("ssh: msgstore query failed on tetris".into());
+            }
+            let media = self.0.media.lock().unwrap().clone();
+            Ok(media)
+        }
+    }
+
     /// A responder over one directory, so a second built over the same one is a restart.
     fn build(shared: &Arc<Shared>, allowed: Allowlist, dir: &Path) -> WhatsAppResponder {
         let state_path = dir.join("seen.json");
@@ -3168,6 +3361,39 @@ mod tests {
             shared,
             responder,
             _dir: dir,
+        }
+    }
+
+    /// The same responder with the phone's media wired in, as the webhook has it.
+    fn media_harness(allowed: Allowlist) -> Harness {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(Shared::default());
+        let responder = build(&shared, allowed, dir.path())
+            .with_media_fetcher(Arc::new(MockMediaFetcher(shared.clone())));
+        Harness {
+            shared,
+            responder,
+            _dir: dir,
+        }
+    }
+
+    /// One notification through the webhook's own path, which is the only one that fetches the file.
+    async fn through_webhook(h: &Harness, payload: WhatsAppWebhookPayload) -> HandleOutcome {
+        let p = match h.responder.take_on(&payload) {
+            Decision::Act(p) => p,
+            Decision::Skip(o) => panic!("the webhook took nothing on: {o:?}"),
+        };
+        let reasoner: Arc<dyn WhatsAppReasoner> = Arc::new(MockReasoner(h.shared.clone()));
+        h.responder
+            .process_notification_with_reasoner(&p.notification, &p.sender, reasoner)
+            .await
+    }
+
+    /// A trusted sender who is not the owner: what went wrong reading her file is his to hear about, and
+    /// nothing of it reaches the sender.
+    fn trusted() -> Allowlist {
+        Allowlist {
+            senders: vec![row("Shakko", SenderRole::Trusted, true, true)],
         }
     }
 
@@ -4272,6 +4498,139 @@ mod tests {
         assert_eq!(out, HandleOutcome::HandledChat { replied: true });
         assert_eq!(shared.replies.lock().unwrap().len(), 1);
         assert_eq!(shared.errors.lock().unwrap().len(), 0);
+    }
+
+    // ---- the file behind a media notification
+
+    #[tokio::test]
+    async fn a_photo_behind_a_notification_is_read_before_the_turn() {
+        let h = media_harness(giuseppe());
+        answered(&h, "Yes, that layout is cut off.");
+        *h.shared.media.lock().unwrap() = Some(FetchedMedia {
+            bytes: b"\xff\xd8 a photo of the layout".to_vec(),
+            mime: "image/jpeg".into(),
+            filename: "IMG-2026-11-03.jpg".into(),
+            kind: MediaKind::Image,
+            caption: "Check this layout".into(),
+        });
+        let out = through_webhook(&h, msg("Giuseppe", "📷 Check this layout")).await;
+        assert_eq!(
+            out,
+            HandleOutcome::HandledTask {
+                agent_id: "agent-1".into()
+            }
+        );
+        assert_eq!(
+            *h.shared.media_asks.lock().unwrap(),
+            vec!["Check this layout".to_owned()]
+        );
+        let asked = h.shared.asked.lock().unwrap();
+        let m = asked[0]
+            .media
+            .as_ref()
+            .expect("the photo never reached her reasoning");
+        assert_eq!(m.kind, MediaKind::Image);
+        assert_eq!(m.mime, "image/jpeg");
+        assert_eq!(m.filename, "IMG-2026-11-03.jpg");
+        assert_eq!(m.bytes, b"\xff\xd8 a photo of the layout");
+        drop(asked);
+        assert_eq!(
+            h.shared.replies.lock().unwrap()[0].1,
+            "Yes, that layout is cut off."
+        );
+        assert!(h.shared.errors.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_voice_note_arrives_without_a_caption_and_is_still_read() {
+        let h = media_harness(giuseppe());
+        answered(&h, "You said the layout is fine now.");
+        *h.shared.media.lock().unwrap() = Some(FetchedMedia {
+            bytes: b"OggS the voice note".to_vec(),
+            mime: "audio/ogg".into(),
+            filename: "whatsapp-62.ogg".into(),
+            kind: MediaKind::Audio,
+            caption: String::new(),
+        });
+        let out = through_webhook(&h, msg("Giuseppe", "🎤 Voice message (0:12)")).await;
+        assert_eq!(out, HandleOutcome::HandledChat { replied: true });
+        assert_eq!(*h.shared.media_asks.lock().unwrap(), vec![String::new()]);
+        let asked = h.shared.asked.lock().unwrap();
+        assert_eq!(
+            asked[0].media.as_ref().map(|m| m.kind),
+            Some(MediaKind::Audio)
+        );
+        assert_eq!(asked[0].text, "🎤 Voice message (0:12)");
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_read_is_the_owners_to_hear_about() {
+        let h = media_harness(trusted());
+        answered(&h, "I will look into it.");
+        h.shared.media_fail.store(true, Ordering::SeqCst);
+        let out = through_webhook(&h, msg("Shakko", "📷 bug: the login button is cut off")).await;
+        assert_eq!(
+            out,
+            HandleOutcome::HandledBug {
+                flaw_id: "flaw-1".into(),
+                agent_id: Some("agent-1".into())
+            }
+        );
+        let errors = h.shared.errors.lock().unwrap();
+        assert_eq!(errors.len(), 1, "the owner is told once: {errors:?}");
+        assert_eq!(errors[0].0, "whatsapp media fetch failed");
+        assert!(errors[0].1.contains("tetris"), "{}", errors[0].1);
+        drop(errors);
+        // The sender is answered as always, and never told what went wrong reading the file.
+        assert_eq!(
+            h.shared.replies.lock().unwrap()[0].1,
+            "I will look into it."
+        );
+        let asked = h.shared.asked.lock().unwrap();
+        assert_eq!(asked[0].media, None);
+        assert_eq!(asked[0].kind, MessageKind::BugReport);
+    }
+
+    #[tokio::test]
+    async fn a_notification_whose_file_is_not_on_the_phone_goes_on_without_it() {
+        let h = media_harness(giuseppe());
+        answered(&h, "I cannot see a file there.");
+        let out = through_webhook(&h, msg("Giuseppe", "📄 report.pdf")).await;
+        assert_eq!(out, HandleOutcome::HandledChat { replied: true });
+        assert_eq!(
+            *h.shared.media_asks.lock().unwrap(),
+            vec!["report.pdf".to_owned()]
+        );
+        assert!(h.shared.errors.lock().unwrap().is_empty());
+        assert_eq!(h.shared.asked.lock().unwrap()[0].media, None);
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_message_never_reaches_the_fetcher() {
+        let h = media_harness(giuseppe());
+        answered(&h, "I am here.");
+        let out = through_webhook(&h, msg("Giuseppe", "how are you?")).await;
+        assert_eq!(out, HandleOutcome::HandledChat { replied: true });
+        assert!(h.shared.media_asks.lock().unwrap().is_empty());
+        assert_eq!(h.shared.asked.lock().unwrap()[0].media, None);
+    }
+
+    #[test]
+    fn a_file_notification_is_classified_on_its_caption() {
+        assert_eq!(
+            classify_message("📷 bug: the login button is cut off"),
+            MessageKind::BugReport
+        );
+        assert_eq!(
+            classify_message("📎 can you book me a table for seven"),
+            MessageKind::TaskRequest
+        );
+        assert_eq!(
+            classify_message("🎤 Voice message (0:12)"),
+            MessageKind::Chat
+        );
+        assert_eq!(classify_message("📄 report.pdf"), MessageKind::Chat);
+        assert_eq!(classify_message("👍"), MessageKind::IgnoreAck);
     }
 
     #[tokio::test]
