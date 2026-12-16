@@ -970,7 +970,8 @@ fn parse_bounds(s: &str) -> Option<[i32; 4]> {
         .split(|c: char| !(c.is_ascii_digit() || c == '-'))
         .filter(|p| !p.is_empty())
         .map(str::parse::<i32>)
-        .collect::<Option<Vec<i32>>>()?;
+        .collect::<Result<Vec<i32>, _>>()
+        .ok()?;
     let n = nums.as_slice();
     (n.len() == 4 && n[0] <= n[2] && n[1] <= n[3]).then(|| [n[0], n[1], n[2], n[3]])
 }
