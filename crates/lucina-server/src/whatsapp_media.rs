@@ -13,8 +13,12 @@
 //! [`crate::whatsapp::WhatsAppResponder::process_notification_with_reasoner`], off the caller's thread, and
 //! every failure is an `Err` the owner alone hears about — the sender is never told, and never sees a word
 //! of an error.
+//!
+//! A file that was decrypted is also kept on disk by [`save_media_for_agents`], so a turn that is a task or a
+//! bug report hands the path straight to a Lucina Agent instead of running local vision over it first.
 
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cbc::cipher::{BlockDecryptMut, KeyIvInit};
@@ -31,6 +35,10 @@ use crate::whatsapp::{
 /// The longest media file Lucina reads. A WhatsApp photo, document or voice note is far below it, and a
 /// `direct_path` that answers with more is not one of hers.
 pub const MAX_MEDIA_BYTES: usize = 15 * 1024 * 1024;
+
+/// How many files the media directory keeps. Past this the oldest saved ones are removed, so a phone that
+/// sends a photo a day cannot fill the disk.
+pub const MEDIA_KEEP_CAP: usize = 200;
 
 /// One remote command is bounded: a frozen Waydroid container must never hold the background task that
 /// fetches the media.
@@ -73,6 +81,66 @@ pub struct FetchedMedia {
     pub filename: String,
     pub kind: MediaKind,
     pub caption: String,
+    /// Where [`save_media_for_agents`] left the file on disk, so the path itself can be handed to a Lucina
+    /// Agent. `None` when it was not saved, or saving it failed.
+    pub saved_path: Option<PathBuf>,
+}
+
+/// Keep the file behind a notification on disk, so a Lucina Agent can be handed the path itself and read the
+/// photo or document directly instead of a summary of it.
+///
+/// Written through a temp file in `media_dir` and then renamed into place, so an agent never reads a
+/// half-written file. The name is the notification's own time and the sanitised file name, so two messages
+/// never collide and nothing can escape `media_dir`. The oldest saved files are pruned past
+/// [`MEDIA_KEEP_CAP`], best-effort: this only ever keeps the disk bounded and never fails the save.
+pub async fn save_media_for_agents(
+    media_dir: &Path,
+    timestamp_ms: i64,
+    media: &FetchedMedia,
+) -> Result<PathBuf, String> {
+    tokio::fs::create_dir_all(media_dir)
+        .await
+        .map_err(|e| format!("whatsapp: the media directory could not be opened: {e}"))?;
+    let name = format!("{timestamp_ms}-{}", crate::share::sanitize(&media.filename));
+    let final_path = media_dir.join(&name);
+    let tmp = media_dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    tokio::fs::write(&tmp, &media.bytes)
+        .await
+        .map_err(|e| format!("whatsapp: the media file could not be written out: {e}"))?;
+    if let Err(e) = tokio::fs::rename(&tmp, &final_path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(format!(
+            "whatsapp: the media file could not be moved into place: {e}"
+        ));
+    }
+    prune_oldest(media_dir).await;
+    Ok(final_path)
+}
+
+/// Remove the oldest files of `media_dir` down to [`MEDIA_KEEP_CAP`]. Best-effort: a directory that cannot
+/// be read or a file that cannot be removed is left alone, and the save that called this still stands.
+async fn prune_oldest(media_dir: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(media_dir).await else {
+        return;
+    };
+    let mut by_mtime: Vec<(SystemTime, PathBuf)> = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let mtime = tokio::fs::metadata(&path)
+            .await
+            .ok()
+            .and_then(|m| m.modified().ok());
+        if let Some(mtime) = mtime {
+            by_mtime.push((mtime, path));
+        }
+    }
+    if by_mtime.len() <= MEDIA_KEEP_CAP {
+        return;
+    }
+    by_mtime.sort_by_key(|(mtime, _)| *mtime);
+    for (_, path) in by_mtime.iter().take(by_mtime.len() - MEDIA_KEEP_CAP) {
+        let _ = tokio::fs::remove_file(path).await;
+    }
 }
 
 /// Where a media notification's file comes from. `None` means no row matched, which is not an error: the
@@ -681,6 +749,7 @@ impl WhatsAppMediaFetcher for WaydroidMediaFetcher {
             filename,
             kind,
             caption: hint.caption.clone(),
+            saved_path: None,
         }))
     }
 }
@@ -717,6 +786,17 @@ mod tests {
         MediaHint {
             kind,
             caption: caption.to_owned(),
+        }
+    }
+
+    fn media(bytes: &[u8], filename: &str) -> FetchedMedia {
+        FetchedMedia {
+            bytes: bytes.to_vec(),
+            mime: "image/jpeg".into(),
+            filename: filename.to_owned(),
+            kind: MediaKind::Image,
+            caption: String::new(),
+            saved_path: None,
         }
     }
 
@@ -1011,5 +1091,83 @@ mod tests {
         assert_eq!(ext_for_mime("application/pdf"), "pdf");
         assert_eq!(ext_for_mime("application/octet-stream"), "bin");
         assert_eq!(mime_for_kind(MediaKind::Audio), "audio/ogg");
+    }
+
+    // ---- the file kept on disk for a Lucina Agent
+
+    #[tokio::test]
+    async fn the_file_is_kept_on_disk_for_a_lucina_agent_to_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let media_dir = dir.path().join("whatsapp-media");
+        let m = media(b"\xff\xd8 a photo of the layout", "IMG-2026-11-03.jpg");
+        let saved = save_media_for_agents(&media_dir, 1_700_000_000_000, &m)
+            .await
+            .unwrap();
+        assert_eq!(
+            saved,
+            media_dir.join("1700000000000-IMG-2026-11-03.jpg"),
+            "the notification's own time names the file"
+        );
+        assert_eq!(tokio::fs::read(&saved).await.unwrap(), m.bytes);
+        // Nothing of the write is left behind: no temp file next to the one an agent reads.
+        let mut kept = tokio::fs::read_dir(&media_dir).await.unwrap();
+        let mut names = Vec::new();
+        while let Ok(Some(e)) = kept.next_entry().await {
+            names.push(e.file_name().to_string_lossy().into_owned());
+        }
+        assert_eq!(names, vec!["1700000000000-IMG-2026-11-03.jpg".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_name_that_could_leave_the_directory_never_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let media_dir = dir.path().join("media");
+        for name in ["../../etc/passwd", "/etc/shadow", "..", "a/b/c.jpg", ""] {
+            let m = media(b"bytes", name);
+            let saved = save_media_for_agents(&media_dir, 1, &m).await.unwrap();
+            assert_eq!(
+                saved.parent(),
+                Some(media_dir.as_path()),
+                "{name:?} escaped"
+            );
+            assert!(saved.exists());
+        }
+        // The directory itself is created when it is not there yet.
+        assert!(media_dir.is_dir());
+    }
+
+    #[tokio::test]
+    async fn the_media_directory_stays_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let media_dir = dir.path().join("media");
+        // Every file is given a known age, oldest first, as soon as it is saved: which one the next prune
+        // removes is then a fact about this test rather than about the resolution of the clock.
+        let born = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let total = MEDIA_KEEP_CAP + 5;
+        for i in 0..=total as i64 {
+            let m = media(b"bytes", "photo.jpg");
+            let saved = save_media_for_agents(&media_dir, i, &m).await.unwrap();
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&saved)
+                .unwrap();
+            f.set_modified(born + std::time::Duration::from_secs(i as u64))
+                .unwrap();
+        }
+        let mut entries = tokio::fs::read_dir(&media_dir).await.unwrap();
+        let mut names = Vec::new();
+        while let Ok(Some(e)) = entries.next_entry().await {
+            names.push(e.file_name().to_string_lossy().into_owned());
+        }
+        assert_eq!(
+            names.len(),
+            MEDIA_KEEP_CAP,
+            "the directory is pruned down to its cap, not merely bounded by it"
+        );
+        // The oldest went first and the one just saved stayed.
+        let oldest = "0-photo.jpg".to_string();
+        assert!(!names.contains(&oldest), "the oldest is the one removed");
+        let newest = format!("{total}-photo.jpg");
+        assert!(names.contains(&newest), "the newest stays: {names:?}");
     }
 }
