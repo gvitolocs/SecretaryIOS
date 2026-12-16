@@ -1335,11 +1335,13 @@ where
     }
 }
 
-/// One answer line: Lucinet's JSON and the tab it named, or its refusal of the
+/// One answer: Lucinet's JSON and the tab it named, or its refusal of the
 /// request with whatever tab the refusal carried. Lucinet refuses with
-/// `ok: false` and the reason under `error` or under `why`.
-fn parse_answer(line: &str) -> Answered {
-    let v: Value = serde_json::from_str(line.trim()).map_err(|_| {
+/// `ok: false` and the reason under `error` or under `why`. The JSON arrives on
+/// one line over the socket, and pretty-printed across several from
+/// `lucinet-ctl --json` (see [`parse_ssh_stdout`]).
+fn parse_answer(answer: &str) -> Answered {
+    let v: Value = serde_json::from_str(answer.trim()).map_err(|_| {
         failure(
             Error::BrowserUnavailable("Lucinet answered something that is not JSON".to_string()),
             None,
@@ -1454,7 +1456,11 @@ async fn ssh_exec(endpoint: &BrowserEndpoint, command: &str, limit: Duration) ->
             ))
         }
     };
-    if !out.status.success() {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // A refusal comes back on a non-zero exit too, and it names the tab and the
+    // cause; only when stdout is not one does the exit code alone describe the
+    // failure (LS-C026).
+    if !out.status.success() && !refused_on_stdout(&stdout) {
         // `ssh`'s own stderr names the key, the host and the home directory, so it
         // stays in the log and the model gets a fixed phrase (LS-C020).
         tracing::debug!(
@@ -1473,17 +1479,29 @@ async fn ssh_exec(endpoint: &BrowserEndpoint, command: &str, limit: Duration) ->
             None,
         ));
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let line = match stdout.lines().map(str::trim).find(|l| !l.is_empty()) {
-        Some(l) => l,
-        None => {
-            return Err(failure(
-                Error::BrowserUnavailable("lucinet-ctl printed nothing".to_string()),
-                None,
-            ))
-        }
-    };
-    parse_answer(line)
+    parse_ssh_stdout(&stdout)
+}
+
+/// `lucinet-ctl --json` answers with one JSON object pretty-printed across lines,
+/// so the whole of its stdout is the answer: the first line of it alone is a bare
+/// `{`.
+fn parse_ssh_stdout(stdout: &str) -> Answered {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Err(failure(
+            Error::BrowserUnavailable("lucinet-ctl printed nothing".to_string()),
+            None,
+        ));
+    }
+    parse_answer(trimmed)
+}
+
+/// Whether stdout is Lucinet's own `{"ok": false, ...}` refusal, the one an error
+/// exit still carries.
+fn refused_on_stdout(stdout: &str) -> bool {
+    serde_json::from_str::<Value>(stdout.trim())
+        .ok()
+        .is_some_and(|v| v.get("ok") == Some(&json!(false)))
 }
 
 /// An ssh destination is a bare word: letters, digits, `.` `_` and `-`, never a
@@ -2692,5 +2710,112 @@ mod tests {
             tab.summary,
             "Lucinet active tab (https://lucina.test/start)"
         );
+    }
+
+    #[test]
+    fn a_pretty_printed_ssh_status_is_one_answer() {
+        // LS-C026: `lucinet-ctl --json status` on tetris prints its JSON across
+        // lines, so reading only the first line handed `parse_answer` a bare `{`
+        // and a healthy Lucinet answered "something that is not JSON".
+        let stdout = r#"{
+  "app": "lucinanet",
+  "loading": false,
+  "ok": true,
+  "pid": 218365,
+  "title": "Trending",
+  "url": "https://github.com/trending",
+  "tabs": [
+    {"id": 3, "title": "Trending", "url": "https://github.com/trending", "shown": true},
+    {"id": 4, "title": "Inbox", "url": "https://mail.example.com", "shown": false}
+  ]
+}
+"#;
+        let (out, tab) = parse_ssh_stdout(stdout).expect("a status is one answer");
+        assert_eq!(out["ok"], json!(true));
+        assert_eq!(out["pid"], json!(218365));
+        let tab = tab.expect("the status names the tabs it sees");
+        assert_eq!(tab.active_tab_id, Some(3));
+        assert_eq!(tab.title.as_deref(), Some("Trending"));
+        assert_eq!(tab.tab_count, Some(2));
+        assert_eq!(tab.tabs.len(), 2);
+        assert!(tab.is_complete());
+        assert_eq!(
+            tab.summary,
+            "Lucinet tab #3 \"Trending\" (https://github.com/trending) [2 tabs open]"
+        );
+    }
+
+    #[test]
+    fn a_single_line_ssh_answer_is_still_one_answer() {
+        let stdout = r#"{"ok": true, "url": "https://lucina.test/start", "title": "Lucina"}"#;
+        let (out, tab) = parse_ssh_stdout(stdout).expect("one line is one answer");
+        assert_eq!(out["url"], json!("https://lucina.test/start"));
+        let tab = tab.expect("a url is a tab");
+        assert_eq!(tab.url.as_deref(), Some("https://lucina.test/start"));
+        assert_eq!(
+            tab.summary,
+            "Lucinet active tab \"Lucina\" (https://lucina.test/start)"
+        );
+        // The newline `lucinet-ctl` closes its answer with is part of the answer.
+        let line = format!("{stdout}\n");
+        let (again, _) = parse_ssh_stdout(&line).expect("a trailing newline");
+        assert_eq!(again["ok"], json!(true));
+    }
+
+    #[test]
+    fn an_ssh_run_that_printed_nothing_is_not_an_answer() {
+        for stdout in ["", "   ", "\n", " \t\n\r "] {
+            let failed = parse_ssh_stdout(stdout);
+            let (e, tab) = *failed.err().expect("nothing is no answer");
+            assert_eq!(
+                e,
+                Error::BrowserUnavailable("lucinet-ctl printed nothing".to_owned()),
+                "{stdout:?}"
+            );
+            assert!(tab.is_none());
+        }
+    }
+
+    #[test]
+    fn an_ssh_run_printing_prose_is_not_an_answer() {
+        let answered = parse_ssh_stdout("lucinet-ctl: unknown command 'status'\n");
+        let (e, _) = *answered.err().expect("prose is no answer");
+        assert_eq!(
+            e,
+            Error::BrowserUnavailable("Lucinet answered something that is not JSON".to_owned())
+        );
+        assert_eq!(e.diag_code(), "BROWSER_UNAVAILABLE");
+    }
+
+    #[test]
+    fn a_pretty_printed_ssh_refusal_keeps_its_own_code() {
+        // The refusal arrives pretty-printed as well, and it must come back as
+        // Lucinet's own `[BROWSER_NODE_NOT_FOUND]`, never as "not JSON".
+        let stdout = r#"{
+  "ok": false,
+  "error": "node not found"
+}
+"#;
+        let answered = parse_ssh_stdout(stdout);
+        let (e, tab) = *answered.err().expect("a refusal is no answer");
+        assert_eq!(e, Error::BrowserBadRequest("node not found".to_owned()));
+        assert_eq!(e.diag_code(), "BROWSER_NODE_NOT_FOUND");
+        assert!(tab.is_none(), "the refusal named no tab");
+    }
+
+    #[test]
+    fn only_lucinas_own_refusal_survives_a_failed_exit() {
+        // Lucinet exits non-zero on its own refusal, so the exit code may only
+        // describe the failure when stdout is not that refusal.
+        let pretty = "{\n  \"ok\": false,\n  \"error\": \"no such tab\"\n}";
+        let flat = r#"{"ok": false, "error": "no such tab"}"#;
+        assert!(refused_on_stdout(pretty));
+        assert!(refused_on_stdout(flat));
+        assert!(!refused_on_stdout(""));
+        let noise = "kex_exchange_identification: Connection closed by remote host";
+        assert!(!refused_on_stdout(noise));
+        assert!(!refused_on_stdout(r#"{"ok": true}"#));
+        assert!(!refused_on_stdout(r#"{"ok": null}"#));
+        assert!(!refused_on_stdout(r#"{"error": "node not found"}"#));
     }
 }
