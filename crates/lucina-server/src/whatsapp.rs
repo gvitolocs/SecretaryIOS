@@ -2587,12 +2587,8 @@ impl WhatsAppResponder {
     /// phone's database matched it, or when the fetch failed — the last of those is the owner's to hear
     /// about, and the message goes on without the file either way.
     async fn fetch_media(&self, n: &WhatsAppNotification) -> Option<FetchedMedia> {
-        let Some(hint) = detect_media_hint(&n.text) else {
-            return None;
-        };
-        let Some(fetcher) = self.media_fetcher.as_ref() else {
-            return None;
-        };
+        let hint = detect_media_hint(&n.text)?;
+        let fetcher = self.media_fetcher.as_ref()?;
         match fetcher.fetch(n, &hint).await {
             Ok(Some(m)) => {
                 tracing::info!(

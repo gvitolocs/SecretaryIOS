@@ -125,9 +125,7 @@ static VIDEO_BODY: std::sync::LazyLock<regex::Regex> =
 /// rather than a caption of "Photo".
 pub fn detect_media_hint(text: &str) -> Option<MediaHint> {
     let trimmed = text.trim_start();
-    let Some(first) = trimmed.chars().next() else {
-        return None;
-    };
+    let first = trimmed.chars().next()?;
     let kind = *KINDS.iter().find(|k| markers(**k).contains(&first))?;
     let mut rest = &trimmed[first.len_utf8()..];
     // `🖼️` arrives with or without the variation selector, depending on the font.
@@ -215,8 +213,8 @@ pub fn decrypt_whatsapp_media(
     let mut buf = ciphertext.to_vec();
     let mut decryptor = cbc::Decryptor::<aes::Aes256>::new_from_slices(&cipher_key, &iv)
         .map_err(|_| "the derived WhatsApp media key was rejected")?;
-    for chunk in buf.chunks_exact_mut(16) {
-        decryptor.decrypt_block_mut(chunk.into());
+    for chunk in buf.as_chunks_mut::<16>().0 {
+        decryptor.decrypt_block_mut(chunk.as_mut_slice().into());
     }
     unpad(buf)
 }
@@ -704,8 +702,8 @@ mod tests {
         buf.extend(std::iter::repeat_n(pad as u8, pad));
         let mut encryptor = cbc::Encryptor::<aes::Aes256>::new_from_slices(&cipher_key, &iv)
             .expect("the derived key is a valid AES-256 key");
-        for chunk in buf.chunks_exact_mut(16) {
-            encryptor.encrypt_block_mut(chunk.into());
+        for chunk in buf.as_chunks_mut::<16>().0 {
+            encryptor.encrypt_block_mut(chunk.as_mut_slice().into());
         }
         let mut mac = Hmac::<Sha256>::new_from_slice(&mac_key).expect("the derived key is valid");
         mac.update(&iv);
@@ -893,8 +891,8 @@ mod tests {
         buf[14] = 7;
         let mut encryptor = cbc::Encryptor::<aes::Aes256>::new_from_slices(&cipher_key, &iv)
             .expect("the derived key is valid");
-        for chunk in buf.chunks_exact_mut(16) {
-            encryptor.encrypt_block_mut(chunk.into());
+        for chunk in buf.as_chunks_mut::<16>().0 {
+            encryptor.encrypt_block_mut(chunk.as_mut_slice().into());
         }
         let mut mac = Hmac::<Sha256>::new_from_slice(&mac_key).unwrap();
         mac.update(&iv);
