@@ -58,6 +58,19 @@ pub struct LaneConfig {
     pub categories: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub detectors: Vec<Detector>,
+    #[serde(default)]
+    pub defaults: LaneDefaults,
+}
+
+/// The optional `[defaults]` block of the owner's chains.toml (LA-C156, N3): the light-lane and
+/// build-lane execution slots the owner keeps in the config. agentd reports them through
+/// `GET /capabilities`; the config stays the source of truth and agentd never enforces them.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct LaneDefaults {
+    #[serde(default)]
+    pub light_slots: Option<usize>,
+    #[serde(default)]
+    pub max_concurrent_runs: Option<usize>,
 }
 
 /// How a failed attempt is classified.
@@ -101,6 +114,7 @@ pub fn agentd_provider(name: &str, lane: &Lane) -> Option<(&'static str, Option<
         return Some((p, lane.model.clone()));
     }
     match lane.kind.as_str() {
+        "command" if name == "qoder" => Some(("qoder", Some("auto-free".to_string()))),
         "command" if name.starts_with("mistral-") => Some(("vibe", lane.model.clone())),
         "orchestra"
             if lane
@@ -495,6 +509,27 @@ kind = "command"
                 .as_deref(),
             Some("zen-deepseek-flash")
         );
+    }
+
+    /// The optional `[defaults]` block (LA-C156, N3) parses, and a config without it defaults to
+    /// empty so `GET /capabilities` keeps reporting 0 slots.
+    #[test]
+    fn defaults_block_parses() {
+        let c = LaneConfig::parse(
+            r#"
+[lanes.light]
+kind = "command"
+[defaults]
+light_slots = 2
+max_concurrent_runs = 8
+"#,
+        )
+        .unwrap();
+        assert_eq!(c.defaults.light_slots, Some(2));
+        assert_eq!(c.defaults.max_concurrent_runs, Some(8));
+        let empty = LaneConfig::parse("[lanes.light]\nkind = \"command\"\n").unwrap();
+        assert_eq!(empty.defaults.light_slots, None);
+        assert_eq!(empty.defaults.max_concurrent_runs, None);
     }
 
     /// The owner's real config must keep parsing: a schema change in lane breaks this

@@ -125,10 +125,13 @@ pub fn daemon_command(dir: &Path, env: &[(&str, String)]) -> Command {
     let socket = dir.join("agentd.sock");
     let mut cmd = Command::new(AGENTD);
     cmd
-        // The caps are the defaults, whatever the developer's shell exports.
+        // The caps and the queue limits are the defaults, whatever the developer's shell exports.
         .env_remove("LUCINA_AGENTD_MAX_AGENTS_PER_CALLER")
         .env_remove("LUCINA_AGENTD_MAX_CREATES_PER_MINUTE")
         .env_remove("LUCINA_AGENTD_MAX_AGENTS_HOST")
+        .env_remove("LUCINA_AGENTD_MAX_QUEUED_PER_CALLER")
+        .env_remove("LUCINA_AGENTD_QWEN_MAX_CONCURRENT")
+        .env_remove("LUCINA_AGENTD_QODER_MAX_CONCURRENT")
         .envs(env.iter().map(|(k, v)| (k.to_string(), v.clone())))
         // LA-R210 t: never the target root of the shell or of a test (on nezopt the real one is
         // the mybook disk): its own, in the test's temp dir.
