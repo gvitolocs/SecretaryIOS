@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use instarust_core::{HighlightSummary, MediaItem, UserProfile};
@@ -176,6 +177,11 @@ pub struct Store {
     dir: PathBuf,
     feeds: Mutex<HashMap<String, Arc<Feed>>>,
     profiles: Mutex<HashMap<String, Arc<ProfileDoc>>>,
+    /// Counts every write that reaches `feeds`/`profiles`. A reader that missed the map and is
+    /// loading the disk compares it before inserting: if it moved while the reader was out, the
+    /// bytes it read may predate an eviction, so they are dropped rather than cached (IGB-03).
+    feeds_gen: AtomicU64,
+    profiles_gen: AtomicU64,
     /// One read-change-write of a document at a time. Never held across the disk (IGB-10).
     write: Mutex<()>,
     /// The state files, one at a time: a slow eMMC cannot leave two writers of one file landing
@@ -202,27 +208,42 @@ fn load<T: DeserializeOwned + Default>(path: &PathBuf) -> T {
 
 fn cached<T: DeserializeOwned + Default>(
     map: &Mutex<HashMap<String, Arc<T>>>,
+    map_gen: &AtomicU64,
     key: &str,
     path: PathBuf,
 ) -> Arc<T> {
-    if let Some(v) = map.lock().unwrap_or_else(|e| e.into_inner()).get(key) {
-        return v.clone();
+    loop {
+        // The map is looked at first; a hit is the answer and never touches the disk.
+        let gen = {
+            let g = map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(v) = g.get(key) {
+                return v.clone();
+            }
+            // Captured under the same lock that hides any write not yet in the map, so a later
+            // change to it means a write committed while this reader was away from the lock.
+            map_gen.load(Ordering::SeqCst)
+        };
+        // The disk is read with no lock held, which leaves room for a writer to put this key in the
+        // map meanwhile.
+        let v: Arc<T> = Arc::new(load(&path));
+        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+        // That copy is the newer one and stays: reading the disk must never roll a write back.
+        if let Some(x) = g.get(key) {
+            return x.clone();
+        }
+        // A write committed while we were reading the disk: our bytes may predate one that has
+        // since been evicted, so reload from the top rather than cache the older copy (IGB-03).
+        if map_gen.load(Ordering::SeqCst) != gen {
+            continue;
+        }
+        if g.len() >= MAX_IN_MEMORY {
+            // What nobody holds any more can be re-read from the disk later; what a caller is still
+            // holding stays in the map, where its writer will replace it.
+            g.retain(|_, x| Arc::strong_count(x) > 1);
+        }
+        g.insert(key.to_string(), v.clone());
+        return v;
     }
-    // The disk is read with no lock held, which leaves room for a writer to put this key in the
-    // map meanwhile.
-    let v: Arc<T> = Arc::new(load(&path));
-    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
-    // That copy is the newer one and stays: reading the disk must never roll a write back.
-    if let Some(x) = g.get(key) {
-        return x.clone();
-    }
-    if g.len() >= MAX_IN_MEMORY {
-        // What nobody holds any more can be re-read from the disk later; what a caller is still
-        // holding stays in the map, where its writer will replace it.
-        g.retain(|_, x| Arc::strong_count(x) > 1);
-    }
-    g.insert(key.to_string(), v.clone());
-    v
 }
 
 impl Store {
@@ -237,6 +258,8 @@ impl Store {
             dir,
             feeds: Mutex::new(HashMap::new()),
             profiles: Mutex::new(HashMap::new()),
+            feeds_gen: AtomicU64::new(0),
+            profiles_gen: AtomicU64::new(0),
             write: Mutex::new(()),
             disk: Mutex::new(()),
         })
@@ -252,13 +275,13 @@ impl Store {
     pub fn feed(&self, kind: FeedKind, owner: &str) -> Arc<Feed> {
         let key = format!("{}:{owner}", kind.name());
         let path = self.path(&key);
-        cached(&self.feeds, &key, path)
+        cached(&self.feeds, &self.feeds_gen, &key, path)
     }
 
     pub fn profile(&self, user: &str) -> Arc<ProfileDoc> {
         let key = format!("profile:{user}");
         let path = self.path(&key);
-        cached(&self.profiles, &key, path)
+        cached(&self.profiles, &self.profiles_gen, &key, path)
     }
 
     pub fn update_feed<R>(&self, kind: FeedKind, owner: &str, f: impl FnOnce(&mut Feed) -> R) -> R {
@@ -267,16 +290,22 @@ impl Store {
         let r = f(&mut feed);
         let key = format!("{}:{owner}", kind.name());
         let bytes = serde_json::to_vec(&feed);
-        self.feeds
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.clone(), Arc::new(feed));
+        let arc = Arc::new(feed);
+        {
+            let mut g = self.feeds.lock().unwrap_or_else(|e| e.into_inner());
+            g.insert(key.clone(), arc.clone());
+            self.feeds_gen.fetch_add(1, Ordering::SeqCst);
+        }
         // The file lock is taken while the change lock is still held, and the change lock goes
         // before the disk is touched: two updates of one document reach the file in the order they
         // reached the map, and no other document waits on an eMMC to change (IGB-10).
         let _d = self.disk.lock().unwrap_or_else(|e| e.into_inner());
         drop(w);
         self.sync(&key, &bytes);
+        // `arc` is only dropped once the bytes are on disk. While it lives the map entry has
+        // `strong_count >= 2`, so the eviction in `cached` cannot drop an unsynced write that the
+        // next read would then roll back (IGB-03).
+        drop(arc);
         r
     }
 
@@ -286,13 +315,16 @@ impl Store {
         let r = f(&mut doc);
         let key = format!("profile:{user}");
         let bytes = serde_json::to_vec(&doc);
-        self.profiles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.clone(), Arc::new(doc));
+        let arc = Arc::new(doc);
+        {
+            let mut g = self.profiles.lock().unwrap_or_else(|e| e.into_inner());
+            g.insert(key.clone(), arc.clone());
+            self.profiles_gen.fetch_add(1, Ordering::SeqCst);
+        }
         let _d = self.disk.lock().unwrap_or_else(|e| e.into_inner());
         drop(w);
         self.sync(&key, &bytes);
+        drop(arc);
         r
     }
 
