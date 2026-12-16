@@ -462,7 +462,11 @@ async fn pokoin_workspace_question(
     }
     let extra_integ: Vec<&Value> = needs_integration
         .iter()
-        .filter(|x| x["expansion_id"].as_u64().is_none_or(|id| !seen_ids.contains(&id)))
+        .filter(|x| {
+            x["expansion_id"]
+                .as_u64()
+                .is_none_or(|id| !seen_ids.contains(&id))
+        })
         .collect();
     let n = new_expansions.len() + extra_integ.len();
     let mut lines = vec![format!(
@@ -772,12 +776,17 @@ mod tests {
         use lucina_upstream::state::{EntryState, State};
         let mut st = State::default();
         assert!(!asked_about(&st, "ct-abc123"));
-        let mut es = EntryState::default();
-        es.notified_latest = Some("ct-abc123".into());
-        es.decision_status = Some("pending".into());
+        let es = EntryState {
+            notified_latest: Some("ct-abc123".into()),
+            decision_status: Some("pending".into()),
+            ..Default::default()
+        };
         st.upstream.insert("cardtrader-expansions".into(), es);
         assert!(asked_about(&st, "ct-abc123"));
-        assert!(asked_about(&st, "ct-other"), "an open pending decision must not be overwritten");
+        assert!(
+            asked_about(&st, "ct-other"),
+            "an open pending decision must not be overwritten"
+        );
         st.upstream
             .get_mut("cardtrader-expansions")
             .unwrap()

@@ -455,13 +455,15 @@ mod tests {
     #[test]
     fn knowledge_has_every_fact_and_timestamp() {
         let tz = "Europe/Copenhagen".parse::<Tz>().unwrap();
-        let mut e = lucina_upstream::state::EntryState::default();
-        e.decision_id = Some("dc-abc123def456".into());
-        e.decision_status = Some("pending".into());
-        e.chosen = Some("port".into());
-        e.workspace_id = Some("ws-1".into());
-        e.workspace_cwd = Some("/w/pokoin".into());
-        e.brief_path = Some("/d/briefs/cardtrader-expansions.md".into());
+        let e = lucina_upstream::state::EntryState {
+            decision_id: Some("dc-abc123def456".into()),
+            decision_status: Some("pending".into()),
+            chosen: Some("port".into()),
+            workspace_id: Some("ws-1".into()),
+            workspace_cwd: Some("/w/pokoin".into()),
+            brief_path: Some("/d/briefs/cardtrader-expansions.md".into()),
+            ..Default::default()
+        };
         let k = knowledge(Some(&snapshot()), Some(&e), &[], tz);
         // 2026-12-14 is CET (UTC+1): 10:00Z is 11:00 local.
         assert!(k.contains("2026-12-14 11:00 local"), "{k}");

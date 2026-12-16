@@ -2933,7 +2933,10 @@ mod tests {
         assert_eq!(t.detail.as_deref(), Some("poko"));
         let back = r.get(&t.id).unwrap();
         assert_eq!(back.text, "3 new sets on CardTrader.");
-        assert_eq!(sink.0.lock().unwrap().as_slice(), &[t.id.clone()]);
+        assert_eq!(
+            sink.0.lock().unwrap().as_slice(),
+            std::slice::from_ref(&t.id)
+        );
         // Inbound: the outbound rate limit is untouched.
         assert!(r.take_slot(Target::Claude, Utc::now()).is_ok());
         assert!(r
