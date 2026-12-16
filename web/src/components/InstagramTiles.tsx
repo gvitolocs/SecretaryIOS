@@ -1,9 +1,10 @@
-import { createEffect, createMemo, For, on, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
 import { Portal } from "solid-js/web";
 import { locale, t } from "../i18n";
 import type { Slide } from "../lib/instagram";
 import { BackIcon } from "./Icons";
 import { IgImage } from "./IgImage";
+import { PhotoViewer } from "./PhotoViewer";
 import "../styles/instagram.css";
 
 // A highlight, story or feed as tiles: a dense square grid like Instagram's profile grid (3 across on a phone, up to 6
@@ -62,6 +63,8 @@ export default function InstagramTiles(props: {
   let scroller: HTMLDivElement | undefined;
   let sentinel: HTMLDivElement | undefined;
   const active = () => props.active !== false;
+  const [coverOpen, setCoverOpen] = createSignal(false);
+  const coverUrl = () => props.cover ?? props.slides[0]?.thumbUrl ?? null;
   const chips = createMemo(() => monthChips(props.slides, locale()));
   const span = createMemo(() => {
     const dated = props.slides.filter((s) => !!s.item.takenAt).map((s) => s.item.takenAt as number);
@@ -94,7 +97,8 @@ export default function InstagramTiles(props: {
   onMount(() => {
     if (!panel?.contains(document.activeElement)) panel?.focus({ preventScroll: true });
     const onKey = (e: KeyboardEvent) => {
-      if (!active() || e.metaKey || e.ctrlKey || e.altKey) return;
+      // While the cover's own viewer is open its keys belong to the viewer: Escape must close only that, not the tiles.
+      if (!active() || coverOpen() || e.metaKey || e.ctrlKey || e.altKey) return;
       if ((e.target as Element | null)?.closest?.("input, textarea, select")) return;
       const step: Record<string, number> = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -columns(), ArrowDown: columns() };
       if (e.key === "Escape") {
@@ -158,11 +162,37 @@ export default function InstagramTiles(props: {
         <div ref={scroller} class="ig-hl__scroll">
           <div class="ig-hl__body">
             <header class="ig-hl__head">
-              <span class="ig-hl__cover" aria-hidden="true">
-                <Show when={props.cover ?? props.slides[0]?.thumbUrl} fallback={<span>{(props.title ?? props.username).slice(0, 1).toUpperCase()}</span>}>
-                  {(url) => <IgImage url={url()} quiet />}
-                </Show>
-              </span>
+              <Show
+                when={coverUrl()}
+                fallback={
+                  <span class="ig-hl__cover" aria-hidden="true">
+                    <span>{(props.title ?? props.username).slice(0, 1).toUpperCase()}</span>
+                  </span>
+                }
+              >
+                {(url) => (
+                  <>
+                    <button
+                      type="button"
+                      class="ig-hl__cover ig-hl__cover--btn"
+                      aria-label={t("instagram.openHighlightCover", { name: props.title ?? `@${props.username}` })}
+                      aria-haspopup="dialog"
+                      onClick={() => setCoverOpen(true)}
+                    >
+                      <IgImage url={url()} quiet />
+                    </button>
+                    <Show when={coverOpen()}>
+                      <PhotoViewer
+                        items={[{ src: url(), kind: "photo", name: props.title ?? `@${props.username}`, id: `hl-cover:${props.username}:${props.title ?? ""}` }]}
+                        index={0}
+                        onIndex={() => {}}
+                        onClose={() => setCoverOpen(false)}
+                        label={() => t("instagram.highlightCover", { name: props.title ?? `@${props.username}` })}
+                      />
+                    </Show>
+                  </>
+                )}
+              </Show>
               <div class="ig-hl__text">
                 <h2>{props.title ?? `@${props.username}`}</h2>
                 <p>

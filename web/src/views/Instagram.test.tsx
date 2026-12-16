@@ -358,6 +358,27 @@ describe("Instagram", () => {
       expect(viewer()).toBeNull();
     });
 
+    it("opens the highlight cover full-size, and Esc closes just the cover (not the tiles behind it)", async () => {
+      const grid = await openHighlight();
+      await waitFor(() => expect(tiles()).toHaveLength(7));
+      const cover = grid.querySelector<HTMLButtonElement>(".ig-hl__cover--btn")!;
+      expect(cover).not.toBeNull();
+      expect(cover).toHaveAttribute("aria-haspopup", "dialog");
+      expect(cover.querySelector("img")).toHaveAttribute("src", "/v1/instagram/s/9/x/h");
+      fireEvent.click(cover);
+      const shown = await screen.findByRole("dialog", { name: "Highlight cover of Best of" });
+      expect(shown.querySelector("img[src='/v1/instagram/s/9/x/h']")).not.toBeNull();
+      // The tiles keep their place under the cover.
+      expect(document.querySelector(".ig-tiles")).toBe(grid);
+      // Esc closes the cover viewer and leaves the tiles open behind it.
+      fireEvent.keyDown(window, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "Highlight cover of Best of" })).toBeNull());
+      expect(screen.getByRole("dialog", { name: "Best of: all items" })).toBeInTheDocument();
+      // Now Esc closes the tiles themselves.
+      fireEvent.keyDown(window, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    });
+
     it("opens the viewer on the tile that was clicked", async () => {
       await openHighlight();
       await waitFor(() => expect(tiles()).toHaveLength(7));

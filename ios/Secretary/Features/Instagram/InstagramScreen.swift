@@ -319,11 +319,21 @@ private struct InstagramHighlightView: View {
     let username: String
     let highlight: IgHighlight
     @State private var viewer: IgViewerRequest?
+    @State private var coverOpen = false
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    IgPicture(store: store, path: highlight.coverUrl).frame(width: 60, height: 60).clipShape(Circle())
+                    if highlight.coverUrl != nil {
+                        Button { coverOpen = true } label: {
+                            IgPicture(store: store, path: highlight.coverUrl).frame(width: 60, height: 60).clipShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Open highlight cover")
+                        .accessibilityIdentifier("instagram-highlight-cover")
+                    } else {
+                        IgPicture(store: store, path: highlight.coverUrl).frame(width: 60, height: 60).clipShape(Circle())
+                    }
                     VStack(alignment: .leading) {
                         Text(verbatim: highlight.title).font(.headline)
                         Text("\(store.pages[highlight.id]?.items.count ?? 0) items").font(.caption)
@@ -350,6 +360,7 @@ private struct InstagramHighlightView: View {
             }
             .refreshable { await load(refresh: true) }
             .fullScreenCover(item: $viewer) { InstagramViewer(store: store, request: $0) }
+            .fullScreenCover(isPresented: $coverOpen) { InstagramProfilePicture(store: store, path: highlight.coverUrl) }
             .overlay(alignment: .bottom) { IgNotice(store: store) }
     }
     private func load(more: Bool = false, refresh: Bool = false) async {
