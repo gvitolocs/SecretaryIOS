@@ -39,8 +39,8 @@ use serde_json::json;
 use crate::computer::{bad, clip, parse};
 use crate::tools::{ToolError, Tools};
 
-/// The adb program of Lucina's Android sandbox (the one the Jev engine uses).
-pub const ADB: &str = "/opt/android-sdk/platform-tools/adb";
+/// The adb program of Lucina's Android sandbox (`/usr/bin/adb` on tetris, on `PATH`).
+pub const ADB: &str = "adb";
 /// `LUCINA_ANDROID_ADB_SERIAL`: the one phone these tools address.
 pub const SERIAL_ENV: &str = "LUCINA_ANDROID_ADB_SERIAL";
 /// Lucina's phone: Waydroid on tetris, a Nothing CMF Phone 1.
@@ -707,6 +707,12 @@ fn pkg_of(block: &str) -> Option<String> {
 /// Slice `dumpsys notification` to the active notification records only,
 /// stopping before historical, archived, recent, or snoozed sections so
 /// dismissed notifications are never reported as active (LS-R070 F8).
+///
+/// On LineageOS/Waydroid, header lines like `mArchive=Archive (0 notifications)`
+/// and `Snoozed notifications:` appear near the top *before* any
+/// `NotificationRecord` or `Notification List:`. Prefer starting at
+/// `Notification List:` when present, and only cut at a stop header after an
+/// active record or `Notification List:` header has been entered.
 fn active_notifications_slice(dump: &str) -> &str {
     const STOP_HEADERS: &[&str] = &[
         "historical",
@@ -716,22 +722,35 @@ fn active_notifications_slice(dump: &str) -> &str {
         "notification history",
         "marchive",
         "mhistory",
+        "ranking config",
+        "notification preferences",
+        "aggregate stats",
     ];
+    let slice = match dump.find("Notification List:") {
+        Some(pos) => &dump[pos + "Notification List:".len()..],
+        None => dump,
+    };
+    let in_active_by_header = dump.contains("Notification List:");
+    let mut seen_record = in_active_by_header;
     let mut offset = 0usize;
-    for line in dump.split_inclusive('\n') {
-        let trimmed = line.trim_start().to_ascii_lowercase();
-        if STOP_HEADERS.iter().any(|h| {
-            trimmed.starts_with(h)
-                && matches!(
-                    trimmed.as_bytes().get(h.len()),
-                    None | Some(b' ' | b':' | b'(' | b'=' | b'\r' | b'\n')
-                )
-        }) {
-            return &dump[..offset];
+    for line in slice.split_inclusive('\n') {
+        if line.contains("NotificationRecord") {
+            seen_record = true;
+        } else if seen_record {
+            let trimmed = line.trim_start().to_ascii_lowercase();
+            if STOP_HEADERS.iter().any(|h| {
+                trimmed.starts_with(h)
+                    && matches!(
+                        trimmed.as_bytes().get(h.len()),
+                        None | Some(b' ' | b':' | b'(' | b'=' | b'\r' | b'\n')
+                    )
+            }) {
+                return &slice[..offset];
+            }
         }
         offset += line.len();
     }
-    dump
+    slice
 }
 
 /// The active notifications of a `dumpsys notification --noredact` text, newest
@@ -1449,7 +1468,7 @@ fn dump_command(serial: &str) -> String {
         "dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -3",
     );
     let tree = format!(
-        "{clean} >/dev/null 2>&1; d=$({dump} 2>&1); case \"$d\" in *'UI hierarchy dumped to'*) {cat};; *) echo {M_DUMP_FAIL} \"$d\";; esac; {clean} >/dev/null 2>&1"
+        "{clean} >/dev/null 2>&1; d=$({dump} 2>&1); case \"$d\" in *'dumped to:'*) {cat};; *) echo {M_DUMP_FAIL} \"$d\";; esac; {clean} >/dev/null 2>&1"
     );
     format!("echo {M_DUMP}; {tree}; echo {M_FOCUS}; {focus}")
 }
@@ -2046,9 +2065,7 @@ mod tests {
         // A device script of its own keeps its quotes through the outer quoting.
         let script = "input text 'a b'; input tap 1 2";
         let call = adb_call("192.168.240.112:5555", script);
-        assert!(
-            call.starts_with("/opt/android-sdk/platform-tools/adb -s 192.168.240.112:5555 shell '")
-        );
+        assert!(call.starts_with("adb -s 192.168.240.112:5555 shell '"));
         assert!(call.ends_with("'"));
         assert!(call.contains(r"'\''a b'\''"), "{call}");
         assert!(!call.contains("; rm "), "{call}");
@@ -2411,7 +2428,10 @@ mod tests {
 
     #[test]
     fn historical_notifications_are_excluded_and_when_falls_back() {
-        let dump = "Current Notification Manager (pid 1234)\n \
+        let dump = "Current Notification Manager state:\n \
+          mArchive=Archive (0 notifications)\n \
+          Snoozed notifications:\n \
+          Notification List:\n \
           NotificationRecord: key=0|com.whatsapp|1|100|null|10033\n \
             pkg=com.whatsapp user=UserHandle{0} id=1 tag=null\n \
             android.title=String (Active)\n \

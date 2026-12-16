@@ -12,7 +12,7 @@ use common::*;
 use serde_json::json;
 
 const SERIAL: &str = "192.168.240.112:5555";
-const ADB: &str = "/opt/android-sdk/platform-tools/adb";
+const ADB: &str = "adb";
 const PHONE_TOOLS: [&str; 4] = [
     "android_ui_tree",
     "android_act",
