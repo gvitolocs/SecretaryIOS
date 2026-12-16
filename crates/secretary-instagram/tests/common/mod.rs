@@ -45,6 +45,9 @@ pub struct Opts {
     /// Tests of the warmer: a cap, intervals, a notify token.
     pub watch: WatchConfig,
     pub notify: bool,
+    /// Set when this service and lucina-media are on different machines: a saved item with no
+    /// local copy is fetched from the Gallery over HTTP with this key.
+    pub media_upstream_key: Option<String>,
 }
 
 impl Default for Opts {
@@ -63,6 +66,7 @@ impl Default for Opts {
                 ..WatchConfig::default()
             },
             notify: true,
+            media_upstream_key: None,
         }
     }
 }
@@ -109,6 +113,7 @@ pub async fn env_with(o: Opts) -> Env {
             c.watch = o.watch.clone();
             c.mirror = o.mirror;
             c.refresh_budget = o.refresh_budget;
+            c.media_upstream_key = o.media_upstream_key.clone();
             c
         },
     )

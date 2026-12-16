@@ -17,6 +17,7 @@
 //! | `INSTAGRAM_MEDIA_INTERVAL_MS` | `250` | spacing between Instagram CDN requests (2 at a time) |
 //! | `INSTAGRAM_BASE_URL` | `https://storyview.yodams.com` | the backend |
 //! | `INSTAGRAM_INGEST_URL` | `http://127.0.0.1:8830` | lucina-media's loopback |
+//! | `INSTAGRAM_MEDIA_UPSTREAM_KEY_FILE` | unset | the file with lucina-media's `X-Media-Upstream-Key` (the same one p1's Caddy sends). Set it when the two services are **not** on one machine: the Gallery's loopback `/internal/v1/items/{id}/path` names a file on the machine holding it, so a saved item without a local copy is then fetched over `GET /v1/media/items/{id}/original` and cached here instead. Unset keeps the co-located setup, where that path is followed and the file read directly |
 //! | `INSTAGRAM_SPOOL_DIR` | `$INSTAGRAM_DATA_DIR/spool` | saved items wait here until lucina-media takes them |
 //! | `INSTAGRAM_WATCH` | `1` | `0` turns the warmer off (no refreshes, no auto-save, no change notices) |
 //! | `INSTAGRAM_WATCH_INTERVAL_H` | `23` | hours between two checks of a watched account (1-23, ± 30 min of jitter); the owner's choice in the app (`/v1/instagram/watch-settings`) wins |
@@ -156,6 +157,12 @@ async fn main() -> anyhow::Result<()> {
     );
     svc_cfg.notify_url = env("INSTAGRAM_NOTIFY_URL");
     svc_cfg.notify_token_file = env("INSTAGRAM_NOTIFY_TOKEN_FILE").map(PathBuf::from);
+    if let Some(f) = env("INSTAGRAM_MEDIA_UPSTREAM_KEY_FILE") {
+        svc_cfg.media_upstream_key = Some(
+            String::from_utf8(read_secret(&f)?)
+                .context("the media upstream key is not valid utf-8")?,
+        );
+    }
     svc_cfg.watch = watch;
     let mut mirror = MirrorConfig {
         interval: millis("INSTAGRAM_MIRROR_INTERVAL_MS", 1000, 100),
