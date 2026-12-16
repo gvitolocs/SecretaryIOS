@@ -6,6 +6,18 @@ import XCTest
 /// the journal's rows whatever shape they arrive in, and the server's own sentence on a refusal.
 @MainActor
 final class TradingTests: XCTestCase {
+    override func setUp() {
+        super.setUp()
+        StubURLProtocol.requests = []
+        StubURLProtocol.handler = nil
+    }
+
+    override func tearDown() {
+        StubURLProtocol.handler = nil
+        StubURLProtocol.requests = []
+        super.tearDown()
+    }
+
     // MARK: Fixtures
 
     private enum Fixture {
@@ -447,5 +459,163 @@ final class TradingTests: XCTestCase {
         XCTAssertEqual(TradingDate.label(nil), "—")
         XCTAssertEqual(TradingDate.label("nonsense"), "—")
         XCTAssertFalse(TradingDate.label("2026-12-16T09:14:00Z").isEmpty)
+        let nanos = try XCTUnwrap(TradingDate.parse("2026-12-16T09:14:00.123456789Z"),
+                                  "the cached formatters still read nine digits of a second")
+        let plain = try XCTUnwrap(TradingDate.parse("2026-12-16T09:14:00Z"))
+        XCTAssertEqual(nanos.timeIntervalSince1970 - plain.timeIntervalSince1970, 0.123456789, accuracy: 0.000001)
+    }
+
+    // MARK: The live desk's fixes
+
+    func testACryptoAmountKeepsItsFraction() throws {
+        let btc = TradingFormat.amount(0.00227488, "BTC")
+        XCTAssertTrue(btc.hasSuffix(" BTC"), "an asset's code rides after the quantity: \(btc)")
+        XCTAssertEqual(btc.filter(\.isNumber), "000227488", "0.00227488 BTC is never rounded to 0,00 or 0.00")
+        XCTAssertEqual(TradingFormat.amount(1.5, "ETH"), TradingFormat.quantity(1.5) + " ETH")
+        XCTAssertEqual(TradingFormat.amount(1234.5, "EUR"), (1234.5).formatted(.currency(code: "EUR")),
+                       "fiat keeps the owner's own currency spelling")
+        XCTAssertNotEqual(TradingFormat.amount(1234.5, "EUR"), "1234.5 EUR")
+    }
+
+    func testTheVenueIsShownInWordsTheOwnerReads() throws {
+        XCTAssertEqual(TradingFormat.venue("bitvavo"), "Bitvavo")
+        XCTAssertEqual(TradingFormat.venue("t212"), "Trading 212")
+        XCTAssertEqual(TradingFormat.venue("trading212"), "Trading 212")
+        XCTAssertEqual(TradingFormat.venue("trading_212"), "Trading 212")
+        XCTAssertEqual(TradingFormat.venue("kraken"), "Kraken")
+        XCTAssertEqual(TradingFormat.venue("coinbase"), "Coinbase")
+        XCTAssertEqual(TradingFormat.venue("binance"), "Binance")
+        XCTAssertEqual(TradingFormat.venue(""), "Venue")
+        XCTAssertEqual(TradingFormat.venue("gemini"), "Gemini")
+    }
+
+    func testTheHoldCheckActionIsHumanized() throws {
+        XCTAssertEqual(TradingFormat.holdAction("nothing"), "Hold")
+        XCTAssertEqual(TradingFormat.holdAction(""), "Hold")
+        XCTAssertEqual(TradingFormat.holdAction("stop-loss"), "Stop-loss")
+        XCTAssertEqual(TradingFormat.holdAction("exit"), "Exit")
+        XCTAssertEqual(TradingFormat.holdAction("enter"), "Enter")
+    }
+
+    func testTheLiveDeskItsAcceptIsAllowed() throws {
+        let accepted = try Fixtures.decode(TradingRisk.self, #"{"decision":"accept"}"#)
+        XCTAssertEqual(accepted.title, "Allowed")
+        XCTAssertFalse(accepted.isBlocked)
+        XCTAssertEqual(try Fixtures.decode(TradingRisk.self, #"{"decision":"accepted"}"#).title, "Allowed")
+    }
+
+    func testACancelledCallIsACancellationAndNeverABlameOnTheDesk() async throws {
+        let cancelled = TradingClient(baseURL: URL(string: "https://gateway.test")!, pluginId: "p", token: "t",
+                                      loader: { _ in throw URLError(.cancelled) })
+        do {
+            _ = try await cancelled.overview()
+            XCTFail("a cancelled request throws a cancellation")
+        } catch is CancellationError {
+            // The owner left: that is not a transport failure and never becomes a TradingCallError.
+        } catch {
+            XCTFail("URLError(.cancelled) must not become a TradingCallError: \(error)")
+        }
+
+        let store = TradingStore(client: { cancelled })
+        await store.start()
+        XCTAssertNil(store.error, "start() does not blame the desk for a cancellation")
+        XCTAssertFalse(store.isLoading)
+        store.tab = .proposals
+        await store.refresh()
+        XCTAssertNil(store.error, "refresh() does not blame the desk for a cancellation")
+        XCTAssertFalse(store.isLoading)
+    }
+
+    func testTheDeskIsReadThroughTheAppsOwnClient() async throws {
+        StubURLProtocol.handler = { _ in .init(body: Fixture.overview) }
+        let desk = TradingClient(api: StubURLProtocol.makeClient(key: "sec_abc"), pluginId: "lucina-trading")
+        let overview = try await desk.overview()
+        XCTAssertEqual(overview.totalValueEur, 1234.5)
+        XCTAssertEqual(overview.venues.map(\.venue), ["bitvavo", "kraken"])
+        let request = try XCTUnwrap(StubURLProtocol.requests.first)
+        XCTAssertEqual(request.url?.path, "/v1/plugins/lucina-trading/api/overview")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer sec_abc")
+        XCTAssertEqual(request.httpMethod, "GET")
+    }
+
+    func testRefusalsRideTheSameEnvelopeThroughTheAppsOwnClient() async throws {
+        let desk = TradingClient(api: StubURLProtocol.makeClient(key: "sec_abc"), pluginId: "lucina-trading")
+
+        StubURLProtocol.handler = { _ in
+            .init(status: 401, body: #"{"error":{"code":"unauthorized","message":"revoked"}}"#)
+        }
+        do {
+            _ = try await desk.overview()
+            XCTFail("expected a refusal")
+        } catch let failure as TradingCallError {
+            XCTAssertEqual(failure.status, 401)
+            XCTAssertEqual(failure.sentence, TradingClient.unreachableMessage,
+                           "a 401 through APIClient still reads as the desk not being there")
+        }
+
+        StubURLProtocol.handler = { _ in .init(status: 422, body: Fixture.refusal) }
+        do {
+            _ = try await desk.createProposal(TradingProposalRequest(venue: "bitvavo", symbol: "BTC-EUR",
+                                                                      side: "buy", orderType: "market",
+                                                                      quantity: nil, amountQuote: 50,
+                                                                      limitPrice: nil, stopPrice: nil))
+            XCTFail("expected a refusal")
+        } catch let failure as TradingCallError {
+            XCTAssertEqual(failure.status, 422)
+            XCTAssertEqual(failure.code, "risk_blocked")
+            XCTAssertEqual(failure.sentence, "The daily loss limit is spent.")
+        }
+    }
+
+    func testACancellationThroughTheAppsOwnClientIsStillACancellation() async throws {
+        StubURLProtocol.handler = { _ in .init(error: URLError(.cancelled)) }
+        let desk = TradingClient(api: StubURLProtocol.makeClient(), pluginId: "lucina-trading")
+        do {
+            _ = try await desk.watchlist()
+            XCTFail("expected a cancellation")
+        } catch is CancellationError {
+            // right
+        } catch {
+            XCTFail("URLError(.cancelled) must not become a TradingCallError: \(error)")
+        }
+    }
+
+    func testStartReadsTheTrayWithTheDeskInOneRoundTrip() async throws {
+        StubURLProtocol.handler = { request in
+            switch request.url?.path {
+            case "/v1/plugins/lucina-trading/api/overview": return .init(body: Fixture.overview)
+            case "/v1/plugins/lucina-trading/api/watchlist": return .init(body: Fixture.watchlist)
+            case "/v1/plugins/lucina-trading/api/strategies": return .init(body: Fixture.strategies)
+            case "/v1/plugins/lucina-trading/api/proposals": return .init(body: Fixture.proposals)
+            default: return .init(status: 404, body: "{}")
+            }
+        }
+        let desk = TradingClient(api: StubURLProtocol.makeClient(key: "sec_abc"), pluginId: "lucina-trading")
+        let store = TradingStore(client: { desk })
+        await store.start()
+        XCTAssertNil(store.error)
+        XCTAssertEqual(store.overview?.totalValueEur, 1234.5)
+        XCTAssertEqual(store.openProposalCount, 1, "the tray came with the desk, so the pill counts at once")
+        XCTAssertEqual(StubURLProtocol.requests(toPath: "/v1/plugins/lucina-trading/api/proposals").count, 1)
+    }
+
+    func testAProposalsHiccupCannotBreakTheDeskLoad() async throws {
+        StubURLProtocol.handler = { request in
+            switch request.url?.path {
+            case "/v1/plugins/lucina-trading/api/overview": return .init(body: Fixture.overview)
+            case "/v1/plugins/lucina-trading/api/watchlist": return .init(body: Fixture.watchlist)
+            case "/v1/plugins/lucina-trading/api/strategies": return .init(body: Fixture.strategies)
+            case "/v1/plugins/lucina-trading/api/proposals":
+                return .init(status: 503, body: #"{"error":{"code":"desk_down","message":"the tray is busy"}}"#)
+            default: return .init(status: 404, body: "{}")
+            }
+        }
+        let desk = TradingClient(api: StubURLProtocol.makeClient(key: "sec_abc"), pluginId: "lucina-trading")
+        let store = TradingStore(client: { desk })
+        await store.start()
+        XCTAssertNil(store.error, "a proposals hiccup is not a Desk failure")
+        XCTAssertEqual(store.overview?.totalValueEur, 1234.5)
+        XCTAssertTrue(store.proposals.isEmpty)
+        XCTAssertFalse(store.isLoading)
     }
 }

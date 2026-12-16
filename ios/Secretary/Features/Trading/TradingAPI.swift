@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 // LucinaTrading, read natively. Every call goes through the gateway's plugin proxy —
 // `/v1/plugins/<pluginId>/api/…` with this device's Bearer token, the same address the plugin's own page
@@ -76,14 +77,22 @@ private extension KeyedDecodingContainer where K == TradingKey {
 
 /// A short ISO-8601 time, with or without a fraction of a second.
 enum TradingDate {
+    /// Both formatters are made once and shared behind a lock: a parse used to allocate a pair of them every time.
+    private static let fractionalSeconds = OSAllocatedUnfairLock<ISO8601DateFormatter>(initialState: {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }())
+    private static let plain = OSAllocatedUnfairLock<ISO8601DateFormatter>(initialState: {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }())
+
     static func parse(_ raw: String?) -> Date? {
         guard let text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
-        let frac = ISO8601DateFormatter()
-        frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = frac.date(from: text) { return date }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: text)
+        if let date = fractionalSeconds.withLock({ $0.date(from: text) }) { return date }
+        return plain.withLock { $0.date(from: text) }
     }
 
     /// "11 Dec 2026 at 09:14", and an em dash for a time that never came.
@@ -605,7 +614,7 @@ struct TradingRisk: Decodable, Equatable, Sendable {
 
     var title: String {
         switch decision.lowercased() {
-        case "", "ok", "allow", "allowed", "pass", "passed", "approved", "yes": return "Allowed"
+        case "", "ok", "allow", "allowed", "pass", "passed", "approved", "yes", "accept", "accepted": return "Allowed"
         case "blocked", "reject", "rejected", "denied", "no", "fail", "failed": return "Blocked"
         case "warn", "warning", "caution": return "With a warning"
         default: return decision
@@ -836,7 +845,8 @@ struct TradingCallError: Error, Equatable, Sendable {
 // MARK: - The client
 
 /// The desk's calls, made the way the plugin's own page makes them: through the gateway's proxy, with this
-/// device's token. `loader` is the transport, so a test answers without a network.
+/// device's token. The app builds one over its own `APIClient`; a test answers through `loader` without a network.
+/// Both fill the same `transport` — one call, its raw bytes and status — so every call decodes refusals alike.
 struct TradingClient: Sendable {
     static let defaultTimeout: TimeInterval = 20
 
@@ -844,7 +854,9 @@ struct TradingClient: Sendable {
     let pluginId: String
     let token: String
     var timeout: TimeInterval = defaultTimeout
-    var loader: @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
+    /// One call to the desk: the method, the route under `api/`, the query and the body, answered with the raw
+    /// bytes and the status. A cancelled call throws `CancellationError`, never a transport failure.
+    let transport: @Sendable (_ method: String, _ rest: String, _ query: [URLQueryItem], _ body: Data?) async throws -> (Data, Int)
 
     init(baseURL: URL, pluginId: String, token: String, timeout: TimeInterval = defaultTimeout,
          loader: (@Sendable (URLRequest) async throws -> (Data, HTTPURLResponse))? = nil) {
@@ -852,7 +864,47 @@ struct TradingClient: Sendable {
         self.pluginId = pluginId
         self.token = token
         self.timeout = timeout
-        self.loader = loader ?? TradingClient.sharedLoad
+        let load = loader ?? TradingClient.sharedLoad
+        self.transport = { method, rest, query, body in
+            guard let target = Self.url(baseURL: baseURL, pluginId: pluginId, rest: rest, query: query) else {
+                throw TradingCallError(status: 0, code: "bad_url", sentence: Self.unreachableMessage)
+            }
+            var request = URLRequest(url: target, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+            request.httpMethod = method
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            if let body {
+                request.httpBody = body
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            }
+            let (data, http) = try await load(request)
+            return (data, http.statusCode)
+        }
+    }
+
+    /// The app's own client: the request rides the gateway's endpoint race and Bearer token like every other
+    /// `/v1` call, and every status below 600 comes back as it is so `raw` decodes the desk's own envelope.
+    init(api: APIClient, pluginId: String, timeout: TimeInterval = defaultTimeout) {
+        self.baseURL = api.baseURL
+        self.pluginId = pluginId
+        self.token = api.accessKey ?? ""
+        self.timeout = timeout
+        self.transport = { method, rest, query, body in
+            do {
+                let response = try await api.send(method, Self.apiPath(pluginId: pluginId, rest), query: query, body: body,
+                                                  timeout: timeout, passThrough: Set(100..<600), authenticated: true,
+                                                  idempotent: method != "POST")
+                return (response.data, response.status)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let cancelled as URLError where cancelled.code == .cancelled {
+                throw CancellationError()
+            } catch {
+                let failure = error as NSError
+                if failure.domain == NSURLErrorDomain, failure.code == NSURLErrorCancelled { throw CancellationError() }
+                throw TradingCallError(status: 0, code: "transport", sentence: Self.unreachableMessage)
+            }
+        }
     }
 
     static let sharedLoad: @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse) = { request in
@@ -884,7 +936,7 @@ struct TradingClient: Sendable {
             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._")) ?? value
     }
 
-    func url(_ rest: String, query: [URLQueryItem] = []) -> URL? {
+    static func url(baseURL: URL, pluginId: String, rest: String, query: [URLQueryItem] = []) -> URL? {
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
               let scheme = components.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return nil }
         let base = components.percentEncodedPath.hasSuffix("/")
@@ -892,6 +944,10 @@ struct TradingClient: Sendable {
         components.percentEncodedPath = base + Self.apiPath(pluginId: pluginId, rest)
         if !query.isEmpty { components.queryItems = query }
         return components.url
+    }
+
+    func url(_ rest: String, query: [URLQueryItem] = []) -> URL? {
+        Self.url(baseURL: baseURL, pluginId: pluginId, rest: rest, query: query)
     }
 
     // MARK: Calls
@@ -981,33 +1037,26 @@ struct TradingClient: Sendable {
     }
 
     private func raw(method: String, _ rest: String, query: [URLQueryItem], body: Data?) async throws -> Data {
-        guard let target = url(rest, query: query) else {
-            throw TradingCallError(status: 0, code: "bad_url", sentence: Self.unreachableMessage)
-        }
-        var request = URLRequest(url: target, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
-        request.httpMethod = method
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        if let body {
-            request.httpBody = body
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
         let data: Data
-        let http: HTTPURLResponse
+        let status: Int
         do {
-            (data, http) = try await loader(request)
+            (data, status) = try await transport(method, rest, query, body)
         } catch let failure as TradingCallError {
             throw failure
         } catch is CancellationError {
             throw CancellationError()
+        } catch let cancelled as URLError where cancelled.code == .cancelled {
+            throw CancellationError()
         } catch {
+            let failure = error as NSError
+            if failure.domain == NSURLErrorDomain, failure.code == NSURLErrorCancelled { throw CancellationError() }
             throw TradingCallError(status: 0, code: "transport", sentence: Self.unreachableMessage)
         }
-        guard (200..<300).contains(http.statusCode) else {
+        guard (200..<300).contains(status) else {
             let envelope = try? JSONDecoder().decode(TradingAPIError.self, from: data)
-            let code = envelope?.error?.code ?? "http_\(http.statusCode)"
-            let message = (envelope ?? TradingAPIError(error: nil)).sentence(status: http.statusCode)
-            throw TradingCallError(status: http.statusCode, code: code, sentence: message)
+            let code = envelope?.error?.code ?? "http_\(status)"
+            let message = (envelope ?? TradingAPIError(error: nil)).sentence(status: status)
+            throw TradingCallError(status: status, code: code, sentence: message)
         }
         return data
     }

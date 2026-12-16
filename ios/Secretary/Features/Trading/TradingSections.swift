@@ -340,7 +340,7 @@ struct TradingSignalCard: View {
                     .font(LucinaTokens.Fonts.title3)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
-                if !item.venue.isEmpty { TradingPill(text: item.venue, color: Theme.textSecondary) }
+                if !item.venue.isEmpty { TradingPill(text: TradingFormat.venue(item.venue), color: Theme.textSecondary) }
                 Spacer(minLength: LucinaTokens.Space.xs)
                 if let meter = item.meter {
                     TradingPill(text: "\(meter.label) \(TradingFormat.score(meter.score)) · "
@@ -370,12 +370,14 @@ struct TradingSignalCard: View {
                 Divider()
                 VStack(alignment: .leading, spacing: LucinaTokens.Space.xs) {
                     TradingRow(label: "Holding",
-                               value: "\(TradingFormat.quantity(holding.quantity)) at \(TradingFormat.price(holding.entryPrice))")
+                               value: holding.entryPrice > 0
+                                    ? "\(TradingFormat.quantity(holding.quantity)) at \(TradingFormat.price(holding.entryPrice))"
+                                    : TradingFormat.quantity(holding.quantity))
                     if let check = holding.holdCheck {
                         HStack(spacing: LucinaTokens.Space.sm) {
-                            TradingPill(text: TradingFormat.text(check.action, "hold"),
+                            TradingPill(text: TradingFormat.holdAction(check.action),
                                         color: tradingActionColor(check.action))
-                            if let stop = check.stop {
+                            if let stop = check.stop, stop > 0 {
                                 Text(verbatim: "Stop \(TradingFormat.price(stop))")
                                     .font(LucinaTokens.Fonts.caption)
                                     .foregroundStyle(Theme.textSecondary)
@@ -484,7 +486,7 @@ struct TradingProposalCard: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
                 Spacer(minLength: LucinaTokens.Space.xs)
-                if !proposal.venue.isEmpty { TradingPill(text: proposal.venue, color: Theme.textSecondary) }
+                if !proposal.venue.isEmpty { TradingPill(text: TradingFormat.venue(proposal.venue), color: Theme.textSecondary) }
                 if proposal.isDecided, !proposal.status.isEmpty {
                     TradingPill(text: proposal.status, color: Theme.textSecondary)
                 }
@@ -551,10 +553,13 @@ struct TradingProposalCard: View {
                     .foregroundStyle(Theme.negative)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                Text(verbatim: TradingFormat.countdown(to: proposal.expiresAtDate, now: context.date))
-                    .font(LucinaTokens.Fonts.caption.monospacedDigit())
-                    .foregroundStyle(proposal.isExpired ? Theme.negative : Theme.textSecondary)
+            // A decided proposal or one with no expiry has no countdown to tick.
+            if !proposal.isDecided, let expiry = proposal.expiresAtDate {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Text(verbatim: TradingFormat.countdown(to: expiry, now: context.date))
+                        .font(LucinaTokens.Fonts.caption.monospacedDigit())
+                        .foregroundStyle(expiry <= context.date ? Theme.negative : Theme.textSecondary)
+                }
             }
             actions
         }
@@ -693,7 +698,7 @@ struct TradingStrategiesTab: View {
                     .font(LucinaTokens.Fonts.title3)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
-                if !item.venue.isEmpty { TradingPill(text: item.venue, color: Theme.textSecondary) }
+                if !item.venue.isEmpty { TradingPill(text: TradingFormat.venue(item.venue), color: Theme.textSecondary) }
                 Spacer(minLength: LucinaTokens.Space.xs)
                 Button {
                     store.removeWatch(item)
@@ -748,7 +753,7 @@ struct TradingStrategiesTab: View {
                 ForEach(store.draftWatch, id: \.id) { item in
                     Toggle(isOn: Binding(get: { store.hasStrategy(strategy.id, on: item) },
                                          set: { _ in store.setStrategy(strategy.id, on: item.symbol, venue: item.venue) })) {
-                        Text(verbatim: item.venue.isEmpty ? item.symbol : "\(item.symbol) · \(item.venue)")
+                        Text(verbatim: item.venue.isEmpty ? item.symbol : "\(item.symbol) · \(TradingFormat.venue(item.venue))")
                             .font(LucinaTokens.Fonts.subheadline)
                     }
                 }

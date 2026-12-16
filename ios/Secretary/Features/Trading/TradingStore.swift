@@ -95,6 +95,8 @@ final class TradingStore {
     private(set) var proposals: [TradingProposal] = []
     private(set) var journal: TradingJournal?
 
+    /// Reads in flight: a quick tab switch must not turn the spinner off while the first read is still running.
+    @ObservationIgnored private var activeReads = 0
     private(set) var isLoading = false
     /// A call the owner set off and has to wait on, by name: a row's cancel, a proposal's approval.
     private(set) var busy: Set<String> = []
@@ -141,11 +143,11 @@ final class TradingStore {
 
     // MARK: Reads
 
-    /// The first look: the desk, and the two lists every section needs.
+    /// The first look: the desk, the two lists every section needs, and the tray the Proposals pill counts.
     func start() async {
         guard !isLoading else { return }
-        isLoading = true
-        defer { isLoading = false }
+        beginLoad()
+        defer { endLoad() }
         do {
             guard let client = makeClient() else {
                 error = TradingClient.unreachableMessage
@@ -156,12 +158,17 @@ final class TradingStore {
             async let numbers = client.overview()
             async let items = client.watchlist()
             async let registry = client.strategies()
+            // The tray is read with the desk in one round-trip, but a proposals hiccup must not break the Desk
+            // load, so its failure is not fatal here and never overwrites the error below.
+            async let tray = proposalsQuietly(client)
             let (desk, list, every) = try await (numbers, items, registry)
+            let open = await tray
             guard mine == generation else { return }
             overview = desk
             watchlist = list
             draftWatch = list.items
             strategies = every
+            if let open { proposals = open }
             hasLoaded = true
             error = nil
         } catch {
@@ -173,8 +180,8 @@ final class TradingStore {
     /// Pull to refresh, and the toolbar's arrow: whatever the section on screen is made of.
     func refresh() async {
         guard !isLoading else { return }
-        isLoading = true
-        defer { isLoading = false }
+        beginLoad()
+        defer { endLoad() }
         do {
             guard let client = makeClient() else {
                 error = TradingClient.unreachableMessage
@@ -207,8 +214,8 @@ final class TradingStore {
 
     func loadProposals() async {
         guard let client = makeClient() else { return }
-        isLoading = true
-        defer { isLoading = false }
+        beginLoad()
+        defer { endLoad() }
         do {
             proposals = try await client.proposals(status: proposalFilter)
             error = nil
@@ -220,8 +227,8 @@ final class TradingStore {
 
     func loadJournal() async {
         guard let client = makeClient() else { return }
-        isLoading = true
-        defer { isLoading = false }
+        beginLoad()
+        defer { endLoad() }
         do {
             journal = try await client.journal()
             error = nil
@@ -233,8 +240,8 @@ final class TradingStore {
 
     func loadSignals() async {
         guard let client = makeClient() else { return }
-        isLoading = true
-        defer { isLoading = false }
+        beginLoad()
+        defer { endLoad() }
         do {
             signals = try await client.signals()
             error = nil
@@ -251,8 +258,8 @@ final class TradingStore {
         meter = nil
         generation += 1
         let mine = generation
-        isLoading = true
-        defer { if mine == generation { isLoading = false } }
+        beginLoad()
+        defer { endLoad() }
         do {
             let reply = try await client.meter(symbol: symbol, strategies: strategies(for: symbol))
             guard mine == generation else { return }
@@ -291,8 +298,8 @@ final class TradingStore {
         guard let client = makeClient() else { return }
         busy.insert("refresh")
         defer { busy.remove("refresh") }
-        isLoading = true
-        defer { isLoading = false }
+        beginLoad()
+        defer { endLoad() }
         do {
             proposals = try await client.refreshProposals(withProtectiveStop: withProtectiveStop)
             proposalFilter = .open
@@ -414,8 +421,8 @@ final class TradingStore {
         guard let client = makeClient() else { return false }
         busy.insert("save")
         defer { busy.remove("save") }
-        isLoading = true
-        defer { isLoading = false }
+        beginLoad()
+        defer { endLoad() }
         let sent = draftWatch
         do {
             let reply = try await client.saveWatchlist(sent)
@@ -475,7 +482,27 @@ final class TradingStore {
         }
     }
 
-    private func wasCancelled(_ error: Error) -> Bool { error is CancellationError }
+    /// The tray for the Proposals pill, read without ever throwing: a proposals hiccup is not a Desk failure.
+    private func proposalsQuietly(_ client: TradingClient) async -> [TradingProposal]? {
+        try? await client.proposals(status: proposalFilter)
+    }
+
+    private func beginLoad() {
+        activeReads += 1
+        isLoading = true
+    }
+
+    private func endLoad() {
+        activeReads = max(0, activeReads - 1)
+        isLoading = activeReads > 0
+    }
+
+    private func wasCancelled(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+        let failure = error as NSError
+        return failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled
+    }
 
     /// The desk's own sentence for a refusal; anything else this app cannot name says so in its words.
     private func sentence(for error: Error) -> String {
