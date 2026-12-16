@@ -14,7 +14,7 @@ use anyhow::Context as _;
 use lucina_upstream::decision::{self, Chosen};
 use lucina_upstream::fetch::{self, ChangeSet, OursRecent, SystemFetcher};
 use lucina_upstream::judge::Verdict;
-use lucina_upstream::registry::{ContribStatus, Level, Registry, Upstream};
+use lucina_upstream::registry::{ContribStatus, Level, Registry, Source, Upstream};
 use lucina_upstream::report::{self, BacklogItem, ContribLine, EntryResult, Run};
 use lucina_upstream::state::{self, Asked, State};
 use lucina_upstream::summary::{self, Summary};
@@ -463,7 +463,18 @@ pub async fn check(a: CheckArgs) -> anyhow::Result<()> {
 /// `lagent workspace create …` → (workspaceId, cwd).
 async fn create_workspace(up: &Upstream, latest: &str) -> anyhow::Result<(String, String)> {
     let ours = up.ours.first().context("no ours")?;
-    let branch = format!("port-{}-{}", up.id, chrono::Local::now().format("%Y%m%d"));
+    let stamp = chrono::Local::now().format("%Y%m%d").to_string();
+    let (branch, title) = if up.source == Source::Command {
+        (
+            format!("new-sets-{stamp}"),
+            format!("integrate {} {latest}", up.name),
+        )
+    } else {
+        (
+            format!("port-{}-{stamp}", up.id),
+            format!("port {} {latest}", up.name),
+        )
+    };
     let out = tokio::process::Command::new("lagent")
         .args(["workspace", "create", "--isolation", "worktree", "--path"])
         .arg(&ours.repo)
@@ -472,7 +483,7 @@ async fn create_workspace(up: &Upstream, latest: &str) -> anyhow::Result<(String
         .arg("--new-branch")
         .arg(&branch)
         .arg("--title")
-        .arg(format!("port {} {latest}", up.name))
+        .arg(&title)
         .arg("--json")
         .output()
         .await
@@ -603,13 +614,17 @@ pub async fn reconcile_state(
                 };
                 es.workspace_id = Some(wid.clone());
                 es.workspace_cwd = Some(cwd.clone());
-                let brief = lucina_upstream::brief::port_brief(
-                    up,
-                    &asked.changes,
-                    &asked.summary,
-                    &asked.verdict,
-                    &cwd,
-                );
+                let brief = if up.source == Source::Command {
+                    lucina_upstream::brief::new_set_brief(up, &asked.changes, &cwd)
+                } else {
+                    lucina_upstream::brief::port_brief(
+                        up,
+                        &asked.changes,
+                        &asked.summary,
+                        &asked.verdict,
+                        &cwd,
+                    )
+                };
                 let path = data.join("briefs").join(format!("{id}-{stamp}.md"));
                 match state::write_private(&path, brief.as_bytes()) {
                     Ok(()) => es.brief_path = Some(path.display().to_string()),
@@ -619,6 +634,32 @@ pub async fn reconcile_state(
                     "{id}: Port: workspace {wid} at {cwd}, brief {}",
                     path.display()
                 ));
+                // The work shows under the upstream's own project (Pokoin workspaces under "pokoin").
+                let record = json!({
+                    "kind": "status",
+                    "project": up.ops_project.as_deref().unwrap_or("lucina"),
+                    "title": lucina_upstream::clip(
+                        &format!("Upstream watch {id}: workspace for {latest}"),
+                        200,
+                    ),
+                    "body": format!(
+                        "\"Port into ours\" for {} {}: workspace {wid} at {cwd}, brief {}.",
+                        up.name,
+                        latest,
+                        path.display()
+                    ),
+                    "dedup_key": format!("upstream-workspace-{id}-{stamp}"),
+                });
+                let recorded = async {
+                    let ops = crate::ops::open_cli(None, None, None)?;
+                    ops.record(serde_json::from_value(record)?, "upstream-watch")
+                        .await?;
+                    anyhow::Ok(())
+                }
+                .await;
+                if let Err(e) = recorded {
+                    lines.push(format!("{id}: ops record not written: {e:#}"));
+                }
                 if reg.settings.auto_run {
                     if let Some(bp) = &es.brief_path {
                         let r = tokio::process::Command::new("lagent")

@@ -8,7 +8,7 @@
 #   id               kebab-case, unique
 #   name             human name used in Lucina's message
 #   url              upstream home (web)
-#   source           github | git | debian | frozen | manual
+#   source           github | git | debian | command | frozen | manual
 #   repo             github only: "owner/name"
 #   branch           upstream branch to compare against (github/git), default "main"
 #   track            github only: releases | tags | commits (default releases)
@@ -16,6 +16,9 @@
 #   pin_date         YYYY-MM-DD; used when there is no exact pin (commits since that date)
 #   paths            optional: only upstream changes touching these paths count
 #   local            git only: a clone on nezopt to `git log` (instead of url + ls-remote)
+#   command          command only: the argv to run; its stdout is JSON (e.g. `pokoin-newset upstream --json`)
+#   snapshot_path    command only: where the command keeps its snapshot JSON (the iOS chat reads it for factual answers)
+#   ops_project      the ops project this upstream's work is recorded under (default "lucina")
 #   package, suite   debian only: source package and suite to watch
 #   check_hint       manual only: what to look at by hand
 #   notify           auto (default: ask the owner when significant) | report (weekly report only, never ask)
@@ -2059,3 +2062,23 @@ relation = "fork"
 confidence = "confirmed"
 rely_on = ["cross-process IPC channels", "router reliability", "Linux/macOS socket transport"]
 notes = "Adopted 2026-12-07 (TM-C019). No pin: e5672e1 from the task sheet is not a commit of servo/ipc-channel (GitHub 404), and a base that does not resolve upstream fails the weekly compare; pin_date is the date we took it. Recover the real base rev from the import (for webrender it was the sha1 in .cargo_vcs_info.json) and add it as pin. Both licences are in the repo (LICENSE-APACHE + LICENSE-MIT). It releases as tags (v0.23.0 at inventory) — if we follow releases rather than the branch, move track to tags. Its fork is a separate checkout; only webrender's was on this machine at inventory time, so its branch name is unrecorded here."
+
+# ───────────────────────── Pokoin (cardtrader.com reference data) ─────────────────────────
+
+[[upstream]]
+id = "cardtrader-expansions"
+name = "CardTrader New Expansions"
+url = "https://www.cardtrader.com"
+source = "command"
+command = ["/home/nez/.local/bin/pokoin-newset", "upstream", "--json", "--state", "/home/nez/Projects/Lucina/data/upstream-watch/cardtrader-expansions.json", "--write-state", "--repo", "/home/nez/mnt/mybook/Projects/pokoin-web"]
+snapshot_path = "/home/nez/Projects/Lucina/data/upstream-watch/cardtrader-expansions.json"
+ops_project = "pokoin"
+ours = [
+  { repo = "/home/nez/mnt/mybook/Projects/pokoin-web", path = "docs/NEW_SET_IMPORT.md", base = "origin/main" },
+]
+licence_upstream = "proprietary"
+licence_ours = "proprietary"
+relation = "reference"
+confidence = "confirmed"
+rely_on = ["new expansions", "pokemon", "one_piece", "magic", "yugioh", "lorcana", "riftbound", "digimon", "gundam", "star_wars"]
+notes = "Polls live CardTrader /expansions across all 16 Pokoin games against Pokoin Postgres DBs and tracks new or unintegrated sets."

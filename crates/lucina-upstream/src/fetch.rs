@@ -27,6 +27,8 @@ pub trait Fetcher {
     fn git(&self, args: &[&str], cwd: Option<&Path>) -> anyhow::Result<String>;
     /// A public JSON URL.
     fn http_json(&self, url: &str) -> anyhow::Result<Value>;
+    /// A local command (`source = "command"`), stdout; bounded by a timeout, no secrets in it.
+    fn command(&self, argv: &[String]) -> anyhow::Result<String>;
 }
 
 /// gh, git and curl from PATH, each under `timeout`.
@@ -79,6 +81,15 @@ impl Fetcher for SystemFetcher {
         c.args(["-fsSL", "-m", "30", url]);
         let out = run(c, &format!("curl {url}"))?;
         serde_json::from_str(&out).with_context(|| format!("{url}: not JSON"))
+    }
+
+    fn command(&self, argv: &[String]) -> anyhow::Result<String> {
+        let Some(first) = argv.first() else {
+            anyhow::bail!("command source without argv");
+        };
+        let mut c = Command::new("timeout");
+        c.arg("90").args(argv);
+        run(c, first)
     }
 }
 
@@ -198,6 +209,7 @@ pub fn changes(
         Source::Github => github(up, f, since_seen, &mut cs)?,
         Source::Git => git(up, f, &mut cs)?,
         Source::Debian => debian(up, f, &mut cs)?,
+        Source::Command => command_source(up, f, &mut cs)?,
     }
     Ok(cs)
 }
@@ -740,6 +752,88 @@ fn debian(up: &Upstream, f: &dyn Fetcher, cs: &mut ChangeSet) -> anyhow::Result<
         .collect();
     cs.latest = watched.first().map(|w| w.0.clone()).or(newest);
     Ok(())
+}
+
+// ---------------------------------------------------------------- command
+
+/// A local command whose stdout is the news as JSON (`pokoin-newset upstream --json` and friends):
+/// the expansions to integrate become the commits, the fingerprint becomes `latest` (`ct-<fp>`).
+fn command_source(up: &Upstream, f: &dyn Fetcher, cs: &mut ChangeSet) -> anyhow::Result<()> {
+    let out = f.command(&up.command)?;
+    let v: Value = serde_json::from_str(&out).context("command output is not JSON")?;
+    let mapped = command_changeset(&up.id, &v);
+    cs.latest = mapped.latest;
+    cs.commits_total = mapped.commits_total;
+    cs.commits = mapped.commits;
+    cs.commits_known = true;
+    Ok(())
+}
+
+/// The command JSON (`fingerprint`, `checked_at`, `first_run`, `new_since_last_check`,
+/// `recent_missing`, `needs_integration`) as a [`ChangeSet`]. Also used by the Poko inbound
+/// handoff, which carries the same fields under `new_expansions`.
+pub fn command_changeset(id: &str, v: &Value) -> ChangeSet {
+    let mut cs = ChangeSet {
+        id: id.into(),
+        commits_known: true,
+        ..ChangeSet::default()
+    };
+    let checked_at = v["checked_at"].as_str().unwrap_or("").to_owned();
+    // On the first run there is no "since last check": everything missing recently is the news.
+    let fresh = if v["first_run"].as_bool().unwrap_or(false) {
+        "recent_missing"
+    } else {
+        "new_since_last_check"
+    };
+    let mut commits: Vec<Commit> = v[fresh]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| expansion_commit(x, &checked_at, false))
+        .chain(
+            v["needs_integration"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| expansion_commit(x, &checked_at, true)),
+        )
+        .collect();
+    commits.truncate(COMMITS_MAX);
+    cs.commits_total = commits.len() as u64;
+    cs.commits = commits;
+    let fingerprint = v["fingerprint"].as_str().unwrap_or("").trim();
+    if !cs.commits.is_empty() && !fingerprint.is_empty() {
+        cs.latest = Some(format!("ct-{}", &fingerprint[..fingerprint.len().min(12)]));
+    }
+    cs
+}
+
+/// One expansion from the command JSON as a commit: `[game] code — name (ct_id=id)`, or
+/// `[integrate/game] code — name` for the ones waiting on integration.
+fn expansion_commit(x: &Value, checked_at: &str, integrate: bool) -> Option<Commit> {
+    let game = s(x, "game");
+    let code = s(x, "code");
+    let name = s(x, "name");
+    if game.is_empty() && code.is_empty() && name.is_empty() {
+        return None;
+    }
+    let id = match x["expansion_id"].as_u64() {
+        Some(i) => Some(i.to_string()),
+        None => x["expansion_id"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned),
+    };
+    let subject = match (integrate, &id) {
+        (true, _) => format!("[integrate/{game}] {code} — {name}"),
+        (false, Some(id)) => format!("[{game}] {code} — {name} (ct_id={id})"),
+        (false, None) => format!("[{game}] {code} — {name}"),
+    };
+    Some(Commit {
+        sha7: format!("ct{}", id.as_deref().unwrap_or("")),
+        date: checked_at.to_owned(),
+        subject,
+    })
 }
 
 // --------------------------------------------------------------- our side

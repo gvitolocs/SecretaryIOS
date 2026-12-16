@@ -652,6 +652,13 @@ pub async fn prepare_keyed(
     } else {
         String::new()
     };
+    // The latest verified CardTrader/Pokoin expansion facts (the local snapshot only, never a live
+    // check), when the message asks about them.
+    let expansions = if owner && crate::chat::expansions_turn::mentions_expansions(user_text) {
+        crate::chat::expansions_turn::context_block(tz)
+    } else {
+        String::new()
+    };
     let calendar = if owner && st.cfg.calendar_enabled {
         crate::bridges::calendar_context(&st.secretary, user_text, now, tz).await
     } else {
@@ -739,6 +746,7 @@ pub async fn prepare_keyed(
         vocabulary,
         other_surface,
         trading,
+        expansions,
         calendar,
         notes,
         attachments,

@@ -16,18 +16,24 @@ fn fixture(name: &str) -> Value {
     serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
 }
 
-/// GitHub and HTTP answers by exact path; git answers by the joined args. Records what was asked.
+/// GitHub and HTTP answers by exact path; git answers by the joined args; commands by the joined
+/// argv. Records what was asked.
 #[derive(Default)]
 struct Fake {
     github: BTreeMap<String, Value>,
     http: BTreeMap<String, Value>,
     git: BTreeMap<String, String>,
+    command: BTreeMap<String, String>,
     asked: RefCell<Vec<String>>,
 }
 
 impl Fake {
     fn gh(mut self, path: &str, fixture_name: &str) -> Self {
         self.github.insert(path.into(), fixture(fixture_name));
+        self
+    }
+    fn cmd(mut self, argv: &str, stdout: &str) -> Self {
+        self.command.insert(argv.into(), stdout.into());
         self
     }
 }
@@ -54,6 +60,14 @@ impl Fetcher for Fake {
             .get(url)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("curl {url}: 404"))
+    }
+    fn command(&self, argv: &[String]) -> anyhow::Result<String> {
+        let k = argv.join(" ");
+        self.asked.borrow_mut().push(format!("cmd {k}"));
+        self.command
+            .get(&k)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("cmd: no {k}"))
     }
 }
 
@@ -389,6 +403,100 @@ fn releases_by_publication_not_tag_name() {
         "the odd tag was published before the pin"
     );
     assert_eq!(cs.latest.as_deref(), Some("v0.23.0"));
+}
+
+const CT_JSON: &str = r#"{
+  "fingerprint": "abcdef1234567890",
+  "checked_at": "2026-12-14T10:00:00Z",
+  "first_run": false,
+  "new_since_last_check": [
+    {"game": "pokemon", "code": "SV10", "name": "Prismatic Evolutions", "expansion_id": 42}
+  ],
+  "needs_integration": [
+    {"game": "one_piece", "code": "OP-09", "name": "A New Era", "expansion_id": 77, "projected": true, "has_symbol_file": false}
+  ],
+  "games": {"pokemon": {"live": 12, "in_db": 11}}
+}"#;
+
+#[test]
+fn command_source_maps_expansions_to_commits() {
+    let up = entry("source = \"command\"\ncommand = [\"pokoin-newset\", \"upstream\", \"--json\"]");
+    let f = Fake::default().cmd("pokoin-newset upstream --json", CT_JSON);
+    let cs = changes(&up, &f, None).unwrap();
+    assert_eq!(cs.latest.as_deref(), Some("ct-abcdef123456"));
+    assert_eq!(cs.commits_total, 2);
+    assert!(cs.commits_known);
+    assert_eq!(
+        cs.commits[0].subject,
+        "[pokemon] SV10 — Prismatic Evolutions (ct_id=42)"
+    );
+    assert_eq!(cs.commits[0].sha7, "ct42");
+    assert_eq!(cs.commits[0].date, "2026-12-14T10:00:00Z");
+    assert_eq!(
+        cs.commits[1].subject,
+        "[integrate/one_piece] OP-09 — A New Era"
+    );
+    assert_eq!(cs.commits[1].sha7, "ct77");
+    assert!(!cs.is_empty());
+    assert_eq!(
+        f.asked.borrow().as_slice(),
+        ["cmd pokoin-newset upstream --json"]
+    );
+}
+
+#[test]
+fn command_source_first_run_uses_recent_missing() {
+    let v = serde_json::json!({
+        "fingerprint": "f1",
+        "checked_at": "2026-12-14T10:00:00Z",
+        "first_run": true,
+        "recent_missing": [{"game": "yugioh", "code": "LEG", "name": "Legacy of the Duelist", "expansion_id": 5}],
+        "needs_integration": [],
+        "new_since_last_check": [{"game": "ignored", "code": "X", "name": "Y", "expansion_id": 9}]
+    });
+    let up = entry("source = \"command\"\ncommand = [\"ct\"]");
+    let f = Fake::default().cmd("ct", &v.to_string());
+    let cs = changes(&up, &f, None).unwrap();
+    let subjects: Vec<&str> = cs.commits.iter().map(|c| c.subject.as_str()).collect();
+    assert_eq!(subjects, ["[yugioh] LEG — Legacy of the Duelist (ct_id=5)"]);
+    assert_eq!(cs.latest.as_deref(), Some("ct-f1"));
+}
+
+#[test]
+fn command_source_without_expansions_is_empty() {
+    let v = serde_json::json!({
+        "fingerprint": "zz",
+        "checked_at": "2026-12-14T10:00:00Z",
+        "new_since_last_check": [],
+        "needs_integration": []
+    });
+    let up = entry("source = \"command\"\ncommand = [\"ct\"]");
+    let f = Fake::default().cmd("ct", &v.to_string());
+    let cs = changes(&up, &f, None).unwrap();
+    assert_eq!(cs.latest, None);
+    assert!(cs.is_empty());
+}
+
+#[test]
+fn command_source_failure_is_recorded() {
+    let up = entry("source = \"command\"\ncommand = [\"pokoin-newset\"]");
+    let cs = changes_or_error(&up, &Fake::default(), None);
+    assert!(
+        cs.error
+            .as_deref()
+            .unwrap()
+            .contains("cmd: no pokoin-newset"),
+        "{:?}",
+        cs.error
+    );
+    let f = Fake::default().cmd("pokoin-newset", "not json");
+    let cs = changes_or_error(&up, &f, None);
+    assert!(
+        cs.error.as_deref().unwrap().contains("not JSON"),
+        "{:?}",
+        cs.error
+    );
+    assert!(cs.is_empty());
 }
 
 fn sh(dir: &Path, args: &[&str]) -> String {
