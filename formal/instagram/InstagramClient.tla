@@ -436,8 +436,8 @@ ImageEventuallyTerminates ==
 \* is cleanly dropped).
 NeverOutOfOrderBadge == ~oooBadge
 
-\* Cancel-while-loading plus an immediate re-open really happens (and, fixed,
-\* loads again).
+\* This witness checks reachability of the cancel-and-re-open state; TabEventuallyLoads
+\* in InstagramClient_fixed.cfg proves it loads again.
 NeverCancelAndReopenTab == ~(\E t \in Tabs : cancelled[t] /\ tabState[t] = "loading" /\ live[t])
 
 \* A refresh prepend really happens while the viewer is open (and, anchored,
