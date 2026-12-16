@@ -3255,30 +3255,13 @@ fn spawn_job(st: AppState, job: Job, plan: Value, message: String, memory: Strin
             platform: origin.as_ref().map_or(PLATFORM_LABEL, |o| o.platform_label),
             device: "",
         };
-        // A model call of the job that came back a failure: what the owner is told is the class of the
-        // refusal, or the one plain sentence for any other model failure. The provider's own words go to
-        // the log only — this text reaches the job record, the timeline and his phone.
-        let model_failed = |e: &lucina_llm::LlmError| -> String {
-            tracing::error!(job_id = %job.id, error = %e, "secretary job model call failed");
-            crate::planner::model_error_text_with(
-                e,
-                &crate::planner::turn_lang(),
-                crate::planner::CardHolder::read(&st),
-            )
-            .to_owned()
-        };
         let outcome: Result<(String, String), String> = async {
             match action.as_str() {
                 "cursor_task" => {
-                    let result = jobs::run_harness(&st.tool_env.http, &st.cfg.dsh, plan["prompt"].as_str().unwrap_or(&message)).await?;
-                    let reply = st.planner.generate_skill_reply(&t, st.cfg.dsh.skill_name(), &result, "Answer in 1-3 short sentences. Say what was done or found. Do not dump raw logs.").await.map_err(|e| model_failed(&e))?;
-                    Ok((reply, result))
+                    crate::act::project(&st, &t, plan["prompt"].as_str().unwrap_or(&message), &job.id).await
                 }
                 "spreadsheet_update_task" => {
-                    let prompt = jobs::spreadsheet_prompt(plan["spreadsheetName"].as_str().unwrap_or(""), plan["prompt"].as_str().unwrap_or(""), &message, &memory);
-                    let result = jobs::run_harness(&st.tool_env.http, &st.cfg.dsh, &prompt).await?;
-                    let reply = st.planner.generate_skill_reply(&t, "Google Drive spreadsheet update through Cursor", &result, "Answer in 1-3 short sentences. Say updated only if the result contains \"Verification: PASS\"; otherwise say it was not confirmed.").await.map_err(|e| model_failed(&e))?;
-                    Ok((reply, result))
+                    crate::act::spreadsheet(&st, &t, plan["spreadsheetName"].as_str().unwrap_or(""), plan["prompt"].as_str().unwrap_or(""), &message, &memory, &job.id).await
                 }
                 "computer_task" => {
                     run_computer_task(plan["task"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&message)).await
