@@ -511,14 +511,14 @@ ours = "crates/foo/src/parse.rs"
             .replace(
                 "pin = \"v1.2.0\"\n",
                 "command = [\"pokoin-newset\", \"upstream\", \"--json\"]\n\
-                 snapshot_path = \"/tmp/ct.json\"\n\
+                 snapshot_path = \"/var/lib/lucina/ct.json\"\n\
                  ops_project = \"pokoin\"\n",
             );
         let r = Registry::parse(&with_cmd).unwrap();
         let u = &r.upstream[0];
         assert_eq!(u.source, Source::Command);
         assert_eq!(u.command, ["pokoin-newset", "upstream", "--json"]);
-        assert_eq!(u.snapshot_path.as_deref(), Some("/tmp/ct.json"));
+        assert_eq!(u.snapshot_path.as_deref(), Some("/var/lib/lucina/ct.json"));
         assert_eq!(u.ops_project.as_deref(), Some("pokoin"));
         assert!(r.errors().is_empty(), "{:?}", r.errors());
         assert!(r.validate().is_empty(), "{:?}", r.validate());
