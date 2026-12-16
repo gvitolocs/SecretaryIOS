@@ -2446,7 +2446,9 @@ impl Service {
             .ok_or(SignedError::Service(ServiceError::NotFound))?;
         let local_key = saved
             .cache_key
-            .clone()
+            .as_deref()
+            .filter(|k| !k.is_empty() && k.len() <= 64 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+            .map(str::to_string)
             .unwrap_or_else(|| cache_key(&format!("archive:{media_id}")));
         if let Some(f) = self.cached_media(&local_key) {
             return Ok(f);
@@ -2520,6 +2522,7 @@ impl Service {
             return Err(SignedError::Service(ServiceError::NotFound));
         }
         if !resp.status().is_success() {
+            tracing::warn!(status, "instagram gallery archive fetch failed");
             return Err(SignedError::Service(ServiceError::Upstream));
         }
         let answered = resp
@@ -2541,9 +2544,14 @@ impl Service {
         let tmp = self.cache.tmp_media(key);
         let mut part = crate::cache::PartGuard::new(tmp.clone());
         let mut f = tokio::fs::File::create(&tmp).await.map_err(gallery_failed)?;
+        const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
         let mut written: u64 = 0;
         while let Some(chunk) = resp.chunk().await.map_err(gallery_failed)? {
-            written += chunk.len() as u64;
+            written = written.saturating_add(chunk.len() as u64);
+            if written > MAX_ARCHIVE_BYTES {
+                tracing::warn!(written, "instagram gallery archive item exceeds cap");
+                return Err(SignedError::Service(ServiceError::Upstream));
+            }
             f.write_all(&chunk).await.map_err(gallery_failed)?;
         }
         f.flush().await.map_err(gallery_failed)?;

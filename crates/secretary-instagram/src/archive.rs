@@ -95,7 +95,11 @@ impl Archive {
         let g = self.users.lock().unwrap_or_else(|e| e.into_inner());
         g.values()
             .flatten()
-            .filter_map(|s| s.cache_key.clone())
+            .map(|s| {
+                s.cache_key
+                    .clone()
+                    .unwrap_or_else(|| crate::media::cache_key(&format!("archive:{}", s.media_id)))
+            })
             .collect()
     }
 
