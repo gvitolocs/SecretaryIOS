@@ -785,25 +785,35 @@ pub fn command_changeset(id: &str, v: &Value) -> ChangeSet {
     } else {
         "new_since_last_check"
     };
-    let mut commits: Vec<Commit> = v[fresh]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|x| expansion_commit(x, &checked_at, false))
-        .chain(
-            v["needs_integration"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|x| expansion_commit(x, &checked_at, true)),
-        )
-        .collect();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut commits: Vec<Commit> = Vec::new();
+    for x in v[fresh].as_array().into_iter().flatten() {
+        if let Some(id) = x["expansion_id"].as_u64() {
+            if !seen_ids.insert(id) {
+                continue;
+            }
+        }
+        if let Some(c) = expansion_commit(x, &checked_at, false) {
+            commits.push(c);
+        }
+    }
+    for x in v["needs_integration"].as_array().into_iter().flatten() {
+        if let Some(id) = x["expansion_id"].as_u64() {
+            if !seen_ids.insert(id) {
+                continue;
+            }
+        }
+        if let Some(c) = expansion_commit(x, &checked_at, true) {
+            commits.push(c);
+        }
+    }
     commits.truncate(COMMITS_MAX);
     cs.commits_total = commits.len() as u64;
     cs.commits = commits;
     let fingerprint = v["fingerprint"].as_str().unwrap_or("").trim();
     if !cs.commits.is_empty() && !fingerprint.is_empty() {
-        cs.latest = Some(format!("ct-{}", &fingerprint[..fingerprint.len().min(12)]));
+        let short: String = fingerprint.chars().take(12).collect();
+        cs.latest = Some(format!("ct-{short}"));
     }
     cs
 }

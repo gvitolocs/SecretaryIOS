@@ -466,7 +466,7 @@ async fn create_workspace(up: &Upstream, latest: &str) -> anyhow::Result<(String
     let stamp = chrono::Local::now().format("%Y%m%d").to_string();
     let (branch, title) = if up.source == Source::Command {
         (
-            format!("new-sets-{stamp}"),
+            format!("new-sets-{}-{stamp}", up.id),
             format!("integrate {} {latest}", up.name),
         )
     } else {

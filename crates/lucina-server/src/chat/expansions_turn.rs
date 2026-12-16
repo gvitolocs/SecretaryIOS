@@ -315,7 +315,7 @@ pub fn context_block(tz: Tz) -> String {
 }
 
 pub(super) async fn try_turn(t: &Turn<'_>, memory: &str, _now: DateTime<Utc>) -> Option<Finish> {
-    if !matches_question(&t.message) {
+    if t.guarded || t.mcp.is_some() || !matches_question(&t.message) {
         return None;
     }
     let st = t.st;

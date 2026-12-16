@@ -413,8 +413,9 @@ fn asked_about(state: &lucina_upstream::state::State, latest: &str) -> bool {
         .upstream
         .get("cardtrader-expansions")
         .is_some_and(|es| {
-            es.notified_latest.as_deref() == Some(latest)
-                && (es.pending() || es.decision_status.as_deref() == Some("decided"))
+            es.pending()
+                || (es.notified_latest.as_deref() == Some(latest)
+                    && es.decision_status.as_deref() == Some("decided"))
         })
 }
 
@@ -441,7 +442,8 @@ async fn pokoin_workspace_question(
     new_expansions: &[Value],
     needs_integration: &[Value],
 ) -> Result<(Option<String>, bool), ApiError> {
-    let latest = format!("ct-{}", &fingerprint[..fingerprint.len().min(12)]);
+    let short: String = fingerprint.chars().take(12).collect();
+    let latest = format!("ct-{short}");
     let state_path = upstream_dir().join("state.json");
     let mut state = lucina_upstream::state::State::load(&state_path)
         .map_err(|e| ApiError::new(500, "internal_error", format!("upstream state: {e:#}")))?;
@@ -452,7 +454,17 @@ async fn pokoin_workspace_question(
             .and_then(|es| es.decision_id.clone());
         return Ok((id, true));
     }
-    let n = new_expansions.len() + needs_integration.len();
+    let mut seen_ids = std::collections::HashSet::new();
+    for x in new_expansions {
+        if let Some(id) = x["expansion_id"].as_u64() {
+            seen_ids.insert(id);
+        }
+    }
+    let extra_integ: Vec<&Value> = needs_integration
+        .iter()
+        .filter(|x| x["expansion_id"].as_u64().is_none_or(|id| !seen_ids.contains(&id)))
+        .collect();
+    let n = new_expansions.len() + extra_integ.len();
     let mut lines = vec![format!(
         "Poko ({from}) checked CardTrader: {n} new set(s) for Pokoin (fingerprint {fingerprint}, checked at {checked_at})."
     )];
@@ -460,9 +472,9 @@ async fn pokoin_workspace_question(
         lines.push("New since the last check:".to_owned());
         lines.extend(new_expansions.iter().map(expansion_line));
     }
-    if !needs_integration.is_empty() {
+    if !extra_integ.is_empty() {
         lines.push("Waiting on integration:".to_owned());
-        lines.extend(needs_integration.iter().map(expansion_line));
+        lines.extend(extra_integ.iter().copied().map(expansion_line));
     }
     lines.push(
         "\"Port into ours\" opens a Pokoin integration workspace with the brief from \
@@ -478,9 +490,9 @@ async fn pokoin_workspace_question(
         "recommendation": "Port into ours",
         "context": lucina_upstream::clip(&lines.join("\n"), 4000),
         "reversible": true,
-        "impact": "medium",
+        "impact": "high",
         "urgency": "normal",
-        "topic": "pokoin-new-sets",
+        "topic": "upstream-watch",
         "asking_client": from,
     });
     let d = crate::decide::create(st, &body).await?;
@@ -765,7 +777,7 @@ mod tests {
         es.decision_status = Some("pending".into());
         st.upstream.insert("cardtrader-expansions".into(), es);
         assert!(asked_about(&st, "ct-abc123"));
-        assert!(!asked_about(&st, "ct-other"));
+        assert!(asked_about(&st, "ct-other"), "an open pending decision must not be overwritten");
         st.upstream
             .get_mut("cardtrader-expansions")
             .unwrap()
