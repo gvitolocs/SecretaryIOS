@@ -93,6 +93,7 @@ pub mod voice_level;
 pub mod voice_rules;
 pub mod voice_thread;
 pub mod whatsapp;
+pub mod whatsapp_media;
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicUsize;
