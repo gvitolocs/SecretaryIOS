@@ -8,7 +8,7 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -25,7 +25,7 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 /// What the stand-in daemon answers: an agent that took the run, and one that already finished with
 /// its final message. Every request is recorded, so a case reads what it was asked for.
 struct Agentd {
-    seen: Mutex<Vec<Value>>,
+    seen: Arc<Mutex<Vec<Value>>>,
     socket: PathBuf,
     workspace: PathBuf,
 }
