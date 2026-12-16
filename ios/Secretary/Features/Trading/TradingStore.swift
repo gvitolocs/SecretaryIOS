@@ -345,6 +345,8 @@ final class TradingStore {
 
     /// The second half. Whether the order went through is the venue's answer, and it may be no answer at all.
     func confirm(code: String) async {
+        if case .placed = confirmOutcome { return }
+        if case .unknown = confirmOutcome { return }
         guard let client = makeClient(), let approval = pendingApproval else { return }
         let entered = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !entered.isEmpty else { return }
@@ -356,10 +358,16 @@ final class TradingStore {
             confirmOutcome = Self.outcome(order: reply.order, proposal: reply.proposal)
             try? await loadOverviewQuietly(client)
         } catch let failure as TradingCallError {
-            // A refusal the desk answered (a wrong code, an expired one) can be tried again. A call that never
-            // got through, or that the server dropped, may still have reached the exchange: never resend it.
-            confirmOutcome = failure.status == 0 || failure.status >= 500 ? .unknown : .failed(failure.sentence)
+            // A definite 4xx refusal (wrong code, expired) can be tried again. Any transport drop, timeout,
+            // 5xx, or unreadable 2xx body may still have reached the exchange: never resend it.
+            let uncertain = failure.code == "decoding"
+                || failure.status == 0
+                || failure.status == 408
+                || failure.status == 425
+                || failure.status >= 500
+            confirmOutcome = uncertain ? .unknown : .failed(failure.sentence)
         } catch {
+            confirmOutcome = .unknown
             self.error = sentence(for: error)
         }
     }
