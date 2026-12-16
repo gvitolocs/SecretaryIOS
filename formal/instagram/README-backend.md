@@ -6,9 +6,9 @@ JSON flight lock and the single API lane, the store's in-memory entry, the clien
 `d<offset>` paging across a refresh, and the disk cache's pins / `.part` bytes / `full`.
 
 One scenario in three phases (`s.stage`), each phase an interleaving test of its own
-mechanism; a phase's state is dropped when it ends, so the graph stays small
-(few thousand states per config, all bounds identical):
-`MaxYield = 2, MaxItems = 3, PageSize = 1, Cap = 2, MaxDls = 3`.
+mechanism; a phase's state is dropped when it ends, so the graph stays small: every one of
+the 16 configs explores under 700 distinct states (`fixed` explores 690 in <20 s), at
+identical bounds `MaxYield = 2, MaxItems = 3, PageSize = 1, Cap = 2, MaxDls = 3`.
 
 ```
 JAVA=java JAR=~/tools/tla/tla2tools.jar
@@ -143,15 +143,19 @@ two `.part` witnesses share a config because `NeverCleanAbort` implies `NeverPar
   inside the phase, so there is exactly one owner request per run; `RefCancel` needs
   `~aborted`, so the refresh can be dropped at most once (the starvation trace uses exactly
   that: claim, drop, claim again, then the owner parks). Downloads are one at a time (`dl` is
-  a two-valued program counter) and `MaxDls` caps how many may start, so there is never more
-  than one `.part` on disk and `garbage` counts the orphan as a single unit of bytes. Nothing
-  here says anything about repeated epochs, several concurrent downloads, or an orphan
-  `.part` alongside an in-flight one.
+  a two-valued program counter) and `MaxDls` caps how many may start, so at most one `.part`
+  is tracked at a time - and that is a representational limit, not a proved property: the
+  single three-valued field `s.part` collapses an orphan and a concurrent in-flight `.part`
+  into one slot (an orphan survives `DlStart`), so the two cannot be told apart even in
+  principle, and `garbage` counts an orphan as a single unit of bytes. Nothing here says
+  anything about repeated epochs, several concurrent downloads, or an orphan `.part`
+  alongside an in-flight one.
 * **`NoCursorSkipOnRefresh` covers re-shown items only.** `cbad` records a page serving an
   id it already served, which is what `merge_front`'s front-prepend does to a `d<offset>`
   cursor. Feed *expiry* (items falling off the tail, so a page skips ahead and an item is
   never shown) is not modelled - the model's feed only grows. The name of the invariant and
-  the wording in the config comment ("or stepping over") are stronger than the check.
+  the wording in the config comment ("and, for an expiry, drop out") are stronger than the
+  check.
 * **Eviction is an approximation.** `Squeezed` drops everything unpinned in one step rather
   than deleting the oldest file until under the cap, so the *order* IGB-06 depends on is
   abstracted away; what is kept is "the orphan's bytes are counted, its file is not
