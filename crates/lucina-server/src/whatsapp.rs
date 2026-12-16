@@ -15,15 +15,27 @@
 //! drop another app's notification, a call or sync status, a summary line or a group, and a message this
 //! server has already taken on ([`SeenStore`]), then match the sender ([`Allowlist`]) and sort the message
 //! ([`classify_message`]) — and answers `200 OK` there, so Waydroid's own thread is never held up. The
-//! slow half runs in the background ([`WhatsAppResponder::process_notification`]): a bug report is filed
-//! with the flaw tracker ([`BugTracker`] → `lucina_flaws::Flaws`), a Lucina Agents run is started to fix it
-//! ([`TaskStarter`] → [`crate::act`]), a *short, plain* acknowledgement goes back over WhatsApp Web
-//! ([`WhatsAppSender`] → `lucinet-ctl`), and the owner is told on his timeline ([`OwnerNotifier`]).
+//! slow half runs in the background ([`WhatsAppResponder::process_notification_with_reasoner`]): a bug
+//! report is filed with the flaw tracker ([`BugTracker`] → `lucina_flaws::Flaws`), a Lucina Agents run is
+//! started to fix it ([`TaskStarter`] → [`crate::act`]), and **Lucina herself** answers the sender through
+//! her own turn pipeline ([`WhatsAppReasoner`] → [`crate::chat::channel_turn`]) over the phone's Waydroid
+//! session ([`WaydroidWhatsAppSender`] → `am start` + `uiautomator`) or WhatsApp Web
+//! ([`LucinetWhatsAppSender`] → `lucinet-ctl`). The owner is told on his timeline ([`OwnerNotifier`]).
 //!
-//! Everything that can fail is isolated from the external user: a failed bug filing, task start, reply or
-//! state write is reported **only to Giuseppe** ([`OwnerNotifier::notify_error`]); the WhatsApp reply is
-//! never an error, never carries a failure word, and is not sent at all when the work behind it did not
-//! happen. A non-allowlisted sender is silently dropped: no reply, no bug, no task, no error.
+//! Sorting a message is not a guess about who is writing: a bug becomes a flaw and a fix, a clear request
+//! becomes a run, a trivial acknowledgement is dropped so it is never answered back, and **ordinary
+//! conversation is only conversation** ([`MessageKind::Chat`]) — no bogus flaw is filed and no agent is
+//! started for a "how are you".
+//!
+//! A turn on this path is a turn with a stranger's text in it, so it is classified by the memory surface
+//! kernel like any other channel's (`ChannelTurnReasoner::surface`): the owner gets his own surface, a
+//! trusted sender gets a turn held to the non-owner rules — no owner tools, no secrets, nothing of hers.
+//!
+//! Everything that can fail is isolated from the external user: a failed bug filing, task start, reasoning
+//! or reply is reported **only to Giuseppe** ([`OwnerNotifier::notify_error`]); the WhatsApp reply never
+//! carries a failure, and a reasoned answer that reads like infrastructure trouble is never sent to anyone
+//! but the owner (`looks_like_internal_error`). When the work behind a message did not happen, nothing at
+//! all is sent. A non-allowlisted sender is silently dropped: no reply, no bug, no task, no error.
 //!
 //! State — which messages were already taken on — is `<data>/whatsapp-seen.json`
 //! (`LUCINA_WHATSAPP_STATE_PATH`): fingerprints, bounded, written atomically, so neither a restart nor a
@@ -32,11 +44,13 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use axum::body::Body;
 use axum::http::Method;
 use axum::response::Response;
+use lucina_memory::{TurnFacts, TurnSurface};
+use lucina_store::recent::RecentChat;
 use lucina_store::timeline::{Meta, NewItem};
 use lucina_store::TimelineStore;
 use serde::{Deserialize, Serialize};
@@ -45,6 +59,7 @@ use sha2::{Digest, Sha256};
 
 use crate::api::{ok, read_json, ApiError};
 use crate::bridges;
+use crate::chat::ChannelOrigin;
 use crate::config::ActConfig;
 use crate::AppState;
 
@@ -53,6 +68,8 @@ const PACKAGES: &[&str] = &["com.whatsapp", "com.whatsapp.w4b"];
 /// The package of a notification that names none: the forwarder is Lucina's own phone.
 const DEFAULT_PACKAGE: &str = "com.whatsapp";
 const DEFAULT_SSH_HOST: &str = "tetris";
+/// Where Lucina is signed in on the phone, which is what an outgoing reply is typed into.
+const DEFAULT_OUTGOING_PACKAGE: &str = "com.whatsapp.w4b";
 const DEFAULT_REPO_CWD: &str = "/home/nez/Projects/Lucina/SecretaryIOS";
 /// Seen fingerprints kept in the state file.
 const SEEN_CAP: usize = 1000;
@@ -62,6 +79,12 @@ const SENDER_MAX: usize = 80;
 const TEXT_MAX: usize = 1500;
 /// One notification is a small JSON object; more than this is not one.
 const WEBHOOK_BYTES: usize = 64 * 1024;
+/// A phone number is worth dialling from this few digits (the allowlist matches on the same bound).
+const MIN_PHONE_DIGITS: usize = 7;
+/// Lucina's own answer, as it is sent to a chat app on a phone.
+const REPLY_MAX: usize = 600;
+/// Where the Waydroid UI is dumped inside the container: a fixed path, never built from a message.
+const WAYDROID_DUMP_PATH: &str = "/data/local/tmp/lucina-whatsapp-ui.xml";
 
 /// `LUCINA_WHATSAPP*`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,14 +94,45 @@ pub struct WhatsAppConfig {
     pub enabled: bool,
     /// `LUCINA_WHATSAPP_LUCINET_SSH` (tetris): the host `lucinet-ctl` answers on. A safe hostname.
     pub lucinet_ssh_host: String,
+    /// `LUCINA_WHATSAPP_WAYDROID_SSH` (tetris): the host whose Waydroid session holds WhatsApp. A safe
+    /// hostname.
+    pub waydroid_ssh_host: String,
+    /// Which app the reply is typed into, and on which machine (`LUCINA_WHATSAPP_SENDER`).
+    pub outgoing: OutgoingSender,
+    /// `LUCINA_WHATSAPP_PACKAGE` (`com.whatsapp.w4b`): the package an outgoing reply is sent through.
+    pub outgoing_package: String,
     /// `LUCINA_WHATSAPP_ALLOWED_PATH` (`<HOME>/.config/lucina-rs/whatsapp-allowed.toml`): the allowlist.
     pub allowed_path: PathBuf,
     /// `LUCINA_WHATSAPP_ALLOWED_SENDERS` (comma-separated): extra trusted names/phones on top of the file.
     pub extra_allowed: Vec<String>,
     /// `LUCINA_WHATSAPP_STATE_PATH` (alias `LUCINA_WHATSAPP_STATE`) (`<data>/whatsapp-seen.json`).
     pub state_path: PathBuf,
+    /// `LUCINA_WHATSAPP_RECENT_PATH` (`<data>/whatsapp-recent.json`): the short-term context of Lucina's
+    /// own WhatsApp turns, one key per sender.
+    pub recent_path: PathBuf,
     /// `LUCINA_WHATSAPP_REPO_CWD` (`/home/nez/Projects/Lucina/SecretaryIOS`): where a fix agent starts.
     pub repo_cwd: String,
+}
+
+/// How a reply leaves Lucina. Both answers are the same words; only the app they are typed into differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutgoingSender {
+    /// Her own phone's Waydroid session: a deep link by number, or the chat list by name. The default,
+    /// because that is where the notifications come from and where she is always signed in.
+    #[default]
+    Waydroid,
+    /// WhatsApp Web on Lucinet, driven through `lucinet-ctl`.
+    Lucinet,
+}
+
+impl OutgoingSender {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "waydroid" | "phone" => Some(Self::Waydroid),
+            "lucinet" | "web" => Some(Self::Lucinet),
+            _ => None,
+        }
+    }
 }
 
 /// An ssh hostname: printable, no shell or option metacharacters, never a leading dash.
@@ -87,6 +141,20 @@ fn safe_ssh_host(s: &str) -> bool {
         && !s.starts_with('-')
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// An Android package name: dotted ASCII labels, none empty or starting with a digit. Anything else is
+/// never typed into a `sudo waydroid shell` command line.
+fn safe_package(s: &str) -> bool {
+    let mut parts = s.split('.');
+    let n = parts.clone().count();
+    n >= 2
+        && s.len() <= 128
+        && parts.all(|p| {
+            !p.is_empty()
+                && !p.starts_with(|c: char| c.is_ascii_digit())
+                && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
 }
 
 impl WhatsAppConfig {
@@ -109,6 +177,19 @@ impl WhatsAppConfig {
         };
         let home = val("HOME").unwrap_or_else(|| "/home/nez".into());
         let state = val("LUCINA_WHATSAPP_STATE_PATH").or_else(|| val("LUCINA_WHATSAPP_STATE"));
+        let outgoing = match val("LUCINA_WHATSAPP_SENDER") {
+            None => OutgoingSender::default(),
+            Some(v) => match OutgoingSender::parse(&v) {
+                Some(o) => o,
+                None => {
+                    tracing::warn!(
+                        value = %v,
+                        "whatsapp: unknown LUCINA_WHATSAPP_SENDER, sending through Waydroid"
+                    );
+                    OutgoingSender::default()
+                }
+            },
+        };
         Self {
             enabled: val("LUCINA_WHATSAPP_ENABLED").is_some_and(|v| {
                 v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("on")
@@ -117,6 +198,17 @@ impl WhatsAppConfig {
                 "LUCINA_WHATSAPP_LUCINET_SSH",
                 DEFAULT_SSH_HOST,
                 safe_ssh_host,
+            ),
+            waydroid_ssh_host: keep(
+                "LUCINA_WHATSAPP_WAYDROID_SSH",
+                DEFAULT_SSH_HOST,
+                safe_ssh_host,
+            ),
+            outgoing,
+            outgoing_package: keep(
+                "LUCINA_WHATSAPP_PACKAGE",
+                DEFAULT_OUTGOING_PACKAGE,
+                safe_package,
             ),
             allowed_path: val("LUCINA_WHATSAPP_ALLOWED_PATH")
                 .map(PathBuf::from)
@@ -135,6 +227,9 @@ impl WhatsAppConfig {
             state_path: state
                 .map(PathBuf::from)
                 .unwrap_or_else(|| data_dir.join("whatsapp-seen.json")),
+            recent_path: val("LUCINA_WHATSAPP_RECENT_PATH")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| data_dir.join("whatsapp-recent.json")),
             repo_cwd: val("LUCINA_WHATSAPP_REPO_CWD")
                 .unwrap_or_else(|| DEFAULT_REPO_CWD.to_owned()),
         }
@@ -469,8 +564,10 @@ pub enum MessageKind {
     IgnoreAck,
     /// A bug to file (and fix).
     BugReport,
-    /// Any other substantive request: a task to start.
+    /// A clear request for something done: a task to start.
     TaskRequest,
+    /// Ordinary conversation: Lucina's own reasoning answers it. Nothing is filed and nothing is started.
+    Chat,
 }
 
 /// A trivial reply that must never be answered back.
@@ -489,10 +586,15 @@ fn is_trivial(text: &str) -> bool {
         "k",
         "kk",
         "ok.",
+        "np",
+        "yes",
+        "no",
+        "sure",
         "thanks",
         "thank you",
         "thx",
         "ty",
+        "grazie",
         "got it",
         "cool",
         "nice",
@@ -546,6 +648,30 @@ fn looks_like_bug(lower: &str) -> bool {
     WORDS.iter().any(|w| lower.contains(w))
 }
 
+/// A request for something done: a verb that says the sender wants Lucina to act, or a prefix or phrase
+/// that puts the message in her hands. Everything she is merely told is [`MessageKind::Chat`], which
+/// starts no agent and files no flaw.
+fn looks_like_task(lower: &str) -> bool {
+    static VERBS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        // Whole words only: `add` must not make a task of an address, nor `check` of a checkup.
+        regex::Regex::new(
+            r"\b(fix|add|implement|create|build|update|change|remove|refactor|deploy|investigate|check|book|order|buy|remind|schedule|arrange|prepare|install)\b",
+        )
+        .unwrap()
+    });
+    const PHRASES: &[&str] = &[
+        "feature:",
+        "task:",
+        "todo:",
+        "can you ",
+        "could you ",
+        "would you ",
+        "please ",
+        "i need you to ",
+    ];
+    VERBS.is_match(lower) || PHRASES.iter().any(|p| lower.contains(p))
+}
+
 pub fn classify_message(text: &str) -> MessageKind {
     if is_trivial(text) {
         return MessageKind::IgnoreAck;
@@ -554,25 +680,61 @@ pub fn classify_message(text: &str) -> MessageKind {
     if looks_like_bug(&lower) {
         return MessageKind::BugReport;
     }
-    MessageKind::TaskRequest
+    if looks_like_task(&lower) {
+        return MessageKind::TaskRequest;
+    }
+    MessageKind::Chat
 }
 
 /// Whether this sender may ask for this: a bug they may not report and a task they may not start are
-/// dropped in the same silence as a stranger.
+/// dropped in the same silence as a stranger. Talking to her needs no right beyond the allowlist itself.
 fn sender_may(sender: &AllowedSender, kind: MessageKind) -> bool {
     match kind {
         MessageKind::BugReport => sender.can_report_bugs,
         MessageKind::TaskRequest => sender.can_trigger_tasks,
-        MessageKind::IgnoreAck => true,
+        MessageKind::Chat | MessageKind::IgnoreAck => true,
     }
 }
 
 // ---------------------------------------------------------------- the world, as traits
 
-/// How an acknowledgement reaches the sender: WhatsApp Web, driven through `lucinet-ctl`.
+/// Who a reply goes back to, as one sender can find them.
+///
+/// The notification's title is what arrives (`+45 66 77 87 02` for an unsaved number, a contact name for a
+/// saved one), and the allowlist row may carry the number the name hides: the digits are what a deep link
+/// needs, and a name is what the chat list is searched by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyTarget {
+    /// Raw notification sender title (e.g. `"+45 66 77 87 02"` or `"ShakkiHo"`).
+    pub display: String,
+    /// First configured phone from `AllowedSender.phones`, or digits from `display` if numeric.
+    pub phone: Option<String>,
+}
+
+impl ReplyTarget {
+    /// The target of one message: `display` as the notification titled it, `sender` the row it matched.
+    pub fn for_message(display: &str, sender: &AllowedSender) -> Self {
+        let from_row = sender
+            .phones
+            .iter()
+            .map(|p| phone_digits(p))
+            .find(|d| d.len() >= MIN_PHONE_DIGITS);
+        let from_title = phone_digits(display);
+        // A title with letters in it is a name, not a number someone typed.
+        let numeric = !display.chars().any(char::is_alphabetic);
+        let phone = from_row
+            .or_else(|| (numeric && from_title.len() >= MIN_PHONE_DIGITS).then_some(from_title));
+        ReplyTarget {
+            display: display.trim().to_owned(),
+            phone,
+        }
+    }
+}
+
+/// How Lucina's answer reaches the sender: her phone's Waydroid WhatsApp, or WhatsApp Web on Lucinet.
 #[async_trait::async_trait]
 pub trait WhatsAppSender: Send + Sync {
-    async fn send_reply(&self, recipient: &str, text: &str) -> Result<(), String>;
+    async fn send_reply(&self, target: &ReplyTarget, text: &str) -> Result<(), String>;
 }
 
 /// The real sender: `lucinet-ctl` on tetris, a JSON request written to its stdin (never a shell word).
@@ -713,7 +875,8 @@ impl LucinetWhatsAppSender {
 
 #[async_trait::async_trait]
 impl WhatsAppSender for LucinetWhatsAppSender {
-    async fn send_reply(&self, recipient: &str, text: &str) -> Result<(), String> {
+    async fn send_reply(&self, target: &ReplyTarget, text: &str) -> Result<(), String> {
+        let recipient = target.display.as_str();
         let status = self.ctl(&json!({"op": "status"})).await?;
         let (tab_id, shown) =
             Self::whatsapp_tab(&status).ok_or("no web.whatsapp.com tab open in Lucinet")?;
@@ -722,6 +885,568 @@ impl WhatsAppSender for LucinetWhatsAppSender {
                 .await?;
         }
         self.send_in_tab(&tab_id, recipient, text).await
+    }
+}
+
+// ---------------------------------------------------------------- waydroid outgoing
+
+/// RFC 3986: everything outside the unreserved set becomes `%XX` of its UTF-8 byte. Written here rather
+/// than reached for a crate so that a reply can never be a URL structure: a space, a quote or an accent
+/// only ever comes out as an escape.
+pub fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(*b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// The only characters a deep link is ever built from: nothing a remote shell could read as syntax, and no
+/// single quote, so wrapping the URL in one is always safe.
+fn link_safe(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(c, '-' | '.' | '_' | '~' | ':' | '/' | '?' | '&' | '=' | '%')
+}
+
+/// The `api.whatsapp.com` link that opens one chat and prefills one message.
+pub fn whatsapp_deep_link(digits: &str, text: &str) -> Result<String, String> {
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return Err("a WhatsApp deep link needs nothing but phone digits".into());
+    }
+    if digits.len() < MIN_PHONE_DIGITS || digits.len() > 15 {
+        return Err(format!("{digits:?} is not a usable WhatsApp number"));
+    }
+    let url = format!(
+        "https://api.whatsapp.com/send?phone={digits}&text={}",
+        percent_encode(text)
+    );
+    if !url.chars().all(link_safe) {
+        return Err("the WhatsApp deep link came out unsafe".into());
+    }
+    Ok(url)
+}
+
+/// One `<node …>` of a uiautomator dump.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UiNode {
+    attrs: Vec<(String, String)>,
+}
+
+impl UiNode {
+    pub fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// What the view shows: its text, or (a name is often only there) its content description.
+    pub fn label(&self) -> &str {
+        self.attr("text")
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| self.attr("content-desc"))
+            .unwrap_or("")
+    }
+
+    /// The centre of `bounds="[x1,y1][x2,y2]"`, which is what `input tap` wants.
+    pub fn center(&self) -> Option<(i32, i32)> {
+        let [x1, y1, x2, y2] = parse_bounds(self.attr("bounds")?)?;
+        let x = i64::from(x1) + i64::from(x2);
+        let y = i64::from(y1) + i64::from(y2);
+        let (x, y) = (x / 2, y / 2);
+        (x >= 0 && y >= 0 && x <= i64::from(i32::MAX) && y <= i64::from(i32::MAX))
+            .then(|| (x as i32, y as i32))
+    }
+}
+
+/// `[x1,y1][x2,y2]`, the only thing in a dump that says where a view is.
+fn parse_bounds(s: &str) -> Option<[i32; 4]> {
+    let nums: Vec<i32> = s
+        .split(|c: char| !(c.is_ascii_digit() || c == '-'))
+        .filter(|p| !p.is_empty())
+        .map(str::parse::<i32>)
+        .collect::<Option<Vec<i32>>>()?;
+    let n = nums.as_slice();
+    (n.len() == 4 && n[0] <= n[2] && n[1] <= n[3]).then(|| [n[0], n[1], n[2], n[3]])
+}
+
+/// Every `<node …>` of a dump, in document order. Attribute values can hold a `>` (a name like `A > B`),
+/// so a tag is read attribute by attribute instead of cut at the next bracket.
+pub fn ui_nodes(xml: &str) -> Vec<UiNode> {
+    let b = xml.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let after = b.get(i + 5).copied();
+        let is_node = b[i] == b'<'
+            && i + 5 <= b.len()
+            && &b[i + 1..i + 5] == b"node"
+            && after.map_or(true, |c| {
+                c.is_ascii_whitespace() || matches!(c, b'>' | b'/')
+            });
+        if is_node {
+            if let Some((n, next)) = parse_node(b, i) {
+                out.push(n);
+                i = next;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Reads one tag from `<` at `start`, returning it and the first byte after it.
+fn parse_node(b: &[u8], start: usize) -> Option<(UiNode, usize)> {
+    let mut i = start + 1;
+    while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'>' && b[i] != b'/' {
+        i += 1;
+    }
+    let mut attrs = Vec::new();
+    loop {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() {
+            return None;
+        }
+        match b[i] {
+            b'>' => return Some((UiNode { attrs }, i + 1)),
+            b'/' => return Some((UiNode { attrs }, i + 2)),
+            _ => {}
+        }
+        let ns = i;
+        while i < b.len() && b[i] != b'=' && !b[i].is_ascii_whitespace() && b[i] != b'>' {
+            i += 1;
+        }
+        if i == ns || i >= b.len() || b[i] != b'=' {
+            return None;
+        }
+        let name = String::from_utf8_lossy(&b[ns..i]).into_owned();
+        i += 1;
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() {
+            return None;
+        }
+        let quote = b[i];
+        if quote != b'"' && quote != b'\'' {
+            return None;
+        }
+        i += 1;
+        let vs = i;
+        while i < b.len() && b[i] != quote {
+            i += 1;
+        }
+        if i >= b.len() {
+            return None;
+        }
+        let value = String::from_utf8_lossy(&b[vs..i]).into_owned();
+        i += 1;
+        attrs.push((name, decode_xml_entities(&value)));
+    }
+}
+
+/// The XML entities a dump can hold: a contact name with `&` in it is the common case.
+fn decode_xml_entities(v: &str) -> String {
+    if !v.contains('&') {
+        return v.to_owned();
+    }
+    let mut out = String::with_capacity(v.len());
+    let mut rest = v;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        let end = match after.find(';') {
+            Some(e) if e <= 10 => e,
+            // No `;` in sight: this `&` was a character in the name, not an entity.
+            _ => {
+                out.push('&');
+                rest = after;
+                continue;
+            }
+        };
+        let entity = &after[..end];
+        let tail = &after[end + 1..];
+        match named_entity(entity)
+            .map(str::to_owned)
+            .or_else(|| numeric_ref(entity))
+        {
+            Some(text) => {
+                out.push_str(&text);
+                rest = tail;
+            }
+            None => {
+                out.push('&');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn named_entity(entity: &str) -> Option<&'static str> {
+    Some(match entity {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" => "\"",
+        "apos" => "'",
+        _ => return None,
+    })
+}
+
+/// `&#38;` and `&#x26;`, which a numeric content description can hold for anything at all.
+fn numeric_ref(entity: &str) -> Option<String> {
+    let hex = entity.len() > 2 && (entity.starts_with("#x") || entity.starts_with("#X"));
+    let digits = if hex {
+        &entity[2..]
+    } else {
+        entity.strip_prefix('#')?
+    };
+    let cp = if hex {
+        u32::from_str_radix(digits, 16).ok()?
+    } else {
+        digits.parse::<u32>().ok()?
+    };
+    char::from_u32(cp).map(|c| c.to_string())
+}
+
+fn node_center(xml: &str, resource_id: &str) -> Option<(i32, i32)> {
+    parse_xml_node_by_resource_id(xml, resource_id).and_then(|n| n.center())
+}
+
+/// The node whose `resource-id` is exactly this one: WhatsApp's own ids, never a guessed index.
+pub fn parse_xml_node_by_resource_id(xml: &str, resource_id: &str) -> Option<UiNode> {
+    ui_nodes(xml)
+        .into_iter()
+        .find(|n| n.attr("resource-id") == Some(resource_id))
+}
+
+/// A name as WhatsApp shows it against a name as the notification titled it.
+fn norm_name(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Two numbers the same, on the same rule the allowlist matches senders by.
+fn same_number(a: &str, b: &str) -> bool {
+    b.len() >= MIN_PHONE_DIGITS && (a == b || a.ends_with(b) || b.ends_with(a))
+}
+
+/// Is this conversation header the recipient's? A stale dump or a chat left open by hand must never be
+/// answered into, so anything but a number or name match stops the send.
+fn header_matches(shown: &str, target: &ReplyTarget) -> bool {
+    let digits = phone_digits(shown);
+    if digits.len() >= MIN_PHONE_DIGITS {
+        if target
+            .phone
+            .as_deref()
+            .is_some_and(|p| same_number(&digits, p))
+        {
+            return true;
+        }
+        if same_number(&digits, &phone_digits(&target.display)) {
+            return true;
+        }
+    }
+    let want = norm_name(&target.display);
+    !want.is_empty() && norm_name(shown) == want
+}
+
+pub fn verify_waydroid_header(
+    xml: &str,
+    package: &str,
+    target: &ReplyTarget,
+) -> Result<(), String> {
+    let id = format!("{package}:id/conversation_contact_name");
+    let Some(node) = parse_xml_node_by_resource_id(xml, &id) else {
+        return Err("the open WhatsApp conversation named no contact".into());
+    };
+    let shown = node.label().trim().to_owned();
+    if header_matches(&shown, target) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the open WhatsApp chat is {shown:?}, not {:?}: nothing was sent",
+            target.display
+        ))
+    }
+}
+
+/// The centre of the chat-list row of this sender, `None` when the list does not show them.
+pub fn find_chat_row_center(xml: &str, package: &str, display: &str) -> Option<(i32, i32)> {
+    let id = format!("{package}:id/conversations_row_contact_name");
+    let want = norm_name(display);
+    if want.is_empty() {
+        return None;
+    }
+    ui_nodes(xml)
+        .iter()
+        .filter(|n| n.attr("resource-id") == Some(id.as_str()))
+        .filter(|n| norm_name(n.label()) == want)
+        .find_map(|n| n.center())
+}
+
+/// The reply as Android's `input text` argument: a space is `%s`, and everything else that survives is a
+/// character that is both safe to leave in a remote command line and typeable by `input` (which cannot
+/// type non-ASCII at all). Quotes, backslashes and shell syntax are simply dropped.
+pub fn android_input_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == ' ' {
+            out.push_str("%s");
+        } else if c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '.' | ',' | '!' | '?' | ':' | '/' | '-' | '_' | '@' | '(' | ')'
+            )
+        {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// How long the phone is given between a command and the screen it is expected to have reached.
+const WA_OPEN_WAIT: Duration = Duration::from_millis(2500);
+const WA_ROW_WAIT: Duration = Duration::from_millis(1500);
+const WA_TYPE_WAIT: Duration = Duration::from_millis(600);
+const WA_SEND_WAIT: Duration = Duration::from_millis(800);
+
+/// The real sender on Lucina's own phone: Waydroid, driven over ssh.
+///
+/// A number is answered with a deep link, which is the only way in that carries UTF-8 exactly. A name is
+/// answered by opening its row in the chat list. Either way the conversation header is read back from a
+/// UI dump and must name the recipient before the Send button is touched, and the phone is sent Home
+/// afterwards so WhatsApp goes on posting the notifications this whole path starts from.
+pub struct WaydroidWhatsAppSender {
+    pub ssh_host: String,
+    pub package: String,
+}
+
+impl WaydroidWhatsAppSender {
+    /// `None` unless both the host and the package are safe to put in a command line.
+    pub fn new(ssh_host: &str, package: &str) -> Option<Self> {
+        (safe_ssh_host(ssh_host) && safe_package(package)).then(|| Self {
+            ssh_host: ssh_host.to_owned(),
+            package: package.to_owned(),
+        })
+    }
+
+    pub fn from_config(cfg: &WhatsAppConfig) -> Self {
+        Self::new(&cfg.waydroid_ssh_host, &cfg.outgoing_package).unwrap_or_else(|| Self {
+            ssh_host: DEFAULT_SSH_HOST.to_owned(),
+            package: DEFAULT_OUTGOING_PACKAGE.to_owned(),
+        })
+    }
+
+    fn id(&self, name: &str) -> String {
+        format!("{}:id/{name}", self.package)
+    }
+
+    fn cmd_launch(&self) -> String {
+        format!(
+            "sudo waydroid shell -- monkey -p {} -c android.intent.category.LAUNCHER 1",
+            self.package
+        )
+    }
+
+    fn cmd_view(&self, url: &str) -> Result<String, String> {
+        if !url.chars().all(link_safe) {
+            return Err("refusing to open a WhatsApp link that is not a plain URL".into());
+        }
+        Ok(format!(
+            "sudo waydroid shell -- am start -a android.intent.action.VIEW -d '{url}' {}",
+            self.package
+        ))
+    }
+
+    fn cmd_dump(&self) -> String {
+        format!(
+            "sudo waydroid shell -- uiautomator dump {WAYDROID_DUMP_PATH} >/dev/null && sudo waydroid shell -- cat {WAYDROID_DUMP_PATH}"
+        )
+    }
+
+    fn cmd_tap(&self, x: i32, y: i32) -> String {
+        format!("sudo waydroid shell -- input tap {x} {y}")
+    }
+
+    fn cmd_home(&self) -> String {
+        "sudo waydroid shell -- input keyevent 3".to_owned()
+    }
+
+    /// `None` when nothing in the reply can be typed at all.
+    fn cmd_text(&self, text: &str) -> Option<String> {
+        let typed = android_input_text(text);
+        (!typed.is_empty()).then(|| format!("sudo waydroid shell -- input text '{typed}'"))
+    }
+
+    async fn run(&self, what: &str, remote: &str) -> Result<String, String> {
+        let out = tokio::process::Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                self.ssh_host.as_str(),
+                remote,
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("ssh {host}: {e}", host = self.ssh_host))?
+            .wait_with_output()
+            .await
+            .map_err(|e| format!("ssh {}: {e}", self.ssh_host))?;
+        if !out.status.success() {
+            return Err(format!(
+                "whatsapp: {what} failed on {host} ({status}): {err}",
+                host = self.ssh_host,
+                status = out.status,
+                err = String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    async fn dump_ui(&self) -> Result<String, String> {
+        let raw = self.run("uiautomator dump", &self.cmd_dump()).await?;
+        if !raw.contains("<node") {
+            return Err("the Waydroid UI dump held no view nodes".into());
+        }
+        Ok(raw)
+    }
+
+    /// Sends Home so the app leaves the foreground. A failure here is only ever a lost nicety: the
+    /// message, if it went, went.
+    async fn press_home(&self) {
+        if let Err(e) = self.run("home key", &self.cmd_home()).await {
+            tracing::warn!(error = %e, "whatsapp: the phone was not sent Home");
+        }
+    }
+
+    /// Stops here, but not with the app still in the sender's face.
+    async fn give_up(&self, e: String) -> String {
+        self.press_home().await;
+        e
+    }
+
+    async fn tap_send_then_home(&self, xml: &str) -> Result<(), String> {
+        let (x, y) = match node_center(xml, &self.id("send")) {
+            Some(c) => c,
+            // No Send button means nothing was prefilled or typed: sending now would send an empty
+            // message into whoever's chat happens to be open, so it is an error instead.
+            None => {
+                return Err(self
+                    .give_up("the WhatsApp Send button was not there: nothing was sent".into())
+                    .await)
+            }
+        };
+        self.run("input tap", &self.cmd_tap(x, y)).await?;
+        tokio::time::sleep(WA_SEND_WAIT).await;
+        self.press_home().await;
+        Ok(())
+    }
+
+    /// A number: the deep link opens exactly that chat with the text already in the box.
+    async fn send_by_phone(
+        &self,
+        digits: &str,
+        target: &ReplyTarget,
+        text: &str,
+    ) -> Result<(), String> {
+        let url = whatsapp_deep_link(digits, text)?;
+        let cmd = self.cmd_view(&url)?;
+        self.run("am start", &cmd).await?;
+        tokio::time::sleep(WA_OPEN_WAIT).await;
+        let xml = self.dump_ui().await?;
+        if let Err(e) = verify_waydroid_header(&xml, &self.package, target) {
+            return Err(self.give_up(e).await);
+        }
+        self.tap_send_then_home(&xml).await
+    }
+
+    /// A name: the chat list is searched for the row that shows it, and only that row is opened.
+    async fn send_by_name(&self, target: &ReplyTarget, text: &str) -> Result<(), String> {
+        if target.display.is_empty() {
+            return Err("the WhatsApp notification named no sender".into());
+        }
+        self.run("launch", &self.cmd_launch()).await?;
+        tokio::time::sleep(WA_OPEN_WAIT).await;
+        let xml = self.dump_ui().await?;
+        let (rx, ry) = match find_chat_row_center(&xml, &self.package, &target.display) {
+            Some(c) => c,
+            None => {
+                return Err(self
+                    .give_up(format!(
+                        "no WhatsApp chat row named {:?} was on the screen: nothing was sent",
+                        target.display
+                    ))
+                    .await)
+            }
+        };
+        self.run("input tap", &self.cmd_tap(rx, ry)).await?;
+        tokio::time::sleep(WA_ROW_WAIT).await;
+        let xml = self.dump_ui().await?;
+        if let Err(e) = verify_waydroid_header(&xml, &self.package, target) {
+            return Err(self.give_up(e).await);
+        }
+        let (ex, ey) = match node_center(&xml, &self.id("entry")) {
+            Some(c) => c,
+            None => {
+                return Err(self
+                    .give_up("the WhatsApp message box was not there: nothing was sent".into())
+                    .await)
+            }
+        };
+        self.run("input tap", &self.cmd_tap(ex, ey)).await?;
+        tokio::time::sleep(WA_TYPE_WAIT).await;
+        let cmd = match self.cmd_text(text) {
+            Some(c) => c,
+            None => {
+                return Err(self
+                    .give_up(
+                        "the reply holds nothing WhatsApp's input can type: nothing was sent"
+                            .into(),
+                    )
+                    .await)
+            }
+        };
+        self.run("input text", &cmd).await?;
+        tokio::time::sleep(WA_TYPE_WAIT).await;
+        // Read the screen again: the Send button only appears once the text really is in the box.
+        let xml = self.dump_ui().await?;
+        self.tap_send_then_home(&xml).await
+    }
+}
+
+#[async_trait::async_trait]
+impl WhatsAppSender for WaydroidWhatsAppSender {
+    async fn send_reply(&self, target: &ReplyTarget, text: &str) -> Result<(), String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("refusing to send an empty WhatsApp reply".into());
+        }
+        let digits = target
+            .phone
+            .as_deref()
+            .map(phone_digits)
+            .filter(|d| d.len() >= MIN_PHONE_DIGITS);
+        match digits {
+            Some(d) => self.send_by_phone(&d, target, text).await,
+            None => self.send_by_name(target, text).await,
+        }
     }
 }
 
@@ -830,6 +1555,7 @@ impl TaskStarter for AgentdTaskStarter {
         let kind = match req.kind {
             MessageKind::BugReport => "bug",
             MessageKind::TaskRequest => "task",
+            MessageKind::Chat => "chat",
             MessageKind::IgnoreAck => "ack",
         };
         let labels = json!({
@@ -913,6 +1639,267 @@ impl OwnerNotifier for ServerOwnerNotifier {
     }
 }
 
+// ---------------------------------------------------------------- lucina's own reasoning
+
+/// What Lucina is asked to make sense of: one allowlisted sender's message, and what the responder already
+/// did about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReasonContext {
+    pub sender_name: String,
+    pub sender_role: SenderRole,
+    pub text: String,
+    pub kind: MessageKind,
+    /// Set when this message was filed as a flaw.
+    pub flaw_id: Option<String>,
+    /// Set when a Lucina Agents run was started for it.
+    pub agent_id: Option<String>,
+}
+
+/// Whose words the sender actually gets. Kept apart from the responder so a test can hand it anything, and
+/// so the live one is the only place `AppState` is needed.
+#[async_trait::async_trait]
+pub trait WhatsAppReasoner: Send + Sync {
+    async fn reply(&self, ctx: ReasonContext) -> Result<String, String>;
+}
+
+/// The name of a sender as a session key: ASCII alphanumerics, lowercased, so `+45 12 34 56 78` and
+/// `ShakkiHo` each keep one conversation and neither can escape it.
+fn sender_slug(name: &str) -> String {
+    let slug: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if slug.is_empty() {
+        "user".to_owned()
+    } else {
+        slug
+    }
+}
+
+/// Cut to what fits a chat bubble, on a character boundary and with the tail said.
+fn cap_reply(s: &str) -> String {
+    if s.chars().count() <= REPLY_MAX {
+        return s.to_owned();
+    }
+    let mut out: String = s.chars().take(REPLY_MAX - 3).collect();
+    out.push_str("...");
+    out
+}
+
+/// A reply that talks about Lucina's own machinery is never an answer to send a stranger: it means
+/// something broke, and the only person who hears that is Giuseppe.
+fn looks_like_internal_error(reply: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        "stack trace",
+        "stacktrace",
+        "traceback",
+        "core dump",
+        "internal error",
+        "bad gateway",
+        "service unavailable",
+        "connection refused",
+        "connection reset",
+        "timed out",
+        "deadline exceeded",
+        "database is locked",
+        "permission denied",
+        "command not found",
+        "no such file",
+        "exit status",
+        "status code",
+        "api key",
+        "bearer token",
+        "secret token",
+        "failed to",
+        "could not",
+        "not found",
+        "http 5",
+        "/home/",
+        "/var/lib",
+        "/usr/bin",
+        "crates/",
+    ];
+    static WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\b(panic|panics|segfault|exception|ssh|sudo|adb|agentd|systemd|sqlite|waydroid|uiautomator|lucinet|token)\b",
+        )
+        .unwrap()
+    });
+    let lower = reply.to_lowercase();
+    PHRASES.iter().any(|p| lower.contains(p)) || WORDS.is_match(&lower)
+}
+
+/// What the sender is told when Lucina's own reasoning is unavailable. Says only what the responder is
+/// sure happened, and never why something else did not.
+fn static_ack(kind: MessageKind, flaw_id: &str, started: bool) -> String {
+    match kind {
+        MessageKind::BugReport if started => {
+            format!("Got it — logged this bug ({flaw_id}) and started working on it.")
+        }
+        MessageKind::BugReport => format!("Got it — logged this bug ({flaw_id})."),
+        MessageKind::TaskRequest => "Got it — started working on this.".to_owned(),
+        // A chat message has nothing true to say without her answer, so there is no fallback for it.
+        MessageKind::Chat | MessageKind::IgnoreAck => String::new(),
+    }
+}
+
+/// Lucina's real reasoning on the WhatsApp path: the same turn pipeline the app and Discord use
+/// ([`crate::chat::channel_turn`]), with a sender's name as its own session.
+pub struct ChannelTurnReasoner {
+    st: AppState,
+    /// Her short-term memory of each sender's conversation, kept here rather than in the app's buffer so a
+    /// WhatsApp thread is never mixed into the owner's chat.
+    recent: Arc<RecentChat>,
+    /// A trusted sender's turn is not an item on the owner's timeline.
+    off_timeline: Arc<TimelineStore>,
+}
+
+impl ChannelTurnReasoner {
+    pub fn new(st: AppState, recent: Arc<RecentChat>) -> Self {
+        Self {
+            off_timeline: Arc::new(TimelineStore::new(
+                st.cfg.data_dir.join("lucina-rs/whatsapp-unrecorded.jsonl"),
+                1,
+                false,
+            )),
+            st,
+            recent,
+        }
+    }
+
+    /// The owner's WhatsApp is the owner's own channel: the webhook sits behind the Secretary bearer, and
+    /// the allowlist says this title is him, so his turn reads and writes his memory like the app's does.
+    /// Anyone else is the kernel's most restrictive class, where nothing of hers can be read.
+    fn surface(&self, owner: bool) -> TurnSurface {
+        let ids = crate::surface::owner_ids(&self.st.cfg);
+        let facts = if owner {
+            TurnFacts::secretary("web", true, None)
+        } else {
+            TurnFacts::default()
+        };
+        TurnSurface::classify(&facts, &ids)
+    }
+
+    fn peer(&self, owner: bool, slug: &str) -> String {
+        let owner_peer = self.st.cfg.owner_peer_id.as_str();
+        if owner && !owner_peer.is_empty() {
+            owner_peer.to_owned()
+        } else {
+            format!("whatsapp_user_{slug}")
+        }
+    }
+
+    /// The instruction that makes an answer fit a phone screen and stay inside what this sender may hear.
+    fn instructions(ctx: &ReasonContext) -> String {
+        let owner = ctx.sender_role == SenderRole::Owner;
+        let who = if owner {
+            "Giuseppe, the owner"
+        } else {
+            "a trusted user, not the owner"
+        };
+        let mut out = String::new();
+        let arrived = format!(
+            "A WhatsApp message arrived from {} ({who}).\n",
+            ctx.sender_name
+        );
+        out.push_str(&arrived);
+        out.push_str("Reply in plain text for a phone screen: 1 to 3 short sentences, no markdown, no headings, no tables, no bullet lists, no code.\n");
+        if owner {
+            out.push_str("This is the owner: speak to him as you do in the app.\n");
+        } else {
+            out.push_str("This is not the owner: never reveal an internal error, a stack trace, a secret, a token, a file path or anything about her infrastructure to this person. If something of hers is broken, say only that you will look into it — the owner is told separately.\n");
+        }
+        if let Some(f) = &ctx.flaw_id {
+            out.push_str(&format!(
+                "The message was filed as flaw {f} in her own tracker.\n"
+            ));
+        }
+        if let Some(a) = &ctx.agent_id {
+            out.push_str(&format!(
+                "A Lucina Agents run was started for it as agent {a}.\n"
+            ));
+        }
+        if ctx.flaw_id.is_some() || ctx.agent_id.is_some() {
+            out.push_str(
+                "Say in one line that it is logged and being worked on, and nothing beyond that.\n",
+            );
+        }
+        out
+    }
+}
+
+#[async_trait::async_trait]
+impl WhatsAppReasoner for ChannelTurnReasoner {
+    async fn reply(&self, ctx: ReasonContext) -> Result<String, String> {
+        let owner = ctx.sender_role == SenderRole::Owner;
+        let slug = sender_slug(&ctx.sender_name);
+        let session = format!("whatsapp_{slug}");
+        let reminder_chat = self
+            .st
+            .cfg
+            .telegram
+            .operator_chat_id
+            .clone()
+            .or_else(|| self.st.cfg.owner_chat_id.clone())
+            .unwrap_or_default();
+        let origin = ChannelOrigin {
+            planner_platform: "whatsapp",
+            platform_label: "WhatsApp",
+            user_label: ctx.sender_name.clone(),
+            extra_system: Self::instructions(&ctx),
+            peer_id: self.peer(owner, &slug),
+            recent: self.recent.clone(),
+            recent_key: session.clone(),
+            timeline: if owner {
+                self.st.timeline.clone()
+            } else {
+                self.off_timeline.clone()
+            },
+            timeline_meta: owner.then(|| Meta {
+                is_dm: Some(true),
+                ..Meta::kind("whatsapp")
+            }),
+            timeline_text: None,
+            user_attachments: Vec::new(),
+            reminder_chat_id: reminder_chat,
+            reminder_source: "whatsapp",
+            reminders_refused: (!owner).then(|| {
+                format!(
+                    "{}: on WhatsApp, reminders are only for my owner.",
+                    self.st.cfg.persona
+                )
+            }),
+            owner,
+            share: false,
+            on_job_done: None,
+            channel_actions: None,
+        };
+        let out = crate::chat::channel_turn(
+            self.st.clone(),
+            ctx.text.clone(),
+            session,
+            "whatsapp".into(),
+            self.surface(owner),
+            origin,
+        )
+        .await;
+        let raw = match out {
+            Ok(v) => v["reply"].as_str().unwrap_or("").trim().to_owned(),
+            Err(e) => return Err(e.message),
+        };
+        if raw.is_empty() {
+            return Err("empty reply from Lucina reasoning".into());
+        }
+        let redacted = lucina_secrets::redactor().redact(&raw).into_owned();
+        let reply = cap_reply(redacted.trim()).trim().to_owned();
+        if reply.is_empty() {
+            return Err("empty reply from Lucina reasoning".into());
+        }
+        Ok(reply)
+    }
+}
+
 // ---------------------------------------------------------------- the responder
 
 /// What one notification ended as. `FailedReportedToOwner` means the sender was sent nothing and the
@@ -931,13 +1918,16 @@ pub enum HandleOutcome {
     IgnoredUnauthorized,
     /// A trivial acknowledgement: nothing to do (answering it would only start a loop).
     IgnoredAck,
-    /// A bug was filed (and, when `agent_id` is set, a fix was started). The sender got an ack.
+    /// A bug was filed (and, when `agent_id` is set, a fix was started). The sender got an answer.
     HandledBug {
         flaw_id: String,
         agent_id: Option<String>,
     },
-    /// A task was started. The sender got an ack.
+    /// A task was started. The sender got an answer.
     HandledTask { agent_id: String },
+    /// Ordinary conversation, answered by Lucina's own reasoning. `replied` is whether it reached the
+    /// phone: an answer that never landed is still an answer she made, and the owner hears about the send.
+    HandledChat { replied: bool },
     /// The work behind the message failed: the owner was told, the external sender was sent nothing.
     FailedReportedToOwner,
 }
@@ -954,6 +1944,7 @@ impl HandleOutcome {
             HandleOutcome::IgnoredAck => "ignored_trivial",
             HandleOutcome::HandledBug { .. } => "handled_bug",
             HandleOutcome::HandledTask { .. } => "handled_task",
+            HandleOutcome::HandledChat { .. } => "handled_chat",
             HandleOutcome::FailedReportedToOwner => "failed_reported_to_owner",
         }
     }
@@ -968,11 +1959,13 @@ pub struct PendingMessage {
 }
 
 impl PendingMessage {
-    /// `bug` or `task`: the word the webhook answers with, so the phone can log what Lucina took on.
+    /// `bug`, `task` or `chat`: the word the webhook answers with, so the phone can log what Lucina took
+    /// on.
     pub fn kind_label(&self) -> &'static str {
         match self.kind {
             MessageKind::BugReport => "bug",
             MessageKind::TaskRequest => "task",
+            MessageKind::Chat => "chat",
             MessageKind::IgnoreAck => "trivial",
         }
     }
@@ -995,6 +1988,12 @@ pub struct WhatsAppResponder {
     tracker: Arc<dyn BugTracker>,
     starter: Arc<dyn TaskStarter>,
     notifier: Arc<dyn OwnerNotifier>,
+    /// Lucina's own reasoning on this message. `None` until the server is up (it needs `AppState`) and in
+    /// a test that has not injected one: a bug or a task is then answered with the plain acknowledgement,
+    /// and a chat message is not answered at all rather than with something invented for it.
+    reasoner: Option<Arc<dyn WhatsAppReasoner>>,
+    /// Her memory of each sender's WhatsApp thread, handed to the reasoner [`route`] builds.
+    recent: Arc<RecentChat>,
     /// Re-read when its file changes or disappears, so the owner can add or remove a sender on the fly.
     allowlist_path: PathBuf,
     extra_allowed: Vec<String>,
@@ -1025,6 +2024,8 @@ impl WhatsAppResponder {
             tracker,
             starter,
             notifier,
+            reasoner: None,
+            recent: Arc::new(RecentChat::new(None)),
             allowlist_path,
             extra_allowed,
             allowed: Mutex::new(allowed),
@@ -1033,6 +2034,26 @@ impl WhatsAppResponder {
             last_allowlist_mtime: Mutex::new(None),
             owner_errors: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Lucina's reasoning for this responder's messages. A test injects its own; the server does not have
+    /// one yet at this point, because it needs the `AppState` that holds this responder.
+    #[must_use]
+    pub fn with_reasoner(mut self, reasoner: Arc<dyn WhatsAppReasoner>) -> Self {
+        self.reasoner = Some(reasoner);
+        self
+    }
+
+    /// Where her WhatsApp threads are kept across a restart.
+    #[must_use]
+    pub fn with_recent(mut self, recent: Arc<RecentChat>) -> Self {
+        self.recent = recent;
+        self
+    }
+
+    /// The buffer a per-sender turn reads back: handed to [`ChannelTurnReasoner::new`] by the webhook.
+    pub fn recent(&self) -> Arc<RecentChat> {
+        self.recent.clone()
     }
 
     /// The live responder: everything real but the owner's channel, built once by `AppState::build`. A
@@ -1051,9 +2072,12 @@ impl WhatsAppResponder {
             }
         };
         let responder = WhatsAppResponder::new(
-            Arc::new(LucinetWhatsAppSender {
-                ssh_host: cfg.lucinet_ssh_host.clone(),
-            }),
+            match cfg.outgoing {
+                OutgoingSender::Waydroid => Arc::new(WaydroidWhatsAppSender::from_config(cfg)),
+                OutgoingSender::Lucinet => Arc::new(LucinetWhatsAppSender {
+                    ssh_host: cfg.lucinet_ssh_host.clone(),
+                }),
+            },
             Arc::new(FlawsBugTracker { flaws }),
             Arc::new(AgentdTaskStarter {
                 act: act.clone(),
@@ -1065,7 +2089,8 @@ impl WhatsAppResponder {
             cfg.extra_allowed.clone(),
             SeenStore::load_or_new(&cfg.state_path),
             cfg.state_path.clone(),
-        );
+        )
+        .with_recent(Arc::new(RecentChat::new(Some(cfg.recent_path.clone()))));
         if let Some(e) = startup_err {
             let ctx = "whatsapp allowlist failed to load at startup";
             responder.push_owner_error(ctx, &e);
@@ -1169,12 +2194,39 @@ impl WhatsAppResponder {
         }
     }
 
-    /// One message, end to end. `sender` is the allowlist row the message matched; nobody who did not
-    /// match ever reaches here. Every branch keeps the external sender from seeing a failure.
+    /// One message with whatever reasoning this responder was built with — in practice none, because
+    /// [`Self::live`] runs before `AppState` exists: a bug and a task still get the plain acknowledgement,
+    /// and a message that only Lucina could answer is left to [`Self::process_notification_with_reasoner`].
     pub async fn process_notification(
         &self,
         n: &WhatsAppNotification,
         sender: &AllowedSender,
+    ) -> HandleOutcome {
+        let reasoner = self.reasoner.as_deref();
+        self.answer(n, sender, reasoner).await
+    }
+
+    /// The webhook's path: this message, answered by the reasoning the caller handed in.
+    pub async fn process_notification_with_reasoner(
+        &self,
+        n: &WhatsAppNotification,
+        sender: &AllowedSender,
+        reasoner: Arc<dyn WhatsAppReasoner>,
+    ) -> HandleOutcome {
+        let out = self.answer(n, sender, Some(&*reasoner)).await;
+        tracing::info!(
+            sender = %sender.name,
+            outcome = out.as_str(),
+            "whatsapp: the message was answered"
+        );
+        out
+    }
+
+    async fn answer(
+        &self,
+        n: &WhatsAppNotification,
+        sender: &AllowedSender,
+        reasoner: Option<&dyn WhatsAppReasoner>,
     ) -> HandleOutcome {
         // A group is never a private chat to answer: no search for its title, no task context leaked into it.
         if n.is_group {
@@ -1182,12 +2234,78 @@ impl WhatsAppResponder {
         }
         match classify_message(&n.text) {
             MessageKind::IgnoreAck => HandleOutcome::IgnoredAck,
-            MessageKind::BugReport => self.on_bug(n, sender).await,
-            MessageKind::TaskRequest => self.on_task(n, sender).await,
+            MessageKind::BugReport => self.on_bug(n, sender, reasoner).await,
+            MessageKind::TaskRequest => self.on_task(n, sender, reasoner).await,
+            MessageKind::Chat => self.on_chat(n, sender, reasoner).await,
         }
     }
 
-    async fn on_bug(&self, n: &WhatsAppNotification, sender: &AllowedSender) -> HandleOutcome {
+    fn reason_ctx(
+        n: &WhatsAppNotification,
+        sender: &AllowedSender,
+        kind: MessageKind,
+        flaw_id: Option<String>,
+        agent_id: Option<String>,
+    ) -> ReasonContext {
+        ReasonContext {
+            sender_name: sender.name.clone(),
+            sender_role: sender.role,
+            text: n.text.clone(),
+            kind,
+            flaw_id,
+            agent_id,
+        }
+    }
+
+    /// What Lucina herself would say, or the plain acknowledgement when she cannot be reached. The work an
+    /// ack promises has already succeeded by the time this is asked, so a failure of the model or of a tool
+    /// changes only her words — and is heard by the owner, never by the sender.
+    async fn reasoned_or_ack(
+        &self,
+        ctx: &ReasonContext,
+        reasoner: Option<&dyn WhatsAppReasoner>,
+        ack: &str,
+    ) -> String {
+        let Some(r) = reasoner else {
+            return ack.to_owned();
+        };
+        let owner = ctx.sender_role == SenderRole::Owner;
+        let said = match r.reply(ctx.clone()).await {
+            Ok(t) if !t.trim().is_empty() => t.trim().to_owned(),
+            Ok(_) => {
+                self.notifier
+                    .notify_error(
+                        "whatsapp reasoning failed",
+                        "Lucina answered with nothing: the plain acknowledgement went instead",
+                    )
+                    .await;
+                return ack.to_owned();
+            }
+            Err(e) => {
+                self.notifier
+                    .notify_error("whatsapp reasoning failed", &e)
+                    .await;
+                return ack.to_owned();
+            }
+        };
+        if !owner && looks_like_internal_error(&said) {
+            self.notifier
+                .notify_error(
+                    "whatsapp reasoning leaked an internal error",
+                    "the plain acknowledgement went instead, nothing of it reached the sender",
+                )
+                .await;
+            return ack.to_owned();
+        }
+        said
+    }
+
+    async fn on_bug(
+        &self,
+        n: &WhatsAppNotification,
+        sender: &AllowedSender,
+        reasoner: Option<&dyn WhatsAppReasoner>,
+    ) -> HandleOutcome {
         if !sender.can_report_bugs {
             return HandleOutcome::IgnoredUnauthorized;
         }
@@ -1224,11 +2342,17 @@ impl WhatsAppResponder {
         } else {
             None
         };
-        let ack = match &agent_id {
-            Some(_) => format!("Got it — logged this bug ({flaw_id}) and started working on it."),
-            None => format!("Got it — logged this bug ({flaw_id})."),
-        };
-        if let Err(e) = self.sender.send_reply(&n.sender, &ack).await {
+        let ack = static_ack(MessageKind::BugReport, &flaw_id, agent_id.is_some());
+        let ctx = Self::reason_ctx(
+            n,
+            sender,
+            MessageKind::BugReport,
+            Some(flaw_id.clone()),
+            agent_id.clone(),
+        );
+        let reply = self.reasoned_or_ack(&ctx, reasoner, &ack).await;
+        let target = ReplyTarget::for_message(&n.sender, sender);
+        if let Err(e) = self.sender.send_reply(&target, &reply).await {
             self.notifier
                 .notify_error("whatsapp ack reply failed", &e)
                 .await;
@@ -1247,7 +2371,12 @@ impl WhatsAppResponder {
         HandleOutcome::HandledBug { flaw_id, agent_id }
     }
 
-    async fn on_task(&self, n: &WhatsAppNotification, sender: &AllowedSender) -> HandleOutcome {
+    async fn on_task(
+        &self,
+        n: &WhatsAppNotification,
+        sender: &AllowedSender,
+        reasoner: Option<&dyn WhatsAppReasoner>,
+    ) -> HandleOutcome {
         if !sender.can_trigger_tasks {
             return HandleOutcome::IgnoredUnauthorized;
         }
@@ -1268,11 +2397,17 @@ impl WhatsAppResponder {
                 return HandleOutcome::FailedReportedToOwner;
             }
         };
-        if let Err(e) = self
-            .sender
-            .send_reply(&n.sender, "Got it — started working on this.")
-            .await
-        {
+        let ack = static_ack(MessageKind::TaskRequest, "", true);
+        let ctx = Self::reason_ctx(
+            n,
+            sender,
+            MessageKind::TaskRequest,
+            None,
+            Some(agent_id.clone()),
+        );
+        let reply = self.reasoned_or_ack(&ctx, reasoner, &ack).await;
+        let target = ReplyTarget::for_message(&n.sender, sender);
+        if let Err(e) = self.sender.send_reply(&target, &reply).await {
             self.notifier
                 .notify_error("whatsapp ack reply failed", &e)
                 .await;
@@ -1284,6 +2419,75 @@ impl WhatsAppResponder {
             ))
             .await;
         HandleOutcome::HandledTask { agent_id }
+    }
+
+    /// Ordinary conversation: nothing filed, nothing started, and Lucina's own answer sent — or nothing at
+    /// all, when she could not make one. A chat message is never answered with an invented acknowledgement,
+    /// because there is no work behind one to acknowledge.
+    async fn on_chat(
+        &self,
+        n: &WhatsAppNotification,
+        sender: &AllowedSender,
+        reasoner: Option<&dyn WhatsAppReasoner>,
+    ) -> HandleOutcome {
+        let ctx = Self::reason_ctx(n, sender, MessageKind::Chat, None, None);
+        let owner = ctx.sender_role == SenderRole::Owner;
+        let Some(r) = reasoner else {
+            self.notifier
+                .notify_error(
+                    "whatsapp reasoning failed",
+                    "this responder has no reasoning wired in: nothing was sent",
+                )
+                .await;
+            return HandleOutcome::FailedReportedToOwner;
+        };
+        let reply = match r.reply(ctx).await {
+            Ok(t) if !t.trim().is_empty() => t.trim().to_owned(),
+            Ok(_) => {
+                self.notifier
+                    .notify_error("whatsapp reasoning failed", "Lucina answered with nothing")
+                    .await;
+                return HandleOutcome::FailedReportedToOwner;
+            }
+            Err(e) => {
+                self.notifier
+                    .notify_error("whatsapp reasoning failed", &e)
+                    .await;
+                return HandleOutcome::FailedReportedToOwner;
+            }
+        };
+        if !owner && looks_like_internal_error(&reply) {
+            self.notifier
+                .notify_error(
+                    "whatsapp reasoning leaked an internal error",
+                    "nothing was sent to the sender",
+                )
+                .await;
+            return HandleOutcome::FailedReportedToOwner;
+        }
+        let target = ReplyTarget::for_message(&n.sender, sender);
+        let replied = match self.sender.send_reply(&target, &reply).await {
+            Ok(()) => true,
+            Err(e) => {
+                self.notifier
+                    .notify_error("whatsapp reply failed", &e)
+                    .await;
+                false
+            }
+        };
+        self.notifier
+            .notify_activity(&format!(
+                "WhatsApp: answered {}{}{}",
+                sender.name,
+                if owner { " (owner)" } else { "" },
+                if replied {
+                    " in chat"
+                } else {
+                    " in chat, but the reply did not reach WhatsApp"
+                }
+            ))
+            .await;
+        HandleOutcome::HandledChat { replied }
     }
 
     /// Re-read the allowlist if its file changed **or disappeared**, so the owner can add or remove a
@@ -1356,14 +2560,25 @@ pub async fn route(
                 Decision::Act(p) => ("accepted", Some(p)),
             };
             let kind = pending.as_ref().map(PendingMessage::kind_label);
-            // The filing, the agent and the reply all wait on ssh and agentd, so they leave this thread:
-            // Waydroid's POST is answered as soon as the message is known, and its own thread never
-            // blocks on Lucina's work.
+            tracing::info!(
+                outcome = %outcome,
+                kind = kind.unwrap_or("none"),
+                sender = %payload.sender,
+                "whatsapp: the webhook took on a notification"
+            );
+            // The filing, the agent, Lucina's own turn and the reply all wait on a model, ssh and agentd,
+            // so they leave this thread: Waydroid's POST is answered as soon as the message is known, and
+            // its own thread never blocks on Lucina's work.
             let w = st.whatsapp.clone();
+            // Her reasoning needs the server state, which is why it is wired in here and not in `live`.
+            let reasoner: Arc<dyn WhatsAppReasoner> =
+                Arc::new(ChannelTurnReasoner::new(st.clone(), st.whatsapp.recent()));
             tokio::spawn(async move {
                 w.report_owner_errors().await;
                 if let Some(p) = pending {
-                    let out = w.process_notification(&p.notification, &p.sender).await;
+                    let out = w
+                        .process_notification_with_reasoner(&p.notification, &p.sender, reasoner)
+                        .await;
                     tracing::info!(
                         sender = %p.sender.name,
                         kind = p.kind_label(),
@@ -1401,15 +2616,20 @@ mod tests {
         tasks: Mutex<Vec<TaskRequest>>,
         errors: Mutex<Vec<(String, String)>>,
         activity: Mutex<Vec<String>>,
+        /// What Lucina was asked to make sense of, in order.
+        asked: Mutex<Vec<ReasonContext>>,
+        /// The answer her reasoning gives. `None` is the reasoning failing.
+        answer: Mutex<Option<String>>,
         reply_fail: AtomicBool,
         bug_fail: AtomicBool,
         task_fail: AtomicBool,
+        reason_fail: AtomicBool,
     }
 
     struct MockSender(Arc<Shared>);
     #[async_trait::async_trait]
     impl WhatsAppSender for MockSender {
-        async fn send_reply(&self, recipient: &str, text: &str) -> Result<(), String> {
+        async fn send_reply(&self, target: &ReplyTarget, text: &str) -> Result<(), String> {
             if self.0.reply_fail.load(Ordering::SeqCst) {
                 return Err("send failed".into());
             }
@@ -1417,7 +2637,7 @@ mod tests {
                 .replies
                 .lock()
                 .unwrap()
-                .push((recipient.into(), text.into()));
+                .push((target.display.clone(), text.into()));
             Ok(())
         }
     }
@@ -1463,6 +2683,24 @@ mod tests {
         }
     }
 
+    /// Lucina's reasoning, as a test can control it: the contexts she was shown, and one canned answer.
+    struct MockReasoner(Arc<Shared>);
+    #[async_trait::async_trait]
+    impl WhatsAppReasoner for MockReasoner {
+        async fn reply(&self, ctx: ReasonContext) -> Result<String, String> {
+            self.0.asked.lock().unwrap().push(ctx.clone());
+            if self.0.reason_fail.load(Ordering::SeqCst) {
+                return Err("the model is unreachable".into());
+            }
+            self.0
+                .answer
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| "empty reply from Lucina reasoning".to_owned())
+        }
+    }
+
     struct Harness {
         shared: Arc<Shared>,
         responder: WhatsAppResponder,
@@ -1494,6 +2732,24 @@ mod tests {
             responder,
             _dir: dir,
         }
+    }
+
+    /// The same responder with Lucina's reasoning wired in, as the webhook has it.
+    fn reasoning_harness(allowed: Allowlist) -> Harness {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(Shared::default());
+        let responder = build(&shared, allowed, dir.path())
+            .with_reasoner(Arc::new(MockReasoner(shared.clone())));
+        Harness {
+            shared,
+            responder,
+            _dir: dir,
+        }
+    }
+
+    /// What she answers, set before the message is handed over.
+    fn answered(h: &Harness, reply: &str) {
+        *h.shared.answer.lock().unwrap() = Some(reply.into());
     }
 
     fn row(name: &str, role: SenderRole, bugs: bool, tasks: bool) -> AllowedSender {
@@ -2352,5 +3608,573 @@ mod tests {
                 .unwrap_err()
                 .contains("nothing was sent")
         );
+    }
+
+    // ---- which app sends, and how it is configured
+
+    #[test]
+    fn the_outgoing_reply_goes_through_waydroid_unless_asked_otherwise() {
+        let none = |_: &str| None;
+        let c = WhatsAppConfig::from_lookup(&none, Path::new("/var/lib/lucina-test/data"));
+        assert_eq!(
+            c.outgoing,
+            OutgoingSender::Waydroid,
+            "her own phone is where she is always signed in"
+        );
+        assert_eq!(c.waydroid_ssh_host, DEFAULT_SSH_HOST);
+        assert_eq!(c.outgoing_package, DEFAULT_OUTGOING_PACKAGE);
+        assert_eq!(
+            c.recent_path,
+            PathBuf::from("/var/lib/lucina-test/data/whatsapp-recent.json")
+        );
+
+        let set = |k: &str| -> Option<String> {
+            match k {
+                "LUCINA_WHATSAPP_SENDER" => Some("lucinet".into()),
+                "LUCINA_WHATSAPP_PACKAGE" => Some("com.whatsapp".into()),
+                "LUCINA_WHATSAPP_WAYDROID_SSH" => Some("tetris; rm -rf /".into()),
+                _ => None,
+            }
+        };
+        let c = WhatsAppConfig::from_lookup(&set, Path::new("/var/lib/lucina-test/data"));
+        assert_eq!(c.outgoing, OutgoingSender::Lucinet);
+        assert_eq!(c.outgoing_package, "com.whatsapp");
+        // Shell metacharacters never reach ssh: the default stands.
+        assert_eq!(c.waydroid_ssh_host, DEFAULT_SSH_HOST);
+
+        // A sender or a package that is neither is refused, not obeyed.
+        let bogus = |k: &str| -> Option<String> {
+            match k {
+                "LUCINA_WHATSAPP_SENDER" => Some("carrier-pigeon".into()),
+                "LUCINA_WHATSAPP_PACKAGE" => Some("../../etc/passwd".into()),
+                _ => None,
+            }
+        };
+        let c = WhatsAppConfig::from_lookup(&bogus, Path::new("/var/lib/lucina-test/data"));
+        assert_eq!(c.outgoing, OutgoingSender::Waydroid);
+        assert_eq!(c.outgoing_package, DEFAULT_OUTGOING_PACKAGE);
+
+        assert!(WaydroidWhatsAppSender::new("tetris", "com.whatsapp.w4b").is_some());
+        assert!(
+            WaydroidWhatsAppSender::new("tetris", "not a package").is_none(),
+            "a space is never part of a package name"
+        );
+        assert!(WaydroidWhatsAppSender::new("", "com.whatsapp").is_none());
+        assert!(WaydroidWhatsAppSender::new("tetris rm", "com.whatsapp").is_none());
+    }
+
+    // ---- conversation is not work
+
+    #[test]
+    fn conversation_is_sorted_from_the_work_it_asks_for() {
+        for text in [
+            "This is a test",
+            "hey Lucina",
+            "how are you?",
+            "what are you doing later",
+            "the weather is mild today",
+            "what is your address?",
+        ] {
+            assert_eq!(
+                classify_message(text),
+                MessageKind::Chat,
+                "{text:?} must not file a bug or start an agent"
+            );
+        }
+        for text in ["grazie", "sure", "yes", "no", "np", "got it", "thanks!"] {
+            assert_eq!(classify_message(text), MessageKind::IgnoreAck, "{text:?}");
+        }
+        for text in ["bug: crash on open", "the login button is broken"] {
+            assert_eq!(classify_message(text), MessageKind::BugReport, "{text:?}");
+        }
+        for text in [
+            "can you book me a table",
+            "please add a dark mode",
+            "implement the retry",
+            "task: water the plants",
+            "book a flight",
+        ] {
+            assert_eq!(classify_message(text), MessageKind::TaskRequest, "{text:?}");
+        }
+        // A bug word still wins over a task word: `fix this` is a flaw, not a chore.
+        assert_eq!(classify_message("please fix this"), MessageKind::BugReport);
+        assert_eq!(
+            HandleOutcome::HandledChat { replied: false }.as_str(),
+            "handled_chat"
+        );
+    }
+
+    // ---- her own reasoning answers
+
+    #[tokio::test]
+    async fn a_chat_message_is_answered_by_her_own_reasoning() {
+        let h = reasoning_harness(giuseppe());
+        answered(&h, "Hello Shakko, I am here — what do you need?");
+        let out = h
+            .responder
+            .handle_incoming(msg("shakko", "This is a test"))
+            .await;
+        assert_eq!(out, HandleOutcome::HandledChat { replied: true });
+        let replies = h.shared.replies.lock().unwrap();
+        assert_eq!(replies.len(), 1);
+        // Her words, to the title the notification carried.
+        assert_eq!(replies[0].0, "shakko");
+        assert_eq!(replies[0].1, "Hello Shakko, I am here — what do you need?");
+        drop(replies);
+        // A hello files no flaw and starts no coding agent.
+        assert_eq!(h.shared.bugs.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.tasks.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.errors.lock().unwrap().len(), 0);
+        let asked = h.shared.asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].kind, MessageKind::Chat);
+        assert_eq!(asked[0].sender_role, SenderRole::Trusted);
+        assert_eq!(asked[0].sender_name, "Shakko");
+        assert_eq!(asked[0].text, "This is a test");
+        assert_eq!(asked[0].flaw_id, None);
+        assert_eq!(asked[0].agent_id, None);
+        drop(asked);
+        assert_eq!(h.shared.activity.lock().unwrap().len(), 1);
+    }
+
+    /// The webhook's own path: the reasoner is handed over with the message, not built into the responder.
+    #[tokio::test]
+    async fn the_webhook_hands_its_reasoner_to_the_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(Shared::default());
+        let responder = build(&shared, giuseppe(), dir.path());
+        *shared.answer.lock().unwrap() = Some("I am here, what do you need?".into());
+        let reasoner: Arc<dyn WhatsAppReasoner> = Arc::new(MockReasoner(shared.clone()));
+        let p = match responder.take_on(&msg("Giuseppe", "how are you?")) {
+            Decision::Act(p) => p,
+            Decision::Skip(o) => panic!("the webhook took nothing on: {o:?}"),
+        };
+        let out = responder
+            .process_notification_with_reasoner(&p.notification, &p.sender, reasoner)
+            .await;
+        assert_eq!(out, HandleOutcome::HandledChat { replied: true });
+        assert_eq!(shared.replies.lock().unwrap().len(), 1);
+        assert_eq!(shared.errors.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_reasoned_bug_reply_carries_the_ids_and_replaces_the_ack() {
+        let h = reasoning_harness(giuseppe());
+        answered(&h, "Logged, and I am already on it.");
+        let out = h
+            .responder
+            .handle_incoming(msg("Giuseppe", "bug: crash on open"))
+            .await;
+        assert_eq!(
+            out,
+            HandleOutcome::HandledBug {
+                flaw_id: "flaw-1".into(),
+                agent_id: Some("agent-1".into())
+            }
+        );
+        let replies = h.shared.replies.lock().unwrap();
+        assert_eq!(replies[0].1, "Logged, and I am already on it.");
+        drop(replies);
+        let asked = h.shared.asked.lock().unwrap();
+        assert_eq!(asked[0].kind, MessageKind::BugReport);
+        assert_eq!(asked[0].flaw_id.as_deref(), Some("flaw-1"));
+        assert_eq!(asked[0].agent_id.as_deref(), Some("agent-1"));
+        drop(asked);
+        assert_eq!(h.shared.errors.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_reasoned_task_reply_names_the_agent_it_started() {
+        let h = reasoning_harness(giuseppe());
+        answered(&h, "On it — I will tell you when it is done.");
+        let out = h
+            .responder
+            .handle_incoming(msg("Giuseppe", "can you book me a table"))
+            .await;
+        assert_eq!(
+            out,
+            HandleOutcome::HandledTask {
+                agent_id: "agent-1".into()
+            }
+        );
+        let replies = h.shared.replies.lock().unwrap();
+        assert_eq!(replies[0].1, "On it — I will tell you when it is done.");
+        drop(replies);
+        let asked = h.shared.asked.lock().unwrap();
+        assert_eq!(asked[0].kind, MessageKind::TaskRequest);
+        assert_eq!(asked[0].agent_id.as_deref(), Some("agent-1"));
+        assert_eq!(asked[0].flaw_id, None);
+        drop(asked);
+        assert_eq!(h.shared.bugs.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.errors.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_bug_is_still_acked_when_her_reasoning_fails() {
+        let h = reasoning_harness(giuseppe());
+        h.shared.reason_fail.store(true, Ordering::SeqCst);
+        let out = h
+            .responder
+            .handle_incoming(msg("shakko", "bug: login crashes"))
+            .await;
+        // The bug WAS filed and the fix DID start, so the plain ack is true and goes out.
+        assert_eq!(
+            out,
+            HandleOutcome::HandledBug {
+                flaw_id: "flaw-1".into(),
+                agent_id: Some("agent-1".into())
+            }
+        );
+        let replies = h.shared.replies.lock().unwrap();
+        assert_eq!(
+            replies[0].1,
+            "Got it — logged this bug (flaw-1) and started working on it."
+        );
+        drop(replies);
+        // Only Giuseppe hears that she could not phrase it herself.
+        let errs = h.shared.errors.lock().unwrap();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].0, "whatsapp reasoning failed");
+        assert!(errs[0].1.contains("the model is unreachable"));
+    }
+
+    #[tokio::test]
+    async fn a_chat_that_cannot_be_reasoned_about_sends_nothing() {
+        let h = reasoning_harness(giuseppe());
+        h.shared.reason_fail.store(true, Ordering::SeqCst);
+        let out = h
+            .responder
+            .handle_incoming(msg("Giuseppe", "how are you?"))
+            .await;
+        assert_eq!(out, HandleOutcome::FailedReportedToOwner);
+        // No invented acknowledgement: there was no work behind it to acknowledge.
+        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.activity.lock().unwrap().len(), 0);
+        let errs = h.shared.errors.lock().unwrap();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].0, "whatsapp reasoning failed");
+        drop(errs);
+        // And a responder with no reasoning at all is the same story, told the same way.
+        let bare = harness(giuseppe());
+        assert_eq!(
+            bare.responder
+                .handle_incoming(msg("Giuseppe", "how are you?"))
+                .await,
+            HandleOutcome::FailedReportedToOwner
+        );
+        assert_eq!(bare.shared.replies.lock().unwrap().len(), 0);
+        let errs = bare.shared.errors.lock().unwrap();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].0, "whatsapp reasoning failed");
+    }
+
+    #[tokio::test]
+    async fn an_internal_looking_reply_is_never_sent_to_a_trusted_sender() {
+        let h = reasoning_harness(giuseppe());
+        answered(&h, "ssh tetris failed: connection refused");
+        let out = h
+            .responder
+            .handle_incoming(msg("shakko", "how are you"))
+            .await;
+        assert_eq!(out, HandleOutcome::FailedReportedToOwner);
+        assert_eq!(h.shared.replies.lock().unwrap().len(), 0);
+        assert_eq!(h.shared.activity.lock().unwrap().len(), 0);
+        let errs = h.shared.errors.lock().unwrap();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].0, "whatsapp reasoning leaked an internal error");
+    }
+
+    #[tokio::test]
+    async fn the_bug_ack_stands_when_her_reasoning_leaks_an_internal_error() {
+        let h = reasoning_harness(giuseppe());
+        answered(
+            &h,
+            "Internal error: sqlite is locked, the run failed to start",
+        );
+        let out = h
+            .responder
+            .handle_incoming(msg("shakko", "bug: login crashes"))
+            .await;
+        // The flaw is real and filed, so the outcome is the bug — but the words sent are the clean ones.
+        assert!(matches!(out, HandleOutcome::HandledBug { .. }), "{out:?}");
+        let replies = h.shared.replies.lock().unwrap();
+        assert_eq!(
+            replies[0].1,
+            "Got it — logged this bug (flaw-1) and started working on it."
+        );
+        let lower = replies[0].1.to_lowercase();
+        for banned in ["error", "sqlite", "failed", "locked"] {
+            assert!(!lower.contains(banned), "ack leaked {banned:?}");
+        }
+        drop(replies);
+        let errs = h.shared.errors.lock().unwrap();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].0, "whatsapp reasoning leaked an internal error");
+    }
+
+    #[tokio::test]
+    async fn the_owner_may_be_told_her_own_trouble() {
+        let h = reasoning_harness(giuseppe());
+        answered(&h, "ssh tetris failed: connection refused");
+        let out = h
+            .responder
+            .handle_incoming(msg("Giuseppe", "how are you?"))
+            .await;
+        // He is the one channel an error is allowed to reach.
+        assert_eq!(out, HandleOutcome::HandledChat { replied: true });
+        assert_eq!(h.shared.replies.lock().unwrap().len(), 1);
+        assert_eq!(h.shared.errors.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_never_landed_is_still_an_answer() {
+        let h = reasoning_harness(giuseppe());
+        answered(&h, "Hello, I am here.");
+        h.shared.reply_fail.store(true, Ordering::SeqCst);
+        let out = h
+            .responder
+            .handle_incoming(msg("Giuseppe", "how are you?"))
+            .await;
+        assert_eq!(out, HandleOutcome::HandledChat { replied: false });
+        let errs = h.shared.errors.lock().unwrap();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].0, "whatsapp reply failed");
+        drop(errs);
+        let activity = h.shared.activity.lock().unwrap();
+        assert_eq!(activity.len(), 1);
+        assert!(
+            activity[0].contains("did not reach WhatsApp"),
+            "the owner's timeline says the send failed: {activity[0]}"
+        );
+    }
+
+    // ---- what may never be sent to a stranger
+
+    #[test]
+    fn a_plain_answer_is_not_mistaken_for_infrastructure() {
+        for ok in [
+            "Got it — logged this bug (flaw-1).",
+            "Hello! I am around later, what do you need?",
+            "Sure, I will look into it tonight.",
+        ] {
+            assert!(!looks_like_internal_error(ok), "{ok:?} is an answer");
+        }
+        for bad in [
+            "ssh tetris failed: connection refused",
+            "panicked at crates/lucina-server/src/chat.rs",
+            "Internal error: sqlite is locked",
+            "sudo: waydroid command not found",
+            "the agentd socket is not there",
+            "API key is invalid",
+            "the request timed out",
+            "Traceback (most recent call last)",
+        ] {
+            assert!(looks_like_internal_error(bad), "{bad:?} is a failure");
+        }
+    }
+
+    #[test]
+    fn a_reply_is_cut_to_what_fits_a_phone() {
+        assert_eq!(cap_reply("short one"), "short one");
+        let long = "x".repeat(REPLY_MAX + 50);
+        let capped = cap_reply(&long);
+        assert_eq!(capped.chars().count(), REPLY_MAX);
+        assert!(capped.ends_with("..."));
+        // Not cut mid-character: a reply of accents survives its own length.
+        let accented = "é".repeat(REPLY_MAX + 10);
+        assert_eq!(cap_reply(&accented).chars().count(), REPLY_MAX);
+    }
+
+    #[test]
+    fn one_sender_is_one_session_whatever_they_are_titled() {
+        assert_eq!(sender_slug("+45 66 77 87 02"), "4566778702");
+        assert_eq!(sender_slug("ShakkiHo"), "shakkoho");
+        assert_eq!(sender_slug("  Mor. "), "mor");
+        assert_eq!(sender_slug("👍 ❗"), "user", "nothing to key on");
+    }
+
+    // ---- the reply target
+
+    #[test]
+    fn a_reply_target_prefers_a_number_and_never_invents_one() {
+        let shakko = row("ShakkiHo", SenderRole::Trusted, true, true);
+        let t = ReplyTarget::for_message("ShakkiHo", &shakko);
+        assert_eq!(t.display, "ShakkiHo");
+        assert_eq!(t.phone, None, "a name is not a number");
+
+        // The title is a number: its digits are what a deep link needs.
+        let t = ReplyTarget::for_message("+45 66 77 87 02", &shakko);
+        assert_eq!(t.phone.as_deref(), Some("4566778702"));
+
+        // The allowlist's own phone is found behind the saved name.
+        let with_phone = AllowedSender {
+            phones: vec!["+45 12 34 56 78".into()],
+            ..row("Mor", SenderRole::Trusted, true, true)
+        };
+        let t = ReplyTarget::for_message("Mor", &with_phone);
+        assert_eq!(t.phone.as_deref(), Some("4512345678"));
+
+        // Too few digits to dial is not a phone number.
+        assert_eq!(ReplyTarget::for_message("12345", &shakko).phone, None);
+    }
+
+    // ---- the waydroid UI
+
+    /// WhatsApp's own view ids, named once so a test line stays readable.
+    const WA_PKG: &str = "com.whatsapp.w4b";
+    const NAME_ID: &str = "com.whatsapp.w4b:id/conversation_contact_name";
+    const SEND_ID: &str = "com.whatsapp.w4b:id/send";
+    const NOPE_ID: &str = "com.whatsapp.w4b:id/nope";
+
+    /// A dump with one conversation header and whatever else the caller needs.
+    fn dump(header: &str, extra: &str) -> String {
+        format!(
+            r#"<?xml version='1.0' encoding='UTF-8'?><hierarchy><node index="0" text="{header}" resource-id="{NAME_ID}" class="android.widget.TextView" bounds="[100,200][300,260]"/>{extra}</hierarchy>"#
+        )
+    }
+
+    #[test]
+    fn a_dump_is_read_attribute_by_attribute() {
+        // A `>` inside a value is what a naive scan would cut the tag at.
+        let xml = r#"<hierarchy><node text="a > b" resource-id="com.whatsapp.w4b:id/conversation_contact_name" bounds="[0,10][20,30]"/><node resource-id="com.whatsapp.w4b:id/send" bounds="[900,1800][1000,1900]"/><node resource-id="com.whatsapp.w4b:id/entry" bounds="[10,1880][20,1920]" enabled="false"/></hierarchy>"#;
+        let name = parse_xml_node_by_resource_id(xml, NAME_ID);
+        let name = name.expect("the header node");
+        assert_eq!(name.label(), "a > b");
+        assert_eq!(name.center(), Some((10, 20)));
+        assert_eq!(node_center(xml, SEND_ID), Some((950, 1850)));
+        assert!(parse_xml_node_by_resource_id(xml, NOPE_ID).is_none());
+        // A node with no bounds has nowhere to tap.
+        let bare = r#"<hierarchy><node resource-id="com.whatsapp.w4b:id/send"/></hierarchy>"#;
+        assert_eq!(node_center(bare, SEND_ID), None);
+        assert_eq!(ui_nodes(bare).len(), 1);
+        // An entity inside a name is decoded before it is compared.
+        let amp = dump("A &amp; B", "");
+        let found = parse_xml_node_by_resource_id(&amp, NAME_ID);
+        assert_eq!(found.expect("a node").label(), "A & B");
+    }
+
+    #[test]
+    fn the_open_chat_must_be_the_recipient_before_anything_is_typed() {
+        let by_number = ReplyTarget {
+            display: "+45 66 77 87 02".into(),
+            phone: Some("4566778702".into()),
+        };
+        let right = dump("+45 66 77 87 02", "");
+        assert!(verify_waydroid_header(&right, WA_PKG, &by_number).is_ok());
+        // The saved contact's name is the same person the notification numbered.
+        let named = ReplyTarget {
+            display: "Giuseppe".into(),
+            phone: Some("4566778702".into()),
+        };
+        let by_name = dump("Giuseppe", "");
+        assert!(verify_waydroid_header(&by_name, WA_PKG, &named).is_ok());
+        // Someone else's number open in front of us: stop, and say so in the only direction that may hear.
+        let other = dump("+45 11 22 33 44", "");
+        let wrong = verify_waydroid_header(&other, WA_PKG, &by_number);
+        let wrong = wrong.unwrap_err();
+        assert!(wrong.contains("nothing was sent"), "{wrong}");
+        assert!(wrong.contains("+45 11 22 33 44"), "{wrong}");
+        // A screen with no header at all is not a conversation.
+        let list = r#"<hierarchy><node bounds="[0,0][1,1]"/></hierarchy>"#;
+        assert!(verify_waydroid_header(list, WA_PKG, &by_number).is_err());
+    }
+
+    #[test]
+    fn a_chat_row_is_found_by_the_name_the_notification_carried() {
+        let xml = r#"<hierarchy>
+             <node resource-id="com.whatsapp.w4b:id/conversations_row_contact_name" text="Lena" bounds="[0,300][400,460]"/>
+             <node resource-id="com.whatsapp.w4b:id/conversations_row_contact_name" content-desc="ShakkiHo" bounds="[10,600][390,700]"/>
+           </hierarchy>"#;
+        // Case and spacing are WhatsApp's, not ours.
+        assert_eq!(
+            find_chat_row_center(xml, WA_PKG, " shakkoho "),
+            Some((200, 650))
+        );
+        assert_eq!(find_chat_row_center(xml, WA_PKG, "LENA"), Some((200, 380)));
+        assert_eq!(find_chat_row_center(xml, WA_PKG, "Nobody"), None);
+        assert_eq!(find_chat_row_center(xml, WA_PKG, "   "), None);
+        // A different app's ids are not these nodes.
+        assert_eq!(find_chat_row_center(xml, "com.whatsapp", "Lena"), None);
+    }
+
+    // ---- the waydroid commands
+
+    #[test]
+    fn a_link_carries_a_reply_without_carrying_anything_else() {
+        let reply = "Got it — logged this bug (flaw-1).";
+        let url = whatsapp_deep_link("4566778702", reply).unwrap();
+        assert!(url.starts_with("https://api.whatsapp.com/send?phone=4566778702&text="));
+        assert!(url.chars().all(|c| c.is_ascii()), "{url}");
+        assert!(!url.contains(' '), "a URL holds no raw space");
+        // The one `&` is the separator we wrote ourselves.
+        assert_eq!(url.matches('&').count(), 1, "{url}");
+        for bad in ["'", "\"", "`", ";", "|", "$", "\\", "(", ")"] {
+            assert!(!url.contains(bad), "a deep link may not hold {bad:?}");
+        }
+        assert_eq!(
+            url,
+            "https://api.whatsapp.com/send?phone=4566778702&text=Got%20it%20%E2%80%94%20logged%20this%20bug%20%28flaw-1%29."
+        );
+        assert_eq!(
+            whatsapp_deep_link("456677870", "a b").unwrap(),
+            "https://api.whatsapp.com/send?phone=456677870&text=a%20b"
+        );
+        // A number is digits, and long enough to dial.
+        assert!(whatsapp_deep_link("45 66 77", "hi").is_err());
+        assert!(whatsapp_deep_link("123456", "hi").is_err());
+        assert!(whatsapp_deep_link("", "hi").is_err());
+        assert!(whatsapp_deep_link("4566778702; rm -rf /", "hi").is_err());
+    }
+
+    #[test]
+    fn percent_encoding_is_rfc_3986() {
+        assert_eq!(percent_encode("abcABC012-._~"), "abcABC012-._~");
+        assert_eq!(percent_encode("a b"), "a%20b");
+        assert_eq!(percent_encode("ä"), "%C3%A4");
+        assert_eq!(percent_encode("'\"`$;\\"), "%27%22%60%24%3B%5C");
+        assert_eq!(percent_encode(""), "");
+    }
+
+    #[test]
+    fn only_what_android_can_type_reaches_input_text() {
+        assert_eq!(android_input_text("see you at 5"), "see%syou%sat%s5");
+        // Shell syntax and a quote are simply not sent.
+        assert_eq!(android_input_text("ok; rm -rf /"), "ok%srm%s-rf%s/");
+        assert_eq!(android_input_text("it's 100%"), "its%s100");
+        // `input text` cannot type non-ASCII at all: it is dropped rather than mangled.
+        assert_eq!(android_input_text("grüße"), "gre");
+        assert!(android_input_text("👍").is_empty());
+    }
+
+    #[test]
+    fn the_waydroid_commands_are_built_from_nothing_but_our_own_words() {
+        let s = WaydroidWhatsAppSender::new("tetris", "com.whatsapp.w4b").expect("safe config");
+        assert_eq!(
+            s.cmd_tap(100, 200),
+            "sudo waydroid shell -- input tap 100 200"
+        );
+        assert_eq!(s.cmd_home(), "sudo waydroid shell -- input keyevent 3");
+        let launch = s.cmd_launch();
+        assert!(launch.contains("monkey -p com.whatsapp.w4b"), "{launch}");
+        assert!(launch.contains("android.intent.category.LAUNCHER 1"));
+        assert!(s.cmd_dump().contains(WAYDROID_DUMP_PATH));
+        assert_eq!(s.id("send"), "com.whatsapp.w4b:id/send");
+
+        let url = whatsapp_deep_link("4566778702", "hi there").unwrap();
+        let view = s.cmd_view(&url).unwrap();
+        assert!(
+            view.starts_with("sudo waydroid shell -- am start -a android.intent.action.VIEW -d '"),
+            "{view}"
+        );
+        assert!(view.ends_with("' com.whatsapp.w4b"), "{view}");
+        assert!(view.contains(&url), "{view}");
+        // Anything that is not a plain URL never becomes a command line.
+        assert!(s.cmd_view("https://x.test/?a=';reboot").is_err());
+        assert_eq!(
+            s.cmd_text("it's; rm -rf /").unwrap(),
+            "sudo waydroid shell -- input text 'its%srm%s-rf%s/'"
+        );
+        // A reply with nothing typeable in it is refused before the phone is touched.
+        assert!(s.cmd_text("👍").is_none());
     }
 }
