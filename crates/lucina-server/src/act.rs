@@ -346,12 +346,20 @@ async fn workspace_task(
     let act = &st.cfg.act;
     let cwd = workspace(st);
     let title = format!("Lucina Agents: {}", clip(prompt, 60));
-    run(&AgentdHands, act, prompt, &title, &cwd, Timing::of(act), |answer| async move {
-        st.planner
-            .generate_skill_reply(t, skill, &answer, instruction)
-            .await
-            .map_err(|e| reply_failed(st, job_id, &e))
-    })
+    run(
+        &AgentdHands,
+        act,
+        prompt,
+        &title,
+        &cwd,
+        Timing::of(act),
+        |answer| async move {
+            st.planner
+                .generate_skill_reply(t, skill, &answer, instruction)
+                .await
+                .map_err(|e| reply_failed(st, job_id, &e))
+        },
+    )
     .await
 }
 

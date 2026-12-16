@@ -239,9 +239,14 @@ async fn the_workspace_jobs_go_through_lucina_agents() {
         None,
         "no daemon: the hospital has nothing to run the repair with"
     );
-    let e = act::project(&st, &turn("check the build logs"), "check the build logs", "job-1")
-        .await
-        .unwrap_err();
+    let e = act::project(
+        &st,
+        &turn("check the build logs"),
+        "check the build logs",
+        "job-1",
+    )
+    .await
+    .unwrap_err();
     assert!(e.contains("not reachable"), "{e}");
 
     // An empty prompt and smuggled hidden characters are refused before anything is started.
@@ -290,10 +295,7 @@ async fn the_workspace_jobs_go_through_lucina_agents() {
         c.dsh.enabled = false;
     });
     let b = jobs::blocker(&json!({"action": "cursor_task"}), &off.cfg.dsh).unwrap();
-    assert!(
-        b.starts_with("Project work is off on this runtime"),
-        "{b}"
-    );
+    assert!(b.starts_with("Project work is off on this runtime"), "{b}");
     assert!(b.ends_with("so I cannot run that action yet."), "{b}");
     assert_eq!(
         jobs::blocker(&json!({"action": "spreadsheet_update_task"}), &off.cfg.dsh).unwrap(),
@@ -317,7 +319,11 @@ async fn the_workspace_jobs_go_through_lucina_agents() {
         Some(Ok("the logs look fine".to_owned())),
         "the live notifier's repair is the agent's own answer"
     );
-    assert_eq!(d.started().len(), started_off + 1, "one agent for the repair");
+    assert_eq!(
+        d.started().len(),
+        started_off + 1,
+        "one agent for the repair"
+    );
 }
 
 // ------------------------------------------------- the retired dsh-remote transport
@@ -334,13 +340,19 @@ impl Respond for Dsh {
             "dsh_prompt" => ResponseTemplate::new(200)
                 .set_delay(Duration::from_millis(1500))
                 .set_body_json(text(json!({"status": "running"}))),
-            _ => ResponseTemplate::new(200).set_body_json(text(json!({"status": "completed", "output": "done: logs look fine"}))),
+            _ => ResponseTemplate::new(200).set_body_json(text(
+                json!({"status": "completed", "output": "done: logs look fine"}),
+            )),
         }
     }
 }
 
 fn cfg(url: String) -> DshConfig {
-    let mut c = DshConfig::from_lookup(&|k: &str| (k == "DSH_REMOTE_TOKEN").then(|| "t".to_owned()), true, "test");
+    let mut c = DshConfig::from_lookup(
+        &|k: &str| (k == "DSH_REMOTE_TOKEN").then(|| "t".to_owned()),
+        true,
+        "test",
+    );
     c.url = url;
     c.rpc_timeout = Duration::from_millis(300);
     c.poll = Duration::from_millis(50);
@@ -351,14 +363,28 @@ fn cfg(url: String) -> DshConfig {
 #[tokio::test]
 async fn a_slow_prompt_is_followed_by_its_request_id() {
     let server = MockServer::start().await;
-    Mock::given(wiremock::matchers::method("POST")).respond_with(Dsh).mount(&server).await;
-    let out = jobs::run_harness(&reqwest::Client::new(), &cfg(server.uri()), "check the logs").await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(Dsh)
+        .mount(&server)
+        .await;
+    let out = jobs::run_harness(
+        &reqwest::Client::new(),
+        &cfg(server.uri()),
+        "check the logs",
+    )
+    .await;
     assert_eq!(out.unwrap(), "done: logs look fine");
 }
 
 #[tokio::test]
 async fn a_refused_connection_says_so() {
-    let err = jobs::run_harness(&reqwest::Client::new(), &cfg("http://127.0.0.1:9".into()), "x").await.unwrap_err();
+    let err = jobs::run_harness(
+        &reqwest::Client::new(),
+        &cfg("http://127.0.0.1:9".into()),
+        "x",
+    )
+    .await
+    .unwrap_err();
     assert!(err.contains("connection refused"), "{err}");
 }
 

@@ -394,7 +394,10 @@ mod tests {
         let off = DshConfig::from_lookup(&get, false, "nezopt");
         let expected =
             "Project work is off on this runtime su nezopt (server AI), so I cannot run that action yet.";
-        assert_eq!(blocker(&json!({"action": "cursor_task"}), &off).unwrap(), expected);
+        assert_eq!(
+            blocker(&json!({"action": "cursor_task"}), &off).unwrap(),
+            expected
+        );
         assert_eq!(
             blocker(&json!({"action": "spreadsheet_update_task"}), &off).unwrap(),
             expected
