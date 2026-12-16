@@ -2122,6 +2122,47 @@ impl Manager {
     // -----------------------------------------------------------------------
     // Operations
 
+    /// Provider normalization and auto-routing (LA-C156): `qwen` is `lucinacode`; an empty
+    /// or `auto` provider tries qoder first and falls back to lucinacode, recording why.
+    /// Idempotent once `req.provider` names a real provider, so `prepare_create` may run it
+    /// before `supervise` looks the provider up (LA-C158): an MCP or agent caller's `auto`
+    /// resolves here, never reaches `supervise` as an unknown alias.
+    pub(crate) fn resolve_provider_alias(
+        &self,
+        req: &mut CreateRequest,
+    ) -> Result<(), ManagerError> {
+        if req.provider.eq_ignore_ascii_case("qwen") {
+            req.provider = "lucinacode".into();
+        }
+        if req.provider.trim().is_empty() || req.provider.eq_ignore_ascii_case("auto") {
+            let qoder_ready = self.provider_ready("qoder");
+            let qwen_ready = self.provider_ready("lucinacode");
+            if qoder_ready.0 {
+                req.provider = "qoder".into();
+                req.labels.insert("lucina.routing".into(), "auto".into());
+                req.labels
+                    .insert("lucina.fallback-provider".into(), "lucinacode".into());
+            } else if qwen_ready.0 {
+                req.provider = "lucinacode".into();
+                req.labels.insert("lucina.routing".into(), "auto".into());
+                req.labels
+                    .insert("lucina.fallback-from".into(), "qoder".into());
+                // The reason under both names (LA-C156, N9): secretary-mcp displays
+                // `lucina.fallback-reason`, and `routing-reason` stays for the diff read.
+                req.labels
+                    .insert("lucina.routing-reason".into(), qoder_ready.1.clone());
+                req.labels
+                    .insert("lucina.fallback-reason".into(), qoder_ready.1);
+            } else {
+                return Err(ManagerError::ProviderUnavailable(format!(
+                    "neither qoder nor lucinacode (qwen) can run this: qoder — {}; lucinacode — {}",
+                    qoder_ready.1, qwen_ready.1
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn create(&self, mut req: CreateRequest) -> Result<AgentSnapshot, ManagerError> {
         if let Some(key) = req.idempotency_key.as_deref() {
             if let Some(id) = self.inner.store.find_by_idempotency_key(key)? {
@@ -2188,37 +2229,7 @@ impl Manager {
             }
             return self.snapshot(&snap.id);
         }
-        // Provider normalization and auto-routing (LA-C156): `qwen` is `lucinacode`; an empty
-        // or `auto` provider tries qoder first and falls back to lucinacode, recording why.
-        if req.provider.eq_ignore_ascii_case("qwen") {
-            req.provider = "lucinacode".into();
-        }
-        if req.provider.trim().is_empty() || req.provider.eq_ignore_ascii_case("auto") {
-            let qoder_ready = self.provider_ready("qoder");
-            let qwen_ready = self.provider_ready("lucinacode");
-            if qoder_ready.0 {
-                req.provider = "qoder".into();
-                req.labels.insert("lucina.routing".into(), "auto".into());
-                req.labels
-                    .insert("lucina.fallback-provider".into(), "lucinacode".into());
-            } else if qwen_ready.0 {
-                req.provider = "lucinacode".into();
-                req.labels.insert("lucina.routing".into(), "auto".into());
-                req.labels
-                    .insert("lucina.fallback-from".into(), "qoder".into());
-                // The reason under both names (LA-C156, N9): secretary-mcp displays
-                // `lucina.fallback-reason`, and `routing-reason` stays for the diff read.
-                req.labels
-                    .insert("lucina.routing-reason".into(), qoder_ready.1.clone());
-                req.labels
-                    .insert("lucina.fallback-reason".into(), qoder_ready.1);
-            } else {
-                return Err(ManagerError::ProviderUnavailable(format!(
-                    "neither qoder nor lucinacode (qwen) can run this: qoder — {}; lucinacode — {}",
-                    qoder_ready.1, qwen_ready.1
-                )));
-            }
-        }
+        self.resolve_provider_alias(&mut req)?;
         let (provider_id, model) = split_provider(&req.provider, req.model.clone());
         if !req.claude_session
             && (req.external || provider_id == ext::PROVIDER || ext::is_session(&provider_id))

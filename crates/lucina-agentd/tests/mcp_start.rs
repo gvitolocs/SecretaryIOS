@@ -407,6 +407,64 @@ fn a_missing_workspace_is_refused_before_a_slot_is_taken() {
 }
 
 #[test]
+fn mcp_caller_auto_provider_resolves_through_prepare_create() {
+    let e = Env::start();
+    let (_, wt) = e.repo("AutoProvider");
+
+    // LA-C158: an MCP caller's `auto` is resolved in `prepare_create`, before `supervise`
+    // looks the provider up. The test daemon runs `--no-real-providers` with only the dev
+    // mocks, so neither qoder nor lucinacode is registered: the create must answer 503
+    // PROVIDER_TRIPPED from the resolver — never the old 400 UNKNOWN_PROVIDER naming the
+    // alias itself, which is what `supervise` answered when it saw `auto` first.
+    for provider in ["auto", ""] {
+        let body = json!({
+            "provider": provider,
+            "cwd": wt.display().to_string(),
+            "prompt": "hi",
+            "queue": true,
+        });
+        let (status, out) = e.post("/agents", "mcp:chatgpt", None, &body);
+        assert_eq!(status, 503, "provider {provider:?}: {out}");
+        assert_eq!(
+            out["error"]["code"].as_str(),
+            Some("PROVIDER_TRIPPED"),
+            "provider {provider:?}: {out}"
+        );
+        let message = out["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("neither qoder nor lucinacode"),
+            "provider {provider:?}: {out}"
+        );
+        assert!(
+            !message.contains("Unknown agent provider"),
+            "provider {provider:?}: {out}"
+        );
+    }
+
+    // The `qwen` alias is normalized to `lucinacode` before `supervise` too, so the refusal
+    // names the resolved provider, not the alias.
+    let body = json!({
+        "provider": "qwen",
+        "cwd": wt.display().to_string(),
+        "prompt": "hi",
+        "queue": true,
+    });
+    let (status, out) = e.post("/agents", "mcp:chatgpt", None, &body);
+    assert_eq!(status, 400, "{out}");
+    assert_eq!(
+        out["error"]["code"].as_str(),
+        Some("UNKNOWN_PROVIDER"),
+        "{out}"
+    );
+    let message = out["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("lucinacode"),
+        "the alias resolved before supervise: {out}"
+    );
+    assert!(!message.contains("qwen"), "{out}");
+}
+
+#[test]
 fn work_logs_for_an_unknown_job_is_not_found() {
     let e = Env::start();
     let (status, out) = http(

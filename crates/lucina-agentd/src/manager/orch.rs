@@ -250,6 +250,9 @@ impl Manager {
         }
         // Only the owner opts an agent into the Juno shell tool; an agent or an MCP token can't hand it on.
         req.labels.remove(super::JUNO_LABEL);
+        // LA-C158: resolve `auto`/`qwen` before `supervise` looks the provider up — and after
+        // the agent label scrub above, so the routing labels `resolve_provider_alias` sets survive.
+        self.resolve_provider_alias(req)?;
         let mut mode = req.mode_id.take();
         self.supervise(&req.provider, &mut mode)?;
         req.mode_id = mode;
