@@ -508,6 +508,17 @@ async fn handle(
         ("POST", ["v1", "computer", "browser"]) if device_ok(&headers) => {
             if body["url"] == "https://down.example.com" {
                 err(StatusCode::SERVICE_UNAVAILABLE, "browser_unavailable")
+            } else if body["url"] == "https://slow.example.com" {
+                // A transport refusal Lucina diagnosed herself: her code, her
+                // `expected` and `hint`, and the tab it happened on (LS-C020).
+                lucina_diag(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "browser_unavailable",
+                    "[BROWSER_TIMEOUT] Lucinet did not answer in time.\nin: Lucinet tab #3 \"GitHub\" (https://github.com/nexu/SecretaryIOS) [4 tabs open]\nexpected: Lucinet to answer within `timeout_ms`\nhint: Retry with a larger `timeout_ms`, or check that Lucinet is running on tetris.",
+                    "BROWSER_TIMEOUT",
+                    "Lucinet to answer within `timeout_ms`",
+                    "Retry with a larger `timeout_ms`, or check that Lucinet is running on tetris.",
+                )
             } else if body["action"] == "act" && body["node_id"] == "0123456789abcdef" {
                 // A refusal Lucina rendered herself: her code, her words, the tab.
                 lucina_diag(

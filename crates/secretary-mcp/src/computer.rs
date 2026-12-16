@@ -901,8 +901,14 @@ fn wait(v: Option<u64>) -> Duration {
 }
 
 /// A refusal the model can act on: what the call has to be and what to do
-/// instead, so it does not simply repeat it (LS-C020).
+/// instead, so it does not simply repeat it (LS-C020). A refusal that already
+/// arrived with Lucina's own diagnostic keeps her code, her `expected` and her
+/// `hint` and the tab it happened on; only one with nothing structured in it is
+/// answered with the paragraph below.
 fn refusal(e: crate::backend::BackendError) -> ToolError {
+    if has_diagnostic(&e) {
+        return ToolError::from(e);
+    }
     match e.code.as_str() {
         "owner_driving" => ToolError::diag(
             "OWNER_DRIVING",
@@ -948,12 +954,21 @@ fn refusal(e: crate::backend::BackendError) -> ToolError {
     }
 }
 
+/// Where a browser step runs, for a refusal that names no tab of its own.
+const BROWSER_CONTEXT: &str = "Lucinet on Lucina's PC (tetris), browser_action";
+
+/// Lucina sent a structured diagnostic for this refusal: her own code, or the
+/// tab it happened on. Both are hers, so both are kept as they are (LS-C020).
+fn has_diagnostic(e: &crate::backend::BackendError) -> bool {
+    e.diag_code.as_deref().is_some_and(|c| !c.is_empty()) || e.lucinet_tab.is_some()
+}
+
 /// A refusal of a browser step: Lucina's own code, her `expected` and her `hint`
 /// when she sent them, and the Lucinet tab it happened on beside them (LS-C020).
 fn browser_refusal(e: crate::backend::BackendError) -> ToolError {
     let mut t = refusal(e);
     if t.0.context.is_none() {
-        t = t.with_context("Lucinet on Lucina's PC (tetris), browser_action");
+        t = t.with_context(BROWSER_CONTEXT);
     }
     t
 }
@@ -1434,6 +1449,75 @@ mod tests {
         assert!(!job_id_ok(""));
         assert_eq!(wait(Some(500)), Duration::from_secs(MAX_WAIT_SECS));
         assert_eq!(wait(None), Duration::from_secs(45));
+    }
+
+    /// LS-C020 (F2): a browser refusal that already arrived with Lucina's own
+    /// diagnostic keeps her code, her `expected` and her `hint`, and the tab it
+    /// happened on, instead of being flattened into the generic paragraph.
+    #[test]
+    fn a_browser_refusal_keeps_lucinas_diagnostic_and_tab() {
+        let tab = "Lucinet tab #3 \"GitHub\" (https://github.com/nexu/SecretaryIOS) [4 tabs open]";
+        let e = crate::backend::BackendError {
+            status: 503,
+            code: "browser_unavailable".to_owned(),
+            message: format!(
+                "[BROWSER_TIMEOUT] Lucinet did not answer in time.\nin: {tab}\nexpected: Lucinet to answer within `timeout_ms`\nhint: Retry with a larger `timeout_ms`."
+            ),
+            retry_after: None,
+            diag_code: Some("BROWSER_TIMEOUT".to_owned()),
+            expected: Some("Lucinet to answer within `timeout_ms`".to_owned()),
+            hint: Some("Retry with a larger `timeout_ms`.".to_owned()),
+            lucinet_tab: Some(tab.to_owned()),
+        };
+        let t = browser_refusal(e);
+        // Her code survives the bridge, not the generic `BROWSER_UNAVAILABLE`.
+        assert_eq!(t.0.code, "BROWSER_TIMEOUT");
+        assert!(t.0.message.contains("Lucinet did not answer in time"));
+        // The tab stays visible, and her own wording is not replaced.
+        assert!(
+            t.0.render().contains("in: Lucinet tab #3"),
+            "{}",
+            t.0.render()
+        );
+        assert_eq!(
+            t.0.expected.as_deref(),
+            Some("Lucinet to answer within `timeout_ms`")
+        );
+        assert_eq!(
+            t.0.hint.as_deref(),
+            Some("Retry with a larger `timeout_ms`.")
+        );
+        assert!(
+            !t.0.message.contains("not reachable right now"),
+            "the generic paragraph must not be substituted: {}",
+            t.0.render()
+        );
+    }
+
+    /// A refusal that arrived with no diagnostic of hers is still answered with
+    /// the paragraph that says what to do about it.
+    #[test]
+    fn a_browser_refusal_without_a_diagnostic_is_answered_in_words() {
+        let e = crate::backend::BackendError {
+            status: 503,
+            code: "browser_unavailable".to_owned(),
+            message: "browser_unavailable".to_owned(),
+            retry_after: None,
+            diag_code: None,
+            expected: None,
+            hint: None,
+            lucinet_tab: None,
+        };
+        let t = browser_refusal(e);
+        assert_eq!(t.0.code, "BROWSER_UNAVAILABLE");
+        assert!(
+            t.0.message.contains("not reachable right now"),
+            "{}",
+            t.0.render()
+        );
+        assert_eq!(t.0.context.as_deref(), Some(BROWSER_CONTEXT));
+        assert!(t.0.expected.is_some());
+        assert!(t.0.hint.is_some());
     }
 
     /// A host must be a real dotted name, not a bare label or a trailing dot,

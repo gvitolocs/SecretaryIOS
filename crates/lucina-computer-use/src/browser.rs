@@ -68,7 +68,8 @@ const KEYS: [&str; 9] = [
     "Space",
 ];
 /// Why nothing was sent when no endpoint is configured.
-const NO_ENDPOINT: &str = "no Lucinet endpoint: set LUCINA_BROWSER_SOCKET, LUCINA_BROWSER_ADDR or LUCINA_BROWSER_SSH";
+const NO_ENDPOINT: &str =
+    "no Lucinet endpoint: set LUCINA_BROWSER_SOCKET, LUCINA_BROWSER_ADDR or LUCINA_BROWSER_SSH";
 
 /// One tab as Lucinet reports it: its number, its title, its address and whether
 /// it is the one drawn (`shown`).
@@ -184,7 +185,8 @@ impl LucinetTabContext {
         if active_tab_id.is_none() && title.is_none() && url.is_none() && tabs.is_empty() {
             return None;
         }
-        let summary = format_tab_summary(active_tab_id, title.as_deref(), url.as_deref(), tab_count);
+        let summary =
+            format_tab_summary(active_tab_id, title.as_deref(), url.as_deref(), tab_count);
         Some(Self {
             active_tab_id,
             title,
@@ -289,7 +291,8 @@ pub(crate) fn refusal_code(msg: &str) -> &'static str {
         || l.contains("not found")
         || l.contains("does not exist")
         || l.contains("stale");
-    if (l.contains("time") && (l.contains("out") || l.contains("exceed"))) || l.contains("timeout") {
+    if (l.contains("time") && (l.contains("out") || l.contains("exceed"))) || l.contains("timeout")
+    {
         "BROWSER_TIMEOUT"
     } else if gone && l.contains("node") {
         "BROWSER_NODE_NOT_FOUND"
@@ -305,7 +308,10 @@ pub(crate) fn refusal_code(msg: &str) -> &'static str {
 /// The code a transport failure (a dead socket, a timeout) carries.
 pub(crate) fn transport_code(msg: &str) -> &'static str {
     let l = msg.to_lowercase();
-    if l.contains("in time") || l.contains("timed out") || l.contains("timeout") || l.contains("wait")
+    if l.contains("in time")
+        || l.contains("timed out")
+        || l.contains("timeout")
+        || l.contains("wait")
     {
         "BROWSER_TIMEOUT"
     } else if l.contains("eval") {
@@ -319,7 +325,9 @@ pub(crate) fn transport_code(msg: &str) -> &'static str {
 /// message names.
 pub(crate) fn request_repair(msg: &str) -> (Option<&'static str>, &'static str) {
     let l = msg.to_lowercase();
-    let gone = l.contains("no such") || l.contains("not found") || l.contains("does not exist")
+    let gone = l.contains("no such")
+        || l.contains("not found")
+        || l.contains("does not exist")
         || l.contains("stale");
     if l.contains("url") {
         (
@@ -517,7 +525,10 @@ impl BrowserEndpoint {
     fn ssh_destination(&self) -> Result<String, Error> {
         match self {
             Self::Ssh { host, user: None } => Ok(ssh_word(host, "LUCINA_BROWSER_SSH")?),
-            Self::Ssh { host, user: Some(u) } => Ok(format!(
+            Self::Ssh {
+                host,
+                user: Some(u),
+            } => Ok(format!(
                 "{}@{}",
                 ssh_word(u, "LUCINA_BROWSER_SSH_USER")?,
                 ssh_word(host, "LUCINA_BROWSER_SSH")?
@@ -990,7 +1001,9 @@ impl BrowserRequest {
                 let id = need(&self.node_id, "node_id")?;
                 need(&self.node_action, "node_action")?;
                 if id.len() != 16
-                    || !id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                 {
                     return Err(
                         "node_id must be 16 lowercase hex characters taken from a fresh tree or find"
@@ -1037,9 +1050,7 @@ impl BrowserRequest {
                         return Err("inspect needs both x and y (or neither)".to_string());
                     }
                 } else if self.selector.is_none() && self.overlays != Some(true) {
-                    return Err(
-                        "inspect needs x and y, a selector, or overlays: true".to_string(),
-                    );
+                    return Err("inspect needs x and y, a selector, or overlays: true".to_string());
                 }
                 check_limit(self.limit, 256)?;
             }
@@ -1122,8 +1133,7 @@ fn check_limit(limit: Option<u32>, max: u32) -> Result<(), String> {
 
 /// One round trip on an open `lucina-ax` connection: the reply value and the tab
 /// it named, or the failure and the tab that was known when it failed.
-type Answered =
-    Result<(Value, Option<LucinetTabContext>), (Error, Option<LucinetTabContext>)>;
+type Answered = Result<(Value, Option<LucinetTabContext>), (Error, Option<LucinetTabContext>)>;
 
 /// One direct browser call on her PC ([`run_browser_on`] on whatever the
 /// environment names).
@@ -1163,9 +1173,7 @@ pub async fn run_browser_on(
                 .map_err(|e| Error::BrowserUnavailable(format!("{addr}: {e}")))?;
             on_socket(stream, req, limit).await
         }
-        BrowserEndpoint::Ssh { .. } => {
-            over_ssh(endpoint, &req.ctl_command(), req, limit).await
-        }
+        BrowserEndpoint::Ssh { .. } => over_ssh(endpoint, &req.ctl_command(), req, limit).await,
         BrowserEndpoint::Missing(why) => Err(Error::BrowserUnavailable(why.clone())),
     }
 }
@@ -1189,7 +1197,14 @@ where
     let res: Answered = if !matches!(req.action, BrowserAction::Act) {
         round_trip(&mut buf, &mut writer, &req.payload().to_string(), left()).await
     } else {
-        match round_trip(&mut buf, &mut writer, &json!({"op": "tree"}).to_string(), left()).await {
+        match round_trip(
+            &mut buf,
+            &mut writer,
+            &json!({"op": "tree"}).to_string(),
+            left(),
+        )
+        .await
+        {
             Ok((tree, _)) => match tree.get("version").filter(|v| !v.is_null()).cloned() {
                 Some(version) => {
                     let mut act = req.payload();
@@ -1291,9 +1306,7 @@ where
                     }
                     return parse_answer(t);
                 }
-                Err(e) => {
-                    return Err((Error::BrowserUnavailable(format!("Lucinet: {e}")), None))
-                }
+                Err(e) => return Err((Error::BrowserUnavailable(format!("Lucinet: {e}")), None)),
             }
         }
     };
@@ -1363,7 +1376,11 @@ async fn over_ssh(
             Ok(out)
         }
         Err((e, tab)) => {
-            let tab = if tab.is_some() { tab } else { probe_ssh(endpoint, req).await };
+            let tab = if tab.is_some() {
+                tab
+            } else {
+                probe_ssh(endpoint, req).await
+            };
             Err(with_tab(e, tab))
         }
     }
@@ -1371,10 +1388,7 @@ async fn over_ssh(
 
 /// A best-effort `status` on a fresh ssh call for the active tab, never the one
 /// that just failed.
-async fn probe_ssh(
-    endpoint: &BrowserEndpoint,
-    req: &BrowserRequest,
-) -> Option<LucinetTabContext> {
+async fn probe_ssh(endpoint: &BrowserEndpoint, req: &BrowserRequest) -> Option<LucinetTabContext> {
     if matches!(req.action, BrowserAction::Status) {
         return None;
     }
@@ -1412,30 +1426,34 @@ async fn ssh_exec(endpoint: &BrowserEndpoint, command: &str, limit: Duration) ->
         Ok(Err(e)) => return Err((Error::BrowserUnavailable(format!("ssh: {e}")), None)),
         Err(_) => {
             return Err((
-                Error::BrowserUnavailable("lucinet-ctl over ssh did not answer in time".to_string()),
+                Error::BrowserUnavailable(
+                    "lucinet-ctl over ssh did not answer in time".to_string(),
+                ),
                 None,
             ))
         }
     };
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let first = err
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars().take(200)
-            .collect::<String>();
+        // `ssh`'s own stderr names the key, the host and the home directory, so it
+        // stays in the log and the model gets a fixed phrase (LS-C020).
+        tracing::debug!(
+            target: "lucina_browser",
+            exit = ?out.status.code(),
+            stderr = %String::from_utf8_lossy(&out.stderr),
+            "lucinet-ctl over ssh failed"
+        );
         return Err((
-            Error::BrowserUnavailable(format!("lucinet-ctl over ssh failed: {first}")),
+            Error::BrowserUnavailable(format!(
+                "lucinet-ctl over ssh failed (exit {})",
+                out.status
+                    .code()
+                    .map_or_else(|| "?".to_owned(), |c| c.to_string())
+            )),
             None,
         ));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let line = match stdout
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-    {
+    let line = match stdout.lines().map(str::trim).find(|l| !l.is_empty()) {
         Some(l) => l,
         None => {
             return Err((
@@ -1455,8 +1473,7 @@ fn ssh_word(s: &str, what: &str) -> Result<String, Error> {
     let ok = !t.is_empty()
         && !t.starts_with('-')
         && t.len() <= 64
-        && t
-            .bytes()
+        && t.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-');
     if ok {
         Ok(t.to_owned())
@@ -1592,10 +1609,10 @@ mod tests {
 
     /// A Lucinet that answers the first line with a reply that names no tab, and
     /// the `status` probe on the same connection with the active tab.
-    async fn answer_then_status(first: &str, status: &str) -> (
-        tokio::task::JoinHandle<()>,
-        std::net::SocketAddr,
-    ) {
+    async fn answer_then_status(
+        first: &str,
+        status: &str,
+    ) -> (tokio::task::JoinHandle<()>, std::net::SocketAddr) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (first, status) = (first.to_owned(), status.to_owned());
@@ -1613,7 +1630,11 @@ mod tests {
             let mut probe = String::new();
             buf.read_line(&mut probe).await.unwrap();
             let asked: Value = serde_json::from_str(probe.trim()).unwrap();
-            assert_eq!(asked, json!({"op": "status"}), "the tab is read with a status probe");
+            assert_eq!(
+                asked,
+                json!({"op": "status"}),
+                "the tab is read with a status probe"
+            );
             writer
                 .write_all(format!("{status}\n").as_bytes())
                 .await
@@ -1805,9 +1826,7 @@ mod tests {
 
     #[tokio::test]
     async fn lucinas_own_refusal_comes_back_as_a_bad_request() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -1837,7 +1856,10 @@ mod tests {
     #[test]
     fn the_payload_is_the_lucina_ax_line_and_only_what_the_op_reads() {
         assert_eq!(status().payload(), json!({"op": "status"}));
-        assert_eq!(req(json!({"action": "tree"})).payload(), json!({"op": "tree"}));
+        assert_eq!(
+            req(json!({"action": "tree"})).payload(),
+            json!({"op": "tree"})
+        );
         assert_eq!(
             req(json!({"action": "screenshot"})).payload(),
             json!({"op": "screenshot", "path": "/run/lucina/net/browser-shot.png"})
@@ -1847,8 +1869,7 @@ mod tests {
             json!({"op": "console", "limit": 20})
         );
         assert_eq!(
-            req(json!({"action": "find", "query": "wolt", "role": "link", "limit": 30}))
-                .payload(),
+            req(json!({"action": "find", "query": "wolt", "role": "link", "limit": 30})).payload(),
             json!({"op": "find", "query": "wolt", "role": "link", "limit": 30})
         );
         // The tabs are one op with an action of its own, and numbered tabs.
@@ -1989,7 +2010,15 @@ mod tests {
 
     #[test]
     fn only_looking_is_read_only() {
-        for action in ["status", "tree", "find", "tabs_list", "screenshot", "console", "inspect"] {
+        for action in [
+            "status",
+            "tree",
+            "find",
+            "tabs_list",
+            "screenshot",
+            "console",
+            "inspect",
+        ] {
             assert!(!req(json!({"action": action})).is_mutating(), "{action}");
         }
         for action in [
@@ -2045,7 +2074,10 @@ mod tests {
         act.node_id = Some("0123456789abcdef".to_owned());
         assert!(act.validate().is_ok());
         act.node_action = Some("cli\nck".to_owned());
-        assert!(act.validate().is_err(), "a control character in node_action");
+        assert!(
+            act.validate().is_err(),
+            "a control character in node_action"
+        );
 
         let mut press = req(json!({"action": "press"}));
         for key in ["a", "", "Return", "ctrl+c", "enter"] {
@@ -2116,12 +2148,22 @@ mod tests {
         for word in ["tetris", "tetris.local", "nez-1", "a_b.c"] {
             assert_eq!(ssh_word(word, "LUCINA_BROWSER_SSH").unwrap(), word);
         }
-        for word in ["", "tetris; rm -rf /", "tetris && id", "a b", "x'.y", "$(id)"] {
+        for word in [
+            "",
+            "tetris; rm -rf /",
+            "tetris && id",
+            "a b",
+            "x'.y",
+            "$(id)",
+        ] {
             assert!(ssh_word(word, "LUCINA_BROWSER_SSH").is_err(), "{word}");
         }
         assert_eq!(shell_quote("plain"), "'plain'");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
-        assert_eq!(shell_quote("'; shutdown now; '"), "''\\''; shutdown now; '\\'''");
+        assert_eq!(
+            shell_quote("'; shutdown now; '"),
+            "''\\''; shutdown now; '\\'''"
+        );
         assert_eq!(
             shell_quote(r#"{"action":"press","key":"Enter"}"#),
             r#"'{"action":"press","key":"Enter"}'"#
@@ -2137,12 +2179,10 @@ mod tests {
             "node_id": "0123456789abcdef",
             "node_action": "click"
         }));
-        let out = on_socket(stream, &act, Duration::from_secs(20)).await.unwrap();
-        assert_eq!(
-            out["op"],
-            json!("act"),
-            "the engine echoes the act it ran"
-        );
+        let out = on_socket(stream, &act, Duration::from_secs(20))
+            .await
+            .unwrap();
+        assert_eq!(out["op"], json!("act"), "the engine echoes the act it ran");
         assert_eq!(out["id"], json!("0123456789abcdef"));
         assert_eq!(out["action"], json!("click"));
         assert_eq!(
@@ -2162,11 +2202,12 @@ mod tests {
     async fn a_refusal_that_only_says_ok_false_is_a_bad_request() {
         for (answer, why) in [
             (r#"{"ok": false, "error": "no such node"}"#, "no such node"),
-            (r#"{"ok": false, "why": "the page moved on"}"#, "the page moved on"),
+            (
+                r#"{"ok": false, "why": "the page moved on"}"#,
+                "the page moved on",
+            ),
         ] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -2370,16 +2411,30 @@ mod tests {
 
     #[test]
     fn a_limit_out_of_range_is_refused() {
-        assert!(req(json!({"action": "find", "limit": 0})).validate().is_err());
-        assert!(req(json!({"action": "find", "limit": 257})).validate().is_err());
-        assert!(req(json!({"action": "find", "limit": 256})).validate().is_ok());
-        assert!(req(json!({"action": "console", "limit": 0})).validate().is_err());
-        assert!(req(json!({"action": "console", "limit": 101})).validate().is_err());
-        assert!(req(json!({"action": "inspect", "x": 1, "y": 2, "limit": 0}))
+        assert!(req(json!({"action": "find", "limit": 0}))
             .validate()
             .is_err());
+        assert!(req(json!({"action": "find", "limit": 257}))
+            .validate()
+            .is_err());
+        assert!(req(json!({"action": "find", "limit": 256}))
+            .validate()
+            .is_ok());
+        assert!(req(json!({"action": "console", "limit": 0}))
+            .validate()
+            .is_err());
+        assert!(req(json!({"action": "console", "limit": 101}))
+            .validate()
+            .is_err());
+        assert!(
+            req(json!({"action": "inspect", "x": 1, "y": 2, "limit": 0}))
+                .validate()
+                .is_err()
+        );
         // Unset stays allowed.
-        assert!(req(json!({"action": "find", "query": "x"})).validate().is_ok());
+        assert!(req(json!({"action": "find", "query": "x"}))
+            .validate()
+            .is_ok());
     }
 
     #[test]
@@ -2389,7 +2444,10 @@ mod tests {
             assert!(ssh_word(word, "LUCINA_BROWSER_SSH").is_err(), "{word}");
         }
         // A hyphen inside the name is still a name.
-        assert_eq!(ssh_word("tetris-eu", "LUCINA_BROWSER_SSH").unwrap(), "tetris-eu");
+        assert_eq!(
+            ssh_word("tetris-eu", "LUCINA_BROWSER_SSH").unwrap(),
+            "tetris-eu"
+        );
     }
 
     #[tokio::test]
@@ -2412,7 +2470,9 @@ mod tests {
             "node_action": "click"
         }));
         let stream = TcpStream::connect(addr).await.unwrap();
-        let e = on_socket(stream, &act, Duration::from_secs(20)).await.unwrap_err();
+        let e = on_socket(stream, &act, Duration::from_secs(20))
+            .await
+            .unwrap_err();
         // The tab could not be read either, so the plain variant survives.
         assert_eq!(
             e,
@@ -2465,7 +2525,11 @@ mod tests {
         let tab = LucinetTabContext::from_lucinet_reply(&reply).expect("a tabs list names tabs");
         assert_eq!(tab.tab_count, Some(2));
         assert_eq!(tab.tabs.len(), 2);
-        assert_eq!(tab.active_tab_id, Some(1), "with no tab shown the first stands in");
+        assert_eq!(
+            tab.active_tab_id,
+            Some(1),
+            "with no tab shown the first stands in"
+        );
         assert!(tab.is_complete());
     }
 
@@ -2474,10 +2538,14 @@ mod tests {
         // A reply that names the page but not the tab count is not enough on its
         // own; a status probe supplies the count and the active id, while the page
         // the action reported is kept.
-        let base =
-            LucinetTabContext::from_lucinet_reply(&json!({"ok": true, "url": "https://b.example", "title": "B"}))
-                .unwrap();
-        assert!(!base.is_complete(), "a bare url with no tab count needs a probe");
+        let base = LucinetTabContext::from_lucinet_reply(
+            &json!({"ok": true, "url": "https://b.example", "title": "B"}),
+        )
+        .unwrap();
+        assert!(
+            !base.is_complete(),
+            "a bare url with no tab count needs a probe"
+        );
         let probe = LucinetTabContext::from_lucinet_reply(&json!({
             "ok": true,
             "tabs": [{"id": 5, "url": "https://b.example"}]
@@ -2487,12 +2555,18 @@ mod tests {
         assert_eq!(merged.tab_count, Some(1));
         assert_eq!(merged.active_tab_id, Some(5));
         assert_eq!(merged.url.as_deref(), Some("https://b.example"));
-        assert_eq!(merged.title.as_deref(), Some("B"), "the action's own title wins");
+        assert_eq!(
+            merged.title.as_deref(),
+            Some("B"),
+            "the action's own title wins"
+        );
     }
 
     #[test]
     fn a_reply_with_no_page_and_no_tabs_carries_no_tab_context() {
-        assert!(LucinetTabContext::from_lucinet_reply(&json!({"ok": true, "version": 7})).is_none());
+        assert!(
+            LucinetTabContext::from_lucinet_reply(&json!({"ok": true, "version": 7})).is_none()
+        );
         assert!(LucinetTabContext::from_lucinet_reply(&json!("not an object")).is_none());
     }
 
@@ -2593,6 +2667,9 @@ mod tests {
         .expect("a url is a tab");
         assert_eq!(tab.active_tab_id, None);
         assert_eq!(tab.tab_count, None);
-        assert_eq!(tab.summary, "Lucinet active tab (https://lucina.test/start)");
+        assert_eq!(
+            tab.summary,
+            "Lucinet active tab (https://lucina.test/start)"
+        );
     }
 }

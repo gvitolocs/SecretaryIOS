@@ -15,7 +15,7 @@
 use lucina_computer_use::browser::{
     run_browser, BrowserRequest, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS,
 };
-use serde_json::{json, Value};
+use serde_json::{json, to_value, Value};
 
 use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
 
@@ -61,7 +61,9 @@ impl Tool for BrowserTool {
             .find(|v| !v.is_empty())
             .unwrap_or("");
         let what: String = what.chars().take(80).collect();
-        format!("browser {} {}", s("action"), what).trim_end().to_owned()
+        format!("browser {} {}", s("action"), what)
+            .trim_end()
+            .to_owned()
     }
 
     async fn call(&self, args: Value, _ctx: &Ctx) -> ToolResult {
@@ -77,11 +79,13 @@ impl Tool for BrowserTool {
 /// message (which already names the active tab), where it happened, and the
 /// expectation and hint that repair it.
 fn browser_error(r: &BrowserRequest, e: lucina_computer_use::Error) -> ToolError {
-    let mut err = ToolError::diag(e.diag_code(), e.to_string()).with_context(json!({
-        "tool": "browser",
-        "action": r.action.as_str(),
-        "lucinet_tab": e.lucinet_tab(),
-    }));
+    let mut context = json!({"tool": "browser", "action": r.action.as_str()});
+    if let Some(tab) = e.lucinet_tab() {
+        if let Ok(v) = to_value(tab) {
+            context["lucinet_tab"] = v;
+        }
+    }
+    let mut err = ToolError::diag(e.diag_code(), e.to_string()).with_context(context);
     if let Some(expected) = e.expected() {
         err = err.with_expected(expected);
     }
@@ -115,7 +119,11 @@ mod tests {
     use lucina_computer_use::browser::{BrowserRequest, LucinetTabContext};
 
     fn ctx(dir: &std::path::Path) -> Ctx {
-        Ctx::new(Arc::new(ToolEnv::new(dir, chrono_tz::Europe::Rome)), "web", "s1")
+        Ctx::new(
+            Arc::new(ToolEnv::new(dir, chrono_tz::Europe::Rome)),
+            "web",
+            "s1",
+        )
     }
 
     async fn call(body: Value, c: &Ctx) -> ToolResult {
@@ -180,10 +188,19 @@ mod tests {
     fn a_call_gets_lucinet_own_timeout_plus_the_connect() {
         let limit = |v: Value| BrowserTool.time_limit(&v);
         assert_eq!(limit(json!({"action": "status"})).as_secs(), 25);
-        assert_eq!(limit(json!({"action": "navigate", "timeout_ms": 30000})).as_secs(), 45);
-        assert_eq!(limit(json!({"action": "navigate", "timeout_ms": 60000})).as_secs(), 75);
+        assert_eq!(
+            limit(json!({"action": "navigate", "timeout_ms": 30000})).as_secs(),
+            45
+        );
+        assert_eq!(
+            limit(json!({"action": "navigate", "timeout_ms": 60000})).as_secs(),
+            75
+        );
         // More than Lucinet accepts: the request itself is clamped to 60 s.
-        assert_eq!(limit(json!({"action": "navigate", "timeout_ms": 999999})).as_secs(), 75);
+        assert_eq!(
+            limit(json!({"action": "navigate", "timeout_ms": 999999})).as_secs(),
+            75
+        );
     }
 
     #[test]
@@ -204,7 +221,10 @@ mod tests {
             BrowserTool.summarize(&json!({"action": "find", "query": "wolt"})),
             "browser find wolt"
         );
-        assert_eq!(BrowserTool.summarize(&json!({"action": "status"})), "browser status");
+        assert_eq!(
+            BrowserTool.summarize(&json!({"action": "status"})),
+            "browser status"
+        );
     }
 
     #[tokio::test]
@@ -228,7 +248,9 @@ mod tests {
         assert!(e.0.contains("[BROWSER_BAD_REQUEST]"), "{e}");
         assert!(e.0.contains("16 lowercase hex characters"), "{e}");
         // A call that is not even a valid request is refused while parsing.
-        let e = call(json!({"action": "status", "nope": true}), &c).await.unwrap_err();
+        let e = call(json!({"action": "status", "nope": true}), &c)
+            .await
+            .unwrap_err();
         assert!(e.0.contains("invalid arguments"), "{e}");
         let e = call(json!({}), &c).await.unwrap_err();
         assert!(e.0.contains("invalid arguments"), "{e}");
@@ -237,7 +259,8 @@ mod tests {
     #[test]
     fn a_failure_is_handed_to_the_ai_with_the_tab_and_repair() {
         let r = serde_json::from_value::<BrowserRequest>(json!({"action": "act"})).unwrap();
-        // A transport failure with no tab: still a stable code and a hint.
+        // A transport failure with no tab: still a stable code and a hint, and no
+        // `lucinet_tab` key at all rather than a null one.
         let plain = lucina_computer_use::Error::BrowserUnavailable(
             "Lucinet did not answer in time".to_string(),
         );
@@ -246,7 +269,11 @@ mod tests {
         assert!(e.0.contains("[BROWSER_TIMEOUT]"), "{e}");
         assert!(e.0.contains("hint:"), "{e}");
         assert!(e.to_json()["context"]["action"] == json!("act"));
-        assert!(e.to_json()["context"].get("lucinet_tab").is_some());
+        assert!(
+            e.to_json()["context"].get("lucinet_tab").is_none(),
+            "no tab was read, so the key is left out: {}",
+            e.to_json()
+        );
     }
 
     #[test]

@@ -1877,6 +1877,29 @@ async fn browser_action_names_the_tab_and_diagnoses_a_wrong_call() {
         "{text}"
     );
 
+    // LS-C020 (F2): a refusal that arrived with a diagnostic of Lucina's own keeps
+    // her code (`BROWSER_TIMEOUT`, not the flattened `BROWSER_UNAVAILABLE`), her
+    // `expected` and `hint`, and the tab it happened on.
+    let (err, text) = h
+        .call(
+            &owner,
+            "browser_action",
+            json!({"action": "navigate", "url": "https://slow.example.com"}),
+        )
+        .await;
+    assert!(err, "{text}");
+    assert!(text.contains("[BROWSER_TIMEOUT]"), "{text}");
+    assert!(text.contains("in: Lucinet tab #3"), "{text}");
+    assert!(
+        text.contains("expected: Lucinet to answer within"),
+        "{text}"
+    );
+    assert!(text.contains("hint: Retry with a larger"), "{text}");
+    assert!(
+        !text.contains("not reachable right now"),
+        "the generic paragraph must not be substituted: {text}"
+    );
+
     // A call that could not work is refused here, with what was expected and a
     // hint, and never reaches her PC.
     let before = h.mock.requests("/v1/computer/browser").len();
