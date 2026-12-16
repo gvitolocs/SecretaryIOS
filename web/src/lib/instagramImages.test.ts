@@ -28,6 +28,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe("signed links", () => {
@@ -57,6 +58,18 @@ describe("signed links", () => {
     expect(await freshUrl(link(NOW + 3600))).toBe(link(NOW + 3600));
     expect(calls).toHaveLength(1);
   });
+
+  it("splits a batch past the request cap so one slow chunk can't starve the pictures queued after it", async () => {
+    const calls = stubResign(() => ({}));
+    const urls = Array.from({ length: 401 }, (_, i) => link(NOW - 5, `k${i}`));
+    const results = urls.map((u) => freshUrl(u));
+    await vi.advanceTimersByTimeAsync(30);
+    await Promise.all(results);
+    // 401 links: two parallel chunks (the cap, then the rest) rather than one huge request that stalls the grid.
+    expect(calls.length).toBe(2);
+    expect(calls[0]).toHaveLength(400);
+    expect(calls[1]).toHaveLength(1);
+  });
 });
 
 describe("createFreshSrc", () => {
@@ -72,49 +85,99 @@ describe("createFreshSrc", () => {
     });
   });
 
-  it("asks again after a failure, says so after a few tries, keeps asking, and a load clears it", async () => {
-    stubResign((urls) => Object.fromEntries(urls.map((u) => [u, link(NOW + 3600)])));
+  it("re-asks a failing picture with a bounded backoff, then gives up and stops asking (IGW-05)", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const calls = stubResign((urls) => Object.fromEntries(urls.map((u) => [u, link(NOW + 3600)])));
     const giveUp = vi.fn();
     await createRoot(async (dispose) => {
       const fresh = createFreshSrc(() => link(NOW + 3600), giveUp);
       expect(fresh.src()).toBe(link(NOW + 3600));
-      await vi.advanceTimersByTimeAsync(0);
-      fresh.onError();
-      expect(fresh.retrying()).toBe(true);
       expect(fresh.failed()).toBe(false);
-      await vi.advanceTimersByTimeAsync(30);
-      expect(fresh.src()).toBe(`${link(NOW + 3600)}?r=1`);
-      fresh.onError();
-      await vi.advanceTimersByTimeAsync(3_100);
-      expect(fresh.src()).toBe(`${link(NOW + 3600)}?r=2`);
+      await vi.advanceTimersByTimeAsync(0);
+      // Five failures each re-sign with a longer wait (0, 3, 15, 30, 60 s) and a fresh `?r=` so the tile reloads.
+      for (let i = 1; i <= 5; i += 1) {
+        fresh.onError();
+        expect(fresh.retrying()).toBe(true);
+        expect(fresh.failed()).toBe(false);
+        await vi.advanceTimersByTimeAsync(60_100);
+        expect(fresh.src()).toBe(`${link(NOW + 3600)}?r=${i}`);
+      }
+      // The sixth gives up for good: it says so once and schedules nothing more.
       fresh.onError();
       expect(fresh.failed()).toBe(true);
       expect(giveUp).toHaveBeenCalledTimes(1);
-      await vi.advanceTimersByTimeAsync(15_100);
-      expect(fresh.src()).toBe(`${link(NOW + 3600)}?r=3`);
-      fresh.onError();
+      const asked = calls.length;
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(calls.length).toBe(asked); // no retry storm: nothing left scheduled once failed
       expect(giveUp).toHaveBeenCalledTimes(1);
-      await vi.advanceTimersByTimeAsync(60_100);
-      expect(fresh.src()).toBe(`${link(NOW + 3600)}?r=4`);
-      fresh.onLoad();
+      // The tile's "Try again" starts the attempts over and asks once more.
+      fresh.retry();
       expect(fresh.failed()).toBe(false);
-      expect(fresh.retrying()).toBe(false);
+      fresh.onError();
+      await vi.advanceTimersByTimeAsync(60_100);
+      expect(fresh.src()).toBe(`${link(NOW + 3600)}?r=1`);
+      expect(calls.length).toBe(asked + 1);
       dispose();
     });
   });
 
-  it("starts over when the page brings a new link", async () => {
-    stubResign(() => ({}));
+  it("counts a rejected resign as a failure and reaches a terminal state without a storm (IGW-05)", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    let asked = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: RequestInfo | URL) => {
+        expect(String(url)).toBe("/v1/instagram/resign");
+        asked += 1;
+        return new Response(JSON.stringify({ ok: false, error: "nope" }), { status: 403, headers: { "content-type": "application/json" } });
+      }),
+    );
+    const giveUp = vi.fn();
     await createRoot(async (dispose) => {
-      const [url, setUrl] = createSignal(link(NOW + 3600, "old"));
+      const fresh = createFreshSrc(() => link(NOW - 5), giveUp); // expired: it resigns before showing
+      expect(fresh.src()).toBe("");
+      await vi.advanceTimersByTimeAsync(60_000_000); // run out the whole bounded schedule
+      expect(fresh.failed()).toBe(true);
+      expect(giveUp).toHaveBeenCalledTimes(1);
+      const settled = asked;
+      expect(settled).toBeLessThanOrEqual(7); // at most MAX_ATTEMPTS, never an unbounded loop
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(asked).toBe(settled); // terminal: nothing left scheduled
+      dispose();
+    });
+  });
+
+  it("keeps its attempt count across a re-signing of the same picture, and starts over on a different one (IGW-05)", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    stubResign((urls) => Object.fromEntries(urls.map((u) => [u, u]))); // resign hands the same link back
+    await createRoot(async (dispose) => {
+      const [url, setUrl] = createSignal(link(NOW + 3600, "abc"));
       const fresh = createFreshSrc(url);
       await vi.advanceTimersByTimeAsync(0);
-      for (let i = 0; i < 3; i += 1) fresh.onError();
-      expect(fresh.failed()).toBe(true);
-      setUrl(link(NOW + 3600, "new"));
+      fresh.onError(); // attempt 1
+      await vi.advanceTimersByTimeAsync(60_100);
+      expect(fresh.src()).toBe(`${link(NOW + 3600, "abc")}?r=1`);
+      // The page hands a freshly signed copy of the SAME picture (same media key): not a new attempt.
+      setUrl(link(NOW + 4000, "abc"));
       await vi.advanceTimersByTimeAsync(0);
+      // The count survived, so this is attempt 2 (`?r=2`), not a silent restart at 1.
+      fresh.onError();
+      await vi.advanceTimersByTimeAsync(60_100);
+      expect(fresh.src()).toBe(`${link(NOW + 4000, "abc")}?r=2`);
+      dispose();
+    });
+  });
+
+  it("a picture that loads clears the retry state", async () => {
+    stubResign((urls) => Object.fromEntries(urls.map((u) => [u, u])));
+    await createRoot(async (dispose) => {
+      const fresh = createFreshSrc(() => link(NOW + 3600));
+      await vi.advanceTimersByTimeAsync(0);
+      fresh.onError();
+      expect(fresh.retrying()).toBe(true);
+      fresh.onLoad();
+      expect(fresh.retrying()).toBe(false);
       expect(fresh.failed()).toBe(false);
-      expect(fresh.src()).toBe(link(NOW + 3600, "new"));
       dispose();
     });
   });

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{Method, Uri};
+use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -54,6 +54,8 @@ impl Write for LogWriter {
 struct Mock {
     /// (path, body) of each request Lucina got.
     seen: Mutex<Vec<(String, Value)>>,
+    /// The answer `POST /api/secretary/secrets/run` gives (status, body).
+    run: Mutex<Option<(u16, Value)>>,
 }
 
 async fn lucina(State(m): State<Arc<Mock>>, _method: Method, uri: Uri, body: Bytes) -> Response {
@@ -66,6 +68,11 @@ async fn lucina(State(m): State<Arc<Mock>>, _method: Method, uri: Uri, body: Byt
         let act = payload(v["grant"].as_str().unwrap())["act"].clone();
         return Json(json!({"ok": true, "data": {"act": act, "fingerprint": "abcd1234"}}))
             .into_response();
+    }
+    if uri.path() == "/api/secretary/secrets/run" {
+        if let Some((status, reply)) = m.run.lock().unwrap().clone() {
+            return (StatusCode::from_u16(status).unwrap(), Json(reply)).into_response();
+        }
     }
     Json(json!({"ok": false, "error": "not_found"})).into_response()
 }
@@ -517,12 +524,30 @@ async fn the_queue_routes_are_device_only_and_a_save_names_its_request() {
     // A device reaches Lucina through them (the mock answers not_found for anything but a grant).
     h.get(token, "/v1/secrets/requests").await;
     h.post(token, dismiss, json!({})).await;
-    let seen: Vec<String> = h.mock.seen.lock().unwrap().iter().map(|(p, _)| p.clone()).collect();
-    assert!(seen.contains(&"/api/secretary/secrets/requests".to_owned()), "{seen:?}");
-    assert!(seen.contains(&"/api/secretary/secrets/requests/sr-1/dismiss".to_owned()), "{seen:?}");
+    let seen: Vec<String> = h
+        .mock
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(p, _)| p.clone())
+        .collect();
+    assert!(
+        seen.contains(&"/api/secretary/secrets/requests".to_owned()),
+        "{seen:?}"
+    );
+    assert!(
+        seen.contains(&"/api/secretary/secrets/requests/sr-1/dismiss".to_owned()),
+        "{seen:?}"
+    );
     // A bad id doesn't reach Lucina.
     let n = seen.len();
-    assert_eq!(h.post(token, "/v1/secrets/requests/a%20b/dismiss", json!({})).await.0, 400);
+    assert_eq!(
+        h.post(token, "/v1/secrets/requests/a%20b/dismiss", json!({}))
+            .await
+            .0,
+        400
+    );
     assert_eq!(h.mock.seen.lock().unwrap().len(), n);
 
     let mut body = put_body();
@@ -535,11 +560,51 @@ async fn the_queue_routes_are_device_only_and_a_save_names_its_request() {
     assert_eq!(last["value"], VALUE);
     // The grant itself never names the request or holds the value.
     let p = payload(last["grant"].as_str().unwrap());
-    assert!(p.get("request").is_none() && p.get("value").is_none(), "{p}");
+    assert!(
+        p.get("request").is_none() && p.get("value").is_none(),
+        "{p}"
+    );
     // A malformed id is not passed on; the save still works (the names close the request).
     let mut body = put_body();
     body["request"] = json!("../evil");
     let (s, v) = h.post(token, "/v1/secrets", body).await;
     assert_eq!(s, 200, "{v}");
     assert!(h.grants().last().unwrap().get("request").is_none());
+}
+
+/// Lucina refusing a run because the folder is out of scope is an answer about
+/// the secret, not about the server's token: it stays 403 `out_of_scope` and
+/// never becomes 502 `lucina_error` ("Lucina rejected the server's credentials").
+#[tokio::test]
+async fn a_run_out_of_scope_stays_403_out_of_scope() {
+    let named = "secret out of scope: secret://pokoin/prod#POKO_TOKEN";
+    for (reply, want) in [
+        (
+            json!({"ok": false, "error": "out_of_scope", "message": named}),
+            named,
+        ),
+        (
+            json!({"ok": false, "error": "out_of_scope"}),
+            "secret out of scope",
+        ),
+    ] {
+        let h = start().await;
+        *h.mock.run.lock().unwrap() = Some((403, reply));
+        let (s, v) = h
+            .post(
+                Some(&h.token),
+                "/v1/secrets/run",
+                json!({"name": "POKO_TOKEN"}),
+            )
+            .await;
+        assert_eq!(s, 403, "{v}");
+        assert_eq!(v["error"]["code"], "out_of_scope", "{v}");
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.contains("secret out of scope"), "{message}");
+        assert!(
+            !message.contains("rejected the server's credentials"),
+            "{message}"
+        );
+        assert_eq!(message, want);
+    }
 }

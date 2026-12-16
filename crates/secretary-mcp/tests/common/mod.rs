@@ -178,6 +178,13 @@ pub struct MockState {
     pub qr_status: String,
     /// QR poll tokens already collected (an approval is single use).
     pub qr_polls: u32,
+    /// LucinaPhone (crate::android_phone): the Authenticator's number-matching
+    /// prompt is up until its Yes button is tapped, then the code list shows.
+    pub phone_prompt: bool,
+    /// Optional foreground override for LucinaPhone `dumpsys window` responses.
+    pub phone_foreground: Option<String>,
+    /// When true, a pull-to-refresh swipe brings up the number-matching prompt.
+    pub phone_refresh_opens_prompt: bool,
 }
 
 #[derive(Clone)]
@@ -257,6 +264,88 @@ fn lucina_diag(
 
 pub(crate) fn device_ok(h: &HeaderMap) -> bool {
     h.get("authorization").and_then(|v| v.to_str().ok()) == Some(&format!("Bearer {DEVICE_TOKEN}"))
+}
+
+// -- LucinaPhone (crate::android_phone): what the Android sandbox answers ------------
+
+/// Lucina's phone, as `adb devices -l` and its properties report it.
+const PHONE_DEVICES: &str = "List of devices attached\n\
+     192.168.240.112:5555       device product:waydroid_x86_64 model:Nothing_CMF_Phone_1 device:waydroid_x86_64 transport_id:3\n\
+     @@LUCINA_PROPS@@\n\
+     Nothing_CMF_Phone_1\n\
+     Nothing\n";
+
+/// A Microsoft Authenticator number-matching prompt, as `uiautomator dump` writes it.
+const PHONE_TREE: &str = r#"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.azure.authenticator" content-desc="" clickable="false" enabled="true" bounds="[0,0][1080,1920]">
+    <node index="0" text="Enter the number shown" resource-id="com.azure.authenticator:id/prompt" class="android.widget.TextView" package="com.azure.authenticator" content-desc="" clickable="false" enabled="true" bounds="[80,300][1000,400]" />
+    <node index="1" text="" resource-id="com.azure.authenticator:id/code" class="android.widget.EditText" package="com.azure.authenticator" content-desc="" clickable="true" enabled="true" focusable="true" focused="true" password="false" bounds="[100,900][980,1020]" />
+    <node index="2" text="Yes" resource-id="com.azure.authenticator:id/yes" class="android.widget.Button" package="com.azure.authenticator" content-desc="" clickable="true" enabled="true" bounds="[80,1100][520,1240]" />
+    <node index="3" text="No" resource-id="com.azure.authenticator:id/no" class="android.widget.Button" package="com.azure.authenticator" content-desc="" clickable="true" enabled="true" bounds="[560,1100][1000,1240]" />
+  </node>
+</hierarchy>"#;
+
+/// The Authenticator's code list, once its prompt is answered.
+const PHONE_CODES: &str = r#"<hierarchy rotation="0">
+  <node index="0" text="nez@example.com" resource-id="com.azure.authenticator:id/account" class="android.widget.TextView" package="com.azure.authenticator" content-desc="" clickable="true" enabled="true" bounds="[40,200][1040,300]" />
+  <node index="1" text="123 456" resource-id="com.azure.authenticator:id/code" class="android.widget.TextView" package="com.azure.authenticator" content-desc="" clickable="true" enabled="true" bounds="[40,300][1040,400]" />
+</hierarchy>"#;
+
+/// A `dumpsys notification --noredact` text: WhatsApp, then Maps.
+const PHONE_NOTES: &str = "Current Notification Manager (pid 1234)\n \
+     NotificationRecord: key=0|com.whatsapp|1|100|null|10033\n \
+       pkg=com.whatsapp user=UserHandle{0} id=1 tag=null\n \
+       android.title=String (Giuseppe)\n \
+       android.text=SpannableString (Ciao, how are you?)\n \
+       android.subText=2 new messages\n \
+       postTime=1765792260000\n \
+     NotificationRecord: key=0|com.google.android.apps.maps|7|1|null|10033\n \
+       pkg=com.google.android.apps.maps user=UserHandle{0} id=7 tag=null\n \
+       android.title=Traffic on your route\n \
+       android.text=Slow down ahead\n \
+       postTime=1765792200000\n";
+
+/// One bash command of the Android sandbox, answered as Lucina's phone answers
+/// it; `None` when the sandbox would refuse it (the owner is driving the phone).
+fn android_sandbox(command: &str, st: &mut MockState) -> Option<String> {
+    if command.contains("devices -l") {
+        return Some(PHONE_DEVICES.to_owned());
+    }
+    if command.contains("@@LUCINA_DUMP@@") {
+        let screen = if st.phone_prompt {
+            PHONE_TREE
+        } else {
+            PHONE_CODES
+        };
+        let fg = st
+            .phone_foreground
+            .as_deref()
+            .unwrap_or("com.azure.authenticator/com.microsoft.identity.clientui.MainActivity");
+        return Some(format!(
+            "@@LUCINA_DUMP@@\n{screen}\n@@LUCINA_FOCUS@@\n  mCurrentFocus=Window{{7ffce4 u0 {fg}}}\n"
+        ));
+    }
+    if command.contains("dumpsys notification") {
+        return Some(PHONE_NOTES.to_owned());
+    }
+    if command.contains("resolve-activity") {
+        return Some("com.azure.authenticator/.MainActivity\n".to_owned());
+    }
+    if command.contains("query-activities") {
+        return Some("Activities by filter:\ncom.azure.authenticator/.MainActivity\ncom.whatsapp/.MainActivity\n".to_owned());
+    }
+    if command.contains("input tap 300 1170") {
+        // The prompt's Yes button: answering it leaves the prompt.
+        st.phone_prompt = false;
+    }
+    if command.contains("input swipe") && st.phone_refresh_opens_prompt {
+        st.phone_prompt = true;
+    }
+    if command.contains("input ") || command.contains("am ") {
+        return Some(String::new());
+    }
+    None
 }
 
 // -- notes (Keep) ------------------------------------------------------------------
@@ -499,7 +588,10 @@ async fn handle(
             .into_response(),
         ("POST", ["v1", "computer", "call"]) if device_ok(&headers) => match body["op"].as_str() {
             Some("screenshot") => Json(json!({"text": "Visible windows: pid=1 window_id=2", "image": {"mimeType": "image/png", "data": "iVBORw0KGgo="}})).into_response(),
-            Some("bash") if body["sandbox"] == "android" => err(StatusCode::CONFLICT, "owner_driving"),
+            Some("bash") if body["sandbox"] == "android" => match android_sandbox(body["command"].as_str().unwrap_or(""), &mut st) {
+                Some(text) => Json(json!({"text": text, "image": null})).into_response(),
+                None => err(StatusCode::CONFLICT, "owner_driving"),
+            },
             Some("bash") => Json(json!({"text": "hi\n", "image": null})).into_response(),
             _ => Json(json!({"text": "ok", "image": null})).into_response(),
         },
@@ -1017,6 +1109,7 @@ pub async fn start_mock() -> Mock {
                 json!({"id": "l0", "rawName": "latte", "product": "milk", "status": "needed"}),
             ],
             revision: 42,
+            phone_prompt: true,
             ..Default::default()
         })),
         url: format!("http://{addr}"),

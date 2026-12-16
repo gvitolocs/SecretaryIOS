@@ -8,6 +8,9 @@
 //! - `computer_bash` / `computer_screenshot` / `computer_tools` /
 //!   `computer_call` on the desktop, and the same four as `android_*` on the
 //!   Android sandbox.
+//! - `android_ui_tree` / `android_act` / `android_notifications` / `android_mfa`
+//!   (crate::android_phone) drive that same Android sandbox natively — by the
+//!   phone's own widgets over `adb`, not by a screenshot — over this transport.
 //! - `computer_lucina_secret`: one secret of Lucina secrets, typed into one
 //!   field of LucinaNet or one window of the tetris desktop through
 //!   `/v1/secrets/run`, and asked for with `/v1/secrets/request` when it is not
@@ -876,16 +879,16 @@ impl ComputerLucinaSecretArgs {
     }
 }
 
-fn bad(msg: impl Into<String>) -> ToolError {
+pub(crate) fn bad(msg: impl Into<String>) -> ToolError {
     ToolError(read_message(msg.into()))
 }
 
-fn parse<T: serde::de::DeserializeOwned>(args: &JsonObject) -> Result<T, ToolError> {
+pub(crate) fn parse<T: serde::de::DeserializeOwned>(args: &JsonObject) -> Result<T, ToolError> {
     serde_json::from_value(Value::Object(args.clone()))
         .map_err(|e| bad(format!("Invalid arguments: {e}")))
 }
 
-fn clip(s: &str) -> String {
+pub(crate) fn clip(s: &str) -> String {
     if s.chars().count() <= MAX_TEXT {
         return s.to_owned();
     }
@@ -1082,7 +1085,8 @@ fn format_job(v: &Value) -> String {
 }
 
 impl Tools<'_> {
-    async fn computer_req(
+    /// A `/v1/computer/*` call named as the MCP client (`X-Secretary-Caller: mcp:<name>`).
+    pub(crate) async fn computer_req(
         &self,
         method: Method,
         path: &str,
@@ -1290,6 +1294,11 @@ impl Tools<'_> {
                 Ok(vec![ContentBlock::text(out)])
             }
             "browser_action" => self.browser_action(args).await,
+            // LucinaPhone (crate::android_phone): the same transport, but the
+            // phone's own accessibility tree instead of a screenshot.
+            "android_ui_tree" | "android_act" | "android_notifications" | "android_mfa" => {
+                crate::android_phone::run(self, name, args).await
+            }
             _ => Err(crate::tools::unknown_tool(name)),
         }
     }

@@ -121,7 +121,10 @@ pub const LUCINA_503_PASSTHROUGH: &[&str] = &[
 /// - Lucina 4xx → same status and Lucina's code (`due_in_past`,
 ///   `reminder_not_found`, `already_sent`, ...), **except**:
 ///   - 401/403: Lucina rejected the *server's* token, not the device's
-///     (a 401 would make the app drop a valid device token);
+///     (a 401 would make the app drop a valid device token); the one exception
+///     is 403 `out_of_scope`, a policy answer about a *secret folder* that the
+///     owner has to read: it passes through as 403 `out_of_scope`
+///     (`"secret out of scope"` when Lucina sent no message);
 ///   - 404 `not_found` / 405 `method_not_allowed`: the secretary API is
 ///     disabled on Lucina or the route is missing;
 ///
@@ -181,6 +184,19 @@ impl From<secretary_core::Error> for ApiError {
                 });
                 Self::new(st, code, message)
             }
+            // A closed secret folder, not a broken server token: the owner must read
+            // which folder the policy refused, so this one keeps Lucina's status and code.
+            E::Api {
+                status: 403,
+                code,
+                message,
+            } if code == "out_of_scope" => Self::new(
+                StatusCode::FORBIDDEN,
+                code,
+                message
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| "secret out of scope".into()),
+            ),
             E::Api { status, code, .. } if status == 401 || status == 403 => Self::new(
                 StatusCode::BAD_GATEWAY,
                 "lucina_error",
@@ -267,5 +283,48 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for QueryArgs<T> {
         let axum::extract::Query(v) =
             axum::extract::Query::<T>::from_request_parts(parts, state).await?;
         Ok(Self(v))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use secretary_core::Error as E;
+
+    fn api(status: u16, code: &str, message: Option<String>) -> ApiError {
+        ApiError::from(E::Api {
+            status,
+            code: code.into(),
+            message,
+        })
+    }
+
+    #[test]
+    fn out_of_scope_stays_a_forbidden_secret_answer() {
+        for message in [None, Some("   ".into())] {
+            let e = api(403, "out_of_scope", message);
+            assert_eq!(e.status, StatusCode::FORBIDDEN);
+            assert_eq!(e.code, "out_of_scope");
+            assert_eq!(e.message, "secret out of scope");
+        }
+        let named = "secret out of scope: secret://pokoin/prod#KEY";
+        let e = api(403, "out_of_scope", Some(named.into()));
+        assert_eq!(e.message, named);
+        assert!(!e.message.contains("rejected the server's credentials"));
+    }
+
+    #[test]
+    fn other_auth_refusals_stay_the_servers_problem() {
+        for (status, code) in [(401u16, "unauthorized"), (403, "forbidden")] {
+            let e = api(status, code, Some("nope".into()));
+            assert_eq!(e.status, StatusCode::BAD_GATEWAY);
+            assert_eq!(e.code, "lucina_error");
+            assert!(
+                e.message
+                    .contains("Lucina rejected the server's credentials"),
+                "{code}: {}",
+                e.message
+            );
+        }
     }
 }

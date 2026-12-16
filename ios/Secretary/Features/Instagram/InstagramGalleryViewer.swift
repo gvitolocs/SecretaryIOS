@@ -20,25 +20,28 @@ struct InstagramGalleryViewer: View {
         self.store = store; self.request = request
         _selectedID = State(initialValue: IgSlide.startID(request.items, itemIndex: request.start))
     }
-    private var selection: Int { IgSlide.index(of: selectedID, in: slides) }
+    private var selection: Int? { IgSlide.index(of: selectedID, in: slides) }
+    private var mediaWindow: Set<String> { IgSlide.mediaWindow(in: slides, selection: selection) }
     private var items: [IgItem] {
         if let key = request.highlight?.id ?? request.tab?.rawValue { return store.pages[key]?.items ?? request.items }
         return request.items
     }
     private var slides: [IgSlide] { IgSlide.slides(items) }
-    private var current: IgSlide? { slides.indices.contains(selection) ? slides[selection] : nil }
+    private var current: IgSlide? { slides.first { $0.id == selectedID } }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             TabView(selection: $selectedID) {
                 ForEach(slides) { slide in
-                    page(slide, active: selectedID == slide.id).tag(slide.id)
+                    page(slide, active: selectedID == slide.id, ownsMedia: mediaWindow.contains(slide.id)).tag(slide.id)
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
             .ignoresSafeArea()
             .accessibilityIdentifier("instagram-viewer-pages")
+            // The slide the viewer opened on is gone: said, rather than slid away to the first one (IGI-05).
+            if selection == nil { IgSlideGone() }
             if !chromeHidden, let slide = current { bars(slide).transition(.opacity) }
         }
         .statusBarHidden(chromeHidden)
@@ -49,7 +52,7 @@ struct InstagramGalleryViewer: View {
         .overlay(alignment: .bottom) { IgNotice(store: store) }
         .onChange(of: selectedID) { _, _ in zoomed = false }
         .task(id: selectedID) {
-            if selection >= slides.count - 3 {
+            if let selection, selection >= slides.count - 3 {
                 if let highlight = request.highlight {
                     await store.load(.highlights, username: request.username, more: true, highlight: highlight)
                 } else if let tab = request.tab { await store.load(tab, username: request.username, more: true) }
@@ -57,9 +60,11 @@ struct InstagramGalleryViewer: View {
         }
     }
 
-    @ViewBuilder private func page(_ slide: IgSlide, active: Bool) -> some View {
-        if slide.child.kind == "video" {
-            InstagramGalleryVideo(url: store.absolute(slide.child.url), active: active)
+    @ViewBuilder private func page(_ slide: IgSlide, active: Bool, ownsMedia: Bool) -> some View {
+        if !ownsMedia {
+            Color.clear
+        } else if slide.child.kind == "video" {
+            InstagramSlideVideo(store: store, path: slide.child.url, active: active, progressTint: .white)
         } else {
             InstagramZoomPicture(store: store, path: slide.child.url,
                                  onTap: { chromeHidden.toggle() }, onZoom: { zoomed = $0 })
@@ -78,7 +83,7 @@ struct InstagramGalleryViewer: View {
                     }
                 }
                 Spacer()
-                Text("\(selection + 1) of \(slides.count)").font(.caption).opacity(0.8)
+                Text(verbatim: IgSlide.position(of: selectedID, in: slides)).font(.caption).opacity(0.8)
                     .accessibilityIdentifier("instagram-viewer-position").accessibilityValue(selectedID)
             }
             .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 28)
@@ -110,24 +115,5 @@ struct InstagramGalleryViewer: View {
             .background(LinearGradient(colors: [.clear, .black.opacity(0.7)], startPoint: .top, endPoint: .bottom).ignoresSafeArea())
         }
         .foregroundStyle(.white).tint(Theme.accent)
-    }
-}
-
-/// A video item: the system player (its own controls), playing while it is the page on screen.
-private struct InstagramGalleryVideo: View {
-    let url: URL?
-    let active: Bool
-    @State private var player: AVPlayer?
-    var body: some View {
-        Group {
-            if let player { VideoPlayer(player: player) } else { ProgressView().tint(.white) }
-        }
-        .task(id: url) {
-            player?.pause()
-            player = url.map { AVPlayer(url: $0) }
-            if active { player?.play() }
-        }
-        .onChange(of: active) { _, playing in if playing { player?.play() } else { player?.pause() } }
-        .onDisappear { player?.pause() }
     }
 }

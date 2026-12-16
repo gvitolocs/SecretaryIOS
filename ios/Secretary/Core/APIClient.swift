@@ -215,6 +215,13 @@ final class APIClient: @unchecked Sendable {
         }
     }
 
+    /// A server link that carries its own query (`/v1/media/items/1/thumb?size=256`) as the path and query `send`
+    /// takes: handed over whole as `path`, the "?" is escaped into `%3F` and the server has no such route.
+    static func splitQuery(_ link: String) -> (path: String, query: [URLQueryItem]) {
+        guard let components = URLComponents(string: link), !components.percentEncodedPath.isEmpty else { return (link, []) }
+        return (components.percentEncodedPath, components.queryItems ?? [])
+    }
+
     // MARK: - Fallback rules
 
     /// Failures where the request certainly never reached a server: safe to send elsewhere.

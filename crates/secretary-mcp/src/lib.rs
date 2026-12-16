@@ -16,6 +16,7 @@
 //! - [`debug_events`]: the apps' debug event log (secretary-server).
 
 pub mod agents;
+pub mod android_phone;
 pub mod au;
 pub mod auth;
 pub mod backend;

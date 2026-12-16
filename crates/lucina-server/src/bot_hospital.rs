@@ -6,7 +6,7 @@
 //! oracle-poko-tunnel (`127.0.0.1:18789`), checks the latest post, and when the
 //! proof is missing it opens an incident (`data/bot-hospital/incidents.json`, the
 //! Node layout), tells the owner, retries the scout, re-checks the proof, and when
-//! that is not enough hands the repair to the DeepSeek Harness with Node's prompt.
+//! that is not enough hands the repair to a Lucina Agents run with Node's prompt.
 //!
 //! Not ported: the Gemini CLI consultation (`BOT_HOSPITAL_GEMINI_ENABLED`, off on
 //! nezopt), the SSH restart of hermes-poko on the Oracle box (only for
@@ -548,7 +548,7 @@ pub fn repair_prompt(
     });
     let pretty = |v: &Value| serde_json::to_string_pretty(v).unwrap_or_default();
     [
-        "You are Lucina using DeepSeek Harness to repair Poko/Hermes from nezopt.".to_owned(),
+        "You are Lucina repairing Poko/Hermes from nezopt through a Lucina Agents run.".to_owned(),
         "Execute the task now. Do not say you are ready. Do not wait for more instructions.".into(),
         "Scope: Poko news posting proof only. Do not touch unrelated services or expose secrets.".into(),
         "Use focused shell/file inspection. If you patch code/config, run the relevant check and restart only the affected service.".into(),
@@ -752,7 +752,7 @@ impl Hospital {
             }
         }
         r.ok = true;
-        r.healed_by = Some("DeepSeek Harness".into());
+        r.healed_by = Some("Lucina Agents".into());
         r
     }
 }
@@ -769,11 +769,12 @@ pub enum AuditOutcome {
 pub trait Notifier: Send + Sync {
     async fn operator(&self, text: &str);
     async fn app(&self, text: &str, dedup_key: &str);
-    /// `None`: no harness configured.
+    /// The repair run. `None`: nothing to run it with (jobs off, or no agentd).
     async fn harness(&self, prompt: &str) -> Option<Result<String, String>>;
 }
 
-/// The live notifier: Telegram to the alert chat, `/v1/notify`, dsh-remote.
+/// The live notifier: Telegram to the alert chat, `/v1/notify`, and the repair through a Lucina
+/// Agents run ([`crate::act::bot_hospital_repair`]).
 pub struct Live {
     pub st: AppState,
     pub alert_chat_id: Option<String>,
@@ -799,11 +800,7 @@ impl Notifier for Live {
         let _ = crate::bridges::notify(&self.st.secretary, &body).await;
     }
     async fn harness(&self, prompt: &str) -> Option<Result<String, String>> {
-        if !self.st.cfg.dsh.ready() {
-            return None;
-        }
-        let http = reqwest::Client::new();
-        Some(crate::jobs::run_harness(&http, &self.st.cfg.dsh, prompt).await)
+        crate::act::bot_hospital_repair(&self.st, prompt).await
     }
 }
 

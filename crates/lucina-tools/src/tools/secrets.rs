@@ -57,7 +57,9 @@ fn secret_err(tool: &str, e: lucina_secrets::SecretError) -> ToolError {
     };
     ToolError::diag(code, format!("{tool} failed: {what}"))
         .with_context(json!({"tool": tool, "upstream_code": e.code()}))
-        .with_expected("Infisical configured for this host and reachable, with a valid machine identity")
+        .with_expected(
+            "Infisical configured for this host and reachable, with a valid machine identity",
+        )
         .with_hint(hint)
 }
 
@@ -85,22 +87,19 @@ impl Tool for SecretsStatusTool {
     }
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let _: StatusArgs = super::args_for("secrets_status", args)?;
-        let store = ctx
-            .env
-            .secrets
-            .as_ref()
-            .ok_or_else(|| {
-                ToolError::diag("NOT_CONFIGURED", NOT_CONFIGURED)
-                    .with_context(json!({"tool": "secrets_status"}))
-                    .with_hint("Secrets are off here: tell Giuseppe and never ask him for a value in chat.")
-            })?;
+        let store = ctx.env.secrets.as_ref().ok_or_else(|| {
+            ToolError::diag("NOT_CONFIGURED", NOT_CONFIGURED)
+                .with_context(json!({"tool": "secrets_status"}))
+                .with_hint(
+                    "Secrets are off here: tell Giuseppe and never ask him for a value in chat.",
+                )
+        })?;
         let items = store
             .status()
             .await
             .map_err(|e| secret_err("secrets_status", e))?;
-        let scope = &store.config().scope;
         Ok(json!({
-            "folder": format!("{}/{}{}", scope.project, scope.environment, scope.path),
+            "folder": store.config().scope_summary(),
             "secrets": items,
             "note": "Names and metadata only; values are never available to Lucina's model.",
         }))
@@ -169,10 +168,7 @@ mod tests {
             "web",
             "s",
         );
-        let e = SecretsStatusTool
-            .call(json!({}), &ctx)
-            .await
-            .unwrap_err();
+        let e = SecretsStatusTool.call(json!({}), &ctx).await.unwrap_err();
         assert_eq!(e.code(), "NOT_CONFIGURED");
         assert_eq!(e.to_json()["context"]["tool"], "secrets_status");
         assert!(e.to_string().contains("LUCINA_SECRETS_CONFIG"), "{e}");
@@ -199,7 +195,10 @@ mod tests {
         let s = e.to_string();
         assert!(s.contains("Infisical answered 401"), "{s}");
         assert!(!s.contains("infis_leaked_value"), "{s}");
-        assert!(s.contains("hint: Tell Giuseppe the machine identity"), "{s}");
+        assert!(
+            s.contains("hint: Tell Giuseppe the machine identity"),
+            "{s}"
+        );
         let e = secret_err(
             "secrets_audit",
             lucina_secrets::SecretError::Config(
@@ -209,6 +208,9 @@ mod tests {
         assert_eq!(e.code(), "NOT_CONFIGURED");
         assert!(!e.to_string().contains("secrets.toml"), "{e}");
         assert!(e.to_string().contains("context: {"), "{e}");
-        assert!(e.to_string().contains("expected: Infisical configured"), "{e}");
+        assert!(
+            e.to_string().contains("expected: Infisical configured"),
+            "{e}"
+        );
     }
 }

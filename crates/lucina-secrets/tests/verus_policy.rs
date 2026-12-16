@@ -3,18 +3,23 @@
 //! `verification/verus/secrets_policy.rs`. References are random
 //! (`secret://<project>/<env>/<path>#<KEY>` built from pieces that hit the
 //! hard list, the deny terms, look-alike folders and mixed case), checked
-//! against random scopes (with and without the leading or trailing '/') and
+//! against random scopes (with and without the leading or trailing '/'), extra
+//! configured folders and owner/JEV grants (active, expired, unattributed), and
 //! allow lists. The deny-term match is the kernel's input `deny_hit`, computed
 //! here with the real `policy::tokens`.
 //!
 //! `witness_s1_pin_with_digit_passes` keeps the known gap S1 visible: it
 //! fails once `tokens` splits digits from letters (then flip it).
 
-use lucina_secrets::policy::{hard_denied, tokens, Policy, Scope, DEFAULT_DENY, HARD_DENY};
+use lucina_secrets::policy::{
+    hard_denied, tokens, GrantSource, Policy, Scope, ScopeGrant, DEFAULT_DENY, HARD_DENY,
+};
 use lucina_secrets::{SecretError, SecretRef};
 
 /// Plain-Rust copy of the Verus kernel (exec part).
 mod kernel {
+    use lucina_secrets::SecretRef;
+
     pub const SLASH: u8 = 47;
     pub const BAR: u8 = 124;
     pub const UNDERSCORE: u8 = 95;
@@ -128,6 +133,59 @@ mod kernel {
             return Decision::Denied;
         }
         Decision::Ok
+    }
+
+    /// One folder Lucina may read: a configured one or a granted one.
+    #[derive(Debug, Clone)]
+    pub struct ScopeK {
+        pub project: String,
+        pub environment: String,
+        pub path: String,
+    }
+
+    pub fn scope_of(project: &str, environment: &str, path: &str) -> ScopeK {
+        ScopeK {
+            project: project.into(),
+            environment: environment.into(),
+            path: path.into(),
+        }
+    }
+
+    /// A folder granted outside the config, with what makes it count.
+    #[derive(Debug, Clone)]
+    pub struct GrantK {
+        pub scope: ScopeK,
+        pub approval_id: String,
+        pub expires_at_unix: Option<u64>,
+    }
+
+    /// `Scope::matches`: the ref's project, environment and folder.
+    pub fn scope_matches_exec(r: &SecretRef, s: &ScopeK) -> bool {
+        r.project == s.project
+            && r.environment == s.environment
+            && in_folder_exec(r.path.as_bytes(), s.path.as_bytes())
+    }
+
+    /// Fail closed: no approval id of its own, or the moment it is due, a
+    /// grant opens nothing.
+    pub fn grant_active_exec(approval_id: &str, expires_at_unix: Option<u64>, now: u64) -> bool {
+        !approval_id.trim().is_empty() && expires_at_unix.is_none_or(|expires| now < expires)
+    }
+
+    /// `Policy::in_scope_at`: a configured folder, or one an active grant opened.
+    pub fn any_scope_ok_exec(
+        r: &SecretRef,
+        scopes: &[ScopeK],
+        grants: &[GrantK],
+        now: u64,
+    ) -> bool {
+        if scopes.iter().any(|s| scope_matches_exec(r, s)) {
+            return true;
+        }
+        grants.iter().any(|g| {
+            let open = grant_active_exec(&g.approval_id, g.expires_at_unix, now);
+            open && scope_matches_exec(r, &g.scope)
+        })
     }
 }
 
@@ -346,5 +404,264 @@ fn witness_s1_pin_with_digit_passes() {
     for key in ["BANK_PIN_2", "PIN-1"] {
         let r = SecretRef::parse(&format!("secret://lucina/prod/lucina#{key}")).unwrap();
         assert_eq!(classify(&policy.check(&r)), Decision::Denied, "{key}");
+    }
+}
+
+/// The folders a policy may configure (`[scope]` and `[[scopes]]`) or open with
+/// a grant, each with the spellings a config or a request may use for it.
+const SCOPE_SPECS: &[(&str, &str, &[&str])] = &[
+    (
+        "lucina",
+        "prod",
+        &["/lucina", "/lucina/", "lucina", "/lucina/github", "/"],
+    ),
+    ("pokoin", "prod", &["/app", "/app/", "/"]),
+    ("cardrails", "dev", &["/card", "/card/"]),
+    ("vesta", "prod", &["/ops", "/"]),
+];
+const PROJECTS: &[&str] = &["lucina", "pokoin", "cardrails", "vesta", "nada"];
+const ENVS: &[&str] = &["prod", "dev", "staging", "qa"];
+
+fn to_scope(s: &kernel::ScopeK) -> Scope {
+    Scope {
+        project: s.project.clone(),
+        environment: s.environment.clone(),
+        path: s.path.clone(),
+    }
+}
+
+fn rand_scope(rng: &mut Rng) -> kernel::ScopeK {
+    let (project, environment, folders) = SCOPE_SPECS[rng.below(SCOPE_SPECS.len())];
+    kernel::ScopeK {
+        project: project.into(),
+        environment: environment.into(),
+        path: rng.pick(folders).to_owned(),
+    }
+}
+
+/// A policy of one primary folder, more folders beside it and owner/JEV grants
+/// (active, expired, due, unattributed) decides exactly what
+/// `any_scope_ok_exec` -> `decide` says, on 60 000 random cases.
+#[test]
+fn random_multiscope_and_grants_agree_with_the_kernel() {
+    let terms = hard_terms();
+    let now = 1_700_000_000u64;
+    let mut rng = Rng(0x05ec_2e76);
+    let mut counts = [0usize; 4];
+    let mut parsed = 0;
+    for _ in 0..60_000 {
+        let mut scopes = vec![rand_scope(&mut rng)];
+        for _ in 0..rng.below(4) {
+            scopes.push(rand_scope(&mut rng));
+        }
+        let mut grants = Vec::new();
+        for i in 0..rng.below(4) {
+            let approval_id = match rng.below(6) {
+                0 => String::new(),
+                1 => "   ".to_owned(),
+                _ => format!("ap-{i}"),
+            };
+            let expires_at_unix = match rng.below(4) {
+                0 => None,
+                1 => Some(now + 1 + rng.below(1000) as u64),
+                2 => Some(now),
+                _ => Some(now - 1 - rng.below(1000) as u64),
+            };
+            grants.push(kernel::GrantK {
+                scope: rand_scope(&mut rng),
+                approval_id,
+                expires_at_unix,
+            });
+        }
+        // A ref, mostly under one of those folders, so every outcome is common.
+        let base = scopes[rng.below(scopes.len())].clone();
+        let (project, env) = if rng.below(3) != 0 {
+            (base.project.clone(), base.environment.clone())
+        } else {
+            (rng.pick(PROJECTS).to_owned(), rng.pick(ENVS).to_owned())
+        };
+        let mut key = String::new();
+        for _ in 0..1 + rng.below(5) {
+            key.push_str(rng.pick(KEY_PIECES));
+        }
+        let mut path = String::new();
+        if rng.below(4) != 0 {
+            path.push_str(base.path.trim_end_matches('/'));
+        }
+        for _ in 0..rng.below(3) {
+            path.push('/');
+            path.push_str(rng.pick(SEGMENTS));
+        }
+        let Ok(r) = SecretRef::parse(&format!("secret://{project}/{env}/{path}#{key}")) else {
+            continue;
+        };
+        parsed += 1;
+
+        let mut policy = Policy::with_scopes(
+            to_scope(&scopes[0]),
+            scopes.iter().skip(1).map(to_scope).collect(),
+        );
+        for (i, g) in grants.iter().enumerate() {
+            let source = if i % 2 == 0 {
+                GrantSource::Owner
+            } else {
+                GrantSource::Jev
+            };
+            policy.add_grant(ScopeGrant::new(
+                to_scope(&g.scope),
+                source,
+                g.approval_id.clone(),
+                g.expires_at_unix,
+            ));
+        }
+        if rng.below(4) == 0 {
+            policy.allow_names.push(r.key.clone());
+        }
+        if rng.below(3) == 0 {
+            policy.deny.push("gmail".into());
+        }
+
+        let scope_ok = kernel::any_scope_ok_exec(&r, &scopes, &grants, now);
+        assert_eq!(scope_ok, policy.in_scope_at(&r, now), "{r} {scopes:?}");
+        let hard = kernel::hard_denied_exec(r.key.as_bytes(), r.path.as_bytes(), &terms);
+        assert_eq!(hard, hard_denied(&r.key, &r.path).is_some(), "hard {r}");
+        let allowed = policy.allow_names.iter().any(|a| a == &r.key);
+        let want = kernel::decide(scope_ok, hard, allowed, deny_hit(&policy.deny, &r.key));
+        let got = classify(&policy.check_at(&r, now));
+        assert_eq!(got, want, "{r} scopes {scopes:?} grants {grants:?}");
+        counts[got as usize] += 1;
+    }
+    assert!(parsed > 45_000, "parsed {parsed}");
+    // Not vacuous: every outcome, many times.
+    assert!(counts.iter().all(|&n| n > 1_000), "{counts:?}");
+}
+
+/// A hard term is refused in every folder, however it was opened and whatever
+/// `allow_names` says: the extra scopes and the owner/JEV grants change
+/// nothing about it.
+#[test]
+fn hard_terms_beat_extra_scopes_and_owner_jev_grants() {
+    let terms = hard_terms();
+    let now = 1_700_000_000u64;
+    let scopes = vec![
+        kernel::scope_of("lucina", "prod", "/lucina"),
+        kernel::scope_of("pokoin", "prod", "/app"),
+        kernel::scope_of("vesta", "prod", "/"),
+    ];
+    let grants = vec![
+        kernel::GrantK {
+            scope: kernel::scope_of("cardrails", "prod", "/car"),
+            approval_id: "owner-7".into(),
+            expires_at_unix: None,
+        },
+        kernel::GrantK {
+            scope: kernel::scope_of("cardrails", "dev", "/ops"),
+            approval_id: "jev-7".into(),
+            expires_at_unix: Some(now + 600),
+        },
+    ];
+    let mut policy = Policy::with_scopes(
+        to_scope(&scopes[0]),
+        scopes.iter().skip(1).map(to_scope).collect(),
+    );
+    for (i, g) in grants.iter().enumerate() {
+        let source = if i == 0 {
+            GrantSource::Owner
+        } else {
+            GrantSource::Jev
+        };
+        policy.add_grant(ScopeGrant::new(
+            to_scope(&g.scope),
+            source,
+            g.approval_id.clone(),
+            g.expires_at_unix,
+        ));
+    }
+    policy.allow_names = vec![
+        "SUDO_PASSWORD".into(),
+        "ROOT_TOKEN".into(),
+        "NEZ_LOGIN".into(),
+    ];
+    for raw in [
+        "secret://lucina/prod/lucina#SUDO_PASSWORD",
+        "secret://pokoin/prod/app#SUDO_PASSWORD",
+        "secret://cardrails/prod/car#ROOT_TOKEN",
+        "secret://cardrails/dev/ops#NEZ_LOGIN",
+        "secret://vesta/prod/ops#NEZ_LOGIN",
+        "secret://lucina/prod/lucina/sudo#DEPLOY_KEY",
+        "secret://cardrails/prod/car/login#DEPLOY_KEY",
+    ] {
+        let r = SecretRef::parse(raw).unwrap();
+        // The kernel agrees the folder is open and the name is on the hard list.
+        assert!(
+            kernel::hard_denied_exec(r.key.as_bytes(), r.path.as_bytes(), &terms),
+            "{raw}"
+        );
+        assert!(
+            kernel::any_scope_ok_exec(&r, &scopes, &grants, now),
+            "{raw}"
+        );
+        assert_eq!(
+            classify(&policy.check_at(&r, now)),
+            Decision::HardDenied,
+            "{raw}"
+        );
+    }
+}
+
+/// An unattributed, due or expired grant opens nothing, and a revoked one stops
+/// opening its folder: the same answer as the kernel's, fail closed.
+#[test]
+fn expired_revoked_and_unattributed_grants_fail_closed() {
+    let now = 1_700_000_000u64;
+    let r = SecretRef::parse("secret://pokoin/prod/app#POKO_TOKEN").unwrap();
+    let granted = kernel::scope_of("pokoin", "prod", "/app");
+    for (id, source, expires, opens) in [
+        ("", GrantSource::Owner, Some(now + 600), false),
+        ("   ", GrantSource::Owner, Some(now + 600), false),
+        ("owner-due", GrantSource::Owner, Some(now), false),
+        ("owner-past", GrantSource::Owner, Some(now - 1), false),
+        ("", GrantSource::Jev, None, false),
+        ("jev-open", GrantSource::Jev, None, true),
+        ("jev-future", GrantSource::Jev, Some(now + 600), true),
+    ] {
+        let mut policy = Policy::new(Scope {
+            project: "lucina".into(),
+            environment: "prod".into(),
+            path: "/lucina".into(),
+        });
+        policy.add_grant(ScopeGrant::new(to_scope(&granted), source, id, expires));
+        let grants = [kernel::GrantK {
+            scope: granted.clone(),
+            approval_id: id.into(),
+            expires_at_unix: expires,
+        }];
+        assert_eq!(
+            kernel::grant_active_exec(id, expires, now),
+            opens,
+            "{id:?} {expires:?}"
+        );
+        assert_eq!(
+            kernel::any_scope_ok_exec(&r, &[], &grants, now),
+            policy.in_scope_at(&r, now),
+            "{id:?} {expires:?}"
+        );
+        assert_eq!(
+            classify(&policy.check_at(&r, now)),
+            if opens {
+                Decision::Ok
+            } else {
+                Decision::OutOfScope
+            },
+            "{id:?} {expires:?}"
+        );
+        // Revoking the approval closes the folder, whether it had opened one.
+        policy.revoke_grant(id);
+        assert!(!policy.in_scope_at(&r, now), "{id:?} outlived its approval");
+        assert_eq!(
+            classify(&policy.check_at(&r, now)),
+            Decision::OutOfScope,
+            "{id:?} {expires:?}"
+        );
     }
 }

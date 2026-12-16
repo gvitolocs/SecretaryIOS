@@ -18,6 +18,13 @@ export interface Cached<T> {
   refresh(): Promise<void>;
   /** A local change (a bookmark toggled): shown and stored. */
   set(value: T): void;
+  /** The current fetch generation: a new refresh, key switch or unmount raises it (an old poll captures it first). */
+  generation(): number;
+  /**
+   * Show and store `value` only while `gen` is still the current generation, so a poll that started before a newer
+   * refresh, key switch or scope clear never overwrites the newer bundle in UI state or in the page cache.
+   */
+  setIfCurrent(gen: number, value: T): void;
 }
 
 /** `key` null: nothing to load (the value is undefined). Each new key starts from its own copy. */
@@ -28,12 +35,15 @@ export function createCached<T>(scope: PageScope, key: Accessor<string | null>, 
   const [loading, setLoading] = createSignal(false);
   const [error, setError] = createSignal<unknown>(null);
   let generation = 0;
+  // The pageCache revision this value's scope was last seen at; a clear raises the revision and invalidates writes.
+  let cacheRevision = pageCache.revision(scope);
   // The key whose value is on screen: a refresh of it keeps the value (even when its copy was just cleared).
   let shown = first;
 
   async function load(k: string | null): Promise<void> {
     const mine = ++generation;
     const revision = pageCache.revision(scope);
+    cacheRevision = revision;
     const stale = () => mine !== generation || revision !== pageCache.revision(scope);
     setError(null);
     if (!k) {
@@ -66,7 +76,7 @@ export function createCached<T>(scope: PageScope, key: Accessor<string | null>, 
     if (stale()) return;
     if ("fresh" in result) {
       setValue(() => result.fresh);
-      void pageCache.put(k, scope, result.fresh);
+      void pageCache.put(k, scope, result.fresh, revision);
     } else if (value() === undefined) {
       setError(result.failure);
     }
@@ -85,6 +95,14 @@ export function createCached<T>(scope: PageScope, key: Accessor<string | null>, 
     loading,
     error,
     refresh: () => load(untrack(key)),
+    generation: () => generation,
+    setIfCurrent(gen: number, next: T) {
+      // A newer refresh, key switch or scope clear moved past this poll: drop it, keep the newer bundle.
+      if (gen !== generation || cacheRevision !== pageCache.revision(scope)) return;
+      const k = untrack(key);
+      setValue(() => next);
+      if (k) void pageCache.put(k, scope, next, cacheRevision);
+    },
     set(next: T) {
       const k = untrack(key);
       setValue(() => next);

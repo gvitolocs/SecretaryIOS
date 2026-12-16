@@ -1,13 +1,22 @@
+import UIKit
 import XCTest
 @testable import Secretary
 
 @MainActor
 final class InstagramTests: XCTestCase {
     override func setUp() {
+        // Signed plugin pictures are fetched by `SignedImageLoader`'s own session: registered here as well, so a tile
+        // or a video link can be answered (and refused) like any other call.
+        URLProtocol.registerClass(StubURLProtocol.self)
         StubURLProtocol.requests = []
         StubURLProtocol.handler = nil
+        StubURLProtocol.resetGates()
     }
-    override func tearDown() { StubURLProtocol.handler = nil }
+    override func tearDown() {
+        URLProtocol.unregisterClass(StubURLProtocol.self)
+        StubURLProtocol.handler = nil
+        StubURLProtocol.resetGates()
+    }
 
     func testProfileBundleAndTolerantFields() throws {
         let answer = try Fixtures.decode(IgEnvelope<IgProfileBundle>.self, """
@@ -108,7 +117,7 @@ final class InstagramTests: XCTestCase {
         }
         XCTAssertEqual(InstagramText.compact(12500, locale: Locale(identifier: "da_DK")), "12,5K")
     }
-    func testANextPageWhileTheViewerIsOpenKeepsTheSelectedSlide() {
+    func testANextPageWhileTheViewerIsOpenKeepsTheSelectedSlide() throws {
         let first = (0..<12).map { IgItem(id: "p\($0)", url: "u\($0)") }
         let selected = IgSlide.startID(first, itemIndex: 4)
         XCTAssertEqual(IgSlide.index(of: selected, in: IgSlide.slides(first)), 4)
@@ -118,7 +127,8 @@ final class InstagramTests: XCTestCase {
         XCTAssertEqual(IgSlide.slides(more)[4].item.id, "p4")
         // Even items before it (a refresh with a new story first) keep the viewer on the same item.
         let refreshed = [IgItem(id: "new", url: "n")] + more
-        XCTAssertEqual(IgSlide.slides(refreshed)[IgSlide.index(of: selected, in: IgSlide.slides(refreshed))].item.id, "p4")
+        let moved = try XCTUnwrap(IgSlide.index(of: selected, in: IgSlide.slides(refreshed)))
+        XCTAssertEqual(IgSlide.slides(refreshed)[moved].item.id, "p4")
         // A carousel's frames keep their own ids, so the frame on screen stays too.
         let carousel = IgItem(id: "c", kind: "carousel", url: "c0", children: [IgChild(id: "a", kind: "image", url: "a"), IgChild(id: "b", kind: "image", url: "b")])
         let frame = IgSlide.slides([carousel])[1].id
@@ -231,5 +241,415 @@ final class InstagramTests: XCTestCase {
         await store.load(.posts, username: "natgeo", refresh: true)
         XCTAssertEqual(store.pages["posts"]?.items.map(\.id), ["p1"])
         XCTAssertNotNil(store.errors["posts"])
+    }
+
+    // MARK: - P1 fixes (LS-C025)
+
+    /// (IGI-01) A `/badges` read that started before `open` must not put the counter back after it cleared it.
+    func testOpenedBadgesBeatAnEarlierBadgesFetch() async throws {
+        StubURLProtocol.handler = igRoutes([
+            "GET /v1/instagram/watch": .init(body: igOK([["username": "natgeo"]])),
+            "GET /v1/instagram/badges": .init(body: igOK(["total": 3, "accounts": ["natgeo": 3]]), hold: "badges"),
+            "POST /v1/instagram/watch/natgeo/opened": .init(body: igOK(["total": 0, "accounts": [String: Int]()])),
+        ])
+        let store = makeStore()
+        let stale = Task { await store.refreshWatching() }
+        await waitUntil { !StubURLProtocol.requests(toPath: "/v1/instagram/badges").isEmpty }
+        XCTAssertEqual(store.watched.map(\.username), ["natgeo"], "natgeo is watched")
+        XCTAssertEqual(store.badges.total, 0, "the read that would say 3 has not answered yet")
+        await store.open("natgeo")
+        XCTAssertEqual(store.badges.total, 0, "`opened` writes the count the server just confirmed")
+        StubURLProtocol.releaseGate("badges")
+        await stale.value
+        XCTAssertEqual(store.badges.total, 0, "the answer an earlier read was holding cannot bring the badge back")
+        XCTAssertNotNil(store.entry("natgeo"), "and the watch list it read stands too")
+    }
+
+    /// (IGI-02) A watch list that was already on its way may not undo a watch/unwatch made while it was in flight.
+    func testChangeWatchSurvivesAnEarlierWatchList() async throws {
+        StubURLProtocol.handler = igRoutes([
+            "GET /v1/instagram/watch": .init(body: igOK([["username": "natgeo"]])),
+            "DELETE /v1/instagram/watch/natgeo": .init(body: igOK(["removed": true])),
+        ])
+        let store = makeStore()
+        await store.refreshWatching()
+        XCTAssertEqual(store.watched.map(\.username), ["natgeo"])
+        // A second read goes out and stops half way, still carrying the old list.
+        StubURLProtocol.handler = igRoutes([
+            "GET /v1/instagram/watch": .init(body: igOK([["username": "natgeo"]]), hold: "watch"),
+            "DELETE /v1/instagram/watch/natgeo": .init(body: igOK(["removed": true])),
+        ])
+        let stale = Task { await store.refreshWatching() }
+        await waitUntil { StubURLProtocol.requests(toPath: "/v1/instagram/watch").count == 2 }
+        await store.changeWatch("natgeo")
+        XCTAssertFalse(store.watched.contains { $0.username == "natgeo" }, "unwatched at once")
+        StubURLProtocol.releaseGate("watch")
+        await stale.value
+        XCTAssertFalse(store.watched.contains { $0.username == "natgeo" }, "the list on its way cannot put it back")
+        // The other way round, with a list that does not know about a watch made just now.
+        StubURLProtocol.handler = igRoutes([
+            "GET /v1/instagram/watch": .init(body: igOK([String]()), hold: "watch2"),
+            "PUT /v1/instagram/watch/nasa": .init(body: igOK(["username": "nasa", "autoSave": false])),
+        ])
+        let behind = Task { await store.refreshWatching() }
+        await waitUntil { StubURLProtocol.requests(toPath: "/v1/instagram/watch").count == 3 }
+        await store.changeWatch("nasa", autoSave: false)
+        XCTAssertEqual(store.watched.map(\.username), ["nasa"], "watched at once")
+        StubURLProtocol.releaseGate("watch2")
+        await behind.value
+        XCTAssertEqual(store.watched.map(\.username), ["nasa"], "and it stays watched")
+    }
+
+    /// (IGI-03) A load that is cancelled (or never answers) used to hold its tab's mutex: pressing the tab again did
+    /// nothing and the grid stayed empty.
+    func testSwitchingTabsWhileLoadingDoesNotStrandTheTab() async throws {
+        StubURLProtocol.handler = igRoutes([
+            "GET /v1/instagram/posts/natgeo": .init(body: igPage(items: ["p1"], cursor: "c1"), hold: "first"),
+        ])
+        let store = makeStore()
+        let cancelled = Task { await store.load(.posts, username: "natgeo") }
+        await waitUntil { !StubURLProtocol.requests(toPath: "/v1/instagram/posts/natgeo").isEmpty }
+        XCTAssertTrue(store.loading.contains("posts"), "the tab is working")
+        cancelled.cancel()
+        // The owner presses the tab again while the first request is still held.
+        StubURLProtocol.handler = igRoutes(["GET /v1/instagram/posts/natgeo": .init(body: igPage(items: ["p2"], cursor: "c2"))])
+        await store.load(.posts, username: "natgeo")
+        XCTAssertEqual(store.pages["posts"]?.items.map(\.id), ["p2"], "the tab loads again instead of staying empty")
+        XCTAssertFalse(store.loading.contains("posts"), "and the spinner goes away")
+        StubURLProtocol.releaseGate("first")
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(store.pages["posts"]?.items.map(\.id), ["p2"], "the answer to the load nobody waits for lands on nothing")
+        XCTAssertFalse(store.loading.contains("posts"), "it does not strand the tab either")
+        XCTAssertNil(store.errors["posts"], "a cancelled load is not an error the owner is told about")
+    }
+
+    /// (IGI-04) `open` returns when the profile is in; the waiting for it to fill in runs beside it, so the tabs load.
+    func testOpenReturnsWhileSettling() async throws {
+        let fallback = igRoutes([
+            "GET /v1/instagram/profile/natgeo": .init(body: igProfile(refreshing: true, items: ["p1"], cursor: "c1")),
+            "GET /v1/instagram/reels/natgeo": .init(body: igPage(items: ["r1"], cursor: "cr")),
+        ])
+        StubURLProtocol.handler = { request in
+            // The second profile read is the settling: it is held, so the test can watch what happens beside it.
+            if request.url?.path == "/v1/instagram/profile/natgeo",
+               StubURLProtocol.requests(toPath: "/v1/instagram/profile/natgeo").count > 1 {
+                return .init(body: igProfile(refreshing: false, items: ["p1", "p2"]), hold: "settle")
+            }
+            return fallback(request)
+        }
+        let store = makeStore(settleInterval: .milliseconds(20))
+        await store.open("natgeo")
+        XCTAssertTrue(store.refreshingProfile, "the profile is still filling in")
+        XCTAssertEqual(store.pages["posts"]?.items.map(\.id), ["p1"])
+        // A tab used to wait out the whole settling window before its own first request.
+        await store.load(.reels, username: "natgeo")
+        XCTAssertEqual(store.pages["reels"]?.items.map(\.id), ["r1"], "the tab filled while the profile settled")
+        XCTAssertTrue(store.refreshingProfile, "and the settling is still going")
+        StubURLProtocol.releaseGate("settle")
+        await waitUntil { !store.refreshingProfile }
+        XCTAssertFalse(store.refreshingProfile, "it says when the server is done")
+        XCTAssertEqual(store.pages["posts"]?.items.map(\.id), ["p1", "p2"], "what the settling found lands")
+        XCTAssertFalse(store.loading.contains("profile"), "nothing is left working")
+    }
+
+    /// (IGI-05) The settling writes page 1 over what is shown: the pages paged in below them stay, with their cursor.
+    func testSettleMergesWithoutDroppingAppendedPages() async throws {
+        let fresh = IgPage(items: [IgItem(id: "p1", url: "u1"), IgItem(id: "p0", url: "u0")], nextCursor: "c1")
+        let appended = IgPage(items: [IgItem(id: "p1", url: "u1"), IgItem(id: "p2", url: "u2")], nextCursor: "c2")
+        let merged = IgPage.mergeFirstPage(fresh: fresh, existing: appended)
+        XCTAssertEqual(merged.items.map(\.id), ["p1", "p0", "p2"])
+        XCTAssertEqual(merged.nextCursor, "c2", "the cursor that reaches the appended page is the one that got it")
+        XCTAssertFalse(merged.exhausted)
+        XCTAssertEqual(IgPage.mergeFirstPage(fresh: fresh, existing: nil).items.map(\.id), ["p1", "p0"])
+        XCTAssertEqual(IgPage.mergeFirstPage(fresh: fresh, existing: IgPage()), fresh)
+        XCTAssertEqual(IgPage.mergeFirstPage(fresh: fresh, existing: fresh).nextCursor, "c1", "nothing appended, page 1 alone")
+
+        // The whole store: a page paged in while the server settles is still there when it lands.
+        let fallback = igRoutes([
+            "GET /v1/instagram/profile/natgeo": .init(body: igProfile(refreshing: true, items: ["p1"], cursor: "c1")),
+            "GET /v1/instagram/posts/natgeo": .init(body: igPage(items: ["p2"], cursor: "c2")),
+        ])
+        StubURLProtocol.handler = { request in
+            if request.url?.path == "/v1/instagram/profile/natgeo",
+               StubURLProtocol.requests(toPath: "/v1/instagram/profile/natgeo").count > 1 {
+                return .init(body: igProfile(refreshing: false, items: ["p1", "p0"], cursor: "c1"), hold: "settle")
+            }
+            return fallback(request)
+        }
+        let store = makeStore(settleInterval: .milliseconds(20))
+        await store.open("natgeo")
+        XCTAssertEqual(store.pages["posts"]?.items.map(\.id), ["p1"])
+        await store.load(.posts, username: "natgeo", more: true)
+        XCTAssertEqual(store.pages["posts"]?.items.map(\.id), ["p1", "p2"])
+        StubURLProtocol.releaseGate("settle")
+        await waitUntil { !store.refreshingProfile }
+        XCTAssertEqual(store.pages["posts"]?.items.map(\.id), ["p1", "p0", "p2"], "the settling did not throw the paged-in page away")
+        XCTAssertEqual(store.pages["posts"]?.nextCursor, "c2")
+    }
+
+    /// (IGI-05) When the slide on screen is gone the viewer says so: it does not slide to the first item of a list
+    /// nobody asked for.
+    func testMissingSlideIDDoesNotTeleportToZero() {
+        let slides = IgSlide.slides([IgItem(id: "p1", url: "u1"), IgItem(id: "p2", url: "u2")])
+        XCTAssertEqual(IgSlide.index(of: "p2:0", in: slides), 1)
+        XCTAssertNil(IgSlide.index(of: "gone:0", in: slides), "the item is not in the list any more")
+        XCTAssertEqual(IgSlide.position(of: "p2:0", in: slides), "2 of 2")
+        XCTAssertEqual(IgSlide.position(of: "gone:0", in: slides), String(localized: "Item unavailable"))
+        XCTAssertTrue(IgSlide.mediaWindow(in: slides, selection: nil).isEmpty, "while it is gone no slide owns media")
+    }
+
+    /// (IGI-06) A link that carries its own query is sent as path + query: handed over whole, "?" became "%3F".
+    func testMediaThumbPathKeepsItsQuery() async throws {
+        let small = png(width: 2, height: 2)
+        StubURLProtocol.handler = { request in
+            guard request.url?.path == "/v1/media/items/itm_1/thumb" else { return .init(body: igOK([:] as [String: String])) }
+            return .init(status: 200, data: small, headers: ["Content-Type": "image/png"])
+        }
+        let store = makeStore()
+        let image = await InstagramPictureLoader.image(store: store, path: "/v1/media/items/itm_1/thumb?size=256")
+        XCTAssertNotNil(image, "the thumb comes back")
+        let sent = try XCTUnwrap(StubURLProtocol.requests(toPath: "/v1/media/items/itm_1/thumb").first?.url)
+        XCTAssertEqual(URLComponents(url: sent, resolvingAgainstBaseURL: false)?.queryItems, [URLQueryItem(name: "size", value: "256")])
+        XCTAssertFalse(sent.absoluteString.contains("%3F"), "the '?' belongs to the URL, not to the path")
+        // An already encoded path keeps its encoding and still loses its query.
+        let (route, query) = APIClient.splitQuery("/v1/media/items/itm%201/thumb?size=256&x=1")
+        XCTAssertEqual(route, "/v1/media/items/itm%201/thumb")
+        XCTAssertEqual(query, [URLQueryItem(name: "size", value: "256"), URLQueryItem(name: "x", value: "1")])
+        XCTAssertEqual(APIClient.splitQuery("/v1/instagram/s/9/x/p1"), ("/v1/instagram/s/9/x/p1", []))
+    }
+
+    /// (IGI-07) A tile reused for another picture must not be written by the answer to the one it showed before.
+    func testStaleImageAnswerDoesNotOverwriteANewPath() async throws {
+        let big = png(width: 6, height: 6)
+        let small = png(width: 2, height: 2)
+        StubURLProtocol.handler = { request in
+            switch request.url?.path {
+            case "/v1/media/stale/thumb": return .init(status: 200, data: big, hold: "stale")
+            case "/v1/media/fresh/thumb": return .init(status: 200, data: small)
+            default: return .init(body: igOK([:] as [String: String]))
+            }
+        }
+        let store = makeStore()
+        let model = IgPictureModel(maxAttempts: 4, waits: [0, 0], jitter: 0)
+        let first = Task { await model.load(store: store, path: "/v1/media/stale/thumb") }
+        await waitUntil { model.currentPath == "/v1/media/stale/thumb" && !StubURLProtocol.requests(toPath: "/v1/media/stale/thumb").isEmpty }
+        // The grid is scrolled: the same tile now shows another picture, and that one comes back at once.
+        await model.load(store: store, path: "/v1/media/fresh/thumb")
+        XCTAssertEqual(model.image?.size, CGSize(width: 2, height: 2))
+        XCTAssertEqual(model.status, .loaded)
+        StubURLProtocol.releaseGate("stale")
+        await first.value
+        XCTAssertEqual(model.image?.size, CGSize(width: 2, height: 2), "the late answer for the picture nobody shows stays out of it")
+        XCTAssertEqual(model.currentPath, "/v1/media/fresh/thumb")
+        XCTAssertEqual(model.status, .loaded)
+    }
+
+    /// (IGI-08) Tiles that expire together are resigned together, and a picture that never comes back is asked for a
+    /// bounded number of times.
+    func testResignsAreBatchedAndCapped() async throws {
+        StubURLProtocol.handler = { request in
+            guard let url = request.url else { return .init(body: igOK([:] as [String: String])) }
+            if url.path == "/v1/instagram/resign" { return .init(body: igOK(["urls": igRelign(igBodyURLs(request))])) }
+            return .init(body: igOK([:] as [String: String]))
+        }
+        let store = makeStore()
+        let paths = (0..<12).map { "/v1/instagram/s/9/tile\($0)" }
+        let answers = await withTaskGroup(of: (Int, String?).self) { group in
+            for (index, path) in paths.enumerated() { group.addTask { (index, await store.resigned(path)) } }
+            var out: [(Int, String?)] = []
+            for await one in group { out.append(one) }
+            return out.sorted { $0.0 < $1.0 }.map(\.1)
+        }
+        let religned = (0..<12).map { "/v1/instagram/s/10/tile\($0)" }
+        XCTAssertEqual(answers.compactMap { $0 }, religned)
+        let batches = StubURLProtocol.requests(toPath: "/v1/instagram/resign", method: "POST")
+        XCTAssertEqual(batches.count, 1, "a grid that expires at once makes one call, not twelve")
+        XCTAssertEqual(igBodyURLs(batches[0]).count, 12)
+        XCTAssertEqual(await store.resigned(paths[0]), "/v1/instagram/s/10/tile0", "a link signed a moment ago is handed back from the map")
+        XCTAssertEqual(StubURLProtocol.requests(toPath: "/v1/instagram/resign", method: "POST").count, 1)
+
+        // A picture that stays dead: it stops, and leaves a real "Try again" behind rather than a spinner forever.
+        StubURLProtocol.requests = []
+        StubURLProtocol.handler = { request in
+            guard let url = request.url else { return .init(body: igOK([:] as [String: String])) }
+            if url.path == "/v1/instagram/resign" { return .init(body: igOK(["urls": igRelign(igBodyURLs(request))])) }
+            return .init(status: 410, body: "")
+        }
+        let model = IgPictureModel(maxAttempts: 3, waits: [0, 0], jitter: 0)
+        await model.load(store: store, path: "/v1/instagram/s/9/dead")
+        XCTAssertNil(model.image)
+        XCTAssertEqual(model.status, .gaveUp)
+        XCTAssertEqual(model.attempts, 3, "a bounded number of tries")
+        XCTAssertEqual(StubURLProtocol.requests(toPath: "/v1/instagram/s/9/dead").count, 1)
+        XCTAssertEqual(StubURLProtocol.requests(toPath: "/v1/instagram/s/10/dead").count, 2, "the link signed for it is tried, then the tile gives up")
+        StubURLProtocol.requests = []
+        await model.retry(store: store)
+        XCTAssertEqual(model.currentPath, "/v1/instagram/s/9/dead", "its button starts the same picture over")
+        XCTAssertEqual(StubURLProtocol.requests(toPath: "/v1/instagram/resign", method: "POST").count, 0, "what was signed a moment ago is not asked for again")
+    }
+
+    /// (IGI-08) A tile whose link the CDN refused is signed again and shows the new one.
+    func testATileWithAnExpiredLinkIsSignedAgainAndShowsTheNewPicture() async throws {
+        let picture = png(width: 3, height: 3)
+        StubURLProtocol.handler = { request in
+            guard let url = request.url else { return .init(body: igOK([:] as [String: String])) }
+            switch url.path {
+            case "/v1/instagram/resign": return .init(body: igOK(["urls": igRelign(igBodyURLs(request))]))
+            case "/v1/instagram/s/10/live": return .init(status: 200, data: picture, headers: ["Content-Type": "image/png"])
+            default: return .init(status: 410, body: "")
+            }
+        }
+        let store = makeStore(resignWindow: .milliseconds(5))
+        let model = IgPictureModel(maxAttempts: 4, waits: [0, 0], jitter: 0)
+        await model.load(store: store, path: "/v1/instagram/s/9/live")
+        XCTAssertEqual(model.image?.size, CGSize(width: 3, height: 3))
+        XCTAssertEqual(model.status, .loaded)
+        XCTAssertEqual(model.attempts, 2, "the first link was dead, the one signed for it is not")
+    }
+
+    /// The loader's own bookkeeping: a picture is fetched once for its link and kept after decoding, and a tile that
+    /// goes away mid-download does not strand the tiles that stayed on the same picture.
+    func testAPictureIsDownloadedOnceAndACancellingTileLeavesTheOthers() async throws {
+        let picture = png(width: 4, height: 4)
+        let once = URL(string: "https://example.test/v1/instagram/s/9/once")!
+        let shared = URL(string: "https://example.test/v1/instagram/s/9/shared")!
+        StubURLProtocol.handler = { request in
+            switch request.url?.path {
+            case "/v1/instagram/s/9/once": return .init(status: 200, data: picture)
+            case "/v1/instagram/s/9/shared": return .init(status: 200, data: picture, hold: "shared")
+            default: return .init(body: igOK([:] as [String: String]))
+            }
+        }
+        let loader = SignedImageLoader.shared
+        XCTAssertEqual(await loader.image(once)?.size, CGSize(width: 4, height: 4))
+        XCTAssertEqual(StubURLProtocol.requests(toPath: "/v1/instagram/s/9/once").count, 1)
+        _ = await loader.image(once)
+        XCTAssertEqual(StubURLProtocol.requests(toPath: "/v1/instagram/s/9/once").count, 1, "the loader kept what it decoded")
+
+        let leaving = Task { await loader.image(shared) }
+        let staying = Task { await loader.image(shared) }
+        await waitUntil { !StubURLProtocol.requests(toPath: "/v1/instagram/s/9/shared").isEmpty }
+        leaving.cancel()
+        StubURLProtocol.releaseGate("shared")
+        XCTAssertEqual(await staying.value?.size, CGSize(width: 4, height: 4), "the tile that stayed gets its picture")
+        _ = await leaving.value
+    }
+
+    /// (IGI-09) A video the viewer is asked for is played from a link signed fresh, and the player is put down when
+    /// the slide lets go of it.
+    func testExpiredVideoPathIsResignedBeforePlaying() async throws {
+        let video = "/v1/instagram/s/9/video1"
+        StubURLProtocol.handler = { request in
+            guard let url = request.url else { return .init(body: igOK([:] as [String: String])) }
+            if url.path == "/v1/instagram/resign" { return .init(body: igOK(["urls": igRelign(igBodyURLs(request))])) }
+            return .init(body: igOK([:] as [String: String]))
+        }
+        let store = makeStore()
+        XCTAssertEqual(await store.freshURL(for: video), store.absolute(video), "asked plainly, the link it has is used")
+        XCTAssertEqual(StubURLProtocol.requests(toPath: "/v1/instagram/resign", method: "POST").count, 0)
+        XCTAssertEqual(await store.freshURL(for: video, forceResign: true), store.absolute("/v1/instagram/s/10/video1"))
+        XCTAssertEqual(StubURLProtocol.requests(toPath: "/v1/instagram/resign", method: "POST").count, 1)
+        let model = InstagramVideoModel()
+        await model.start(store: store, path: video, active: false)
+        XCTAssertNotNil(model.player, "the slide stands a player up")
+        XCTAssertFalse(model.failed)
+        await model.retry(store: store, path: video)
+        XCTAssertNotNil(model.player, "a player that failed is rebuilt on a new link")
+        XCTAssertFalse(model.failed)
+        XCTAssertEqual(StubURLProtocol.requests(toPath: "/v1/instagram/resign", method: "POST").count, 1, "the link signed a moment ago is still fresh")
+        model.release()
+        XCTAssertNil(model.player, "and the slide hands it back when it goes away")
+    }
+
+    /// (IGI-10) Only the slide on screen and its neighbours hold a picture or a player.
+    func testOnlyNeighbouringSlidesOwnMedia() {
+        let slides = IgSlide.slides((0..<6).map { IgItem(id: "p\($0)", url: "u\($0)") })
+        XCTAssertEqual(slides.map(\.id), (0..<6).map { "p\($0):0" })
+        XCTAssertEqual(IgSlide.mediaWindow(in: slides, selection: 0), ["p0:0", "p1:0"])
+        XCTAssertEqual(IgSlide.mediaWindow(in: slides, selection: 2), ["p1:0", "p2:0", "p3:0"])
+        XCTAssertEqual(IgSlide.mediaWindow(in: slides, selection: 5), ["p4:0", "p5:0"])
+        XCTAssertEqual(IgSlide.mediaWindow(in: slides, selection: 2, radius: 2).count, 5)
+        XCTAssertTrue(IgSlide.mediaWindow(in: slides, selection: nil).isEmpty)
+        XCTAssertLessThan(IgSlide.mediaWindow(in: slides, selection: 2).count, slides.count, "a long reel list is not a row of players")
+        // The frames of the carousel on screen belong to it, so paging within it shows a picture.
+        let carousel = IgItem(id: "c", kind: "carousel", url: "c0", children: [
+            IgChild(id: "a", kind: "image", url: "a"), IgChild(id: "b", kind: "video", url: "b")])
+        let mixed = IgSlide.slides([IgItem(id: "x", url: "x"), carousel, IgItem(id: "y", url: "y")])
+        XCTAssertEqual(mixed.map(\.id), ["x:0", "c:0", "c:1", "y:0"])
+        XCTAssertEqual(IgSlide.mediaWindow(in: mixed, selection: 0), ["x:0", "c:0"])
+        XCTAssertEqual(IgSlide.mediaWindow(in: mixed, selection: 2), ["c:0", "c:1", "y:0"])
+    }
+
+    // MARK: - Test support
+
+    private func makeStore(settleInterval: Duration = .seconds(3), resignWindow: Duration = .milliseconds(50)) -> InstagramStore {
+        let api = InstagramAPI(client: StubURLProtocol.makeClient())
+        return InstagramStore(api: { api }, settleInterval: settleInterval, resignWindow: resignWindow)
+    }
+    /// A picture of exactly this many pixels (scale 1), so a test can tell two answers apart by their size.
+    private func png(width: Int, height: Int) -> Data {
+        let size = CGSize(width: CGFloat(width), height: CGFloat(height))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let picture = UIGraphicsImageRenderer(size: size, format: format).image { context in
+            UIColor.systemIndigo.setFill()
+            context.cgContext.fill(CGRect(origin: .zero, size: size))
+        }
+        return picture.pngData() ?? Data()
+    }
+    /// Yields the main actor to the work under test until `condition` holds (or the timeout runs out).
+    private func waitUntil(timeout: TimeInterval = 5, _ condition: @MainActor () -> Bool) async {
+        let stop = Date().addingTimeInterval(timeout)
+        while Date() < stop {
+            if condition() { return }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+    }
+}
+
+// MARK: - Stub answers, shaped like docs/instagram.md
+
+private func igJSON(_ object: Any) -> String {
+    guard let out = try? JSONSerialization.data(withJSONObject: object), let text = String(data: out, encoding: .utf8) else { return "{}" }
+    return text
+}
+private func igOK(_ data: Any) -> String { igJSON(["ok": true, "data": data]) }
+private func igPage(items: [String], cursor: String? = nil, exhausted: Bool = false) -> String {
+    var page: [String: Any] = ["items": items.map { ["id": $0] }]
+    if let cursor { page["nextCursor"] = cursor }
+    if exhausted { page["exhausted"] = true }
+    return igOK(page)
+}
+private func igProfile(refreshing: Bool, items: [String], cursor: String? = nil) -> String {
+    var page: [String: Any] = ["items": items.map { ["id": $0] }]
+    if let cursor { page["nextCursor"] = cursor }
+    return igOK(["profile": ["username": "natgeo"], "posts": page, "refreshing": refreshing])
+}
+/// The urls of a `POST /resign` body.
+private func igBodyURLs(_ request: URLRequest) -> [String] {
+    guard let body = request.httpBody, let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+          let urls = json["urls"] as? [String] else { return [] }
+    return urls
+}
+/// What the service answers: a new signature for every link it signed itself.
+private func igRelign(_ urls: [String]) -> [String: String] {
+    Dictionary(uniqueKeysWithValues: urls.map { ($0, $0.replacingOccurrences(of: "/s/9/", with: "/s/10/")) })
+}
+/// Routes `"METHOD /path"` to an answer; anything else gets the empty shape its reader takes.
+private func igRoutes(_ table: [String: StubURLProtocol.Reply]) -> (URLRequest) -> StubURLProtocol.Reply {
+    let empty: [String: Any] = [
+        "GET /v1/instagram/watch": [String](),
+        "GET /v1/instagram/badges": ["total": 0, "accounts": [String: Int]()],
+        "GET /v1/instagram/watch-settings": ["intervalHours": 23],
+        "GET /v1/instagram/recent": ["items": [String]()],
+        "POST /v1/instagram/resign": ["urls": [String: String]()],
+    ]
+    return { request in
+        guard let url = request.url else { return .init(body: igOK([:] as [String: String])) }
+        let key = "\(request.httpMethod ?? "GET") \(url.path)"
+        if let reply = table[key] { return reply }
+        if let data = empty[key] { return .init(body: igOK(data)) }
+        return .init(body: igOK([:] as [String: String]))
     }
 }
