@@ -64,7 +64,8 @@ export default function InstagramTiles(props: {
   let sentinel: HTMLDivElement | undefined;
   const active = () => props.active !== false;
   const [coverOpen, setCoverOpen] = createSignal(false);
-  const coverUrl = () => props.cover ?? props.slides[0]?.thumbUrl ?? null;
+  const coverUrl = () => props.cover ?? null;
+  const fallbackThumb = () => props.slides[0]?.thumbUrl ?? null;
   const chips = createMemo(() => monthChips(props.slides, locale()));
   const span = createMemo(() => {
     const dated = props.slides.filter((s) => !!s.item.takenAt).map((s) => s.item.takenAt as number);
@@ -166,7 +167,9 @@ export default function InstagramTiles(props: {
                 when={coverUrl()}
                 fallback={
                   <span class="ig-hl__cover" aria-hidden="true">
-                    <span>{(props.title ?? props.username).slice(0, 1).toUpperCase()}</span>
+                    <Show when={fallbackThumb()} fallback={<span>{(props.title ?? props.username).slice(0, 1).toUpperCase()}</span>}>
+                      {(url) => <IgImage url={url()} quiet />}
+                    </Show>
                   </span>
                 }
               >
