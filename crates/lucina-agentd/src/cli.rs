@@ -111,6 +111,9 @@ pub enum Command {
     /// Serve the Juno shell tool (`juno_bash`) on stdio, for CodeCor's Claude agents
     /// labelled `codecor.juno=bash` (every call asks the owner; see `juno_mcp`)
     JunoMcp,
+    /// Serve the read-only browser research tools on stdio, for Qoder agents labelled
+    /// `lucina.browser=true` (LucinaNet on tetris; see `browser_mcp`)
+    BrowserMcp,
     /// Tasks: one workspace from main per piece of work (Lucina only)
     #[command(subcommand)]
     Task(pipe::TaskCommand),
@@ -1603,6 +1606,15 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
         }
         Command::JunoMcp => {
             crate::juno_mcp::serve()
+                .await
+                .map_err(|e| CmdError::new("MCP_FAILED", e.to_string()))?;
+            Ok(Output {
+                json: None,
+                text: String::new(),
+            })
+        }
+        Command::BrowserMcp => {
+            crate::browser_mcp::serve()
                 .await
                 .map_err(|e| CmdError::new("MCP_FAILED", e.to_string()))?;
             Ok(Output {

@@ -24,6 +24,28 @@ impl ProviderError {
     }
 }
 
+/// Refuse a session whose provider executable is not there, before a process is spawned.
+/// The message names the missing path so the owner can see exactly what is absent.
+pub fn check_executable(bin: &std::path::Path) -> Result<(), ProviderError> {
+    if !bin.is_file() {
+        return Err(ProviderError::new(format!(
+            "MISSING_EXECUTABLE: executable not found at {}",
+            bin.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a session whose working directory is not there, before a process is spawned.
+pub fn check_workspace(cwd: &str) -> Result<(), ProviderError> {
+    if !std::path::Path::new(cwd).is_dir() {
+        return Err(ProviderError::new(format!(
+            "WORKSPACE_MISSING: working directory does not exist: {cwd}"
+        )));
+    }
+    Ok(())
+}
+
 /// What a session is started with.
 #[derive(Debug, Clone, Default)]
 pub struct SessionConfig {
@@ -40,6 +62,10 @@ pub struct SessionConfig {
     /// The agent opted into the Juno shell tool (`codecor.juno=bash`): the provider
     /// attaches `lagent juno-mcp` (`juno_bash`) beside its own MCP server.
     pub juno_tool: bool,
+    /// The agent opted into the browser research tool (`lucina.browser=true`): the provider
+    /// attaches the `lucina-browser` MCP server (`lagent browser-mcp`, backed by LucinaNet on
+    /// tetris) beside its own.
+    pub browser: bool,
 }
 
 /// What a rewind asks of a session (Paseo `revertConversation` / `revertFiles` /
@@ -85,7 +111,11 @@ pub struct ProviderInfo {
 #[async_trait]
 pub trait Provider: Send + Sync {
     fn info(&self) -> ProviderInfo;
-    async fn create_session(&self, config: SessionConfig, events: EventSink) -> Result<Arc<dyn Session>, ProviderError>;
+    async fn create_session(
+        &self,
+        config: SessionConfig,
+        events: EventSink,
+    ) -> Result<Arc<dyn Session>, ProviderError>;
     async fn resume_session(
         &self,
         handle: &PersistenceHandle,
@@ -98,12 +128,20 @@ pub trait Provider: Send + Sync {
 pub trait Session: Send + Sync {
     fn session_id(&self) -> String;
     /// Start a turn; returns its id. Events follow on the sink.
-    async fn start_turn(&self, prompt: &str, client_message_id: Option<String>) -> Result<String, ProviderError>;
+    async fn start_turn(
+        &self,
+        prompt: &str,
+        client_message_id: Option<String>,
+    ) -> Result<String, ProviderError>;
     /// Steer the running turn; `false` when there's no such turn.
     async fn steer(&self, prompt: &str, expected_turn_id: &str) -> Result<bool, ProviderError>;
     /// Cancel the running turn (emits `turn_canceled`); a no-op when idle.
     async fn interrupt(&self) -> Result<(), ProviderError>;
-    async fn respond_permission(&self, request_id: &str, response: PermissionResponse) -> Result<(), ProviderError>;
+    async fn respond_permission(
+        &self,
+        request_id: &str,
+        response: PermissionResponse,
+    ) -> Result<(), ProviderError>;
     /// A prompt the provider answers without a turn (Paseo `tryHandleOutOfBand`).
     fn out_of_band(&self, _prompt: &str) -> Option<Vec<StreamEvent>> {
         None

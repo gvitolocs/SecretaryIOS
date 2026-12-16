@@ -84,6 +84,8 @@ impl CodexProvider {
         resume: Option<&str>,
         mcp: Option<Value>,
     ) -> Result<Arc<dyn Session>, ProviderError> {
+        crate::provider::check_executable(&self.bin)?;
+        crate::provider::check_workspace(&config.cwd)?;
         let mode = config
             .mode_id
             .clone()

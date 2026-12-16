@@ -116,6 +116,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         devices: lucina_agentd::devices::Config::from_env(&state_dir),
         work: lucina_agentd::manager::WorkConfig::from_env(&state_dir),
         caps: lucina_agentd::manager::CapsConfig::from_env(),
+        queue: lucina_agentd::manager::QueueConfig::from_env(),
         breaker_file: Some(state_dir.join("provider-breaker.json")),
     };
     let manager = Manager::open_with(Store::open(&state_dir)?, providers, lanes, options)?;

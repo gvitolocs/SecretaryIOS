@@ -35,6 +35,7 @@ pub mod claude_subagents;
 pub mod codex;
 pub mod control;
 pub mod pi;
+pub mod qoder;
 pub mod zcode;
 
 use std::sync::Arc;
@@ -101,6 +102,14 @@ pub fn installed(lanes: &LaneConfig, registry: &Registry) -> Vec<Arc<dyn Provide
             }));
         }
     }
+    if let Some(bin) = qoder::find_bin() {
+        let l = lanes.lanes.get(qoder::ID);
+        out.push(Arc::new(qoder::QoderProvider {
+            bin,
+            default_model: l.and_then(|l| l.model.clone()),
+            registry: Some(registry.clone()),
+        }));
+    }
     if let Some(provider) = control::ControlProvider::discover() {
         out.push(Arc::new(provider));
     }
@@ -138,6 +147,11 @@ mod tests {
             Arc::new(zcode::ZcodeProvider {
                 node: bin(),
                 dir: bin(),
+                registry: None,
+            }),
+            Arc::new(qoder::QoderProvider {
+                bin: bin(),
+                default_model: None,
                 registry: None,
             }),
             Arc::new(control::ControlProvider {

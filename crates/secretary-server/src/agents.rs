@@ -23,7 +23,7 @@
 //! keeps from MCP callers. Lucina's own service token is refused here.
 //!
 //! Paths: `/v1/agents` and `/v1/agents/{id}…` are the daemon's `/agents…`;
-//! `/v1/agents/{permissions,workspaces,projects,clone,providers,stream,commands,files,health,schedules,usage,terminals}…`
+//! `/v1/agents/{capabilities,catalog,commands,devices,files,health,ids,pipeline,permissions,projects,providers,schedules,stream,terminals,usage,work,workspaces,clone}…`
 //! are the daemon's top-level routes; `/v1/agents/items` and `/v1/agents/search` are `/agents/items` and
 //! `/agents/search`.
 //!
@@ -82,10 +82,39 @@ pub const STREAM_OPEN: &[u8] = b": connected\n\n";
 const LONG_POLL: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// The daemon's top-level routes.
-const TOP: [&str; 15] = ["permissions", "workspaces", "projects", "clone", "providers", "stream", "commands", "files", "health", "schedules", "usage", "terminals", "catalog", "pipeline", "devices"];
-const PASS: [HeaderName; 3] = [header::CONTENT_TYPE, header::ACCEPT, HeaderName::from_static("last-event-id")];
+const TOP: [&str; 18] = [
+    "capabilities",
+    "permissions",
+    "workspaces",
+    "projects",
+    "clone",
+    "providers",
+    "stream",
+    "commands",
+    "files",
+    "health",
+    "schedules",
+    "usage",
+    "terminals",
+    "catalog",
+    "pipeline",
+    "devices",
+    "work",
+    "ids",
+];
+const PASS: [HeaderName; 3] = [
+    header::CONTENT_TYPE,
+    header::ACCEPT,
+    HeaderName::from_static("last-event-id"),
+];
 /// Also passed on to a workspace service (the dev server an agent started).
-const PASS_SERVICE: [&str; 5] = ["accept-language", "if-none-match", "if-modified-since", "range", "x-requested-with"];
+const PASS_SERVICE: [&str; 5] = [
+    "accept-language",
+    "if-none-match",
+    "if-modified-since",
+    "range",
+    "x-requested-with",
+];
 /// Response headers passed back besides `Content-Type` (a service's, mostly).
 const PASS_BACK: [HeaderName; 7] = [
     header::CONTENT_ENCODING,
@@ -98,7 +127,8 @@ const PASS_BACK: [HeaderName; 7] = [
 ];
 /// A proxied service runs with an opaque origin, so its scripts can't use the owner's
 /// Secretary session (same value as the daemon sets).
-pub const SERVICE_CSP: &str = "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads";
+pub const SERVICE_CSP: &str =
+    "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads";
 
 /// Credentials for the callers that are not devices.
 #[derive(Clone, Debug, Default)]
@@ -140,7 +170,12 @@ impl Agents {
 
     /// `GET <daemon path>` as `origin`, for this server's own reads (the system
     /// overview's catalog). The error is one short line, never the URL or a body.
-    pub async fn get_json(&self, daemon_path: &str, origin: &str, timeout: Duration) -> Result<serde_json::Value, String> {
+    pub async fn get_json(
+        &self,
+        daemon_path: &str,
+        origin: &str,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, String> {
         let url = format!("{}/api/secretary/agentd{daemon_path}", self.base);
         let up = self
             .http
@@ -151,20 +186,34 @@ impl Agents {
             .timeout(timeout)
             .send()
             .await
-            .map_err(|e| if e.is_timeout() { "Lucina did not answer in time".to_owned() } else { "Lucina unreachable".to_owned() })?;
+            .map_err(|e| {
+                if e.is_timeout() {
+                    "Lucina did not answer in time".to_owned()
+                } else {
+                    "Lucina unreachable".to_owned()
+                }
+            })?;
         let status = up.status();
         if !status.is_success() {
-            let code = up
-                .json::<serde_json::Value>()
-                .await
-                .ok()
-                .and_then(|v| v["error"]["code"].as_str().or(v["code"].as_str()).or(v["error"].as_str()).map(str::to_owned));
+            let code = up.json::<serde_json::Value>().await.ok().and_then(|v| {
+                v["error"]["code"]
+                    .as_str()
+                    .or(v["code"].as_str())
+                    .or(v["error"].as_str())
+                    .map(str::to_owned)
+            });
             return Err(match code {
                 Some(c) => format!("agentd answered {}: {c}", status.as_u16()),
                 None => format!("agentd answered {}", status.as_u16()),
             });
         }
-        up.json().await.map_err(|e| if e.is_timeout() { "Lucina did not answer in time".to_owned() } else { "agentd sent no JSON".to_owned() })
+        up.json().await.map_err(|e| {
+            if e.is_timeout() {
+                "Lucina did not answer in time".to_owned()
+            } else {
+                "agentd sent no JSON".to_owned()
+            }
+        })
     }
 }
 
@@ -198,7 +247,9 @@ impl Caller {
 /// The token id in `X-Lucina-Mcp-Caller: <tokenId>:<name>` (`[A-Za-z0-9_:-]`, up to 80).
 pub fn mcp_token_id(headers: &HeaderMap) -> Option<String> {
     let v = headers.get(MCP_CALLER_HEADER)?.to_str().ok()?.trim();
-    let ok = (1..=80).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-'));
+    let ok = (1..=80).contains(&v.len())
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-'));
     let id = v.split(':').next().filter(|id| ok && !id.is_empty())?;
     Some(id.to_owned())
 }
@@ -208,7 +259,9 @@ pub fn mcp_name(headers: &HeaderMap) -> Option<String> {
     let v = headers.get(CALLER_HEADER)?.to_str().ok()?.trim();
     let name = v.strip_prefix("mcp:")?;
     let ok = (1..=40).contains(&name.len())
-        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b':' || b == b'-');
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b':' || b == b'-');
     ok.then(|| name.to_owned())
 }
 
@@ -227,16 +280,25 @@ fn forbidden(message: &str) -> ApiError {
 }
 
 /// The caller from the request's credentials (module docs).
-pub fn authenticate(st: &AppState, cfg: &AgentsConfig, method: &Method, headers: &HeaderMap) -> Result<Caller, ApiError> {
+pub fn authenticate(
+    st: &AppState,
+    cfg: &AgentsConfig,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Result<Caller, ApiError> {
     if let Some(token) = bearer(headers).filter(|t| t.starts_with(SERVICE_PREFIX)) {
         if cfg.broker_token.as_ref().is_some_and(|t| t.matches(token)) {
             return Ok(Caller::Service("infisical-broker"));
         }
         if cfg.mcp_token.as_ref().is_some_and(|t| t.matches(token)) {
-            return Ok(Caller::Mcp(mcp_token_id(headers).unwrap_or_else(|| "unknown".into())));
+            return Ok(Caller::Mcp(
+                mcp_token_id(headers).unwrap_or_else(|| "unknown".into()),
+            ));
         }
         if st.service_token.as_ref().is_some_and(|t| t.matches(token)) {
-            return Err(forbidden("Lucina's service token is not for the agents API"));
+            return Err(forbidden(
+                "Lucina's service token is not for the agents API",
+            ));
         }
         return Err(ApiError::unauthorized("unknown service token"));
     }
@@ -245,7 +307,12 @@ pub fn authenticate(st: &AppState, cfg: &AgentsConfig, method: &Method, headers:
         return Err(ApiError::unauthorized("missing or malformed device token"));
     }
     let writes = !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
-    if ident.via == Via::Cookie && writes && headers.get(CSRF_HEADER).is_none_or(|v| v.as_bytes() != b"1") {
+    if ident.via == Via::Cookie
+        && writes
+        && headers
+            .get(CSRF_HEADER)
+            .is_none_or(|v| v.as_bytes() != b"1")
+    {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "csrf",
@@ -267,19 +334,43 @@ pub fn authenticate(st: &AppState, cfg: &AgentsConfig, method: &Method, headers:
 /// `pchar`), never a `.` or `..` segment.
 pub fn service_path(rest: &str) -> bool {
     let mut segs = rest.strip_prefix('/').unwrap_or("").splitn(5, '/');
-    let (Some("workspaces"), Some(id), Some("services"), Some(name)) = (segs.next(), segs.next(), segs.next(), segs.next()) else { return false };
-    let strict = |s: &str| !s.is_empty() && s.len() <= 128 && s != "." && s != ".." && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b));
+    let (Some("workspaces"), Some(id), Some("services"), Some(name)) =
+        (segs.next(), segs.next(), segs.next(), segs.next())
+    else {
+        return false;
+    };
+    let strict = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+    };
     if !strict(id) || !strict(name) {
         return false;
     }
     let tail = segs.next().unwrap_or("");
     rest.len() <= 2048
-        && tail.split('/').all(|seg| seg != "." && seg != ".." && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~%!$&'()*+,;=:@".contains(&b)))
+        && tail.split('/').all(|seg| {
+            seg != "."
+                && seg != ".."
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~%!$&'()*+,;=:@".contains(&b))
+        })
 }
 
 /// `/terminals/<id>/stream`: a terminal's output (SSE).
 fn terminal_stream(daemon_path: &str) -> bool {
-    matches!(daemon_path.trim_start_matches('/').split('/').collect::<Vec<_>>().as_slice(), ["terminals", _, "stream"])
+    matches!(
+        daemon_path
+            .trim_start_matches('/')
+            .split('/')
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["terminals", _, "stream"]
+    )
 }
 
 /// The daemon path for a `/v1/agents…` path (module docs), or `None` for a bad one.
@@ -294,13 +385,22 @@ pub fn daemon_path(path: &str) -> Option<String> {
     let segs = rest.strip_prefix('/')?;
     let ok = rest.len() <= 512
         && segs.split('/').all(|seg| {
-            !seg.is_empty() && seg != "." && seg != ".." && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~%:@".contains(&b))
+            !seg.is_empty()
+                && seg != "."
+                && seg != ".."
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~%:@".contains(&b))
         });
     if !ok {
         return None;
     }
     let first = segs.split('/').next().unwrap_or("");
-    Some(if TOP.contains(&first) { rest.to_owned() } else { format!("/agents{rest}") })
+    Some(if TOP.contains(&first) {
+        rest.to_owned()
+    } else {
+        format!("/agents{rest}")
+    })
 }
 
 /// What a caller may do, beyond what the daemon checks itself.
@@ -308,7 +408,10 @@ pub fn allowed(caller: &Caller, method: &Method, daemon_path: &str) -> Result<()
     let segs: Vec<&str> = daemon_path.trim_start_matches('/').split('/').collect();
     match caller {
         Caller::Service(_) => {
-            let ok = matches!((method, segs.as_slice()), (&Method::POST, ["permissions"]) | (&Method::GET, ["permissions", _]));
+            let ok = matches!(
+                (method, segs.as_slice()),
+                (&Method::POST, ["permissions"]) | (&Method::GET, ["permissions", _])
+            );
             if ok {
                 Ok(())
             } else {
@@ -317,11 +420,20 @@ pub fn allowed(caller: &Caller, method: &Method, daemon_path: &str) -> Result<()
         }
         Caller::Mcp(_) => {
             let answer = *method == Method::POST
-                && matches!(segs.as_slice(), ["permissions", _] | ["agents", _, "permissions", _]);
+                && matches!(
+                    segs.as_slice(),
+                    ["permissions", _] | ["agents", _, "permissions", _]
+                );
             if answer {
-                Err(forbidden("only the owner's devices answer permission requests"))
+                Err(forbidden(
+                    "only the owner's devices answer permission requests",
+                ))
             } else if service_path(daemon_path) {
-                Err(forbidden("only the owner's devices open workspace services"))
+                Err(forbidden(
+                    "only the owner's devices open workspace services",
+                ))
+            } else if mcp_forbidden(method, &segs) {
+                Err(forbidden("the owner does that from a device: the MCP only reads, and starts a run, a task or an id"))
             } else {
                 Ok(())
             }
@@ -330,25 +442,65 @@ pub fn allowed(caller: &Caller, method: &Method, daemon_path: &str) -> Result<()
     }
 }
 
+/// What the owner's MCP may not do, beside answering permissions. Reads are always open,
+/// and so are the safe starts (`POST /work`, `POST /ids`, `POST /pipeline/tasks`,
+/// `POST /projects/init`, each narrowed further by the daemon itself); a push, a PR,
+/// an archived workspace, a resume, a ledger edit, an adopt, a merge, a deploy and
+/// anything a pipeline job runs stay the owner's.
+fn mcp_forbidden(method: &Method, segs: &[&str]) -> bool {
+    if *method != Method::POST {
+        return false;
+    }
+    matches!(
+        segs,
+        ["work", _, "resume"]
+            | ["ids", _, "state"]
+            | ["ids", "import"]
+            | ["pipeline", "merge"]
+            | ["pipeline", "deploy"]
+            | ["pipeline", "tasks", "adopt"]
+            | ["pipeline", "jobs", ..]
+            | ["workspaces", _, "push"]
+            | ["workspaces", _, "pr"]
+            | ["workspaces", _, "archive"]
+    )
+}
+
 fn timeout_for(method: &Method, daemon_path: &str, query: Option<&str>) -> Option<Duration> {
     if daemon_path == "/stream" || terminal_stream(daemon_path) {
         return None;
     }
     let long = (*method == Method::POST && daemon_path.ends_with("/wait"))
-        || (*method == Method::GET && daemon_path.starts_with("/permissions/") && query.is_some_and(|q| q.contains("waitMs=")));
+        || (*method == Method::GET
+            && daemon_path.starts_with("/permissions/")
+            && query.is_some_and(|q| q.contains("waitMs=")));
     Some(if long { LONG_POLL } else { DEFAULT_TIMEOUT })
 }
 
 fn upstream_error(e: &reqwest::Error) -> ApiError {
     tracing::warn!(timeout = e.is_timeout(), "agents: Lucina unreachable");
     if e.is_timeout() {
-        ApiError::new(StatusCode::GATEWAY_TIMEOUT, "upstream_timeout", "Lucina did not answer in time")
+        ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "upstream_timeout",
+            "Lucina did not answer in time",
+        )
     } else {
-        ApiError::new(StatusCode::BAD_GATEWAY, "lucina_unreachable", "Lucina is unreachable")
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "lucina_unreachable",
+            "Lucina is unreachable",
+        )
     }
 }
 
-async fn handle(State(st): State<AppState>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
+async fn handle(
+    State(st): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
     let Some(agents) = st.agents.as_ref() else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -360,14 +512,24 @@ async fn handle(State(st): State<AppState>, method: Method, uri: Uri, headers: H
     let path = daemon_path(uri.path()).ok_or_else(ApiError::not_found)?;
     allowed(&caller, &method, &path)?;
     // A Mac posting its session's events uses the device-events bucket.
-    let limiter = if path.ends_with("/events") { &st.device_limiter } else { &st.limiter };
-    limiter.check(&caller.key()).map_err(ApiError::rate_limited)?;
+    let limiter = if path.ends_with("/events") {
+        &st.device_limiter
+    } else {
+        &st.limiter
+    };
+    limiter
+        .check(&caller.key())
+        .map_err(ApiError::rate_limited)?;
 
     let stream = path == "/stream" || terminal_stream(&path);
     let service = service_path(&path);
     let slot = match stream {
         true => Some(agents.streams.try_acquire(&caller.key()).ok_or_else(|| {
-            let mut e = ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_streams", "too many open agents streams; close one first");
+            let mut e = ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_streams",
+                "too many open agents streams; close one first",
+            );
             e.retry_after = Some(5);
             e
         })?),
@@ -397,7 +559,10 @@ async fn handle(State(st): State<AppState>, method: Method, uri: Uri, headers: H
             }
         }
     }
-    if let Some(d) = headers.get(DEPTH_HEADER).filter(|v| matches!(v.as_bytes(), b"0" | b"1")) {
+    if let Some(d) = headers
+        .get(DEPTH_HEADER)
+        .filter(|v| matches!(v.as_bytes(), b"0" | b"1"))
+    {
         req = req.header(DEPTH_HEADER, d);
     }
     if let Some(t) = timeout_for(&method, &path, query.as_deref()) {
@@ -411,24 +576,35 @@ async fn handle(State(st): State<AppState>, method: Method, uri: Uri, headers: H
     if status == StatusCode::UNAUTHORIZED {
         // Lucina refused this server's token: not the client's fault.
         tracing::error!("agents: Lucina refused the server's token");
-        return Err(ApiError::new(StatusCode::BAD_GATEWAY, "lucina_auth", "Lucina refused the server's credentials"));
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "lucina_auth",
+            "Lucina refused the server's credentials",
+        ));
     }
     let content_type = up.headers().get(header::CONTENT_TYPE).cloned();
-    let back: Vec<(HeaderName, HeaderValue)> = PASS_BACK.iter().filter_map(|n| Some((n.clone(), up.headers().get(n)?.clone()))).collect();
+    let back: Vec<(HeaderName, HeaderValue)> = PASS_BACK
+        .iter()
+        .filter_map(|n| Some((n.clone(), up.headers().get(n)?.clone())))
+        .collect();
     let mut resp = if stream && status.is_success() {
         let mut shutdown = st.shutdown.subscribe();
-        let body = futures_util::stream::once(std::future::ready(Ok(Bytes::from_static(STREAM_OPEN))))
-            .chain(up.bytes_stream())
-            .take_while(|chunk| std::future::ready(chunk.is_ok()))
-            .take_until(async move {
-                let _ = shutdown.wait_for(|stop| *stop).await;
-            })
-            .map(move |chunk| {
-                let _held = &slot;
-                chunk
-            });
+        let body =
+            futures_util::stream::once(std::future::ready(Ok(Bytes::from_static(STREAM_OPEN))))
+                .chain(up.bytes_stream())
+                .take_while(|chunk| std::future::ready(chunk.is_ok()))
+                .take_until(async move {
+                    let _ = shutdown.wait_for(|stop| *stop).await;
+                })
+                .map(move |chunk| {
+                    let _held = &slot;
+                    chunk
+                });
         let mut resp = Body::from_stream(body).into_response();
-        resp.headers_mut().insert(HeaderName::from_static("x-accel-buffering"), HeaderValue::from_static("no"));
+        resp.headers_mut().insert(
+            HeaderName::from_static("x-accel-buffering"),
+            HeaderValue::from_static("no"),
+        );
         resp
     } else {
         Body::from_stream(up.bytes_stream()).into_response()
@@ -437,12 +613,16 @@ async fn handle(State(st): State<AppState>, method: Method, uri: Uri, headers: H
     if let Some(ct) = content_type {
         resp.headers_mut().insert(header::CONTENT_TYPE, ct);
     }
-    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     for (n, v) in back {
         resp.headers_mut().insert(n, v);
     }
     if service {
-        resp.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(SERVICE_CSP));
+        resp.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(SERVICE_CSP),
+        );
     }
     resp.extensions_mut().insert(DeviceId(caller.key()));
     Ok(resp)
@@ -467,34 +647,80 @@ mod tests {
             ("/v1/agents/", "/agents"),
             ("/v1/agents/items", "/agents/items"),
             ("/v1/agents/0b6e/send", "/agents/0b6e/send"),
-            ("/v1/agents/0b6e/permissions/r1", "/agents/0b6e/permissions/r1"),
+            (
+                "/v1/agents/0b6e/permissions/r1",
+                "/agents/0b6e/permissions/r1",
+            ),
             ("/v1/agents/0b6e/events", "/agents/0b6e/events"),
-            ("/v1/agents/0b6e/commands/cmd_1/ack", "/agents/0b6e/commands/cmd_1/ack"),
+            (
+                "/v1/agents/0b6e/commands/cmd_1/ack",
+                "/agents/0b6e/commands/cmd_1/ack",
+            ),
             ("/v1/agents/permissions", "/permissions"),
             ("/v1/agents/permissions/ext_1", "/permissions/ext_1"),
             ("/v1/agents/workspaces/wks_1/diff", "/workspaces/wks_1/diff"),
             ("/v1/agents/projects", "/projects"),
+            ("/v1/agents/projects/init", "/projects/init"),
             ("/v1/agents/clone", "/clone"),
             ("/v1/agents/pipeline/board", "/pipeline/board"),
+            ("/v1/agents/work", "/work"),
+            (
+                "/v1/agents/work/la-r001-ids-writer",
+                "/work/la-r001-ids-writer",
+            ),
+            (
+                "/v1/agents/work/la-r001-ids-writer/logs",
+                "/work/la-r001-ids-writer/logs",
+            ),
+            (
+                "/v1/agents/work/la-r001-ids-writer/wait",
+                "/work/la-r001-ids-writer/wait",
+            ),
+            ("/v1/agents/ids", "/ids"),
+            ("/v1/agents/ids/LA-C001", "/ids/LA-C001"),
+            ("/v1/agents/ids/LA-C001/trace", "/ids/LA-C001/trace"),
+            ("/v1/agents/ids/trace/commit", "/ids/trace/commit"),
             ("/v1/agents/devices", "/devices"),
             ("/v1/agents/providers", "/providers"),
+            ("/v1/agents/capabilities", "/capabilities"),
             ("/v1/agents/stream", "/stream"),
             ("/v1/agents/commands", "/commands"),
             ("/v1/agents/files/download", "/files/download"),
             ("/v1/agents/terminals", "/terminals"),
-            ("/v1/agents/terminals/term_1/stream", "/terminals/term_1/stream"),
-            ("/v1/agents/workspaces/wks_1/scripts/web/start", "/workspaces/wks_1/scripts/web/start"),
-            ("/v1/agents/workspaces/wks_1/services/web/", "/workspaces/wks_1/services/web/"),
-            ("/v1/agents/workspaces/wks_1/services/web/assets/i-a+b=.js", "/workspaces/wks_1/services/web/assets/i-a+b=.js"),
+            (
+                "/v1/agents/terminals/term_1/stream",
+                "/terminals/term_1/stream",
+            ),
+            (
+                "/v1/agents/workspaces/wks_1/scripts/web/start",
+                "/workspaces/wks_1/scripts/web/start",
+            ),
+            (
+                "/v1/agents/workspaces/wks_1/services/web/",
+                "/workspaces/wks_1/services/web/",
+            ),
+            (
+                "/v1/agents/workspaces/wks_1/services/web/assets/i-a+b=.js",
+                "/workspaces/wks_1/services/web/assets/i-a+b=.js",
+            ),
             ("/v1/agents/schedules", "/schedules"),
-            ("/v1/agents/schedules/ab12cd34/run-once", "/schedules/ab12cd34/run-once"),
+            (
+                "/v1/agents/schedules/ab12cd34/run-once",
+                "/schedules/ab12cd34/run-once",
+            ),
             ("/v1/agents/usage", "/usage"),
             ("/v1/agents/search", "/agents/search"),
             ("/v1/agents/0b6e/prompts", "/agents/0b6e/prompts"),
             ("/v1/agents/0b6e/detach", "/agents/0b6e/detach"),
             ("/v1/agents/catalog", "/catalog"),
-            ("/v1/agents/catalog/impact/pi-home%2Cpokoin-db-writer", "/catalog/impact/pi-home%2Cpokoin-db-writer"),
-            ("/v1/agents/catalog/components/codevira@cardvault", "/catalog/components/codevira@cardvault"),
+            (
+                "/v1/agents/catalog/impact/pi-home%2Cpokoin-db-writer",
+                "/catalog/impact/pi-home%2Cpokoin-db-writer",
+            ),
+            (
+                "/v1/agents/catalog/components/codevira@cardvault",
+                "/catalog/components/codevira@cardvault",
+            ),
         ] {
             assert_eq!(daemon_path(public).as_deref(), Some(daemon), "{public}");
         }
@@ -531,10 +757,91 @@ mod tests {
         assert!(allowed(&mcp, &Method::POST, "/agents/a/permissions/r").is_err());
         assert!(allowed(&mcp, &Method::GET, "/permissions").is_ok());
         assert!(allowed(&mcp, &Method::POST, "/agents/a/send").is_ok());
-        assert!(allowed(&Caller::Device("d".into()), &Method::POST, "/permissions/ext_1").is_ok());
-        assert!(allowed(&mcp, &Method::GET, "/workspaces/w/services/web/").is_err(), "services are the owner's");
+        assert!(allowed(
+            &Caller::Device("d".into()),
+            &Method::POST,
+            "/permissions/ext_1"
+        )
+        .is_ok());
+        assert!(
+            allowed(&mcp, &Method::GET, "/workspaces/w/services/web/").is_err(),
+            "services are the owner's"
+        );
         assert!(allowed(&mcp, &Method::GET, "/terminals/t/capture").is_ok());
-        assert!(allowed(&Caller::Device("d".into()), &Method::GET, "/workspaces/w/services/web/").is_ok());
+        assert!(allowed(
+            &Caller::Device("d".into()),
+            &Method::GET,
+            "/workspaces/w/services/web/"
+        )
+        .is_ok());
+    }
+
+    /// The MCP's work, ids and pipeline routes: every read and the three safe starts,
+    /// nothing that finishes or reruns the owner's work.
+    #[test]
+    fn mcp_starts_but_never_finishes() {
+        let mcp = Caller::Mcp("hermes".into());
+        let dev = Caller::Device("d".into());
+        for (m, p) in [
+            (Method::GET, "/work"),
+            (Method::GET, "/work/la-r1-x"),
+            (Method::POST, "/work"),
+            (Method::POST, "/work/la-r1-x/wait"),
+            (Method::GET, "/ids"),
+            (Method::GET, "/ids/LA-C001"),
+            (Method::GET, "/ids/LA-C001/trace"),
+            (Method::GET, "/ids/trace/commit"),
+            (Method::POST, "/ids"),
+            (Method::GET, "/pipeline/board"),
+            (Method::GET, "/pipeline/tasks"),
+            (Method::POST, "/pipeline/tasks"),
+            (Method::GET, "/pipeline/jobs"),
+            (Method::GET, "/pipeline/jobs/jb_1"),
+            (Method::GET, "/pipeline/jobs/jb_1/log"),
+        ] {
+            assert!(allowed(&mcp, &m, p).is_ok(), "{m} {p}");
+        }
+        for (m, p) in [
+            (Method::POST, "/work/la-r1-x/resume"),
+            (Method::POST, "/ids/LA-C001/state"),
+            (Method::POST, "/ids/import"),
+            (Method::POST, "/pipeline/merge"),
+            (Method::POST, "/pipeline/deploy"),
+            (Method::POST, "/pipeline/tasks/adopt"),
+            (Method::POST, "/pipeline/jobs/jb_1/cancel"),
+            (Method::POST, "/pipeline/jobs/jb_1/next"),
+        ] {
+            assert!(allowed(&mcp, &m, p).is_err(), "the MCP may not {m} {p}");
+            assert!(allowed(&dev, &m, p).is_ok(), "the owner may {m} {p}");
+        }
+    }
+
+    /// LA-C156's new routes: capability discovery, a brand-new project with its own
+    /// worktree and a run's log are the MCP's; pushing, a PR, an archive, a service
+    /// and a resume stay the owner's, exactly as the routes that finish work do.
+    #[test]
+    fn mcp_reads_capabilities_starts_projects_and_reads_logs() {
+        let mcp = Caller::Mcp("hermes".into());
+        let dev = Caller::Device("d".into());
+        for (m, p) in [
+            (Method::GET, "/capabilities"),
+            (Method::POST, "/projects/init"),
+            (Method::GET, "/work/job_1/logs"),
+        ] {
+            assert!(allowed(&mcp, &m, p).is_ok(), "{m} {p}");
+            assert!(allowed(&dev, &m, p).is_ok(), "the owner may {m} {p}");
+        }
+        for (m, p) in [
+            (Method::POST, "/workspaces/wks_1/push"),
+            (Method::POST, "/workspaces/wks_1/pr"),
+            (Method::POST, "/workspaces/wks_1/archive"),
+            (Method::POST, "/workspaces/wks_1/services/web/"),
+            (Method::GET, "/workspaces/wks_1/services/web/"),
+            (Method::POST, "/permissions/ext_1"),
+            (Method::POST, "/work/job_1/resume"),
+        ] {
+            assert!(allowed(&mcp, &m, p).is_err(), "the MCP may not {m} {p}");
+        }
     }
 
     #[test]
@@ -550,7 +857,10 @@ mod tests {
         assert_eq!(Caller::Mcp("tok:1".into()).origin(), "mcp:tok:1");
         let mut h = HeaderMap::new();
         assert_eq!(mcp_token_id(&h), None);
-        h.insert(MCP_CALLER_HEADER, HeaderValue::from_static("tok_AbC9:hermes"));
+        h.insert(
+            MCP_CALLER_HEADER,
+            HeaderValue::from_static("tok_AbC9:hermes"),
+        );
         assert_eq!(mcp_token_id(&h).as_deref(), Some("tok_AbC9"));
         h.insert(MCP_CALLER_HEADER, HeaderValue::from_static("tok 1:hermes"));
         assert_eq!(mcp_token_id(&h), None);
@@ -563,9 +873,21 @@ mod tests {
     fn long_polls_get_long_timeouts() {
         assert_eq!(timeout_for(&Method::GET, "/stream", None), None);
         assert_eq!(timeout_for(&Method::GET, "/terminals/t/stream", None), None);
-        assert_eq!(timeout_for(&Method::POST, "/agents/a/wait", None), Some(LONG_POLL));
-        assert_eq!(timeout_for(&Method::GET, "/permissions/ext_1", Some("waitMs=60000")), Some(LONG_POLL));
-        assert_eq!(timeout_for(&Method::GET, "/permissions/ext_1", None), Some(DEFAULT_TIMEOUT));
-        assert_eq!(timeout_for(&Method::GET, "/agents", None), Some(DEFAULT_TIMEOUT));
+        assert_eq!(
+            timeout_for(&Method::POST, "/agents/a/wait", None),
+            Some(LONG_POLL)
+        );
+        assert_eq!(
+            timeout_for(&Method::GET, "/permissions/ext_1", Some("waitMs=60000")),
+            Some(LONG_POLL)
+        );
+        assert_eq!(
+            timeout_for(&Method::GET, "/permissions/ext_1", None),
+            Some(DEFAULT_TIMEOUT)
+        );
+        assert_eq!(
+            timeout_for(&Method::GET, "/agents", None),
+            Some(DEFAULT_TIMEOUT)
+        );
     }
 }
