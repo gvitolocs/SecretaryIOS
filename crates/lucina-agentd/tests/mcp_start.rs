@@ -44,9 +44,9 @@ impl Env {
     }
 
     fn post(&self, path: &str, origin: &str, depth: Option<&str>, body: &Value) -> (u16, Value) {
-        let mut h: Vec<(&str, String)> = vec![("X-Lucina-Origin".into(), origin.to_string())];
+        let mut h: Vec<(&str, String)> = vec![("X-Lucina-Origin", origin.to_string())];
         if let Some(d) = depth {
-            h.push(("X-Lucina-Delegation-Depth".into(), d.to_string()));
+            h.push(("X-Lucina-Delegation-Depth", d.to_string()));
         }
         http(self.d.socket().as_path(), "POST", path, &h, Some(body))
     }
@@ -164,7 +164,7 @@ fn create(d: &Daemon, body: &Value) -> (u16, Value) {
         d.socket().as_path(),
         "POST",
         "/agents",
-        &[("X-Lucina-Origin".into(), "local".into())],
+        &[("X-Lucina-Origin", "local".into())],
         Some(body),
     )
 }
@@ -175,7 +175,7 @@ fn agents(d: &Daemon) -> Vec<Value> {
         d.socket().as_path(),
         "GET",
         "/agents",
-        &[("X-Lucina-Origin".into(), "local".into())],
+        &[("X-Lucina-Origin", "local".into())],
         None,
     );
     assert_eq!(status, 200, "{out}");
@@ -325,7 +325,7 @@ fn the_capabilities_endpoint_answers() {
         e.d.socket().as_path(),
         "GET",
         "/capabilities",
-        &[("X-Lucina-Origin".into(), "local".into())],
+        &[("X-Lucina-Origin", "local".into())],
         None,
     );
     assert_eq!(status, 200, "{body}");
@@ -413,7 +413,7 @@ fn work_logs_for_an_unknown_job_is_not_found() {
         e.d.socket().as_path(),
         "GET",
         "/work/no-such-job/logs",
-        &[("X-Lucina-Origin".into(), "local".into())],
+        &[("X-Lucina-Origin", "local".into())],
         None,
     );
     assert_eq!(status, 404, "{out}");

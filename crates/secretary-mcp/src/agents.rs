@@ -3160,10 +3160,10 @@ impl Tools<'_> {
                 let title = text("title", &a.title, 200)?;
                 let mut body = json!({"kind": a.kind.as_str(), "title": title});
                 if let Some(l) = a.lead.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
-                    body["lead"] = json!(lead_ref(&l)?);
+                    body["lead"] = json!(lead_ref(l)?);
                 }
                 if let Some(r) = a.area.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
-                    body["area"] = json!(id_ref(&r)?);
+                    body["area"] = json!(id_ref(r)?);
                 }
                 if let Some(refs) = a.refs.as_ref().filter(|r| !r.is_empty()) {
                     if refs.len() > 20 {
@@ -3339,7 +3339,7 @@ impl Tools<'_> {
                 let a: WorkListArgs = parse(args)?;
                 let mut q: Vec<(&str, String)> = Vec::new();
                 if let Some(l) = a.lead.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
-                    q.push(("lead", lead_ref(&l)?));
+                    q.push(("lead", lead_ref(l)?));
                 }
                 if let Some(d) = a.direct {
                     q.push(("direct", d.to_string()));
@@ -3689,9 +3689,7 @@ fn browser_text(v: &Value) -> String {
     }
     let h = first_str(v, &["browser/howToEnable"]);
     if !h.is_empty() {
-        if !h.is_empty() {
-            out.push_str(&format!(" {}", oneline(&h, 200)));
-        }
+        out.push_str(&format!(" {}", oneline(&h, 200)));
     }
     out.push('\n');
     out

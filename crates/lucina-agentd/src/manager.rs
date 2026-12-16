@@ -2253,13 +2253,15 @@ impl Manager {
         }
         // A workspace agent whose cwd is gone is refused before a slot is reserved or a process
         // is spawned (LA-C156): the ghost workspace is not started into.
-        if !req.external && !req.claude_session && !ext::is_session(&provider_id) {
-            if !std::path::Path::new(&req.cwd).is_dir() {
-                return Err(ManagerError::Invalid(format!(
-                    "WORKSPACE_MISSING: workspace directory does not exist on disk: {}. Create a fresh workspace with workspace_create or bootstrap a new project with project_create.",
-                    req.cwd
-                )));
-            }
+        if !req.external
+            && !req.claude_session
+            && !ext::is_session(&provider_id)
+            && !std::path::Path::new(&req.cwd).is_dir()
+        {
+            return Err(ManagerError::Invalid(format!(
+                "WORKSPACE_MISSING: workspace directory does not exist on disk: {}. Create a fresh workspace with workspace_create or bootstrap a new project with project_create.",
+                req.cwd
+            )));
         }
         // The browser research tool (LA-C156): `browser=true` labels the agent so its session
         // config attaches the `lucina-browser` MCP server.
