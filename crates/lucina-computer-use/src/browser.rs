@@ -1347,6 +1347,14 @@ fn parse_answer(answer: &str) -> Answered {
             None,
         )
     })?;
+    // LS-R106 F1: one object is the answer, so a top-level array or scalar never
+    // reaches the tab and refusal reading below.
+    if !v.is_object() {
+        return Err(failure(
+            Error::BrowserUnavailable("Lucinet answered something that is not JSON".to_string()),
+            None,
+        ));
+    }
     let tab = LucinetTabContext::from_lucinet_reply(&v);
     if v.get("ok") == Some(&json!(false)) {
         let why = ["error", "why"]
@@ -2766,7 +2774,7 @@ mod tests {
     fn an_ssh_run_that_printed_nothing_is_not_an_answer() {
         for stdout in ["", "   ", "\n", " \t\n\r "] {
             let failed = parse_ssh_stdout(stdout);
-            let (e, tab) = *failed.err().expect("nothing is no answer");
+            let (e, tab) = *failed.expect_err("nothing is no answer");
             assert_eq!(
                 e,
                 Error::BrowserUnavailable("lucinet-ctl printed nothing".to_owned()),
@@ -2779,12 +2787,25 @@ mod tests {
     #[test]
     fn an_ssh_run_printing_prose_is_not_an_answer() {
         let answered = parse_ssh_stdout("lucinet-ctl: unknown command 'status'\n");
-        let (e, _) = *answered.err().expect("prose is no answer");
+        let (e, _) = *answered.expect_err("prose is no answer");
         assert_eq!(
             e,
             Error::BrowserUnavailable("Lucinet answered something that is not JSON".to_owned())
         );
         assert_eq!(e.diag_code(), "BROWSER_UNAVAILABLE");
+    }
+
+    #[test]
+    fn an_ssh_answer_that_is_not_an_object_is_refused() {
+        // LS-R106 F1: one JSON object is the answer, so a top-level array or scalar
+        // is refused rather than handed back as a success that names no tab.
+        let failed = parse_ssh_stdout(r#"[{"ok": true}]"#);
+        let (e, _) = *failed.expect_err("a bare array is no answer");
+        assert_eq!(
+            e,
+            Error::BrowserUnavailable("Lucinet answered something that is not JSON".to_owned())
+        );
+        assert!(parse_ssh_stdout("true").is_err(), "a scalar is no answer");
     }
 
     #[test]
@@ -2797,7 +2818,7 @@ mod tests {
 }
 "#;
         let answered = parse_ssh_stdout(stdout);
-        let (e, tab) = *answered.err().expect("a refusal is no answer");
+        let (e, tab) = *answered.expect_err("a refusal is no answer");
         assert_eq!(e, Error::BrowserBadRequest("node not found".to_owned()));
         assert_eq!(e.diag_code(), "BROWSER_NODE_NOT_FOUND");
         assert!(tab.is_none(), "the refusal named no tab");
