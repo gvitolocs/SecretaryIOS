@@ -1210,6 +1210,66 @@ mod tests {
         assert!(SHIM.contains("lucina:ticket"));
     }
 
+    /// The iOS app loads the viewer as the top-level document (`window.parent === window`), so
+    /// gating the keyboard guard on being framed disabled it on the phone entirely: every tap on
+    /// Cua's `.cua-keys` textarea popped the software keyboard up.
+    #[test]
+    fn the_shim_runs_for_a_top_level_touch_viewer() {
+        assert!(SHIM.contains("var inFrame = parentWindow !== window;"));
+        assert!(
+            SHIM.contains("if (!inFrame && !COARSE) return;"),
+            "framed OR coarse pointer, never framed alone"
+        );
+        // A coarse pointer has to be found on iOS too, where `(pointer: coarse)` can miss.
+        assert!(SHIM.contains("any-pointer: coarse"));
+        assert!(SHIM.contains("navigator.maxTouchPoints"));
+        // Top level: nothing is ever posted to `window` itself.
+        assert!(SHIM.contains("if (!inFrame) return;"));
+    }
+
+    #[test]
+    fn the_shim_takes_commands_from_the_native_app() {
+        assert!(SHIM.contains("lucina:host-cmd"));
+        assert!(
+            SHIM.contains("handleCommand(event.data)"),
+            "the framing page still posts messages"
+        );
+        assert!(
+            SHIM.contains("handleCommand(event && event.detail)"),
+            "and the native app dispatches the same commands"
+        );
+        assert!(
+            SHIM.contains("if (!inFrame || event.source !== parentWindow) return;"),
+            "a message from anywhere else is ignored"
+        );
+        assert!(
+            SHIM.contains("data-lucina-shim"),
+            "the native guard can see it is active"
+        );
+    }
+
+    #[test]
+    fn the_shim_relocks_the_keys_on_blur_and_reports_the_keyboard_state() {
+        assert!(SHIM.contains(r#"el.addEventListener("blur""#));
+        assert!(
+            SHIM.contains("el.readOnly = true;"),
+            "a dismissed keyboard is locked again, so the next tap cannot raise it"
+        );
+        assert!(SHIM.contains("dataset.lucinaKeyboard"));
+        assert!(
+            SHIM.contains("lucina:keyboard-state"),
+            "the app stays in sync"
+        );
+        assert!(
+            SHIM.contains("lucina-keyboard"),
+            "a keyboard button of its own"
+        );
+        assert!(
+            SHIM.contains("env(safe-area-inset-top"),
+            "the toolbar clears the notch"
+        );
+    }
+
     #[test]
     fn index_html_points_at_the_versioned_assets_and_runs_the_shim_first() {
         let html = rewrite_index(
