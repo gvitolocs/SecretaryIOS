@@ -102,14 +102,38 @@ final class InstagramStore {
     private(set) var errors: [String: String] = [:]
     private(set) var changingWatch = false
     private(set) var saving = false
+    /// The server is still filling this profile in: what it finds lands as it arrives (`settle`).
+    private(set) var refreshingProfile = false
     var notice: String?
     @ObservationIgnored private let api: () -> InstagramAPI?
     @ObservationIgnored private let onSessionEnded: (APIError) -> Void
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var hasLoadedWatch = false
+    /// Stamps on the reads whose answers could write `badges` and `watched`. An answer is applied only while its stamp
+    /// is still the current one, so a read that started before an authoritative write cannot land after it.
+    @ObservationIgnored private var badgeSeq = 0
+    @ObservationIgnored private var watchSeq = 0
+    /// The load working a key now. A new load takes the key over instead of being dropped: a task that is cancelled
+    /// (or never answers) used to strand its tab empty (IGI-03).
+    @ObservationIgnored private var loadTokens: [String: UUID] = [:]
+    @ObservationIgnored private var refreshingWatch = false
+    @ObservationIgnored private var settleTask: Task<Void, Never>?
+    @ObservationIgnored private var settleTicket = 0
+    @ObservationIgnored private let settleInterval: Duration
+    @ObservationIgnored private let settleMaxAttempts: Int
+    /// The tiles' expired links, collected for one window and sent as a single batch (IGI-08).
+    @ObservationIgnored private var resignWaiters: [String: [CheckedContinuation<String?, Never>]] = [:]
+    @ObservationIgnored private var resignFlush: Task<Void, Never>?
+    @ObservationIgnored private var resignedFresh: [String: (path: String, at: Date)] = [:]
+    @ObservationIgnored private let resignWindow: Duration
+    private let resignReuseSeconds: TimeInterval = 900
 
-    init(api: @escaping () -> InstagramAPI?, onSessionEnded: @escaping (APIError) -> Void = { _ in }) {
+    /// `settleInterval`/`settleMaxAttempts` and `resignWindow` are the waiting a test shortens; the defaults are what
+    /// the screens run with.
+    init(api: @escaping () -> InstagramAPI?, onSessionEnded: @escaping (APIError) -> Void = { _ in },
+         settleInterval: Duration = .seconds(3), settleMaxAttempts: Int = 30, resignWindow: Duration = .milliseconds(50)) {
         self.api = api; self.onSessionEnded = onSessionEnded
+        self.settleInterval = settleInterval; self.settleMaxAttempts = settleMaxAttempts; self.resignWindow = resignWindow
     }
     func absolute(_ path: String?) -> URL? { api()?.client.absolute(path) }
     var client: APIClient? { api()?.client }
@@ -120,90 +144,202 @@ final class InstagramStore {
         if wrapped.endsSession { onSessionEnded(wrapped) }
         errors[key] = InstagramText.error(wrapped)
     }
+
+    /// Takes `key` over from whatever was working it, so a cancelled or hung load cannot keep a tab from loading again.
+    private func startLoad(_ key: String) -> UUID {
+        let token = UUID()
+        loadTokens[key] = token
+        loading.insert(key)
+        return token
+    }
+    /// Lets go of `key` only while this load still owns it: a newer one has the spinner now.
+    private func finishLoad(_ key: String, _ token: UUID) {
+        guard loadTokens[key] == token else { return }
+        loadTokens[key] = nil
+        loading.remove(key)
+    }
+    private func ownsLoad(_ key: String, _ token: UUID) -> Bool { loadTokens[key] == token }
+    /// The answer to a read issued before `seq` is too old to write (IGI-01).
+    private func applyBadges(_ fresh: IgBadges, issued seq: Int) -> Bool {
+        guard seq == badgeSeq else { return false }
+        badges = fresh
+        return true
+    }
+    private func applyWatch(_ fresh: [IgWatch], issued seq: Int) -> Bool {
+        guard seq == watchSeq else { return false }
+        watched = fresh
+        return true
+    }
+
     func loadHome() async {
-        guard let api = api(), !loading.contains("home") else { return }
-        loading.insert("home")
-        defer { loading.remove("home") }
+        guard let api = api() else { return }
+        let token = startLoad("home")
+        defer { finishLoad("home", token) }
         do { recent = try await api.recent(); errors["home"] = nil } catch { failed(error, key: "home") }
         await refreshWatching()
     }
     func refreshWatching() async {
+        guard api() != nil, !refreshingWatch else { return }
+        refreshingWatch = true
+        defer { refreshingWatch = false }
+        await performRefreshWatching()
+    }
+    private func performRefreshWatching() async {
         guard let api = api() else { return }
-        do { watched = try await api.watchList(); hasLoadedWatch = true; errors["watch"] = nil } catch { failed(error, key: "watch") }
-        do { badges = try await api.badges(); errors["badges"] = nil } catch { failed(error, key: "badges") }
+        let watchIssued = watchSeq
+        do {
+            let list = try await api.watchList()
+            if applyWatch(list, issued: watchIssued) { hasLoadedWatch = true; errors["watch"] = nil }
+        } catch { failed(error, key: "watch") }
+        let badgeIssued = badgeSeq
+        do { if applyBadges(try await api.badges(), issued: badgeIssued) { errors["badges"] = nil } }
+        catch { failed(error, key: "badges") }
         do { settings = try await api.watchSettings(); errors["settings"] = nil } catch { failed(error, key: "settings") }
     }
     func open(_ username: String) async {
         guard let api = api() else { return }
         generation += 1
         let mine = generation
-        if bundle?.profile.username != username { bundle = nil; pages = [:]; errors = [:] }
-        loading.insert("profile")
-        defer { if mine == generation { loading.remove("profile") } }
+        // The settling of the profile before this one is over, whatever follows: its ticket is retired here so its
+        // cleanup cannot touch this state, and the flag is cleared in case it never started again (IGI-04).
+        settleTask?.cancel()
+        settleTask = nil
+        settleTicket += 1
+        refreshingProfile = false
+        if bundle?.profile.username != username { bundle = nil; pages = [:]; errors = [:]; loadTokens = [:] }
+        let token = startLoad("profile")
+        defer { if mine == generation { finishLoad("profile", token) } }
         do {
             let result = try await api.profile(username)
             guard mine == generation, !Task.isCancelled else { return }
-            bundle = result; pages[IgTab.posts.rawValue] = result.posts; errors["profile"] = nil
+            // Page 1 over what the tab holds: reopening a profile while its pages are paged in must not throw the
+            // scrolled-to ones away with a first page and an older cursor (IGI-05).
+            bundle = result
+            pages[IgTab.posts.rawValue] = IgPage.mergeFirstPage(fresh: result.posts, existing: pages[IgTab.posts.rawValue])
+            errors["profile"] = nil
             let profile = result.profile
             recent.removeAll { $0.username == profile.username }
             recent.insert(IgRecent(username: profile.username, fullName: profile.fullName, isVerified: profile.isVerified,
                                    picUrl: profile.picUrl, openedAt: Date().timeIntervalSince1970), at: 0)
             recent = Array(recent.prefix(30))
             if !hasLoadedWatch {
-                watched = try await api.watchList()
-                hasLoadedWatch = true
+                let issued = watchSeq
+                if applyWatch(try await api.watchList(), issued: issued) { hasLoadedWatch = true }
             }
             guard mine == generation, !Task.isCancelled else { return }
-            if entry(username) != nil { badges = try await api.opened(username) }
-            if result.refreshing { await settle(username, generation: mine) }
+            if entry(username) != nil {
+                // Nothing an earlier GET /badges was still waiting to write may land after this (IGI-01).
+                badgeSeq += 1
+                let issued = badgeSeq
+                let fresh = try await api.opened(username)
+                applyBadges(fresh, issued: issued)
+            }
+            // Settling runs on its own: waiting out its 90 seconds used to starve every tab load behind it (IGI-04).
+            if result.refreshing { startSettle(username, generation: mine) }
         } catch { if mine == generation { failed(error, key: "profile") } }
+    }
+    private func startSettle(_ username: String, generation mine: Int) {
+        settleTask?.cancel()
+        settleTicket += 1
+        let ticket = settleTicket
+        refreshingProfile = true
+        let interval = settleInterval
+        let attempts = settleMaxAttempts
+        let task = Task { [weak self] in
+            await self?.settle(username, generation: mine, interval: interval, maxAttempts: attempts)
+            guard let self, self.settleTicket == ticket else { return }
+            self.refreshingProfile = false
+            self.settleTask = nil
+        }
+        settleTask = task
     }
     /// The server answered from its store and refreshes behind it: what it finds comes in as it lands, with nothing on
     /// screen saying so. A failure here leaves what is shown.
-    private func settle(_ username: String, generation mine: Int) async {
+    private func settle(_ username: String, generation mine: Int, interval: Duration, maxAttempts: Int) async {
         guard let api = api() else { return }
-        for _ in 0..<30 {
-            try? await Task.sleep(for: .seconds(3))
+        for _ in 0..<maxAttempts {
+            do { try await Task.sleep(for: interval) } catch { return }
             guard mine == generation, !Task.isCancelled, let fresh = try? await api.profile(username),
                   mine == generation, !Task.isCancelled else { return }
-            if fresh.posts.items.map(\.id) != bundle?.posts.items.map(\.id) { pages[IgTab.posts.rawValue] = fresh.posts }
+            if fresh.posts.items.map(\.id) != bundle?.posts.items.map(\.id) {
+                // Page 1 over what is already shown: an appended page must survive the refresh (IGI-05).
+                pages[IgTab.posts.rawValue] = IgPage.mergeFirstPage(fresh: fresh.posts, existing: pages[IgTab.posts.rawValue])
+            }
             bundle = fresh
             guard fresh.refreshing else { break }
         }
-        for key in pages.keys where key != IgTab.posts.rawValue {
+        for key in Array(pages.keys) where key != IgTab.posts.rawValue {
+            guard mine == generation, !Task.isCancelled else { return }
             if let tab = IgTab(rawValue: key) { await load(tab, username: username, refresh: true) }
         }
     }
-    /// A new link for an expired one; nil when there is none.
+    /// The link to show now: `forceResign` sends the path through the batched resign first, so the viewer's
+    /// full-screen photo and its video are not handed an expired link (IGI-09).
+    func freshURL(for path: String?, forceResign: Bool = false) async -> URL? {
+        guard let path, !path.isEmpty else { return nil }
+        if forceResign, let fresh = await resigned(path), !fresh.isEmpty { return absolute(fresh) }
+        return absolute(path)
+    }
+    /// A new link for an expired one; nil when there is none. Tiles that ask within one window are sent as a single
+    /// batch, and a link signed a moment ago is handed to its siblings from the map (IGI-08).
     func resigned(_ path: String) async -> String? {
-        guard let api = api(), path.hasPrefix("/v1/instagram/") else { return nil }
-        return (try? await api.resign(path)) ?? nil
+        guard path.hasPrefix("/v1/instagram/"), api() != nil else { return nil }
+        if let hit = resignedFresh[path], Date().timeIntervalSince(hit.at) < resignReuseSeconds { return hit.path }
+        return await withCheckedContinuation { continuation in
+            resignWaiters[path, default: []].append(continuation)
+            scheduleResignFlush()
+        }
+    }
+    private func scheduleResignFlush() {
+        guard resignFlush == nil else { return }
+        let window = resignWindow
+        // Strong self: the continuations handed over must be resumed, whoever is waiting.
+        resignFlush = Task {
+            do { try await Task.sleep(for: window) } catch { }
+            await self.flushResigned()
+        }
+    }
+    private func flushResigned() async {
+        resignFlush = nil
+        let batch = resignWaiters
+        resignWaiters = [:]
+        guard !batch.isEmpty else { return }
+        let now = Date()
+        // Signed out mid-flight: the ones waiting are answered with nothing, never left suspended.
+        let fresh = (try? await api()?.resign(Array(batch.keys))) ?? [:]
+        for (path, waiters) in batch {
+            let answer = fresh[path]
+            if let answer { resignedFresh[path] = (answer, now) }
+            for continuation in waiters { continuation.resume(returning: answer) }
+        }
+        for (path, hit) in resignedFresh where Date().timeIntervalSince(hit.at) > resignReuseSeconds {
+            resignedFresh.removeValue(forKey: path)
+        }
     }
     func load(_ tab: IgTab, username: String, more: Bool = false, refresh: Bool = false, highlight: IgHighlight? = nil) async {
         guard let api = api() else { return }
         let key = highlight?.id ?? tab.rawValue
-        guard !loading.contains(key) else { return }
         if tab == .highlights, highlight == nil {
             guard refresh || bundle?.highlights.isEmpty != false else { return }
             let mine = generation
-            loading.insert(key); defer { loading.remove(key) }
+            let token = startLoad(key); defer { finishLoad(key, token) }
             do {
                 let tray = try await api.highlights(username)
-                guard mine == generation, !Task.isCancelled else { return }
+                guard mine == generation, ownsLoad(key, token), !Task.isCancelled else { return }
                 bundle?.highlights = tray; errors[key] = nil
-            } catch { if mine == generation { failed(error, key: key) } }
+            } catch { if mine == generation, ownsLoad(key, token) { failed(error, key: key) } }
             return
         }
         if more && (pages[key]?.exhausted == true || pages[key]?.nextCursor == nil) { return }
         if !more && !refresh && pages[key] != nil { return }
         let mine = generation
         let cursor = more ? pages[key]?.nextCursor : nil
-        loading.insert(key); defer { loading.remove(key) }
+        let token = startLoad(key); defer { finishLoad(key, token) }
         do {
             var result: IgPage
             if let highlight { result = try await api.highlightItems(highlight.id, cursor: cursor) }
             else { result = try await api.page(tab, username: username, cursor: cursor) }
-            guard mine == generation, !Task.isCancelled else { return }
+            guard mine == generation, ownsLoad(key, token), !Task.isCancelled else { return }
             if more {
                 let old = pages[key]?.items ?? []
                 let known = Set(old.map(\.id))
@@ -213,32 +349,49 @@ final class InstagramStore {
             }
             if result.exhausted { result.nextCursor = nil }
             pages[key] = result; errors[key] = nil
-        } catch { if mine == generation { failed(error, key: key) } }
+        } catch { if mine == generation, ownsLoad(key, token) { failed(error, key: key) } }
     }
     func resolve(_ url: String) async -> [IgItem]? {
-        guard let api = api(), !loading.contains("resolve") else { return nil }
-        loading.insert("resolve"); defer { loading.remove("resolve") }
-        do { let page = try await api.resolve(url); errors["resolve"] = nil; return page.items }
-        catch { failed(error, key: "resolve"); return nil }
+        guard let api = api() else { return nil }
+        let token = startLoad("resolve"); defer { finishLoad("resolve", token) }
+        do {
+            let page = try await api.resolve(url)
+            guard ownsLoad("resolve", token), !Task.isCancelled else { return nil }
+            errors["resolve"] = nil
+            return page.items
+        } catch { if ownsLoad("resolve", token) { failed(error, key: "resolve") }; return nil }
     }
     func changeWatch(_ username: String, autoSave: Bool? = nil) async {
         guard let api = api(), !changingWatch else { return }
         changingWatch = true; defer { changingWatch = false }
+        // This is the truth from here: no read that started earlier may write the list or the badges back (IGI-02).
+        watchSeq += 1
+        badgeSeq += 1
+        let badgeIssued = badgeSeq
         do {
             if entry(username) != nil && autoSave == nil {
-                try await api.unwatch(username); watched.removeAll { $0.username == username }
+                try await api.unwatch(username)
+                watched.removeAll { $0.username == username }
             } else {
                 let updated = try await api.watch(username, autoSave: autoSave)
                 watched.removeAll { $0.username == username }; watched.append(updated)
             }
-            badges = try await api.badges(); errors["watch"] = nil
+            if applyBadges(try await api.badges(), issued: badgeIssued) { errors["watch"] = nil }
         } catch { failed(error, key: "watch") }
     }
     func setInterval(_ hours: Int) async {
-        guard let api = api(), !loading.contains("settings") else { return }
-        loading.insert("settings"); defer { loading.remove("settings") }
-        do { settings = try await api.setWatchSettings(hours); watched = try await api.watchList(); errors["settings"] = nil }
-        catch { failed(error, key: "settings") }
+        guard let api = api() else { return }
+        // The pick applies at once, and a watch list that was already on its way may not slide the state back.
+        watchSeq += 1
+        settings.intervalHours = hours
+        let token = startLoad("settings"); defer { finishLoad("settings", token) }
+        do {
+            let fresh = try await api.setWatchSettings(hours)
+            guard ownsLoad("settings", token), !Task.isCancelled else { return }
+            settings = fresh
+            let issued = watchSeq
+            if applyWatch(try await api.watchList(), issued: issued) { errors["settings"] = nil }
+        } catch { if ownsLoad("settings", token) { failed(error, key: "settings") } }
     }
     func save(_ item: IgItem, username: String, child: IgChild? = nil) async {
         guard let api = api(), !saving else { return }
@@ -254,5 +407,21 @@ final class InstagramStore {
         } catch {
             failed(error, key: "save"); notice = errors["save"]
         }
+    }
+}
+
+extension IgPage {
+    /// The newest page laid over what is already shown: the fresh items first, everything the owner paged in below
+    /// them kept with its cursor. A background refresh used to drop the pages scrolled to (IGI-05).
+    static func mergeFirstPage(fresh: IgPage, existing: IgPage?) -> IgPage {
+        guard let existing, !existing.items.isEmpty else { return fresh }
+        let known = Set(fresh.items.map(\.id))
+        let kept = existing.items.filter { !known.contains($0.id) }
+        guard !kept.isEmpty else { return fresh }
+        var merged = fresh
+        merged.items = fresh.items + kept
+        merged.nextCursor = existing.nextCursor
+        merged.exhausted = existing.exhausted
+        return merged
     }
 }

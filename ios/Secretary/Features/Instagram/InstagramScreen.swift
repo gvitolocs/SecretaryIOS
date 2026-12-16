@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 import UIKit
 
@@ -214,7 +215,9 @@ private struct InstagramProfileView: View {
                         .frame(maxWidth: .infinity).accessibilityIdentifier("instagram-list-end")
                     }
                 }
-                if store.loading.contains("profile") { ProgressView().frame(maxWidth: .infinity) }
+                // The profile request is back but the server is still filling it in: say so, as the waiting spinner did
+                // while `open` held it (the tabs load beside it now).
+                if store.loading.contains("profile") || store.refreshingProfile { ProgressView().frame(maxWidth: .infinity) }
                 IgErrors(store: store, keys: ["profile", "watch", "settings"]) { await store.open(username) }
             }.padding(LucinaTokens.Space.gutter)
         }
@@ -436,55 +439,125 @@ struct IgNotice: View {
 
 /// Gallery archive thumbnails need the device token; signed plugin media do not.
 @MainActor enum InstagramPictureLoader {
+    /// A picture by its server path. A link that carries its own query is split first: handed to `send` as one path,
+    /// the `?` becomes `%3F` and the request 404s (IGI-06).
     static func image(store: InstagramStore, path: String?) async -> UIImage? {
-        guard let path, let url = store.absolute(path) else { return nil }
+        guard let path else { return nil }
         if path.hasPrefix("/v1/media/"), let client = store.client {
-            guard let response = try? await client.send("GET", path, body: nil) else { return nil }
+            let (route, query) = APIClient.splitQuery(path)
+            guard let response = try? await client.send("GET", route, query: query, body: nil) else { return nil }
+            return UIImage(data: response.data)
+        }
+        guard let url = store.absolute(path) else { return nil }
+        return await SignedImageLoader.shared.image(url)
+    }
+    /// A picture whose link is already resolved (the viewer's full-screen ones, after `InstagramStore.freshURL`).
+    static func image(store: InstagramStore, url: URL?) async -> UIImage? {
+        guard let url else { return nil }
+        if url.host == store.client?.baseURL.host, url.path.hasPrefix("/v1/media/"), let client = store.client {
+            let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            guard let response = try? await client.send("GET", components?.percentEncodedPath ?? url.path,
+                                                        query: components?.queryItems ?? [], body: nil) else { return nil }
             return UIImage(data: response.data)
         }
         return await SignedImageLoader.shared.image(url)
     }
 }
-/// A picture that says when it can't load, and keeps asking: an expired link is signed again first.
+
+/// How one tile's picture is going.
+enum IgPictureStatus: Equatable, Sendable { case loading, loaded, retrying, gaveUp }
+
+/// A tile's picture. It keeps the path the view asked for, so an answer that arrives late - or one for a picture the
+/// reused tile no longer shows - cannot write over what is on screen (IGI-07); and it stops asking after a few tries
+/// instead of saying "Trying again…" forever (IGI-08).
+@Observable @MainActor
+final class IgPictureModel {
+    private(set) var image: UIImage?
+    private(set) var status: IgPictureStatus = .loading
+    private(set) var attempts = 0
+    @ObservationIgnored private(set) var currentPath: String?
+    @ObservationIgnored private let maxAttempts: Int
+    @ObservationIgnored private let waits: [TimeInterval]
+    @ObservationIgnored private let jitter: TimeInterval
+
+    /// `waits` is the ladder after a failure that was not a signed link (the web client's: 3 s, 15 s, then a minute).
+    init(maxAttempts: Int = 6, waits: [TimeInterval] = [3, 15, 60], jitter: TimeInterval = 1) {
+        self.maxAttempts = maxAttempts; self.waits = waits; self.jitter = jitter
+    }
+
+    func load(store: InstagramStore, path: String?) async {
+        currentPath = path
+        image = nil
+        status = .loading
+        attempts = 0
+        await run(store: store)
+    }
+    /// The tile's own "Try again": the same picture, a fresh budget.
+    func retry(store: InstagramStore) async { await load(store: store, path: currentPath) }
+
+    private func run(store: InstagramStore) async {
+        // Nothing to show (an account without a picture) is not a failure: the tile keeps its placeholder.
+        guard let started = currentPath, !started.isEmpty else { status = .loading; return }
+        var candidate = started
+        var hold = false
+        while attempts < maxAttempts {
+            // A link that was just signed again is worth trying at once; a plain failure waits out the ladder.
+            if hold {
+                let step = waits.isEmpty ? 0 : waits[min(attempts - 1, waits.count - 1)]
+                let seconds = min(60, step) + (jitter > 0 ? Double.random(in: 0...jitter) : 0)
+                do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+                guard owns(started) else { return }
+            }
+            attempts += 1
+            if attempts > 1 { status = .retrying }
+            if let loaded = await InstagramPictureLoader.image(store: store, path: candidate) {
+                guard owns(started) else { return }
+                image = loaded; status = .loaded; return
+            }
+            guard owns(started) else { return }
+            if let fresh = await store.resigned(candidate), fresh != candidate {
+                guard owns(started) else { return }
+                candidate = fresh; hold = false
+                continue
+            }
+            guard owns(started), attempts < maxAttempts else { break }
+            hold = true
+        }
+        status = .gaveUp
+    }
+    /// Still this tile's own work: not cancelled, and the view has not asked for another picture meanwhile.
+    private func owns(_ started: String) -> Bool { !Task.isCancelled && currentPath == started }
+}
+
+/// A picture that says when it can't load and takes a tap to start over: an expired link is signed again first.
 struct IgPicture: View {
     let store: InstagramStore
     let path: String?
-    @State private var image: UIImage?
-    @State private var failed = false
+    @State private var model = IgPictureModel()
     var body: some View {
         Group {
-            if let image { Image(uiImage: image).resizable().scaledToFill() }
-            else if failed {
+            if let image = model.image { Image(uiImage: image).resizable().scaledToFill() }
+            else if model.status == .gaveUp {
                 ZStack {
                     Rectangle().fill(Theme.field)
                     VStack(spacing: 4) {
                         Image(systemName: "arrow.clockwise")
-                        Text("Can't load. Trying again…").font(.caption2).multilineTextAlignment(.center)
+                        Text("Can't load.").font(.caption2).multilineTextAlignment(.center)
+                        Button("Try again") { Task { await model.retry(store: store) } }
+                            .font(.caption2).accessibilityIdentifier("instagram-picture-retry")
                     }
                     .foregroundStyle(Theme.textTertiary).padding(4)
                 }
                 .accessibilityIdentifier("instagram-picture-failed")
+            } else if model.status == .retrying {
+                // Never a broken picture while it is still being chased (docs/instagram.md).
+                ZStack {
+                    SignedImagePlaceholder()
+                    Text("Can't load. Trying again…").font(.caption2).foregroundStyle(Theme.textTertiary).padding(4)
+                }
+                .accessibilityIdentifier("instagram-picture-retrying")
             } else { SignedImagePlaceholder() }
         }
-        .task(id: path) {
-            image = nil; failed = false
-            var current = path
-            for delay in [3, 15, 60, 60, 60, 60] {
-                if let loaded = await InstagramPictureLoader.image(store: store, path: current) {
-                    image = loaded; failed = false
-                    return
-                }
-                if let path, let fresh = await store.resigned(path), fresh != current {
-                    current = fresh
-                    if let loaded = await InstagramPictureLoader.image(store: store, path: fresh) {
-                        image = loaded; failed = false
-                        return
-                    }
-                }
-                failed = delay > 3
-                try? await Task.sleep(for: .seconds(delay))
-                if Task.isCancelled { return }
-            }
-        }
+        .task(id: path) { await model.load(store: store, path: path) }
     }
 }

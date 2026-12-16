@@ -9,12 +9,20 @@ import UIKit
 actor SignedImageLoader {
     static let shared = SignedImageLoader()
 
+    /// One download and the callers waiting for it: the download stops when the last of them goes away, so a view that
+    /// disappeared mid-flight leaves no task running forever. Waiters are named, so leaving twice is leaving once.
+    private struct Flight {
+        let token: UUID
+        let task: Task<UIImage?, Never>
+        var waiters: Set<UUID>
+    }
+
     private let memory: NSCache<NSURL, UIImage> = {
         let cache = NSCache<NSURL, UIImage>()
         cache.totalCostLimit = 150 * 1024 * 1024
         return cache
     }()
-    private var inFlight: [URL: Task<UIImage?, Never>] = [:]
+    private var inFlight: [URL: Flight] = [:]
     private let session: URLSession = {
         let configuration = URLSessionConfiguration.default
         configuration.urlCache = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 256 * 1024 * 1024)
@@ -30,22 +38,53 @@ actor SignedImageLoader {
     /// The picture, or nil when it could not be loaded (the caller shows its placeholder).
     func image(_ url: URL) async -> UIImage? {
         if let hit = memory.object(forKey: url as NSURL) { return hit }
-        if let task = inFlight[url] { return await task.value }
-        let session = session
-        let task = Task<UIImage?, Never> {
-            guard let (data, response) = try? await session.data(from: url),
-                  (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false,
-                  let image = UIImage(data: data) else { return nil }
-            return image.preparingForDisplay() ?? image
+        let waiter = UUID()
+        let flight: Flight
+        if var joined = inFlight[url] {
+            joined.waiters.insert(waiter)
+            inFlight[url] = joined
+            flight = joined
+        } else {
+            let session = session
+            let task = Task<UIImage?, Never> { [weak self] in
+                guard let (data, response) = try? await session.data(from: url),
+                      (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false,
+                      let picture = UIImage(data: data) else { return nil }
+                let image = picture.preparingForDisplay() ?? picture
+                // Cached by whoever downloads them: a caller that went away midway leaves the picture behind.
+                await self?.storeCached(image, for: url)
+                return image
+            }
+            flight = Flight(token: UUID(), task: task, waiters: [waiter])
+            inFlight[url] = flight
         }
-        inFlight[url] = task
-        let image = await task.value
-        inFlight[url] = nil
-        if let image {
-            let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
-            memory.setObject(image, forKey: url as NSURL, cost: cost)
+        let token = flight.token
+        let image = await withTaskCancellationHandler {
+            await flight.task.value
+        } onCancel: {
+            Task { [weak self] in await self?.left(url, flight: token, waiter: waiter) }
         }
+        if !Task.isCancelled { await left(url, flight: token, waiter: waiter) }
         return image
+    }
+
+    /// The decoded picture, kept by the loader: the cache is not `Sendable`, so only this actor touches it.
+    private func storeCached(_ image: UIImage, for url: URL) {
+        let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+        memory.setObject(image, forKey: url as NSURL, cost: cost)
+    }
+
+    /// One waiter less for this download; the last one's leaving cancels it. A waiter that already left is not
+    /// counted twice, so the cancel handler and the normal cleanup can both run harmlessly.
+    private func left(_ url: URL, flight token: UUID, waiter: UUID) {
+        guard var flight = inFlight[url], flight.token == token else { return }
+        guard flight.waiters.remove(waiter) != nil else { return }
+        guard !flight.waiters.isEmpty else {
+            inFlight[url] = nil
+            flight.task.cancel()
+            return
+        }
+        inFlight[url] = flight
     }
 }
 
@@ -75,7 +114,10 @@ struct SignedImage<Placeholder: View>: View {
             guard let url else { image = nil; return }
             if let hit = SignedImageLoader.shared.cached(url) { image = hit; return }
             image = nil
-            image = await SignedImageLoader.shared.image(url)
+            let loaded = await SignedImageLoader.shared.image(url)
+            // The view was reused for another picture while this one was on its way: the old answer stays out of it.
+            guard !Task.isCancelled else { return }
+            image = loaded
         }
     }
 }

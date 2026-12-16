@@ -1,4 +1,6 @@
+import AVFoundation
 import AVKit
+import Observation
 import SwiftUI
 import UIKit
 
@@ -37,9 +39,24 @@ struct IgSlide: Identifiable, Equatable {
         let index = startIndex(items, itemIndex: itemIndex)
         return all.indices.contains(index) ? all[index].id : (all.first?.id ?? "")
     }
-    /// Where the slide with this id is now (0 when it is gone).
-    static func index(of id: String, in slides: [IgSlide]) -> Int {
-        slides.firstIndex { $0.id == id } ?? 0
+    /// Where the slide with this id is now, or nil when it is not in the list any more (IGI-05).
+    static func index(of id: String, in slides: [IgSlide]) -> Int? {
+        slides.firstIndex { $0.id == id }
+    }
+    /// The position line: "n of m", or the note that the slide is gone. Never the first slide by default.
+    static func position(of id: String, in slides: [IgSlide]) -> String {
+        guard let index = index(of: id, in: slides) else { return String(localized: "Item unavailable") }
+        return "\(index + 1) of \(slides.count)"
+    }
+    /// The slides that own media: the one on screen and its neighbours. A paged `TabView` builds every page it is
+    /// handed, so a long reel list stood up a player and a full-size decode for each of them (IGI-10).
+    static func mediaWindow(in slides: [IgSlide], selection: Int?, radius: Int = 1) -> Set<String> {
+        guard let selection else { return [] }
+        var ids = Set<String>()
+        for offset in -radius...radius where slides.indices.contains(selection + offset) {
+            ids.insert(slides[selection + offset].id)
+        }
+        return ids
     }
 }
 
@@ -53,7 +70,8 @@ struct InstagramViewer: View {
         self.store = store; self.request = request
         _selectedID = State(initialValue: IgSlide.startID(request.items, itemIndex: request.start))
     }
-    private var selection: Int { IgSlide.index(of: selectedID, in: slides) }
+    private var selection: Int? { IgSlide.index(of: selectedID, in: slides) }
+    private var mediaWindow: Set<String> { IgSlide.mediaWindow(in: slides, selection: selection) }
     private var items: [IgItem] {
         if let key = request.highlight?.id ?? request.tab?.rawValue { return store.pages[key]?.items ?? request.items }
         return request.items
@@ -75,17 +93,21 @@ struct InstagramViewer: View {
                 Spacer()
                 Text(verbatim: "@" + request.username).font(.headline)
                 Spacer()
-                Text("\(min(selection + 1, slides.count)) of \(slides.count)").font(.caption)
+                Text(verbatim: IgSlide.position(of: selectedID, in: slides)).font(.caption)
                     .accessibilityIdentifier("instagram-viewer-position").accessibilityValue(selectedID)
             }.padding()
             TabView(selection: $selectedID) {
                 ForEach(slides) { slide in
                     InstagramSlideView(store: store, slide: slide, username: request.username,
-                                       archived: request.archived, active: selectedID == slide.id)
+                                       archived: request.archived, active: selectedID == slide.id,
+                                       ownsMedia: mediaWindow.contains(slide.id))
                         .tag(slide.id)
                 }
             }.tabViewStyle(.page(indexDisplayMode: .never))
                 .accessibilityIdentifier("instagram-viewer-pages")
+                // The item the viewer was opened on is no longer in the list: that is said, instead of sliding the
+                // reader to the first item of a list they never asked for (IGI-05).
+                .overlay { if selection == nil { IgSlideGone() } }
         }
         .background(Theme.page.ignoresSafeArea()).foregroundStyle(Theme.text).tint(Theme.accent)
         .simultaneousGesture(DragGesture().onEnded { value in
@@ -93,12 +115,23 @@ struct InstagramViewer: View {
         })
         .overlay(alignment: .bottom) { IgNotice(store: store) }
         .task(id: selectedID) {
-            if selection >= slides.count - 3 {
+            if let selection, selection >= slides.count - 3 {
                 if let highlight = request.highlight {
                     await store.load(.highlights, username: request.username, more: true, highlight: highlight)
                 } else if let tab = request.tab { await store.load(tab, username: request.username, more: true) }
             }
         }
+    }
+}
+
+/// The slide on screen is gone: a refresh dropped the item it was opened on.
+struct IgSlideGone: View {
+    var body: some View {
+        ZStack {
+            Theme.page
+            ContentUnavailableView("This item isn't here any more.", systemImage: "photo.badge.exclamationmark")
+        }
+        .accessibilityIdentifier("instagram-slide-unavailable")
     }
 }
 
@@ -108,10 +141,14 @@ private struct InstagramSlideView: View {
     let username: String
     let archived: Bool
     let active: Bool
+    /// Outside the window around the slide on screen a page holds no picture and no player (IGI-10).
+    let ownsMedia: Bool
     var body: some View {
         VStack(spacing: 12) {
-            if slide.child.kind == "video" {
-                InstagramVideoView(url: store.absolute(slide.child.url), active: active)
+            if !ownsMedia {
+                Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if slide.child.kind == "video" {
+                InstagramSlideVideo(store: store, path: slide.child.url, active: active)
                     .frame(maxHeight: .infinity)
             } else {
                 InstagramZoomPicture(store: store, path: slide.child.url).frame(maxHeight: .infinity)
@@ -156,22 +193,105 @@ private struct InstagramSlideView: View {
     }
 }
 
-private struct InstagramVideoView: View {
-    let url: URL?
+/// A video slide: the system player (its own controls), playing while it is the page on screen.
+struct InstagramSlideVideo: View {
+    let store: InstagramStore
+    let path: String?
     let active: Bool
-    @State private var player: AVPlayer?
+    var progressTint: Color = .white
+    @State private var model = InstagramVideoModel()
+
     var body: some View {
         Group {
-            if let player { VideoPlayer(player: player) }
-            else { ProgressView() }
+            if let player = model.player { VideoPlayer(player: player) }
+            else if model.failed {
+                ContentUnavailableView {
+                    Label("Couldn't play the video.", systemImage: "play.slash")
+                } actions: {
+                    Button("Try again") { Task { await model.retry(store: store, path: path) } }
+                }
+            } else { ProgressView().tint(progressTint) }
         }
-        .task(id: url) {
-            player?.pause()
-            player = url.map { AVPlayer(url: $0) }
-            if active { player?.play() }
+        .task(id: path) { await model.start(store: store, path: path, active: active) }
+        .onChange(of: active) { _, playing in model.setActive(playing) }
+        .onDisappear { model.release() }
+    }
+}
+
+/// The player behind a video slide. It survives the link being signed again (the position is carried over instead of
+/// the video starting from 0), and a failing item gets its link resigned once and reloaded (IGI-09).
+@Observable @MainActor
+final class InstagramVideoModel {
+    private(set) var player: AVPlayer?
+    private(set) var failed = false
+    @ObservationIgnored private var statusObserver: NSKeyValueObservation?
+    @ObservationIgnored private var store: InstagramStore?
+    @ObservationIgnored private var path: String?
+    @ObservationIgnored private var resignTried = false
+    @ObservationIgnored private var wantsPlaying = false
+
+    func start(store: InstagramStore, path: String?, active: Bool) async {
+        self.store = store; self.path = path; self.wantsPlaying = active
+        resignTried = false; failed = false
+        guard let path else { release(); return }
+        let url = await store.freshURL(for: path)
+        guard !Task.isCancelled, self.path == path else { return }
+        // No link to play (signed out, or nothing to sign): said so, instead of a spinner that never ends.
+        guard let url else { failed = true; return }
+        apply(url: url, playing: active, from: nil)
+    }
+    func setActive(_ playing: Bool) {
+        wantsPlaying = playing
+        if playing { activate(); player?.play() } else { player?.pause() }
+    }
+    func retry(store: InstagramStore, path: String?) async {
+        self.store = store; self.path = path; resignTried = false; failed = false
+        guard let path, let url = await store.freshURL(for: path, forceResign: true) else { failed = true; return }
+        apply(url: url, playing: wantsPlaying, from: nil)
+    }
+    /// The page is off screen: the player goes with it, so a long list is not a row of idle players (IGI-10). The
+    /// shared audio session is left alone — the slide that took its place owns it, and deactivating here would mute it.
+    func release() {
+        statusObserver?.invalidate(); statusObserver = nil
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        player = nil
+    }
+    private func apply(url: URL, playing: Bool, from saved: CMTime?) {
+        let position = saved ?? player?.currentTime() ?? .zero
+        let keep = position.isValid && CMTimeGetSeconds(position) > 0
+        activate()
+        let item = AVPlayerItem(url: url)
+        if let player { player.replaceCurrentItem(with: item) }
+        else { player = AVPlayer(playerItem: item) }
+        watch(item)
+        if let player {
+            if keep { player.seek(to: position, toleranceBefore: .zero, toleranceAfter: .zero) }
+            if playing { player.play() }
         }
-        .onChange(of: active) { _, playing in if playing { player?.play() } else { player?.pause() } }
-        .onDisappear { player?.pause() }
+    }
+    private func activate() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .moviePlayback, policy: .longFormVideo)
+        try? session.setActive(true)
+    }
+    private func watch(_ item: AVPlayerItem) {
+        statusObserver?.invalidate()
+        statusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+            guard item.status == .failed else { return }
+            Task { @MainActor in await self?.didFail() }
+        }
+    }
+    private func didFail() async {
+        guard let store, let path, !resignTried else { failed = true; return }
+        resignTried = true
+        let position = player?.currentTime() ?? .zero
+        let url = await store.freshURL(for: path, forceResign: true)
+        // Another slide took this model over, or its view went away, while the link was being signed: this failure is
+        // nobody's to report, and a stale one must not replace the media that is playing now.
+        guard self.path == path, !Task.isCancelled else { return }
+        guard let url else { failed = true; return }
+        apply(url: url, playing: wantsPlaying, from: position)
     }
 }
 
@@ -212,12 +332,28 @@ struct InstagramZoomPicture: View {
                     Button("Try again") { Task { await load() } }
                 }
             } else { ProgressView() }
-        }.task(id: path) { await load() }
+        }
+        .task(id: path) { await load() }
+        .onDisappear { image = nil }
     }
     private func load() async {
         failed = false
-        image = await InstagramPictureLoader.image(store: store, path: path)
-        failed = image == nil
+        guard path != nil else { failed = true; return }
+        // The link as it stands, then the same one signed again: a full-screen photo used to stay dead once its
+        // link expired, because only the little tiles asked for a fresh one.
+        for resignFirst in [false, true] {
+            guard !Task.isCancelled else { return }
+            let url = await store.freshURL(for: path, forceResign: resignFirst)
+            guard !Task.isCancelled else { return }
+            let loaded = await InstagramPictureLoader.image(store: store, url: url)
+            guard !Task.isCancelled else { return }
+            if let loaded {
+                image = loaded
+                return
+            }
+        }
+        image = nil
+        failed = true
     }
 }
 
