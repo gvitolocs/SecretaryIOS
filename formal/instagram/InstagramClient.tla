@@ -22,8 +22,10 @@
 (*                            empty (IGI-03).                                 *)
 (*   PollRespectsOrdinal    - the background refresh poll carries its         *)
 (*                            generation; a stale response never overwrites a *)
-(*                            newer profile generation or drops appended      *)
-(*                            page-2 items (IGW-02, IGW-03, IGI-05).          *)
+(*                            newer profile generation; a same-generation     *)
+(*                            refresh merges (mergeFirstPage) instead of      *)
+(*                            clobbering the appended page-2 items            *)
+(*                            (IGW-02, IGW-03, IGI-05).                       *)
 (*   ResignBoundedAndCapped - image re-sign retries are capped at MaxRetries  *)
 (*                            and land in a terminal "failed" state under     *)
 (*                            persistent 503/410 (IGW-05, IGI-08).            *)
@@ -45,29 +47,32 @@ CONSTANTS BadgeSeqGuarded, CancelReleasesLoadLock, PollRespectsOrdinal,
 (* a race (poll + opened, or poll + toggle) fits in two issues. MaxCancels   *)
 (* bounds the user's cancels so the cancel/re-open cycle cannot run forever  *)
 (* and the tab liveness property is provable. TryCap bounds the retry counter *)
-(* in unbounded (buggy) mode so the state space stays finite.                 *)
+(* in unbounded (buggy) mode so the state space stays finite. ImgKeys is one *)
+(* representative image key: the per-key imgSt/tries are independent and      *)
+(* symmetric, so checking one image key checks them all.                      *)
 (***************************************************************************)
 MaxSeq == 2
 MaxGen == 2          \* gen: 1 (initial) .. 2 (after ServerPost); greq.g = 0 means no poll in flight
 MaxLen == 2
 MaxCancels == 2
-TryCap == MaxRetries + 2
+TryCap == MaxRetries + 1
 Tabs == {1}
 Keys == {1, 2}
+ImgKeys == {1}       \* symmetry reduction: the per-key imgSt/tries are independent and symmetric, so one image key covers them all (the grid keeps Keys)
 P1 == <<1>>          \* the first page, as a poll response carries it
 NewKey == 2          \* the page-2 item: LoadMore appends it, a refresh prepends it
 
 VARIABLES seq, badge, bapplied, breq, srvBadge, oooBadge,
           watch, watchIntent, wapplied, wreq, srvWatch,
           tabState, live, cancelled, cancels,
-          gen, items, greq, staleApplied,
+          gen, items, greq, staleApplied, appendDropped, sameGenMerge,
           openedKey, viewerIdx, prepWhileViewer,
           imgSt, tries
 
 bwv == <<seq, badge, bapplied, breq, srvBadge, oooBadge,
          watch, watchIntent, wapplied, wreq, srvWatch>>
 tb == <<tabState, live, cancelled, cancels>>
-gr == <<gen, items, greq, staleApplied>>
+gr == <<gen, items, greq, staleApplied, appendDropped, sameGenMerge>>
 vw == <<openedKey, viewerIdx, prepWhileViewer>>
 im == <<imgSt, tries>>
 vars == <<bwv, tb, gr, vw, im>>
@@ -79,6 +84,10 @@ NoGrid == [g |-> 0, it |-> <<>>]
 ElemOf(s, k) == \E i \in 1..Len(s) : s[i] = k
 PosOf(s, k) == CHOOSE i \in 1..Len(s) : s[i] = k
 RemoveAt(s, p) == SubSeq(s, 1, p - 1) \o SubSeq(s, p + 1, Len(s))
+
+\* Grid keys are unique: this backs PosOf's CHOOSE (the key-anchored viewer
+\* clamp) and keeps MergePage1 from duplicating an item.
+NoDup(s) == \A i, j \in 1..Len(s) : i # j => s[i] # s[j]
 
 ViewerOpen == openedKey # 0
 GridReady == \E t \in Tabs : tabState[t] = "loaded"
@@ -98,8 +107,9 @@ Init ==
     /\ tabState = [t \in Tabs |-> "idle"] /\ live = [t \in Tabs |-> FALSE]
     /\ cancelled = [t \in Tabs |-> FALSE] /\ cancels = 0
     /\ gen = 1 /\ items = P1 /\ greq = NoGrid /\ staleApplied = FALSE
+    /\ appendDropped = FALSE /\ sameGenMerge = FALSE
     /\ openedKey = 0 /\ viewerIdx = 0 /\ prepWhileViewer = FALSE
-    /\ imgSt = [k \in Keys |-> "idle"] /\ tries = [k \in Keys |-> 0]
+    /\ imgSt = [k \in ImgKeys |-> "idle"] /\ tries = [k \in ImgKeys |-> 0]
 
 (***************************************************************************)
 (* Badge / watch: GET /badges and GET /watch responses carry the seq issued   *)
@@ -220,21 +230,32 @@ Cancel(t) ==
 (* Grid / poll: the server advances its generation (ServerPost); the client   *)
 (* appends the page-2 item (LoadMore). The background refresh poll carries    *)
 (* its generation (greq.g); with PollRespectsOrdinal a stale response is      *)
-(* dropped, otherwise it overwrites the grid and loses the appended item      *)
-(* (staleApplied records the harmful overwrite).                              *)
+(* dropped; a same-generation response merges (MergePage1, the web app's      *)
+(* mergeFirstPage). Otherwise a response overwrites the grid and can lose the *)
+(* appended item: staleApplied records the stale overwrite, appendDropped the *)
+(* dropped append - even a same-generation clobber the ordinal guard alone    *)
+(* would miss.                                                                *)
 (***************************************************************************)
+
+\* The fixed refresh path (the web app's mergeFirstPage, pageCache.ts:230): the
+\* refreshed first page lands in the server's order while an appended page-2
+\* item the response does not carry is kept.
+MergePage1(resp, s) ==
+    IF ElemOf(s, NewKey) /\ ~ElemOf(resp, NewKey)
+    THEN Append(resp, NewKey)
+    ELSE resp
 
 ServerPost ==
     /\ GridReady /\ gen < MaxGen
     /\ gen' = gen + 1
-    /\ UNCHANGED <<bwv, tb, items, greq, staleApplied, vw, im>>
+    /\ UNCHANGED <<bwv, tb, items, greq, staleApplied, appendDropped, sameGenMerge, vw, im>>
 
 LoadMore ==
     /\ GridReady /\ gen > 0
     /\ ~ElemOf(items, NewKey) /\ Len(items) < MaxLen
     /\ items' = Append(items, NewKey)
     /\ viewerIdx' = Reanchor(items')
-    /\ UNCHANGED <<bwv, tb, gen, greq, staleApplied, openedKey, prepWhileViewer, im>>
+    /\ UNCHANGED <<bwv, tb, gen, greq, staleApplied, appendDropped, sameGenMerge, openedKey, prepWhileViewer, im>>
 
 \* The background refresh poll: issued at the current generation while the
 \* server has not advanced yet, carrying the first page. Once in flight it
@@ -243,19 +264,28 @@ LoadMore ==
 PollStart ==
     /\ GridReady /\ gen < MaxGen /\ greq.g = 0
     /\ greq' = [g |-> gen, it |-> P1]
-    /\ UNCHANGED <<bwv, tb, gen, items, staleApplied, vw, im>>
+    /\ UNCHANGED <<bwv, tb, gen, items, staleApplied, appendDropped, sameGenMerge, vw, im>>
 
 PollDrop ==
     /\ greq.g # 0 /\ PollRespectsOrdinal /\ greq.g < gen
     /\ greq' = NoGrid
-    /\ UNCHANGED <<bwv, tb, gen, items, staleApplied, vw, im>>
+    /\ UNCHANGED <<bwv, tb, gen, items, staleApplied, appendDropped, sameGenMerge, vw, im>>
 
+\* The refresh response lands. Fixed: the guard above already excludes a stale
+\* response, and a same-generation response merges over the grid (MergePage1),
+\* so the appended page-2 item survives. Buggy: the response replaces the grid
+\* wholesale - even at greq.g = gen - and appendDropped records any page-2 item
+\* it loses.
 PollApply ==
     /\ greq.g # 0
     /\ ~(PollRespectsOrdinal /\ greq.g < gen)
-    /\ items' = greq.it
+    /\ items' = IF PollRespectsOrdinal
+                THEN MergePage1(greq.it, items)
+                ELSE greq.it
     /\ greq' = NoGrid
     /\ staleApplied' = (staleApplied \/ greq.g < gen)
+    /\ appendDropped' = (appendDropped \/ (ElemOf(items, NewKey) /\ ~ElemOf(items', NewKey)))
+    /\ sameGenMerge' = (sameGenMerge \/ (PollRespectsOrdinal /\ greq.g = gen /\ ElemOf(items, NewKey)))
     /\ viewerIdx' = Reanchor(items')
     /\ UNCHANGED <<bwv, tb, gen, openedKey, prepWhileViewer, im>>
 
@@ -265,13 +295,13 @@ Prepend ==
     /\ items' = <<NewKey>> \o items
     /\ prepWhileViewer' = (prepWhileViewer \/ ViewerOpen)
     /\ viewerIdx' = Reanchor(items')
-    /\ UNCHANGED <<bwv, tb, gen, greq, staleApplied, openedKey, im>>
+    /\ UNCHANGED <<bwv, tb, gen, greq, staleApplied, appendDropped, sameGenMerge, openedKey, im>>
 
 Prune(p) ==
     /\ GridReady /\ Len(items) > 1 /\ p \in 1..Len(items)
     /\ items' = RemoveAt(items, p)
     /\ viewerIdx' = Reanchor(items')
-    /\ UNCHANGED <<bwv, tb, gen, greq, staleApplied, openedKey, prepWhileViewer, im>>
+    /\ UNCHANGED <<bwv, tb, gen, greq, staleApplied, appendDropped, sameGenMerge, openedKey, prepWhileViewer, im>>
 
 \* The viewer opens on a grid position; the opened key is remembered.
 OpenViewer(p) ==
@@ -282,8 +312,11 @@ OpenViewer(p) ==
 
 (***************************************************************************)
 (* Images: a signed image that fails (persistent 503/410) is asked again.     *)
-(* Capped mode: after MaxRetries tries it lands in the terminal "failed".     *)
-(* Uncapped mode: it retries up to TryCap and never terminates.               *)
+(* A retry can also succeed (ImgLoad -> "loaded"). Capped mode: after        *)
+(* MaxRetries tries it lands in the terminal "failed". Uncapped mode: it      *)
+(* retries up to TryCap and never terminates. ImgLoad carries no fairness:    *)
+(* under persistent failure the success never arrives, so the retry storm     *)
+(* stays a fair behavior.                                                     *)
 (***************************************************************************)
 
 ImgStart(k) ==
@@ -298,12 +331,19 @@ ImgFail(k) ==
                                      THEN "failed" ELSE "retry"]
     /\ UNCHANGED <<bwv, tb, gr, vw>>
 
+\* The re-sign succeeds and the picture loads: "loaded" is terminal, like
+\* "failed". No fairness on this action (see Fairness).
+ImgLoad(k) ==
+    /\ imgSt[k] = "retry"
+    /\ imgSt' = [imgSt EXCEPT ![k] = "loaded"]
+    /\ UNCHANGED <<bwv, tb, gr, vw, tries>>
+
 Next == BadgePollStart \/ BadgePollDrop \/ BadgePollApply \/ Opened \/ SrvEvent
         \/ WatchPollStart \/ WatchPollDrop \/ WatchListApply \/ WatchToggle
         \/ \E t \in Tabs : RequestTab(t) \/ TabDone(t) \/ TabErr(t) \/ Cancel(t)
         \/ ServerPost \/ LoadMore \/ PollStart \/ PollDrop \/ PollApply \/ Prepend
         \/ \E p \in 1..MaxLen : OpenViewer(p) \/ Prune(p)
-        \/ \E k \in Keys : ImgStart(k) \/ ImgFail(k)
+        \/ \E k \in ImgKeys : ImgStart(k) \/ ImgFail(k) \/ ImgLoad(k)
 
 Fairness ==
     /\ WF_vars(BadgePollStart) /\ WF_vars(BadgePollDrop) /\ WF_vars(BadgePollApply)
@@ -316,7 +356,9 @@ Fairness ==
     /\ WF_vars(PollStart) /\ WF_vars(PollDrop) /\ WF_vars(PollApply)
     /\ WF_vars(Prepend)
     /\ \A p \in 1..MaxLen : WF_vars(OpenViewer(p)) /\ WF_vars(Prune(p))
-    /\ \A k \in Keys : WF_vars(ImgStart(k)) /\ WF_vars(ImgFail(k))
+    /\ \A k \in ImgKeys : WF_vars(ImgStart(k)) /\ WF_vars(ImgFail(k))
+    \* No WF_vars(ImgLoad(k)): the success path is optional, so under persistent
+    \* failure the uncapped retry storm stays a fair behavior.
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -336,12 +378,13 @@ TypeOK ==
     /\ cancels \in 0..MaxCancels
     /\ gen \in 1..MaxGen
     /\ Len(items) <= MaxLen /\ \A i \in 1..Len(items) : items[i] \in Keys
+    /\ NoDup(items)
     /\ greq.g \in 0..MaxGen /\ greq.it \in {<<>>, P1}
-    /\ staleApplied \in BOOLEAN
+    /\ staleApplied \in BOOLEAN /\ appendDropped \in BOOLEAN /\ sameGenMerge \in BOOLEAN
     /\ openedKey \in Keys \cup {0} /\ viewerIdx \in 0..MaxLen
     /\ prepWhileViewer \in BOOLEAN
-    /\ imgSt \in [Keys -> {"idle", "retry", "failed"}]
-    /\ tries \in [Keys -> 0..TryCap]
+    /\ imgSt \in [ImgKeys -> {"idle", "retry", "loaded", "failed"}]
+    /\ tries \in [ImgKeys -> 0..TryCap]
 
 \* srvBadge = 0 means: opened cleared the badge and no new server event landed
 \* since. A stale poll must never resurrect the badge in that window.
@@ -351,10 +394,11 @@ BadgeStaysCleared == srvBadge = 0 => badge = 0
 \* revert the toggled value.
 WatchMatchesLastIntent == watch = srvWatch
 
-\* staleApplied is set exactly when a poll response older than the current
-\* generation overwrote the grid (losing the appended page-2 item or the
-\* newer profile).
-NoStaleProfileOrAppendLoss == ~staleApplied
+\* staleApplied is set when a poll response older than the current generation
+\* overwrote the grid; appendDropped is set when a poll application lost an
+\* appended page-2 item - including the same-generation clobber (PollApply
+\* replacing the grid at greq.g = gen) that the ordinal guard alone misses.
+NoStaleProfileOrAppendLoss == ~staleApplied /\ ~appendDropped
 
 \* While the viewer is open on an item that is still in the grid, the index
 \* must be in range and resolve to that same key. (The IF keeps TLC from ever
@@ -365,7 +409,7 @@ ViewerTracksOpenedItem ==
        THEN items[viewerIdx] = openedKey
        ELSE FALSE
 
-ResignAttemptsBounded == ResignBoundedAndCapped => \A k \in Keys : tries[k] <= MaxRetries
+ResignAttemptsBounded == ResignBoundedAndCapped => \A k \in ImgKeys : tries[k] <= MaxRetries
 
 (***************************************************************************)
 (* Liveness (checked under Spec's fairness).                                 *)
@@ -380,8 +424,8 @@ TabEventuallyLoads ==
 \* Under persistent 503/410 every started image eventually reaches "loaded" or
 \* the terminal "failed" - no retry storm, no livelock.
 ImageEventuallyTerminates ==
-    \A k \in Keys : [] (imgSt[k] = "idle"
-                        \/ <> (imgSt[k] \in {"loaded", "failed"}))
+    \A k \in ImgKeys : [] (imgSt[k] = "idle"
+                           \/ <> (imgSt[k] \in {"loaded", "failed"}))
 
 (***************************************************************************)
 (* Witnesses (cfgs that MUST FAIL: the interesting states are reached).      *)
@@ -400,5 +444,11 @@ NeverCancelAndReopenTab == ~(\E t \in Tabs : cancelled[t] /\ tabState[t] = "load
 NeverPrependDuringViewer == ~prepWhileViewer
 
 \* Persistent failure really reaches the terminal "failed".
-NeverResignTerminalFail == ~(\E k \in Keys : imgSt[k] = "failed")
+NeverResignTerminalFail == ~(\E k \in ImgKeys : imgSt[k] = "failed")
+
+\* A same-generation refresh poll really applies over a grid that still holds
+\* the appended page-2 item - the situation the ordinal guard alone misses;
+\* fixed, MergePage1 keeps NewKey (fixed.cfg's NoStaleProfileOrAppendLoss
+\* proves nothing was dropped).
+NeverSameGenMerge == ~sameGenMerge
 =============================================================================
