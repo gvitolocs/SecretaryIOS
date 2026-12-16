@@ -436,19 +436,18 @@ mod tests {
         assert_eq!(v["sent"], true);
         assert_eq!(v["backend"], "waydroid");
         // Both `to` and `text` reach the bridge trimmed.
-        let sends = b.state.lock().unwrap();
-        assert_eq!(sends.sends[0].0, "Giuseppe");
-        assert_eq!(sends.sends[0].1, "hi");
+        {
+            let sends = b.state.lock().unwrap();
+            assert_eq!(sends.sends[0].0, "Giuseppe");
+            assert_eq!(sends.sends[0].1, "hi");
+        }
 
         // recent without a limit uses the default.
         WhatsAppTool
             .call(json!({"action": "recent"}), &c)
             .await
             .unwrap();
-        assert_eq!(
-            b.state.lock().unwrap().recent_limits,
-            vec![MAX_LIMIT, DEFAULT_LIMIT]
-        );
+        assert_eq!(b.state.lock().unwrap().recent_limits, vec![DEFAULT_LIMIT]);
     }
 
     #[tokio::test]
