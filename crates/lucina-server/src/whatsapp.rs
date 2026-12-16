@@ -83,8 +83,14 @@ const WEBHOOK_BYTES: usize = 64 * 1024;
 const MIN_PHONE_DIGITS: usize = 7;
 /// Lucina's own answer, as it is sent to a chat app on a phone.
 const REPLY_MAX: usize = 600;
-/// Where the Waydroid UI is dumped inside the container: a fixed path, never built from a message.
+/// Where the Waydroid UI was dumped over the old `sudo waydroid shell -- uiautomator dump` path. That path
+/// is `Killed` inside the LXC container, so the sender now dumps over ADB instead ([`ADB_DUMP_PATH`]); this
+/// is kept only so the command builder stays under test.
+#[cfg(test)]
 const WAYDROID_DUMP_PATH: &str = "/data/local/tmp/lucina-whatsapp-ui.xml";
+/// Where a UI dump is written inside the Waydroid container over ADB: a fixed Android device path, never
+/// built from a message, and never a host `/tmp` write.
+const ADB_DUMP_PATH: &str = "/data/local/tmp/wa-send.xml";
 
 /// `LUCINA_WHATSAPP*`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1221,6 +1227,44 @@ const WA_ROW_WAIT: Duration = Duration::from_millis(1500);
 const WA_TYPE_WAIT: Duration = Duration::from_millis(600);
 const WA_SEND_WAIT: Duration = Duration::from_millis(800);
 
+/// Waydroid's own container IPv4, read from `sudo waydroid status` (the `IP address:\t192.168.240.112` line).
+///
+/// `tetris` can hold other phones on the host's `adb`, so a dump must be pinned to the container's verified
+/// address and never issued as a bare `adb shell`. The value is returned only if it parses as a strict
+/// [`std::net::Ipv4Addr`], which rejects a hostname, a space or any shell metacharacter outright.
+fn parse_waydroid_ip(status_output: &str) -> Option<String> {
+    const KEY: &str = "ip address:";
+    for line in status_output.lines() {
+        let lower = line.trim().to_lowercase();
+        let Some(rest) = lower.strip_prefix(KEY) else {
+            continue;
+        };
+        if let Some(token) = rest.split_whitespace().next() {
+            if token.parse::<std::net::Ipv4Addr>().is_ok() {
+                return Some(token.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// The remote command that dumps the Waydroid UI over ADB against one verified container serial.
+///
+/// The address is re-parsed as an IPv4 here, so a caller can never hand this a hostname or shell text: it
+/// is normalised through `to_string()` (digits and dots only) and every `adb` call carries `-s <ip>:5555`.
+/// `adb connect` is best-effort, the dump is silenced, then the XML is read back and the device copy removed
+/// on the same serial; the trailing `|| true` lets [`WaydroidWhatsAppSender::dump_ui`] read the stdout and
+/// decide on the content rather than on a cleanup exit code.
+fn cmd_adb_dump_ui(ip: &str) -> Result<String, String> {
+    let Ok(addr) = ip.parse::<std::net::Ipv4Addr>() else {
+        return Err("the Waydroid container address is not an IPv4 address".to_owned());
+    };
+    let addr = addr.to_string();
+    Ok(format!(
+        "adb connect {addr}:5555 >/dev/null 2>&1 || true; adb -s {addr}:5555 shell uiautomator dump {ADB_DUMP_PATH} >/dev/null && adb -s {addr}:5555 shell cat {ADB_DUMP_PATH}; adb -s {addr}:5555 shell rm -f {ADB_DUMP_PATH} >/dev/null 2>&1 || true"
+    ))
+}
+
 /// The real sender on Lucina's own phone: Waydroid, driven over ssh.
 ///
 /// A number is answered with a deep link, which is the only way in that carries UTF-8 exactly. A name is
@@ -1269,6 +1313,9 @@ impl WaydroidWhatsAppSender {
         ))
     }
 
+    /// The old in-container dump, kept only for the command test: the live path uses [`cmd_adb_dump_ui`],
+    /// since `uiautomator` is `Killed` under `sudo waydroid shell`.
+    #[cfg(test)]
     fn cmd_dump(&self) -> String {
         format!(
             "sudo waydroid shell -- uiautomator dump {WAYDROID_DUMP_PATH} >/dev/null && sudo waydroid shell -- cat {WAYDROID_DUMP_PATH}"
@@ -1318,18 +1365,32 @@ impl WaydroidWhatsAppSender {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// The Waydroid screen as XML.
+    ///
+    /// `sudo waydroid shell -- uiautomator dump` is `Killed` inside the LXC container, so the dump runs over
+    /// ADB against the container's own verified IPv4 (from `sudo waydroid status`), never a bare `adb shell`
+    /// that could reach another phone attached to the host.
     async fn dump_ui(&self) -> Result<String, String> {
-        let raw = self.run("uiautomator dump", &self.cmd_dump()).await?;
+        let status = self.run("waydroid status", "sudo waydroid status").await?;
+        let ip = parse_waydroid_ip(&status)
+            .ok_or("waydroid container IP not found in waydroid status")?;
+        let raw = self.run("uiautomator dump", &cmd_adb_dump_ui(&ip)?).await?;
         if !raw.contains("<node") {
             return Err("the Waydroid UI dump held no view nodes".into());
         }
         Ok(raw)
     }
 
+    /// Sends Home, returning the ssh error rather than swallowing it, so a caller that must never leave the
+    /// app in the foreground can still act after a failure.
+    async fn home(&self) -> Result<(), String> {
+        self.run("home key", &self.cmd_home()).await.map(|_| ())
+    }
+
     /// Sends Home so the app leaves the foreground. A failure here is only ever a lost nicety: the
     /// message, if it went, went.
     async fn press_home(&self) {
-        if let Err(e) = self.run("home key", &self.cmd_home()).await {
+        if let Err(e) = self.home().await {
             tracing::warn!(error = %e, "whatsapp: the phone was not sent Home");
         }
     }
@@ -1441,10 +1502,15 @@ impl WhatsAppSender for WaydroidWhatsAppSender {
             .as_deref()
             .map(phone_digits)
             .filter(|d| d.len() >= MIN_PHONE_DIGITS);
-        match digits {
+        let sent = match digits {
             Some(d) => self.send_by_phone(&d, target, text).await,
             None => self.send_by_name(target, text).await,
-        }
+        };
+        // Whatever happened above, the phone is sent Home first: a transient failure partway through must
+        // never leave WhatsApp Business stuck in the foreground, where it stops posting the notifications
+        // this whole path starts from. The send's own outcome is what the caller is owed.
+        let _ = self.home().await;
+        sent
     }
 }
 
@@ -4175,5 +4241,46 @@ mod tests {
         );
         // A reply with nothing typeable in it is refused before the phone is touched.
         assert!(s.cmd_text("👍").is_none());
+    }
+
+    #[test]
+    fn waydroid_ip_is_read_from_the_container_status() {
+        // The real `sudo waydroid status` shape, tab-separated, with a decoy IPv6 line that must not match.
+        let status = "Waydroid:\n\
+             session: RUNNING\n\
+             display: 1080x1920\n\
+             IP address:\t192.168.240.112\n\
+             IPv6 address: fe80::1\n";
+        assert_eq!(
+            parse_waydroid_ip(status).as_deref(),
+            Some("192.168.240.112")
+        );
+        // A missing field, an empty status, and an empty value all yield `None`.
+        assert_eq!(parse_waydroid_ip("session: RUNNING\n"), None);
+        assert_eq!(parse_waydroid_ip(""), None);
+        assert_eq!(parse_waydroid_ip("IP address:\n"), None);
+        // A hostname, shell injection or junk after the label is never accepted as an address.
+        assert_eq!(parse_waydroid_ip("IP address: evil.host:5555\n"), None);
+        assert_eq!(parse_waydroid_ip("IP address: 1.2.3.4; rm -rf /\n"), None);
+        assert_eq!(parse_waydroid_ip("IP address: $(reboot)\n"), None);
+        assert_eq!(parse_waydroid_ip("IP address: not-an-ip\n"), None);
+    }
+
+    #[test]
+    fn the_adb_dump_targets_only_the_verified_container_serial() {
+        let cmd = cmd_adb_dump_ui("192.168.240.112").expect("a valid IPv4");
+        // Every adb call is pinned to the container serial: never a bare `adb shell`.
+        assert!(
+            cmd.contains("-s 192.168.240.112:5555 shell uiautomator dump"),
+            "{cmd}"
+        );
+        assert!(cmd.contains("-s 192.168.240.112:5555 shell cat"), "{cmd}");
+        assert!(cmd.contains("-s 192.168.240.112:5555 shell rm -f"), "{cmd}");
+        assert!(cmd.contains(ADB_DUMP_PATH), "{cmd}");
+        assert!(!cmd.contains("adb shell"), "{cmd}");
+        // A non-IPv4 address (hostname, injection, empty) is refused outright.
+        assert!(cmd_adb_dump_ui("evil.host").is_err());
+        assert!(cmd_adb_dump_ui("1.2.3.4; reboot").is_err());
+        assert!(cmd_adb_dump_ui("").is_err());
     }
 }
