@@ -1167,7 +1167,10 @@ fn secret_run_error(e: lucina_secrets::SecretError) -> ApiError {
         // "the secretary API lacks this route", which hid a missing secret on 2026-12-11.
         lucina_secrets::SecretError::NotFound(_) => (404, "secret_not_found"),
         lucina_secrets::SecretError::Denied(..) => (403, "denied"),
-        lucina_secrets::SecretError::OutOfScope(_) => (403, "denied"),
+        // secretary-server keeps 403 out_of_scope as 403 out_of_scope instead of
+        // rewriting it to "Lucina rejected the server's credentials", so the owner
+        // reads which folder the policy closed rather than a broken-credentials lie.
+        lucina_secrets::SecretError::OutOfScope(_) => (403, "out_of_scope"),
         lucina_secrets::SecretError::Unauthorized(_) => (401, "unauthorized"),
         lucina_secrets::SecretError::BadRef(_) => (400, "bad_request"),
         _ => (502, "run_failed"),
@@ -1750,6 +1753,41 @@ pub async fn request(st: &crate::AppState, body: &Value) -> Result<Value, ApiErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_run_error_keeps_the_policy_codes_apart() {
+        let cases = [
+            (
+                lucina_secrets::SecretError::OutOfScope(
+                    "secret://pokoin/prod/app#POKO_TOKEN".into(),
+                ),
+                403u16,
+                "out_of_scope",
+                "secret out of scope: secret://pokoin/prod/app#POKO_TOKEN",
+            ),
+            (
+                lucina_secrets::SecretError::Denied(
+                    "secret://lucina/prod/lucina#SUDO_PASSWORD".into(),
+                    "looks like a login, sudo or root password (\"sudo\")".into(),
+                ),
+                403,
+                "denied",
+                "login, sudo or root",
+            ),
+            (
+                lucina_secrets::SecretError::NotFound("secret://lucina/prod/lucina#NOPE".into()),
+                404,
+                "secret_not_found",
+                "is not set",
+            ),
+        ];
+        for (e, status, code, needle) in cases {
+            let err = secret_run_error(e);
+            assert_eq!(err.status.as_u16(), status, "{code}");
+            assert_eq!(err.code, code);
+            assert!(err.message.contains(needle), "{code}: {}", err.message);
+        }
+    }
 
     #[test]
     fn secret_command_shapes() {

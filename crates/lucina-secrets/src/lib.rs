@@ -25,9 +25,10 @@
 //!   near an OTP context word become `[otp]`.
 //! - Values live in memory only: a short TTL cache ([`cache`], 10 minutes by
 //!   default), zeroized on eviction; never written to disk.
-//! - Least privilege: one Infisical folder (read-only machine identity) and
-//!   the same scope enforced here ([`policy`]); login, sudo and root
-//!   passwords are refused by name ([`policy::HARD_DENY`]).
+//! - Least privilege: the Infisical folders the config names (read-only
+//!   machine identity), the same scopes enforced here ([`policy`]) and the
+//!   owner/JEV grants opened at runtime; login, sudo and root passwords are
+//!   refused by name ([`policy::HARD_DENY`]).
 //! - Every resolve is audited (name, tool, time, outcome; never the value),
 //!   see [`audit`].
 //!
@@ -78,7 +79,7 @@ pub use store::SecretStore;
 pub enum SecretError {
     #[error("invalid secret reference: {0}")]
     BadRef(String),
-    #[error("secret {0} is outside Lucina's Infisical folder")]
+    #[error("secret out of scope: {0}")]
     OutOfScope(String),
     #[error("secret {0} is refused: {1}")]
     Denied(String, String),
