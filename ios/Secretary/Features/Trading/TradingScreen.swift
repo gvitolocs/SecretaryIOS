@@ -46,12 +46,17 @@ struct TradingBusy: View {
 
 /// The desk's money, quantities and scores, written the way the owner reads them.
 enum TradingFormat {
-    /// An amount in the desk's own currency, at the owner's locale: "€ 1.234,56". A currency the desk named
-    /// that is not a three-letter code is still shown, with its letters after the number.
+    /// The codes that are real fiat money and can be written with a currency symbol. Everything else the desk
+    /// names — BTC, ETH, USDT — is an asset, and an asset keeps its fraction: 0.00227488 BTC is not "0,00 BTC".
+    static let fiatCurrencies: Set<String> = ["EUR", "USD", "GBP", "DKK", "CHF", "SEK", "NOK", "JPY", "CAD",
+                                              "AUD", "NZD", "PLN", "CZK", "HUF", "RON", "BGN", "ISK"]
+
+    /// An amount in the desk's own currency, at the owner's locale: "€ 1.234,56". A crypto or other asset is
+    /// the quantity with its code after it, at up to eight decimals.
     static func amount(_ value: Double, _ currency: String) -> String {
         guard value.isFinite else { return "—" }
         let code = currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard code.count == 3 else { return quantity(value) + " " + code }
+        guard fiatCurrencies.contains(code) else { return quantity(value) + " " + code }
         return value.formatted(.currency(code: code))
     }
 
@@ -106,6 +111,30 @@ enum TradingFormat {
     static func text(_ given: String?, _ fallback: String) -> String {
         let trimmed = given?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? fallback : trimmed
+    }
+
+    /// A venue's id, in the words the owner reads: "bitvavo" is "Bitvavo", "t212" is "Trading 212". For display
+    /// only — every API call keeps the raw id the desk wrote.
+    static func venue(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch trimmed.lowercased() {
+        case "bitvavo": return "Bitvavo"
+        case "t212", "trading212", "trading_212": return "Trading 212"
+        case "kraken": return "Kraken"
+        case "coinbase": return "Coinbase"
+        case "binance": return "Binance"
+        case "": return "Venue"
+        default: return trimmed.capitalized
+        }
+    }
+
+    /// A hold-check's action, in the owner's words: the desk's own, cleaned up. "nothing" and an empty action
+    /// both read as "Hold"; "stop-loss" reads as "Stop-loss".
+    static func holdAction(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.lowercased() == "nothing" { return "Hold" }
+        guard let first = trimmed.first else { return trimmed }
+        return first.uppercased() + trimmed.dropFirst()
     }
 }
 
@@ -232,18 +261,18 @@ struct TradingScreen: View {
         .task {
             if store == nil {
                 // The desk's own address: this gateway, this plugin, this device's token — the same three the
-                // plugin's page is handed through the bridge. Both are read again on every call, so a token that
-                // arrives late and an endpoint the race moved are followed without rebuilding the store.
+                // plugin's page is handed through the bridge, riding the app's own client so the endpoint race
+                // and the Bearer token follow it. Both are read again on every call, so a token that arrives
+                // late and an endpoint the race moved are followed without rebuilding the store.
                 let http = app.api.client
                 let pluginId = plugin.id
                 store = TradingStore(client: {
                     guard let key = http.accessKey, !key.isEmpty else { return nil }
-                    return TradingClient(baseURL: http.baseURL, pluginId: pluginId, token: key)
+                    return TradingClient(api: http, pluginId: pluginId)
                 })
             }
+            // start() reads the desk and the tray together, so the Proposals pill counts in one round-trip.
             await store?.start()
-            // The Proposals pill counts what is waiting on the owner, so the tray is read with the desk.
-            await store?.loadProposals()
         }
     }
 
@@ -262,7 +291,7 @@ struct TradingScreen: View {
             case .proposals:
                 await store.loadProposals()
             case .strategies:
-                if store.strategies.isEmpty, !store.hasLoaded { await store.start() }
+                if store.strategies.isEmpty && store.watchlist.items.isEmpty { await store.refresh() }
             case .journal:
                 if store.journal == nil { await store.loadJournal() }
             }
@@ -423,7 +452,7 @@ private struct TradingVenueCard: View {
     var body: some View {
         Card(spacing: LucinaTokens.Space.md) {
             HStack(spacing: LucinaTokens.Space.sm) {
-                Text(verbatim: venue.venue.isEmpty ? "Venue" : venue.venue)
+                Text(verbatim: TradingFormat.venue(venue.venue))
                     .font(LucinaTokens.Fonts.title3)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
@@ -440,8 +469,10 @@ private struct TradingVenueCard: View {
                 Divider()
                 ForEach(venue.cash, id: \.id) { cash in
                     TradingRow(label: "Cash \(cash.currency)",
-                               value: TradingFormat.amount(cash.available, cash.currency)
-                                    + " · " + TradingFormat.amount(cash.inOrder, cash.currency) + " in order")
+                               value: cash.inOrder > 0
+                                    ? TradingFormat.amount(cash.available, cash.currency)
+                                        + " · " + TradingFormat.amount(cash.inOrder, cash.currency) + " in order"
+                                    : TradingFormat.amount(cash.available, cash.currency))
                 }
             }
             if !venue.positions.isEmpty {

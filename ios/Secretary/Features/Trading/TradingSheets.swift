@@ -75,12 +75,12 @@ struct TradingNewOrderSheet: View {
                     } else {
                         Picker(tradingVenueTitle, selection: $venue) {
                             ForEach(store.watchVenues, id: \.self) { name in
-                                Text(verbatim: name).tag(name)
+                                Text(verbatim: TradingFormat.venue(name)).tag(name)
                             }
                         }
                         .pickerStyle(.menu)
                     }
-                    TextField(text: $symbol, prompt: Text(verbatim: "BTC/EUR")) { Text(verbatim: "Symbol") }
+                    TextField(text: $symbol, prompt: Text(verbatim: "BTC-EUR")) { Text(verbatim: "Symbol") }
                         .textInputAutocapitalization(.characters)
                         .autocorrectionDisabled()
                         .accessibilityIdentifier("trading-order-symbol")
@@ -186,7 +186,7 @@ struct TradingNewOrderSheet: View {
     private func build() -> TradingProposalRequest? {
         let pair = symbol.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !venue.isEmpty else { return refuse("Pick the venue the order is for.") }
-        guard pair.count >= 2 else { return refuse("Write the symbol, like BTC/EUR.") }
+        guard pair.count >= 2 else { return refuse("Write the symbol, like BTC-EUR.") }
         let chosenQuantity = number(quantity)
         let chosenAmount = number(amount)
         let chosenLimit = number(limitPrice)
@@ -241,7 +241,7 @@ struct TradingAddSymbolSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField(text: $symbol, prompt: Text(verbatim: "BTC/EUR")) { Text(verbatim: "Symbol") }
+                    TextField(text: $symbol, prompt: Text(verbatim: "BTC-EUR")) { Text(verbatim: "Symbol") }
                         .textInputAutocapitalization(.characters)
                         .autocorrectionDisabled()
                         .accessibilityIdentifier("trading-watch-symbol")
@@ -252,7 +252,7 @@ struct TradingAddSymbolSheet: View {
                     } else {
                         Picker(tradingVenueTitle, selection: $venue) {
                             ForEach(store.watchVenues, id: \.self) { name in
-                                Text(verbatim: name).tag(name)
+                                Text(verbatim: TradingFormat.venue(name)).tag(name)
                             }
                         }
                         .pickerStyle(.menu)
@@ -302,7 +302,7 @@ struct TradingAddSymbolSheet: View {
     private func add() {
         let pair = symbol.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard pair.count >= 2 else {
-            refused = "Write the symbol the desk should follow, like BTC/EUR."
+            refused = "Write the symbol the desk should follow, like BTC-EUR."
             return
         }
         guard !venue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -385,7 +385,7 @@ struct TradingConfirmSheet: View {
                 Text(verbatim: approval.proposal.symbol).font(LucinaTokens.Fonts.title3)
                 Spacer(minLength: LucinaTokens.Space.xs)
                 if !approval.proposal.venue.isEmpty {
-                    TradingPill(text: approval.proposal.venue, color: Theme.textSecondary)
+                    TradingPill(text: TradingFormat.venue(approval.proposal.venue), color: Theme.textSecondary)
                 }
             }
             TradingRow(label: "Order", value: orderLine)
