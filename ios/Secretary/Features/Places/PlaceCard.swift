@@ -186,7 +186,7 @@ enum PlaceSnapshots {
         if let hit = cache[key] { return hit }
         let options = MKMapSnapshotter.Options()
         options.region = MKCoordinateRegion(center: coordinate, latitudinalMeters: 600,
-                                            longitudinalMeters: 600 * max(1, size.width / max(1, size.height)))
+                                            longitudinalMeters: 600 * Double(max(1, size.width / max(1, size.height))))
         options.size = size
         options.pointOfInterestFilter = .excludingAll
         options.traitCollection = UITraitCollection(userInterfaceStyle: dark ? .dark : .light)
