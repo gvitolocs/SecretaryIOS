@@ -21,7 +21,8 @@ export function isExpired(url: string, nowSecs = Date.now() / 1000, marginSecs =
 
 const BATCH_MS = 25;
 const BATCH_SIZE = 400;
-let queued = new Map<string, ((url: string) => void)[]>();
+/** The batches are asked in parallel, so one slow or stalled chunk can't starve the pictures queued after it. */
+let queued = new Map<string, ((result: { ok: boolean; url: string }) => void)[]>();
 let timer: ReturnType<typeof setTimeout> | undefined;
 
 async function flush(): Promise<void> {
@@ -30,19 +31,24 @@ async function flush(): Promise<void> {
   timer = undefined;
   const urls = [...batch.keys()];
   const fresh: Record<string, string> = {};
-  for (let i = 0; i < urls.length; i += BATCH_SIZE) {
-    try {
-      Object.assign(fresh, await instagramApi.resign(urls.slice(i, i + BATCH_SIZE)));
-    } catch {
-      // Offline or refused: the callers keep the link they had.
-    }
+  let failed = false;
+  const chunks: string[][] = [];
+  for (let i = 0; i < urls.length; i += BATCH_SIZE) chunks.push(urls.slice(i, i + BATCH_SIZE));
+  const results = await Promise.allSettled(chunks.map((chunk) => instagramApi.resign(chunk)));
+  for (const r of results) {
+    if (r.status === "fulfilled") Object.assign(fresh, r.value);
+    // Resign refused or the request failed: hand that back to the callers instead of looping on the same dead link.
+    else failed = true;
   }
-  for (const [url, waiting] of batch) for (const done of waiting) done(fresh[url] ?? url);
+  for (const [url, waiting] of batch) {
+    const ok = url in fresh || !failed;
+    for (const done of waiting) done({ ok, url: fresh[url] ?? url });
+  }
 }
 
 /** A link that loads: `url` itself while it is valid (unless `force`), else a freshly signed one; `url` on failure. */
-export function freshUrl(url: string, force = false): Promise<string> {
-  if (signedExpiry(url) === null || (!force && !isExpired(url))) return Promise.resolve(url);
+export function freshResult(url: string, force = false): Promise<{ ok: boolean; url: string }> {
+  if (signedExpiry(url) === null || (!force && !isExpired(url))) return Promise.resolve({ ok: true, url });
   return new Promise((resolve) => {
     const waiting = queued.get(url) ?? [];
     waiting.push(resolve);
@@ -51,41 +57,106 @@ export function freshUrl(url: string, force = false): Promise<string> {
   });
 }
 
-/** How long after each failure a picture is asked again, then every last value while it is on screen. */
-const RETRY_MS = [0, 3_000, 15_000, 60_000];
+export function freshUrl(url: string, force = false): Promise<string> {
+  return freshResult(url, force).then((r) => r.url);
+}
+
+/**
+ * The signed media path without its changing expiry and signature, so a link re-signed for the same picture keeps
+ * its identity (and its attempt count) instead of looking like brand-new media.
+ */
+function mediaKey(url: string): string {
+  return url.replace(/\/v1\/instagram\/([sa])\/\d+\/[0-9a-f]+\//, "/v1/instagram/$1/");
+}
+
+/** How long after each failure a picture is asked again (bounded; the last value repeats while it is on screen). */
+const RETRY_MS = [0, 3_000, 15_000, 30_000, 60_000];
+const MAX_ATTEMPTS = 6;
+/** A small spread so a whole grid that failed at once does not re-ask in lockstep. */
+function backoffMs(attempts: number): number {
+  const base = RETRY_MS[Math.min(Math.max(attempts - 1, 0), RETRY_MS.length - 1)] ?? 60_000;
+  return base + Math.floor(Math.random() * 400);
+}
 
 export interface FreshSrc {
   src: Accessor<string>;
   /** The picture failed and is being asked again: hide the browser's broken image. */
   retrying: Accessor<boolean>;
-  /** Asked more than once and still failing: say so. It keeps being asked. */
+  /** Still failing after `MAX_ATTEMPTS`: it has given up, until `retry()` is asked. */
   failed: Accessor<boolean>;
   onLoad: () => void;
   onError: () => void;
+  /** Start over from a terminal `failed` state (the tile's Try again). */
+  retry: () => void;
 }
 
 /**
- * The `src` to show for a signed link. An expired one is re-signed before it is shown; one that fails is re-signed and
- * asked again, with `?r=<n>` so the browser does not answer from its failure. `onGiveUp` runs once, when it first counts
- * as failed (the page may ask for a newer link than this copy has).
+ * The `src` to show for a signed link. An expired one is re-signed before it is shown; one that fails (a rejected
+ * resign or an image that won't load) is counted as an attempt, asked again with a bounded backoff, and after
+ * `MAX_ATTEMPTS` gives up: it stops scheduling timers until `retry()`. Attempts are kept across re-signings of the
+ * same media and only start over on a genuinely different picture or an explicit retry.
  */
 export function createFreshSrc(raw: Accessor<string>, onGiveUp?: () => void): FreshSrc {
   const [src, setSrc] = createSignal(isExpired(raw()) ? "" : raw());
   const [retrying, setRetrying] = createSignal(false);
   const [failed, setFailed] = createSignal(false);
   let attempts = 0;
+  let gaveUp = false;
+  let lastKey = raw() ? mediaKey(raw()) : "";
   let retry: ReturnType<typeof setTimeout> | undefined;
   onCleanup(() => clearTimeout(retry));
 
+  function stop() {
+    setRetrying(false);
+    setFailed(true);
+    if (!gaveUp) {
+      gaveUp = true;
+      onGiveUp?.();
+    }
+  }
+
+  /** Ask for a working link once; a rejected resign (or a later load failure) counts as an attempt and reschedules. */
+  function resignShow(url: string, force: boolean) {
+    void freshResult(url, force).then((r) => {
+      if (raw() !== url) return;
+      if (!r.ok) return fail(url);
+      setSrc(force ? `${r.url}${r.url.includes("?") ? "&" : "?"}r=${attempts}` : r.url);
+    }, () => raw() === url && fail(url));
+  }
+
+  function fail(url: string) {
+    attempts += 1;
+    setRetrying(true);
+    if (attempts >= MAX_ATTEMPTS) return stop();
+    clearTimeout(retry);
+    // A link that failed is re-signed (force), so a genuinely dead signature is replaced, not just re-tried.
+    retry = setTimeout(() => raw() === url && resignShow(url, true), backoffMs(attempts));
+  }
+
+  function start() {
+    const url = raw();
+    clearTimeout(retry);
+    if (!url) return setSrc("");
+    if (isExpired(url)) {
+      setSrc("");
+      resignShow(url, false);
+    } else {
+      setSrc(url);
+    }
+  }
+
   createEffect(
     on(raw, (url) => {
-      clearTimeout(retry);
-      attempts = 0;
-      setRetrying(false);
-      setFailed(false);
-      if (!url || !isExpired(url)) return setSrc(url);
-      setSrc("");
-      void freshUrl(url).then((fresh) => raw() === url && setSrc(fresh));
+      const key = url ? mediaKey(url) : "";
+      // A re-signing of the same media keeps the attempt count; a genuinely different picture starts over.
+      if (key !== lastKey) {
+        lastKey = key;
+        attempts = 0;
+        gaveUp = false;
+        setFailed(false);
+      }
+      setRetrying(attempts > 0 && !failed());
+      start();
     }),
   );
 
@@ -96,22 +167,21 @@ export function createFreshSrc(raw: Accessor<string>, onGiveUp?: () => void): Fr
     onLoad() {
       clearTimeout(retry);
       attempts = 0;
+      gaveUp = false;
       setRetrying(false);
       setFailed(false);
     },
     onError() {
       const url = raw();
       if (!url) return;
-      setRetrying(true);
-      if (attempts === 2) {
-        setFailed(true);
-        onGiveUp?.();
-      }
-      const n = attempts++;
-      clearTimeout(retry);
-      retry = setTimeout(() => {
-        void freshUrl(url, true).then((fresh) => raw() === url && setSrc(`${fresh}?r=${n + 1}`));
-      }, RETRY_MS[Math.min(n, RETRY_MS.length - 1)]);
+      fail(url);
+    },
+    retry() {
+      attempts = 0;
+      gaveUp = false;
+      setFailed(false);
+      setRetrying(false);
+      start();
     },
   };
 }

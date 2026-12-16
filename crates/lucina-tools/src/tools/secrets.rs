@@ -45,9 +45,8 @@ impl Tool for SecretsStatusTool {
             .status()
             .await
             .map_err(|e| ToolError::new(format!("secrets status unavailable: {e}")))?;
-        let scope = &store.config().scope;
         Ok(json!({
-            "folder": format!("{}/{}{}", scope.project, scope.environment, scope.path),
+            "folder": store.config().scope_summary(),
             "secrets": items,
             "note": "Names and metadata only; values are never available to Lucina's model.",
         }))

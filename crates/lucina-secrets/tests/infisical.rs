@@ -1,6 +1,8 @@
 //! The store against a mock Infisical: Universal Auth login, renewal,
 //! re-login on 401, reads (v4 and v3), names without values, cache, policy
-//! and audit, and the folder each request names. Fake values only.
+//! and audit, and the folder each request names — two configured scopes and the
+//! owner/JEV grants opened and revoked at runtime (`mod multi_scope`).
+//! Fake values only.
 
 use std::time::Duration;
 
@@ -970,4 +972,375 @@ fn credentials_from_files() {
         .redact("x file-client-secret-456 y")
         .contains("file-client-secret-456"));
     assert!(Credentials::from_dir(dir.path(), "nope", "lucina-infisical-client-secret").is_err());
+}
+
+/// More than one folder, and folders opened at runtime.
+mod multi_scope {
+    use super::*;
+    use lucina_secrets::policy::{GrantSource, Scope, ScopeGrant};
+
+    const POKO_VALUE: &str = "pko_fake-7Qm2Ld8Rf4";
+    const VESTA_VALUE: &str = "vst_fake-2Kd9Hs5Tn8";
+
+    /// A ref of a project and folder, always in `prod`.
+    fn at(project: &str, folder: &str, key: &str) -> SecretRef {
+        SecretRef::parse(&format!("secret://{project}/prod{folder}#{key}")).unwrap()
+    }
+
+    fn scope_in(project: &str, path: &str) -> Scope {
+        Scope {
+            project: project.into(),
+            environment: "prod".into(),
+            path: path.into(),
+        }
+    }
+
+    fn two_scopes(uri: &str, audit: &std::path::Path) -> SecretsConfig {
+        SecretsConfig::from_toml(&format!(
+            r#"
+[infisical]
+url = "{uri}"
+api = "v4"
+
+[projects]
+lucina = "proj-0001"
+pokoin = "proj-0002"
+
+[scope]
+project = "lucina"
+environment = "prod"
+path = "/lucina"
+
+[[scopes]]
+project = "pokoin"
+environment = "prod"
+path = "/app"
+
+[audit]
+path = "{}"
+
+[refs]
+"weather.api_key" = "secret://lucina/prod/lucina#OPEN_METEO_API_KEY"
+"poko.token" = "secret://pokoin/prod/app#POKO_TOKEN"
+"#,
+            audit.display()
+        ))
+        .unwrap()
+    }
+
+    /// One configured folder; `pokoin` has an id here but no scope of its own.
+    fn one_scope(uri: &str, audit: &std::path::Path) -> SecretsConfig {
+        SecretsConfig::from_toml(&format!(
+            r#"
+[infisical]
+url = "{uri}"
+api = "v4"
+
+[projects]
+lucina = "proj-0001"
+pokoin = "proj-0002"
+
+[scope]
+project = "lucina"
+environment = "prod"
+path = "/lucina"
+
+[audit]
+path = "{}"
+
+[refs]
+"weather.api_key" = "secret://lucina/prod/lucina#OPEN_METEO_API_KEY"
+"#,
+            audit.display()
+        ))
+        .unwrap()
+    }
+
+    fn one_secret(project: &str, folder: &str, key: &str, value: &str) -> serde_json::Value {
+        json!({"secret": {
+            "id": "s1", "_id": "s1", "workspace": project, "environment": "prod", "version": 3,
+            "type": "shared", "secretKey": key, "secretValue": value, "secretComment": "",
+            "createdAt": "2026-10-01T08:00:00.000Z", "updatedAt": "2026-10-20T09:00:00.000Z",
+            "secretValueHidden": false, "secretPath": folder
+        }})
+    }
+
+    fn one_listed(project: &str, folder: &str, key: &str, value: &str) -> serde_json::Value {
+        json!({"secrets": [one_secret(project, folder, key, value)["secret"].clone()]})
+    }
+
+    /// One folder's value, asked for by its own project and path.
+    async fn mount_in(
+        s: &MockServer,
+        token: &str,
+        project: &str,
+        folder: &str,
+        key: &str,
+        value: &str,
+        expect: u64,
+    ) {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v4/secrets/{key}")))
+            .and(query_param("projectId", project))
+            .and(query_param("environment", "prod"))
+            .and(query_param("secretPath", folder))
+            .and(header("authorization", format!("Bearer {token}").as_str()))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(one_secret(project, folder, key, value)),
+            )
+            .expect(expect)
+            .mount(s)
+            .await;
+    }
+
+    /// The same folder for `status` (names) and `preload` (values).
+    async fn mount_folder(s: &MockServer, project: &str, folder: &str, key: &str, value: &str) {
+        let body = one_listed(project, folder, key, value);
+        for show in ["false", "true"] {
+            Mock::given(method("GET"))
+                .and(path("/api/v4/secrets"))
+                .and(query_param("projectId", project))
+                .and(query_param("secretPath", folder))
+                .and(query_param("viewSecretValue", show))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+                .mount(s)
+                .await;
+        }
+    }
+
+    fn now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    #[tokio::test]
+    async fn two_configured_scopes_read_their_own_projects() {
+        let s = MockServer::start().await;
+        mount_login(&s, TOKEN_1, 3600).await;
+        mount_in(
+            &s,
+            TOKEN_1,
+            "proj-0001",
+            "/lucina",
+            "OPEN_METEO_API_KEY",
+            VALUE,
+            1,
+        )
+        .await;
+        mount_in(
+            &s,
+            TOKEN_1,
+            "proj-0002",
+            "/app",
+            "POKO_TOKEN",
+            POKO_VALUE,
+            1,
+        )
+        .await;
+        mount_folder(&s, "proj-0001", "/lucina", "OPEN_METEO_API_KEY", VALUE).await;
+        mount_folder(&s, "proj-0002", "/app", "POKO_TOKEN", POKO_VALUE).await;
+        // A project no scope names must never be reached.
+        Mock::given(method("GET"))
+            .and(path("/api/v4/secrets/STRANGER_KEY"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(one_secret(
+                "proj-0003",
+                "/ops",
+                "STRANGER_KEY",
+                VESTA_VALUE,
+            )))
+            .expect(0)
+            .mount(&s)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SecretStore::with_credentials(
+            two_scopes(&s.uri(), &dir.path().join("a.jsonl")),
+            creds(),
+        )
+        .unwrap();
+        assert_eq!(store.scopes().len(), 2);
+        assert!(store.grants().is_empty());
+        assert_eq!(
+            store.config().scope_summary(),
+            "lucina/prod/lucina, pokoin/prod/app"
+        );
+
+        assert_eq!(
+            store
+                .resolve(&at("lucina", "/lucina", "OPEN_METEO_API_KEY"), "weather")
+                .await
+                .unwrap()
+                .expose_secret(),
+            VALUE
+        );
+        assert_eq!(
+            store
+                .resolve_setting("poko.token", "poko")
+                .await
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
+            POKO_VALUE
+        );
+        let err = store
+            .resolve(&at("vesta", "/ops", "STRANGER_KEY"), "ops")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "out_of_scope");
+
+        let st = store.status().await.unwrap();
+        let text = serde_json::to_string(&st).unwrap();
+        assert!(
+            !text.contains(VALUE) && !text.contains(POKO_VALUE),
+            "{text}"
+        );
+        for name in ["OPEN_METEO_API_KEY", "POKO_TOKEN"] {
+            let line = st
+                .iter()
+                .find(|x| x.name == name)
+                .unwrap_or_else(|| panic!("{name} missing: {text}"));
+            assert!(line.set, "{name}");
+        }
+        assert_eq!(
+            st.iter().find(|x| x.name == "POKO_TOKEN").unwrap().used_by,
+            vec!["poko.token".to_string()]
+        );
+        assert_eq!(st.len(), 2, "{text}");
+
+        assert_eq!(store.preload_redaction().await.unwrap(), 2);
+        assert_eq!(
+            redactor().redact(&format!("sent {POKO_VALUE} out")),
+            "sent [secret:POKO_TOKEN] out"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_runtime_grant_opens_a_folder_and_revoking_closes_it() {
+        let s = MockServer::start().await;
+        mount_login(&s, TOKEN_1, 3600).await;
+        // Once after the grant, once more after the revoke dropped the cache.
+        mount_in(
+            &s,
+            TOKEN_1,
+            "proj-0002",
+            "/app",
+            "POKO_TOKEN",
+            POKO_VALUE,
+            2,
+        )
+        .await;
+        mount_in(
+            &s,
+            TOKEN_1,
+            "proj-0003",
+            "/ops",
+            "VESTA_TOKEN",
+            VESTA_VALUE,
+            1,
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SecretStore::with_credentials(
+            one_scope(&s.uri(), &dir.path().join("g.jsonl")),
+            creds(),
+        )
+        .unwrap();
+        let app = at("pokoin", "/app", "POKO_TOKEN");
+        assert_eq!(store.scopes().len(), 1);
+        assert!(store.grants().is_empty());
+        assert_eq!(
+            store.resolve(&app, "poko").await.unwrap_err().code(),
+            "out_of_scope"
+        );
+
+        // A grant needs its approval, an absolute folder and a known project.
+        for grant in [
+            ScopeGrant::new(scope_in("pokoin", "/app"), GrantSource::Owner, "   ", None),
+            ScopeGrant::new(scope_in("pokoin", "app"), GrantSource::Owner, "g-1", None),
+            ScopeGrant::new(scope_in("nada", "/x"), GrantSource::Jev, "g-2", None),
+        ] {
+            assert!(store.grant_scope(grant).is_err());
+        }
+        assert!(store
+            .grant_project_scope(
+                ScopeGrant::new(scope_in("nada", "/x"), GrantSource::Jev, "g-3", None),
+                "   "
+            )
+            .is_err());
+        assert!(store.grants().is_empty());
+
+        // The owner's yes opens one folder of a project the config already names.
+        store
+            .grant_scope(ScopeGrant::new(
+                scope_in("pokoin", "/app"),
+                GrantSource::Owner,
+                "owner-1",
+                None,
+            ))
+            .unwrap();
+        assert_eq!(store.grants().len(), 1);
+        assert_eq!(
+            store.resolve(&app, "poko").await.unwrap().expose_secret(),
+            POKO_VALUE
+        );
+
+        // Revoking closes it, even with the value cached, and forgets it.
+        assert!(store.revoke_grant("owner-1"));
+        assert_eq!(
+            store.resolve(&app, "poko").await.unwrap_err().code(),
+            "out_of_scope"
+        );
+        assert!(!store.revoke_grant("owner-1"));
+
+        // The same approval opens it again, so Infisical is asked a second time.
+        store
+            .grant_scope(ScopeGrant::new(
+                scope_in("pokoin", "/app"),
+                GrantSource::Owner,
+                "owner-1",
+                Some(now() + 600),
+            ))
+            .unwrap();
+        assert_eq!(
+            store.resolve(&app, "poko").await.unwrap().expose_secret(),
+            POKO_VALUE
+        );
+
+        // A project nothing named yet comes with its Infisical id.
+        store
+            .grant_project_scope(
+                ScopeGrant::new(scope_in("vesta", "/ops"), GrantSource::Jev, "jev-1", None),
+                "proj-0003",
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .resolve(&at("vesta", "/ops", "VESTA_TOKEN"), "ops")
+                .await
+                .unwrap()
+                .expose_secret(),
+            VESTA_VALUE
+        );
+        // An expired grant is no grant: the folder stays closed.
+        store
+            .grant_project_scope(
+                ScopeGrant::new(
+                    scope_in("vesta", "/gone"),
+                    GrantSource::Jev,
+                    "jev-2",
+                    Some(now()),
+                ),
+                "proj-0003",
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .resolve(&at("vesta", "/gone", "GONE_KEY"), "ops")
+                .await
+                .unwrap_err()
+                .code(),
+            "out_of_scope"
+        );
+    }
 }

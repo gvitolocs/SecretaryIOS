@@ -51,7 +51,7 @@ export function errorText(e: unknown, missing?: string): string {
   return t("instagram.failed");
 }
 
-interface Feed {
+export interface Feed {
   items: Accessor<IgItem[]>;
   hasMore: Accessor<boolean>;
   loading: Accessor<boolean>;
@@ -66,6 +66,12 @@ interface Feed {
   absorb: (page: IgPage) => void;
   /** A picture keeps failing: ask for the first page again, quietly. */
   reask: () => void;
+  /**
+   * Stop the refreshing poll for good: the highlight viewer closes, another highlight replaces it, or the page/account
+   * goes away. A poll started from an event handler has no owner to clean it up, so the caller disposes it by hand.
+   * A disposed feed drops every in-flight answer (it is never merged into state or written to the page cache).
+   */
+  dispose: () => void;
 }
 
 /** How often and how long a page asks again while the server is refreshing behind its answer. */
@@ -83,7 +89,7 @@ interface FeedCopy {
  * on its last copy (stale-while-revalidate): `load` then asks for the first page and merges it in place, and "load
  * more" goes on from where the copy ended.
  */
-function createFeed(fetchPage: (cursor: string | null) => Promise<IgPage>, initial?: IgPage, cacheKey?: string): Feed {
+export function createFeed(fetchPage: (cursor: string | null) => Promise<IgPage>, initial?: IgPage, cacheKey?: string): Feed {
   const copy = cacheKey ? pageCache.peek<FeedCopy>(cacheKey)?.value : undefined;
   const [items, setItems] = createSignal<IgItem[]>(copy?.items ?? initial?.items ?? []);
   const [cursor, setCursor] = createSignal<string | null>(copy ? copy.nextCursor : initial && !initial.exhausted ? initial.nextCursor : null);
@@ -92,12 +98,19 @@ function createFeed(fetchPage: (cursor: string | null) => Promise<IgPage>, initi
   const [error, setError] = createSignal<unknown>(null);
   const [loaded, setLoaded] = createSignal(!!copy || !!initial);
   const revision = pageCache.revision("instagram");
-  const current = () => revision === pageCache.revision("instagram");
+  // Disposed on close/replacement/unmount, or once its scope's cache was cleared (a sign-out): every answer started
+  // before that is dropped and never written back (IGW-01, IGW-07).
+  let disposed = false;
+  const current = () => !disposed && revision === pageCache.revision("instagram");
+  // Raised by every operation that replaces first-page content (a load, an absorb); a poll captures it and drops a
+  // stale answer so it can never clobber a newer page or a page appended by "load more" (IGW-02).
+  let feedSeq = 0;
   let lastReask = 0;
   function store() {
-    if (cacheKey && current()) void pageCache.put(cacheKey, "instagram", { items: items().slice(0, 300), nextCursor: cursor() } satisfies FeedCopy);
+    if (cacheKey && current()) void pageCache.put(cacheKey, "instagram", { items: items().slice(0, 300), nextCursor: cursor() } satisfies FeedCopy, revision);
   }
   function absorb(page: IgPage) {
+    feedSeq += 1;
     if (loaded()) setItems((old) => mergeFirstPage(old, keepSigned(old, page.items)));
     else {
       setItems(page.items);
@@ -110,6 +123,7 @@ function createFeed(fetchPage: (cursor: string | null) => Promise<IgPage>, initi
   if (cacheKey && initial && !copy) {
     void pageCache.get<FeedCopy>(cacheKey).then((stored) => {
       if (!stored || !current() || stored.value.items.length <= items().length) return;
+      feedSeq += 1;
       setItems((now) => mergeFirstPage(stored.value.items, now));
       setCursor(stored.value.nextCursor);
     });
@@ -118,14 +132,23 @@ function createFeed(fetchPage: (cursor: string | null) => Promise<IgPage>, initi
   // with nothing on screen saying so.
   let polls = 0;
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
-  if (getOwner()) onCleanup(() => clearTimeout(pollTimer));
+  function dispose() {
+    disposed = true;
+    clearTimeout(pollTimer);
+  }
+  if (getOwner()) onCleanup(dispose);
   function pollWhileRefreshing(page: IgPage) {
     clearTimeout(pollTimer);
-    if (!page.refreshing || polls >= MAX_POLLS) return;
+    if (disposed || !page.refreshing || polls >= MAX_POLLS) return;
+    const seq = feedSeq;
     polls += 1;
     pollTimer = setTimeout(() => {
+      if (!current()) return;
+      // Never poll over a load or "load more" in flight: wait for it, then look again, so the pages don't race.
+      if (loading() || updating()) return pollWhileRefreshing(page);
       void fetchPage(null).then((next) => {
-        if (!current()) return;
+        // A newer load or absorb changed the list meanwhile: this older first page would clobber it, so drop it.
+        if (!current() || seq !== feedSeq) return;
         absorb(next);
         pollWhileRefreshing(next);
       }, () => {});
@@ -134,6 +157,8 @@ function createFeed(fetchPage: (cursor: string | null) => Promise<IgPage>, initi
   async function run(from: string | null, append: boolean) {
     if (loading() || updating()) return;
     setError(null);
+    // A first-page load supersedes any poll started before it; "load more" only appends, so it leaves the poll alive.
+    if (!append) feedSeq += 1;
     const answer = fetchPage(from).then(
       (page) => ({ page }),
       (failure: unknown) => ({ failure }),
@@ -196,6 +221,7 @@ function createFeed(fetchPage: (cursor: string | null) => Promise<IgPage>, initi
         if (current()) absorb(page);
       }, () => {});
     },
+    dispose,
   };
 }
 
@@ -467,6 +493,8 @@ interface Opened {
   cover?: string | null;
   /** Stories and highlights: the full-screen viewer. */
   story?: boolean;
+  /** This open owns its feed (a per-open highlight): closing disposes it. A shared profile feed stays alive. */
+  owned?: boolean;
 }
 
 function ProfilePage(props: { username: string; open: (o: Opened) => void }) {
@@ -491,11 +519,13 @@ function ProfilePage(props: { username: string; open: (o: Opened) => void }) {
       const poll = () => {
         if (stopped || profilePolls >= MAX_POLLS) return;
         profilePolls += 1;
+        // Capture the store's generation before the request, so a refresh or a newer poll supersedes this answer.
+        const gen = profile.generation();
         timer = setTimeout(() => {
           void instagramApi.profile(props.username).then((fresh) => {
             if (stopped) return;
             if (fresh.refreshing && JSON.stringify(fresh) === JSON.stringify(bundle())) poll();
-            else profile.set(fresh);
+            else profile.setIfCurrent(gen, fresh);
           }, () => {});
         }, POLL_MS);
       };
@@ -510,6 +540,10 @@ function ProfilePage(props: { username: string; open: (o: Opened) => void }) {
   const [highlightsLoading, setHighlightsLoading] = createSignal(false);
   const [highlightsError, setHighlightsError] = createSignal<unknown>(null);
   let posts: Feed | undefined;
+  // The highlight opened from its tiles: its feed polls and has no owner to clean it up (created in an event handler),
+  // so this profile disposes it when the account changes or the page unmounts; closing the viewer disposes it too.
+  let activeHighlight: Feed | undefined;
+  onCleanup(() => activeHighlight?.dispose());
   // A tray from an earlier visit shows at once but is asked again once: its covers are signed URLs that expire within
   // the hour (docs/instagram.md), so an old copy would show blank covers.
   let trayFresh = false;
@@ -522,13 +556,16 @@ function ProfilePage(props: { username: string; open: (o: Opened) => void }) {
       setHighlightsLoading(true);
       setHighlightsError(null);
     }
+    // Capture the cache revision before the request: a sign-out or Disconnect that clears it meanwhile drops this answer.
+    const rev = pageCache.revision("instagram");
     try {
       const tray = await instagramApi.highlights(props.username);
+      if (rev !== pageCache.revision("instagram")) return;
       if (tray.length || !shown) setHighlights(tray);
-      if (tray.length) void pageCache.put(trayKey, "instagram", tray);
+      if (tray.length) void pageCache.put(trayKey, "instagram", tray, rev);
     } catch (e) {
-      // A failed refresh keeps the copy on screen.
-      if (!shown) setHighlightsError(e);
+      // A failed refresh keeps the copy on screen (unless the cache was cleared: then nothing is restored).
+      if (rev === pageCache.revision("instagram") && !shown) setHighlightsError(e);
     } finally {
       setHighlightsLoading(false);
     }
@@ -648,13 +685,16 @@ function ProfilePage(props: { username: string; open: (o: Opened) => void }) {
   async function openHighlight(id: string, title: string, cover: string | null) {
     setNotice("");
     setOpening(id);
+    // A highlight already open: stop its poll before this one replaces it (it was created without an owner to clean up).
+    activeHighlight?.dispose();
     // Its copy from an earlier visit (also after a restart) opens the tiles at once, and the feed refreshes it.
     const cacheKey = `instagram:highlight:${id}`;
     await pageCache.get(cacheKey);
     const feed = createFeed((c) => instagramApi.highlightItems(id, c), undefined, cacheKey);
+    activeHighlight = feed;
     if (feed.loaded() && feed.items().length) {
       setOpening(null);
-      props.open({ feed, start: 0, username: props.username, tiles: true, title, cover, story: true });
+      props.open({ feed, start: 0, username: props.username, tiles: true, title, cover, story: true, owned: true });
       void feed.load();
       return;
     }
@@ -662,7 +702,7 @@ function ProfilePage(props: { username: string; open: (o: Opened) => void }) {
     setOpening(null);
     if (feed.error()) setNotice(errorText(feed.error()));
     else if (feed.items().length === 0) setNotice(t("instagram.noHighlights"));
-    else props.open({ feed, start: 0, username: props.username, tiles: true, title, cover, story: true });
+    else props.open({ feed, start: 0, username: props.username, tiles: true, title, cover, story: true, owned: true });
   }
 
   const tabLabel = (tb: Tab) => t(`instagram.${tb}`);
@@ -1111,7 +1151,10 @@ export default function InstagramView() {
             story={o.story}
             hasMore={o.feed.hasMore()}
             loading={o.feed.loading()}
-            onClose={() => setOpened(null)}
+            onClose={() => {
+              if (o.owned) o.feed.dispose();
+              setOpened(null);
+            }}
             onNearEnd={() => void o.feed.more()}
           />
         )}

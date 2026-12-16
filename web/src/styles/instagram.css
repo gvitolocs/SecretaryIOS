@@ -105,6 +105,10 @@
 @media (max-width: 700px) { .pv--panel:has(.ig-pv-panel) { --pv-sheet-h: min(32dvh, 240px); } }
 .ig-toast { position: fixed; z-index: 2001; left: 50%; top: calc(max(10px, env(safe-area-inset-top)) + 56px); translate: -50% 0; max-width: calc(100% - 32px); padding: 8px 14px; border-radius: var(--lu-radius-pill); background: #2c2c2ef2; color: #fff; font-size: var(--lu-type-footnote); text-align: center; pointer-events: none; opacity: 1; transition: opacity var(--lu-motion-base) ease; }
 .ig-toast:empty { opacity: 0; }
+/* The slide shown was removed from the feed (IGW-06): a clean state instead of an out-of-range picture. */
+.ig-removed { position: fixed; inset: 0; z-index: 2000; display: grid; place-content: center; gap: var(--lu-space-lg); justify-items: center; padding: var(--lu-space-xl); background: #000000f0; color: #fff; text-align: center; font-family: var(--lu-font); }
+.ig-removed__msg { margin: 0; color: #ffffffcc; }
+.ig-removed__close { border: 1px solid #ffffff40; border-radius: var(--lu-radius-pill); padding: 8px 16px; }
 
 /* Watching: the button and switch on a profile, the chips with their red dots on the first page */
 .ig-watch { display: flex; flex-wrap: wrap; align-items: center; gap: var(--lu-space-sm) var(--lu-space-md); }

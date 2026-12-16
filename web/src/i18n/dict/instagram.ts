@@ -99,6 +99,7 @@ const en = {
   alreadySaved: "Saved to Lucina",
   mediaRetrying: "Can't load. Trying again…",
   storyExpired: "Expired",
+  itemRemoved: "This item is no longer here.",
 };
 
 export const instagram: FeatureDictionary<typeof en> = {
@@ -199,6 +200,7 @@ export const instagram: FeatureDictionary<typeof en> = {
     alreadySaved: "Salvato in Lucina",
     mediaRetrying: "Impossibile caricare. Riprovo…",
     storyExpired: "Scaduta",
+    itemRemoved: "Questo elemento non c'è più.",
   },
   da: {
     title: "Instagram",
@@ -296,5 +298,6 @@ export const instagram: FeatureDictionary<typeof en> = {
     alreadySaved: "Gemt i Lucina",
     mediaRetrying: "Kan ikke indlæses. Prøver igen…",
     storyExpired: "Udløbet",
+    itemRemoved: "Elementet er ikke her længere.",
   },
 };

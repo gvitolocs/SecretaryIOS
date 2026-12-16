@@ -37,6 +37,9 @@ export function IgImage(props: {
         <span class="ig-img-failed" role="status">
           <RefreshIcon />
           <small>{t("instagram.mediaRetrying")}</small>
+          <button type="button" class="ig-img-retry" onClick={() => fresh.retry()}>
+            {t("instagram.retry")}
+          </button>
         </span>
       </Show>
     </>
