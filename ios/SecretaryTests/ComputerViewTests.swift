@@ -38,4 +38,20 @@ final class ComputerViewTests: XCTestCase {
                        "a tall screen still gives a phone-sized window")
         XCTAssertNil(LucinaComputerView.inlineMaxHeight(for: "workspace", containerHeight: 800))
     }
+
+    /// Only the landscape desktop full screen hides the status bar: her phone stays portrait, and keeping
+    /// the status bar keeps the safe area (and so the notch clearance) rock-solid on every iOS version.
+    func testTheStatusBarIsHiddenOnlyForTheDesktopFullScreen() {
+        XCTAssertFalse(LucinaComputerView.hidesStatusBarInFullScreen(for: "android", fullScreen: false))
+        XCTAssertFalse(LucinaComputerView.hidesStatusBarInFullScreen(for: "android", fullScreen: true),
+                       "her phone's full screen is portrait, with its own top bar")
+        XCTAssertFalse(LucinaComputerView.hidesStatusBarInFullScreen(for: "workspace", fullScreen: false))
+        XCTAssertTrue(LucinaComputerView.hidesStatusBarInFullScreen(for: "workspace", fullScreen: true))
+    }
+
+    func testTheViewerToolbarIsHiddenOnlyFullScreen() {
+        XCTAssertFalse(LucinaComputerView.hidesViewerToolbar(fullScreen: false))
+        XCTAssertTrue(LucinaComputerView.hidesViewerToolbar(fullScreen: true),
+                      "the app's own bar is the only chrome in full screen")
+    }
 }

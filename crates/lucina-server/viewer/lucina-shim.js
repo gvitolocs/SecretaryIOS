@@ -15,7 +15,10 @@
  *    `inputmode="none"` (neither of which stops Cua's keydown/beforeinput
  *    handlers) and focusing it is a no-op until the owner asks for the
  *    keyboard with `{type:"lucina:keyboard", open:true}`. With a mouse
- *    (the Mac app, a desktop browser) nothing changes.
+ *    (the Mac app, a desktop browser) nothing changes. The keyboard is asked
+ *    for by the framing page (`postMessage`) or by the native app on a
+ *    top-level touch viewer (`lucina:host-cmd` on the document), and the state
+ *    is reported back as `lucina:keyboard-state`.
  *
  * 2. Tickets and takeover. A viewer ticket is minted per view and mode, and
  *    Cua's media session (H.264 over `/media`) is created from it. Renewing or
@@ -72,14 +75,27 @@
 (function () {
   "use strict";
 
+  // The web app frames the viewer, so `parentWindow` is real there. The iOS app (and any other
+  // top-level touch viewer) loads it as the document itself: `parentWindow === window`. Both need
+  // the keyboard guard, so the gate is "framed OR coarse pointer", never "framed" alone.
   var parentWindow = window.parent;
-  if (parentWindow === window) return; // opened on its own: nothing to adapt
+  var inFrame = parentWindow !== window;
+  var COARSE =
+    !!(window.matchMedia && (window.matchMedia("(pointer: coarse)").matches || window.matchMedia("(any-pointer: coarse)").matches)) ||
+    (typeof navigator !== "undefined" && navigator.maxTouchPoints > 0 && /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || ""));
+  if (!inFrame && !COARSE) return;
+
+  // The native app watches this to know the guard is live (its own user script steps aside then).
+  try {
+    document.documentElement.setAttribute("data-lucina-shim", "1");
+  } catch (e) {
+    /* nothing to mark */
+  }
 
   var LONG_PRESS_MS = 550; // Cua's own threshold, so the markers agree
   var TAP_SLOP_PX = 10;
   var PINCH_RATIO = 0.12;
   var MAX_ZOOM = 4;
-  var COARSE = !!(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
 
   function params() {
     var out = {};
@@ -103,6 +119,7 @@
   var mode = query.mode === "watch" || query.mode === "control" ? query.mode : "control";
 
   function send(msg) {
+    if (!inFrame) return; // top level: there is no parent to tell
     try {
       parentWindow.postMessage(msg, "*");
     } catch (e) {
@@ -135,9 +152,35 @@
     el.setAttribute("inputmode", "none");
     el.setAttribute("autocapitalize", "none");
     el.setAttribute("autocorrect", "off");
+    el.setAttribute("autocomplete", "off");
+    el.setAttribute("spellcheck", "false");
     el.readOnly = true;
+    // iOS dismisses the keyboard with Done or a swipe, which blurs the textarea: re-lock it here, or
+    // the next tap would focus it again and pop the keyboard straight back up.
+    el.addEventListener("blur", function () {
+      if (!keyboardOpen) return;
+      keyboardOpen = false;
+      el.readOnly = true;
+      el.setAttribute("inputmode", "none");
+      syncKeyboardState();
+    });
     if (document.activeElement === el && !keyboardOpen) el.blur();
     if (keyboardOpen) setKeyboard(true); // intent arrived before the textarea
+  }
+
+  /** Where the keyboard's state lives, so the page (the iOS app) and the toolbar button agree. */
+  function syncKeyboardState() {
+    try {
+      document.documentElement.dataset.lucinaKeyboard = keyboardOpen ? "1" : "0";
+      var button = document.querySelector('[data-id="lucina-keyboard"]');
+      if (button) {
+        button.classList.toggle("on", keyboardOpen);
+        button.setAttribute("aria-pressed", keyboardOpen ? "true" : "false");
+      }
+      document.dispatchEvent(new CustomEvent("lucina:keyboard-state", { detail: { open: keyboardOpen } }));
+    } catch (e) {
+      /* nothing listening */
+    }
   }
 
   function focusKeys() {
@@ -154,20 +197,22 @@
       var all = document.querySelectorAll(".cua-keys");
       keys = all.length ? all[all.length - 1] : null;
     }
-    if (!keys) return;
-    if (open) {
-      keys.readOnly = false;
-      keys.setAttribute("inputmode", "text");
-      focusKeys();
-    } else {
-      keys.readOnly = true;
-      keys.setAttribute("inputmode", "none");
-      try {
-        keys.blur();
-      } catch (e) {
-        /* nothing focused */
+    if (keys) {
+      if (open) {
+        keys.readOnly = false;
+        keys.setAttribute("inputmode", "text");
+        focusKeys();
+      } else {
+        keys.readOnly = true;
+        keys.setAttribute("inputmode", "none");
+        try {
+          keys.blur();
+        } catch (e) {
+          /* nothing focused */
+        }
       }
     }
+    syncKeyboardState();
   }
 
   function findKeys() {
@@ -924,9 +969,49 @@
 
   // ------------------------------------------------------------------ wiring
 
-  window.addEventListener("message", function (event) {
-    if (event.source !== parentWindow) return;
-    var data = event.data;
+  /**
+   * A top-level touch viewer (the iOS app) has no page to ask: Cua's toolbar floats at `top: 0`,
+   * under the notch or the Dynamic Island, and the keyboard needs a button of its own. The app's
+   * native bar takes over once it sets `html.lucina-no-toolbar`, which hides both.
+   */
+  function standaloneTouchUI() {
+    if (inFrame) return;
+    var style = document.createElement("style");
+    style.textContent =
+      ".cua-toolbar{top:calc(env(safe-area-inset-top, 0px) + 6px)}" +
+      "html.lucina-no-toolbar [data-id=\"lucina-keyboard\"]{display:none!important}";
+    (document.head || document.documentElement).appendChild(style);
+    var button = null;
+    var inject = function () {
+      var bar = document.querySelector(".cua-toolbar");
+      if (!bar) return;
+      if (button && button.isConnected) return;
+      button = document.createElement("button");
+      button.type = "button";
+      button.className = "cua-btn";
+      button.setAttribute("data-id", "lucina-keyboard");
+      button.setAttribute("aria-label", "Keyboard");
+      button.setAttribute("aria-pressed", keyboardOpen ? "true" : "false");
+      button.title = "Keyboard";
+      button.textContent = "Keyboard";
+      button.style.cssText =
+        "min-height:36px;padding:6px 12px;font:600 12px/1.2 -apple-system,BlinkMacSystemFont,sans-serif;" +
+        "-webkit-tap-highlight-color:transparent";
+      if (keyboardOpen) button.classList.add("on");
+      button.addEventListener("click", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        setKeyboard(!keyboardOpen);
+      });
+      bar.appendChild(button);
+      syncKeyboardState();
+    };
+    inject();
+    // Cua builds (and rebuilds) its toolbar when the viewer starts and on a re-attach.
+    new MutationObserver(inject).observe(document.documentElement, { childList: true, subtree: true });
+  }
+
+  function handleCommand(data) {
     if (!data || typeof data.type !== "string" || data.type.indexOf("lucina:") !== 0) return;
     switch (data.type) {
       case "lucina:keyboard":
@@ -981,17 +1066,31 @@
       default:
         break;
     }
+  }
+
+  window.addEventListener("message", function (event) {
+    if (!inFrame || event.source !== parentWindow) return;
+    handleCommand(event.data);
+  });
+
+  // The native app (no parent frame) dispatches the same commands on the document.
+  document.addEventListener("lucina:host-cmd", function (event) {
+    handleCommand(event && event.detail);
   });
 
   watchForKeys();
   wireTouch();
-  watchStatus();
   routeFullscreen();
   autoHideToolbar();
-  forwardEscapeWhileWatching();
-  relayClipboardWrites();
-  sendFilesWhileDriving();
   mirrorToolbar();
-  reportActivity();
-  send({ type: "lucina:ready", coarse: COARSE, mode: mode });
+  standaloneTouchUI();
+  if (inFrame) {
+    // These all report to the page that frames us.
+    watchStatus();
+    forwardEscapeWhileWatching();
+    relayClipboardWrites();
+    sendFilesWhileDriving();
+    reportActivity();
+    send({ type: "lucina:ready", coarse: COARSE, mode: mode });
+  }
 })();
