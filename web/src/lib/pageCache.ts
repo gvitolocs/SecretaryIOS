@@ -160,15 +160,20 @@ export function createPageCache({ name = "secretary-pages", maxBytes = 50 * 1024
         return { value: values.get(key) as T, savedAt: meta.savedAt };
       });
     },
-    /** Stores `value` (visible to `peek` at once), then evicts the least recently used past `maxBytes`. */
-    put(key: string, scope: PageScope, value: unknown): Promise<void> {
+    /**
+     * Stores `value` (visible to `peek` at once), then evicts the least recently used past `maxBytes`. With
+     * `expectedRevision` (the `revision(scope)` read before an async fetch) a write whose scope was cleared in the
+     * meantime (a sign-out or Disconnect) is dropped entirely: it never touches the memory mirror or IndexedDB.
+     */
+    put(key: string, scope: PageScope, value: unknown, expectedRevision?: number): Promise<void> {
+      const current = revision(scope);
+      if (expectedRevision !== undefined && expectedRevision !== current) return Promise.resolve();
       const at = now();
       const meta: Meta = { key, scope, bytes: JSON.stringify(value).length * 2, savedAt: at, usedAt: at };
-      const asked = revision(scope);
       values.set(key, value);
       metas.set(key, meta);
       return enqueue(async () => {
-        if (asked !== revision(scope)) return;
+        if (current !== revision(scope)) return;
         const all = await loadMetas();
         all.set(key, meta);
         await tx(["entries", "meta"], "readwrite", (t) => {

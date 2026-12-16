@@ -16,9 +16,17 @@ const [watched, setWatched] = createSignal<IgWatch[]>([]);
 /** The accounts the owner watches (GET /v1/instagram/watch). */
 export { watched as instagramWatched };
 
+// Monotonic guards: a poll captures its sequence before the request and only applies it if nothing superseded it. A
+// watch toggle, opening an account (setInstagramBadges) or a Disconnect (resetInstagramBadges) raises the counter and
+// invalidates whatever 120 s / focus poll is still in flight, so a late answer can't bring the red dot back.
+let badgeSeq = 0;
+let watchSeq = 0;
+
 export async function refreshInstagramWatched(): Promise<void> {
+  const seq = ++watchSeq;
   try {
-    setWatched(await instagramApi.watchList());
+    const list = await instagramApi.watchList();
+    if (seq === watchSeq) setWatched(list);
   } catch {
     // Offline or not the owner: keep what we had.
   }
@@ -49,20 +57,25 @@ function apply(next: IgBadges): void {
   }
 }
 
-/** Use badges the server just sent (after opening an account). */
+/** Use badges the server just sent (after opening an account); they win over any poll still in flight. */
 export function setInstagramBadges(next: IgBadges): void {
+  badgeSeq += 1;
   apply(next);
 }
 
 export async function refreshInstagramBadges(): Promise<void> {
+  const seq = ++badgeSeq;
   try {
-    apply(await instagramApi.badges());
+    const next = await instagramApi.badges();
+    if (seq === badgeSeq) apply(next);
   } catch {
     // Not the owner (403), the service is off (404/502) or offline: no dots.
   }
 }
 
 export function resetInstagramBadges(): void {
+  badgeSeq += 1;
+  watchSeq += 1;
   setWatched([]);
   setWatchSettings(null);
   settingsAsked = false;

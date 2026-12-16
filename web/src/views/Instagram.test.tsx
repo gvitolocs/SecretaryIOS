@@ -1,13 +1,16 @@
 import { Route } from "@solidjs/router";
-import { cleanup, fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
+import { render, cleanup, fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
+import { createSignal } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { IgItem, IgPage } from "../api/instagram";
+import InstagramOpened from "../components/InstagramOpened";
+import { slidesOf } from "../lib/instagram";
 import { pageCache } from "../lib/pageCache";
 import { deferred, stubFetch, type Call } from "../test/fetch";
 import { renderAt } from "../test/router";
 import { stubWide } from "../test/wide";
 import { instagramBadges, resetInstagramBadges } from "../state/instagramBadge";
-import InstagramView, { errorText } from "./Instagram";
+import InstagramView, { createFeed, errorText } from "./Instagram";
 
 const item = (id: string, kind: IgItem["kind"] = "image", extra: Partial<IgItem> = {}): IgItem => ({
   id,
@@ -956,5 +959,108 @@ describe("Instagram desktop", () => {
         vi.unstubAllGlobals();
       }
     });
+  });
+});
+
+// IGW-01 / IGW-02: the feed's refreshing poll. It runs from an event handler (no owner to clean it up), so it must be
+// disposed by hand and must never race a "load more". Tested on the unit, with the fetchPage injected.
+describe("Instagram feed poll", () => {
+  const first: IgPage = { items: [item("p1"), item("p2"), item("p3")], nextCursor: "C2", refreshing: true };
+
+  it("stops the refreshing poll for good once the feed is disposed (IGW-01)", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchPage = vi.fn(async () => first);
+      // No createRoot: a highlight feed is made in an event handler, so nothing disposes it for us.
+      const feed = createFeed(fetchPage);
+      void feed.load();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchPage).toHaveBeenCalledTimes(1);
+      feed.dispose(); // the viewer closes, another highlight replaces it, or the page goes away
+      await vi.advanceTimersByTimeAsync(10 * 60_000); // well past its 30-poll budget
+      expect(fetchPage).toHaveBeenCalledTimes(1); // the timer never fired again: no leak
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not poll over a load-more, and its answer never clobbers the appended page (IGW-02)", async () => {
+    vi.useFakeTimers();
+    try {
+      const heldMore = deferred<IgPage>();
+      const fetchPage = vi.fn((cursor: string | null) => (cursor === null ? Promise.resolve(first) : heldMore.promise));
+      const feed = createFeed(fetchPage, { items: [item("p1"), item("p2"), item("p3")], nextCursor: "C2" });
+      void feed.load();
+      await vi.advanceTimersByTimeAsync(0); // absorbed, poll scheduled
+      void feed.more(); // appends page 2, but the request is held: loading() stays true
+      await vi.advanceTimersByTimeAsync(0);
+      const nullAsks = () => fetchPage.mock.calls.filter((c) => c[0] === null).length;
+      const before = nullAsks();
+      await vi.advanceTimersByTimeAsync(3_001); // the poll timer fires while the more is in flight
+      expect(nullAsks()).toBe(before); // it saw loading() and rescheduled instead of asking again
+      heldMore.resolve({ items: [item("p4"), item("p5")], nextCursor: "C3" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(feed.items().map((i) => i.id)).toEqual(["p1", "p2", "p3", "p4", "p5"]);
+      // Now no load is in flight: the rescheduled poll merges its (older) first page in front, tail and cursor intact.
+      await vi.advanceTimersByTimeAsync(3_001);
+      expect(feed.items().map((i) => i.id)).toEqual(["p1", "p2", "p3", "p4", "p5"]);
+      fetchPage.mockClear();
+      await feed.more();
+      expect(fetchPage).toHaveBeenCalledWith("C3"); // the poll did not rewind the cursor to its own C2
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// IGW-06: the viewer keeps its slide by key, so a background merge that prepends items does not move what it shows.
+describe("Instagram viewer anchoring", () => {
+  it("stays on the same picture when a page is prepended behind it (IGW-06)", async () => {
+    const [items, setItems] = createSignal<IgItem[]>([item("a"), item("b"), item("c")]);
+    render(() => <InstagramOpened slides={slidesOf(items())} start={1} username="natgeo" onClose={() => {}} />);
+    // Opened on slide index 1 ("b"): the viewer says "2 of 3".
+    expect(await screen.findByRole("dialog", { name: "2 of 3" })).toBeInTheDocument();
+    // A refresh prepends a new post to the front (mergeFirstPage): the shown picture is still "b", now index 2.
+    setItems([item("new"), item("a"), item("b"), item("c")]);
+    expect(await screen.findByRole("dialog", { name: "3 of 4" })).toBeInTheDocument();
+  });
+
+  it("shows a clean removed state, never an out-of-range slide, when the picture goes away (IGW-06)", async () => {
+    const [items, setItems] = createSignal<IgItem[]>([item("a"), item("b"), item("c")]);
+    render(() => <InstagramOpened slides={slidesOf(items())} start={2} username="natgeo" onClose={() => {}} />);
+    expect(await screen.findByRole("dialog", { name: "3 of 3" })).toBeInTheDocument();
+    // The whole tail (including the shown "c") is dropped: the key is gone, so the viewer states it plainly.
+    setItems([item("a")]);
+    const removed = await screen.findByRole("dialog", { name: "Instagram" });
+    expect(removed).toHaveTextContent("This item is no longer here.");
+    expect(screen.queryByText("undefined")).toBeNull();
+  });
+});
+
+// IGW-01 regression: closing a viewer that shows a SHARED feed (a profile's posts/reels/stories/archive) must not
+// dispose it — only a per-open highlight feed is owned by the open. A disposed profile feed silently stops the next
+// "Load more"/refresh from taking effect.
+describe("Instagram close keeps a shared feed alive", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("load-more still merges a new page after the post viewer closed (IGW-01)", async () => {
+    await pageCache.clear("instagram");
+    // Six posts on the first page, so opening the first slide does not itself reach the near-end (no early load-more).
+    serve({ profile: { ...bundle(), posts: posts(["p1", "p2", "p3", "p4", "p5", "p6"], "C2") } });
+    const usual = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).startsWith("/v1/instagram/posts/") && String(input).includes("cursor=")) {
+        return new Response(JSON.stringify({ ok: true, data: { items: [item("p7"), item("p8")], nextCursor: null, exhausted: true } }), { headers: { "Content-Type": "application/json" } });
+      }
+      return usual(input, init);
+    });
+    renderIg("/instagram/natgeo");
+    // Open the first post's viewer, then close it: the old unconditional dispose here killed the profile feed.
+    fireEvent.click(await screen.findByRole("button", { name: /^Posts 1/ }));
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // The feed survived: "Load more" fetches page 2 and "Posts 7: caption p7" appears.
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    expect(await screen.findByRole("button", { name: /^Posts 7: caption p7/ })).toBeInTheDocument();
   });
 });

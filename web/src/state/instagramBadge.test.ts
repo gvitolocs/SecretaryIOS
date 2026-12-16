@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { stubFetch } from "../test/fetch";
+import { deferred, stubFetch } from "../test/fetch";
 import { instagramBadges, instagramWatched, refreshInstagramBadges, refreshInstagramWatched, resetInstagramBadges, setInstagramBadges, startInstagramBadges } from "./instagramBadge";
 
 function shell() {
@@ -60,5 +60,43 @@ describe("Instagram badges", () => {
     stubFetch(() => ({ status: 502, body: {} }));
     await refreshInstagramWatched();
     expect(instagramWatched()).toHaveLength(1);
+  });
+
+  it("a badge poll answered after the account was opened does not bring the dot back (IGW-04)", async () => {
+    shell();
+    const held = deferred<{ body: unknown }>();
+    let first = true;
+    stubFetch((call) => {
+      if (call.url === "/v1/instagram/badges" && first) {
+        first = false;
+        return held.promise;
+      }
+      return { body: { ok: true, data: { total: 0, accounts: {} } } };
+    });
+    const inFlight = refreshInstagramBadges(); // captures its sequence, then waits on the request
+    // The owner opens the account: the server's zeroed badges win and raise the sequence.
+    setInstagramBadges({ total: 0, accounts: {} });
+    expect(instagramBadges().total).toBe(0);
+    // The old poll answers late with a stale non-zero count: the sequence guard drops it.
+    held.resolve({ body: { ok: true, data: { total: 5, accounts: { natgeo: 5 } } } });
+    await inFlight;
+    expect(instagramBadges().total).toBe(0);
+  });
+
+  it("a watched-list poll answered after a reset does not restore the list (IGW-04)", async () => {
+    const held = deferred<{ body: unknown }>();
+    let first = true;
+    stubFetch((call) => {
+      if (call.url === "/v1/instagram/watch" && call.method === "GET" && first) {
+        first = false;
+        return held.promise;
+      }
+      return { body: { ok: true, data: [] } };
+    });
+    const inFlight = refreshInstagramWatched();
+    resetInstagramBadges(); // raises the watch sequence and clears the list
+    held.resolve({ body: { ok: true, data: [{ username: "natgeo", autoSave: true, lastCheck: null, newStories: 0, newPosts: 0, private: null }] } });
+    await inFlight;
+    expect(instagramWatched()).toHaveLength(0);
   });
 });

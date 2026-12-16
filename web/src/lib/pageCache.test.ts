@@ -79,6 +79,21 @@ describe("pageCache", () => {
     expect((await createPageCache(opts).get("instagram:profile:ann"))?.value).toBe(1);
   });
 
+  it("drops a write whose expected revision is stale, so a clear cannot be resurrected (IGW-07)", async () => {
+    const opts = fresh();
+    const cache = createPageCache(opts);
+    await cache.put("instagram:profile:ann", "instagram", 1);
+    const revBefore = cache.revision("instagram");
+    // A sign-out / Disconnect clears the scope, raising its revision, after the async fetch already started.
+    await cache.clear("instagram");
+    // The answer captured `revBefore`; writing it back now would resurrect the cleared copy, so the guard drops it.
+    cache.put("instagram:profile:ann", "instagram", { resurrected: true }, revBefore);
+    expect(cache.peek("instagram:profile:ann")).toBeUndefined();
+    // A write carrying the current revision (a fresh visit) still lands.
+    cache.put("instagram:profile:ann", "instagram", 3, cache.revision("instagram"));
+    expect(cache.peek("instagram:profile:ann")?.value).toBe(3);
+  });
+
   it("works from memory alone when IndexedDB is missing or refuses to open", async () => {
     for (const idb of [undefined, { open: () => { throw new Error("blocked"); } }]) {
       vi.stubGlobal("indexedDB", idb);
