@@ -1858,7 +1858,7 @@ impl OwnerNotifier for ServerOwnerNotifier {
             text: summary.to_owned(),
             meta: Some(Meta {
                 ok: Some(true),
-                ..Meta::kind("whatsapp")
+                ..Meta::kind("whatsapp_activity")
             }),
             ..Default::default()
         });
@@ -1866,6 +1866,14 @@ impl OwnerNotifier for ServerOwnerNotifier {
 }
 
 // ---------------------------------------------------------------- lucina's own reasoning
+
+/// What the file behind a message did: the file itself when it was fetched, and the short reason it was not
+/// when it was not. The reason is the owner's alone — a trusted sender is never told what went wrong.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaFetchOutcome {
+    pub media: Option<FetchedMedia>,
+    pub error: Option<String>,
+}
 
 /// What Lucina is asked to make sense of: one allowlisted sender's message, and what the responder already
 /// did about it.
@@ -1885,6 +1893,9 @@ pub struct ReasonContext {
     /// True when the file was saved and handed straight to a Lucina Agent, so the turn only has to
     /// acknowledge it: reading it out here would spend a minute of local vision to say one line.
     pub media_handed_to_agent: bool,
+    /// Why the file behind the message could not be read, when there was one. The owner is told plainly,
+    /// so he hears it from Lucina instead of her guessing; a trusted sender never sees it.
+    pub media_fetch_error: Option<String>,
 }
 
 /// Whose words the sender actually gets. Kept apart from the responder so a test can hand it anything, and
@@ -2062,6 +2073,13 @@ impl ChannelTurnReasoner {
                 "The sender's attached image/file was saved and handed directly to the Lucina Agent.\n",
             );
         }
+        // Only the owner is told the file could not be read: guessing at one he never saw is what made her
+        // claim WhatsApp only gave her the filename (2026-12-17).
+        if let Some(err) = ctx.media_fetch_error.as_deref().filter(|_| owner) {
+            out.push_str(&format!(
+                "The attached WhatsApp file could not be downloaded ({err}) — tell Giuseppe that plainly instead of guessing.\n"
+            ));
+        }
         out
     }
 
@@ -2069,6 +2087,9 @@ impl ChannelTurnReasoner {
     /// document or a video becomes the text that was read out of it. The file that was already saved for a
     /// Lucina Agent is read where it is; otherwise it is written out into a work directory that is dropped as
     /// soon as that text is in hand, so nothing of the sender's file outlives the turn.
+    ///
+    /// An archive or a large document is the exception: a 44 MB zip is not read file by file into memory, it
+    /// is described by its name, its type and its size, and the owner is handed the path on disk instead.
     async fn read_media(&self, ctx: &ReasonContext) -> Result<MediaTurn, String> {
         let Some(media) = ctx.media.clone() else {
             return Ok(MediaTurn {
@@ -2076,6 +2097,42 @@ impl ChannelTurnReasoner {
                 ..Default::default()
             });
         };
+        let mut turn = MediaTurn {
+            user_text: ctx.text.clone(),
+            timeline_text: Some(ctx.text.clone()),
+            ..Default::default()
+        };
+        if is_archive_or_large_file(&media) {
+            let mut section = format!(
+                "The attached file `{}` is a {} of {:.1} MB.",
+                media.filename,
+                media.mime,
+                media.bytes.len() as f64 / (1024.0 * 1024.0)
+            );
+            // Only the owner's own turn is told where the file is: he is the one who can hand it to a Lucina
+            // Agent, and only he may be given a path of hers.
+            let saved = media
+                .saved_path
+                .as_deref()
+                .filter(|_| ctx.sender_role == SenderRole::Owner);
+            if let Some(saved) = saved {
+                section.push_str(&format!(
+                    " The archive `{}` ({}, {:.1} MB) is saved on disk at `{}`. Hand this exact path to `lucina_agents` if Giuseppe wants work done on it — do not say WhatsApp only gave you the filename.",
+                    media.filename,
+                    media.mime,
+                    media.bytes.len() as f64 / (1024.0 * 1024.0),
+                    saved.display()
+                ));
+            }
+            turn.user_text = crate::share::turn_message(&media.caption, "en", &section);
+            turn.attachments = vec![Attachment {
+                kind: "file".into(),
+                name: Some(media.filename.clone()),
+                ..Attachment::default()
+            }];
+            turn.share = ctx.sender_role == SenderRole::Owner;
+            return Ok(turn);
+        }
         let mut work = None;
         let path = match &media.saved_path {
             Some(saved) => saved.clone(),
@@ -2097,11 +2154,6 @@ impl ChannelTurnReasoner {
             .map(tempfile::TempDir::path)
             .or_else(|| path.parent())
             .unwrap_or(Path::new("."));
-        let mut turn = MediaTurn {
-            user_text: ctx.text.clone(),
-            timeline_text: Some(ctx.text.clone()),
-            ..Default::default()
-        };
         if media.kind == MediaKind::Audio {
             match crate::share::transcribe_local(&self.st, &path).await {
                 Ok(t) if !t.trim().is_empty() => {
@@ -2174,6 +2226,41 @@ struct MediaTurn {
     timeline_text: Option<String>,
     /// Whether the turn reads and writes the owner's own memory, which a file only does for the owner.
     share: bool,
+}
+
+/// Above this a document is described rather than read: an archive of that size holds files nobody can walk
+/// through in a phone reply.
+const LARGE_DOCUMENT_BYTES: usize = 10 * 1024 * 1024;
+
+/// Whether a fetched file is an archive, or a document too large to read into memory.
+///
+/// [`crate::share::read_local_file`] extracts and reads every file inside, so a 44 MB source zip would hold
+/// the turn for minutes and come back with a wall of text. A small PDF or a photo is still read as before.
+fn is_archive_or_large_file(media: &FetchedMedia) -> bool {
+    if media.kind != MediaKind::Document {
+        return false;
+    }
+    if media.bytes.len() > LARGE_DOCUMENT_BYTES {
+        return true;
+    }
+    let mime = media.mime.trim().to_ascii_lowercase();
+    const ARCHIVE_MIMES: &[&str] = &[
+        "application/zip",
+        "application/x-zip-compressed",
+        "application/x-zip",
+        "application/gzip",
+        "application/x-gzip",
+        "application/x-tar",
+        "application/x-7z-compressed",
+        "application/x-rar-compressed",
+        "application/vnd.rar",
+    ];
+    if ARCHIVE_MIMES.contains(&mime.as_str()) {
+        return true;
+    }
+    let name = media.filename.trim().to_ascii_lowercase();
+    const ARCHIVE_EXTS: &[&str] = &[".zip", ".tar", ".tgz", ".tar.gz", ".gz", ".7z", ".rar"];
+    ARCHIVE_EXTS.iter().any(|e| name.ends_with(e))
 }
 
 /// The share rules of a file that arrived on WhatsApp: [`crate::share::SHARE_SYSTEM`] adapted to a chat
@@ -2643,7 +2730,8 @@ impl WhatsAppResponder {
         sender: &AllowedSender,
     ) -> HandleOutcome {
         let reasoner = self.reasoner.as_deref();
-        self.answer(n, sender, reasoner, None).await
+        self.answer(n, sender, reasoner, MediaFetchOutcome::default())
+            .await
     }
 
     /// The webhook's path: this message, answered by the reasoning the caller handed in.
@@ -2656,8 +2744,8 @@ impl WhatsAppResponder {
         // A photo, a document or a voice note is read before the turn, so what Lucina is asked about is the
         // file itself and not only the line Android put on the notification. Nothing here can stop the
         // message: a file that cannot be read goes on without it, and only the owner hears about that.
-        let media = self.fetch_media(n).await;
-        let out = self.answer(n, sender, Some(&*reasoner), media).await;
+        let fetched = self.fetch_media(n).await;
+        let out = self.answer(n, sender, Some(&*reasoner), fetched).await;
         tracing::info!(
             sender = %sender.name,
             outcome = out.as_str(),
@@ -2666,15 +2754,19 @@ impl WhatsAppResponder {
         out
     }
 
-    /// The file behind a media notification: `None` when the notification announces none, when no row of the
-    /// phone's database matched it, or when the fetch failed — the last of those is the owner's to hear
-    /// about, and the message goes on without the file either way.
+    /// The file behind a media notification: `None` media when the notification announces none or when no row
+    /// of the phone's database matched it, and the short reason beside it when the fetch itself failed — the
+    /// last of those is the owner's to hear about, and the message goes on without the file either way.
     ///
     /// A file that was fetched is also kept on disk, so a Lucina Agent can be handed the path itself. Saving
     /// it is best-effort: a failure is the owner's to hear about, and the message goes on without it.
-    async fn fetch_media(&self, n: &WhatsAppNotification) -> Option<FetchedMedia> {
-        let hint = detect_media_hint(&n.text)?;
-        let fetcher = self.media_fetcher.as_ref()?;
+    async fn fetch_media(&self, n: &WhatsAppNotification) -> MediaFetchOutcome {
+        let Some(hint) = detect_media_hint(&n.text) else {
+            return MediaFetchOutcome::default();
+        };
+        let Some(fetcher) = self.media_fetcher.as_ref() else {
+            return MediaFetchOutcome::default();
+        };
         match fetcher.fetch(n, &hint).await {
             Ok(Some(mut m)) => {
                 match save_media_for_agents(&self.media_dir, n.timestamp_ms, &m).await {
@@ -2692,17 +2784,23 @@ impl WhatsAppResponder {
                     saved = ?m.saved_path,
                     "whatsapp: fetched incoming media for reasoning"
                 );
-                Some(m)
+                MediaFetchOutcome {
+                    media: Some(m),
+                    error: None,
+                }
             }
             Ok(None) => {
                 tracing::warn!("whatsapp: media notification had no matching msgstore row");
-                None
+                MediaFetchOutcome::default()
             }
             Err(e) => {
                 self.notifier
                     .notify_error("whatsapp media fetch failed", &e)
                     .await;
-                None
+                MediaFetchOutcome {
+                    media: None,
+                    error: Some(e),
+                }
             }
         }
     }
@@ -2712,7 +2810,7 @@ impl WhatsAppResponder {
         n: &WhatsAppNotification,
         sender: &AllowedSender,
         reasoner: Option<&dyn WhatsAppReasoner>,
-        media: Option<FetchedMedia>,
+        fetched: MediaFetchOutcome,
     ) -> HandleOutcome {
         // A group is never a private chat to answer: no search for its title, no task context leaked into it.
         if n.is_group {
@@ -2720,12 +2818,13 @@ impl WhatsAppResponder {
         }
         match classify_message(&n.text) {
             MessageKind::IgnoreAck => HandleOutcome::IgnoredAck,
-            MessageKind::BugReport => self.on_bug(n, sender, reasoner, media).await,
-            MessageKind::TaskRequest => self.on_task(n, sender, reasoner, media).await,
-            MessageKind::Chat => self.on_chat(n, sender, reasoner, media).await,
+            MessageKind::BugReport => self.on_bug(n, sender, reasoner, fetched).await,
+            MessageKind::TaskRequest => self.on_task(n, sender, reasoner, fetched).await,
+            MessageKind::Chat => self.on_chat(n, sender, reasoner, fetched).await,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reason_ctx(
         n: &WhatsAppNotification,
         sender: &AllowedSender,
@@ -2734,6 +2833,7 @@ impl WhatsAppResponder {
         agent_id: Option<String>,
         media: Option<FetchedMedia>,
         media_handed_to_agent: bool,
+        fetch_error: Option<String>,
     ) -> ReasonContext {
         ReasonContext {
             sender_name: sender.name.clone(),
@@ -2744,6 +2844,11 @@ impl WhatsAppResponder {
             agent_id,
             media,
             media_handed_to_agent,
+            // A trusted sender is never told what went wrong reading her file: that is the owner's alone.
+            media_fetch_error: match sender.role {
+                SenderRole::Owner => fetch_error,
+                SenderRole::Trusted => None,
+            },
         }
     }
 
@@ -2795,11 +2900,12 @@ impl WhatsAppResponder {
         n: &WhatsAppNotification,
         sender: &AllowedSender,
         reasoner: Option<&dyn WhatsAppReasoner>,
-        media: Option<FetchedMedia>,
+        fetched: MediaFetchOutcome,
     ) -> HandleOutcome {
         if !sender.can_report_bugs {
             return HandleOutcome::IgnoredUnauthorized;
         }
+        let media = fetched.media;
         // The file behind the bug, when one was saved: its path goes into the flaw and into the run, so the
         // agent that fixes it reads the screenshot itself instead of guessing what it shows.
         let attachment = media.as_ref().and_then(|m| {
@@ -2857,6 +2963,7 @@ impl WhatsAppResponder {
             agent_id.clone(),
             if handed { None } else { media },
             handed,
+            fetched.error,
         );
         let reply = self.reasoned_or_ack(&ctx, reasoner, &ack).await;
         let target = ReplyTarget::for_message(&n.sender, sender);
@@ -2884,11 +2991,12 @@ impl WhatsAppResponder {
         n: &WhatsAppNotification,
         sender: &AllowedSender,
         reasoner: Option<&dyn WhatsAppReasoner>,
-        media: Option<FetchedMedia>,
+        fetched: MediaFetchOutcome,
     ) -> HandleOutcome {
         if !sender.can_trigger_tasks {
             return HandleOutcome::IgnoredUnauthorized;
         }
+        let media = fetched.media;
         // The file behind the request is handed to the agent by its own path, so the agent reads the photo or
         // document itself instead of a summary of it.
         let attachment = media.as_ref().and_then(|m| {
@@ -2926,6 +3034,7 @@ impl WhatsAppResponder {
             Some(agent_id.clone()),
             if handed { None } else { media },
             handed,
+            fetched.error,
         );
         let reply = self.reasoned_or_ack(&ctx, reasoner, &ack).await;
         let target = ReplyTarget::for_message(&n.sender, sender);
@@ -2951,11 +3060,20 @@ impl WhatsAppResponder {
         n: &WhatsAppNotification,
         sender: &AllowedSender,
         reasoner: Option<&dyn WhatsAppReasoner>,
-        media: Option<FetchedMedia>,
+        fetched: MediaFetchOutcome,
     ) -> HandleOutcome {
         // A chat turn keeps the file itself, saved path and all: the owner may decide mid-conversation to
         // hand it to a Lucina Agent, and only then does its path matter.
-        let ctx = Self::reason_ctx(n, sender, MessageKind::Chat, None, None, media, false);
+        let ctx = Self::reason_ctx(
+            n,
+            sender,
+            MessageKind::Chat,
+            None,
+            None,
+            fetched.media,
+            false,
+            fetched.error,
+        );
         let owner = ctx.sender_role == SenderRole::Owner;
         let Some(r) = reasoner else {
             self.notifier
@@ -3000,18 +3118,23 @@ impl WhatsAppResponder {
                 false
             }
         };
-        self.notifier
-            .notify_activity(&format!(
-                "WhatsApp: answered {}{}{}",
-                sender.name,
-                if owner { " (owner)" } else { "" },
-                if replied {
-                    " in chat"
-                } else {
-                    " in chat, but the reply did not reach WhatsApp"
-                }
-            ))
-            .await;
+        // The owner's own timeline already carries his message and Lucina's real reply right above this, so
+        // an "answered Giuseppe in chat" line underneath is only noise — and on 2026-12-17 it was the fourth
+        // iPhone push of one WhatsApp message. A sender who is not the owner is not on his timeline, so his
+        // chat is still logged here.
+        if !owner {
+            self.notifier
+                .notify_activity(&format!(
+                    "WhatsApp: answered {} in chat{}",
+                    sender.name,
+                    if replied {
+                        ""
+                    } else {
+                        ", but the reply did not reach WhatsApp"
+                    }
+                ))
+                .await;
+        }
         HandleOutcome::HandledChat { replied }
     }
 
@@ -4726,6 +4849,7 @@ mod tests {
             agent_id: Some("agent-1".into()),
             media: None,
             media_handed_to_agent: true,
+            media_fetch_error: None,
         };
         let out = ChannelTurnReasoner::instructions(&ctx);
         assert!(out.contains("handed directly to the Lucina Agent"), "{out}");
@@ -4735,6 +4859,40 @@ mod tests {
             !ChannelTurnReasoner::instructions(&plain)
                 .contains("handed directly to the Lucina Agent"),
             "a turn with no file says nothing about one"
+        );
+    }
+
+    /// A file that could not be read is the owner's to hear about from Lucina herself, plainly, instead of
+    /// her inventing what was in it (2026-12-17: she told him WhatsApp only gave her the filename).
+    #[test]
+    fn a_file_that_could_not_be_downloaded_is_said_plainly_to_the_owner() {
+        let owner = ReasonContext {
+            sender_name: "Giuseppe".into(),
+            sender_role: SenderRole::Owner,
+            text: "📄 pokoin-mobile-source-1.4.4.zip".into(),
+            kind: MessageKind::Chat,
+            flaw_id: None,
+            agent_id: None,
+            media: None,
+            media_handed_to_agent: false,
+            media_fetch_error: Some("whatsapp: the media file is larger than the cap".into()),
+        };
+        let out = ChannelTurnReasoner::instructions(&owner);
+        assert!(out.contains("could not be downloaded"), "{out}");
+        assert!(
+            out.contains("whatsapp: the media file is larger than the cap"),
+            "the real reason is named: {out}"
+        );
+        assert!(out.contains("instead of guessing"), "{out}");
+
+        // The same file for a trusted sender is never mentioned: nothing of the machinery reaches them.
+        let mut stranger = owner.clone();
+        stranger.sender_name = "Shakko".into();
+        stranger.sender_role = SenderRole::Trusted;
+        let said = ChannelTurnReasoner::instructions(&stranger);
+        assert!(
+            !said.contains("could not be downloaded"),
+            "a stranger was told what went wrong: {said}"
         );
     }
 
@@ -4989,6 +5147,91 @@ mod tests {
         let asked = h.shared.asked.lock().unwrap();
         assert_eq!(asked[0].media, None);
         assert_eq!(asked[0].kind, MessageKind::BugReport);
+        assert_eq!(
+            asked[0].media_fetch_error, None,
+            "a trusted sender is never told what went wrong reading the file"
+        );
+    }
+
+    /// The reason a file could not be downloaded reaches the owner's own turn, so he hears it from Lucina
+    /// plainly rather than from her guessing at a file she never saw.
+    #[tokio::test]
+    async fn the_reason_a_file_could_not_be_downloaded_reaches_the_owners_turn() {
+        let h = media_harness(giuseppe());
+        answered(&h, "I could not get that file.");
+        h.shared.media_fail.store(true, Ordering::SeqCst);
+        let out = through_webhook(&h, msg("Giuseppe", "📄 pokoin-mobile-source-1.4.4.zip")).await;
+        assert_eq!(out, HandleOutcome::HandledChat { replied: true });
+        let asked = h.shared.asked.lock().unwrap();
+        assert_eq!(asked[0].media, None);
+        assert_eq!(
+            asked[0].media_fetch_error.as_deref(),
+            Some("ssh: msgstore query failed on tetris")
+        );
+        drop(asked);
+        // He is told it once, by the error card; the turn says it back to him.
+        assert_eq!(h.shared.errors.lock().unwrap().len(), 1);
+    }
+
+    /// A 44 MB source zip is described by its name, type and size, and the owner is handed the path on disk:
+    /// reading an archive file by file into memory is what made the turn hang on 2026-12-17.
+    #[test]
+    fn an_archive_or_a_large_document_is_not_read_into_memory() {
+        let doc = |filename: &str, mime: &str, bytes: usize| FetchedMedia {
+            bytes: vec![0u8; bytes],
+            mime: mime.into(),
+            filename: filename.into(),
+            kind: MediaKind::Document,
+            caption: String::new(),
+            saved_path: None,
+        };
+        // The zip that was refused: an archive mime, and an archive name.
+        assert!(is_archive_or_large_file(&doc(
+            "pokoin-mobile-source-1.4.4.zip",
+            "application/x-zip-compressed",
+            44 * 1024 * 1024
+        )));
+        assert!(is_archive_or_large_file(&doc(
+            "source.zip",
+            "application/zip",
+            1024
+        )));
+        assert!(is_archive_or_large_file(&doc(
+            "logs.tar.gz",
+            "application/octet-stream",
+            2048
+        )));
+        assert!(is_archive_or_large_file(&doc(
+            "db.7z",
+            "application/octet-stream",
+            2048
+        )));
+        // A document far past the size bound, whatever it is called.
+        assert!(is_archive_or_large_file(&doc(
+            "backup",
+            "application/octet-stream",
+            LARGE_DOCUMENT_BYTES + 1
+        )));
+        // A small PDF or a photo is still read as before.
+        assert!(!is_archive_or_large_file(&doc(
+            "report.pdf",
+            "application/pdf",
+            4096
+        )));
+        assert!(!is_archive_or_large_file(&doc(
+            "report.pdf",
+            "application/pdf",
+            LARGE_DOCUMENT_BYTES
+        )));
+        let mut photo = doc("receipt.jpg", "image/jpeg", 3000);
+        photo.kind = MediaKind::Image;
+        assert!(!is_archive_or_large_file(&photo));
+        let mut note = doc("whatsapp-62.ogg", "audio/ogg", LARGE_DOCUMENT_BYTES + 1);
+        note.kind = MediaKind::Audio;
+        assert!(
+            !is_archive_or_large_file(&note),
+            "a voice note is transcribed, not described"
+        );
     }
 
     #[tokio::test]
@@ -5212,17 +5455,47 @@ mod tests {
             .handle_incoming(msg("Giuseppe", "how are you?"))
             .await;
         assert_eq!(out, HandleOutcome::HandledChat { replied: false });
+        // The owner is told the send failed — once, through his own error card, and nothing on the timeline
+        // repeats it as an activity line (2026-12-17: that line was the fourth push of one message).
         let errs = h.shared.errors.lock().unwrap();
         assert_eq!(errs.len(), 1);
         assert_eq!(errs[0].0, "whatsapp reply failed");
         drop(errs);
+        assert!(h.shared.activity.lock().unwrap().is_empty());
+    }
+
+    /// The owner's chat is not logged as activity: his timeline already holds his message and Lucina's real
+    /// reply, and a third line under them was a duplicate iPhone push.
+    #[tokio::test]
+    async fn an_answered_owner_chat_logs_no_activity_line() {
+        let h = reasoning_harness(giuseppe());
+        answered(&h, "Hello, I am here.");
+        let out = h
+            .responder
+            .handle_incoming(msg("Giuseppe", "how are you?"))
+            .await;
+        assert_eq!(out, HandleOutcome::HandledChat { replied: true });
+        assert_eq!(h.shared.replies.lock().unwrap().len(), 1);
+        assert!(
+            h.shared.activity.lock().unwrap().is_empty(),
+            "the owner's own chat adds no timeline noise"
+        );
+        assert!(h.shared.errors.lock().unwrap().is_empty());
+    }
+
+    /// A trusted sender is not on the owner's timeline at all, so their chat is still logged.
+    #[tokio::test]
+    async fn an_answered_trusted_chat_is_still_logged() {
+        let h = reasoning_harness(trusted());
+        answered(&h, "Hello, I am here.");
+        let out = h
+            .responder
+            .handle_incoming(msg("Shakko", "how are you?"))
+            .await;
+        assert_eq!(out, HandleOutcome::HandledChat { replied: true });
         let activity = h.shared.activity.lock().unwrap();
         assert_eq!(activity.len(), 1);
-        let said = activity[0].as_str();
-        assert!(
-            activity[0].contains("did not reach WhatsApp"),
-            "the owner's timeline says the send failed: {said}"
-        );
+        assert!(activity[0].contains("Shakko"), "{}", activity[0]);
     }
 
     // ---- what may never be sent to a stranger

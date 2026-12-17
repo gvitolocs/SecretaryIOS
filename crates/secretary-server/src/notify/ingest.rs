@@ -10,6 +10,7 @@
 //! | `role: lucina`, `meta.kind: "decision"` | none: Lucina's own `POST /v1/notify` carries the route (`/decisions/<id>`) and the options |
 //! | `role: lucina`, `meta.kind: "tool"` or `"secret_run"` | none: a command trace, not a message to him |
 //! | `role: lucina`, agent chat ([`agent_chat`]) | none: it stays readable in the chat, the owner gets no alert |
+//! | anything on the `whatsapp` channel | none: see [`classify`] |
 //! | any other `role: lucina` item | `lucina_message` |
 //!
 //! Whether that notification is made, now or after a grace period, then
@@ -168,6 +169,14 @@ pub fn classify(item: &TimelineItem, now_ms: i64, stale_ms: i64) -> Option<NewNo
     if item.role != Role::Lucina || item.backfilled == Some(true) {
         return None;
     }
+    // Nothing on the WhatsApp path ever notifies (2026-12-17: four iPhone pushes for one message). The
+    // owner already gets a native WhatsApp push on his iPhone for every reply Lucina sends there; the
+    // `whatsapp_activity` lines are internal timeline audit records; and a real responder error already
+    // sends ONE dedicated `/v1/notify` push (`category: "agent"`) straight from Lucina's
+    // `ServerOwnerNotifier::notify_error`. Mirroring these items here only repeated what he already had.
+    if String::from(item.channel.clone()) == "whatsapp" {
+        return None;
+    }
     if let Some(ts) = ts_ms(&item.ts) {
         if now_ms - ts > stale_ms {
             return None;
@@ -175,6 +184,10 @@ pub fn classify(item: &TimelineItem, now_ms: i64, stale_ms: i64) -> Option<NewNo
     }
     let meta = item.meta.clone().unwrap_or(Value::Null);
     let kind = meta["kind"].as_str().unwrap_or("");
+    // Marked rather than channeled: a WhatsApp line that reached another channel still is not a message.
+    if matches!(kind, "whatsapp" | "whatsapp_error" | "whatsapp_activity") {
+        return None;
+    }
     let mut body = clip(&item.text, BODY_CHARS);
     if body.is_empty() {
         body = attachment_body(item);
@@ -383,6 +396,31 @@ mod tests {
         assert!(!quiet(
             json!({"kind": "device_command", "via": "mcp", "command": {"id": "c1", "type": "alarm.delete"}})
         ));
+    }
+
+    /// 2026-12-17: one WhatsApp message made four iPhone pushes. The owner already has a native WhatsApp
+    /// push for Lucina's reply, the activity line is an audit record, and the responder's error already
+    /// pushes once itself — so nothing on this path may notify from the timeline again.
+    #[test]
+    fn no_whatsapp_line_ever_makes_an_iphone_push() {
+        let now = 1_792_654_200_000;
+        let base = json!({"id": "01W", "ts": "2026-10-22T07:30:00.000Z", "channel": "whatsapp",
+                          "role": "lucina", "text": "Ciao Giuseppe, fatto."});
+        // Lucina's own WhatsApp reply: he already has it in the WhatsApp app.
+        assert!(classify(&item(base.clone()), now, 3_600_000).is_none());
+        let quiet = |kind: Value| {
+            let mut v = base.clone();
+            v["channel"] = json!("web");
+            v["meta"] = json!({"kind": kind});
+            classify(&item(v), now, 3_600_000).is_none()
+        };
+        assert!(quiet(json!("whatsapp")));
+        assert!(quiet(json!("whatsapp_error")));
+        assert!(quiet(json!("whatsapp_activity")));
+        // The same words on another channel are still his.
+        let mut v = base.clone();
+        v["channel"] = json!("telegram");
+        assert!(classify(&item(v), now, 3_600_000).is_some());
     }
 
     #[test]

@@ -32,9 +32,9 @@ use crate::whatsapp::{
     DEFAULT_SSH_HOST,
 };
 
-/// The longest media file Lucina reads. A WhatsApp photo, document or voice note is far below it, and a
-/// `direct_path` that answers with more is not one of hers.
-pub const MAX_MEDIA_BYTES: usize = 15 * 1024 * 1024;
+/// The longest media file Lucina reads: 100 MiB, WhatsApp's own document limit. A 43.8 MB source zip
+/// arrived on 2026-12-17 and was refused by the old 15 MB cap.
+pub const MAX_MEDIA_BYTES: usize = 100 * 1024 * 1024;
 
 /// How many files the media directory keeps. Past this the oldest saved ones are removed, so a phone that
 /// sends a photo a day cannot fill the disk.
@@ -43,6 +43,11 @@ pub const MEDIA_KEEP_CAP: usize = 200;
 /// One remote command is bounded: a frozen Waydroid container must never hold the background task that
 /// fetches the media.
 const SSH_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a CDN download may take. A 44–100 MB archive needs the minute; a dead host is still cut off
+/// quickly by [`CDN_CONNECT_TIMEOUT`] instead.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long the CDN connection itself is allowed to take: a host that never answers fails fast.
+const CDN_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// How far around the notification's own time the message row is looked for.
 const ROW_WINDOW_MS: i64 = 90_000;
 /// SQLite's WAL can land a moment after the notification fired: one more look, this much later.
@@ -188,6 +193,15 @@ static AUDIO_BODY: std::sync::LazyLock<regex::Regex> =
 static VIDEO_BODY: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^video(\s*\([^)]*\))?$").unwrap());
 
+/// The Unicode directional isolates and marks Android's WhatsApp wraps a document's file name in
+/// (`"📄 Sent a file: \u{2068}report.zip\u{2069}"`): formatting only, and never part of a name or a caption.
+fn strip_isolates(s: &str) -> String {
+    const ISOLATES: &[char] = &[
+        '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{200e}', '\u{200f}',
+    ];
+    s.chars().filter(|c| !ISOLATES.contains(c)).collect()
+}
+
 /// The media a notification's body announces, or `None` for an ordinary text message. The leading marker is
 /// stripped, and a body that is only WhatsApp's own word for the kind of file becomes an empty caption
 /// rather than a caption of "Photo".
@@ -200,11 +214,11 @@ pub fn detect_media_hint(text: &str) -> Option<MediaHint> {
     if let Some(after) = rest.strip_prefix('\u{fe0f}') {
         rest = after;
     }
-    let rest = rest.trim_start();
-    let caption = if is_generic_body(rest) {
+    let rest = strip_isolates(rest.trim_start()).trim().to_owned();
+    let caption = if is_generic_body(&rest) {
         String::new()
     } else {
-        rest.trim().to_owned()
+        rest
     };
     Some(MediaHint { kind, caption })
 }
@@ -577,7 +591,8 @@ impl WaydroidMediaFetcher {
     fn client() -> reqwest::Client {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
+            .connect_timeout(CDN_CONNECT_TIMEOUT)
+            .timeout(HTTP_TIMEOUT)
             .user_agent(CDN_USER_AGENT)
             .build()
             .expect("a client that follows no redirect builds")
@@ -852,6 +867,31 @@ mod tests {
             assert_eq!(h.kind, kind, "kind of {text:?}");
             assert_eq!(h.caption, caption, "caption of {text:?}");
         }
+    }
+
+    /// 2026-12-17: a 43.8 MB source zip arrived over WhatsApp and the old 15 MB cap refused it, so Lucina
+    /// told Giuseppe the archive could not be opened at all.
+    #[test]
+    fn the_cap_is_whatsapps_own_document_limit() {
+        assert_eq!(MAX_MEDIA_BYTES, 100 * 1024 * 1024);
+        // The file that was refused fits now, and one past the cap is still refused.
+        let cap = std::hint::black_box(MAX_MEDIA_BYTES);
+        assert!(44 * 1024 * 1024 <= cap);
+        assert!(cap < 101 * 1024 * 1024);
+    }
+
+    /// Android wraps a document's file name in directional isolates, so the caption must arrive clean or the
+    /// name never matches the msgstore row.
+    #[test]
+    fn a_file_name_in_directional_isolates_comes_out_clean() {
+        let h = detect_media_hint("📄 Sent a file: \u{2068}pokoin-mobile-source-1.4.4.zip\u{2069}")
+            .expect("a document hint");
+        assert_eq!(h.kind, MediaKind::Document);
+        assert_eq!(h.caption, "Sent a file: pokoin-mobile-source-1.4.4.zip");
+        // Every isolate and mark is dropped, wherever it sits.
+        assert_eq!(strip_isolates("\u{2066}a\u{2067}b\u{2068}"), "ab");
+        assert_eq!(strip_isolates("c\u{2069}\u{200e}d\u{200f}e"), "cde");
+        assert_eq!(strip_isolates("plain"), "plain");
     }
 
     #[test]
