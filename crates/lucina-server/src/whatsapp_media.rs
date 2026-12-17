@@ -875,8 +875,9 @@ mod tests {
     fn the_cap_is_whatsapps_own_document_limit() {
         assert_eq!(MAX_MEDIA_BYTES, 100 * 1024 * 1024);
         // The file that was refused fits now, and one past the cap is still refused.
-        assert!(44 * 1024 * 1024 <= MAX_MEDIA_BYTES);
-        assert!(MAX_MEDIA_BYTES < 101 * 1024 * 1024);
+        let cap = std::hint::black_box(MAX_MEDIA_BYTES);
+        assert!(44 * 1024 * 1024 <= cap);
+        assert!(cap < 101 * 1024 * 1024);
     }
 
     /// Android wraps a document's file name in directional isolates, so the caption must arrive clean or the

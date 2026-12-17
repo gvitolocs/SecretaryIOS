@@ -2824,6 +2824,7 @@ impl WhatsAppResponder {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reason_ctx(
         n: &WhatsAppNotification,
         sender: &AllowedSender,
