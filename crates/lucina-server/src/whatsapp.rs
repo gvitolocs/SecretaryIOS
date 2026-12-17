@@ -2121,7 +2121,7 @@ impl ChannelTurnReasoner {
                     media.filename,
                     media.mime,
                     media.bytes.len() as f64 / (1024.0 * 1024.0),
-                    saved
+                    saved.display()
                 ));
             }
             turn.user_text = crate::share::turn_message(&media.caption, "en", &section);
