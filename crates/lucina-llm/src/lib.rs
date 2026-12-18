@@ -25,6 +25,12 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod fallback;
+mod qoder;
+
+pub use fallback::{should_fallback, FallbackModel, FallbackSnapshot};
+pub use qoder::{QoderConfig, QoderFree, QODER_DEFAULT_MODEL};
+
 pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com/v1";
 pub const DEFAULT_MODEL: &str = "deepseek-flash";
 pub const PRO_MODEL: &str = "deepseek-v4-pro";

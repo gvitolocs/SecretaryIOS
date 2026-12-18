@@ -95,9 +95,18 @@ async fn request_follows_mistral_rules() {
     assert!(body.get("stream_options").is_none(), "{body}");
     let call_id = body["messages"][1]["tool_calls"][0]["id"].as_str().unwrap();
     assert_eq!(call_id.len(), 9);
-    assert!(call_id.bytes().all(|b| b.is_ascii_alphanumeric()), "{call_id}");
-    assert_eq!(body["messages"][2]["tool_call_id"], call_id, "the result still matches its call");
-    assert!(body["messages"][1].get("reasoning_content").is_none(), "{body}");
+    assert!(
+        call_id.bytes().all(|b| b.is_ascii_alphanumeric()),
+        "{call_id}"
+    );
+    assert_eq!(
+        body["messages"][2]["tool_call_id"], call_id,
+        "the result still matches its call"
+    );
+    assert!(
+        body["messages"][1].get("reasoning_content").is_none(),
+        "{body}"
+    );
 }
 
 #[tokio::test]
@@ -208,11 +217,17 @@ async fn streaming_text_and_tool_calls() {
 async fn a_rate_limit_is_retried_then_reported() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(429).set_body_string("{\"message\":\"Requests rate limit exceeded\"}"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .set_body_string("{\"message\":\"Requests rate limit exceeded\"}"),
+        )
         .expect(2) // the first try and one retry
         .mount(&server)
         .await;
-    let err = client(&server).complete(tool_loop_request()).await.unwrap_err();
+    let err = client(&server)
+        .complete(tool_loop_request())
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("429"), "{err}");
     assert!(err.retryable());
 }
@@ -234,15 +249,23 @@ async fn a_key_pasted_with_invisible_characters_still_works() {
         "MISTRAL_BASE_URL" => Some(format!("{}/v1", server.uri())),
         _ => None,
     });
-    let r = DeepSeek::new(cfg).unwrap().complete(tool_loop_request()).await.unwrap();
+    let r = DeepSeek::new(cfg)
+        .unwrap()
+        .complete(tool_loop_request())
+        .await
+        .unwrap();
     assert_eq!(r.message.text(), "ok");
     // Only invisible characters: no key at all.
-    let none = DeepSeekConfig::mistral_from_lookup(|k| (k == "MISTRAL_API_KEY").then(|| "\u{200b} ".to_owned()));
+    let none = DeepSeekConfig::mistral_from_lookup(|k| {
+        (k == "MISTRAL_API_KEY").then(|| "\u{200b} ".to_owned())
+    });
     assert!(matches!(none.key, KeySource::None));
 }
 
 #[test]
 fn the_key_never_shows_in_debug() {
-    let cfg = DeepSeekConfig::mistral_from_lookup(|k| (k == "MISTRAL_API_KEY").then(|| "m-secret-value".to_owned()));
+    let cfg = DeepSeekConfig::mistral_from_lookup(|k| {
+        (k == "MISTRAL_API_KEY").then(|| "m-secret-value".to_owned())
+    });
     assert!(!format!("{cfg:?}").contains("m-secret-value"));
 }

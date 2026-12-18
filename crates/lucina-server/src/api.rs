@@ -381,6 +381,13 @@ async fn health(State(st): State<AppState>) -> Response {
             "modelProvider": match c.model_provider { crate::ModelProvider::DeepSeek => "deepseek", crate::ModelProvider::Mistral => c.mistral.provider_label(), crate::ModelProvider::Raffy => "raffy" },
             "mistral": {"model": c.mistral.model, "hasKey": st.named_models.mistral.is_some()},
             "raffy": {"model": c.raffy.model, "hasKey": st.named_models.raffy.is_some()},
+            "qoder": {
+                "enabled": c.qoder.enabled,
+                "available": st.named_models.qoder.is_some(),
+                "model": c.qoder.active_model_name(),
+                "usage": st.qoder_usage.as_ref().map(|u| u.snapshot()),
+                "fallback": st.fallback.as_ref().map(|f| f.snapshot()),
+            },
             "timelineStreams": st.streams.load(Ordering::Relaxed),
             "meshy": st.meshy.as_ref().map(|m| m.health()),
         }),
@@ -2093,5 +2100,54 @@ mod tests {
         );
         assert_eq!(decode("a%20b+c"), "a b c");
         assert!(is_item_id("3d0b8a52-1f7e") && !is_item_id("zz"));
+    }
+
+    async fn health_json(st: AppState) -> serde_json::Value {
+        let resp = health(State(st)).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn health_reports_qoder_fields_when_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::Config::for_data_dir(dir.path());
+        let st = crate::AppState::build(cfg, None).unwrap();
+        let j = health_json(st).await;
+        let q = &j["qoder"];
+        assert_eq!(q["enabled"], serde_json::Value::Bool(false));
+        assert_eq!(q["available"], serde_json::Value::Bool(false));
+        assert_eq!(q["model"], "efficient");
+        assert!(q["usage"].is_null(), "no usage when disabled");
+        assert!(q["fallback"].is_null(), "no fallback when disabled");
+    }
+
+    #[tokio::test]
+    async fn health_reports_qoder_fallback_when_available() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("qodercli");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\ncat >/dev/null; echo '{\"result\":\"ok\",\"is_error\":false,\"total_credits\":0}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.qoder.enabled = true;
+        cfg.qoder.bin = bin;
+        cfg.qoder.cwd = dir.path().to_path_buf();
+        let st = crate::AppState::build(cfg, None).unwrap();
+        let j = health_json(st).await;
+        let q = &j["qoder"];
+        assert_eq!(q["enabled"], serde_json::Value::Bool(true));
+        assert_eq!(q["available"], serde_json::Value::Bool(true));
+        assert_eq!(q["model"], "efficient");
+        assert!(!q["usage"].is_null(), "usage snapshot present");
+        assert!(!q["fallback"].is_null(), "fallback snapshot present");
+        assert_eq!(q["fallback"]["active"], serde_json::Value::Bool(false));
+        assert_eq!(q["fallback"]["backup"], "qoder-free");
     }
 }

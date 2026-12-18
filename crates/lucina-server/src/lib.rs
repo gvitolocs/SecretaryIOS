@@ -137,6 +137,10 @@ pub struct Inner {
     /// The providers `POST /api/secretary/models/try` can name.
     pub named_models: Arc<model_try::NamedModels>,
     pub usage: Option<Arc<UsageTotals>>,
+    /// LS-C036: usage totals of the Qoder CLI free-model backup; `None` when unavailable.
+    pub qoder_usage: Option<Arc<UsageTotals>>,
+    /// LS-C036: the fallback wrapper (present only when qoder is available and no test override was passed).
+    pub fallback: Option<Arc<lucina_llm::FallbackModel>>,
     pub deepseek_has_key: KeyProbe,
     pub grocery: Option<Arc<GroceryRepo>>,
     /// The grocery deals engine (`crate::deals`); `None` without home coordinates.
@@ -256,6 +260,16 @@ impl AppState {
         }
         // `answering` is the config of the model that really answers (a mistral setting without a key
         // leaves DeepSeek answering): whether that one is local is decided from its base URL.
+        let has_test_override = model.is_some();
+        // LS-C036: construct the Qoder CLI free-model backup when available.
+        let qoder: Option<Arc<lucina_llm::QoderFree>> = if cfg.qoder.is_available() {
+            let q = Arc::new(lucina_llm::QoderFree::new(cfg.qoder.clone()));
+            tracing::info!(model = %cfg.qoder.active_model_name(), "qoder free fallback: available");
+            Some(q)
+        } else {
+            None
+        };
+        let qoder_usage: Option<Arc<UsageTotals>> = qoder.as_ref().map(|q| q.usage.clone());
         let (model, usage, has_key, answering): (
             Arc<dyn ChatModel>,
             Option<Arc<UsageTotals>>,
@@ -299,10 +313,36 @@ impl AppState {
             model_is_local,
             busy_wait::bound_for(cfg.model_busy_wait, cfg.turn_deadline),
         ));
+        // LS-C036: wrap in FallbackModel when qoder is available and no test override was passed.
+        // The backup's RedactingModel ensures no secret can reach qodercli.
+        let fallback: Option<Arc<lucina_llm::FallbackModel>> =
+            match qoder.as_ref().filter(|_| !has_test_override) {
+                Some(q) => {
+                    let backup: Arc<dyn ChatModel> =
+                        Arc::new(secrets::RedactingModel(q.clone() as Arc<dyn ChatModel>));
+                    let fb = Arc::new(lucina_llm::FallbackModel::new(
+                        model.clone(),
+                        backup,
+                        cfg.active_model().model.clone(),
+                        "qoder-free".into(),
+                    ));
+                    Some(fb)
+                }
+                None => None,
+            };
+        let model: Arc<dyn ChatModel> = if let Some(ref fb) = fallback {
+            fb.clone() as Arc<dyn ChatModel>
+        } else {
+            model
+        };
         let named_models = model_try::NamedModels {
             deepseek: Arc::new(secrets::RedactingModel(deepseek)),
             mistral: mistral.map(|m| Arc::new(secrets::RedactingModel(m)) as Arc<dyn ChatModel>),
             raffy: raffy.map(|m| Arc::new(secrets::RedactingModel(m)) as Arc<dyn ChatModel>),
+            qoder: qoder.as_ref().map(|q| {
+                Arc::new(secrets::RedactingModel(q.clone() as Arc<dyn ChatModel>))
+                    as Arc<dyn ChatModel>
+            }),
         };
         let known = secrets::register_bootstrap(&cfg);
         tracing::info!(
@@ -785,6 +825,8 @@ impl AppState {
             model,
             named_models: Arc::new(named_models),
             usage,
+            qoder_usage,
+            fallback,
             deepseek_has_key: has_key,
             grocery,
             deals,

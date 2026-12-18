@@ -18,3 +18,4 @@ getrandom = "0.3"
 
 [dev-dependencies]
 wiremock = "0.6"
+tempfile = "3"
