@@ -1012,24 +1012,30 @@ mod tests {
 
     #[test]
     fn qoder_is_enabled_by_default_and_disabled_by_for_data_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_string_lossy().into_owned();
         let c = Config::from_lookup(|k| match k {
-            "LUCINA_DATA_DIR" => Some("/tmp/x".into()),
+            "LUCINA_DATA_DIR" => Some(data_dir.clone()),
             _ => None,
         })
         .unwrap();
         assert!(c.qoder.enabled, "LUCINA_QODER_FALLBACK defaults to true");
-        let d = Config::for_data_dir(Path::new("/tmp/y"));
+        let d = Config::for_data_dir(dir.path());
         assert!(!d.qoder.enabled, "test configs must never spawn real qodercli");
     }
 
     #[test]
     fn qoder_settings_come_from_lucina_qoder_env_vars() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_string_lossy().into_owned();
+        let model_file = dir.path().join("qmodel");
+        let model_file_str = model_file.to_string_lossy().into_owned();
         let c = Config::from_lookup(|k| match k {
-            "LUCINA_DATA_DIR" => Some("/tmp/x".into()),
+            "LUCINA_DATA_DIR" => Some(data_dir.clone()),
             "LUCINA_QODER_FALLBACK" => Some("off".into()),
             "LUCINA_QODER_BIN" => Some("/custom/qodercli".into()),
             "LUCINA_QODER_MODEL" => Some("my-lane".into()),
-            "LUCINA_QODER_MODEL_FILE" => Some("/tmp/qmodel".into()),
+            "LUCINA_QODER_MODEL_FILE" => Some(model_file_str.clone()),
             "LUCINA_QODER_TIMEOUT_SECS" => Some("120".into()),
             _ => None,
         })
@@ -1037,21 +1043,23 @@ mod tests {
         assert!(!c.qoder.enabled);
         assert_eq!(c.qoder.bin, PathBuf::from("/custom/qodercli"));
         assert_eq!(c.qoder.model.as_deref(), Some("my-lane"));
-        assert_eq!(c.qoder.model_file, Some(PathBuf::from("/tmp/qmodel")));
+        assert_eq!(c.qoder.model_file, Some(model_file));
         assert_eq!(c.qoder.timeout, Duration::from_secs(120));
     }
 
     #[test]
     fn qoder_timeout_is_clamped_to_5_to_300_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_string_lossy().into_owned();
         let c = Config::from_lookup(|k| match k {
-            "LUCINA_DATA_DIR" => Some("/tmp/x".into()),
+            "LUCINA_DATA_DIR" => Some(data_dir.clone()),
             "LUCINA_QODER_TIMEOUT_SECS" => Some("2".into()),
             _ => None,
         })
         .unwrap();
         assert_eq!(c.qoder.timeout, Duration::from_secs(5));
         let c = Config::from_lookup(|k| match k {
-            "LUCINA_DATA_DIR" => Some("/tmp/x".into()),
+            "LUCINA_DATA_DIR" => Some(data_dir.clone()),
             "LUCINA_QODER_TIMEOUT_SECS" => Some("9999".into()),
             _ => None,
         })
