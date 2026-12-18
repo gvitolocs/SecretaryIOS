@@ -1923,7 +1923,7 @@ Body ≤ 512 KB (`413 payload_too_large` above):
                "state": "ok", "detail": "active", "since": "2026-10-27T09:00:00Z", "restarts_1h": 0 }] }
 ```
 
-`overall`/`state`: `ok|warn|crit`; `kind`: `unit|timer|container|k3s|forward|log|disk|deadman`;
+`overall`/`state`: `ok|warn|crit`; `kind`: `unit|timer|container|k3s|forward|log|disk|deadman|backup|cdn`;
 `group`: `Lucina|Pokoin|CardRails|AI|Homelab|Other`; `at`, `since` RFC 3339; `cpu_temp_c` may be
 `null`; percentages 0–100; `host` 1–64 of `[A-Za-z0-9._-]`; check ids unique (≤ 2000 checks).
 Bad bodies → `400 bad_request` naming the field. `200 {ok: true, stored: true, events: n}`;
