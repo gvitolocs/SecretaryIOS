@@ -1,0 +1,450 @@
+//! Qoder CLI (`qodercli`) as Lucina's free-model backup.
+//!
+//! When the primary chat model fails (out-of-credit, auth refusal, rate limit, 5xx, timeout,
+//! transport error or missing key) Lucina falls back here rather than telling the owner she
+//! cannot answer. The backup runs `qodercli` as a subprocess in prompt-only mode (`-p`), with
+//! all hooks, MCP servers, settings sources and tools disabled, so it can never touch the owner's
+//! agentd environment.
+//!
+//! **Credit guard**: if the active lane model charges credits (`total_credits > 0`) and the owner
+//! has not pinned a model explicitly (`cfg.model.is_none()`), the first such response sets
+//! `force_efficient` so every subsequent call uses the free `fallback_model` instead.
+
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::{
+    ChatModel, ChatRequest, ChatResponse, FunctionCall, LlmError, Message, Role, ToolCall,
+    UsageTotals,
+};
+
+pub const QODER_DEFAULT_MODEL: &str = "efficient";
+
+/// Configuration for the Qoder CLI free-model backup.
+#[derive(Debug, Clone)]
+pub struct QoderConfig {
+    pub enabled: bool,
+    pub bin: PathBuf,
+    /// Explicit model override (pins the lane; suppresses the credit guard).
+    pub model: Option<String>,
+    /// Path to a file whose first non-empty line names the lane model (re-read every call).
+    pub model_file: Option<PathBuf>,
+    pub fallback_model: String,
+    pub timeout: Duration,
+    pub cwd: PathBuf,
+}
+
+impl QoderConfig {
+    pub fn from_lookup(get: &impl Fn(&str) -> Option<String>) -> Self {
+        let enabled = match get("LUCINA_QODER_FALLBACK") {
+            Some(v) => !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            ),
+            None => true,
+        };
+        let home = get("HOME").map(PathBuf::from);
+        let bin = get("LUCINA_QODER_BIN")
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".local/bin/qodercli")))
+            .unwrap_or_else(|| PathBuf::from("qodercli"));
+        let model = get("LUCINA_QODER_MODEL")
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty());
+        let model_file = get("LUCINA_QODER_MODEL_FILE")
+            .filter(|p| !p.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".config/qoder-lane/model")));
+        let timeout = get("LUCINA_QODER_TIMEOUT_SECS")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_secs)
+            .unwrap_or_else(|| Duration::from_secs(90))
+            .clamp(Duration::from_secs(5), Duration::from_secs(300));
+        let cwd = std::env::temp_dir().join("lucina-qoder-empty");
+        Self {
+            enabled,
+            bin,
+            model,
+            model_file,
+            fallback_model: QODER_DEFAULT_MODEL.into(),
+            timeout,
+            cwd,
+        }
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.enabled && self.bin.is_file()
+    }
+
+    /// The lane model name: explicit override, then the first non-empty line of `model_file`,
+    /// then `fallback_model`.
+    pub fn active_model_name(&self) -> String {
+        if let Some(m) = &self.model {
+            return m.clone();
+        }
+        if let Some(f) = &self.model_file {
+            if let Ok(content) = std::fs::read_to_string(f) {
+                if let Some(line) = content.lines().map(str::trim).find(|l| !l.is_empty()) {
+                    return line.to_owned();
+                }
+            }
+        }
+        self.fallback_model.clone()
+    }
+}
+
+/// Qoder CLI free-model backup (implements [`ChatModel`]).
+pub struct QoderFree {
+    cfg: QoderConfig,
+    pub usage: Arc<UsageTotals>,
+    /// Latched to `true` once the lane model is found to charge credits; suppresses credit use
+    /// for every subsequent call.
+    force_efficient: AtomicBool,
+}
+
+impl std::fmt::Debug for QoderFree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QoderFree")
+            .field("cfg", &self.cfg)
+            .finish()
+    }
+}
+
+impl QoderFree {
+    pub fn new(cfg: QoderConfig) -> Self {
+        Self {
+            cfg,
+            usage: Arc::new(UsageTotals::default()),
+            force_efficient: AtomicBool::new(false),
+        }
+    }
+
+    fn resolve_model(&self, request: &ChatRequest) -> String {
+        if let Some(m) = request.model.as_ref().filter(|m| !m.is_empty()) {
+            return m.clone();
+        }
+        if self.force_efficient.load(Ordering::Relaxed) {
+            return self.cfg.fallback_model.clone();
+        }
+        self.cfg.active_model_name()
+    }
+
+    /// Returns `(system_prompt, user_prompt)`.
+    fn format_prompt(request: &ChatRequest) -> (Option<String>, String) {
+        let mut system_prompt = request
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::System)
+            .filter_map(|m| m.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+
+        let tools_enabled =
+            !request.tools.is_empty() && request.tool_choice.as_deref() != Some("none");
+
+        if tools_enabled {
+            if !system_prompt.is_empty() {
+                system_prompt.push_str("\n\n");
+            }
+            system_prompt.push_str("## Tool Calling\n\nAvailable tools:\n");
+            for tool in &request.tools {
+                let schema =
+                    serde_json::to_string(&tool.function.parameters).unwrap_or_else(|_| "{}".into());
+                system_prompt.push_str(&format!(
+                    "- `{}`: {} | params: {}\n",
+                    tool.function.name, tool.function.description, schema
+                ));
+            }
+            system_prompt.push_str(
+                "\nTo call tool(s), respond ONLY with \
+                 <lucina_tool_calls>{\"tool_calls\":[{\"name\":\"<name>\",\"arguments\":{...}}]}\
+                 </lucina_tool_calls>.\n",
+            );
+            if request.tool_choice.as_deref() == Some("required") {
+                system_prompt.push_str("Calling a tool is REQUIRED for this turn.\n");
+            }
+            system_prompt
+                .push_str("Otherwise, reply directly to the user in plain text without <lucina_tool_calls>.");
+        }
+
+        let json_only = request.json_object
+            && (request.tools.is_empty() || request.tool_choice.as_deref() == Some("none"));
+        if json_only {
+            if !system_prompt.is_empty() {
+                system_prompt.push('\n');
+            }
+            system_prompt.push_str(
+                "Respond with a single valid JSON object only. \
+                 Do not include markdown fences or extra commentary.",
+            );
+        }
+
+        let system_prompt = (!system_prompt.is_empty()).then_some(system_prompt);
+
+        let non_system: Vec<&Message> =
+            request.messages.iter().filter(|m| m.role != Role::System).collect();
+
+        let prompt = if non_system.len() == 1
+            && non_system[0].role == Role::User
+            && non_system[0].tool_calls.as_ref().is_none_or(|c| c.is_empty())
+        {
+            non_system[0].text().to_owned()
+        } else {
+            non_system
+                .iter()
+                .map(|m| match m.role {
+                    Role::User => format!("[User]\n{}", m.text()),
+                    Role::Assistant if m.tool_calls.as_ref().is_some_and(|c| !c.is_empty()) => {
+                        format!(
+                            "[Assistant tool_calls]\n{}{}",
+                            m.text(),
+                            serde_json::to_string(m.tool_calls.as_ref().unwrap())
+                                .unwrap_or_default()
+                        )
+                    }
+                    Role::Assistant => format!("[Assistant]\n{}", m.text()),
+                    Role::Tool => format!(
+                        "[Tool result ({})]\n{}",
+                        m.tool_call_id.as_deref().unwrap_or("?"),
+                        m.text()
+                    ),
+                    Role::System => String::new(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+
+        (system_prompt, prompt)
+    }
+
+    fn parse_json_stdout(stdout: &str) -> Option<Value> {
+        let trimmed = stdout.trim();
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            return Some(v);
+        }
+        trimmed
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && l.starts_with('{'))
+            .and_then(|l| serde_json::from_str(l).ok())
+    }
+
+    fn parse_tool_calls(text: &str) -> Vec<ToolCall> {
+        let json_str = if let Some(start) = text.find("<lucina_tool_calls>") {
+            let cs = start + "<lucina_tool_calls>".len();
+            text[cs..]
+                .find("</lucina_tool_calls>")
+                .map(|e| text[cs..cs + e].trim().to_owned())
+        } else {
+            let trimmed = text.trim();
+            if let Some(inner) = trimmed
+                .strip_prefix("```json")
+                .or_else(|| trimmed.strip_prefix("```"))
+            {
+                let inner = inner.trim();
+                let end = inner.find("```").unwrap_or(inner.len());
+                Some(inner[..end].trim().to_owned())
+            } else if trimmed.starts_with('{') {
+                Some(trimmed.to_owned())
+            } else {
+                None
+            }
+        };
+        let Some(json_str) = json_str else {
+            return Vec::new();
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&json_str) else {
+            return Vec::new();
+        };
+        let Some(arr) = v.get("tool_calls").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        arr.iter()
+            .enumerate()
+            .filter_map(|(idx, call)| {
+                let name = call.get("name").and_then(Value::as_str)?;
+                let arguments = match call.get("arguments") {
+                    Some(Value::Object(m)) => Value::Object(m.clone()).to_string(),
+                    Some(Value::String(s)) => s.clone(),
+                    _ => "{}".to_owned(),
+                };
+                Some(ToolCall {
+                    id: format!("call_qoder_{idx}"),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: name.to_owned(),
+                        arguments,
+                    },
+                })
+            })
+            .collect()
+    }
+
+    fn strip_markup(text: &str) -> Option<String> {
+        let s = text
+            .replace("<lucina_tool_calls>", "")
+            .replace("</lucina_tool_calls>", "")
+            .trim()
+            .to_owned();
+        (!s.is_empty()).then_some(s)
+    }
+
+    fn error_from_output(
+        status: std::process::ExitStatus,
+        stderr: &str,
+        error_text: &str,
+    ) -> LlmError {
+        let combined = format!("{stderr} {error_text}").to_lowercase();
+        if combined.contains("quota")
+            || combined.contains("rate limit")
+            || combined.contains("usage limit")
+            || combined.contains("429")
+        {
+            LlmError::Status {
+                status: 429,
+                body: combined.chars().take(300).collect(),
+            }
+        } else if combined.contains("not logged in")
+            || combined.contains("unauthorized")
+            || combined.contains("401")
+            || combined.contains("403")
+        {
+            LlmError::Status {
+                status: 401,
+                body: combined.chars().take(300).collect(),
+            }
+        } else {
+            LlmError::Transport(format!(
+                "qodercli exit {}: {}",
+                status.code().unwrap_or(-1),
+                combined.chars().take(200).collect::<String>()
+            ))
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ChatModel for QoderFree {
+    async fn complete(&self, request: ChatRequest) -> Result<ChatResponse, LlmError> {
+        let started = std::time::Instant::now();
+        let chosen_model = self.resolve_model(&request);
+        let (system_prompt, prompt) = Self::format_prompt(&request);
+
+        let _ = tokio::fs::create_dir_all(&self.cfg.cwd).await;
+
+        let mut cmd = tokio::process::Command::new(&self.cfg.bin);
+        cmd.current_dir(&self.cfg.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .arg("-p")
+            .arg("-m")
+            .arg(&chosen_model)
+            .args(["--output-format", "json"])
+            .arg("--no-session-persistence")
+            .args(["--tools", ""])
+            .args(["--setting-sources", ""])
+            .args(["--settings", r#"{"disableAllHooks":true}"#])
+            .args(["--strict-mcp-config", "--mcp-config", r#"{"mcpServers":{}}"#]);
+        if let Some(ref sys) = system_prompt {
+            cmd.args(["--system-prompt", sys]);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| LlmError::Transport(format!("qodercli spawn: {e}")))?;
+
+        {
+            use tokio::io::AsyncWriteExt;
+            if let Some(ref mut stdin) = child.stdin {
+                let _ = stdin.write_all(prompt.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+        }
+
+        let output = tokio::time::timeout(self.cfg.timeout, child.wait_with_output())
+            .await
+            .map_err(|_| LlmError::Timeout)?
+            .map_err(|e| LlmError::Transport(format!("qodercli wait: {e}")))?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let parsed = Self::parse_json_stdout(&stdout);
+
+        let (result_text, is_error, credits) = match &parsed {
+            Some(v) => (
+                v.get("result").and_then(Value::as_str).unwrap_or("").to_owned(),
+                v.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+                v.get("total_credits").and_then(Value::as_f64).unwrap_or(0.0),
+            ),
+            None => (String::new(), false, 0.0),
+        };
+
+        if !output.status.success() || is_error {
+            self.usage.failures.fetch_add(1, Ordering::Relaxed);
+            return Err(Self::error_from_output(output.status, &stderr, &result_text));
+        }
+
+        // Credit guard: switch to the free fallback model once the lane charges credits and no
+        // explicit model override pins the lane.
+        if credits > 0.0
+            && chosen_model != self.cfg.fallback_model
+            && self.cfg.model.is_none()
+        {
+            self.force_efficient.store(true, Ordering::Relaxed);
+            tracing::warn!(
+                model = %chosen_model,
+                credits,
+                "qodercli used credits; switching to fallback model for subsequent calls"
+            );
+        }
+
+        let tools_enabled =
+            !request.tools.is_empty() && request.tool_choice.as_deref() != Some("none");
+
+        let (content, tool_calls, finish) = if tools_enabled {
+            let calls = Self::parse_tool_calls(&result_text);
+            if !calls.is_empty() {
+                (Self::strip_markup(&result_text), Some(calls), "tool_calls")
+            } else {
+                (Some(result_text.clone()), None, "stop")
+            }
+        } else {
+            (Some(result_text.clone()), None, "stop")
+        };
+
+        let mut message = Message {
+            role: Role::Assistant,
+            content,
+            tool_calls,
+            tool_call_id: None,
+            reasoning_content: None,
+        };
+        crate::recover_text_tool_calls(&mut message);
+
+        let ms = started.elapsed().as_millis() as u64;
+        self.usage.calls.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(
+            provider = "qoder-free",
+            model = %chosen_model,
+            purpose = request.purpose,
+            ms,
+            credits,
+            "model ok"
+        );
+
+        Ok(ChatResponse {
+            message,
+            finish_reason: Some(finish.into()),
+            usage: None,
+            model: chosen_model,
+        })
+    }
+}

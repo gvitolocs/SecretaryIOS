@@ -3,7 +3,7 @@
 //! changing what she answers with. No turn runs: nothing reaches the timeline, Honcho or recent chat, and no
 //! tool is executed. The `lucina-rs model-try` CLI calls it. Not forwarded by secretary-server.
 //!
-//! Body: `{provider?: "deepseek"|"mistral"|"raffy", model?, prompt? | messages?, system?, tools?: "registry" | [...],
+//! Body: `{provider?: "deepseek"|"mistral"|"raffy"|"qoder", model?, prompt? | messages?, system?, tools?: "registry" | [...],
 //! toolChoice?, stream?, maxTokens?, temperature?, json?, thinking?}`.
 
 use std::sync::Arc;
@@ -23,6 +23,8 @@ pub struct NamedModels {
     pub mistral: Option<Arc<dyn ChatModel>>,
     /// The tailnet llama-server (`RAFFY_*`).
     pub raffy: Option<Arc<dyn ChatModel>>,
+    /// Qoder CLI free-model backup (`LUCINA_QODER_*`); `None` when unavailable.
+    pub qoder: Option<Arc<dyn ChatModel>>,
 }
 
 fn messages(body: &Value) -> Result<Vec<Message>, ApiError> {
@@ -72,6 +74,13 @@ pub async fn handle(st: &crate::AppState, body: &Value) -> Result<Value, ApiErro
                 "the tailnet llama-server has no key (RAFFY_API_KEY / RAFFY_KEY_FILE)",
             )
         })?,
+        "qoder" => st.named_models.qoder.clone().ok_or_else(|| {
+            ApiError::new(
+                503,
+                "unavailable",
+                "qodercli is not available (LUCINA_QODER_FALLBACK=off or binary missing)",
+            )
+        })?,
         other => return Err(ApiError::bad_request(format!("unknown provider {other}"))),
     };
     let tools: Vec<Tool> = match body.get("tools") {
@@ -117,4 +126,49 @@ pub async fn handle(st: &crate::AppState, body: &Value) -> Result<Value, ApiErro
         "elapsedMs": started.elapsed().as_millis() as u64,
         "firstDeltaMs": first_delta,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Returns a `Config` with a working fake `qodercli` in a temp dir.
+    fn qoder_cfg(dir: &std::path::Path) -> crate::Config {
+        let mut cfg = crate::Config::for_data_dir(dir);
+        let bin = dir.join("qodercli");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\ncat >/dev/null; echo '{\"result\":\"qoder reply\",\"is_error\":false,\"total_credits\":0}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        cfg.qoder.enabled = true;
+        cfg.qoder.bin = bin;
+        cfg.qoder.cwd = dir.to_path_buf();
+        cfg
+    }
+
+    #[tokio::test]
+    async fn qoder_provider_returns_503_when_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::Config::for_data_dir(dir.path());
+        let st = crate::AppState::build(cfg, None).unwrap();
+        let err = handle(&st, &json!({"provider": "qoder", "prompt": "hi"}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status.as_u16(), 503);
+    }
+
+    #[tokio::test]
+    async fn qoder_provider_returns_reply_when_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = qoder_cfg(dir.path());
+        let st = crate::AppState::build(cfg, None).unwrap();
+        let r = handle(&st, &json!({"provider": "qoder", "prompt": "hi"}))
+            .await
+            .unwrap();
+        assert_eq!(r["provider"], "qoder");
+        assert_eq!(r["reply"], "qoder reply");
+    }
 }

@@ -256,6 +256,8 @@ pub struct Config {
     pub mistral: DeepSeekConfig,
     /// The tailnet llama-server (`RAFFY_*`): reached by name (`crate::model_try`) only.
     pub raffy: DeepSeekConfig,
+    /// Qoder CLI free-model backup (`LUCINA_QODER_*`): used when the primary model is unavailable.
+    pub qoder: lucina_llm::QoderConfig,
     pub model_provider: ModelProvider,
     pub planner: PlannerMode,
     pub tools: ToolSelection,
@@ -457,6 +459,8 @@ impl Config {
             .expect("defaults are valid");
         // Hermetic: a test config never reads or writes the owner's real vocabulary.
         cfg.vocab_path = data_dir.join("voice-learn.json");
+        // Hermetic: a test config never spawns the real qodercli.
+        cfg.qoder.enabled = false;
         cfg
     }
 
@@ -695,6 +699,7 @@ impl Config {
             deepseek: DeepSeekConfig::from_lookup(&get),
             mistral: DeepSeekConfig::mistral_from_lookup(&get),
             raffy: DeepSeekConfig::raffy_from_lookup(&get),
+            qoder: lucina_llm::QoderConfig::from_lookup(&get),
             model_provider: match get("LUCINA_MODEL_PROVIDER").as_deref().map(str::trim) {
                 Some("mistral") => ModelProvider::Mistral,
                 Some("raffy") => ModelProvider::Raffy,
@@ -967,8 +972,7 @@ mod tests {
     }
 
     #[test]
-    fn the_act_agent_settings_are_the_owner_and_codex_is_refused() {
-        let act = |env: &[(&str, &str)]| {
+    fn the_act_agent_settings_are_the_owner_and_codex_is_refused() {        let act = |env: &[(&str, &str)]| {
             let map: HashMap<&str, &str> = env.iter().copied().collect();
             ActConfig::from_lookup(&|k| map.get(k).map(|v| v.to_string()))
         };
@@ -1003,5 +1007,54 @@ mod tests {
         );
         let a = act(&[("LUCINA_ACT_MINUTES", "0")]);
         assert_eq!(a.minutes, 20, "a cap of none is no cap at all");
+    }
+
+    #[test]
+    fn qoder_is_enabled_by_default_and_disabled_by_for_data_dir() {
+        let c = Config::from_lookup(|k| match k {
+            "LUCINA_DATA_DIR" => Some("/tmp/x".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(c.qoder.enabled, "LUCINA_QODER_FALLBACK defaults to true");
+        let d = Config::for_data_dir(Path::new("/tmp/y"));
+        assert!(!d.qoder.enabled, "test configs must never spawn real qodercli");
+    }
+
+    #[test]
+    fn qoder_settings_come_from_lucina_qoder_env_vars() {
+        let c = Config::from_lookup(|k| match k {
+            "LUCINA_DATA_DIR" => Some("/tmp/x".into()),
+            "LUCINA_QODER_FALLBACK" => Some("off".into()),
+            "LUCINA_QODER_BIN" => Some("/custom/qodercli".into()),
+            "LUCINA_QODER_MODEL" => Some("my-lane".into()),
+            "LUCINA_QODER_MODEL_FILE" => Some("/tmp/qmodel".into()),
+            "LUCINA_QODER_TIMEOUT_SECS" => Some("120".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!c.qoder.enabled);
+        assert_eq!(c.qoder.bin, PathBuf::from("/custom/qodercli"));
+        assert_eq!(c.qoder.model.as_deref(), Some("my-lane"));
+        assert_eq!(c.qoder.model_file, Some(PathBuf::from("/tmp/qmodel")));
+        assert_eq!(c.qoder.timeout, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn qoder_timeout_is_clamped_to_5_to_300_seconds() {
+        let c = Config::from_lookup(|k| match k {
+            "LUCINA_DATA_DIR" => Some("/tmp/x".into()),
+            "LUCINA_QODER_TIMEOUT_SECS" => Some("2".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(c.qoder.timeout, Duration::from_secs(5));
+        let c = Config::from_lookup(|k| match k {
+            "LUCINA_DATA_DIR" => Some("/tmp/x".into()),
+            "LUCINA_QODER_TIMEOUT_SECS" => Some("9999".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(c.qoder.timeout, Duration::from_secs(300));
     }
 }
