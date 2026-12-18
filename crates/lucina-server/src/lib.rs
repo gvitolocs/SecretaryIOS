@@ -316,19 +316,19 @@ impl AppState {
         // LS-C036: wrap in FallbackModel when qoder is available and no test override was passed.
         // The backup's RedactingModel ensures no secret can reach qodercli.
         let fallback: Option<Arc<lucina_llm::FallbackModel>> =
-            if !has_test_override && qoder.is_some() {
-                let backup: Arc<dyn ChatModel> = Arc::new(secrets::RedactingModel(
-                    qoder.as_ref().unwrap().clone() as Arc<dyn ChatModel>,
-                ));
-                let fb = Arc::new(lucina_llm::FallbackModel::new(
-                    model.clone(),
-                    backup,
-                    cfg.active_model().model.clone(),
-                    "qoder-free".into(),
-                ));
-                Some(fb)
-            } else {
-                None
+            match qoder.as_ref().filter(|_| !has_test_override) {
+                Some(q) => {
+                    let backup: Arc<dyn ChatModel> =
+                        Arc::new(secrets::RedactingModel(q.clone() as Arc<dyn ChatModel>));
+                    let fb = Arc::new(lucina_llm::FallbackModel::new(
+                        model.clone(),
+                        backup,
+                        cfg.active_model().model.clone(),
+                        "qoder-free".into(),
+                    ));
+                    Some(fb)
+                }
+                None => None,
             };
         let model: Arc<dyn ChatModel> = if let Some(ref fb) = fallback {
             fb.clone() as Arc<dyn ChatModel>

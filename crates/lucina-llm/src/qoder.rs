@@ -25,6 +25,10 @@ use crate::{
 
 pub const QODER_DEFAULT_MODEL: &str = "efficient";
 
+/// Linux caps a single argv string at 128 KiB (`MAX_ARG_STRLEN`); a 60+ tool turn can blow past
+/// that, so anything larger is sent over stdin instead of `--system-prompt`.
+const MAX_SYSTEM_PROMPT_ARGV_BYTES: usize = 64 * 1024;
+
 /// Configuration for the Qoder CLI free-model backup.
 #[derive(Debug, Clone)]
 pub struct QoderConfig {
@@ -200,12 +204,13 @@ impl QoderFree {
                 .map(|m| match m.role {
                     Role::User => format!("[User]\n{}", m.text()),
                     Role::Assistant if m.tool_calls.as_ref().is_some_and(|c| !c.is_empty()) => {
-                        format!(
-                            "[Assistant tool_calls]\n{}{}",
-                            m.text(),
-                            serde_json::to_string(m.tool_calls.as_ref().unwrap())
-                                .unwrap_or_default()
-                        )
+                        let calls = serde_json::to_string(m.tool_calls.as_ref().unwrap())
+                            .unwrap_or_default();
+                        if m.text().is_empty() {
+                            format!("[Assistant tool_calls]\n{calls}")
+                        } else {
+                            format!("[Assistant tool_calls]\n{}\n{calls}", m.text())
+                        }
                     }
                     Role::Assistant => format!("[Assistant]\n{}", m.text()),
                     Role::Tool => format!(
@@ -235,12 +240,23 @@ impl QoderFree {
             .and_then(|l| serde_json::from_str(l).ok())
     }
 
-    fn parse_tool_calls(text: &str) -> Vec<ToolCall> {
-        let json_str = if let Some(start) = text.find("<lucina_tool_calls>") {
-            let cs = start + "<lucina_tool_calls>".len();
-            text[cs..]
-                .find("</lucina_tool_calls>")
-                .map(|e| text[cs..cs + e].trim().to_owned())
+    /// Parses the tool calls out of a `qodercli` reply and removes the tool-call markup from it.
+    ///
+    /// The second element is `None` when the whole reply was tool calls (fenced or bare JSON), so
+    /// raw tool-call JSON never leaks into `message.content`.
+    fn extract_tool_calls(text: &str) -> (Vec<ToolCall>, Option<String>) {
+        const OPEN: &str = "<lucina_tool_calls>";
+        const CLOSE: &str = "</lucina_tool_calls>";
+
+        let mut json_str: Option<String> = None;
+        // `(start, end)` of the `<lucina_tool_calls>...</lucina_tool_calls>` span to drop.
+        let mut markup: Option<(usize, usize)> = None;
+        if let Some(start) = text.find(OPEN) {
+            let cs = start + OPEN.len();
+            if let Some(rel) = text[cs..].find(CLOSE) {
+                json_str = Some(text[cs..cs + rel].trim().to_owned());
+                markup = Some((start, cs + rel + CLOSE.len()));
+            }
         } else {
             let trimmed = text.trim();
             if let Some(inner) = trimmed
@@ -249,26 +265,29 @@ impl QoderFree {
             {
                 let inner = inner.trim();
                 let end = inner.find("```").unwrap_or(inner.len());
-                Some(inner[..end].trim().to_owned())
+                json_str = Some(inner[..end].trim().to_owned());
             } else if trimmed.starts_with('{') {
-                Some(trimmed.to_owned())
-            } else {
-                None
+                json_str = Some(trimmed.to_owned());
             }
-        };
+        }
+
         let Some(json_str) = json_str else {
-            return Vec::new();
+            return (Vec::new(), Some(text.to_owned()));
         };
         let Ok(v) = serde_json::from_str::<Value>(&json_str) else {
-            return Vec::new();
+            return (Vec::new(), Some(text.to_owned()));
         };
         let Some(arr) = v.get("tool_calls").and_then(Value::as_array) else {
-            return Vec::new();
+            return (Vec::new(), Some(text.to_owned()));
         };
-        arr.iter()
+        let calls = arr
+            .iter()
             .enumerate()
             .filter_map(|(idx, call)| {
                 let name = call.get("name").and_then(Value::as_str)?;
+                if name.trim().is_empty() {
+                    return None;
+                }
                 let arguments = match call.get("arguments") {
                     Some(Value::Object(m)) => Value::Object(m.clone()).to_string(),
                     Some(Value::String(s)) => s.clone(),
@@ -283,16 +302,23 @@ impl QoderFree {
                     },
                 })
             })
-            .collect()
-    }
+            .collect::<Vec<_>>();
 
-    fn strip_markup(text: &str) -> Option<String> {
-        let s = text
-            .replace("<lucina_tool_calls>", "")
-            .replace("</lucina_tool_calls>", "")
-            .trim()
-            .to_owned();
-        (!s.is_empty()).then_some(s)
+        if calls.is_empty() {
+            return (Vec::new(), Some(text.to_owned()));
+        }
+        if let Some((start, end)) = markup {
+            let before = text[..start].trim();
+            let after = text[end..].trim();
+            let rest = match (before.is_empty(), after.is_empty()) {
+                (true, true) => None,
+                (false, true) => Some(before.to_owned()),
+                (true, false) => Some(after.to_owned()),
+                (false, false) => Some(format!("{before}\n{after}")),
+            };
+            return (calls, rest);
+        }
+        (calls, None)
     }
 
     fn error_from_output(
@@ -335,6 +361,12 @@ impl ChatModel for QoderFree {
         let started = std::time::Instant::now();
         let chosen_model = self.resolve_model(&request);
         let (system_prompt, prompt) = Self::format_prompt(&request);
+        let (system_prompt, prompt) = match system_prompt {
+            Some(sys) if sys.len() > MAX_SYSTEM_PROMPT_ARGV_BYTES => {
+                (None, format!("[System instructions]\n{sys}\n\n{prompt}"))
+            }
+            other => (other, prompt),
+        };
 
         let _ = tokio::fs::create_dir_all(&self.cfg.cwd).await;
 
@@ -392,6 +424,11 @@ impl ChatModel for QoderFree {
             return Err(Self::error_from_output(output.status, &stderr, &result_text));
         }
 
+        if parsed.is_none() {
+            self.usage.failures.fetch_add(1, Ordering::Relaxed);
+            return Err(LlmError::Decode("qodercli returned non-JSON output".into()));
+        }
+
         // Credit guard: switch to the free fallback model once the lane charges credits and no
         // explicit model override pins the lane.
         if credits > 0.0
@@ -410,11 +447,11 @@ impl ChatModel for QoderFree {
             !request.tools.is_empty() && request.tool_choice.as_deref() != Some("none");
 
         let (content, tool_calls, finish) = if tools_enabled {
-            let calls = Self::parse_tool_calls(&result_text);
-            if !calls.is_empty() {
-                (Self::strip_markup(&result_text), Some(calls), "tool_calls")
-            } else {
+            let (calls, remaining) = Self::extract_tool_calls(&result_text);
+            if calls.is_empty() {
                 (Some(result_text.clone()), None, "stop")
+            } else {
+                (remaining, Some(calls), "tool_calls")
             }
         } else {
             (Some(result_text.clone()), None, "stop")

@@ -972,7 +972,8 @@ mod tests {
     }
 
     #[test]
-    fn the_act_agent_settings_are_the_owner_and_codex_is_refused() {        let act = |env: &[(&str, &str)]| {
+    fn the_act_agent_settings_are_the_owner_and_codex_is_refused() {
+        let act = |env: &[(&str, &str)]| {
             let map: HashMap<&str, &str> = env.iter().copied().collect();
             ActConfig::from_lookup(&|k| map.get(k).map(|v| v.to_string()))
         };

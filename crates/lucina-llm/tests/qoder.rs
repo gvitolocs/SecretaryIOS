@@ -115,6 +115,39 @@ sys.stdout.write(json.dumps({"result": sp or "NO_SYSTEM_PROMPT", "is_error": Fal
     );
 }
 
+#[tokio::test]
+async fn oversized_system_prompt_goes_to_stdin_not_argv() {
+    let d = tempfile::tempdir().unwrap();
+    let q = qoder_py(
+        d.path(),
+        r#"
+import sys, json
+args = sys.argv[1:]
+inp = sys.stdin.read()
+report = {
+    "argv_has_system_prompt": "--system-prompt" in args,
+    "stdin_has_marker": inp.startswith("[System instructions]\n"),
+    "stdin_has_body": ("y" * 70000) in inp,
+    "stdin_len": len(inp),
+}
+sys.stdout.write(json.dumps({"result": json.dumps(report), "is_error": False, "total_credits": 0}))
+"#,
+    );
+    let big = "y".repeat(70 * 1024);
+    let r = q
+        .complete(ChatRequest {
+            messages: vec![Message::system(big), Message::user("What is 2+2?")],
+            ..ChatRequest::default()
+        })
+        .await
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_str(r.message.text()).unwrap();
+    assert_eq!(report["argv_has_system_prompt"], serde_json::json!(false));
+    assert_eq!(report["stdin_has_marker"], serde_json::json!(true));
+    assert_eq!(report["stdin_has_body"], serde_json::json!(true));
+    assert!(report["stdin_len"].as_u64().unwrap() >= 70 * 1024, "{report}");
+}
+
 // ---------------------------------------------------------------- multi-turn transcript
 
 #[tokio::test]
@@ -215,11 +248,39 @@ async fn tool_call_markup_parsed_and_stripped() {
     assert_eq!(args["location"], "Copenhagen");
     assert_eq!(calls[0].id, "call_qoder_0");
     assert_eq!(calls[0].kind, "function");
-    // The <lucina_tool_calls> markup must be stripped from the content.
-    let content = r.message.content.as_deref().unwrap_or("");
+    // The whole `<lucina_tool_calls>` span (markup AND JSON payload) must be gone.
     assert!(
-        !content.contains("<lucina_tool_calls>"),
-        "markup leaked: {content}"
+        r.message.content.is_none(),
+        "tool-call JSON leaked into content: {:?}",
+        r.message.content
+    );
+}
+
+#[tokio::test]
+async fn tool_call_markup_with_intro_text_keeps_the_intro() {
+    let d = tempfile::tempdir().unwrap();
+    let result = r#"Checking weather. <lucina_tool_calls>{"tool_calls":[{"name":"weather","arguments":{"location":"Copenhagen"}}]}</lucina_tool_calls>"#;
+    let escaped = result.replace('\\', r"\\").replace('"', r#"\""#);
+    let q = qoder(d.path(), &format!(
+        "cat >/dev/null; echo '{{\"result\":\"{escaped}\",\"is_error\":false,\"total_credits\":0}}'"
+    ));
+    let r = q
+        .complete(ChatRequest {
+            messages: vec![Message::user("What is the weather?")],
+            tools: vec![Tool::function("weather", "Get weather", serde_json::json!({"type":"object"}))],
+            tool_choice: Some("auto".into()),
+            ..ChatRequest::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(r.finish_reason.as_deref(), Some("tool_calls"));
+    let calls = r.message.tool_calls.as_ref().expect("tool_calls");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        r.message.content.as_deref(),
+        Some("Checking weather."),
+        "{:?}",
+        r.message.content
     );
 }
 
@@ -392,6 +453,21 @@ async fn auth_error_maps_to_401() {
         matches!(&e, LlmError::Status { status: 401, .. }),
         "{e}"
     );
+}
+
+#[tokio::test]
+async fn exit_zero_with_non_json_stdout_is_a_decode_error() {
+    let d = tempfile::tempdir().unwrap();
+    let q = qoder(d.path(), r#"cat >/dev/null; echo "Sorry, I cannot help with that.""#);
+    let e = q
+        .complete(ChatRequest {
+            messages: vec![Message::user("hi")],
+            ..ChatRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(e, LlmError::Decode(_)), "{e}");
+    assert_eq!(q.usage.failures.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]

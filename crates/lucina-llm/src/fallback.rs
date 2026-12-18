@@ -21,9 +21,10 @@ use crate::{ChatModel, ChatRequest, ChatResponse, LlmError};
 /// Returns `None` for errors that should be surfaced to the caller (bad requests, decode errors).
 pub fn should_fallback(err: &LlmError) -> Option<Duration> {
     match err {
-        LlmError::Status { status: 401 | 402 | 403, .. } | LlmError::NoKey => {
-            Some(Duration::from_secs(300))
+        LlmError::Status {
+            status: 401..=403, ..
         }
+        | LlmError::NoKey => Some(Duration::from_secs(300)),
         LlmError::Status { status: 429, .. } | LlmError::Status { status: 500..=599, .. } => {
             Some(Duration::from_secs(60))
         }
@@ -123,9 +124,10 @@ impl FallbackModel {
 
     fn cooldown_for(&self, err: &LlmError) -> Duration {
         match err {
-            LlmError::Status { status: 401 | 402 | 403, .. } | LlmError::NoKey => {
-                self.cooldown_fatal
+            LlmError::Status {
+                status: 401..=403, ..
             }
+            | LlmError::NoKey => self.cooldown_fatal,
             LlmError::Status { status: 429, .. }
             | LlmError::Status { status: 500..=599, .. } => self.cooldown_status,
             _ => self.cooldown_transient,
