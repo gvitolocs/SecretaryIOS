@@ -1364,13 +1364,13 @@ pub fn paper_auto_block(payload: &Value) -> Option<String> {
     if !thinking.is_empty() {
         s += &format!("\n{thinking}");
     }
-    // The identity rule last, so the clip can never cut the one line that makes it hers.
+    // The identity rule first, unclipped, so "the state below is live" points right at the
+    // readout that follows instead of an empty tail.
     let (body, clipped) = clip_observe(&s, TRADING_OBSERVE_CHARS);
-    let mut out = body;
+    let mut out = format!("{PAPER_AUTO_IDENTITY}\n{body}");
     if clipped {
         out += "\n[observation clipped]";
     }
-    out += &format!("\n{PAPER_AUTO_IDENTITY}");
     Some(out)
 }
 
@@ -2171,7 +2171,8 @@ mod trading_tests {
     #[test]
     fn paper_auto_block_formats_live_equity_weights_triggers_and_identity() {
         let b = paper_auto_block(&paper_auto_payload()).unwrap();
-        assert!(b.starts_with("Lucina's LucinaTrading autonomous paper-trading engine (paper money only on tetris; cycle 184, updated 2026-12-18T06:12:44Z):"));
+        assert!(b.starts_with(PAPER_AUTO_IDENTITY));
+        assert!(b.contains("Lucina's LucinaTrading autonomous paper-trading engine (paper money only on tetris; cycle 184, updated 2026-12-18T06:12:44Z):"));
         // cash plus the mark of the one open position, against the €1,000 paper stake.
         assert!(b.contains("Equity: 1345.78 EUR (initial 1000.00 EUR, +345.78 EUR / +34.58%) | Cash: 742.19 EUR | Realised P&L: +31.42 EUR | Fees: 4.83 EUR | Slippage: 1.97 EUR | Trades: 12 | Max DD: 3.84%"), "{b}");
         assert!(b.contains("BTC-EUR: 0.0064 @ 91120.00 -> 94310.50 EUR, uPnL +20.42 EUR"));
@@ -2187,7 +2188,7 @@ mod trading_tests {
         assert!(b.contains("trigger entry reclaim 3200 @ 3200.00 EUR (+2.55% away, met=false)"));
         assert!(b.contains("Thinking (last cycle):"));
         assert!(b.contains("I will not pay to be short the crowd here."));
-        assert!(b.ends_with(PAPER_AUTO_IDENTITY));
+        assert!(b.starts_with(PAPER_AUTO_IDENTITY));
         assert!(
             !b.contains(TRADING_IDENTITY),
             "the retired Trading 212 wording is not hers any more"
@@ -2208,7 +2209,7 @@ mod trading_tests {
         );
         assert!(flat.contains("Trades: - | Max DD: -%"));
         assert!(flat.contains("Positions: flat (100% cash)"));
-        assert!(flat.ends_with(PAPER_AUTO_IDENTITY));
+        assert!(flat.starts_with(PAPER_AUTO_IDENTITY));
     }
 
     #[test]
@@ -2319,7 +2320,7 @@ mod trading_tests {
             "{b}"
         );
         assert!(!b.contains("[observation clipped]"), "{b}");
-        assert!(b.ends_with(PAPER_AUTO_IDENTITY));
+        assert!(b.starts_with(PAPER_AUTO_IDENTITY));
     }
 
     #[test]
@@ -2339,7 +2340,7 @@ mod trading_tests {
         let b = paper_auto_block(&payload).unwrap();
         assert!(b.contains("[observation clipped]"));
         assert!(b.contains("TOK-0-EUR"));
-        assert!(b.ends_with(PAPER_AUTO_IDENTITY));
+        assert!(b.starts_with(PAPER_AUTO_IDENTITY));
         assert!(
             b.chars().count() <= TRADING_OBSERVE_CHARS + PAPER_AUTO_IDENTITY.chars().count() + 40,
             "clipped: {}",
