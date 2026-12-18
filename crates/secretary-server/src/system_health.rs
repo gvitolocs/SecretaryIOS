@@ -66,6 +66,8 @@ pub enum Kind {
     Log,
     Disk,
     Deadman,
+    Backup,
+    Cdn,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -532,6 +534,36 @@ mod tests {
         let mut s = ok.clone();
         s.checks.push(check("unit:a", State3::Ok));
         assert!(validate(&s).is_err());
+    }
+
+    #[test]
+    fn backup_and_cdn_kinds_deserialize_and_validate() {
+        let v = json!({
+            "host": "nespc",
+            "at": "2026-10-27T10:00:00Z",
+            "overall": "ok",
+            "metrics": {
+                "disks": [{ "mount": "/", "used_pct": 59.1, "free_gb": 736.0 }],
+                "cpu_temp_c": null,
+                "load": [1.2, 1.4, 1.6],
+                "mem_used_pct": 62.0,
+                "swap_used_pct": 10.0,
+            },
+            "checks": [
+                {"id": "backup:restic", "kind": "backup", "name": "restic", "group": "Homelab",
+                 "state": "ok", "detail": "last ok", "since": "2026-10-27T09:00:00Z"},
+                {"id": "cdn:cloudflare", "kind": "cdn", "name": "cloudflare", "group": "Homelab",
+                 "state": "warn", "detail": "elevated", "since": "2026-10-27T09:00:00Z"},
+            ],
+        });
+        let s: Snapshot = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(s.checks[0].kind, Kind::Backup);
+        assert_eq!(s.checks[1].kind, Kind::Cdn);
+        assert!(validate(&s).is_ok());
+
+        let mut unknown = v;
+        unknown["checks"][1]["kind"] = json!("process");
+        assert!(serde_json::from_value::<Snapshot>(unknown).is_err());
     }
 
     #[test]
