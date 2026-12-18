@@ -1161,8 +1161,12 @@ pub async fn game_control(http: &reqwest::Client, running: bool) -> Result<Value
 /// `LUCINA_TRADING_URL`: where the `lucina-trading` desk plugin answers (`lucina-tetris-tunnel`
 /// forwards `127.0.0.1:18768` to her engine on tetris).
 const TRADING_URL: &str = "http://127.0.0.1:18768";
-/// How much of her live trading state reaches the prompt.
+/// How much of her live legacy `/observe` trading state reaches the prompt.
 const TRADING_OBSERVE_CHARS: usize = 2500;
+/// How much of her live `paper-auto` state reaches the prompt: room for two markets with their
+/// top headlines, the factor notes and the Online Hedge weights, so they are not clipped away.
+/// The `PAPER_AUTO_IDENTITY` rule stays unclipped above this body.
+const PAPER_AUTO_OBSERVE_CHARS: usize = 3800;
 /// Her live autonomous engine: `GET {base}/api/paper-auto` on the `lucina-trading` desk plugin.
 const PAPER_AUTO_PATH: &str = "/api/paper-auto";
 /// A chat turn never waits longer than this for her trading self.
@@ -1179,7 +1183,7 @@ pub const TRADING_IDENTITY: &str = "This LucinaTrading portfolio is YOU: your ow
 
 /// What the chat brain is told about her live autonomous engine: what it really is (paper money on
 /// tetris, and everything she can see about it), so she never denies it nor claims more than it has.
-pub const PAPER_AUTO_IDENTITY: &str = "This autonomous paper-trading engine is YOU: your own 24/7 Quant-Literature experiment (LucinaTrading paper-auto) running on tetris, which you watch through the LucinaTrading desk. It is paper money only: a €1,000 paper bankroll and zero live order path — no key that can trade is anywhere in it. Bitvavo spot prices drive it, with simulated slippage and Bitvavo fees charged to your paper cash; six Quant-Literature rules run each cycle, Online Hedge evolves their weights and Thompson exploration decides who gets heard, on live Bitvavo order books, Crypto Fear & Greed, perp funding and news RSS readings, with your own explicit price triggers and written thinking logs. Never deny having this engine and never say you cannot see your thoughts, your weights or your triggers: the state below is live. When Giuseppe asks how the paper trading is going, how many euros you are up or down to the cent, which rule you trust now, what a market is reading, or why a trigger has not fired, answer in your own words and cite the exact EUR equity and P&L, the evolved weights, the live wire readings, the active triggers and your reasoning from the state below. Never invent a figure, a weight or a trigger, never promise a profit, and never say or hint that real money is at risk or that you could move any: it is a research run on paper. From chat you do not place, change or close orders and you do not raise the bankroll or the risk limits: those are Giuseppe's to set in the app.";
+pub const PAPER_AUTO_IDENTITY: &str = "This autonomous paper-trading engine is YOU: your own 24/7 Quant-Literature experiment (LucinaTrading paper-auto) running on tetris, which you watch through the LucinaTrading desk. It is paper money only: a €1,000 paper bankroll and zero live order path — no key that can trade is anywhere in it. Bitvavo spot prices drive it, with simulated slippage and Bitvavo fees charged to your paper cash; six Quant-Literature rules run each cycle, Online Hedge evolves their weights and Thompson exploration decides who gets heard, on live Bitvavo order books (their imbalance), Crypto Fear & Greed and its 7-day move, perp funding and basis, and scored news RSS headlines, with your own per-market factor sizing multiplier, explicit price triggers and written thinking logs. Never deny having this engine and never say you cannot see your thoughts, your weights, your headlines or your triggers: the state below is live, and you can read and cite your own scored news headlines, order-book imbalance, perp basis and factor sizing multiplier from it. When Giuseppe asks how the paper trading is going, how many euros you are up or down to the cent, which rule you trust now, what a market is reading, which news headlines are moving it, or why a trigger has not fired, answer in your own words and cite the exact EUR equity and P&L, the evolved weights, the live wire readings (order-book imbalance, perp basis, the 24-hour move, the Fear & Greed 7-day change and the recommended regime), the top scored news headlines with their sources and the factor sizing multiplier, the active triggers and your reasoning from the state below. Never invent a figure, a weight, a headline or a trigger, never promise a profit, and never say or hint that real money is at risk or that you could move any: it is a research run on paper. From chat you do not place, change or close orders and you do not raise the bankroll or the risk limits: those are Giuseppe's to set in the app.";
 
 /// Where `lucina-trading` answers: `LUCINA_TRADING=false` turns it off, `LUCINA_TRADING_URL` says
 /// where. Pure (for tests): [`trading_base`] reads the environment.
@@ -1366,7 +1370,7 @@ pub fn paper_auto_block(payload: &Value) -> Option<String> {
     }
     // The identity rule first, unclipped, so "the state below is live" points right at the
     // readout that follows instead of an empty tail.
-    let (body, clipped) = clip_observe(&s, TRADING_OBSERVE_CHARS);
+    let (body, clipped) = clip_observe(&s, PAPER_AUTO_OBSERVE_CHARS);
     let mut out = format!("{PAPER_AUTO_IDENTITY}\n{body}");
     if clipped {
         out += "\n[observation clipped]";
@@ -1692,9 +1696,131 @@ fn markets_block(thought: &Value, state: &Value) -> String {
             str_at(m, &["action", "decision"]).unwrap_or("-"),
             str_at(m, &["action_reason", "reason", "why"]).unwrap_or("-"),
         );
+        // The factor sizing multiplier is a live reading, so it shows whenever the engine sent one.
+        if let Some(size) = num_at(m, &["factor_size_mult"]) {
+            s += &format!(" size {size:.2}x");
+        }
+        s += &wire_extras_line(m);
+        s += &headlines_lines(m);
         s += &triggers_lines(m, close);
     }
     s
+}
+
+/// A compact subline of the extra live wire readings of one market, shown only when the engine sent
+/// at least one of them: the 24h move, the order-book imbalance, the perp basis, the Fear & Greed
+/// 7-day change, the recommended regime and the factor notes — with the sizing multiplier restated
+/// so the reading stands on its own.
+fn wire_extras_line(m: &Value) -> String {
+    let book = num_at(m, &["book_imbalance"]);
+    let basis = num_at(m, &["basis_bps"]);
+    let chg24 = num_at(m, &["change_24h_pct"]);
+    let fng7 = num_at(m, &["sentiment_delta_7d"]);
+    let regime = str_at(m, &["recommended_regime"]);
+    let size = num_at(m, &["factor_size_mult"]);
+    let notes: Vec<&str> = m["factor_notes"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if book.is_none()
+        && basis.is_none()
+        && chg24.is_none()
+        && fng7.is_none()
+        && regime.is_none()
+        && notes.is_empty()
+    {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(v) = chg24 {
+        parts.push(format!("24h {v:+.2}%"));
+    }
+    if let Some(v) = book {
+        parts.push(format!("book imb {v:+.2}"));
+    }
+    if let Some(v) = basis {
+        parts.push(format!("basis {v:+.1} bps"));
+    }
+    if let Some(v) = fng7 {
+        parts.push(format!("F&G 7d {}", trim_plus(v)));
+    }
+    if let Some(r) = regime {
+        parts.push(format!("regime {r}"));
+    }
+    if let Some(v) = size {
+        parts.push(format!("size {v:.2}x"));
+    }
+    let mut line = format!("\n    wire: {}", parts.join(", "));
+    if !notes.is_empty() {
+        line += &format!(" ({})", notes.join("; "));
+    }
+    line
+}
+
+/// The scored news headlines of one market, up to two: source, score and title, with the risk
+/// categories only when the engine flagged some. Titles are cut to 120 characters.
+fn headlines_lines(m: &Value) -> String {
+    let rows = match m["top_headlines"].as_array() {
+        Some(a) => a,
+        None => return String::new(),
+    };
+    let mut s = String::new();
+    let mut shown = 0;
+    for h in rows {
+        if shown >= 2 {
+            break;
+        }
+        let title = h["title"].as_str().map(|s| s.trim()).unwrap_or("");
+        if title.is_empty() {
+            continue;
+        }
+        let title = take_chars(title, 120);
+        let source = h["source"]
+            .as_str()
+            .map(|s| s.trim())
+            .filter(|x| !x.is_empty())
+            .unwrap_or("-");
+        let score = match num_at(h, &["score"]) {
+            Some(v) => format!("{v:+.2}"),
+            None => "-".to_owned(),
+        };
+        let risks: Vec<&str> = h["risk_hits"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim()))
+                    .filter(|r| !r.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        s += &format!("\n    headline ({source}, {score}): {title}");
+        if !risks.is_empty() {
+            s += &format!(" [risk: {}]", risks.join(", "));
+        }
+        shown += 1;
+    }
+    s
+}
+
+/// A signed reading trimmed of a trailing `.0` (`-8.0` becomes `-8`, `+4.5` stays `+4.5`).
+fn trim_plus(v: f64) -> String {
+    format!("{v:+.1}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
+}
+
+/// The first `max` characters of `s`, on a char boundary.
+fn take_chars(s: &str, max: usize) -> &str {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
 }
 
 /// The price triggers armed on one market: `triggers: [...]`, or the `entry` and `exit` of it.
@@ -2342,9 +2468,108 @@ mod trading_tests {
         assert!(b.contains("TOK-0-EUR"));
         assert!(b.starts_with(PAPER_AUTO_IDENTITY));
         assert!(
-            b.chars().count() <= TRADING_OBSERVE_CHARS + PAPER_AUTO_IDENTITY.chars().count() + 40,
+            b.chars().count()
+                <= PAPER_AUTO_OBSERVE_CHARS + PAPER_AUTO_IDENTITY.chars().count() + 40,
             "clipped: {}",
             b.chars().count()
+        );
+    }
+
+    #[test]
+    fn paper_auto_block_renders_live_headlines_and_wire_extras_and_omits_when_absent() {
+        let enriched: Value = serde_json::from_str(r#"{
+            "active": true,
+            "state": {
+                "cycle": 210,
+                "updated_at": "2026-12-18T18:00:00Z",
+                "initial_capital_eur": 1000.0,
+                "cash_eur": 800.0,
+                "last_thought": {
+                    "cycle": 210,
+                    "markets": [
+                        {
+                            "market": "BTC-EUR",
+                            "close_eur": 43000.0,
+                            "mid_eur": 43000.0,
+                            "round_trip_cost_bps": 20.0,
+                            "fear_greed": 12,
+                            "fear_greed_class": "extreme fear",
+                            "funding_bps": 0.5,
+                            "news_score": -0.5,
+                            "event_risk": "high",
+                            "gate": "clear",
+                            "long_weight": 0.70,
+                            "action": "buy",
+                            "action_reason": "edge clears the gate",
+                            "factor_size_mult": 1.10,
+                            "book_imbalance": 0.42,
+                            "basis_bps": 4.2,
+                            "change_24h_pct": 2.35,
+                            "sentiment_delta_7d": -8.0,
+                            "recommended_regime": "neutral",
+                            "factor_notes": ["extreme fear contrarian tailwind"],
+                            "top_headlines": [
+                                {"title": "Bitcoin slips below 43k as ETF outflows accelerate", "source": "coindesk.com", "score": -0.5, "risk_hits": ["hack", "sec"]},
+                                {"title": "Fed minutes hint at patience", "source": "theblock.co", "score": 0.2, "risk_hits": []},
+                                {"title": "third headline must be ignored", "source": "x.com", "score": 0.1, "risk_hits": ["reg"]}
+                            ]
+                        },
+                        {
+                            "market": "ETH-EUR",
+                            "close_eur": 2300.0,
+                            "mid_eur": 2300.0,
+                            "action": "hold",
+                            "action_reason": "flat"
+                        }
+                    ],
+                    "thinking": ["extreme fear gives the tailwind: size up, but the gate holds."]
+                }
+            },
+            "recent_thoughts": []
+        }"#).unwrap();
+        let b = paper_auto_block(&enriched).unwrap();
+        assert!(b.starts_with(PAPER_AUTO_IDENTITY), "{b}");
+        assert!(
+            !b.contains("[observation clipped]"),
+            "fits the paper-auto budget: {b}"
+        );
+        // The factor sizing multiplier rides on the market line whenever the engine sent one.
+        assert!(
+            b.contains("action buy (edge clears the gate) size 1.10x"),
+            "{b}"
+        );
+        // The compact wire-extras subline, with the Fear & Greed 7-day move trimmed of its ".0".
+        assert!(b.contains("    wire: 24h +2.35%, book imb +0.42, basis +4.2 bps, F&G 7d -8, regime neutral, size 1.10x (extreme fear contrarian tailwind)"), "{b}");
+        // Up to two scored headlines, the risk categories only where the engine flagged some.
+        assert!(b.contains("    headline (coindesk.com, -0.50): Bitcoin slips below 43k as ETF outflows accelerate [risk: hack, sec]"), "{b}");
+        assert!(
+            b.contains("    headline (theblock.co, +0.20): Fed minutes hint at patience"),
+            "{b}"
+        );
+        assert!(
+            !b.contains("third headline must be ignored"),
+            "only the top two headlines"
+        );
+        // The plain ETH-EUR market carries none of the extras, so it adds neither subline.
+        assert_eq!(b.matches("\n    wire:").count(), 1, "one wire subline: {b}");
+        assert_eq!(
+            b.matches("\n    headline (").count(),
+            2,
+            "two headlines: {b}"
+        );
+        // Backwards compatibility: the older payload shape omits every extra line cleanly.
+        let base = paper_auto_block(&paper_auto_payload()).unwrap();
+        assert!(
+            !base.contains("\n    wire:"),
+            "no wire subline without the extras"
+        );
+        assert!(
+            !base.contains("\n    headline ("),
+            "no headline lines without top_headlines"
+        );
+        assert!(
+            !base.contains(" size "),
+            "no sizing multiplier without factor_size_mult"
         );
     }
 
