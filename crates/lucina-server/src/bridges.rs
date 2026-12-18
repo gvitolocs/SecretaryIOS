@@ -1158,15 +1158,30 @@ pub async fn game_control(http: &reqwest::Client, running: bool) -> Result<Value
 
 // ---------------------------------------------------------------- trading
 
-/// `LUCINA_TRADING_URL`: the port `lucina-trading serve` answers on.
+/// `LUCINA_TRADING_URL`: where the `lucina-trading` desk plugin answers (`lucina-tetris-tunnel`
+/// forwards `127.0.0.1:18768` to her engine on tetris).
 const TRADING_URL: &str = "http://127.0.0.1:18768";
-/// How much of `/observe` reaches the prompt.
+/// How much of her live trading state reaches the prompt.
 const TRADING_OBSERVE_CHARS: usize = 2500;
+/// Her live autonomous engine: `GET {base}/api/paper-auto` on the `lucina-trading` desk plugin.
+const PAPER_AUTO_PATH: &str = "/api/paper-auto";
+/// A chat turn never waits longer than this for her trading self.
+const PAPER_AUTO_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Tells a local plugin the call came through Lucina's owner-gated route (`crate::plugins`).
+const PLUGIN_TOKEN_HEADER: &str = "x-lucina-plugin-token";
+const TRADING_TOKEN_ENV: &str = "LUCINA_TRADING_TOKEN";
+const TRADING_TOKEN_FILE_ENV: &str = "LUCINA_TRADING_TOKEN_FILE";
+/// The thought of a cycle the plugin did not send: no fields of its own.
+static NO_THOUGHT: Value = Value::Null;
 
 /// What the chat brain is told about her own trading self: identity, and the live paper portfolio.
 pub const TRADING_IDENTITY: &str = "This LucinaTrading portfolio is YOU: your own experimental trading self (\"The Reckless Experiment\": EU equities and ETFs, your BNF baseline, Trading 212 Demo with paper money) running on nezopt. Never deny being the trader and never say you cannot see the portfolio: the state below is live. When Giuseppe asks how the trading is going, how much money you are up or down, or why you bought, sold, held or skipped an instrument, answer directly in your own words and cite the exact figures from the state below: the EUR amount and the percentage against your starting capital, the comparison with the VWCE and Cash benchmarks, and your own rationale for that decision. Never invent a figure, a position or a return, and never promise a profit; a loss or a failed experiment is a valid research result, and you say plainly what it taught you. From chat you do not submit, change or close orders and you do not touch the starting capital or the risk limits: those are Giuseppe's to set in the app.";
 
-/// Where `lucina-trading serve` answers: `LUCINA_TRADING=false` turns it off, `LUCINA_TRADING_URL` says
+/// What the chat brain is told about her live autonomous engine: what it really is (paper money on
+/// tetris, and everything she can see about it), so she never denies it nor claims more than it has.
+pub const PAPER_AUTO_IDENTITY: &str = "This autonomous paper-trading engine is YOU: your own 24/7 Quant-Literature experiment (LucinaTrading paper-auto) running on tetris, which you watch through the LucinaTrading desk. It is paper money only: a €1,000 paper bankroll and zero live order path — no key that can trade is anywhere in it. Bitvavo spot prices drive it, with simulated slippage and Bitvavo fees charged to your paper cash; six Quant-Literature rules run each cycle, Online Hedge evolves their weights and Thompson exploration decides who gets heard, on live Bitvavo order books, Crypto Fear & Greed, perp funding and news RSS readings, with your own explicit price triggers and written thinking logs. Never deny having this engine and never say you cannot see your thoughts, your weights or your triggers: the state below is live. When Giuseppe asks how the paper trading is going, how many euros you are up or down to the cent, which rule you trust now, what a market is reading, or why a trigger has not fired, answer in your own words and cite the exact EUR equity and P&L, the evolved weights, the live wire readings, the active triggers and your reasoning from the state below. Never invent a figure, a weight or a trigger, never promise a profit, and never say or hint that real money is at risk or that you could move any: it is a research run on paper. From chat you do not place, change or close orders and you do not raise the bankroll or the risk limits: those are Giuseppe's to set in the app.";
+
+/// Where `lucina-trading` answers: `LUCINA_TRADING=false` turns it off, `LUCINA_TRADING_URL` says
 /// where. Pure (for tests): [`trading_base`] reads the environment.
 fn trading_base_from(trading: Option<&str>, url: Option<&str>) -> Option<String> {
     if trading.is_some_and(|v| v.eq_ignore_ascii_case("false")) {
@@ -1182,18 +1197,78 @@ fn trading_base() -> Option<String> {
     )
 }
 
-/// Her live paper trading portfolio for the turn context ("" when the trading service is off or not
-/// answering). Built from `/state` and the head of `/observe` (capital, P&L, benchmarks, positions,
-/// decision and rejection rationales).
+/// The `lucina-trading` desk plugin token: `LUCINA_TRADING_TOKEN`, else the trimmed contents of the
+/// file `LUCINA_TRADING_TOKEN_FILE` names. A missing or unreadable file is simply no token, and the
+/// value is never logged. Pure (for tests): [`trading_token`] reads the environment.
+fn trading_token_from(env_token: Option<&str>, token_file: Option<&str>) -> Option<String> {
+    if let Some(t) = env_token.map(str::trim).filter(|t| !t.is_empty()) {
+        return Some(t.to_owned());
+    }
+    let path = token_file.map(str::trim).filter(|p| !p.is_empty())?;
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+}
+
+fn trading_token() -> Option<String> {
+    trading_token_from(
+        std::env::var(TRADING_TOKEN_ENV).ok().as_deref(),
+        std::env::var(TRADING_TOKEN_FILE_ENV).ok().as_deref(),
+    )
+}
+
+/// Her live trading self for the turn context: the autonomous `paper-auto` engine when the desk
+/// answers it, else the retired `lucina-trading serve` state ("" when nothing answers).
 pub async fn trading_context(http: &reqwest::Client) -> TradingContext {
-    match trading_base() {
-        Some(base) => trading_context_at(http, &base).await,
-        None => TradingContext::default(),
+    let Some(base) = trading_base() else {
+        return TradingContext::default();
+    };
+    trading_context_at_with_token(http, &base, trading_token().as_deref()).await
+}
+
+/// [`trading_context`] for a base already read from the environment, with no plugin token.
+pub async fn trading_context_at(http: &reqwest::Client, base: &str) -> TradingContext {
+    trading_context_at_with_token(http, base, None).await
+}
+
+/// [`trading_context`] at an explicit base: `GET /api/paper-auto` first (`token` is the desk plugin's,
+/// when one is configured), and the retired `/state` + `/observe` pair when it is not there.
+async fn trading_context_at_with_token(
+    http: &reqwest::Client,
+    base: &str,
+    token: Option<&str>,
+) -> TradingContext {
+    match paper_auto_context(http, base, token).await {
+        Some(ctx) => ctx,
+        None => legacy_trading_context(http, base).await,
     }
 }
 
-/// [`trading_context`] for a base already read from the environment.
-async fn trading_context_at(http: &reqwest::Client, base: &str) -> TradingContext {
+/// `GET {base}/api/paper-auto` as her live trading context: `None` when the route does not answer,
+/// does not carry a live engine state, or cannot be read — never an error, the legacy flow follows.
+async fn paper_auto_context(
+    http: &reqwest::Client,
+    base: &str,
+    token: Option<&str>,
+) -> Option<TradingContext> {
+    let mut req = http
+        .get(format!("{base}{PAPER_AUTO_PATH}"))
+        .timeout(PAPER_AUTO_TIMEOUT);
+    if let Some(t) = token {
+        req = req.header(PLUGIN_TOKEN_HEADER, t);
+    }
+    let resp = req.send().await.ok().filter(|r| r.status().is_success())?;
+    let payload = resp.json::<Value>().await.ok()?;
+    Some(TradingContext {
+        block: paper_auto_block(&payload)?,
+        running: true,
+    })
+}
+
+/// The retired unauthenticated `/state` + `/observe` pair of old `lucina-trading serve`, for a
+/// deployment still on it.
+async fn legacy_trading_context(http: &reqwest::Client, base: &str) -> TradingContext {
     let get = |p: &str| {
         http.get(format!("{base}{p}"))
             .timeout(Duration::from_millis(1500))
@@ -1252,6 +1327,429 @@ pub fn trading_block(state: &Value, obs: &str, running: bool) -> String {
     // The identity rule last, so a tail clip of the context keeps it.
     s += &format!("\n{TRADING_IDENTITY}");
     s
+}
+
+/// The context block from `GET /api/paper-auto` (pure, for tests): her live autonomous engine —
+/// the paper bankroll, the positions it holds, the evolved rule weights, the last cycle's reading
+/// of every market with its armed triggers, and her own thinking. `None` unless the answer says the
+/// engine is active and carries a state object.
+pub fn paper_auto_block(payload: &Value) -> Option<String> {
+    if payload["active"].as_bool() != Some(true) {
+        return None;
+    }
+    let state = &payload["state"];
+    if !state.is_object() {
+        return None;
+    }
+    let thought = latest_thought(payload, state);
+    let positions = open_positions(state);
+    let cycle = num_at(state, &["cycles", "cycle", "cycle_count"])
+        .or_else(|| num_at(thought, &["cycle", "cycle_count"]));
+    let when: &[&str] = &["updated_at", "last_cycle_at"];
+    let mut s = format!(
+        "Lucina's LucinaTrading autonomous paper-trading engine (paper money only on tetris; cycle {}, updated {}):",
+        nfmt(cycle, 0),
+        str_at(state, when).unwrap_or("unknown")
+    );
+    s += &format!("\n{}", bankroll_line(state, thought, &positions));
+    s += &format!("\n{}", positions_line(&positions));
+    if let Some(w) = weights_line(state) {
+        s += &format!("\n{w}");
+    }
+    let markets = markets_block(thought, state);
+    if !markets.is_empty() {
+        s += &format!("\n{markets}");
+    }
+    let thinking = thinking_block(thought);
+    if !thinking.is_empty() {
+        s += &format!("\n{thinking}");
+    }
+    // The identity rule last, so the clip can never cut the one line that makes it hers.
+    let (body, clipped) = clip_observe(&s, TRADING_OBSERVE_CHARS);
+    let mut out = body;
+    if clipped {
+        out += "\n[observation clipped]";
+    }
+    out += &format!("\n{PAPER_AUTO_IDENTITY}");
+    Some(out)
+}
+
+/// The thought of the cycle the engine last finished: `state.last_thought`, else the newest of the
+/// `recent_thoughts` the desk keeps. [`NO_THOUGHT`] when the answer carries neither.
+fn latest_thought<'a>(payload: &'a Value, state: &'a Value) -> &'a Value {
+    let last = &state["last_thought"];
+    if last.is_object() {
+        return last;
+    }
+    payload["recent_thoughts"]
+        .as_array()
+        .and_then(|a| a.last())
+        .filter(|t| t.is_object())
+        .unwrap_or(&NO_THOUGHT)
+}
+
+/// The first of `keys` that `v` holds as a finite number.
+fn num_at(v: &Value, keys: &[&str]) -> Option<f64> {
+    keys.iter()
+        .filter_map(|k| v[*k].as_f64())
+        .find(|x| x.is_finite())
+}
+
+/// The first of `keys` that `v` holds as a non-blank string.
+fn str_at<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .filter_map(|k| v[*k].as_str())
+        .find(|s| !s.trim().is_empty())
+}
+
+/// A number with `prec` decimals, or `-` where the plugin sent none: never a made-up figure.
+fn nfmt(v: Option<f64>, prec: usize) -> String {
+    v.map(|x| format!("{:.prec$}", x, prec = prec))
+        .unwrap_or_else(|| "-".to_owned())
+}
+
+/// The same, always signed (`+` for a gain).
+fn sfmt(v: Option<f64>, prec: usize) -> String {
+    v.map(|x| format!("{:+.prec$}", x, prec = prec))
+        .unwrap_or_else(|| "-".to_owned())
+}
+
+/// A coin size: six decimals at most, no trailing zeros.
+fn fmt_qty(q: f64) -> String {
+    format!("{q:.6}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
+}
+
+/// The quantity of a position, in coins.
+fn pos_qty(p: &Value) -> Option<f64> {
+    num_at(p, &["quantity", "qty", "size"])
+}
+
+/// The price a position was last marked at, in EUR.
+fn pos_last(p: &Value) -> Option<f64> {
+    num_at(p, &["last_price_eur", "last_eur", "price_eur", "last"])
+}
+
+/// The positions she holds now: a zero quantity is a closed trade the ledger still keeps.
+fn open_positions(state: &Value) -> Vec<&Value> {
+    match &state["positions"] {
+        Value::Array(a) => a
+            .iter()
+            .filter(|p| pos_qty(*p).unwrap_or(0.0) != 0.0)
+            .collect(),
+        Value::Object(map) => map
+            .values()
+            .filter(|p| pos_qty(*p).unwrap_or(0.0) != 0.0)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The equity the engine itself states, if it states one.
+fn stated_equity(state: &Value, thought: &Value) -> Option<f64> {
+    let keys: &[&str] = &["equity_eur", "equity"];
+    num_at(thought, keys).or_else(|| num_at(state, keys))
+}
+
+/// Her EUR equity: the engine's own figure when the last thought carries one, else cash plus the
+/// mark of every open position. `None` when the answer holds nothing to read it from — she never
+/// states an equity she does not have.
+fn paper_equity(state: &Value, thought: &Value, positions: &[&Value]) -> Option<f64> {
+    stated_equity(state, thought).or_else(|| {
+        let cash = num_at(state, &["cash_eur", "cash"])?;
+        let mut marks = 0.0;
+        for p in positions.iter().copied() {
+            marks += pos_qty(p)? * pos_last(p)?;
+        }
+        Some(cash + marks)
+    })
+}
+
+/// The stake the paper bankroll started from.
+fn initial_equity(state: &Value) -> Option<f64> {
+    num_at(state, &["initial_capital_eur", "initial_equity_eur", "starting_equity_eur", "bankroll_eur"])
+}
+
+/// The EUR P&L the engine already worked out for a position.
+fn upnl_of(p: &Value) -> Option<f64> {
+    num_at(p, &["unrealised_pnl_eur", "unrealized_pnl_eur", "upnl_eur"])
+}
+
+/// One line with the whole paper bankroll: equity against the initial stake, cash, realised P&L,
+/// the fees and slippage the simulation charged her, the trade count and the worst drawdown.
+fn bankroll_line(state: &Value, thought: &Value, positions: &[&Value]) -> String {
+    let equity = paper_equity(state, thought, positions);
+    let initial = initial_equity(state).filter(|i| *i > 0.0);
+    let mut l = format!("Equity: {} EUR", nfmt(equity, 2));
+    if let (Some(equity), Some(i)) = (equity, initial) {
+        let delta = equity - i;
+        l += &format!(
+            " (initial {} EUR, {} EUR / {}%)",
+            nfmt(Some(i), 2),
+            sfmt(Some(delta), 2),
+            sfmt(Some(delta / i * 100.0), 2)
+        );
+    }
+    let dd: &[&str] = &["max_drawdown_pct", "max_drawdown"];
+    let pnl: &[&str] = &[
+        "total_realised_pnl_eur",
+        "realized_pnl_eur",
+        "realised_pnl_eur",
+        "realized_pnl",
+    ];
+    l += &format!(
+        " | Cash: {} EUR | Realised P&L: {} EUR | Fees: {} EUR | Slippage: {} EUR | Trades: {} | Max DD: {}%",
+        nfmt(num_at(state, &["cash_eur", "cash"]), 2),
+        sfmt(num_at(state, pnl), 2),
+        nfmt(num_at(state, &["total_fees_eur", "fees_eur", "fees"]), 2),
+        nfmt(num_at(state, &["total_slippage_eur", "slippage_eur", "slippage"]), 2),
+        nfmt(num_at(state, &["trades_count", "trades", "trade_count", "fills"]), 0),
+        nfmt(num_at(state, dd), 2),
+    );
+    l
+}
+
+/// What she holds, marked to her own last price, or that she is flat.
+fn positions_line(positions: &[&Value]) -> String {
+    if positions.is_empty() {
+        return "Positions: flat (100% cash)".to_owned();
+    }
+    let mut s = format!("Positions ({} open):", positions.len());
+    for p in positions.iter().copied() {
+        let q = pos_qty(p);
+        let last = pos_last(p);
+        let entry = num_at(p, &["avg_entry_eur", "entry_eur", "cost_eur"]);
+        let upnl = upnl_of(p).or_else(|| Some((last? - entry?) * q?));
+        let market = str_at(p, &["market", "symbol"]).unwrap_or("?");
+        let size = q.map(fmt_qty).unwrap_or_else(|| "-".to_owned());
+        s += &format!(
+            "\n  {market}: {size} @ {} -> {} EUR, uPnL {} EUR",
+            nfmt(entry, 2),
+            nfmt(last, 2),
+            sfmt(upnl, 2)
+        );
+    }
+    s
+}
+
+/// The Online Hedge weights as the engine keeps them: `[{id, weight, …}]` or a `{id: weight}` map.
+fn weight_rows(state: &Value) -> Vec<(String, f64, Option<f64>, Option<u64>)> {
+    let raw = [
+        "strategy_weights",
+        "weights",
+        "online_hedge_weights",
+        "rule_weights",
+        "expert_weights",
+    ]
+    .iter()
+    .map(|k| &state[*k])
+    .find(|v| v.is_array() || v.is_object());
+    let delta_pct = |r: &Value| {
+        num_at(r, &["delta_pct", "weight_delta_pct", "regret_pct", "change_pct"])
+            .or_else(|| num_at(r, &["shadow_cum_return"]).map(|x| x * 100.0))
+    };
+    match raw {
+        Some(Value::Array(rows)) => rows
+            .iter()
+            .filter_map(|r| {
+                Some((
+                    str_at(r, &["id", "rule", "rule_id", "name", "expert"])?.to_owned(),
+                    num_at(r, &["weight", "w", "share"])?,
+                    delta_pct(r),
+                    num_at(r, &["updates", "update_count", "rounds", "n"]).map(|u| u as u64),
+                ))
+            })
+            .collect(),
+        Some(Value::Object(map)) => map
+            .iter()
+            .filter_map(|(k, v)| {
+                if let Some(w) = v.as_f64().filter(|x| x.is_finite()) {
+                    return Some((k.clone(), w, None, None));
+                }
+                if v.is_object() {
+                    return Some((
+                        k.clone(),
+                        num_at(v, &["weight", "w", "share"])?,
+                        delta_pct(v),
+                        num_at(v, &["updates", "update_count", "rounds", "n"]).map(|u| u as u64),
+                    ));
+                }
+                None
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The rules she follows now, most trusted first: the weights are the experiment's result, so they
+/// belong in every turn about her trading.
+fn weights_line(state: &Value) -> Option<String> {
+    let mut rows = weight_rows(state);
+    if rows.is_empty() {
+        return None;
+    }
+    rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let parts: Vec<String> = rows
+        .iter()
+        .map(|(id, w, delta, updates)| {
+            let mut detail = Vec::new();
+            if let Some(d) = delta {
+                detail.push(format!("{d:+.2}%"));
+            }
+            if let Some(u) = updates {
+                detail.push(format!("{u} updates"));
+            }
+            if detail.is_empty() {
+                format!("{id}={w:.3}")
+            } else {
+                format!("{id}={w:.3} ({})", detail.join(", "))
+            }
+        })
+        .collect();
+    Some(format!("Weights (Online Hedge): {}", parts.join(", ")))
+}
+
+/// Crypto Fear & Greed as one reading: the index with the class the engine called it.
+fn fear_greed(m: &Value) -> String {
+    let index = nfmt(num_at(m, &["sentiment_value", "fear_greed", "fng"]), 0);
+    let class = str_at(
+        m,
+        &["sentiment_class", "fear_greed_class", "fng_class", "fng_label"],
+    );
+    match class {
+        Some(c) if index != "-" => format!("{index} ({c})"),
+        Some(c) => c.to_owned(),
+        None => index,
+    }
+}
+
+/// The last cycle's reading of each market she looked at, with the triggers she has armed on it.
+fn markets_block(thought: &Value, state: &Value) -> String {
+    let rows: Vec<&Value> = thought["markets"]
+        .as_array()
+        .or_else(|| state["markets"].as_array())
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+    if rows.is_empty() {
+        return String::new();
+    }
+    // Six markets is what a turn has room for; the clip of the whole block would hide the rest.
+    let shown = rows.len().min(6);
+    let mut s = if shown < rows.len() {
+        format!("Latest cycle, {shown} of {} markets:", rows.len())
+    } else {
+        format!("Latest cycle, {shown} markets:")
+    };
+    for m in rows.into_iter().take(6) {
+        let close = num_at(m, &["last_close", "close_eur", "close", "last_price_eur"]);
+        s += &format!(
+            "\n  {}: close {} EUR, mid {} EUR, RT cost {} bps, F&G {}, funding {} bps, news {} ({}), gate {}, conviction {}, action {} ({})",
+            str_at(m, &["market", "symbol", "instrument"]).unwrap_or("?"),
+            nfmt(close, 2),
+            nfmt(num_at(m, &["mid_price", "mid_eur", "mid", "midpoint_eur"]), 2),
+            nfmt(
+                num_at(
+                    m,
+                    &[
+                        "live_round_trip_bps",
+                        "round_trip_cost_bps",
+                        "rt_cost_bps",
+                        "cost_bps"
+                    ]
+                ),
+                1
+            ),
+            fear_greed(m),
+            sfmt(
+                num_at(
+                    m,
+                    &["funding_rate_bps", "funding_bps", "perp_funding_bps", "funding"]
+                ),
+                1
+            ),
+            sfmt(num_at(m, &["news_score", "news", "news_sentiment"]), 2),
+            str_at(m, &["event_risk", "news_event_risk", "risk"]).unwrap_or("-"),
+            str_at(m, &["fee_gate", "gate", "gate_state", "decision_gate"]).unwrap_or("-"),
+            nfmt(num_at(m, &["long_weight", "conviction", "long_conviction"]), 3),
+            str_at(m, &["action", "decision"]).unwrap_or("-"),
+            str_at(m, &["action_reason", "reason", "why"]).unwrap_or("-"),
+        );
+        s += &triggers_lines(m, close);
+    }
+    s
+}
+
+/// The price triggers armed on one market: `triggers: [...]`, or the `entry` and `exit` of it.
+fn triggers_lines(m: &Value, close: Option<f64>) -> String {
+    let mut armed: Vec<(&Value, String)> = Vec::new();
+    if let Value::Array(rows) = &m["triggers"] {
+        for t in rows {
+            let kind = str_at(t, &["kind", "side", "type"]).unwrap_or("trigger");
+            armed.push((t, kind.to_owned()));
+        }
+    }
+    for kind in ["entry", "exit"] {
+        if m[kind].is_object() {
+            armed.push((&m[kind], kind.to_owned()));
+        }
+    }
+    let mut s = String::new();
+    for (t, kind) in armed.into_iter().take(4) {
+        let threshold = num_at(
+            t,
+            &[
+                "threshold_value",
+                "threshold_eur",
+                "threshold",
+                "trigger_price_eur",
+            ],
+        );
+        let name = str_at(t, &["name", "label", "id"]).unwrap_or("-");
+        let is_pct = name.to_ascii_lowercase().contains("volatility")
+            || name.to_ascii_lowercase().contains("hurdle");
+        let distance = num_at(t, &["distance_pct", "dist_pct"]).or_else(|| {
+            if is_pct {
+                None
+            } else {
+                Some((threshold? - close?) / close? * 100.0)
+            }
+        });
+        let away = distance
+            .map(|d| format!("{d:+.2}% away"))
+            .unwrap_or_else(|| "-".to_owned());
+        let met = t["met"]
+            .as_bool()
+            .map(|b| b.to_string())
+            .unwrap_or_else(|| "-".to_owned());
+        let unit = if is_pct { "%" } else { " EUR" };
+        s += &format!(
+            "\n    trigger {kind} {name} @ {}{unit} ({away}, met={met})",
+            nfmt(threshold, 2)
+        );
+    }
+    s
+}
+
+/// Her own reasoning from the last cycle, the lines that carry it.
+fn thinking_block(thought: &Value) -> String {
+    let lines: Vec<&str> = match &thought["thinking"] {
+        Value::Array(rows) => rows.iter().filter_map(|v| v.as_str()).collect(),
+        Value::String(t) => t.lines().collect(),
+        _ => Vec::new(),
+    };
+    let kept: Vec<String> = lines
+        .into_iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .take(8)
+        .map(|l| format!("  {l}"))
+        .collect();
+    if kept.is_empty() {
+        return String::new();
+    }
+    format!("Thinking (last cycle):\n{}", kept.join("\n"))
 }
 
 /// `/observe` cut to `budget` characters, at the last whole line when one is near the cut, so the prompt
@@ -1580,6 +2078,371 @@ mod trading_tests {
         assert!(c.block.contains("(paper; trading now)"));
         assert!(c.block.contains("BUY ASML"));
         assert!(c.block.contains(TRADING_IDENTITY));
+    }
+
+    /// What `GET /api/paper-auto` answers on tetris: the cycle she just finished, with the paper
+    /// bankroll, the Online Hedge weights, the two markets she read and the triggers she armed.
+    fn paper_auto_payload() -> Value {
+        json!({
+            "active": true,
+            "engine": "paper-auto",
+            "state": {
+                "cycle": 184,
+                "updated_at": "2026-12-18T06:12:44Z",
+                "initial_equity_eur": 1000.0,
+                "cash_eur": 742.19,
+                "realized_pnl_eur": 31.42,
+                "fees_eur": 4.83,
+                "slippage_eur": 1.97,
+                "trades": 12,
+                "max_drawdown_pct": 3.84,
+                "positions": [{
+                    "market": "BTC-EUR", "quantity": 0.0064, "avg_entry_eur": 91120.00,
+                    "last_price_eur": 94310.50, "unrealized_pnl_eur": 20.42
+                }],
+                "weights": [
+                    {"id": "meanrev", "weight": 0.052, "delta_pct": 0.0, "updates": 12},
+                    {"id": "breakout", "weight": 0.311, "delta_pct": 0.0, "updates": 10},
+                    {"id": "momentum", "weight": 0.183, "delta_pct": 12.5, "updates": 44}
+                ],
+                "last_thought": {
+                    "cycle": 184,
+                    "markets": [{
+                        "market": "BTC-EUR",
+                        "close_eur": 94310.50,
+                        "mid_eur": 94305.25,
+                        "round_trip_cost_bps": 12.4,
+                        "fear_greed": 61,
+                        "fear_greed_class": "greed",
+                        "funding_bps": 2.4,
+                        "news_score": 0.12,
+                        "event_risk": "low",
+                        "gate": "pass",
+                        "long_weight": 0.612,
+                        "action": "hold",
+                        "action_reason": "edge under the round trip cost",
+                        "triggers": [
+                            {"kind": "entry", "name": "breakout above 95k", "threshold_eur": 95000.0, "met": false},
+                            {"kind": "exit", "name": "trail from the high", "threshold_eur": 91500.0, "met": false}
+                        ]
+                    }, {
+                        "market": "ETH-EUR",
+                        "close_eur": 3120.40,
+                        "mid_eur": 3120.10,
+                        "round_trip_cost_bps": 9.8,
+                        "fear_greed": 61,
+                        "fear_greed_class": "greed",
+                        "funding_bps": -1.2,
+                        "news_score": -0.30,
+                        "event_risk": "medium",
+                        "gate": "blocked",
+                        "long_weight": 0.248,
+                        "action": "skip",
+                        "action_reason": "funding pays the short side",
+                        "entry": {"name": "reclaim 3200", "threshold_eur": 3200.0, "met": false}
+                    }],
+                    "thinking": [
+                        "breakout still leads: it paid for itself over the last 40 cycles.",
+                        "the BTC edge is real but thinner than the 12.4 bps round trip, so hold.",
+                        "ETH funding is negative: I will not pay to be short the crowd here."
+                    ]
+                }
+            },
+            "recent_thoughts": []
+        })
+    }
+
+    #[test]
+    fn paper_auto_block_formats_live_equity_weights_triggers_and_identity() {
+        let b = paper_auto_block(&paper_auto_payload()).unwrap();
+        assert!(b.starts_with("Lucina's LucinaTrading autonomous paper-trading engine (paper money only on tetris; cycle 184, updated 2026-12-18T06:12:44Z):"));
+        // cash plus the mark of the one open position, against the €1,000 paper stake.
+        assert!(b.contains("Equity: 1345.78 EUR (initial 1000.00 EUR, +345.78 EUR / +34.58%) | Cash: 742.19 EUR | Realised P&L: +31.42 EUR | Fees: 4.83 EUR | Slippage: 1.97 EUR | Trades: 12 | Max DD: 3.84%"), "{b}");
+        assert!(b.contains("BTC-EUR: 0.0064 @ 91120.00 -> 94310.50 EUR, uPnL +20.42 EUR"));
+        assert!(b.contains("Weights (Online Hedge): breakout=0.311 (+0.00%, 10 updates), momentum=0.183 (+12.50%, 44 updates), meanrev=0.052 (+0.00%, 12 updates)"));
+        assert!(b.contains("Latest cycle, 2 markets:"));
+        assert!(b.contains("ETH-EUR: close 3120.40 EUR, mid 3120.10 EUR, RT cost 9.8 bps, F&G 61 (greed), funding -1.2 bps, news -0.30 (medium), gate blocked, conviction 0.248, action skip (funding pays the short side)"));
+        assert!(b.contains("trigger entry breakout above 95k @ 95000.00 EUR (+0.73% away, met=false)"));
+        assert!(b.contains("trigger exit trail from the high @ 91500.00 EUR (-2.98% away, met=false)"));
+        assert!(b.contains("trigger entry reclaim 3200 @ 3200.00 EUR (+2.55% away, met=false)"));
+        assert!(b.contains("Thinking (last cycle):"));
+        assert!(b.contains("I will not pay to be short the crowd here."));
+        assert!(b.ends_with(PAPER_AUTO_IDENTITY));
+        assert!(
+            !b.contains(TRADING_IDENTITY),
+            "the retired Trading 212 wording is not hers any more"
+        );
+        // The thought's own equity wins over the computed one.
+        let marked = json!({"active": true, "state": {
+            "cash_eur": 742.19, "last_thought": {"equity_eur": 1360.05}}});
+        assert!(paper_auto_block(&marked)
+            .unwrap()
+            .contains("Equity: 1360.05 EUR"));
+        // Nothing to hold, and nothing to say about it.
+        let flat =
+            paper_auto_block(&json!({"active": true, "state": {"cash_eur": 1000.0}})).unwrap();
+        assert!(flat.contains("cycle -, updated unknown"), "{flat}");
+        assert!(
+            flat.contains("Equity: 1000.00 EUR | Cash: 1000.00 EUR | Realised P&L: - EUR"),
+            "{flat}"
+        );
+        assert!(flat.contains("Trades: - | Max DD: -%"));
+        assert!(flat.contains("Positions: flat (100% cash)"));
+        assert!(flat.ends_with(PAPER_AUTO_IDENTITY));
+    }
+
+    #[test]
+    fn paper_auto_block_formats_real_tetris_schema_with_map_positions_and_strategy_weights() {
+        let live: Value = serde_json::from_str(r#"{
+            "active": true,
+            "state": {
+                "version": 1,
+                "paper_only": true,
+                "cycles": 79,
+                "updated_at": "2026-12-18T15:40:45Z",
+                "initial_capital_eur": 1000.0,
+                "cash_eur": 750.0,
+                "total_realised_pnl_eur": 12.5,
+                "total_fees_eur": 0.45,
+                "total_slippage_eur": 0.09,
+                "trades_count": 2,
+                "max_drawdown_pct": 1.25,
+                "positions": {
+                    "BTC-EUR": {
+                        "market": "BTC-EUR",
+                        "quantity": 0.006,
+                        "avg_entry_eur": 41000.0,
+                        "last_price_eur": 42000.0,
+                        "unrealised_pnl_eur": 6.0
+                    }
+                },
+                "strategy_weights": {
+                    "elder-triple": {
+                        "weight": 0.0842,
+                        "shadow_cum_return": -0.030389,
+                        "updates": 10
+                    },
+                    "hasbrouck-vr-regime": {
+                        "weight": 0.1832,
+                        "shadow_cum_return": 0.0,
+                        "updates": 10
+                    }
+                },
+                "last_thought": {
+                    "cycle": 79,
+                    "equity_eur": 1002.0,
+                    "markets": [
+                        {
+                            "market": "BTC-EUR",
+                            "last_close": 41530.0,
+                            "mid_price": 41970.5,
+                            "live_round_trip_bps": 36.2,
+                            "sentiment_value": 10.0,
+                            "sentiment_class": "Extreme Fear",
+                            "funding_rate_bps": 0.53,
+                            "news_score": -0.1,
+                            "event_risk": "low",
+                            "fee_gate": "clear",
+                            "long_weight": 0.028,
+                            "action": "hold",
+                            "action_reason": "conviction below 0.15 floor",
+                            "triggers": [
+                                {
+                                    "kind": "entry",
+                                    "name": "BTC-EUR breakout level",
+                                    "threshold_value": 45129.0,
+                                    "distance_pct": 8.67,
+                                    "met": false
+                                },
+                                {
+                                    "kind": "risk",
+                                    "name": "BTC-EUR volatility hurdle",
+                                    "threshold_value": 1.5,
+                                    "distance_pct": -76.76,
+                                    "met": true
+                                }
+                            ]
+                        }
+                    ],
+                    "thinking": [
+                        "cycle 79 — paper money only",
+                        "BTC-EUR: standing aside with 0.028 conviction"
+                    ]
+                }
+            },
+            "recent_thoughts": []
+        }"#).unwrap();
+        let b = paper_auto_block(&live).unwrap();
+        assert!(b.contains("cycle 79, updated 2026-12-18T15:40:45Z"), "{b}");
+        assert!(b.contains("Equity: 1002.00 EUR (initial 1000.00 EUR, +2.00 EUR / +0.20%) | Cash: 750.00 EUR | Realised P&L: +12.50 EUR | Fees: 0.45 EUR | Slippage: 0.09 EUR | Trades: 2 | Max DD: 1.25%"), "{b}");
+        assert!(b.contains("BTC-EUR: 0.006 @ 41000.00 -> 42000.00 EUR, uPnL +6.00 EUR"), "{b}");
+        assert!(b.contains("hasbrouck-vr-regime=0.183 (+0.00%, 10 updates), elder-triple=0.084 (-3.04%, 10 updates)"), "{b}");
+        assert!(b.contains("BTC-EUR: close 41530.00 EUR, mid 41970.50 EUR, RT cost 36.2 bps, F&G 10 (Extreme Fear), funding +0.5 bps, news -0.10 (low), gate clear, conviction 0.028, action hold (conviction below 0.15 floor)"), "{b}");
+        assert!(b.contains("trigger entry BTC-EUR breakout level @ 45129.00 EUR (+8.67% away, met=false)"), "{b}");
+        assert!(b.contains("trigger risk BTC-EUR volatility hurdle @ 1.50% (-76.76% away, met=true)"), "{b}");
+        assert!(b.contains("BTC-EUR: standing aside with 0.028 conviction"), "{b}");
+        assert!(!b.contains("[observation clipped]"), "{b}");
+        assert!(b.ends_with(PAPER_AUTO_IDENTITY));
+    }
+
+    #[test]
+    fn a_long_paper_auto_state_is_capped_and_keeps_hers() {
+        let reason = "the edge is real but thinner than the round trip cost, so the gate stays shut. ".repeat(8);
+        let mut payload = paper_auto_payload();
+        payload["state"]["last_thought"]["markets"] = json!((0..12)
+            .map(|i| json!({
+                "market": format!("TOK-{i}-EUR"),
+                "close_eur": 10.0 + i as f64,
+                "action": "hold",
+                "action_reason": reason
+            }))
+            .collect::<Vec<Value>>());
+        let b = paper_auto_block(&payload).unwrap();
+        assert!(b.contains("[observation clipped]"));
+        assert!(b.contains("TOK-0-EUR"));
+        assert!(b.ends_with(PAPER_AUTO_IDENTITY));
+        assert!(
+            b.chars().count() <= TRADING_OBSERVE_CHARS + PAPER_AUTO_IDENTITY.chars().count() + 40,
+            "clipped: {}",
+            b.chars().count()
+        );
+    }
+
+    #[test]
+    fn paper_auto_block_returns_none_when_inactive_or_missing_state() {
+        assert!(paper_auto_block(&json!({"active": false, "state": {"cycle": 3}})).is_none());
+        assert!(paper_auto_block(&json!({"active": true})).is_none());
+        assert!(paper_auto_block(&json!({"state": {}})).is_none());
+        assert!(paper_auto_block(&json!({"active": "true", "state": {}})).is_none());
+        assert!(paper_auto_block(&json!({"active": true, "state": []})).is_none());
+        assert!(paper_auto_block(&Value::Null).is_none());
+    }
+
+    #[test]
+    fn the_desk_token_is_the_env_or_a_file_and_never_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("lucina-trading.token");
+        std::fs::write(&good, "  file_token\n").unwrap();
+        let blank = dir.path().join("blank.token");
+        std::fs::write(&blank, "   \n").unwrap();
+        assert_eq!(
+            trading_token_from(Some(" env_token "), None).as_deref(),
+            Some("env_token")
+        );
+        assert_eq!(
+            trading_token_from(Some(""), Some(good.to_str().unwrap())).as_deref(),
+            Some("file_token")
+        );
+        assert_eq!(
+            trading_token_from(Some("   "), Some(good.to_str().unwrap())).as_deref(),
+            Some("file_token")
+        );
+        assert_eq!(trading_token_from(None, Some(blank.to_str().unwrap())), None);
+        // A token file that is not there is no token, and no error.
+        assert_eq!(
+            trading_token_from(None, Some(dir.path().join("gone.token").to_str().unwrap())),
+            None
+        );
+        assert_eq!(trading_token_from(None, None), None);
+        assert_eq!(trading_token_from(Some(""), Some("")), None);
+    }
+
+    #[tokio::test]
+    async fn trading_context_reads_paper_auto_with_plugin_token_header() {
+        use wiremock::matchers::header;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/paper-auto"))
+            .and(header(
+                "x-lucina-plugin-token",
+                "desk_test_token",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(paper_auto_payload()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/state"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"running": true})))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let c = trading_context_at_with_token(
+            &reqwest::Client::new(),
+            &server.uri(),
+            Some("desk_test_token"),
+        )
+        .await;
+        assert!(c.running);
+        assert!(c.block.contains("Equity: 1345.78 EUR"));
+        assert!(c.block.contains("Weights (Online Hedge): breakout=0.311"));
+        assert!(c.block.contains("trigger entry breakout above 95k"));
+        assert!(c.block.contains(PAPER_AUTO_IDENTITY));
+        assert!(!c.block.contains(TRADING_IDENTITY));
+    }
+
+    #[tokio::test]
+    async fn trading_context_falls_back_to_legacy_state_when_paper_auto_returns_404() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/paper-auto"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"error": "unknown route"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/state"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"running": true, "mode": "paper"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/observe"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(OBS))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let c =
+            trading_context_at_with_token(&reqwest::Client::new(), &server.uri(), Some("nope"))
+                .await;
+        assert!(c.running);
+        assert!(c.block.contains("(paper; trading now)"));
+        assert!(c.block.contains(TRADING_IDENTITY));
+        assert!(!c.block.contains(PAPER_AUTO_IDENTITY));
+    }
+
+    /// A `lucina-trading` still on the retired `serve`, answering 200 with its own engine off.
+    #[tokio::test]
+    async fn an_inactive_paper_auto_answer_still_falls_back_to_the_legacy_state() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/paper-auto"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"active": false, "state": null})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/state"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"running": false, "mode": "paper"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/observe"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(OBS))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let c = trading_context_at_with_token(&reqwest::Client::new(), &server.uri(), None).await;
+        assert!(!c.running);
+        assert!(c.block.contains(TRADING_IDENTITY));
+        assert!(!c.block.contains(PAPER_AUTO_IDENTITY));
     }
 }
 
