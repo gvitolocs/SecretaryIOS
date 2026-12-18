@@ -113,9 +113,7 @@ pub struct QoderFree {
 
 impl std::fmt::Debug for QoderFree {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("QoderFree")
-            .field("cfg", &self.cfg)
-            .finish()
+        f.debug_struct("QoderFree").field("cfg", &self.cfg).finish()
     }
 }
 
@@ -157,8 +155,8 @@ impl QoderFree {
             }
             system_prompt.push_str("## Tool Calling\n\nAvailable tools:\n");
             for tool in &request.tools {
-                let schema =
-                    serde_json::to_string(&tool.function.parameters).unwrap_or_else(|_| "{}".into());
+                let schema = serde_json::to_string(&tool.function.parameters)
+                    .unwrap_or_else(|_| "{}".into());
                 system_prompt.push_str(&format!(
                     "- `{}`: {} | params: {}\n",
                     tool.function.name, tool.function.description, schema
@@ -172,8 +170,9 @@ impl QoderFree {
             if request.tool_choice.as_deref() == Some("required") {
                 system_prompt.push_str("Calling a tool is REQUIRED for this turn.\n");
             }
-            system_prompt
-                .push_str("Otherwise, reply directly to the user in plain text without <lucina_tool_calls>.");
+            system_prompt.push_str(
+                "Otherwise, reply directly to the user in plain text without <lucina_tool_calls>.",
+            );
         }
 
         let json_only = request.json_object
@@ -190,12 +189,18 @@ impl QoderFree {
 
         let system_prompt = (!system_prompt.is_empty()).then_some(system_prompt);
 
-        let non_system: Vec<&Message> =
-            request.messages.iter().filter(|m| m.role != Role::System).collect();
+        let non_system: Vec<&Message> = request
+            .messages
+            .iter()
+            .filter(|m| m.role != Role::System)
+            .collect();
 
         let prompt = if non_system.len() == 1
             && non_system[0].role == Role::User
-            && non_system[0].tool_calls.as_ref().is_none_or(|c| c.is_empty())
+            && non_system[0]
+                .tool_calls
+                .as_ref()
+                .is_none_or(|c| c.is_empty())
         {
             non_system[0].text().to_owned()
         } else {
@@ -384,7 +389,11 @@ impl ChatModel for QoderFree {
             .args(["--tools", ""])
             .args(["--setting-sources", ""])
             .args(["--settings", r#"{"disableAllHooks":true}"#])
-            .args(["--strict-mcp-config", "--mcp-config", r#"{"mcpServers":{}}"#]);
+            .args([
+                "--strict-mcp-config",
+                "--mcp-config",
+                r#"{"mcpServers":{}}"#,
+            ]);
         if let Some(ref sys) = system_prompt {
             cmd.args(["--system-prompt", sys]);
         }
@@ -412,16 +421,25 @@ impl ChatModel for QoderFree {
 
         let (result_text, is_error, credits) = match &parsed {
             Some(v) => (
-                v.get("result").and_then(Value::as_str).unwrap_or("").to_owned(),
+                v.get("result")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
                 v.get("is_error").and_then(Value::as_bool).unwrap_or(false),
-                v.get("total_credits").and_then(Value::as_f64).unwrap_or(0.0),
+                v.get("total_credits")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
             ),
             None => (String::new(), false, 0.0),
         };
 
         if !output.status.success() || is_error {
             self.usage.failures.fetch_add(1, Ordering::Relaxed);
-            return Err(Self::error_from_output(output.status, &stderr, &result_text));
+            return Err(Self::error_from_output(
+                output.status,
+                &stderr,
+                &result_text,
+            ));
         }
 
         if parsed.is_none() {
@@ -431,10 +449,7 @@ impl ChatModel for QoderFree {
 
         // Credit guard: switch to the free fallback model once the lane charges credits and no
         // explicit model override pins the lane.
-        if credits > 0.0
-            && chosen_model != self.cfg.fallback_model
-            && self.cfg.model.is_none()
-        {
+        if credits > 0.0 && chosen_model != self.cfg.fallback_model && self.cfg.model.is_none() {
             self.force_efficient.store(true, Ordering::Relaxed);
             tracing::warn!(
                 model = %chosen_model,

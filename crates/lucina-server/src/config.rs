@@ -1021,7 +1021,10 @@ mod tests {
         .unwrap();
         assert!(c.qoder.enabled, "LUCINA_QODER_FALLBACK defaults to true");
         let d = Config::for_data_dir(dir.path());
-        assert!(!d.qoder.enabled, "test configs must never spawn real qodercli");
+        assert!(
+            !d.qoder.enabled,
+            "test configs must never spawn real qodercli"
+        );
     }
 
     #[test]

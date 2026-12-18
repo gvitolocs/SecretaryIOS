@@ -339,9 +339,10 @@ impl AppState {
             deepseek: Arc::new(secrets::RedactingModel(deepseek)),
             mistral: mistral.map(|m| Arc::new(secrets::RedactingModel(m)) as Arc<dyn ChatModel>),
             raffy: raffy.map(|m| Arc::new(secrets::RedactingModel(m)) as Arc<dyn ChatModel>),
-            qoder: qoder
-                .as_ref()
-                .map(|q| Arc::new(secrets::RedactingModel(q.clone() as Arc<dyn ChatModel>)) as Arc<dyn ChatModel>),
+            qoder: qoder.as_ref().map(|q| {
+                Arc::new(secrets::RedactingModel(q.clone() as Arc<dyn ChatModel>))
+                    as Arc<dyn ChatModel>
+            }),
         };
         let known = secrets::register_bootstrap(&cfg);
         tracing::info!(

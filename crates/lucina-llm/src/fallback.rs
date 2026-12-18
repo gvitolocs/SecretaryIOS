@@ -25,9 +25,10 @@ pub fn should_fallback(err: &LlmError) -> Option<Duration> {
             status: 401..=403, ..
         }
         | LlmError::NoKey => Some(Duration::from_secs(300)),
-        LlmError::Status { status: 429, .. } | LlmError::Status { status: 500..=599, .. } => {
-            Some(Duration::from_secs(60))
-        }
+        LlmError::Status { status: 429, .. }
+        | LlmError::Status {
+            status: 500..=599, ..
+        } => Some(Duration::from_secs(60)),
         LlmError::Timeout | LlmError::Transport(_) => Some(Duration::from_secs(30)),
         _ => None,
     }
@@ -129,7 +130,9 @@ impl FallbackModel {
             }
             | LlmError::NoKey => self.cooldown_fatal,
             LlmError::Status { status: 429, .. }
-            | LlmError::Status { status: 500..=599, .. } => self.cooldown_status,
+            | LlmError::Status {
+                status: 500..=599, ..
+            } => self.cooldown_status,
             _ => self.cooldown_transient,
         }
     }

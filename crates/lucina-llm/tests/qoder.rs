@@ -47,9 +47,7 @@ fn qoder_py(dir: &Path, body: &str) -> QoderFree {
 }
 
 fn plain(text: &str) -> String {
-    format!(
-        r#"cat >/dev/null; echo '{{"result":"{text}","is_error":false,"total_credits":0}}'"#
-    )
+    format!(r#"cat >/dev/null; echo '{{"result":"{text}","is_error":false,"total_credits":0}}'"#)
 }
 
 // ---------------------------------------------------------------- plain text
@@ -145,7 +143,10 @@ sys.stdout.write(json.dumps({"result": json.dumps(report), "is_error": False, "t
     assert_eq!(report["argv_has_system_prompt"], serde_json::json!(false));
     assert_eq!(report["stdin_has_marker"], serde_json::json!(true));
     assert_eq!(report["stdin_has_body"], serde_json::json!(true));
-    assert!(report["stdin_len"].as_u64().unwrap() >= 70 * 1024, "{report}");
+    assert!(
+        report["stdin_len"].as_u64().unwrap() >= 70 * 1024,
+        "{report}"
+    );
 }
 
 // ---------------------------------------------------------------- multi-turn transcript
@@ -228,13 +229,20 @@ async fn tool_call_markup_parsed_and_stripped() {
     let d = tempfile::tempdir().unwrap();
     let result = r#"<lucina_tool_calls>{"tool_calls":[{"name":"weather","arguments":{"location":"Copenhagen"}}]}</lucina_tool_calls>"#;
     let escaped = result.replace('\\', r"\\").replace('"', r#"\""#);
-    let q = qoder(d.path(), &format!(
+    let q = qoder(
+        d.path(),
+        &format!(
         "cat >/dev/null; echo '{{\"result\":\"{escaped}\",\"is_error\":false,\"total_credits\":0}}'"
-    ));
+    ),
+    );
     let r = q
         .complete(ChatRequest {
             messages: vec![Message::user("What is the weather?")],
-            tools: vec![Tool::function("weather", "Get weather", serde_json::json!({"type":"object"}))],
+            tools: vec![Tool::function(
+                "weather",
+                "Get weather",
+                serde_json::json!({"type":"object"}),
+            )],
             tool_choice: Some("auto".into()),
             ..ChatRequest::default()
         })
@@ -261,13 +269,20 @@ async fn tool_call_markup_with_intro_text_keeps_the_intro() {
     let d = tempfile::tempdir().unwrap();
     let result = r#"Checking weather. <lucina_tool_calls>{"tool_calls":[{"name":"weather","arguments":{"location":"Copenhagen"}}]}</lucina_tool_calls>"#;
     let escaped = result.replace('\\', r"\\").replace('"', r#"\""#);
-    let q = qoder(d.path(), &format!(
+    let q = qoder(
+        d.path(),
+        &format!(
         "cat >/dev/null; echo '{{\"result\":\"{escaped}\",\"is_error\":false,\"total_credits\":0}}'"
-    ));
+    ),
+    );
     let r = q
         .complete(ChatRequest {
             messages: vec![Message::user("What is the weather?")],
-            tools: vec![Tool::function("weather", "Get weather", serde_json::json!({"type":"object"}))],
+            tools: vec![Tool::function(
+                "weather",
+                "Get weather",
+                serde_json::json!({"type":"object"}),
+            )],
             tool_choice: Some("auto".into()),
             ..ChatRequest::default()
         })
@@ -311,7 +326,9 @@ sys.stdout.write(json.dumps({"result": sp or "", "is_error": False, "total_credi
         .await
         .unwrap();
     assert!(
-        r.message.text().contains("Respond with a single valid JSON object only"),
+        r.message
+            .text()
+            .contains("Respond with a single valid JSON object only"),
         "{:?}",
         r.message.text()
     );
@@ -432,16 +449,16 @@ async fn quota_error_maps_to_429() {
         })
         .await
         .unwrap_err();
-    assert!(
-        matches!(&e, LlmError::Status { status: 429, .. }),
-        "{e}"
-    );
+    assert!(matches!(&e, LlmError::Status { status: 429, .. }), "{e}");
 }
 
 #[tokio::test]
 async fn auth_error_maps_to_401() {
     let d = tempfile::tempdir().unwrap();
-    let q = qoder(d.path(), r#"cat >/dev/null; echo "not logged in" >&2; exit 1"#);
+    let q = qoder(
+        d.path(),
+        r#"cat >/dev/null; echo "not logged in" >&2; exit 1"#,
+    );
     let e = q
         .complete(ChatRequest {
             messages: vec![Message::user("hi")],
@@ -449,16 +466,16 @@ async fn auth_error_maps_to_401() {
         })
         .await
         .unwrap_err();
-    assert!(
-        matches!(&e, LlmError::Status { status: 401, .. }),
-        "{e}"
-    );
+    assert!(matches!(&e, LlmError::Status { status: 401, .. }), "{e}");
 }
 
 #[tokio::test]
 async fn exit_zero_with_non_json_stdout_is_a_decode_error() {
     let d = tempfile::tempdir().unwrap();
-    let q = qoder(d.path(), r#"cat >/dev/null; echo "Sorry, I cannot help with that.""#);
+    let q = qoder(
+        d.path(),
+        r#"cat >/dev/null; echo "Sorry, I cannot help with that.""#,
+    );
     let e = q
         .complete(ChatRequest {
             messages: vec![Message::user("hi")],
@@ -473,7 +490,10 @@ async fn exit_zero_with_non_json_stdout_is_a_decode_error() {
 #[tokio::test]
 async fn non_zero_exit_with_unknown_text_is_transport() {
     let d = tempfile::tempdir().unwrap();
-    let q = qoder(d.path(), r#"cat >/dev/null; echo "some failure" >&2; exit 1"#);
+    let q = qoder(
+        d.path(),
+        r#"cat >/dev/null; echo "some failure" >&2; exit 1"#,
+    );
     let e = q
         .complete(ChatRequest {
             messages: vec![Message::user("hi")],
@@ -523,19 +543,25 @@ fn from_lookup_defaults() {
 #[test]
 fn from_lookup_disables_on_off() {
     for v in ["0", "false", "off", "no", "FALSE", "OFF", "NO"] {
-        let cfg = QoderConfig::from_lookup(&|k| (k == "LUCINA_QODER_FALLBACK").then(|| v.to_owned()));
+        let cfg =
+            QoderConfig::from_lookup(&|k| (k == "LUCINA_QODER_FALLBACK").then(|| v.to_owned()));
         assert!(!cfg.enabled, "{v}");
     }
 }
 
 #[test]
 fn timeout_is_clamped() {
-    let cfg = QoderConfig::from_lookup(&|k| (k == "LUCINA_QODER_TIMEOUT_SECS").then(|| "2".to_owned()));
+    let cfg =
+        QoderConfig::from_lookup(&|k| (k == "LUCINA_QODER_TIMEOUT_SECS").then(|| "2".to_owned()));
     assert_eq!(cfg.timeout, Duration::from_secs(5), "clamped to minimum 5s");
     let cfg = QoderConfig::from_lookup(&|k| {
         (k == "LUCINA_QODER_TIMEOUT_SECS").then(|| "9999".to_owned())
     });
-    assert_eq!(cfg.timeout, Duration::from_secs(300), "clamped to maximum 300s");
+    assert_eq!(
+        cfg.timeout,
+        Duration::from_secs(300),
+        "clamped to maximum 300s"
+    );
 }
 
 #[test]

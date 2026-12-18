@@ -48,18 +48,30 @@ fn should_fallback_covers_all_recoverable_cases() {
         };
     }
     for code in [401u16, 402, 403] {
-        assert_some!(LlmError::Status { status: code, body: String::new() });
+        assert_some!(LlmError::Status {
+            status: code,
+            body: String::new()
+        });
     }
     assert_some!(LlmError::NoKey);
-    assert_some!(LlmError::Status { status: 429, body: String::new() });
+    assert_some!(LlmError::Status {
+        status: 429,
+        body: String::new()
+    });
     for code in [500u16, 502, 503, 599] {
-        assert_some!(LlmError::Status { status: code, body: String::new() });
+        assert_some!(LlmError::Status {
+            status: code,
+            body: String::new()
+        });
     }
     assert_some!(LlmError::Timeout);
     assert_some!(LlmError::Transport("x".into()));
     // Non-recoverable:
     for code in [400u16, 404, 422] {
-        assert_none!(LlmError::Status { status: code, body: String::new() });
+        assert_none!(LlmError::Status {
+            status: code,
+            body: String::new()
+        });
     }
     assert_none!(LlmError::Decode("bad json".into()));
 }
@@ -70,7 +82,10 @@ fn should_fallback_covers_all_recoverable_cases() {
 async fn primary_402_falls_back_to_backup() {
     let primary = Arc::new(ScriptedModel::new());
     let backup = Arc::new(ScriptedModel::new());
-    primary.push(Err(LlmError::Status { status: 402, body: "no credit".into() }));
+    primary.push(Err(LlmError::Status {
+        status: 402,
+        body: "no credit".into(),
+    }));
     backup.push_text("backup answer");
     let fb = fallback(primary.clone(), backup.clone());
     let r = fb.complete(req(Some("deepseek-flash"))).await.unwrap();
@@ -86,7 +101,10 @@ async fn primary_402_falls_back_to_backup() {
 async fn cooldown_skips_primary_on_next_call() {
     let primary = Arc::new(ScriptedModel::new());
     let backup = Arc::new(ScriptedModel::new());
-    primary.push(Err(LlmError::Status { status: 402, body: "no credit".into() }));
+    primary.push(Err(LlmError::Status {
+        status: 402,
+        body: "no credit".into(),
+    }));
     backup.push_text("b1");
     backup.push_text("b2");
     let fb = fallback(primary.clone(), backup.clone());
@@ -95,7 +113,11 @@ async fn cooldown_skips_primary_on_next_call() {
     assert_eq!(primary.request_count(), 1);
     // Second call during cooldown: primary is NOT tried; goes directly to backup.
     fb.complete(req(None)).await.unwrap();
-    assert_eq!(primary.request_count(), 1, "primary should be skipped during cooldown");
+    assert_eq!(
+        primary.request_count(),
+        1,
+        "primary should be skipped during cooldown"
+    );
     assert_eq!(backup.request_count(), 2);
 }
 
@@ -106,7 +128,10 @@ async fn cooldown_expiry_reprobes_primary() {
     let primary = Arc::new(ScriptedModel::new());
     let backup = Arc::new(ScriptedModel::new());
     // 402 triggers fatal cooldown (80 ms in tests).
-    primary.push(Err(LlmError::Status { status: 402, body: "no credit".into() }));
+    primary.push(Err(LlmError::Status {
+        status: 402,
+        body: "no credit".into(),
+    }));
     backup.push_text("b1");
     // After cooldown: primary succeeds.
     primary.push_text("primary recovered");
@@ -124,7 +149,10 @@ async fn cooldown_expiry_reprobes_primary() {
 async fn rate_limit_falls_back() {
     let primary = Arc::new(ScriptedModel::new());
     let backup = Arc::new(ScriptedModel::new());
-    primary.push(Err(LlmError::Status { status: 429, body: "slow down".into() }));
+    primary.push(Err(LlmError::Status {
+        status: 429,
+        body: "slow down".into(),
+    }));
     backup.push_text("ok");
     let fb = fallback(primary, backup);
     assert_eq!(fb.complete(req(None)).await.unwrap().message.text(), "ok");
@@ -135,10 +163,17 @@ async fn server_5xx_falls_back() {
     for code in [500u16, 502, 503, 550] {
         let p = Arc::new(ScriptedModel::new());
         let b = Arc::new(ScriptedModel::new());
-        p.push(Err(LlmError::Status { status: code, body: "down".into() }));
+        p.push(Err(LlmError::Status {
+            status: code,
+            body: "down".into(),
+        }));
         b.push_text("ok");
         let fb = fallback(p, b);
-        assert_eq!(fb.complete(req(None)).await.unwrap().message.text(), "ok", "{code}");
+        assert_eq!(
+            fb.complete(req(None)).await.unwrap().message.text(),
+            "ok",
+            "{code}"
+        );
     }
 }
 
@@ -178,11 +213,21 @@ async fn no_key_falls_back() {
 async fn bad_request_does_not_fall_back() {
     let primary = Arc::new(ScriptedModel::new());
     let backup = Arc::new(ScriptedModel::new());
-    primary.push(Err(LlmError::Status { status: 400, body: "bad request".into() }));
+    primary.push(Err(LlmError::Status {
+        status: 400,
+        body: "bad request".into(),
+    }));
     let fb = fallback(primary, backup.clone());
     let err = fb.complete(req(None)).await.unwrap_err();
-    assert!(matches!(&err, LlmError::Status { status: 400, .. }), "{err}");
-    assert_eq!(backup.request_count(), 0, "backup must not be called for 400");
+    assert!(
+        matches!(&err, LlmError::Status { status: 400, .. }),
+        "{err}"
+    );
+    assert_eq!(
+        backup.request_count(),
+        0,
+        "backup must not be called for 400"
+    );
 }
 
 #[tokio::test]
@@ -202,12 +247,21 @@ async fn decode_error_does_not_fall_back() {
 async fn both_fail_returns_primary_error() {
     let primary = Arc::new(ScriptedModel::new());
     let backup = Arc::new(ScriptedModel::new());
-    primary.push(Err(LlmError::Status { status: 402, body: "primary out of credit".into() }));
-    backup.push(Err(LlmError::Status { status: 402, body: "backup also broke".into() }));
+    primary.push(Err(LlmError::Status {
+        status: 402,
+        body: "primary out of credit".into(),
+    }));
+    backup.push(Err(LlmError::Status {
+        status: 402,
+        body: "backup also broke".into(),
+    }));
     let fb = fallback(primary, backup);
     let err = fb.complete(req(None)).await.unwrap_err();
     // Must be the *primary* error, not the backup error.
-    assert!(matches!(&err, LlmError::Status { status: 402, body } if body.contains("primary")), "{err}");
+    assert!(
+        matches!(&err, LlmError::Status { status: 402, body } if body.contains("primary")),
+        "{err}"
+    );
 }
 
 // ---------------------------------------------------------------- streaming
@@ -218,7 +272,10 @@ async fn streaming_error_before_delta_falls_back() {
     let backup = Arc::new(ScriptedModel::new());
     // ScriptedModel.complete_streaming uses the default (calls complete then emits the text),
     // so an Err response is emitted before any delta.
-    primary.push(Err(LlmError::Status { status: 402, body: "no credit".into() }));
+    primary.push(Err(LlmError::Status {
+        status: 402,
+        body: "no credit".into(),
+    }));
     backup.push_text("streamed ok");
     let fb = fallback(primary, backup);
     let mut got = String::new();
@@ -239,7 +296,10 @@ async fn streaming_error_after_delta_does_not_fall_back() {
     #[async_trait::async_trait]
     impl ChatModel for EmitsThenFails {
         async fn complete(&self, _: ChatRequest) -> Result<ChatResponse, LlmError> {
-            Err(LlmError::Status { status: 402, body: "no credit".into() })
+            Err(LlmError::Status {
+                status: 402,
+                body: "no credit".into(),
+            })
         }
         async fn complete_streaming(
             &self,
@@ -248,11 +308,16 @@ async fn streaming_error_after_delta_does_not_fall_back() {
         ) -> Result<ChatResponse, LlmError> {
             *self.calls.lock().unwrap() += 1;
             on_delta("some text ");
-            Err(LlmError::Status { status: 402, body: "no credit".into() })
+            Err(LlmError::Status {
+                status: 402,
+                body: "no credit".into(),
+            })
         }
     }
 
-    let primary = Arc::new(EmitsThenFails { calls: Mutex::new(0) });
+    let primary = Arc::new(EmitsThenFails {
+        calls: Mutex::new(0),
+    });
     let backup = Arc::new(ScriptedModel::new());
     backup.push_text("should not appear");
     let fb = FallbackModel::new(
@@ -268,7 +333,11 @@ async fn streaming_error_after_delta_does_not_fall_back() {
         .unwrap_err();
     assert!(matches!(&e, LlmError::Status { status: 402, .. }), "{e}");
     assert_eq!(got, "some text ");
-    assert_eq!(backup.request_count(), 0, "backup must not be called after a delta was emitted");
+    assert_eq!(
+        backup.request_count(),
+        0,
+        "backup must not be called after a delta was emitted"
+    );
 }
 
 // ---------------------------------------------------------------- snapshot
@@ -277,7 +346,10 @@ async fn streaming_error_after_delta_does_not_fall_back() {
 async fn snapshot_reports_cooldown_state() {
     let primary = Arc::new(ScriptedModel::new());
     let backup = Arc::new(ScriptedModel::new());
-    primary.push(Err(LlmError::Status { status: 402, body: "no credit".into() }));
+    primary.push(Err(LlmError::Status {
+        status: 402,
+        body: "no credit".into(),
+    }));
     backup.push_text("ok");
     backup.push_text("ok2");
     let fb = fallback(primary, backup);
