@@ -1437,11 +1437,11 @@ fn open_positions(state: &Value) -> Vec<&Value> {
     match &state["positions"] {
         Value::Array(a) => a
             .iter()
-            .filter(|p| pos_qty(*p).unwrap_or(0.0) != 0.0)
+            .filter(|p| pos_qty(p).unwrap_or(0.0) != 0.0)
             .collect(),
         Value::Object(map) => map
             .values()
-            .filter(|p| pos_qty(*p).unwrap_or(0.0) != 0.0)
+            .filter(|p| pos_qty(p).unwrap_or(0.0) != 0.0)
             .collect(),
         _ => Vec::new(),
     }
@@ -1469,7 +1469,15 @@ fn paper_equity(state: &Value, thought: &Value, positions: &[&Value]) -> Option<
 
 /// The stake the paper bankroll started from.
 fn initial_equity(state: &Value) -> Option<f64> {
-    num_at(state, &["initial_capital_eur", "initial_equity_eur", "starting_equity_eur", "bankroll_eur"])
+    num_at(
+        state,
+        &[
+            "initial_capital_eur",
+            "initial_equity_eur",
+            "starting_equity_eur",
+            "bankroll_eur",
+        ],
+    )
 }
 
 /// The EUR P&L the engine already worked out for a position.
@@ -1547,8 +1555,11 @@ fn weight_rows(state: &Value) -> Vec<(String, f64, Option<f64>, Option<u64>)> {
     .map(|k| &state[*k])
     .find(|v| v.is_array() || v.is_object());
     let delta_pct = |r: &Value| {
-        num_at(r, &["delta_pct", "weight_delta_pct", "regret_pct", "change_pct"])
-            .or_else(|| num_at(r, &["shadow_cum_return"]).map(|x| x * 100.0))
+        num_at(
+            r,
+            &["delta_pct", "weight_delta_pct", "regret_pct", "change_pct"],
+        )
+        .or_else(|| num_at(r, &["shadow_cum_return"]).map(|x| x * 100.0))
     };
     match raw {
         Some(Value::Array(rows)) => rows
@@ -1616,7 +1627,12 @@ fn fear_greed(m: &Value) -> String {
     let index = nfmt(num_at(m, &["sentiment_value", "fear_greed", "fng"]), 0);
     let class = str_at(
         m,
-        &["sentiment_class", "fear_greed_class", "fng_class", "fng_label"],
+        &[
+            "sentiment_class",
+            "fear_greed_class",
+            "fng_class",
+            "fng_label",
+        ],
     );
     match class {
         Some(c) if index != "-" => format!("{index} ({c})"),
@@ -2162,8 +2178,12 @@ mod trading_tests {
         assert!(b.contains("Weights (Online Hedge): breakout=0.311 (+0.00%, 10 updates), momentum=0.183 (+12.50%, 44 updates), meanrev=0.052 (+0.00%, 12 updates)"));
         assert!(b.contains("Latest cycle, 2 markets:"));
         assert!(b.contains("ETH-EUR: close 3120.40 EUR, mid 3120.10 EUR, RT cost 9.8 bps, F&G 61 (greed), funding -1.2 bps, news -0.30 (medium), gate blocked, conviction 0.248, action skip (funding pays the short side)"));
-        assert!(b.contains("trigger entry breakout above 95k @ 95000.00 EUR (+0.73% away, met=false)"));
-        assert!(b.contains("trigger exit trail from the high @ 91500.00 EUR (-2.98% away, met=false)"));
+        assert!(
+            b.contains("trigger entry breakout above 95k @ 95000.00 EUR (+0.73% away, met=false)")
+        );
+        assert!(
+            b.contains("trigger exit trail from the high @ 91500.00 EUR (-2.98% away, met=false)")
+        );
         assert!(b.contains("trigger entry reclaim 3200 @ 3200.00 EUR (+2.55% away, met=false)"));
         assert!(b.contains("Thinking (last cycle):"));
         assert!(b.contains("I will not pay to be short the crowd here."));
@@ -2193,7 +2213,8 @@ mod trading_tests {
 
     #[test]
     fn paper_auto_block_formats_real_tetris_schema_with_map_positions_and_strategy_weights() {
-        let live: Value = serde_json::from_str(r#"{
+        let live: Value = serde_json::from_str(
+            r#"{
             "active": true,
             "state": {
                 "version": 1,
@@ -2271,23 +2292,41 @@ mod trading_tests {
                 }
             },
             "recent_thoughts": []
-        }"#).unwrap();
+        }"#,
+        )
+        .unwrap();
         let b = paper_auto_block(&live).unwrap();
         assert!(b.contains("cycle 79, updated 2026-12-18T15:40:45Z"), "{b}");
         assert!(b.contains("Equity: 1002.00 EUR (initial 1000.00 EUR, +2.00 EUR / +0.20%) | Cash: 750.00 EUR | Realised P&L: +12.50 EUR | Fees: 0.45 EUR | Slippage: 0.09 EUR | Trades: 2 | Max DD: 1.25%"), "{b}");
-        assert!(b.contains("BTC-EUR: 0.006 @ 41000.00 -> 42000.00 EUR, uPnL +6.00 EUR"), "{b}");
+        assert!(
+            b.contains("BTC-EUR: 0.006 @ 41000.00 -> 42000.00 EUR, uPnL +6.00 EUR"),
+            "{b}"
+        );
         assert!(b.contains("hasbrouck-vr-regime=0.183 (+0.00%, 10 updates), elder-triple=0.084 (-3.04%, 10 updates)"), "{b}");
         assert!(b.contains("BTC-EUR: close 41530.00 EUR, mid 41970.50 EUR, RT cost 36.2 bps, F&G 10 (Extreme Fear), funding +0.5 bps, news -0.10 (low), gate clear, conviction 0.028, action hold (conviction below 0.15 floor)"), "{b}");
-        assert!(b.contains("trigger entry BTC-EUR breakout level @ 45129.00 EUR (+8.67% away, met=false)"), "{b}");
-        assert!(b.contains("trigger risk BTC-EUR volatility hurdle @ 1.50% (-76.76% away, met=true)"), "{b}");
-        assert!(b.contains("BTC-EUR: standing aside with 0.028 conviction"), "{b}");
+        assert!(
+            b.contains(
+                "trigger entry BTC-EUR breakout level @ 45129.00 EUR (+8.67% away, met=false)"
+            ),
+            "{b}"
+        );
+        assert!(
+            b.contains("trigger risk BTC-EUR volatility hurdle @ 1.50% (-76.76% away, met=true)"),
+            "{b}"
+        );
+        assert!(
+            b.contains("BTC-EUR: standing aside with 0.028 conviction"),
+            "{b}"
+        );
         assert!(!b.contains("[observation clipped]"), "{b}");
         assert!(b.ends_with(PAPER_AUTO_IDENTITY));
     }
 
     #[test]
     fn a_long_paper_auto_state_is_capped_and_keeps_hers() {
-        let reason = "the edge is real but thinner than the round trip cost, so the gate stays shut. ".repeat(8);
+        let reason =
+            "the edge is real but thinner than the round trip cost, so the gate stays shut. "
+                .repeat(8);
         let mut payload = paper_auto_payload();
         payload["state"]["last_thought"]["markets"] = json!((0..12)
             .map(|i| json!({
@@ -2337,7 +2376,10 @@ mod trading_tests {
             trading_token_from(Some("   "), Some(good.to_str().unwrap())).as_deref(),
             Some("file_token")
         );
-        assert_eq!(trading_token_from(None, Some(blank.to_str().unwrap())), None);
+        assert_eq!(
+            trading_token_from(None, Some(blank.to_str().unwrap())),
+            None
+        );
         // A token file that is not there is no token, and no error.
         assert_eq!(
             trading_token_from(None, Some(dir.path().join("gone.token").to_str().unwrap())),
@@ -2353,10 +2395,7 @@ mod trading_tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/paper-auto"))
-            .and(header(
-                "x-lucina-plugin-token",
-                "desk_test_token",
-            ))
+            .and(header("x-lucina-plugin-token", "desk_test_token"))
             .respond_with(ResponseTemplate::new(200).set_body_json(paper_auto_payload()))
             .expect(1)
             .mount(&server)
@@ -2386,7 +2425,9 @@ mod trading_tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/paper-auto"))
-            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"error": "unknown route"})))
+            .respond_with(
+                ResponseTemplate::new(404).set_body_json(json!({"error": "unknown route"})),
+            )
             .expect(1)
             .mount(&server)
             .await;
@@ -2404,9 +2445,8 @@ mod trading_tests {
             .expect(1)
             .mount(&server)
             .await;
-        let c =
-            trading_context_at_with_token(&reqwest::Client::new(), &server.uri(), Some("nope"))
-                .await;
+        let c = trading_context_at_with_token(&reqwest::Client::new(), &server.uri(), Some("nope"))
+            .await;
         assert!(c.running);
         assert!(c.block.contains("(paper; trading now)"));
         assert!(c.block.contains(TRADING_IDENTITY));
@@ -2428,7 +2468,8 @@ mod trading_tests {
         Mock::given(method("GET"))
             .and(path("/state"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(json!({"running": false, "mode": "paper"})),
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"running": false, "mode": "paper"})),
             )
             .expect(1)
             .mount(&server)
