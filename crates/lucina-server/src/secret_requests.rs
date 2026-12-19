@@ -1706,10 +1706,19 @@ mod tests {
             .iter()
             .find(|e| e["id"] == json!(b.entry.id))
             .unwrap();
-        assert_eq!(found["status"], "active", "the card is still open, not poisoned");
+        assert_eq!(
+            found["status"], "active",
+            "the card is still open, not poisoned"
+        );
         assert!(found.get("scopeOwner").is_none(), "the stale claim is gone");
         assert!(found.get("expiresAt").is_none());
-        assert_eq!(q.tile(&b.entry.id).expect("tile after ACTIVATE_TTL").fields.len(), 2);
+        assert_eq!(
+            q.tile(&b.entry.id)
+                .expect("tile after ACTIVATE_TTL")
+                .fields
+                .len(),
+            2
+        );
         drop(q);
 
         // Same again, but the client opens the tile before any list call.
@@ -1736,12 +1745,18 @@ mod tests {
         let b = q.ask(req("B"), None, false).await.unwrap();
         assert!(q.tile(&b.entry.id).is_some());
         q.dismiss(&b.entry.id).unwrap();
-        assert!(q.tile(&b.entry.id).is_none(), "a dismissed card is not fillable");
+        assert!(
+            q.tile(&b.entry.id).is_none(),
+            "a dismissed card is not fillable"
+        );
 
         // Closed by a save.
         let c = q.ask(req("C"), None, false).await.unwrap();
         assert!(q.tile(&c.entry.id).is_some());
         q.saved(Some(&c.entry.id), &receipt("C"));
-        assert!(q.tile(&c.entry.id).is_none(), "a saved card is not fillable");
+        assert!(
+            q.tile(&c.entry.id).is_none(),
+            "a saved card is not fillable"
+        );
     }
 }
