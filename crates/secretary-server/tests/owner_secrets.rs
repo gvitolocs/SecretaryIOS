@@ -74,6 +74,15 @@ async fn lucina(State(m): State<Arc<Mock>>, _method: Method, uri: Uri, body: Byt
             return (StatusCode::from_u16(status).unwrap(), Json(reply)).into_response();
         }
     }
+    if uri.path() == "/api/secretary/secrets/tile" {
+        return Json(json!({"ok": true, "data": {"request": v["request"], "fields": []}}))
+            .into_response();
+    }
+    if uri.path().starts_with("/api/secretary/secrets/requests/")
+        && uri.path().ends_with("/activate")
+    {
+        return Json(json!({"ok": true, "data": {"status": "active"}})).into_response();
+    }
     Json(json!({"ok": false, "error": "not_found"})).into_response()
 }
 
@@ -170,6 +179,18 @@ impl H {
             .unwrap()
             .iter()
             .filter(|(p, _)| p == "/api/secretary/secrets/grant")
+            .map(|(_, b)| b.clone())
+            .collect()
+    }
+
+    /// The bodies of each `POST /api/secretary/secrets/tile` the server forwarded.
+    fn tiles(&self) -> Vec<Value> {
+        self.mock
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p == "/api/secretary/secrets/tile")
             .map(|(_, b)| b.clone())
             .collect()
     }
@@ -607,4 +628,131 @@ async fn a_run_out_of_scope_stays_403_out_of_scope() {
         );
         assert_eq!(message, want);
     }
+}
+
+fn tile_body() -> Value {
+    json!({"request": "sr-0123456789ab", "project": "lucinaos", "environment": "prod", "path": "/mail",
+    "overwrite": false, "createFolder": true, "confirmed": true,
+    "fields": [
+        {"name": "LUCINAMAIL_USER", "value": "me@example.com"},
+        {"name": "LUCINAMAIL_PASSWORD", "value": VALUE},
+    ]})
+}
+
+#[tokio::test]
+async fn a_tile_mints_one_signed_grant_per_field_and_forwards_the_batch() {
+    let h = start().await;
+    let pk = h.public_key().await;
+    let (s, v) = h
+        .post(Some(&h.token), "/v1/secrets/tile", tile_body())
+        .await;
+    assert_eq!(s, 200, "{v}");
+    let forwarded = h.tiles();
+    assert_eq!(forwarded.len(), 1, "the batch reaches Lucina once");
+    let body = &forwarded[0];
+    assert_eq!(body["request"], "sr-0123456789ab");
+    assert_eq!(body["createFolder"], true);
+    let fields = body["fields"].as_array().unwrap();
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0]["name"], "LUCINAMAIL_USER");
+    assert_eq!(fields[0]["value"], "me@example.com");
+    assert_eq!(fields[1]["value"], VALUE);
+
+    for (i, value) in ["me@example.com", VALUE].into_iter().enumerate() {
+        let grant = fields[i]["grant"].as_str().unwrap();
+        verify(&pk, grant);
+        let p = payload(grant);
+        assert_eq!(p["act"], "put_secret");
+        assert_eq!(p["key"], fields[i]["name"]);
+        assert_eq!(p["project"], "lucinaos");
+        assert_eq!(p["path"], "/mail");
+        let sha: String = Sha256::digest(value.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            p["value_sha256"], sha,
+            "each grant signs its own field's value"
+        );
+    }
+    let g0 = payload(fields[0]["grant"].as_str().unwrap());
+    let g1 = payload(fields[1]["grant"].as_str().unwrap());
+    assert_ne!(g0["jti"], g1["jti"], "a fresh id per field");
+
+    // A held field names its id, not a sha256.
+    let h = start().await;
+    let (s, v) = h
+        .post(
+            Some(&h.token),
+            "/v1/secrets/tile",
+            json!({"request": "sr-0123456789ab", "project": "p", "environment": "prod",
+                   "confirmed": true, "fields": [{"name": "A", "held": "held-12345678"}]}),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    let fields = h.tiles()[0]["fields"].as_array().unwrap().clone();
+    assert_eq!(fields[0]["held"], "held-12345678");
+    let p = payload(fields[0]["grant"].as_str().unwrap());
+    assert_eq!(p["held"], "held-12345678");
+    assert!(p.get("value_sha256").is_none());
+}
+
+#[tokio::test]
+async fn a_tile_is_refused_before_anything_is_signed() {
+    let h = start().await;
+    let cases = [
+        json!({"request":"sr-0123456789ab","project":"p","environment":"prod","fields":[{"name":"A","value":VALUE}]}),
+        json!({"request":"sr-0123456789ab","project":"p","environment":"prod","confirmed":true,"fields":[]}),
+        json!({"request":"sr-0123456789ab","project":"p","environment":"prod","confirmed":true}),
+        json!({"request":"","project":"p","environment":"prod","confirmed":true,"fields":[{"name":"A","value":VALUE}]}),
+        json!({"request":"sr-0123456789ab","project":"p","environment":"prod","confirmed":true,"fields":[{"name":"has space","value":VALUE}]}),
+        json!({"request":"sr-0123456789ab","project":"p","environment":"prod","confirmed":true,"fields":[{"name":"A"}]}),
+        json!({"request":"sr-0123456789ab","project":"p","environment":"prod","confirmed":true,"fields":[{"name":"A","value":VALUE,"held":"held-12345678"}]}),
+        json!({"request":"sr-0123456789ab","project":"p","environment":"prod","confirmed":true,
+               "fields": (0..9).map(|i| json!({"name": format!("K{i}"), "value": VALUE})).collect::<Vec<_>>()}),
+    ];
+    for c in cases {
+        let (s, v) = h.post(Some(&h.token), "/v1/secrets/tile", c.clone()).await;
+        assert_eq!(s, 400, "{c}");
+        assert!(
+            !v.to_string().contains(VALUE),
+            "errors never echo the value: {v}"
+        );
+    }
+    assert!(h.tiles().is_empty(), "nothing is forwarded");
+}
+
+#[tokio::test]
+async fn a_queued_card_can_be_brought_to_the_front() {
+    let h = start().await;
+    let activate = "/v1/secrets/requests/sr-1/activate";
+    for auth in [None, Some(SVC)] {
+        assert_eq!(h.post(auth, activate, json!({})).await.0, 401, "{auth:?}");
+    }
+    h.post(Some(h.token.as_str()), activate, json!({})).await;
+    let seen: Vec<String> = h
+        .mock
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(p, _)| p.clone())
+        .collect();
+    assert!(
+        seen.contains(&"/api/secretary/secrets/requests/sr-1/activate".to_owned()),
+        "{seen:?}"
+    );
+    // A bad id doesn't reach Lucina.
+    let n = seen.len();
+    assert_eq!(
+        h.post(
+            Some(h.token.as_str()),
+            "/v1/secrets/requests/a%20b/activate",
+            json!({})
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(h.mock.seen.lock().unwrap().len(), n);
 }

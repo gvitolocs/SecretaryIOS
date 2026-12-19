@@ -732,7 +732,8 @@ async fn handle(
         ("DELETE", ["v1", "decisions", id]) => Json(json!({"decision_id":id, "status":"withdrawn", "reason":"Withdrawn by the asker: settled elsewhere"})).into_response(),
         ("POST", ["v1", "secrets", "request"]) => Json(json!({"status":"asked", "itemId":"tl_1", "name": body["name"], "project": body["project"],
             "environment": body["environment"], "path": "/", "projectKnown": null, "createProject": body["new_project"] == json!(true),
-            "plan": body["plan"], "command": body["run"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" "))})).into_response(),
+            "plan": body["plan"], "command": body["run"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")),
+            "title": body["title"], "scope": body["scope"], "fields": body["fields"]})).into_response(),
         ("POST", ["v1", "secrets", "run"]) => {
             let command = body["run"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
             Json(json!({"name": body["name"], "project": body["project"], "environment": body["environment"], "path": body["path"].as_str().unwrap_or("/"),

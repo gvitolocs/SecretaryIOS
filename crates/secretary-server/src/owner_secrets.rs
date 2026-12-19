@@ -25,7 +25,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use axum::extract::{Extension, Path as UrlPath, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path as UrlPath, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -345,7 +345,9 @@ async fn put_secret(
         .ok_or_else(|| bad("path: folders of letters, digits, _ . @ -"))?;
     let overwrite = body.get("overwrite") == Some(&Value::Bool(true));
     // The queue entry this save answers: its card follows; a bad id is simply not passed on.
-    let request = str_field(&body, "request").filter(|r| id_ok(r, 64)).map(str::to_owned);
+    let request = str_field(&body, "request")
+        .filter(|r| id_ok(r, 64))
+        .map(str::to_owned);
     let create_folder = body.get("createFolder") == Some(&Value::Bool(true));
     let mut act = json!({
         "act": "put_secret",
@@ -399,10 +401,127 @@ async fn put_secret(
     }
 }
 
+/// `POST /v1/secrets/tile {request, project, environment, path, fields: [{name, value | held}],
+/// overwrite?, createFolder?, confirmed: true}`: an open multi-value card. One owner-signed
+/// `put_secret` grant is minted per field (each carries its own `value_sha256`), then the batch is
+/// forwarded to Lucina, which relays it and closes the card. A value is never logged or echoed.
+async fn put_tile(
+    State(st): State<AppState>,
+    Extension(who): Extension<Identity>,
+    JsonBody(body): JsonBody<Value>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    confirmed(&body)?;
+    let request = match str_field(&body, "request") {
+        Some(r) if id_ok(r, 64) => r.to_owned(),
+        _ => return Err(bad("request: the card this save answers")),
+    };
+    let project = need_id(&body, "project")?;
+    let environment = need_id(&body, "environment")?;
+    let path = normalize_folder(str_field(&body, "path").unwrap_or("/"))
+        .ok_or_else(|| bad("path: folders of letters, digits, _ . @ -"))?;
+    let overwrite = body.get("overwrite") == Some(&Value::Bool(true));
+    let create_folder = body.get("createFolder") == Some(&Value::Bool(true));
+    let items = match body.get("fields") {
+        Some(Value::Array(items)) if !items.is_empty() && items.len() <= 8 => items.clone(),
+        _ => return Err(bad("fields: 1-8 of them")),
+    };
+    let mut forwarded: Vec<Value> = Vec::with_capacity(items.len());
+    let mut apns: Vec<(String, String)> = Vec::new();
+    for item in &items {
+        let name = match item.get("name").and_then(Value::as_str) {
+            Some(n) if name_ok(n) => n.to_owned(),
+            _ => return Err(bad("field name: 1-256 of letters, digits, _ . @ -")),
+        };
+        let mut act = json!({
+            "act": "put_secret", "project": project, "environment": environment, "path": path,
+            "key": name, "overwrite": overwrite, "create_folder": create_folder,
+        });
+        let mut field = json!({"name": name});
+        match (item.get("value"), item.get("held").and_then(Value::as_str)) {
+            (Some(Value::String(v)), None) => {
+                if v.is_empty() || v.len() > MAX_VALUE_BYTES {
+                    return Err(bad("field value: 1-65536 bytes"));
+                }
+                act["value_sha256"] = json!(sha_hex(v.as_bytes()));
+                field["value"] = json!(v.clone());
+                if let Some(key_id) = apns_key_id(&name) {
+                    apns.push((key_id.to_owned(), v.clone()));
+                }
+            }
+            (None, Some(h)) if id_ok(h, 64) && h.len() >= 8 => {
+                act["held"] = json!(h);
+                field["held"] = json!(h);
+            }
+            _ => return Err(bad("give value (a string) or held, not both")),
+        }
+        let grant = mint(&st, &who, act)?;
+        field["grant"] = json!(grant);
+        forwarded.push(field);
+    }
+    // An APNs key among the fields is installed here too, so push turns on at once.
+    let mut apns_installed = false;
+    for (key_id, pem) in &apns {
+        install_apns_key(&st, &who, key_id, pem).await?;
+        apns_installed = true;
+    }
+    let tile_body = json!({
+        "request": request, "overwrite": overwrite, "createFolder": create_folder, "fields": forwarded,
+    });
+    let call = Call::secrets_tile(tile_body).map_err(|e| bad(e.to_string()))?;
+    let res: Result<(StatusCode, Json<Value>), ApiError> = st
+        .lucina()?
+        .call_with_status::<Value>(&call)
+        .await
+        .map(|(status, data)| {
+            (
+                StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+                Json(data),
+            )
+        })
+        .map_err(ApiError::from);
+    if !apns_installed {
+        return res;
+    }
+    // The key is installed locally whatever Infisical answered.
+    match res {
+        Ok((status, Json(mut v))) => {
+            if let Some(o) = v.as_object_mut() {
+                o.insert("apnsInstalled".into(), json!(true));
+            }
+            Ok((status, Json(v)))
+        }
+        Err(e) => Ok((
+            e.status,
+            Json(json!({"error": {"code": e.code, "message": e.message}, "apnsInstalled": true})),
+        )),
+    }
+}
+
+/// `POST /v1/secrets/requests/{id}/activate`: bring a queued card to the front for this device.
+async fn activate_request(
+    State(st): State<AppState>,
+    Extension(who): Extension<Identity>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let call =
+        Call::secret_request_activate(&id, &who.device_id).map_err(|e| bad(e.to_string()))?;
+    let (status, data) = st.lucina()?.call_with_status::<Value>(&call).await?;
+    Ok((
+        StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+        Json(data),
+    ))
+}
+
 /// `GET /v1/secrets/requests`: the queue the chat's cards draw (names and fingerprints only).
 async fn requests(State(st): State<AppState>) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let (status, data) = st.lucina()?.call_with_status::<Value>(&Call::secret_requests()).await?;
-    Ok((StatusCode::from_u16(status).unwrap_or(StatusCode::OK), Json(data)))
+    let (status, data) = st
+        .lucina()?
+        .call_with_status::<Value>(&Call::secret_requests())
+        .await?;
+    Ok((
+        StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+        Json(data),
+    ))
 }
 
 /// `POST /v1/secrets/requests/{id}/dismiss`: "Not now"; the next card follows.
@@ -410,8 +529,14 @@ async fn dismiss_request(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let (status, data) = st.lucina()?.call_with_status::<Value>(&Call::secret_request_dismiss(&id)?).await?;
-    Ok((StatusCode::from_u16(status).unwrap_or(StatusCode::OK), Json(data)))
+    let (status, data) = st
+        .lucina()?
+        .call_with_status::<Value>(&Call::secret_request_dismiss(&id)?)
+        .await?;
+    Ok((
+        StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+        Json(data),
+    ))
 }
 
 /// `POST /v1/secrets/projects {name, slug?, confirmed: true}`.
@@ -445,12 +570,17 @@ async fn create_project(
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/secrets", post(put_secret))
+        .route(
+            "/v1/secrets/tile",
+            post(put_tile).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
         .route("/v1/secrets/status", get(status))
         .route("/v1/secrets/catalog", get(catalog))
         .route("/v1/secrets/names", get(names))
         .route("/v1/secrets/projects", post(create_project))
         .route("/v1/secrets/requests", get(requests))
         .route("/v1/secrets/requests/{id}/dismiss", post(dismiss_request))
+        .route("/v1/secrets/requests/{id}/activate", post(activate_request))
 }
 
 fn sha_hex(data: &[u8]) -> String {

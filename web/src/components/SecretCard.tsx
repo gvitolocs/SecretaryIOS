@@ -52,11 +52,24 @@ export function SecretCard(props: { request: string; autoFocus?: boolean; fallba
           {(_id) => <ActiveCard entry={entry()!} autoFocus={props.autoFocus} />}
         </Match>
         <Match when={entry()?.status === "saved" && entry()}>
-          {(e) => (
-            <p class="secret-ok" role="status">
-              ✅ {t(e().action === "updated" ? "secrets.cardUpdated" : "secrets.cardSaved", { name: e().name, fp: e().fingerprint ?? "?" })}
-            </p>
-          )}
+          {(e) => {
+            // A multi-value save confirms each field on its own line, not just the first.
+            const line = (r: { name: string; fingerprint?: string; action?: "created" | "updated" }) =>
+              t(r.action === "updated" ? "secrets.cardUpdated" : "secrets.cardSaved", {
+                name: r.name,
+                fp: r.fingerprint ?? "?",
+              });
+            return (
+              <div class="secret-ok" role="status">
+                <Show
+                  when={(e().fieldResults?.length ?? 0) > 1}
+                  fallback={<p>✅ {line(e())}</p>}
+                >
+                  <For each={e().fieldResults ?? []}>{(r) => <p>✅ {line(r)}</p>}</For>
+                </Show>
+              </div>
+            );
+          }}
         </Match>
         <Match when={entry()?.status === "dismissed" && entry()}>
           {(e) => (
@@ -75,6 +88,7 @@ type Phase = "idle" | "saving" | "replace";
 function ActiveCard(props: { entry: SecretRequestEntry; autoFocus?: boolean }) {
   const e = props.entry;
   const [value, setValue] = createSignal("");
+  const [values, setValues] = createSignal<Record<string, string>>({});
   const [name, setName] = createSignal(e.name);
   const [phase, setPhase] = createSignal<Phase>("idle");
   const [error, setError] = createSignal<string | null>(null);
@@ -83,6 +97,15 @@ function ActiveCard(props: { entry: SecretRequestEntry; autoFocus?: boolean }) {
   const [path, setPath] = createSignal(e.path || "/");
   const [creating, setCreating] = createSignal(false);
   let field: HTMLTextAreaElement | undefined;
+
+  const fields = () => e.fields ?? [];
+  const isMulti = () => fields().length > 1;
+  const fieldValue = (n: string) => values()[n] ?? "";
+  const setFieldValue = (n: string, v: string) => setValues((prev) => ({ ...prev, [n]: v }));
+  // A pasted PEM keeps its inner newlines but often ends in one that isn't part of it.
+  const cleanField = (f: { name: string; kind?: string }) =>
+    f.kind === "text" ? fieldValue(f.name) : fieldValue(f.name).replace(/[\r\n]+$/, "");
+  const filledCount = () => fields().filter((f) => cleanField(f) !== "").length;
 
   const [projects, { refetch }] = createResource(() => secretsApi.catalog());
   const project = createMemo(() => projects()?.find((p) => p.id === projectId()) ?? null);
@@ -120,6 +143,14 @@ function ActiveCard(props: { entry: SecretRequestEntry; autoFocus?: boolean }) {
   // A value pasted from a file often ends in a newline that isn't part of it.
   const secret = () => value().replace(/[\r\n]+$/, "");
   const ready = () => !!secret() && secret().length <= 65_536 && NAME_RE.test(name().trim()) && !!projectId() && !!env() && !!normalizedPath() && !envMissing();
+  const multiReady = () =>
+    !!projectId() && !!env() && !!normalizedPath() && !envMissing() &&
+    fields().every((f) => {
+      const v = cleanField(f);
+      if (f.required === false) return v.length <= 65_536;
+      return v.length > 0 && v.length <= 65_536;
+    }) && filledCount() > 0;
+  const canSave = () => (isMulti() ? multiReady() : ready());
 
   function describe(err: ApiError): string {
     if (err.code === "secrets_unconfigured") return t("secrets.errorUnconfigured");
@@ -144,6 +175,7 @@ function ActiveCard(props: { entry: SecretRequestEntry; autoFocus?: boolean }) {
         request: e.id,
       });
       setValue("");
+      setValues({});
       rememberPlace({ project: projectId()!, environment: env()!, path: folder });
       // The card turns "saved"; the next one comes through the stream, or this catch-up.
       await refreshSecretQueue();
@@ -159,8 +191,42 @@ function ActiveCard(props: { entry: SecretRequestEntry; autoFocus?: boolean }) {
     }
   }
 
+  // One multi-value card saves at once: the values live only in `values`, and go in a single body.
+  async function saveMulti(overwrite: boolean) {
+    if (!multiReady() || phase() === "saving") return;
+    setPhase("saving");
+    setError(null);
+    const folder = normalizedPath()!;
+    try {
+      const r = await secretsApi.saveTile({
+        request: e.id,
+        project: projectId()!,
+        environment: env()!,
+        path: folder,
+        fields: fields()
+          .map((f) => ({ name: f.name, value: cleanField(f) }))
+          .filter((f) => f.value !== ""),
+        overwrite,
+        createFolder: folder !== "/",
+      });
+      setValues({});
+      rememberPlace({ project: projectId()!, environment: env()!, path: folder });
+      await refreshSecretQueue();
+      if (r.nextItemId) void loadLatest();
+    } catch (err) {
+      const api = toApiError(err);
+      if (api.code === "exists") {
+        setPhase("replace");
+        return;
+      }
+      setError(describe(api));
+      setPhase("idle");
+    }
+  }
+
   async function notNow() {
     setValue("");
+    setValues({});
     setError(null);
     try {
       const r = await secretsApi.dismissRequest(e.id);
@@ -187,16 +253,40 @@ function ActiveCard(props: { entry: SecretRequestEntry; autoFocus?: boolean }) {
   onMount(() => {
     if (props.autoFocus) queueMicrotask(() => field?.focus());
   });
-  onCleanup(() => setValue(""));
+  // Backgrounding the tab must not leave a value on screen or in memory.
+  const onHide = () => {
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+      setValue("");
+      setValues({});
+    }
+  };
+  onMount(() => document.addEventListener("visibilitychange", onHide));
+  onCleanup(() => {
+    document.removeEventListener("visibilitychange", onHide);
+    setValue("");
+    setValues({});
+  });
 
   const queued = () => secretQueue()?.queued ?? 0;
   const place = () => `${project()?.name ?? e.project} / ${env() ?? "?"} / ${normalizedPath() ?? path()}`;
 
   return (
     <div class="secret-card-form">
-      <h4 class="rw-card-title">🔐 {e.name ? t("secrets.cardTitle", { name: e.name }) : t("secrets.cardTitleBlank")}</h4>
+      <h4 class="rw-card-title">
+        🔐{" "}
+        {e.title
+          ? e.title
+          : isMulti()
+            ? t("secrets.cardFieldsTitle", { count: fields().length, names: fields().map((f) => f.name).join(", ") })
+            : e.name
+              ? t("secrets.cardTitle", { name: e.name })
+              : t("secrets.cardTitleBlank")}
+      </h4>
       <Show when={e.who && e.name}>
         <p class="rw-sub">{t("secrets.cardWhy", { who: e.who, reason: e.reason })}</p>
+      </Show>
+      <Show when={e.scope}>
+        <p class="muted small">{t("secrets.cardContext", { scope: e.scope! })}</p>
       </Show>
       <Show when={e.project && e.environment}>
         <p class="muted small secret-mono">{place()}</p>
@@ -263,34 +353,95 @@ function ActiveCard(props: { entry: SecretRequestEntry; autoFocus?: boolean }) {
         </p>
       </Show>
       {/* A textarea so a PEM key keeps its newlines; masked like a password. No <form>: nothing to autofill or remember. */}
-      <textarea
-        ref={field}
-        class="text-input secret-mono secret-value secret-value--hidden secret-card-value"
-        rows="1"
-        aria-label={t("secrets.cardValue", { name: name() || t("secrets.value") })}
-        placeholder={t("secrets.cardPaste")}
-        value={value()}
-        disabled={phase() === "saving"}
-        onInput={(ev) => {
-          setValue(ev.currentTarget.value);
-          if (phase() === "replace") setPhase("idle");
-        }}
-        onKeyDown={(ev) => {
-          // Never the composer's Enter: this field has its own OK.
-          ev.stopPropagation();
-          if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
-            ev.preventDefault();
-            if (phase() === "idle") void save(false);
-          }
-        }}
-        autocomplete="off"
-        autocapitalize="off"
-        autocorrect="off"
-        spellcheck={false}
-        data-1p-ignore
-        data-lpignore="true"
-        data-form-type="other"
-      />
+      <Show when={!isMulti()}>
+        <textarea
+          ref={field}
+          class="text-input secret-mono secret-value secret-value--hidden secret-card-value"
+          rows="1"
+          aria-label={t("secrets.cardValue", { name: name() || t("secrets.value") })}
+          placeholder={t("secrets.cardPaste")}
+          value={value()}
+          disabled={phase() === "saving"}
+          onInput={(ev) => {
+            setValue(ev.currentTarget.value);
+            if (phase() === "replace") setPhase("idle");
+          }}
+          onKeyDown={(ev) => {
+            // Never the composer's Enter: this field has its own OK.
+            ev.stopPropagation();
+            if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+              ev.preventDefault();
+              if (phase() === "idle") void save(false);
+            }
+          }}
+          autocomplete="off"
+          autocapitalize="off"
+          autocorrect="off"
+          spellcheck={false}
+          data-1p-ignore
+          data-lpignore="true"
+          data-form-type="other"
+        />
+      </Show>
+      {/* A multi-value card: one input per named field, masked for a secret, plain for a text name. */}
+      <Show when={isMulti()}>
+        <div class="secret-card-fields">
+          <For each={fields()}>
+            {(f) => (
+              <label class="field-label">
+                {f.label || f.name}
+                <Show when={f.required === false}>
+                  <span class="muted small"> · {t("secrets.cardOptional")}</span>
+                </Show>
+                <Show
+                  when={f.kind === "text"}
+                  fallback={
+                    <textarea
+                      class="text-input secret-mono secret-value secret-value--hidden secret-card-value"
+                      rows="1"
+                      aria-label={t("secrets.cardValue", { name: f.name })}
+                      placeholder={t("secrets.cardPaste")}
+                      value={fieldValue(f.name)}
+                      disabled={phase() === "saving"}
+                      onInput={(ev) => {
+                        setFieldValue(f.name, ev.currentTarget.value);
+                        if (phase() === "replace") setPhase("idle");
+                      }}
+                      onKeyDown={(ev) => ev.stopPropagation()}
+                      autocomplete="off"
+                      autocapitalize="off"
+                      autocorrect="off"
+                      spellcheck={false}
+                      data-1p-ignore
+                      data-lpignore="true"
+                      data-form-type="other"
+                    />
+                  }
+                >
+                  <input
+                    class="text-input secret-mono secret-value"
+                    aria-label={f.name}
+                    value={fieldValue(f.name)}
+                    disabled={phase() === "saving"}
+                    onInput={(ev) => {
+                      setFieldValue(f.name, ev.currentTarget.value);
+                      if (phase() === "replace") setPhase("idle");
+                    }}
+                    onKeyDown={(ev) => ev.stopPropagation()}
+                    autocomplete="off"
+                    autocapitalize="off"
+                    autocorrect="off"
+                    spellcheck={false}
+                    data-1p-ignore
+                    data-lpignore="true"
+                    data-form-type="other"
+                  />
+                </Show>
+              </label>
+            )}
+          </For>
+        </div>
+      </Show>
       <Show when={error()}>
         <p class="field-error" role="alert">
           {error()}
@@ -298,7 +449,7 @@ function ActiveCard(props: { entry: SecretRequestEntry; autoFocus?: boolean }) {
       </Show>
       <Show when={phase() === "replace"}>
         <p class="secret-warn" role="status">
-          ⚠️ {t("secrets.confirmReplace", { name: name().trim() })}
+          ⚠️ {t("secrets.confirmReplace", { name: isMulti() ? fields()[0].name : name().trim() })}
         </p>
       </Show>
       <div class="secret-actions">
@@ -308,12 +459,17 @@ function ActiveCard(props: { entry: SecretRequestEntry; autoFocus?: boolean }) {
         <Show
           when={phase() === "replace"}
           fallback={
-            <button type="button" class="btn btn--primary" disabled={!ready() || phase() === "saving"} onClick={() => void save(false)}>
+            <button
+              type="button"
+              class="btn btn--primary"
+              disabled={!canSave() || phase() === "saving"}
+              onClick={() => void (isMulti() ? saveMulti(false) : save(false))}
+            >
               {phase() === "saving" ? t("common.saving") : t("secrets.cardOk")}
             </button>
           }
         >
-          <button type="button" class="btn btn--primary btn--danger" onClick={() => void save(true)}>
+          <button type="button" class="btn btn--primary btn--danger" onClick={() => void (isMulti() ? saveMulti(true) : save(true))}>
             {t("secrets.replace")}
           </button>
         </Show>

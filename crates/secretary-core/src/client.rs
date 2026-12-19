@@ -193,6 +193,40 @@ impl Call {
         Self::new(Method::GET, &["secrets", "requests"])
     }
 
+    /// `POST /secrets/tile {request, fields: [{name, grant, value|held}]}`: an open multi-value card,
+    /// one owner-signed grant per field. The values are in memory only; up to 128 KiB.
+    pub fn secrets_tile(body: Value) -> Result<Self> {
+        if !body.is_object() || body.to_string().len() > 128 * 1024 {
+            return Err(Error::Invalid {
+                field: "body",
+                message: "must be a JSON object up to 128 KB".into(),
+            });
+        }
+        let mut c = Self::new(Method::POST, &["secrets", "tile"]).with_body(body);
+        c.class = TimeoutClass::Chat;
+        Ok(c)
+    }
+
+    /// `POST /secrets/requests/<id>/activate`: bring a queued card to the front for this client.
+    pub fn secret_request_activate(id: &str, who: &str) -> Result<Self> {
+        if id.is_empty()
+            || id.len() > 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(Error::Invalid {
+                field: "id",
+                message: "malformed".into(),
+            });
+        }
+        let mut body = serde_json::json!({});
+        if !who.is_empty() && who.len() <= 120 {
+            body["who"] = Value::String(who.to_owned());
+        }
+        Ok(Self::new(Method::POST, &["secrets", "requests", id, "activate"]).with_body(body))
+    }
+
     /// `GET /bitvavo/balance`: the owner's Bitvavo balance, read through
     /// LucinaTrading. It takes nothing and returns `lucina-trading`'s own JSON
     /// with the two keys removed: the balance is the answer, never a command.
@@ -3512,5 +3546,40 @@ mod tests {
         assert!(!call.path().contains("call"), "not a sandbox call");
         let look = Call::computer_browser(json!({"action": "status"}));
         assert_eq!(look.body(), Some(&json!({"action": "status"})));
+    }
+
+    #[test]
+    fn a_tile_save_and_an_activate_are_their_own_calls() {
+        let body = json!({"request": "sr-0123456789ab", "fields": [
+            {"name": "LUCINAMAIL_USER", "grant": "g1.abc"},
+            {"name": "LUCINAMAIL_PASSWORD", "grant": "g1.def", "value": "hunter2"}
+        ]});
+        let call = Call::secrets_tile(body.clone()).unwrap();
+        assert_eq!(call.method(), &Method::POST);
+        assert_eq!(call.path(), "/api/secretary/secrets/tile");
+        assert_eq!(call.body(), Some(&body));
+        assert_eq!(call.timeout_class(), TimeoutClass::Chat);
+        assert!(
+            Call::secrets_tile(json!("nope")).is_err(),
+            "must be an object"
+        );
+        assert!(
+            Call::secrets_tile(json!({"pad": Value::String("x".repeat(128 * 1024 + 100))}))
+                .is_err(),
+            "refuses an oversized body"
+        );
+
+        let a = Call::secret_request_activate("sr-0123456789ab", "iphone").unwrap();
+        assert_eq!(a.method(), &Method::POST);
+        assert_eq!(
+            a.path(),
+            "/api/secretary/secrets/requests/sr-0123456789ab/activate"
+        );
+        assert_eq!(a.body(), Some(&json!({"who": "iphone"})));
+        let anon = Call::secret_request_activate("sr-1", "").unwrap();
+        assert_eq!(anon.body(), Some(&json!({})), "no name means no who field");
+        assert!(Call::secret_request_activate("", "x").is_err());
+        assert!(Call::secret_request_activate("bad id", "x").is_err());
+        assert!(Call::secret_request_activate(&"s".repeat(65), "x").is_err());
     }
 }

@@ -154,8 +154,32 @@ pub fn secret_request(r: &Value) -> String {
         }
         None => String::new(),
     };
+    // A multi-value card: name the fields the owner fills together (names only, never a value).
+    let multi = match r["fields"].as_array() {
+        Some(f) if f.len() > 1 => {
+            let names: Vec<String> = f
+                .iter()
+                .filter_map(|x| x["name"].as_str())
+                .map(str::to_owned)
+                .collect();
+            let title = s(r, "title").unwrap_or("");
+            let mut m = format!(
+                " One card asks for {} of them: {}.",
+                names.len(),
+                names.join(", ")
+            );
+            if !title.is_empty() {
+                m.push_str(&format!(" Its title is \"{title}\"."));
+            }
+            if let Some(scope) = s(r, "scope") {
+                m.push_str(&format!(" For: {scope}."));
+            }
+            m
+        }
+        _ => String::new(),
+    };
     format!(
-        "{head}{project}{command} The value never comes back here: once he saves it, lucina_timeline shows a receipt \"Saved `{name}` in …\". To use the secret, call secret_run with a plan and the tool; do not read it with your own broker."
+        "{head}{project}{command}{multi} The value never comes back here: once he saves it, lucina_timeline shows a receipt \"Saved `{name}` in …\". To use the secret, call secret_run with a plan and the tool; do not read it with your own broker."
     )
 }
 

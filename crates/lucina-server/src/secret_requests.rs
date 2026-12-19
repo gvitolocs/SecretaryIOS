@@ -31,7 +31,7 @@ use serde_json::{json, Value};
 use crate::api::ApiError;
 use crate::bridges::Secretary;
 use crate::owner_secrets::{
-    lucina_item, parse_request, project_known, request_card, rich_meta, SecretRequest,
+    lucina_item, parse_request, project_known, request_card, rich_meta, SecretRequest, TileField,
 };
 
 /// A repeat of a request closed this recently answers with the first card.
@@ -99,6 +99,38 @@ pub struct Entry {
     /// Environment variable that receives the value. Empty means `LUCINA_SECRET`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub env_var: String,
+    /// The card's own heading for a multi-value request. Empty when the card says only the name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    /// The named fields this card asks for at once. Empty for a single secret.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<TileField>,
+    /// Where the secret belongs (the account, device or context it is for). Empty when unstated.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scope: String,
+    /// A multi-value card the owner opened to fill: who took it, and when it reopens if they don't finish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted_at: Option<i64>,
+    /// After a multi-value save: one result per field (name, fingerprint, created/updated).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub field_results: Vec<FieldResult>,
+}
+
+/// One field's outcome after a multi-value save: names and fingerprint, never a value.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FieldResult {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
 }
 
 impl Entry {
@@ -114,6 +146,9 @@ impl Entry {
             plan: self.plan.clone(),
             run: self.run.clone(),
             env_var: self.env_var.clone(),
+            title: self.title.clone(),
+            fields: self.fields.clone(),
+            scope: self.scope.clone(),
         }
     }
 
@@ -123,13 +158,25 @@ impl Entry {
 }
 
 fn request_key(r: &SecretRequest) -> String {
-    format!(
+    // Multi-value cards are distinct requests even under the same leading name: the field set joins.
+    let mut out = format!(
         "{}\n{}\n{}\n{}",
         r.name,
         r.project.to_lowercase(),
         r.environment,
         r.path
-    )
+    );
+    if r.fields.len() > 1 {
+        out.push('\n');
+        out.push_str(
+            &r.fields
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    out
 }
 
 fn now() -> i64 {
@@ -168,6 +215,19 @@ impl Asked {
         }
         if !e.run.is_empty() {
             v["command"] = json!(e.run.join(" "));
+        }
+        if !e.title.is_empty() {
+            v["title"] = json!(e.title);
+        }
+        if !e.scope.is_empty() {
+            v["scope"] = json!(e.scope);
+        }
+        if !e.fields.is_empty() {
+            v["fields"] = json!(e
+                .fields
+                .iter()
+                .map(|f| json!({"name": f.name, "label": f.label, "kind": f.kind, "required": f.required}))
+                .collect::<Vec<_>>());
         }
         v
     }
@@ -409,6 +469,14 @@ impl SecretRequests {
                 plan: r.plan.clone(),
                 run: r.run.clone(),
                 env_var: r.env_var.clone(),
+                title: r.title.clone(),
+                fields: r.fields.clone(),
+                scope: r.scope.clone(),
+                scope_owner: None,
+                expires_at: None,
+                submitted_by: None,
+                submitted_at: None,
+                field_results: Vec::new(),
             };
             let free = !entries.iter().any(|x| x.status == Status::Active)
                 && !entries.iter().any(|x| x.status == Status::Queued);
@@ -479,6 +547,14 @@ impl SecretRequests {
                         plan: r.plan.clone(),
                         run: r.run.clone(),
                         env_var: r.env_var.clone(),
+                        title: r.title.clone(),
+                        fields: r.fields.clone(),
+                        scope: r.scope.clone(),
+                        scope_owner: None,
+                        expires_at: None,
+                        submitted_by: None,
+                        submitted_at: None,
+                        field_results: Vec::new(),
                     });
                     (entries.len() - 1, "asked")
                 }
@@ -683,16 +759,19 @@ impl SecretRequests {
 
     /// A save went through: close its request (by id, else by the names the broker returned) and
     /// post the next card. `result` is the broker's answer: names and fingerprint, never a value.
-    /// The reason of the open request a save answers (by id, else by name): that secret's purpose.
+    /// The reason of the open request a save answers (by id, else by name or one of a multi-value
+    /// card's field names): that secret's purpose.
     pub fn open_reason(&self, request: Option<&str>, key: &str) -> Option<String> {
         self.with(|entries| {
             entries
                 .iter()
                 .find(|e| e.status.open() && request.is_some_and(|id| e.id == id))
                 .or_else(|| {
-                    entries
-                        .iter()
-                        .find(|e| e.status.open() && !e.name.is_empty() && e.name == key)
+                    entries.iter().find(|e| {
+                        e.status.open()
+                            && (!e.name.is_empty() && e.name == key
+                                || e.fields.iter().any(|f| f.name == key))
+                    })
                 })
                 .map(|e| e.reason.trim().to_owned())
                 .filter(|r| !r.is_empty())
@@ -767,6 +846,120 @@ impl SecretRequests {
         self.notify_later(next);
         out
     }
+
+    /// An open multi-value card the owner may fill now: its place and fields (names only). `None`
+    /// when the id is unknown, closed, or expired. A single-secret card answers with its one name.
+    pub fn tile(&self, id: &str) -> Option<Tile> {
+        self.with(|entries| {
+            let e = entries
+                .iter()
+                .find(|e| e.id == id && e.status.open() && !expired(e))?;
+            let fields = if e.fields.is_empty() {
+                vec![TileField {
+                    name: e.name.clone(),
+                    label: String::new(),
+                    kind: crate::owner_secrets::FieldKind::Secret,
+                    required: true,
+                }]
+            } else {
+                e.fields.clone()
+            };
+            Some(Tile {
+                id: e.id.clone(),
+                project: e.project.clone(),
+                environment: e.environment.clone(),
+                path: e.path.clone(),
+                fields,
+            })
+        })
+    }
+
+    /// A tile save went through: close the card with one result per field and post the next.
+    /// `results` are `{name, fingerprint, action}`: names and fingerprints, never a value.
+    pub fn tile_submitted(&self, id: &str, results: &[Value]) -> Option<String> {
+        let mut next = Next::default();
+        let out = self.with(|entries| {
+            let e = entries.iter_mut().find(|e| e.id == id && e.status.open())?;
+            e.field_results = results
+                .iter()
+                .filter_map(|r| {
+                    Some(FieldResult {
+                        name: r["name"].as_str()?.to_owned(),
+                        fingerprint: r["fingerprint"].as_str().map(str::to_owned),
+                        action: r["action"].as_str().map(str::to_owned),
+                    })
+                })
+                .collect();
+            e.status = Status::Saved;
+            e.closed_at = Some(now());
+            e.submitted_at = Some(now());
+            if let Some(first) = e.field_results.first() {
+                e.fingerprint = first.fingerprint.clone();
+                e.action = first.action.clone();
+            }
+            self.advance(entries, &mut next);
+            self.persist(entries);
+            next.posted.as_ref().and_then(|n| n.item_id.clone())
+        });
+        self.notify_later(next);
+        out
+    }
+
+    /// Bring a queued card to the front so `who` fills it now: the active card (if another) goes back
+    /// to the queue, this one is posted, and it holds the place for [`ACTIVATE_TTL`] so a abandoned
+    /// fill-in reopens on its own.
+    pub fn activate(&self, id: &str, who: &str) -> Result<Asked, ApiError> {
+        let mut next = Next::default();
+        let out = self.with(|entries| {
+            self.sweep(entries, &mut next);
+            let i = entries
+                .iter()
+                .position(|e| e.id == id && e.status.open())
+                .ok_or_else(|| ApiError::new(404, "not_found", "no such secret request"))?;
+            for e in entries.iter_mut().filter(|e| e.status == Status::Active) {
+                e.status = Status::Queued;
+            }
+            let e = &mut entries[i];
+            e.scope_owner = Some(who.to_owned());
+            e.expires_at = Some(now() + ACTIVATE_TTL.as_secs() as i64);
+            let rich = self.post_card(e);
+            let e = e.clone();
+            let ahead = entries
+                .iter()
+                .filter(|x| x.status.open() && x.id != e.id)
+                .count();
+            self.persist(entries);
+            let known = project_known(&e.project);
+            Ok(Asked {
+                entry: e,
+                status: "active",
+                project_known: known,
+                create_project: false,
+                ahead,
+                rich,
+            })
+        })?;
+        self.notify_later(next);
+        Ok(out)
+    }
+}
+
+/// How long an activated card stays handed to one client before it reopens to the queue.
+pub const ACTIVATE_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// Whether an entry is past its own activate deadline (not the queue-wide TTL).
+fn expired(e: &Entry) -> bool {
+    matches!(e.expires_at, Some(t) if now() >= t)
+}
+
+/// An open card the owner may fill: its place and named fields. Never a value.
+#[derive(Debug, Clone)]
+pub struct Tile {
+    pub id: String,
+    pub project: String,
+    pub environment: String,
+    pub path: String,
+    pub fields: Vec<TileField>,
 }
 
 fn ahead_of(entries: &[Entry], id: &str) -> usize {
@@ -783,10 +976,24 @@ async fn notify_card(secretary: &Secretary, e: &Entry) {
     if e.who.is_empty() {
         return;
     }
-    let title = format!("Secret requested: {}", e.name);
+    let heading = if e.fields.len() > 1 || !e.title.is_empty() {
+        &e.title
+    } else {
+        &e.name
+    };
+    let title = format!("Secret requested: {heading}");
+    let what = if e.fields.len() > 1 {
+        e.fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        format!("`{}`", e.name)
+    };
     let mut body = format!(
         "{} asks for {} in {}/{}: {}",
-        e.who, e.name, e.project, e.environment, e.reason
+        e.who, what, e.project, e.environment, e.reason
     );
     if !e.plan.is_empty() {
         let first = e.plan.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
@@ -945,6 +1152,9 @@ impl lucina_tools::tools::secret_tile::SecretCardOpener for OwnerCards {
             plan: String::new(),
             run: Vec::new(),
             env_var: String::new(),
+            title: String::new(),
+            fields: Vec::new(),
+            scope: String::new(),
         };
         let a = q
             .show_now(r, card_bubble(&name, &place, danish))
@@ -1003,6 +1213,9 @@ mod tests {
             plan: String::new(),
             run: Vec::new(),
             env_var: String::new(),
+            title: String::new(),
+            fields: Vec::new(),
+            scope: String::new(),
         }
     }
 
@@ -1281,5 +1494,138 @@ mod tests {
             q.ask(req("ONE_MORE"), None, false).await.unwrap_err().code,
             "too_many_requests"
         );
+    }
+
+    fn two_fields() -> Vec<TileField> {
+        use crate::owner_secrets::FieldKind;
+        vec![
+            TileField {
+                name: "LUCINAMAIL_USER".into(),
+                label: "User".into(),
+                kind: FieldKind::Text,
+                required: true,
+            },
+            TileField {
+                name: "LUCINAMAIL_PASSWORD".into(),
+                label: String::new(),
+                kind: FieldKind::Secret,
+                required: true,
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_multi_card_lists_its_field_names_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = queue(dir.path());
+        let mut multi = req("LUCINAMAIL_USER");
+        multi.title = "Lucina mail login".into();
+        multi.scope = "my laptop".into();
+        multi.fields = two_fields();
+        let a = q.ask(multi, None, false).await.unwrap();
+        let card = a.to_json();
+        assert_eq!(card["fields"].as_array().unwrap().len(), 2);
+        assert_eq!(card["fields"][1]["name"], "LUCINAMAIL_PASSWORD");
+        assert_eq!(card["title"], "Lucina mail login");
+        assert_eq!(card["scope"], "my laptop");
+        assert!(card.get("value").is_none());
+
+        // A single-secret ask under the same leading name is a different request, not a repeat:
+        // it queues behind the multi card instead of answering "already_asked".
+        assert_eq!(
+            q.ask(req("LUCINAMAIL_USER"), None, false)
+                .await
+                .unwrap()
+                .status,
+            "queued"
+        );
+
+        let tile = q.tile(&a.entry.id).expect("open tile");
+        assert_eq!(tile.fields.len(), 2);
+        assert_eq!(tile.project, "lucinaos");
+
+        drop(q);
+        let q = queue(dir.path());
+        let list = q.list();
+        let found = list["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == json!(a.entry.id))
+            .unwrap();
+        assert_eq!(found["fields"].as_array().unwrap().len(), 2);
+        assert_eq!(found["title"], "Lucina mail login");
+        assert_eq!(q.tile(&a.entry.id).expect("still open").fields.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_tile_save_closes_the_card_with_one_result_per_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = queue(dir.path());
+        let mut multi = req("LUCINAMAIL_USER");
+        multi.fields = two_fields();
+        let a = q.ask(multi, None, false).await.unwrap();
+        let next = q.ask(req("C"), None, false).await.unwrap();
+
+        let results = json!([
+            {"name": "LUCINAMAIL_USER", "fingerprint": "1111aaaa", "action": "created"},
+            {"name": "LUCINAMAIL_PASSWORD", "fingerprint": "2222bbbb", "action": "updated"},
+        ]);
+        let posted = q.tile_submitted(&a.entry.id, results.as_array().unwrap());
+        assert!(posted.is_some(), "the next card is posted");
+        assert_eq!(q.list()["active"], json!(next.entry.id));
+
+        let list = q.list();
+        let found = list["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == json!(a.entry.id))
+            .unwrap();
+        assert_eq!(found["status"], "saved");
+        assert_eq!(found["fieldResults"].as_array().unwrap().len(), 2);
+        assert_eq!(found["fieldResults"][1]["name"], "LUCINAMAIL_PASSWORD");
+        assert_eq!(found["fieldResults"][1]["fingerprint"], "2222bbbb");
+        assert!(found.get("value").is_none());
+        assert!(
+            q.tile(&a.entry.id).is_none(),
+            "a closed card is not fillable"
+        );
+    }
+
+    #[tokio::test]
+    async fn activating_a_queued_card_hands_it_to_one_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = queue(dir.path());
+        let a = q.ask(req("A"), None, false).await.unwrap();
+        let b = q.ask(req("B"), None, false).await.unwrap();
+        assert_eq!(q.list()["active"], json!(a.entry.id));
+
+        let got = q.activate(&b.entry.id, "iphone").unwrap();
+        assert_eq!(got.status, "active");
+        assert_eq!(q.list()["active"], json!(b.entry.id));
+        assert_eq!(
+            q.activate("sr-nope", "iphone").unwrap_err().code,
+            "not_found"
+        );
+
+        let list = q.list();
+        let first = list["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == json!(a.entry.id))
+            .unwrap();
+        assert_eq!(
+            first["status"], "queued",
+            "the old active card is back in line"
+        );
+        let second = list["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == json!(b.entry.id))
+            .unwrap();
+        assert_eq!(second["scopeOwner"], "iphone");
     }
 }

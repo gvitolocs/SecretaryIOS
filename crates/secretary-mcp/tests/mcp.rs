@@ -2090,7 +2090,7 @@ async fn secret_requests_send_names_and_never_a_value() {
     assert_eq!(tool["inputSchema"]["additionalProperties"], false);
     assert_eq!(
         tool["inputSchema"]["required"],
-        json!(["name", "project", "environment", "reason", "plan"])
+        json!(["project", "environment", "reason", "plan"])
     );
     assert!(tool["inputSchema"]["properties"].get("value").is_none());
     assert!(tool["inputSchema"]["properties"]
@@ -2156,6 +2156,54 @@ async fn secret_requests_send_names_and_never_a_value() {
     let read = h.issue("reader", "read");
     let (err, text) = h.call(&read, "secret_request", base).await;
     assert!(err && text.contains("`chat` scope"), "{text}");
+}
+
+#[tokio::test]
+async fn a_multi_value_card_sends_field_names_only() {
+    let h = start().await;
+    let t = h.issue("claude-code", "chat");
+    let plan = "1. Sign in to LucinaMail.\n2. Read the inbox once it is saved.";
+    let base = json!({
+        "project": "lucina", "environment": "prod",
+        "reason": "LucinaMail needs a login", "plan": plan,
+        "title": "Sign in to LucinaMail", "scope": "mylucina20 Gmail",
+        "fields": [
+            {"name": "LUCINAMAIL_USER", "label": "Username", "kind": "text"},
+            {"name": "LUCINAMAIL_PASSWORD", "label": "Password", "kind": "secret"},
+        ],
+    });
+    // A value in the top-level args, or in a field, is refused.
+    let mut v = base.clone();
+    v["value"] = json!("hunter2");
+    assert!(h.call(&t, "secret_request", v).await.0, "top-level value");
+    let mut v = base.clone();
+    v["fields"][0]["value"] = json!("hunter2");
+    assert!(h.call(&t, "secret_request", v).await.0, "field value");
+    // A duplicate field name, and a token-shaped label, are refused.
+    let mut v = base.clone();
+    v["fields"][1]["name"] = json!("LUCINAMAIL_USER");
+    assert!(h.call(&t, "secret_request", v).await.0, "duplicate name");
+    let mut v = base.clone();
+    v["fields"][1]["label"] = json!("ghp_abcdefghijklmnopqrstuvwxyz0123456789");
+    assert!(h.call(&t, "secret_request", v).await.0, "token label");
+    // The good call sends names only, and the format lists the fields.
+    let (err, text) = h.call(&t, "secret_request", base).await;
+    assert!(!err, "{text}");
+    assert!(
+        text.contains("LUCINAMAIL_USER, LUCINAMAIL_PASSWORD"),
+        "{text}"
+    );
+    let sent = &h.mock.requests("/v1/secrets/request")[0];
+    assert_eq!(sent.body["fields"].as_array().unwrap().len(), 2);
+    assert_eq!(sent.body["title"], "Sign in to LucinaMail");
+    assert!(
+        sent.body.get("name").is_none(),
+        "name comes from the first field"
+    );
+    assert!(
+        sent.body["fields"][0].get("value").is_none(),
+        "no value leaves here"
+    );
 }
 
 #[tokio::test]

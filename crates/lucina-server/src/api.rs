@@ -584,8 +584,18 @@ async fn route(
             ("POST", Some(request), Some("dismiss")) => {
                 Ok(ok(st.secret_requests.dismiss(request)?))
             }
+            ("POST", Some(request), Some("activate")) => {
+                // Bring a queued card to the front so this client fills it. Names only.
+                let body = read_json(body, 4 * 1024).await?;
+                let who = body["who"].as_str().unwrap_or("").to_owned();
+                let mut v = st.secret_requests.activate(request, &who)?.to_json();
+                lucina_secrets::redactor().redact_json(&mut v);
+                Ok(ok(v))
+            }
             (_, None, None) => Err(ApiError::method_not_allowed(&["GET"])),
-            (_, Some(_), Some("dismiss")) => Err(ApiError::method_not_allowed(&["POST"])),
+            (_, Some(_), Some("dismiss" | "activate")) => {
+                Err(ApiError::method_not_allowed(&["POST"]))
+            }
             _ => Err(ApiError::not_found()),
         };
     }
@@ -667,6 +677,24 @@ async fn route(
             only(&["POST"])?;
             let body = read_json(body, MAX_BODY_BYTES).await?;
             let mut v = crate::owner_secrets::relay(st, body).await?;
+            lucina_secrets::redactor().redact_json(&mut v);
+            Ok(ok(v))
+        }
+        (Some("secrets"), Some("tile")) => {
+            // A multi-value card: one owner grant (and value) per field, relayed and closed together.
+            only(&["POST"])?;
+            let mut body = read_json(body, 128 * 1024).await?;
+            let out = match crate::owner_secrets::parse_tile_save(&body) {
+                Ok(save) => {
+                    // The values are extracted into `save`; clear them from the body before anything else.
+                    crate::owner_secrets::wipe_value(&mut body);
+                    crate::owner_secrets::store_tile(st, save).await
+                }
+                Err(e) => Err(e),
+            };
+            // Drop the values from the parsed tree too, on every path.
+            crate::owner_secrets::wipe_value(&mut body);
+            let mut v = out?;
             lucina_secrets::redactor().redact_json(&mut v);
             Ok(ok(v))
         }

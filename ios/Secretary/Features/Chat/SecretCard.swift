@@ -46,7 +46,8 @@ struct SecretAction: Codable, Equatable, Hashable, Sendable {
         return SecretRequestEntry(id: "", name: name ?? "", project: project ?? parts.first ?? "",
                                   environment: environment ?? (parts.count > 1 ? parts[1] : ""),
                                   path: path ?? (parts.count > 2 ? "/" + parts[2] : "/"),
-                                  reason: "", who: "", status: "active", fingerprint: nil, action: nil)
+                                  reason: "", who: "", status: "active", fingerprint: nil, action: nil,
+                                  title: nil, scope: nil, fields: nil, fieldResults: nil)
     }
 }
 
@@ -60,6 +61,30 @@ struct SecretRequestEntry: Decodable, Equatable, Sendable, Identifiable {
     let who: String
     /// `queued`, `active`, `saved`, `dismissed` or `expired`.
     let status: String
+    let fingerprint: String?
+    let action: String?
+    /// A heading for a multi-value card; empty/absent when the card says only the name.
+    let title: String?
+    /// Where the secret belongs (account, device, context).
+    let scope: String?
+    /// The named fields this card asks for at once; absent for a single secret.
+    let fields: [SecretRequestField]?
+    /// One result per field after a multi-value save (name and fingerprint, never a value).
+    let fieldResults: [SecretFieldResult]?
+}
+
+/// One field of a multi-value card: a name, an optional label, how it is entered. Never a value.
+struct SecretRequestField: Decodable, Equatable, Sendable {
+    let name: String
+    let label: String?
+    /// `"text"` (plain, e.g. a username) or `"secret"` (masked, default).
+    let kind: String?
+    let required: Bool?
+}
+
+/// One field's outcome after a multi-value save: name and fingerprint, never a value.
+struct SecretFieldResult: Decodable, Equatable, Sendable {
+    let name: String
     let fingerprint: String?
     let action: String?
 }
@@ -97,6 +122,11 @@ struct SecretSaved: Decodable, Sendable {
     let nextItemId: String?
 }
 
+struct TileSaved: Decodable, Sendable {
+    let results: [SecretFieldResult]?
+    let nextItemId: String?
+}
+
 extension SecretaryAPI {
     private struct Catalog: Decodable { let projects: [SecretProject]? }
     private struct Dismissed: Decodable { let nextItemId: String? }
@@ -106,6 +136,13 @@ extension SecretaryAPI {
         let value: String?, held: String?, request: String?
     }
     private struct ProjectBody: Encodable { let name: String; let confirmed = true }
+    private struct TileFieldBody: Encodable { let name: String; let value: String?; let held: String? }
+    private struct TileBody: Encodable {
+        let request: String, project: String, environment: String, path: String
+        let fields: [TileFieldBody]
+        let overwrite: Bool, createFolder: Bool, confirmed = true
+    }
+    private struct Activated: Decodable { let requestId: String? }
 
     func secretQueue() async throws -> SecretQueue { try await client.get("/v1/secrets/requests") }
 
@@ -130,6 +167,22 @@ extension SecretaryAPI {
 
     func createSecretProject(_ name: String) async throws {
         let _: JSONValue = try await client.send("POST", "/v1/secrets/projects", body: ProjectBody(name: name), timeout: 60, idempotent: false)
+    }
+
+    /// One multi-value card saved at once. The values go once, in this body; never retried on a timeout.
+    func saveSecretTile(request: String, project: String, environment: String, path: String, overwrite: Bool,
+                        fields: [(name: String, value: String)]) async throws -> TileSaved {
+        let body = TileBody(request: request, project: project, environment: environment, path: path,
+                            fields: fields.map { TileFieldBody(name: $0.name, value: $0.value, held: nil) },
+                            overwrite: overwrite, createFolder: path != "/")
+        return try await client.send("POST", "/v1/secrets/tile", body: body, timeout: 60, idempotent: false)
+    }
+
+    /// Bring a queued card to the front to fill it now; the device is named as the one holding it.
+    func activateSecretRequest(_ id: String) async throws -> String? {
+        let path = "/v1/secrets/requests/\(id)/activate"
+        let out: Activated = try await client.send("POST", path, body: [String: String]())
+        return out.requestId
     }
 }
 
@@ -243,10 +296,21 @@ struct SecretRequestCard: View {
             SecretForm(entry: entry, held: nil, more: queue.queue?.queued ?? 0, autoFocus: { store.consumeReveal(item.id) || queue.takeFocus() },
                        onSaved: { next in await advance(to: next) }, onDismiss: { await dismiss(entry) })
         } else if let entry, entry.status == "saved" {
-            let fingerprint = entry.fingerprint ?? "?"
+            // A multi-value save confirms each field on its own line, not just the first.
+            let results = entry.fieldResults ?? []
+            let lines: [(name: String, fingerprint: String?, action: String?)] =
+                results.count > 1
+                    ? results.map { (name: $0.name, fingerprint: $0.fingerprint, action: $0.action) }
+                    : [(name: entry.name, fingerprint: entry.fingerprint, action: entry.action)]
             Label {
-                Text(entry.action == "updated" ? "\(entry.name) replaced. Fingerprint \(fingerprint)." : "\(entry.name) saved. Fingerprint \(fingerprint).")
-                    .font(.subheadline)
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(lines.indices, id: \.self) { i in
+                        Text(verbatim: lines[i].action == "updated"
+                             ? "\(lines[i].name) replaced. Fingerprint \(lines[i].fingerprint ?? "?")."
+                             : "\(lines[i].name) saved. Fingerprint \(lines[i].fingerprint ?? "?").")
+                            .font(.subheadline)
+                    }
+                }
             } icon: {
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
             }
@@ -295,6 +359,7 @@ struct SecretForm: View {
     private enum Phase { case idle, saving, replace }
 
     @State private var value = ""
+    @State private var fieldValues: [String: String] = [:]
     @State private var heldGone = false
     @State private var name = ""
     @State private var projects: [SecretProject]?
@@ -309,6 +374,8 @@ struct SecretForm: View {
 
     private var project: SecretProject? { projects?.first { $0.id == projectId } }
     private var asksPlace: Bool { entry.project.isEmpty || entry.environment.isEmpty }
+    private var fields: [SecretRequestField] { entry.fields ?? [] }
+    private var isMulti: Bool { fields.count > 1 }
     /// The card names a project the catalog doesn't have: never save it somewhere else.
     private var missing: Bool {
         guard !entry.project.isEmpty, let projects else { return false }
@@ -325,14 +392,39 @@ struct SecretForm: View {
         (usesHeld || (!value.isEmpty && value.utf8.count <= 65_536)) && SecretName.isValid(cleanName)
             && projectId != nil && env != nil && folder != nil && !envMissing
     }
+    /// A pasted PEM keeps its inner newlines but often ends in one that isn't part of it; a text name doesn't.
+    private func clean(_ f: SecretRequestField) -> String {
+        let raw = fieldValues[f.name] ?? ""
+        if f.kind == "text" { return raw }
+        return raw.replacingOccurrences(of: "[\\r\\n]+$", with: "", options: .regularExpression)
+    }
+    private var multiReady: Bool {
+        guard projectId != nil, env != nil, folder != nil, !envMissing else { return false }
+        var filled = 0
+        for f in fields {
+            let v = clean(f)
+            if v.utf8.count > 65_536 { return false }
+            if v.isEmpty {
+                if f.required != false { return false }
+            } else {
+                filled += 1
+            }
+        }
+        return filled > 0
+    }
+    private var canSave: Bool { isMulti ? multiReady : ready }
+    private func binding(for key: String) -> Binding<String> {
+        Binding(get: { fieldValues[key] ?? "" }, set: { fieldValues[key] = $0 })
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(entry.name.isEmpty ? String(localized: "Enter a secret") : String(localized: "Enter the secret for \(entry.name)"))
-                .font(.headline)
-                .accessibilityAddTraits(.isHeader)
+            Text(verbatim: heading).font(.headline).accessibilityAddTraits(.isHeader)
             if !entry.reason.isEmpty, !entry.name.isEmpty {
                 Text(verbatim: "\(entry.who): \(entry.reason)").font(.caption).foregroundStyle(.secondary)
+            }
+            if let scope = entry.scope, !scope.isEmpty {
+                Text("Context / scope: \(scope)").font(.caption).foregroundStyle(.secondary)
             }
             if !asksPlace {
                 Text(verbatim: "\(project?.name ?? entry.project) / \(entry.environment) / \(folder ?? path)")
@@ -360,10 +452,10 @@ struct SecretForm: View {
             if envMissing {
                 Text("This project has no environment \(entry.environment).").font(.caption).foregroundStyle(.red)
             }
-            valueField
+            if isMulti { fieldsView } else { valueField }
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
             if phase == .replace {
-                Label("\(cleanName) already exists there. Replace it?", systemImage: "exclamationmark.triangle.fill")
+                Label("\(replaceName) already exists there. Replace it?", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption).foregroundStyle(.orange)
             }
             buttons
@@ -372,14 +464,29 @@ struct SecretForm: View {
         .privacySensitive()
         .task(id: entry.id) {
             name = entry.name
+            fieldValues = [:]
             env = entry.environment.isEmpty ? nil : entry.environment
             path = entry.path.isEmpty ? "/" : entry.path
             if held == nil, autoFocus() { focused = true }
             await loadCatalog()
         }
-        .onDisappear { value = "" }
-        .onChange(of: scenePhase) { _, phase in if phase == .background { value = "" } }
+        .onDisappear { value = ""; fieldValues = [:] }
+        .onChange(of: scenePhase) { _, phase in if phase == .background { value = ""; fieldValues = [:] } }
     }
+
+    /// The card's own heading: its title, else the field list of a multi-value card, else the single name.
+    private var heading: String {
+        if let title = entry.title, !title.isEmpty { return title }
+        if isMulti {
+            return String(localized: "\(fields.count) secrets on one card: \(fields.map(\.name).joined(separator: ", "))")
+        }
+        return entry.name.isEmpty
+            ? String(localized: "Enter a secret")
+            : String(localized: "Enter the secret for \(entry.name)")
+    }
+
+    /// The name a "replace" warning points at: the single secret, else the card's leading field.
+    private var replaceName: String { isMulti ? (fields.first?.name ?? "") : cleanName }
 
     @ViewBuilder private var valueField: some View {
         if usesHeld {
@@ -397,6 +504,32 @@ struct SecretForm: View {
                 .onChange(of: value) { _, _ in if phase == .replace { phase = .idle } }
                 .accessibilityLabel(Text("Value of \(cleanName.isEmpty ? String(localized: "the secret") : cleanName)"))
                 .accessibilityIdentifier("secretValue")
+        }
+    }
+
+    @ViewBuilder private var fieldsView: some View {
+        ForEach(fields, id: \.name) { f in
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: (f.label?.isEmpty == false ? f.label! : f.name) + (f.required == false ? " · optional" : ""))
+                    .font(.caption).foregroundStyle(.secondary)
+                if f.kind == "text" {
+                    TextField("Value", text: binding(for: f.name))
+                        .textFieldStyle(.roundedBorder)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .disabled(phase == .saving)
+                        .onChange(of: fieldValues[f.name] ?? "") { _, _ in if phase == .replace { phase = .idle } }
+                } else {
+                    SecureField("Paste it here", text: binding(for: f.name))
+                        .textFieldStyle(.roundedBorder)
+                        .textContentType(nil)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .disabled(phase == .saving)
+                        .onChange(of: fieldValues[f.name] ?? "") { _, _ in if phase == .replace { phase = .idle } }
+                }
+            }
+            .accessibilityIdentifier("secretField_\(f.name)")
         }
     }
 
@@ -439,6 +572,7 @@ struct SecretForm: View {
         HStack(spacing: 8) {
             Button("Not now") {
                 value = ""
+                fieldValues = [:]
                 error = nil
                 Task { error = await onDismiss() }
             }
@@ -446,15 +580,21 @@ struct SecretForm: View {
             .disabled(phase == .saving)
             .accessibilityIdentifier("secretNotNow")
             if phase == .replace {
-                Button("Replace", role: .destructive) { Task { await save(overwrite: true) } }
-                    .buttonStyle(.borderedProminent)
-                    .accessibilityIdentifier("secretReplace")
-            } else {
-                Button(phase == .saving ? String(localized: "Saving…") : String(localized: "OK")) {
-                    Task { await save(overwrite: false) }
+                Button("Replace", role: .destructive) {
+                    Task {
+                        if isMulti { await saveMulti(overwrite: true) } else { await save(overwrite: true) }
+                    }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!ready || phase == .saving)
+                .accessibilityIdentifier("secretReplace")
+            } else {
+                Button(phase == .saving ? String(localized: "Saving…") : String(localized: "OK")) {
+                    Task {
+                        if isMulti { await saveMulti(overwrite: false) } else { await save(overwrite: false) }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!canSave || phase == .saving)
                 .accessibilityIdentifier("secretOK")
             }
         }
@@ -520,6 +660,34 @@ struct SecretForm: View {
                 heldGone = true
                 phase = .idle
                 self.error = String(localized: "Lucina no longer holds that value. Paste it here.")
+            default:
+                phase = .idle
+                self.error = api.userMessage
+            }
+        }
+    }
+
+    /// A multi-value card saves at once: the values live only in `fieldValues` and go in one body.
+    private func saveMulti(overwrite: Bool) async {
+        guard multiReady, phase != .saving, let projectId, let env, let folder else { return }
+        phase = .saving
+        error = nil
+        let items: [(name: String, value: String)] = fields.compactMap {
+            let v = clean($0)
+            return v.isEmpty ? nil : ($0.name, v)
+        }
+        do {
+            let saved = try await store.secretsAPI.saveSecretTile(
+                request: entry.id, project: projectId, environment: env, path: folder, overwrite: overwrite, fields: items)
+            fieldValues = [:]
+            phase = .idle
+            SecretPlace.remember(project: projectId, environment: env, path: folder)
+            await onSaved(saved.nextItemId)
+        } catch {
+            let api = APIError.wrap(error)
+            switch api.code {
+            case "exists":
+                phase = .replace
             default:
                 phase = .idle
                 self.error = api.userMessage
