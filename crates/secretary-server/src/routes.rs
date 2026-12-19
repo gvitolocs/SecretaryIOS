@@ -370,7 +370,7 @@ pub fn protected() -> Router<AppState> {
         .route("/v1/about/{id}/retract", post(about_retract))
         .route(
             "/v1/secrets/request",
-            axum::routing::post(secret_request).layer(DefaultBodyLimit::max(8 * 1024)),
+            axum::routing::post(secret_request).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
             "/v1/secrets/run",

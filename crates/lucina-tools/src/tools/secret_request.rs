@@ -19,10 +19,27 @@ pub trait SecretAsker: Send + Sync {
 }
 
 #[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Args {
-    /// The secret's name, e.g. GBGO_WIFI_PSK: letters, digits, _ . @ -
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct FieldArg {
+    /// This field's secret name: letters, digits, _ . @ -, e.g. LUCINAMAIL_USER.
     name: String,
+    /// What the owner sees beside the field. Never a value.
+    #[serde(default)]
+    label: Option<String>,
+    /// How it is entered: "secret" (masked, default) or "text" (plain, e.g. a username).
+    #[serde(default)]
+    kind: Option<String>,
+    /// False lets the owner leave it empty. Default true.
+    #[serde(default)]
+    required: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Args {
+    /// The secret's name, e.g. GBGO_WIFI_PSK: letters, digits, _ . @ -. With `fields`, the first field's name.
+    #[serde(default)]
+    name: Option<String>,
     /// The Infisical project, by name or slug.
     project: String,
     /// The environment slug, e.g. prod.
@@ -35,6 +52,15 @@ struct Args {
     /// The project doesn't exist yet: the card also offers to create it.
     #[serde(default)]
     new_project: bool,
+    /// A heading for a multi-value card, e.g. "Sign in to LucinaMail". Never a value.
+    #[serde(default)]
+    title: Option<String>,
+    /// Two or more secrets asked for on one card (username + password). 1-8, each a name only.
+    #[serde(default)]
+    fields: Option<Vec<FieldArg>>,
+    /// Where it belongs: the account, device or context it is for. One line. Never a value.
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 /// The queue's answer. Its body is names, never a value, so the words stay; the
@@ -59,9 +85,21 @@ fn ask_err(msg: String) -> ToolError {
             None::<String>,
             "The cards are off here: tell him, and never ask him to write a value in chat.",
         )
-    } else if ["name:", "project:", "environment:", "path:", "reason:"]
-        .iter()
-        .any(|p| l.starts_with(p))
+    } else if [
+        "name:",
+        "project:",
+        "environment:",
+        "path:",
+        "reason:",
+        "fields:",
+        "field name:",
+        "field label:",
+        "field kind:",
+        "title:",
+        "scope:",
+    ]
+    .iter()
+    .any(|p| l.starts_with(p))
     {
         (
             "INVALID_ARG_VALUE",
@@ -96,9 +134,11 @@ impl Tool for SecretRequestTool {
     fn description(&self) -> &'static str {
         "Ask Giuseppe for a secret (a password, API key, token) by name. He gets a card in the Secretary app, \
          pastes the value there and presses OK; it goes straight to Infisical and never to you, this chat or \
-         your memory. Call it once per secret: he sees one card at a time and the next follows. NEVER ask him \
-         to write a secret in chat, on any channel: use this tool. Then say in one short sentence that the card \
-         is waiting in the app. You will not see the value; a receipt with the name appears after he saves."
+         your memory. For a login with several parts (username + password) send `fields` (1-8 names) with a `title` \
+         and a one-line `scope`: he fills them on one card. Otherwise call it once per secret: he sees one card at \
+         a time and the next follows. NEVER ask him to write a secret in chat, on any channel: use this tool. Then \
+         say in one short sentence that the card is waiting in the app. You will not see the value; a receipt with \
+         the name appears after he saves."
     }
     fn parameters(&self) -> Value {
         schema_for::<Args>()
@@ -108,9 +148,12 @@ impl Tool for SecretRequestTool {
     }
     /// Names only.
     fn summarize(&self, args: &Value) -> String {
+        let name = args["name"]
+            .as_str()
+            .or_else(|| args["fields"][0]["name"].as_str())
+            .unwrap_or("");
         format!(
-            "secret_request {} {}/{}",
-            args["name"].as_str().unwrap_or(""),
+            "secret_request {name} {}/{}",
             args["project"].as_str().unwrap_or(""),
             args["environment"].as_str().unwrap_or("")
         )
@@ -118,11 +161,39 @@ impl Tool for SecretRequestTool {
     async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
         let a: Args = super::args_for("secret_request", args)?;
         let mut body = json!({
-            "name": a.name, "project": a.project, "environment": a.environment, "reason": a.reason,
+            "project": a.project, "environment": a.environment, "reason": a.reason,
             "asking_client": "Lucina", "new_project": a.new_project,
         });
+        if let Some(n) = a.name {
+            body["name"] = json!(n);
+        }
         if let Some(p) = a.path {
             body["path"] = json!(p);
+        }
+        if let Some(t) = a.title {
+            body["title"] = json!(t);
+        }
+        if let Some(s) = a.scope {
+            body["scope"] = json!(s);
+        }
+        if let Some(fields) = a.fields {
+            let out: Vec<Value> = fields
+                .into_iter()
+                .map(|f| {
+                    let mut j = json!({"name": f.name});
+                    if let Some(l) = f.label {
+                        j["label"] = json!(l);
+                    }
+                    if let Some(k) = f.kind {
+                        j["kind"] = json!(k);
+                    }
+                    if let Some(r) = f.required {
+                        j["required"] = json!(r);
+                    }
+                    j
+                })
+                .collect();
+            body["fields"] = json!(out);
         }
         let answer = self
             .asker
@@ -158,6 +229,58 @@ mod tests {
         SecretRequestTool {
             asker: std::sync::Arc::new(Queue(msg)),
         }
+    }
+
+    struct Capture(std::sync::Arc<std::sync::Mutex<Value>>);
+
+    #[async_trait::async_trait]
+    impl SecretAsker for Capture {
+        async fn ask(&self, _session: &str, body: Value) -> Result<Value, String> {
+            *self.0.lock().unwrap() = body;
+            Ok(json!({"status": "asked"}))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_multi_card_body_carries_field_names_title_and_scope() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Value::Null));
+        let tool = SecretRequestTool {
+            asker: std::sync::Arc::new(Capture(seen.clone())),
+        };
+        let out = tool
+            .call(
+                json!({"project": "personal", "environment": "prod", "reason": "to read mail",
+                "title": "Sign in to LucinaMail", "scope": "my laptop",
+                "fields": [
+                    {"name": "LUCINAMAIL_USER", "kind": "text", "label": "User"},
+                    {"name": "LUCINAMAIL_PASSWORD"}
+                ]}),
+                &ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["status"], "asked");
+        let body = seen.lock().unwrap().clone();
+        assert!(
+            body.get("name").is_none(),
+            "a multi card names no top-level secret"
+        );
+        assert_eq!(body["title"], "Sign in to LucinaMail");
+        assert_eq!(body["scope"], "my laptop");
+        let fields = body["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0]["name"], "LUCINAMAIL_USER");
+        assert_eq!(fields[0]["kind"], "text");
+        assert_eq!(fields[0]["label"], "User");
+        assert_eq!(fields[1]["name"], "LUCINAMAIL_PASSWORD");
+        assert!(
+            fields.iter().all(|f| f.get("value").is_none()),
+            "never a value"
+        );
+        assert_eq!(
+            tool.summarize(&body),
+            "secret_request LUCINAMAIL_USER personal/prod"
+        );
     }
 
     fn ctx() -> Ctx {

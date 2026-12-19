@@ -167,12 +167,33 @@ pub struct DecisionWithdrawArgs {
     pub reason: Option<String>,
 }
 /// Ask the owner for a secret by name. There is no value field, on purpose: the owner pastes the
+/// value in the app and it goes straight to Infisical. A login with several parts goes on one card
+/// with `fields` (1-8 names), a `title` and a one-line `scope`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretFieldArg {
+    /// This field's secret name: letters, digits, _ . @ -, 1-256 characters, e.g. LUCINAMAIL_USER.
+    pub name: String,
+    /// What the owner sees beside the field. Never a value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// "secret" (masked, default) or "text" (plain, e.g. a username).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// False lets the owner leave it empty. Default true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required: Option<bool>,
+}
+
+/// Ask the owner for a secret by name. There is no value field, on purpose: the owner pastes the
 /// value in the app and it goes straight to Infisical.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SecretRequestArgs {
     /// Secret name (the Infisical key): letters, digits, _ . @ -, 1-256 characters, e.g. GBGO_WIFI_PSK.
-    pub name: String,
+    /// With `fields`, this is the first field's name and may be left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Infisical project slug or name: letters, digits, _ . @ -, e.g. lucinaos.
     pub project: String,
     /// Environment slug, e.g. prod or dev.
@@ -196,6 +217,15 @@ pub struct SecretRequestArgs {
     /// Environment variable that receives the value for that program. Default LUCINA_SECRET.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<String>,
+    /// A heading for the card, especially a multi-field one ("Sign in to LucinaMail"). 1-200 characters. No value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Several secrets on one card (username + password): 1-8 named fields, no values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<SecretFieldArg>>,
+    /// Where it belongs: the account, device or context it is for. 1-200 characters. No value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 impl SecretRequestArgs {
     fn validate(&self) -> Result<(), ToolError> {
@@ -211,10 +241,45 @@ impl SecretRequestArgs {
                 )))
             }
         };
-        slug("name", &self.name, 256)?;
+        match (&self.name, &self.fields) {
+            (Some(n), _) => slug("name", n, 256)?,
+            (None, Some(_)) => {}
+            (None, None) => return Err(bad("`name` is required unless `fields` is given")),
+        }
+        if let Some(fields) = &self.fields {
+            if fields.is_empty() || fields.len() > 8 {
+                return Err(bad("`fields` must hold 1-8 fields"));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for f in fields {
+                slug("field name", &f.name, 256)?;
+                refuse_secret("field name", &f.name)?;
+                if !seen.insert(f.name.clone()) {
+                    return Err(bad("`fields` repeats a name"));
+                }
+                if let Some(kind) = &f.kind {
+                    if !matches!(kind.as_str(), "text" | "secret") {
+                        return Err(bad("`field kind` must be \"text\" or \"secret\""));
+                    }
+                }
+                if let Some(label) = &f.label {
+                    check_text("field label", label, 120)?;
+                    refuse_secret("field label", label)?;
+                }
+            }
+        }
         slug("project", &self.project, 128)?;
         slug("environment", &self.environment, 128)?;
         check_text("reason", &self.reason, 500)?;
+        refuse_secret("reason", &self.reason)?;
+        if let Some(t) = &self.title {
+            check_text("title", t, 200)?;
+            refuse_secret("title", t)?;
+        }
+        if let Some(s) = &self.scope {
+            check_text("scope", s, 200)?;
+            refuse_secret("scope", s)?;
+        }
         if let Some(f) = &self.from {
             if f.chars().count() > 120 {
                 return Err(bad("`from` must be at most 120 characters"));
@@ -919,7 +984,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec!("lucina_decision_withdraw", "Withdraw a Lucina decision", Scope::Chat, ro = false, destructive = false, idempotent = true, DecisionWithdrawArgs,
             "Take back a decision you asked with lucina_decide that is still pending (asked by mistake, settled elsewhere). The owner's buttons then answer that it was withdrawn."),
         spec!("secret_request", "Ask the owner for a secret", Scope::Chat, ro = false, destructive = false, idempotent = true, SecretRequestArgs,
-            "Ask the owner for a secret you need (an API key, a Wi-Fi passphrase…) BY NAME, and send a plan: at least two steps (`1.` or `-`) saying what it is for and what happens after it exists. This tool never takes a value and never returns one. Lucina posts a card in his chat (web app, Mac app) and pushes it to his phone; his tap opens \"Add secret\" with the name, project, environment and folder filled in, he pastes the value and it goes straight to Infisical (an owner grant into Lucina secrets), never through you, the timeline or a log. Optional `run` is the program and its arguments to run with the secret once it is saved in Lucina secrets; the value goes only into that program's environment. To use a secret Lucina secrets already has, call secret_run. Do not read the secret with your own broker. A receipt \"Saved `NAME` in …\" appears in lucina_timeline when he saved it. Never ask the owner to paste a secret into a chat or into ask_lucina; never put a value in reason or in the plan. The same request repeated within 10 minutes answers with the first card."),
+            "Ask the owner for a secret you need (an API key, a Wi-Fi passphrase…) BY NAME, and send a plan: at least two steps (`1.` or `-`) saying what it is for and what happens after it exists. This tool never takes a value and never returns one. Lucina posts a card in his chat (web app, Mac app) and pushes it to his phone; his tap opens \"Add secret\" with the name, project, environment and folder filled in, he pastes the value and it goes straight to Infisical (an owner grant into Lucina secrets), never through you, the timeline or a log. Optional `run` is the program and its arguments to run with the secret once it is saved in Lucina secrets; the value goes only into that program's environment. To use a secret Lucina secrets already has, call secret_run. Do not read the secret with your own broker. A receipt \"Saved `NAME` in …\" appears in lucina_timeline when he saved it. Never ask the owner to paste a secret into a chat or into ask_lucina; never put a value in reason or in the plan. The same request repeated within 10 minutes answers with the first card. For a login with several parts (a username and a password) send `fields` (1-8 objects, each a name, an optional label, a `kind` of \"text\" or \"secret\", and `required`), a `title` for the card and a one-line `scope` (the account or device it is for): the owner fills them on one card and saves them together. Fields carry names only, never a value."),
         spec!("secret_run", "Use a Lucina secret", Scope::Chat, ro = false, destructive = false, idempotent = false, SecretRunArgs,
             "Use a secret Lucina secrets already has, and run one program with it. Send a plan (at least two steps) and `run` (the program and its arguments, no shell). Lucina secrets resolves the secret and puts the value only in the program's environment (`LUCINA_SECRET`, or `env`, for example LUCIMAIL_PASSWORD). You get the exit code and the program's output with the value removed. This tool never takes a value and never returns one. If the secret is not in Lucina secrets yet, use secret_request with the same plan so it can be saved there. To type a secret into LucinaNet on tetris (a sign-in page in Lucina's own browser): read the tab with `lucinet-ctl tree` (computer_bash) for the field's 16-hex node id, then run `/home/nez/.local/bin/lucinet-fill --node=<id> --host=<expected host>` (add `--submit` to press Enter). It types the value only when the tab is https on that host and the node is a text or password input, and answers ok, role, host and filled, never the value (docs/lucina-rust/BROWSER-SECRET-FILL.md)."),
         spec!("bitvavo_balance", "Bitvavo balance", Scope::Read, ro = true, destructive = false, idempotent = true, NoArgs,
@@ -1865,6 +1930,17 @@ fn bad(msg: impl Into<String>) -> ToolError {
 fn parse<T: serde::de::DeserializeOwned>(args: &JsonObject) -> Result<T, ToolError> {
     serde_json::from_value(Value::Object(args.clone()))
         .map_err(|e| bad(format!("Invalid arguments: {e}")))
+}
+
+/// Refuse text carrying a token shape or a known value: a request names the secret, the owner
+/// pastes the value in the app. The offending text is never echoed back.
+fn refuse_secret(field: &str, s: &str) -> Result<(), ToolError> {
+    if !lucina_secrets::redact::detect(s).is_empty() {
+        return Err(bad(format!(
+            "`{field}` looks like it carries a secret: send the name only, the owner pastes the value in the app"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn check_text(field: &str, s: &str, max: usize) -> Result<String, ToolError> {

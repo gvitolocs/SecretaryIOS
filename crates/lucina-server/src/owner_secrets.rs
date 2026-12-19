@@ -44,6 +44,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use lucina_secrets::SecretValue;
 use lucina_store::timeline::{Meta, NewItem, TimelineStore};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use zeroize::Zeroize;
@@ -822,7 +823,7 @@ pub fn answer_project_request(
 static KNOWN_PROJECTS: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
 /// The fields a request may carry. Anything else is refused, above all a value.
-const REQUEST_FIELDS: [&str; 11] = [
+const REQUEST_FIELDS: [&str; 14] = [
     "name",
     "project",
     "environment",
@@ -834,7 +835,56 @@ const REQUEST_FIELDS: [&str; 11] = [
     "plan",
     "run",
     "env",
+    "title",
+    "fields",
+    "scope",
 ];
+
+/// Most fields one card may ask for at once (e.g. a username and a password).
+pub const MAX_FIELDS: usize = 8;
+
+/// How a field's value is entered: masked (`secret`) or plain (`text`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FieldKind {
+    Text,
+    #[default]
+    Secret,
+}
+
+/// One named field of a multi-value card: a name, an optional label and a kind. Never a value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TileField {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(default)]
+    pub kind: FieldKind,
+    #[serde(default = "field_required")]
+    pub required: bool,
+}
+
+fn field_required() -> bool {
+    true
+}
+
+/// A save request may not repeat these names: each value arrives in its own grant.
+pub(crate) fn valueish(key: &str) -> bool {
+    let lower = key.to_lowercase();
+    [
+        "value",
+        "secret",
+        "password",
+        "passphrase",
+        "psk",
+        "token",
+        "held",
+        "key",
+    ]
+    .iter()
+    .any(|w| lower.contains(w))
+}
 
 /// `catalog`: the whole list (replaces what was known); else one project to add.
 fn remember_projects(list: &[Value], catalog: bool) {
@@ -881,7 +931,7 @@ pub(crate) fn request_folder(path: &str) -> Option<String> {
 }
 
 /// What an agent asks for: names, never a value.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SecretRequest {
     pub name: String,
     pub project: String,
@@ -897,6 +947,12 @@ pub struct SecretRequest {
     pub run: Vec<String>,
     /// Environment variable for that program. Empty means `LUCINA_SECRET`.
     pub env_var: String,
+    /// A card's own heading, for a multi-value request. Empty when the card says only the name.
+    pub title: String,
+    /// The named fields this card asks for at once (username + password). Empty for a single secret.
+    pub fields: Vec<TileField>,
+    /// Where the secret belongs (the account, device or context it is for). Empty when unstated.
+    pub scope: String,
 }
 
 fn request_error(code: &str, message: &str) -> ApiError {
@@ -939,20 +995,7 @@ pub fn parse_request(body: &Value) -> Result<SecretRequest, ApiError> {
         ));
     };
     if let Some(k) = m.keys().find(|k| !REQUEST_FIELDS.contains(&k.as_str())) {
-        let lower = k.to_lowercase();
-        let valueish = [
-            "value",
-            "secret",
-            "password",
-            "passphrase",
-            "psk",
-            "token",
-            "held",
-            "key",
-        ]
-        .iter()
-        .any(|w| lower.contains(w));
-        return Err(if valueish {
+        return Err(if valueish(k) {
             request_error(
                 "value_refused",
                 "a secret request carries names only: the owner pastes the value in the app",
@@ -974,7 +1017,22 @@ pub fn parse_request(body: &Value) -> Result<SecretRequest, ApiError> {
                 )
             })
     };
-    let name = slug("name", 256)?;
+    let fields = parse_fields(body)?;
+    // With fields, the card's name is the first field's unless the body repeats it.
+    let name = match body.get("name").filter(|v| !v.is_null()) {
+        Some(_) => {
+            let n = slug("name", 256)?;
+            if !fields.is_empty() && n != fields[0].name {
+                return Err(request_error(
+                    "bad_request",
+                    "name must match the first field's name",
+                ));
+            }
+            n
+        }
+        None if fields.is_empty() => slug("name", 256)?,
+        None => fields[0].name.clone(),
+    };
     let project = slug("project", 128)?;
     let environment = slug("environment", 128)?;
     let path = match body.get("path").filter(|v| !v.is_null()) {
@@ -989,6 +1047,8 @@ pub fn parse_request(body: &Value) -> Result<SecretRequest, ApiError> {
             "reason: required, why you need it (1-500 characters)",
         )
     })?;
+    let title = request_text(body, "title", 200)?.unwrap_or_default();
+    let scope = request_text(body, "scope", 200)?.unwrap_or_default();
     let from = request_text(body, "from", 120)?;
     let client = request_text(body, "asking_client", 32)?.unwrap_or_else(|| "an agent".into());
     let who = match from {
@@ -1025,7 +1085,402 @@ pub fn parse_request(body: &Value) -> Result<SecretRequest, ApiError> {
         plan,
         run,
         env_var,
+        title,
+        fields,
+        scope,
     })
+}
+
+/// The named fields of a multi-value card: 1-8 unique `[A-Za-z0-9_.@-]` names, a label and a kind
+/// each. A value-shaped key (or token-shaped text) is refused. `[]` when the body names none.
+fn parse_fields(body: &Value) -> Result<Vec<TileField>, ApiError> {
+    let Some(v) = body.get("fields").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    const FIELD_KEYS: [&str; 4] = ["name", "label", "kind", "required"];
+    let Value::Array(items) = v else {
+        return Err(request_error(
+            "bad_request",
+            "fields must be a list of objects",
+        ));
+    };
+    if items.is_empty() || items.len() > MAX_FIELDS {
+        return Err(request_error(
+            "bad_request",
+            &format!("fields: 1-{MAX_FIELDS} of them"),
+        ));
+    }
+    let mut out: Vec<TileField> = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::Object(m) = item else {
+            return Err(request_error("bad_request", "each field must be an object"));
+        };
+        if let Some(k) = m.keys().find(|k| !FIELD_KEYS.contains(&k.as_str())) {
+            return Err(if valueish(k) {
+                request_error(
+                    "value_refused",
+                    "a secret field carries a name only: the owner pastes the value in the app",
+                )
+            } else {
+                request_error("bad_request", &format!("unknown field key {k:?}"))
+            });
+        }
+        let name = m
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| slug_ok(s, 256))
+            .ok_or_else(|| {
+                request_error(
+                    "bad_request",
+                    "field name: 1-256 of letters, digits, _ . @ -",
+                )
+            })?
+            .to_owned();
+        // A name that is a token shape or a value Lucina already knows is a value, not a name.
+        if !lucina_secrets::redact::detect(&name).is_empty()
+            || lucina_secrets::redactor().redact(&name).as_ref() != name
+        {
+            return Err(request_error(
+                "value_refused",
+                "field name looks like it contains a secret: a request names the secret, the owner pastes the value in the app",
+            ));
+        }
+        if out.iter().any(|f| f.name == name) {
+            return Err(request_error("bad_request", "fields repeat a name"));
+        }
+        let label = match m.get("label").filter(|v| !v.is_null()) {
+            None => String::new(),
+            Some(v) => request_text_value("label", v, 120)?.unwrap_or_default(),
+        };
+        let kind = match m.get("kind").filter(|v| !v.is_null()) {
+            None => FieldKind::default(),
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| request_error("bad_request", "field kind must be a string"))?;
+                match s.to_ascii_lowercase().as_str() {
+                    "text" => FieldKind::Text,
+                    "secret" => FieldKind::Secret,
+                    _ => return Err(request_error("bad_request", "field kind: text or secret")),
+                }
+            }
+        };
+        let required = match m.get("required").filter(|v| !v.is_null()) {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(request_error(
+                    "bad_request",
+                    "field required must be true or false",
+                ))
+            }
+        };
+        out.push(TileField {
+            name,
+            label,
+            kind,
+            required,
+        });
+    }
+    Ok(out)
+}
+
+/// A one-line string from an already-checked field value: whitespace collapsed, capped, and refused
+/// when it looks like a token or a secret Lucina knows. Mirrors [`request_text`] for nested values.
+fn request_text_value(key: &str, v: &Value, max: usize) -> Result<Option<String>, ApiError> {
+    let s = v
+        .as_str()
+        .ok_or_else(|| request_error("bad_request", &format!("{key} must be a string")))?;
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() > max {
+        return Err(request_error(
+            "bad_request",
+            &format!("{key}: at most {max} characters"),
+        ));
+    }
+    if !lucina_secrets::redact::detect(&s).is_empty()
+        || lucina_secrets::redactor().redact(&s).as_ref() != s
+    {
+        return Err(request_error(
+            "value_refused",
+            &format!("{key} looks like it contains a secret: a request names the secret, the owner pastes the value in the app"),
+        ));
+    }
+    Ok((!s.is_empty()).then_some(s))
+}
+
+// ---------------------------------------------------------------- multi-value tile save
+
+/// One field of a tile save: its name, the owner-signed grant it carries, and the value (a
+/// `SecretValue`, or a held id). The value never reaches a sink; it leaves once, in that field's
+/// broker relay.
+pub struct TileSaveField {
+    pub name: String,
+    pub grant: String,
+    pub value: Option<SecretValue>,
+    pub held: Option<String>,
+}
+
+/// A save for an open multi-value card: one grant (and value) per named field, plus the queue id.
+pub struct TileSave {
+    pub request: String,
+    pub overwrite: bool,
+    pub create_folder: bool,
+    pub fields: Vec<TileSaveField>,
+}
+
+/// The keys a tile save may carry. A top-level value is refused: values live only inside a field.
+const TILE_FIELDS: [&str; 4] = ["request", "overwrite", "createFolder", "fields"];
+
+/// Check a tile save body. Refuses unknown fields and any top-level value; a field's value stays here.
+pub fn parse_tile_save(body: &Value) -> Result<TileSave, ApiError> {
+    let Value::Object(m) = body else {
+        return Err(request_error(
+            "bad_request",
+            "the body must be a JSON object",
+        ));
+    };
+    if let Some(k) = m.keys().find(|k| !TILE_FIELDS.contains(&k.as_str())) {
+        return Err(if valueish(k) {
+            request_error(
+                "value_refused",
+                "a tile save carries values only inside its fields, each under its own grant",
+            )
+        } else {
+            request_error("bad_request", &format!("unknown field {k:?}"))
+        });
+    }
+    let request = m
+        .get("request")
+        .and_then(Value::as_str)
+        .filter(|r| (8..=64).contains(&r.len()))
+        .ok_or_else(|| request_error("bad_request", "request: required"))?
+        .to_owned();
+    let flag = |k: &str| match m.get(k) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(request_error(
+            "bad_request",
+            &format!("{k} must be true or false"),
+        )),
+    };
+    let overwrite = flag("overwrite")?;
+    let create_folder = flag("createFolder")?;
+    let items = match m.get("fields").filter(|v| !v.is_null()) {
+        Some(Value::Array(items)) => items,
+        _ => {
+            return Err(request_error(
+                "bad_request",
+                "fields: required, a list of the values to store",
+            ))
+        }
+    };
+    if items.is_empty() || items.len() > MAX_FIELDS {
+        return Err(request_error(
+            "bad_request",
+            &format!("fields: 1-{MAX_FIELDS} of them"),
+        ));
+    }
+    const SAVE_KEYS: [&str; 4] = ["name", "grant", "held", "value"];
+    let mut fields: Vec<TileSaveField> = Vec::with_capacity(items.len());
+    let mut names: Vec<String> = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::Object(m) = item else {
+            return Err(request_error("bad_request", "each field must be an object"));
+        };
+        if let Some(k) = m.keys().find(|k| !SAVE_KEYS.contains(&k.as_str())) {
+            return Err(if valueish(k) {
+                request_error("value_refused", "a field carries one value, under `value`")
+            } else {
+                request_error("bad_request", &format!("unknown field key {k:?}"))
+            });
+        }
+        let name = m
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| slug_ok(s, 256))
+            .ok_or_else(|| {
+                request_error(
+                    "bad_request",
+                    "field name: 1-256 of letters, digits, _ . @ -",
+                )
+            })?
+            .to_owned();
+        if names.contains(&name) {
+            return Err(request_error("bad_request", "fields repeat a name"));
+        }
+        let grant = m
+            .get("grant")
+            .and_then(Value::as_str)
+            .filter(|g| g.starts_with("g1.") && g.len() <= 4096)
+            .ok_or_else(|| request_error("bad_request", "field grant is required"))?
+            .to_owned();
+        let held = m
+            .get("held")
+            .and_then(Value::as_str)
+            .filter(|h| h.len() <= 64)
+            .map(str::to_owned);
+        let value = match (m.get("value"), &held) {
+            (Some(Value::String(v)), None) if !v.is_empty() && v.len() <= 65_536 => {
+                Some(SecretValue::new(v.clone()))
+            }
+            (Some(Value::String(_)), None) => {
+                return Err(request_error("bad_request", "field value: 1-65536 bytes"))
+            }
+            (None, Some(_)) => None,
+            _ => return Err(request_error("bad_request", "give value or held, not both")),
+        };
+        names.push(name.clone());
+        fields.push(TileSaveField {
+            name,
+            grant,
+            value,
+            held,
+        });
+    }
+    Ok(TileSave {
+        request,
+        overwrite,
+        create_folder,
+        fields,
+    })
+}
+
+/// Writes one field of a tile to the store. Real saves go to the broker; a test can fake it.
+pub trait TileWriter {
+    fn write<'a>(
+        &'a self,
+        grant: &'a str,
+        value: Option<&'a SecretValue>,
+        held: Option<&'a str>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Value, (String, String)>> + Send + 'a>,
+    >;
+}
+
+/// The broker-backed writer: one `grant` call per field over the unix socket.
+pub struct BrokerTileWriter<'a> {
+    pub socket: &'a Path,
+    pub token: &'a SecretValue,
+}
+
+impl TileWriter for BrokerTileWriter<'_> {
+    fn write<'a>(
+        &'a self,
+        grant: &'a str,
+        value: Option<&'a SecretValue>,
+        _held: Option<&'a str>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Value, (String, String)>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let mut req =
+                json!({"token": self.token.expose_secret(), "op": "grant", "grant": grant});
+            if let Some(v) = value {
+                req["value"] = json!(v.expose_secret());
+            }
+            broker_call(self.socket, req).await
+        })
+    }
+}
+
+/// Store every field of an open tile, then close it. A field's value never reaches a sink: it is
+/// relayed to the broker and learned only in the redactor, under its name.
+pub async fn store_tile(st: &crate::AppState, save: TileSave) -> Result<Value, ApiError> {
+    let tile = st.secret_requests.tile(&save.request).ok_or_else(|| {
+        ApiError::new(410, "request_closed", "that secret card is no longer open")
+    })?;
+    if tile.project.is_empty() || tile.environment.is_empty() {
+        return Err(request_error(
+            "bad_request",
+            "the card named no project or environment",
+        ));
+    }
+    for f in &save.fields {
+        if !tile.fields.iter().any(|t| t.name == f.name) {
+            return Err(request_error(
+                "bad_request",
+                &format!("{} isn't one of this card's fields", f.name),
+            ));
+        }
+    }
+    for t in tile.fields.iter().filter(|t| t.required) {
+        if !save.fields.iter().any(|f| f.name == t.name) {
+            return Err(request_error(
+                "bad_request",
+                &format!("{}: this field is required", t.name),
+            ));
+        }
+    }
+    let token = st.cfg.broker.token()?;
+    let writer = BrokerTileWriter {
+        socket: &st.cfg.broker.socket,
+        token: &token,
+    };
+    let purposes = st.secrets.as_ref().and_then(|s| s.config().purposes_path());
+    let mut results: Vec<Value> = Vec::with_capacity(save.fields.len());
+    for field in &save.fields {
+        let answer = writer
+            .write(&field.grant, field.value.as_ref(), field.held.as_deref())
+            .await;
+        let mut record = grant_record(&field.grant);
+        match &answer {
+            Ok(_) => record["outcome"] = json!("ok"),
+            Err((code, _)) => {
+                record["outcome"] = json!("error");
+                record["error"] = json!(code);
+            }
+        }
+        record_grant(&grants_file(&st.cfg.data_dir), &record);
+        let result = answer.map_err(|(c, m)| broker_error(&c, &m))?;
+        if let Some(v) = &field.value {
+            if let Err(why) =
+                lucina_secrets::redactor().try_register(&field.name, v.expose_secret())
+            {
+                tracing::warn!(name = %field.name, error = %why, "saved field not registered with the redactor");
+            }
+        }
+        if let Some(id) = &field.held {
+            st.held_secrets.drop_id(id);
+        }
+        let text = receipt_text(&result);
+        let _ = lucina_item(&st.timeline, &format!("✅ {text}"), "secret_receipt", None);
+        if let (Some(path), Some(reason)) = (
+            purposes.as_ref(),
+            st.secret_requests
+                .open_reason(Some(&save.request), &field.name),
+        ) {
+            let project = result["project"]["name"]
+                .as_str()
+                .or(result["project"]["slug"].as_str())
+                .unwrap_or("?");
+            let place = format!(
+                "{project} / {} / {}",
+                result["environment"].as_str().unwrap_or("?"),
+                result["path"].as_str().unwrap_or("/")
+            );
+            let _ = lucina_secrets::purpose::record(
+                path,
+                &field.name,
+                &reason,
+                &place,
+                &lucina_store::timeutil::now_iso(),
+            );
+        }
+        results.push(json!({
+            "name": field.name,
+            "fingerprint": result["fingerprint"],
+            "action": result["action"],
+        }));
+    }
+    // All fields stored (or the caller's grants are spent): close the card and post the next.
+    let next = st.secret_requests.tile_submitted(&save.request, &results);
+    let mut out = json!({"status": "saved", "request": save.request, "results": results});
+    out["nextItemId"] = json!(next);
+    lucina_secrets::redactor().redact_json(&mut out);
+    Ok(out)
 }
 
 /// The steps, with their line breaks. Empty when the agent sent none.
@@ -1233,10 +1688,42 @@ pub(crate) fn request_card(r: &SecretRequest, known: Option<bool>) -> (String, V
     }
     let place = format!("{} / {} / {}", r.project, r.environment, r.path);
     let missing = known == Some(false) || (known.is_none() && r.new_project);
-    let mut text = format!(
-        "🔐 {} asks for the secret `{}` in Infisical {place}.\nWhy: {}\nTap \"Add {}\" and paste the value: it goes straight to Infisical, never to {}, this chat or my memory.",
-        r.who, r.name, r.reason, r.name, r.who
-    );
+    let multi = r.fields.len() > 1;
+    let mut text = if multi {
+        let names: Vec<&str> = r.fields.iter().map(|f| f.name.as_str()).collect();
+        format!(
+            "🔐 {} asks for {} secrets in Infisical {place}: {}.\nWhy: {}\nTap \"Add {}\" and paste them: they go straight to Infisical, never to {}, this chat or my memory.",
+            r.who,
+            r.fields.len(),
+            names.join(", "),
+            r.reason,
+            r.name,
+            r.who
+        )
+    } else {
+        format!(
+            "🔐 {} asks for the secret `{}` in Infisical {place}.\nWhy: {}\nTap \"Add {}\" and paste the value: it goes straight to Infisical, never to {}, this chat or my memory.",
+            r.who, r.name, r.reason, r.name, r.who
+        )
+    };
+    if !r.title.is_empty() {
+        text.push_str(&format!("\n{}", r.title));
+    }
+    if multi {
+        text.push_str("\nFields:");
+        for f in &r.fields {
+            text.push_str(&format!("\n- {}", f.name));
+            if !f.label.is_empty() {
+                text.push_str(&format!(" — {}", f.label));
+            }
+            if !f.required {
+                text.push_str(" (optional)");
+            }
+        }
+    }
+    if !r.scope.is_empty() {
+        text.push_str(&format!("\nContext / scope: {}", r.scope));
+    }
     if known == Some(false) {
         text.push_str(&format!(
             "\nThe project {} isn't in your Infisical yet: create it first.",
@@ -1264,14 +1751,32 @@ pub(crate) fn request_card(r: &SecretRequest, known: Option<bool>) -> (String, V
         r.environment,
         if r.path == "/" { "" } else { &r.path }
     );
-    let mut actions = vec![json!({
+    let mut action = json!({
         "id": "secret-request",
         "label": format!("Add {}", r.name),
         "emoji": "🔐",
         "kind": "secret",
         "payload": {"mode": "save", "name": r.name, "project": r.project,
                     "environment": r.environment, "path": r.path, "target": target},
-    })];
+    });
+    // New clients render one input per field (and the card's title); old sheets read only `name`.
+    if !r.fields.is_empty() {
+        let fields: Vec<Value> = r
+            .fields
+            .iter()
+            .map(|f| {
+                json!({"name": f.name, "label": f.label, "kind": f.kind, "required": f.required})
+            })
+            .collect();
+        action["payload"]["fields"] = json!(fields);
+    }
+    if !r.title.is_empty() {
+        action["payload"]["title"] = json!(r.title);
+    }
+    if !r.scope.is_empty() {
+        action["payload"]["scope"] = json!(r.scope);
+    }
+    let mut actions = vec![action];
     if missing {
         actions.push(json!({
             "id": "secret-request-project",
@@ -1690,6 +2195,7 @@ pub async fn answer_secret_words(
             plan: String::new(),
             run: Vec::new(),
             env_var: String::new(),
+            ..SecretRequest::default()
         };
         match st
             .secret_requests
@@ -2164,6 +2670,123 @@ mod tests {
         r2.new_project = true;
         assert!(request_card(&r2, None).2);
         assert!(!request_card(&r2, Some(true)).2);
+    }
+
+    fn login_request() -> Value {
+        json!({"project": "lucina", "environment": "prod", "path": "/mail",
+        "reason": "Lucina reads the mailbox",
+        "asking_client": "claude-code",
+        "title": "Sign in to LucinaMail",
+        "scope": "mylucina20 Gmail",
+        "fields": [
+            {"name": "LUCINAMAIL_USER", "label": "Username", "kind": "text"},
+            {"name": "LUCINAMAIL_PASSWORD", "label": "Password"},
+        ]})
+    }
+
+    #[test]
+    fn a_multi_value_card_names_its_fields_not_their_values() {
+        let r = parse_request(&login_request()).unwrap();
+        // The name defaults to the first field.
+        assert_eq!(r.name, "LUCINAMAIL_USER");
+        assert_eq!(r.title, "Sign in to LucinaMail");
+        assert_eq!(r.scope, "mylucina20 Gmail");
+        assert_eq!(r.fields.len(), 2);
+        assert_eq!(r.fields[0].kind, FieldKind::Text);
+        // kind defaults to secret, and a lone name field with no `required` is required.
+        assert_eq!(r.fields[1].kind, FieldKind::Secret);
+        assert!(r.fields.iter().all(|f| f.required));
+        let (text, actions, _) = request_card(&r, Some(true));
+        assert!(text.contains("asks for 2 secrets"), "{text}");
+        assert!(
+            text.contains("LUCINAMAIL_USER, LUCINAMAIL_PASSWORD"),
+            "{text}"
+        );
+        assert!(text.contains("Context / scope: mylucina20 Gmail"), "{text}");
+        assert_eq!(actions[0]["payload"]["fields"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn fields_refuse_values_duplicates_and_a_wrong_leading_name() {
+        // A value in a field object: refused, never echoed.
+        let mut b = login_request();
+        b["fields"][0]["value"] = json!("hunter2");
+        let e = parse_request(&b).unwrap_err();
+        assert_eq!(e.code, "value_refused");
+        assert!(!e.message.contains("hunter2"));
+        // A top-level value key: refused.
+        let mut b = login_request();
+        b["value"] = json!("hunter2");
+        let e = parse_request(&b).unwrap_err();
+        assert_eq!(e.code, "value_refused");
+        // A repeated field name.
+        let mut b = login_request();
+        b["fields"][1]["name"] = json!("LUCINAMAIL_USER");
+        assert_eq!(parse_request(&b).unwrap_err().code, "bad_request");
+        // A leading `name` that isn't the first field's.
+        let mut b = login_request();
+        b["name"] = json!("SOMETHING_ELSE");
+        assert_eq!(parse_request(&b).unwrap_err().code, "bad_request");
+        // Too many fields.
+        let mut b = login_request();
+        b["fields"] = json!((0..9)
+            .map(|i| json!({"name": format!("K{i}")}))
+            .collect::<Vec<_>>());
+        assert_eq!(parse_request(&b).unwrap_err().code, "bad_request");
+        // A token-shaped title or label looks like a value.
+        let mut b = login_request();
+        b["title"] = json!("ghp_abcdefghijklmnopqrstuvwxyz0123456789");
+        assert_eq!(parse_request(&b).unwrap_err().code, "value_refused");
+        let mut b = login_request();
+        b["fields"][0]["label"] = json!("sk-abcdefghijklmnop0123456789");
+        assert_eq!(parse_request(&b).unwrap_err().code, "value_refused");
+        // An unknown field key inside a field.
+        let mut b = login_request();
+        b["fields"][0]["colour"] = json!("red");
+        assert_eq!(parse_request(&b).unwrap_err().code, "bad_request");
+    }
+
+    #[test]
+    fn a_tile_save_keeps_values_inside_the_fields_under_a_grant() {
+        let good = json!({
+            "request": "sr-0123456789ab", "overwrite": true,
+            "fields": [
+                {"name": "LUCINAMAIL_USER", "grant": "g1.abc", "value": "me@example.com"},
+                {"name": "LUCINAMAIL_PASSWORD", "grant": "g1.def", "value": "hunter2"},
+            ],
+        });
+        let save = parse_tile_save(&good).unwrap();
+        assert_eq!(save.request, "sr-0123456789ab");
+        assert!(save.overwrite);
+        assert_eq!(save.fields.len(), 2);
+        assert_eq!(save.fields[1].name, "LUCINAMAIL_PASSWORD");
+        assert_eq!(
+            save.fields[1].value.as_ref().unwrap().expose_secret(),
+            "hunter2"
+        );
+        // A top-level value is refused (values live inside a field).
+        for (mut b, code) in [
+            (
+                json!({"request": "sr-0123456789ab", "value": "x", "fields": good["fields"].clone()}),
+                "value_refused",
+            ),
+            (
+                json!({"request": "sr-0123456789ab", "fields": []}),
+                "bad_request",
+            ),
+            (
+                json!({"request": "sr", "fields": good["fields"].clone()}),
+                "bad_request",
+            ),
+            (
+                json!({"request": "sr-0123456789ab", "fields": [{"name":"A","grant":"notg1","value":"x"}]}),
+                "bad_request",
+            ),
+        ] {
+            let e = parse_tile_save(&b).err().expect("refused");
+            assert_eq!(e.code, code, "{b}");
+            b.as_object_mut().unwrap().clear();
+        }
     }
 
     #[test]
