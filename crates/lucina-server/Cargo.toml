@@ -90,6 +90,7 @@ flate2 = "1"
 secretary-core = { path = "../secretary-core" }
 
 [dev-dependencies]
+lucina-agentd = { path = "../lucina-agentd" }
 lucina-approvals = { path = "../lucina-approvals", features = ["testing"] }
 secretary-server = { path = "../secretary-server" }
 reqwest = { workspace = true, features = ["stream", "multipart"] }

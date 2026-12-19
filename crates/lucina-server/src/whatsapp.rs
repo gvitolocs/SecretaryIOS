@@ -59,7 +59,7 @@ use lucina_store::recent::RecentChat;
 use lucina_store::timeline::{Attachment, Meta, NewItem};
 use lucina_store::TimelineStore;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::api::{ok, read_json, ApiError};
@@ -1732,9 +1732,9 @@ pub fn task_brief(req: &TaskRequest, repo_cwd: &str) -> String {
 }
 
 /// The labels tagging a WhatsApp-triggered agentd run. `agentd` reads them as
-/// `HashMap<String, String>`, so a key is only present when it has a value: an explicit `null`
+/// `BTreeMap<String, String>`, so a key is only present when it has a value: an explicit `null`
 /// makes the whole request body fail to deserialize.
-pub fn task_labels(req: &TaskRequest) -> Value {
+pub fn task_labels(req: &TaskRequest) -> crate::act::AgentLabels {
     let role = match req.sender_role {
         SenderRole::Owner => "owner",
         SenderRole::Trusted => "trusted",
@@ -1745,21 +1745,21 @@ pub fn task_labels(req: &TaskRequest) -> Value {
         MessageKind::Chat => "chat",
         MessageKind::IgnoreAck => "ack",
     };
-    let mut labels = Map::new();
-    labels.insert("source".into(), json!("whatsapp"));
-    labels.insert("sender".into(), json!(req.sender_name));
-    labels.insert("role".into(), json!(role));
-    labels.insert("kind".into(), json!(kind));
+    let mut labels = crate::act::AgentLabels::new();
+    labels.insert("source".into(), "whatsapp".into());
+    labels.insert("sender".into(), req.sender_name.clone());
+    labels.insert("role".into(), role.into());
+    labels.insert("kind".into(), kind.into());
     if let Some(flaw_id) = &req.flaw_id {
-        labels.insert("flaw_id".into(), json!(flaw_id));
+        labels.insert("flaw_id".into(), flaw_id.clone());
     }
     if let Some(path) = req.media_path.as_ref() {
-        labels.insert("media_path".into(), json!(path.display().to_string()));
+        labels.insert("media_path".into(), path.display().to_string());
     }
     if let Some(mime) = &req.media_mime {
-        labels.insert("media_mime".into(), json!(mime));
+        labels.insert("media_mime".into(), mime.clone());
     }
-    Value::Object(labels)
+    labels
 }
 
 /// The real starter: an agentd run through [`crate::act`], in the repo's directory.
@@ -4606,7 +4606,7 @@ mod tests {
         assert!(msg_at < file_at && file_at < rules_at, "{b}");
     }
 
-    // ---- the labels tagging an agentd run (agentd reads them as HashMap<String, String>)
+    // ---- the labels tagging an agentd run (agentd reads them as BTreeMap<String, String>)
 
     #[test]
     fn task_labels_are_all_strings_and_leave_out_the_absent_optional_ones() {
@@ -4619,7 +4619,7 @@ mod tests {
             media_path: None,
             media_mime: None,
         };
-        let bare_labels = task_labels(&bare);
+        let bare_labels = serde_json::to_value(task_labels(&bare)).unwrap();
         assert!(bare_labels.is_object());
         assert!(
             bare_labels
@@ -4651,7 +4651,7 @@ mod tests {
             media_path: Some(path.clone()),
             media_mime: Some("image/jpeg".into()),
         };
-        let full_labels = task_labels(&full);
+        let full_labels = serde_json::to_value(task_labels(&full)).unwrap();
         assert!(
             full_labels
                 .as_object()

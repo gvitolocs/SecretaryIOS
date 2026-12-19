@@ -43,7 +43,15 @@ impl Agentd {
             .unwrap()
             .iter()
             .filter(|r| r["method"] == "POST" && r["path"] == "/agents")
-            .map(|r| r["body"].clone())
+            .map(|r| {
+                // A permissive JSON stub previously accepted launches agentd rejected with 422.
+                let body = r["body"].clone();
+                let req: lucina_agentd::manager::CreateRequest =
+                    serde_json::from_value(body.clone()).expect("valid POST /agents request");
+                assert_eq!(req.labels["from"], "lucina");
+                assert_eq!(req.labels["act"], "true");
+                body
+            })
             .collect()
     }
 }
@@ -324,6 +332,22 @@ async fn the_workspace_jobs_go_through_lucina_agents() {
         started_off + 1,
         "one agent for the repair"
     );
+
+    // A device job has private scratch space even when the data directory lives in Git.
+    let (_, raw) = act::job(
+        &h.state,
+        &turn("check my device"),
+        &json!({"channel":"ios","task":"check my device"}),
+        "device-job",
+    )
+    .await
+    .unwrap();
+    assert_eq!(raw, "the logs look fine");
+    let started = d.started();
+    assert_eq!(started.len(), started_off + 2);
+    let cwd = std::path::Path::new(started.last().unwrap()["cwd"].as_str().unwrap());
+    assert!(!cwd.starts_with(&h.state.cfg.data_dir));
+    assert!(!cwd.exists(), "device scratch is cleaned up after the job");
 }
 
 // ------------------------------------------------- the retired dsh-remote transport
