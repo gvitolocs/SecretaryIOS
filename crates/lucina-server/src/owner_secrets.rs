@@ -35,9 +35,11 @@
 //!   request in that queue, before the model. A message shaped like `NAME value` is not recorded.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -1348,6 +1350,12 @@ pub fn parse_tile_save(body: &Value) -> Result<TileSave, ApiError> {
     })
 }
 
+/// A field write's answer: the broker's JSON, or `(code, message)` when it failed.
+pub type WriteReply = Result<Value, (String, String)>;
+
+/// The future one [`TileWriter::write`] returns.
+pub type TileWrite<'a> = Pin<Box<dyn Future<Output = WriteReply> + Send + 'a>>;
+
 /// Writes one field of a tile to the store. Real saves go to the broker; a test can fake it.
 pub trait TileWriter {
     fn write<'a>(
@@ -1355,9 +1363,7 @@ pub trait TileWriter {
         grant: &'a str,
         value: Option<&'a SecretValue>,
         held: Option<&'a str>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Value, (String, String)>> + Send + 'a>,
-    >;
+    ) -> TileWrite<'a>;
 }
 
 /// The broker-backed writer: one `grant` call per field over the unix socket.
@@ -1372,9 +1378,7 @@ impl TileWriter for BrokerTileWriter<'_> {
         grant: &'a str,
         value: Option<&'a SecretValue>,
         _held: Option<&'a str>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Value, (String, String)>> + Send + 'a>,
-    > {
+    ) -> TileWrite<'a> {
         Box::pin(async move {
             let mut req =
                 json!({"token": self.token.expose_secret(), "op": "grant", "grant": grant});

@@ -976,16 +976,12 @@ async fn notify_card(secretary: &Secretary, e: &Entry) {
     if e.who.is_empty() {
         return;
     }
-    let title = format!(
-        "Secret requested: {}",
-        if e.fields.len() > 1 {
-            e.title.clone()
-        } else if !e.title.is_empty() {
-            e.title.clone()
-        } else {
-            e.name.clone()
-        }
-    );
+    let heading = if e.fields.len() > 1 || !e.title.is_empty() {
+        &e.title
+    } else {
+        &e.name
+    };
+    let title = format!("Secret requested: {heading}");
     let what = if e.fields.len() > 1 {
         e.fields
             .iter()
