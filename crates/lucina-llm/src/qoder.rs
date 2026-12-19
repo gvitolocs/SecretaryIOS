@@ -12,7 +12,7 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,6 +28,25 @@ pub const QODER_DEFAULT_MODEL: &str = "efficient";
 /// Linux caps a single argv string at 128 KiB (`MAX_ARG_STRLEN`); a 60+ tool turn can blow past
 /// that, so anything larger is sent over stdin instead of `--system-prompt`.
 const MAX_SYSTEM_PROMPT_ARGV_BYTES: usize = 64 * 1024;
+
+/// `qodercli --tools ""` still hands these three built-in MCP tools to the model, which makes it
+/// call `mcp_call` instead of emitting `<lucina_tool_calls>`, then complain her tools are down.
+/// Disallowing all three leaves `"tools": []`, so the model falls back to the XML protocol turn 1.
+const DISALLOWED_BUILTIN_TOOLS: &[&str] = &["mcp_call", "mcp_get", "mcp_list"];
+
+/// Sent as `--system-prompt` when the real system prompt is too large for argv. Passing `None`
+/// there would let `qodercli` fall back to its own coding-agent prompt; this keeps the model
+/// behaving as Lucina (no built-in tools, use the XML tool protocol) while the full instructions
+/// ride in over stdin under `[System instructions]`.
+const OVERFLOW_SYSTEM_PROMPT: &str = concat!(
+    "You are Lucina. Follow all instructions inside [System instructions] in the user message. ",
+    "You have NO built-in CLI or MCP tools in this runtime; whenever you need to call a Lucina ",
+    "tool listed in [System instructions], respond ONLY with ",
+    r#"<lucina_tool_calls>{"tool_calls":[{"name":"<name>","arguments":{...}}]}</lucina_tool_calls>."#,
+);
+
+/// Monotonic counter so tool-call ids never collide across consecutive tool-calling rounds.
+static NEXT_TOOL_CALL_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Configuration for the Qoder CLI free-model backup.
 #[derive(Debug, Clone)]
@@ -153,7 +172,13 @@ impl QoderFree {
             if !system_prompt.is_empty() {
                 system_prompt.push_str("\n\n");
             }
-            system_prompt.push_str("## Tool Calling\n\nAvailable tools:\n");
+            system_prompt.push_str("## Tool Calling\n\n");
+            system_prompt.push_str(
+                "IMPORTANT: You have NO built-in CLI or MCP tools in this runtime. Lucina executes \
+                 the tools listed below when you emit the <lucina_tool_calls> XML tag in your text \
+                 reply — never claim MCP servers or tools are disconnected.\n\n",
+            );
+            system_prompt.push_str("Available tools:\n");
             for tool in &request.tools {
                 let schema = serde_json::to_string(&tool.function.parameters)
                     .unwrap_or_else(|_| "{}".into());
@@ -247,83 +272,133 @@ impl QoderFree {
 
     /// Parses the tool calls out of a `qodercli` reply and removes the tool-call markup from it.
     ///
-    /// The second element is `None` when the whole reply was tool calls (fenced or bare JSON), so
-    /// raw tool-call JSON never leaks into `message.content`.
+    /// Handles every `<lucina_tool_calls>…</lucina_tool_calls>` block in the reply (not just the
+    /// first), an optional markdown code fence inside each block, and a single-call object as well
+    /// as a `{"tool_calls": [...]}` array. The second element is the reply text with all matched
+    /// blocks removed (`None` when the whole reply was tool calls), so raw tool-call JSON never
+    /// leaks into `message.content`. Without any tag, bare/fenced JSON counts as a tool call only
+    /// when it carries a `tool_calls` array, so ordinary JSON answers are never misclassified.
     fn extract_tool_calls(text: &str) -> (Vec<ToolCall>, Option<String>) {
         const OPEN: &str = "<lucina_tool_calls>";
         const CLOSE: &str = "</lucina_tool_calls>";
 
-        let mut json_str: Option<String> = None;
-        // `(start, end)` of the `<lucina_tool_calls>...</lucina_tool_calls>` span to drop.
-        let mut markup: Option<(usize, usize)> = None;
-        if let Some(start) = text.find(OPEN) {
-            let cs = start + OPEN.len();
-            if let Some(rel) = text[cs..].find(CLOSE) {
-                json_str = Some(text[cs..cs + rel].trim().to_owned());
-                markup = Some((start, cs + rel + CLOSE.len()));
-            }
-        } else {
-            let trimmed = text.trim();
-            if let Some(inner) = trimmed
-                .strip_prefix("```json")
-                .or_else(|| trimmed.strip_prefix("```"))
-            {
-                let inner = inner.trim();
-                let end = inner.find("```").unwrap_or(inner.len());
-                json_str = Some(inner[..end].trim().to_owned());
-            } else if trimmed.starts_with('{') {
-                json_str = Some(trimmed.to_owned());
-            }
-        }
+        let mut calls: Vec<ToolCall> = Vec::new();
+        // Text outside the matched blocks, kept so an intro/preamble survives.
+        let mut prose: Vec<String> = Vec::new();
+        let mut cursor = 0usize;
+        let mut saw_block = false;
 
-        let Some(json_str) = json_str else {
-            return (Vec::new(), Some(text.to_owned()));
-        };
-        let Ok(v) = serde_json::from_str::<Value>(&json_str) else {
-            return (Vec::new(), Some(text.to_owned()));
-        };
-        let Some(arr) = v.get("tool_calls").and_then(Value::as_array) else {
-            return (Vec::new(), Some(text.to_owned()));
-        };
-        let calls = arr
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, call)| {
-                let name = call.get("name").and_then(Value::as_str)?;
-                if name.trim().is_empty() {
-                    return None;
+        while let Some(rel) = text[cursor..].find(OPEN) {
+            saw_block = true;
+            let start = cursor + rel;
+            let inner_start = start + OPEN.len();
+            let (json_raw, next) = match text[inner_start..].find(CLOSE) {
+                Some(rel_end) => {
+                    let inner_end = inner_start + rel_end;
+                    (
+                        text[inner_start..inner_end].to_owned(),
+                        inner_end + CLOSE.len(),
+                    )
                 }
-                let arguments = match call.get("arguments") {
-                    Some(Value::Object(m)) => Value::Object(m.clone()).to_string(),
-                    Some(Value::String(s)) => s.clone(),
-                    _ => "{}".to_owned(),
-                };
-                Some(ToolCall {
-                    id: format!("call_qoder_{idx}"),
-                    kind: "function".into(),
-                    function: FunctionCall {
-                        name: name.to_owned(),
-                        arguments,
-                    },
-                })
-            })
-            .collect::<Vec<_>>();
-
-        if calls.is_empty() {
-            return (Vec::new(), Some(text.to_owned()));
-        }
-        if let Some((start, end)) = markup {
-            let before = text[..start].trim();
-            let after = text[end..].trim();
-            let rest = match (before.is_empty(), after.is_empty()) {
-                (true, true) => None,
-                (false, true) => Some(before.to_owned()),
-                (true, false) => Some(after.to_owned()),
-                (false, false) => Some(format!("{before}\n{after}")),
+                None => (text[inner_start..].to_owned(), text.len()),
             };
+            let before = text[cursor..start].trim();
+            if !before.is_empty() {
+                prose.push(before.to_owned());
+            }
+            Self::push_calls_from_json(&Self::strip_code_fence(&json_raw), &mut calls);
+            cursor = next;
+        }
+
+        if saw_block {
+            let tail = text[cursor..].trim();
+            if !tail.is_empty() {
+                prose.push(tail.to_owned());
+            }
+            if calls.is_empty() {
+                return (Vec::new(), Some(text.to_owned()));
+            }
+            let rest = (!prose.is_empty()).then(|| prose.join("\n"));
             return (calls, rest);
         }
-        (calls, None)
+
+        // No tag: accept bare or fenced JSON only when it carries a `tool_calls` array.
+        let trimmed = text.trim();
+        let candidate = if let Some(inner) = trimmed
+            .strip_prefix("```json")
+            .or_else(|| trimmed.strip_prefix("```"))
+        {
+            let inner = inner.trim();
+            let end = inner.find("```").unwrap_or(inner.len());
+            inner[..end].trim().to_owned()
+        } else if trimmed.starts_with('{') {
+            trimmed.to_owned()
+        } else {
+            return (Vec::new(), Some(text.to_owned()));
+        };
+        match serde_json::from_str::<Value>(&candidate) {
+            Ok(v) if v.get("tool_calls").and_then(Value::as_array).is_some() => {
+                Self::push_calls_from_value(&v, &mut calls);
+                if calls.is_empty() {
+                    (Vec::new(), Some(text.to_owned()))
+                } else {
+                    (calls, None)
+                }
+            }
+            _ => (Vec::new(), Some(text.to_owned())),
+        }
+    }
+
+    /// Removes an optional markdown code fence wrapping a JSON payload, leaving just the JSON.
+    fn strip_code_fence(s: &str) -> String {
+        let t = s.trim();
+        let body = match t.strip_prefix("```json").or_else(|| t.strip_prefix("```")) {
+            Some(body) => body.trim(),
+            None => return t.to_owned(),
+        };
+        let end = body.find("```").unwrap_or(body.len());
+        body[..end].trim().to_owned()
+    }
+
+    /// Turns a JSON payload into tool calls, accepting either a `{"tool_calls": [...]}` array or a
+    /// single `{"name": …, "arguments": …}` object.
+    fn push_calls_from_json(json: &str, calls: &mut Vec<ToolCall>) {
+        if let Ok(v) = serde_json::from_str::<Value>(json) {
+            Self::push_calls_from_value(&v, calls);
+        }
+    }
+
+    fn push_calls_from_value(v: &Value, calls: &mut Vec<ToolCall>) {
+        if let Some(arr) = v.get("tool_calls").and_then(Value::as_array) {
+            for call in arr {
+                Self::push_one_call(call, calls);
+            }
+        } else if v.get("name").and_then(Value::as_str).is_some() {
+            Self::push_one_call(v, calls);
+        }
+    }
+
+    fn push_one_call(call: &Value, calls: &mut Vec<ToolCall>) {
+        let Some(name) = call.get("name").and_then(Value::as_str) else {
+            return;
+        };
+        if name.trim().is_empty() {
+            return;
+        }
+        let arguments = match call.get("arguments") {
+            Some(Value::Object(m)) => Value::Object(m.clone()).to_string(),
+            Some(Value::String(s)) => s.clone(),
+            _ => "{}".to_owned(),
+        };
+        let n = NEXT_TOOL_CALL_ID.fetch_add(1, Ordering::Relaxed);
+        calls.push(ToolCall {
+            id: format!("call_qoder_{n}"),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: name.to_owned(),
+                arguments,
+            },
+        });
     }
 
     fn error_from_output(
@@ -367,9 +442,10 @@ impl ChatModel for QoderFree {
         let chosen_model = self.resolve_model(&request);
         let (system_prompt, prompt) = Self::format_prompt(&request);
         let (system_prompt, prompt) = match system_prompt {
-            Some(sys) if sys.len() > MAX_SYSTEM_PROMPT_ARGV_BYTES => {
-                (None, format!("[System instructions]\n{sys}\n\n{prompt}"))
-            }
+            Some(sys) if sys.len() > MAX_SYSTEM_PROMPT_ARGV_BYTES => (
+                Some(OVERFLOW_SYSTEM_PROMPT.to_owned()),
+                format!("[System instructions]\n{sys}\n\n{prompt}"),
+            ),
             other => (other, prompt),
         };
 
@@ -386,8 +462,11 @@ impl ChatModel for QoderFree {
             .arg(&chosen_model)
             .args(["--output-format", "json"])
             .arg("--no-session-persistence")
-            .args(["--tools", ""])
-            .args(["--setting-sources", ""])
+            .args(["--tools", ""]);
+        for tool in DISALLOWED_BUILTIN_TOOLS {
+            cmd.args(["--disallowed-tools", tool]);
+        }
+        cmd.args(["--setting-sources", ""])
             .args(["--settings", r#"{"disableAllHooks":true}"#])
             .args([
                 "--strict-mcp-config",
