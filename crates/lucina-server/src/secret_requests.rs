@@ -369,6 +369,13 @@ impl SecretRequests {
                 e.status = Status::Expired;
                 e.closed_at = Some(t);
                 changed = true;
+            } else if expired(e) {
+                // The activate hand-off lapsed: drop the stale client claim so the card reopens
+                // cleanly. Left in place, `tile` would read the card as closed (HTTP 410) while the
+                // queue still shows it active.
+                e.scope_owner = None;
+                e.expires_at = None;
+                changed = true;
             }
         }
         let closed = entries.iter().filter(|e| !e.status.open()).count();
@@ -745,6 +752,8 @@ impl SecretRequests {
             if e.status.open() {
                 e.status = Status::Dismissed;
                 e.closed_at = Some(now());
+                e.scope_owner = None;
+                e.expires_at = None;
                 tracing::info!(name = %e.name, request = %id, "secret request dismissed");
             }
             let status = e.status;
@@ -826,6 +835,8 @@ impl SecretRequests {
                 e.closed_at = Some(now());
                 e.fingerprint = result["fingerprint"].as_str().map(str::to_owned);
                 e.action = result["action"].as_str().map(str::to_owned);
+                e.scope_owner = None;
+                e.expires_at = None;
                 tracing::info!(request = %e.id, name = %e.name, "secret request closed by a save under another project");
             }
             let e = &mut entries[i];
@@ -839,6 +850,8 @@ impl SecretRequests {
             }
             e.fingerprint = result["fingerprint"].as_str().map(str::to_owned);
             e.action = result["action"].as_str().map(str::to_owned);
+            e.scope_owner = None;
+            e.expires_at = None;
             self.advance(entries, &mut next);
             self.persist(entries);
             next.posted.as_ref().and_then(|n| n.item_id.clone())
@@ -848,12 +861,15 @@ impl SecretRequests {
     }
 
     /// An open multi-value card the owner may fill now: its place and fields (names only). `None`
-    /// when the id is unknown, closed, or expired. A single-secret card answers with its one name.
+    /// when the id is unknown or closed. A single-secret card answers with its one name. An elapsed
+    /// [`ACTIVATE_TTL`] only drops a stale client claim (via `sweep`), it never closes the card.
     pub fn tile(&self, id: &str) -> Option<Tile> {
-        self.with(|entries| {
-            let e = entries
-                .iter()
-                .find(|e| e.id == id && e.status.open() && !expired(e))?;
+        let mut next = Next::default();
+        let out = self.with(|entries| {
+            if self.sweep(entries, &mut next) {
+                self.persist(entries);
+            }
+            let e = entries.iter().find(|e| e.id == id && e.status.open())?;
             let fields = if e.fields.is_empty() {
                 vec![TileField {
                     name: e.name.clone(),
@@ -871,7 +887,9 @@ impl SecretRequests {
                 path: e.path.clone(),
                 fields,
             })
-        })
+        });
+        self.notify_later(next);
+        out
     }
 
     /// A tile save went through: close the card with one result per field and post the next.
@@ -893,6 +911,8 @@ impl SecretRequests {
             e.status = Status::Saved;
             e.closed_at = Some(now());
             e.submitted_at = Some(now());
+            e.scope_owner = None;
+            e.expires_at = None;
             if let Some(first) = e.field_results.first() {
                 e.fingerprint = first.fingerprint.clone();
                 e.action = first.action.clone();
@@ -918,6 +938,8 @@ impl SecretRequests {
                 .ok_or_else(|| ApiError::new(404, "not_found", "no such secret request"))?;
             for e in entries.iter_mut().filter(|e| e.status == Status::Active) {
                 e.status = Status::Queued;
+                e.scope_owner = None;
+                e.expires_at = None;
             }
             let e = &mut entries[i];
             e.scope_owner = Some(who.to_owned());
@@ -1627,5 +1649,114 @@ mod tests {
             .find(|e| e["id"] == json!(b.entry.id))
             .unwrap();
         assert_eq!(second["scopeOwner"], "iphone");
+    }
+
+    /// Move a card's activate deadline into the past on disk (and re-assert its client claim),
+    /// leaving the queue otherwise intact.
+    fn backdate_expires(dir: &Path, id: &str) {
+        let path = dir.join(FILE);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut list: Vec<Value> = serde_json::from_str(&text).unwrap();
+        for e in list.iter_mut() {
+            if e["id"] == json!(id) {
+                e["scopeOwner"] = json!("iphone");
+                e["expiresAt"] = json!(now() - 600);
+            }
+        }
+        std::fs::write(&path, serde_json::to_vec(&list).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn tile_save_succeeds_after_activate_ttl_elapses() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = queue(dir.path());
+        let a = q.ask(req("A"), None, false).await.unwrap();
+        let mut multi = req("LUCINAMAIL_USER");
+        multi.title = "Lucina mail login".into();
+        multi.fields = two_fields();
+        let b = q.ask(multi, None, false).await.unwrap();
+        q.activate(&b.entry.id, "iphone").unwrap();
+        let list = q.list();
+        let found = list["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == json!(b.entry.id))
+            .unwrap();
+        assert_eq!(found["scopeOwner"], "iphone");
+        assert!(found["expiresAt"].is_number());
+        let demoted = list["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == json!(a.entry.id))
+            .unwrap();
+        assert_eq!(demoted["status"], "queued", "the old card is back in line");
+        drop(q);
+
+        // The claim lapses while the server is down.
+        backdate_expires(dir.path(), &b.entry.id);
+
+        // Reload that lists first: the stale claim clears, the card stays active, the tile fills.
+        let q = queue(dir.path());
+        let list = q.list();
+        let found = list["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == json!(b.entry.id))
+            .unwrap();
+        assert_eq!(
+            found["status"], "active",
+            "the card is still open, not poisoned"
+        );
+        assert!(found.get("scopeOwner").is_none(), "the stale claim is gone");
+        assert!(found.get("expiresAt").is_none());
+        assert_eq!(
+            q.tile(&b.entry.id)
+                .expect("tile after ACTIVATE_TTL")
+                .fields
+                .len(),
+            2
+        );
+        drop(q);
+
+        // Same again, but the client opens the tile before any list call.
+        backdate_expires(dir.path(), &b.entry.id);
+        let q = queue(dir.path());
+        let tile = q.tile(&b.entry.id).expect("tile without a prior list");
+        assert_eq!(tile.id, b.entry.id);
+        assert_eq!(tile.fields.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn tile_refuses_request_ttl_expired_and_closed_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = queue(dir.path());
+        let a = q.ask(req("A"), None, false).await.unwrap();
+        // Past REQUEST_TTL: the sweep closes it, so its tile is gone.
+        q.with(|entries| entries[0].shown_at = Some(now() - REQUEST_TTL.as_secs() as i64 - 1));
+        assert!(
+            q.tile(&a.entry.id).is_none(),
+            "a request-TTL-expired card is not fillable"
+        );
+
+        // Closed by dismiss.
+        let b = q.ask(req("B"), None, false).await.unwrap();
+        assert!(q.tile(&b.entry.id).is_some());
+        q.dismiss(&b.entry.id).unwrap();
+        assert!(
+            q.tile(&b.entry.id).is_none(),
+            "a dismissed card is not fillable"
+        );
+
+        // Closed by a save.
+        let c = q.ask(req("C"), None, false).await.unwrap();
+        assert!(q.tile(&c.entry.id).is_some());
+        q.saved(Some(&c.entry.id), &receipt("C"));
+        assert!(
+            q.tile(&c.entry.id).is_none(),
+            "a saved card is not fillable"
+        );
     }
 }
