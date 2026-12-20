@@ -1300,3 +1300,74 @@ async fn a_rendition_that_cannot_be_read_is_recorded_once() {
         .unwrap();
     assert_eq!(err, "no rendition");
 }
+
+#[tokio::test]
+async fn gallery_people_use_only_faces_in_the_drill_down() {
+    let w = world().await;
+    let app = &w.env.app;
+    let all = people(app, "").await;
+    let id = all[0]["id"].as_str().unwrap();
+    let original = all[0]["cover_face_id"].as_str().unwrap();
+    let scoped = "?scope=gallery&min_faces=3&include_hidden=false";
+    assert_eq!(people(app, scoped).await[0]["cover_face_id"], original);
+
+    // Remove A's cover from Gallery and leave B with fewer than three photos.
+    w.env
+        .lib
+        .db
+        .with(|c| {
+            c.execute(
+                "UPDATE items SET source='folder', device=NULL
+             WHERE id=(SELECT item_id FROM faces WHERE id=?1) OR id=?2",
+                params![original, w.p[4]],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let rows = people(app, scoped).await;
+    assert_eq!(rows.len(), 1);
+    let a = &rows[0];
+    assert_eq!(a["id"], id);
+    assert_eq!(a["face_count"], 3);
+    assert_eq!(a["item_count"], 3);
+    let cover = a["cover_face_id"].as_str().unwrap();
+    assert_ne!(cover, original);
+    assert_eq!(a["thumb_url"], format!("/v1/media/faces/{cover}/thumb"));
+    let (status, data) = call(app, "GET", a["thumb_url"].as_str().unwrap(), None, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(data.starts_with(&[0xff, 0xd8]));
+    let (_, page) = get(app, &format!("/v1/media/people/{id}/items?scope=gallery")).await;
+    let item: String = w
+        .env
+        .lib
+        .db
+        .with(|c| {
+            c.query_row("SELECT item_id FROM faces WHERE id=?1", [cover], |r| {
+                r.get(0)
+            })
+        })
+        .unwrap();
+    assert!(ids_of(&page).contains(&item));
+    assert_eq!(people(app, "").await, all);
+
+    // A name bypasses the minimum but never the empty-gallery rule.
+    w.env
+        .lib
+        .db
+        .with(|c| {
+            c.execute("UPDATE people SET name='Alex' WHERE id=?1", [id])?;
+            c.execute(
+                "UPDATE items SET archived=1 WHERE id IN (?1,?2)",
+                params![w.p[0], w.p[1]],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(people(app, scoped).await.len(), 1);
+    w.env
+        .lib
+        .db
+        .with(|c| c.execute("UPDATE items SET hidden=1", []))
+        .unwrap();
+    assert!(people(app, scoped).await.is_empty());
+}

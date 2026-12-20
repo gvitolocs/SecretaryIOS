@@ -210,8 +210,45 @@ async fn delete_faces(State(lib): State<Library>) -> ApiResult<Json<Value>> {
 
 #[derive(Deserialize)]
 struct PeopleQuery {
+    scope: Option<String>,
     min_faces: Option<i64>,
     include_hidden: Option<bool>,
+}
+
+/// Choose covers and count items from the same rows as the Gallery drill-down.
+/// A preferred face outside this set stays intact for other library views.
+fn gallery_people(c: &Connection, hidden: bool, min: i64) -> rusqlite::Result<Vec<Value>> {
+    let (filters, mut args) = db::list_filters(&ListQuery {
+        scope: Some("gallery".into()),
+        ..Default::default()
+    });
+    let visible = filters.join(" AND ");
+    // list_filters numbers its own parameters. Append the two list options.
+    args.push(i64::from(hidden).into());
+    args.push(min.into());
+    let mut st = c.prepare(&format!(
+        "WITH candidates AS (
+            SELECT p.id, p.name, p.hidden, p.birth_date, f.id AS face_id, i.id AS item_id,
+                   ROW_NUMBER() OVER (PARTITION BY p.id ORDER BY
+                       (f.id IS p.cover_face_id) DESC, f.score * f.w * f.h DESC, f.id) AS priority
+            FROM people p JOIN faces f ON f.person_id = p.id JOIN items i ON i.id = f.item_id
+            WHERE {visible} AND (? = 1 OR p.hidden = 0)
+         )
+         SELECT id, name, hidden, birth_date, MAX(CASE WHEN priority = 1 THEN face_id END),
+                COUNT(*), COUNT(DISTINCT item_id)
+         FROM candidates GROUP BY id
+         HAVING COUNT(*) >= ? OR name IS NOT NULL
+         ORDER BY name IS NULL, COUNT(*) DESC, name COLLATE NOCASE, id"
+    ))?;
+    let rows = st.query_map(rusqlite::params_from_iter(args), |row| {
+        let mut person = person_from_row(row)?;
+        let cover: String = row.get(4)?;
+        // The global person endpoint resolves the saved cover even when the
+        // URL has a different version. Address the selected crop directly.
+        person["thumb_url"] = json!(format!("/v1/media/faces/{cover}/thumb"));
+        Ok(person)
+    })?;
+    rows.collect()
 }
 
 async fn list_people(
@@ -220,9 +257,13 @@ async fn list_people(
 ) -> ApiResult<Json<Value>> {
     let min = q.min_faces.unwrap_or(DEFAULT_MIN_FACES).max(1);
     let hidden = q.include_hidden.unwrap_or(false);
+    let gallery = q.scope.as_deref() == Some("gallery");
     let people = lib
         .db
         .call(move |c| {
+            if gallery {
+                return gallery_people(c, hidden, min);
+            }
             let mut st = c.prepare(&format!(
                 "{PERSON_SELECT} WHERE (?1 = 1 OR p.hidden = 0) GROUP BY p.id \
                  HAVING COUNT(i.id) > 0 AND (COUNT(i.id) >= ?2 OR p.name IS NOT NULL) \
