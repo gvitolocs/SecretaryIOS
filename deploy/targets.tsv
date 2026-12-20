@@ -54,3 +54,6 @@ lucina-rs-tetris	tetris	Cargo.toml Cargo.lock deploy/tetris deploy/lucina-rs dep
 # active, building and deploying on p1, until these tetris rows are switched to `enabled` at the head of Wave 4.
 secretary-server-tetris	tetris	Cargo.toml Cargo.lock deploy/tetris deploy/secretary-server.service crates/ink-library crates/ink-obsidian crates/ink-sync crates/lucina-vocab crates/secretary-body crates/secretary-calendar crates/secretary-core crates/secretary-gym crates/secretary-server crates/secretary-tasks	disabled
 secretary-mcp-tetris	tetris	Cargo.toml Cargo.lock deploy/tetris deploy/secretary-mcp.service crates/lucina-agents crates/secretary-core crates/secretary-mcp	disabled
+# lucina-agentd on tetris: user unit of the login account `tetris` (not lucina-svc, not root).
+# Disabled until the cutover commit; nezopt's lucina-agentd row stays the live runtime until then.
+lucina-agentd-tetris	tetris	Cargo.toml Cargo.lock deploy/lucina-agentd deploy/lucina-agentd-tetris.service crates/lucina-agentd crates/lucina-agents crates/lucina-approvals	disabled

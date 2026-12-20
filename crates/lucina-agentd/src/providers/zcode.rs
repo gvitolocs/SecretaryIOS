@@ -66,8 +66,7 @@ impl Provider for ZcodeProvider {
         config: SessionConfig,
         events: EventSink,
     ) -> Result<Arc<dyn Session>, ProviderError> {
-        crate::provider::check_executable(&self.node)?;
-        crate::provider::check_workspace(&config.cwd)?;
+        crate::provider::check_start(&self.node, &config)?;
         Ok(Arc::new(ZcodeSession::new(self, config, events, None)))
     }
 
@@ -77,8 +76,7 @@ impl Provider for ZcodeProvider {
         config: SessionConfig,
         events: EventSink,
     ) -> Result<Arc<dyn Session>, ProviderError> {
-        crate::provider::check_executable(&self.node)?;
-        crate::provider::check_workspace(&config.cwd)?;
+        crate::provider::check_start(&self.node, &config)?;
         Ok(Arc::new(ZcodeSession::new(
             self,
             config,
@@ -99,6 +97,7 @@ pub struct ZcodeSession {
     dir: PathBuf,
     cwd: String,
     env: Vec<(String, String)>,
+    remote: Option<crate::hosts::Host>,
     registry: Option<Registry>,
     events: EventSink,
     state: Arc<Mutex<State>>,
@@ -130,6 +129,7 @@ impl ZcodeSession {
             dir: p.dir.clone(),
             cwd: config.cwd,
             env: config.env,
+            remote: config.remote,
             registry: p.registry.clone(),
             events,
             state: Arc::new(Mutex::new(State {
@@ -174,6 +174,7 @@ impl Session for ZcodeSession {
             cwd: self.dir.display().to_string(),
             env: self.env.clone(),
             env_remove: Vec::new(),
+            remote: self.remote.clone(),
         };
         let (proc_, stdin, mut stdout) = Proc::spawn(&spec, self.registry.as_ref())
             .map_err(|e| ProviderError::new(format!("cannot start zcode: {e}")))?;

@@ -113,7 +113,12 @@ fn cli_mode(mode: &str) -> Option<&'static str> {
 
 /// The `--mcp-config` JSON: the agents' own server (`lucina-agents`), plus the Juno shell tool's (`juno`) for a
 /// `codecor.juno=bash` agent. `None` when there is no `lagent` beside this binary (or `LUCINA_AGENTD_MCP=0`).
-fn mcp_config(lagent: Option<&Path>, juno_tool: bool, browser: bool, system: bool) -> Option<Value> {
+fn mcp_config(
+    lagent: Option<&Path>,
+    juno_tool: bool,
+    browser: bool,
+    system: bool,
+) -> Option<Value> {
     let p = lagent?;
     let mut servers = Map::new();
     servers.insert(crate::mcp::SERVER.to_string(), crate::mcp::attach_with(p));
@@ -145,8 +150,7 @@ impl ClaudeProvider {
         events: EventSink,
         resume: Option<&str>,
     ) -> Result<Arc<dyn Session>, ProviderError> {
-        crate::provider::check_executable(&self.bin)?;
-        crate::provider::check_workspace(&config.cwd)?;
+        crate::provider::check_start(&self.bin, &config)?;
         let mode = config
             .mode_id
             .clone()
@@ -197,13 +201,17 @@ impl ClaudeProvider {
                 args.extend(["--mcp-config".into(), cfg.to_string()]);
             }
         }
-        let spec = Spec {
-            program: self.bin.clone(),
-            args,
-            cwd: config.cwd.clone(),
-            env: config.env.clone(),
-            env_remove: Vec::new(),
-        };
+        let spec = crate::provider::with_remote(
+            Spec {
+                program: self.bin.clone(),
+                args,
+                cwd: config.cwd.clone(),
+                env: config.env.clone(),
+                env_remove: Vec::new(),
+                remote: None,
+            },
+            &config,
+        );
         let (proc_, stdin, stdout) = Proc::spawn(&spec, self.registry.as_ref())
             .map_err(|e| ProviderError::new(format!("cannot start claude: {e}")))?;
         let session = Arc::new(ClaudeSession {

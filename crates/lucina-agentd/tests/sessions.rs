@@ -394,3 +394,79 @@ fn only_a_run_from_his_device_is_marked_for_a_finish_alert() {
         assert_eq!(v["labels"]["from"], "some-provider-test", "{v}");
     }
 }
+
+#[test]
+fn a_session_may_run_on_tetris_or_surya() {
+    let d = Daemon::start();
+    for host in ["tetris", "surya", "nezopt", "mac"] {
+        let r = d.lagent(&[
+            "session",
+            "register",
+            "--session",
+            &format!("sess_{host}"),
+            "--title",
+            "host check",
+            "--host",
+            host,
+            "--json",
+        ]);
+        assert_eq!(r.code, 0, "{host}: {}", r.stderr);
+        let reply: Value = serde_json::from_str(&r.stdout).unwrap();
+        let id = reply["agentId"].as_str().unwrap();
+        assert_eq!(agent(&d, id)["host"], host);
+    }
+    let r = d.lagent(&[
+        "session",
+        "register",
+        "--session",
+        "sess_mars",
+        "--title",
+        "no",
+        "--host",
+        "mars",
+        "--json",
+    ]);
+    assert_ne!(r.code, 0, "{}", r.stdout);
+    assert!(
+        r.stderr.contains("tetris") || r.stdout.contains("tetris"),
+        "{} {}",
+        r.stdout,
+        r.stderr
+    );
+}
+
+#[test]
+fn an_interactive_create_refuses_an_unknown_host_and_accepts_the_coordinator() {
+    let dir = tempfile::tempdir().unwrap();
+    let hosts = dir.path().join("hosts.toml");
+    std::fs::write(&hosts, include_str!("fixtures/hosts/hosts-tetris.toml")).unwrap();
+    let d = Daemon::start_with_env(&[
+        ("LUCINA_AGENTD_HOSTS", hosts.display().to_string()),
+        ("LUCINA_AGENTD_COORDINATOR", "tetris".into()),
+    ]);
+    let cwd = tempfile::tempdir().unwrap();
+    let (status, v) = http(
+        &d.socket(),
+        "POST",
+        "/agents",
+        None,
+        Some(&json!({"provider": "mock", "cwd": cwd.path(), "host": "mars"})),
+    );
+    assert_eq!(status, 400, "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("tetris"),
+        "{v}"
+    );
+    let (status, v) = http(
+        &d.socket(),
+        "POST",
+        "/agents",
+        None,
+        Some(&json!({"provider": "mock", "cwd": cwd.path(), "host": "tetris"})),
+    );
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["host"], "tetris", "{v}");
+}

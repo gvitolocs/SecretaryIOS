@@ -20,6 +20,9 @@
 //!   `/api/secretary` envelope.
 //! - The socket: `LUCINA_AGENTD_SOCKET`, else `$XDG_RUNTIME_DIR/lucina-agentd/agentd.sock`
 //!   (the daemon's own default).
+//! - `LUCINA_AGENTD_URL` (`http://host:port`): when set, the forwarder talks HTTP to that
+//!   address instead of the unix socket. Used while lucina-agentd lives on tetris and
+//!   lucina-rs is still on another host; unset keeps the socket path.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -28,7 +31,7 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use hyper_util::rt::TokioIo;
-use tokio::net::UnixStream;
+use tokio::net::{TcpStream, UnixStream};
 
 pub const ORIGIN_HEADER: &str = "x-lucina-origin";
 const PREFIX: &str = "/api/secretary/agentd";
@@ -64,6 +67,30 @@ const PASS_BACK: [header::HeaderName; 10] = [
 
 /// `LUCINA_AGENTD_SOCKET`, else the daemon's default under `$XDG_RUNTIME_DIR` (or
 /// `~/.local/state`), as `lucina-agentd`'s `config::default_socket`.
+/// `LUCINA_AGENTD_URL` when it is a plain `http://host:port` (no path, no credentials).
+pub fn agentd_url() -> Option<String> {
+    let raw = std::env::var("LUCINA_AGENTD_URL").ok()?;
+    parse_agentd_url(&raw)
+}
+
+/// Parse a daemon URL: `http://host:port` or `host:port`. Anything else is ignored so a
+/// typo falls back to the unix socket rather than sending traffic somewhere unexpected.
+pub fn parse_agentd_url(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let rest = s.strip_prefix("http://").unwrap_or(s);
+    if rest.contains("://") || rest.contains('/') || rest.contains('@') || rest.contains(' ') {
+        return None;
+    }
+    let (host, port) = rest.rsplit_once(':')?;
+    if host.is_empty() || port.parse::<u16>().is_err() {
+        return None;
+    }
+    Some(format!("{host}:{port}"))
+}
+
 pub fn socket_path() -> PathBuf {
     if let Some(p) = std::env::var_os("LUCINA_AGENTD_SOCKET") {
         return PathBuf::from(p);
@@ -167,6 +194,9 @@ fn error(status: u16, code: &str, message: &str) -> Response {
 }
 
 pub async fn forward(method: &Method, uri: &Uri, headers: &HeaderMap, body: Body) -> Response {
+    if let Some(addr) = agentd_url() {
+        return forward_http(&addr, method, uri, headers, body).await;
+    }
     forward_to(&socket_path(), method, uri, headers, body).await
 }
 
@@ -241,6 +271,87 @@ pub async fn forward_to(
                 )
             }
         };
+    relay(stream, req).await
+}
+
+/// [`forward`] over TCP to `LUCINA_AGENTD_URL` (`host:port`).
+pub async fn forward_http(
+    addr: &str,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Body,
+) -> Response {
+    let Some(path) = daemon_path(uri.path()) else {
+        return error(404, "not_found", "");
+    };
+    let origin = headers
+        .get(ORIGIN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    if !valid_origin(origin) {
+        return error(
+            400,
+            "bad_request",
+            "X-Lucina-Origin: device:<id>, mcp:<id> or service:<name>",
+        );
+    }
+    let target = match uri.query() {
+        Some(q) if q.len() > 4096 || q.bytes().any(|b| b.is_ascii_control() || b == b' ') => {
+            return error(400, "bad_request", "query")
+        }
+        Some(q) => format!("{path}?{q}"),
+        None => path.to_owned(),
+    };
+    let body = match axum::body::to_bytes(body, MAX_BODY).await {
+        Ok(b) => b,
+        Err(_) => return error(413, "payload_too_large", ""),
+    };
+    let mut req = Request::builder()
+        .method(method.clone())
+        .uri(&target)
+        .header(header::HOST, "lucina-agentd")
+        .header(ORIGIN_HEADER, origin);
+    let service = service_path(path);
+    for name in PASS.iter().chain(if service {
+        PASS_SERVICE.as_slice()
+    } else {
+        &[]
+    }) {
+        if let Some(v) = headers.get(*name) {
+            req = req.header(*name, v);
+        }
+    }
+    let req = match req
+        .header(header::CONTENT_LENGTH, body.len())
+        .body(http_body_util::Full::new(body))
+    {
+        Ok(r) => r,
+        Err(_) => return error(400, "bad_request", ""),
+    };
+    let stream = match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, addr, "agentd unreachable");
+            return error(503, "agentd_unavailable", "lucina-agentd is not running");
+        }
+        Err(_) => {
+            return error(
+                503,
+                "agentd_unavailable",
+                "lucina-agentd did not accept the connection",
+            )
+        }
+    };
+    relay(stream, req).await
+}
+
+async fn relay<S>(stream: S, req: Request<http_body_util::Full<axum::body::Bytes>>) -> Response
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let (mut sender, conn) = match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
     {
         Ok(v) => v,
@@ -263,7 +374,6 @@ pub async fn forward_to(
     };
     let (parts, incoming) = resp.into_parts();
     if parts.status == StatusCode::SWITCHING_PROTOCOLS {
-        // No upgrades through here: terminal output streams as SSE, and the service proxy is HTTP only.
         return error(502, "agentd_error", "");
     }
     let mut out = Response::new(Body::new(incoming));
@@ -315,6 +425,20 @@ mod tests {
         ] {
             assert!(!valid_origin(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn agentd_url_is_http_host_port_only() {
+        assert_eq!(
+            parse_agentd_url("http://127.0.0.1:6768"),
+            Some("127.0.0.1:6768".into())
+        );
+        assert_eq!(parse_agentd_url("tetris:6768"), Some("tetris:6768".into()));
+        assert_eq!(parse_agentd_url(""), None);
+        assert_eq!(parse_agentd_url("https://tetris:6768"), None);
+        assert_eq!(parse_agentd_url("http://tetris:6768/agents"), None);
+        assert_eq!(parse_agentd_url("http://user@tetris:6768"), None);
+        assert_eq!(parse_agentd_url("tetris"), None);
     }
 
     #[test]

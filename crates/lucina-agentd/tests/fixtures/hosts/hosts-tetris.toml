@@ -1,0 +1,26 @@
+# Sample host table for lucina-agentd on tetris: tetris is the local coordinator,
+# surya and nezopt are remote workers. Copy to <state dir>/hosts.toml.
+
+coordinator = "tetris"
+
+[hosts.tetris]
+local = true
+work_root = "~/lucina-work"
+max_runs = 2
+cargo_jobs = 1
+
+[hosts.surya]
+ssh = "surya"
+probe = "surya:22"
+shell = ""
+work_root = "~/lucina-work"
+max_runs = 2
+cargo_jobs = 1
+
+[hosts.nezopt]
+ssh = "nezopt"
+probe = "nezopt:22"
+shell = ""
+work_root = "~/lucina-work"
+max_runs = 2
+cargo_jobs = 2

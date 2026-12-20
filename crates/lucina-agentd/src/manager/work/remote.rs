@@ -109,11 +109,11 @@ enum Input {
 
 /// Where a run was placed, decided at its start.
 pub(in crate::manager) enum Placement {
-    /// No host was asked for.
-    Nezopt,
+    /// No host was asked for, or the named host is the coordinator: run locally.
+    Local,
     /// The host takes it, with the run's checked timeout.
     Host(Host, u64),
-    /// A host was asked for and cannot take it: the run goes to nezopt with this note.
+    /// A host was asked for and cannot take it: the run goes to the coordinator with this note.
     Fallback(String),
 }
 
@@ -195,15 +195,24 @@ impl Manager {
         verify: Option<&str>,
         timeout: Option<u64>,
     ) -> Result<(Host, u64), ManagerError> {
-        let host = self.work().hosts.get(name).cloned().ok_or_else(|| {
-            ManagerError::Invalid(format!(
-                "no host \"{name}\" in {}",
-                self.work().cfg.hosts_file.display()
-            ))
-        })?;
+        let host = match self.work().hosts.resolve(name) {
+            Ok(crate::hosts::Target::Remote(h)) => h,
+            Ok(crate::hosts::Target::Local) => {
+                return Err(ManagerError::Invalid(format!(
+                    "host \"{name}\" is the coordinator ({}) and runs locally",
+                    self.work().hosts.coordinator()
+                )));
+            }
+            Err(e) => {
+                return Err(ManagerError::Invalid(format!(
+                    "{e} (in {})",
+                    self.work().cfg.hosts_file.display()
+                )));
+            }
+        };
         if lane != Some("qoder") {
             return Err(ManagerError::Invalid(
-                "a run on another host takes only the qoder lane (--lane qoder)".into(),
+                "a run on another host takes only the qoder lane (--lane qoder); name the coordinator to run any lane locally, or start an interactive session on that host".into(),
             ));
         }
         let timeout = hosts::check_timeout(timeout, &host).map_err(ManagerError::Invalid)?;
@@ -230,15 +239,16 @@ impl Manager {
     ) -> Placement {
         let name = host.name.clone();
         let held = self.host_runs(&name, None);
+        let here = self.work().hosts.coordinator().to_string();
         if !self.probe_host(&host).await {
-            return Placement::Fallback(format!("{name} offline: ran on nezopt"));
+            return Placement::Fallback(format!("{name} offline: ran on {here}"));
         }
         if let Err(why) = tools {
-            return Placement::Fallback(format!("{name} {why}: ran on nezopt"));
+            return Placement::Fallback(format!("{name} {why}: ran on {here}"));
         }
         if held >= host.max_runs {
             return Placement::Fallback(format!(
-                "{name} busy ({held} of {} runs): ran on nezopt",
+                "{name} busy ({held} of {} runs): ran on {here}",
                 host.max_runs
             ));
         }
@@ -1174,14 +1184,16 @@ impl Manager {
         }
         let host = host.ok_or_else(|| {
             ManagerError::Invalid(format!(
-                "no host \"{name}\" in the host table any more: resume --here to run it on nezopt"
+                "no host \"{name}\" in the host table any more: resume --here to run it on {}",
+                self.work().hosts.coordinator()
             ))
         })?;
         let claimed = {
             let _placing = self.work().place.lock().await;
             if !self.probe_host(&host).await {
                 return Err(ManagerError::Invalid(format!(
-                    "{name} offline: resume later, or resume --here to run it on nezopt"
+                    "{name} offline: resume later, or resume --here to run it on {}",
+                    self.work().hosts.coordinator()
                 )));
             }
             let held = self.host_runs(&name, Some(id));
@@ -1234,10 +1246,11 @@ impl Manager {
         } else {
             None
         };
+        let here = self.work().hosts.coordinator().to_string();
         let mut note = match &info {
-            Some(_) => format!("{name} lost: ran on nezopt"),
+            Some(_) => format!("{name} lost: ran on {here}"),
             None => format!(
-                "{name} lost and unreachable: ran on nezopt; what it committed since stays there"
+                "{name} lost and unreachable: ran on {here}; what it committed since stays there"
             ),
         };
         let claimed = {
@@ -1261,7 +1274,7 @@ impl Manager {
         ) {
             note = match self.fetch_back(h, &job, head).await {
                 Ok(Landing::Landed(_)) => {
-                    format!("{name} lost: ran on nezopt from {}", short(head))
+                    format!("{name} lost: ran on {here} from {}", short(head))
                 }
                 Ok(Landing::Kept(n)) | Ok(Landing::Missing(n)) => format!("{note}; {n}"),
                 Err(Stop::Suspend(n)) | Err(Stop::Fail(n)) => format!("{note}; {n}"),

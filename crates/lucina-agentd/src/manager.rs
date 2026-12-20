@@ -828,6 +828,46 @@ fn session_config(record: &AgentRecord, env: Vec<(String, String)>) -> SessionCo
         juno_tool: juno_tool(&record.labels),
         browser: browser(&record.labels),
         system: system(&record.labels),
+        remote: None,
+    }
+}
+
+impl Manager {
+    /// Resolve `host` for an interactive create: the coordinator is local, a table
+    /// worker is remote, anything else is refused with the names that would work.
+    fn resolve_run_host(
+        &self,
+        asked: Option<&str>,
+    ) -> Result<(String, Option<crate::hosts::Host>), ManagerError> {
+        let table = &self.work().hosts;
+        let name = asked
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| table.coordinator());
+        let name = name.to_string();
+        match table.resolve(&name).map_err(ManagerError::Invalid)? {
+            crate::hosts::Target::Local => Ok((table.coordinator().to_string(), None)),
+            crate::hosts::Target::Remote(h) => {
+                if self.work().cfg.ssh.is_none() {
+                    return Err(ManagerError::Invalid(format!(
+                        "cannot run on {}: no ssh on this host",
+                        h.name
+                    )));
+                }
+                Ok((h.name.clone(), Some(h)))
+            }
+        }
+    }
+
+    fn remote_of(&self, record: &AgentRecord) -> Option<crate::hosts::Host> {
+        if record.external {
+            return None;
+        }
+        let name = record.host.as_deref()?;
+        match self.work().hosts.resolve(name) {
+            Ok(crate::hosts::Target::Remote(h)) => Some(h),
+            _ => None,
+        }
     }
 }
 
@@ -1593,8 +1633,9 @@ impl Manager {
 
     /// The local host plus the remote hosts of the table, each probed for reachability.
     async fn host_caps(&self) -> Vec<crate::capabilities::HostCap> {
+        let table = self.work().hosts.clone();
         let mut out = vec![crate::capabilities::HostCap {
-            name: "nezopt".into(),
+            name: table.coordinator().to_string(),
             role: "local".into(),
             status: "available".into(),
             online: true,
@@ -1602,25 +1643,25 @@ impl Manager {
             max_runs: 0,
             tools: vec![],
         }];
-        let file = self.inner.options.work.hosts_file.clone();
-        if let Ok(table) = crate::hosts::HostTable::load(&file) {
-            for h in &table.hosts {
-                let online = crate::hosts::probe(&h.probe, Duration::from_millis(600)).await;
-                out.push(crate::capabilities::HostCap {
-                    name: h.name.clone(),
-                    role: "remote".into(),
-                    status: if online {
-                        "remote_host"
-                    } else {
-                        "temporarily_unavailable"
-                    }
-                    .into(),
-                    online,
-                    runs: 0,
-                    max_runs: h.max_runs as usize,
-                    tools: vec!["timeout".into(), "sha256sum".into(), "wc".into()],
-                });
+        for h in &table.hosts {
+            if h.local || table.is_local(&h.name) {
+                continue;
             }
+            let online = crate::hosts::probe(&h.probe, Duration::from_millis(600)).await;
+            out.push(crate::capabilities::HostCap {
+                name: h.name.clone(),
+                role: "remote".into(),
+                status: if online {
+                    "remote_host"
+                } else {
+                    "temporarily_unavailable"
+                }
+                .into(),
+                online,
+                runs: 0,
+                max_runs: h.max_runs as usize,
+                tools: vec!["timeout".into(), "sha256sum".into(), "wc".into()],
+            });
         }
         out
     }
@@ -2280,9 +2321,18 @@ impl Manager {
         }
         // A workspace agent whose cwd is gone is refused before a slot is reserved or a process
         // is spawned (LA-C156): the ghost workspace is not started into.
+        let remote_session =
+            if !req.external && !req.claude_session && !ext::is_session(&provider_id) {
+                let (host, remote) = self.resolve_run_host(req.host.as_deref())?;
+                req.host = Some(host);
+                remote
+            } else {
+                None
+            };
         if !req.external
             && !req.claude_session
             && !ext::is_session(&provider_id)
+            && remote_session.is_none()
             && !std::path::Path::new(&req.cwd).is_dir()
         {
             return Err(ManagerError::Invalid(format!(
@@ -2434,7 +2484,8 @@ impl Manager {
                 ));
             }
         }
-        let config = session_config(&record, env);
+        let mut config = session_config(&record, env);
+        config.remote = remote_session.clone();
         {
             let mut agents = self.lock();
             let mut agent = Agent {
@@ -2540,7 +2591,8 @@ impl Manager {
             .cloned()
             .ok_or_else(|| ManagerError::UnknownProvider(record.provider.clone()))?;
         let (tx, rx) = mpsc::unbounded_channel();
-        let config = session_config(&record, Vec::new());
+        let mut config = session_config(&record, Vec::new());
+        config.remote = self.remote_of(&record);
         let result = match &record.persistence {
             Some(handle) => provider.resume_session(handle, config, tx).await,
             None => provider.create_session(config, tx).await,

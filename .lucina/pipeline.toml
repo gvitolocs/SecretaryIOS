@@ -186,3 +186,10 @@ timeout_min = 30
 build = "cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41 -p secretary-mcp && git rev-parse HEAD > \"${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-gnu/release/secretary-mcp.built-from\""
 install = "bash deploy/tetris/install-binary.sh secretary-mcp-tetris"
 timeout_min = 30
+
+# lucina-agentd on tetris: aarch64 build on nezopt, installed as the login user `tetris`
+# (user unit, not lucina-svc). INERT while the targets.tsv row is disabled.
+[deploy.lucina-agentd-tetris]
+build = "bash deploy/lucina-agentd/no-running-agents.sh; cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41 -p lucina-agentd --bins && git rev-parse HEAD > \"${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-gnu/release/lucina-agentd.built-from\""
+install = "bash deploy/lucina-agentd/install-tetris.sh"
+timeout_min = 40

@@ -1,0 +1,30 @@
+# Sample <state dir>/hosts.toml for lucina-agentd hosted on tetris.
+# tetris is the local coordinator; surya and nezopt are remote workers.
+# Copy to ~/.local/share/lucina-agentd/hosts.toml on tetris (user tetris).
+# ssh aliases must already be in that account's ~/.ssh/config and known_hosts.
+
+coordinator = "tetris"
+
+[hosts.tetris]
+local = true
+work_root = "~/lucina-work"
+max_runs = 2
+cargo_jobs = 1
+
+[hosts.surya]
+# Plain Debian aarch64 CLI worker.
+ssh = "surya"
+probe = "surya:22"
+shell = ""
+work_root = "~/lucina-work"
+max_runs = 2
+cargo_jobs = 1
+
+[hosts.nezopt]
+# The former coordinator: GPU/build host, now a remote worker.
+ssh = "nezopt"
+probe = "nezopt:22"
+shell = ""
+work_root = "~/lucina-work"
+max_runs = 2
+cargo_jobs = 2

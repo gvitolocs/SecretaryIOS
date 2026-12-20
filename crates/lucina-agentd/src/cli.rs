@@ -445,6 +445,9 @@ pub struct RunArgs {
     /// Allow this run to edit a main checkout (the owner only; Lucina)
     #[arg(long)]
     pub allow_main_checkout: bool,
+    /// Run on this host of the host table (`tetris`, `surya`, `nezopt`); the coordinator is local
+    #[arg(long)]
+    pub host: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -1043,6 +1046,7 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
                 "verify": a.verify,
                 "verifyHeavy": a.heavy,
                 "autoFix": a.auto_fix,
+                "host": a.host,
             });
             let mut body = body;
             if !a.preapprove.is_empty() {

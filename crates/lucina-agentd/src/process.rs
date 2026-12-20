@@ -25,6 +25,8 @@ pub struct Spec {
     pub env: Vec<(String, String)>,
     /// Environment variables removed from the child (e.g. tokens the daemon holds).
     pub env_remove: Vec<String>,
+    /// When set, the provider runs on this remote host over ssh.
+    pub remote: Option<crate::hosts::Host>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -266,6 +268,13 @@ impl Proc {
         registry: Option<&Registry>,
         source: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     ) -> std::io::Result<(Proc, ChildStdin, ChildStdout)> {
+        let owned;
+        let spec = if let Some(host) = spec.remote.as_ref() {
+            owned = crate::hosts::wrap_session_spec(spec, host);
+            &owned
+        } else {
+            spec
+        };
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
             .current_dir(&spec.cwd)
@@ -567,6 +576,7 @@ mod tests {
             cwd: dir.path().display().to_string(),
             env: vec![("SPEC_CALL_SITE".into(), "1".into())],
             env_remove: vec![],
+            ..Spec::default()
         };
         let source = crate::testutil::env_source(&[
             ("PATH", "/usr/bin:/bin"),

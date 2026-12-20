@@ -1,9 +1,11 @@
-//! The hosts agentd may run Qoder work on besides nezopt (LA-C088): the table, the probe, and
-//! the shell lines a remote run sends over ssh. The flow that uses them is in
+//! The hosts agentd may run work and interactive sessions on (LA-C088): the table, the probe,
+//! and the shell lines a remote run sends over ssh. The flow that uses them is in
 //! [`crate::manager`] (`work/remote.rs`); the design note is `docs/design/agents-pipeline.md`.
 //!
 //! The table is `<state dir>/hosts.toml`, read once at start. No file is no remote hosts, and
-//! agentd behaves exactly as it did before the table existed.
+//! agentd behaves exactly as it did before the table existed: the coordinator is `nezopt` and
+//! every spawn is local. A tetris coordinator names itself with `coordinator = "tetris"` and
+//! lists `surya` and `nezopt` as remote workers.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
@@ -35,14 +37,28 @@ pub fn check_timeout(asked: Option<u64>, host: &Host) -> Result<u64, String> {
     }
 }
 
+/// The coordinator when the table names none: the host agentd has always run on.
+pub const DEFAULT_COORDINATOR: &str = "nezopt";
+
+/// Where a named host places a run or a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// This daemon's own machine: spawn locally.
+    Local,
+    /// Another machine, reached over ssh.
+    Remote(Host),
+}
+
 /// One host a run may be placed on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Host {
     pub name: String,
-    /// The ssh alias nezopt connects out with.
+    /// This host is the daemon's own machine: no ssh, no probe.
+    pub local: bool,
+    /// The ssh alias the coordinator connects out with. Empty on a local host.
     pub ssh: String,
-    /// `address:port` the TCP probe connects to.
+    /// `address:port` the TCP probe connects to. Empty on a local host.
     pub probe: String,
     /// What the command is run under on the host; empty runs it in the shell ssh gives.
     pub shell: String,
@@ -55,20 +71,35 @@ pub struct Host {
 }
 
 /// The whole table.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostTable {
+    /// The machine this daemon runs on (`tetris`, `nezopt`, …).
+    pub coordinator: String,
     pub hosts: Vec<Host>,
-    /// The command line the verify of a remote run is run under on nezopt (the fenced path);
-    /// empty: a remote run with a verify is refused.
+    /// The command line the verify of a remote run is run under on the coordinator (the
+    /// fenced path); empty: a remote run with a verify is refused.
     pub verify_runner: Vec<String>,
     /// How long that verify may take, in seconds (`verify_timeout_secs`, 1 to 21600); `None`:
     /// an hour.
     pub verify_timeout_secs: Option<u64>,
 }
 
+impl Default for HostTable {
+    fn default() -> Self {
+        HostTable {
+            coordinator: DEFAULT_COORDINATOR.into(),
+            hosts: Vec::new(),
+            verify_runner: Vec::new(),
+            verify_timeout_secs: None,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TableFile {
+    #[serde(default)]
+    coordinator: Option<String>,
     #[serde(default)]
     hosts: BTreeMap<String, HostFile>,
     #[serde(default)]
@@ -80,10 +111,15 @@ struct TableFile {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HostFile {
+    #[serde(default)]
+    local: bool,
+    #[serde(default)]
     ssh: String,
+    #[serde(default)]
     probe: String,
     #[serde(default)]
     shell: String,
+    #[serde(default)]
     work_root: String,
     #[serde(default)]
     max_runs: Option<u32>,
@@ -91,6 +127,13 @@ struct HostFile {
     cargo_jobs: Option<u32>,
     #[serde(default)]
     timeout_secs: Option<u64>,
+}
+
+fn plain_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        && !s.bytes().any(|b| b.is_ascii_uppercase())
 }
 
 impl HostTable {
@@ -104,6 +147,16 @@ impl HostTable {
         {
             return Err("verify_timeout_secs must be 1 to 21600 (six hours)".into());
         }
+        let coordinator = file
+            .coordinator
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_COORDINATOR)
+            .to_string();
+        if !plain_name(&coordinator) {
+            return Err("coordinator must be lower-case letters, digits, - _ .".into());
+        }
         let mut hosts = Vec::new();
         for (name, h) in file.hosts {
             let bad = |what: &str| format!("host \"{name}\": {what}");
@@ -115,23 +168,38 @@ impl HostTable {
             if !plain(&name) || name.bytes().any(|b| b.is_ascii_uppercase()) {
                 return Err(bad("the name must be lower-case letters, digits, - _ ."));
             }
-            if !plain(&h.ssh) || h.ssh.starts_with('-') {
-                return Err(bad("ssh must be a plain alias (letters, digits, - _ .)"));
+            let local = h.local || name == coordinator;
+            if local {
+                if !h.ssh.is_empty() {
+                    return Err(bad("a local host takes no ssh alias"));
+                }
+                if !h.probe.is_empty() {
+                    return Err(bad("a local host takes no probe"));
+                }
+            } else {
+                if !plain(&h.ssh) || h.ssh.starts_with('-') {
+                    return Err(bad("ssh must be a plain alias (letters, digits, - _ .)"));
+                }
+                let port_ok = h
+                    .probe
+                    .rsplit_once(':')
+                    .is_some_and(|(addr, port)| !addr.is_empty() && port.parse::<u16>().is_ok());
+                if !port_ok {
+                    return Err(bad("probe must be address:port"));
+                }
             }
-            let port_ok = h
-                .probe
-                .rsplit_once(':')
-                .is_some_and(|(addr, port)| !addr.is_empty() && port.parse::<u16>().is_ok());
-            if !port_ok {
-                return Err(bad("probe must be address:port"));
-            }
-            let rel = h.work_root.strip_prefix("~/").unwrap_or(&h.work_root);
-            let root_ok = (h.work_root.starts_with('/') || h.work_root.starts_with("~/"))
+            let work_root = if h.work_root.is_empty() && local {
+                "~/lucina-work".to_string()
+            } else {
+                h.work_root.clone()
+            };
+            let rel = work_root.strip_prefix("~/").unwrap_or(&work_root);
+            let root_ok = (work_root.starts_with('/') || work_root.starts_with("~/"))
                 && !rel.trim_matches('/').is_empty()
                 && Path::new(rel)
                     .components()
                     .all(|c| matches!(c, Component::Normal(_) | Component::RootDir))
-                && !h.work_root.contains(['\n', '\0']);
+                && !work_root.contains(['\n', '\0']);
             if !root_ok {
                 return Err(bad(
                     "work_root must be absolute or ~/..., not / or ~ itself, with no .. in it",
@@ -151,16 +219,18 @@ impl HostTable {
             }
             hosts.push(Host {
                 name,
+                local,
                 ssh: h.ssh,
                 probe: h.probe,
                 shell: h.shell.trim().to_string(),
-                work_root: h.work_root.trim_end_matches('/').to_string(),
+                work_root: work_root.trim_end_matches('/').to_string(),
                 max_runs,
                 cargo_jobs,
                 timeout_secs,
             });
         }
         Ok(HostTable {
+            coordinator,
             hosts,
             verify_runner: file.verify_runner,
             verify_timeout_secs: file.verify_timeout_secs,
@@ -178,6 +248,97 @@ impl HostTable {
 
     pub fn get(&self, name: &str) -> Option<&Host> {
         self.hosts.iter().find(|h| h.name == name)
+    }
+
+    /// The coordinator's name: the table's, or [`DEFAULT_COORDINATOR`].
+    pub fn coordinator(&self) -> &str {
+        if self.coordinator.is_empty() {
+            DEFAULT_COORDINATOR
+        } else {
+            &self.coordinator
+        }
+    }
+
+    /// Whether `name` is this daemon's own machine.
+    pub fn is_local(&self, name: &str) -> bool {
+        name == self.coordinator() || self.get(name).is_some_and(|h| h.local)
+    }
+
+    /// The names a caller may target: the coordinator, then every host in the table.
+    pub fn known_names(&self) -> Vec<String> {
+        let mut names = vec![self.coordinator().to_string()];
+        for h in &self.hosts {
+            if !names.iter().any(|n| n == &h.name) {
+                names.push(h.name.clone());
+            }
+        }
+        names
+    }
+
+    /// Resolve a caller-supplied host. The coordinator (and any `local = true` entry) is
+    /// [`Target::Local`]; a remote table entry is [`Target::Remote`]; anything else is an
+    /// error that lists the names that would have worked.
+    pub fn resolve(&self, name: &str) -> Result<Target, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Ok(Target::Local);
+        }
+        if self.is_local(name) {
+            return Ok(Target::Local);
+        }
+        if let Some(h) = self.get(name) {
+            if h.local {
+                return Ok(Target::Local);
+            }
+            return Ok(Target::Remote(h.clone()));
+        }
+        Err(format!(
+            "no host \"{name}\": must be one of {}",
+            self.known_names().join(", ")
+        ))
+    }
+}
+
+/// The ssh binary: `LUCINA_AGENTD_SSH`, else `ssh` on `PATH`.
+pub fn ssh_bin() -> Option<std::path::PathBuf> {
+    crate::process::resolve_program(
+        &std::env::var("LUCINA_AGENTD_SSH").unwrap_or_else(|_| "ssh".into()),
+    )
+}
+
+/// Rewrite a local provider [`crate::process::Spec`] so it runs on `host` over ssh, with
+/// the same hardened ssh options a remote work run uses. The remote line `cd`s into the
+/// session cwd and `exec`s the provider, so stdin/stdout stay the ACP/stream pipes.
+pub fn wrap_session_spec(spec: &crate::process::Spec, host: &Host) -> crate::process::Spec {
+    let mut assigns = Vec::new();
+    for (k, v) in &spec.env {
+        if k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !k.is_empty() {
+            assigns.push(format!("{k}={}", sq(v)));
+        }
+    }
+    let mut argv = vec![spec.program.display().to_string()];
+    argv.extend(spec.args.iter().cloned());
+    let quoted: Vec<String> = argv.iter().map(|a| sq(a)).collect();
+    let cd = if spec.cwd.is_empty() {
+        String::new()
+    } else {
+        format!("cd {} && ", sq(&spec.cwd))
+    };
+    let env = if assigns.is_empty() {
+        String::new()
+    } else {
+        format!("{} ", assigns.join(" "))
+    };
+    let cmd = format!("{cd}{env}exec {}", quoted.join(" "));
+    let mut args = ssh_args(host);
+    args.push(remote_line(host, &cmd));
+    crate::process::Spec {
+        program: ssh_bin().unwrap_or_else(|| std::path::PathBuf::from("ssh")),
+        args,
+        cwd: "/".into(),
+        env: Vec::new(),
+        env_remove: spec.env_remove.clone(),
+        remote: None,
     }
 }
 
@@ -542,14 +703,18 @@ mod tests {
             .clone()
     }
 
+    const TETRIS: &str = include_str!("../tests/fixtures/hosts/hosts-tetris.toml");
+
     #[test]
     fn the_two_real_hosts_read_with_their_defaults() {
         let t = HostTable::parse(FIXTURE).unwrap();
+        assert_eq!(t.coordinator(), "nezopt");
         assert_eq!(t.hosts.len(), 2);
         assert_eq!(
             t.get("s20"),
             Some(&Host {
                 name: "s20".into(),
+                local: false,
                 ssh: "s20".into(),
                 probe: "100.89.7.91:8022".into(),
                 shell: "proot-distro login debian -- bash -lc".into(),
@@ -582,6 +747,63 @@ mod tests {
             HostTable::load(&dir.path().join(FILE)).unwrap().hosts.len(),
             2
         );
+    }
+
+    #[test]
+    fn tetris_is_the_local_coordinator_with_surya_and_nezopt_remote() {
+        let t = HostTable::parse(TETRIS).unwrap();
+        assert_eq!(t.coordinator(), "tetris");
+        assert!(t.is_local("tetris"));
+        assert!(!t.is_local("surya"));
+        assert!(!t.is_local("nezopt"));
+        assert_eq!(t.resolve("tetris").unwrap(), Target::Local);
+        assert_eq!(t.resolve("").unwrap(), Target::Local);
+        match t.resolve("surya").unwrap() {
+            Target::Remote(h) => {
+                assert_eq!(h.ssh, "surya");
+                assert!(!h.local);
+            }
+            Target::Local => panic!("surya must be remote"),
+        }
+        match t.resolve("nezopt").unwrap() {
+            Target::Remote(h) => assert_eq!(h.ssh, "nezopt"),
+            Target::Local => panic!("nezopt must be remote when tetris is the coordinator"),
+        }
+        let e = t.resolve("mars").unwrap_err();
+        assert!(
+            e.contains("tetris") && e.contains("surya") && e.contains("nezopt"),
+            "{e}"
+        );
+        let local = t.get("tetris").unwrap();
+        assert!(local.local);
+        assert!(local.ssh.is_empty());
+    }
+
+    #[test]
+    fn a_remote_session_spec_is_an_ssh_call() {
+        let t = HostTable::parse(TETRIS).unwrap();
+        let host = t.get("surya").unwrap();
+        let spec = crate::process::Spec {
+            program: "/usr/bin/opencode".into(),
+            args: vec!["acp".into()],
+            cwd: "/home/tetris/Projects/Lucina".into(),
+            env: vec![("LUCINA_AGENT_ID".into(), "a1".into())],
+            env_remove: Vec::new(),
+            remote: None,
+        };
+        let wrapped = wrap_session_spec(&spec, host);
+        assert!(wrapped.program.ends_with("ssh") || wrapped.program.as_os_str() == "ssh");
+        assert!(wrapped
+            .args
+            .last()
+            .map(String::as_str)
+            .unwrap()
+            .contains("opencode"));
+        let line = wrapped.args.last().unwrap();
+        assert!(line.contains("cd "), "{line}");
+        assert!(line.contains("LUCINA_AGENT_ID="), "{line}");
+        assert!(line.contains("exec "), "{line}");
+        assert!(wrapped.remote.is_none());
     }
 
     #[test]

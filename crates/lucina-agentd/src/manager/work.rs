@@ -144,7 +144,7 @@ impl Default for WorkConfig {
 
 /// The stored work jobs.
 pub(super) struct Work {
-    cfg: WorkConfig,
+    pub(super) cfg: WorkConfig,
     jobs: Mutex<Vec<WorkJob>>,
     /// Polls in a row where `lane status` exited non-zero, per job (not kept over a restart).
     misses: Mutex<HashMap<String, u32>>,
@@ -166,7 +166,7 @@ pub(super) struct Work {
     /// What the last `lane ls` found, and when (LA-C102): [`LS_CACHE`] old answers still count.
     ls: Mutex<Option<(Result<LsRows, String>, Instant)>>,
     /// The hosts a run may be placed on (LA-C088); empty without a host table.
-    hosts: HostTable,
+    pub(super) hosts: HostTable,
     /// The last probe of each host, for the board.
     probes: Mutex<HashMap<String, Probe>>,
     /// Held from a host's probe and count to the saved job, so two starts cannot both take
@@ -923,7 +923,7 @@ fn finish(job: &mut WorkJob) {
 }
 
 impl Manager {
-    fn work(&self) -> &Work {
+    pub(super) fn work(&self) -> &Work {
         &self.inner.work
     }
 
@@ -1122,7 +1122,8 @@ impl Manager {
         let wanted_host = nonblank(req.host);
         let mut placing = None;
         let placement = match &wanted_host {
-            None => Placement::Nezopt,
+            None => Placement::Local,
+            Some(name) if self.work().hosts.is_local(name) => Placement::Local,
             Some(name) => {
                 // The refusals first, then the host's last answer about its tools.
                 let (host, timeout) = self.host_for_start(
@@ -1145,7 +1146,7 @@ impl Manager {
             }
             Placement::Host(h, secs) => (Some(h), None, Some(secs)),
             Placement::Fallback(note) => (None, Some(note), None),
-            Placement::Nezopt => (None, None, None),
+            Placement::Local => (None, None, None),
         };
         let host_name = host.as_ref().map(|h| h.name.clone());
         let run_title = title.clone().unwrap_or_else(|| first_line(&req.spec, 80));

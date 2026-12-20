@@ -1,0 +1,29 @@
+# Lucina Agents daemon on tetris (Lucina's PC). User unit of the login account `tetris`,
+# not root and not lucina-svc: agentd needs that account's git workspaces, provider CLIs
+# and ssh keys to surya and nezopt. `lagent deploy lucina-agentd-tetris` installs this
+# file through deploy/lucina-agentd/install-tetris.sh.
+#
+#   systemctl --user enable --now lucina-agentd
+[Unit]
+Description=Lucina Agents daemon (agent supervisor) on tetris
+After=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=10
+
+[Service]
+Type=simple
+# Loopback TCP so lucina-rs on another host can reach the daemon through
+# LUCINA_AGENTD_URL during cutover; the unix socket stays the local default.
+ExecStart=%h/.local/bin/lucina-agentd --listen 127.0.0.1:6768
+Restart=always
+RestartSec=2
+TimeoutStopSec=10s
+KillMode=mixed
+OOMScoreAdjust=100
+SyslogIdentifier=lucina-agentd
+Environment=RUST_LOG=info
+Environment=LUCINA_AGENTD_COORDINATOR=tetris
+Environment=PATH=%h/.local/bin:%h/.opencode/bin:%h/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+
+[Install]
+WantedBy=default.target
