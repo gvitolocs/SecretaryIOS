@@ -141,7 +141,8 @@ bug) and delivers pending notify-on-finish messages to parents.
 
 agentd has one instructions channel and it is the prompt. On the **first turn of a session** only, `Manager::start_turn`
 (`crates/lucina-agentd/src/guidelines.rs`) puts `docs/agent-guidelines.md` in front of everything else the provider is
-handed — `<guidelines>…</guidelines>`, then a fork's chat history, then the prompt — for every provider alike. A resumed
+handed — `<guidelines>…</guidelines>`, then the project's Lucinavira memory when it has any, then a fork's chat history, then the
+prompt — for every provider alike. A resumed
 session, a later turn, and an external agent (which agentd sends nothing to) carry no block. The text is read from the
 **trunk** of the repo holding the agent's cwd — `git show <trunk>:docs/agent-guidelines.md`, the trunk being what
 `trunks::resolve` decides and the ref its `base_ref()` names (`origin/<trunk>`, or the local branch when that remote ref
@@ -152,6 +153,28 @@ an empty one is no guidelines, exactly as before this existed. The twelve hex ch
 go on the agent record (`guidelinesHash`, and the `agents.guidelines_hash` column) and into `lagent inspect`, so a later
 job can count which runs saw which version. The read is one `git` child process, off the state mutex and given five
 seconds: nothing here may fail or delay a turn. Test: `tests/guidelines.rs`.
+
+### The memory a new agent on a project starts from
+
+A project is still the directory record in agentd's SQLite. Its memory is Lucinavira, the store on that
+checkout, `<project>/.lucinavira/` (`decisions.jsonl`, `roadmap.yaml`, `sessions.jsonl`), not a second database
+and not Honcho. On the same first turn, after the guidelines, `project_memory` renders the current phase,
+decisions still in force (a reverted or outdated one is left out; a `do_not_revert` one is kept), and the two
+newest sessions, inside `<lucinavira>…</lucinavira>`. The brief says Lucinavira. A linked worktree uses the
+main checkout's store, unless `LUCINAVIRA_WORKTREE_ISOLATED` is set (`CODEVIRA_WORKTREE_ISOLATED` still
+counts). No store, or only an auto-generated stub phase, injects nothing. `decisions.jsonl` over a megabyte
+is not injected; the turn starts and the timeline says so. The twelve hex characters of the brief go on the
+agent record (`projectMemoryHash`) and into `lagent inspect`. A later turn of the same session does not carry
+it again. The read is off the state mutex and given five seconds.
+
+A checkout that still has only `.codevira/` is read from there. New decisions are written to `.lucinavira/`,
+and the next id continues past ids already in `.codevira`. When both directories exist, decisions and sessions
+are read from both (the old file first) and the roadmap in `.lucinavira` wins once it exists.
+
+`lagent project memory <id>` prints that brief. `lagent project remember <id> "<decision>"` appends a decision
+in the same JSONL shape (and a digest line) under the same file lock, so the next new agent sees it. Honcho
+stays the owner's conversational memory; it is not copied into a coding agent's prompt.
+Test: `tests/project_memory.rs`.
 
 ### Finished-run gate (owner: "smartest and consistent")
 

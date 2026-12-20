@@ -193,6 +193,23 @@ pub enum ProjectCommand {
         #[arg(long)]
         clear: bool,
     },
+    /// The memory a new agent on this project starts from
+    Memory { id: String },
+    /// Record a decision into the project's Lucinavira memory (its `.lucinavira` store)
+    Remember {
+        id: String,
+        /// The decision
+        decision: String,
+        /// Why it won
+        #[arg(long)]
+        context: Option<String>,
+        /// A file inside the project the decision is about
+        #[arg(long)]
+        file: Option<String>,
+        /// Later sessions must surface this before proposing a change that drops it
+        #[arg(long)]
+        do_not_revert: bool,
+    },
 }
 
 #[derive(Args, Debug, Default)]
@@ -629,6 +646,9 @@ fn inspect_data(snap: &Value) -> Value {
     // Likewise the guidelines version, only for a run that was given one (LA-C082).
     if !snap["guidelinesHash"].is_null() {
         data["GuidelinesHash"] = snap["guidelinesHash"].clone();
+    }
+    if !snap["projectMemoryHash"].is_null() {
+        data["ProjectMemoryHash"] = snap["projectMemoryHash"].clone();
     }
     data
 }
@@ -1808,5 +1828,8 @@ mod tests {
         assert_eq!(given["GuidelinesHash"], "deadbeef0000");
         let none = inspect_data(&json!({"id": "abc1234"}));
         assert!(none.get("GuidelinesHash").is_none(), "{none}");
+        let memory = inspect_data(&json!({"id": "abc1234", "projectMemoryHash": "abc123abc123"}));
+        assert_eq!(memory["ProjectMemoryHash"], "abc123abc123");
+        assert!(none.get("ProjectMemoryHash").is_none(), "{none}");
     }
 }

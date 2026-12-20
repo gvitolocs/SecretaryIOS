@@ -31,7 +31,8 @@ clap = { version = "4", features = ["derive"] }
 regex = "1"
 reqwest = { workspace = true, features = ["stream"] }
 # kill(2) without a fork, as `#![forbid(unsafe_code)]` requires: see `pipeline::kill`.
-rustix = { version = "1", features = ["process"] }
+# `fs` is flock(2) on the Lucinavira decisions log (`project_memory`).
+rustix = { version = "1", features = ["process", "fs"] }
 base64 = "0.22"
 portable-pty = "0.9"
 vt100 = "0.15"

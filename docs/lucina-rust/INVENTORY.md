@@ -449,7 +449,7 @@ Runtime-relevant entries are listed one by one; the rest are grouped.
 | `scripts/test-intent-heuristics.mjs`, `test-lucina-intent.mjs`, `lucina-intent-50.mjs`, `lucina-intent-eval.mjs`, `run-intent-eval.mjs`, `run-semantic-eval.mjs`, `capture-semantic-traces.mjs`, `lucina-context-analyze.mjs` | 66–283 | Intent/semantic evals; their case sets become Rust golden tests. | PORT (as test fixtures) |
 | `scripts/check-imports.mjs` | 28 | CI import check. | DROP |
 | `scripts/grocery-telegram-*.mjs` | 171 | Grocery canaries over Telegram. | PORT (as golden transcripts) |
-| `scripts/honcho-memory-hook.py`, `honcho-mcp-lib.sh`, `cursor-*`, `dsh-*`, `codevira-*`, `install-codex-*`, `qwen-mcp-server.py`, `gemma4-cursor-proxy.mjs` | ~1600 | Dev-tool memory hooks and MCP wrappers for Cursor/Codex/DSH. | OTHER-BOT (tooling) |
+| `scripts/honcho-memory-hook.py`, `honcho-mcp-lib.sh`, `cursor-*`, `dsh-*`, `lucinavira-*`, `install-codex-*`, `qwen-mcp-server.py`, `gemma4-cursor-proxy.mjs` | ~1600 | Dev-tool memory hooks and MCP wrappers for Cursor/Codex/DSH. | OTHER-BOT (tooling) |
 | `scripts/cityhop-*`, `griffin-*`, `patch-cityhop-*`, `patches/*`, `build-cityhop-lower-thirds.py`, `configure-cityhop-*` | ~8000 | Cityhop/Griffin video pipelines. | OTHER-BOT |
 | `scripts/poko-*`, `newsroom-*`, `push-riot-key-peer1.sh`, `configure-peer1-poko-*` | ~1900 | Poko timers and newsroom desk. | OTHER-BOT |
 | `scripts/install-*`, `deploy-*`, `configure-*`, `sync-*`, `peer1-*`, `peer2-*`, `pi-*`, `start-*`, `nes*`, `remote-*`, `verify-*`, `lucina-secrets.sh` (~110 files) | ~8500 | Host installers for retired hosts (nespc, peer1/peer2 failover, Pi replica), tunnels, secrets sync. | DROP (for Lucina; nezopt deploy is the compose file) |

@@ -1704,6 +1704,7 @@ impl Manager {
             owner_device_id: r.owner_device_id.clone(),
             host: r.host.clone(),
             guidelines_hash: r.guidelines_hash.clone(),
+            project_memory_hash: r.project_memory_hash.clone(),
         }
     }
 
@@ -2407,6 +2408,7 @@ impl Manager {
             host: req.host.clone(),
             seed_context: req.seed_context.clone().filter(|c| !c.trim().is_empty()),
             guidelines_hash: None,
+            project_memory_hash: None,
         };
         self.inner.store.save(&record)?;
         let id = record.id.clone();
@@ -2593,15 +2595,60 @@ impl Manager {
         Some(PathBuf::from(&r.cwd))
     }
 
+    fn project_path(&self, id: &str) -> Result<PathBuf, ManagerError> {
+        let p = self
+            .inner
+            .workspaces
+            .project(id)
+            .filter(|p| p.archived_at.is_none())
+            .ok_or_else(|| ManagerError::NotFound(format!("Project not found: {id}")))?;
+        Ok(PathBuf::from(p.root_path))
+    }
+
+    /// The brief a new agent on this project would be given, and the directory it is read from.
+    pub fn project_memory_of(
+        &self,
+        id: &str,
+    ) -> Result<(PathBuf, crate::project_memory::Found), ManagerError> {
+        let root = self.project_path(id)?;
+        Ok(crate::project_memory::inspect(&root))
+    }
+
+    /// Append one decision to the project's Lucinavira memory.
+    pub fn remember_project(
+        &self,
+        id: &str,
+        decision: crate::project_memory::NewDecision,
+    ) -> Result<crate::project_memory::Recorded, ManagerError> {
+        let root = self.project_path(id)?;
+        crate::project_memory::record(&root, decision)
+            .map_err(|e| ManagerError::Invalid(e.to_string()))
+    }
+
     /// A foreground turn: running right away (Paseo `streamAgent`), the provider's
     /// own `turn_started` is then a no-op.
     async fn start_turn(&self, id: &str, prompt: &str) -> Result<(), ManagerError> {
         // The shared guidelines, ahead of the first prompt of a session (LA-C082,
-        // [`crate::guidelines`]). Reading them is git work, so it happens here — off the
-        // blocking pool and outside the state mutex — and a turn is never delayed for it.
-        let found = match self.guidelines_dir(id) {
-            Some(cwd) => crate::guidelines::load(&cwd).await,
-            None => crate::guidelines::Found::Nothing,
+        // [`crate::guidelines`]), then the project's Lucinavira memory
+        // ([`crate::project_memory`]). Both reads stay off the state mutex, and a
+        // turn is never delayed for either. A title-only internal agent is not
+        // given the project brief: that prompt is a naming instruction.
+        let opening = self.guidelines_dir(id);
+        let internal = self.lock().get(id).is_some_and(|a| a.record.internal);
+        let (found, memory) = match opening {
+            Some(cwd) => {
+                let guidelines = crate::guidelines::load(&cwd);
+                if internal {
+                    (guidelines.await, crate::project_memory::Found::Nothing)
+                } else {
+                    let memory = crate::project_memory::load(&cwd);
+                    tokio::join!(guidelines, memory)
+                }
+            }
+            None => (
+                crate::guidelines::Found::Nothing,
+                crate::project_memory::Found::Nothing,
+            ),
         };
         let session = self.ensure_loaded(id).await?;
         self.note_base(id).await;
@@ -2626,8 +2673,9 @@ impl Manager {
             }
             agent.record.last_user_message_at = Some(now_iso());
             let seed = agent.record.seed_context.take();
-            // Guidelines, then the fork's history, then the prompt. An oversized file is only
-            // ever a note: the turn starts, and the run is told in its timeline and in the log.
+            // Guidelines, then the project's memory, then the fork's history, then the
+            // prompt. An oversized file is only ever a note: the turn starts, and the
+            // run is told in its timeline and in the log.
             let block = match &found {
                 _ if agent.record.guidelines_hash.is_some() => None,
                 crate::guidelines::Found::Text(text) => {
@@ -2652,7 +2700,31 @@ impl Manager {
                 }
                 crate::guidelines::Found::Nothing => None,
             };
+            let memory_block = match &memory {
+                _ if agent.record.project_memory_hash.is_some() => None,
+                crate::project_memory::Found::Text(text) => {
+                    agent.record.project_memory_hash = Some(crate::guidelines::hash(text));
+                    Some(crate::project_memory::wrap(text))
+                }
+                crate::project_memory::Found::Oversized(bytes) => {
+                    let note = format!("Lucinavira memory not injected: {bytes} bytes");
+                    tracing::warn!("agent {}: {note}", agent.record.id);
+                    self.append(
+                        agent,
+                        TimelineItem::Notification {
+                            level: lucina_agents::timeline::NotificationLevel::Warning,
+                            message: note,
+                        },
+                        None,
+                    );
+                    None
+                }
+                crate::project_memory::Found::Nothing => None,
+            };
             let mut sent = block.unwrap_or_default();
+            if let Some(memory) = memory_block {
+                sent.push_str(&memory);
+            }
             if let Some(context) = &seed {
                 sent.push_str(context);
                 sent.push_str("\n\n");
@@ -2686,9 +2758,10 @@ impl Manager {
                     agent.record.last_error = Some(e.0.clone());
                     // The history wasn't delivered: the next prompt carries it.
                     agent.record.seed_context = seed;
-                    // Nor were the guidelines: the next one carries those too, and its own
-                    // version is what the record ends up naming.
+                    // Nor were the guidelines or the project memory: the next one carries
+                    // those too, and its own version is what the record ends up naming.
                     agent.record.guidelines_hash = None;
+                    agent.record.project_memory_hash = None;
                     if let Some((class, detector)) =
                         failed.then(|| self.handoff_check(agent)).flatten()
                     {

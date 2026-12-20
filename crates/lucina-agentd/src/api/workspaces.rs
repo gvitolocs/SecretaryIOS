@@ -57,6 +57,7 @@ pub fn routes() -> Router<Manager> {
             axum::routing::patch(rename_project).delete(delete_project),
         )
         .route("/projects/{id}/move", post(move_project))
+        .route("/projects/{id}/memory", get(project_memory).post(remember_project))
         .route("/workspaces", get(list).post(create))
         .route("/workspaces/sweep", post(sweep))
         .route("/workspaces/{id}", get(inspect).patch(update))
@@ -1004,4 +1005,73 @@ mod tests {
         assert!(clone_url("../../etc", None).is_err());
         assert!(clone_url("a b/c", None).is_err());
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RememberBody {
+    decision: String,
+    #[serde(default)]
+    context: Option<String>,
+    #[serde(default)]
+    file_path: Option<String>,
+    #[serde(default)]
+    do_not_revert: bool,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+async fn project_memory(
+    State(m): State<Manager>,
+    ConnectInfo(p): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    owner_only(&m, &p, &headers, "read project memory")?;
+    let (root, found) = m.project_memory_of(&id)?;
+    let body = match found {
+        crate::project_memory::Found::Text(text) => json!({
+            "projectId": id,
+            "root": root.display().to_string(),
+            "status": "ok",
+            "text": text,
+        }),
+        crate::project_memory::Found::Oversized(bytes) => json!({
+            "projectId": id,
+            "root": root.display().to_string(),
+            "status": "oversized",
+            "bytes": bytes,
+        }),
+        crate::project_memory::Found::Nothing => json!({
+            "projectId": id,
+            "root": root.display().to_string(),
+            "status": "empty",
+        }),
+    };
+    Ok(Json(body))
+}
+
+async fn remember_project(
+    State(m): State<Manager>,
+    ConnectInfo(p): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<RememberBody>,
+) -> ApiResult {
+    owner_only(&m, &p, &headers, "record project decision")?;
+    let rec = m.remember_project(
+        &id,
+        crate::project_memory::NewDecision {
+            decision: body.decision,
+            context: body.context,
+            file_path: body.file_path,
+            do_not_revert: body.do_not_revert,
+            tags: body.tags,
+        },
+    )?;
+    Ok(Json(json!({
+        "projectId": id,
+        "decisionId": rec.id,
+        "root": rec.root.display().to_string(),
+    })))
 }
