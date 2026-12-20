@@ -70,6 +70,29 @@ pub struct SessionConfig {
     /// provider attaches `lagent system-mcp` so the run can reach her computer,
     /// browser, mail, notes, calendar, reminders and phone.
     pub system: bool,
+    /// The remote host this session runs on; `None` is the coordinator itself.
+    pub remote: Option<crate::hosts::Host>,
+}
+
+/// Local sessions need the binary and the workspace on this machine. A remote
+/// session's binary and cwd live on the worker, so those checks are skipped.
+pub fn check_start(bin: &std::path::Path, config: &SessionConfig) -> Result<(), ProviderError> {
+    if config.remote.is_some() {
+        if config.cwd.trim().is_empty() {
+            return Err(ProviderError::new(
+                "WORKSPACE_MISSING: a remote session needs a working directory on its host",
+            ));
+        }
+        return Ok(());
+    }
+    check_executable(bin)?;
+    check_workspace(&config.cwd)
+}
+
+/// Copy the session's remote host onto a spawn spec.
+pub fn with_remote(mut spec: crate::process::Spec, config: &SessionConfig) -> crate::process::Spec {
+    spec.remote = config.remote.clone();
+    spec
 }
 
 /// What a rewind asks of a session (Paseo `revertConversation` / `revertFiles` /

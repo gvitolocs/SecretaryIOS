@@ -105,8 +105,9 @@ pub fn valid_device_id(id: &str) -> bool {
 /// they do ([`SessionBeat`], design `docs/design/agents-pipeline.md` "Claude sessions").
 pub const SESSION_PROVIDER: &str = "claude-session";
 
-/// Where a session may run.
-pub const SESSION_HOSTS: [&str; 2] = ["mac", "nezopt"];
+/// Where a session may run. `mac` is Claude desktop; `nezopt`, `tetris` and `surya` are
+/// the Linux workers lucina-agentd coordinates.
+pub const SESSION_HOSTS: [&str; 4] = ["mac", "nezopt", "tetris", "surya"];
 
 /// A session silent for this long has ended (`LUCINA_AGENTD_SESSION_TTL_SECS` changes it). The
 /// hook beats every 30 s to 2 min while the session is idle, so this means the session's process
@@ -136,11 +137,17 @@ pub fn valid_session_id(id: &str) -> bool {
 }
 
 /// The host a session runs on when nothing said so: desktop sessions (`local_…`) run on the Mac.
+/// CLI sessions default to `LUCINA_AGENTD_COORDINATOR` when that names a known host, else `nezopt`
+/// so a daemon that has not cut over keeps the old default.
 pub fn default_session_host(session_id: &str) -> &'static str {
     if session_id.starts_with("local_") {
-        "mac"
-    } else {
-        "nezopt"
+        return "mac";
+    }
+    match std::env::var("LUCINA_AGENTD_COORDINATOR") {
+        Ok(v) if v == "tetris" => "tetris",
+        Ok(v) if v == "surya" => "surya",
+        Ok(v) if v == "nezopt" => "nezopt",
+        _ => "nezopt",
     }
 }
 
@@ -246,6 +253,8 @@ mod tests {
         assert!(!valid_session_id("nez@nez_opt"), "lagent's fallback names no session");
         assert_eq!(default_session_host("local_x"), "mac");
         assert_eq!(default_session_host("fe5b42cf"), "nezopt");
+        assert!(SESSION_HOSTS.contains(&"tetris"));
+        assert!(SESSION_HOSTS.contains(&"surya"));
     }
 
     #[test]

@@ -167,7 +167,12 @@ pub fn settings_json(cwd: &str, agents_mcp: bool, browser_mcp: bool) -> Value {
 }
 
 /// [`settings_json`] plus `lucina-system` when that server is attached.
-pub fn settings_json_with(cwd: &str, agents_mcp: bool, browser_mcp: bool, system_mcp: bool) -> Value {
+pub fn settings_json_with(
+    cwd: &str,
+    agents_mcp: bool,
+    browser_mcp: bool,
+    system_mcp: bool,
+) -> Value {
     let canon = std::fs::canonicalize(cwd).unwrap_or_else(|_| PathBuf::from(cwd));
     let base = canon.display().to_string();
     // qoder-lane's proven fence: the absolute path carries its own leading `/`, so the
@@ -479,8 +484,7 @@ impl QoderProvider {
         events: EventSink,
         resume: Option<String>,
     ) -> Result<Arc<dyn Session>, ProviderError> {
-        crate::provider::check_executable(&self.bin)?;
-        crate::provider::check_workspace(&config.cwd)?;
+        crate::provider::check_start(&self.bin, &config)?;
         let model = model_for(config.model.as_deref(), self.default_model.as_deref())?;
         Ok(Arc::new(QoderSession {
             bin: self.bin.clone(),
@@ -491,6 +495,7 @@ impl QoderProvider {
             agent_id: config.agent_id,
             browser: config.browser,
             system: config.system,
+            remote: config.remote,
             mode: config
                 .mode_id
                 .clone()
@@ -574,6 +579,7 @@ pub struct QoderSession {
     agent_id: Option<String>,
     browser: bool,
     system: bool,
+    remote: Option<crate::hosts::Host>,
     mode: Option<String>,
     events: EventSink,
     state: Arc<Mutex<State>>,
@@ -597,8 +603,10 @@ impl Session for QoderSession {
         _client_message_id: Option<String>,
     ) -> Result<String, ProviderError> {
         let resume = self.lock().session_id.clone();
-        crate::provider::check_executable(&self.bin)?;
-        crate::provider::check_workspace(&self.cwd)?;
+        if self.remote.is_none() {
+            crate::provider::check_executable(&self.bin)?;
+            crate::provider::check_workspace(&self.cwd)?;
+        }
         // M2: `lucina-browser` is decoupled from `LUCINA_AGENTD_MCP` — use `lagent_binary`
         // (file presence only) rather than `crate::mcp::lagent_path` (which also honors the
         // subagent-MCP switch), so `LUCINA_AGENTD_MCP=0` cannot silently strip the browser
@@ -631,6 +639,7 @@ impl Session for QoderSession {
             cwd: self.cwd.clone(),
             env: self.env.clone(),
             env_remove: Vec::new(),
+            remote: self.remote.clone(),
         };
         let (proc_, stdin, mut stdout) = Proc::spawn(&spec, self.registry.as_ref())
             .map_err(|e| ProviderError::new(format!("cannot start qoder: {e}")))?;

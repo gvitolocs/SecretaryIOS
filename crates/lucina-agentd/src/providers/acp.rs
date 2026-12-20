@@ -257,16 +257,19 @@ impl AcpProvider {
         events: EventSink,
         resume: Option<&str>,
     ) -> Result<Arc<dyn Session>, ProviderError> {
-        crate::provider::check_executable(&self.bin)?;
-        crate::provider::check_workspace(&config.cwd)?;
+        crate::provider::check_start(&self.bin, &config)?;
         let model = config.model.clone().or_else(|| self.default_model.clone());
-        let spec = Spec {
-            program: self.bin.clone(),
-            args: self.launch_args(model.as_deref()),
-            cwd: config.cwd.clone(),
-            env: config.env.clone(),
-            env_remove: Vec::new(),
-        };
+        let spec = crate::provider::with_remote(
+            Spec {
+                program: self.bin.clone(),
+                args: self.launch_args(model.as_deref()),
+                cwd: config.cwd.clone(),
+                env: config.env.clone(),
+                env_remove: Vec::new(),
+                remote: None,
+            },
+            &config,
+        );
         let (proc_, stdin, stdout) = Proc::spawn(&spec, self.registry.as_ref())
             .map_err(|e| ProviderError::new(format!("cannot start {}: {e}", self.id)))?;
         let proc_ = Arc::new(tokio::sync::Mutex::new(proc_));

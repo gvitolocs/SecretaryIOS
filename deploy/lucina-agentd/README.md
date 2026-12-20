@@ -2,6 +2,37 @@
 
 `install.sh` builds and installs `lucina-agentd` and `lagent` as a user unit (see its header).
 
+## tetris as the coordinator
+
+Giuseppe: lucinaagents lives on **tetris** and then works on surya, tetris or nezopt.
+
+- Target: `lucina-agentd-tetris` in `deploy/targets.tsv` (disabled until the cutover commit).
+- Recipe: `[deploy.lucina-agentd-tetris]` builds aarch64 on nezopt and runs
+  `deploy/lucina-agentd/install-tetris.sh`, which installs as user `tetris` (not root, not
+  `lucina-svc`).
+- Unit: `deploy/lucina-agentd-tetris.service` → `~/.config/systemd/user/lucina-agentd.service`
+  on tetris, with `--listen 127.0.0.1:6768` and `LUCINA_AGENTD_COORDINATOR=tetris`.
+- Host table sample: `deploy/lucina-agentd/hosts-tetris.toml` (copied to
+  `<state dir>/hosts.toml` only when that file is missing).
+
+### Cutover
+
+1. Enable the `lucina-agentd-tetris` row in a reviewed commit, after tetris can ssh to
+   `surya` and `nezopt` as user `tetris`.
+2. `lagent deploy lucina-agentd-tetris` (this repository change does not deploy).
+3. Point clients at the tetris daemon:
+   - lucina-rs **on tetris**: unix socket (unchanged).
+   - lucina-rs **still on nezopt**: `LUCINA_AGENTD_URL=http://127.0.0.1:6768` after an
+     ssh forward of tetris loopback `:6768`, or the same URL to a tunnel that lands on
+     that loopback. Unset `LUCINA_AGENTD_URL` keeps the old socket path.
+   - secretary-mcp and the iOS chat keep talking to lucina-rs `/api/secretary/agentd`;
+     they pick up the new daemon when lucina-rs does.
+4. When tetris is healthy, stop and disable `lucina-agentd.service` on nezopt
+   (`systemctl --user disable --now lucina-agentd`) and leave nezopt as a remote worker
+   in tetris's `hosts.toml`.
+
+Until step 1 the nezopt unit stays the live runtime.
+
 ## The user slice `build.slice`
 
 `lagent work start` launches each lane run as `systemd-run --user --scope --slice=build.slice

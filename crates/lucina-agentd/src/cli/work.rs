@@ -188,13 +188,18 @@ fn host_lines(v: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Where a run is: its host, or nezopt.
+/// Where a run is: its host, or the coordinator (`LUCINA_AGENTD_COORDINATOR`, else nezopt).
 fn where_of(j: &Value) -> String {
     j["host"]
         .as_str()
         .filter(|h| !h.is_empty())
-        .unwrap_or("nezopt")
-        .to_string()
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            std::env::var("LUCINA_AGENTD_COORDINATOR")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "nezopt".into())
+        })
 }
 
 /// An unfinished job whose runner is gone.

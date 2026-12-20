@@ -178,6 +178,9 @@ pub struct RunArgs {
     /// Seconds to wait for the first answer before returning (0-50, default 30).
     #[serde(default)]
     pub wait_seconds: Option<u64>,
+    /// Host to run on: the coordinator (`tetris` after cutover, `nezopt` until then) or a worker (`surya`, `nezopt`, `tetris`).
+    #[serde(default)]
+    pub host: Option<String>,
 }
 
 /// Arguments of `agent_send`.
@@ -2444,6 +2447,7 @@ impl Tools<'_> {
                     ("title", title),
                     ("modeId", mode.clone()),
                     ("workspaceId", workspace.map(str::to_owned)),
+                    ("host", a.host.clone()),
                 ];
                 for (k, v) in optional.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))) {
                     body[k] = json!(v);

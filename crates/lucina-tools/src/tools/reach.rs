@@ -1890,13 +1890,17 @@ Anything like that is a recommendation for Lucina, who takes it to Giuseppe.\n\
         });
     }
 
-    /// One request to lucina-agentd on its socket, as `service:lucina`.
+    /// One request to lucina-agentd, as `service:lucina`. `LUCINA_AGENTD_URL` wins when
+    /// set (daemon on tetris, lucina-rs elsewhere); otherwise the unix socket.
     pub async fn agentd(
         &self,
         method: &str,
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, String> {
+        if let Some(url) = env_str("LUCINA_AGENTD_URL") {
+            return agentd_request_url(&url, method, path, body).await;
+        }
         agentd_request(&self.cfg.agentd_socket, method, path, body).await
     }
 
@@ -2037,6 +2041,51 @@ fn claude_reply_text(v: &Value) -> Option<String> {
         }
     }
     None
+}
+
+/// HTTP to `LUCINA_AGENTD_URL` (`http://host:port` or `host:port`).
+pub async fn agentd_request_url(
+    url: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<Value, String> {
+    let base = url.trim().trim_end_matches('/');
+    let base = if base.starts_with("http://") {
+        base.to_string()
+    } else if base.contains("://") {
+        return Err("LUCINA_AGENTD_URL must be http://host:port".into());
+    } else {
+        format!("http://{base}")
+    };
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut req = client
+        .request(
+            reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?,
+            format!("{base}{path}"),
+        )
+        .header("Accept", "application/json")
+        .header("X-Lucina-Origin", "service:lucina");
+    if let Some(b) = body {
+        req = req.json(b);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Lucina Agents (agentd) is not reachable: {e}"))?;
+    let status = resp.status().as_u16();
+    let v: Value = resp.json().await.unwrap_or(Value::Null);
+    if !(200..300).contains(&status) {
+        let msg = v["error"]["message"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("agentd {status}"));
+        return Err(format!("agentd {status}: {msg}"));
+    }
+    Ok(v)
 }
 
 /// HTTP/1.1 over a unix socket, one request per connection.

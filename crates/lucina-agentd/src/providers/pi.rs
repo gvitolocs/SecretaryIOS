@@ -38,8 +38,7 @@ impl PiProvider {
         events: EventSink,
         resume: Option<&str>,
     ) -> Result<Arc<dyn Session>, ProviderError> {
-        crate::provider::check_executable(&self.bin)?;
-        crate::provider::check_workspace(&config.cwd)?;
+        crate::provider::check_start(&self.bin, &config)?;
         let mut args = vec!["--mode".to_string(), "rpc".to_string()];
         if let Some(m) = &config.model {
             args.extend(["--model".into(), m.clone()]);
@@ -50,13 +49,17 @@ impl PiProvider {
         if let Some(r) = resume {
             args.extend(["--session".into(), r.to_string()]);
         }
-        let spec = Spec {
-            program: self.bin.clone(),
-            args,
-            cwd: config.cwd.clone(),
-            env: config.env.clone(),
-            env_remove: Vec::new(),
-        };
+        let spec = crate::provider::with_remote(
+            Spec {
+                program: self.bin.clone(),
+                args,
+                cwd: config.cwd.clone(),
+                env: config.env.clone(),
+                env_remove: Vec::new(),
+                remote: None,
+            },
+            &config,
+        );
         let (proc_, stdin, stdout) = Proc::spawn(&spec, self.registry.as_ref())
             .map_err(|e| ProviderError::new(format!("cannot start pi: {e}")))?;
         let session = Arc::new(PiSession {
