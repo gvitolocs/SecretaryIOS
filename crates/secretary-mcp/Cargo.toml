@@ -13,6 +13,7 @@ name = "secretary-mcp"
 path = "src/main.rs"
 
 [dependencies]
+lucina-readability = { path = "../lucina-readability" }
 secretary-core = { path = "../secretary-core" }
 shopping-text = { path = "../shopping-text" }
 lucina-agents = { path = "../lucina-agents" }

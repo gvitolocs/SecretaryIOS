@@ -1,0 +1,11 @@
+[package]
+name = "lucina-readability"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local draft readability and writing sample comparisons for Lucina"
+
+[dependencies]
+schemars = "1"
+serde.workspace = true
+serde_json.workspace = true

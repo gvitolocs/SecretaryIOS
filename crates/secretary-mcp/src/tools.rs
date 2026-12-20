@@ -1084,6 +1084,8 @@ pub fn specs() -> Vec<ToolSpec> {
         spec!("library_generate_brief", "Library generate brief", Scope::Write, ro = false, destructive = false, idempotent = true, LibraryBookArgs, "Generate an extractive brief from highlights, with citations. Model briefs are not implemented."),
         spec!("mail_accounts", "LuciMail addresses", Scope::Read, ro = true, destructive = false, idempotent = true, NoArgs,
             "The addresses on LuciMail (the program on Juno) and the tools each one allows: mail_list, mail_read, mail_attachment, mail_send, mail_folders. An address added on the LuciMail desk appears here. An address removed there does not. This is not the browser. mail_protocols and mail_register_start add one."),
+        spec!("readability", "Review draft readability", Scope::Read, ro = true, destructive = false, idempotent = true, lucina_readability::Args,
+            lucina_readability::DESCRIPTION),
         spec!("mail_list", "LuciMail inbox", Scope::Read, ro = true, destructive = false, idempotent = true, MailListArgs,
             "The newest messages in one mailbox, from LuciMail: uid, date, from and subject. count is 1-50, default 15. account is the address, and is required when more than one address can list mail. An address that was removed is refused."),
         spec!("mail_read", "Read LuciMail message", Scope::Read, ro = true, destructive = false, idempotent = true, MailReadArgs,
@@ -3288,6 +3290,11 @@ impl Tools<'_> {
             ));
         }
         Ok(out)
+    }
+
+    pub fn readability(&self, args: &JsonObject) -> ToolResult {
+        let report = lucina_readability::review(parse(args)?).map_err(bad)?;
+        Ok(report.to_string())
     }
 
     pub async fn mail_read(&self, args: &JsonObject) -> ToolResult {

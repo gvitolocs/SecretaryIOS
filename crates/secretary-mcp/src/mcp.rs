@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
-    GetPromptRequestParams, GetPromptResponse, GetPromptResult, Implementation, JsonObject,
+    GetPromptRequestParams, GetPromptResponse, GetPromptResult, Icon, Implementation, JsonObject,
     ListPromptsResult, ListResourcesResult, ListToolsResult, MetaObject, PaginatedRequestParams,
     ProgressNotificationParam, Prompt, PromptArgument, PromptMessage, ReadResourceRequestParams,
     ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, Role, ServerCapabilities,
@@ -29,7 +29,7 @@ pub const RES_TIMELINE: &str = "lucina://timeline/recent";
 pub const RES_SHOPPING: &str = "lucina://shopping/default";
 const LIST_TTL_MS: u64 = 60_000;
 
-const INSTRUCTIONS: &str = "To send the owner's email from the Lucina MCP, call mail_send. account is the From address (mail_accounts lists the addresses and which ones have mail_send), to is the recipient, subject is one line, and text is the message. Send only when the owner asked. Do not send by asking Lucina in chat, and do not open a browser or the computer. A question that only says not to send is not a send. If ask_lucina already contains From, To, Subject and Body, that one letter is sent through mail_send. A question about whether an address is signed in is mail_accounts. \
+const INSTRUCTIONS: &str = "When drafting a new email, check readability before presenting it. Lead with the specific reason and a clear next step. Preserve facts, dates, quotes and agreed wording. Never edit an exact or approved message. Drafting does not authorize sending. To send the owner's email from the Lucina MCP, call mail_send. account is the From address (mail_accounts lists the addresses and which ones have mail_send), to is the recipient, subject is one line, and text is the message. Send only when the owner asked. Do not send by asking Lucina in chat, and do not open a browser or the computer. A question that only says not to send is not a send. If ask_lucina already contains From, To, Subject and Body, that one letter is sent through mail_send. A question about whether an address is signed in is mail_accounts. \
 Lucina is the owner's personal AI assistant (memory, reminders, shopping, gym and body tracking). \
 Use lucina_decide for go-aheads instead of asking the owner; follow pending decisions with lucina_decision_status, or take them back with lucina_decision_withdraw when no answer is needed. \
 When you need a secret the owner has (an API key, a passphrase), ask for it by name with secret_request and send a plan (the steps, and the tool to run); he pastes the value in the app and Lucina secrets saves it. To use a secret Lucina secrets already has, call secret_run with the same plan and the tool: Lucina secrets resolves it and runs the tool, and the value never comes back to you. Never ask him to paste a secret into a chat, and never read it with your own broker. ask_lucina is answers-only for agents, for consultation and memory; Lucina is told which client is asking, and that chat does not reach a coding agent. One trading-side tool exists and it only reads: bitvavo_balance shows the owner's Bitvavo balance through LucinaTrading, and nothing in this server places an order, trades or moves money. \
@@ -359,6 +359,7 @@ impl LucinaMcp {
             name if name.starts_with("flaw_") => t.flaws(name, args).await,
             "lucina_inbox" | "lucina_reply" => t.reach(name, args).await,
             name if name.starts_with("diagnostics_") => t.diagnostics(name, args).await,
+            "readability" => t.readability(args),
             "mail_accounts" => t.mail_accounts(args).await,
             "mail_list" => t.mail_list(args).await,
             "mail_read" => t.mail_read(args).await,
@@ -462,7 +463,15 @@ impl ServerHandler for LucinaMcp {
         .with_server_info(
             Implementation::new("lucina-mcp", crate::VERSION)
                 .with_title("Lucina")
-                .with_description("The owner's personal AI, Lucina, and her Secretary tools"),
+                .with_description("The owner's personal AI, Lucina, and her Secretary tools")
+                .with_icons(vec![
+                    Icon::new("https://getsecretary.tech/icon-512.png")
+                        .with_mime_type("image/png")
+                        .with_sizes(vec!["512x512".to_string()]),
+                    Icon::new("https://getsecretary.tech/icon-192.png")
+                        .with_mime_type("image/png")
+                        .with_sizes(vec!["192x192".to_string()]),
+                ]),
         )
         .with_instructions(INSTRUCTIONS)
     }
