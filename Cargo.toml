@@ -38,6 +38,7 @@ members = [
     "crates/lucina-agentd",
     "crates/lucina-notebooks",
     "crates/lucina-tools",
+    "crates/lucina-readability",
     "crates/lucina-discord",
     "crates/lucina-intent",
     "crates/lucina-server",

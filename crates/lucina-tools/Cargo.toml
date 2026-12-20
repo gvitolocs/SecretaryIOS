@@ -6,6 +6,7 @@ license.workspace = true
 description = "Lucina's tool plugins, registry, agent loop and confirmation flow"
 
 [dependencies]
+lucina-readability = { path = "../lucina-readability" }
 lucina-secrets = { path = "../lucina-secrets" }
 lucina-approvals = { path = "../lucina-approvals" }
 lucina-llm = { path = "../lucina-llm" }

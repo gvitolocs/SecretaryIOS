@@ -3808,6 +3808,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lucina-readability"
+version = "0.1.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "lucina-secrets"
 version = "0.1.0"
 dependencies = [
@@ -4000,6 +4009,7 @@ dependencies = [
  "lucina-ops",
  "lucina-parcels",
  "lucina-phone-core",
+ "lucina-readability",
  "lucina-secrets",
  "lucina-store",
  "num-bigint",
@@ -5915,6 +5925,7 @@ dependencies = [
  "lucina-agents",
  "lucina-diagnostics",
  "lucina-intent",
+ "lucina-readability",
  "lucina-secrets",
  "reqwest 0.12.28",
  "rmcp",

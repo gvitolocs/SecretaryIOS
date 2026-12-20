@@ -264,7 +264,7 @@ async fn full_flow_register_login_token_call_refresh() {
     assert!(access.starts_with("mcpa_") && refresh.starts_with("mcpr_"));
 
     // call a tool with the access token: Lucina sees "chatgpt"
-    assert_eq!(h.tool_names(&access).await.len(), 64);
+    assert_eq!(h.tool_names(&access).await.len(), 65);
     let (err, text) = h
         .call(&access, "ask_lucina", json!({"message": "ciao"}))
         .await;
@@ -335,8 +335,11 @@ async fn full_flow_register_login_token_call_refresh() {
     assert_eq!(s, 200, "{tok3}");
     assert_eq!(tok3["scope"], "read");
     let access3 = tok3["access_token"].as_str().unwrap().to_owned();
-    // 37: bitvavo_balance is a read tool (LT-C010)
-    assert_eq!(h.tool_names(&access3).await.len(), 37);
+    // 38: bitvavo_balance (LT-C010) + readability
+    let read_tools = h.tool_names(&access3).await;
+    assert_eq!(read_tools.len(), 38);
+    assert!(read_tools.iter().any(|name| name == "readability"));
+    assert!(!read_tools.iter().any(|name| name == "mail_send"));
     // replaying an old refresh token revokes the whole grant
     let (s, v) = token(
         &h,

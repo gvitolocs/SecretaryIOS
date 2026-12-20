@@ -25,6 +25,7 @@ pub mod places;
 pub mod plugins;
 pub mod presence;
 pub mod reach;
+pub mod readability;
 pub mod reminders;
 pub mod root_exec;
 pub mod secret_keep;
@@ -58,6 +59,7 @@ pub fn builtin() -> Vec<Arc<dyn Tool>> {
         Arc::new(callers::CallerScreenTool),
         Arc::new(notes::NotesTool),
         Arc::new(mail::MailTool),
+        Arc::new(readability::ReadabilityTool),
         Arc::new(reminders::RemindersTool),
         Arc::new(calendar::CalendarTool),
         Arc::new(tasks::TasksTool),

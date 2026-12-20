@@ -320,6 +320,7 @@ impl Prompts {
                 "{p}'s mail is LuciMail. On the desk, adding an address and ticking tools grants them to that entity, and removing the address takes them away. With no entity set, every signed-in mailbox may use every mail tool (mail_list, mail_read, mail_attachment, mail_send, mail_folders). She sends only when he asked. She does not open a mailbox in the browser to do a tool that address already grants. {}",
                 crate::capabilities::mail_capability()
             ));
+            parts.push(lucina_tools::tools::readability::DRAFT_GUIDE.into());
         }
         if is_lucina {
             parts.push(format!("{p}'s own computer is a Linux desktop with a terminal: she runs shell commands there, clicks and types on its screen, and knows the list of her tools. Asked to do something on it, she does it, or quotes the actual error; she never says she has no terminal, no shell or no way to list her tools, and never asks the owner how or whether to look."));
@@ -744,6 +745,9 @@ mod tests {
         assert!(p
             .reply_system("Secretary app", "ciao", "", "", "", now)
             .contains("You are Lucina, a concise helpful assistant connected to Secretary app."));
+        let draft = p.reply_system("Secretary app", "Draft an email", "", "", "", now);
+        assert!(draft.contains("Use readability on your draft"));
+        assert!(draft.contains("A draft request never authorizes sending"));
         assert!(looks_like_reminder_request(
             "ricordami alle 18:30 di chiamare la mamma"
         ));
