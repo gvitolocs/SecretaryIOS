@@ -12,6 +12,7 @@
 //!   and a mode that doesn't ask, never the flaw dispatcher's Claude policy.
 //! - [`Hands`]: what [`run`] does to the world, so a test can stand in for agentd.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use lucina_tools::tools::reach::{agentd_request, allowed_model};
@@ -27,8 +28,17 @@ const POLL: Duration = Duration::from_secs(5);
 /// Failed status reads in a row before the run is given up.
 const MAX_STATUS_ERRORS: u32 = 6;
 
+/// Wire contract of agentd's CreateRequest.labels. No booleans or nulls.
+pub type AgentLabels = BTreeMap<String, String>;
+
 /// What [`AgentdHands::start_agent`] sends agentd: only the keys the settings carry.
-pub fn agentd_body(act: &ActConfig, cwd: &str, prompt: &str, title: &str, labels: Value) -> Value {
+pub fn agentd_body(
+    act: &ActConfig,
+    cwd: &str,
+    prompt: &str,
+    title: &str,
+    labels: AgentLabels,
+) -> Value {
     let mut body = json!({
         "provider": act.provider,
         "model": act.model,
@@ -56,7 +66,7 @@ pub trait Hands: Send + Sync {
         cwd: &str,
         prompt: &str,
         title: &str,
-        labels: Value,
+        labels: AgentLabels,
     ) -> Result<String, String>;
     /// The agent's status; `Ok(None)`: it no longer exists; `Err`: agentd can't say now.
     async fn agent_status(&self, id: &str) -> Result<Option<String>, String>;
@@ -94,12 +104,43 @@ impl Hands for AgentdHands {
         cwd: &str,
         prompt: &str,
         title: &str,
-        labels: Value,
+        labels: AgentLabels,
     ) -> Result<String, String> {
-        let body = agentd_body(act, cwd, prompt, title, labels);
+        let mut body = agentd_body(act, cwd, prompt, title, labels);
+        // A service cannot authorize edits in a main checkout. Ask agentd to own
+        // the worktree and its lifecycle before submitting the prompt exactly once.
+        // Linked worktrees have a .git file and already provide isolation.
+        if !matches!(act.mode.as_deref(), Some("plan" | "read-only"))
+            && std::path::Path::new(cwd).join(".git").is_dir()
+        {
+            let request = json!({
+                "isolation": "worktree",
+                "path": cwd,
+                "title": clip(title, 80),
+                "provider": act.provider,
+            });
+            let created = self.agentd("POST", "/workspaces", Some(&request)).await?;
+            let ws = &created["workspace"];
+            let id = ws["workspaceId"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("agentd returned no workspace id")?;
+            if ws["isolation"] != "worktree" {
+                return Err("agentd did not create an isolated worktree".into());
+            }
+            // agentd resolves an empty cwd from workspaceId. The original project
+            // may also contain separate repositories absent from the checkout.
+            body["workspaceId"] = json!(id);
+            body["cwd"] = json!("");
+            body["prompt"] = json!(format!(
+                "Your working directory is an isolated worktree. The original project at {cwd} is read-only context. For a separate repository under it, use its own managed worktree.\n\n{prompt}"
+            ));
+            tracing::info!(workspace = id, "act: created agent workspace");
+        }
         let v = self.agentd("POST", "/agents", Some(&body)).await?;
         v["id"]
             .as_str()
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .ok_or_else(|| "agentd returned no agent id".to_owned())
@@ -210,15 +251,11 @@ where
         .await
         .map_err(|e| format!("no working directory for the agent: {e}"))?;
     let cwd = cwd.display().to_string();
-    let id = hands
-        .start_agent(
-            act,
-            &cwd,
-            prompt,
-            title,
-            json!({"from": "lucina", "act": true}),
-        )
-        .await?;
+    let labels = AgentLabels::from([
+        ("from".into(), "lucina".into()),
+        ("act".into(), "true".into()),
+    ]);
+    let id = hands.start_agent(act, &cwd, prompt, title, labels).await?;
     tracing::info!(agent = %id, "act: agent started");
     let started = Instant::now();
     let mut errors = 0u32;
@@ -248,8 +285,9 @@ where
     }
     let answer = hands.agent_answer(&id).await?;
     let raw = match (answer.text, answer.error) {
-        (Some(text), _) => text,
-        (None, Some(e)) => return Err(format!("the agent ended on an error: {}", clip(&e, 200))),
+        // An errored turn may still have partial assistant text.
+        (Some(text), None) => text,
+        (_, Some(e)) => return Err(format!("the agent ended on an error: {}", clip(&e, 200))),
         (None, None) => return Err("the agent finished without saying what it did".into()),
     };
     let reply = word(raw.clone()).await?;
@@ -289,9 +327,15 @@ pub async fn job(
     // Whatever produced the brief, the prompt an agent runs with is sanitized like the other three.
     let prompt = crate::jobs::sanitize_task_prompt(&prompt)?;
     let act = &st.cfg.act;
-    let cwd = st.cfg.data_dir.join("act").join(job_id);
+    // Device jobs need scratch space, never a repository. The live data_dir
+    // itself sits inside a protected checkout.
+    let scratch = tempfile::Builder::new()
+        .prefix("lucina-act-")
+        .tempdir()
+        .map_err(|e| format!("no working directory for the agent: {e}"))?;
+    let cwd = scratch.path();
     let title = format!("Lucina act: {}", clip(message, 60));
-    run(&AgentdHands, act, &prompt, &title, &cwd, Timing::of(act), |answer| async move {
+    run(&AgentdHands, act, &prompt, &title, cwd, Timing::of(act), |answer| async move {
         st.planner
             .generate_skill_reply(
                 t,
@@ -460,7 +504,7 @@ mod tests {
             cwd: &str,
             prompt: &str,
             title: &str,
-            labels: Value,
+            labels: AgentLabels,
         ) -> Result<String, String> {
             if self.down {
                 return Err("Lucina Agents (agentd) is not reachable: no such file".into());
@@ -591,7 +635,7 @@ mod tests {
         let h = Fake {
             statuses: Mutex::new(vec![Ok(Some("error".into()))]),
             answer: Mutex::new(Answer {
-                text: None,
+                text: Some("Starting the task".into()),
                 error: Some("quota".into()),
             }),
             ..Fake::default()

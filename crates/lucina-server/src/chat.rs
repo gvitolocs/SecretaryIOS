@@ -1956,17 +1956,18 @@ fn queue_job(t: &Turn<'_>, plan: &Value, action: &str, cmid: Option<&str>) -> Fi
     };
     match st.jobs.insert(job) {
         Ok(job) => {
-            let ack = plan["ack"]
-                .as_str()
-                .map(str::trim)
-                .filter(|a| matches!(action, "computer_task" | "agent_task") && !a.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    format!(
-                        "On it: I started the {}. The result will appear here when it finishes.",
-                        jobs::label(action)
-                    )
-                });
+            // The job is persisted, but spawn_job has not contacted agentd yet.
+            let custom = plan["ack"].as_str().unwrap_or_default().trim();
+            let ack = match action {
+                "cursor_task" | "spreadsheet_update_task" | crate::act::ACTION => {
+                    act_turn::queued(crate::rich::guess_language(&t.message, &t.message), action)
+                }
+                "computer_task" if !custom.is_empty() => custom.to_owned(),
+                _ => format!(
+                    "On it: I started the {}. The result will appear here when it finishes.",
+                    jobs::label(action)
+                ),
+            };
             let mut f = Finish::reply(ack, action);
             f.job = Some(job);
             f.job_plan = Some(plan.clone());

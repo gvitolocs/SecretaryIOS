@@ -1,6 +1,6 @@
 //! "Accendi i Anespici e passami Pokémon Diamante su questo DSi": the owner asks her to do
 //! something on one of his devices or machines that she has no tool of her own for. An agent does
-//! it ([`crate::act`]); she tells him in one sentence that an agent is on it, and the result comes
+//! it ([`crate::act`]); she tells him the job is queued, and the result comes
 //! back on the channel he asked from.
 //!
 //! Only Jev routes here: a turn Jev read as `agent_task` at or above its threshold
@@ -68,11 +68,14 @@ fn stop_question(kind: &str) -> (String, &'static str) {
     }
 }
 
-fn ack(lang: &str) -> &'static str {
-    match lang {
-        "da" => "En agent er på sagen: jeg fortæller dig her, hvordan det gik.",
-        _ => "An agent is on it: I'll tell you here how it went.",
+pub(super) fn queued(lang: &str, action: &str) -> String {
+    if lang == "da" {
+        return "Jeg har sat opgaven i kø. Du får resultatet her.".into();
     }
+    format!(
+        "I've queued the {}. I'll post the result here.",
+        crate::jobs::label(action)
+    )
 }
 
 fn asked(lang: &str, id: &str) -> String {
@@ -136,7 +139,7 @@ pub(super) async fn try_turn(
     let brief = crate::act::brief(&t.message, &t.channel);
     if selftest {
         // Routed and briefed exactly the same; no agent, no job, no push.
-        let reply = format!("{} [selftest: agent not started]", ack(lang));
+        let reply = "[selftest: agent not started]".to_owned();
         return Some(Finish::reply(reply, ACTION).with(
             format!("[selftest: agent not started] brief:\n{brief}"),
             Some(Meta::kind("act_turn")),
@@ -148,7 +151,6 @@ pub(super) async fn try_turn(
         "device": crate::device::label(&t.channel),
         "channel": t.channel,
         "brief": brief,
-        "ack": ack(lang),
     });
     let mut f = super::queue_job(t, &plan, ACTION, cmid);
     f.action = ACTION.into();
@@ -217,7 +219,7 @@ mod tests {
         assert_eq!(job.client_message_id.as_deref(), Some("cm-1"));
         assert_eq!(
             f.reply,
-            "An agent is on it: I'll tell you here how it went."
+            "I've queued the agent task. I'll post the result here."
         );
         for refusal in ["can't", "cannot", "not connected", "unreachable"] {
             assert!(!f.reply.to_lowercase().contains(refusal), "{}", f.reply);
@@ -245,7 +247,11 @@ mod tests {
             "secretary_fortuna-abc",
         );
         let f = try_turn(&t, "agent_task", 0.9, None).await.expect("routed");
-        assert!(f.reply.starts_with("En agent er på sagen"), "{}", f.reply);
+        assert!(
+            f.reply.starts_with("Jeg har sat opgaven i kø"),
+            "{}",
+            f.reply
+        );
     }
 
     #[tokio::test]
@@ -381,7 +387,7 @@ mod tests {
             f.job.is_none() && f.job_plan.is_none(),
             "no job in a self-test"
         );
-        assert!(f.reply.contains("An agent is on it"), "{}", f.reply);
+        assert!(!f.reply.contains("queued"), "{}", f.reply);
         assert!(
             f.reply.ends_with("[selftest: agent not started]"),
             "{}",
