@@ -272,6 +272,9 @@ pub struct ReachConfig {
     pub agents_provider: String,
     pub agents_model: Option<String>,
     pub agents_cwd: PathBuf,
+    /// The project checkout Lucina Agents runs coding work in. A main checkout
+    /// is turned into a managed worktree before the prompt is sent.
+    pub agents_project: PathBuf,
     pub per_hour: usize,
     pub per_day: usize,
     pub grok_timeout: Duration,
@@ -351,6 +354,7 @@ impl ReachConfig {
             agents_provider: "opencode".into(),
             agents_model: Some("opencode/deepseek-v4.1-flash-free".into()),
             agents_cwd: home().join("scratch").join("lucina-agents"),
+            agents_project: default_agents_project(),
             per_hour: 10,
             per_day: 40,
             grok_timeout: Duration::from_secs(600),
@@ -470,6 +474,11 @@ impl ReachConfig {
         }
         if let Some(v) = env_str("LUCINA_REACH_AGENTS_CWD") {
             c.agents_cwd = v.into();
+        }
+        if let Some(v) =
+            env_str("LUCINA_WORK_WORKSPACE").or_else(|| env_str("LUCINA_REACH_AGENTS_PROJECT"))
+        {
+            c.agents_project = v.into();
         }
         c.per_hour = env_num("LUCINA_REACH_PER_HOUR", c.per_hour as u64) as usize;
         c.per_day = env_num("LUCINA_REACH_PER_DAY", c.per_day as u64) as usize;
@@ -1890,6 +1899,79 @@ Anything like that is a recommendation for Lucina, who takes it to Giuseppe.\n\
     ) -> Result<Value, String> {
         agentd_request(&self.cfg.agentd_socket, method, path, body).await
     }
+
+    /// Start a Lucina Agents run with a typed body, a managed worktree when the
+    /// project is a main checkout, and the system/browser labels agentd attaches.
+    pub async fn launch_run(
+        &self,
+        prompt: &str,
+        title: &str,
+        reach_id: &str,
+        browser: bool,
+    ) -> Result<Value, String> {
+        let project = if self.cfg.agents_project.is_dir() {
+            self.cfg.agents_project.clone()
+        } else {
+            let _ = std::fs::create_dir_all(&self.cfg.agents_cwd);
+            self.cfg.agents_cwd.clone()
+        };
+        let mut launch = crate::agent_launch::AgentLaunch {
+            provider: self.cfg.agents_provider.clone(),
+            model: self.cfg.agents_model.clone(),
+            cwd: project.display().to_string(),
+            prompt: prompt.to_string(),
+            title: clip(title, 80),
+            labels: crate::agent_launch::lucina_labels(Some(reach_id), false),
+            mode_id: None,
+            thinking_option_id: None,
+            workspace_id: None,
+            queue: true,
+            browser,
+        };
+        if !browser {
+            launch.labels.remove("lucina.browser");
+        }
+        if crate::agent_launch::is_main_checkout(&project) {
+            let created = self
+                .agentd(
+                    "POST",
+                    "/workspaces",
+                    Some(&crate::agent_launch::worktree_request(
+                        &project.display().to_string(),
+                        &launch.title,
+                        &launch.provider,
+                    )),
+                )
+                .await?;
+            let ws = &created["workspace"];
+            let id = ws["workspaceId"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("agentd returned no workspace id")?;
+            if ws["isolation"] != "worktree" {
+                return Err("agentd did not create an isolated worktree".into());
+            }
+            launch.workspace_id = Some(id.to_string());
+            launch.cwd = String::new();
+            launch.prompt = format!(
+                "Your working directory is an isolated worktree of {}. Read the repository from this worktree; the original checkout is read-only context. You have a shell, the lucina-agents tools, and Lucina system tools (computer, browser, mail, notes, calendar, reminders, phone).\n\n{prompt}",
+                project.display()
+            );
+        } else {
+            let _ = std::fs::create_dir_all(&project);
+        }
+        self.agentd("POST", "/agents", Some(&launch.to_value()))
+            .await
+    }
+}
+
+fn default_agents_project() -> PathBuf {
+    let candidate = home().join("Projects/Lucina/SecretaryIOS");
+    if candidate.is_dir() {
+        candidate
+    } else {
+        home().join("scratch").join("lucina-agents")
+    }
 }
 
 /// At most this many continuations are followed for one thread (agentd's chain is shorter).
@@ -1982,7 +2064,7 @@ pub async fn agentd_request(
         .await
         .map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
-    tokio::time::timeout(Duration::from_secs(30), s.read_to_end(&mut raw))
+    tokio::time::timeout(Duration::from_secs(120), s.read_to_end(&mut raw))
         .await
         .map_err(|_| "Lucina Agents (agentd) timed out".to_owned())?
         .map_err(|e| e.to_string())?;
@@ -2456,6 +2538,9 @@ struct AgentsArgs {
     /// run: a short title.
     #[serde(default)]
     title: Option<String>,
+    /// run: opt into LucinaNet browser research (default true for Lucina's own runs).
+    #[serde(default)]
+    browser: Option<bool>,
 }
 
 pub struct LucinaAgentsTool;
@@ -2660,21 +2745,16 @@ owner's Claude chats working on a branch: `send` leaves one a message, and its a
                     reach.envelope(&t)
                 };
                 let mut after_seq = 0;
-                let cfg = &reach.cfg;
                 let result = match (&send_to, a.action) {
                     (None, AgentsAction::Run) => {
-                        let _ = std::fs::create_dir_all(&cfg.agents_cwd);
-                        let mut body = json!({
-                            "provider": cfg.agents_provider,
-                            "cwd": cfg.agents_cwd.display().to_string(),
-                            "prompt": prompt,
-                            "title": clip(a.title.as_deref().unwrap_or(&t.subject), 80),
-                            "labels": {"from": "lucina", "reach": t.id},
-                        });
-                        if let Some(m) = &cfg.agents_model {
-                            body["model"] = json!(m);
-                        }
-                        reach.agentd("POST", "/agents", Some(&body)).await
+                        reach
+                            .launch_run(
+                                &prompt,
+                                a.title.as_deref().unwrap_or(&t.subject),
+                                &t.id,
+                                a.browser.unwrap_or(true),
+                            )
+                            .await
                     }
                     (Some(id), _) => {
                         after_seq = reach.agent_last_seq(id).await;
@@ -3306,6 +3386,7 @@ mod tests {
         let mut cfg = ReachConfig::new(dir);
         cfg.agentd_socket = dir.join("agentd.sock");
         cfg.agents_cwd = dir.join("agents");
+        cfg.agents_project = dir.join("agents");
         cfg.per_hour = 10;
         cfg.per_day = 40;
         let reach = Arc::new(Reach::new(cfg));

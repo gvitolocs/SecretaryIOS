@@ -33,6 +33,7 @@ pub enum Origin {
     Policy,
     Mcp,
     Agent,
+    Service,
     Unknown,
 }
 
@@ -89,7 +90,7 @@ pub open spec fn trusted(o: Origin) -> bool {
 }
 
 pub open spec fn untrusted(o: Origin) -> bool {
-    o == Origin::Mcp || o == Origin::Agent || o == Origin::Unknown
+    o == Origin::Mcp || o == Origin::Agent || o == Origin::Service || o == Origin::Unknown
 }
 
 pub open spec fn may(o: Origin, k: RequestKind, v: Verdict) -> bool {
@@ -113,6 +114,7 @@ pub fn may_answer(origin: Origin, kind: RequestKind, verdict: Verdict) -> (b: bo
         },
         Origin::Mcp => false,
         Origin::Agent => false,
+        Origin::Service => false,
         Origin::Unknown => false,
     }
 }

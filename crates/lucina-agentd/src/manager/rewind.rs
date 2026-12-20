@@ -163,7 +163,7 @@ impl Manager {
                 .is_some_and(|token| {
                     labels.get(MCP_TOKEN_LABEL).map(String::as_str) == Some(token)
                 }),
-            Caller::Unknown => false,
+            Caller::Service | Caller::Unknown => false,
         };
         if owned {
             Ok(())

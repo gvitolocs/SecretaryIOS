@@ -100,12 +100,39 @@ pub fn attach_with(lagent: &Path) -> Value {
 
 /// ACP `session/new` `mcpServers` (stdio servers, which every ACP agent supports).
 pub fn acp_servers(for_agent: bool) -> Value {
-    match (lagent_path().filter(|_| for_agent), socket()) {
-        (Some(p), Some(s)) => {
-            json!([{"name": SERVER, "command": p.display().to_string(), "args": ["mcp"], "env": [{"name": crate::config::SOCKET_ENV, "value": s}]}])
-        }
-        _ => json!([]),
+    acp_servers_with(for_agent, false, false)
+}
+
+/// ACP servers for one session: agents MCP, plus browser and Lucina system tools
+/// when the run opted in.
+pub fn acp_servers_with(for_agent: bool, browser: bool, system: bool) -> Value {
+    let Some(p) = lagent_path().filter(|_| for_agent) else {
+        return json!([]);
+    };
+    let Some(s) = socket() else {
+        return json!([]);
+    };
+    let mut servers = vec![json!({
+        "name": SERVER,
+        "command": p.display().to_string(),
+        "args": ["mcp"],
+        "env": [{"name": crate::config::SOCKET_ENV, "value": s}]
+    })];
+    if browser {
+        servers.push(json!({
+            "name": crate::browser_mcp::SERVER,
+            "command": p.display().to_string(),
+            "args": ["browser-mcp"]
+        }));
     }
+    if system {
+        servers.push(json!({
+            "name": crate::system_mcp::SERVER,
+            "command": p.display().to_string(),
+            "args": ["system-mcp"]
+        }));
+    }
+    json!(servers)
 }
 
 /// The `config` override for Codex's `thread/start` and `thread/resume` (Paseo's

@@ -409,7 +409,7 @@ async fn the_answer_is_an_ordinary_owner_answer_and_nobody_else_gets_through() {
     let err = r.manager.answer_from_approval(None, &plain.id, "apr_x", Verdict::Allow, Some("dev_x")).await.unwrap_err();
     assert!(matches!(err, ManagerError::Forbidden(_)), "{err:?}");
     // The kernel's other rules are untouched: an MCP token or an agent still can't answer.
-    for origin in [Origin::Mcp, Origin::Agent, Origin::Unknown] {
+    for origin in [Origin::Mcp, Origin::Agent, Origin::Service, Origin::Unknown] {
         let err = r.manager.answer_external(&v.id, Verdict::Allow, None, origin).unwrap_err();
         assert!(matches!(err, ManagerError::Forbidden(_)), "{origin:?}: {err:?}");
     }

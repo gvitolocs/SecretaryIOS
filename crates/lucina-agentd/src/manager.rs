@@ -162,6 +162,20 @@ pub fn browser(labels: &std::collections::BTreeMap<String, String>) -> bool {
         .is_some_and(|v| v == BROWSER_LABEL_VALUE)
 }
 
+/// The agent label that opts into Lucina's own system tools (notes, calendar,
+/// reminders, mail, computer, phone): `lucina.system=true` attaches
+/// `lagent system-mcp`.
+pub const SYSTEM_LABEL: &str = "lucina.system";
+pub const SYSTEM_LABEL_VALUE: &str = "true";
+
+/// Whether these labels opt into Lucina's system tools.
+pub fn system(labels: &std::collections::BTreeMap<String, String>) -> bool {
+    labels
+        .get(SYSTEM_LABEL)
+        .is_some_and(|v| v == SYSTEM_LABEL_VALUE)
+        || labels.get("from").is_some_and(|v| v == "lucina")
+}
+
 /// Refuse the Juno shell tool unless the agent is a Claude agent; in ask mode
 /// (the 2026-11-07 behaviour, on via `juno-decide.ask` / `JUNO_DECIDE_ASK=1`) it
 /// must also be in a mode that asks before each call and its tool policy must
@@ -813,6 +827,7 @@ fn session_config(record: &AgentRecord, env: Vec<(String, String)>) -> SessionCo
         owner_device_id: record.owner_device_id.clone(),
         juno_tool: juno_tool(&record.labels),
         browser: browser(&record.labels),
+        system: system(&record.labels),
     }
 }
 

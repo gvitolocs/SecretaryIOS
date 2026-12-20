@@ -90,6 +90,7 @@ pub(super) fn allow_mcp(
             format!("an MCP caller delegated by an agent cannot {what}"),
         )),
         Origin::Mcp => Ok(()),
+        Origin::Service => Ok(()),
         _ => allow(m, peer, headers, agents_too, what),
     }
 }

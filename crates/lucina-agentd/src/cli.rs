@@ -114,6 +114,9 @@ pub enum Command {
     /// Serve the read-only browser research tools on stdio, for Qoder agents labelled
     /// `lucina.browser=true` (LucinaNet on tetris; see `browser_mcp`)
     BrowserMcp,
+    /// Serve Lucina's system tools on stdio (computer, mail, notes, calendar,
+    /// reminders, phone) for agents she started (`lucina.system=true`).
+    SystemMcp,
     /// Tasks: one workspace from main per piece of work (Lucina only)
     #[command(subcommand)]
     Task(pipe::TaskCommand),
@@ -1615,6 +1618,15 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
         }
         Command::BrowserMcp => {
             crate::browser_mcp::serve()
+                .await
+                .map_err(|e| CmdError::new("MCP_FAILED", e.to_string()))?;
+            Ok(Output {
+                json: None,
+                text: String::new(),
+            })
+        }
+        Command::SystemMcp => {
+            crate::system_mcp::serve()
                 .await
                 .map_err(|e| CmdError::new("MCP_FAILED", e.to_string()))?;
             Ok(Output {

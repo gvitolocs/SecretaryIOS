@@ -61,6 +61,9 @@ pub enum Caller {
     Mcp(String),
     /// A process the agent with this id started.
     Agent(String),
+    /// Lucina's own service (`service:lucina`): starts and reads agents, never
+    /// answers permissions, never takes owner-only pipeline steps.
+    Service,
     /// Loopback TCP or an unknown origin header: as before phase 6 for agents (the
     /// permission gate already refuses its answers); schedules it may only read.
     Unknown,
@@ -80,6 +83,7 @@ impl Caller {
             // An agent process agentd can't place gets an id no agent has: it may do
             // nothing an agent may do only to its own.
             Origin::Agent => Caller::Agent(agent.unwrap_or_default()),
+            Origin::Service => Caller::Service,
             Origin::Policy | Origin::Unknown => Caller::Unknown,
         }
     }
@@ -89,6 +93,7 @@ impl Caller {
         match self {
             Caller::Owner(o) | Caller::Mcp(o) => o.clone(),
             Caller::Agent(id) => format!("agent:{id}"),
+            Caller::Service => "service:lucina".into(),
             Caller::Unknown => "unknown".into(),
         }
     }
@@ -282,7 +287,7 @@ impl Manager {
                     p.record.cwd.clone(),
                 ))
             }
-            Caller::Mcp(_) => None,
+            Caller::Mcp(_) | Caller::Service => None,
             Caller::Owner(_) | Caller::Unknown => return Ok(false),
         };
         if matches!(caller, Caller::Agent(_)) {

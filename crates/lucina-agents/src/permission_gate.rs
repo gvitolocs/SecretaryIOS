@@ -30,6 +30,9 @@ pub enum Origin {
     Mcp,
     /// A process an agent started (its provider or anything below it).
     Agent,
+    /// Lucina's own service caller (`X-Lucina-Origin: service:lucina`). It may
+    /// start and read agents; it never answers a permission request.
+    Service,
     /// Anything else (loopback TCP, a caller that can't be identified).
     Unknown,
 }
@@ -98,7 +101,7 @@ pub fn may_answer(origin: Origin, kind: RequestKind, verdict: Verdict) -> bool {
     match origin {
         Origin::OwnerDevice | Origin::Local => true,
         Origin::Policy => kind == RequestKind::Agent && verdict == Verdict::Allow,
-        Origin::Mcp | Origin::Agent | Origin::Unknown => false,
+        Origin::Mcp | Origin::Agent | Origin::Service | Origin::Unknown => false,
     }
 }
 

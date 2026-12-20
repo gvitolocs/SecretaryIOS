@@ -14,7 +14,7 @@ mod kernel {
             Origin::OwnerDevice => true,
             Origin::Local => true,
             Origin::Policy => matches!((kind, verdict), (RequestKind::Agent, Verdict::Allow)),
-            Origin::Mcp | Origin::Agent | Origin::Unknown => false,
+            Origin::Mcp | Origin::Agent | Origin::Service | Origin::Unknown => false,
         }
     }
 
@@ -46,7 +46,7 @@ mod kernel {
     }
 }
 
-const ORIGINS: [Origin; 6] = [Origin::OwnerDevice, Origin::Local, Origin::Policy, Origin::Mcp, Origin::Agent, Origin::Unknown];
+const ORIGINS: [Origin; 7] = [Origin::OwnerDevice, Origin::Local, Origin::Policy, Origin::Mcp, Origin::Agent, Origin::Service, Origin::Unknown];
 const STATUSES: [Status; 4] = [Status::Pending, Status::Allowed, Status::Denied, Status::Expired];
 const KINDS: [RequestKind; 2] = [RequestKind::Agent, RequestKind::External];
 const VERDICTS: [Verdict; 2] = [Verdict::Allow, Verdict::Deny];
@@ -74,5 +74,5 @@ fn every_gate_origin_verdict_and_time() {
             }
         }
     }
-    assert_eq!(n, 2 * 4 * 4 * 5 * 6 * 2);
+    assert_eq!(n, 2 * 4 * 4 * 5 * 7 * 2);
 }

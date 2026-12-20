@@ -321,7 +321,7 @@ impl AcpProvider {
         let (session_id, modes, config_options, models) = match resume {
             Some(sid) if can_load => {
                 let resp = rpc
-                    .request("session/load", json!({"sessionId": sid, "cwd": config.cwd, "mcpServers": crate::mcp::acp_servers(config.agent_id.is_some())}), RPC_TIMEOUT)
+                    .request("session/load", json!({"sessionId": sid, "cwd": config.cwd, "mcpServers": crate::mcp::acp_servers_with(config.agent_id.is_some(), config.browser, config.system)}), RPC_TIMEOUT)
                     .await
                     .map_err(|e| fail("session/load", e))?;
                 (
@@ -332,7 +332,7 @@ impl AcpProvider {
                 )
             }
             _ => {
-                let resp = rpc.request("session/new", json!({"cwd": config.cwd, "mcpServers": crate::mcp::acp_servers(config.agent_id.is_some())}), RPC_TIMEOUT).await;
+                let resp = rpc.request("session/new", json!({"cwd": config.cwd, "mcpServers": crate::mcp::acp_servers_with(config.agent_id.is_some(), config.browser, config.system)}), RPC_TIMEOUT).await;
                 let resp = match resp {
                     Ok(v) => v,
                     Err(e) => {

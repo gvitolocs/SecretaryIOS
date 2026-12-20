@@ -163,6 +163,11 @@ pub fn model_for(asked: Option<&str>, lane: Option<&str>) -> Result<String, Prov
 /// the tools of whichever MCP servers `lucina-agentd` attaches: `lucina-agents` when
 /// `agents_mcp`, `lucina-browser` when `browser_mcp`.
 pub fn settings_json(cwd: &str, agents_mcp: bool, browser_mcp: bool) -> Value {
+    settings_json_with(cwd, agents_mcp, browser_mcp, false)
+}
+
+/// [`settings_json`] plus `lucina-system` when that server is attached.
+pub fn settings_json_with(cwd: &str, agents_mcp: bool, browser_mcp: bool, system_mcp: bool) -> Value {
     let canon = std::fs::canonicalize(cwd).unwrap_or_else(|_| PathBuf::from(cwd));
     let base = canon.display().to_string();
     // qoder-lane's proven fence: the absolute path carries its own leading `/`, so the
@@ -179,6 +184,9 @@ pub fn settings_json(cwd: &str, agents_mcp: bool, browser_mcp: bool) -> Value {
     }
     if browser_mcp {
         allow.push(format!("mcp__{}__*", crate::browser_mcp::SERVER));
+    }
+    if system_mcp {
+        allow.push(format!("mcp__{}__*", crate::system_mcp::SERVER));
     }
     let mut deny = Vec::new();
     for dir in DENY_DIRS {
@@ -260,7 +268,15 @@ pub fn mcp_config(
     agents_entry: Option<Value>,
     browser_lagent: Option<&std::path::Path>,
 ) -> Option<(Value, Vec<&'static str>)> {
-    // N7: a non-object `agents_entry` (e.g. `Value::Null`) must never reach `--mcp-config`.
+    mcp_config_with(agents_entry, browser_lagent, None)
+}
+
+/// [`mcp_config`] plus `lucina-system` when Lucina started the run.
+pub fn mcp_config_with(
+    agents_entry: Option<Value>,
+    browser_lagent: Option<&std::path::Path>,
+    system_lagent: Option<&std::path::Path>,
+) -> Option<(Value, Vec<&'static str>)> {
     let agents_entry = agents_entry.filter(Value::is_object);
     let mut servers = serde_json::Map::new();
     let mut names = Vec::new();
@@ -274,6 +290,13 @@ pub fn mcp_config(
             crate::browser_mcp::attach_with(lagent),
         );
         names.push(crate::browser_mcp::SERVER);
+    }
+    if let Some(lagent) = system_lagent {
+        servers.insert(
+            crate::system_mcp::SERVER.to_string(),
+            crate::system_mcp::attach_with(lagent),
+        );
+        names.push(crate::system_mcp::SERVER);
     }
     if servers.is_empty() {
         None
@@ -296,11 +319,36 @@ pub fn call_args_with(
     browser_lagent: Option<&std::path::Path>,
     prompt: &str,
 ) -> Vec<String> {
+    call_args_with_system(
+        model,
+        mode,
+        resume,
+        cwd,
+        agents_entry,
+        browser_lagent,
+        None,
+        prompt,
+    )
+}
+
+/// [`call_args_with`] plus `lucina-system` for a run Lucina started.
+#[allow(clippy::too_many_arguments)]
+pub fn call_args_with_system(
+    model: &str,
+    mode: Option<&str>,
+    resume: Option<&str>,
+    cwd: &str,
+    agents_entry: Option<Value>,
+    browser_lagent: Option<&std::path::Path>,
+    system_lagent: Option<&std::path::Path>,
+    prompt: &str,
+) -> Vec<String> {
     // N7: guard the shape here too, so a malformed `agents_entry` never spuriously
     // preapproves `mcp__lucina-agents__*` via `settings_json`'s `has_agents` flag.
     let agents_entry = agents_entry.filter(Value::is_object);
     let has_agents = agents_entry.is_some();
     let has_browser = browser_lagent.is_some();
+    let has_system = system_lagent.is_some();
     let bypass = mode == Some("bypass_permissions");
     let mut args = vec![
         "-p".into(),
@@ -324,10 +372,10 @@ pub fn call_args_with(
     args.extend(["--setting-sources".into(), String::new()]);
     args.extend([
         "--settings".into(),
-        settings_json(cwd, has_agents, has_browser).to_string(),
+        settings_json_with(cwd, has_agents, has_browser, has_system).to_string(),
     ]);
     args.extend(["--strict-mcp-config".into()]);
-    match mcp_config(agents_entry, browser_lagent) {
+    match mcp_config_with(agents_entry, browser_lagent, system_lagent) {
         Some((cfg, names)) => {
             args.extend(["--mcp-config".into(), cfg.to_string()]);
             for name in names {
@@ -442,6 +490,7 @@ impl QoderProvider {
             env: config.env,
             agent_id: config.agent_id,
             browser: config.browser,
+            system: config.system,
             mode: config
                 .mode_id
                 .clone()
@@ -524,6 +573,7 @@ pub struct QoderSession {
     env: Vec<(String, String)>,
     agent_id: Option<String>,
     browser: bool,
+    system: bool,
     mode: Option<String>,
     events: EventSink,
     state: Arc<Mutex<State>>,
@@ -564,13 +614,15 @@ impl Session for QoderSession {
         } else {
             None
         };
-        let args = call_args_with(
+        let system_lagent = self.system.then(lagent_binary).flatten();
+        let args = call_args_with_system(
             &self.model,
             self.mode.as_deref(),
             resume.as_deref(),
             &self.cwd,
             agents_mcp_entry(self.agent_id.as_deref(), &self.env),
             browser_lagent.as_deref(),
+            system_lagent.as_deref(),
             prompt,
         );
         let spec = Spec {

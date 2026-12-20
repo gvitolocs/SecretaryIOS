@@ -66,6 +66,10 @@ pub struct SessionConfig {
     /// attaches the `lucina-browser` MCP server (`lagent browser-mcp`, backed by LucinaNet on
     /// tetris) beside its own.
     pub browser: bool,
+    /// The agent was started by Lucina (`from=lucina` or `lucina.system=true`): the
+    /// provider attaches `lagent system-mcp` so the run can reach her computer,
+    /// browser, mail, notes, calendar, reminders and phone.
+    pub system: bool,
 }
 
 /// What a rewind asks of a session (Paseo `revertConversation` / `revertFiles` /
