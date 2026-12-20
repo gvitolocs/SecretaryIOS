@@ -230,6 +230,11 @@ pub struct AgentRecord {
     /// `None` when it was given none, so a later job can count the runs that saw each version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guidelines_hash: Option<String>,
+    /// Lucina only: the Lucinavira brief this agent was given on its first turn
+    /// (`lucina_agentd::project_memory`), as the first twelve hex characters of its sha256.
+    /// `None` when the project had no memory to give.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_memory_hash: Option<String>,
 }
 
 impl AgentRecord {
@@ -363,6 +368,10 @@ pub struct AgentSnapshot {
     /// [`AgentRecord::guidelines_hash`]; absent when it was given none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guidelines_hash: Option<String>,
+    /// Lucina only: the Lucinavira brief the agent was given, as in
+    /// [`AgentRecord::project_memory_hash`]; absent when it was given none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_memory_hash: Option<String>,
 }
 
 /// Paseo `AgentListItemPayloadSchema`, plus Lucina's state bucket.

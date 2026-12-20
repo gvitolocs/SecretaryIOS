@@ -456,6 +456,34 @@ pub async fn project(client: &Client, cmd: &ProjectCommand) -> Result<Output, Cm
                 &["projectId", "parentProjectId"],
             ))
         }
+        ProjectCommand::Memory { id } => {
+            let v = client
+                .get(&format!("/projects/{id}/memory"))
+                .await
+                .map_err(failed("PROJECT_MEMORY_FAILED"))?;
+            Ok(single(v, &["projectId", "status", "root", "text"]))
+        }
+        ProjectCommand::Remember {
+            id,
+            decision,
+            context,
+            file,
+            do_not_revert,
+        } => {
+            let v = client
+                .post(
+                    &format!("/projects/{id}/memory"),
+                    &json!({
+                        "decision": decision,
+                        "context": context,
+                        "filePath": file,
+                        "doNotRevert": do_not_revert,
+                    }),
+                )
+                .await
+                .map_err(failed("PROJECT_REMEMBER_FAILED"))?;
+            Ok(single(v, &["projectId", "decisionId", "root"]))
+        }
     }
 }
 

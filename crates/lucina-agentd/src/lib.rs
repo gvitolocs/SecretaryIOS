@@ -65,6 +65,7 @@ pub mod notify;
 pub mod peer;
 pub mod pipeline;
 pub mod process;
+pub mod project_memory;
 pub mod provider;
 pub mod providers;
 pub mod schedules;
