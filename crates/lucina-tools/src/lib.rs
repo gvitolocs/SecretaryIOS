@@ -35,6 +35,7 @@
 //!   redacted before anything else sees it ([`agent::execute`]).
 
 pub mod agent;
+pub mod agent_launch;
 pub mod carry;
 pub mod coerce;
 pub mod diagnostic;

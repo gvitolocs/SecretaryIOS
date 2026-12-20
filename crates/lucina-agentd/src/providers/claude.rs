@@ -113,7 +113,7 @@ fn cli_mode(mode: &str) -> Option<&'static str> {
 
 /// The `--mcp-config` JSON: the agents' own server (`lucina-agents`), plus the Juno shell tool's (`juno`) for a
 /// `codecor.juno=bash` agent. `None` when there is no `lagent` beside this binary (or `LUCINA_AGENTD_MCP=0`).
-fn mcp_config(lagent: Option<&Path>, juno_tool: bool) -> Option<Value> {
+fn mcp_config(lagent: Option<&Path>, juno_tool: bool, browser: bool, system: bool) -> Option<Value> {
     let p = lagent?;
     let mut servers = Map::new();
     servers.insert(crate::mcp::SERVER.to_string(), crate::mcp::attach_with(p));
@@ -121,6 +121,18 @@ fn mcp_config(lagent: Option<&Path>, juno_tool: bool) -> Option<Value> {
         servers.insert(
             crate::juno_mcp::SERVER.to_string(),
             crate::juno_mcp::attach_with(p),
+        );
+    }
+    if browser {
+        servers.insert(
+            crate::browser_mcp::SERVER.to_string(),
+            crate::browser_mcp::attach_with(p),
+        );
+    }
+    if system {
+        servers.insert(
+            crate::system_mcp::SERVER.to_string(),
+            crate::system_mcp::attach_with(p),
         );
     }
     Some(json!({"mcpServers": servers}))
@@ -176,7 +188,12 @@ impl ClaudeProvider {
         // The agents' own tools (subagents, heartbeats, search): `lagent mcp`. A
         // `codecor.juno=bash` agent also gets the Juno shell tool: `lagent juno-mcp`.
         if config.agent_id.is_some() {
-            if let Some(cfg) = mcp_config(crate::mcp::lagent_path().as_deref(), config.juno_tool) {
+            if let Some(cfg) = mcp_config(
+                crate::mcp::lagent_path().as_deref(),
+                config.juno_tool,
+                config.browser,
+                config.system,
+            ) {
                 args.extend(["--mcp-config".into(), cfg.to_string()]);
             }
         }
@@ -1043,13 +1060,13 @@ mod tests {
     fn mcp_config_attaches_juno_only_when_opted_in() {
         let lagent = Path::new("/opt/bin/lagent");
         // Without the label: only the agents' own server, exactly as before.
-        let c = mcp_config(Some(lagent), false).unwrap();
+        let c = mcp_config(Some(lagent), false, false, false).unwrap();
         let servers = c["mcpServers"].as_object().unwrap();
         assert_eq!(servers.len(), 1);
         assert!(servers.contains_key(crate::mcp::SERVER));
         assert_eq!(servers[crate::mcp::SERVER]["args"], json!(["mcp"]));
         // With `codecor.juno=bash`: the juno server sits next to it.
-        let c = mcp_config(Some(lagent), true).unwrap();
+        let c = mcp_config(Some(lagent), true, false, false).unwrap();
         let servers = c["mcpServers"].as_object().unwrap();
         assert_eq!(servers.len(), 2);
         let juno = &servers[crate::juno_mcp::SERVER];
@@ -1057,8 +1074,12 @@ mod tests {
         assert_eq!(juno["command"], "/opt/bin/lagent");
         assert_eq!(juno["args"], json!(["juno-mcp"]));
         // No `lagent` beside the binary: no `--mcp-config` at all.
-        assert!(mcp_config(None, true).is_none());
-        assert!(mcp_config(None, false).is_none());
+        assert!(mcp_config(None, true, false, false).is_none());
+        assert!(mcp_config(None, false, false, false).is_none());
+        let c = mcp_config(Some(lagent), false, true, true).unwrap();
+        let servers = c["mcpServers"].as_object().unwrap();
+        assert!(servers.contains_key(crate::browser_mcp::SERVER));
+        assert!(servers.contains_key(crate::system_mcp::SERVER));
     }
 
     #[test]

@@ -114,6 +114,8 @@ echo "$dest"
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].labels["from"], "lucina");
     assert_eq!(runs[0].labels["act"], "true");
+    assert_eq!(runs[0].labels["lucina.system"], "true");
+    assert_eq!(runs[0].labels["lucina.browser"], "true");
     assert!(runs[0].workspace_id.is_some());
     let cwd = Path::new(&runs[0].cwd);
     assert!(cwd.starts_with(projects.join(".worktrees/example")));

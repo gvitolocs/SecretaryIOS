@@ -194,7 +194,7 @@ impl Manager {
     pub fn may_change_schedule(&self, caller: &Caller, s: &Schedule) -> Result<(), ManagerError> {
         match caller {
             Caller::Owner(_) => Ok(()),
-            Caller::Unknown => Err(ManagerError::ScheduleForbidden("This caller can only read schedules".into())),
+            Caller::Service | Caller::Unknown => Err(ManagerError::ScheduleForbidden("This caller can only read schedules".into())),
             c if s.created_by == c.origin() => Ok(()),
             _ => Err(ManagerError::ScheduleForbidden(format!(
                 "Schedule {} was not created by this caller, so it can't change it. The owner can, in the Secretary app.",

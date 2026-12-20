@@ -124,7 +124,7 @@ fn by(origin: Origin) -> &'static str {
         Origin::OwnerDevice => "owner_device",
         Origin::Local => "local",
         Origin::Policy => "policy",
-        Origin::Mcp | Origin::Agent | Origin::Unknown => "untrusted",
+        Origin::Mcp | Origin::Agent | Origin::Service | Origin::Unknown => "untrusted",
     }
 }
 
@@ -425,7 +425,10 @@ impl Manager {
     // -- external requests -------------------------------------------------------
 
     pub fn request_external(&self, req: ExternalRequest, origin: Origin) -> Result<PermissionView, ManagerError> {
-        if matches!(origin, Origin::Agent | Origin::Mcp | Origin::Unknown) {
+        if matches!(
+            origin,
+            Origin::Agent | Origin::Mcp | Origin::Service | Origin::Unknown
+        ) {
             return Err(ManagerError::Forbidden("This caller may not ask the owner for permission".into()));
         }
         if req.kind != "external" {

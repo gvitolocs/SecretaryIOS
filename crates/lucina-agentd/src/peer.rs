@@ -131,6 +131,9 @@ pub fn origin(peer: &Peer, headers: &HeaderMap, providers: &HashSet<u32>) -> Ori
         Some("mcp") => Origin::Mcp,
         Some(h) if h.starts_with("mcp:") => Origin::Mcp,
         Some(h) if h.strip_prefix("device:").is_some_and(valid_device_id) => Origin::OwnerDevice,
+        // Lucina's own chat and jobs talk to the daemon as this service. Other
+        // `service:*` names stay Unknown: the Infisical broker may only ask.
+        Some("service:lucina") => Origin::Service,
         Some(_) => Origin::Unknown,
     }
 }
@@ -205,6 +208,8 @@ mod tests {
         h.insert(ORIGIN_HEADER, "device:a/b".parse().unwrap());
         assert_eq!(origin(&me, &h, &none), Origin::Unknown);
         // A service may ask (requester), never answer (origin).
+        h.insert(ORIGIN_HEADER, "service:lucina".parse().unwrap());
+        assert_eq!(origin(&me, &h, &none), Origin::Service);
         h.insert(ORIGIN_HEADER, "service:infisical-broker".parse().unwrap());
         assert_eq!(origin(&me, &h, &none), Origin::Unknown);
         assert_eq!(requester(&me, &h, &none), Origin::Local);

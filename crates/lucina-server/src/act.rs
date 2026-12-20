@@ -39,21 +39,30 @@ pub fn agentd_body(
     title: &str,
     labels: AgentLabels,
 ) -> Value {
-    let mut body = json!({
-        "provider": act.provider,
-        "model": act.model,
-        "cwd": cwd,
-        "prompt": prompt,
-        "title": clip(title, 80),
-        "labels": labels,
-    });
-    if let Some(effort) = &act.effort {
-        body["thinkingOptionId"] = json!(effort);
-    }
-    if let Some(mode) = &act.mode {
-        body["modeId"] = json!(mode);
-    }
-    body
+    let mut labels = labels;
+    labels
+        .entry("from".into())
+        .or_insert_with(|| "lucina".into());
+    labels
+        .entry("lucina.system".into())
+        .or_insert_with(|| "true".into());
+    labels
+        .entry("lucina.browser".into())
+        .or_insert_with(|| "true".into());
+    let launch = lucina_tools::agent_launch::AgentLaunch {
+        provider: act.provider.clone(),
+        model: Some(act.model.clone()),
+        cwd: cwd.to_string(),
+        prompt: prompt.to_string(),
+        title: clip(title, 80),
+        labels,
+        mode_id: act.mode.clone(),
+        thinking_option_id: act.effort.clone(),
+        workspace_id: None,
+        queue: true,
+        browser: true,
+    };
+    launch.to_value()
 }
 
 /// What the run does to the world: agentd on its socket, or a test's stand-in.

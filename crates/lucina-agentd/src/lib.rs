@@ -69,6 +69,9 @@ pub mod provider;
 pub mod providers;
 pub mod schedules;
 pub mod store;
+/// `lagent system-mcp`: Lucina's own tools (computer, mail, notes, calendar,
+/// reminders, phone) for agents she started.
+pub mod system_mcp;
 /// What runs now: `lane` runs and agent sessions counted together, for the Home card
 /// (`GET /agents/summary`).
 pub mod summary;
