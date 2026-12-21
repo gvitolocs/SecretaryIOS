@@ -65,6 +65,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use lucina_agents::external::EventsBody;
 use lucina_agents::stream::Resume;
+use lucina_agents::worktree_guard::OWNER_OVERRIDE_LABEL;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
@@ -325,6 +326,21 @@ pub(super) fn quote(text: String) -> String {
     lucina_agents::envelope::quote_reserved(&text, &uuid::Uuid::new_v4().to_string())
 }
 
+/// Whose word a create may take about its directory. `allow_main_checkout` is honoured for the owner
+/// alone, and the label recording it is written from what survived that test rather than from the body:
+/// a caller can neither keep an override it was not given nor claim one it was, and the run's record
+/// then says what this route allowed — which is exactly what a quota hand-off reads before it lets a
+/// continuation edit there (`manager/handoff.rs`).
+fn owner_override(origin: &Origin, req: &mut CreateRequest) {
+    if req.allow_main_checkout && !matches!(origin, Origin::Local | Origin::OwnerDevice) {
+        req.allow_main_checkout = false;
+    }
+    req.labels.remove(OWNER_OVERRIDE_LABEL);
+    if req.allow_main_checkout {
+        req.labels.insert(OWNER_OVERRIDE_LABEL.into(), "1".into());
+    }
+}
+
 async fn create(
     State(m): State<Manager>,
     ConnectInfo(peer): ConnectInfo<Peer>,
@@ -335,11 +351,10 @@ async fn create(
         mut req,
         notify_on_finish,
     } = body;
-    // Only the owner may run an agent in a main checkout (worktree guard).
+    // Only the owner may run an agent in a main checkout (worktree guard), and only agentd may say
+    // that they did.
     let origin = caller(&m, &peer, &headers);
-    if req.allow_main_checkout && !matches!(origin, Origin::Local | Origin::OwnerDevice) {
-        req.allow_main_checkout = false;
-    }
+    owner_override(&origin, &mut req);
     // An external agent belongs to the device registering it, never to a body field.
     req.owner_device_id = peer::device(origin, &headers);
     // Set here from the origin, never from a body field: only such a run alerts him when it finishes.
@@ -380,6 +395,27 @@ pub(super) fn who(m: &Manager, peer: &Peer, headers: &HeaderMap) -> Caller {
 async fn inspect(State(m): State<Manager>, Path(id): Path<String>) -> ApiResult {
     let id = m.resolve(&id)?;
     to_json(m.snapshot(&id)?)
+}
+
+/// The longest timeline one request returns: `limit` is the client's, but a client that
+/// asks for everything must not get the whole history of a long-lived agent at once.
+const MAX_TIMELINE_LIMIT: usize = 2000;
+
+/// The `limit` a timeline query means: `0` (all) and anything above the cap become the cap.
+fn timeline_limit(limit: usize) -> usize {
+    if limit == 0 || limit > MAX_TIMELINE_LIMIT {
+        MAX_TIMELINE_LIMIT
+    } else {
+        limit
+    }
+}
+
+/// A read of one agent's private data: its timeline, prompts, permission requests and
+/// provider subagents, and waiting on it. What a run was told and what it answered is the
+/// owner's; an agent reads itself and its children; an MCP token the runs it started; a
+/// caller agentd cannot place nothing.
+fn may_read(m: &Manager, peer: &Peer, headers: &HeaderMap, id: &str) -> Result<(), ApiError> {
+    Ok(m.may_read(&who(m, peer, headers), id)?)
 }
 
 #[derive(Deserialize)]
@@ -533,14 +569,26 @@ struct WaitQuery {
     gate: bool,
 }
 
+/// A `wait` may not block a daemon worker forever: `timeoutMs` is clamped to this, and a
+/// missing or `0` one is this too (never an unbounded wait).
+const MAX_WAIT_MS: u64 = 300_000;
+
 async fn wait(
     State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<WaitQuery>,
 ) -> ApiResult {
     let id = m.resolve(&id)?;
-    let timeout = (q.timeout_ms > 0).then(|| Duration::from_millis(q.timeout_ms));
-    to_json(m.wait(&id, timeout, q.gate).await?)
+    may_read(&m, &peer, &headers, &id)?;
+    let ms = if q.timeout_ms == 0 {
+        MAX_WAIT_MS
+    } else {
+        q.timeout_ms.min(MAX_WAIT_MS)
+    };
+    let timeout = Duration::from_millis(ms);
+    to_json(m.wait(&id, Some(timeout), q.gate).await?)
 }
 
 #[derive(Deserialize)]
@@ -570,44 +618,66 @@ fn direction(q: &TimelineQuery) -> Result<SubagentDirection, ManagerError> {
 
 async fn timeline(
     State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<TimelineQuery>,
 ) -> ApiResult {
     let id = m.resolve(&id)?;
+    may_read(&m, &peer, &headers, &id)?;
+    let limit = timeline_limit(q.limit);
     if let Some(sub) = &q.subagent {
         return to_json(m.provider_subagent_timeline(
             &id,
             sub,
             direction(&q)?,
             q.after_seq,
-            q.limit,
+            limit,
         )?);
     }
-    let (epoch, rows) = m.timeline(&id, q.after_seq, q.limit)?;
+    let (epoch, rows) = m.timeline(&id, q.after_seq, limit)?;
     let next_seq = rows.last().map(|r| r.seq).unwrap_or(q.after_seq);
     to_json(json!({"epoch": epoch, "rows": rows, "nextSeq": next_seq}))
 }
 
-async fn provider_subagents(State(m): State<Manager>, Path(id): Path<String>) -> ApiResult {
+async fn provider_subagents(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
     let id = m.resolve(&id)?;
+    may_read(&m, &peer, &headers, &id)?;
     to_json(json!({"agentId": id, "subagents": m.provider_subagents(&id)?}))
 }
 
 async fn provider_subagent(
     State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
     Path((id, sub)): Path<(String, String)>,
 ) -> ApiResult {
     let id = m.resolve(&id)?;
+    may_read(&m, &peer, &headers, &id)?;
     to_json(m.provider_subagent(&id, &sub)?)
 }
 
 async fn provider_subagent_timeline(
     State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
     Path((id, sub)): Path<(String, String)>,
     Query(q): Query<TimelineQuery>,
 ) -> ApiResult {
     let id = m.resolve(&id)?;
-    to_json(m.provider_subagent_timeline(&id, &sub, direction(&q)?, q.after_seq, q.limit)?)
+    may_read(&m, &peer, &headers, &id)?;
+    to_json(m.provider_subagent_timeline(
+        &id,
+        &sub,
+        direction(&q)?,
+        q.after_seq,
+        timeline_limit(q.limit),
+    )?)
 }
 
 pub(super) fn caller(m: &Manager, peer: &Peer, headers: &HeaderMap) -> Origin {
@@ -638,8 +708,23 @@ struct PermissionsQuery {
     all: bool,
 }
 
-async fn permissions(State(m): State<Manager>, Query(q): Query<PermissionsQuery>) -> ApiResult {
-    to_json(json!({"permissions": m.permissions(q.all)}))
+async fn permissions(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Query(q): Query<PermissionsQuery>,
+) -> ApiResult {
+    let caller = who(&m, &peer, &headers);
+    let views: Vec<_> = m
+        .permissions(q.all)
+        .into_iter()
+        .filter(|v| match &v.agent_id {
+            // A pending request of nobody's agent: the owner's and the service's view only.
+            None => matches!(caller, Caller::Owner(_) | Caller::Service),
+            Some(a) => m.may_read(&caller, a).is_ok(),
+        })
+        .collect();
+    to_json(json!({"permissions": views}))
 }
 
 async fn request_permission(
@@ -828,5 +913,63 @@ mod tests {
             ..auth
         };
         assert_eq!(breaker_state(Some(&quota))["until"], "2026-11-19T11:00:00Z");
+    }
+
+    #[test]
+    fn only_the_owner_leaves_a_directory_approval_behind() {
+        let asked = || CreateRequest {
+            allow_main_checkout: true,
+            ..Default::default()
+        };
+        // The owner's word stands, and the record says so.
+        for from in [Origin::Local, Origin::OwnerDevice] {
+            let mut req = asked();
+            owner_override(&from, &mut req);
+            assert!(req.allow_main_checkout, "{from:?}");
+            assert_eq!(
+                req.labels.get(OWNER_OVERRIDE_LABEL),
+                Some(&"1".to_string()),
+                "{from:?}"
+            );
+        }
+        // Everyone else is refused, whatever they put in the body — and nothing is written down that
+        // a later hand-off could read as the owner having agreed.
+        for from in [
+            Origin::Agent,
+            Origin::Mcp,
+            Origin::Service,
+            Origin::Policy,
+            Origin::Unknown,
+        ] {
+            let mut req = asked();
+            owner_override(&from, &mut req);
+            assert!(!req.allow_main_checkout, "{from:?}");
+            assert!(!req.labels.contains_key(OWNER_OVERRIDE_LABEL), "{from:?}");
+        }
+        // The label itself is agentd's: a caller that brings one has it removed, and one that asks for
+        // nothing gets nothing written.
+        let mut forged = CreateRequest {
+            labels: [(OWNER_OVERRIDE_LABEL.to_string(), "1".to_string())].into(),
+            ..Default::default()
+        };
+        owner_override(&Origin::Agent, &mut forged);
+        assert!(!forged.allow_main_checkout);
+        assert!(!forged.labels.contains_key(OWNER_OVERRIDE_LABEL));
+        let mut plain = CreateRequest::default();
+        owner_override(&Origin::Local, &mut plain);
+        assert!(!plain.allow_main_checkout);
+        assert!(!plain.labels.contains_key(OWNER_OVERRIDE_LABEL));
+    }
+
+    /// A timeline request names how much of the run it wants; the daemon decides how much it gets,
+    /// including the `0` that used to mean "everything in memory".
+    #[test]
+    fn a_timeline_page_is_the_daemon_s_size() {
+        assert_eq!(timeline_limit(0), MAX_TIMELINE_LIMIT, "`0` is not \"all\"");
+        assert_eq!(timeline_limit(1), 1);
+        assert_eq!(timeline_limit(50), 50);
+        assert_eq!(timeline_limit(MAX_TIMELINE_LIMIT), MAX_TIMELINE_LIMIT);
+        assert_eq!(timeline_limit(MAX_TIMELINE_LIMIT + 1), MAX_TIMELINE_LIMIT);
+        assert_eq!(timeline_limit(usize::MAX), MAX_TIMELINE_LIMIT);
     }
 }

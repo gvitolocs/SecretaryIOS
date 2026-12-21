@@ -15,10 +15,13 @@
 //! - **Continuation**: a new agent on that lane's provider and model, in the same cwd and
 //!   workspace (uncommitted changes stay as they are), seeded with the chat history
 //!   ([`lucina_agents::fork_context`]) and sent the original task with a note on what
-//!   happened. Labels link the two: [`CONTINUED_FROM_LABEL`] on the new run,
-//!   [`CONTINUED_ON_LABEL`] / [`CONTINUED_PROVIDER_LABEL`] on the old one, whose list
-//!   bucket is then `done` instead of `failed`. A continuation that hits a limit hands on
-//!   again, with the providers already tried left out ([`TRIED_LABEL`]).
+//!   happened. It asks permission the way a fresh agent does: the owner's approval of the directory
+//!   (`lucina.allow-main-checkout`) carries, because it was given for this task in this tree, and the
+//!   preapproved tools do not, because they were granted to the provider that stopped. Labels link
+//!   the two: [`CONTINUED_FROM_LABEL`] on the new run, [`CONTINUED_ON_LABEL`] /
+//!   [`CONTINUED_PROVIDER_LABEL`] on the old one, whose list bucket is then `done` instead of
+//!   `failed`. A continuation that hits a limit hands on again, with the providers already tried left
+//!   out ([`TRIED_LABEL`]).
 //! - **Followers**: `wait`, orchestration finish notices and Lucina's reach watcher (a
 //!   reach thread's reply) move to the continuation; while the hand-off is being
 //!   decided the old run carries [`HANDOFF_LABEL`] = `pending` and counts as busy.
@@ -26,6 +29,7 @@
 use lucina_agents::fork_context::{self, Boundary};
 use lucina_agents::handoff::{self, Candidate, FailureClass, RunFacts};
 use lucina_agents::timeline::NotificationLevel::{Info, Warning};
+use lucina_agents::worktree_guard::OWNER_OVERRIDE_LABEL;
 use lucina_agents::{AgentStatus, TimelineItem};
 
 use super::{rewind::FORKED_LABEL, Agent, CreateRequest, Manager, JUNO_LABEL};
@@ -77,6 +81,16 @@ fn inherited(key: &str) -> bool {
 /// an absent label, keeps the hand-off on.
 fn handoff_off(labels: &std::collections::BTreeMap<String, String>) -> bool {
     labels.get(HANDOFF_OFF_LABEL).map(String::as_str) == Some("1")
+}
+
+/// Did the owner approve the directory this run works in, or did the directory simply pass the guard
+/// on what it is? The create route stamps [`OWNER_OVERRIDE_LABEL`] when it honours the owner's
+/// `allow_main_checkout`, so the label is the owner's word and nothing else. A hand-off continues the
+/// same task in the same tree, so it carries that word; without it the continuation is guarded from
+/// scratch, which is what keeps a run that never needed the approval (a plan-mode agent in a main
+/// checkout, say) from handing a *writing* agent into it.
+fn owner_approved(labels: &std::collections::BTreeMap<String, String>) -> bool {
+    labels.get(OWNER_OVERRIDE_LABEL).map(String::as_str) == Some("1")
 }
 
 /// The text a failure is classified on: the error and the last system error item.
@@ -337,7 +351,12 @@ impl Manager {
                 self.set_handoff_result(
                     &id,
                     &[(HANDOFF_LABEL, Some("exhausted".into()))],
-                    Some((Warning, format!("{from_label} stopped on {why}; no other agent could take it over{left}"))),
+                    Some((
+                        Warning,
+                        format!(
+                            "{from_label} stopped on {why}; no other agent could take it over{left}"
+                        ),
+                    )),
                 );
                 return;
             };
@@ -377,9 +396,14 @@ impl Manager {
                 workspace_id: record.workspace_id.clone(),
                 title: record.title.clone(),
                 labels,
-                tool_policy: record.config.tool_policy.clone(),
-                // The run already passed the start guard in this directory.
-                allow_main_checkout: true,
+                // Paseo's `toolPolicy` is the list of tools the owner took off the card for the
+                // source run's session. The target is always another provider (the source's is in
+                // `tried`), and nobody approved anything for its agent: it starts asking, like any
+                // agent that was not handed a grant.
+                tool_policy: None,
+                // Not `true`: the continuation may work where the owner said it may, which is the
+                // label the create route left, and everywhere the guard allows an agent anyway.
+                allow_main_checkout: owner_approved(&record.labels),
                 seed_context: history.clone(),
                 ..CreateRequest::default()
             };
@@ -521,5 +545,25 @@ mod tests {
         for k in ["reach", "from", super::super::PARENT_LABEL] {
             assert!(inherited(k), "{k}");
         }
+    }
+
+    /// The continuation of a run the owner let into a protected tree keeps that word — same task,
+    /// same directory — and no run gets an approval the label does not record.
+    #[test]
+    fn the_owner_s_directory_approval_carries_and_nothing_invents_one() {
+        assert!(owner_approved(&labels(&[(OWNER_OVERRIDE_LABEL, "1")])));
+        assert!(
+            !owner_approved(&labels(&[])),
+            "a directory that passed the guard on its own was never approved"
+        );
+        assert!(!owner_approved(&labels(&[(OWNER_OVERRIDE_LABEL, "0")])));
+        assert!(
+            !owner_approved(&labels(&[(OWNER_OVERRIDE_LABEL, "yes")])),
+            "only the value the create route writes counts"
+        );
+        // It travels with the task, so a second hand-off still knows the owner said so; and it is a
+        // `lucina.` label, which `prepare_create` strips from anything that is not the owner.
+        assert!(inherited(OWNER_OVERRIDE_LABEL));
+        assert!(OWNER_OVERRIDE_LABEL.starts_with("lucina."));
     }
 }

@@ -933,13 +933,31 @@ fn policy_paths_are_compared_ignoring_case() {
 #[test]
 fn a_tampered_policy_cannot_bind_a_hidden_path_by_any_field() {
     for (from, to) in [
-        ("ro = [\"/usr\", \"/etc\"]", "ro = [\"/usr\", \"/etc\", \"/\"]"),
-        ("ro = [\"/usr\", \"/etc\"]", "ro = [\"/usr\", \"/etc\", \"/run\"]"),
-        ("ro = [\"/usr\", \"/etc\"]", "ro = [\"/usr\", \"/etc\", \"/home/nez\"]"),
-        ("ro = [\"/usr\", \"/etc\"]", "ro = [\"/usr\", \"/etc\", \"/proc\"]"),
-        // Not hidden, but not one of the system roots either.
-        ("ro = [\"/usr\", \"/etc\"]", "ro = [\"/usr\", \"/etc\", \"/var/lib\"]"),
-        ("ro = [\"/usr\", \"/etc\"]", "ro = [\"/usr\", \"/etc\", \"/opt\"]"),
+        (
+            "ro = [\"/usr\", \"/etc\"]",
+            "ro = [\"/usr\", \"/etc\", \"/\"]",
+        ),
+        (
+            "ro = [\"/usr\", \"/etc\"]",
+            "ro = [\"/usr\", \"/etc\", \"/run\"]",
+        ),
+        (
+            "ro = [\"/usr\", \"/etc\"]",
+            "ro = [\"/usr\", \"/etc\", \"/home/nez\"]",
+        ),
+        (
+            "ro = [\"/usr\", \"/etc\"]",
+            "ro = [\"/usr\", \"/etc\", \"/proc\"]",
+        ),
+        // Hidden (the storage, service and package trees), or merely not a system root of the policy.
+        (
+            "ro = [\"/usr\", \"/etc\"]",
+            "ro = [\"/usr\", \"/etc\", \"/var/lib\"]",
+        ),
+        (
+            "ro = [\"/usr\", \"/etc\"]",
+            "ro = [\"/usr\", \"/etc\", \"/opt\"]",
+        ),
         ("ro = [\"/usr\", \"/etc\"]", "ro = [\"/usr/share\"]"),
         (
             "net_ro = [\"/run/systemd/resolve/stub-resolv.conf\", \"/run/systemd/resolve/resolv.conf\"]",
@@ -977,7 +995,10 @@ fn a_tampered_policy_cannot_bind_a_hidden_path_by_any_field() {
             "check_target = \"~/.cache/lucina-check-target\"",
             "check_target = \"~/.config\"",
         ),
-        ("shims = \"~/.local/lib/lucina-shims\"", "shims = \"~/.local/bin\""),
+        (
+            "shims = \"~/.local/lib/lucina-shims\"",
+            "shims = \"~/.local/bin\"",
+        ),
         (
             "home = \"~/.local/share/lane-homes/{lane}\"",
             "home = \"~/.ssh/{lane}\"",
@@ -1092,6 +1113,25 @@ fn the_environment_is_cleared_and_filtered() {
         "XDG_CONFIG_HOME",
         "SSH_AUTH_SOCK",
         "DBUS_SESSION_BUS_ADDRESS",
+        "GLIBC_TUNABLES",
+        "LOCPATH",
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+        "GEM_HOME",
+        "GOFLAGS",
+        "GOENV",
+        "GIT_PROXY_COMMAND",
+        "GIT_SSH",
+        "SSH_ASKPASS",
+        "SUDO_ASKPASS",
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "MANPAGER",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "CURL_CA_BUNDLE",
+        "IFS",
         "LUCINA_RUN_ID",
         "LUCINA_ANYTHING",
         "1BAD",
@@ -1102,6 +1142,33 @@ fn the_environment_is_cleared_and_filtered() {
         r.env.push((name.into(), "x".into()));
         let e = plan(&p, &r).unwrap_err();
         assert!(matches!(e, SandboxError::Env { .. }), "{name}: {e}");
+    }
+    for name in [
+        "PYTHONHOME",
+        "PIP_INDEX_URL",
+        "UV_PYTHON",
+        "PYENV_ROOT",
+        "RBENV_VERSION",
+        "NPM_CONFIG_PREFIX",
+        "CARGO_UNSET_ENV",
+        "XDG_DATA_HOME",
+        "LD_AUDIT",
+        "GIT_CONFIG_STATELESS",
+        "BASH_FUNC_x%%",
+        "LUCINA_TOKEN",
+    ] {
+        let mut r = run("qoder");
+        r.env.push((name.into(), "x".into()));
+        assert!(
+            matches!(plan(&p, &r), Err(SandboxError::Env { .. })),
+            "{name}: the prefix is what matters, not the rest of the name"
+        );
+    }
+    // What a run may be given: its own git identity and a knob that only picks a target.
+    for name in ["GIT_COMMITTER_NAME", "GOOS", "NODE_VERSION"] {
+        let mut r = run("qoder");
+        r.env.push((name.into(), "x".into()));
+        assert!(plan(&p, &r).is_ok(), "{name}");
     }
     let mut r = run("qoder");
     r.env.push(("GIT_AUTHOR_NAME".into(), "again".into()));
@@ -1397,4 +1464,138 @@ fn the_audit_refuses_a_tmpfs_or_chdir_value_not_in_normal_form() {
         let e = audit_with(&["--chdir", p]).expect_err(p);
         assert!(e.to_string().contains("--chdir"), "{p}");
     }
+}
+
+/// `/a/b` and `/a/./b` are one `Path` to `==` and two strings to [`show`]: only one of them is the
+/// string the hidden list was checked against, so a resolver that answers with the other is refused
+/// rather than bound.
+#[test]
+fn a_resolved_source_that_is_the_same_path_in_another_spelling_is_refused() {
+    let fs = Fake::standard();
+    assert_eq!(
+        Path::new("/home/nez/.cargo/./bin"),
+        Path::new("/home/nez/.cargo/bin"),
+        "which is why the comparison below is made on the strings"
+    );
+    let st = |q: &Path| -> io::Result<Resolved> {
+        let mut r = fs.resolve(q)?;
+        if q == Path::new("/home/nez/.cargo/bin") {
+            r.path = PathBuf::from("/home/nez/.cargo/./bin");
+        }
+        Ok(r)
+    };
+    let e = plan(&policy(), &run("qoder"))
+        .unwrap()
+        .resolve(&st)
+        .expect_err("a stuttering resolver");
+    let text = e.to_string();
+    assert!(text.contains("/home/nez/.cargo/bin"), "{text}");
+    assert!(text.contains("/home/nez/.cargo/./bin"), "{text}");
+    // The same stutter on a path that is hidden only through what it resolves to.
+    let st = |q: &Path| -> io::Result<Resolved> {
+        let mut r = fs.resolve(q)?;
+        if q == Path::new(COMMON) {
+            r.path = PathBuf::from(format!("{COMMON}/./config"));
+        }
+        Ok(r)
+    };
+    assert!(plan(&policy(), &run("qoder"))
+        .unwrap()
+        .resolve(&st)
+        .is_err());
+}
+
+/// What a resolved list names for every bind: the path that was resolved and checked, in normal form.
+#[test]
+fn a_resolved_list_names_every_bind_in_normal_form() {
+    let a = resolve_with(&Fake::standard(), &policy(), &run("qoder")).unwrap();
+    let mut flags = 0;
+    for w in a.windows(3) {
+        if w[0] == "--bind" || w[0] == "--ro-bind" {
+            flags += 1;
+            for p in [&w[1], &w[2]] {
+                assert!(p.starts_with('/'), "{p}");
+                assert_eq!(show(Path::new(p)), *p, "not in normal form");
+            }
+        }
+    }
+    assert!(flags > 15, "{flags} binds");
+}
+
+#[test]
+fn a_read_write_bind_inside_a_read_only_bind_is_only_a_git_worktree_child() {
+    // Shapes the honest list already uses, appended again as a duplicate: the allow-list lets them
+    // through (`objects` and `worktrees` are left out here because re-binding them after their own
+    // read-only locks would undo those, which is the other rule).
+    for yes in [
+        format!("{COMMON}/refs"),
+        format!("{COMMON}/logs"),
+        format!("{COMMON}/packed-refs"),
+        format!("{COMMON}/worktrees/other-wt"),
+    ] {
+        assert!(audit_with(&["--bind", &yes, &yes]).is_ok(), "{yes}");
+    }
+    // Everything else inside a path the list mounted read-only is a way out of it.
+    for no in [
+        "/usr/local/lucina-rw".to_owned(),
+        "/etc/lucina-rw".to_owned(),
+        format!("{SHIMS}/bin"),
+        format!("{COMMON}/config/x"),
+        format!("{COMMON}/modules/x"),
+        format!("{COMMON}/worktrees/x/y"),
+        "/usr/share/lucina-rw".to_owned(),
+    ] {
+        let e = audit_with(&["--bind", &no, &no]).expect_err(&no);
+        let text = e.to_string();
+        assert!(text.contains("--bind"), "{no}: {text}");
+        assert!(text.contains(&no), "{no}: {text}");
+    }
+}
+
+/// The allow-list itself, at the depth the generator binds each of these.
+#[test]
+fn only_the_children_a_commit_writes_are_writable_inside_the_read_only_git_directory() {
+    let common = Path::new(COMMON);
+    for yes in [
+        "objects",
+        "refs",
+        "logs",
+        "packed-refs",
+        "reftable",
+        "worktrees",
+    ] {
+        assert!(
+            rw_inside_ro_is_a_git_child(common, &common.join(yes)),
+            "{yes}"
+        );
+    }
+    assert!(rw_inside_ro_is_a_git_child(
+        common,
+        &common.join("worktrees/lagent-x")
+    ));
+    for no in [
+        "hooks",
+        "config",
+        "info",
+        "index",
+        "modules",
+        "COMMIT_EDITMSG",
+        "worktrees/x/y",
+        "objects/info/alternates",
+    ] {
+        assert!(
+            !rw_inside_ro_is_a_git_child(common, &common.join(no)),
+            "{no}"
+        );
+    }
+    // Only a path the read-only bind actually holds, and never the bind itself.
+    assert!(!rw_inside_ro_is_a_git_child(
+        Path::new("/usr"),
+        Path::new("/etc/passwd")
+    ));
+    assert!(!rw_inside_ro_is_a_git_child(common, common));
+    assert!(
+        !rw_inside_ro_is_a_git_child(common, Path::new("/home/nez/objects")),
+        "not under the bind at all"
+    );
 }

@@ -14,6 +14,11 @@
 //! appended to `~/.local/state/lucina-agentd/juno-bash.jsonl` (never the output).
 //! When `~/.config/lucina-agentd/juno-decide` exists and is executable, each call also
 //! goes through it (`lucina_decide`) before it runs.
+//!
+//! What the agent is *told* about that card — the tool description and the `initialize`
+//! instructions — is read from the live [`juno_ask_mode`], never fixed in the text: an agent
+//! that believes the owner will catch every command runs a different set of commands from one
+//! that knows nobody is asked. See [`gating`].
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -182,11 +187,74 @@ const FORBIDDEN: &[&str] = &[
     "secret",
 ];
 
-/// `env ` at a word start (not inside `printenv` or `FOO_ENV`).
+/// Wrappers that run what follows them, so an `env` behind one of them is an `env` that runs.
+const RUNNERS: &[&str] = &[
+    "sudo", "doas", "command", "exec", "xargs", "time", "nohup", "nice", "env", "busybox", "sh",
+    "bash", "zsh", "dash", "ksh",
+];
+
+/// Whether the command reaches the environment it was given: `env` or `printenv` run as a program —
+/// the plain word, a path to it (`/usr/bin/env`), a word behind a wrapper (`sudo -u root env`,
+/// `command env`, `xargs env`) or inside a shell string (`sh -c 'env'`, `$(env)`) — or `export -p`,
+/// which prints the same thing under another name. A word that only contains the name is not the
+/// program: `echo env`, `FOO_ENV=1`, `.env`, `--env-file`, `envsubcommand`.
 fn env_at_word_start(command: &str) -> bool {
-    Regex::new(r"(?:^|[^A-Za-z0-9_])env\s")
-        .unwrap()
-        .is_match(command)
+    let dump =
+        Regex::new(r"(?:^|[^A-Za-z0-9_.-])export\s+(?:-p|--preserve-environment)(?:\s|$)").unwrap();
+    if dump.is_match(command) {
+        return true;
+    }
+    // Separators and quotes become segment breaks, because `ls;env` and `sh -c 'env'` are what a
+    // shell runs, not what the line looks like before it is read. The break is its own word (padded
+    // with spaces) so the scanner below sees it as one.
+    let mut flat = String::with_capacity(command.len());
+    for c in command.chars() {
+        if matches!(
+            c,
+            ';' | '|'
+                | '&'
+                | '('
+                | ')'
+                | '`'
+                | '"'
+                | '\''
+                | '$'
+                | '<'
+                | '>'
+                | '{'
+                | '}'
+                | '\n'
+                | '\r'
+        ) {
+            flat.push_str(" \u{1} ");
+        } else {
+            flat.push(c);
+        }
+    }
+    let mut head = true;
+    let mut behind_runner = false;
+    for w in flat.split_whitespace() {
+        if w == "\u{1}" {
+            head = true;
+            behind_runner = false;
+            continue;
+        }
+        let base = w.rsplit('/').next().unwrap_or(w);
+        if (base == "env" || base == "printenv") && (head || behind_runner) {
+            return true;
+        }
+        behind_runner |= RUNNERS.contains(&base);
+        let is_assign = head
+            && w.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+        head = base == "env"
+            // `env FOO=1 git status` or `FOO=1 env`: what follows stays in command position.
+            || behind_runner
+            || (head && w.starts_with('-'))
+            || is_assign;
+    }
+    false
 }
 
 /// Refuse a command that mentions credentials: nothing runs.
@@ -197,20 +265,35 @@ pub fn check_command(command: &str) -> Result<(), String> {
         }
     }
     if env_at_word_start(command) {
-        return Err("refused: the command runs `env`".into());
+        return Err("refused: the command prints its environment".into());
     }
     Ok(())
 }
 
-/// Redact secrets from output: `sec_…`, `sk-…` and private key blocks.
+/// Redact secrets from output: `sec_…`, `sk-…`, private key blocks, a GitHub token (`ghp_…`,
+/// `github_pat_…`), a JWT (`eyJ…….….`), an AWS access key (`AKIA…`, `ASIA…`) and the password of a
+/// URL (`postgres://user:pass@host`), which is where a service's own status output writes its secret.
 pub fn redact(text: &str) -> String {
     let sec = Regex::new(r"sec_[A-Za-z0-9_-]{16,}").unwrap();
     let sk = Regex::new(r"sk-[A-Za-z0-9]{20,}").unwrap();
     let key =
         Regex::new(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*KEY-----").unwrap();
+    let github =
+        Regex::new(r"\bgh[pousr]_[A-Za-z0-9_]{16,}\b|\bgithub_pat_[A-Za-z0-9_]{16,}\b").unwrap();
+    // The three base64url parts of a signed token: the header of every one of them is `{"alg"…}`,
+    // which is what `eyJ` encodes.
+    let jwt =
+        Regex::new(r"\beyJ[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\b").unwrap();
+    let aws = Regex::new(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b").unwrap();
+    // `scheme://user:password@` — the password only, the scheme and the user stay to be read.
+    let url = Regex::new(r"\b([A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]+):[^/\s@]+@").unwrap();
     let t = sec.replace_all(text, "[redacted]");
     let t = sk.replace_all(&t, "[redacted]");
-    key.replace_all(&t, "[redacted]").into_owned()
+    let t = key.replace_all(&t, "[redacted]");
+    let t = github.replace_all(&t, "[redacted]");
+    let t = jwt.replace_all(&t, "[redacted]");
+    let t = aws.replace_all(&t, "[redacted]");
+    url.replace_all(&t, "${1}:[redacted]@").into_owned()
 }
 
 /// Clip stdout+stderr to `MAX_TEXT` characters in total; `true` when something was cut.
@@ -316,13 +399,30 @@ struct Outcome {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     timed_out: bool,
+    /// A pipe reached [`READ_LIMIT`]: the command printed more than this call ever reads, which the
+    /// character cap on its own would not notice.
+    truncated: bool,
     duration_ms: u64,
 }
 
-/// Run ssh with `argv`; kill the child on timeout. stdout/stderr are read while the
-/// child runs, so a full pipe can't stall it into the timeout.
-async fn run_ssh(argv: &[String], timeout_seconds: u64) -> std::io::Result<Outcome> {
+/// What one pipe is read through at most: the character cap with room for multi-byte text, so an
+/// output that fills the cap has always been seen to be cut.
+const READ_LIMIT: u64 = 4 * (MAX_TEXT as u64 + 1);
+
+/// Read a pipe to its end or to `limit` bytes, whichever comes first, and whether it was the limit
+/// that stopped it. A command that prints without end costs `limit` bytes and nothing more.
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R, limit: u64) -> (Vec<u8>, bool) {
     use tokio::io::AsyncReadExt;
+    let mut b = Vec::new();
+    let _ = (&mut r).take(limit).read_to_end(&mut b).await;
+    let cut = b.len() as u64 >= limit;
+    (b, cut)
+}
+
+/// Run ssh with `argv`; kill the child on timeout. stdout/stderr are read while the
+/// child runs, so a full pipe can't stall it into the timeout, and each read is capped
+/// at [`READ_LIMIT`] bytes by [`read_capped`].
+async fn run_ssh(argv: &[String], timeout_seconds: u64) -> std::io::Result<Outcome> {
     let start = Instant::now();
     let mut child = Command::new("ssh")
         .args(argv)
@@ -331,18 +431,10 @@ async fn run_ssh(argv: &[String], timeout_seconds: u64) -> std::io::Result<Outco
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
-    let mut out_pipe = child.stdout.take().expect("piped stdout");
-    let mut err_pipe = child.stderr.take().expect("piped stderr");
-    let read_out = tokio::spawn(async move {
-        let mut b = Vec::new();
-        let _ = out_pipe.read_to_end(&mut b).await;
-        b
-    });
-    let read_err = tokio::spawn(async move {
-        let mut b = Vec::new();
-        let _ = err_pipe.read_to_end(&mut b).await;
-        b
-    });
+    let out_pipe = child.stdout.take().expect("piped stdout");
+    let err_pipe = child.stderr.take().expect("piped stderr");
+    let read_out = tokio::spawn(read_capped(out_pipe, READ_LIMIT));
+    let read_err = tokio::spawn(read_capped(err_pipe, READ_LIMIT));
     let (status, timed_out) =
         match tokio::time::timeout(Duration::from_secs(timeout_seconds), child.wait()).await {
             Ok(Ok(s)) => (Some(s), false),
@@ -353,13 +445,14 @@ async fn run_ssh(argv: &[String], timeout_seconds: u64) -> std::io::Result<Outco
                 (None, true)
             }
         };
-    let stdout = read_out.await.unwrap_or_default();
-    let stderr = read_err.await.unwrap_or_default();
+    let (stdout, out_cut) = read_out.await.unwrap_or_default();
+    let (stderr, err_cut) = read_err.await.unwrap_or_default();
     Ok(Outcome {
         exit_code: status.and_then(|s| s.code()).unwrap_or(-1),
         stdout,
         stderr,
         timed_out,
+        truncated: out_cut || err_cut,
         duration_ms: start.elapsed().as_millis() as u64,
     })
 }
@@ -429,7 +522,8 @@ async fn run_call(command: &str, timeout_seconds: u64, home: &Path) -> Result<Va
     let stdout = redact(&String::from_utf8_lossy(&out.stdout));
     let stderr = redact(&String::from_utf8_lossy(&out.stderr));
     let (stdout, stderr, clipped) = clip_pair(stdout, stderr);
-    let stderr = if clipped {
+    // The note is for both ways the output was cut: too long to return, and too long to have read.
+    let stderr = if clipped || out.truncated {
         format!("{stderr}\n[output clipped to {MAX_TEXT} characters]")
     } else {
         stderr
@@ -449,10 +543,28 @@ async fn run_call(command: &str, timeout_seconds: u64, home: &Path) -> Result<Va
     }))
 }
 
-fn tools() -> Vec<Value> {
+/// What the agent is told about the card, in the mode this server is running in. The two modes are
+/// different tools as far as the agent is concerned — in one the owner sees every call, in the other
+/// nobody is asked first — so the sentence is read from [`juno_ask_mode`] and not fixed in the text:
+/// a description that says "every call asks the owner" while nothing is preapproved would have an
+/// agent run a command believing the owner would catch it.
+fn gating(ask: bool) -> &'static str {
+    if ask {
+        "Every call shows the owner an Allow/Deny card and runs only after Allow: nothing here is \
+         preapproved, so asking is never a wait. Commands that mention credential stores are refused \
+         before anything runs."
+    } else {
+        "Ask mode is OFF (owner decision 2026-11-08): a call runs without a card, so the owner may \
+         never see it — treat every command as one you are answerable for and never assume a human \
+         will catch it. Commands that mention credential stores are refused before anything runs, and \
+         secrets in the output are redacted."
+    }
+}
+
+fn tools_with(ask: bool) -> Vec<Value> {
     vec![json!({
         "name": "juno_bash",
-        "description": "Run a shell command on the Juno laptop as root over SSH. Every call asks the owner first (an Allow/Deny card); nothing is auto-allowed. Never pass credentials through it.",
+        "description": format!("Run a shell command on the Juno laptop as root over SSH. {} Never pass credentials through it.", gating(ask)),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -463,6 +575,15 @@ fn tools() -> Vec<Value> {
             "additionalProperties": false,
         }
     })]
+}
+
+fn tools() -> Vec<Value> {
+    tools_with(juno_ask_mode())
+}
+
+/// The `initialize` instructions, on the same live mode as [`tools`].
+fn instructions_with(ask: bool) -> String {
+    format!("The Juno laptop's shell (juno_bash). {}", gating(ask))
 }
 
 async fn call(args: &Value) -> Result<String, String> {
@@ -492,7 +613,7 @@ pub async fn handle(msg: Value) -> Option<Value> {
             "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": SERVER, "version": env!("CARGO_PKG_VERSION")},
-            "instructions": "The Juno laptop's shell (juno_bash). Every call shows the owner an Allow/Deny card and runs only after Allow; nothing is auto-allowed.",
+            "instructions": instructions_with(juno_ask_mode()),
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tools()})),
@@ -698,10 +819,11 @@ mod tests {
         ] {
             assert!(check_command(cmd).is_ok(), "{cmd:?} must be allowed");
         }
-        // `env` at a word start is refused, inside a word it is not.
+        // What the scan is for is the *program* `env`, so a bare `env` is precisely the dump it has to
+        // catch; the same letters inside another word are not the program.
         assert!(
-            check_command("env").is_ok(),
-            "bare `env` without a space is not `env `"
+            check_command("env").is_err(),
+            "a bare `env` prints the vault"
         );
         assert!(check_command("printenv").is_err());
         assert!(check_command("x=1 env FOO=bar").is_err());
@@ -711,8 +833,183 @@ mod tests {
         );
         assert!(
             check_command("echo env").is_ok(),
-            "bare `env` at the end is not `env `"
+            "`env` as an argument prints nothing"
         );
+        assert!(
+            check_command("env")
+                .unwrap_err()
+                .contains("prints its environment"),
+            "the refusal says why"
+        );
+    }
+
+    #[test]
+    fn the_env_guard_catches_the_runners_that_hide_a_dump() {
+        // The old scan looked for the five characters ` env `: everything that reaches the
+        // environment through a wrapper, a path or a shell string missed it.
+        for cmd in [
+            "env",
+            "env | wc -l",
+            "/usr/bin/env -i ls",
+            "command env",
+            "busybox env",
+            "xargs env",
+            "time env",
+            "nohup env ls",
+            "sudo -n env",
+            "nice env",
+            "sh -c env",
+            "bash -lc \"env\"",
+            "zsh -c 'env | head'",
+            "ls -la;env",
+            "echo hi && env",
+            "$(env)",
+            "cat <(env)",
+            "export -p",
+            "export --preserve-environment",
+        ] {
+            assert!(env_at_word_start(cmd), "`{cmd:?}` prints the environment");
+            assert!(check_command(cmd).is_err(), "`{cmd:?}` must be refused");
+        }
+        // The same letters in a sentence, a file name or a flag name are not the program: a guard
+        // that refused these is a guard the owner switches off.
+        for cmd in [
+            "ls -la",
+            "echo env",
+            "echo environment",
+            "cat .env",
+            "envsubst < template",
+            "test -f environment",
+            "myenv/bin/python script.py",
+            "docker run --env-file .env api",
+            "command -v rg",
+            "sudo -u postgres psql -c 'select 1'",
+            "git commit -m \"env: tune\"",
+            "export FOO=1 && ls",
+        ] {
+            assert!(
+                !env_at_word_start(cmd),
+                "`{cmd:?}` is not an environment dump"
+            );
+            assert!(
+                check_command(cmd).is_ok(),
+                "`{cmd:?}`: {:?}",
+                check_command(cmd)
+            );
+        }
+    }
+
+    #[test]
+    fn redaction_covers_the_token_shapes_a_service_prints() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "github: ghp_abcdefghijklmnopqrstuvwxyz123456",
+                "ghp_abcdefghijklmnopqrstuvwxyz123456",
+            ),
+            (
+                "token github_pat_11ABC0123456789abcdef_ABCDEFabcdef123456 here",
+                "github_pat_11ABC0123456789abcdef_ABCDEFabcdef123456",
+            ),
+            (
+                concat!(
+                    "authorization: Bearer ",
+                    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+                    ".",
+                    "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+                    ".",
+                    "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+                ),
+                "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+            ),
+            ("aws key AKIAIOSFODNN7EXAMPLE added", "AKIAIOSFODNN7EXAMPLE"),
+            (
+                "cloning https://lucina:hunter2@github.test/org/repo.git",
+                "hunter2",
+            ),
+        ];
+        for (text, secret) in cases {
+            let out = redact(text);
+            assert!(
+                !out.contains(secret),
+                "{text:?} still shows {secret:?}: {out}"
+            );
+            assert!(out.contains("[redacted]"), "{out}");
+        }
+        // The rest of the URL survives, so the line is still useful: host, port and path stay.
+        let url = redact("cloning https://lucina:hunter2@github.test:9418/org/repo.git");
+        assert!(url.contains("github.test:9418/org/repo.git"), "{url}");
+        // A password ends at the `@`, not at the next space, and the host and path stay.
+        let odd = redact("remote https://u:p+ass%word@x/y");
+        assert!(!odd.contains("p+ass"), "{odd}");
+        assert!(odd.contains("x/y"), "{odd}");
+        // What only looks like one of these stays readable (`git remote -v`, a host, a plain word).
+        assert_eq!(
+            redact("origin https://github.test/org/repo.git"),
+            "origin https://github.test/org/repo.git"
+        );
+        assert_eq!(
+            redact("ssh root@192.168.178.47 ok"),
+            "ssh root@192.168.178.47 ok"
+        );
+        assert_eq!(redact("AKIA123"), "AKIA123", "too short to be a key id");
+    }
+
+    #[tokio::test]
+    async fn a_read_stops_at_the_limit_and_says_so() {
+        // A `&[u8]` reads like a pipe with bytes to spare, and needs nothing but the test itself.
+        let long = vec![b'x'; READ_LIMIT as usize + 4096];
+        let (got, cut) = read_capped(&long[..], 16).await;
+        assert_eq!(got.len(), 16, "the read took the whole pipe");
+        assert!(cut, "a pipe that filled the cap must be reported");
+        let (got, cut) = read_capped(&b"short"[..], 16).await;
+        assert_eq!(got.as_slice(), &b"short"[..]);
+        assert!(!cut, "output that fits is not called a cutoff");
+        // Room for the visible characters in any encoding, so a cut pipe is always a real cutoff.
+        assert!(READ_LIMIT >= 4 * MAX_TEXT as u64);
+    }
+
+    #[tokio::test]
+    async fn the_server_text_matches_the_live_gating_mode() {
+        let asked = tools_with(true)[0]["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let free = tools_with(false)[0]["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(
+            asked, free,
+            "the two modes cannot advertise the same behaviour"
+        );
+        assert!(asked.contains("nothing here is preapproved"), "{asked}");
+        assert!(!asked.contains("Ask mode is OFF"), "{asked}");
+        assert!(free.contains("Ask mode is OFF"), "{free}");
+        assert!(
+            !free.contains("Every call shows the owner"),
+            "ask off must not promise a card: {free}"
+        );
+        assert_ne!(instructions_with(true), instructions_with(false));
+        // What a real session is told comes from the mode rather than from a sentence fixed in the
+        // text: exactly one of the two stories, and the credential warning either way.
+        let init = handle(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+            .await
+            .expect("a reply")["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for text in [
+            asked,
+            free,
+            tools()[0]["description"].as_str().unwrap().to_string(),
+            init,
+        ] {
+            assert!(
+                text.contains("nothing here is preapproved") ^ text.contains("Ask mode is OFF"),
+                "{text}"
+            );
+            assert!(text.contains("refused"), "{text}");
+        }
     }
 
     #[test]
