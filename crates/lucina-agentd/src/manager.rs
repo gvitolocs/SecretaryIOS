@@ -5,10 +5,10 @@
 //! session and are applied in order by a pump task. State lives behind one mutex
 //! that is never held across an await; provider calls run outside it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lucina_agents::bucket::{state_bucket, BucketInput};
 use lucina_agents::events::{format_turn_failed, system_error_item};
@@ -31,7 +31,7 @@ use crate::notify::Notifier;
 use crate::now_iso;
 use crate::process::Registry;
 use crate::provider::{Provider, ProviderInfo, Session, SessionConfig};
-use crate::store::{Store, StoreError};
+use crate::store::{Store, StoreError, AGENT_KEEP_MIN, AGENT_RETENTION_DAYS};
 
 mod breaker;
 mod external_agents;
@@ -71,6 +71,25 @@ pub use workspaces::{metadata_provider, SWEEP_EVERY};
 
 use crate::workspaces::{Registry as Workspaces, WsError};
 use lucina_agents::workspace::WorkspaceRecord;
+
+/// The most timeline rows one agent keeps in RAM (LA-C169, P1-11A). A resident agent holds
+/// at most this many of the newest rows; past twice this many the oldest half is given back
+/// (its durable copy is in `timelines/<id>.jsonl`), and an agent that is closed, archived or
+/// brought back terminal by a restart holds none until [`Manager::timeline`] asks for it.
+pub const MAX_RESIDENT_ROWS: usize = 500;
+
+/// The hard cap on the rows [`Manager::timeline`] returns, whatever the caller asked for
+/// (LA-C169, P1-11A): a client cannot make the daemon serialise a whole history.
+pub const MAX_TIMELINE_RETURN: usize = 2000;
+
+/// How long a scanned `~/.cache/lane/cooldowns` map is reused (LA-C169, P3): `GET
+/// /providers` and `GET /capabilities` are polled, the directory is walked on disk.
+const COOLDOWN_TTL: Duration = Duration::from_secs(5);
+
+/// How often the maintenance sweeper runs (LA-C169, P1-11B), and how long it waits after
+/// startup so the first sweep never competes with loading the agent table.
+pub const MAINTENANCE_EVERY: Duration = Duration::from_secs(6 * 3600);
+const MAINTENANCE_STARTUP_DELAY: Duration = Duration::from_secs(120);
 
 /// Daemon-wide settings beyond the store, providers and lanes.
 pub struct Options {
@@ -575,7 +594,19 @@ struct Agent {
     session: Option<Arc<dyn Session>>,
     pending: Vec<PermissionRequest>,
     active_turn: Option<ActiveTurn>,
+    /// The resident tail of the agent's timeline (LA-C169, P1-11A): at most
+    /// [`MAX_RESIDENT_ROWS`] rows, never the whole history. The durable copy is
+    /// `timelines/<id>.jsonl`; [`Manager::timeline`] hydrates what is not resident.
     rows: Vec<TimelineRow>,
+    /// Whether [`Agent::rows`] holds the newest rows of the timeline. `false` for an agent
+    /// brought back terminal by a restart, for one that was closed or archived (its rows
+    /// were given back), and until [`Manager::hydrate`] reads them.
+    rows_loaded: bool,
+    /// The high-water mark of what the store has been given (LA-C169, P2-1): the highest
+    /// `seq` written, so a row is handed to the store once, in order, and so a row appended
+    /// while the timeline is not resident never reuses a sequence number. It moves with the
+    /// take in [`Manager::take_owed`], under the agents lock.
+    durable_seq: u64,
     capabilities: Capabilities,
     modes: Vec<AgentMode>,
     echoes_user_message: bool,
@@ -602,7 +633,10 @@ struct Agent {
 
 impl Agent {
     fn next_seq(&self) -> u64 {
-        self.rows.last().map(|r| r.seq + 1).unwrap_or(1)
+        self.rows
+            .last()
+            .map(|r| r.seq + 1)
+            .unwrap_or(self.durable_seq + 1)
     }
 }
 
@@ -692,6 +726,15 @@ struct Inner {
     /// Providers whose last turn failed on authentication or a quota ([`breaker`]).
     breaker: Breaker,
     caps: breaker::Caps,
+    /// The lane cooldowns as last scanned, with a [`COOLDOWN_TTL`] lifetime (LA-C169, P3).
+    cooldowns: Mutex<CooldownCache>,
+}
+
+/// A scanned lane cooldown map and when it was scanned.
+#[derive(Default)]
+struct CooldownCache {
+    map: std::collections::BTreeMap<String, Cooldown>,
+    scanned: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -994,6 +1037,7 @@ impl Manager {
                 closing: watch::channel(false).0,
                 generation,
                 book: Mutex::new(HashMap::new()),
+                cooldowns: Mutex::new(CooldownCache::default()),
                 options,
             }),
         };
@@ -1009,11 +1053,23 @@ impl Manager {
                 attention_reason: record.attention_reason,
             };
             let t = lifecycle::step(&k, Event::RestartRepair)?;
-            let mut rows = manager.inner.store.load_rows(&record.id)?;
+            // LA-C169, P1-11A: no timeline is read into RAM at startup. `RestartRepair` brings
+            // every stored agent back `closed`, and a closed agent keeps its history on disk
+            // until something asks for it ([`Manager::hydrate`]). What is read is the last
+            // sequence number, so a row appended to an agent whose history is not resident never
+            // reuses one.
+            let mut durable_seq = manager
+                .inner
+                .store
+                .load_rows_tail(&record.id, 1)?
+                .iter()
+                .map(|r| r.seq)
+                .max()
+                .unwrap_or(0);
             if t.effects.contains(&Effect::RecordInterrupted) && !ext::is_session(&record.provider)
             {
                 let row = TimelineRow {
-                    seq: rows.last().map(|r| r.seq + 1).unwrap_or(1),
+                    seq: durable_seq + 1,
                     timestamp: now_iso(),
                     item: TimelineItem::Notification {
                         level: lucina_agents::timeline::NotificationLevel::Warning,
@@ -1022,7 +1078,7 @@ impl Manager {
                     turn_id: None,
                 };
                 manager.inner.store.append_row(&record.id, &row)?;
-                rows.push(row);
+                durable_seq = row.seq;
             }
             record.last_status = t.next.status;
             manager.inner.store.save(&record)?;
@@ -1042,7 +1098,9 @@ impl Manager {
                 session: None,
                 pending: Vec::new(),
                 active_turn: None,
-                rows,
+                rows: Vec::new(),
+                rows_loaded: false,
+                durable_seq,
                 turn_base: None,
                 gate_pending: false,
                 gate_running: false,
@@ -1584,9 +1642,26 @@ impl Manager {
         )
     }
 
+    /// The lane cooldowns, scanned at most once per [`COOLDOWN_TTL`] (LA-C169, P3). The
+    /// directory walk happens under the cooldowns' own lock, never the agents' lock, and is
+    /// reused across the polls of `GET /providers` and `GET /capabilities`.
+    fn lane_cooldowns_cached(&self) -> std::collections::BTreeMap<String, Cooldown> {
+        let mut cache = self
+            .inner
+            .cooldowns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if cache.scanned.is_some_and(|at| at.elapsed() < COOLDOWN_TTL) {
+            return cache.map.clone();
+        }
+        cache.map = lane_cooldowns();
+        cache.scanned = Some(Instant::now());
+        cache.map.clone()
+    }
+
     /// The lanes from the lane config, each with its cooldown status (`~/.cache/lane/cooldowns`).
     fn lane_caps(&self) -> Vec<crate::capabilities::LaneCap> {
-        let cooldowns = lane_cooldowns();
+        let cooldowns = self.lane_cooldowns_cached();
         self.inner
             .lanes
             .lanes
@@ -1826,24 +1901,53 @@ impl Manager {
         v
     }
 
+    /// The agent's timeline: the rows after `after_seq`, oldest first, up to `limit`
+    /// (`0` = [`MAX_TIMELINE_RETURN`], the hard cap). Only the slice the caller asked for is
+    /// copied under the agents lock; what is not resident is read from
+    /// `timelines/<id>.jsonl` once the lock is dropped (LA-C169, P1-11A).
     pub fn timeline(
         &self,
         id: &str,
         after_seq: u64,
         limit: usize,
     ) -> Result<(String, Vec<TimelineRow>), ManagerError> {
-        let agents = self.lock();
-        let a = agents
-            .get(id)
-            .ok_or_else(|| ManagerError::NotFound(id.to_string()))?;
-        let rows: Vec<TimelineRow> = a
-            .rows
-            .iter()
-            .filter(|r| r.seq > after_seq)
-            .take(if limit == 0 { usize::MAX } else { limit })
-            .cloned()
-            .collect();
-        Ok((a.record.epoch.clone(), rows))
+        let limit = if limit == 0 {
+            MAX_TIMELINE_RETURN
+        } else {
+            limit.min(MAX_TIMELINE_RETURN)
+        };
+        let (epoch, resident, oldest, loaded) = {
+            let agents = self.lock();
+            let a = agents
+                .get(id)
+                .ok_or_else(|| ManagerError::NotFound(id.to_string()))?;
+            (
+                a.record.epoch.clone(),
+                a.rows
+                    .iter()
+                    .filter(|r| r.seq > after_seq)
+                    .take(limit)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                a.rows.first().map(|r| r.seq),
+                a.rows_loaded,
+            )
+        };
+        // The resident window answers the request when the agent's rows are resident and reach
+        // back past `after_seq`. Anything else is read from the store here, outside the agents
+        // lock, and merged with what RAM holds but the store has not been given yet.
+        let covered = loaded && oldest.is_some_and(|o| o <= after_seq.saturating_add(1));
+        let rows = if covered {
+            resident
+        } else {
+            let mut rows = self.inner.store.load_rows_from(id, after_seq, limit)?;
+            rows.extend(resident);
+            rows.sort_by_key(|r| r.seq);
+            rows.dedup_by_key(|r| r.seq);
+            rows.truncate(limit);
+            rows
+        };
+        Ok((epoch, rows))
     }
 
     // -----------------------------------------------------------------------
@@ -1855,7 +1959,8 @@ impl Manager {
         });
     }
 
-    fn persist(&self, agent: &mut Agent) {
+    /// Bring the record's derived fields up to date. No I/O (LA-C169, P2-1).
+    fn sync_record(&self, agent: &mut Agent) {
         agent.record.last_status = agent.k.status;
         agent.record.requires_attention = agent.k.requires_attention;
         agent.record.attention_reason = agent.k.attention_reason;
@@ -1865,8 +1970,79 @@ impl Manager {
             agent.record.persistence = Some(s.persistence());
             agent.record.last_mode_id = s.current_mode();
         }
+    }
+
+    /// The rows the agent's timeline owes the store (LA-C169, P1-11A/P2-1): everything
+    /// appended since the last write, in order, and nothing twice — `durable_seq` moves with
+    /// the take, under the agents lock. A timeline replaced under the agent (a rewind) is
+    /// clamped to what is resident, which that write put on disk as a whole.
+    /// Called with the agents lock held; the rows are written by [`Manager::write_rows`].
+    ///
+    /// An agent that ended gives its rows back with the take: they are on disk by the time the
+    /// write runs, and [`Manager::hydrate`] reads the newest ones again if the agent is used.
+    fn take_owed(&self, agent: &mut Agent) -> (String, Vec<TimelineRow>) {
+        let resident_last = agent.rows.last().map(|r| r.seq).unwrap_or(0);
+        if resident_last > 0 && agent.durable_seq > resident_last {
+            agent.durable_seq = resident_last;
+        }
+        let rows: Vec<TimelineRow> = agent
+            .rows
+            .iter()
+            .filter(|r| r.seq > agent.durable_seq)
+            .cloned()
+            .collect();
+        if let Some(last) = rows.last() {
+            agent.durable_seq = last.seq;
+        }
+        if agent.k.status == AgentStatus::Closed || agent.record.archived_at.is_some() {
+            agent.rows.clear();
+            agent.rows.shrink_to_fit();
+            agent.rows_loaded = false;
+        }
+        (agent.record.id.clone(), rows)
+    }
+
+    /// The record and the rows a critical section owes the store, taken under the agents lock
+    /// so they can be written once it is dropped (LA-C169, P2-1).
+    fn take_pending(&self, agent: &mut Agent) -> (String, Vec<TimelineRow>, AgentRecord) {
+        self.sync_record(agent);
+        let (id, rows) = self.take_owed(agent);
+        (id, rows, agent.record.clone())
+    }
+
+    /// Save the agent's record and its owed rows. The paths that hold the agents lock take
+    /// [`Manager::take_pending`] and write with [`Manager::write_back`] after dropping it;
+    /// this is the synchronous form for the paths that mutate under the lock (LA-C169, P2-1).
+    fn persist(&self, agent: &mut Agent) {
+        let (id, rows) = {
+            self.sync_record(agent);
+            self.take_owed(agent)
+        };
+        self.write_rows(&id, &rows);
         if let Err(e) = self.inner.store.save(&agent.record) {
             tracing::error!(agent = %agent.record.id, error = %e, "failed to save agent");
+        }
+    }
+
+    /// Write what a critical section owes the store once the agents lock is dropped
+    /// (LA-C169, P2-1): the timeline rows in order, then the record. An agent deleted in the
+    /// meantime is left deleted — its record and its timeline file are gone.
+    fn write_back(&self, id: &str, rows: Vec<TimelineRow>, record: &AgentRecord) {
+        let gone = self.lock().get(id).is_none();
+        if gone {
+            return;
+        }
+        self.write_rows(id, &rows);
+        if let Err(e) = self.inner.store.save(record) {
+            tracing::error!(agent = id, error = %e, "failed to save agent");
+        }
+    }
+
+    fn write_rows(&self, id: &str, rows: &[TimelineRow]) {
+        for row in rows {
+            if let Err(e) = self.inner.store.append_row(id, row) {
+                tracing::error!(agent = id, error = %e, "failed to append timeline row");
+            }
         }
     }
 
@@ -1885,6 +2061,8 @@ impl Manager {
         self.append_row(agent, item, turn_id)
     }
 
+    /// One row on the timeline, in RAM. The store gets it from [`Manager::take_owed`] on the
+    /// next write, so no file syscall happens here under the agents lock (LA-C169, P2-1).
     fn append_row(&self, agent: &mut Agent, item: TimelineItem, turn_id: Option<String>) {
         // Every user message has an id, so a rewind can name it (a provider that echoes
         // the message brings its own).
@@ -1906,9 +2084,6 @@ impl Manager {
             item,
             turn_id,
         };
-        if let Err(e) = self.inner.store.append_row(&agent.record.id, &row) {
-            tracing::error!(agent = %agent.record.id, error = %e, "failed to append timeline row");
-        }
         if let TimelineItem::UserMessage { .. } = row.item {
             agent.record.last_user_message_at = Some(row.timestamp.clone());
         }
@@ -1925,6 +2100,27 @@ impl Manager {
             timestamp: row.timestamp.clone(),
         });
         agent.rows.push(row);
+        // LA-C169, P1-11A: the resident window is bounded.
+        Self::evict(agent);
+    }
+
+    /// Drop the oldest resident rows once the window has grown past twice
+    /// [`MAX_RESIDENT_ROWS`] (LA-C169, P1-11A). A row that has not reached the store yet is
+    /// never dropped: [`Manager::take_owed`] claims rows by `seq > durable_seq`, so a row
+    /// dropped before that claim would be lost for good.
+    fn evict(agent: &mut Agent) {
+        if !agent.rows_loaded || agent.rows.len() <= MAX_RESIDENT_ROWS * 2 {
+            return;
+        }
+        let mut cut = agent.rows.len() - agent.rows.len() / 2;
+        for (i, row) in agent.rows.iter().take(cut).enumerate() {
+            if row.seq > agent.durable_seq {
+                cut = i;
+                break;
+            }
+        }
+        agent.rows.drain(..cut);
+        agent.rows.shrink_to_fit();
     }
 
     fn forward(&self, agent: &Agent, event: StreamEvent) {
@@ -2158,9 +2354,14 @@ impl Manager {
                 agent.k.status,
                 AgentStatus::Idle | AgentStatus::Error | AgentStatus::Closed
             );
-        self.persist(agent);
+        // What the event owes the store is taken here and written once the agents lock is
+        // dropped (LA-C169, P2-1): a pump event never holds it across a syscall. The rows are
+        // claimed in order under the lock, so each one reaches the store exactly once, and an
+        // agent that ended gives its rows back with the take.
+        let owed = self.take_pending(agent);
         self.publish_state(agent);
         drop(agents);
+        self.write_back(&owed.0, owed.1, &owed.2);
         self.bump();
         if freed_slot {
             self.wake_queue();
@@ -2486,7 +2687,7 @@ impl Manager {
         }
         let mut config = session_config(&record, env);
         config.remote = remote_session.clone();
-        {
+        let owed = {
             let mut agents = self.lock();
             let mut agent = Agent {
                 k: AgentState::new(ext::is_session(&record.provider)),
@@ -2495,6 +2696,9 @@ impl Manager {
                 pending: Vec::new(),
                 active_turn: None,
                 rows: Vec::new(),
+                // Its own timeline, built here: resident from the first row (LA-C169, P1-11A).
+                rows_loaded: true,
+                durable_seq: 0,
                 capabilities: info.capabilities.clone(),
                 modes: info.modes.clone(),
                 echoes_user_message: info.echoes_user_message,
@@ -2507,14 +2711,19 @@ impl Manager {
                 rewinding: false,
                 released: false,
             };
-            self.persist(&mut agent);
+            // What the new agent owes the store is taken under the lock and written once it
+            // is dropped (LA-C169, P2-1).
+            let owed = self.take_pending(&mut agent);
             self.publish_state(&agent);
             agents.insert(id.clone(), agent);
             // In the table now: it counts as an agent, no longer as a reservation.
             if let Some(slot) = slot.as_mut() {
                 slot.commit();
             }
-        }
+            drop(agents);
+            owed
+        };
+        self.write_back(&owed.0, owed.1, &owed.2);
         // The start reservation (M2) goes back outside the agents lock: the reservation map is
         // taken after the agents lock is dropped, never under it (LA-C156). From here the agent
         // counts as executing and the reservation no longer does.
@@ -2565,8 +2774,43 @@ impl Manager {
         Ok(snap)
     }
 
+    /// Read an agent's newest rows back into RAM (LA-C169, P1-11A). The read happens here,
+    /// with no agents lock held: the window costs one small read of the end of the timeline,
+    /// whatever its length, and rows appended while the timeline was not resident stay.
+    fn hydrate(&self, id: &str) {
+        if self.lock().get(id).is_some_and(|a| a.rows_loaded) {
+            return;
+        }
+        let rows = match self.inner.store.load_rows_tail(id, MAX_RESIDENT_ROWS) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(agent = id, error = %e, "timeline not read back");
+                return;
+            }
+        };
+        let mut agents = self.lock();
+        let Some(agent) = agents.get_mut(id) else {
+            return;
+        };
+        if agent.rows_loaded {
+            return;
+        }
+        let mut merged = rows;
+        for row in &agent.rows {
+            merged.push(row.clone());
+        }
+        merged.sort_by_key(|r| r.seq);
+        merged.dedup_by_key(|r| r.seq);
+        agent.rows = merged;
+        agent.rows_loaded = true;
+        Self::evict(agent);
+    }
+
     /// Load a closed agent's session again (Paseo `ensureAgentLoaded`).
     async fn ensure_loaded(&self, id: &str) -> Result<Arc<dyn Session>, ManagerError> {
+        // Its timeline comes back with it: a run reads the agent's history, and a rewind
+        // looks for its message there (LA-C169, P1-11A).
+        self.hydrate(id);
         let (record, released) = {
             let mut agents = self.lock();
             let agent = agents
@@ -2637,7 +2881,12 @@ impl Manager {
     fn guidelines_dir(&self, id: &str) -> Option<PathBuf> {
         let agents = self.lock();
         let a = agents.get(id)?;
-        if !a.rows.is_empty() || a.record.guidelines_hash.is_some() {
+        // The agent has a history when it was given a prompt or its timeline is resident: a
+        // restored agent holds no rows, so the record is what says so (LA-C169, P1-11A).
+        if !a.rows.is_empty()
+            || a.record.last_user_message_at.is_some()
+            || a.record.guidelines_hash.is_some()
+        {
             return None;
         }
         let r = &a.record;
@@ -3101,6 +3350,26 @@ impl Manager {
         Ok(())
     }
 
+    /// The last assistant message an agent produced (LA-C169, P1-11A): from its resident rows
+    /// when it holds them, else from the end of its stored timeline, read here with no agents
+    /// lock held and without holding a whole history for one message.
+    fn last_assistant_message(&self, id: &str) -> Option<String> {
+        let (resident, text) = {
+            let agents = self.lock();
+            let a = agents.get(id)?;
+            (a.rows_loaded, last_assistant_text(&a.rows))
+        };
+        if resident {
+            return text;
+        }
+        let tail = self
+            .inner
+            .store
+            .load_rows_tail(id, MAX_RESIDENT_ROWS)
+            .ok()?;
+        last_assistant_text(&tail)
+    }
+
     /// Paseo `waitForFinish`: until the agent stops running, needs permission,
     /// or `timeout` passes (`None` = no limit). With `gate`, also until the
     /// finished-run gate has checked the run (and any auto-fix rounds are done).
@@ -3149,13 +3418,18 @@ impl Manager {
                     }
                 };
                 if let Some(status) = status {
-                    return Ok(WaitResult {
+                    let outcome = WaitResult {
                         status,
                         error: (status == "error")
                             .then(|| a.record.last_error.clone())
                             .flatten(),
-                        last_message: last_assistant_text(&a.rows),
+                        last_message: None,
                         final_snapshot: Self::snapshot_of(a),
+                    };
+                    drop(agents);
+                    return Ok(WaitResult {
+                        last_message: self.last_assistant_message(&id),
+                        ..outcome
                     });
                 }
             }
@@ -3167,11 +3441,16 @@ impl Manager {
                         let a = agents
                             .get(&id)
                             .ok_or_else(|| ManagerError::NotFound(id.clone()))?;
-                        return Ok(WaitResult {
+                        let outcome = WaitResult {
                             status: "timeout",
                             error: None,
-                            last_message: last_assistant_text(&a.rows),
+                            last_message: None,
                             final_snapshot: Self::snapshot_of(a),
+                        };
+                        drop(agents);
+                        return Ok(WaitResult {
+                            last_message: self.last_assistant_message(&id),
+                            ..outcome
                         });
                     }
                 }
@@ -3245,23 +3524,46 @@ impl Manager {
     /// The text a failed attempt is classified on: the error and the last system
     /// error item (which carries the provider's code, e.g. `code: quota`).
     fn failure_text(&self, id: &str) -> String {
-        let agents = self.lock();
-        let Some(a) = agents.get(id) else {
-            return String::new();
+        let (error, last_system, resident) = {
+            let agents = self.lock();
+            let Some(a) = agents.get(id) else {
+                return String::new();
+            };
+            (
+                a.record.last_error.clone(),
+                Self::last_system_error(&a.rows),
+                a.rows_loaded,
+            )
         };
-        let last_system = a.rows.iter().rev().find_map(|r| match &r.item {
+        // An agent that holds no rows of its timeline (a restart brought it back, or it was
+        // closed) is read from the store here, with no agents lock held (LA-C169, P1-11A).
+        let last_system = match last_system {
+            Some(t) => Some(t),
+            None if resident => None,
+            None => self
+                .inner
+                .store
+                .load_rows_tail(id, MAX_RESIDENT_ROWS)
+                .ok()
+                .and_then(|rows| Self::last_system_error(&rows)),
+        };
+        format!(
+            "{}\n{}",
+            error.as_deref().unwrap_or_default(),
+            last_system.unwrap_or_default()
+        )
+    }
+
+    /// The last `[System Error]` item of a timeline: the provider's code travels in it.
+    fn last_system_error(rows: &[TimelineRow]) -> Option<String> {
+        rows.iter().rev().find_map(|r| match &r.item {
             TimelineItem::AssistantMessage { text, .. }
                 if text.starts_with(lucina_agents::events::SYSTEM_ERROR_PREFIX) =>
             {
                 Some(text.clone())
             }
             _ => None,
-        });
-        format!(
-            "{}\n{}",
-            a.record.last_error.clone().unwrap_or_default(),
-            last_system.unwrap_or_default()
-        )
+        })
     }
 
     async fn worktree_status(cwd: &str) -> Option<String> {
@@ -3382,6 +3684,109 @@ impl Manager {
     }
 
     /// Stop every running turn and close every session, all at once (shutdown).
+    /// One maintenance pass (LA-C169, P1-11B): the store's hygiene, the workspaces whose
+    /// directory is gone and the ended agents past their retention, the timelines those ended
+    /// agents no longer need in RAM, and a WAL checkpoint.
+    ///
+    /// The workspace registry in memory is left alone: a pruned row is gone from the store and
+    /// the registry is rebuilt from it at the next start.
+    pub fn run_maintenance(&self) {
+        let mut active: HashSet<String> = self.live_session_workspaces();
+        {
+            let agents = self.lock();
+            active.extend(
+                agents
+                    .values()
+                    .filter(|a| {
+                        matches!(
+                            a.k.status,
+                            AgentStatus::Initializing | AgentStatus::Idle | AgentStatus::Running
+                        )
+                    })
+                    .filter_map(|a| a.record.workspace_id.clone()),
+            );
+        }
+        match self.inner.store.prune_orphaned_workspaces(&active) {
+            Ok(removed) if !removed.is_empty() => {
+                tracing::info!(
+                    count = removed.len(),
+                    "pruned workspaces whose directory is gone"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "workspaces not pruned"),
+        }
+        match self
+            .inner
+            .store
+            .prune_old_agents(AGENT_RETENTION_DAYS, AGENT_KEEP_MIN)
+        {
+            Ok(removed) if !removed.is_empty() => {
+                let count = removed.len();
+                {
+                    let mut agents = self.lock();
+                    for id in &removed {
+                        agents.remove(id);
+                        let _ = self.inner.bus.send(BusEvent::AgentDeleted {
+                            agent_id: id.clone(),
+                        });
+                    }
+                }
+                for id in &removed {
+                    self.dequeue(id);
+                }
+                tracing::info!(count, "pruned ended agents past their retention");
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "agents not pruned"),
+        }
+        // An ended agent's timeline goes back to the disk it came from (LA-C169, P1-11A). What
+        // it owes the store is written once the agents lock is dropped.
+        let mut owed = Vec::new();
+        {
+            let mut agents = self.lock();
+            for a in agents.values_mut() {
+                let ended = a.k.status == AgentStatus::Closed || a.record.archived_at.is_some();
+                if !ended || a.rows.is_empty() {
+                    continue;
+                }
+                if a.rows.iter().any(|r| r.seq > a.durable_seq) {
+                    owed.push(self.take_pending(a));
+                } else {
+                    a.rows.clear();
+                    a.rows.shrink_to_fit();
+                    a.rows_loaded = false;
+                }
+            }
+        }
+        for (id, rows, record) in owed {
+            self.write_back(&id, rows, &record);
+        }
+        if let Err(e) = self.inner.store.maintenance() {
+            tracing::warn!(error = %e, "the store was not maintained");
+        }
+    }
+
+    /// The periodic maintenance pass (the daemon starts it; tests call `run_maintenance`).
+    pub fn spawn_maintenance(&self) {
+        let manager = self.clone();
+        tokio::spawn(async move {
+            let mut closing = manager.closing();
+            // The first pass waits for the start-up load and the sweeps to settle.
+            tokio::select! {
+                _ = tokio::time::sleep(MAINTENANCE_STARTUP_DELAY) => {}
+                _ = closing.wait_for(|c| *c) => return,
+            }
+            loop {
+                manager.run_maintenance();
+                tokio::select! {
+                    _ = tokio::time::sleep(MAINTENANCE_EVERY) => {}
+                    _ = closing.wait_for(|c| *c) => return,
+                }
+            }
+        });
+    }
+
     pub async fn shutdown(&self) {
         let sessions: Vec<Arc<dyn Session>> = self
             .lock()
@@ -3608,5 +4013,489 @@ mod tests {
     #[test]
     fn non_rust_workspace_gets_neither_variable() {
         assert!(target_env("SecretaryIOS", false, false).is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // LA-C169: the bounded timeline window, off-mutex persistence and retention.
+
+    fn row(seq: u64, text: &str) -> TimelineRow {
+        TimelineRow {
+            seq,
+            timestamp: "2026-12-21T00:00:00.000Z".to_string(),
+            item: TimelineItem::AssistantMessage {
+                text: text.to_string(),
+                message_id: None,
+            },
+            turn_id: None,
+        }
+    }
+
+    fn seqs(rows: &[TimelineRow]) -> Vec<u64> {
+        rows.iter().map(|r| r.seq).collect()
+    }
+
+    fn record(id: &str, status: AgentStatus, created_at: &str) -> AgentRecord {
+        AgentRecord {
+            id: id.to_string(),
+            provider: crate::mock::MOCK_ID.to_string(),
+            cwd: std::env::temp_dir().display().to_string(),
+            workspace_id: None,
+            created_at: created_at.to_string(),
+            updated_at: created_at.to_string(),
+            last_activity_at: None,
+            last_user_message_at: None,
+            title: None,
+            labels: Default::default(),
+            last_status: status,
+            last_mode_id: None,
+            config: Default::default(),
+            runtime_info: None,
+            persistence: None,
+            last_error: None,
+            last_usage: None,
+            requires_attention: false,
+            attention_reason: None,
+            attention_timestamp: None,
+            internal: false,
+            archived_at: None,
+            idempotency_key: None,
+            epoch: "e1".to_string(),
+            gate: None,
+            gate_request: None,
+            external: false,
+            owner_device_id: None,
+            host: None,
+            seed_context: None,
+            guidelines_hash: None,
+            project_memory_hash: None,
+        }
+    }
+
+    fn workspace(id: &str, cwd: &str) -> WorkspaceRecord {
+        WorkspaceRecord {
+            workspace_id: id.to_string(),
+            project_id: "prj_0123456789abcdef".to_string(),
+            cwd: cwd.to_string(),
+            kind: lucina_agents::workspace::WorkspaceKind::Worktree,
+            display_name: id.to_string(),
+            title: None,
+            branch: None,
+            base_ref: None,
+            base_sha: None,
+            main_repo_root: None,
+            owned_worktree: true,
+            created_at: "2026-12-01T00:00:00.000Z".to_string(),
+            updated_at: "2026-12-01T00:00:00.000Z".to_string(),
+            archived_at: None,
+            pinned_at: None,
+            labels: Vec::new(),
+            untrusted_source: None,
+            background: false,
+            setup: None,
+            port: None,
+            auto_name: None,
+            removed_reason: None,
+            parent_workspace_id: None,
+        }
+    }
+
+    fn days_ago(n: i64) -> String {
+        (chrono::Utc::now() - chrono::Duration::days(n))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+
+    fn manager_at(state: &std::path::Path) -> Manager {
+        Manager::open(
+            Store::open(state).unwrap(),
+            vec![Arc::new(crate::mock::MockProvider) as Arc<dyn Provider>],
+            LaneConfig::default(),
+        )
+        .unwrap()
+    }
+
+    fn manager(dir: &tempfile::TempDir) -> Manager {
+        manager_at(&dir.path().join("state"))
+    }
+
+    /// `timelines/<id>.jsonl` under the store's directory: the store keeps that path to itself.
+    fn timeline_file(state: &std::path::Path, id: &str) -> PathBuf {
+        state.join("timelines").join(format!("{id}.jsonl"))
+    }
+
+    /// A create on the mock provider whose answer settles at once, so a turn costs no sleeping.
+    fn request(prompt: Option<&str>) -> CreateRequest {
+        let mut feature_values = Map::new();
+        feature_values.insert("mockAssistantResponse".into(), Value::from("done"));
+        CreateRequest {
+            provider: crate::mock::MOCK_ID.to_string(),
+            cwd: std::env::temp_dir().display().to_string(),
+            prompt: prompt.map(str::to_string),
+            feature_values,
+            ..CreateRequest::default()
+        }
+    }
+
+    /// An agent with no prompt: idle, and holding no timeline row.
+    async fn create_idle(m: &Manager) -> String {
+        m.create(request(None)).await.unwrap().id
+    }
+
+    /// Wait until the agent is idle and its rows are on disk: `wait` answers on the generation
+    /// bump, which [`Manager::on_event`] sends after it has written what it owed.
+    async fn settled(m: &Manager, id: &str) {
+        let out = m
+            .wait(id, Some(Duration::from_secs(20)), false)
+            .await
+            .unwrap_or_else(|e| panic!("the turn of {id} never settled: {e:?}"));
+        assert_eq!(out.final_snapshot.status, AgentStatus::Idle);
+    }
+
+    /// The resident window is bounded (LA-C169, P1-11A): past twice [`MAX_RESIDENT_ROWS`] the
+    /// oldest rows go, and only what the store has not been given stays. What is owed is
+    /// written and the timeline still reads back whole.
+    #[tokio::test]
+    async fn the_resident_window_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = manager(&dir);
+        let id = create_idle(&m).await;
+        // 1202 rows, the store written every hundred as a run would leave it.
+        for i in 0..1202u64 {
+            let item = TimelineItem::AssistantMessage {
+                text: format!("m{i}"),
+                message_id: None,
+            };
+            let mut agents = m.lock();
+            let agent = agents.get_mut(&id).unwrap();
+            m.append_row(agent, item, None);
+            if (i + 1) % 100 == 0 {
+                m.persist(agent);
+            }
+        }
+        let (resident, loaded, durable) = {
+            let agents = m.lock();
+            let agent = agents.get(&id).unwrap();
+            (agent.rows.clone(), agent.rows_loaded, agent.durable_seq)
+        };
+        assert!(loaded);
+        assert!(
+            resident.len() <= MAX_RESIDENT_ROWS * 2,
+            "{} resident rows",
+            resident.len()
+        );
+        assert!(
+            resident.windows(2).all(|w| w[1].seq == w[0].seq + 1),
+            "the window is the newest rows, in order"
+        );
+        assert_eq!(resident.first().map(|r| r.seq), Some(502));
+        assert_eq!(resident.last().map(|r| r.seq), Some(1202));
+        assert_eq!(durable, 1200, "the last hundred rows are still owed");
+        assert_eq!(
+            m.inner.store.load_rows(&id).unwrap().len(),
+            1200,
+            "what was owed reached the store, once"
+        );
+        // The window and what is owed together are the whole timeline.
+        let (_, timeline) = m.timeline(&id, 0, 0).unwrap();
+        assert_eq!(seqs(&timeline), (1..=1202).collect::<Vec<u64>>());
+        // And the owed rows are written when they are taken.
+        {
+            let mut agents = m.lock();
+            m.persist(agents.get_mut(&id).unwrap());
+        }
+        assert_eq!(m.inner.store.load_rows(&id).unwrap().len(), 1202);
+    }
+
+    /// [`Manager::timeline`] never hands back more than [`MAX_TIMELINE_RETURN`] rows, and reads
+    /// what is not resident from the store instead of filling RAM with it (LA-C169, P1-11A).
+    #[tokio::test]
+    async fn the_timeline_return_is_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = manager(&dir);
+        let id = create_idle(&m).await;
+        for seq in 1..=2500u64 {
+            m.inner
+                .store
+                .append_row(&id, &row(seq, &format!("m{seq}")))
+                .unwrap();
+        }
+        let (epoch, rows) = m.timeline(&id, 0, 0).unwrap();
+        assert!(!epoch.is_empty());
+        assert_eq!(rows.len(), MAX_TIMELINE_RETURN, "0 asks for the cap");
+        assert_eq!(seqs(&rows).first(), Some(&1));
+        assert_eq!(seqs(&rows).last(), Some(&(MAX_TIMELINE_RETURN as u64)));
+        assert_eq!(
+            m.timeline(&id, 0, 5000).unwrap().1.len(),
+            MAX_TIMELINE_RETURN,
+            "a bigger ask is capped too"
+        );
+        assert_eq!(seqs(&m.timeline(&id, 0, 5).unwrap().1), vec![1, 2, 3, 4, 5]);
+        assert_eq!(
+            seqs(&m.timeline(&id, 2495, 0).unwrap().1),
+            (2496..=2500).collect::<Vec<u64>>()
+        );
+        assert_eq!(
+            {
+                let agents = m.lock();
+                agents.get(&id).unwrap().rows.len()
+            },
+            0,
+            "the rows were read from the store, not kept in RAM"
+        );
+    }
+
+    /// A restart reads no timeline into RAM (LA-C169, P1-11A): the record comes back, the last
+    /// sequence number is read, the timeline answers from the store, and the numbering carries
+    /// on without reusing a sequence or writing a row twice.
+    #[tokio::test]
+    async fn a_restart_reads_no_timeline_into_ram() {
+        let dir = tempfile::tempdir().unwrap();
+        let id;
+        let stored_before;
+        {
+            let m = manager(&dir);
+            id = m.create(request(Some("first"))).await.unwrap().id;
+            settled(&m, &id).await;
+            stored_before = m.inner.store.load_rows(&id).unwrap();
+            assert!(!stored_before.is_empty(), "the turn left rows");
+            let (resident, loaded) = {
+                let agents = m.lock();
+                let agent = agents.get(&id).unwrap();
+                (agent.rows.len(), agent.rows_loaded)
+            };
+            assert!(loaded, "the rows of a live agent are resident");
+            assert_eq!(resident, stored_before.len());
+            m.shutdown().await;
+        }
+        let m = manager(&dir);
+        let (rows, loaded, durable) = {
+            let agents = m.lock();
+            let agent = agents.get(&id).unwrap();
+            (agent.rows.len(), agent.rows_loaded, agent.durable_seq)
+        };
+        assert_eq!((rows, loaded), (0, false), "nothing is resident at startup");
+        assert_eq!(
+            durable,
+            stored_before.last().map(|r| r.seq).unwrap_or(0),
+            "the last sequence number is read"
+        );
+        let (_, timeline) = m.timeline(&id, 0, 0).unwrap();
+        assert_eq!(
+            seqs(&timeline),
+            seqs(&stored_before),
+            "the timeline still answers"
+        );
+        m.send(&id, "again", ActiveTurnBehavior::Interrupt)
+            .await
+            .unwrap();
+        settled(&m, &id).await;
+        let after = m.inner.store.load_rows(&id).unwrap();
+        assert!(
+            after.windows(2).all(|w| w[1].seq > w[0].seq),
+            "the numbering continues: {:?}",
+            seqs(&after)
+        );
+        assert!(
+            after.len() > stored_before.len(),
+            "new turn rows appended after restart: before={} after={}",
+            stored_before.len(),
+            after.len()
+        );
+        m.shutdown().await;
+    }
+
+    /// An agent that ended gives its rows back (LA-C169, P1-11A): they are on disk, RAM holds
+    /// none of them, and a later read brings the window back.
+    #[tokio::test]
+    async fn an_ended_agent_gives_its_rows_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = manager(&dir);
+        let id = m.create(request(Some("first"))).await.unwrap().id;
+        settled(&m, &id).await;
+        let stored = m.inner.store.load_rows(&id).unwrap();
+        assert!(!stored.is_empty());
+        m.archive(&id).await.unwrap();
+        let (rows, loaded) = {
+            let agents = m.lock();
+            let agent = agents.get(&id).unwrap();
+            (agent.rows.len(), agent.rows_loaded)
+        };
+        assert_eq!((rows, loaded), (0, false), "archiving gave the rows back");
+        assert_eq!(
+            m.inner.store.load_rows(&id).unwrap().len(),
+            stored.len(),
+            "they are on disk"
+        );
+        // A read brings the window back, and the rows it holds are the newest ones.
+        m.hydrate(&id);
+        let resident = {
+            let agents = m.lock();
+            let agent = agents.get(&id).unwrap();
+            (agent.rows.clone(), agent.rows_loaded, agent.durable_seq)
+        };
+        assert!(resident.1);
+        assert_eq!(seqs(&resident.0), seqs(&stored));
+        assert_eq!(resident.2, stored.last().map(|r| r.seq).unwrap_or(0));
+        // And they are not written a second time.
+        {
+            let mut agents = m.lock();
+            m.persist(agents.get_mut(&id).unwrap());
+        }
+        assert_eq!(m.inner.store.load_rows(&id).unwrap().len(), stored.len());
+    }
+
+    /// A create and a turn are on disk when the call answers (LA-C169, P2-1): the record and
+    /// its rows are written with the agents lock dropped, so a reader never waits on the writer.
+    #[tokio::test]
+    async fn a_new_agent_and_its_turn_are_on_disk_when_the_call_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = manager(&dir);
+        let id = m.create(request(Some("first"))).await.unwrap().id;
+        let saved = m
+            .inner
+            .store
+            .load_all()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == id)
+            .expect("the record is saved by create");
+        assert_eq!(saved.provider, crate::mock::MOCK_ID);
+        assert_eq!(saved.cwd, std::env::temp_dir().display().to_string());
+        settled(&m, &id).await;
+        let rows = m.inner.store.load_rows(&id).unwrap();
+        assert!(!rows.is_empty(), "the turn's rows are written");
+        assert!(
+            rows.windows(2).all(|w| w[1].seq > w[0].seq),
+            "in order: {:?}",
+            seqs(&rows)
+        );
+        // The agent is not deleted under a write: a record written after a delete stays deleted.
+        m.delete(&id).await.unwrap();
+        assert!(
+            m.inner.store.load_all().unwrap().iter().all(|r| r.id != id),
+            "the delete is not overwritten"
+        );
+        assert!(!timeline_file(&dir.path().join("state"), &id).exists());
+    }
+
+    /// One maintenance pass (LA-C169, P1-11B): the workspace rows whose directory is gone go,
+    /// the ended agents past their retention go with their timelines, the write-ahead log is
+    /// checkpointed, and the live agents are left alone.
+    #[tokio::test]
+    async fn maintenance_prunes_what_the_host_no_longer_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("state");
+        let m = manager_at(&store_dir);
+        let live = create_idle(&m).await;
+        let gone = dir.path().join("wt-gone");
+        m.inner
+            .store
+            .save_workspace(&workspace("wks-gone", gone.to_str().unwrap()))
+            .unwrap();
+        let here = dir.path().join("wt-here");
+        std::fs::create_dir(&here).unwrap();
+        m.inner
+            .store
+            .save_workspace(&workspace("wks-here", here.to_str().unwrap()))
+            .unwrap();
+        // 205 ended agents from before the retention: the newest 200 are kept whatever their age.
+        for i in 0..205u32 {
+            let id = format!("agt-old-{i:03}");
+            m.inner
+                .store
+                .save(&record(
+                    &id,
+                    AgentStatus::Closed,
+                    &days_ago((310 - i) as i64),
+                ))
+                .unwrap();
+            m.inner.store.append_row(&id, &row(1, "m")).unwrap();
+        }
+        let wal = store_dir.join("agents.db-wal");
+        assert!(
+            wal.metadata().unwrap().len() > 0,
+            "the writes are in the log"
+        );
+        m.run_maintenance();
+        assert_eq!(wal.metadata().unwrap().len(), 0, "the log was checkpointed");
+        let workspaces: HashSet<String> = m
+            .inner
+            .store
+            .load_workspaces()
+            .unwrap()
+            .iter()
+            .map(|w| w.workspace_id.clone())
+            .collect();
+        assert!(
+            !workspaces.contains("wks-gone"),
+            "the row whose directory is gone went"
+        );
+        assert!(
+            workspaces.contains("wks-here"),
+            "the row whose directory is there stayed"
+        );
+        let left: HashSet<String> = m
+            .inner
+            .store
+            .load_all()
+            .unwrap()
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        assert_eq!(left.len(), 200, "the live agent and the newest 200");
+        assert!(left.contains(&live));
+        assert!(!left.contains("agt-old-005"));
+        assert!(left.contains("agt-old-006"));
+        assert!(
+            !timeline_file(&store_dir, "agt-old-000").exists(),
+            "the timeline of a dropped agent goes with it"
+        );
+        assert!(timeline_file(&store_dir, "agt-old-006").exists());
+        // The live agent is untouched, in RAM and on disk.
+        assert!(m.snapshot(&live).is_ok());
+        let resident = {
+            let agents = m.lock();
+            let agent = agents.get(&live).unwrap();
+            (agent.rows.len(), agent.rows_loaded)
+        };
+        assert!(resident.1, "a live agent keeps its window");
+        assert_eq!(resident.0, 0);
+    }
+
+    /// The lane cooldown scan is a directory walk of the owner's cache, so it happens at most
+    /// once per [`COOLDOWN_TTL`] (LA-C169, P3) and the polls of `GET /providers` reuse it.
+    #[tokio::test]
+    async fn the_lane_cooldown_scan_happens_once_per_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = manager(&dir);
+        let first = m.lane_cooldowns_cached();
+        let (scanned, cached) = {
+            let c = m.inner.cooldowns.lock().unwrap();
+            (c.scanned.is_some(), c.map.len())
+        };
+        assert!(scanned, "the first call walked the directory");
+        assert_eq!(cached, first.len());
+        let lane = "la-c169-cached-lane".to_string();
+        {
+            let mut c = m.inner.cooldowns.lock().unwrap();
+            c.map.insert(
+                lane.clone(),
+                Cooldown {
+                    cooling: true,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(
+            m.lane_cooldowns_cached().get(&lane).map(|c| c.cooling),
+            Some(true),
+            "inside the TTL the cached scan is reused"
+        );
+        {
+            m.inner.cooldowns.lock().unwrap().scanned = None;
+        }
+        assert!(
+            !m.lane_cooldowns_cached().contains_key(&lane),
+            "past the TTL the directory is walked again"
+        );
     }
 }

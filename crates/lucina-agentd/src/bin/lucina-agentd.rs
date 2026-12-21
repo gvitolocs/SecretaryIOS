@@ -133,6 +133,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     manager.spawn_scheduler();
     manager.spawn_finish_watcher();
     manager.spawn_indexer();
+    // LA-C169, P1-11B: the store's hygiene, on a timer (and once more as the daemon stops).
+    manager.spawn_maintenance();
     let bridge = lucina_agentd::approvals_bridge::spawn_from_env(&manager);
 
     if let Some(dir) = socket.parent() {
@@ -194,6 +196,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Provider processes get up to 4 s (each closes with a 3 s grace): 3 + 4 s stays
     // under the unit's 10 s stop timeout.
     let _ = tokio::time::timeout(Duration::from_secs(4), manager.shutdown()).await;
+    // LA-C169, P1-11B: the WAL is checkpointed and truncated on the way out, so the state dir
+    // is left as one database and not a database plus its 64 MB log.
+    manager.run_maintenance();
     let _ = std::fs::remove_file(&socket);
     Ok(())
 }
