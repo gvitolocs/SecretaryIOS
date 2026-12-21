@@ -5,9 +5,12 @@
 //! of the run's pinned branch and the spec (the shared guidelines first), each scanned by
 //! gitleaks before anything is sent (any finding, or a scanner that fails, and nothing goes).
 //! What comes back is a bundle of that branch's new commits over ssh's stdout, fetched into the
-//! nezopt worktree and landed only on the pinned branch. Verify, diffgate, review and merge
-//! stay on nezopt. A run that loses the host is `suspended`, never failed: `lagent work resume`
-//! picks it up on the host, or with `--here` on nezopt through `lane`.
+//! nezopt worktree and kept at `refs/lucina/remote/<job>` before it is judged: gitleaks over the
+//! range that is new, then the owner's own `diffgate`, both asked while the branch still points
+//! where the owner left it, and only after both say yes is the pinned branch fast-forwarded (a
+//! refusal, or a check that cannot answer, keeps the commits and fails the run). Verify, review and
+//! merge stay on nezopt. A run that loses the host is `suspended`, never failed: `lagent work
+//! resume` picks it up on the host, or with `--here` on nezopt through `lane`.
 
 use super::*;
 use crate::hosts::{self, Host, RemoteExit, RemoteInfo};
@@ -18,6 +21,10 @@ const PROBE_LIMIT: Duration = Duration::from_secs(2);
 const PROBE_EVERY: Duration = Duration::from_secs(60);
 /// How long the question about a host's tools may take.
 const TOOLS_LIMIT: Duration = Duration::from_secs(15);
+/// How long the question about its free room may take. It is asked while the placement lock is
+/// held, so a host that will not answer has to stop being asked soon: `df` of a mounted directory
+/// answers in a moment or the machine is in trouble.
+const SPACE_LIMIT: Duration = Duration::from_secs(10);
 /// How long a short ssh call (info, remove) may take.
 const SSH_SHORT: Duration = Duration::from_secs(120);
 /// How long sending or fetching a bundle may take.
@@ -29,6 +36,22 @@ const SSH_GRACE: Duration = Duration::from_secs(300);
 const VERIFY_LIMIT: Duration = Duration::from_secs(3600);
 /// How long `git bundle`, `git clone` and gitleaks may take on nezopt.
 const LOCAL_LIMIT: Duration = Duration::from_secs(900);
+/// How long the owner's gate may take over commits that came back. The gate takes the whole
+/// range a host was asked to work on, so it is slower than a single file check; past this it is
+/// out of the way, and the run has kept its commits rather than merged unchecked ones.
+const GATE_LIMIT: Duration = Duration::from_secs(600);
+/// How long a suspended run keeps its place on a host. Its Qoder may still be running there and
+/// agentd cannot tell without asking, but a run nobody takes up again is somebody else's slot on
+/// a machine that is not the coordinator's, kept for ever.
+pub(in crate::manager) const SUSPENDED_SLOT_TTL: Duration = Duration::from_secs(24 * 3600);
+/// How old a terminal run's directory on a host has to be before the sweep removes it: a day, so
+/// the owner can still look at what the host left after a run that ended dirty or refused.
+const SWEEP_IDLE: Duration = Duration::from_secs(24 * 3600);
+/// How often one host is swept. The sweep is a `find` over the work root: no reason to ask twice
+/// an hour.
+const SWEEP_EVERY: Duration = Duration::from_secs(3600);
+/// What `LUCINA_AGENTD_WORK_MIN_FREE_KIB` defaults to: room for a clone, a bundle and a build.
+pub(in crate::manager) const MIN_FREE_KIB: u64 = 2 * 1024 * 1024;
 
 /// A host's answer about the tools a remote run needs, and when it came.
 #[derive(Debug, Clone)]
@@ -127,10 +150,21 @@ enum Landing {
     Missing(String),
 }
 
-/// The runs that hold a place on a host: the unfinished ones, and the suspended ones, whose
-/// Qoder may still be running there (agentd cannot tell until it asks the host).
+/// The runs that hold a place on a host: the unfinished ones, and the suspended ones younger than
+/// [`SUSPENDED_SLOT_TTL`]. A suspended run's Qoder may still be working there, so its place is
+/// kept; one nobody takes up again within a day is left to the sweep, and its slot is someone
+/// else's. A suspend that carries no end time at all keeps its place: an age that cannot be read
+/// is never old enough to throw away a run that may still be on the host.
 fn holds_place(j: &WorkJob, host: &str) -> bool {
-    j.host.as_deref() == Some(host) && (!j.state.is_terminal() || j.state == WorkState::Suspended)
+    if j.host.as_deref() != Some(host) {
+        return false;
+    }
+    if !j.state.is_terminal() {
+        return true;
+    }
+    j.state == WorkState::Suspended
+        && age_secs(j.ended_at.as_deref().unwrap_or(&j.created_at))
+            .is_none_or(|age| age < SUSPENDED_SLOT_TTL.as_secs() as i64)
 }
 
 /// The compare-and-set of a resume: the job must still be suspended on `host` at the moment
@@ -228,9 +262,9 @@ impl Manager {
     }
 
     /// Where a start that names `host` goes: the probe, the host's tools (asked before the
-    /// lock, by [`Manager::check_tools`]) and the count. A host that is down, lacks a tool or
-    /// is full is a [`Placement::Fallback`]. The caller holds the placement lock until the job is
-    /// saved.
+    /// lock, by [`Manager::check_tools`]), the room its work root has and the count. A host that
+    /// is down, lacks a tool, has no room or is full is a [`Placement::Fallback`]. The caller
+    /// holds the placement lock until the job is saved.
     pub(in crate::manager) async fn place(
         &self,
         host: Host,
@@ -252,7 +286,50 @@ impl Manager {
                 host.max_runs
             ));
         }
+        // Room is asked last: it is the one part of the placement that costs the host a call, and
+        // a host that cannot take the run anyway need not be asked for its disk.
+        if let Err(why) = self.host_room(&host).await {
+            return Placement::Fallback(format!("{name} {why}: ran on {here}"));
+        }
         Placement::Host(host, timeout)
+    }
+
+    /// Whether the host's work root has the room a run needs: a bundle, a clone, and whatever
+    /// `cargo` writes under it. Asking is one short call, and no answer is no room — a host that
+    /// will not say is a host whose disk agentd cannot trust. `min_free_kib` of 0 turns the check
+    /// off (`LUCINA_AGENTD_WORK_MIN_FREE_KIB`).
+    async fn host_room(&self, host: &Host) -> Result<(), String> {
+        let need = self.work().min_free_kib;
+        if need == 0 {
+            return Ok(());
+        }
+        let out = self
+            .ssh(
+                host,
+                &hosts::space_cmd(host),
+                Input::None,
+                None,
+                SPACE_LIMIT,
+            )
+            .await
+            .map_err(|_| {
+                format!(
+                    "did not answer the check for its free space in {}",
+                    host.work_root
+                )
+            })?;
+        match hosts::parse_space(&out.stdout) {
+            Some(free) if free >= need => Ok(()),
+            Some(free) => Err(format!(
+                "has {} KiB free in {}, less than the {} KiB a run needs",
+                free, host.work_root, need
+            )),
+            None => Err(format!(
+                "did not say what is free in its work root {}: {}",
+                host.work_root,
+                why(&out)
+            )),
+        }
     }
 
     /// What a start knows about the host's tools: the poller's last answer while it is fresh.
@@ -302,7 +379,9 @@ impl Manager {
     }
 
     /// Asks the host about its tools on a task of its own, at most one question at a time per
-    /// host, and keeps the answer, ok or not, with its time.
+    /// host, and keeps the answer, ok or not, with its time. `None` from [`Manager::ask_tools`]
+    /// is no answer at all: the old one is dropped rather than kept and believed, because a
+    /// connection that broke says nothing about what the host has.
     pub(in crate::manager) fn refresh_tools(&self, host: &Host) {
         let fresh = self
             .work()
@@ -323,17 +402,22 @@ impl Manager {
         let (m, host) = (self.clone(), host.clone());
         tokio::spawn(async move {
             let answer = m.ask_tools(&host).await;
-            m.work()
-                .tools
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(
-                    host.name.clone(),
-                    ToolsAnswer {
-                        answer,
-                        when: Instant::now(),
-                    },
-                );
+            let mut tools = m.work().tools.lock().unwrap_or_else(|p| p.into_inner());
+            match answer {
+                Some(answer) => {
+                    tools.insert(
+                        host.name.clone(),
+                        ToolsAnswer {
+                            answer,
+                            when: Instant::now(),
+                        },
+                    );
+                }
+                None => {
+                    tools.remove(&host.name);
+                }
+            }
+            drop(tools);
             m.work()
                 .tools_asking
                 .lock()
@@ -342,17 +426,30 @@ impl Manager {
         });
     }
 
-    /// The question itself: whether the host has `timeout` (with `-k`), `sha256sum` and `wc`,
-    /// in [`TOOLS_LIMIT`] at most.
-    async fn ask_tools(&self, host: &Host) -> Result<(), String> {
-        let out = self
+    /// The question itself: whether the host has `timeout` (with `-k`), `sha256sum`, `wc`, `git`
+    /// and `qodercli`, in [`TOOLS_LIMIT`] at most. `None` when the call never reached the host:
+    /// no verdict to keep, and asking again in a moment is right.
+    async fn ask_tools(&self, host: &Host) -> Option<Result<(), String>> {
+        let out = match self
             .ssh(host, &hosts::tools_cmd(), Input::None, None, TOOLS_LIMIT)
-            .await;
-        match out.ok().and_then(|o| hosts::parse_tools(&o.stdout)) {
+            .await
+        {
+            Ok(out) => out,
+            Err(SshFail::Lost(e)) => {
+                tracing::debug!(host = %host.name, error = %e, "the host did not answer the tool check");
+                return None;
+            }
+            // A host that floods this call said something, and it was not an answer: that is the
+            // verdict, and it is kept like one.
+            Err(SshFail::TooMuch(_)) => {
+                return Some(Err("printed too much for the check of its tools".into()));
+            }
+        };
+        Some(match hosts::parse_tools(&out.stdout) {
             Some(missing) if missing.is_empty() => Ok(()),
             Some(missing) => Err(format!("lacks {}", missing.join(", "))),
             None => Err("did not answer the check for its tools".into()),
-        }
+        })
     }
 
     /// The runs that hold a place on the host ([`holds_place`]), leaving `except` out.
@@ -382,8 +479,10 @@ impl Manager {
         online
     }
 
-    /// Probes every host whose last probe is older than [`PROBE_EVERY`], and asks the ones that
-    /// answer about their tools when that answer is due (the poller's tick).
+    /// Probes every host whose last probe is older than [`PROBE_EVERY`] — all of them at once, so
+    /// a host that answers slowly does not push the next one's probe past the tick — and asks
+    /// the ones that answer about their tools when that answer is due. Then the sweep of what the
+    /// hosts hold.
     pub(in crate::manager) async fn probe_hosts_if_due(&self) {
         let due: Vec<Host> = {
             let probes = self.work().probes.lock().unwrap_or_else(|p| p.into_inner());
@@ -399,9 +498,9 @@ impl Manager {
                 .cloned()
                 .collect()
         };
-        for h in due {
-            self.probe_host(&h).await;
-        }
+        // One connect per host, at the same time: each is capped by PROBE_LIMIT, and asking them
+        // one after another would make the tick as slow as the sum of every host there is.
+        futures_util::future::join_all(due.iter().map(|h| self.probe_host(h))).await;
         // The tools of every host that answers its probe, asked again when the answer is old:
         // on a task of its own, so neither this tick nor a start waits for a host that hangs.
         let online: Vec<Host> = {
@@ -417,6 +516,134 @@ impl Manager {
         for h in online {
             if self.tools_due(&h.name) {
                 self.refresh_tools(&h);
+            }
+        }
+        self.sweep_remote_dirs().await;
+    }
+
+    /// Removes the run directories of every online host that no live job holds and that nothing
+    /// wrote to for [`SWEEP_IDLE`] (at most once an hour per host): a host is somebody's machine,
+    /// and agentd's leftovers on it are its business until they are a day old. What went is
+    /// logged; a host that does not finish its own removal is asked again the next hour.
+    async fn sweep_remote_dirs(&self) {
+        let hosts: Vec<Host> = self
+            .work()
+            .hosts
+            .hosts
+            .iter()
+            .filter(|h| !h.local)
+            .cloned()
+            .collect();
+        for host in hosts {
+            let last = self
+                .work()
+                .swept
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&host.name)
+                .cloned();
+            if last.is_some_and(|t| t.elapsed() < SWEEP_EVERY) {
+                continue;
+            }
+            let online = self
+                .work()
+                .probes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&host.name)
+                .is_some_and(|p| p.online);
+            if !online || self.work().cfg.ssh.is_none() {
+                continue;
+            }
+            // When this host was last swept, whether or not it answered: a host that is asked and
+            // does not reply is not asked again for another hour either.
+            self.work()
+                .swept
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(host.name.clone(), Instant::now());
+            let keep: Vec<String> = self
+                .work()
+                .jobs()
+                .iter()
+                .filter(|j| holds_place(j, &host.name))
+                .map(|j| j.id.clone())
+                .collect();
+            let out = self
+                .ssh(
+                    &host,
+                    &hosts::gc_cmd(&host, SWEEP_IDLE.as_secs() / 60, &keep),
+                    Input::None,
+                    None,
+                    TOOLS_LIMIT,
+                )
+                .await;
+            match out.ok().and_then(|o| hosts::parse_gc(&o.stdout)) {
+                Some(gone) if !gone.is_empty() => {
+                    tracing::info!(host = %host.name, removed = ?gone, "swept the run directories on the host");
+                }
+                Some(_) => {}
+                // A host that did not finish its sweep, or answered `find` with noise: its
+                // directories stay, which is the safe way to be wrong.
+                None => {
+                    tracing::debug!(host = %host.name, "the host did not finish its sweep");
+                }
+            }
+        }
+    }
+
+    /// What the host still holds for a run that agentd restarted without: the run directory is
+    /// asked, and a run whose clone is not there any more has nothing left to resume. Nothing is
+    /// landed or collected here: a run that ended while agentd was down keeps its commits at the
+    /// host until `lagent work resume` brings them back, so that the person who asks for it is
+    /// the one whose branch they move to.
+    pub(in crate::manager) async fn reconcile_hosts(&self) {
+        let ask: Vec<(String, String, Host)> = {
+            let jobs = self.work().jobs();
+            jobs.iter()
+                .filter(|j| j.state == WorkState::Suspended)
+                .filter_map(|j| {
+                    let name = j.host.clone()?;
+                    let host = self.work().hosts.get(&name)?.clone();
+                    Some((j.id.clone(), name, host))
+                })
+                .collect()
+        };
+        for (id, name, host) in ask {
+            let online = hosts::probe(&host.probe, PROBE_LIMIT).await;
+            if !online {
+                continue;
+            }
+            let job = match self.stored_job(&id) {
+                Some(j) => j,
+                None => continue,
+            };
+            let info = match self.remote_info(&host, &job).await {
+                Ok(i) => i,
+                Err(_) => continue,
+            };
+            if info.ws {
+                // Still there, running or not: resumable, and its place on the host is real.
+                continue;
+            }
+            // A run that never got its clone has nothing for the host to have lost: resuming it
+            // starts over from the send, which is what the send's own half-done state is for.
+            if job.remote_dir.is_none() {
+                continue;
+            }
+            let note =
+                format!("{name} has no {id} directory to resume: the run ended with agentd down");
+            tracing::warn!(job = %id, host = %name, "{note}");
+            if let Some(out) = self.update_job(&id, |j| {
+                if j.state != WorkState::Suspended {
+                    return;
+                }
+                j.state = WorkState::Lost;
+                j.note = Some(note.clone());
+                j.note_from_lane = false;
+                j.ended_at = Some(now_iso());
+            }) {
+                self.write_end_row(&out);
             }
         }
     }
@@ -490,6 +717,12 @@ impl Manager {
                         j.state = WorkState::Suspended;
                         j.note = Some(note);
                         j.note_from_lane = false;
+                        // When the run went quiet, not when it ended: a suspended run owes no end
+                        // row to the id store (`run_state_for` says nothing of it), and without
+                        // this there is no way to tell a run that lost its host an hour ago from
+                        // one that lost it last week — the place it holds on that machine is
+                        // worth [`SUSPENDED_SLOT_TTL`], no more.
+                        j.ended_at.get_or_insert_with(now_iso);
                     });
                 }
                 Err(Stop::Fail(note)) => {
@@ -564,7 +797,7 @@ impl Manager {
                         return Err(Stop::Suspend(format!(
                             "Qoder is still running on {}: resume again later",
                             host.name
-                        )))
+                        )));
                     }
                     RemoteExit::Never => {
                         let spec = self.prepare_spec(host, &job).await?;
@@ -724,12 +957,12 @@ impl Manager {
         let file = run_dir.join("sent-spec.md");
         std::fs::write(&file, &bytes)
             .map_err(|e| Stop::Fail(format!("cannot write {}: {e}", file.display())))?;
-        self.gitleaks(
-            "dir",
-            &file,
-            &run_dir.join("gitleaks-spec.json"),
+        let report = run_dir.join("gitleaks-spec.json");
+        self.run_gitleaks(
+            gitleaks_args("dir", &file, &report, None, None, None),
+            &report,
             "the spec",
-            &host.name,
+            &format!("not sent to {}", host.name),
         )
         .await
         .map_err(Stop::Fail)?;
@@ -759,7 +992,14 @@ impl Manager {
         )
         .await
         .map_err(|e| Stop::Fail(format!("cannot bundle {branch}: {e}")))?;
-        let scanned = self.scan_bundle(&bundle, &run_dir, &host.name).await;
+        let scanned = self
+            .scan_bundle(
+                &bundle,
+                &run_dir,
+                None,
+                &format!("not sent to {}", host.name),
+            )
+            .await;
         if let Err(e) = scanned {
             let _ = std::fs::remove_file(&bundle);
             return Err(Stop::Fail(e));
@@ -790,8 +1030,21 @@ impl Manager {
         Ok(())
     }
 
-    /// gitleaks over a bare clone of the bundle.
-    async fn scan_bundle(&self, bundle: &Path, run_dir: &Path, host: &str) -> Result<(), String> {
+    /// gitleaks over a bare clone of the bundle, by the rules the repository being sent carries.
+    ///
+    /// `base_sha` is the commit the run started from, and it means everything up to it was
+    /// already looked at: a head that is still the base has nothing new to scan, and a range
+    /// that is only scanned once is a range that is scanned properly. No base is the whole
+    /// history, which is what sending a bundle is.
+    ///
+    /// `outcome` is what a refusal costs (`not sent to s20`), said in every message.
+    async fn scan_bundle(
+        &self,
+        bundle: &Path,
+        run_dir: &Path,
+        base_sha: Option<&str>,
+        outcome: &str,
+    ) -> Result<(), String> {
         let scan = run_dir.join("scan.git");
         let _ = std::fs::remove_dir_all(&scan);
         let cloned = local(
@@ -807,62 +1060,150 @@ impl Manager {
         .await;
         if let Err(e) = cloned {
             return Err(format!(
-                "cannot open the bundle for gitleaks: {e}: not sent to {host}"
+                "cannot open the bundle for gitleaks: {e}: {outcome}"
             ));
         }
-        let res = self
-            .gitleaks(
+        let where_ = scan.display().to_string();
+        let head = git_output(&where_, &["rev-parse", "HEAD"]).await;
+        // A base the history does not contain makes "since the base" meaningless: the whole
+        // thing is new to this machine, and the whole thing is looked at.
+        let ancestor = match base_sha {
+            Some(b) => local(
                 "git",
-                &scan,
+                &["-C", &where_, "merge-base", "--is-ancestor", b, "HEAD"],
+            )
+            .await
+            .is_ok(),
+            None => false,
+        };
+        let range = match new_only(base_sha, head.as_deref(), ancestor) {
+            NewOnly::Nothing => {
+                let _ = std::fs::remove_dir_all(&scan);
+                return Ok(());
+            }
+            NewOnly::Range(r) => Some(r),
+            NewOnly::Everything => None,
+        };
+        // The rules come from the head of what is being sent: that repository is the owner's, and
+        // a scan that ignores what it says about its own fixtures is a scan that gets argued
+        // with, every run, until it is switched off.
+        let (cfg, ignore) = self.scan_rules(&where_, run_dir, "HEAD").await;
+        let res = self
+            .run_gitleaks(
+                gitleaks_args(
+                    "git",
+                    &scan,
+                    &run_dir.join("gitleaks.json"),
+                    cfg.as_ref().map(|c| c.0.as_path()),
+                    ignore.as_ref().map(|c| c.0.as_path()),
+                    range.as_deref(),
+                ),
                 &run_dir.join("gitleaks.json"),
                 "the bundle",
-                host,
+                outcome,
             )
             .await;
         let _ = std::fs::remove_dir_all(&scan);
         res
     }
 
-    /// One gitleaks scan (`git` over a repository, `dir` over a file): a clean scan or the
-    /// reason nothing is sent. Every answer but a clean exit 0 refuses.
-    async fn gitleaks(
+    /// gitleaks over the commits a host sent back, before the owner's branch is moved and before
+    /// they are kept: work that carries a secret is not made permanent first and refused after.
+    ///
+    /// They are scanned where they are — in `ws`, which the fetch just put them in — over the
+    /// range that is new. A second bundle clone is not an option: a bundle of `base..head` holds
+    /// its own commits and names `base` as something the reader already has, and a repository
+    /// that has never seen it cannot open it.
+    ///
+    /// The rules are read from `base`, the commit the owner started the run from: what the worker
+    /// added is not allowed to write the rules that judge it.
+    async fn scan_incoming(
         &self,
-        mode: &str,
-        target: &Path,
+        ws: &str,
+        run_dir: &Path,
+        base: &str,
+        sha: &str,
+        outcome: &str,
+    ) -> Result<(), String> {
+        let report = run_dir.join("gitleaks-back.json");
+        let (cfg, ignore) = self.scan_rules(ws, run_dir, base).await;
+        self.run_gitleaks(
+            gitleaks_args(
+                "git",
+                Path::new(ws),
+                &report,
+                cfg.as_ref().map(|c| c.0.as_path()),
+                ignore.as_ref().map(|c| c.0.as_path()),
+                Some(&format!("{base}..{sha}")),
+            ),
+            &report,
+            "the commits the host sent back",
+            outcome,
+        )
+        .await
+    }
+
+    /// The project's own gitleaks files — `.gitleaks.toml` and `.gitleaksignore` at commit `from`
+    /// of the repository at `repo` — copied into the run's directory, where the scan is pointed
+    /// at them and where they go again when it is done (the guard takes them back on every path,
+    /// a panic included). `None` is a repository that carries no such file, or will not say what
+    /// it holds: the default rules are then the ones used, which is the stricter answer.
+    async fn scan_rules(
+        &self,
+        repo: &str,
+        run_dir: &Path,
+        from: &str,
+    ) -> (Option<RemoveOnDrop>, Option<RemoveOnDrop>) {
+        async fn extract(
+            repo: &str,
+            run_dir: &Path,
+            from: &str,
+            name: &str,
+        ) -> Option<RemoveOnDrop> {
+            let text = git_output(repo, &["show", &format!("{from}:{name}")]).await?;
+            let path = run_dir.join(name);
+            std::fs::write(&path, format!("{text}\n")).ok()?;
+            Some(RemoveOnDrop(path))
+        }
+        (
+            extract(repo, run_dir, from, ".gitleaks.toml").await,
+            extract(repo, run_dir, from, ".gitleaksignore").await,
+        )
+    }
+
+    /// One gitleaks run: the arguments it was built with, the report it writes, what was scanned
+    /// and what refusing costs. Only a clean exit 0 lets the bytes go on; a finding, any other
+    /// code, a crash, no binary and a scan that never ends are all the same answer. The note
+    /// counts what was found and names the files: a report can hold the secret itself, and a
+    /// secret repeated in a note reaches the board, the CLI and the id row, which is where a
+    /// secret must not go.
+    async fn run_gitleaks(
+        &self,
+        args: Vec<String>,
         report: &Path,
         what: &str,
-        host: &str,
+        outcome: &str,
     ) -> Result<(), String> {
         let gitleaks = self.work().cfg.gitleaks.clone().ok_or_else(|| {
-            format!(
-                "gitleaks was not found (LUCINA_AGENTD_GITLEAKS): {what} was not sent to {host}"
-            )
+            format!("gitleaks was not found (LUCINA_AGENTD_GITLEAKS): {what}: {outcome}")
         })?;
         let mut c = clean_command(&gitleaks);
-        c.args([mode, "--no-banner", "--redact", "--exit-code", "1"])
-            .arg("--report-path")
-            .arg(report)
-            .arg(target)
+        c.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         match tokio::time::timeout(LOCAL_LIMIT, c.output()).await {
             Ok(Ok(o)) if o.status.success() => Ok(()),
             Ok(Ok(o)) if o.status.code() == Some(1) => Err(format!(
-                "gitleaks found a secret in {what} or could not scan it (see {}): not sent to {host}",
-                report.display()
+                "gitleaks refused {what} ({}): {outcome}",
+                scan_summary(report)
             )),
             Ok(Ok(o)) => Err(format!(
-                "gitleaks failed on {what} ({}): {}: not sent to {host}",
-                exit_text(o.status.code()),
-                tail_chars(String::from_utf8_lossy(&o.stderr).trim(), 200)
+                "gitleaks failed on {what} ({}): {outcome}",
+                exit_text(o.status.code())
             )),
-            Ok(Err(e)) => Err(format!(
-                "cannot start gitleaks on {what}: {e}: not sent to {host}"
-            )),
-            Err(_) => Err(format!(
-                "gitleaks did not finish on {what}: not sent to {host}"
-            )),
+            Ok(Err(e)) => Err(format!("cannot start gitleaks on {what}: {e}: {outcome}")),
+            Err(_) => Err(format!("gitleaks did not finish on {what}: {outcome}")),
         }
     }
 
@@ -898,6 +1239,23 @@ impl Manager {
             })?;
         hosts::parse_rc(&out.stdout)
             .ok_or_else(|| Stop::Suspend(format!("lost {} mid-run: {}", host.name, why(&out))))
+    }
+
+    /// Nezopt's own look at the workspace a remote run lands in: the pinned branch's commit and how
+    /// many files are uncommitted in this worktree. These are the facts the end of a run is judged
+    /// on, and what a host says about its own clone is not a substitute for them: a machine agentd
+    /// does not control can report whatever it likes about itself, and the one repository whose
+    /// state must not be taken on trust is the owner's. `None` head is a branch that is not there,
+    /// or a repository that will not say: a worktree agentd cannot read adds no dirty files, but a
+    /// branch it cannot read is never the branch a landing was made on.
+    async fn local_worktree(&self, ws: &str, branch: &str) -> (Option<String>, u64) {
+        let r = format!("refs/heads/{branch}");
+        let head = git_output(ws, &["rev-parse", "-q", "--verify", &r]).await;
+        let dirty = git_output(ws, &["status", "--porcelain"])
+            .await
+            .map(|l| l.lines().count() as u64)
+            .unwrap_or(0);
+        (head, dirty)
     }
 
     /// Fetches what the run committed on its pinned branch, decides its end like `lane` does,
@@ -953,6 +1311,30 @@ impl Manager {
             }
         };
         let mut verify = None;
+        // A3: what the host said about its own clone is no evidence about the repository the owner
+        // works in, and a run cannot be called finished because a machine agentd does not control
+        // reported itself clean. So after the fetch nezopt looks at its own worktree: the pinned
+        // branch has to hold the commits the landing claims, and files dirty here end the run
+        // dirty however tidy the host's answer was. Both can only make the end worse, never better.
+        let (here_head, here_dirty) = self.local_worktree(&job.workspace, &pinned).await;
+        let spoofed = landed
+            && after
+                .as_deref()
+                .is_some_and(|sha| here_head.as_deref() != Some(sha));
+        let (landed, after) = if spoofed {
+            notes.push(format!(
+                "{pinned} on nezopt is at {} and not at the commits fetched from {name}: they are kept, not landed",
+                here_head.as_deref().unwrap_or("no commit"),
+                name = host.name
+            ));
+            (false, None)
+        } else {
+            (landed, after)
+        };
+        if state == WorkState::Done && here_dirty > 0 {
+            notes.push(format!("{here_dirty} file(s) left uncommitted on nezopt"));
+            state = WorkState::EndedDirty;
+        }
         if state == WorkState::Done && landed {
             if let Some(cmd) = &job.verify {
                 let code = self.verify_here(job, cmd).await;
@@ -964,7 +1346,7 @@ impl Manager {
                 };
             }
         }
-        if landed && info.dirty == 0 && !left_branch {
+        if landed && info.dirty == 0 && here_dirty == 0 && !left_branch {
             let removed = self
                 .ssh(
                     host,
@@ -983,7 +1365,7 @@ impl Manager {
         let Some(out) = self.update_job(&job.id, |j| {
             j.state = state;
             j.final_lane = Some("qoder".into());
-            j.dirty_files = info.dirty;
+            j.dirty_files = info.dirty.max(here_dirty);
             j.after_head = after.clone();
             if let Some(code) = verify {
                 j.verify_exit = Some(code);
@@ -1002,10 +1384,12 @@ impl Manager {
     /// Brings the pinned branch's commits after the base home. The host writes the bundle to a
     /// file and says its size and sha256; a second call streams it after a `LUCINA-BEGIN` line,
     /// and nezopt takes exactly those bytes and checks the sum, so nothing a login profile prints
-    /// gets into it. A bundle over 2 GiB is refused. It is fetched with no tags and every
-    /// object checked, then fast-forwarded onto the pinned branch only when the worktree has
-    /// that branch checked out. Anything else keeps the commits at `refs/lucina/remote/<id>`
-    /// and says so. The error is a lost host (or one that flooded a call).
+    /// gets into it. A bundle over 2 GiB is refused. It is fetched with no tags and every object
+    /// checked, kept at `refs/lucina/remote/<id>` first, then scanned and gated over the new range,
+    /// and only then fast-forwarded onto the pinned branch — which happens only when the worktree
+    /// has that branch checked out. A scan or a gate that says no, or cannot answer, leaves the
+    /// commits at the ref and does not touch the branch. The error is a lost host (or one that
+    /// flooded a call).
     async fn fetch_back(&self, host: &Host, job: &WorkJob, head: &str) -> Result<Landing, Stop> {
         let (Some(base), Some(branch)) = (&job.base_head, &job.branch) else {
             return Ok(Landing::Missing(
@@ -1088,8 +1472,8 @@ impl Manager {
             ],
         )
         .await;
-        drop(file);
         if let Err(e) = fetched {
+            drop(file);
             return Ok(Landing::Missing(format!(
                 "cannot fetch the bundle from {}: {e}",
                 host.name
@@ -1099,12 +1483,43 @@ impl Manager {
             .await
             .filter(|s| s == head)
         else {
+            drop(file);
             return Ok(Landing::Missing(format!(
                 "the bundle from {} did not hold {head}",
                 host.name
             )));
         };
+        // The commits are made durable before anything is decided about them. A refusal below is a
+        // refusal of the merge, not of the work: an hour spent on a brief on another machine is
+        // not thrown away because the branch it was meant for said no, and
+        // `refs/lucina/remote/<id>` is where the owner finds it afterwards.
         let keep = format!("refs/lucina/remote/{}", job.id);
+        if local("git", &["-C", ws, "update-ref", &keep, &sha])
+            .await
+            .is_err()
+        {
+            drop(file);
+            return Ok(Landing::Missing(format!(
+                "cannot keep the commits from {} at {keep}",
+                host.name
+            )));
+        }
+        // The bundle is the last copy of bytes nobody has looked at, and the objects it holds are
+        // in the repository now: it goes before the scanning, not after.
+        drop(file);
+        // Nothing is merged before it has been looked at. The scanner that guarded the way out
+        // guards the way back as well, over the range that is new, and the owner's own gate sits
+        // on top of it. Both are asked while the branch still points where the owner left it,
+        // because a fast-forward is not something a later "no" can take back off their branch.
+        let refused = format!("they stay at {keep} and are not merged");
+        if let Err(why) = self.scan_incoming(ws, &run_dir, base, &sha, &refused).await {
+            tracing::warn!(job = %job.id, host = %host.name, "the scan refused what came back: {why}");
+            return Ok(Landing::Kept(why));
+        }
+        if let Err(why) = self.diffgate_in(&host.name, ws, base, &sha, &run_dir).await {
+            tracing::warn!(job = %job.id, host = %host.name, "diffgate refused what came back: {why}");
+            return Ok(Landing::Kept(why));
+        }
         let checked_out = git_output(ws, &["symbolic-ref", "-q", "--short", "HEAD"]).await;
         if checked_out.as_deref() == Some(branch.as_str()) {
             let merged = local("git", &["-C", ws, "merge", "--ff-only", "-q", &sha]).await;
@@ -1113,11 +1528,57 @@ impl Manager {
                 return Ok(Landing::Landed(Some(sha)));
             }
         }
-        let _ = local("git", &["-C", ws, "update-ref", &keep, &sha]).await;
         Ok(Landing::Kept(format!(
             "the commits did not land on {branch} (the worktree has {} checked out or cannot fast-forward): they are at {keep}",
             checked_out.as_deref().unwrap_or("no branch")
         )))
+    }
+
+    /// The owner's own gate over the commits a host sent back, before the branch moves:
+    /// `diffgate --repo <ws> --range <base>..<sha> --json` — the range that is new and nothing
+    /// else, so a worker cannot be judged against commits it was never given. Only a clean exit 0
+    /// lets the merge happen: a refusal, any other code, a crash and a gate that never ends are
+    /// all kept commits and a failed run. No gate installed asks nothing, which is the same answer
+    /// the local gate gives: whether the machine has the tool in `~/.local/bin` is not a verdict
+    /// about the work, and a missing tool must not quietly make landings depend on it.
+    async fn diffgate_in(
+        &self,
+        host_name: &str,
+        ws: &str,
+        base: &str,
+        sha: &str,
+        run_dir: &Path,
+    ) -> Result<(), String> {
+        let kept = "they are kept and not merged onto the owner's branch";
+        let Some(diffgate) = self.inner.options.gate.diffgate.clone() else {
+            return Ok(());
+        };
+        let range = format!("{base}..{sha}");
+        let mut c = clean_command(&diffgate);
+        c.args(["--repo", ws, "--range", &range, "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        match tokio::time::timeout(GATE_LIMIT, c.output()).await {
+            Ok(Ok(o)) if o.status.success() => Ok(()),
+            Ok(Ok(o)) => {
+                let _ = std::fs::write(run_dir.join("diffgate.out"), &o.stdout);
+                let _ = std::fs::write(run_dir.join("diffgate.err"), &o.stderr);
+                let said = gate_summary(&o.stdout)
+                    .map(|s| format!("{s}: "))
+                    .unwrap_or_default();
+                Err(format!(
+                    "diffgate refused the commits from {host_name} ({said}{}): {kept}",
+                    exit_text(o.status.code())
+                ))
+            }
+            Ok(Err(e)) => Err(format!(
+                "diffgate could not be started on the commits from {host_name}: {e}: {kept}"
+            )),
+            Err(_) => Err(format!(
+                "diffgate did not finish on the commits from {host_name}: {kept}"
+            )),
+        }
     }
 
     /// The verify of a remote run, on nezopt, under the fenced runner of the host table.
@@ -1174,7 +1635,7 @@ impl Manager {
                 return Err(ManagerError::Invalid(format!(
                     "{id} is {}: only a suspended run on another host is resumed",
                     job.state.as_str()
-                )))
+                )));
             }
         };
         // A host that left the table can still give its run back to nezopt.
@@ -1217,7 +1678,8 @@ impl Manager {
     /// one that says its Qoder is still running refuses it unless `force` (two writers on one
     /// brief is what a resume must not make). A host that is not in the table, or does not
     /// answer, is not asked at all: the run goes on as lost and unreachable. Then the
-    /// compare-and-set under the placement lock, which is let go of before anything slow.
+    /// compare-and-set under the placement lock, which is let go of before anything slow, and the
+    /// job comes back with its new host while the start on nezopt goes on in its own task.
     async fn resume_here(
         &self,
         job: WorkJob,
@@ -1300,22 +1762,166 @@ impl Manager {
         let run_dir = self.work().cfg.dir.join(&id);
         let manager = self.clone();
         let launched = job.clone();
-        let handle = tokio::spawn(async move { manager.launch(lane_bin, launched, run_dir).await });
-        match handle.await {
-            Ok(out) => Ok(out),
-            Err(e) => {
-                self.work().unlaunch(&id);
-                Err(ManagerError::Invalid(format!(
-                    "the start did not finish: {e}"
-                )))
+        // A15: the resume answers as soon as the run is moved, the way a start on a host does.
+        // `lane run` detaches what it starts, but starting it is still a child process, and a
+        // machine that is busy (or a `systemd-run` that takes its time) must not hold up the caller
+        // who asked: `launch` writes the job's end, its id row and its place in `launching` itself.
+        // The guard is for the task that dies with the start half-made: the id goes back to the
+        // poller either way, and a job nobody is carrying is said so on the job rather than left
+        // hanging in `starting`, where the poller would not touch it.
+        tokio::spawn(async move {
+            let unlaunch = Unlaunch {
+                manager: manager.clone(),
+                id: id.clone(),
+            };
+            let carrier = manager.clone();
+            let run = async move { carrier.launch(lane_bin, launched, run_dir).await };
+            if let Err(why) = caught(run).await {
+                tracing::error!(job = %id, "the local half of the resume failed ({why})");
+                manager.update_job(&id, |j| {
+                    if !j.state.is_terminal() {
+                        j.state = WorkState::Failed;
+                        j.note = Some(format!("the start did not finish: {why}"));
+                        j.note_from_lane = false;
+                        j.ended_at = Some(now_iso());
+                    }
+                });
             }
-        }
+            drop(unlaunch);
+        });
+        Ok(job)
     }
 }
 
 /// The first twelve characters of a commit.
 fn short(head: &str) -> &str {
     head.get(..12).unwrap_or(head)
+}
+
+/// What part of a scanned repository a run added, given the commit it started from: `Nothing`
+/// when the head is still that commit (nothing new was scanned on the way out either), `Range`
+/// when the base really is in this history, and `Everything` when there is no base or the base is
+/// not an ancestor of the head — the safe answer for a history agentd cannot place.
+#[derive(Debug, PartialEq, Eq)]
+enum NewOnly {
+    Nothing,
+    Range(String),
+    Everything,
+}
+
+fn new_only(base: Option<&str>, head: Option<&str>, ancestor: bool) -> NewOnly {
+    match (base, head) {
+        (Some(b), Some(h)) if b == h => NewOnly::Nothing,
+        (Some(b), Some(_)) if ancestor => NewOnly::Range(format!("{b}..HEAD")),
+        _ => NewOnly::Everything,
+    }
+}
+
+/// The command line of one gitleaks scan: the mode, the flags that make a finding an exit 1 and
+/// keep the values out of the report, where the report goes, the project's own rules and the
+/// range to look at when it is not the whole history, and the target last (gitleaks reads the
+/// free argument there).
+fn gitleaks_args(
+    mode: &str,
+    target: &Path,
+    report: &Path,
+    cfg: Option<&Path>,
+    ignore: Option<&Path>,
+    range: Option<&str>,
+) -> Vec<String> {
+    let mut a: Vec<String> = vec![
+        mode.to_string(),
+        "--no-banner".into(),
+        "--redact".into(),
+        "--exit-code".into(),
+        "1".into(),
+        "--report-path".into(),
+        report.display().to_string(),
+    ];
+    if let Some(c) = cfg {
+        a.push("--config".into());
+        a.push(c.display().to_string());
+    }
+    if let Some(i) = ignore {
+        a.push("--gitleaks-ignore-path".into());
+        a.push(i.display().to_string());
+    }
+    if let Some(r) = range {
+        a.push(format!("--log-opts={r}"));
+    }
+    a.push(target.display().to_string());
+    a
+}
+
+/// What a gitleaks report says, in as many words as are safe to say: how many findings and in
+/// which files. The report's own text can carry the secret (`Secret`, `Match`, `Line`), so it is
+/// read for its counts and its paths and nothing else, and the file itself stays in the run's
+/// directory on nezopt for the owner to open.
+fn scan_summary(report: &Path) -> String {
+    const MOST: usize = 6;
+    let text = std::fs::read_to_string(report).unwrap_or_default();
+    let empty: Vec<Value> = Vec::new();
+    let items = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or(empty);
+    let mut files: Vec<String> = Vec::new();
+    for it in &items {
+        if let Some(f) = it.get("File").and_then(Value::as_str) {
+            if !files.iter().any(|x| x == f) {
+                files.push(f.to_string());
+            }
+        }
+    }
+    let where_ = if files.is_empty() {
+        String::new()
+    } else {
+        let shown = files.len().min(MOST);
+        let more = files.len() - shown;
+        format!(
+            " in {}{}",
+            files[..shown].join(", "),
+            if more > 0 {
+                format!(" (+{more} more)")
+            } else {
+                String::new()
+            }
+        )
+    };
+    format!(
+        "{} finding(s){where_}; the values are not repeated here, the report is at {}",
+        items.len(),
+        report.display()
+    )
+}
+
+/// The first refusal rules diffgate's report names, so a note says which gate said no without
+/// carrying any of the diff it looked at. `None` is a report that does not read.
+fn gate_summary(out: &[u8]) -> Option<String> {
+    let line = String::from_utf8_lossy(out)
+        .lines()
+        .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok())?;
+    let refusals = line.get("refusals")?.as_array()?;
+    let mut rules: Vec<String> = Vec::new();
+    for r in refusals {
+        let rule = r
+            .get("rule")
+            .and_then(Value::as_str)
+            .unwrap_or("a rule")
+            .to_string();
+        if !rules.contains(&rule) {
+            rules.push(rule);
+        }
+    }
+    Some(format!(
+        "{} refusal(s){}",
+        refusals.len(),
+        if rules.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", rules.join(", "))
+        }
+    ))
 }
 
 fn exit_text(code: Option<i32>) -> String {
@@ -1484,5 +2090,164 @@ mod tests {
         j.host = None;
         j.state = WorkState::Running;
         assert!(!holds_place(&j, "s20"));
+    }
+
+    #[test]
+    fn a_suspended_run_holds_its_place_for_a_day_and_not_for_longer() {
+        let stamp = |hours: i64| (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339();
+        let mut j = suspended("a", "s20");
+        // Its Qoder may still be running there: a run that lost its host an hour ago keeps its
+        // place, and so does one that lost it the day before.
+        for hours in [0, 1, 23] {
+            j.ended_at = Some(stamp(hours));
+            assert!(holds_place(&j, "s20"), "{hours} hours");
+        }
+        // A day is as long as a run nobody takes up gets to keep somebody else's slot.
+        for hours in [25, 80] {
+            j.ended_at = Some(stamp(hours));
+            assert!(!holds_place(&j, "s20"), "{hours} hours");
+        }
+        // A suspended run written before the stamp existed is aged from when it started; one that
+        // says nothing at all keeps its place, since the reconciliation after a restart is what
+        // decides whether the host still holds it.
+        j.ended_at = None;
+        j.created_at = stamp(80);
+        assert!(!holds_place(&j, "s20"));
+        j.created_at = String::new();
+        assert!(holds_place(&j, "s20"));
+        // A run that ended for good gives its place up at once, however fresh it is.
+        j.state = WorkState::Failed;
+        j.created_at = stamp(0);
+        assert!(!holds_place(&j, "s20"));
+    }
+
+    #[test]
+    fn only_what_the_run_added_is_scanned() {
+        // The head still being the base is nothing new: not even the redundant history scan.
+        assert_eq!(new_only(Some("b"), Some("b"), true), NewOnly::Nothing);
+        assert_eq!(
+            new_only(Some("b"), Some("h"), true),
+            NewOnly::Range("b..HEAD".into())
+        );
+        // A base this history does not contain is no boundary, and no base means the whole thing.
+        assert_eq!(new_only(Some("b"), Some("h"), false), NewOnly::Everything);
+        assert_eq!(new_only(None, Some("h"), true), NewOnly::Everything);
+        // A head the repository will not name is scanned whole rather than not at all.
+        assert_eq!(new_only(Some("b"), None, true), NewOnly::Everything);
+    }
+
+    #[test]
+    fn the_scan_line_refuses_and_leaves_the_values_out() {
+        let report = Path::new("/run/gitleaks.json");
+        let plain = gitleaks_args("git", Path::new("/run/scan.git"), report, None, None, None);
+        assert_eq!(plain[0], "git");
+        assert_eq!(plain.last().map(String::as_str), Some("/run/scan.git"));
+        // A finding is an exit 1, so a scan that found something cannot end well by accident, and
+        // `--redact` keeps the value out of the report the note is read from.
+        assert!(plain
+            .windows(2)
+            .any(|w| w[0] == "--exit-code" && w[1] == "1"));
+        assert!(plain.iter().any(|s| s == "--redact"));
+        assert!(plain.iter().any(|s| s == "--no-banner"));
+        assert!(plain
+            .windows(2)
+            .any(|w| w[0] == "--report-path" && w[1] == "/run/gitleaks.json"));
+        assert!(!plain.iter().any(|s| s.starts_with("--log-opts")));
+        // The project's own rules and the range, when there are any.
+        let wired = gitleaks_args(
+            "git",
+            Path::new("/run/scan.git"),
+            report,
+            Some(Path::new("/run/.gitleaks.toml")),
+            Some(Path::new("/run/.gitleaksignore")),
+            Some("abc123..HEAD"),
+        );
+        assert!(wired
+            .windows(2)
+            .any(|w| w[0] == "--config" && w[1] == "/run/.gitleaks.toml"));
+        assert!(wired
+            .windows(2)
+            .any(|w| w[0] == "--gitleaks-ignore-path" && w[1] == "/run/.gitleaksignore"));
+        assert!(wired.iter().any(|s| s == "--log-opts=abc123..HEAD"));
+        assert_eq!(wired.last().map(String::as_str), Some("/run/scan.git"));
+        // A spec is bytes on disk, not history: `dir`, and no range to ask it for.
+        let spec = gitleaks_args(
+            "dir",
+            Path::new("/run/spec.md"),
+            Path::new("/run/spec-gitleaks.json"),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(spec[0], "dir");
+        assert!(!spec.iter().any(|s| s.starts_with("--log-opts")));
+        assert!(!spec.iter().any(|s| s == "--config"));
+    }
+
+    #[test]
+    fn a_refusal_says_how_many_and_where_and_never_the_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let hits = dir.path().join("gitleaks.json");
+        std::fs::write(
+            &hits,
+            r#"[{"File":"src/a.rs","Secret":"hunter2","Match":"key = \"hunter2\"","Line":"key = \"hunter2\""},
+                {"File":"src/b.rs","Secret":"hunter3"},
+                {"File":"src/a.rs","Secret":"hunter4"}]"#,
+        )
+        .unwrap();
+        let s = scan_summary(&hits);
+        assert!(s.contains("3 finding(s)"), "{s}");
+        // The file is named twice over and counted once.
+        assert_eq!(s.matches("src/a.rs").count(), 1, "{s}");
+        assert!(s.contains("src/b.rs"), "{s}");
+        // The part that makes a report worth reading is not part of what may be said about it.
+        assert!(!s.contains("hunter"), "{s}");
+        assert!(!s.contains("Secret"), "{s}");
+        assert!(!s.contains("key ="), "{s}");
+        // Where to look is in the note, because the note is all that is shown.
+        assert!(s.contains("gitleaks.json"), "{s}");
+        // Eight files is six names and a count of the rest.
+        let many = dir.path().join("many.json");
+        let rows: Vec<String> = (0..8)
+            .map(|i| format!(r#"{{"File":"f{i}.rs","Secret":"s{i}"}}"#))
+            .collect();
+        std::fs::write(&many, format!("[{}]", rows.join(","))).unwrap();
+        let s = scan_summary(&many);
+        assert!(s.contains("8 finding(s)"), "{s}");
+        assert!(s.contains("f0.rs") && s.contains("f5.rs"), "{s}");
+        assert!(s.contains("(+2 more)"), "{s}");
+        assert!(!s.contains("f6.rs"), "{s}");
+        // No report at all (a scan that died before writing one) is still a refusal said honestly.
+        let gone = dir.path().join("nothing.json");
+        let s = scan_summary(&gone);
+        assert!(s.contains("0 finding(s)"), "{s}");
+        assert!(s.contains("nothing.json"), "{s}");
+        // A report that is not JSON is not read as one.
+        let junk = dir.path().join("junk.json");
+        std::fs::write(&junk, "gitleaks: open /run/scan.git: permission denied").unwrap();
+        assert!(scan_summary(&junk).contains("0 finding(s)"));
+    }
+
+    #[test]
+    fn the_gate_says_which_rules_refused_and_nothing_else() {
+        let out = b"banner line\n{\"refusals\":[{\"rule\":\"no-secrets\",\"file\":\"a.rs\",\
+                    \"snippet\":\"token = hunter2\"},{\"rule\":\"no-toml-secrets\",\
+                    \"file\":\"b.toml\",\"snippet\":\"x\"}]}\n";
+        assert_eq!(
+            gate_summary(out).as_deref(),
+            Some("2 refusal(s) (no-secrets, no-toml-secrets)")
+        );
+        // The count is the refusals, the names are the distinct rules.
+        let twice = br#"{"refusals":[{"rule":"x"},{"rule":"x"}]}"#;
+        assert_eq!(gate_summary(twice).as_deref(), Some("2 refusal(s) (x)"));
+        assert_eq!(
+            gate_summary(br#"{"refusals":[]}"#).as_deref(),
+            Some("0 refusal(s)")
+        );
+        // A gate that printed nothing the daemon can read is still a refusal: `None`, and the
+        // caller says only what it knows (the exit code).
+        assert_eq!(gate_summary(b"not json at all"), None);
+        assert_eq!(gate_summary(b"{}"), None);
+        assert_eq!(gate_summary(b"{\"refusals\":\"no\"}"), None);
     }
 }
