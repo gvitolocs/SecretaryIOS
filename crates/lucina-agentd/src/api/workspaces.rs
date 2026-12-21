@@ -57,7 +57,10 @@ pub fn routes() -> Router<Manager> {
             axum::routing::patch(rename_project).delete(delete_project),
         )
         .route("/projects/{id}/move", post(move_project))
-        .route("/projects/{id}/memory", get(project_memory).post(remember_project))
+        .route(
+            "/projects/{id}/memory",
+            get(project_memory).post(remember_project),
+        )
         .route("/workspaces", get(list).post(create))
         .route("/workspaces/sweep", post(sweep))
         .route("/workspaces/{id}", get(inspect).patch(update))
@@ -502,10 +505,10 @@ async fn list(State(m): State<Manager>, Query(q): Query<ListQuery>) -> ApiResult
     let existing_only = q.existing == Some(true);
     let mut out = Vec::new();
     for w in m.workspaces().list(q.background) {
-        let w = m.workspaces().refresh(&w.workspace_id).await.unwrap_or(w);
         if existing_only && !std::path::Path::new(&w.cwd).is_dir() {
             continue;
         }
+        let w = m.workspaces().refresh(&w.workspace_id).await.unwrap_or(w);
         out.push(view(&m, &w));
     }
     to_json(json!({"workspaces": out}))

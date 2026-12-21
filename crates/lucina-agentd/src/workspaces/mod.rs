@@ -1618,21 +1618,21 @@ impl Registry {
         self.update(id, |r| r.base_sha = Some(sha.to_string()))
     }
 
-    /// Refresh the branch of local checkouts (the owner may switch it).
+    /// Refresh the branch of local checkouts (the owner may switch it) without spawning git.
     pub async fn refresh(&self, id: &str) -> Option<WorkspaceRecord> {
         let w = self.get(id)?;
         if w.kind == WorkspaceKind::Directory || w.archived_at.is_some() {
             return Some(w);
         }
-        let info = git::info(Path::new(&w.cwd)).await;
-        if info.branch != w.branch && info.is_git {
-            return self.update(id, |r| {
-                r.branch = info.branch.clone();
-                r.display_name = info
-                    .branch
-                    .clone()
-                    .unwrap_or_else(|| basename(Path::new(&r.cwd)));
-            });
+        if let Some(branch) = git::fast_branch(Path::new(&w.cwd)) {
+            if branch != w.branch {
+                return self.update(id, |r| {
+                    r.branch = branch.clone();
+                    r.display_name = branch
+                        .clone()
+                        .unwrap_or_else(|| basename(Path::new(&r.cwd)));
+                });
+            }
         }
         Some(w)
     }
