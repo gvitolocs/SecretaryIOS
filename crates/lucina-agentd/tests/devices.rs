@@ -116,7 +116,13 @@ async fn installs_follow_main_the_lease_and_the_owners_approval() {
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let calls = root.join("calls");
-    script(&bin.join("executor"), &format!("echo \"$@\" >> {0}/executor\nif [ -f {0}/fail ]; then echo 'IOS_INSTALL_RESULT {{\"ok\":false,\"error\":\"devicectl failed\"}}'; exit 3; fi\necho 'IOS_INSTALL_RESULT {{\"ok\":true,\"appex\":\"SecretaryPhotoUpload.appex,SecretaryWidgets.appex\"}}'", root.display()));
+    script(
+        &bin.join("executor"),
+        &format!(
+            "echo \"$@\" >> {0}/executor\nif [ -f {0}/fail ]; then echo 'IOS_INSTALL_RESULT {{\"ok\":false,\"error\":\"devicectl failed\"}}'; exit 3; fi\necho 'IOS_INSTALL_RESULT {{\"ok\":true,\"appex\":\"SecretaryPhotoUpload.appex,SecretaryWidgets.appex\"}}'",
+            root.display()
+        ),
+    );
     script(
         &bin.join("deploy-guard"),
         &format!("echo \"$@\" >> {}\nexit 0", calls.display()),
@@ -130,7 +136,15 @@ async fn installs_follow_main_the_lease_and_the_owners_approval() {
             decisions.display()
         ),
     );
-    std::env::set_var("DEPLOY_GUARD_LEDGER", root.join("no-ledger"));
+    // deploy-guard's record of what the phone runs: `a` is live, so a main install of `a` or of
+    // anything merged on top of it may go ahead.
+    let guard = root.join("guard");
+    std::fs::create_dir_all(&guard).unwrap();
+    std::fs::write(
+        guard.join("ios.commit"),
+        format!("runtime ios\ncommit {a}\n"),
+    )
+    .unwrap();
 
     let options = Options {
         devices: DevConfig {
@@ -146,6 +160,7 @@ async fn installs_follow_main_the_lease_and_the_owners_approval() {
             }],
             deploy_guard: bin.join("deploy-guard").display().to_string(),
             decide: bin.join("lucina-rs").display().to_string(),
+            deploy_guard_ledger: guard,
             install_timeout: Duration::from_secs(60),
         },
         ..Options::default()
@@ -389,7 +404,14 @@ async fn a_listed_second_app_installs_tests_from_its_own_repository() {
             decisions.display()
         ),
     );
-    std::env::set_var("DEPLOY_GUARD_LEDGER", root.join("no-ledger"));
+    // The phone runs `main`: the only main install this test asks for is that tip.
+    let guard = root.join("guard");
+    std::fs::create_dir_all(&guard).unwrap();
+    std::fs::write(
+        guard.join("ios.commit"),
+        format!("runtime ios\ncommit {main}\n"),
+    )
+    .unwrap();
 
     let options = Options {
         devices: DevConfig {
@@ -409,6 +431,7 @@ async fn a_listed_second_app_installs_tests_from_its_own_repository() {
             }],
             deploy_guard: bin.join("deploy-guard").display().to_string(),
             decide: bin.join("lucina-rs").display().to_string(),
+            deploy_guard_ledger: guard.clone(),
             install_timeout: Duration::from_secs(60),
         },
         ..Options::default()
@@ -682,6 +705,7 @@ async fn an_old_state_file_loads_as_the_devices_own_app() {
             }],
             deploy_guard: "deploy-guard".into(),
             decide: "lucina-rs".into(),
+            deploy_guard_ledger: root.join("guard"),
             install_timeout: Duration::from_secs(60),
         },
         ..Options::default()
@@ -702,5 +726,122 @@ async fn an_old_state_file_loads_as_the_devices_own_app() {
         hist["apps"],
         serde_json::json!({}),
         "no other app has been installed yet"
+    );
+}
+
+/// A main install is judged against deploy-guard's record of what the phone runs. No record is not
+/// "nothing is live, so anything goes": the daemon cannot say, and does not install on a guess. A
+/// record the tip does not contain is a rollback, refused as what it is (P1-8).
+#[tokio::test]
+async fn a_main_install_needs_deploy_guards_record_of_the_live_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let secretary = clone_repo(root, "SecretaryIOS");
+    commit(&secretary, "a", "secretary main");
+    git(&secretary, &["push", "-q", "origin", "main"]);
+
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    script(
+        &bin.join("executor"),
+        "echo 'IOS_INSTALL_RESULT {\"ok\":true,\"appex\":\"Secretary.appex\"}'",
+    );
+    script(&bin.join("deploy-guard"), "exit 0");
+    let guard = root.join("guard");
+    std::fs::create_dir_all(&guard).unwrap();
+    let options = Options {
+        devices: DevConfig {
+            dir: root.join("state/devices"),
+            devices: vec![DeviceSpec {
+                name: "iphone".into(),
+                label: "iPhone".into(),
+                hosts: vec!["local".into()],
+                executor: bin.join("executor").display().to_string(),
+                repo: secretary.clone(),
+                runtime: "ios".into(),
+                apps: Vec::new(),
+            }],
+            deploy_guard: bin.join("deploy-guard").display().to_string(),
+            decide: "lucina-rs".into(),
+            deploy_guard_ledger: guard.clone(),
+            install_timeout: Duration::from_secs(60),
+        },
+        ..Options::default()
+    };
+    let m = Manager::open_with(
+        Store::open(&root.join("state")).unwrap(),
+        Vec::new(),
+        LaneConfig::default(),
+        options,
+    )
+    .unwrap();
+    let d = m.devices();
+    let ask = || install("local_s1");
+
+    // Nothing recorded: the refusal names the file it could not read, and no lease was taken.
+    denied(
+        d.install(&m, "iphone", &ask()).await,
+        "ios.commit cannot be read",
+    );
+    assert!(d.installed("iphone").is_none(), "nothing was installed");
+    assert!(
+        m.pipeline().lease("iphone").is_none(),
+        "a refusal before the lease leaves none"
+    );
+
+    // A record the checkout cannot resolve is said too, not passed over as "nothing is live".
+    std::fs::write(
+        guard.join("ios.commit"),
+        "commit 0000000000000000000000000000000000000000\n",
+    )
+    .unwrap();
+    denied(d.install(&m, "iphone", &ask()).await, "cannot resolve it");
+    // A record that names no commit at all says so.
+    std::fs::write(guard.join("ios.commit"), "runtime ios\n").unwrap();
+    denied(
+        d.install(&m, "iphone", &ask()).await,
+        "names no live commit",
+    );
+
+    // What the phone runs, in a build main does not contain: the tip would roll the device back.
+    git(&secretary, &["checkout", "-q", "-b", "phone-build"]);
+    let live = commit(&secretary, "b", "what the phone runs");
+    git(&secretary, &["checkout", "-q", "main"]);
+    std::fs::write(
+        guard.join("ios.commit"),
+        format!("runtime ios\ncommit {live}\n"),
+    )
+    .unwrap();
+    denied(
+        d.install(&m, "iphone", &ask()).await,
+        "does not contain the live build",
+    );
+    // A test build is judged without the record: it goes beside what the phone runs, never over it.
+    // The very same commit is what a main install was just refused for.
+    lease(&m, "local_s2");
+    let test = InstallRequest {
+        test: true,
+        commit: Some(live.clone()),
+        ..install("local_s2")
+    };
+    denied(d.install(&m, "iphone", &test).await, "needs --approval");
+    release(&m, "local_s2");
+
+    // The same commit on main: the very next request goes, and gives its own lease back.
+    git(&secretary, &["merge", "-q", "phone-build"]);
+    git(&secretary, &["push", "-q", "origin", "main"]);
+    let v = d.install(&m, "iphone", &ask()).await.unwrap();
+    assert_eq!(v["commit"], live.as_str());
+    assert!(v.get("leaseStillHeld").is_none(), "{v}");
+    assert_eq!(d.installed("iphone").unwrap().kind.as_str(), "main");
+    assert!(
+        m.pipeline().lease("iphone").is_none(),
+        "the install's own lease is given back"
+    );
+    // The record is what the last main install said: a rollback after this one is refused again by
+    // the same read, so an unrecorded install is the only thing that can hide the live build.
+    assert_eq!(
+        std::fs::read_to_string(guard.join("ios.commit")).unwrap(),
+        format!("runtime ios\ncommit {live}\n")
     );
 }

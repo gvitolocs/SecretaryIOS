@@ -558,28 +558,34 @@ pub fn attest(ledger: &Ledger, dir: &Path, a: &AttestArgs) -> Result<Vec<Line>, 
 }
 
 /// For the merge log: of the branch's non-merge commits `base..head`, how many have an entry for
-/// this repo. Returns `(commits, attested)`.
+/// this repo. Returns `(commits, attested)`, or `None` when git cannot list the branch's commits.
+///
+/// The chain is checked, not worked around (P2-2): a ledger with a broken line is one an agent may
+/// have edited, and counting its entries leniently would report a broken ledger as an honest one.
+/// The caller says what a [`Broken`] means instead of quietly counting what parses.
 pub fn count_attested(
     ledger: &Path,
     repo_dir: &Path,
     repo_name: &str,
     base: &str,
     head: &str,
-) -> Option<(usize, usize)> {
-    let list = git(
+) -> Result<Option<(usize, usize)>, Broken> {
+    let entries = Ledger::new(ledger).read()?;
+    let list = match git(
         repo_dir,
         &["rev-list", "--no-merges", &format!("{base}..{head}")],
-    )
-    .ok()?;
-    let commits: Vec<&str> = list.lines().collect();
-    let have: BTreeSet<String> = Ledger::new(ledger)
-        .read_lenient()
+    ) {
+        Ok(l) => l,
+        Err(_) => return Ok(None),
+    };
+    let commits: Vec<&str> = list.lines().filter(|l| !l.trim().is_empty()).collect();
+    let have: BTreeSet<String> = entries
         .into_iter()
         .filter(|e| e.repo == repo_name)
         .map(|e| e.commit)
         .collect();
     let n = commits.iter().filter(|c| have.contains(**c)).count();
-    Some((commits.len(), n))
+    Ok(Some((commits.len(), n)))
 }
 
 #[cfg(test)]
@@ -962,12 +968,37 @@ mod tests {
         a.selection = Selection::Commit(c1);
         attest(&ledger, &repo, &a).unwrap();
         assert_eq!(
-            count_attested(&ledger.path, &repo, "proj", "main", "topic"),
+            count_attested(&ledger.path, &repo, "proj", "main", "topic").unwrap(),
             Some((2, 1))
         );
         assert_eq!(
-            count_attested(&ledger.path, &repo, "other", "main", "topic"),
+            count_attested(&ledger.path, &repo, "other", "main", "topic").unwrap(),
             Some((2, 0))
         );
+    }
+
+    /// P2-2: a merge log that counts a tampered ledger leniently reports the attacker's numbers as
+    /// if they were the record. The chain is checked first, and a break is the answer.
+    #[test]
+    fn a_broken_chain_is_said_rather_than_counted() {
+        let (_r, repo, ledger) = setup();
+        let c1 = commit(&repo, "b", "1", "one", Some(SONNET));
+        commit(&repo, "c", "1", "two", Some(SONNET));
+        attest(&ledger, &repo, &args("claude-sonnet-5-5")).unwrap();
+        assert_eq!(
+            count_attested(&ledger.path, &repo, "proj", "main", "topic").unwrap(),
+            Some((2, 2))
+        );
+        // Line 1's commit swapped for one nothing wrote (still 40 hex, so only the chain can see
+        // it): a lenient read would still have counted two attested commits.
+        let ls = lines(&ledger);
+        std::fs::write(
+            &ledger.path,
+            format!("{}\n{}\n", ls[0].replace(&c1, &"f".repeat(40)), ls[1]),
+        )
+        .unwrap();
+        let b = count_attested(&ledger.path, &repo, "proj", "main", "topic").unwrap_err();
+        assert_eq!(b.line, 1, "{b:?}");
+        assert!(b.reason.contains("prev"), "{b:?}");
     }
 }
