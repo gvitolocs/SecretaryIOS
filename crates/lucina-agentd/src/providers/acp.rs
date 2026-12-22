@@ -156,11 +156,8 @@ fn loopback_models_url(raw: &str) -> Option<String> {
     if url.scheme() != "http" || !url.username().is_empty() || url.password().is_some() {
         return None;
     }
-    let host = match url.host_str() {
-        // An IPv6 host is written between brackets in the URL.
-        Some(host) => host.trim_matches(|c| c == '[' || c == ']'),
-        None => return None,
-    };
+    // An IPv6 host is written between brackets in the URL.
+    let host = url.host_str()?.trim_matches(|c| c == '[' || c == ']');
     match host {
         "127.0.0.1" | "localhost" | "::1" => Some(url.to_string()),
         _ => None,
@@ -2778,9 +2775,7 @@ mod tests {
     fn a_client_that_cannot_be_built_is_a_failed_fetch() {
         // No fallback client, so nothing can quietly fetch without the three limits: what the
         // builder cannot do is an error the cache records like any other failed fetch.
-        let e = models_client(Some("not a proxy url"))
-            .err()
-            .expect("garbage is not a proxy");
+        let e = models_client(Some("not a proxy url")).expect_err("garbage is not a proxy");
         assert!(e.contains("not a usable proxy"), "{e}");
         let cache = cached(Some("d"), &[("a", None)]);
         cache.record(Err(e));
