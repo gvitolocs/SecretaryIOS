@@ -138,6 +138,12 @@ pub struct ProviderInfo {
 #[async_trait]
 pub trait Provider: Send + Sync {
     fn info(&self) -> ProviderInfo;
+    /// The executable (or entry bundle) this provider runs locally, when it is backed by one.
+    /// Reported in `GET /capabilities` and `GET /providers` so custom ACP entries and bundled
+    /// CLIs such as ZCode do not depend on a duplicate hardcoded binary lookup table.
+    fn executable_path(&self) -> Option<std::path::PathBuf> {
+        None
+    }
     async fn create_session(
         &self,
         config: SessionConfig,
