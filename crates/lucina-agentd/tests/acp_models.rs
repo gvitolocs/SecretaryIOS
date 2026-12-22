@@ -72,13 +72,14 @@ async fn the_gateways_list_is_advertised_and_the_chosen_model_reaches_the_progra
         },
         gw.url.clone(),
     );
-    // The first ask only arms the background fetch; the list appears when that answer lands.
+    // The first ask only arms the background fetch; the list appears when that answer lands. Polled
+    // well past the fetch's own 2 s limit, so a loaded machine cannot make it land too late.
     let mut list = ids(provider.as_ref());
-    for _ in 0..100 {
+    for _ in 0..400 {
         if list.len() == 2 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
         list = ids(provider.as_ref());
     }
     // The gateway's order, each id once, the dirty one skipped.

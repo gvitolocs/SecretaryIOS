@@ -2587,13 +2587,14 @@ mod tests {
         )
         .await;
         let (_cache, provider) = source_with(&gw.url, Some("qwen3.8:27b-q4-72k"));
-        // The list lands through the background fetch that asking arms, not through the ask.
+        // The list lands through the background fetch that asking arms, not through the ask. Well
+        // past the fetch's own 2 s limit, so a loaded machine cannot make it land too late.
         let mut ids = advertised_ids(&provider);
-        for _ in 0..100 {
+        for _ in 0..400 {
             if ids.len() == 2 {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
             ids = advertised_ids(&provider);
         }
         // The gateway's order, and nothing else.
