@@ -1,10 +1,12 @@
 //! `lagent work start --host` end to end (LA-C088): a real daemon, a host table, and stand-ins
 //! for everything that would leave this machine. `ssh` runs the remote line here with `sh -c`
-//! (and drops a Qoder call when `ssh-drop` exists); `gitleaks` exits 1 when `gitleaks-find`
-//! exists; `qodercli` records its arguments, stdin and `CARGO_BUILD_JOBS` and makes one commit
-//! (or a dirty file with `qoder-dirty`, or waits for `qoder-go` with `qoder-slow`); `lane`
-//! records `run` and answers `status` with a running status. The host is "online" while the
-//! test holds a listener on its probe port.
+//! (and drops a Qoder call when `ssh-drop` exists; it answers the question about its free room
+//! from `ssh-low-space` and `ssh-no-space`); `gitleaks` exits 1 when `gitleaks-find` exists, or
+//! when `gitleaks-back` exists and it is the commits coming back that are being read; `diffgate`
+//! refuses with two rules when the daemon is pointed at it; `qodercli` records its arguments,
+//! stdin, home and `CARGO_BUILD_JOBS` and makes one commit (or a dirty file with `qoder-dirty`, or
+//! waits for `qoder-go` with `qoder-slow`); `lane` records `run` and answers `status` with a
+//! running status. The host is "online" while the test holds a listener on its probe port.
 
 mod common;
 
@@ -31,16 +33,29 @@ alias="$1"
 shift
 printf '%s %s\n' "$alias" "$*" >> "$D/ssh.log"
 if [ -f "$D/ssh-drop" ]; then
-  case "$*" in *qodercli*) cat > /dev/null; exit 255 ;; esac
+  case "$*" in *"command -v"*) ;; *qodercli*) cat > /dev/null; exit 255 ;; esac
 fi
 # A run call that floods stdout past what agentd keeps (16 MiB).
 if [ -f "$D/ssh-flood-run" ]; then
-  case "$*" in *qodercli*) cat > /dev/null; head -c 17000000 /dev/zero; exit 0 ;; esac
+  case "$*" in *"command -v"*) ;; *qodercli*) cat > /dev/null; head -c 17000000 /dev/zero; exit 0 ;; esac
 fi
 # A host whose shell hangs on the question about its tools.
 case "$*" in *"command -v"*)
   n=0
   while [ -f "$D/ssh-slow-tools" ] && [ -d "$D" ] && [ "$n" -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
+  ;;
+esac
+# The question about the room its work root keeps: a full disk with ssh-low-space, and a host that
+# says nothing at all with ssh-no-space.
+case "$*" in *"df -Pk"*)
+  if [ -f "$D/ssh-no-space" ]; then exit 0; fi
+  printf 'Filesystem     1024-blocks      Used Available Capacity Mounted on\n'
+  if [ -f "$D/ssh-low-space" ]; then
+    printf '/dev/sda1     12247900  12246876      1024  100%% /\n'
+  else
+    printf '/dev/sda1     12247900  10005012   2242888   82%% /\n'
+  fi
+  exit 0
   ;;
 esac
 # A host that is slow to say what its run directory holds, until the test lets it go; with
@@ -76,6 +91,22 @@ if [ "$1" = dir ]; then
   if [ -f "$D/gitleaks-find-spec" ]; then echo "1 leak found" >&2; exit 1; fi
   exit 0
 fi
+# What comes back off a host is scanned into its own report: gitleaks-back refuses only that one.
+case "$*" in
+  *gitleaks-back.json*)
+    if [ -f "$D/gitleaks-back" ]; then
+      rep=""
+      prev=""
+      for a in "$@"; do
+        if [ "$prev" = "--report-path" ]; then rep="$a"; fi
+        prev="$a"
+      done
+      printf '[{"File":"src/came-back.rs","Secret":"hunter2"}]\n' > "$rep"
+      echo "1 leak found" >&2
+      exit 1
+    fi
+    ;;
+esac
 if [ -f "$D/gitleaks-find" ]; then echo "1 leak found" >&2; exit 1; fi
 exit 0
 "#;
@@ -86,6 +117,8 @@ printf '%s\n' "$@" > "$D/qoder.args"
 cat > "$D/qoder.stdin"
 printf 'CARGO_BUILD_JOBS=%s\n' "$CARGO_BUILD_JOBS" > "$D/qoder.env"
 pwd > "$D/qoder.pwd"
+printf '%s\n' "$HOME" > "$D/qoder.home"
+ls -a "$HOME" > "$D/qoder.home.ls" 2>&1
 if [ -f "$D/qoder-slow" ]; then
   n=0
   while [ ! -f "$D/qoder-go" ] && [ -d "$D" ] && [ "$n" -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
@@ -114,8 +147,8 @@ run)
     if [ "$prev" = "--id" ]; then id="$a"; fi
     prev="$a"
   done
-  printf '%s\n' "$@" > "$D/$id.lane-args"
-  cat > "$D/$id.lane-stdin"
+  printf '%s\n' "$@" > "$D/$id.lane-args.tmp" && mv "$D/$id.lane-args.tmp" "$D/$id.lane-args"
+  cat > "$D/$id.lane-stdin.tmp" && mv "$D/$id.lane-stdin.tmp" "$D/$id.lane-stdin"
   echo "$id"
   ;;
 status)
@@ -138,6 +171,15 @@ model = "auto-free"
 kind = "command"
 [categories]
 deep = ["qoder"]
+"#;
+
+/// The owner's gate, as the daemon's inbound half calls it: it records its arguments and refuses,
+/// naming the rules and a line of the diff it looked at (which is what must not reach the note).
+const DIFFGATE: &str = r#"#!/bin/sh
+D="${0%/*}"
+printf '%s\n' "$@" > "$D/diffgate.args"
+echo '{"refusals":[{"rule":"no-secrets","file":"src/came-back.rs","line":"let key = \"hunter2\";"},{"rule":"no-toml-secrets","file":"Cargo.toml"}]}'
+exit 1
 "#;
 
 /// The daemon, stopped through its own child handle on drop: inside a lane the `kill` tool the
@@ -216,10 +258,12 @@ impl Fixture {
         common::write_exec(&bin.join("gitleaks"), GITLEAKS);
         common::write_exec(&bin.join("qodercli"), QODER);
         common::write_exec(&bin.join("lane"), LANE);
-        // What a host without sha256sum has on its PATH.
+        common::write_exec(&bin.join("diffgate"), DIFFGATE);
+        // What a host without sha256sum has on its PATH. `git` and `qodercli` are there: the point
+        // of this fixture is the one tool it lacks, so the answer must name only sha256sum.
         let nosha = bin.join("nosha");
         std::fs::create_dir_all(&nosha).unwrap();
-        for tool in ["sh", "timeout", "wc"] {
+        for tool in ["sh", "timeout", "wc", "git"] {
             let real = ["/usr/bin", "/bin"]
                 .iter()
                 .map(|d| Path::new(d).join(tool))
@@ -227,6 +271,7 @@ impl Fixture {
                 .unwrap_or_else(|| panic!("no {tool} on this host"));
             std::os::unix::fs::symlink(real, nosha.join(tool)).unwrap();
         }
+        std::os::unix::fs::symlink(bin.join("qodercli"), nosha.join("qodercli")).unwrap();
         std::fs::write(root.path().join("chains.toml"), LANES).unwrap();
         std::fs::write(root.path().join("spec.md"), "Write the report.\n").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -282,6 +327,11 @@ impl Fixture {
             ),
             ("LUCINA_AGENTD_WORK_POLL_SECS", "1".to_string()),
             ("LUCINA_AGENTD_WORK_SCOPE", "off".to_string()),
+            // Both of the two questions agentd asks of its own accord are off by default here: a
+            // test about the room a host has turns the disk check back on, and one about the gate
+            // points LUCINA_AGENTD_DIFFGATE at a stand-in.
+            ("LUCINA_AGENTD_WORK_MIN_FREE_KIB", "0".to_string()),
+            ("LUCINA_AGENTD_DIFFGATE", "off".to_string()),
             (
                 "LANE_CONFIG",
                 self.root.path().join("chains.toml").display().to_string(),
@@ -412,11 +462,33 @@ fn wait_state(d: &Daemon, id: &str, state: &str) -> Value {
     }
 }
 
-/// Nothing of the run went to the host: the only ssh call, if there was one, asked the host
-/// which tools it has.
+/// Nothing of the run went to the host. The ssh calls agentd makes on its own accord are allowed:
+/// which tools the host has (`command -v`), how much room its work root keeps (`df -Pk`) and the
+/// sweep of what a day of runs left behind (`LUCINA-GC`). The bundle, the spec and the Qoder call
+/// are not: none of them contain these words.
 fn assert_nothing_sent(f: &Fixture) {
     let log = std::fs::read_to_string(f.bin().join("ssh.log")).unwrap_or_default();
-    assert!(log.lines().all(|l| l.contains("command -v")), "{log}");
+    assert!(
+        log.lines()
+            .all(|l| l.contains("command -v") || l.contains("df -Pk") || l.contains("LUCINA-GC")),
+        "{log}"
+    );
+}
+
+/// Waits for a file a stand-in writes while it starts: a resume with `--here` answers as soon as
+/// the run is moved, so what its start leaves behind arrives a moment later.
+fn wait_file(p: &Path) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !p.exists() {
+        assert!(Instant::now() < deadline, "{} never appeared", p.display());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    read(p)
+}
+
+/// Waits until the stand-in `lane` recorded the run's arguments.
+fn wait_lane_args(f: &Fixture, id: &str) -> String {
+    wait_file(&f.bin().join(format!("{id}.lane-args")))
 }
 
 fn read(p: &Path) -> String {
@@ -455,8 +527,10 @@ fn a_run_on_an_online_host_comes_back_as_commits_on_nezopt() {
     let pwd = read(&f.bin().join("qoder.pwd"));
     assert!(pwd.trim().ends_with(&format!("s20/{id}/ws")), "{pwd}");
     assert!(!f.remote_dir(&id).exists(), "the remote directory stays");
-    // The bundle was scanned before it went.
-    assert!(f.bin().join("gitleaks.git.args").exists());
+    // What went was read whole (a bundle of it is a history with no base to cut at), and what came
+    // back was read over the range the host added: the git scan standing here is that second one.
+    let args = read(&f.bin().join("gitleaks.git.args"));
+    assert!(args.contains(&format!("--log-opts={base}..")), "{args}");
     // The spec was scanned as the exact bytes Qoder got, before anything went.
     assert_eq!(
         read(&f.bin().join("gitleaks.dir.content")),
@@ -634,9 +708,9 @@ fn resume_here_reruns_the_brief_on_nezopt_through_lane() {
     assert!(r.stderr.contains("s20 offline"), "{}", r.stderr);
     let r = lagent(&d, &["work", "resume", &id, "--here"]);
     assert_eq!(r.code, 0, "{} {}", r.stdout, r.stderr);
-    let args = read(&f.bin().join(format!("{id}.lane-args")));
+    let args = wait_lane_args(&f, &id);
     assert!(args.contains("--lane\nqoder\n"), "{args}");
-    assert!(read(&f.bin().join(format!("{id}.lane-stdin"))).contains("Write the report."));
+    assert!(wait_file(&f.bin().join(format!("{id}.lane-stdin"))).contains("Write the report."));
     let job = show(&d, &id);
     assert!(job["host"].is_null(), "{job}");
     assert!(
@@ -734,7 +808,7 @@ fn resume_here_waits_for_a_qoder_that_still_runs_unless_forced() {
     assert_eq!(show(&d, &id)["state"], "suspended");
     let r = lagent(&d, &["work", "resume", &id, "--here", "--force"]);
     assert_eq!(r.code, 0, "{} {}", r.stdout, r.stderr);
-    assert!(f.bin().join(format!("{id}.lane-args")).exists());
+    wait_lane_args(&f, &id);
 }
 
 #[test]
@@ -863,7 +937,8 @@ fn resume_here_needs_no_host_table_entry() {
     d.restart();
     let r = lagent(&d, &["work", "resume", &id, "--here"]);
     assert_eq!(r.code, 0, "{} {}", r.stdout, r.stderr);
-    assert!(f.bin().join(format!("{id}.lane-args")).exists());
+    // A15: --here answers as soon as the run is moved, so the start on nezopt is waited for.
+    wait_lane_args(&f, &id);
     let job = show(&d, &id);
     assert!(job["host"].is_null(), "{job}");
     let note = job["note"].as_str().unwrap_or_default();
@@ -1059,4 +1134,194 @@ fn a_host_that_floods_the_run_call_suspends_the_run() {
     let sus = wait_state(&d, id, "suspended");
     let note = sus["note"].as_str().unwrap_or_default();
     assert!(note.contains("too much"), "{sus}");
+}
+
+#[test]
+fn the_worker_on_a_host_is_fenced_and_never_sees_the_login_home() {
+    let f = Fixture::new(2);
+    let d = f.daemon();
+    let ws = f.repo();
+    let job = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    let id = job["id"].as_str().unwrap().to_string();
+    wait_state(&d, &id, "done");
+    let args = read(&f.bin().join("qoder.args"));
+    // Nothing that answers for the owner, and no tool outside the run's own files.
+    assert!(
+        !args.contains("dangerously-skip-permissions"),
+        "a remote worker may not skip permissions: {args}"
+    );
+    assert!(args.contains("--permission-mode\ndont_ask\n"), "{args}");
+    assert!(
+        args.contains("--tools\nRead,Grep,Glob,Edit,Write,Bash\n"),
+        "{args}"
+    );
+    for tool in ["WebFetch", "WebSearch", "Agent", "mcp_call", "TodoWrite"] {
+        assert!(
+            args.contains(&format!("--disallowed-tools\n{tool}\n")),
+            "{tool}: {args}"
+        );
+    }
+    assert_eq!(args.matches("--disallowed-tools").count(), 22, "{args}");
+    // No hook of that machine's ~/.qoder runs against agentd's will.
+    assert!(args.contains("--settings\n"), "{args}");
+    assert!(args.contains("disableAllHooks"), "{args}");
+    assert!(args.contains("--strict-mcp-config\n"), "{args}");
+
+    // Its home is the run directory's own, and it holds nothing of the account ssh logged into.
+    let home = read(&f.bin().join("qoder.home")).trim().to_string();
+    assert!(home.ends_with("/.home"), "{home}");
+    assert!(
+        home.starts_with(&f.root.path().display().to_string()),
+        "{home}"
+    );
+    assert_ne!(home, std::env::var("HOME").unwrap_or_default());
+    let seen = read(&f.bin().join("qoder.home.ls"));
+    for private in [".ssh", "gh", "credentials", ".netrc"] {
+        assert!(
+            !seen.contains(private),
+            "the worker's home has {private}: {seen}"
+        );
+    }
+}
+
+#[test]
+fn a_host_without_room_for_a_run_does_not_get_it() {
+    let f = Fixture::new(2);
+    f.touch("ssh-low-space");
+    let d = f.daemon_with(&[("LUCINA_AGENTD_WORK_MIN_FREE_KIB", "2097152".to_string())]);
+    let ws = f.repo();
+    let job = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    let id = job["id"].as_str().unwrap();
+    assert!(job["host"].is_null(), "{job}");
+    let root = f.root.path().join("s20").display().to_string();
+    assert_eq!(
+        job["note"],
+        format!(
+            "s20 has 1024 KiB free in {root}, less than the 2097152 KiB a run needs: ran on nezopt"
+        ),
+        "{job}"
+    );
+    // The run went on here instead, so it is under way through `lane`.
+    wait_file(&f.bin().join(format!("{id}.lane-args")));
+}
+
+#[test]
+fn a_host_that_will_not_say_its_room_is_not_given_the_run() {
+    let f = Fixture::new(2);
+    f.touch("ssh-no-space");
+    let d = f.daemon_with(&[("LUCINA_AGENTD_WORK_MIN_FREE_KIB", "2097152".to_string())]);
+    let ws = f.repo();
+    let job = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    assert!(job["host"].is_null(), "{job}");
+    let note = job["note"].as_str().unwrap_or_default();
+    assert!(
+        note.starts_with("s20 did not say what is free in its work root ")
+            && note.ends_with(": ran on nezopt"),
+        "{job}"
+    );
+}
+
+#[test]
+fn a_secret_coming_back_off_a_host_is_kept_and_never_merged() {
+    let f = Fixture::new(2);
+    f.touch("gitleaks-back");
+    let d = f.daemon();
+    let ws = f.repo();
+    let base = git(Path::new(&ws), &["rev-parse", "HEAD"]);
+    let job = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    let id = job["id"].as_str().unwrap().to_string();
+    let end = wait_state(&d, &id, "failed");
+    let note = end["note"].as_str().unwrap_or_default();
+    assert!(
+        note.contains("gitleaks refused the commits the host sent back"),
+        "{end}"
+    );
+    // How many, in which files, where the report is — and never the value it found.
+    assert!(note.contains("1 finding(s)"), "{note}");
+    assert!(note.contains("src/came-back.rs"), "{note}");
+    assert!(!note.contains("hunter2"), "{note}");
+    assert!(!note.contains("let key"), "{note}");
+    // The work is kept for the owner to look at; the branch is where the owner left it.
+    let kept = git(
+        Path::new(&ws),
+        &["rev-parse", &format!("refs/lucina/remote/{id}")],
+    );
+    assert_ne!(kept, base, "{end}");
+    assert_eq!(git(Path::new(&ws), &["rev-parse", "HEAD"]), base);
+    assert!(!Path::new(&ws).join("report.md").exists());
+    assert!(end["afterHead"].is_null(), "{end}");
+    // It was the new commits that were looked at, not the whole history again.
+    let args = read(&f.bin().join("gitleaks.git.args"));
+    assert!(args.contains(&format!("--log-opts={base}..")), "{args}");
+    assert!(args.contains("--redact"), "{args}");
+}
+
+#[test]
+fn the_gate_refuses_what_came_back_before_the_branch_moves() {
+    let f = Fixture::new(2);
+    let gate = f.bin().join("diffgate").display().to_string();
+    let d = f.daemon_with(&[("LUCINA_AGENTD_DIFFGATE", gate)]);
+    let ws = f.repo();
+    let base = git(Path::new(&ws), &["rev-parse", "HEAD"]);
+    let job = start(&d, &f, &ws, &["--lane", "qoder", "--host", "s20"]);
+    let id = job["id"].as_str().unwrap().to_string();
+    let end = wait_state(&d, &id, "failed");
+    let note = end["note"].as_str().unwrap_or_default();
+    assert!(
+        note.contains("diffgate refused the commits from s20"),
+        "{end}"
+    );
+    // Which rules said no, and none of what it read.
+    assert!(
+        note.contains("2 refusal(s) (no-secrets, no-toml-secrets)"),
+        "{note}"
+    );
+    assert!(!note.contains("hunter2"), "{note}");
+    let kept = git(
+        Path::new(&ws),
+        &["rev-parse", &format!("refs/lucina/remote/{id}")],
+    );
+    assert_ne!(kept, base, "{end}");
+    assert_eq!(git(Path::new(&ws), &["rev-parse", "HEAD"]), base);
+    assert!(!Path::new(&ws).join("report.md").exists());
+    assert!(end["verifyExit"].is_null(), "{end}");
+    // The gate was given the range the host worked on, in the owner's worktree.
+    let args = read(&f.bin().join("diffgate.args"));
+    assert!(args.contains(&format!("--repo\n{ws}\n")), "{args}");
+    assert!(args.contains(&format!("--range\n{base}..")), "{args}");
+    assert!(args.contains("--json"), "{args}");
+}
+
+#[test]
+fn a_day_of_leftovers_is_swept_off_the_host_and_a_young_directory_is_not() {
+    let f = Fixture::new(2);
+    let root = f.root.path().join("s20");
+    let old = root.join("la-stale");
+    let young = root.join("la-young");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::create_dir_all(&young).unwrap();
+    std::fs::write(old.join("ws"), "what a run of yesterday left\n").unwrap();
+    let backdated = Command::new("touch")
+        .arg("-d")
+        .arg("@0")
+        .arg(&old)
+        .status()
+        .unwrap();
+    assert!(backdated.success(), "cannot backdate {}", old.display());
+    let d = f.daemon();
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while old.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the host was never swept: {old:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(young.exists(), "a directory a day short of old was swept");
+    // It was asked by name to keep what a live run holds; with no runs at all, that is nothing.
+    let log = read(&f.bin().join("ssh.log"));
+    assert!(log.contains("LUCINA-GC"), "{log}");
+    assert!(log.contains("set -- ;"), "{log}");
+    // Sweeping is the host's own tidying: it says nothing about whether the host is there.
+    assert_eq!(json(&d, &["work", "ls"])["hosts"][0]["online"], true);
 }

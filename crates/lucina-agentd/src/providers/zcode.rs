@@ -37,6 +37,10 @@ pub struct ZcodeProvider {
 
 #[async_trait]
 impl Provider for ZcodeProvider {
+    fn executable_path(&self) -> Option<PathBuf> {
+        Some(self.dir.join("zcode.cjs"))
+    }
+
     fn info(&self) -> ProviderInfo {
         ProviderInfo {
             id: ID.into(),

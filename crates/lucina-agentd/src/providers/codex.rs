@@ -206,6 +206,10 @@ pub fn modes() -> Vec<AgentMode> {
 
 #[async_trait]
 impl Provider for CodexProvider {
+    fn executable_path(&self) -> Option<PathBuf> {
+        Some(self.bin.clone())
+    }
+
     fn info(&self) -> ProviderInfo {
         ProviderInfo {
             id: ID.into(),

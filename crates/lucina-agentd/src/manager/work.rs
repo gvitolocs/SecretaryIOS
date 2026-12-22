@@ -36,7 +36,7 @@ use crate::workspaces::git;
 
 mod remote;
 pub use remote::HostView;
-use remote::{Placement, Probe, ToolsAnswer};
+use remote::{Placement, Probe, ToolsAnswer, MIN_FREE_KIB};
 
 /// How long `lane run` may take to detach.
 const RUN_LIMIT: Duration = Duration::from_secs(60);
@@ -180,6 +180,12 @@ pub(super) struct Work {
     /// How long an answer is believed: an ok one (`LUCINA_AGENTD_TOOLS_OK_SECS`, an hour) and
     /// one that is not (`LUCINA_AGENTD_TOOLS_BAD_SECS`, five minutes).
     tools_ttl: (Duration, Duration),
+    /// The 1024-byte blocks a remote host's work root must have free for a run to be placed on
+    /// it (`LUCINA_AGENTD_WORK_MIN_FREE_KIB`; `0` asks the host nothing).
+    min_free_kib: u64,
+    /// When each host was last swept, so one `find` over its work root is an hour's work and not
+    /// a tick's.
+    swept: Mutex<HashMap<String, Instant>>,
 }
 
 /// One saved time as this daemon counts it: the age the clock gave at the first look, and the
@@ -235,6 +241,9 @@ impl Work {
                 ));
                 j.note_from_lane = false;
                 j.state = WorkState::Suspended;
+                // The day it went quiet on the host, which is now: [`SUSPENDED_SLOT_TTL`] counts
+                // from it, and a run nobody takes up again stops holding the machine's slot.
+                j.ended_at.get_or_insert_with(now_iso);
                 orphaned = true;
             }
         }
@@ -246,6 +255,12 @@ impl Work {
         let status_secs = std::env::var("LUCINA_AGENTD_WORK_STATUS_SECS")
             .ok()
             .and_then(|s| s.parse().ok());
+        // `0` is a value of its own here, not a mistake for "unset": it means the owner does not
+        // want a run refused for a full disk. `secs_from_env` would turn it into one second.
+        let min_free_kib = std::env::var("LUCINA_AGENTD_WORK_MIN_FREE_KIB")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(MIN_FREE_KIB);
         Work {
             cfg,
             jobs: Mutex::new(jobs),
@@ -265,6 +280,8 @@ impl Work {
                 secs_from_env("LUCINA_AGENTD_TOOLS_OK_SECS", 3600),
                 secs_from_env("LUCINA_AGENTD_TOOLS_BAD_SECS", 300),
             ),
+            min_free_kib,
+            swept: Mutex::new(HashMap::new()),
         }
     }
 
@@ -990,9 +1007,9 @@ impl Manager {
     }
 
     /// What an MCP caller (the owner's own ChatGPT) may not ask of a work job: no verify
-    /// command, no chain, and no lane but [`MCP_WORK_LANE`] — the free one. The workspace must
-    /// be a git worktree that agentd manages, never a main checkout. What is left of the
-    /// request is checked by [`Self::work_start`] as usual.
+    /// command, no chain, no machine of its own, and no lane but [`MCP_WORK_LANE`] — the free
+    /// one. The workspace must be a git worktree that agentd manages, never a main checkout. What
+    /// is left of the request is checked by [`Self::work_start`] as usual.
     pub async fn mcp_work_check(&self, req: &mut StartWork) -> Result<(), ManagerError> {
         if nonblank(req.verify.clone()).is_some() {
             return Err(ManagerError::Forbidden(
@@ -1005,22 +1022,39 @@ impl Manager {
                 "an MCP caller cannot start a chain: chains are the owner's to pick".into(),
             ));
         }
+        // C9: which machine does the work is the owner's decision, not the chat's. A host is
+        // somebody's computer — the phone in the charger or the box under the desk — and a name
+        // in a prompt from a model is not how a run gets put there. An MCP run takes whatever
+        // `work_start` picks by itself, which is the coordinator.
+        if let Some(h) = nonblank(req.host.clone()) {
+            return Err(ManagerError::Forbidden(format!(
+                "an MCP caller cannot ask for the host \"{h}\": a run it starts stays on {}",
+                self.work().hosts.coordinator()
+            )));
+        }
         match req.lane.as_deref().map(str::trim) {
             None => req.lane = Some(MCP_WORK_LANE.into()),
-            Some(l) if l.eq_ignore_ascii_case(MCP_WORK_LANE) => req.lane = Some(MCP_WORK_LANE.into()),
+            Some(l) if l.eq_ignore_ascii_case(MCP_WORK_LANE) => {
+                req.lane = Some(MCP_WORK_LANE.into())
+            }
             // `auto` runs on the free qoder lane unless it is cooling down, then on qwen.
             Some(l) if l.eq_ignore_ascii_case("auto") => {
-                req.lane = Some(if super::lane_cooldowns().get("qoder").is_some_and(|c| c.cooling) {
-                    "qwen".into()
-                } else {
-                    MCP_WORK_LANE.into()
-                });
+                req.lane = Some(
+                    if super::lane_cooldowns()
+                        .get("qoder")
+                        .is_some_and(|c| c.cooling)
+                    {
+                        "qwen".into()
+                    } else {
+                        MCP_WORK_LANE.into()
+                    },
+                );
             }
             Some(l) if l.eq_ignore_ascii_case("qwen") => req.lane = Some("qwen".into()),
             Some(l) => {
                 return Err(ManagerError::Forbidden(format!(
                     "an MCP caller can only start a {MCP_WORK_LANE}, auto or qwen run, not one on the lane \"{l}\""
-                )))
+                )));
             }
         }
         let workspace = req.workspace.trim().to_string();
@@ -1099,6 +1133,11 @@ impl Manager {
             ));
         }
         let lanes = LaneConfig::load();
+        // A chain file that does not read is not the owner's chains: every run from now goes to
+        // the built-in defaults, and the one who has to notice is the one who starts it.
+        if let Some(why) = &lanes.load_error {
+            tracing::warn!(error = %why, "the lane chains are unreadable: falling back to the defaults");
+        }
         let lucina = crate::workspaces::is_lucina_project(
             &self.inner.options.workspaces,
             Path::new(&workspace),
@@ -1552,6 +1591,12 @@ impl Manager {
     pub fn spawn_work(&self) {
         let manager = self.clone();
         tokio::spawn(async move {
+            // Once, before the first tick: what the hosts hold for the runs this agentd found
+            // suspended is asked of them, so a run whose directory is gone stops claiming a
+            // place on somebody else's machine.
+            if manager.work().cfg.ssh.is_some() && !manager.work().hosts.hosts.is_empty() {
+                manager.reconcile_hosts().await;
+            }
             loop {
                 tokio::time::sleep(manager.work().cfg.poll).await;
                 manager.work_poll().await;
@@ -3372,6 +3417,47 @@ deep-codex = ["qoder", "codex-a"]
             m.inner.ids.latest_state(&run.id).as_deref(),
             Some("started"),
             "and still no end row"
+        );
+    }
+
+    /// C9: which machine runs the work is the owner's call. A chat that could name a host could
+    /// put its own brief on the phone in the charger, and a model that is told about the hosts in
+    /// a project can guess at them.
+    #[tokio::test]
+    async fn an_mcp_caller_cannot_name_the_host_a_run_goes_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = manager_at(
+            dir.path(),
+            Path::new("/nonexistent/lane"),
+            Duration::from_secs(60),
+        );
+        let req = |host: Option<&str>| StartWork {
+            lead: "LA".into(),
+            workspace: "/nonexistent".into(),
+            spec: "the brief".into(),
+            change: "LA-C001".into(),
+            host: host.map(str::to_string),
+            ..StartWork::default()
+        };
+        let mut named = req(Some("s20"));
+        let e = m.mcp_work_check(&mut named).await.unwrap_err();
+        assert!(
+            matches!(&e, ManagerError::Forbidden(w) if w.contains("s20")),
+            "{e:?}"
+        );
+        // A host of blanks is no host, and a run that names none is not refused here at all: it
+        // reaches the workspace check it fails next.
+        let mut blank = req(Some("   "));
+        let e = m.mcp_work_check(&mut blank).await.unwrap_err();
+        assert!(
+            matches!(&e, ManagerError::Invalid(w) if w.contains("workspace")),
+            "{e:?}"
+        );
+        let mut none = req(None);
+        let e = m.mcp_work_check(&mut none).await.unwrap_err();
+        assert!(
+            matches!(&e, ManagerError::Invalid(w) if w.contains("workspace")),
+            "{e:?}"
         );
     }
 }
