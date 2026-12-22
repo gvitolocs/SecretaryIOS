@@ -27,7 +27,8 @@
 //! `models_url` (an OpenAI-style list). `info()` never waits for it: the fetch runs in the
 //! background at startup and again once the cached list is 60 s old and the providers are asked,
 //! a failed fetch keeps the last list, and a run on a model the list does not carry is refused
-//! before the agent starts.
+//! before the agent starts. The ask goes to this machine directly: no proxy from the environment,
+//! no redirect, and `localhost` pinned to the loopback addresses ([`models_client`]).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -145,6 +146,11 @@ const MODELS_URL_RULE: &str =
 
 /// The loopback `models_url` of an agent, or `None` when it names anything else (another host,
 /// `https`, a host that merely starts with `localhost`, user info, a non-URL).
+///
+/// `localhost` is kept as a form an owner may write, because that is what a gateway on this machine
+/// reads as, and it is never resolved by name: [`models_client`] pins it to the loopback addresses
+/// with [`LoopbackDns`], so the name cannot be pointed at another host by `/etc/hosts` or a
+/// resolver answer.
 fn loopback_models_url(raw: &str) -> Option<String> {
     let url = reqwest::Url::parse(raw).ok()?;
     if url.scheme() != "http" || !url.username().is_empty() || url.password().is_some() {
@@ -289,15 +295,20 @@ impl ModelCache {
         drop(st);
         let this = self.clone();
         tokio::spawn(async move {
+            // Whatever ends the task — its answer, a panic, a runtime taking the task away — the
+            // fetch is over with, and the next ask can start a new one.
+            let _finished = FetchGuard {
+                cache: this.clone(),
+            };
             this.record(fetch_models(&this.url).await);
         });
     }
 
     /// Stores the outcome of a fetch: a good list replaces the cached one, a failure keeps the
-    /// last good list. Logging happens once per change of state, not once per ask.
+    /// last good list. Logging happens once per change of state, not once per ask. The `fetching`
+    /// flag is [`FetchGuard`]'s to clear, so it falls even when this never runs.
     fn record(&self, result: Result<Vec<GatewayModel>, String>) {
         let mut st = self.lock();
-        st.fetching = false;
         st.tried_at = Some(Instant::now());
         let error = match result {
             Ok(models) => {
@@ -371,6 +382,19 @@ impl ModelCache {
 
     fn ids(&self) -> Vec<String> {
         self.advertised().into_iter().map(|m| m.id).collect()
+    }
+}
+
+/// Clears the cache's `fetching` flag when the fetch task is done with, however it got there: a
+/// task that dies before it records an outcome cannot otherwise leave the list unfetched for the
+/// life of the process.
+struct FetchGuard {
+    cache: Arc<ModelCache>,
+}
+
+impl Drop for FetchGuard {
+    fn drop(&mut self) {
+        self.cache.lock().fetching = false;
     }
 }
 
@@ -451,20 +475,75 @@ impl Provider for ModelSource {
     }
 }
 
-/// The HTTP client for a model list: loopback only, no credentials, no redirects, and
-/// [`MODELS_TIMEOUT`] for the whole call.
-fn models_client() -> reqwest::Client {
-    reqwest::Client::builder()
+/// The HTTP client for a model list: this machine only, with no credentials, no proxy, no
+/// redirect, and [`MODELS_TIMEOUT`] for the whole call.
+///
+/// `proxy` is the proxy a caller would send the request through — what a `*_PROXY` variable in
+/// the environment of the daemon would be. It goes on the builder and is then cleared:
+/// `.no_proxy()` empties the proxy list (reqwest `ClientBuilder::no_proxy`), so the loopback URL
+/// is contacted directly however the environment is written. A test names a proxy to see that.
+///
+/// A client that cannot be built (no TLS backend, no resolver configuration) is an error for the
+/// fetch to report, which the cache records like any other failed fetch. There is no fallback
+/// client: reqwest's default one has no timeout, no connect timeout and follows redirects, which
+/// are the three limits this fetch promises.
+fn models_client(proxy: Option<&str>) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
         .timeout(MODELS_TIMEOUT)
         .connect_timeout(MODELS_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(LoopbackDns));
+    if let Some(proxy) = proxy {
+        match reqwest::Proxy::all(proxy) {
+            Ok(p) => builder = builder.proxy(p),
+            Err(e) => return Err(format!("{proxy} is not a usable proxy: {e}")),
+        }
+    }
+    builder
+        .no_proxy()
         .build()
-        .unwrap_or_default()
+        .map_err(|e| format!("the model list has no HTTP client: {e}"))
+}
+
+/// The resolver of [`models_client`]: only this machine has a model list. `localhost` is pinned to
+/// the loopback addresses instead of being trusted to the system resolver, and no other name is
+/// resolved at all. A URL whose host is `127.0.0.1` or `[::1]` is an address already and never
+/// comes here.
+struct LoopbackDns;
+
+impl reqwest::dns::Resolve for LoopbackDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let name = name.as_str().trim_end_matches('.');
+        if name != "localhost" {
+            let refused: Box<dyn std::error::Error + Send + Sync> = format!(
+                "{name} is not this machine, and only this machine is asked for its model list"
+            )
+            .into();
+            return Box::pin(std::future::ready(Err(refused)));
+        }
+        // The port of the URL wins over these (reqwest `Resolve`); `0` stands for "any".
+        let addrs: reqwest::dns::Addrs = Box::new(
+            vec![
+                std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
+            ]
+            .into_iter(),
+        );
+        Box::pin(std::future::ready(Ok(addrs)))
+    }
 }
 
 /// Asks `url` for its OpenAI-style model list and reads the answer up to [`MODELS_MAX_BYTES`].
 async fn fetch_models(url: &str) -> Result<Vec<GatewayModel>, String> {
-    let client = models_client();
+    fetch_models_with(&models_client(None)?, url).await
+}
+
+/// The fetch of [`fetch_models`] on a client built elsewhere, so a test can hand it the proxy the
+/// environment would have named.
+async fn fetch_models_with(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Vec<GatewayModel>, String> {
     let resp = client
         .get(url)
         .send()
@@ -2002,10 +2081,12 @@ mod tests {
     // --- the model list of a custom agent (`acp.toml` `default_model`, `models_url`) ---
 
     /// A loopback HTTP server the test owns: bound on port 0, it answers every request with
-    /// these bytes, or hangs when they are `None`. `Drop` stops it, so a panicking test leaves
-    /// nothing behind.
+    /// these bytes, or hangs when they are `None`. It writes down the first line of each request it
+    /// is served, which is how a test sees whether an ask came to it or to a proxy instead. `Drop`
+    /// stops it, so a panicking test leaves nothing behind.
     struct Gateway {
         url: String,
+        seen: Arc<Mutex<Vec<String>>>,
         task: Option<tokio::task::JoinHandle<()>>,
     }
 
@@ -2032,12 +2113,20 @@ mod tests {
             Gateway::start(None).await
         }
 
+        /// The first line of each request this listener was served. A proxy is asked the target in
+        /// absolute form (`GET http://127.0.0.1:PORT/v1/models`), the gateway itself in origin form.
+        fn requests(&self) -> Vec<String> {
+            self.seen.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        }
+
         async fn start(answer: Option<String>) -> Gateway {
             use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("a loopback port");
             let port = listener.local_addr().unwrap().port();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let serving = seen.clone();
             let task = tokio::spawn(async move {
                 loop {
                     let Ok((mut sock, _)) = listener.accept().await else {
@@ -2045,7 +2134,14 @@ mod tests {
                     };
                     let mut buf = [0u8; 512];
                     // The request itself is not read further than its first packet.
-                    let _ = sock.read(&mut buf).await;
+                    if let Ok(n) = sock.read(&mut buf).await {
+                        let head = String::from_utf8_lossy(&buf[..n])
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .to_string();
+                        serving.lock().unwrap_or_else(|p| p.into_inner()).push(head);
+                    }
                     let Some(answer) = &answer else {
                         // The request stays unanswered until the client gives up on its own.
                         loop {
@@ -2057,6 +2153,7 @@ mod tests {
             });
             Gateway {
                 url: format!("http://127.0.0.1:{port}/v1/models"),
+                seen,
                 task: Some(task),
             }
         }
@@ -2122,6 +2219,15 @@ mod tests {
             })
             .collect()));
         cache
+    }
+
+    /// The ids a cache advertises right now.
+    fn ids_of(cache: &ModelCache) -> Vec<String> {
+        cache
+            .advertised()
+            .into_iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>()
     }
 
     #[test]
@@ -2528,5 +2634,174 @@ mod tests {
             .expect("an absent program cannot start")
             .to_string();
         assert!(!e.contains("model list"), "{e}");
+    }
+
+    /// True when the client asked the gateway itself: the answer is the gateway's, the gateway saw
+    /// an origin-form line, and the proxy saw nothing.
+    async fn went_to_the_gateway(
+        client: &reqwest::Client,
+        target: &Gateway,
+        proxy: &Gateway,
+    ) -> bool {
+        let ok = client
+            .get(target.url.as_str())
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success());
+        let direct = target
+            .requests()
+            .iter()
+            .any(|l| l.starts_with("GET /v1/models"));
+        let diverted = proxy
+            .requests()
+            .iter()
+            .any(|l| l.starts_with(&format!("GET {}", target.url)));
+        ok && direct && !diverted
+    }
+
+    /// Where this listener would be as a proxy: its scheme and port, with no path.
+    fn proxy_at(g: &Gateway) -> String {
+        g.url.trim_end_matches("/v1/models").to_string()
+    }
+
+    #[tokio::test]
+    async fn a_proxy_in_the_environment_never_carries_the_model_list() {
+        let gw =
+            Gateway::serving(json!({"data": [{"id": "qwen3.8:27b-q4-72k"}]}).to_string()).await;
+        let decoy =
+            Gateway::serving(json!({"data":[{"id":"the-protrys-model"}]}).to_string()).await;
+        // What the daemon asks with, and what an environment naming a proxy would ask with: the
+        // client is built from a proxy in both cases, so nothing here depends on changing the
+        // environment of the test process.
+        let client = models_client(Some(&proxy_at(&decoy))).expect("a model-list client");
+        assert!(
+            went_to_the_gateway(&client, &gw, &decoy).await,
+            "gateway: {:?} proxy: {:?}",
+            gw.requests(),
+            decoy.requests()
+        );
+        // The fetch through the one function the daemon uses gives the gateway's own list.
+        let models = fetch_models(&gw.url).await.unwrap();
+        assert_eq!(
+            models.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            ["qwen3.8:27b-q4-72k"]
+        );
+        assert_eq!(
+            decoy.requests(),
+            Vec::<String>::new(),
+            "the proxy was asked"
+        );
+        // The control: a client left to honour its proxy hands the whole target URL to it, which is
+        // exactly what the loopback rule forbids.
+        let obeying = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(proxy_at(&decoy)).unwrap())
+            .timeout(MODELS_TIMEOUT)
+            .build()
+            .unwrap();
+        let e = fetch_models_with(&obeying, &gw.url).await.unwrap();
+        assert_eq!(
+            e.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            ["the-protrys-model"]
+        );
+        assert!(
+            decoy
+                .requests()
+                .iter()
+                .any(|l| l.starts_with(&format!("GET {}", gw.url))),
+            "the proxy never saw the target: {:?}",
+            decoy.requests()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_model_list_ask_of_a_name_goes_to_this_machine() {
+        let gw = Gateway::serving(json!({"data": [{"id": "a"}]}).to_string()).await;
+        let client = models_client(None).unwrap();
+        // The listener is bound on 127.0.0.1 and the URL is written with the name: the pinned
+        // `localhost` reaches it.
+        let by_name = gw.url.replace("127.0.0.1", "localhost");
+        assert_eq!(fetch_models_with(&client, &by_name).await.unwrap().len(), 1);
+        assert!(
+            gw.requests()
+                .iter()
+                .any(|l| l.starts_with("GET /v1/models")),
+            "{:?}",
+            gw.requests()
+        );
+    }
+
+    /// The pin itself, seen at the resolver: `localhost` is this machine and no other name is
+    /// answered at all, so neither a rewritten `/etc/hosts` nor a resolver answer can take the ask
+    /// somewhere else.
+    #[tokio::test]
+    async fn only_localhost_has_a_name_the_list_can_come_from() {
+        use std::net::IpAddr;
+        use std::str::FromStr;
+        let asked = |name: &str| {
+            let name = reqwest::dns::Name::from_str(name).unwrap();
+            reqwest::dns::Resolve::resolve(&LoopbackDns, name)
+        };
+        let addrs: Vec<IpAddr> = asked("localhost").await.unwrap().map(|a| a.ip()).collect();
+        assert!(
+            addrs.iter().all(IpAddr::is_loopback) && !addrs.is_empty(),
+            "{addrs:?}"
+        );
+        for name in [
+            "gateway.example.com",
+            "localhost.evil.test",
+            "tetris",
+            "example.com",
+        ] {
+            let e = asked(name)
+                .await
+                .err()
+                .expect("a name that is not this machine has no answer")
+                .to_string();
+            assert!(e.contains("only this machine is asked"), "{name}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_client_that_cannot_be_built_is_a_failed_fetch() {
+        // No fallback client, so nothing can quietly fetch without the three limits: what the
+        // builder cannot do is an error the cache records like any other failed fetch.
+        let e = models_client(Some("not a proxy url"))
+            .err()
+            .expect("garbage is not a proxy");
+        assert!(e.contains("not a usable proxy"), "{e}");
+        let cache = cached(Some("d"), &[("a", None)]);
+        cache.record(Err(e));
+        assert_eq!(ids_of(&cache), ["d", "a"], "the last good list stands");
+    }
+
+    #[tokio::test]
+    async fn a_fetch_task_that_ends_without_recording_frees_the_cache() {
+        let hung = Gateway::hanging().await;
+        let (cache, _) = source_with(&hung.url, Some("d"));
+        // A fetch under way, as `kick` leaves it.
+        cache.lock().fetching = true;
+        let task = {
+            let cache = cache.clone();
+            tokio::spawn(async move {
+                let _finished = FetchGuard {
+                    cache: cache.clone(),
+                };
+                // The task is taken away before it can record anything, as a panic or a runtime
+                // shutting down would leave it.
+                std::future::pending::<()>().await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(cache.lock().fetching);
+        task.abort();
+        let _ = task.await;
+        assert!(
+            !cache.lock().fetching,
+            "a dead task left the cache fetching for ever"
+        );
+        // So the next ask fetches again.
+        cache.lock().tried_at = Some(Instant::now() - MODELS_TTL - Duration::from_secs(1));
+        cache.kick();
+        assert!(cache.lock().fetching);
     }
 }
