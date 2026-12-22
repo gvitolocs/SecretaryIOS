@@ -1,0 +1,33 @@
+# Lucina's nightly disk sweep (LA-C171). Installed by deploy/lucina-garbage-collector/install.sh,
+# not by hand: that script is what builds the binary this unit runs and what reloads systemd after
+# the file changes, so a hand-copied unit goes stale the first time the repo's version moves.
+#
+# What it does at 03:30: stale cargo targets under the scratch roots, rebuildable worktree artifacts,
+# the sccache budget, superseded ~/.local/bin rollback copies, idle /tmp pressure, and the docker/uv
+# maintenance commands — every one of them gated on the live-process shield the binary reads from
+# /proc, and every threshold tightened when the disk is at 80% or 90%.
+[Unit]
+Description=Lucina disk & artifact garbage collector (targets, worktrees, caches, /tmp)
+# Not PrivateTmp: the /tmp guard exists to reclaim the real /tmp. A private mount namespace would
+# have it sweep an empty tmpfs of its own and report the disk as clean while it fills up.
+# Not ProtectHome either — this unit deletes by design, inside the owner's own tree.
+# What is locked down is what it must never reach: no setuid, no kernel interfaces, no privilege the
+# owner's account does not already have.
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/lucinagarbagecollector clean --apply
+# The host compiles for a living; a sweep that competes with a build has already lost. Nice=15 and
+# idle IO put it behind everything else the machine is doing, and 20 minutes is the ceiling for a
+# first pass over a few hundred GB of scratch.
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=20m
+# A run interrupted mid-tree leaves a half-deleted build directory, which is rebuildable by
+# definition; the next night finishes the job. So the group is stopped cleanly rather than having
+# its children killed under it.
+KillMode=control-group
+# A failed sweep is visible without paging anyone: `lucinagarbagecollector status` prints the last
+# run out of ~/.local/state/lucinagarbagecollector/history.jsonl, and Persistent=true on the timer
+# runs a missed night when the host comes back.
+#   journalctl --user -u lucinagarbagecollector.service
