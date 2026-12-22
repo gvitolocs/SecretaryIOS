@@ -203,3 +203,59 @@ fn the_judge_flags_but_never_verifies() {
     assert_eq!(gate["judge"], "flagged");
     assert!(gate["details"].to_string().contains("looks hard-coded"));
 }
+
+/// P2-2: the workspace's `verify` is its proof. The run's `--verify` used to win, so a run that knew
+/// the check it was asked to satisfy could hand in `true` instead of it.
+#[test]
+fn a_run_cannot_replace_the_workspaces_proof() {
+    let (d, _t) = daemon();
+    let repo = Repo::new(&[(".lucina/agents.toml", "verify = \"grep -q ok out.txt\"\n")]);
+    let (r, gate) = run(
+        &d,
+        &repo,
+        &["--verify", "true"],
+        "lucina mock write out.txt=wrong",
+    );
+    assert_eq!(r["verdict"], "refused", "{gate}");
+    assert_eq!(gate["proof"], "fail");
+    assert_eq!(gate["proofCommand"], "grep -q ok out.txt");
+    assert!(
+        gate["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d.as_str().unwrap_or_default().contains("may not replace")),
+        "{gate}"
+    );
+}
+
+/// P2-2: a diffgate that cannot run is a failed check, not a skipped one. Silence from the tool that
+/// was supposed to object used to leave the run merely unverified, with its refusal and auto-fix
+/// round unused.
+#[test]
+fn a_diffgate_that_cannot_run_refuses_the_run() {
+    let t = tempfile::tempdir().unwrap();
+    let crashing = t.path().join("fake-diffgate");
+    common::write_exec(
+        &crashing,
+        "#!/bin/sh\necho 'traceback: diffgate: no such file' >&2\nexit 3\n",
+    );
+    let d = Daemon::start_with_env(&[
+        ("LUCINA_AGENTD_DIFFGATE", crashing.display().to_string()),
+        ("LUCINA_AGENTD_JUDGE", "off".to_string()),
+        ("LUCINA_AGENTD_VERIFY_GATE", "off".to_string()),
+    ]);
+    let repo = Repo::new(&[]);
+    let (r, gate) = run(
+        &d,
+        &repo,
+        &["--verify", "true"],
+        "lucina mock write hi.txt=hi",
+    );
+    assert_eq!(r["verdict"], "refused", "{gate}");
+    assert_eq!(gate["diffgate"], "fail");
+    assert!(
+        gate["details"].to_string().contains("did not answer"),
+        "{gate}"
+    );
+}

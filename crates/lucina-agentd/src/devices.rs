@@ -106,6 +106,11 @@ pub struct Config {
     pub devices: Vec<DeviceSpec>,
     pub deploy_guard: String,
     pub decide: String,
+    /// Where deploy-guard keeps its records: `DEPLOY_GUARD_LEDGER`, else
+    /// `$HOME/.local/state/deploy-guard`. A main install is checked against the `<runtime>.commit`
+    /// file here, so this is what the daemon must be able to read to say what the device runs. Not
+    /// the clean checkout under [`Config::dir`], which is where the commit being installed is read.
+    pub deploy_guard_ledger: PathBuf,
     /// How long one install (build included) may take.
     pub install_timeout: Duration,
 }
@@ -120,7 +125,7 @@ fn env_or(key: &str, default: String) -> String {
 impl Config {
     /// The iPhone, with `LUCINA_DEVICE_IPHONE_HOSTS` (comma-separated), `…_EXECUTOR`,
     /// `…_REPO` and `…_CARDRAILS_REPO` overrides; `LUCINA_DEPLOY_GUARD` and
-    /// `LUCINA_DECIDE_BIN` for the tools.
+    /// `LUCINA_DECIDE_BIN` for the tools; `DEPLOY_GUARD_LEDGER` for deploy-guard's records.
     pub fn from_env(state_dir: &Path) -> Self {
         let home = std::env::var("HOME").unwrap_or_default();
         let iphone = DeviceSpec {
@@ -160,6 +165,10 @@ impl Config {
                 format!("{home}/.local/bin/deploy-guard"),
             ),
             decide: env_or("LUCINA_DECIDE_BIN", format!("{home}/.local/bin/lucina-rs")),
+            deploy_guard_ledger: PathBuf::from(env_or(
+                "DEPLOY_GUARD_LEDGER",
+                format!("{home}/.local/state/deploy-guard"),
+            )),
             install_timeout: Duration::from_secs(50 * 60),
         }
     }
@@ -373,6 +382,88 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// How long to wait before the second attempt to give back an install's own lease.
+const LEASE_RETRY: Duration = Duration::from_millis(250);
+
+/// Give back a lease an install took for itself: once, then once more a moment later, and the last
+/// failure as a message. A lease that outlives the install blocks the next caller for the whole of
+/// `AUTO_LEASE_MIN`, so it is said rather than dropped (P2-6).
+async fn release_auto(m: &Manager, device: &str, holder: &str) -> Result<(), String> {
+    release_with(
+        |device, holder| {
+            m.release_device(
+                device,
+                ReleaseRequest {
+                    holder: holder.to_string(),
+                    force: false,
+                    reason: None,
+                },
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        },
+        device,
+        holder,
+    )
+    .await
+}
+
+/// [`release_auto`]'s shape without a manager: `f` runs, and on failure once more after
+/// [`LEASE_RETRY`]. Both attempts are named in the error, so a reader sees the first refusal too.
+async fn release_with<F, E>(mut f: F, device: &str, holder: &str) -> Result<(), String>
+where
+    F: FnMut(&str, &str) -> Result<(), E>,
+    E: std::fmt::Display,
+{
+    let first = match f(device, holder) {
+        Ok(()) => return Ok(()),
+        Err(e) => e.to_string(),
+    };
+    tokio::time::sleep(LEASE_RETRY).await;
+    match f(device, holder) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(format!("{first}; tried again: {e}")),
+    }
+}
+
+/// Give an install's own lease back, and return what is left to say about it — nothing when it is
+/// released, the still-held sentence otherwise. Only ever called for a lease this install took.
+async fn give_back(m: &Manager, device: &str, holder: &str, took: bool) -> Option<String> {
+    if !took {
+        return None;
+    }
+    match release_auto(m, device, holder).await {
+        Ok(()) => None,
+        Err(e) => {
+            tracing::warn!(
+                device = %device,
+                holder = %holder,
+                error = %e,
+                "the lease this install took for itself is still held"
+            );
+            Some(format!(
+                "{device} is still leased to {holder} by this install: lagent device release --force"
+            ))
+        }
+    }
+}
+
+/// An install's own error, with the lease it could not give back said in the same breath. The
+/// variant stays, so the error code a caller matches on does not change.
+fn say_lease(error: DevError, note: Option<&str>) -> DevError {
+    let Some(note) = note else { return error };
+    match error {
+        DevError::Refused(mut why) => {
+            why.push(note.to_string());
+            DevError::Refused(why)
+        }
+        DevError::NotFound(s) => DevError::NotFound(format!("{s}; {note}")),
+        DevError::Busy(s) => DevError::Busy(format!("{s}; {note}")),
+        DevError::Invalid(s) => DevError::Invalid(format!("{s}; {note}")),
+        DevError::Failed(s) => DevError::Failed(format!("{s}; {note}")),
+    }
+}
+
 impl Devices {
     pub fn open(cfg: Config) -> Self {
         let state = std::fs::read(cfg.dir.join("state.json"))
@@ -495,23 +586,53 @@ impl Devices {
     }
 
     /// The live build (deploy-guard's ledger entry) is an ancestor of `commit`.
+    ///
+    /// No entry is not "nothing is live, so anything goes": it means the daemon cannot say what the
+    /// device runs, and a main install of a commit that does not contain it would roll the device back
+    /// (P1-8). So a `deploy_guard_ledger` whose file is missing, unreadable or names a commit the
+    /// checkout cannot resolve is an error that says where it looked, and a main install does not go
+    /// through on a guess.
     async fn contains_live(
         &self,
         spec: &DeviceSpec,
         ledger: &Path,
         commit: &str,
     ) -> DevResult<bool> {
-        let home = std::env::var("HOME").unwrap_or_default();
-        let dir = std::env::var("DEPLOY_GUARD_LEDGER")
-            .unwrap_or_else(|_| format!("{home}/.local/state/deploy-guard"));
-        let live =
-            std::fs::read_to_string(Path::new(&dir).join(format!("{}.commit", spec.runtime)))
-                .ok()
-                .and_then(|t| {
-                    t.lines()
-                        .find_map(|l| l.strip_prefix("commit ").map(|c| c.trim().to_string()))
-                });
-        let Some(live) = live else { return Ok(true) };
+        let file = self
+            .cfg
+            .deploy_guard_ledger
+            .join(format!("{}.commit", spec.runtime));
+        let text = std::fs::read_to_string(&file).map_err(|e| {
+            DevError::Failed(format!(
+                "{} cannot be read ({e}): deploy-guard's record of what {} runs is what a main \
+                 install is checked against; install it once, or point DEPLOY_GUARD_LEDGER at its ledger",
+                file.display(),
+                spec.runtime
+            ))
+        })?;
+        let Some(live) = text
+            .lines()
+            .find_map(|l| l.strip_prefix("commit ").map(|c| c.trim().to_string()))
+        else {
+            return Err(DevError::Failed(format!(
+                "{} names no live commit",
+                file.display()
+            )));
+        };
+        if git(
+            ledger,
+            &["rev-parse", "--verify", &format!("{live}^{{commit}}")],
+        )
+        .await
+        .is_err()
+        {
+            return Err(DevError::Failed(format!(
+                "{} names {live} as what {} runs, and {} cannot resolve it",
+                file.display(),
+                spec.runtime,
+                ledger.display()
+            )));
+        }
         let (ok, _, _) = run(
             Command::new("git").arg("-C").arg(ledger).args([
                 "merge-base",
@@ -602,7 +723,7 @@ impl Devices {
                 return Err(DevError::Invalid(format!(
                     "--commit is required for a {}",
                     kind.noun()
-                )))
+                )));
             }
         };
         if kind == InstallKind::Main && approval.is_some() {
@@ -615,9 +736,12 @@ impl Devices {
             None => None,
         };
         // The live build is the deploy ledger's, and the deploy ledger is the device's own
-        // app's: another app never reads it, and no main install of it is possible anyway.
-        let contains_live =
-            app.name == device::DEFAULT_APP && self.contains_live(spec, &ledger, &commit).await?;
+        // app's: another app never reads it, and no main install of it is possible anyway. Only a
+        // main install can care what the device runs — a test build goes beside it — so only one
+        // asks, and a missing deploy-guard record cannot refuse a test build it never reads.
+        let contains_live = kind == InstallKind::Main
+            && app.name == device::DEFAULT_APP
+            && self.contains_live(spec, &ledger, &commit).await?;
         let lease = m.pipeline().lease(&spec.name).filter(live);
         let listed = spec.listed_apps();
         let facts = InstallFacts {
@@ -743,7 +867,9 @@ impl Devices {
         )
     }
 
-    /// The Mac reports a test run's end: the device now runs that build's test host.
+    /// The Mac reports a test run's end: the device now runs that build's test host. The owner
+    /// reports it, never the agent that asked for the run: this record is evidence the
+    /// finished-run gate reads (`api/devices.rs` refuses an `Origin::Agent` call).
     pub fn grant_done(&self, device: &str, id: &str, done: &GrantDone) -> DevResult<Value> {
         self.spec(device)?;
         let now = now_ms();
@@ -864,30 +990,33 @@ impl Devices {
             m.lease_device(device, lease)
                 .map_err(|e| DevError::Refused(vec![e.to_string()]))?;
         }
-        let g = self.issue(
+        let g = match self.issue(
             device,
             &app.name,
             who,
             &commit,
             approval.as_ref().map(|a| a.id.clone()),
             req.dry_run,
-        )?;
+        ) {
+            Ok(g) => g,
+            Err(e) => {
+                // Nothing ran and no grant stands: the lease we just took would otherwise sit on
+                // the device until it expires, with no install to show for it.
+                let left = give_back(m, device, &req.holder, took).await;
+                return Err(say_lease(e, left.as_deref()));
+            }
+        };
         let result = self.execute(&spec, &g, req.build).await;
-        if took {
-            let _ = m.release_device(
-                device,
-                ReleaseRequest {
-                    holder: req.holder.clone(),
-                    force: false,
-                    reason: None,
-                },
-            );
-        }
+        // The install took the lease for itself, so it gives it back before anything is reported.
+        // A release that still fails after the retry is logged and said, not swallowed — a device
+        // left leased to a finished install blocks the next caller for the whole of
+        // `AUTO_LEASE_MIN` (P2-6).
+        let lease_left = give_back(m, device, &req.holder, took).await;
         let (log, outcome) = match result {
             Ok(r) => r,
             Err(e) => {
                 self.finish_grant(device, &g.id, GrantState::Failed);
-                return Err(e);
+                return Err(say_lease(e, lease_left.as_deref()));
             }
         };
         self.finish_grant(device, &g.id, GrantState::Done);
@@ -940,7 +1069,9 @@ impl Devices {
         self.history(json!({"device": device, "event": "install", "kind": kind.as_str(), "app": app.name, "commit": commit, "holder": req.holder, "workspaceId": ws, "approval": approval.as_ref().map(|a| &a.id), "appex": appex, "log": log, "at": iso(now_ms())}));
         let mut recorded = Value::Null;
         if kind == InstallKind::Main {
-            git(&ledger, &["checkout", "-q", "--detach", "--force", &commit]).await?;
+            git(&ledger, &["checkout", "-q", "--detach", "--force", &commit])
+                .await
+                .map_err(|e| say_lease(e, lease_left.as_deref()))?;
             let (ok, out, err) = run(
                 Command::new(&self.cfg.deploy_guard)
                     .args([
@@ -956,21 +1087,27 @@ impl Devices {
                     .arg(&ledger),
                 Duration::from_secs(120),
             )
-            .await?;
+            .await
+            .map_err(|e| say_lease(e, lease_left.as_deref()))?;
             if !ok {
-                return Err(DevError::Failed(format!(
-                    "installed {} but deploy-guard record failed ({}); record it: deploy-guard record --runtime {} --repo {} --commit {commit}",
-                    short(&commit),
-                    last_line(&err),
-                    spec.runtime,
-                    ledger.display()
-                )));
+                return Err(say_lease(
+                    DevError::Failed(format!(
+                        "installed {} but deploy-guard record failed ({}); record it: deploy-guard record --runtime {} --repo {} --commit {commit}",
+                        short(&commit),
+                        last_line(&err),
+                        spec.runtime,
+                        ledger.display()
+                    )),
+                    lease_left.as_deref(),
+                ));
             }
             recorded = json!(out.trim());
         }
-        Ok(
-            json!({"device": device, "dryRun": false, "kind": kind.as_str(), "commit": commit, "tip": tip, "appex": appex, "log": log, "deployGuard": recorded}),
-        )
+        let mut answer = json!({"device": device, "dryRun": false, "kind": kind.as_str(), "commit": commit, "tip": tip, "appex": appex, "log": log, "deployGuard": recorded});
+        if let Some(still) = lease_left {
+            answer["leaseStillHeld"] = json!(still);
+        }
+        Ok(answer)
     }
 
     /// Run the executor on the first reachable host; its last `IOS_INSTALL_RESULT {json}`
@@ -1091,5 +1228,181 @@ impl Devices {
             spec.hosts.join(", "),
             log.display()
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device() -> DeviceSpec {
+        DeviceSpec {
+            name: "iphone".into(),
+            label: "iPhone".into(),
+            hosts: Vec::new(),
+            executor: String::new(),
+            repo: PathBuf::from("/r"),
+            runtime: "ios".into(),
+            apps: Vec::new(),
+        }
+    }
+
+    fn git_at(dir: &Path, args: &[&str]) -> String {
+        let o = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    /// A repository with two commits, `(path, older, newer)`.
+    fn repo_with_two_commits(root: &Path) -> (PathBuf, String, String) {
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .arg(&repo)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        git_at(&repo, &["config", "user.email", "t@t"]);
+        git_at(&repo, &["config", "user.name", "t"]);
+        for (msg, body) in [("one", "1\n"), ("two", "2\n")] {
+            std::fs::write(repo.join("a"), body).unwrap();
+            git_at(&repo, &["add", "-A"]);
+            git_at(&repo, &["commit", "-q", "-m", msg]);
+        }
+        let newer = git_at(&repo, &["rev-parse", "HEAD"]);
+        let older = git_at(&repo, &["rev-parse", "HEAD~1"]);
+        (repo, older, newer)
+    }
+
+    #[tokio::test]
+    async fn a_release_that_first_fails_is_tried_once_more() {
+        let tries = std::cell::Cell::new(0);
+        let ok = release_with(
+            |_device, _holder| -> Result<(), &'static str> {
+                let n = tries.get() + 1;
+                tries.set(n);
+                if n == 1 {
+                    return Err("the store is busy");
+                }
+                Ok(())
+            },
+            "iphone",
+            "local_s1",
+        )
+        .await;
+        assert!(ok.is_ok(), "{ok:?}");
+        assert_eq!(tries.get(), 2, "one retry");
+
+        // Two refusals and it stops: the message carries both, in order.
+        let tries = std::cell::Cell::new(0);
+        let bad = release_with(
+            |_device, _holder| -> Result<(), &'static str> {
+                tries.set(tries.get() + 1);
+                Err("iphone is leased to someone else")
+            },
+            "iphone",
+            "local_s1",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(tries.get(), 2, "never a third try: {bad}");
+        assert_eq!(
+            bad,
+            "iphone is leased to someone else; tried again: iphone is leased to someone else"
+        );
+    }
+
+    #[test]
+    fn a_lease_that_stays_held_is_said_inside_the_error_it_belongs_to() {
+        let note = "iphone is still leased to local_s1 by this install";
+        let e = say_lease(
+            DevError::Refused(vec!["executor on mac-home: devicectl failed".into()]),
+            Some(note),
+        );
+        assert_eq!(e.code(), "DEVICE_REFUSED");
+        assert_eq!(
+            e.to_string(),
+            "executor on mac-home: devicectl failed; iphone is still leased to local_s1 by this install"
+        );
+        assert_eq!(
+            say_lease(DevError::Busy("an install runs".into()), Some(note)).code(),
+            "DEVICE_BUSY"
+        );
+        assert_eq!(
+            say_lease(DevError::Invalid("no holder".into()), Some(note)).code(),
+            "DEVICE_INVALID"
+        );
+        assert_eq!(
+            say_lease(DevError::NotFound("nokia".into()), Some(note)).code(),
+            "DEVICE_NOT_FOUND"
+        );
+        // Nothing to say leaves the error exactly as it was.
+        let same = say_lease(DevError::Failed("no host is reachable".into()), None);
+        assert_eq!(same.to_string(), "no host is reachable");
+    }
+
+    #[tokio::test]
+    async fn a_main_install_cannot_guess_what_the_device_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (repo, older, newer) = repo_with_two_commits(root);
+        let ledger = root.join("guard");
+        std::fs::create_dir_all(&ledger).unwrap();
+        let d = Devices::open(Config {
+            deploy_guard_ledger: ledger.clone(),
+            ..Config::from_env(root)
+        });
+        let spec = device();
+        let live = |sha: &str| {
+            std::fs::write(
+                ledger.join("ios.commit"),
+                format!("runtime ios\ncommit {sha}\n"),
+            )
+            .unwrap();
+        };
+
+        // No record at all: the daemon says where it looked instead of saying "nothing is live".
+        let e = d
+            .contains_live(&spec, &repo, &newer)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("ios.commit cannot be read"), "{e}");
+        assert!(e.contains("DEPLOY_GUARD_LEDGER"), "{e}");
+        assert!(
+            e.contains(&ledger.join("ios.commit").display().to_string()),
+            "{e}"
+        );
+
+        // A record that names no commit, and one the checkout cannot resolve, are said too.
+        std::fs::write(ledger.join("ios.commit"), "runtime ios\n").unwrap();
+        let e = d
+            .contains_live(&spec, &repo, &newer)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("names no live commit"), "{e}");
+        live("0000000000000000000000000000000000000000");
+        let e = d
+            .contains_live(&spec, &repo, &newer)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cannot resolve it"), "{e}");
+
+        // What is live answers: the tip contains it, its parent does not.
+        live(&newer);
+        assert!(d.contains_live(&spec, &repo, &newer).await.unwrap());
+        assert!(!d.contains_live(&spec, &repo, &older).await.unwrap());
     }
 }

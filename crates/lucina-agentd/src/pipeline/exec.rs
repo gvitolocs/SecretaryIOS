@@ -288,9 +288,13 @@ fn queue_failure(code: Option<i32>, bq_says: &str, waited_secs: u64) -> String {
         return format!("bq refused the job at once, before any queueing (bq exit {exit}): {l}");
     }
     if let Some(l) = line("bq: got ") {
-        return format!("bq granted the slot ({l}) but the job did not start (exit {exit}): the scope or the wrapper failed, it was not a queue wait");
+        return format!(
+            "bq granted the slot ({l}) but the job did not start (exit {exit}): the scope or the wrapper failed, it was not a queue wait"
+        );
     }
-    format!("bq failed before the gate ran (bq exit {exit}), without a line the executor knows: see the lines above")
+    format!(
+        "bq failed before the gate ran (bq exit {exit}), without a line the executor knows: see the lines above"
+    )
 }
 
 /// The home directory of this uid from the passwd entry, as `scripts/check-fast` reads it: never
@@ -626,7 +630,7 @@ impl Exec {
                         "the build root's volume is not mounted: {} has no {}",
                         root.display(),
                         super::BUILD_ROOT_MARKER
-                    ))
+                    ));
                 }
             }
             let linked =
@@ -967,7 +971,7 @@ impl Exec {
         {
             Ok(c) => c,
             Err(e) => {
-                return Scope::NoUserManager(format!("systemd-run could not be started: {e}"))
+                return Scope::NoUserManager(format!("systemd-run could not be started: {e}"));
             }
         };
         // The probe asks the scope question, so it must not also be what the question is about: it
@@ -1458,7 +1462,12 @@ impl Exec {
         }
     }
 
-    /// A clean detached worktree at `sha` (made on first use, reset after).
+    /// A clean detached worktree at `sha`: made on first use, undone and reset after.
+    ///
+    /// Undoing what an interrupted `git` left (operations, locks) comes before the reset, because a
+    /// `checkout -f` does not clear a `MERGE_HEAD` and answers nothing at all while an `index.lock`
+    /// is there. A worktree that still will not come back clean is removed and made again from the
+    /// repo, which knows where it is (P2-4).
     fn fresh_worktree(&mut self, name: &str, sha: &str) -> Result<PathBuf, String> {
         let dir = PathBuf::from(&self.spec.work_root).join(name);
         let repo = self.repo();
@@ -1477,12 +1486,61 @@ impl Exec {
             )?;
             return Ok(dir);
         }
-        let _ = self.git(&dir, &["rebase", "--abort"]);
-        let _ = self.git(&dir, &["merge", "--abort"]);
-        self.git(&dir, &["checkout", "-q", "-f", "--detach", sha])?;
-        self.git(&dir, &["reset", "-q", "--hard", sha])?;
-        self.git(&dir, &["clean", "-q", "-fd"])?;
-        Ok(dir)
+        let (left, live) = locks_of(&dir);
+        if !live.is_empty() {
+            return Err(format!(
+                "{} is in use by another git ({}) and nothing was reset",
+                dir.display(),
+                live[0]
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            ));
+        }
+        for lock in &left {
+            self.say(&format!(
+                "removing the {} an interrupted git left behind",
+                lock.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            ));
+            let _ = std::fs::remove_file(lock);
+        }
+        for op in unfinished_ops(&dir) {
+            let _ = self.git(&dir, op.abort_args());
+        }
+        let cleaned: Result<(), String> = self
+            .git(&dir, &["checkout", "-q", "-f", "--detach", sha])
+            .and_then(|_| self.git(&dir, &["reset", "-q", "--hard", sha]))
+            .and_then(|_| self.git(&dir, &["clean", "-q", "-fd"]).map(|_| ()));
+        if cleaned.is_ok() {
+            return Ok(dir);
+        }
+        self.say(&format!(
+            "{} cannot be reset ({}); removing it and making it again",
+            dir.display(),
+            cleaned.err().unwrap_or_default()
+        ));
+        let _ = self.git(
+            &repo,
+            &["worktree", "remove", "--force", &dir.display().to_string()],
+        );
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)
+                .map_err(|e| format!("cannot remove {}: {e}", dir.display()))?;
+        }
+        let _ = self.git(&repo, &["worktree", "prune"]);
+        self.git_logged(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &dir.display().to_string(),
+                sha,
+            ],
+        )
+        .map(|_| dir)
     }
 
     fn rules(&mut self, base: &str) -> Result<Rules, String> {
@@ -1825,7 +1883,15 @@ impl Exec {
                     return Outcome {
                         ok: false,
                         code: "CONFLICT".into(),
-                        message: format!("{branch} conflicts with {}: merge {} into the branch in your workspace, commit, and run lagent merge again", self.spec.trunk, self.spec.remote.as_ref().map(|r| format!("{r}/{}", self.spec.trunk)).unwrap_or(self.spec.trunk.clone())),
+                        message: format!(
+                            "{branch} conflicts with {}: merge {} into the branch in your workspace, commit, and run lagent merge again",
+                            self.spec.trunk,
+                            self.spec
+                                .remote
+                                .as_ref()
+                                .map(|r| format!("{r}/{}", self.spec.trunk))
+                                .unwrap_or(self.spec.trunk.clone())
+                        ),
                         conflicts,
                         ..Outcome::default()
                     };
@@ -1862,13 +1928,26 @@ impl Exec {
                     .unwrap_or_default();
                 let line = match self.ledger_path() {
                     Err(e) => format!("commit ledger: {e}"),
-                    Ok(ledger) => match crate::ledger::count_attested(&ledger, &repo, &name, &base, &head) {
-                    Some((total, have)) => format!(
-                        "commit ledger: {have} of {total} non-merge commit(s) of the branch have a ledger entry ({})",
-                        ledger.display()
-                    ),
-                    None => format!("commit ledger: could not list the branch's commits ({})", ledger.display()),
-                    },
+                    Ok(ledger) => {
+                        match crate::ledger::count_attested(&ledger, &repo, &name, &base, &head) {
+                            Ok(Some((total, have))) => format!(
+                                "commit ledger: {have} of {total} non-merge commit(s) of the branch have a ledger entry ({})",
+                                ledger.display()
+                            ),
+                            Ok(None) => format!(
+                                "commit ledger: could not list the branch's commits ({})",
+                                ledger.display()
+                            ),
+                            // Not counted at all: an edited ledger says nothing about who wrote what, and a
+                            // number off it would read as a clean one (P2-2).
+                            Err(b) => format!(
+                                "commit ledger: NOT COUNTED, {} is broken at line {}: {} (lagent ledger verify)",
+                                ledger.display(),
+                                b.line,
+                                b.reason
+                            ),
+                        }
+                    }
                 };
                 self.say(&line);
             }
@@ -1912,7 +1991,10 @@ impl Exec {
                                 "{branch} changes the files its own gates run from: {}. Take a second look at the diff of those files, then rerun with --allow gate-change=\"<why>\"{}",
                                 gate_changes.join(", "),
                                 if adds_rules {
-                                    format!(". The trunk has no {}: with the allow, the rules of the file this merge adds apply to this merge", repo::FILE)
+                                    format!(
+                                        ". The trunk has no {}: with the allow, the rules of the file this merge adds apply to this merge",
+                                        repo::FILE
+                                    )
                                 } else {
                                     String::new()
                                 }
@@ -1990,6 +2072,25 @@ impl Exec {
                     ..Outcome::default()
                 };
             }
+            // The last moment a cancel still means anything: from here the trunk moves, and a moved
+            // trunk cannot be taken back. `lagent job cancel` writes this file before it stops the
+            // runner, whose stop can race past it (P3-1).
+            if self.dir.join("cancelled").exists() {
+                return Outcome {
+                    ok: false,
+                    code: "CANCELLED".into(),
+                    message: format!(
+                        "cancelled before the push: {} is where it was (lagent job logs {})",
+                        self.spec.trunk, self.spec.job_id
+                    ),
+                    method: Some(method.into()),
+                    gates: results,
+                    gate_changes,
+                    rules_from_merge,
+                    spec_change: spec_change.clone(),
+                    ..Outcome::default()
+                };
+            }
             match self.advance(&dir, &base, &candidate) {
                 Ok(()) => {
                     return Outcome {
@@ -2017,26 +2118,50 @@ impl Exec {
                         rules_from_merge,
                         spec_change: spec_change.clone(),
                         ..Outcome::default()
-                    }
+                    };
                 }
-                Err(Stop::Moved) => {
-                    self.say(&format!(
-                        "{} moved while the gates ran; starting over",
-                        self.spec.trunk
-                    ));
-                    continue;
-                }
-                Err(Stop::Blocked(why, conflicts)) => {
+                Err(stop) => {
+                    let (code, detail) = match &stop {
+                        Stop::PushRejected(d) => ("PUSH_REJECTED", d),
+                        Stop::PushAuth(d) => ("PUSH_AUTH", d),
+                        Stop::PushUnreachable(d) => ("PUSH_UNREACHABLE", d),
+                        Stop::Moved => {
+                            self.say(&format!(
+                                "{} moved while the gates ran; starting over",
+                                self.spec.trunk
+                            ));
+                            continue;
+                        }
+                        Stop::Blocked(why, conflicts) => {
+                            return Outcome {
+                                ok: false,
+                                code: "TRUNK_CHECKOUT_BLOCKED".into(),
+                                message: why.clone(),
+                                method: Some(method.into()),
+                                gates: results,
+                                gate_changes,
+                                rules_from_merge,
+                                spec_change: spec_change.clone(),
+                                conflicts: conflicts.clone(),
+                                ..Outcome::default()
+                            };
+                        }
+                    };
+                    // Not retried: the gates passed and the candidate is ready, so the answer the
+                    // owner needs is what the refusal said, not a third run of the same push.
                     return Outcome {
                         ok: false,
-                        code: "TRUNK_CHECKOUT_BLOCKED".into(),
-                        message: why,
+                        code: code.into(),
+                        message: format!(
+                            "{branch} passed every gate, at {}, but {} would not take the push; not retried: {detail}",
+                            &candidate[..10],
+                            self.spec.trunk
+                        ),
                         method: Some(method.into()),
                         gates: results,
                         gate_changes,
                         rules_from_merge,
                         spec_change: spec_change.clone(),
-                        conflicts,
                         ..Outcome::default()
                     };
                 }
@@ -2062,7 +2187,7 @@ impl Exec {
                 ],
             ) {
                 Ok(_) => Ok(()),
-                Err(_) => Err(Stop::Moved),
+                Err(e) => Err(classify_push_error(&e)),
             },
             None => {
                 // A local trunk: where it is checked out, a fast-forward merge there (git keeps
@@ -2110,7 +2235,7 @@ impl Exec {
                             ],
                         )
                         .map(|_| ())
-                        .map_err(|_| Stop::Moved),
+                        .map_err(|e| classify_push_error(&e)),
                 }
             }
         }
@@ -2133,7 +2258,19 @@ impl Exec {
         };
         let Some(recipe) = rules.deploy.get(&runtime).cloned() else {
             let known: Vec<&str> = rules.deploy.keys().map(String::as_str).collect();
-            return fail("NO_RECIPE", format!("{} on {} has no [deploy.{runtime}] (declared: {}); deploy it by hand with deploy-guard, or add the recipe", repo::FILE, self.spec.trunk, if known.is_empty() { "none".into() } else { known.join(", ") }));
+            return fail(
+                "NO_RECIPE",
+                format!(
+                    "{} on {} has no [deploy.{runtime}] (declared: {}); deploy it by hand with deploy-guard, or add the recipe",
+                    repo::FILE,
+                    self.spec.trunk,
+                    if known.is_empty() {
+                        "none".into()
+                    } else {
+                        known.join(", ")
+                    }
+                ),
+            );
         };
         // This recipe's declared names (from the executor's own environment) are the extra
         // its commands get; the denylist does not take them back — that is the point of
@@ -2153,6 +2290,9 @@ impl Exec {
             let extra: Vec<&str> = self.deploy_env.iter().map(String::as_str).collect();
             crate::env::scrubbed_env(&extra)
         };
+        // The plan is the one step that says whether there is anything to deploy and whether the
+        // runtime may be deployed at all. Missing, crashing or refusing is not "nothing to report":
+        // the deploy is refused rather than run on an answer that never arrived (P1-8).
         let plan = Command::new("deploy-guard")
             .args(["plan", "--runtime", &runtime, "--repo"])
             .arg(&dir)
@@ -2160,9 +2300,30 @@ impl Exec {
             .envs(built)
             .env("PATH", &self.path)
             .output();
-        let plan = plan
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
+        let plan = match plan {
+            Err(e) => {
+                return fail(
+                    "PLAN_FAILED",
+                    format!("deploy-guard plan could not run: {e}; nothing was built or installed"),
+                );
+            }
+            Ok(o) if !o.status.success() => {
+                let why = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                return fail(
+                    "PLAN_FAILED",
+                    format!(
+                        "deploy-guard plan exited {}: {}",
+                        o.status.code().unwrap_or_default(),
+                        if why.is_empty() {
+                            "it said nothing"
+                        } else {
+                            why.as_str()
+                        }
+                    ),
+                );
+            }
+            Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        };
         self.say(&format!("plan: {plan}"));
         if plan.contains("up to date") && !self.spec.force {
             return Outcome {
@@ -2267,12 +2428,236 @@ impl Exec {
     }
 }
 
-/// Why the trunk didn't move: it moved meanwhile (start over), or the checkout it is in
-/// can't take the fast-forward.
+/// An operation a worktree can be left in the middle of, and whose state files say so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Rebase,
+    CherryPick,
+    Revert,
+    Bisect,
+    Apply,
+    Merge,
+}
+
+impl Op {
+    /// The git command that ends it.
+    fn abort_args(self) -> &'static [&'static str] {
+        match self {
+            Op::Rebase => &["rebase", "--abort"],
+            Op::CherryPick => &["cherry-pick", "--abort"],
+            Op::Revert => &["revert", "--abort"],
+            Op::Bisect => &["bisect", "reset"],
+            Op::Apply => &["am", "--abort"],
+            Op::Merge => &["merge", "--abort"],
+        }
+    }
+}
+
+/// The operations `dir` is in the middle of, read from its own git directory (P2-4). An interrupted
+/// `git` leaves these behind, and a later job in the same worktree meets them as its own: `checkout`
+/// refuses while a `MERGE_HEAD` is there, and `git status` does not answer at all. A rebase has two
+/// shapes (`rebase-merge` for a plain one, `rebase-apply` for an am-based one), and `git am` a third.
+fn unfinished_ops(dir: &Path) -> Vec<Op> {
+    let Some(git) = git_dir(dir) else {
+        return Vec::new();
+    };
+    let says = |name: &str| git.join(name).exists();
+    let mut ops = Vec::new();
+    if says("rebase-merge") || says("rebase-apply") {
+        ops.push(Op::Rebase);
+    }
+    if says("CHERRY_PICK_HEAD") {
+        ops.push(Op::CherryPick);
+    }
+    if says("REVERT_HEAD") {
+        ops.push(Op::Revert);
+    }
+    if says("BISECT_LOG") {
+        ops.push(Op::Bisect);
+    }
+    if says("am") {
+        ops.push(Op::Apply);
+    }
+    if says("MERGE_HEAD") {
+        ops.push(Op::Merge);
+    }
+    ops
+}
+
+/// The git directory of a checkout or of a linked worktree: `.git` is a directory in the first case
+/// and a file saying `gitdir: …` in the second, and the state of an interrupted operation is in
+/// whichever of them it is — the per-worktree one for a worktree, where a job's own rebase lives.
+fn git_dir(dir: &Path) -> Option<PathBuf> {
+    let dot = dir.join(".git");
+    if dot.is_dir() {
+        return Some(dot);
+    }
+    let path = std::fs::read_to_string(dot).ok()?;
+    let path = path.strip_prefix("gitdir:")?.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let git = Path::new(path);
+    Some(if git.is_absolute() {
+        git.to_path_buf()
+    } else {
+        dir.join(git)
+    })
+}
+
+/// The `git` locks of `dir` (P2-4), split into what an interrupted git left behind — `index.lock` or
+/// `HEAD.lock` nobody holds, which stop every later command in the worktree until they are removed —
+/// and what a live process is holding, which means the checkout is in use and must not be touched.
+fn locks_of(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let Some(git) = git_dir(dir) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut left = Vec::new();
+    let mut live = Vec::new();
+    for name in ["index.lock", "HEAD.lock"] {
+        let lock = git.join(name);
+        if !lock.exists() {
+            continue;
+        }
+        if held_by_git(&lock) {
+            live.push(lock);
+        } else {
+            left.push(lock);
+        }
+    }
+    (left, live)
+}
+
+/// Whether some live `git` (or one of its helpers, which are their own executables) has `lock` open.
+/// Answered from `/proc`: a lock is a file, and the process holding it has it in its own fd table.
+/// A process the daemon may not look at is taken for a holder — the guess that costs work is the
+/// safe one.
+fn held_by_git(lock: &Path) -> bool {
+    let Ok(want) = std::fs::canonicalize(lock) else {
+        return false;
+    };
+    let Ok(procs) = std::fs::read_dir("/proc") else {
+        return true;
+    };
+    for proc in procs.flatten() {
+        if !proc
+            .file_name()
+            .to_string_lossy()
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        let exe = proc.path().join("exe");
+        let Ok(target) = std::fs::read_link(&exe) else {
+            continue;
+        };
+        let held = target
+            .file_name()
+            .map(|n| {
+                let n = n.to_string_lossy().to_string();
+                n == "git" || n.starts_with("git-")
+            })
+            .unwrap_or(false);
+        if !held {
+            continue;
+        }
+        let Ok(fds) = std::fs::read_dir(proc.path().join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if std::fs::read_link(fd.path()).is_ok_and(|t| t == want) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug, PartialEq)]
 enum Stop {
     Moved,
     /// Why, and the files in the way.
     Blocked(String, Vec<String>),
+    /// A hook, a branch protection rule or the remote's own state refused it (`PUSH_REJECTED`).
+    PushRejected(String),
+    /// The remote would not accept these credentials (`PUSH_AUTH`).
+    PushAuth(String),
+    /// The remote could not be reached at all (`PUSH_UNREACHABLE`).
+    PushUnreachable(String),
+}
+
+/// What git said on stderr, on one line and short enough for a job's message.
+fn push_detail(err: &str) -> String {
+    let one = err.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.is_empty() {
+        return "git said nothing".to_string();
+    }
+    match one.char_indices().nth(240) {
+        Some((i, _)) => format!("{}…", &one[..i]),
+        None => one,
+    }
+}
+
+/// Why a `git push` (or `git update-ref`) failed, read from its stderr (P1-7). A trunk that moved is
+/// worth rerunning the whole gate for; a refusal is not, and three attempts at it held the repo's
+/// merge lock through three full gates to give the same answer. Unknown text stays [`Stop::Moved`],
+/// which is what every failure did before this function existed.
+fn classify_push_error(err: &str) -> Stop {
+    let low = err.to_ascii_lowercase();
+    let says = |words: &[&str]| words.iter().any(|w| low.contains(w));
+    // First the retryable ones: git's own "(non-fast-forward)", "(fetch first)" and "(stale info)"
+    // hints, and an `update-ref` whose old value no longer matches. `cannot lock ref` is what a
+    // competing writer of the same ref leaves behind, in both commands.
+    if says(&[
+        "non-fast-forward",
+        "fetch first",
+        "stale info",
+        "cannot lock ref",
+        "not a fast forward",
+    ]) {
+        return Stop::Moved;
+    }
+    if says(&[
+        "authentication failed",
+        "permission denied",
+        "publickey",
+        // Spelled out, not "403": the same digits turn up in a millisecond count of a timeout.
+        "returned error: 403",
+        "returned error: 401",
+        "403 forbidden",
+        "401 unauthorized",
+        "invalid credentials",
+        "could not read username",
+    ]) {
+        return Stop::PushAuth(push_detail(err));
+    }
+    if says(&[
+        "hook declined",
+        "pre-receive hook",
+        "protected branch",
+        "gh006",
+        "remote rejected",
+        "require-ci-green",
+        "required status check",
+    ]) {
+        return Stop::PushRejected(push_detail(err));
+    }
+    if says(&[
+        "could not resolve",
+        "name or service not known",
+        "connection refused",
+        "connection reset",
+        "network is unreachable",
+        "no route to host",
+        "timed out",
+        "failed to connect",
+        "unable to connect",
+        "remote end hung up",
+    ]) {
+        return Stop::PushUnreachable(push_detail(err));
+    }
+    Stop::Moved
 }
 
 /// The commit ledger: the spec's own, else the one in the state directory; a state directory
@@ -2302,6 +2687,360 @@ mod tests {
     use super::*;
     use crate::testutil::write_exec;
     use std::ffi::OsString;
+
+    /// P1-7: only a trunk that moved is worth a second gate run. The three refusals below used to be
+    /// `Moved` too, so a protected branch or a dead network held the repo's merge lock through three
+    /// complete gates to say the same thing three times.
+    #[test]
+    fn a_trunk_that_moved_is_the_only_push_failure_worth_another_attempt() {
+        for why in [
+            "To https://github.com/x/y\n ! [rejected]        HEAD -> main (non-fast-forward)\nerror: failed to push some refs",
+            " ! [rejected]        HEAD -> main (fetch first)",
+            " ! [rejected]        HEAD -> main (stale info)",
+            "error: cannot lock ref 'refs/heads/main': is at 1111111111111111111111111111111111111111 but expected 2222222222222222222222222222222222222222",
+            "error: refname 'main' is not a fast forward",
+            // git gave no reason we know: what the job did before this function, retried.
+            "error: some other thing",
+            "",
+        ] {
+            assert_eq!(
+                classify_push_error(why),
+                Stop::Moved,
+                "{why:?} is not a trunk that moved"
+            );
+        }
+    }
+
+    #[test]
+    fn a_push_the_remote_refuses_fails_at_once() {
+        for why in [
+            "remote: error: GH006: Protected branch update failed for refs/heads/main.\nremote: error: Changes to the referenced branch must be proposed via pull request.\n ! [remote rejected] HEAD -> main (protected branch hook declined)",
+            "remote: Repository rule 'require-ci-green' requires 2 of 2 required status checks to pass\n ! [remote rejected] HEAD -> main (require-ci-green)",
+            "remote: error: hook declined to update refs/heads/main\n ! [remote rejected] HEAD -> main (pre-receive hook declined)",
+        ] {
+            let stop = classify_push_error(why);
+            match &stop {
+                Stop::PushRejected(detail) => assert!(!detail.is_empty()),
+                other => panic!("{other:?} for {why:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_push_the_remote_wont_take_the_credentials_for_fails_at_once() {
+        for why in [
+            "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.",
+            "remote: Error: Permission Denial: Master key missing from account.\nfatal: Authentication failed for 'https://github.com/x/y/'",
+            "The requested URL returned error: 403",
+            "The requested URL returned error: 401",
+        ] {
+            assert!(
+                matches!(classify_push_error(why), Stop::PushAuth(_)),
+                "{why:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_push_to_a_remote_that_is_not_there_fails_at_once() {
+        for why in [
+            "fatal: unable to access 'https://github.com/x/y/': Failed to connect to github.com port 443 after 21049 ms: Connection timed out",
+            "ssh: Could not resolve hostname github.com: Name or service not known",
+            "ssh: connect to host github.com port 22: Connection refused",
+            "fatal: The remote end hung up unexpectedly",
+        ] {
+            assert!(
+                matches!(classify_push_error(why), Stop::PushUnreachable(_)),
+                "{why:?}"
+            );
+        }
+    }
+
+    /// The detail carried into the job's message is git's own text, on one line and bounded.
+    #[test]
+    fn a_refusal_carries_what_git_said() {
+        assert_eq!(push_detail("first\n   second  line"), "first second line");
+        assert_eq!(push_detail("   \n"), "git said nothing");
+        let long = "x".repeat(400);
+        assert_eq!(push_detail(&long).chars().count(), 241);
+    }
+
+    /// A remote that refuses the push on a rule is ended at once, with the trunk where it was: three
+    /// attempts at a protected branch were three full gates held under the repo's merge lock (P1-7).
+    #[test]
+    fn a_push_the_remote_refuses_ends_the_job_without_another_attempt() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (origin, repo) = setup(root);
+        // A real hook, so it is git's own wording that reaches the classifier. The receiving
+        // repository's `core.hooksPath` is what runs, spelled out so that a host-level hooks path
+        // cannot hide the test.
+        git(&origin, &["config", "core.hooksPath", "hooks"]);
+        write_exec(
+            &origin.join("hooks/pre-receive"),
+            "#!/bin/sh\necho 'remote: error: Protected branch update failed for refs/heads/main' >&2\nexit 1\n",
+        );
+        let base = git(&repo, &["rev-parse", "main"]);
+        git(&repo, &["checkout", "-q", "-b", "topic"]);
+        let head = commit(&repo, "b.txt", "b\n", "add b");
+        let out = exec(root, spec(root, &repo, "topic", &head));
+        assert_eq!(out.code, "PUSH_REJECTED", "{out:?}");
+        assert!(!out.ok);
+        assert!(
+            out.message.contains("Protected branch update failed"),
+            "{}",
+            out.message
+        );
+        assert_eq!(git(&origin, &["rev-parse", "main"]), base, "trunk moved");
+    }
+
+    /// P3-1: the cancel marker is read after the gates and before the trunk moves, so a job the owner
+    /// cancelled while its gates ran leaves the trunk alone even when stopping the runner lost the race.
+    #[test]
+    fn a_cancelled_job_leaves_the_trunk_where_it_is() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (origin, repo) = setup(root);
+        let base = git(&repo, &["rev-parse", "main"]);
+        git(&repo, &["checkout", "-q", "-b", "topic"]);
+        let head = commit(&repo, "b.txt", "b\n", "add b");
+        let dir = root.join("job-cancelled");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cancelled"), "").unwrap();
+        let mut x = Exec::open(&dir, spec(root, &repo, "topic", &head)).unwrap();
+        let out = x.merge();
+        assert_eq!(out.code, "CANCELLED", "{out:?}");
+        assert!(!out.ok);
+        assert_eq!(git(&origin, &["rev-parse", "main"]), base, "trunk moved");
+    }
+
+    /// P2-4: a landing worktree left mid-cherry-pick by an interrupted job is not clean — `git`
+    /// answers nothing useful while a `CHERRY_PICK_HEAD` stands — and the state to undo is in the
+    /// worktree's *own* git directory (`<repo>/.git/worktrees/<name>`), not in the checkout's `.git`.
+    /// The executor aborts it and the worktree comes back at the commit it was asked for.
+    #[test]
+    fn a_worktree_left_mid_cherry_pick_is_undone_before_it_is_reused() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (_origin, repo) = setup(root);
+        let base = git(&repo, &["rev-parse", "main"]);
+        let wt = root.join("wt").join("landing");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &wt.display().to_string(),
+                "main",
+            ],
+        );
+        let gitdir = git_dir(&wt).expect("the worktree has a git directory");
+        assert_eq!(gitdir, repo.join(".git/worktrees/landing"));
+        // A commit to cherry-pick, and a tree it conflicts with: the pick stops, and leaves its state.
+        commit(&wt, "a.txt", "2\n", "the one that is picked");
+        let picked = git(&wt, &["rev-parse", "HEAD"]);
+        git(&wt, &["checkout", "-q", "--detach", &base]);
+        commit(&wt, "a.txt", "3\n", "the one it conflicts with");
+        let conflicting = git(&wt, &["rev-parse", "HEAD"]);
+        let pick = Command::new("git")
+            .arg("-C")
+            .arg(&wt)
+            .args(["cherry-pick", &picked])
+            .output()
+            .unwrap();
+        assert!(!pick.status.success(), "the pick was meant to conflict");
+        assert_eq!(unfinished_ops(&wt), vec![Op::CherryPick]);
+        let dir = root.join("job-wt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut x = Exec::open(&dir, spec(root, &repo, "main", &conflicting)).unwrap();
+        let back = x.fresh_worktree("landing", &base).unwrap();
+        assert_eq!(back, wt);
+        assert!(unfinished_ops(&back).is_empty(), "the pick was left undone");
+        assert_eq!(git(&back, &["rev-parse", "HEAD"]), base);
+        assert_eq!(git(&back, &["status", "--porcelain"]), "");
+        assert_eq!(std::fs::read_to_string(back.join("a.txt")).unwrap(), "1\n");
+    }
+
+    /// P2-4: the six states an interrupted `git` can leave, each with the command that ends it. The
+    /// files are what `git` itself writes there; a directory stands for the ones that are directories
+    /// because only their presence is asked.
+    #[test]
+    fn every_state_an_interrupted_git_leaves_is_seen() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (_origin, repo) = setup(root);
+        // A plain checkout's `.git` is a directory, and it is the one read.
+        assert_eq!(git_dir(&repo).unwrap(), repo.join(".git"));
+        let wt = root.join("wt").join("landing");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &wt.display().to_string(),
+                "main",
+            ],
+        );
+        assert_eq!(
+            unfinished_ops(&wt),
+            Vec::new(),
+            "a fresh worktree is mid-nothing"
+        );
+        let left = [
+            ("rebase-merge", Op::Rebase, "rebase --abort"),
+            ("CHERRY_PICK_HEAD", Op::CherryPick, "cherry-pick --abort"),
+            ("REVERT_HEAD", Op::Revert, "revert --abort"),
+            ("BISECT_LOG", Op::Bisect, "bisect reset"),
+            ("am", Op::Apply, "am --abort"),
+            ("MERGE_HEAD", Op::Merge, "merge --abort"),
+        ];
+        let gitdir = git_dir(&wt).unwrap();
+        for (name, _, _) in left {
+            std::fs::create_dir_all(gitdir.join(name)).unwrap();
+        }
+        assert_eq!(
+            unfinished_ops(&wt),
+            left.iter().map(|(_, op, _)| *op).collect::<Vec<_>>()
+        );
+        for (_, op, args) in left {
+            assert_eq!(op.abort_args().join(" "), args);
+        }
+        for (name, _, _) in left {
+            std::fs::remove_dir_all(gitdir.join(name)).unwrap();
+        }
+        // `rebase-apply` is the other shape of a rebase, and it alone is still one rebase.
+        std::fs::create_dir_all(gitdir.join("rebase-apply")).unwrap();
+        assert_eq!(unfinished_ops(&wt), vec![Op::Rebase]);
+    }
+
+    /// P2-4: an `index.lock` nobody holds is what an interrupted `git` leaves, and it stops every
+    /// later command in the worktree; one a live `git` holds means the checkout is in use, and it is
+    /// left exactly where it is.
+    #[test]
+    fn a_stale_index_lock_is_removed_and_a_live_one_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The canonical path: a lock is found again by the resolved name `/proc` reports for it.
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (_origin, repo) = setup(&root);
+        let base = git(&repo, &["rev-parse", "main"]);
+        let wt = root.join("wt").join("landing");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &wt.display().to_string(),
+                "main",
+            ],
+        );
+        let index = git_dir(&wt).unwrap().join("index.lock");
+        std::fs::write(&index, "").unwrap();
+        // With nobody holding it, `git` refuses to work in the worktree at all.
+        let stuck = Command::new("git")
+            .arg("-C")
+            .arg(&wt)
+            .args(["add", "-A"])
+            .output()
+            .unwrap();
+        assert!(!stuck.status.success(), "an index.lock does stop git");
+        assert_eq!(locks_of(&wt), (vec![index.clone()], Vec::new()));
+
+        // A holder, and the name it has to have: the answer is taken from the executables in `/proc`,
+        // so the stand-in is a shell copied to a file called `git`.
+        let stand_in = root.join("git");
+        std::fs::copy("/bin/sh", &stand_in).expect("/bin/sh, to run as a stand-in git");
+        std::fs::set_permissions(
+            &stand_in,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let mut holder = std::process::Command::new(&stand_in)
+            .args(["-c", &format!("exec 9>{}; sleep 30", index.display())])
+            .spawn()
+            .unwrap();
+        let mut live = false;
+        for _ in 0..40 {
+            if locks_of(&wt) == (Vec::new(), vec![index.clone()]) {
+                live = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(live, "the lock a process holds is not stale");
+        // The executor refuses rather than tearing the checkout down around its owner.
+        let dir = root.join("job-live");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut x = Exec::open(&dir, spec(&root, &repo, "main", &base)).unwrap();
+        let e = x.fresh_worktree("landing", &base).unwrap_err();
+        assert!(e.contains("in use by another git"), "{e}");
+        assert!(index.exists(), "a live lock is not taken away");
+
+        holder.kill().unwrap();
+        let _ = holder.wait();
+        let mut free = false;
+        for _ in 0..40 {
+            if locks_of(&wt) == (vec![index.clone()], Vec::new()) {
+                free = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(free, "when its holder is gone the lock is stale again");
+        let back = x.fresh_worktree("landing", &base).unwrap();
+        assert!(!index.exists(), "and the executor removes it");
+        assert_eq!(git(&back, &["status", "--porcelain"]), "");
+        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
+        assert!(log.contains("index.lock"), "{log}");
+    }
+
+    /// P2-4: a worktree whose own git directory is gone enough that no reset can answer is removed
+    /// and made again from the repo, which still knows where it is: the job runs, and the log says the
+    /// worktree had to be remade.
+    #[test]
+    fn a_worktree_that_will_not_reset_is_removed_and_made_again() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (_origin, repo) = setup(root);
+        let base = git(&repo, &["rev-parse", "main"]);
+        let wt = root.join("wt").join("landing");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &wt.display().to_string(),
+                "main",
+            ],
+        );
+        commit(&wt, "a.txt", "2\n", "work in the landing tree");
+        std::fs::remove_file(git_dir(&wt).unwrap().join("HEAD")).unwrap();
+
+        let dir = root.join("job-remade");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut x = Exec::open(&dir, spec(root, &repo, "main", &base)).unwrap();
+        let back = x.fresh_worktree("landing", &base).unwrap();
+        assert_eq!(back, wt);
+        assert_eq!(git(&back, &["rev-parse", "HEAD"]), base);
+        assert_eq!(std::fs::read_to_string(back.join("a.txt")).unwrap(), "1\n");
+        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
+        assert!(log.contains("cannot be reset"), "{log}");
+        assert_eq!(
+            git(&repo, &["worktree", "list", "--porcelain"])
+                .lines()
+                .filter(|l| l.starts_with("worktree "))
+                .count(),
+            2,
+            "the worktree was made again, not doubled"
+        );
+    }
 
     #[test]
     fn a_gate_with_no_commit_ledger_fails_and_says_why() {
@@ -4062,6 +4801,71 @@ mod tests {
         }
     }
 
+    /// P1-8: an answer that never arrived used to read as "nothing to say, carry on". A guard that
+    /// refuses, crashes or cannot be run is a reason not to deploy: the recipe's build and install
+    /// steps never start.
+    #[test]
+    fn a_deploy_without_an_answer_from_the_guard_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (_origin, repo) = setup(root);
+        std::fs::create_dir_all(repo.join(".lucina")).unwrap();
+        std::fs::write(
+            repo.join(".lucina/pipeline.toml"),
+            "[deploy.onsite]\nbuild = \"touch built\"\ninstall = \"touch installed\"\n",
+        )
+        .unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "rules"]);
+        git(&repo, &["push", "-q", "origin", "main"]);
+        let tip = git(&repo, &["rev-parse", "main"]);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let deploy = |guard: &str| {
+            if guard.is_empty() {
+                // There, but not runnable: `deploy-guard plan` cannot answer.
+                std::fs::write(bin.join("deploy-guard"), "#!/bin/sh\nexit 0\n").unwrap();
+                std::fs::set_permissions(
+                    bin.join("deploy-guard"),
+                    std::fs::Permissions::from_mode(0o644),
+                )
+                .unwrap();
+            } else {
+                write_exec(&bin.join("deploy-guard"), guard);
+            }
+            let dir = root.join(format!("job-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut s = spec(root, &repo, "main", &tip);
+            s.kind = JobKind::Deploy;
+            s.runtime = Some("onsite".into());
+            let mut x = Exec::open(&dir, s).unwrap();
+            x.source_env =
+                crate::testutil::env_source(&[("PATH", "/gone"), ("HOME", "/home/fake")]);
+            x.path = format!("{}:/usr/bin:/bin", bin.display());
+            let _on_path = path_stand_in(&bin);
+            let out = x.deploy();
+            let tree = root.join("wt/.deploy");
+            (
+                out,
+                tree.join("built").exists(),
+                tree.join("installed").exists(),
+            )
+        };
+        for (guard, says) in [
+            (
+                "#!/bin/sh\necho 'deploy-guard: deploy/targets.tsv row without a host' >&2\nexit 2\n",
+                "targets.tsv",
+            ),
+            ("", "could not run"),
+        ] {
+            let (out, built, installed) = deploy(guard);
+            assert_eq!(out.code, "PLAN_FAILED", "{out:?} for {guard:?}");
+            assert!(out.message.contains(says), "{}", out.message);
+            assert!(!built && !installed, "the recipe ran anyway: {out:?}");
+        }
+    }
+
     /// The SSH agent socket: not allowlisted, so no gate command, agent, terminal or setup
     /// script is built with it. A recipe that needs it for its own deploy steps asks for it by
     /// name, exactly like any other declared variable.
@@ -4144,7 +4948,9 @@ mod tests {
 
     /// The rules for a warmable repo: one always-passing declared gate, cargo on.
     fn warm_rules(cargo: &str) -> String {
-        format!("[merge]\ndiffgate = false\ncargo = \"{cargo}\"\n[[gate]]\nname = \"trivial\"\nrun = \"exit 0\"\n")
+        format!(
+            "[merge]\ndiffgate = false\ncargo = \"{cargo}\"\n[[gate]]\nname = \"trivial\"\nrun = \"exit 0\"\n"
+        )
     }
 
     /// A trunk with a base `Cargo.toml`, a topic that changes one non-crate file, `shadow` dropped
@@ -4855,14 +5661,18 @@ mod tests {
         // exited 79. Any other no-scope answer — no manager at all, a probe that died, a PATH without
         // systemd-run — makes the test fail below with the probe's own line.
         if lane_refused_the_scope_probe(&log) {
-            println!("SKIPPED: needs the real systemd-run; lane workers are refused it by design (HOST-08); this test runs at the merge gate");
+            println!(
+                "SKIPPED: needs the real systemd-run; lane workers are refused it by design (HOST-08); this test runs at the merge gate"
+            );
             return;
         }
         // A scope that was not had is not a host to blame here: outside the lane's shim this process has a
         // user manager, and a step that got no unit is the code failing to ask for one. Say what the probe
         // answered, and fail — an early return on this path was the hole the review found.
         if let Some(line) = scope_fallback_line(&log) {
-            panic!("the step got no scope, so the control-group route was never taken: {line}\nLOG:\n{log}");
+            panic!(
+                "the step got no scope, so the control-group route was never taken: {line}\nLOG:\n{log}"
+            );
         }
         // The step stands in a unit of its own, and it is the seeing of that unit that makes the route real:
         // a scope only named, whose control group was never read from anything, sweeps the group alone and
@@ -5888,8 +6698,16 @@ mod tests {
         let fake = root.join("fake");
         let bq = fake_bq(&fake);
         for (file, must, must_not) in [
-            ("refuse", "bq refused the job at once, before any queueing (bq exit 125): only 12 GiB free, the floor is 30 GiB", "waited"),
-            ("nostart", "bq granted the slot (got long-0 after 0s) but the job did not start (exit 1)", "waited"),
+            (
+                "refuse",
+                "bq refused the job at once, before any queueing (bq exit 125): only 12 GiB free, the floor is 30 GiB",
+                "waited",
+            ),
+            (
+                "nostart",
+                "bq granted the slot (got long-0 after 0s) but the job did not start (exit 1)",
+                "waited",
+            ),
             ("never", "waited for a bq slot for ", "refused"),
         ] {
             for f in ["refuse", "nostart", "never"] {
@@ -5900,8 +6718,14 @@ mod tests {
             x.bq_queue_cap_secs = 1;
             assert!(!x.gate_run(root, "build", "true", true, Duration::from_secs(30), "30 s"));
             let log = slot_log(&dir);
-            assert!(log.contains(&format!("failed: {must}")) || log.contains(must), "{file}: {log}");
-            assert!(!log.contains(&format!("failed: {must_not}")), "{file}: {log}");
+            assert!(
+                log.contains(&format!("failed: {must}")) || log.contains(must),
+                "{file}: {log}"
+            );
+            assert!(
+                !log.contains(&format!("failed: {must_not}")),
+                "{file}: {log}"
+            );
         }
         // The wrapper's own exit, and a bq that fails with nothing the executor knows.
         assert!(queue_failure(Some(97), "", 3)

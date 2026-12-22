@@ -8,10 +8,12 @@ use std::time::Duration;
 
 use lucina_agentd::lane::LaneConfig;
 use lucina_agentd::manager::{
-    AdoptTask, LeaseRequest, Manager, ManagerError, MergeRequest, Options, ReleaseRequest,
-    StartTask,
+    AdoptTask, DeployRequest, LeaseRequest, Manager, ManagerError, MergeRequest, Options,
+    ReleaseRequest, StartTask,
 };
-use lucina_agentd::pipeline::{Config, JobState};
+use lucina_agentd::pipeline::{
+    Config, Job, JobKind, JobState, Lease, Spec, KEEP_JOBS, KEEP_JOB_DAYS,
+};
 use lucina_agentd::store::Store;
 
 /// The same helper the unit tests use, compiled from one file rather than copied.
@@ -45,7 +47,27 @@ fn manager(root: &Path) -> Manager {
 }
 
 fn manager_with_wt_root(root: &Path, wt_root: &Path) -> Manager {
-    manager_with(root, wt_root, root.join("targets"), None)
+    manager_with(
+        root,
+        wt_root,
+        root.join("targets"),
+        None,
+        KEEP_JOBS,
+        KEEP_JOB_DAYS,
+    )
+}
+
+/// A queue that keeps `keep_jobs` finished jobs, and those younger than `keep_job_days`, so that a
+/// test can watch a tick clear the history out without making two hundred jobs first.
+fn manager_keeping(root: &Path, keep_jobs: usize, keep_job_days: i64) -> Manager {
+    manager_with(
+        root,
+        &root.join("wt"),
+        root.join("targets"),
+        None,
+        keep_jobs,
+        keep_job_days,
+    )
 }
 
 fn manager_with(
@@ -53,6 +75,8 @@ fn manager_with(
     wt_root: &Path,
     target_root: PathBuf,
     build_root: Option<PathBuf>,
+    keep_jobs: usize,
+    keep_job_days: i64,
 ) -> Manager {
     let mut workspaces = lucina_agentd::workspaces::Config::from_env();
     workspaces.wt_root = wt_root.to_path_buf();
@@ -65,8 +89,13 @@ fn manager_with(
             target_root,
             build_root,
             work_root: root.join("wt"),
-            // Not the real lock: the gate running these tests may hold it.
-            lock: root.join("merge.lock"),
+            // Not the real locks: the gate running these tests may hold them, and a deploy of
+            // this host's own would then queue behind the suite.
+            locks: root.join("state/locks"),
+            lock: root.join("state/locks/merge.lock"),
+            guard_lock: None,
+            keep_jobs,
+            keep_job_days,
         },
         ..Options::default()
     };
@@ -341,7 +370,13 @@ fn repo_with_gate(root: &Path, name: &str, gate: &str) -> PathBuf {
     git(&repo, &["config", "user.name", "t"]);
     git(&repo, &["checkout", "-q", "-b", "main"]);
     std::fs::create_dir_all(repo.join(".lucina")).unwrap();
-    std::fs::write(repo.join(".lucina/pipeline.toml"), format!("[merge]\ndiffgate = false\ncargo = \"off\"\n[[gate]]\nname = \"g\"\nrun = \"{gate}\"\n")).unwrap();
+    std::fs::write(
+        repo.join(".lucina/pipeline.toml"),
+        format!(
+            "[merge]\ndiffgate = false\ncargo = \"off\"\n[[gate]]\nname = \"g\"\nrun = \"{gate}\"\n"
+        ),
+    )
+    .unwrap();
     commit(&repo, "a.txt", "1\n", "a");
     git(&repo, &["push", "-q", "origin", "main"]);
     git(&repo, &["fetch", "-q", "origin"]);
@@ -378,6 +413,8 @@ async fn a_queued_merge_carries_the_build_root_and_the_executor_guards_it() {
         &root.join("wt"),
         build.join("landing"),
         Some(build.clone()),
+        KEEP_JOBS,
+        KEEP_JOB_DAYS,
     );
     let repo = repo_with_gate(&root, "Repo", "mkdir -p \\\"$CARGO_TARGET_DIR\\\"");
     let wt = topic(&root, &repo, "Repo", "one");
@@ -1143,4 +1180,239 @@ async fn a_workspace_cannot_be_renamed_to_a_title_that_starts_with_error() {
         .rename(id, Some("Fix Error: handling".into()))
         .unwrap();
     assert_eq!(ok.title.as_deref(), Some("Fix Error: handling"));
+}
+
+/// A job as the queue stores it, with the directory and log an executor would have left, for the
+/// tests of what the daemon prunes and what it cancels.
+fn save_job(
+    m: &Manager,
+    id: &str,
+    kind: JobKind,
+    state: JobState,
+    runner: Option<&str>,
+    created_at: &str,
+) -> Job {
+    let p = m.pipeline();
+    let spec = Spec {
+        job_id: id.to_string(),
+        kind,
+        repo: "/r".into(),
+        trunk: "main".into(),
+        remote: None,
+        work_root: "/w".into(),
+        target_dir: "/t".into(),
+        target_root: None,
+        build_root: None,
+        branch: None,
+        head: None,
+        title: None,
+        runtime: None,
+        note: None,
+        allow: vec![],
+        force: false,
+        full: false,
+        ledger: None,
+        requested_by: None,
+        leads: vec![],
+        changes: vec![],
+    };
+    let job = Job {
+        job_id: id.to_string(),
+        seq: p.next_seq(),
+        kind,
+        state,
+        workspace_id: None,
+        runtime: None,
+        repo: "/r".into(),
+        branch: None,
+        requested_by: None,
+        keep: false,
+        priority: false,
+        spec,
+        created_at: created_at.to_string(),
+        started_at: None,
+        finished_at: None,
+        runner: runner.map(str::to_string),
+        outcome: None,
+        after: None,
+    };
+    p.save_job(&job).unwrap();
+    std::fs::create_dir_all(p.config.job_dir(id)).unwrap();
+    std::fs::write(p.config.job_dir(id).join("log"), "work\n").unwrap();
+    job
+}
+
+/// P2-4: a deploy of the same runtime is not queued behind one that is already on its way. It
+/// resolves the trunk's tip when it runs, so the second job would deploy what the first already
+/// will, and then install it a second time.
+#[tokio::test]
+async fn a_deploy_already_underway_answers_a_second_request() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = repo_with_gate(&root, "Deploys", "true");
+    let m = manager(&root);
+    let ask = |runtime: &str| DeployRequest {
+        runtime: runtime.into(),
+        repo: Some(repo.display().to_string()),
+        ..Default::default()
+    };
+    let queued = m.queue_deploy(ask("surya")).await.unwrap();
+    assert_eq!(
+        m.queue_deploy(ask("surya")).await.unwrap().job_id,
+        queued.job_id,
+        "a queued deploy is not queued twice"
+    );
+    // The job the daemon is running: the same answer.
+    m.pipeline()
+        .update_job(&queued.job_id, |j| j.state = JobState::Running);
+    assert_eq!(
+        m.queue_deploy(ask("surya")).await.unwrap().job_id,
+        queued.job_id,
+        "a running deploy is not queued a second time"
+    );
+    assert_eq!(m.pipeline().jobs(50).len(), 1);
+    // Another runtime is its own job, and one that finished is not an answer.
+    assert_ne!(
+        m.queue_deploy(ask("nezopt")).await.unwrap().job_id,
+        queued.job_id
+    );
+    m.pipeline()
+        .update_job(&queued.job_id, |j| j.state = JobState::Succeeded);
+    assert_ne!(
+        m.queue_deploy(ask("surya")).await.unwrap().job_id,
+        queued.job_id,
+        "a deploy that ended is asked again"
+    );
+}
+
+/// P2-5: a cancel leaves the mark in the job's directory — which is what the executor reads before
+/// it pushes — and then stops the runner it found there.
+#[tokio::test]
+async fn a_cancel_marks_the_job_and_stops_its_runner() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let m = manager(&root);
+    // A runner of the test's own, left to be reaped by its parent so that `/proc` says plainly
+    // when it is gone.
+    let out = Command::new("sh")
+        .args(["-c", "sleep 120 & echo $!"])
+        .output()
+        .unwrap();
+    let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+    save_job(
+        &m,
+        "job_cancel",
+        JobKind::Merge,
+        JobState::Running,
+        Some(&format!("pid:{pid}")),
+        "2020-01-01T00:00:00.000Z",
+    );
+    let cancelled = m.cancel_job("job_cancel").await.unwrap();
+    assert_eq!(cancelled.state, JobState::Cancelled);
+    let outcome = cancelled.outcome.unwrap();
+    assert_eq!(outcome.code, "CANCELLED");
+    assert_eq!(outcome.message, "cancelled", "{outcome:?}");
+    let mark = std::fs::read_to_string(m.pipeline().config.job_dir("job_cancel").join("cancelled"))
+        .expect("the executor's mark is there for it to read");
+    assert!(mark.starts_with("cancelled at "), "{mark}");
+    // The runner really was stopped, given a moment to die.
+    let mut gone = false;
+    for _ in 0..40 {
+        gone = !Path::new(&format!("/proc/{pid}")).exists();
+        if gone {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(gone, "the runner {pid} outlived its cancel");
+    // A job already cancelled is left exactly as it was: no second mark, no new message.
+    let again = m.cancel_job("job_cancel").await.unwrap();
+    assert_eq!(again.outcome.unwrap().message, "cancelled");
+}
+
+/// P2-3 and P2-6 on the tick: the finished jobs past the history the daemon keeps lose their row
+/// and their directory, a lease whose stamp has passed is dropped, and one whose stamp does not read
+/// is not.
+#[tokio::test]
+async fn a_tick_clears_old_jobs_and_expired_leases() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    // A queue that keeps no finished job for its own sake, so age alone decides.
+    let m = manager_keeping(&root, 0, 30);
+    save_job(
+        &m,
+        "job_old",
+        JobKind::Merge,
+        JobState::Succeeded,
+        None,
+        "2020-01-01T00:00:00.000Z",
+    );
+    save_job(
+        &m,
+        "job_young",
+        JobKind::Merge,
+        JobState::Failed,
+        None,
+        &lucina_agentd::now_iso(),
+    );
+    save_job(
+        &m,
+        "job_running",
+        JobKind::Merge,
+        JobState::Running,
+        Some("pid:4242424242"),
+        "2020-01-01T00:00:00.000Z",
+    );
+    m.pipeline()
+        .save_lease(&Lease {
+            device: "stick".into(),
+            holder: "gone".into(),
+            purpose: String::new(),
+            acquired_at: "2020-01-01T00:00:00.000Z".into(),
+            expires_at: "2020-01-02T00:00:00.000Z".into(),
+            workspace_id: None,
+        })
+        .unwrap();
+    m.pipeline()
+        .save_lease(&Lease {
+            device: "kindle".into(),
+            holder: "unreadable".into(),
+            purpose: String::new(),
+            acquired_at: "2020-01-01T00:00:00.000Z".into(),
+            expires_at: "the day after".into(),
+            workspace_id: None,
+        })
+        .unwrap();
+
+    m.pipeline_tick().await;
+
+    assert!(
+        m.pipeline().job("job_old").is_none(),
+        "P2-3: the old finished job is gone from the table"
+    );
+    assert!(
+        !m.pipeline().config.job_dir("job_old").exists(),
+        "P2-3: and its directory went with it"
+    );
+    assert!(m.pipeline().job("job_young").is_some());
+    assert!(
+        m.pipeline().config.job_dir("job_young").exists(),
+        "a young job keeps its log"
+    );
+    assert!(
+        m.pipeline().job("job_running").is_some(),
+        "a job that has not finished is never pruned"
+    );
+    assert!(
+        m.pipeline().lease("stick").is_none(),
+        "P2-6: a lease past its stamp is dropped"
+    );
+    assert!(
+        m.pipeline().lease("kindle").is_some(),
+        "P2-6: a stamp that does not read expires nothing"
+    );
+    assert!(m
+        .leases()
+        .iter()
+        .any(|d| d["device"] == "kindle" && !d["lease"].is_null()));
 }

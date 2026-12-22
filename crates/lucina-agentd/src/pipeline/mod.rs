@@ -13,6 +13,8 @@
 //!
 //! The queue worker and what happens after a job are in `manager/pipeline.rs`.
 
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -274,9 +276,18 @@ pub struct Lease {
 
 /// The devices Lucina hands out (`lagent device ls`).
 pub const DEVICES: &[(&str, &str)] = &[
-    ("iphone", "Giuseppe - iPhone (iPhone 16e): Secretary iOS builds, installed from the Mac with ios-install"),
-    ("stick", "Samsung laptop USB stick (gbgo): LucinaOS Juno images"),
-    ("kindle", "Kindle Paperwhite 3 (pw3): LucinaOS Minerva reader"),
+    (
+        "iphone",
+        "Giuseppe - iPhone (iPhone 16e): Secretary iOS builds, installed from the Mac with ios-install",
+    ),
+    (
+        "stick",
+        "Samsung laptop USB stick (gbgo): LucinaOS Juno images",
+    ),
+    (
+        "kindle",
+        "Kindle Paperwhite 3 (pw3): LucinaOS Minerva reader",
+    ),
     ("poco", "POCO X3 (surya): LucinaOS Diana"),
 ];
 
@@ -310,6 +321,12 @@ fn default_target_root(build_root: Option<PathBuf>, home: &Path) -> PathBuf {
         .unwrap_or_else(|| home.join(".cache/cargo-target"))
 }
 
+/// How much of the finished history a tick keeps: this many jobs however old, plus every job younger
+/// than [`KEEP_JOB_DAYS`] (P2-3). A daemon may set its own in [`Config`].
+pub const KEEP_JOBS: usize = 200;
+/// Days a finished job is kept for, past [`KEEP_JOBS`] of them.
+pub const KEEP_JOB_DAYS: i64 = 30;
+
 /// Where jobs live and how they are started.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -326,8 +343,20 @@ pub struct Config {
     pub build_root: Option<PathBuf>,
     /// `$WT_ROOT` (`~/Projects/.worktrees`).
     pub work_root: PathBuf,
-    /// SecretaryIOS's merge lock, which deploys also hold ([`MERGE_LOCK`]; `LUCINA_AGENTD_MERGE_LOCK` for tests).
+    /// `<state>/locks`: the merge locks of this state directory, mode 0700 ([`Config::lock_for`]).
+    pub locks: PathBuf,
+    /// The merge lock of the shared repos: SecretaryIOS's merges and every deploy
+    /// (`LUCINA_AGENTD_MERGE_LOCK` for tests, else `<locks>/merge.lock`).
     pub lock: PathBuf,
+    /// The lock the installed deploy-guard names itself ([`MERGE_LOCK`]), which a job of the shared
+    /// repos holds beside [`Config::lock`]. `None` when `LUCINA_AGENTD_MERGE_LOCK` replaces the whole
+    /// pair: a test's lock is a file of its own, and taking the host's would queue the test behind a
+    /// real deploy.
+    pub guard_lock: Option<PathBuf>,
+    /// How much of the finished history the tick keeps ([`KEEP_JOBS`], [`KEEP_JOB_DAYS`]), given to
+    /// [`Pipeline::prune_old_jobs`].
+    pub keep_jobs: usize,
+    pub keep_job_days: i64,
 }
 
 impl Config {
@@ -351,6 +380,10 @@ impl Config {
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join("Projects"));
         let build_root = build_root();
+        let locks = state_dir.join("locks");
+        // The one name a test may stand in for: it replaces both locks of a shared job, so nothing
+        // under /tmp is taken from a test run.
+        let only = std::env::var_os("LUCINA_AGENTD_MERGE_LOCK").map(PathBuf::from);
         Config {
             dir: state_dir.join("pipeline"),
             lagent,
@@ -362,36 +395,97 @@ impl Config {
             work_root: std::env::var_os("WT_ROOT")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| projects.join(".worktrees")),
-            lock: std::env::var_os("LUCINA_AGENTD_MERGE_LOCK")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(MERGE_LOCK)),
+            locks: locks.clone(),
+            lock: only.clone().unwrap_or_else(|| locks.join("merge.lock")),
+            guard_lock: only.is_none().then(|| PathBuf::from(MERGE_LOCK)),
+            keep_jobs: KEEP_JOBS,
+            keep_job_days: KEEP_JOB_DAYS,
         }
     }
 
-    /// The lock a job holds. Each repo has its own, so a long LucinaOS gate never holds up
-    /// SecretaryIOS; deploys and SecretaryIOS keep the one deploy-guard checks.
-    pub fn lock_for(&self, repo: &str, kind: JobKind) -> PathBuf {
+    /// The locks a job holds, outermost first. Each repo has its own under the state directory, so a
+    /// long LucinaOS gate never holds up SecretaryIOS. A deploy, and a SecretaryIOS merge, also hold
+    /// [`MERGE_LOCK`]: the deploy-guard every recipe runs (`deploy/surya/install-binary.sh`,
+    /// `deploy/tetris/install-binary.sh`) and the runbooks in `docs/repo-workflow.md` name that path
+    /// themselves, so a job that moved the trunk they protect without holding it would race them.
+    pub fn lock_for(&self, repo: &str, kind: JobKind) -> Vec<PathBuf> {
         let name = Path::new(repo)
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        if kind == JobKind::Deploy || name == "SecretaryIOS" {
-            return self.lock.clone();
+        if kind == JobKind::Deploy || name == SHARED_LOCK_REPO {
+            return match &self.guard_lock {
+                Some(g) if g != &self.lock => vec![self.lock.clone(), g.clone()],
+                _ => vec![self.lock.clone()],
+            };
         }
-        let stem = self
-            .lock
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-        self.lock.with_file_name(format!("{stem}-{name}.lock"))
+        vec![self.locks.join(format!("merge-{name}.lock"))]
     }
 
     pub fn job_dir(&self, id: &str) -> PathBuf {
         self.dir.join("jobs").join(id)
     }
+
+    /// Make the lock files real before `flock` is asked to take them: it creates the file it is
+    /// given, but no directory, and neither it nor `mkdir` chooses the mode. `0700` on the directory
+    /// and `O_NOFOLLOW` on the file are the point — a lock in a directory anyone may write to is
+    /// only a lock if nobody else can name a file into its place (P1-9). A job that cannot prepare
+    /// its lock does not start.
+    pub fn prepare_locks(&self, locks: &[PathBuf]) -> std::io::Result<()> {
+        make_lock_dir(&self.locks)?;
+        for lock in locks {
+            // Only a lock under the state directory is ours to make and to set the mode of: the
+            // guard lock ([`MERGE_LOCK`]) sits in `/tmp`, whose directory belongs to the system.
+            if lock.starts_with(&self.locks) {
+                if let Some(parent) = lock.parent() {
+                    make_lock_dir(parent)?;
+                }
+            }
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(0o600)
+                .custom_flags(O_NOFOLLOW)
+                .open(lock)
+                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", lock.display())))?;
+        }
+        Ok(())
+    }
 }
 
-/// The lock deploy-guard checks: SecretaryIOS merges and every deploy hold it.
+/// `dir` as a lock directory: 0700, whatever made it. Created recursively, and the mode set
+/// afterwards because `DirBuilder`'s mode applies only to the directory this call made.
+fn make_lock_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))
+}
+
+/// The repo whose merges share the trunk lock with every deploy.
+pub const SHARED_LOCK_REPO: &str = "SecretaryIOS";
+
+/// `O_NOFOLLOW` on Linux. rustix keeps it in a flag set; `std`'s `custom_flags` wants the number.
+const O_NOFOLLOW: i32 = 0o400000;
+
+/// Whether `name` can only ever be one directory of its own: no separator, no traversal, no empty
+/// or dotted name. An id read back from a record is used to build a path ([`Config::job_dir`]), and
+/// this is what makes that path stay where the pipeline put it.
+fn is_dir_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && Path::new(name).file_name().is_some_and(|f| f == name)
+}
+
+/// The lock the installed deploy-guard checks by name, and the one the hand runbooks flock: a job of
+/// the shared repos holds it beside its own lock under the state directory ([`Config::lock_for`]).
 pub const MERGE_LOCK: &str = "/tmp/lucina-merge.lock";
 
 /// The name of the transient systemd unit that runs a job's executor: `lagent-job-<id>` (without the
@@ -434,6 +528,9 @@ impl Pipeline {
             )
         })?;
         std::fs::create_dir_all(config.dir.join("jobs"))?;
+        // The merge locks live with the jobs they protect, in a directory no other user may write
+        // to (P1-9): `flock` makes the file it is given but never the directory above it.
+        config.prepare_locks(&[])?;
         Ok(Pipeline {
             store,
             config,
@@ -554,6 +651,61 @@ impl Pipeline {
         f(&mut j);
         self.save_job(&j).ok()?;
         Some(j)
+    }
+
+    /// Prune the jobs that finished, are older than `max_age_days`, and are not among the newest
+    /// `keep_newest` (P2-3): each one's row *and* its `<state>/pipeline/jobs/<id>` directory, which
+    /// holds the log and `job.json` nobody will read again. A queued or running job is never
+    /// touched, an id that could not be a directory of its own is left alone (pruning must not be a
+    /// way to delete outside the jobs directory), and the directory goes before the row so that a
+    /// failure in between is retried by the next tick rather than left as a row without a job.
+    /// Returns the ids removed.
+    pub fn prune_old_jobs(
+        &self,
+        keep_newest: usize,
+        max_age_days: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        let rows: Vec<(String, String)> = self.store.with_db(|db| {
+            let mut stmt = db.prepare(
+                "SELECT id, record FROM pipeline_jobs
+                 WHERE state NOT IN ('queued', 'running') ORDER BY seq DESC",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()
+        })?;
+        let cutoff = chrono::Utc::now() - chrono::Duration::days(max_age_days.max(0));
+        let mut pruned = Vec::new();
+        for (n, (id, record)) in rows.iter().enumerate() {
+            if n < keep_newest {
+                continue;
+            }
+            let Some(created) = serde_json::from_str::<Job>(record)
+                .ok()
+                .and_then(|j| chrono::DateTime::parse_from_rfc3339(&j.created_at).ok())
+            else {
+                // A record that does not read gives no age to judge, so the job stays.
+                continue;
+            };
+            if created.with_timezone(&chrono::Utc) >= cutoff {
+                continue;
+            }
+            if !is_dir_name(id) {
+                tracing::warn!(job = %id, "pipeline: a job id is not a directory name, left alone");
+                continue;
+            }
+            match std::fs::remove_dir_all(self.config.job_dir(id)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::warn!(job = %id, error = %e, "pipeline: could not remove the job directory");
+                    continue;
+                }
+            }
+            self.store
+                .with_db(|db| db.execute("DELETE FROM pipeline_jobs WHERE id = ?1", params![id]))?;
+            pruned.push(id.clone());
+        }
+        Ok(pruned)
     }
 
     pub fn lease(&self, device: &str) -> Option<Lease> {
@@ -680,22 +832,199 @@ mod tests {
             .unwrap();
         assert_eq!(p.active_jobs().len(), 1);
         assert_eq!(p.jobs(10)[0].job_id, "job_2");
-        // One lock for every repo: the one deploy-guard checks and hand merges take.
+        // P1-9: each repo's lock is a file of the state directory's `locks`, mode 0700. A deploy and
+        // a SecretaryIOS merge, whose trunk the installed deploy-guard and the hand runbooks protect
+        // under the one name they hard-code, hold that name as well.
         assert_eq!(MERGE_LOCK, "/tmp/lucina-merge.lock");
         let c = Config::from_env(dir.path());
-        assert_eq!(c.lock, PathBuf::from(MERGE_LOCK));
+        assert_eq!(c.locks, dir.path().join("locks"));
+        assert_eq!(c.lock, dir.path().join("locks/merge.lock"));
+        assert_eq!(c.guard_lock.as_deref(), Some(Path::new(MERGE_LOCK)));
         assert_eq!(
             c.lock_for("/p/Lucina/SecretaryIOS", JobKind::Merge),
-            PathBuf::from(MERGE_LOCK)
+            vec![
+                dir.path().join("locks/merge.lock"),
+                PathBuf::from(MERGE_LOCK)
+            ]
         );
         assert_eq!(
             c.lock_for("/p/Lucina/LucinaOS", JobKind::Merge),
-            PathBuf::from("/tmp/lucina-merge-LucinaOS.lock")
+            vec![dir.path().join("locks/merge-LucinaOS.lock")]
         );
         assert_eq!(
             c.lock_for("/p/Lucina/LucinaOS", JobKind::Deploy),
-            PathBuf::from(MERGE_LOCK)
+            vec![
+                dir.path().join("locks/merge.lock"),
+                PathBuf::from(MERGE_LOCK)
+            ]
         );
+        // `LUCINA_AGENTD_MERGE_LOCK` replaces the pair: a test takes a file of its own and never the
+        // host's lock.
+        let t = Config {
+            lock: PathBuf::from("/t/lock"),
+            guard_lock: None,
+            ..Config::from_env(dir.path())
+        };
+        assert_eq!(
+            t.lock_for("/p/Lucina/LucinaOS", JobKind::Deploy),
+            vec![PathBuf::from("/t/lock")]
+        );
+    }
+
+    /// P1-9: the lock directory is 0700, its files 0600, and a link standing at a lock's name is
+    /// refused rather than followed: whoever may write the directory must not choose what the job
+    /// locks.
+    #[test]
+    fn a_lock_is_a_file_of_our_own_not_a_link_someone_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Config::from_env(dir.path());
+        let lock = c.locks.join("merge-proj.lock");
+        c.prepare_locks(std::slice::from_ref(&lock)).unwrap();
+        assert_eq!(
+            c.locks.metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(lock.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), &lock).unwrap();
+        let e = c.prepare_locks(&[lock]).unwrap_err();
+        assert!(e.to_string().contains("Too many levels"), "{e}");
+        // A lock outside the state directory is opened, but the directory above it is not made ours
+        // to change: `/tmp`, where the guard lock lives, belongs to the system.
+        let foreign = dir.path().join("foreign");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o755)).unwrap();
+        c.prepare_locks(&[foreign.join("merge.lock")]).unwrap();
+        assert_eq!(
+            foreign.metadata().unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        // And one whose directory nobody made is an error, not a job started under no lock at all.
+        assert!(c
+            .prepare_locks(&[dir.path().join("gone/merge.lock")])
+            .is_err());
+    }
+
+    /// A job as the queue stores one, with the state and the age the test asks for.
+    fn saved_job(p: &Pipeline, id: &str, state: JobState, created_at: &str) {
+        let job = Job {
+            job_id: id.to_string(),
+            seq: p.next_seq(),
+            kind: JobKind::Merge,
+            state,
+            workspace_id: None,
+            runtime: None,
+            repo: "/r".into(),
+            branch: None,
+            requested_by: None,
+            keep: false,
+            priority: false,
+            spec: Spec {
+                job_id: id.to_string(),
+                kind: JobKind::Merge,
+                repo: "/r".into(),
+                trunk: "main".into(),
+                remote: None,
+                work_root: "/w".into(),
+                target_dir: "/t".into(),
+                target_root: None,
+                build_root: None,
+                branch: None,
+                head: None,
+                title: None,
+                runtime: None,
+                note: None,
+                allow: vec![],
+                force: false,
+                full: false,
+                ledger: None,
+                requested_by: None,
+                leads: vec![],
+                changes: vec![],
+            },
+            created_at: created_at.to_string(),
+            started_at: None,
+            finished_at: None,
+            runner: None,
+            outcome: None,
+            after: None,
+        };
+        p.save_job(&job).unwrap();
+        let dir = p.config.job_dir(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("log"), "work\n").unwrap();
+    }
+
+    /// P2-3: a finished job goes when it is both out of the newest `keep_newest` and older than
+    /// `max_age_days`, and its row and its directory go together. A job that has not finished stays
+    /// however old it is: pruning a running job would leave its executor writing into nothing.
+    #[test]
+    fn an_old_finished_job_loses_its_row_and_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let p = Pipeline::open(store, Config::from_env(dir.path())).unwrap();
+        let old = "2020-01-01T00:00:00.000Z";
+        saved_job(&p, "job_old", JobState::Succeeded, old);
+        saved_job(&p, "job_run", JobState::Running, old);
+        saved_job(&p, "job_new", JobState::Failed, &crate::now_iso());
+
+        // The newest two cover everything, so nothing is old enough to prune yet.
+        assert_eq!(p.prune_old_jobs(2, 30).unwrap(), Vec::<String>::new());
+        assert!(p.job("job_old").is_some());
+        // With room for one, the oldest finished job goes: row and directory both.
+        assert_eq!(
+            p.prune_old_jobs(1, 30).unwrap(),
+            vec!["job_old".to_string()]
+        );
+        assert!(p.job("job_old").is_none());
+        assert!(!p.config.job_dir("job_old").exists());
+        assert!(p.job("job_run").is_some(), "a running job is never pruned");
+        assert!(p.job("job_new").is_some(), "the newest kept their places");
+        // Pruning again says nothing more went.
+        assert_eq!(p.prune_old_jobs(0, 30).unwrap(), Vec::<String>::new());
+    }
+
+    /// P2-3: the age limit is the second way out, so a job queued today survives a `keep_newest` of
+    /// nothing, and one stamped with a date nobody can read is not pruned by a guess.
+    #[test]
+    fn a_job_too_young_to_prune_and_one_whose_age_cannot_be_read_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let p = Pipeline::open(store, Config::from_env(dir.path())).unwrap();
+        saved_job(&p, "job_young", JobState::Succeeded, &crate::now_iso());
+        saved_job(&p, "job_unreadable", JobState::Succeeded, "yesterday");
+        assert_eq!(p.prune_old_jobs(0, 30).unwrap(), Vec::<String>::new());
+        assert!(p.job("job_young").is_some());
+        assert!(p.job("job_unreadable").is_some());
+        assert!(p.config.job_dir("job_unreadable").join("log").exists());
+    }
+
+    /// P2-3: an id that names a path rather than a directory of its own is left in the table. Without
+    /// this the record of one corrupt job would be a `remove_dir_all` of anything the daemon can reach.
+    #[test]
+    fn a_job_id_that_is_not_a_directory_name_is_never_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let p = Pipeline::open(store, Config::from_env(dir.path())).unwrap();
+        for id in ["../outside", "a/b", "", "."] {
+            saved_job(&p, id, JobState::Succeeded, "2020-01-01T00:00:00.000Z");
+        }
+        assert_eq!(p.prune_old_jobs(0, 30).unwrap(), Vec::<String>::new());
+        for id in ["../outside", "a/b", "", "."] {
+            assert!(p.job(id).is_some(), "{id} was pruned by its id");
+        }
+        assert!(dir.path().parent().unwrap().exists());
+        for (name, ok) in [
+            ("job_9c0d2e1f3a4b", true),
+            ("../outside", false),
+            ("a/b", false),
+            ("", false),
+            (".", false),
+            ("..", false),
+            ("a\\b", false),
+        ] {
+            assert_eq!(is_dir_name(name), ok, "{name}");
+        }
     }
 
     /// LA-C089 item 8: a host has the build root exactly when `<passwd home>/mnt/mybook` is there,
