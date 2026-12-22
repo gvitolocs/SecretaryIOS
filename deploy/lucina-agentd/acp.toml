@@ -2,7 +2,8 @@
 # agentd reads it when it starts. Install each command beside it as ~/.local/bin/<name> (see the scripts here).
 # Optional per agent: `default_model` (what a run gets when it asks for none) and `models_url`
 # (an OpenAI-style list agentd advertises and refuses a run's model against; loopback only).
-# `{model}` in `command` is replaced with the chosen model, so the agent's program takes it there.
+# `{model}` in `command` is replaced with the chosen model and `{effort}` with the reasoning effort a
+# run asked for; when there is no model or no effort, that flag and its placeholder both drop out.
 # The Mistral report agent (read-only, docs/design/mistral-provider.md).
 [agents.mistral]
 label = "Mistral"
@@ -14,10 +15,12 @@ command = ["/home/nez/.local/bin/mistral-acp"]
 label = "Mistral Vibe"
 command = ["/home/nez/.local/bin/vibe-codecor-acp"]
 
-# LucinaCode (opencode-rust `oc-cli acp`) on the local Qwen (lucinacode-acp.sh; ~/.local/bin/oc-cli built from opencode-rust main).
-# The models come from the local Qwen gateway, and the chosen one goes to the script as `--model <id>`.
+# LucinaCode (opencode-rust `oc-cli acp`) on the local weights (lucinacode-acp.sh; ~/.local/bin/oc-cli built from opencode-rust main).
+# The models come from the local LucinaModel gateway, and the chosen one goes to the script as `--model <id>`. A run's
+# reasoning effort goes to it as `--effort <off|low|medium|high|max>`; without `{effort}` on the command line the script
+# still reads LUCINACODE_REASONING_EFFORT, which agentd sets for every run that asked for an effort.
 [agents.lucinacode]
-label = "Qwen (LucinaCode)"
-command = ["/home/nez/.local/bin/lucinacode-acp", "--model", "{model}"]
+label = "Local Models (LucinaCode)"
+command = ["/home/nez/.local/bin/lucinacode-acp", "--model", "{model}", "--effort", "{effort}"]
 default_model = "qwen3.8:27b-q4-72k"
 models_url = "http://127.0.0.1:11436/v1/models"
