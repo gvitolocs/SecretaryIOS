@@ -241,6 +241,10 @@ impl ClaudeProvider {
 
 #[async_trait]
 impl Provider for ClaudeProvider {
+    fn executable_path(&self) -> Option<PathBuf> {
+        Some(self.bin.clone())
+    }
+
     fn info(&self) -> ProviderInfo {
         ProviderInfo {
             id: ID.into(),

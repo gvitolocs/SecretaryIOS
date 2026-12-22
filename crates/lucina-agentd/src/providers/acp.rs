@@ -469,6 +469,10 @@ impl AcpProvider {
 
 #[async_trait]
 impl Provider for AcpProvider {
+    fn executable_path(&self) -> Option<PathBuf> {
+        Some(self.bin.clone())
+    }
+
     fn info(&self) -> ProviderInfo {
         ProviderInfo {
             id: self.id.clone(),
