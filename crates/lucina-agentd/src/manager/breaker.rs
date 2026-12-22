@@ -8,11 +8,13 @@
 //!    its timeline; a later `send` starts a new session for it.
 //! 2. **Provider breaker**: a turn that failed on authentication, or on a quota with no
 //!    one to hand on to, marks its provider unavailable ([`Breaker`]); `create` for it is
-//!    refused until the first successful turn of that provider, the reset time a quota
-//!    error carries, or `lagent providers clear <provider>`. Kept in memory and in
-//!    `provider-breaker.json` in the state dir. The trip is logged once as a `tracing`
-//!    warning with the stable message `provider breaker tripped` (agentd has no ops-record
-//!    helper).
+//!    refused until the wait has passed — the reset time a quota error carries, or, for a dead
+//!    login, a backoff that grows with each failed probe up to two hours (LA-C169, P1-12).
+//!    Then one agent at a time is let through to probe the provider: a successful turn clears
+//!    the trip, a failed one waits longer, and `lagent providers clear <provider>` clears it by
+//!    hand. Kept in memory and in `provider-breaker.json` in the state dir. The trip is logged
+//!    once as a `tracing` warning with the stable message `provider breaker tripped` (agentd has
+//!    no ops-record helper).
 //! 3. **Create caps** ([`CapsConfig`]): counted are only agents made through
 //!    [`Manager::create`] with a caller (`CreateRequest::created_by`: set by the create route, by
 //!    a fork for the forking caller, and by a schedule fire for the schedule's owner)
@@ -244,32 +246,69 @@ impl Trip {
     }
 }
 
+/// Why a provider was refused when its login is dead (LA-C169, P1-12).
+pub const AUTH_REASON: &str = "authentication";
+
+/// The wait before an authentication trip is probed again, and the longest it grows to
+/// (LA-C169, P1-12): 5 min, 15 min, 45 min, then 2 h. A provider whose login is dead is not
+/// probed every minute, and it is never shut out for good — `create` refused it for ever, and
+/// no agent of it could run the turn that would have cleared the trip.
+const AUTH_BACKOFF_BASE: Duration = Duration::from_secs(5 * 60);
+const AUTH_BACKOFF_CAP: Duration = Duration::from_secs(2 * 3600);
+
+/// How long a half-open probe may be in flight before it is forgotten: one whose agent never
+/// reported back must not hold the breaker shut.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// The wait before the probe that follows `attempts` failed probes.
+fn auth_backoff(attempts: u32) -> Duration {
+    let secs = AUTH_BACKOFF_BASE
+        .as_secs()
+        .saturating_mul(3u64.pow(attempts.min(3)));
+    Duration::from_secs(secs.min(AUTH_BACKOFF_CAP.as_secs()))
+}
+
+/// What the breaker keeps per provider (LA-C169, P1-12): the trip the API shows, and how many
+/// probes of that provider have failed since the trip began. The JSON stays flat, so a file
+/// written before the count reads as `attempts: 0`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TripRecord {
+    #[serde(flatten)]
+    pub trip: Trip,
+    #[serde(default)]
+    pub attempts: u32,
+}
+
 /// The providers agentd refuses to start agents for.
 #[derive(Default)]
 pub struct Breaker {
     file: Option<PathBuf>,
-    trips: Mutex<BTreeMap<String, Trip>>,
+    records: Mutex<BTreeMap<String, TripRecord>>,
+    /// The providers with a half-open probe in flight (LA-C169, P1-12): one create at a time
+    /// is let through to find out whether the provider works again.
+    probes: Mutex<HashMap<String, Instant>>,
 }
 
 impl Breaker {
     /// Load the state file (when there is one); an unreadable file is an empty breaker.
     pub fn open(file: Option<PathBuf>) -> Self {
-        let trips = file
+        let records = file
             .as_ref()
             .and_then(|f| std::fs::read_to_string(f).ok())
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         Breaker {
             file,
-            trips: Mutex::new(trips),
+            records: Mutex::new(records),
+            probes: Mutex::new(HashMap::new()),
         }
     }
 
-    fn save(&self, trips: &BTreeMap<String, Trip>) {
+    fn save(&self, records: &BTreeMap<String, TripRecord>) {
         let Some(file) = &self.file else {
             return;
         };
-        let Ok(json) = serde_json::to_string_pretty(trips) else {
+        let Ok(json) = serde_json::to_string_pretty(records) else {
             return;
         };
         let tmp = file.with_extension("json.tmp");
@@ -278,46 +317,133 @@ impl Breaker {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Trip>> {
-        self.trips.lock().unwrap_or_else(|p| p.into_inner())
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, TripRecord>> {
+        self.records.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// The trip for `provider` that still holds at `now` (an elapsed reset time clears it).
+    /// The trip for `provider` that still refuses a create at `now`, or `None` when one may go
+    /// through: its wait has passed, and this caller takes the one half-open probe
+    /// (LA-C169, P1-12). A trip with no reset time — a quota error that carried none, or one
+    /// written before LA-C169 — waits [`AUTH_BACKOFF_CAP`] before it is probed.
     pub fn check(&self, provider: &str, now: DateTime<Utc>) -> Option<Trip> {
-        let mut trips = self.lock();
-        let trip = trips.get(provider)?.clone();
-        if trip.until_time().is_some_and(|u| u <= now) {
-            trips.remove(provider);
-            self.save(&trips);
-            tracing::info!(provider, reason = %trip.reason, "provider breaker cleared: the reset time passed");
-            return None;
+        let record = {
+            let records = self.lock();
+            let record = records.get(provider).cloned()?;
+            let waited = match record.trip.until_time() {
+                Some(until) => until <= now,
+                None => trip_age(&record.trip.since, now) >= AUTH_BACKOFF_CAP,
+            };
+            if !waited {
+                return Some(record.trip);
+            }
+            record
+        };
+        // The wait has passed: the provider is probed once before it is trusted again. Only one
+        // create at a time is let through, and a probe that never reported back is forgotten
+        // after [`PROBE_TIMEOUT`].
+        if !self.admit_probe(provider) {
+            tracing::debug!(
+                provider,
+                "provider breaker half-open: its probe is still running"
+            );
+            return Some(record.trip);
         }
-        Some(trip)
+        tracing::info!(
+            provider,
+            reason = %record.trip.reason,
+            attempts = record.attempts,
+            "provider breaker half-open: one agent is let through to probe it"
+        );
+        None
     }
 
     /// Mark `provider` unavailable. Returns whether it was available before.
-    pub fn trip(&self, provider: &str, trip: Trip) -> bool {
-        let mut trips = self.lock();
-        let fresh = !trips.contains_key(provider);
-        trips.insert(provider.to_string(), trip);
-        self.save(&trips);
+    ///
+    /// A provider tripped again has waited longer: an authentication trip's wait grows with
+    /// each failed probe up to [`AUTH_BACKOFF_CAP`] (LA-C169, P1-12), and the probe that just
+    /// failed is over.
+    pub fn trip(&self, provider: &str, mut trip: Trip) -> bool {
+        let fresh = {
+            let mut records = self.lock();
+            let fresh = !records.contains_key(provider);
+            let attempts = records.get(provider).map_or(0, |r| r.attempts + 1);
+            if trip.reason == AUTH_REASON {
+                trip.until = Some(
+                    (Utc::now() + auth_backoff(attempts))
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                );
+            }
+            records.insert(provider.to_string(), TripRecord { trip, attempts });
+            self.save(&records);
+            fresh
+        };
+        self.probe_done(provider);
         fresh
     }
 
     /// Clear `provider`; returns whether it was tripped.
     pub fn clear(&self, provider: &str) -> bool {
-        let mut trips = self.lock();
-        let had = trips.remove(provider).is_some();
+        let had = {
+            let mut records = self.lock();
+            let had = records.remove(provider).is_some();
+            if had {
+                self.save(&records);
+            }
+            had
+        };
         if had {
-            self.save(&trips);
+            self.probe_done(provider);
         }
         had
     }
 
-    /// Every tripped provider.
+    /// Every tripped provider as it stands (LA-C169, P1-12): what `lagent providers` and
+    /// `GET /capabilities` show. Nothing is admitted or cleared here — a listing must not let
+    /// a create through.
     pub fn list(&self) -> BTreeMap<String, Trip> {
-        self.lock().clone()
+        self.lock()
+            .iter()
+            .map(|(p, r)| (p.clone(), r.trip.clone()))
+            .collect()
     }
+
+    /// The trip as stored for `provider`: `trip` sets an authentication trip's wait, so what
+    /// the caller logs is what the breaker kept.
+    pub fn stored(&self, provider: &str) -> Option<Trip> {
+        self.lock().get(provider).map(|r| r.trip.clone())
+    }
+
+    /// Take the one half-open probe of `provider`, or find one still running.
+    fn admit_probe(&self, provider: &str) -> bool {
+        let mut probes = self.probes.lock().unwrap_or_else(|p| p.into_inner());
+        if probes
+            .get(provider)
+            .is_some_and(|at| at.elapsed() < PROBE_TIMEOUT)
+        {
+            return false;
+        }
+        probes.insert(provider.to_string(), Instant::now());
+        true
+    }
+
+    /// The probe of `provider` is over, whatever it found (LA-C169, P1-12).
+    fn probe_done(&self, provider: &str) {
+        self.probes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(provider);
+    }
+}
+
+/// How long the trip has stood (LA-C169, P1-12): a `since` that can't be read is old enough.
+fn trip_age(since: &str, now: DateTime<Utc>) -> Duration {
+    DateTime::parse_from_rfc3339(since)
+        .map(|s| {
+            (now - s.with_timezone(&Utc))
+                .to_std()
+                .unwrap_or(Duration::ZERO)
+        })
+        .unwrap_or(AUTH_BACKOFF_CAP)
 }
 
 /// Whether a failure is the provider refusing the login.
@@ -446,7 +572,8 @@ fn first_line(text: &str) -> String {
 }
 
 impl Manager {
-    /// `create` for `provider` is refused while it is tripped.
+    /// `create` for `provider` is refused while it is tripped (LA-C169, P1-12): the wait has
+    /// not passed, or its one half-open probe is still running.
     pub(super) fn check_breaker(&self, provider: &str) -> Result<(), ManagerError> {
         match self.inner.breaker.check(provider, Utc::now()) {
             None => Ok(()),
@@ -456,21 +583,16 @@ impl Manager {
                 t.detail,
                 t.since,
                 match &t.until {
-                    Some(u) => format!("It clears by itself at {u}, the provider's reset time, or after the first successful turn. "),
+                    Some(u) => format!("One agent is let through at {u} to probe it; a successful turn clears it. "),
                     None => "It clears by itself after the first successful turn of an agent with this provider. ".into(),
                 }
             ))),
         }
     }
 
-    /// Tripped providers, for `lagent providers`.
+    /// Tripped providers, for `lagent providers` (LA-C169, P1-12): read, never admitted.
     pub fn tripped_providers(&self) -> BTreeMap<String, Trip> {
-        let now = Utc::now();
-        let names: Vec<String> = self.inner.breaker.list().into_keys().collect();
-        names
-            .into_iter()
-            .filter_map(|p| self.inner.breaker.check(&p, now).map(|t| (p, t)))
-            .collect()
+        self.inner.breaker.list()
     }
 
     /// `lagent providers clear <provider>`: whether it was tripped.
@@ -484,18 +606,22 @@ impl Manager {
 
     /// A turn of `agent` just failed (called with the agent table's lock held, after
     /// its error is set): trip the breaker when it was a login or a quota failure.
+    ///
+    /// A half-open probe of this provider is over whatever it found (LA-C169, P1-12): the trip
+    /// that follows counts the failed probe and waits longer before the next one.
     pub(super) fn breaker_observe_failure(&self, agent: &Agent) {
         let r = &agent.record;
         if r.external || ext::is_session(&r.provider) || r.provider == ext::PROVIDER {
             return;
         }
+        self.inner.breaker.probe_done(&r.provider);
         let text = failure_text(agent);
         // Qoder's failures carry many spellings of a dead login or a spent/throttled account
         // (LA-C156, M6): read those too, so `provider: "auto"` falls through to lucinacode.
         let qoder = r.provider == "qoder";
         let auth = is_auth_failure(&text) || (qoder && is_qoder_auth_failure(&text));
         let (reason, until) = if auth {
-            ("authentication", None)
+            (AUTH_REASON, None)
         } else {
             let quota = text.contains("code: quota")
                 || (qoder && is_qoder_quota_failure(&text))
@@ -524,8 +650,15 @@ impl Manager {
             until: until.map(|u| u.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
         };
         let detail = trip.detail.clone();
-        let until_s = trip.until.clone().unwrap_or_default();
         if self.inner.breaker.trip(&r.provider, trip) {
+            // An authentication trip's wait is the breaker's own (LA-C169, P1-12), so the log
+            // says what was stored.
+            let until_s = self
+                .inner
+                .breaker
+                .stored(&r.provider)
+                .and_then(|t| t.until)
+                .unwrap_or_default();
             tracing::warn!(provider = %r.provider, reason, detail = %detail, until = %until_s, agent = %r.id, "provider breaker tripped");
         }
     }
@@ -720,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn the_breaker_keeps_its_state_and_clears_at_the_reset_time() {
+    fn the_breaker_keeps_its_state_and_probes_when_the_wait_passes() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("provider-breaker.json");
         let b = Breaker::open(Some(file.clone()));
@@ -742,8 +875,152 @@ mod tests {
             "a restart keeps the breaker"
         );
         assert!(again.check("other", now).is_none());
-        assert!(again.check("claude", at("2026-11-03T09:00:02Z")).is_none());
+        let past = at("2026-11-03T09:00:02Z");
+        assert!(
+            again.check("claude", past).is_none(),
+            "the wait passed: one agent is let through to probe it"
+        );
+        assert!(
+            again.check("claude", past).is_some(),
+            "its probe is still running"
+        );
+        assert_eq!(
+            again.list().len(),
+            1,
+            "the trip stands until the probe answers"
+        );
+        assert!(again.clear("claude"), "the probe answered");
         assert!(again.list().is_empty());
         assert!(!again.clear("claude"));
+    }
+
+    fn auth_trip(since: &str) -> Trip {
+        Trip {
+            reason: AUTH_REASON.into(),
+            detail: "Failed to authenticate".into(),
+            since: since.into(),
+            until: None,
+        }
+    }
+
+    /// LA-C169, P1-12: a dead login waits a bounded time and is probed then. It used to be
+    /// refused for ever — `create` refused every agent of the provider, so no turn of it could
+    /// ever succeed and clear the trip.
+    #[test]
+    fn an_auth_failure_trips_with_a_bounded_wait() {
+        let b = Breaker::open(None);
+        let now = Utc::now();
+        assert!(b.trip("opencode", auth_trip("2026-11-29T00:00:00.000Z")));
+        let stored = b.stored("opencode").expect("tripped");
+        assert_eq!(stored.reason, AUTH_REASON);
+        let until = stored
+            .until
+            .as_deref()
+            .expect("an authentication trip waits");
+        let until = DateTime::parse_from_rfc3339(until)
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(until > now + chrono::Duration::minutes(4), "{until}");
+        assert!(until <= now + chrono::Duration::minutes(6), "{until}");
+        assert!(b.check("opencode", now).is_some(), "refused until then");
+        // 5 min, 15 min, 45 min, then 2 h for good.
+        assert_eq!(auth_backoff(0), Duration::from_secs(5 * 60));
+        assert_eq!(auth_backoff(1), Duration::from_secs(15 * 60));
+        assert_eq!(auth_backoff(2), Duration::from_secs(45 * 60));
+        assert_eq!(auth_backoff(3), Duration::from_secs(2 * 3600));
+        assert_eq!(auth_backoff(9), AUTH_BACKOFF_CAP);
+    }
+
+    /// LA-C169, P1-12: a trip written before the backoff (`"until": null`, a dead login, and no
+    /// attempt count) is not stuck for ever either.
+    #[test]
+    fn a_legacy_trip_with_no_reset_time_recovers_into_a_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("provider-breaker.json");
+        std::fs::write(
+            &file,
+            r#"{"opencode":{"reason":"authentication","detail":"Failed to authenticate","since":"2026-11-29T00:00:00.000Z","until":null}}"#,
+        )
+        .unwrap();
+        let early = Breaker::open(Some(file.clone()));
+        assert!(
+            early
+                .check("opencode", at("2026-11-29T01:00:00Z"))
+                .is_some(),
+            "an hour is not the longest wait"
+        );
+        let b = Breaker::open(Some(file));
+        let later = at("2026-11-29T03:00:00Z");
+        assert!(
+            b.check("opencode", later).is_none(),
+            "two hours on, one agent is let through"
+        );
+        assert!(
+            b.check("opencode", later).is_some(),
+            "and only one at a time"
+        );
+        assert_eq!(b.list().len(), 1);
+    }
+
+    /// LA-C169, P1-12: while a probe runs, no other create is let through.
+    #[test]
+    fn only_one_probe_is_admitted_at_a_time() {
+        let b = Breaker::open(None);
+        b.trip("opencode", auth_trip("2026-11-29T00:00:00.000Z"));
+        let past = Utc::now() + chrono::Duration::hours(3);
+        assert!(
+            b.check("opencode", past).is_none(),
+            "the first create probes"
+        );
+        for _ in 0..5 {
+            assert!(b.check("opencode", past).is_some(), "the rest wait for it");
+        }
+        b.probe_done("opencode");
+        assert!(b.check("opencode", past).is_none(), "the probe is over");
+    }
+
+    /// LA-C169, P1-12: a probe that succeeds clears the trip; one that fails is counted and
+    /// waits three times longer, up to two hours.
+    #[test]
+    fn a_probe_that_succeeds_clears_and_one_that_fails_waits_longer() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("provider-breaker.json");
+        let b = Breaker::open(Some(file.clone()));
+        let now = Utc::now();
+        let trip = auth_trip("2026-11-29T00:00:00.000Z");
+        assert!(b.trip("opencode", trip.clone()));
+        let until = |b: &Breaker| {
+            let stored = b.stored("opencode").expect("tripped");
+            let u = stored.until.expect("an authentication trip waits");
+            DateTime::parse_from_rfc3339(&u)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let attempts = |_b: &Breaker| {
+            let saved: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            saved["opencode"]["attempts"].as_u64().unwrap()
+        };
+        assert_eq!(attempts(&b), 0);
+        assert!(until(&b) <= now + chrono::Duration::minutes(6));
+
+        // The probe failed: the wait grows and the attempt is counted, on disk.
+        assert!(!b.trip("opencode", trip.clone()), "already tripped");
+        assert_eq!(attempts(&b), 1);
+        assert!(until(&b) > now + chrono::Duration::minutes(14));
+        assert!(until(&b) <= now + chrono::Duration::minutes(16));
+
+        // However many probes fail, the wait never passes two hours.
+        for _ in 0..6 {
+            b.trip("opencode", trip.clone());
+        }
+        assert_eq!(attempts(&b), 7);
+        assert!(until(&b) <= Utc::now() + chrono::Duration::minutes(121));
+
+        // A probe that succeeds clears it, and the provider is open again.
+        assert!(b.clear("opencode"));
+        assert!(b.stored("opencode").is_none());
+        assert!(b.check("opencode", Utc::now()).is_none());
+        assert!(!b.clear("opencode"));
     }
 }

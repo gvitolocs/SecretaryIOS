@@ -760,10 +760,11 @@ fn get_providers_shows_the_breaker_state_of_every_provider() {
             .is_some_and(|s| !s.is_empty()),
         "{mock}"
     );
-    assert_eq!(
-        mock["breaker"]["until"],
-        Value::Null,
-        "a login failure has no reset time: {mock}"
+    assert!(
+        mock["breaker"]["until"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "a login failure sets a bounded half-open backoff time: {mock}"
     );
     // The fields a JSON client reads are where they were.
     assert_eq!(mock["id"], "mock");
@@ -823,8 +824,8 @@ fn lagent_providers_shows_the_breaker_column() {
         "{mock_row}"
     );
     assert!(
-        !mock_row.contains("until"),
-        "a login trip has no reset time: {mock_row}"
+        mock_row.contains("until "),
+        "a login trip shows its bounded backoff time: {mock_row}"
     );
     assert!(row("mock-alt").ends_with("closed"), "{}", row("mock-alt"));
     // The provider's error text is in the API, never in the table.
