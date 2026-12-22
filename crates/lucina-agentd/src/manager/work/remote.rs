@@ -996,6 +996,7 @@ impl Manager {
             .scan_bundle(
                 &bundle,
                 &run_dir,
+                &branch,
                 None,
                 &format!("not sent to {}", host.name),
             )
@@ -1042,6 +1043,7 @@ impl Manager {
         &self,
         bundle: &Path,
         run_dir: &Path,
+        branch: &str,
         base_sha: Option<&str>,
         outcome: &str,
     ) -> Result<(), String> {
@@ -1053,6 +1055,8 @@ impl Manager {
                 "clone",
                 "-q",
                 "--bare",
+                "-b",
+                branch,
                 &bundle.display().to_string(),
                 &scan.display().to_string(),
             ],
@@ -1064,13 +1068,17 @@ impl Manager {
             ));
         }
         let where_ = scan.display().to_string();
-        let head = git_output(&where_, &["rev-parse", "HEAD"]).await;
+        // A bundle of `refs/heads/<branch>` has no `HEAD` symref of its own unless cloned with
+        // `-b <branch>`, so query the bundled branch ref explicitly when reading `.gitleaks.toml`
+        // and `.gitleaksignore` (LA-C167).
+        let tip = format!("refs/heads/{branch}");
+        let head = git_output(&where_, &["rev-parse", &tip]).await;
         // A base the history does not contain makes "since the base" meaningless: the whole
         // thing is new to this machine, and the whole thing is looked at.
         let ancestor = match base_sha {
             Some(b) => local(
                 "git",
-                &["-C", &where_, "merge-base", "--is-ancestor", b, "HEAD"],
+                &["-C", &where_, "merge-base", "--is-ancestor", b, &tip],
             )
             .await
             .is_ok(),
@@ -1087,7 +1095,7 @@ impl Manager {
         // The rules come from the head of what is being sent: that repository is the owner's, and
         // a scan that ignores what it says about its own fixtures is a scan that gets argued
         // with, every run, until it is switched off.
-        let (cfg, ignore) = self.scan_rules(&where_, run_dir, "HEAD").await;
+        let (cfg, ignore) = self.scan_rules(&where_, run_dir, &tip).await;
         let res = self
             .run_gitleaks(
                 gitleaks_args(
@@ -2249,5 +2257,66 @@ mod tests {
         assert_eq!(gate_summary(b"not json at all"), None);
         assert_eq!(gate_summary(b"{}"), None);
         assert_eq!(gate_summary(b"{\"refusals\":\"no\"}"), None);
+    }
+
+    /// LA-C167: a bundle created from `refs/heads/<feature>` carries no `HEAD` symref, so cloning it
+    /// with `-b <branch>` and reading `refs/heads/<branch>:.gitleaksignore` still finds the repo's
+    /// ignore file rather than failing on a dangling `refs/heads/master`.
+    #[tokio::test]
+    async fn scan_rules_reads_gitleaksignore_from_bundled_feature_branch() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let run_git = |dir: &Path, args: &[&str]| {
+            let o = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        };
+        run_git(&src, &["init", "-q", "-b", "feature-non-default"]);
+        run_git(&src, &["config", "user.name", "t"]);
+        run_git(&src, &["config", "user.email", "t@t"]);
+        std::fs::write(src.join(".gitleaksignore"), "abc123:file.rs:rule:1\n").unwrap();
+        run_git(&src, &["add", ".gitleaksignore"]);
+        run_git(&src, &["commit", "-q", "-m", "add ignore"]);
+
+        let bundle = root.path().join("send.bundle");
+        run_git(
+            &src,
+            &[
+                "bundle",
+                "create",
+                "-q",
+                &bundle.display().to_string(),
+                "refs/heads/feature-non-default",
+            ],
+        );
+        let scan = root.path().join("scan.git");
+        let o = std::process::Command::new("git")
+            .args([
+                "clone",
+                "-q",
+                "--bare",
+                "-b",
+                "feature-non-default",
+                &bundle.display().to_string(),
+                &scan.display().to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let text = git_output(
+            &scan.display().to_string(),
+            &["show", "refs/heads/feature-non-default:.gitleaksignore"],
+        )
+        .await;
+        assert_eq!(text.as_deref(), Some("abc123:file.rs:rule:1"));
     }
 }
