@@ -19,13 +19,17 @@
 # command, and LUCINACODE_REASONING_EFFORT carries the same ask for a run that set it through its
 # environment. With neither, the gateway's `default_reasoning` for that model decides, and `medium`
 # when it says nothing. The effort becomes OC_EXTRA_BODY: thinking on with the token budget and the
-# sample the weight was measured with, or thinking off with a colder and stricter one. An effort
-# that is none of the five is refused: only those five have a sampler setting behind them.
+# sample the weight was measured with, or thinking off with a colder and stricter one. An effort that
+# is none of the five on the command line is refused (only those five have a sampler setting); one
+# carried in the environment as a clean token — a `xhigh` rewound from another agent — is warned about
+# and ignored so the hand-off still launches, and refused only if it is not plain text.
 #
-# Set LUCINACODE_MODELS_URL to ask another gateway on this machine: only the loopback forms agentd
-# accepts for `models_url` are asked, anything else is refused with a message and the base settings
-# stand. The id is data, never a command: it is quoted everywhere, and only an id of at most 128
-# characters made of what agentd advertises (letters, digits, space and `. : _ - /`) is accepted.
+# Set LUCINACODE_MODELS_URL to ask another gateway on this machine: only a plain loopback URL of
+# `http://127.0.0.1`, `http://localhost` or `http://[::1]` with a numeric port and no user info, query
+# or fragment is asked — anything else, a loopback host smuggled behind `user@` included, is refused
+# with a message and the base settings stand. The id is data, never a command: it is quoted
+# everywhere, and only an id of at most 128 characters made of what agentd advertises (letters,
+# digits, space and `. : _ - /`) is accepted.
 
 usage() {
     echo "usage: lucinacode-acp [--model <id>] [--effort <off|low|medium|high|max>]" >&2
@@ -87,9 +91,8 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# The effort asked through the environment rather than the command line, when no `--effort` came:
-# how agentd hands a run's choice to a script that takes no `{effort}`, and how a shell run sets it.
-[ -n "$effort" ] || effort="${LUCINACODE_REASONING_EFFORT-}"
+# The effort stated on the command line is the operator's own ask: only the five have a sampler
+# setting, so any other word — a clean one or a shell metacharacter — is refused before anything runs.
 case "$effort" in
 '') ;;
 off | low | medium | high | max) ;;
@@ -98,6 +101,26 @@ off | low | medium | high | max) ;;
     exit 2
     ;;
 esac
+
+# The effort carried in the environment when the command line said nothing: how agentd hands a run's
+# choice to a script that takes no `{effort}`, and how a shell run sets it. A run rewound or handed off
+# from another agent can carry an effort this script has no sampler for — Claude's `xhigh`, say. A clean
+# token is warned about and dropped, so the hand-off still launches on the gateway's own preference; a
+# value that is not plain text (a space, a newline, a shell metacharacter) never came from a curated
+# scale, so it is refused outright.
+if [ -z "$effort" ] && [ -n "${LUCINACODE_REASONING_EFFORT-}" ]; then
+    env_effort=$LUCINACODE_REASONING_EFFORT
+    case "$env_effort" in
+    off | low | medium | high | max) effort=$env_effort ;;
+    *[!A-Za-z0-9_-]*)
+        echo "lucinacode-acp: refusing the effort '$env_effort': only off, low, medium, high and max are accepted, and the value must be plain text" >&2
+        exit 2
+        ;;
+    *)
+        echo "lucinacode-acp: ignoring the effort '$env_effort': only off, low, medium, high and max have a sampler setting; the model's preference stands" >&2
+        ;;
+    esac
+fi
 
 [ "$have" = 1 ] || want=$default_model
 # The space in the set carries a backslash: dash ends the pattern at a literal space.
@@ -119,28 +142,57 @@ gateway_models="${LUCINACODE_MODELS_URL-http://127.0.0.1:11436/v1/models}"
 window=""
 preferred=""
 # The same forms agentd accepts for `models_url`, and no other address: a run can set
-# LUCINACODE_MODELS_URL through its environment, and it must not be able to send this script
-# asking somewhere else. Asked directly (`--noproxy`), and with no redirect to follow. The answer is
-# read once, into a variable, so the window and the effort come out of the same single request.
+# LUCINACODE_MODELS_URL through its environment, and it must not be able to send this script asking
+# somewhere else. The scheme is dropped and the path cut off, and only what is left — the authority —
+# is examined: a loopback host followed by a numeric port, with nothing else in it. User info is the
+# trap that this closes: `http://127.0.0.1:80@evil.test/...` reads to a loose prefix match as
+# loopback, but curl sends it to `evil.test`, so an authority carrying `@` (or a query, a fragment or
+# whitespace) is refused, never asked. Asked directly (`--noproxy`), and with no redirect to follow,
+# the answer is read once, so the window and the effort come out of the same single request.
+gateway_ok=0
 case "$gateway_models" in
-http://127.0.0.1:* | http://localhost:* | http://\[::1\]:*)
+http://*)
+    auth=${gateway_models#http://}
+    auth=${auth%%/*}
+    case "$auth" in
+    # A char outside a host:port set (user info `@`, a query `?`, a fragment `#`, whitespace, control
+    # bytes): not a plain loopback address, so it is not asked.
+    *[!A-Za-z0-9.:\[\]-]*) ;;
+    127.0.0.1:*)
+        port=${auth#127.0.0.1:}
+        case "$port" in '' | *[!0-9]*) ;; *) gateway_ok=1 ;; esac
+        ;;
+    localhost:*)
+        port=${auth#localhost:}
+        case "$port" in '' | *[!0-9]*) ;; *) gateway_ok=1 ;; esac
+        ;;
+    \[::1\]:*)
+        port=${auth#\[::1\]:}
+        case "$port" in '' | *[!0-9]*) ;; *) gateway_ok=1 ;; esac
+        ;;
+    esac
+    ;;
+esac
+
+if [ "$gateway_ok" = 1 ]; then
     listing=$(curl -s --fail --max-time 2 --noproxy '*' "$gateway_models" 2>/dev/null)
     entry=$(printf '%s' "$listing" |
         jq -c --arg id "$want" '[.data[]? | select(.id == $id or ((.aliases // []) | index($id)) != null)][0] // empty' 2>/dev/null |
         head -n 1)
     window=$(printf '%s' "$entry" | jq -r '.context_window? // empty' 2>/dev/null | head -n 1)
     preferred=$(printf '%s' "$entry" | jq -r '.default_reasoning? // empty' 2>/dev/null | head -n 1)
-    ;;
-*)
+else
     echo "lucinacode-acp: not asking $gateway_models for the context window: only this machine (http://127.0.0.1, http://localhost, http://[::1]) is asked, so $base_window stands" >&2
-    ;;
-esac
+fi
 
 # The model's own window, capped, and the base when the gateway said nothing usable about it — which
-# is also what a list that is not JSON, or a window that is not a number, leaves.
+# is also what a list that is not JSON, or a window that is not a plain number, leaves. A leading zero
+# is not a number to `test` (dash reads `08` as an invalid octal), and a window under a kilobyte is no
+# context window at all, so both fall back to the base rather than reaching a comparison.
 case "$window" in
-'' | 0 | *[!0-9]*) window=$base_window ;;
+'' | 0* | *[!0-9]*) window=$base_window ;;
 esac
+[ "$window" -ge 1024 ] || window=$base_window
 [ "$window" -le "$max_window" ] || window=$max_window
 
 export OC_BASE_URL="http://127.0.0.1:11436/v1"

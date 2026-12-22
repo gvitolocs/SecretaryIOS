@@ -38,7 +38,10 @@
 //! **Reasoning effort**: a run's `thinking_option_id` reaches the agent twice — as `{effort}` on the
 //! launch command line and as `LUCINACODE_REASONING_EFFORT` in its environment, the way
 //! `deploy/lucina-agentd/lucinacode-acp.sh` builds the sampler settings of the turn. What the session
-//! was started with is what [`Session::runtime_info`] reports back.
+//! was started with is what [`Session::runtime_info`] reports back. An effort outside the five the
+//! script knows (`xhigh` from a run rewound off Claude, say) is never put on LucinaCode's command
+//! line — the script would refuse it and crash the launch — so its `--effort` pair drops and only the
+//! environment carries it, where the script falls back to the gateway's own preference.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -278,10 +281,12 @@ fn reasoning_effort_ok(e: &str) -> bool {
         && e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// Gateway text shown in the picker: trimmed, and cut at [`MODEL_TEXT_MAX_CHARS`] characters, so one
-/// long answer cannot fill a device's model list. `None` when nothing is left of it.
+/// Gateway text shown in the picker: control characters stripped, trimmed, and cut at
+/// [`MODEL_TEXT_MAX_CHARS`] characters, so one long answer cannot fill a device's model list and no
+/// control or ANSI byte reaches a picker to be echoed back. `None` when nothing is left of it.
 fn model_text(raw: &str) -> Option<String> {
-    let t = raw.trim();
+    let t: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let t = t.trim();
     if t.is_empty() {
         return None;
     }
@@ -825,29 +830,40 @@ impl AcpProvider {
     /// The launch arguments with both placeholders filled: `--x {model}` and `--y {effort}` each go
     /// away as a pair when the value they stand for is missing, so a run that asked for no effort
     /// never hands the agent an `--effort` with nothing after it.
+    ///
+    /// Only a literal `{model}`/`{effort}` in the slot after a word makes that word a flag to fill or
+    /// drop as a pair. Any other next word is plain data and passes through untouched — a start
+    /// command like `["--acp", "--stdio"]` is kept whole, not eaten two at a time.
     fn launch_args_for(&self, model: Option<&str>, effort: Option<&str>) -> Vec<String> {
-        // The value a placeholder on the command line stands for; `None` for a word that is not one.
-        let value_of = |placeholder: &str| match placeholder {
-            "{model}" => model,
-            "{effort}" => effort,
-            _ => None,
+        // LucinaCode's start script accepts only the five DSH efforts on its command line and refuses
+        // any other with exit 2. An out-of-range effort handed over by a run — a `xhigh` rewound from
+        // Claude, say — is kept out of `{effort}`, so its `--effort` pair drops and the run still
+        // launches: `LUCINACODE_REASONING_EFFORT` carries the same ask to the environment, where the
+        // script falls back to the gateway's own preference instead of crashing the launch.
+        let effort = match (self.id.as_str(), effort) {
+            ("lucinacode", Some(e)) if !REASONING_EFFORTS.contains(&e) => None,
+            (_, e) => e,
         };
         let mut out = Vec::with_capacity(self.args.len());
         let mut i = 0;
         while i < self.args.len() {
-            match self.args.get(i + 1).map(String::as_str).map(value_of) {
-                Some(Some(v)) => {
+            // The value a placeholder on the command line stands for; `None` for a word that is not
+            // one of the two placeholders, so it is passed through as data.
+            let placeholder = match self.args.get(i + 1).map(String::as_str) {
+                Some("{model}") => Some(model),
+                Some("{effort}") => Some(effort),
+                _ => None,
+            };
+            if let Some(val) = placeholder {
+                if let Some(v) = val {
                     out.push(self.args[i].clone());
                     out.push(v.to_string());
-                    i += 2;
                 }
-                // The flag and its placeholder: both dropped, together.
-                Some(None) => i += 2,
-                None => {
-                    out.push(self.args[i].clone());
-                    i += 1;
-                }
+                i += 2;
+                continue;
             }
+            out.push(self.args[i].clone());
+            i += 1;
         }
         out
     }
@@ -2138,6 +2154,74 @@ mod tests {
             ["--model", "qwen4", "--acp"]
         );
         assert_eq!(plain.launch_args_for(None, Some("max")), ["--acp"]);
+    }
+
+    #[test]
+    fn launch_args_only_split_on_a_literal_placeholder() {
+        // A plain start command carries no placeholder, so it passes through whole. The bug this
+        // guards: a word after a flag (`--stdio` after `--acp`) read as if it were that flag's
+        // value, so the two of them were dropped together and a run launched with neither.
+        let plain = launcher(&["--acp", "--stdio"]);
+        assert_eq!(plain.launch_args_for(None, None), ["--acp", "--stdio"]);
+        assert_eq!(plain.launch_args(Some("qwen")), ["--acp", "--stdio"]);
+
+        // A flag whose next word is a placeholder fills, or drops, as a pair.
+        let m = launcher(&["run", "--model", "{model}"]);
+        assert_eq!(m.launch_args_for(Some("qwen"), None), ["run", "--model", "qwen"]);
+        assert_eq!(m.launch_args_for(None, None), ["run"]);
+
+        // Plain leading words survive a placeholder further along.
+        let both = launcher(&["--acp", "--stdio", "--model", "{model}"]);
+        assert_eq!(
+            both.launch_args_for(Some("qwen"), None),
+            ["--acp", "--stdio", "--model", "qwen"]
+        );
+
+        // Both placeholders: all four combinations of a present and a missing model and effort.
+        let pair = launcher(&["--model", "{model}", "--effort", "{effort}", "acp"]);
+        assert_eq!(
+            pair.launch_args_for(Some("qwen"), Some("high")),
+            ["--model", "qwen", "--effort", "high", "acp"]
+        );
+        assert_eq!(pair.launch_args_for(Some("qwen"), None), ["--model", "qwen", "acp"]);
+        assert_eq!(pair.launch_args_for(None, Some("low")), ["--effort", "low", "acp"]);
+        assert_eq!(pair.launch_args_for(None, None), ["acp"]);
+    }
+
+    #[test]
+    fn an_out_of_range_effort_is_kept_off_the_lucinacode_command_line() {
+        // LucinaCode's script refuses any effort outside the five on `--effort`, so agentd never puts
+        // one there: a `xhigh` rewound or handed off from Claude drops its `--effort` pair and travels
+        // only in `LUCINACODE_REASONING_EFFORT`, where the script falls back to the gateway's own
+        // preference instead of crashing the launch.
+        let p = launcher(&["--model", "{model}", "--effort", "{effort}", "acp"]);
+        assert_eq!(p.launch_args_for(Some("qwen4"), Some("xhigh")), ["--model", "qwen4", "acp"]);
+        assert_eq!(p.launch_args(Some("qwen4")), ["--model", "qwen4", "acp"]);
+        // One of the five still goes on the command line.
+        assert_eq!(
+            p.launch_args_for(Some("qwen4"), Some("max")),
+            ["--model", "qwen4", "--effort", "max", "acp"]
+        );
+        // Another agent's effort scale is its own business: the guard is LucinaCode's, so a provider
+        // that is not LucinaCode still carries `xhigh` on its command line.
+        let other = AcpProvider {
+            id: "kimi".into(),
+            ..launcher(&["--effort", "{effort}", "acp"])
+        };
+        assert_eq!(
+            other.launch_args_for(None, Some("xhigh")),
+            ["--effort", "xhigh", "acp"]
+        );
+    }
+
+    #[test]
+    fn gateway_text_never_carries_a_control_byte() {
+        // A newline, a tab and an ANSI escape byte are stripped, so a hostile gateway label cannot
+        // split a picker line or inject escape sequences into a device's model list.
+        assert_eq!(model_text("Qwen\u{1b}[31m 27B\u{0}").as_deref(), Some("Qwen[31m 27B"));
+        assert_eq!(model_text("  hi\tthere\n").as_deref(), Some("hithere"));
+        // Nothing but control characters and space is left: no label, so the id stands.
+        assert_eq!(model_text("\u{1b}\u{7}\n "), None);
     }
 
     #[test]
