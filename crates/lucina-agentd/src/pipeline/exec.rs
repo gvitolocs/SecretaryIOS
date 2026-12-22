@@ -2685,7 +2685,7 @@ fn blocking_files(err: &str) -> Vec<String> {
 mod tests {
     use super::super::{JobKind, Spec};
     use super::*;
-    use crate::testutil::write_exec;
+    use crate::testutil::{copy_exec, write_exec};
     use std::ffi::OsString;
 
     /// P1-7: only a trunk that moved is worth a second gate run. The three refusals below used to be
@@ -2952,14 +2952,12 @@ mod tests {
         assert_eq!(locks_of(&wt), (vec![index.clone()], Vec::new()));
 
         // A holder, and the name it has to have: the answer is taken from the executables in `/proc`,
-        // so the stand-in is a shell copied to a file called `git`.
+        // so the stand-in is a shell copied to a file called `git`. The copy is made by a child that
+        // this test reaps, because a file this process has open for writing cannot be exec'd: another
+        // thread's fork carries that fd to its child, which holds it until its own exec, and the
+        // `execve` below would be refused ETXTBSY. See `testutil::copy_exec`.
         let stand_in = root.join("git");
-        std::fs::copy("/bin/sh", &stand_in).expect("/bin/sh, to run as a stand-in git");
-        std::fs::set_permissions(
-            &stand_in,
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
+        copy_exec(Path::new("/bin/sh"), &stand_in);
         let mut holder = std::process::Command::new(&stand_in)
             .args(["-c", &format!("exec 9>{}; sleep 30", index.display())])
             .spawn()
@@ -5237,7 +5235,7 @@ mod tests {
             .find(|p| p.is_file())
             .expect("a bash to copy");
         let survivor = bin.join(&tag);
-        std::fs::copy(&bash, &survivor).unwrap();
+        copy_exec(&bash, &survivor);
         // Proof files outside the worktree, one per child: each writes its own pid the instant it
         // starts. So the test first shows the SIGTERM-ignoring child really existed — a cap test that
         // never saw its own child alive would prove nothing — then that the cap ended it.
@@ -5453,7 +5451,7 @@ mod tests {
             .find(|p| p.is_file())
             .expect("a bash to copy");
         let copy = bin.join(&tag);
-        std::fs::copy(&bash, &copy).unwrap();
+        copy_exec(&bash, &copy);
         (tag, marker, copy)
     }
 

@@ -1536,7 +1536,7 @@ mod tests {
     //! goes anywhere else.
 
     use super::*;
-    use crate::testutil::write_exec;
+    use crate::testutil::{copy_exec, write_exec};
     use std::os::unix::process::CommandExt;
 
     /// Ends `child` and reaps it, whatever the test below did or failed to do before it got there.
@@ -2413,22 +2413,15 @@ mod tests {
     /// binary that picks its applet by the file name, so a renamed copy of it does not run).
     fn start_copy(dir: &Path, name: &str) -> (Reap, PathBuf) {
         let path = dir.join(name);
-        fs::copy("/bin/sh", &path).expect("sh is copied");
-        // A file another thread's fork holds open for writing cannot be executed for a moment (ETXTBSY).
-        for _ in 0..100 {
-            match Command::new(&path)
-                .args(["-c", "while :; do sleep 1; done"])
-                .process_group(0)
-                .spawn()
-            {
-                Ok(c) => return (Reap(c), path),
-                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
-                    std::thread::sleep(Duration::from_millis(20))
-                }
-                Err(e) => panic!("the copy of sh does not start: {e}"),
-            }
-        }
-        panic!("the copy of sh stayed busy");
+        // Copied by a child this test reaps, so no thread's fork can carry a write fd on it into
+        // the `execve` below (`testutil::copy_exec`): that is what used to answer ETXTBSY here.
+        copy_exec(Path::new("/bin/sh"), &path);
+        let c = Command::new(&path)
+            .args(["-c", "while :; do sleep 1; done"])
+            .process_group(0)
+            .spawn()
+            .expect("the copy of sh starts");
+        (Reap(c), path)
     }
 
     /// PIPE-06: a pid spared only because its `exe` link could not be read is still one of the step's
