@@ -874,10 +874,11 @@ mod tests {
 
     #[tokio::test]
     async fn an_unreachable_server_is_readable() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("free port");
-        let addr = listener.local_addr().expect("address");
-        drop(listener);
-        let (session, _rx) = open(&format!("http://{addr}")).await;
+        // Not a freed ephemeral port: `bind(0)` can hand that number straight back to the next
+        // binder, so another test could be listening there while this one probes it and the
+        // connect would succeed (the same race as `hosts::tests::the_probe_is_a_tcp_connect`).
+        // Port 1 cannot be bound by an unprivileged process, so it is refused every time.
+        let (session, _rx) = open("http://127.0.0.1:1").await;
         let err = session
             .start_turn("hi", None)
             .await
