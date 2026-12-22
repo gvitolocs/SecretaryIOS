@@ -1,5 +1,8 @@
 # ~/.config/lucina-agentd/acp.toml: the custom ACP agents lucina-agentd offers (crates/lucina-agentd/src/providers/acp.rs).
 # agentd reads it when it starts. Install each command beside it as ~/.local/bin/<name> (see the scripts here).
+# Optional per agent: `default_model` (what a run gets when it asks for none) and `models_url`
+# (an OpenAI-style list agentd advertises and refuses a run's model against; loopback only).
+# `{model}` in `command` is replaced with the chosen model, so the agent's program takes it there.
 # The Mistral report agent (read-only, docs/design/mistral-provider.md).
 [agents.mistral]
 label = "Mistral"
@@ -12,6 +15,9 @@ label = "Mistral Vibe"
 command = ["/home/nez/.local/bin/vibe-codecor-acp"]
 
 # LucinaCode (opencode-rust `oc-cli acp`) on the local Qwen (lucinacode-acp.sh; ~/.local/bin/oc-cli built from opencode-rust main).
+# The models come from the local Qwen gateway, and the chosen one goes to the script as `--model <id>`.
 [agents.lucinacode]
 label = "Qwen (LucinaCode)"
-command = ["/home/nez/.local/bin/lucinacode-acp"]
+command = ["/home/nez/.local/bin/lucinacode-acp", "--model", "{model}"]
+default_model = "qwen3.8:27b-q4-72k"
+models_url = "http://127.0.0.1:11436/v1/models"
