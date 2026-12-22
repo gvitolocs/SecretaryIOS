@@ -26,7 +26,7 @@
 //! **Model list** ([`ModelSource`]): a custom agent may name its `default_model` and a loopback
 //! `models_url` (an OpenAI-style list). `info()` never waits for it: the fetch runs in the
 //! background at startup and again once the cached list is 60 s old and the providers are asked,
-//! a failed fetch keeps the last list, and a run on a model the list does not carry is refused
+//! a failed fetch keeps the last list, and a new run on a model the list does not carry is refused
 //! before the agent starts. The ask goes to this machine directly: no proxy from the environment,
 //! no redirect, and `localhost` pinned to the loopback addresses ([`models_client`]).
 
@@ -345,6 +345,12 @@ impl ModelCache {
     /// default model first when the gateway does not carry it.
     fn advertised(&self) -> Vec<ModelInfo> {
         let st = self.lock();
+        self.advertised_of(&st)
+    }
+
+    /// The same, from cached state already held: one lock serves a report and a judgement, so a
+    /// fetch landing in between cannot have them disagree.
+    fn advertised_of(&self, st: &CacheState) -> Vec<ModelInfo> {
         let mut out: Vec<ModelInfo> = st
             .models
             .iter()
@@ -375,13 +381,14 @@ impl ModelCache {
         out
     }
 
-    /// True once a gateway list is cached: before the first good answer nothing is judged.
-    fn has_list(&self) -> bool {
-        !self.lock().models.is_empty()
-    }
-
-    fn ids(&self) -> Vec<String> {
-        self.advertised().into_iter().map(|m| m.id).collect()
+    /// The ids a new run's model is judged against, or `None` when there is no gateway list to
+    /// judge against: an empty answer is no list, so it never refuses a run that offers nothing.
+    fn judged(&self) -> Option<Vec<String>> {
+        let st = self.lock();
+        if st.models.is_empty() {
+            return None;
+        }
+        Some(self.advertised_of(&st).into_iter().map(|m| m.id).collect())
     }
 }
 
@@ -399,7 +406,7 @@ impl Drop for FetchGuard {
 }
 
 /// A custom agent that said where its models come from (`models_url` in `acp.toml`): it
-/// advertises that gateway's list, refreshed in the background, and refuses a run on a model
+/// advertises that gateway's list, refreshed in the background, and refuses a new run on a model
 /// the list does not carry before anything is spawned.
 pub struct ModelSource {
     provider: AcpProvider,
@@ -418,8 +425,9 @@ impl ModelSource {
         Arc::new(ModelSource { provider, cache })
     }
 
-    /// A model outside the advertised list is refused before the agent starts. Only an agent
-    /// with a cached list judges models; the message says where the list comes from.
+    /// A model outside the advertised list is refused before the agent starts. Only an agent with
+    /// a cached list judges models, and the list is read once for the whole check. The message
+    /// says which model and where the list came from.
     fn guard(&self, config: &SessionConfig) -> Result<(), ProviderError> {
         let Some(want) = config
             .model
@@ -428,10 +436,10 @@ impl ModelSource {
         else {
             return Ok(());
         };
-        if !self.cache.has_list() {
-            return Ok(());
-        }
-        let ids = self.cache.ids();
+        let ids = match self.cache.judged() {
+            Some(ids) => ids,
+            None => return Ok(()),
+        };
         if ids.iter().any(|id| id == want) {
             return Ok(());
         }
@@ -464,13 +472,17 @@ impl Provider for ModelSource {
         self.provider.create_session(config, events).await
     }
 
+    /// A resume carries the model its session was created with and the person cannot choose
+    /// another one, so it is not judged against today's list: a model the gateway has retired
+    /// would otherwise make that session impossible to open again. The agent asks the gateway for
+    /// the model it was given, and a model that is truly gone fails there, as a turn the agent
+    /// reports an error for, with its earlier timeline left as it is.
     async fn resume_session(
         &self,
         handle: &PersistenceHandle,
         config: SessionConfig,
         events: EventSink,
     ) -> Result<Arc<dyn Session>, ProviderError> {
-        self.guard(&config)?;
         self.provider.resume_session(handle, config, events).await
     }
 }
@@ -2399,14 +2411,14 @@ mod tests {
         );
         // A default the gateway does not carry is still advertised, and first.
         let other = cached(Some("qwen-default"), &[("a", None)]);
-        assert_eq!(other.ids(), ["qwen-default", "a"]);
+        assert_eq!(ids_of(&other), ["qwen-default", "a"]);
         // A failed fetch keeps the last good list.
         other.record(Err("no answer".into()));
-        assert_eq!(other.ids(), ["qwen-default", "a"]);
-        // Nothing cached yet: only the default, or nothing at all.
+        assert_eq!(ids_of(&other), ["qwen-default", "a"]);
+        // Nothing cached yet: only the default, or nothing at all, and nothing to judge against.
         let (empty, _) = source_with("http://127.0.0.1:11436/v1/models", Some("d"));
         assert_eq!(empty.advertised().len(), 1);
-        assert!(!empty.has_list());
+        assert_eq!(empty.judged(), None);
         let (none, _) = source_with("http://127.0.0.1:11436/v1/models", None);
         assert!(none.advertised().is_empty());
     }
@@ -2618,7 +2630,7 @@ mod tests {
     #[tokio::test]
     async fn a_list_that_was_never_fetched_judges_nothing() {
         let (cache, provider) = source_with("http://127.0.0.1:1/v1/models", Some("d"));
-        assert!(!cache.has_list());
+        assert_eq!(cache.judged(), None);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let e = provider
             .create_session(
@@ -2803,5 +2815,73 @@ mod tests {
         cache.lock().tried_at = Some(Instant::now() - MODELS_TTL - Duration::from_secs(1));
         cache.kick();
         assert!(cache.lock().fetching);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_left_the_list_does_not_close_an_existing_session() {
+        let gw = Gateway::serving(json!({"data": [{"id": "qwen-new"}]}).to_string()).await;
+        let (cache, provider) = source_with(&gw.url, Some("qwen-new"));
+        // Wait for the gateway list itself, not for a count the default alone can also give.
+        for _ in 0..400 {
+            if cache.judged().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            provider.info();
+        }
+        assert_eq!(advertised_ids(&provider), ["qwen-new"]);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let config = SessionConfig {
+            cwd: "/nonexistent-workspace".into(),
+            model: Some("qwen-retired".into()),
+            ..SessionConfig::default()
+        };
+        // A new run on it is refused, naming the model and where the list came from.
+        let e = provider
+            .create_session(config.clone(), tx.clone())
+            .await
+            .err()
+            .expect("an absent program cannot start")
+            .to_string();
+        assert!(e.contains("qwen-retired") && e.contains(&gw.url), "{e}");
+        // The session that was started with it still opens: its record carries that model and the
+        // person cannot choose another one on a resume.
+        let handle = PersistenceHandle {
+            provider: "lucinacode".into(),
+            session_id: "ses_1".into(),
+            native_handle: None,
+            metadata: None,
+        };
+        let e = provider
+            .resume_session(&handle, config, tx)
+            .await
+            .err()
+            .expect("an absent program cannot resume")
+            .to_string();
+        assert!(!e.contains("model list"), "the resume was refused: {e}");
+    }
+
+    #[tokio::test]
+    async fn a_gateway_list_that_came_back_empty_refuses_nothing() {
+        // One read under one lock: an empty list is no list, so it never refuses a run with an
+        // `offered:` message that offers nothing.
+        let cache = cached(Some("d"), &[]);
+        assert_eq!(cache.judged(), None);
+        let (_, provider) = source_with("http://127.0.0.1:1/v1/models", Some("d"));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let e = provider
+            .create_session(
+                SessionConfig {
+                    cwd: "/nonexistent-workspace".into(),
+                    model: Some("anything".into()),
+                    ..SessionConfig::default()
+                },
+                tx,
+            )
+            .await
+            .err()
+            .expect("an absent program cannot start")
+            .to_string();
+        assert!(!e.contains("model list"), "{e}");
     }
 }
