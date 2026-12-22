@@ -20,7 +20,12 @@
 //! - A denial has no grant. It is taken from the same authenticated `/wait` of an approval
 //!   agentd created (only devices can decide on the server) and is always safe: it denies.
 //! - An expired approval leaves the request pending (it can still be answered through the
-//!   web `/agents` page or `lagent permit`).
+//!   web `/agents` page or `lagent permit`). Waiting, refused and given up are all said on
+//!   the agent's own timeline: an owner must never have to guess why a run is stuck.
+//! - A grant signs the payload hash of the request as filed, input included, so it approves
+//!   exactly that input. An answer that edits the tool input is therefore not covered by it:
+//!   [`input_is_bound`] is the check, and the manager refuses such an answer for any request
+//!   the bridge filed (see `Manager::respond_permission_as`).
 //! - A request answered elsewhere, or that expired or was withdrawn by its provider, makes
 //!   the bridge call `POST /v1/approvals/{id}/withdraw` so no prompt stays on the phone.
 //!
@@ -29,7 +34,7 @@
 //!
 //! | variable | meaning |
 //! |---|---|
-//! | `LUCINA_AGENTD_NOTIFY_URL` | secretary-server base URL (the same as for pushes) |
+//! | `LUCINA_AGENTD_NOTIFY_URL` | secretary-server base URL (the same as for pushes); `https://`, or `http://` to a loopback host — see [`url_allowed`] |
 //! | `LUCINA_AGENTD_NOTIFY_TOKEN` | the `svc_` service token (the same as for pushes) |
 //! | `LUCINA_AGENTD_APPROVAL_PUBKEY_FILE` | pinned grant key, default `~/.config/lucina-rs/approval-grant.pub` |
 //! | `LUCINA_AGENTD_APPROVAL_USED_FILE` | single-use registry, default `~/.local/state/lucina-agentd/approvals-used.jsonl` |
@@ -91,6 +96,43 @@ impl std::fmt::Debug for BridgeConfig {
     }
 }
 
+/// The approvals server holds the service token and signs the grants: over a plain
+/// `http://` link both cross the network in the clear. `https://` always; `http://` only
+/// to an explicit loopback host, which is the developer's own machine (the mock server,
+/// a `sec serve` on the same host). Anything else — a remote host, a relative URL with no
+/// scheme, an empty host — is refused.
+pub fn url_allowed(url: &str) -> bool {
+    let (scheme, rest) = match url.split_once("://") {
+        Some((s, r)) => (s.to_ascii_lowercase(), r),
+        None => return false,
+    };
+    // The authority ends at the first `/`, `?` or `#`, and a userinfo is not part of the host:
+    // `http://127.0.0.1.evil` is not loopback and `http://evil@::1` is not either.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let (userinfo, host_port) = match authority.rsplit_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, authority),
+    };
+    // Credentials in the URL of a plain link cross the network in the clear; a userinfo in
+    // front of a loopback host (`http://evil@127.0.0.1`) is a URL nobody meant to write.
+    if scheme == "http" && userinfo.is_some() {
+        return false;
+    }
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or_default()
+    }
+    .to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if scheme == "https" {
+        return true;
+    }
+    scheme == "http" && matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
 impl BridgeConfig {
     pub fn new(url: &str, token: &str, pubkey_file: PathBuf, used_file: PathBuf) -> Self {
         BridgeConfig {
@@ -120,6 +162,12 @@ impl BridgeConfig {
         let (Some(url), Some(token)) = (text(URL_ENV), text(TOKEN_ENV)) else {
             return Err(format!("{URL_ENV} and {TOKEN_ENV} are not both set"));
         };
+        if !url_allowed(&url) {
+            return Err(format!(
+                "{URL_ENV} must be https://, or http:// to a loopback host \
+                 (127.0.0.1, localhost, [::1]) — not {url}"
+            ));
+        }
         // A default path needs a home; without one the bridge stays off, never in /tmp.
         let home = || {
             crate::config::home_from(text("HOME").map(Into::into))
@@ -190,6 +238,19 @@ pub fn payload_value(v: &PermissionView) -> Value {
 /// `sha256:<hex>` of the canonical JSON of [`payload_value`].
 pub fn payload_hash_of(v: &PermissionView) -> String {
     payload_hash(&payload_value(v))
+}
+
+/// Whether a would-be tool input is the one the owner's grant covers. A grant signs
+/// [`payload_hash_of`] of the request as filed, whose input is `view.details`; an answer
+/// that runs other input is therefore approved by nothing, however good its grant is.
+/// `None` — the answer edits nothing — is always bound.
+pub fn input_is_bound(view: &PermissionView, updated: Option<&Map<String, Value>>) -> bool {
+    let Some(updated) = updated else {
+        return true;
+    };
+    let mut edited = view.clone();
+    edited.details = Some(updated.clone());
+    payload_hash_of(&edited) == payload_hash_of(view)
 }
 
 fn re(cell: &'static std::sync::OnceLock<Regex>, pattern: &str) -> &'static Regex {
@@ -561,6 +622,17 @@ impl Bridge {
             .is_some_and(|v| v.status == Status::Pending)
     }
 
+    /// Say on the agent's own timeline why its request is still waiting on the owner. A
+    /// log line is for whoever runs the daemon; the owner reads the agent's page and
+    /// `lagent log`, so a request the bridge cannot serve is said there too — never left to
+    /// hang in silence until its TTL. An external request has no timeline: the answer that
+    /// never comes is its caller's to see, and the log is all there is.
+    fn tell(&self, key: &PermKey, why: &str) {
+        if let Some(agent_id) = &key.agent_id {
+            self.manager.note_permission_wait(agent_id, why);
+        }
+    }
+
     async fn pause(
         &self,
         rx: &mut broadcast::Receiver<Arc<Sequenced>>,
@@ -630,6 +702,10 @@ impl Bridge {
                     }
                     Err(e) => {
                         tracing::warn!(request = %key.id, error = %e, "the approvals server refused the request; it stays with the web and lagent");
+                        self.tell(&key, &format!(
+                            "Your phone approval could not be made for this request ({e}). \
+                             It stays pending: answer it on the Agents page or with `lagent permit`."
+                        ));
                         Self::lock(&self.gave_up).insert(key.clone());
                         return;
                     }
@@ -686,7 +762,8 @@ impl Bridge {
                                 return;
                             }
                             Applied::Expired => {
-                                tracing::debug!(request = %key.id, approval = %filed.approval_id, "the owner approval expired; the request stays pending");
+                                tracing::warn!(request = %key.id, approval = %filed.approval_id, "the owner approval expired unanswered; the request stays pending");
+                                self.tell(&key, "Your phone approval for this request timed out unanswered. It stays pending: answer it on the Agents page or with `lagent permit`.");
                                 return;
                             }
                             Applied::NoOp(why) => {
@@ -695,6 +772,13 @@ impl Bridge {
                             }
                             Applied::Refused(why) => {
                                 tracing::warn!(request = %key.id, approval = %filed.approval_id, why = %why, "owner approval answer refused; the request stays pending");
+                                self.tell(
+                                    &key,
+                                    &format!(
+                                        "An answer to your phone approval was not trusted ({why}), so nothing was allowed. \
+                                         The request stays pending: check the Agents page, or answer it with `lagent permit`."
+                                    ),
+                                );
                                 return;
                             }
                         },
@@ -724,6 +808,10 @@ impl Bridge {
                         }
                         Err(e) => {
                             tracing::warn!(request = %key.id, error = %e, "owner approval wait refused; the request stays pending");
+                            self.tell(&key, &format!(
+                                "Your phone approval for this request could not be waited on ({e}). \
+                                 It stays pending: answer it on the Agents page or with `lagent permit`."
+                            ));
                             Self::lock(&self.gave_up).insert(key.clone());
                             return;
                         }
@@ -837,10 +925,12 @@ impl Bridge {
                 match spent {
                     Ok(Ok(())) => {}
                     Ok(Err(ApprovalError::Grant(GrantError::Replay))) => {
-                        return Applied::Refused("the grant was already used".into())
+                        return Applied::Refused("the grant was already used".into());
                     }
                     Ok(Err(e)) => {
-                        return Applied::Refused(format!("could not record the grant as used: {e}"))
+                        return Applied::Refused(format!(
+                            "could not record the grant as used: {e}"
+                        ));
                     }
                     Err(_) => return Applied::Refused("could not record the grant as used".into()),
                 }
@@ -1030,12 +1120,16 @@ mod tests {
             redact("send Bearer abcdef1234567890 now"),
             "send Bearer [redacted] now"
         );
-        let t = redact("export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123 && echo svc_abcdefghijklmnop1234 sk-abcdefghijklmnopqrstu");
+        let t = redact(
+            "export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123 && echo svc_abcdefghijklmnop1234 sk-abcdefghijklmnopqrstu",
+        );
         for leaked in ["ghp_abcdef", "svc_abcdefgh", "sk-abcdefgh"] {
             assert!(!t.contains(leaked), "{t}");
         }
         assert!(t.contains("GITHUB_TOKEN="), "{t}");
-        let t = redact("-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAB3Nza\n-----END OPENSSH PRIVATE KEY-----\nafter");
+        let t = redact(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAB3Nza\n-----END OPENSSH PRIVATE KEY-----\nafter",
+        );
         assert_eq!(t, "[redacted private key]\nafter");
         let t = redact(r#"{"password": "correct horse"}"#);
         assert!(!t.contains("correct"), "{t}");
@@ -1201,13 +1295,14 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("off"), "{err}");
         // Token missing.
-        let err =
-            BridgeConfig::from_lookup(&|k: &str| (k == URL_ENV).then(|| "http://x".to_string()))
-                .unwrap_err();
+        let err = BridgeConfig::from_lookup(&|k: &str| {
+            (k == URL_ENV).then(|| "http://127.0.0.1:1".to_string())
+        })
+        .unwrap_err();
         assert!(err.contains("not both set"));
         // The default key path.
         let err = BridgeConfig::from_lookup(&|k: &str| match k {
-            URL_ENV => Some("http://x".into()),
+            URL_ENV => Some("http://127.0.0.1:1".into()),
             TOKEN_ENV => Some("svc_x".into()),
             "HOME" => Some(dir.path().display().to_string()),
             _ => None,
@@ -1219,7 +1314,7 @@ mod tests {
     #[test]
     fn without_home_the_default_paths_are_refused_not_put_in_tmp() {
         let err = BridgeConfig::from_lookup(&|k: &str| match k {
-            URL_ENV => Some("http://x".into()),
+            URL_ENV => Some("http://127.0.0.1:1".into()),
             TOKEN_ENV => Some("svc_x".into()),
             _ => None,
         })
@@ -1229,5 +1324,102 @@ mod tests {
             !err.contains(&std::env::temp_dir().display().to_string()),
             "{err}"
         );
+    }
+
+    #[test]
+    fn the_link_to_the_approvals_server_is_https_or_an_explicit_loopback() {
+        for ok in [
+            "https://secretary.example.test",
+            "HTTPS://secretary.example.test:8443/v1",
+            "http://127.0.0.1:8787",
+            "http://localhost:8787/",
+            "http://[::1]:8787",
+        ] {
+            assert!(url_allowed(ok), "{ok}");
+        }
+        for no in [
+            "",
+            "secretary.example.test",
+            "127.0.0.1:8787",
+            "http://secretary.example.test",
+            "http://10.0.0.5:8787",
+            "http://127.0.0.2:8787",
+            "http://::1:8787",
+            // Not loopback, however much it looks like it.
+            "http://127.0.0.1.evil.test",
+            "http://evil.test/?next=http://127.0.0.1:8787",
+            "http://localhost.evil.test",
+            // Credentials in a plain link, or a name in front of the host.
+            "http://user:pass@127.0.0.1:8787",
+            "http://user@127.0.0.1:8787",
+            "https://",
+            "ftp://127.0.0.1",
+        ] {
+            assert!(!url_allowed(no), "{no}");
+        }
+        // A userinfo is refused on a plain link however loopback the host behind it is; on
+        // `https://` the host is what the check is about.
+        assert!(!url_allowed("http://evil.test@127.0.0.1:8787"));
+        assert!(url_allowed("https://evil.test@secretary.example.test"));
+    }
+
+    #[test]
+    fn a_plain_http_link_to_another_machine_leaves_the_bridge_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("k.pub");
+        std::fs::write(&key, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n").unwrap();
+        let err = BridgeConfig::from_lookup(&|k: &str| match k {
+            URL_ENV => Some("http://secretary.example.test".into()),
+            TOKEN_ENV => Some("svc_x".into()),
+            PUBKEY_ENV => Some(key.display().to_string()),
+            "HOME" => Some(dir.path().display().to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("https://") && err.contains("127.0.0.1"),
+            "{err}"
+        );
+        // The URL is refused before the key is even read: the reason is the link, not the file.
+        assert!(!err.contains("pinned approval key"), "{err}");
+        // Loopback still works, and so does https to any host.
+        for url in ["http://127.0.0.1:8787", "https://secretary.example.test"] {
+            let c = BridgeConfig::from_lookup(&|k: &str| match k {
+                URL_ENV => Some(url.into()),
+                TOKEN_ENV => Some("svc_x".into()),
+                PUBKEY_ENV => Some(key.display().to_string()),
+                "HOME" => Some(dir.path().display().to_string()),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(c.url, url);
+        }
+    }
+
+    #[test]
+    fn a_grant_covers_the_input_the_request_was_filed_with() {
+        let v = tool("Bash", json!({"command": "ls"}));
+        assert!(input_is_bound(&v, None), "an answer that edits nothing");
+        assert!(
+            input_is_bound(&v, v.details.as_ref()),
+            "the same input is the input that was approved"
+        );
+        // An edit — a new value, another field, or none of it at all — is another payload.
+        assert!(!input_is_bound(
+            &v,
+            Some(&Map::from_iter([(
+                "command".to_string(),
+                json!("rm -rf /")
+            )]))
+        ));
+        assert!(
+            !input_is_bound(&v, Some(&Map::new())),
+            "dropping the input is an edit"
+        );
+        // What the grant covers is the whole request: the same input under another tool is
+        // still not the payload that was signed.
+        let mut other_tool = v.clone();
+        other_tool.name = Some("Write".into());
+        assert_ne!(payload_hash_of(&other_tool), payload_hash_of(&v));
     }
 }

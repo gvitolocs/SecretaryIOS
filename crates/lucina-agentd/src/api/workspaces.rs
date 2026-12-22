@@ -14,9 +14,9 @@
 //! | POST | `/workspaces/sweep` | | `{removed: [{workspaceId, reason}]}` |
 //! | GET | `/workspaces/{id}/diff` | `?mode=uncommitted\|base\|all&baseRef=&ignoreWhitespace=` | `{cwd, files, diffTooLarge, error}` |
 //! | GET | `/workspaces/{id}/status` | | checkout status |
-//! | GET | `/workspaces/{id}/files` | `?path=` | `{path, entries}` |
-//! | GET/PUT | `/workspaces/{id}/file` | `?path=&maxBytes=&acceptBinary=` / `{path, content, expectedRevision}` | file |
-//! | POST | `/workspaces/{id}/download-token` | `{path}` | `{token, url}` |
+//! | GET | `/workspaces/{id}/files` | `?path=` | `{path, entries}` (owner, or the agent of that workspace) |
+//! | GET/PUT | `/workspaces/{id}/file` | `?path=&maxBytes=&acceptBinary=` / `{path, content, expectedRevision}` | file (read: owner or own agent; write: owner) |
+//! | POST | `/workspaces/{id}/download-token` | `{path}` | `{token, url}` (owner) |
 //! | GET | `/files/download` | `?token=` | the file (one use, 60 s) |
 //! | POST | `/workspaces/{id}/commit` | `{message, addAll}` | `{sha}` |
 //! | POST | `/workspaces/{id}/push` | | `{branch}` |
@@ -25,7 +25,8 @@
 //!
 //! Pushing, opening a PR, allowing an untrusted workspace's scripts, archiving,
 //! deleting a project and organizing the project tree need the owner (not an MCP token
-//! or an agent's process).
+//! or an agent's process). So do writing a file and making a download token: a run can
+//! read its own workspace's files, never write one, and never read another's.
 
 use std::path::PathBuf;
 
@@ -83,14 +84,68 @@ fn bad(code: &str, message: impl Into<String>) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, code.into(), message.into())
 }
 
+/// Who the owner is himself: `lagent` on the daemon's host, or his signed-in device. Everyone else —
+/// an agent, an MCP token, a service, a caller agentd cannot place — is somebody working for him.
+fn is_owner(o: &Origin) -> bool {
+    matches!(o, Origin::Local | Origin::OwnerDevice)
+}
+
 fn owner_only(m: &Manager, peer: &Peer, headers: &HeaderMap, what: &str) -> Result<(), ApiError> {
-    match origin(peer, headers, &m.provider_pids()) {
-        Origin::Local | Origin::OwnerDevice => Ok(()),
-        _ => Err(ApiError(
+    if is_owner(&origin(peer, headers, &m.provider_pids())) {
+        Ok(())
+    } else {
+        Err(ApiError(
             StatusCode::FORBIDDEN,
             "OWNER_ONLY".into(),
             format!("Only the owner can {what}"),
-        )),
+        ))
+    }
+}
+
+/// The largest read `/workspaces/{id}/file` ever returns, whatever the caller asks for.
+const MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
+
+/// What one read is capped to: a caller may ask for less, never for more, and asking for nothing is
+/// the reader's own default.
+fn read_cap(asked: Option<u64>) -> Option<u64> {
+    asked.map(|b| b.min(MAX_READ_BYTES))
+}
+
+fn files_forbidden(id: &str) -> ApiError {
+    ApiError(
+        StatusCode::FORBIDDEN,
+        "OWNER_ONLY".into(),
+        format!("Only the owner, or an agent working in workspace {id}, can read its files"),
+    )
+}
+
+/// Whose request opens a workspace's files, once the agent behind it has been looked up
+/// (`agent_in_this_workspace` is what the manager says about the calling agent; nobody else has one).
+/// The files of a checkout are the owner's, and a run only ever needs its own tree.
+fn origin_may_read_files(o: &Origin, agent_in_this_workspace: bool) -> bool {
+    is_owner(o) || matches!(o, Origin::Agent) && agent_in_this_workspace
+}
+
+/// Who may see a workspace's files: the owner, or an agent whose *own* workspace this is.
+/// An MCP token, a service, a TCP caller and another workspace's agent are refused: the
+/// files of a checkout are the owner's, and a run only ever needs its own tree.
+fn may_read_files(
+    m: &Manager,
+    peer: &Peer,
+    headers: &HeaderMap,
+    w: &WorkspaceRecord,
+) -> Result<(), ApiError> {
+    let o = origin(peer, headers, &m.provider_pids());
+    // Only an agent's own workspace counts; a caller agentd cannot place refuses with the rest.
+    let own = o == Origin::Agent
+        && m.calling_agent(peer.pid)
+            .and_then(|agent| m.snapshot(&agent).ok())
+            .and_then(|s| s.workspace_id)
+            .is_some_and(|id| id == w.workspace_id);
+    if origin_may_read_files(&o, own) {
+        Ok(())
+    } else {
+        Err(files_forbidden(&w.workspace_id))
     }
 }
 
@@ -708,10 +763,13 @@ struct FileQuery {
 
 async fn list_files(
     State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<FileQuery>,
 ) -> ApiResult {
     let w = workspace(&m, &id)?;
+    may_read_files(&m, &peer, &headers, &w)?;
     let rel = q.path.unwrap_or_default();
     let rel = if rel == "." { String::new() } else { rel };
     let (path, entries) =
@@ -721,10 +779,13 @@ async fn list_files(
 
 async fn read_file(
     State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<FileQuery>,
 ) -> ApiResult {
     let w = workspace(&m, &id)?;
+    may_read_files(&m, &peer, &headers, &w)?;
     let rel = q
         .path
         .ok_or_else(|| bad("MISSING_PATH", "path is required"))?;
@@ -732,7 +793,7 @@ async fn read_file(
         files::read(
             std::path::Path::new(&w.cwd),
             &rel,
-            q.max_bytes,
+            read_cap(q.max_bytes),
             q.accept_binary,
         )
         .map_err(|e| bad("FILES_FAILED", e))?,
@@ -750,9 +811,12 @@ struct WriteBody {
 
 async fn write_file(
     State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(b): Json<WriteBody>,
 ) -> ApiResult {
+    owner_only(&m, &peer, &headers, "edit a workspace's files")?;
     let w = workspace(&m, &id)?;
     to_json(
         files::write(
@@ -767,9 +831,12 @@ async fn write_file(
 
 async fn download_token(
     State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(b): Json<PathBody>,
 ) -> ApiResult {
+    owner_only(&m, &peer, &headers, "make a workspace download token")?;
     let w = workspace(&m, &id)?;
     let token = m
         .workspaces()
@@ -1007,6 +1074,50 @@ mod tests {
         );
         assert!(clone_url("../../etc", None).is_err());
         assert!(clone_url("a b/c", None).is_err());
+    }
+
+    /// The file endpoints answer the owner and the run that works in the tree — and nobody else — and
+    /// read at most what agentd caps them to.
+    #[test]
+    fn a_files_request_is_answered_by_the_owner_or_the_agent_working_there() {
+        assert!(is_owner(&Origin::Local));
+        assert!(is_owner(&Origin::OwnerDevice));
+        for o in [
+            Origin::Agent,
+            Origin::Mcp,
+            Origin::Service,
+            Origin::Policy,
+            Origin::Unknown,
+        ] {
+            assert!(!is_owner(&o), "{o:?} is not the owner");
+            assert!(
+                !origin_may_read_files(&o, false),
+                "{o:?} may not read a checkout it does not work in"
+            );
+        }
+        assert!(
+            origin_may_read_files(&Origin::Agent, true),
+            "a run reads the tree it works in"
+        );
+        // A token or a service gets nothing, not even for the workspace it started.
+        for o in [
+            Origin::Mcp,
+            Origin::Service,
+            Origin::Policy,
+            Origin::Unknown,
+        ] {
+            assert!(
+                !origin_may_read_files(&o, true),
+                "{o:?} is refused whatever it names"
+            );
+        }
+        // The read cap: less is the caller's choice, more is not on offer, nothing is the reader's.
+        assert_eq!(read_cap(None), None);
+        assert_eq!(read_cap(Some(0)), Some(0));
+        assert_eq!(read_cap(Some(16)), Some(16));
+        assert_eq!(read_cap(Some(MAX_READ_BYTES)), Some(MAX_READ_BYTES));
+        assert_eq!(read_cap(Some(MAX_READ_BYTES + 1)), Some(MAX_READ_BYTES));
+        assert_eq!(read_cap(Some(u64::MAX)), Some(MAX_READ_BYTES));
     }
 }
 

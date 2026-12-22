@@ -6,8 +6,11 @@
 //! - **Subagents:** an agent's `create` makes a child: labels
 //!   [`PARENT_LABEL`] and [`DEPTH_LABEL`], the parent's workspace by default, and the
 //!   same supervision as the MCP (no provider without permission prompts, no mode that
-//!   skips them, no `verify`, `env`, `toolPolicy` or chain). Depth is limited as in
-//!   lucina-delegate: the owner's agents are depth 0, their children 1, and a child
+//!   skips them, no `verify`, `toolPolicy` or chain). No non-owner caller — an agent or an
+//!   MCP token — brings an `env` or a `lucina.*`/`paseo.*` label of its own: those are
+//!   agentd's to set (`prepare_create`, and `supervise_schedule` for a schedule).
+//!   Depth is limited as in lucina-delegate: the owner's agents are depth 0, their
+//!   children 1, and a child
 //!   starts nothing ([`MAX_DEPTH`]). An agent may steer, stop, archive or detach only
 //!   its own children.
 //! - **Messages:** what an agent sends another is wrapped in a `<lucina-system
@@ -123,6 +126,12 @@ struct Queue {
     token: u64,
 }
 
+/// How many queued prompts one recipient may have. A caller that floods an agent would
+/// otherwise hold its memory and every later message behind it.
+const MAX_QUEUED_PROMPTS: usize = 64;
+/// The same limit in bytes: the queue of a recipient is joined into one prompt.
+const MAX_QUEUED_BYTES: usize = 256 * 1024;
+
 /// Orchestration state kept by the manager.
 pub(crate) struct Orch {
     subs: Mutex<Vec<FinishSub>>,
@@ -167,6 +176,18 @@ fn depth_of(labels: &std::collections::BTreeMap<String, String>) -> u32 {
         .unwrap_or(0)
 }
 
+/// The MCP token id a caller presents (`mcp:<id>` from the origin header secretary-server
+/// set). `None` for a bare `mcp`, or the `unknown` one secretary-server uses when its own
+/// token has no id: a caller that names no token owns no agent.
+pub fn mcp_token_of(caller: &Caller) -> Option<&str> {
+    match caller {
+        Caller::Mcp(header) => header
+            .strip_prefix("mcp:")
+            .filter(|t| !t.is_empty() && *t != "unknown"),
+        _ => None,
+    }
+}
+
 impl Manager {
     fn orch(&self) -> &Orch {
         &self.inner.orch
@@ -201,7 +222,10 @@ impl Manager {
     }
 
     /// The same rules for every run neither the owner nor a schedule of the owner's
-    /// starts: a provider with permission prompts and a mode that keeps them.
+    /// starts: a provider with permission prompts and a mode that keeps them. A provider
+    /// that reports no modes at all is refused here: agentd cannot tell that a run of it
+    /// would keep asking the owner, and an unsupervised run of someone else's making is
+    /// exactly what these rules exist to stop.
     pub(crate) fn supervise(
         &self,
         provider: &str,
@@ -216,6 +240,13 @@ impl Manager {
         let Some(info) = self.inner.providers.get(&pid).map(|p| p.info()) else {
             return Err(ManagerError::UnknownProvider(pid));
         };
+        if info.modes.is_empty() {
+            return Err(ManagerError::ProviderUnavailable(format!(
+                "{} reports no permission modes, so agentd cannot check that it asks the owner; \
+                 only the owner may start it",
+                pid
+            )));
+        }
         let safe =
             |m: &lucina_agents::types::AgentMode| m.color_tier.as_deref() != Some("dangerous");
         match mode.as_deref() {
@@ -224,12 +255,10 @@ impl Manager {
                     "Mode {asked:?} skips permission prompts; only the owner may use it"
                 ))),
                 Some(_) => Ok(()),
-                None if info.modes.is_empty() => Ok(()),
                 None => Err(ManagerError::Invalid(format!(
                     "{pid} has no mode {asked:?}"
                 ))),
             },
-            None if info.modes.is_empty() => Ok(()),
             None => {
                 let default = info.default_mode_id.as_deref();
                 let pick = info
@@ -263,6 +292,10 @@ impl Manager {
         req.auto_fix = 0;
         req.tool_policy = None;
         req.allow_main_checkout = false;
+        // The owner's word about a directory is not a label to be repeated: the flag is gone above, so
+        // the record of it goes too (a hand-off reads it back as permission).
+        req.labels
+            .remove(lucina_agents::worktree_guard::OWNER_OVERRIDE_LABEL);
         if req.chain.is_some() {
             return Err(ManagerError::Forbidden(
                 "Only the owner runs lane chains".into(),
@@ -290,7 +323,11 @@ impl Manager {
             Caller::Mcp(_) | Caller::Service => None,
             Caller::Owner(_) | Caller::Unknown => return Ok(false),
         };
-        if matches!(caller, Caller::Agent(_)) {
+        // What a caller is, is agentd's business: no non-owner caller brings its own
+        // environment (it is the launch environment, and `LUCINA_*` would be read back as
+        // agentd's own settings) or its own `lucina.*` / `paseo.*` labels (depth, parent,
+        // origin, mcp-token: the labels that decide what agentd lets the run do).
+        if matches!(caller, Caller::Agent(_) | Caller::Mcp(_)) {
             req.env.clear();
             req.labels
                 .retain(|k, _| !k.starts_with("lucina.") && !k.starts_with("paseo."));
@@ -298,11 +335,20 @@ impl Manager {
         // Only the owner opts an agent into the Juno shell tool; an agent or an MCP token can't hand it on.
         req.labels.remove(super::JUNO_LABEL);
         // LA-C158: resolve `auto`/`qwen` before `supervise` looks the provider up — and after
-        // the agent label scrub above, so the routing labels `resolve_provider_alias` sets survive.
+        // the label scrub above, so the routing labels `resolve_provider_alias` sets survive.
         self.resolve_provider_alias(req)?;
         let mut mode = req.mode_id.take();
         self.supervise(&req.provider, &mut mode)?;
         req.mode_id = mode;
+        if matches!(caller, Caller::Mcp(_)) {
+            // What an MCP token starts, that token owns (see [`Manager::may_read`], and the
+            // same stamping in `rewind`): from the authenticated header, never from the
+            // caller's own labels.
+            req.labels.insert(ORIGIN_LABEL.into(), "mcp".into());
+            if let Some(token) = mcp_token_of(caller) {
+                req.labels.insert(MCP_TOKEN_LABEL.into(), token.to_string());
+            }
+        }
         if let Some((id, depth, workspace, cwd)) = parent {
             req.labels.insert(PARENT_LABEL.into(), id.clone());
             req.labels
@@ -335,6 +381,43 @@ impl Manager {
                 }
             }
             _ => Ok(()),
+        }
+    }
+
+    /// May `caller` read agent `id`'s private data — its timeline, prompts, permissions and
+    /// provider subagents? What a run was told and what it said is the owner's: an agent
+    /// reads itself and its own children, an MCP token only the runs it started, and a
+    /// caller agentd cannot place (loopback TCP, an unknown origin) reads nothing.
+    pub fn may_read(&self, caller: &Caller, id: &str) -> Result<(), ManagerError> {
+        match caller {
+            Caller::Owner(_) | Caller::Service => Ok(()),
+            Caller::Unknown => Err(ManagerError::Forbidden(format!(
+                "This caller cannot read agent {id}"
+            ))),
+            Caller::Agent(me) => {
+                if !me.is_empty() && (me == id || self.is_child_of(id, me)) {
+                    Ok(())
+                } else {
+                    Err(ManagerError::NotYourAgent(format!(
+                        "Agent {id} is neither this agent nor its subagent"
+                    )))
+                }
+            }
+            Caller::Mcp(_) => {
+                let owned = match mcp_token_of(caller) {
+                    None => false,
+                    Some(token) => self.lock().get(id).is_some_and(|a| {
+                        a.record.labels.get(MCP_TOKEN_LABEL).map(String::as_str) == Some(token)
+                    }),
+                };
+                if owned {
+                    Ok(())
+                } else {
+                    Err(ManagerError::NotYourAgent(format!(
+                        "Agent {id} was not started by this MCP token"
+                    )))
+                }
+            }
         }
     }
 
@@ -559,7 +642,16 @@ impl Manager {
             }),
             text: body,
         };
-        self.enqueue_message(&sub.caller_agent_id, envelope::format_message(&message));
+        if let Err(e) =
+            self.enqueue_message(&sub.caller_agent_id, envelope::format_message(&message))
+        {
+            tracing::warn!(
+                parent = %sub.caller_agent_id,
+                child = %sub.child_agent_id,
+                error = %e,
+                "finish notice not queued: the parent's message queue is full"
+            );
+        }
     }
 
     /// An agent's message to another (Paseo `send_agent_prompt` from an agent caller):
@@ -586,17 +678,32 @@ impl Manager {
             }),
             text: prompt.to_string(),
         };
-        self.enqueue_message(to, envelope::format_message(&message));
+        self.enqueue_message(to, envelope::format_message(&message))?;
         if notify_on_finish {
             self.subscribe_finish(from, to, true);
         }
         Ok(id)
     }
 
-    fn enqueue_message(&self, recipient: &str, text: String) {
+    /// Queue one prompt for `recipient`'s next quiet moment. Refused once its queue is
+    /// full: the messages of one flooded recipient are one joined prompt, and an
+    /// unbounded queue is both a memory problem and a way to bury a later message.
+    fn enqueue_message(&self, recipient: &str, text: String) -> Result<(), ManagerError> {
         let token = {
             let mut queues = lock(&self.orch().queues);
             let q = queues.entry(recipient.to_string()).or_default();
+            let bytes = q.prompts.iter().map(|p| p.len()).sum::<usize>() + text.len();
+            if q.prompts.len() >= MAX_QUEUED_PROMPTS || bytes > MAX_QUEUED_BYTES {
+                let held = q.prompts.len();
+                if held == 0 {
+                    // A single oversized prompt: leave no empty queue behind.
+                    queues.remove(recipient);
+                }
+                return Err(ManagerError::Invalid(format!(
+                    "Agent {recipient}'s message queue is full ({held} queued prompts, \
+                     {MAX_QUEUED_PROMPTS} at most, {MAX_QUEUED_BYTES} bytes at most)"
+                )));
+            }
             q.prompts.push(text);
             q.token += 1;
             q.token
@@ -617,9 +724,11 @@ impl Manager {
             };
             manager.deliver(&recipient, prompts.join("\n\n")).await;
         });
+        Ok(())
     }
 
     async fn deliver(&self, recipient: &str, prompt: String) {
+        let mut last = String::new();
         for attempt in 0..3u32 {
             let gone = self
                 .lock()
@@ -638,11 +747,19 @@ impl Manager {
                     return;
                 }
                 Err(e) => {
+                    last = e.to_string();
                     tracing::warn!(recipient, attempt, error = %e, "agent message delivery failed");
                     tokio::time::sleep(Duration::from_millis(1000 * 2u64.pow(attempt))).await;
                 }
             }
         }
+        // Never a silent drop: the sender and the owner both see that the message died.
+        tracing::error!(recipient, error = %last, "agent message undelivered after 3 tries");
+        self.note(
+            recipient,
+            lucina_agents::timeline::NotificationLevel::Warning,
+            format!("A queued agent message could not be delivered: {last}"),
+        );
     }
 
     /// May agent `from` message agent `to`? Its children and its parent.

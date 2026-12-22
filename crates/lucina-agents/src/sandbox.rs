@@ -257,7 +257,14 @@ const HOME_TREES: &[&str] = &[
 ];
 
 /// Absolute paths that may not be bound, nor anything inside, nor any ancestor (so `/` and `/run`
-/// are refused too). `/tmp` holds other programs' sockets (tmux, ssh-agent).
+/// are refused too). `/tmp` holds other programs' sockets (tmux, ssh-agent). The storage, mount,
+/// service and package trees at the end of the list are where a machine keeps what is not the
+/// owner's project: another host's mounts (`/mnt`, `/media`), a vault or a service's data (`/srv`,
+/// which on tetris is where every other service's encrypted tree is mounted), a database or a
+/// container store (`/var/lib`), third-party software (`/opt`, `/snap`). A run has no business
+/// reading them, and nothing a run of agentd needs lives there: its home, lane home, caches,
+/// workspaces and temp directory are all under the home, so a caller that passes a `TMPDIR` from a
+/// mount is refused rather than let onto it.
 const ABS_TREES: &[&str] = &[
     "/proc",
     "/sys",
@@ -274,11 +281,17 @@ const ABS_TREES: &[&str] = &[
     "/run/podman",
     "/var/run/podman",
     "/run/snapd.socket",
-    "/run/snapd-snap.socket",
+    "/var/run/snapd-snap.socket",
     "/var/run/snapd.socket",
     "/var/run/snapd-snap.socket",
     "/run/dbus",
     "/var/run/dbus",
+    "/mnt",
+    "/media",
+    "/srv",
+    "/opt",
+    "/snap",
+    "/var/lib",
 ];
 
 /// The only trees `system.ro` may name. `/usr` holds the programs and libraries a toolchain runs
@@ -879,14 +892,52 @@ const REFUSED_ENV: &[&str] = &[
     "PERL5LIB",
     "RUBYOPT",
     "RUBYLIB",
+    "GEM_HOME",
+    // `GOFLAGS=-toolexec=…` makes the go toolchain run a program of the caller's for every
+    // compile; `GOENV` says where go reads its own settings from.
+    "GOFLAGS",
+    "GOENV",
+    // The loader and libc's own knobs: `GLIBC_TUNABLES` runs code at exec, `LOCPATH` points the
+    // locale data anywhere.
+    "GLIBC_TUNABLES",
+    "LOCPATH",
+    // rustup obeys these before its own config: a toolchain of the caller's choosing, off a path
+    // the caller names.
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    // git's other out-of-band helper.
+    "GIT_PROXY_COMMAND",
+    // A program a tool starts with the caller's arguments: pagers and editors run, and `man`
+    // starts one.
+    "PAGER",
+    "EDITOR",
+    "VISUAL",
+    "MANPAGER",
+    // Who the run trusts: a certificate bundle of the caller's is a man in the middle of every
+    // https the run makes (and `git` reads the last two too).
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    // A password prompt git would run.
+    "SUDO_ASKPASS",
+    // Word splitting: a shell that splits every unquoted expansion changes what a script does.
+    "IFS",
 ];
 
 /// Refused from a caller by prefix: every git config variable (the fence sets the three it needs),
 /// the loader, Python, cargo (the fence sets the one it owns), XDG directories and Lucina's own.
+/// `PIP_`, `UV_`, `NPM_CONFIG_`, `PYENV_` and `RBENV_` cover the installer and version-manager
+/// families whole: each of them has a variable that names a file to read credentials from, an
+/// index to fetch from, or a path to run from.
 const REFUSED_ENV_PREFIXES: &[&str] = &[
     "GIT_CONFIG",
     "LD_",
     "PYTHON",
+    "PIP_",
+    "UV_",
+    "PYENV_",
+    "RBENV_",
+    "NPM_CONFIG_",
     "CARGO_",
     "XDG_",
     "LUCINA_",
@@ -1026,16 +1077,21 @@ impl Plan {
 
     /// Resolves every bind source and returns the bubblewrap argument list, ending with `--` (the
     /// program and its arguments follow). A source must resolve to exactly the path that was
-    /// checked (no symlink anywhere on it), must not resolve into a hidden path, must be of the
-    /// kind the bind expects, and may be missing only where the bind is optional (then it is left
-    /// out of the list, so it cannot appear unchecked later).
+    /// checked, written exactly as it was asked for (no symlink, no other spelling of it), must not
+    /// resolve into a hidden path, must be of the kind the bind expects, and may be missing only
+    /// where the bind is optional (then it is left out of the list, so it cannot appear unchecked
+    /// later). What a bind names in the list is the [`Resolved`] path the checks were run on, never
+    /// the requested one: the two are demanded to be the same string precisely so that the list can
+    /// be read as what was verified.
     pub fn resolve(&self, resolver: Resolver<'_>) -> Result<Vec<String>> {
         let mut a: Vec<String> = Vec::new();
         let rerr = |p: &Path, why: String| SandboxError::Resolve { path: show(p), why };
         let look = |p: &Path, need: Need| -> Result<Option<Resolved>> {
             match resolver(p) {
                 Ok(r) => {
-                    if r.path != p {
+                    // Compared as strings, not as paths: `/a/b` and `/a/./b` are the same `Path`, and
+                    // only one of them is the string that was checked against the hidden list.
+                    if show(&r.path) != show(p) {
                         return Err(rerr(
                             p,
                             format!(
@@ -1071,19 +1127,19 @@ impl Plan {
                     optional,
                     need,
                 } => match look(path, *need)? {
-                    Some(_) => {
+                    Some(r) => {
                         let flag = if *mode == Mode::Rw {
                             "--bind"
                         } else {
                             "--ro-bind"
                         };
-                        a.extend([flag.to_owned(), show(path), show(path)]);
+                        a.extend([flag.to_owned(), show(&r.path), show(&r.path)]);
                     }
                     None if *optional => {}
                     None => return Err(rerr(path, "does not exist".to_owned())),
                 },
                 Op::Lock { path } => match look(path, Need::File)? {
-                    Some(_) => a.extend(["--ro-bind".to_owned(), show(path), show(path)]),
+                    Some(r) => a.extend(["--ro-bind".to_owned(), show(&r.path), show(&r.path)]),
                     None => {
                         let empty = look(&self.empty_file, Need::File)?.ok_or_else(|| {
                             rerr(
@@ -1094,7 +1150,7 @@ impl Plan {
                         if empty.len != 0 {
                             return Err(rerr(&self.empty_file, "is not empty".to_owned()));
                         }
-                        a.extend(["--ro-bind".to_owned(), show(&self.empty_file), show(path)]);
+                        a.extend(["--ro-bind".to_owned(), show(&empty.path), show(path)]);
                     }
                 },
                 Op::Absent { path, why } => match resolver(path) {
@@ -1439,6 +1495,40 @@ fn is_ro_bind(flag: &str) -> bool {
     flag == "--ro-bind"
 }
 
+/// The children of the read-only common git directory that the fence mounts read-write on purpose,
+/// because that is what a commit in a worktree writes: objects, refs, reflogs, packed refs, the
+/// reftable, and `worktrees` (one level of which is the run's own git directory).
+const GIT_RW_UNDER_RO: &[&str] = &[
+    "objects",
+    "refs",
+    "logs",
+    "packed-refs",
+    "reftable",
+    "worktrees",
+];
+
+/// Whether `p` may be mounted read-write although an earlier read-only bind of `ro` holds it: only a
+/// git worktree child, at the one level [`GIT_RW_UNDER_RO`] names or the one inside `worktrees`.
+/// Anything else inside a read-only bind is a way out of it.
+fn rw_inside_ro_is_a_git_child(ro: &Path, p: &Path) -> bool {
+    let Ok(rest) = p.strip_prefix(ro) else {
+        return false;
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for c in rest.components() {
+        match c {
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            // A normal-form path under another has only plain names in between.
+            _ => return false,
+        }
+    }
+    match parts.len() {
+        1 => GIT_RW_UNDER_RO.contains(&parts[0].as_str()),
+        2 => parts[0] == "worktrees",
+        _ => false,
+    }
+}
+
 /// The fence's own environment values ([`FENCE_ENV`]): fixed, the home, a run id, or a path.
 fn audit_fence_env(hidden: &Hidden, name: &str, value: &str) -> Result<()> {
     let fixed = match name {
@@ -1472,6 +1562,8 @@ fn audit_fence_env(hidden: &Hidden, name: &str, value: &str) -> Result<()> {
 /// - a bind whose source or target is hidden, or a read-write bind whose source is not its target;
 /// - a read-write bind after a read-only bind of the same path or of a path inside it (it would
 ///   undo a lock: `<common>/hooks`, `config`, `info`, `objects/info`, `commondir`, ...);
+/// - a read-write bind *inside* an earlier read-only bind, unless it is one of the git worktree
+///   children [`GIT_RW_UNDER_RO`] allows at the depth the generator binds them at;
 /// - a `--tmpfs` that is not `/tmp` or the run home, or that comes after a bind at or under its path;
 ///   a `--chdir` that is not a read-write bind target;
 /// - a symlink pointing into a hidden path; `--perms` other than `0700`;
@@ -1526,6 +1618,22 @@ pub fn audit(hidden: &Hidden, args: &[String]) -> Result<()> {
                         show(locked)
                     ));
                 }
+                // The other way round: this bind sits inside a path mounted read-only earlier. That
+                // is how the fence gives a worktree its writable git children, and nothing else —
+                // anywhere else it would open a hole in a mount the list has already closed.
+                if let Some(ro) = ro_targets
+                    .iter()
+                    .find(|ro| **ro != dst && dst.starts_with(ro))
+                {
+                    if !rw_inside_ro_is_a_git_child(ro, &dst) {
+                        return refuse(format!(
+                            "{f} {} inside the earlier read-only bind of {}: only {} is writable there",
+                            show(&dst),
+                            show(ro),
+                            GIT_RW_UNDER_RO.join(", ")
+                        ));
+                    }
+                }
             } else {
                 ro_targets.push(dst.clone());
             }
@@ -1536,7 +1644,7 @@ pub fn audit(hidden: &Hidden, args: &[String]) -> Result<()> {
         }
         match f {
             "--cap-drop" if args[i + 1] != "ALL" => {
-                return refuse("--cap-drop must be ALL".to_owned())
+                return refuse("--cap-drop must be ALL".to_owned());
             }
             "--proc" if args[i + 1] != "/proc" => return refuse("--proc must be /proc".to_owned()),
             "--dev" if args[i + 1] != "/dev" => return refuse("--dev must be /dev".to_owned()),

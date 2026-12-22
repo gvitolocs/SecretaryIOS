@@ -323,10 +323,12 @@ struct State {
     request_seq: u64,
 }
 
-/// One pending permission request: the CLI's control request id and the tool name.
+/// One pending permission request: the CLI's control request id, the tool's name and the
+/// input it asked with (what the owner was shown, and what any approval is bound to).
 struct Perm {
     cli_id: String,
     name: String,
+    input: Value,
 }
 
 pub struct ClaudeSession {
@@ -425,15 +427,58 @@ pub(super) fn tool_result_text(v: &Value) -> String {
     }
 }
 
+/// The input an answer would run, when it is not the one the tool asked with. Claude Code's
+/// `updatedInput` replaces the whole input, so it replaces what the owner was shown and what
+/// an owner approval's grant signed. An empty map is no edit (it is what "allow" sends).
+pub(super) fn edited_input(asked: &Value, updated: Option<&Map<String, Value>>) -> Option<Value> {
+    let map = updated?;
+    if map.is_empty() {
+        return None;
+    }
+    let edited = Value::Object(map.clone());
+    (edited != *asked).then_some(edited)
+}
+
+/// The input fields an answer changed — names only, never values: a tool input holds file
+/// contents and secrets that have no business in a log line.
+fn changed_fields(asked: &Value, edited: &Value) -> String {
+    let object = asked.as_object().into_iter().chain(edited.as_object());
+    let mut keys: Vec<&String> = object
+        .flatten()
+        .filter_map(|(k, _)| (asked.get(k) != edited.get(k)).then_some(k))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys.into_iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// The `allow` control response for a tool request. In ask mode a juno tool
 /// (`mcp__juno__*`) never gets `updatedPermissions`: "allow always" can never add a
 /// rule, so every call asks the owner again. By default (owner decision 2026-11-08) a
 /// juno tool keeps `updatedPermissions` like any other tool.
+///
+/// An answer may edit the input (`lagent permit allow --input`), and only the owner can
+/// answer at all. That edit is forwarded — it is his decision — but never silently: what
+/// runs then differs from what the request showed, and from the payload any approval grant
+/// signed. The manager refuses such an answer outright when the request was filed as an
+/// owner approval (`manager::permissions::unbound_edit`); this is the record of one that
+/// came the ordinary way.
 fn allow_body(
     name: &str,
+    asked: &Value,
     updated_input: &Option<Map<String, Value>>,
     updated_permissions: &Option<Vec<Map<String, Value>>>,
 ) -> Value {
+    if let Some(edited) = edited_input(asked, updated_input.as_ref()) {
+        tracing::warn!(
+            tool = %name,
+            fields = %changed_fields(asked, &edited),
+            "a permission answer edits the tool input the request was made with: the run gets other content than the owner was shown"
+        );
+    }
     allow_body_with(
         name,
         updated_input,
@@ -861,6 +906,7 @@ impl ClaudeSession {
                 Perm {
                     cli_id,
                     name: name.clone(),
+                    input: input.clone(),
                 },
             );
             id
@@ -980,7 +1026,7 @@ impl Session for ClaudeSession {
                 updated_input,
                 updated_permissions,
                 ..
-            } => allow_body(&perm.name, updated_input, updated_permissions),
+            } => allow_body(&perm.name, &perm.input, updated_input, updated_permissions),
             PermissionResponse::Deny {
                 message, interrupt, ..
             } => {
@@ -1144,5 +1190,69 @@ mod tests {
         // No `updatedPermissions` at all: nothing to keep.
         let b = allow_body_with("mcp__juno__juno_bash", &input, &None, false);
         assert!(b.get("updatedPermissions").is_none(), "{b}");
+    }
+
+    #[test]
+    fn only_a_real_edit_of_the_tool_input_counts_as_one() {
+        let asked = json!({"command": "ls", "dir": "/work/dir"});
+        assert_eq!(
+            edited_input(&asked, None),
+            None,
+            "a plain allow edits nothing"
+        );
+        assert_eq!(
+            edited_input(&asked, Some(&Map::new())),
+            None,
+            "an empty map is what a plain allow sends"
+        );
+        let same = asked.as_object().unwrap().clone();
+        assert_eq!(
+            edited_input(&asked, Some(&same)),
+            None,
+            "the same input is no edit"
+        );
+        let other = Map::from_iter([("command".to_string(), json!("rm -rf /"))]);
+        assert_eq!(
+            edited_input(&asked, Some(&other)),
+            Some(json!({"command": "rm -rf /"}))
+        );
+        // A tool that asked with no input at all: a first input is still an edit.
+        assert_eq!(
+            edited_input(&Value::Null, Some(&other)),
+            Some(json!({"command": "rm -rf /"}))
+        );
+    }
+
+    #[test]
+    fn an_edit_is_reported_by_field_name_never_by_value() {
+        let asked = json!({"command": "cat ~/.id_rsa", "path": "/work/a"});
+        let edited = json!({"command": "cat /etc/passwd", "extra": true});
+        assert_eq!(changed_fields(&asked, &edited), "command,extra,path");
+        assert_eq!(changed_fields(&asked, &asked), "");
+        let secret = changed_fields(&asked, &edited);
+        assert!(
+            !secret.contains("id_rsa") && !secret.contains("passwd"),
+            "{secret}"
+        );
+    }
+
+    #[test]
+    fn the_owner_edit_is_forwarded_never_silently() {
+        // `allow_body` says so (a log line this test cannot read) and still gives the owner
+        // his edit: the request-as-filed grant path is refused earlier, in the manager.
+        let asked = json!({"command": "ls"});
+        let edited = Some(Map::from_iter([("command".to_string(), json!("pwd"))]));
+        let b = allow_body("Bash", &asked, &edited, &None);
+        assert_eq!(b["updatedInput"], json!({"command": "pwd"}));
+        // No edit: the body is the plain allow it always was.
+        let b = allow_body("Bash", &asked, &None, &None);
+        assert_eq!(b["updatedInput"], json!({}));
+        let b = allow_body(
+            "Bash",
+            &asked,
+            &Some(asked.as_object().unwrap().clone()),
+            &None,
+        );
+        assert_eq!(b["updatedInput"], asked);
     }
 }
