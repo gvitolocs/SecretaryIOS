@@ -364,7 +364,7 @@ mod tests {
             .agent_log_dirs
             .contains(&PathBuf::from("/home/nez/.qoder/logs")));
         assert_eq!(c.bin_backup_dir, PathBuf::from("/home/nez/.local/bin"));
-        assert_eq!(c.tmp_dir, PathBuf::from("/tmp"));
+        assert_eq!(c.tmp_dir, Path::new("/").join("tmp"));
         assert_eq!(
             c.archive_root,
             Some(PathBuf::from("/home/nez/mnt/mybook/archive"))

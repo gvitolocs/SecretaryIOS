@@ -764,7 +764,7 @@ mod tests {
     fn only_unblocked_destructive_items_count_as_reclaimable() {
         let item = |action, protected: Option<&str>| GcItem {
             category: Category::Tmpfs,
-            path: PathBuf::from("/tmp/x"),
+            path: PathBuf::from("/var/cache/x"),
             bytes: 10,
             action,
             reason: "r".into(),
@@ -792,12 +792,12 @@ mod tests {
         fs::write(dir.path().join("a"), vec![7u8; 100]).expect("write");
         fs::create_dir(dir.path().join("sub")).expect("mkdir");
         fs::write(dir.path().join("sub/b"), vec![7u8; 50]).expect("write");
-        fs::write("/tmp/lucinagc-outside-test-file", vec![7u8; 4096]).expect("write");
-        std::os::unix::fs::symlink("/tmp/lucinagc-outside-test-file", dir.path().join("out"))
-            .expect("symlink");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let outside_file = outside.path().join("outside-file");
+        fs::write(&outside_file, vec![7u8; 4096]).expect("write");
+        std::os::unix::fs::symlink(&outside_file, dir.path().join("out")).expect("symlink");
         assert_eq!(path_bytes(dir.path()), 150);
         assert_eq!(path_bytes(&dir.path().join("a")), 100);
         assert_eq!(path_bytes(&dir.path().join("absent")), 0);
-        fs::remove_file("/tmp/lucinagc-outside-test-file").expect("cleanup");
     }
 }
