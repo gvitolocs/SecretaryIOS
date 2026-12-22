@@ -2,6 +2,9 @@
 
 `install.sh` builds and installs `lucina-agentd` and `lagent` as a user unit (see its header).
 
+A new local model is onboarded once, on the host: [../../docs/local-models.md](../../docs/local-models.md) is
+the chain from the weight on disk through the gateway (`127.0.0.1:11436/v1/models`) into `lucina-agentd`, LucinaCode and Lucina Brain.
+
 ## tetris as the coordinator
 
 Giuseppe: lucinaagents lives on **tetris** and then works on surya, tetris or nezopt.
