@@ -484,11 +484,15 @@ pub fn apply_status(job: &mut WorkJob, status: &Value) -> bool {
             }
         }
     }
-    // Absent or not a boolean counts as false: a later status without the field clears it.
-    job.runner_lost = status
-        .get("runner_lost")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    // D2: only an answer that speaks of the runner changes this. A status without the field — an
+    // older `lane`, a partial answer, or a value that is not a boolean — used to clear a run's lost
+    // runner, and the daemon went back to believing a process it had been told is gone: the next
+    // poll would find the run "queued" again and the lost state, which is the one thing that says
+    // nobody is writing this job any more, had to be won back from a later answer. An explicit
+    // `false` still clears it, because that is lane taking the word back.
+    if let Some(v) = status.get("runner_lost").and_then(Value::as_bool) {
+        job.runner_lost = v;
+    }
     match status.get("queue_position") {
         Some(Value::Null) => job.queue_position = None,
         Some(v) => {
@@ -1745,8 +1749,10 @@ mod tests {
         assert!(!job.runner_lost);
     }
 
+    /// D2: `runner_lost` is lane's word about a process it looked for, and an answer that does not
+    /// say it cannot unsay it.
     #[test]
-    fn a_lost_runner_is_copied_and_cleared() {
+    fn a_lost_runner_stays_lost_until_an_answer_says_otherwise() {
         let mut status: Value = serde_json::from_str(STATUS_QUEUED_LOST).unwrap();
         // The sample is a complete status: the reader does not ask for `runner_lost`.
         assert!(missing_status_fields(&status).is_empty());
@@ -1760,18 +1766,29 @@ mod tests {
         apply_status(&mut j, &status);
         assert_eq!(j.state, WorkState::Queued);
         assert!(j.runner_lost);
-        // A field that is not a boolean counts as false.
+        // A field that is not a boolean says nothing about the runner.
         status["runner_lost"] = json!("yes");
         apply_status(&mut j, &status);
-        assert!(!j.runner_lost);
+        assert!(j.runner_lost, "a malformed field cannot clear the flag");
+        status["runner_lost"] = json!(null);
+        apply_status(&mut j, &status);
+        assert!(j.runner_lost);
         status["runner_lost"] = json!(true);
         apply_status(&mut j, &status);
         assert!(j.runner_lost);
-        // A later status without the field clears it.
+        // A later status that does not carry the field is the same case: it is a status of a run
+        // whose runner is still gone, not a report that one came back.
         status.as_object_mut().unwrap().remove("runner_lost");
         apply_status(&mut j, &status);
-        assert!(!j.runner_lost);
+        assert!(
+            j.runner_lost,
+            "an answer that never mentioned it takes nothing back"
+        );
         assert_eq!(j.state, WorkState::Queued);
+        // What does take it back is lane saying so.
+        status["runner_lost"] = json!(false);
+        apply_status(&mut j, &status);
+        assert!(!j.runner_lost);
     }
 
     #[test]

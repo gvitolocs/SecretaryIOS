@@ -62,7 +62,8 @@ pub struct Host {
     pub probe: String,
     /// What the command is run under on the host; empty runs it in the shell ssh gives.
     pub shell: String,
-    /// Where the run directories go: absolute, or `~/…`.
+    /// Where the run directories go. Absolute on a remote host; `~/…` is allowed only on the
+    /// coordinator, whose own shell expands it.
     pub work_root: String,
     pub max_runs: u32,
     pub cargo_jobs: u32,
@@ -203,6 +204,16 @@ impl HostTable {
             if !root_ok {
                 return Err(bad(
                     "work_root must be absolute or ~/..., not / or ~ itself, with no .. in it",
+                ));
+            }
+            // Only a local host may spell its work root with `~` or `$`: the coordinator runs a
+            // local path itself, where the shell expands it. On another machine the line agentd
+            // sends runs under the shell ssh gives it, whose `$HOME` is whatever that login has
+            // and nobody checked — a run directory agentd cannot find again, under a name the
+            // table did not really say. A remote host must give the absolute path.
+            if !local && (work_root.starts_with("~") || work_root.contains('$')) {
+                return Err(bad(
+                    "work_root of a remote host must be an absolute path: ~ and $ are not expanded on a machine agentd is not on",
                 ));
             }
             let max_runs = h.max_runs.unwrap_or(DEFAULT_MAX_RUNS);
@@ -364,26 +375,70 @@ pub fn qoder_model(lane_model: Option<&str>) -> String {
     }
 }
 
-/// The arguments of the Qoder call after `qodercli`: the lane wrapper's own call.
+/// What a remote Qoder may touch: its own files, the searches over them, and `Bash` for the
+/// build and the tests. Nothing else is in the list, so the worker has no browser, no subagents
+/// and no MCP by construction ([`QODER_DENIED`], [`QODER_SETTINGS`]).
+const QODER_TOOLS: &str = "Read,Grep,Glob,Edit,Write,Bash";
+
+/// The tools a fenced worker is refused by name too, so a Qoder that ignores its tool list still
+/// cannot leave the run directory: the network (`WebFetch`, `WebSearch`), other agents and the
+/// skill/workflow/monitor runners, the MCP passthrough, the scheduler, worktrees, and the task
+/// and checklist stores that would let it start work nobody asked for.
+const QODER_DENIED: &[&str] = &[
+    "WebFetch",
+    "WebSearch",
+    "Agent",
+    "Skill",
+    "Workflow",
+    "Monitor",
+    "NotebookEdit",
+    "mcp_call",
+    "mcp_get",
+    "mcp_list",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+    "ScheduleWakeup",
+    "EnterWorktree",
+    "ExitWorktree",
+    "TaskCreate",
+    "TaskUpdate",
+    "TaskList",
+    "TaskGet",
+    "TaskStop",
+    "TodoWrite",
+];
+
+/// No memory of the owner's is written from another machine, no dreams, and no hooks of that
+/// host's `~/.qoder` run against agentd's will.
+const QODER_SETTINGS: &str = r#"{"autoMemoryEnabled":false,"autoMemoryUserScopeEnabled":false,"dream":{"enabled":false},"disableAllHooks":true}"#;
+
+/// The arguments of the Qoder call after `qodercli`: the same call the lane wrapper makes, fenced.
+/// Nothing here skips a permission check (`--dangerously-skip-permissions` gave a worker on
+/// somebody else's machine every tool at once): `dont_ask` never waits for a human who is not
+/// there, and the two lists are what it answers with.
 pub fn qoder_args(model: &str) -> Vec<String> {
-    let mut a: Vec<String> = ["-p", "-m", model, "--output-format", "json"]
-        .map(String::from)
-        .to_vec();
-    a.push("--dangerously-skip-permissions".into());
-    for tool in [
-        "TaskCreate",
-        "TaskUpdate",
-        "TaskList",
-        "TaskGet",
-        "TodoWrite",
-    ] {
+    let mut a: Vec<String> = [
+        "-p",
+        "-m",
+        model,
+        "--output-format",
+        "json",
+        "--permission-mode",
+        "dont_ask",
+        "--tools",
+        QODER_TOOLS,
+    ]
+    .map(String::from)
+    .to_vec();
+    for &tool in QODER_DENIED {
         a.push("--disallowed-tools".into());
         a.push(tool.into());
     }
     a.extend(
         [
             "--settings",
-            r#"{"autoMemoryEnabled":false,"autoMemoryUserScopeEnabled":false,"dream":{"enabled":false}}"#,
+            QODER_SETTINGS,
             "--strict-mcp-config",
             "--mcp-config",
             r#"{"mcpServers":{}}"#,
@@ -435,13 +490,66 @@ pub fn remote_line(host: &Host, cmd: &str) -> String {
     }
 }
 
-/// The run directory of job `id` on the host, as a shell expression: a `~/` root is spelled
-/// with `"$HOME"` so the shell expands it, every name is quoted.
-pub fn run_dir_expr(host: &Host, id: &str) -> String {
+/// The work root as a shell expression: a `~/` root (a local host's) is spelled with `"$HOME"` so
+/// the shell expands it; every name is quoted.
+fn root_expr(host: &Host) -> String {
     match host.work_root.strip_prefix("~/") {
-        Some(rest) => format!("\"$HOME\"/{}/{}", sq(rest), sq(id)),
-        None => format!("{}/{}", sq(&host.work_root), sq(id)),
+        Some(rest) => format!("\"$HOME\"/{}", sq(rest)),
+        None => sq(&host.work_root),
     }
+}
+
+/// The run directory of job `id` on the host, as a shell expression.
+pub fn run_dir_expr(host: &Host, id: &str) -> String {
+    format!("{}/{}", root_expr(host), sq(id))
+}
+
+/// The line that asks the host what is free in its work root: `df -Pk` is POSIX (`-P` one line
+/// per file system, 1024-byte blocks, no wrapped device names), and the directory is made first
+/// because a host that never ran anything has none. See [`parse_space`].
+pub fn space_cmd(host: &Host) -> String {
+    let d = root_expr(host);
+    format!("mkdir -p {d} 2>/dev/null; df -Pk {d} 2>/dev/null")
+}
+
+/// The 1024-byte blocks [`space_cmd`] says are free in the work root: the fourth column of its
+/// last line. `None` is no answer, which is never taken as room enough.
+pub fn parse_space(text: &str) -> Option<u64> {
+    let line = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("Filesystem"))?;
+    let avail: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
+    Some(avail)
+}
+
+/// The line that removes the run directories of the host's work root that no live job holds and
+/// that nothing wrote to for `idle_mins` minutes. `keep` is the names it must never touch (the
+/// runs that are out there now). Prints `LUCINA-GC <dir>` for each directory it removed. See
+/// [`parse_gc`].
+pub fn gc_cmd(host: &Host, idle_mins: u64, keep: &[String]) -> String {
+    let d = root_expr(host);
+    let kept = keep.iter().map(|id| sq(id)).collect::<Vec<_>>().join(" ");
+    format!(
+        "set -f; d={d}; if [ -d \"$d\" ]; then set -- {kept}; \
+         find \"$d\" -mindepth 1 -maxdepth 1 -type d -mmin +{mins} 2>/dev/null | while read -r p; do \
+         [ -n \"$p\" ] || continue; id=\"${{p##*/}}\"; hit=0; \
+         for k in \"$@\"; do if [ \"$k\" = \"$id\" ]; then hit=1; fi; done; \
+         if [ \"$hit\" -eq 0 ]; then rm -rf \"$p\"; printf 'LUCINA-GC %s\\n' \"$p\"; fi; \
+         done; fi; echo LUCINA-OK",
+        mins = idle_mins
+    )
+}
+
+/// What [`gc_cmd`] removed; `None` when the host did not finish (its end marker is not there).
+pub fn parse_gc(text: &str) -> Option<Vec<String>> {
+    text.lines().any(|l| l.trim() == "LUCINA-OK").then(|| {
+        text.lines()
+            .filter_map(|l| l.trim().strip_prefix("LUCINA-GC "))
+            .map(str::to_string)
+            .collect()
+    })
 }
 
 /// Takes the bundle on stdin and clones `branch` of it into `<run dir>/ws`, in a directory
@@ -458,6 +566,15 @@ pub fn receive_cmd(host: &Host, id: &str, branch: &str) -> String {
 /// Runs Qoder in `<run dir>/ws` with the spec on stdin; keeps its pid while it runs and its
 /// code after (non-zero also when the answer says `"is_error": true`), and prints
 /// `LUCINA-RC <code>` at the end.
+///
+/// The spec goes to a file first and Qoder is started in the background reading it, so its pid
+/// is the one [`info_cmd`] can ask about: a POSIX shell gives a background command its stdin from
+/// `/dev/null` (job control is off in `sh -c`), so a run that was made watchable this way would
+/// otherwise lose its brief.
+///
+/// The worker's home is the run directory's own `.home`, which holds a link to nothing but that
+/// host's Qoder sign-in and lane config: `~/.ssh`, `~/.config/gh` and `~/.cargo/credentials` of
+/// the account ssh logged into are not on any path it is given.
 pub fn run_cmd(host: &Host, id: &str, model: &str, timeout: u64) -> String {
     let d = run_dir_expr(host, id);
     // The flags as they are (they are plain words), every value quoted.
@@ -475,12 +592,17 @@ pub fn run_cmd(host: &Host, id: &str, model: &str, timeout: u64) -> String {
         .collect();
     // GNU timeout (not --foreground) puts itself and the command in a process group of their
     // own and signals that whole group: Qoder and every child it started get TERM at the
-    // timeout, and KILL 30 s later (-k 30) whatever is still there.
+    // timeout, and KILL 30 s later (-k 30) whatever is still there. The pid kept while the run
+    // goes on is timeout's own, and it lives as long as the run does.
     format!(
-        "d={d}; cd \"$d/ws\" || exit 97; rm -f \"$d/exit\"; echo $$ > \"$d/pid\"; \
-         CARGO_BUILD_JOBS={jobs} nice -n 10 timeout -k 30 {timeout} qodercli {args} > \"$d/qoder.json\" 2> \"$d/qoder.err\"; \
-         rc=$?; if [ \"$rc\" -eq 0 ] && grep -Eq '\"is_error\"[[:space:]]*:[[:space:]]*true' \"$d/qoder.json\"; then rc=1; fi; \
-         echo \"$rc\" > \"$d/exit\"; rm -f \"$d/pid\"; echo \"LUCINA-RC $rc\"",
+        "d={d}; cd \"$d/ws\" || exit 97; rm -f \"$d/exit\"; \
+         h=\"$d/.home\"; rm -rf \"$h\"; mkdir -p \"$h/.config\"; \
+         for p in .qoder .config/qoder-lane; do if [ -e \"$HOME/$p\" ]; then ln -s \"$HOME/$p\" \"$h/$p\" 2>/dev/null || true; fi; done; \
+         cat > \"$d/spec.in\"; \
+         HOME=\"$h\" CARGO_BUILD_JOBS={jobs} nice -n 10 timeout -k 30 {timeout} qodercli {args} < \"$d/spec.in\" > \"$d/qoder.json\" 2> \"$d/qoder.err\" & \
+         pid=$!; echo \"$pid\" > \"$d/pid\"; wait \"$pid\"; rc=$?; \
+         if [ \"$rc\" -eq 0 ] && grep -Eq '\"is_error\"[[:space:]]*:[[:space:]]*true' \"$d/qoder.json\"; then rc=1; fi; \
+         echo \"$rc\" > \"$d/exit\"; rm -f \"$d/pid\" \"$d/spec.in\"; echo \"LUCINA-RC $rc\"",
         jobs = host.cargo_jobs,
         args = args.join(" ")
     )
@@ -489,18 +611,23 @@ pub fn run_cmd(host: &Host, id: &str, model: &str, timeout: u64) -> String {
 /// Prints what the run directory holds (see [`parse_info`]).
 /// The head is the pinned branch's, never whatever the clone has checked out: only that
 /// branch is ever brought back.
+///
+/// The report is framed: a login profile on the far side prints a banner before the first
+/// command runs, and s20 really does. Reading only between the markers is what lets
+/// [`parse_info`] tell the run directory from whatever else the connection carried.
 pub fn info_cmd(host: &Host, id: &str, branch: &str) -> String {
     let d = run_dir_expr(host, id);
     let r = sq(&format!("refs/heads/{branch}"));
     format!(
-        "d={d}; if [ -d \"$d/ws/.git\" ]; then echo 'ws yes'; \
+        "d={d}; echo LUCINA-INFO-BEGIN; \
+         if [ -d \"$d/ws/.git\" ]; then echo 'ws yes'; \
          echo \"branch $(git -C \"$d/ws\" symbolic-ref -q --short HEAD)\"; \
          echo \"head $(git -C \"$d/ws\" rev-parse -q --verify {r} 2>/dev/null)\"; \
          echo \"dirty $(git -C \"$d/ws\" status --porcelain | wc -l)\"; \
          else echo 'ws no'; echo 'head '; echo 'dirty 0'; fi; \
          if [ -f \"$d/exit\" ]; then echo \"exit $(cat \"$d/exit\")\"; \
          elif [ -f \"$d/pid\" ] && kill -0 \"$(cat \"$d/pid\")\" 2>/dev/null; then echo 'exit running'; \
-         else echo 'exit none'; fi; echo LUCINA-OK"
+         else echo 'exit none'; fi; echo LUCINA-OK; echo LUCINA-INFO-END"
     )
 }
 
@@ -530,10 +657,13 @@ pub fn stream_cap(size: u64) -> u64 {
         .saturating_add(1 << 20)
 }
 
-/// The tools every remote line needs: `timeout` (with `-k`), `sha256sum` and `wc`. Prints
-/// `missing <tool>` for each one the host lacks, then `LUCINA-OK`.
+/// The tools every remote line needs. `git` and `qodercli` are among them: the receive, run and
+/// bundle lines call them by name, and a host without them cannot take a job at all — better to
+/// say so when the host is probed than to have the first run die in a `127` after the bundle is
+/// already on the far disk. `timeout` (with `-k`), `sha256sum` and `wc` carry the framing and the
+/// caps. Prints `missing <tool>` for each one the host lacks, then `LUCINA-OK`.
 pub fn tools_cmd() -> String {
-    "for t in timeout sha256sum wc; do command -v \"$t\" >/dev/null 2>&1 || echo \"missing $t\"; done; \
+    "for t in timeout sha256sum wc git qodercli; do command -v \"$t\" >/dev/null 2>&1 || echo \"missing $t\"; done; \
      if command -v timeout >/dev/null 2>&1; then timeout -k 1 5 sh -c : >/dev/null 2>&1 || echo 'missing timeout -k'; fi; \
      echo LUCINA-OK"
         .to_string()
@@ -655,13 +785,18 @@ pub enum RemoteExit {
     Never,
 }
 
-/// Reads what [`info_cmd`] printed; `None` when the end marker is missing.
+/// Reads what [`info_cmd`] printed; `None` when the framed block is missing or malformed.
+///
+/// Only what stands between the last `LUCINA-INFO-BEGIN` and the `LUCINA-INFO-END` that follows
+/// it is read. A login profile on a machine agentd only reaches over ssh prints a banner, a
+/// queue notice, sometimes a line that reads like `exit 0`; trusting the whole stream would let
+/// anything that machine echoes answer for the run directory, and that answer decides whether
+/// code lands. The last block wins, so a banner carrying the markers cannot hide the truth.
 pub fn parse_info(text: &str) -> Option<RemoteInfo> {
-    if !text.lines().any(|l| l.trim() == "LUCINA-OK") {
-        return None;
-    }
+    let inner = info_block(text)?;
     let field = |key: &str| {
-        text.lines()
+        inner
+            .lines()
             .find_map(|l| l.strip_prefix(key)?.strip_prefix(' ').map(str::trim))
     };
     let head = field("head").filter(|h| !h.is_empty()).map(str::to_string);
@@ -680,6 +815,21 @@ pub fn parse_info(text: &str) -> Option<RemoteInfo> {
             .map(str::to_string),
     })
 }
+
+/// What the last pair of [`info_cmd`] markers holds; `None` when a pair is not complete or the
+/// block did not print its own end marker.
+pub fn info_block(text: &str) -> Option<&str> {
+    let after = text.rsplit_once(INFO_BEGIN)?.1;
+    let block = after.split_once(INFO_END)?.0;
+    block
+        .lines()
+        .any(|l| l.trim() == "LUCINA-OK")
+        .then_some(block)
+}
+
+/// The markers [`info_cmd`] frames its report with; the end must be a line of its own.
+const INFO_BEGIN: &str = "LUCINA-INFO-BEGIN\n";
+const INFO_END: &str = "\nLUCINA-INFO-END";
 
 /// The code of a finished run call: `LUCINA-RC <n>` in its output, `None` without it (the
 /// connection went before the end).
@@ -718,7 +868,7 @@ mod tests {
                 ssh: "s20".into(),
                 probe: "100.89.7.91:8022".into(),
                 shell: "proot-distro login debian -- bash -lc".into(),
-                work_root: "~/lucina-work".into(),
+                work_root: "/root/lucina-work".into(),
                 max_runs: 2,
                 cargo_jobs: 1,
                 timeout_secs: 3600,
@@ -836,6 +986,15 @@ mod tests {
                 "work_root",
             ),
             (
+                "[hosts.h]\nssh = \"h\"\nprobe = \"h:22\"\nwork_root = \"~/lucina-work\"\n"
+                    .to_string(),
+                "work_root",
+            ),
+            (
+                "[hosts.h]\nssh = \"h\"\nprobe = \"h:22\"\nwork_root = \"/w/$HOME\"\n".to_string(),
+                "work_root",
+            ),
+            (
                 "[hosts.\"S 20\"]\nssh = \"h\"\nprobe = \"h:22\"\nwork_root = \"/w\"\n".to_string(),
                 "name",
             ),
@@ -843,6 +1002,11 @@ mod tests {
             let e = HostTable::parse(&text).unwrap_err();
             assert!(e.contains(why), "{why}: {e}");
         }
+        // Only the coordinator's own paths are spelled with ~: it runs them itself, where its
+        // shell expands them.
+        assert!(
+            HostTable::parse("[hosts.h]\nlocal = true\nwork_root = \"~/lucina-work\"\n").is_ok()
+        );
     }
 
     #[test]
@@ -859,32 +1023,70 @@ mod tests {
         assert_eq!(qoder_model(Some("")), "efficient");
         assert_eq!(qoder_model(Some("ultimate")), "ultimate");
         let a = qoder_args("efficient");
-        let want: Vec<String> = [
+        let head: Vec<String> = [
             "-p",
             "-m",
             "efficient",
             "--output-format",
             "json",
-            "--dangerously-skip-permissions",
-            "--disallowed-tools",
-            "TaskCreate",
-            "--disallowed-tools",
-            "TaskUpdate",
-            "--disallowed-tools",
-            "TaskList",
-            "--disallowed-tools",
-            "TaskGet",
-            "--disallowed-tools",
-            "TodoWrite",
-            "--settings",
-            r#"{"autoMemoryEnabled":false,"autoMemoryUserScopeEnabled":false,"dream":{"enabled":false}}"#,
-            "--strict-mcp-config",
-            "--mcp-config",
-            r#"{"mcpServers":{}}"#,
+            // Nothing is skipped over any more: the worker asks instead, and asks of a list it
+            // may use, on a machine whose owner is not the one who reads the answer.
+            "--permission-mode",
+            "dont_ask",
+            "--tools",
+            "Read,Grep,Glob,Edit,Write,Bash",
         ]
         .map(String::from)
         .to_vec();
-        assert_eq!(a, want);
+        assert_eq!(a[..head.len()], head[..], "{a:?}");
+        let denied: Vec<&str> = a
+            .windows(2)
+            .filter(|w| w[0] == "--disallowed-tools")
+            .map(|w| w[1].as_str())
+            .collect();
+        for t in [
+            "WebFetch",
+            "WebSearch",
+            "Agent",
+            "Skill",
+            "Workflow",
+            "Monitor",
+            "NotebookEdit",
+            "mcp_call",
+            "mcp_get",
+            "mcp_list",
+            "CronCreate",
+            "CronDelete",
+            "CronList",
+            "ScheduleWakeup",
+            "EnterWorktree",
+            "ExitWorktree",
+            "TaskCreate",
+            "TaskUpdate",
+            "TaskList",
+            "TaskGet",
+            "TaskStop",
+            "TodoWrite",
+        ] {
+            assert!(denied.contains(&t), "{t}: {denied:?}");
+        }
+        assert_eq!(denied.len(), 22, "{denied:?}");
+        assert!(
+            !a.iter().any(|s| s.contains("dangerously-skip-permissions")),
+            "{a:?}"
+        );
+        assert!(
+            a.windows(2).any(|w| w[0] == "--settings"
+                && w[1].contains(r#""disableAllHooks":true"#)
+                && w[1].contains(r#""autoMemoryEnabled":false"#)),
+            "{a:?}"
+        );
+        assert!(a.windows(2).any(|w| w[0] == "--strict-mcp-config"), "{a:?}");
+        assert_eq!(
+            a.last().map(String::as_str),
+            Some(r#"{"mcpServers":{}}"#),
+            "{a:?}"
+        );
     }
 
     #[test]
@@ -900,10 +1102,17 @@ mod tests {
         assert!(cmd.contains("'TodoWrite'"), "{cmd}");
         assert!(cmd.contains("LUCINA-RC"), "{cmd}");
         assert!(cmd.contains("is_error"), "{cmd}");
-        // The run directory is under the work root, the home spelled so the shell expands it.
+        // The work root is spelled the way the table gave it: absolute, so the run directory is
+        // the same one agentd asks about afterwards.
+        assert!(!cmd.contains("'//root/lucina-work'"), "{cmd}");
+        assert!(cmd.contains(r#"'/root/lucina-work'/'la-r001-x'"#), "{cmd}");
+        // A ~ root is the coordinator's own, and there the shell expands it.
+        let mut tilde = h.clone();
+        tilde.work_root = "~/lucina-work".into();
         assert!(
-            cmd.contains(r#""$HOME"/'lucina-work'/'la-r001-x'"#),
-            "{cmd}"
+            run_cmd(&tilde, "la-r001-x", "efficient", 900)
+                .contains(r#""$HOME"/'lucina-work'/'la-r001-x'"#),
+            "{tilde:?}"
         );
         let line = remote_line(&h, &cmd);
         assert!(
@@ -918,6 +1127,111 @@ mod tests {
         let mut abs = h.clone();
         abs.work_root = "/srv/work".into();
         assert_eq!(run_dir_expr(&abs, "x"), "'/srv/work'/'x'");
+    }
+
+    #[test]
+    fn the_worker_is_fenced_and_its_home_is_not_the_login_one() {
+        let cmd = run_cmd(&s20(), "la-r001-x", "efficient", 900);
+        // The answer of a run that was never fenced is a claim about the owner's branch from a
+        // machine that has no business making it, so the fence is part of the line itself.
+        assert!(cmd.contains("--permission-mode 'dont_ask'"), "{cmd}");
+        assert!(
+            cmd.contains("--tools 'Read,Grep,Glob,Edit,Write,Bash'"),
+            "{cmd}"
+        );
+        assert!(!cmd.contains("dangerously-skip-permissions"), "{cmd}");
+        // Qoder sees a home of its own: the login home holds ~/.ssh, ~/.config/gh and
+        // ~/.cargo/credentials, and Bash can read whatever HOME points at.
+        assert!(cmd.contains(r#"h="$d/.home""#), "{cmd}");
+        assert!(cmd.contains(r#"HOME="$h""#), "{cmd}");
+        // What the worker does need goes in by name, and nothing else.
+        assert!(cmd.contains(".qoder"), "{cmd}");
+        assert!(cmd.contains("qoder-lane"), "{cmd}");
+        for private in [".ssh", "config/gh", "credentials"] {
+            assert!(!cmd.contains(private), "{private}: {cmd}");
+        }
+        // The brief goes to a file, because a background command of a POSIX shell with no job
+        // control reads /dev/null instead.
+        assert!(cmd.contains(r#"cat > "$d/spec.in""#), "{cmd}");
+        assert!(cmd.contains(r#"< "$d/spec.in""#), "{cmd}");
+        // The pid is written while the run goes on, and the line waits for it.
+        assert!(cmd.contains(r#"pid=$!; echo "$pid" > "$d/pid""#), "{cmd}");
+        assert!(cmd.contains(r#"wait "$pid""#), "{cmd}");
+    }
+
+    #[test]
+    fn the_info_report_is_framed_and_only_the_frame_is_believed() {
+        let info = info_cmd(&s20(), "la-r1-x", "work");
+        assert!(info.contains("echo LUCINA-INFO-BEGIN;"), "{info}");
+        assert!(info.contains("; echo LUCINA-INFO-END"), "{info}");
+        let report = "ws yes\nhead abc\ndirty 0\nexit 3\nLUCINA-OK";
+        let framed = format!("LUCINA-INFO-BEGIN\n{report}\nLUCINA-INFO-END\n");
+        assert_eq!(
+            parse_info(&framed).unwrap(),
+            RemoteInfo {
+                ws: true,
+                head: Some("abc".into()),
+                dirty: 0,
+                exit: RemoteExit::Code(3),
+                branch: None,
+            }
+        );
+        // A login banner that claims the run is alive is read as what it is: noise around the
+        // frame. The last frame wins, which is the one the command printed.
+        let noise = "Welcome to Termux\nbranch main\nhead deadbeef\nexit 0\nLUCINA-OK\n";
+        let lied = format!("{noise}motd says hi\n{framed}");
+        let i = parse_info(&lied).unwrap();
+        assert_eq!(i.exit, RemoteExit::Code(3));
+        assert_eq!(i.branch, None);
+        assert_eq!(i.head.as_deref(), Some("abc"));
+        // Nothing framed, or framed and cut before its end: nothing is believed.
+        assert_eq!(
+            parse_info("ws yes\nhead abc\ndirty 0\nexit 0\nLUCINA-OK\n"),
+            None
+        );
+        assert_eq!(parse_info("LUCINA-INFO-BEGIN\nws yes\nhead abc\n"), None);
+        assert_eq!(parse_info("LUCINA-INFO-BEGIN\nLUCINA-INFO-END\n"), None);
+    }
+
+    #[test]
+    fn what_a_host_says_about_its_disk_and_what_it_threw_away() {
+        let h = s20();
+        let c = space_cmd(&h);
+        assert!(c.contains("mkdir -p '/root/lucina-work'"), "{c}");
+        assert!(c.contains("df -Pk '/root/lucina-work'"), "{c}");
+        // df prints a header, and the numbers are 1024-byte blocks.
+        let df = "Filesystem     1024-blocks      Used Available Capacity Mounted on\n\
+                  /dev/sda1   12247900 10005012 1577436  87% /\n";
+        assert_eq!(parse_space(df), Some(1_577_436));
+        assert_eq!(parse_space(""), None);
+        assert_eq!(parse_space("Filesystem     1024-blocks\n"), None);
+        assert_eq!(
+            parse_space("df: /root/x: No such file or directory\n"),
+            None
+        );
+        assert_eq!(parse_space("/dev/sda1 1 2 notanumber 4% /\n"), None);
+
+        let g = gc_cmd(&h, 1440, &["la-r1-x".to_string(), "la-r2-y".to_string()]);
+        assert!(g.contains("set -f"), "{g}");
+        assert!(g.contains("d='/root/lucina-work'"), "{g}");
+        assert!(
+            g.contains(r#"find "$d" -mindepth 1 -maxdepth 1 -type d -mmin +1440"#),
+            "{g}"
+        );
+        // A live run is never removed, however old its directory looks.
+        assert!(g.contains("set -- 'la-r1-x' 'la-r2-y'"), "{g}");
+        assert!(g.contains("hit=1"), "{g}");
+        assert!(g.contains("if [ \"$hit\" -eq 0 ]"), "{g}");
+        assert!(g.contains("LUCINA-GC"), "{g}");
+        // Nothing to keep is still a well-formed line.
+        assert!(gc_cmd(&h, 60, &[]).contains("set -- ;"), "empty keep");
+        assert_eq!(
+            parse_gc("LUCINA-GC /root/lucina-work/la-r9-z\nLUCINA-OK\n"),
+            Some(vec!["/root/lucina-work/la-r9-z".to_string()])
+        );
+        assert_eq!(parse_gc("LUCINA-OK\n"), Some(vec![]));
+        // A host that did not finish is not reported as having cleaned anything.
+        assert_eq!(parse_gc("LUCINA-GC /root/lucina-work/la-r9-z\n"), None);
     }
 
     #[test]
@@ -971,7 +1285,8 @@ mod tests {
 
     #[test]
     fn what_the_host_says_is_read() {
-        let text = "ws yes\nhead abc123\ndirty 2\nexit 0\nLUCINA-OK\n";
+        let text =
+            "LUCINA-INFO-BEGIN\nws yes\nhead abc123\ndirty 2\nexit 0\nLUCINA-OK\nLUCINA-INFO-END\n";
         assert_eq!(
             parse_info(text),
             Some(RemoteInfo {
@@ -982,19 +1297,20 @@ mod tests {
                 branch: None,
             })
         );
-        let on = "ws yes\nbranch work\nhead abc\ndirty 0\nexit 0\nLUCINA-OK\n";
+        let on = "LUCINA-INFO-BEGIN\nws yes\nbranch work\nhead abc\ndirty 0\nexit 0\nLUCINA-OK\nLUCINA-INFO-END\n";
         assert_eq!(parse_info(on).unwrap().branch.as_deref(), Some("work"));
-        let detached = "ws yes\nbranch \nhead abc\ndirty 0\nexit 0\nLUCINA-OK\n";
+        let detached = "LUCINA-INFO-BEGIN\nws yes\nbranch \nhead abc\ndirty 0\nexit 0\nLUCINA-OK\nLUCINA-INFO-END\n";
         assert_eq!(parse_info(detached).unwrap().branch, None);
-        let running = "ws yes\nhead abc\ndirty 0\nexit running\nLUCINA-OK\n";
+        let running = "LUCINA-INFO-BEGIN\nws yes\nhead abc\ndirty 0\nexit running\nLUCINA-OK\nLUCINA-INFO-END\n";
         assert_eq!(parse_info(running).unwrap().exit, RemoteExit::Running);
-        let none = "ws no\nhead \ndirty 0\nexit none\nLUCINA-OK\n";
+        let none =
+            "LUCINA-INFO-BEGIN\nws no\nhead \ndirty 0\nexit none\nLUCINA-OK\nLUCINA-INFO-END\n";
         let i = parse_info(none).unwrap();
         assert!(!i.ws);
         assert_eq!(i.head, None);
         assert_eq!(i.exit, RemoteExit::Never);
         // Cut off before the marker: nothing is believed.
-        assert_eq!(parse_info("ws yes\nhead abc\n"), None);
+        assert_eq!(parse_info("LUCINA-INFO-BEGIN\nws yes\nhead abc\n"), None);
         assert_eq!(parse_rc("noise\nLUCINA-RC 3\n"), Some(3));
         assert_eq!(parse_rc("LUCINA-RC 0"), Some(0));
         assert_eq!(parse_rc("half a line"), None);
@@ -1067,10 +1383,17 @@ mod tests {
         for t in ["timeout -k", "sha256sum", "wc"] {
             assert!(c.contains(t), "{t}: {c}");
         }
+        // git builds the clone and the bundle; qodercli is the worker. A host without either
+        // cannot take a job, and that has to be said before one is sent.
+        assert!(c.contains("timeout sha256sum wc git qodercli"), "{c}");
         assert_eq!(parse_tools("LUCINA-OK\n"), Some(vec![]));
         assert_eq!(
             parse_tools("motd\nmissing sha256sum\nLUCINA-OK\n"),
             Some(vec!["sha256sum".to_string()])
+        );
+        assert_eq!(
+            parse_tools("missing git\nmissing qodercli\nLUCINA-OK\n"),
+            Some(vec!["git".to_string(), "qodercli".to_string()])
         );
         assert_eq!(parse_tools("missing wc\n"), None);
     }
