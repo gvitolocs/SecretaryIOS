@@ -60,6 +60,16 @@ impl Ran {
 
 /// One run of the script, in a home of its own with only `sh`, `curl` and `jq` around it.
 fn run(home: &Path, args: &[&str], models_url: Option<&str>) -> Ran {
+    let env: Vec<(&str, String)> = models_url
+        .into_iter()
+        .map(|u| ("LUCINACODE_MODELS_URL", u.to_string()))
+        .collect();
+    run_with(home, args, &env)
+}
+
+/// The same, on top of these variables: how a run's `env`, or a shell with a proxy in it, reaches
+/// the script.
+fn run_with(home: &Path, args: &[&str], env: &[(&str, String)]) -> Ran {
     let mut cmd = Command::new("/bin/sh");
     cmd.arg(script())
         .args(args)
@@ -68,10 +78,8 @@ fn run(home: &Path, args: &[&str], models_url: Option<&str>) -> Ran {
         .env(
             "PATH",
             format!("{}/.local/bin:/usr/local/bin:/usr/bin:/bin", home.display()),
-        );
-    if let Some(url) = models_url {
-        cmd.env("LUCINACODE_MODELS_URL", url);
-    }
+        )
+        .envs(env.iter().map(|(k, v)| (*k, v.clone())));
     let out = cmd.output().expect("run the start script");
     Ran {
         code: out.status.code().unwrap_or(-1),
@@ -234,4 +242,91 @@ fn any_other_argument_is_an_error_with_a_usage_line() {
         );
         assert!(r.args().is_empty(), "{args:?} reached oc-cli: {}", r.stdout);
     }
+}
+
+/// A listener's address, the way a proxy is named: scheme and port, no path.
+fn authority(g: &Gateway) -> String {
+    g.url.trim_end_matches("/v1/models").to_string()
+}
+
+#[test]
+fn a_model_url_that_is_not_this_machine_is_not_asked() {
+    // A run sets LUCINACODE_MODELS_URL through its environment (`lagent run --env`, the create
+    // body), so the script holds it to the forms agentd holds `models_url` to and keeps its own
+    // settings when the name is anything else.
+    let home = tempfile::tempdir().unwrap();
+    stand_in(home.path());
+    for url in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://gateway.example.com/v1/models",
+        "https://127.0.0.1:11436/v1/models",
+        "http://localhost.evil.test:11436/v1/models",
+        "file:///etc/passwd",
+        "",
+    ] {
+        let r = run(home.path(), &["--model", "qwen3.8:27b-32k"], Some(url));
+        assert_eq!(r.code, 0, "{url}: {}", r.stderr);
+        assert!(
+            r.stderr.contains("only this machine"),
+            "{url}: {}",
+            r.stderr.replace('\n', " ")
+        );
+        assert_eq!(
+            r.var("OC_CONTEXT_WINDOW").as_deref(),
+            Some("81920"),
+            "{url}"
+        );
+        assert_eq!(
+            r.var("OC_COMPACT_BUFFER").as_deref(),
+            Some("32768"),
+            "{url}"
+        );
+        assert_eq!(r.args(), ["acp"], "{url}");
+    }
+    // The loopback forms still work, `localhost` among them.
+    let gw = Gateway::serving(&models());
+    for url in [gw.url.as_str(), "http://[::1]:11436/v1/models"] {
+        let r = run(home.path(), &["--model", "qwen3.8:27b-32k"], Some(url));
+        assert_eq!(r.code, 0, "{url}: {}", r.stderr);
+        assert!(!r.stderr.contains("only this machine"), "{url}");
+    }
+    assert!(!gw.requests().is_empty(), "the gateway was never asked");
+}
+
+#[test]
+fn the_script_asks_its_gateway_and_not_a_proxy_from_the_environment() {
+    // The gateway answers 32,768 for this model; a proxy in front of it would answer 128. With
+    // every proxy variable of every spelling pointing at the decoy, the ask still lands on the
+    // gateway.
+    let gw = Gateway::serving(&models());
+    let proxy_answer = json!({"data":[{"id":"qwen3.8:27b-32k","context_window":128}]}).to_string();
+    let decoy = Gateway::serving(&proxy_answer);
+    let home = tempfile::tempdir().unwrap();
+    stand_in(home.path());
+    let at = authority(&decoy);
+    let env = [
+        ("LUCINACODE_MODELS_URL", gw.url.clone()),
+        ("HTTP_PROXY", at.clone()),
+        ("http_proxy", at.clone()),
+        ("ALL_PROXY", at.clone()),
+        ("all_proxy", at),
+    ];
+    let r = run_with(home.path(), &["--model", "qwen3.8:27b-32k"], &env);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.var("OC_CONTEXT_WINDOW").as_deref(), Some("32768"));
+    assert_eq!(r.var("OC_COMPACT_BUFFER").as_deref(), Some("13107"));
+    assert_eq!(
+        gw.requests()
+            .iter()
+            .filter(|l| l.starts_with("GET /v1/models"))
+            .count(),
+        1,
+        "gateway: {:?}",
+        gw.requests()
+    );
+    assert_eq!(
+        decoy.requests(),
+        Vec::<String>::new(),
+        "the proxy was asked"
+    );
 }

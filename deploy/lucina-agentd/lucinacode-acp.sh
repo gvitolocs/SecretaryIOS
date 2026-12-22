@@ -9,10 +9,11 @@
 # acp.toml command: OC_MODEL becomes openai/<id>, and when the gateway gives that model a smaller
 # context window than the 81,920 below, the window and the compaction buffer shrink in the same
 # proportion. A gateway that cannot be asked within 2 s leaves today's settings. Set
-# LUCINACODE_MODELS_URL to ask another loopback gateway. Without `--model` this is exactly the
-# script it always was. The id is data, never a command: it is quoted everywhere, and only an id
-# of at most 128 characters made of what agentd advertises (letters, digits, space and
-# `. : _ - /`) is accepted.
+# LUCINACODE_MODELS_URL to ask another gateway on this machine: only the loopback forms agentd
+# accepts for `models_url` are asked, anything else is refused with a message and today's settings
+# stand. Without `--model` this is exactly the script it always was. The id is data, never a
+# command: it is quoted everywhere, and only an id of at most 128 characters made of what agentd
+# advertises (letters, digits, space and `. : _ - /`) is accepted.
 
 usage() {
     echo "usage: lucinacode-acp [--model <id>]" >&2
@@ -40,7 +41,9 @@ done
 
 base_window=81920
 base_buffer=32768
-gateway_models="${LUCINACODE_MODELS_URL:-http://127.0.0.1:11436/v1/models}"
+# Unset is the gateway of the example acp.toml; an empty value is refused below, as agentd refuses
+# an empty `models_url`.
+gateway_models="${LUCINACODE_MODELS_URL-http://127.0.0.1:11436/v1/models}"
 
 export OC_BASE_URL="http://127.0.0.1:11436/v1"
 export OC_MODEL="openai/qwen3.8:27b-q4-72k"
@@ -63,9 +66,20 @@ if [ "$have" = 1 ]; then
         exit 2
     }
     OC_MODEL="openai/$want"
-    window=$(curl -s --max-time 2 "$gateway_models" 2>/dev/null |
-        jq -r --arg id "$want" '.data[]? | select(.id == $id) | .context_window? // empty' 2>/dev/null |
-        head -n 1)
+    # The same forms agentd accepts for `models_url`, and no other address: a run can set
+    # LUCINACODE_MODELS_URL through its environment, and it must not be able to send this script
+    # asking somewhere else. Asked directly (`--noproxy`), and with no redirect to follow.
+    case "$gateway_models" in
+    http://127.0.0.1:* | http://localhost:* | http://\[::1\]:*)
+        window=$(curl -s --fail --max-time 2 --noproxy '*' "$gateway_models" 2>/dev/null |
+            jq -r --arg id "$want" '.data[]? | select(.id == $id) | .context_window? // empty' 2>/dev/null |
+            head -n 1)
+        ;;
+    *)
+        echo "lucinacode-acp: not asking $gateway_models for the context window: only this machine (http://127.0.0.1, http://localhost, http://[::1]) is asked, so $base_window stands" >&2
+        window=""
+        ;;
+    esac
     case "$window" in
     '' | *[!0-9]*) ;;
     *)
