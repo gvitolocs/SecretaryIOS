@@ -22,6 +22,13 @@
 //! sends nothing for its stall time while no tool call and no permission request is open.
 //! The manager then hands the run on like any quota stop (`manager/handoff.rs`).
 //! `LUCINA_AGENTD_ACP_STALL_SECS` overrides every agent's stall time (0 = off).
+//!
+//! **Model list** ([`ModelSource`]): a custom agent may name its `default_model` and a loopback
+//! `models_url` (an OpenAI-style list). `info()` never waits for it: the fetch runs in the
+//! background at startup and again once the cached list is 60 s old and the providers are asked,
+//! a failed fetch keeps the last list, and a new run on a model the list does not carry is refused
+//! before the agent starts. The ask goes to this machine directly: no proxy from the environment,
+//! no redirect, and `localhost` pinned to the loopback addresses ([`models_client`]).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -118,6 +125,12 @@ pub struct CustomAcp {
     /// The agent's own error log, for usage limits it never reports over ACP.
     #[serde(default)]
     pub error_log: Option<String>,
+    /// The model a run gets when it asks for none; advertised with `isDefault`.
+    #[serde(default)]
+    pub default_model: Option<String>,
+    /// An OpenAI-style model list the agent advertises, loopback only ([`loopback_models_url`]).
+    #[serde(default)]
+    pub models_url: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -126,7 +139,32 @@ struct CustomFile {
     agents: std::collections::BTreeMap<String, CustomAcp>,
 }
 
-/// The custom ACP agents whose program exists, as providers.
+/// How an `acp.toml` `models_url` has to look: only a gateway on this machine is asked, and
+/// never with credentials. `MODELS_URL_RULE` is what the reader says when it refuses one.
+const MODELS_URL_RULE: &str =
+    "models_url must be an http:// URL on 127.0.0.1, localhost or [::1] with no user info";
+
+/// The loopback `models_url` of an agent, or `None` when it names anything else (another host,
+/// `https`, a host that merely starts with `localhost`, user info, a non-URL).
+///
+/// `localhost` is kept as a form an owner may write, because that is what a gateway on this machine
+/// reads as, and it is never resolved by name: [`models_client`] pins it to the loopback addresses
+/// with [`LoopbackDns`], so the name cannot be pointed at another host by `/etc/hosts` or a
+/// resolver answer.
+fn loopback_models_url(raw: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    if url.scheme() != "http" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    // An IPv6 host is written between brackets in the URL.
+    let host = url.host_str()?.trim_matches(|c| c == '[' || c == ']');
+    match host {
+        "127.0.0.1" | "localhost" | "::1" => Some(url.to_string()),
+        _ => None,
+    }
+}
+
+/// The custom agents whose program exists, as providers.
 pub fn custom(registry: &Registry) -> Vec<Arc<dyn Provider>> {
     let path = PathBuf::from(std::env::var("HOME").unwrap_or_default())
         .join(".config/lucina-agentd/acp.toml");
@@ -140,26 +178,431 @@ pub fn custom(registry: &Registry) -> Vec<Arc<dyn Provider>> {
             return Vec::new();
         }
     };
+    providers_from(file, registry)
+}
+
+/// The agents of a read `acp.toml`, as providers. One whose `models_url` is not loopback is
+/// refused here with a single warning and keeps advertising only its `default_model`.
+fn providers_from(file: CustomFile, registry: &Registry) -> Vec<Arc<dyn Provider>> {
     file.agents
         .into_iter()
         .filter_map(|(id, agent)| {
             let (program, args) = agent.command.split_first()?;
             let bin = resolve_program(program)?;
-            Some(Arc::new(AcpProvider {
+            let provider = AcpProvider {
                 id: id.clone(),
                 label: agent.label.unwrap_or_else(|| id.clone()),
                 bin,
                 args: args.to_vec(),
-                default_model: None,
+                default_model: agent.default_model.clone(),
                 client_meta: None,
                 registry: Some(registry.clone()),
                 stall: stall_override()
                     .unwrap_or(agent.stall_secs.map(Duration::from_secs))
                     .filter(|d| !d.is_zero()),
                 error_log: agent.error_log.as_deref().map(expand_home),
-            }) as Arc<dyn Provider>)
+            };
+            let url = match agent.models_url.as_deref() {
+                Some(raw) => match loopback_models_url(raw) {
+                    Some(url) => url,
+                    None => {
+                        tracing::warn!(
+                            agent = %provider.id,
+                            models_url = %raw,
+                            rule = MODELS_URL_RULE,
+                            "refusing acp.toml models_url: the agent advertises only its default_model"
+                        );
+                        return Some(Arc::new(provider) as Arc<dyn Provider>);
+                    }
+                },
+                None => return Some(Arc::new(provider) as Arc<dyn Provider>),
+            };
+            Some(ModelSource::wrap(provider, url))
         })
         .collect()
+}
+
+/// How long a cached model list is used before somebody asking for the providers re-arms the
+/// background fetch.
+const MODELS_TTL: Duration = Duration::from_secs(60);
+/// How long the gateway may take to answer; a fetch that outstays it keeps the last list.
+const MODELS_TIMEOUT: Duration = Duration::from_secs(2);
+/// The whole answer is read up to here, however the gateway frames it.
+const MODELS_MAX_BYTES: usize = 256 * 1024;
+/// At most this many models are advertised.
+const MODELS_MAX: usize = 64;
+/// An advertised id is at most this many bytes, of these characters.
+const MODEL_ID_MAX_BYTES: usize = 128;
+
+/// An id the gateway reports that can be advertised and handed to a start script as data:
+/// non-empty, bounded, and letters, digits, space and `. : _ - /`.
+fn model_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MODEL_ID_MAX_BYTES
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | ':' | '_' | '-' | '/'))
+}
+
+/// One model of a gateway's list.
+#[derive(Debug, Clone, PartialEq)]
+struct GatewayModel {
+    id: String,
+    description: Option<String>,
+}
+
+/// What a `models_url` answered last.
+#[derive(Default)]
+struct CacheState {
+    /// When the list was last fetched or tried, whatever came of it.
+    tried_at: Option<Instant>,
+    /// The last good list; a failed fetch keeps it.
+    models: Vec<GatewayModel>,
+    /// `"ok"` or the last error, so a failure is logged once per change of state, not per ask.
+    outcome: Option<String>,
+    fetching: bool,
+}
+
+/// The model list of one custom agent, fetched off the request path from its loopback gateway.
+struct ModelCache {
+    agent: String,
+    url: String,
+    default_model: Option<String>,
+    state: Mutex<CacheState>,
+}
+
+impl ModelCache {
+    fn lock(&self) -> std::sync::MutexGuard<'_, CacheState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Starts a background fetch when the cached list is older than [`MODELS_TTL`] and none is
+    /// running. Returns at once: `info()` calls it, so a stale list is renewed by the asking
+    /// itself and the daemon's first provider registration starts the first fetch.
+    fn kick(self: &Arc<Self>) {
+        let mut st = self.lock();
+        if st.fetching || st.tried_at.is_some_and(|t| t.elapsed() < MODELS_TTL) {
+            return;
+        }
+        // With no runtime around (the CLI, a plain unit test) nothing can run in the background.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        st.fetching = true;
+        drop(st);
+        let this = self.clone();
+        tokio::spawn(async move {
+            // Whatever ends the task — its answer, a panic, a runtime taking the task away — the
+            // fetch is over with, and the next ask can start a new one.
+            let _finished = FetchGuard {
+                cache: this.clone(),
+            };
+            this.record(fetch_models(&this.url).await);
+        });
+    }
+
+    /// Stores the outcome of a fetch: a good list replaces the cached one, a failure keeps the
+    /// last good list. Logging happens once per change of state, not once per ask. The `fetching`
+    /// flag is [`FetchGuard`]'s to clear, so it falls even when this never runs.
+    fn record(&self, result: Result<Vec<GatewayModel>, String>) {
+        let mut st = self.lock();
+        st.tried_at = Some(Instant::now());
+        let error = match result {
+            Ok(models) => {
+                st.models = models;
+                None
+            }
+            Err(e) => Some(e),
+        };
+        let outcome = error.clone().unwrap_or_else(|| "ok".to_string());
+        if st.outcome.as_deref() == Some(outcome.as_str()) {
+            return;
+        }
+        st.outcome = Some(outcome);
+        let models = st.models.len();
+        drop(st);
+        match error {
+            None => tracing::info!(
+                agent = %self.agent,
+                url = %self.url,
+                models,
+                "fetched the agent's model list"
+            ),
+            Some(e) => tracing::warn!(
+                agent = %self.agent,
+                url = %self.url,
+                error = %e,
+                models,
+                "model list not fetched: keeping the last one"
+            ),
+        }
+    }
+
+    /// What `lagent providers --json` shows: the cached list in the gateway's order, with the
+    /// default model first when the gateway does not carry it.
+    fn advertised(&self) -> Vec<ModelInfo> {
+        let st = self.lock();
+        self.advertised_of(&st)
+    }
+
+    /// The same, from cached state already held: one lock serves a report and a judgement, so a
+    /// fetch landing in between cannot have them disagree.
+    fn advertised_of(&self, st: &CacheState) -> Vec<ModelInfo> {
+        let mut out: Vec<ModelInfo> = st
+            .models
+            .iter()
+            .map(|m| ModelInfo {
+                id: m.id.clone(),
+                label: m.id.clone(),
+                description: m.description.clone(),
+                is_default: self.default_model.as_deref() == Some(m.id.as_str()),
+                is_selectable: true,
+                default_thinking_option_id: None,
+            })
+            .collect();
+        if let Some(d) = &self.default_model {
+            if !out.iter().any(|m| m.id == *d) {
+                out.insert(
+                    0,
+                    ModelInfo {
+                        id: d.clone(),
+                        label: d.clone(),
+                        description: None,
+                        is_default: true,
+                        is_selectable: true,
+                        default_thinking_option_id: None,
+                    },
+                );
+            }
+        }
+        out
+    }
+
+    /// The ids a new run's model is judged against, or `None` when there is no gateway list to
+    /// judge against: an empty answer is no list, so it never refuses a run that offers nothing.
+    fn judged(&self) -> Option<Vec<String>> {
+        let st = self.lock();
+        if st.models.is_empty() {
+            return None;
+        }
+        Some(self.advertised_of(&st).into_iter().map(|m| m.id).collect())
+    }
+}
+
+/// Clears the cache's `fetching` flag when the fetch task is done with, however it got there: a
+/// task that dies before it records an outcome cannot otherwise leave the list unfetched for the
+/// life of the process.
+struct FetchGuard {
+    cache: Arc<ModelCache>,
+}
+
+impl Drop for FetchGuard {
+    fn drop(&mut self) {
+        self.cache.lock().fetching = false;
+    }
+}
+
+/// A custom agent that said where its models come from (`models_url` in `acp.toml`): it
+/// advertises that gateway's list, refreshed in the background, and refuses a new run on a model
+/// the list does not carry before anything is spawned.
+pub struct ModelSource {
+    provider: AcpProvider,
+    cache: Arc<ModelCache>,
+}
+
+impl ModelSource {
+    /// `provider` behind the model list of the loopback `url`.
+    pub fn wrap(provider: AcpProvider, url: String) -> Arc<dyn Provider> {
+        let cache = Arc::new(ModelCache {
+            agent: provider.id.clone(),
+            url,
+            default_model: provider.default_model.clone(),
+            state: Mutex::new(CacheState::default()),
+        });
+        Arc::new(ModelSource { provider, cache })
+    }
+
+    /// A model outside the advertised list is refused before the agent starts. Only an agent with
+    /// a cached list judges models, and the list is read once for the whole check. The message
+    /// says which model and where the list came from.
+    fn guard(&self, config: &SessionConfig) -> Result<(), ProviderError> {
+        let Some(want) = config
+            .model
+            .as_deref()
+            .or(self.provider.default_model.as_deref())
+        else {
+            return Ok(());
+        };
+        let ids = match self.cache.judged() {
+            Some(ids) => ids,
+            None => return Ok(()),
+        };
+        if ids.iter().any(|id| id == want) {
+            return Ok(());
+        }
+        Err(ProviderError::new(format!(
+            "{}: cannot use model \"{want}\": it is not in the model list from {} (offered: {})",
+            self.provider.id,
+            self.cache.url,
+            ids.join(", ")
+        )))
+    }
+}
+
+#[async_trait]
+impl Provider for ModelSource {
+    fn info(&self) -> ProviderInfo {
+        let mut info = self.provider.info();
+        // Never waits for the gateway: the cached list is what is reported, and asking re-arms
+        // the background fetch when it has gone stale.
+        self.cache.kick();
+        info.models = self.cache.advertised();
+        info
+    }
+
+    async fn create_session(
+        &self,
+        config: SessionConfig,
+        events: EventSink,
+    ) -> Result<Arc<dyn Session>, ProviderError> {
+        self.guard(&config)?;
+        self.provider.create_session(config, events).await
+    }
+
+    /// A resume carries the model its session was created with and the person cannot choose
+    /// another one, so it is not judged against today's list: a model the gateway has retired
+    /// would otherwise make that session impossible to open again. The agent asks the gateway for
+    /// the model it was given, and a model that is truly gone fails there, as a turn the agent
+    /// reports an error for, with its earlier timeline left as it is.
+    async fn resume_session(
+        &self,
+        handle: &PersistenceHandle,
+        config: SessionConfig,
+        events: EventSink,
+    ) -> Result<Arc<dyn Session>, ProviderError> {
+        self.provider.resume_session(handle, config, events).await
+    }
+}
+
+/// The HTTP client for a model list: this machine only, with no credentials, no proxy, no
+/// redirect, and [`MODELS_TIMEOUT`] for the whole call.
+///
+/// `proxy` is the proxy a caller would send the request through — what a `*_PROXY` variable in
+/// the environment of the daemon would be. It goes on the builder and is then cleared:
+/// `.no_proxy()` empties the proxy list (reqwest `ClientBuilder::no_proxy`), so the loopback URL
+/// is contacted directly however the environment is written. A test names a proxy to see that.
+///
+/// A client that cannot be built (no TLS backend, no resolver configuration) is an error for the
+/// fetch to report, which the cache records like any other failed fetch. There is no fallback
+/// client: reqwest's default one has no timeout, no connect timeout and follows redirects, which
+/// are the three limits this fetch promises.
+fn models_client(proxy: Option<&str>) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(MODELS_TIMEOUT)
+        .connect_timeout(MODELS_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(LoopbackDns));
+    if let Some(proxy) = proxy {
+        match reqwest::Proxy::all(proxy) {
+            Ok(p) => builder = builder.proxy(p),
+            Err(e) => return Err(format!("{proxy} is not a usable proxy: {e}")),
+        }
+    }
+    builder
+        .no_proxy()
+        .build()
+        .map_err(|e| format!("the model list has no HTTP client: {e}"))
+}
+
+/// The resolver of [`models_client`]: only this machine has a model list. `localhost` is pinned to
+/// the loopback addresses instead of being trusted to the system resolver, and no other name is
+/// resolved at all. A URL whose host is `127.0.0.1` or `[::1]` is an address already and never
+/// comes here.
+struct LoopbackDns;
+
+impl reqwest::dns::Resolve for LoopbackDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let name = name.as_str().trim_end_matches('.');
+        if name != "localhost" {
+            let refused: Box<dyn std::error::Error + Send + Sync> = format!(
+                "{name} is not this machine, and only this machine is asked for its model list"
+            )
+            .into();
+            return Box::pin(std::future::ready(Err(refused)));
+        }
+        // The port of the URL wins over these (reqwest `Resolve`); `0` stands for "any".
+        let addrs: reqwest::dns::Addrs = Box::new(
+            vec![
+                std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
+            ]
+            .into_iter(),
+        );
+        Box::pin(std::future::ready(Ok(addrs)))
+    }
+}
+
+/// Asks `url` for its OpenAI-style model list and reads the answer up to [`MODELS_MAX_BYTES`].
+async fn fetch_models(url: &str) -> Result<Vec<GatewayModel>, String> {
+    fetch_models_with(&models_client(None)?, url).await
+}
+
+/// The fetch of [`fetch_models`] on a client built elsewhere, so a test can hand it the proxy the
+/// environment would have named.
+async fn fetch_models_with(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Vec<GatewayModel>, String> {
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("{url} answered nothing: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("{url} answered HTTP {}", resp.status().as_u16()));
+    }
+    use futures_util::StreamExt;
+    let mut body: Vec<u8> = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("reading {url}: {e}"))?;
+        if body.len() + chunk.len() > MODELS_MAX_BYTES {
+            return Err(format!(
+                "{url} sent more than {} KiB",
+                MODELS_MAX_BYTES / 1024
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    parse_models(&body)
+}
+
+/// The bounded ids of an answer, in the gateway's order, each once.
+fn parse_models(body: &[u8]) -> Result<Vec<GatewayModel>, String> {
+    let value: Value =
+        serde_json::from_slice(body).map_err(|e| format!("the model list is not JSON: {e}"))?;
+    let entries = value["data"]
+        .as_array()
+        .ok_or_else(|| "the model list carries no \"data\" array".to_string())?;
+    let mut out: Vec<GatewayModel> = Vec::new();
+    for entry in entries {
+        if out.len() >= MODELS_MAX {
+            break;
+        }
+        let Some(id) = entry["id"].as_str().filter(|id| model_id_ok(id)) else {
+            continue;
+        };
+        if out.iter().any(|m| m.id == id) {
+            continue;
+        }
+        out.push(GatewayModel {
+            id: id.to_string(),
+            description: entry["context_window"]
+                .as_u64()
+                .map(|n| format!("context {n} tokens")),
+        });
+    }
+    Ok(out)
 }
 
 pub struct AcpProvider {
@@ -1646,5 +2089,799 @@ mod tests {
         assert!(!is_quota_reply(
             "Here is how to upgrade your plan to continue using the API: ..."
         ));
+    }
+
+    // --- the model list of a custom agent (`acp.toml` `default_model`, `models_url`) ---
+
+    /// A loopback HTTP server the test owns: bound on port 0, it answers every request with
+    /// these bytes, or hangs when they are `None`. It writes down the first line of each request it
+    /// is served, which is how a test sees whether an ask came to it or to a proxy instead. `Drop`
+    /// stops it, so a panicking test leaves nothing behind.
+    struct Gateway {
+        url: String,
+        seen: Arc<Mutex<Vec<String>>>,
+        task: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    /// A whole HTTP response: this status line, this body, `Content-Length` framing.
+    fn response(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    impl Gateway {
+        async fn serving(body: String) -> Gateway {
+            Gateway::start(Some(response("200 OK", &body))).await
+        }
+
+        /// Sends exactly these bytes as the answer (a status line with no body included).
+        async fn raw(head: String) -> Gateway {
+            Gateway::start(Some(head)).await
+        }
+
+        /// Accepts and never answers, to test the time limit.
+        async fn hanging() -> Gateway {
+            Gateway::start(None).await
+        }
+
+        /// The first line of each request this listener was served. A proxy is asked the target in
+        /// absolute form (`GET http://127.0.0.1:PORT/v1/models`), the gateway itself in origin form.
+        fn requests(&self) -> Vec<String> {
+            self.seen.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        }
+
+        async fn start(answer: Option<String>) -> Gateway {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("a loopback port");
+            let port = listener.local_addr().unwrap().port();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let serving = seen.clone();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let mut buf = [0u8; 512];
+                    // The request itself is not read further than its first packet.
+                    if let Ok(n) = sock.read(&mut buf).await {
+                        let head = String::from_utf8_lossy(&buf[..n])
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .to_string();
+                        serving.lock().unwrap_or_else(|p| p.into_inner()).push(head);
+                    }
+                    let Some(answer) = &answer else {
+                        // The request stays unanswered until the client gives up on its own.
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(3600)).await;
+                        }
+                    };
+                    let _ = sock.write_all(answer.as_bytes()).await;
+                }
+            });
+            Gateway {
+                url: format!("http://127.0.0.1:{port}/v1/models"),
+                seen,
+                task: Some(task),
+            }
+        }
+    }
+
+    impl Drop for Gateway {
+        fn drop(&mut self) {
+            if let Some(task) = self.task.take() {
+                task.abort();
+            }
+        }
+    }
+
+    /// An agent in `acp.toml` whose program is this file.
+    fn program(dir: &std::path::Path) -> PathBuf {
+        let path = dir.join("lucinacode-acp");
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        path
+    }
+
+    fn providers_of(text: &str, registry: &Registry) -> Vec<Arc<dyn Provider>> {
+        providers_from(toml::from_str::<CustomFile>(text).expect(text), registry)
+    }
+
+    /// The provider of a custom agent behind `url`, with its cache at hand. Its program is
+    /// nowhere, so only a check before the spawn can be seen to pass.
+    fn source_with(url: &str, default: Option<&str>) -> (Arc<ModelCache>, Arc<dyn Provider>) {
+        let provider = AcpProvider {
+            id: "lucinacode".into(),
+            label: "Qwen (LucinaCode)".into(),
+            bin: PathBuf::from("/nonexistent/lucinacode-acp"),
+            args: ["--model", "{model}"]
+                .iter()
+                .map(|a| a.to_string())
+                .collect(),
+            default_model: default.map(str::to_string),
+            client_meta: None,
+            registry: None,
+            stall: None,
+            error_log: None,
+        };
+        let cache = Arc::new(ModelCache {
+            agent: provider.id.clone(),
+            url: url.to_string(),
+            default_model: provider.default_model.clone(),
+            state: Mutex::new(CacheState::default()),
+        });
+        let wrapped = Arc::new(ModelSource {
+            provider,
+            cache: cache.clone(),
+        });
+        (cache, wrapped)
+    }
+
+    /// A cache holding this list, as one fetch would have left it.
+    fn cached(default: Option<&str>, models: &[(&str, Option<u64>)]) -> Arc<ModelCache> {
+        let (cache, _) = source_with("http://127.0.0.1:11436/v1/models", default);
+        cache.record(Ok(models
+            .iter()
+            .map(|(id, window)| GatewayModel {
+                id: (*id).to_string(),
+                description: window.map(|n| format!("context {n} tokens")),
+            })
+            .collect()));
+        cache
+    }
+
+    /// The ids a cache advertises right now.
+    fn ids_of(cache: &ModelCache) -> Vec<String> {
+        cache
+            .advertised()
+            .into_iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>()
+    }
+
+    #[test]
+    fn the_model_list_limits_are_the_promised_ones() {
+        assert_eq!(MODELS_TTL, Duration::from_secs(60));
+        assert_eq!(MODELS_TIMEOUT, Duration::from_secs(2));
+        assert_eq!(MODELS_MAX_BYTES, 256 * 1024);
+        assert_eq!(MODELS_MAX, 64);
+        assert_eq!(MODEL_ID_MAX_BYTES, 128);
+    }
+
+    #[test]
+    fn only_a_loopback_models_url_is_accepted() {
+        for ok in [
+            "http://127.0.0.1:11436/v1/models",
+            "http://localhost:11436/v1/models",
+            "http://[::1]:11436/v1/models",
+        ] {
+            assert_eq!(loopback_models_url(ok).as_deref(), Some(ok), "{ok}");
+        }
+        for no in [
+            "http://tetris:11436/v1/models",
+            "http://10.0.0.5:11436/v1/models",
+            "http://127.0.0.2:11436/v1/models",
+            "https://127.0.0.1:11436/v1/models",
+            "http://localhost.evil.example/v1/models",
+            "http://localhostx:11436/v1/models",
+            "http://user@127.0.0.1:11436/v1/models",
+            "http://user:secret@127.0.0.1:11436/v1/models",
+            "file:///home/nez/models.json",
+            "models.json",
+            "",
+        ] {
+            assert_eq!(loopback_models_url(no), None, "{no}");
+        }
+    }
+
+    #[test]
+    fn acp_toml_reads_the_new_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::open(dir.path()).unwrap();
+        let command = program(dir.path());
+        let providers = providers_of(
+            &format!(
+                "[agents.lucinacode]\n\
+                 label = \"Qwen (LucinaCode)\"\n\
+                 command = [\"{}\", \"--model\", \"{{model}}\"]\n\
+                 default_model = \"qwen3.8:27b-q4-72k\"\n\
+                 models_url = \"http://127.0.0.1:11436/v1/models\"\n",
+                command.display()
+            ),
+            &registry,
+        );
+        assert_eq!(providers.len(), 1);
+        let info = providers[0].info();
+        assert_eq!(info.id, "lucinacode");
+        assert_eq!(info.label, "Qwen (LucinaCode)");
+        // Before the first fetch the cache holds only the default model.
+        assert_eq!(
+            serde_json::to_value(&info.models).unwrap(),
+            json!([{"id":"qwen3.8:27b-q4-72k","label":"qwen3.8:27b-q4-72k",
+                    "isDefault":true,"isSelectable":true}])
+        );
+        // An agent without the new keys (the other custom ones) advertises nothing, as before.
+        let plain = providers_of(
+            &format!(
+                "[agents.mistral]\nlabel = \"Mistral\"\ncommand = [\"{}\"]\n",
+                command.display()
+            ),
+            &registry,
+        );
+        assert_eq!(plain.len(), 1);
+        assert!(plain[0].info().models.is_empty());
+        // An agent whose program is not there is still no provider.
+        assert!(providers_of(
+            "[agents.gone]\ncommand = [\"/nonexistent/gone\"]\n",
+            &registry
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn a_refused_models_url_leaves_the_agent_working_with_its_default_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::open(dir.path()).unwrap();
+        let command = program(dir.path());
+        let providers = providers_of(
+            &format!(
+                "[agents.lucinacode]\ncommand = [\"{}\"]\n\
+                 default_model = \"qwen3.8:27b-q4-72k\"\n\
+                 models_url = \"https://gateway.example.com/v1/models\"\n",
+                command.display()
+            ),
+            &registry,
+        );
+        assert_eq!(providers.len(), 1);
+        let ids: Vec<String> = providers[0]
+            .info()
+            .models
+            .iter()
+            .map(|m| m.id.clone())
+            .collect();
+        assert_eq!(ids, ["qwen3.8:27b-q4-72k"]);
+        // It is a plain agent: asking again changes nothing, because nothing is ever fetched.
+        assert_eq!(providers[0].info().models.len(), 1);
+    }
+
+    #[test]
+    fn the_chosen_model_goes_on_the_launch_command_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = program(dir.path());
+        let file: CustomFile = toml::from_str(&format!(
+            "[agents.lucinacode]\ncommand = [\"{}\", \"--model\", \"{{model}}\"]\n\
+             default_model = \"qwen3.8:27b-q4-72k\"\n",
+            command.display()
+        ))
+        .unwrap();
+        let agent = file.agents.get("lucinacode").unwrap();
+        let provider = AcpProvider {
+            id: "lucinacode".into(),
+            label: "Qwen (LucinaCode)".into(),
+            bin: command.clone(),
+            // What `custom` takes out of `command`, after the program.
+            args: agent.command[1..].to_vec(),
+            default_model: agent.default_model.clone(),
+            client_meta: None,
+            registry: None,
+            stall: None,
+            error_log: None,
+        };
+        // The model is applied at launch, so ACP is left alone with it.
+        assert!(provider.model_in_args());
+        assert_eq!(
+            provider.launch_args(Some("qwen3.8:27b-32k")),
+            ["--model", "qwen3.8:27b-32k"]
+        );
+        assert_eq!(
+            provider.model_to_set_over_acp(Some("qwen3.8:27b-32k")),
+            None
+        );
+        // A run that asks for none gets the default, as `start` resolves it.
+        let asked = None.or_else(|| provider.default_model.clone());
+        assert_eq!(
+            provider.launch_args(asked.as_deref()),
+            ["--model", "qwen3.8:27b-q4-72k"]
+        );
+    }
+
+    #[test]
+    fn the_cached_list_is_what_the_provider_advertises() {
+        let cache = cached(
+            Some("qwen3.8:27b-q4-72k"),
+            &[
+                ("qwen3.8:27b-q4-72k", Some(122880)),
+                ("qwen3.8:27b-32k", Some(32768)),
+                ("qwen tiny", None),
+            ],
+        );
+        // The gateway's order, each once, with its context window as the description.
+        assert_eq!(
+            serde_json::to_value(cache.advertised()).unwrap(),
+            json!([
+                {"id":"qwen3.8:27b-q4-72k","label":"qwen3.8:27b-q4-72k",
+                 "description":"context 122880 tokens","isDefault":true,"isSelectable":true},
+                {"id":"qwen3.8:27b-32k","label":"qwen3.8:27b-32k",
+                 "description":"context 32768 tokens","isDefault":false,"isSelectable":true},
+                {"id":"qwen tiny","label":"qwen tiny",
+                 "isDefault":false,"isSelectable":true}])
+        );
+        // A default the gateway does not carry is still advertised, and first.
+        let other = cached(Some("qwen-default"), &[("a", None)]);
+        assert_eq!(ids_of(&other), ["qwen-default", "a"]);
+        // A failed fetch keeps the last good list.
+        other.record(Err("no answer".into()));
+        assert_eq!(ids_of(&other), ["qwen-default", "a"]);
+        // Nothing cached yet: only the default, or nothing at all, and nothing to judge against.
+        let (empty, _) = source_with("http://127.0.0.1:11436/v1/models", Some("d"));
+        assert_eq!(empty.advertised().len(), 1);
+        assert_eq!(empty.judged(), None);
+        let (none, _) = source_with("http://127.0.0.1:11436/v1/models", None);
+        assert!(none.advertised().is_empty());
+    }
+
+    #[test]
+    fn only_clean_ids_of_the_gateways_list_are_advertised() {
+        // Duplicates once; an id over 128 bytes, with a forbidden character, empty or not a
+        // string, is skipped; at most 64 of them.
+        let good = json!({"data":[
+            {"id":"a","context_window":122880},{"id":"b"},{"id":"a","context_window":1}]})
+        .to_string();
+        assert_eq!(
+            parse_models(good.as_bytes()).unwrap(),
+            vec![
+                GatewayModel {
+                    id: "a".into(),
+                    description: Some("context 122880 tokens".into())
+                },
+                GatewayModel {
+                    id: "b".into(),
+                    description: None
+                }
+            ]
+        );
+        let many = json!({"data": (0..100)
+            .map(|i| json!({"id": format!("m{i}")}))
+            .collect::<Vec<Value>>()})
+        .to_string();
+        assert_eq!(parse_models(many.as_bytes()).unwrap().len(), MODELS_MAX);
+        let edge = json!({"data":[{"id":"x".repeat(MODEL_ID_MAX_BYTES)}]}).to_string();
+        assert_eq!(parse_models(edge.as_bytes()).unwrap().len(), 1);
+        let dirty = json!({"data":[
+            {"id": "x".repeat(MODEL_ID_MAX_BYTES + 1)},
+            {"id":"qwen; rm -rf /"},
+            {"id":"qwen\t3"},
+            {"id":"qwen?mark"},
+            {"id":7},
+            {"id":""},
+            {"name":"no id"},
+            {"id":"ok 1.2_3:4/5"},
+            {"id":"tail"}]})
+        .to_string();
+        assert_eq!(
+            parse_models(dirty.as_bytes())
+                .unwrap()
+                .into_iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>(),
+            ["ok 1.2_3:4/5", "tail"]
+        );
+        assert!(parse_models(b"<html>nope</html>")
+            .unwrap_err()
+            .contains("not JSON"));
+        assert!(parse_models(json!({"models": []}).to_string().as_bytes())
+            .unwrap_err()
+            .contains("data"));
+        assert!(model_id_ok("qwen3.8:27b-q4-72k"));
+        assert!(!model_id_ok("qwen3.8:27b-q4-72k; rm -rf /"));
+    }
+
+    #[tokio::test]
+    async fn the_list_is_read_from_the_gateway_up_to_its_limits() {
+        let ok = Gateway::serving(
+            json!({"object":"list","data":[{"id":"qwen3.8:27b-q4-72k","context_window":122880}]})
+                .to_string(),
+        )
+        .await;
+        assert_eq!(
+            fetch_models(&ok.url).await.unwrap(),
+            vec![GatewayModel {
+                id: "qwen3.8:27b-q4-72k".into(),
+                description: Some("context 122880 tokens".into())
+            }]
+        );
+        // An answer over 256 KiB is refused while it is read, not after.
+        let big = Gateway::serving(format!(
+            "{{\"data\":[{{\"id\":\"a\",\"pad\":\"{}\"}}]}}",
+            "a".repeat(MODELS_MAX_BYTES)
+        ))
+        .await;
+        assert!(fetch_models(&big.url).await.unwrap_err().contains("KiB"));
+        // A redirect is not followed; an error status is not a list; an answer that is not
+        // JSON is not a list.
+        let redirect = Gateway::raw(
+            "HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:1/elsewhere\r\ncontent-length: 0\r\n\r\n"
+                .into(),
+        )
+        .await;
+        assert!(fetch_models(&redirect.url)
+            .await
+            .unwrap_err()
+            .contains("302"));
+        let broken = Gateway::raw(response("500 Internal Server Error", "boom")).await;
+        assert!(fetch_models(&broken.url).await.unwrap_err().contains("500"));
+        let html = Gateway::serving("<html>nope</html>".into()).await;
+        assert!(fetch_models(&html.url)
+            .await
+            .unwrap_err()
+            .contains("not JSON"));
+    }
+
+    #[tokio::test]
+    async fn a_gateway_that_never_answers_hits_the_time_limit() {
+        let hung = Gateway::hanging().await;
+        let at = Instant::now();
+        let e = tokio::time::timeout(Duration::from_secs(20), fetch_models(&hung.url))
+            .await
+            .expect("the request gives up on its own")
+            .unwrap_err();
+        assert!(
+            e.contains(&hung.url) || e.to_lowercase().contains("timed out"),
+            "{e}"
+        );
+        assert!(at.elapsed() <= MODELS_TIMEOUT + Duration::from_secs(1));
+    }
+
+    /// The model ids a provider advertises right now.
+    fn advertised_ids(provider: &Arc<dyn Provider>) -> Vec<String> {
+        provider.info().models.into_iter().map(|m| m.id).collect()
+    }
+
+    #[tokio::test]
+    async fn info_returns_the_cache_and_never_waits_for_the_gateway() {
+        let hung = Gateway::hanging().await;
+        let (cache, provider) = source_with(&hung.url, Some("qwen3.8:27b-q4-72k"));
+        let at = Instant::now();
+        for _ in 0..5 {
+            // Only the default model: the hanging gateway has never answered.
+            assert_eq!(advertised_ids(&provider), ["qwen3.8:27b-q4-72k"]);
+        }
+        assert!(
+            at.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            at.elapsed()
+        );
+        // Asking five times started exactly one background fetch, and it is still running.
+        assert!(cache.lock().fetching, "the fetch is off the request path");
+    }
+
+    #[tokio::test]
+    async fn a_fresh_list_is_not_fetched_again_and_an_old_one_is() {
+        let hung = Gateway::hanging().await;
+        let (cache, _) = source_with(&hung.url, Some("d"));
+        cache.record(Ok(vec![GatewayModel {
+            id: "a".into(),
+            description: None,
+        }]));
+        cache.kick();
+        assert!(
+            !cache.lock().fetching,
+            "a list younger than a minute is not fetched again"
+        );
+        // Past the minute, the next ask re-arms it.
+        cache.lock().tried_at = Some(Instant::now() - MODELS_TTL - Duration::from_secs(1));
+        cache.kick();
+        assert!(cache.lock().fetching, "an older list is fetched again");
+    }
+
+    #[tokio::test]
+    async fn a_model_outside_the_list_is_refused_before_anything_starts() {
+        let gw = Gateway::serving(
+            json!({"data":[
+                {"id":"qwen3.8:27b-q4-72k","context_window":122880},
+                {"id":"qwen3.8:27b-32k","context_window":32768}]})
+            .to_string(),
+        )
+        .await;
+        let (_cache, provider) = source_with(&gw.url, Some("qwen3.8:27b-q4-72k"));
+        // The list lands through the background fetch that asking arms, not through the ask. Well
+        // past the fetch's own 2 s limit, so a loaded machine cannot make it land too late.
+        let mut ids = advertised_ids(&provider);
+        for _ in 0..400 {
+            if ids.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            ids = advertised_ids(&provider);
+        }
+        // The gateway's order, and nothing else.
+        assert_eq!(ids, ["qwen3.8:27b-q4-72k", "qwen3.8:27b-32k"]);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        // What a run on this model is answered with.
+        async fn ask(provider: &Arc<dyn Provider>, tx: &EventSink, model: Option<&str>) -> String {
+            provider
+                .create_session(
+                    SessionConfig {
+                        cwd: "/nonexistent-workspace".into(),
+                        model: model.map(str::to_string),
+                        ..SessionConfig::default()
+                    },
+                    tx.clone(),
+                )
+                .await
+                .err()
+                .expect("an absent program cannot start")
+                .to_string()
+        }
+        // A model the list does not carry: refused, and the message says which and from where.
+        let e = ask(&provider, &tx, Some("gpt-nope")).await;
+        assert!(e.contains("gpt-nope") && e.contains(&gw.url), "{e}");
+        // A listed model is not refused for its model: it reaches the start itself, which
+        // fails on the agent's absent program and its absent workspace.
+        let e = ask(&provider, &tx, Some("qwen3.8:27b-32k")).await;
+        assert!(!e.contains("model list"), "{e}");
+        // Asking for none is the default model, which the list carries.
+        let e = ask(&provider, &tx, None).await;
+        assert!(!e.contains("model list"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_list_that_was_never_fetched_judges_nothing() {
+        let (cache, provider) = source_with("http://127.0.0.1:1/v1/models", Some("d"));
+        assert_eq!(cache.judged(), None);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let e = provider
+            .create_session(
+                SessionConfig {
+                    cwd: "/nonexistent-workspace".into(),
+                    model: Some("anything".into()),
+                    ..SessionConfig::default()
+                },
+                tx,
+            )
+            .await
+            .err()
+            .expect("an absent program cannot start")
+            .to_string();
+        assert!(!e.contains("model list"), "{e}");
+    }
+
+    /// True when the client asked the gateway itself: the answer is the gateway's, the gateway saw
+    /// an origin-form line, and the proxy saw nothing.
+    async fn went_to_the_gateway(
+        client: &reqwest::Client,
+        target: &Gateway,
+        proxy: &Gateway,
+    ) -> bool {
+        let ok = client
+            .get(target.url.as_str())
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success());
+        let direct = target
+            .requests()
+            .iter()
+            .any(|l| l.starts_with("GET /v1/models"));
+        let diverted = proxy
+            .requests()
+            .iter()
+            .any(|l| l.starts_with(&format!("GET {}", target.url)));
+        ok && direct && !diverted
+    }
+
+    /// Where this listener would be as a proxy: its scheme and port, with no path.
+    fn proxy_at(g: &Gateway) -> String {
+        g.url.trim_end_matches("/v1/models").to_string()
+    }
+
+    #[tokio::test]
+    async fn a_proxy_in_the_environment_never_carries_the_model_list() {
+        let gw =
+            Gateway::serving(json!({"data": [{"id": "qwen3.8:27b-q4-72k"}]}).to_string()).await;
+        let decoy =
+            Gateway::serving(json!({"data":[{"id":"the-protrys-model"}]}).to_string()).await;
+        // What the daemon asks with, and what an environment naming a proxy would ask with: the
+        // client is built from a proxy in both cases, so nothing here depends on changing the
+        // environment of the test process.
+        let client = models_client(Some(&proxy_at(&decoy))).expect("a model-list client");
+        assert!(
+            went_to_the_gateway(&client, &gw, &decoy).await,
+            "gateway: {:?} proxy: {:?}",
+            gw.requests(),
+            decoy.requests()
+        );
+        // The fetch through the one function the daemon uses gives the gateway's own list.
+        let models = fetch_models(&gw.url).await.unwrap();
+        assert_eq!(
+            models.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            ["qwen3.8:27b-q4-72k"]
+        );
+        assert_eq!(
+            decoy.requests(),
+            Vec::<String>::new(),
+            "the proxy was asked"
+        );
+        // The control: a client left to honour its proxy hands the whole target URL to it, which is
+        // exactly what the loopback rule forbids.
+        let obeying = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(proxy_at(&decoy)).unwrap())
+            .timeout(MODELS_TIMEOUT)
+            .build()
+            .unwrap();
+        let e = fetch_models_with(&obeying, &gw.url).await.unwrap();
+        assert_eq!(
+            e.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            ["the-protrys-model"]
+        );
+        assert!(
+            decoy
+                .requests()
+                .iter()
+                .any(|l| l.starts_with(&format!("GET {}", gw.url))),
+            "the proxy never saw the target: {:?}",
+            decoy.requests()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_model_list_ask_of_a_name_goes_to_this_machine() {
+        let gw = Gateway::serving(json!({"data": [{"id": "a"}]}).to_string()).await;
+        let client = models_client(None).unwrap();
+        // The listener is bound on 127.0.0.1 and the URL is written with the name: the pinned
+        // `localhost` reaches it.
+        let by_name = gw.url.replace("127.0.0.1", "localhost");
+        assert_eq!(fetch_models_with(&client, &by_name).await.unwrap().len(), 1);
+        assert!(
+            gw.requests()
+                .iter()
+                .any(|l| l.starts_with("GET /v1/models")),
+            "{:?}",
+            gw.requests()
+        );
+    }
+
+    /// The pin itself, seen at the resolver: `localhost` is this machine and no other name is
+    /// answered at all, so neither a rewritten `/etc/hosts` nor a resolver answer can take the ask
+    /// somewhere else.
+    #[tokio::test]
+    async fn only_localhost_has_a_name_the_list_can_come_from() {
+        use std::net::IpAddr;
+        use std::str::FromStr;
+        let asked = |name: &str| {
+            let name = reqwest::dns::Name::from_str(name).unwrap();
+            reqwest::dns::Resolve::resolve(&LoopbackDns, name)
+        };
+        let addrs: Vec<IpAddr> = asked("localhost").await.unwrap().map(|a| a.ip()).collect();
+        assert!(
+            addrs.iter().all(IpAddr::is_loopback) && !addrs.is_empty(),
+            "{addrs:?}"
+        );
+        for name in [
+            "gateway.example.com",
+            "localhost.evil.test",
+            "tetris",
+            "example.com",
+        ] {
+            let e = asked(name)
+                .await
+                .err()
+                .expect("a name that is not this machine has no answer")
+                .to_string();
+            assert!(e.contains("only this machine is asked"), "{name}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_client_that_cannot_be_built_is_a_failed_fetch() {
+        // No fallback client, so nothing can quietly fetch without the three limits: what the
+        // builder cannot do is an error the cache records like any other failed fetch.
+        let e = models_client(Some("not a proxy url")).expect_err("garbage is not a proxy");
+        assert!(e.contains("not a usable proxy"), "{e}");
+        let cache = cached(Some("d"), &[("a", None)]);
+        cache.record(Err(e));
+        assert_eq!(ids_of(&cache), ["d", "a"], "the last good list stands");
+    }
+
+    #[tokio::test]
+    async fn a_fetch_task_that_ends_without_recording_frees_the_cache() {
+        let hung = Gateway::hanging().await;
+        let (cache, _) = source_with(&hung.url, Some("d"));
+        // A fetch under way, as `kick` leaves it.
+        cache.lock().fetching = true;
+        let task = {
+            let cache = cache.clone();
+            tokio::spawn(async move {
+                let _finished = FetchGuard {
+                    cache: cache.clone(),
+                };
+                // The task is taken away before it can record anything, as a panic or a runtime
+                // shutting down would leave it.
+                std::future::pending::<()>().await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(cache.lock().fetching);
+        task.abort();
+        let _ = task.await;
+        assert!(
+            !cache.lock().fetching,
+            "a dead task left the cache fetching for ever"
+        );
+        // So the next ask fetches again.
+        cache.lock().tried_at = Some(Instant::now() - MODELS_TTL - Duration::from_secs(1));
+        cache.kick();
+        assert!(cache.lock().fetching);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_left_the_list_does_not_close_an_existing_session() {
+        let gw = Gateway::serving(json!({"data": [{"id": "qwen-new"}]}).to_string()).await;
+        let (cache, provider) = source_with(&gw.url, Some("qwen-new"));
+        // Wait for the gateway list itself, not for a count the default alone can also give.
+        for _ in 0..400 {
+            if cache.judged().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            provider.info();
+        }
+        assert_eq!(advertised_ids(&provider), ["qwen-new"]);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let config = SessionConfig {
+            cwd: "/nonexistent-workspace".into(),
+            model: Some("qwen-retired".into()),
+            ..SessionConfig::default()
+        };
+        // A new run on it is refused, naming the model and where the list came from.
+        let e = provider
+            .create_session(config.clone(), tx.clone())
+            .await
+            .err()
+            .expect("an absent program cannot start")
+            .to_string();
+        assert!(e.contains("qwen-retired") && e.contains(&gw.url), "{e}");
+        // The session that was started with it still opens: its record carries that model and the
+        // person cannot choose another one on a resume.
+        let handle = PersistenceHandle {
+            provider: "lucinacode".into(),
+            session_id: "ses_1".into(),
+            native_handle: None,
+            metadata: None,
+        };
+        let e = provider
+            .resume_session(&handle, config, tx)
+            .await
+            .err()
+            .expect("an absent program cannot resume")
+            .to_string();
+        assert!(!e.contains("model list"), "the resume was refused: {e}");
+    }
+
+    #[tokio::test]
+    async fn a_gateway_list_that_came_back_empty_refuses_nothing() {
+        // One read under one lock: an empty list is no list, so it never refuses a run with an
+        // `offered:` message that offers nothing.
+        let cache = cached(Some("d"), &[]);
+        assert_eq!(cache.judged(), None);
+        let (_, provider) = source_with("http://127.0.0.1:1/v1/models", Some("d"));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let e = provider
+            .create_session(
+                SessionConfig {
+                    cwd: "/nonexistent-workspace".into(),
+                    model: Some("anything".into()),
+                    ..SessionConfig::default()
+                },
+                tx,
+            )
+            .await
+            .err()
+            .expect("an absent program cannot start")
+            .to_string();
+        assert!(!e.contains("model list"), "{e}");
     }
 }
