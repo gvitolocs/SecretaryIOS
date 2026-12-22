@@ -1,0 +1,26 @@
+[package]
+name = "lucina-garbage-collector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lucina disk & artifact garbage collector: stale cargo targets, worktree artifacts, build caches and /tmp pressure, guarded against live processes"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "lucinagarbagecollector"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = "0.9"
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"

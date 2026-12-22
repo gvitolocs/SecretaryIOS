@@ -1,0 +1,21 @@
+# The nightly disk sweep's clock (LA-C171). Installed with lucinagarbagecollector.service by
+# deploy/lucina-garbage-collector/install.sh.
+[Unit]
+Description=Lucina disk & artifact garbage collector, nightly
+
+[Timer]
+# 03:30 local, named so it stays the owner's night on a host that moves: the host is idle, the build
+# queue is empty, and the memo backup at 04:30 gets the disk to itself afterwards. The sweep is
+# Nice=15 with idle IO, so a build that starts at 3am is still the thing that runs first.
+OnCalendar=*-*-* 03:30:00 Europe/Copenhagen
+# Every Lucina host would otherwise wake at the same minute; 10 minutes of jitter keeps a fleet of
+# them off the same NAS window.
+RandomizedDelaySec=10m
+# A machine that was off at 03:30 sweeps when it comes back rather than losing the night: the collector
+# is idempotent and the tiers are re-read at run time, so a late run decides the same thing.
+Persistent=true
+# Minute accuracy is all a nightly wants; a tight clock only wakes the disk.
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
