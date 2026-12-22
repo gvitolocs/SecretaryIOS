@@ -72,6 +72,54 @@ pub fn write_exec(path: &Path, contents: &str) {
     }
 }
 
+/// Copies the binary `src` to `path` with mode 0o755 and returns when the file can be executed.
+///
+/// The same race as [`write_exec`], for a stand-in that has to be a *binary* under a name of its
+/// own rather than a `#!` script: the code under test reads `/proc/<pid>/exe` (a stand-in `git`,
+/// in `pipeline::exec`) or the `comm` field (a survivor `pipeline::exec` and `pipeline::kill`
+/// look for again), and both name the file the process was exec'd *from*, so a copy has to exist.
+/// `std::fs::copy` opens that destination for writing in *this* process, and a fork by another
+/// thread carries the fd to its child, so this process's own `execve` is refused ETXTBSY — the
+/// failure this crate already measured at 7% for a script written the same way.
+///
+/// A name that needs no copy does not work here, and was checked rather than assumed: a symlink
+/// `git` to `/bin/sh` answers `/usr/bin/dash` for `/proc/<pid>/exe` (`execve` resolves it, only
+/// `comm` keeps the link name), so a test of the `/proc` executable match would stand in a holder
+/// the code no longer sees as `git`; and a hard link, which would answer `git`, is refused with
+/// EXDEV because `/bin/sh` and the temp directory are not on one filesystem.
+///
+/// So the copy is made, as in [`write_exec`], by a child that is reaped here: no write fd on the
+/// file is ever open in this process, no thread's fork can carry one, and the writer's own fd dies
+/// with it before the rename puts the binary at `path`.
+#[allow(dead_code)] // the integration binaries compile this file but do not all copy a binary
+pub fn copy_exec(src: &Path, path: &Path) {
+    let tmp = unique_in_dir(path, ".new");
+    let out = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"cat -- "$1" > "$2" && chmod 755 "$2" && mv -f -- "$2" "$3""#)
+        .arg("copy_exec")
+        .arg(src)
+        .arg(&tmp)
+        .arg(path)
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|c| c.wait_with_output())
+        .unwrap_or_else(|e| panic!("copy_exec {}: cannot run the copier: {e}", path.display()));
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        panic!(
+            "copy_exec {} from {}: the copier exited {}: {}",
+            path.display(),
+            src.display(),
+            out.status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "on a signal".into()),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+}
+
 /// A stand-in source environment for the built-environment tests ([`crate::env`]): plain
 /// pairs, so a test never has to mutate the process environment. Only the unit tests in
 /// `src/` call it; the integration tests compile this file too.
