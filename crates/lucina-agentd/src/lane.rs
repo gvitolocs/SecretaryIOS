@@ -48,6 +48,13 @@ pub struct Detector {
     pub exit_code: Option<i32>,
     #[serde(default)]
     pub empty_stdout: Option<bool>,
+    /// `pattern`, compiled once when the config is read (D1). Nothing else may set it: an
+    /// unparseable pattern used to be retried at every failure and skipped as a non-match, so a
+    /// typo in the owner's file made a quota detector invisible and the chain stopped on a 429
+    /// that should have handed the work on. `None` here with a `pattern` is a config that did not
+    /// come through [`LaneConfig::parse`], and the read refuses those.
+    #[serde(skip, default)]
+    compiled: Option<Regex>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -60,6 +67,13 @@ pub struct LaneConfig {
     pub detectors: Vec<Detector>,
     #[serde(default)]
     pub defaults: LaneDefaults,
+    /// Why the file was not used: `Some` when it is there and does not read (bad TOML, a pattern
+    /// that is not a regular expression, a detector outcome agentd does not know). `None` when it
+    /// parsed or when there is no file at all — a missing `chains.toml` is the owner's choice, a
+    /// broken one is a bug he has to be told about (D1). The daemon runs either way and says so in
+    /// its log: the work runner warns with this once when it starts.
+    #[serde(default, skip_deserializing)]
+    pub load_error: Option<String>,
 }
 
 /// The optional `[defaults]` block of the owner's chains.toml (LA-C156, N3): the light-lane and
@@ -138,19 +152,51 @@ pub fn default_path() -> PathBuf {
 }
 
 impl LaneConfig {
-    pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
-        toml::from_str(text)
+    /// The config text of a `chains.toml`, with every detector checked and its pattern compiled
+    /// (D1). What is refused here is what the daemon used to find out at the first failed turn of a
+    /// run: a pattern that is not a regular expression matched nothing and was skipped as a
+    /// non-match, and an outcome agentd does not know fell through to `Failed` — so one typo in
+    /// the owner's file made a quota look like a dead end, the chain stopped where it should have
+    /// handed on, and nothing said why.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut cfg: Self = toml::from_str(text).map_err(|e| e.to_string())?;
+        for d in cfg.detectors.iter_mut() {
+            if !matches!(d.outcome.as_str(), "quota" | "unavailable" | "failed") {
+                return Err(format!(
+                    "detector \"{}\" has the outcome \"{}\": agentd knows quota, unavailable and failed",
+                    d.name, d.outcome
+                ));
+            }
+            d.compiled = match &d.pattern {
+                Some(p) => Some(Regex::new(p).map_err(|e| {
+                    format!(
+                        "detector \"{}\" has a pattern that is not a regular expression: {e}",
+                        d.name
+                    )
+                })?),
+                None => None,
+            };
+        }
+        Ok(cfg)
     }
 
-    /// The config in `path`, or an empty one when it's missing or broken (logged;
-    /// agentd still runs, without defaults).
+    /// The config in `path`, or an empty one when it's missing or broken (logged; agentd still
+    /// runs, without defaults). `load_error` is what was wrong with it: an empty config that came
+    /// from a file the owner wrote is a daemon that classifies every failure as unmatched, and he
+    /// cannot tell that from a machine with no `chains.toml` unless it says so.
     pub fn load_at(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Self::parse(&text).unwrap_or_else(|e| {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        match Self::parse(&text) {
+            Ok(c) => c,
+            Err(e) => {
                 tracing::warn!(path = %path.display(), error = %e, "unreadable lane config");
-                Self::default()
-            }),
-            Err(_) => Self::default(),
+                Self {
+                    load_error: Some(format!("{}: {e}", path.display())),
+                    ..Self::default()
+                }
+            }
         }
     }
 
@@ -170,7 +216,10 @@ impl LaneConfig {
             .map(|(n, l)| (n.as_str(), l))
     }
 
-    /// Classify a failure of a lane, from its kind and the error text.
+    /// Classify a failure of a lane, from its kind and the error text. Nothing here builds a
+    /// regular expression: the patterns were compiled when the config was read (D1), because a
+    /// failure text is classified once per stopped turn and the work of compiling the owner's
+    /// whole detector list each time was neither cheap nor the point.
     pub fn classify(&self, lane: &str, kind: &str, text: &str, exit_code: Option<i32>) -> Outcome {
         for d in &self.detectors {
             if !d.kinds.is_empty() && !d.kinds.iter().any(|k| k == kind) {
@@ -179,9 +228,12 @@ impl LaneConfig {
             if !d.lanes.is_empty() && !d.lanes.iter().any(|l| l == lane) {
                 continue;
             }
-            if let Some(p) = &d.pattern {
-                match Regex::new(p) {
-                    Ok(re) if re.is_match(text) => {}
+            if d.pattern.is_some() {
+                // A pattern that never compiled is no match, which is what `parse` refuses to
+                // leave one of: a config that got here was checked, and an empty config has no
+                // detectors to check.
+                match &d.compiled {
+                    Some(re) if re.is_match(text) => {}
                     _ => continue,
                 }
             }
@@ -199,6 +251,8 @@ impl LaneConfig {
             return match d.outcome.as_str() {
                 "quota" => Outcome::Quota(d.name.clone()),
                 "unavailable" => Outcome::Unavailable(d.name.clone()),
+                // `failed`, the third outcome a config may name: the chain stops here, as it does
+                // when nothing matches.
                 _ => Outcome::Failed,
             };
         }
@@ -290,6 +344,12 @@ pattern = '(?i)not logged in'
     #[test]
     fn parses_and_classifies() {
         let c = LaneConfig::parse(SAMPLE).unwrap();
+        // D1: the patterns are compiled by the read, so `classify` never builds a regex itself.
+        assert!(
+            c.detectors.iter().all(|d| d.compiled.is_some()),
+            "{:?}",
+            c.detectors
+        );
         assert_eq!(
             c.first_of_kind("codex").unwrap().1.model.as_deref(),
             Some("gpt-6.1-sol")
@@ -541,13 +601,78 @@ max_concurrent_runs = 8
             eprintln!("no lane config at {}", path.display());
             return;
         };
+        // Every check D1 added runs inside `parse`: a bad pattern or an outcome agentd does not
+        // know is refused here, so the loop this test used to write (compiling each pattern by
+        // hand, and saying nothing about outcomes) is what the load does now.
         let c = LaneConfig::parse(&text).expect("chains.toml parses");
         assert!(!c.lanes.is_empty());
-        for d in &c.detectors {
-            if let Some(p) = &d.pattern {
-                Regex::new(p)
-                    .unwrap_or_else(|e| panic!("detector {} has a bad regex: {e}", d.name));
-            }
-        }
+    }
+
+    /// D1: a detector the daemon cannot use is refused where the config is read, not discovered at
+    /// the first failed turn of a run — where it looks like a lane that is simply out of road.
+    #[test]
+    fn a_detector_agentd_cannot_use_is_refused_at_the_load() {
+        let bad_pattern = LaneConfig::parse(
+            "[lanes.c]\nkind = \"claude\"\n[[detectors]]\nname = \"typo\"\nkinds = [\"claude\"]\n\
+             outcome = \"quota\"\npattern = \"(?i)(unbalanced\"\n",
+        )
+        .unwrap_err();
+        assert!(bad_pattern.contains("typo"), "{bad_pattern}");
+        assert!(bad_pattern.contains("regular expression"), "{bad_pattern}");
+        // The name and the word are in it: the owner has to see which detector and why.
+        let bad_outcome = LaneConfig::parse(
+            "[lanes.c]\nkind = \"claude\"\n[[detectors]]\nname = \"handoff\"\n\
+             outcome = \"fallthrough\"\nexit_code = 42\n",
+        )
+        .unwrap_err();
+        assert!(bad_outcome.contains("handoff"), "{bad_outcome}");
+        assert!(bad_outcome.contains("fallthrough"), "{bad_outcome}");
+        assert!(bad_outcome.contains("quota"), "{bad_outcome}");
+        // `failed` is the third word a config may name, and it stops the chain like a miss does.
+        let c = LaneConfig::parse(
+            "[lanes.c]\nkind = \"claude\"\n[[detectors]]\nname = \"dead\"\n\
+             outcome = \"failed\"\nexit_code = 42\n",
+        )
+        .unwrap();
+        assert_eq!(c.classify("c", "claude", "", Some(42)), Outcome::Failed);
+        assert_eq!(c.classify("c", "claude", "", Some(7)), Outcome::Failed);
+        // An outcome is not optional: a detector that names none is not read at all.
+        assert!(LaneConfig::parse("[[detectors]]\nname = \"n\"\npattern = \"x\"\n").is_err());
+    }
+
+    /// D1: a `chains.toml` that is there and broken is not the same daemon as one that is not
+    /// there, and the difference has to survive the load.
+    #[test]
+    fn a_broken_file_is_named_and_a_missing_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chains.toml");
+        std::fs::write(
+            &path,
+            "[lanes.c]\nkind = \"claude\"\n[[detectors]]\nname = \"x\"\n\
+             outcome = \"quota\"\npattern = \"(\"\n",
+        )
+        .unwrap();
+        let c = LaneConfig::load_at(&path);
+        // The config is empty, as it always was — but it says why.
+        assert!(c.lanes.is_empty() && c.detectors.is_empty(), "{c:?}");
+        let why = c.load_error.expect("a broken file is reported");
+        assert!(why.contains("chains.toml"), "{why}");
+        assert!(why.contains("regular expression"), "{why}");
+        // A file that is not TOML at all is reported the same way.
+        std::fs::write(&path, "this = = 3\n").unwrap();
+        assert!(LaneConfig::load_at(&path).load_error.is_some());
+        // Nothing to read is the owner's choice and says nothing.
+        assert!(LaneConfig::load_at(&dir.path().join("nowhere.toml"))
+            .load_error
+            .is_none());
+        // A config that reads reports nothing.
+        std::fs::write(&path, SAMPLE).unwrap();
+        let c = LaneConfig::load_at(&path);
+        assert!(c.load_error.is_none(), "{:?}", c.load_error);
+        assert_eq!(c.detectors.len(), 2);
+        assert_eq!(
+            c.classify("claude-cli", "claude", "You've hit your limit", None),
+            Outcome::Quota("claude-usage-limit".into())
+        );
     }
 }

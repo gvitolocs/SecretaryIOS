@@ -4,6 +4,7 @@
 coordinator = "tetris"
 
 [hosts.tetris]
+# The coordinator runs its own work root, so ~ is the shell's to expand.
 local = true
 work_root = "~/lucina-work"
 max_runs = 2
@@ -13,7 +14,7 @@ cargo_jobs = 1
 ssh = "surya"
 probe = "surya:22"
 shell = ""
-work_root = "~/lucina-work"
+work_root = "/home/tetris/lucina-work"
 max_runs = 2
 cargo_jobs = 1
 
@@ -21,6 +22,6 @@ cargo_jobs = 1
 ssh = "nezopt"
 probe = "nezopt:22"
 shell = ""
-work_root = "~/lucina-work"
+work_root = "/home/nezopt/lucina-work"
 max_runs = 2
 cargo_jobs = 2

@@ -1560,8 +1560,11 @@ impl Manager {
             let (installed, executable_path, remote_online, mut trip) = match id {
                 "lucinacode" => {
                     // The local Qwen gateway: reachability decides, not a binary.
-                    let exec = executable_for("lucinacode");
-                    let installed = self.inner.providers.contains_key("lucinacode");
+                    let registered = self.inner.providers.get("lucinacode");
+                    let exec = registered
+                        .and_then(|p| p.executable_path())
+                        .or_else(|| executable_for("lucinacode"));
+                    let installed = registered.is_some();
                     let online = if installed {
                         crate::hosts::probe("127.0.0.1:11436", Duration::from_millis(300)).await
                     } else {
@@ -1584,8 +1587,12 @@ impl Manager {
                     (on, None, None, None)
                 }
                 _ => {
-                    let exec = executable_for(id);
-                    let installed = self.inner.providers.contains_key(id) && exec.is_some();
+                    let registered = self.inner.providers.get(id);
+                    let exec = registered
+                        .and_then(|p| p.executable_path())
+                        .or_else(|| executable_for(id));
+                    let installed =
+                        registered.is_some() && exec.as_ref().is_some_and(|p| p.is_file());
                     (installed, exec.map(|e| e.display().to_string()), None, None)
                 }
             };
@@ -4496,6 +4503,75 @@ mod tests {
         assert!(
             !m.lane_cooldowns_cached().contains_key(&lane),
             "past the TTL the directory is walked again"
+        );
+    }
+
+    #[tokio::test]
+    async fn capabilities_reports_registered_acp_and_zcode_executables() {
+        let dir = tempfile::tempdir().unwrap();
+        let mistral_bin = dir.path().join("mistral-acp");
+        let vibe_bin = dir.path().join("vibe-codecor-acp");
+        let zcode_dir = dir.path().join("glm");
+        std::fs::create_dir_all(&zcode_dir).unwrap();
+        let zcode_entry = zcode_dir.join("zcode.cjs");
+        let fake_node = dir.path().join("node");
+        for f in [&mistral_bin, &vibe_bin, &zcode_entry, &fake_node] {
+            std::fs::write(f, "#!/bin/sh\n").unwrap();
+        }
+        let providers: Vec<Arc<dyn Provider>> = vec![
+            Arc::new(crate::providers::acp::AcpProvider {
+                id: "mistral".into(),
+                label: "Mistral".into(),
+                bin: mistral_bin.clone(),
+                args: Vec::new(),
+                default_model: None,
+                client_meta: None,
+                registry: None,
+                stall: None,
+                error_log: None,
+            }),
+            Arc::new(crate::providers::acp::AcpProvider {
+                id: "vibe".into(),
+                label: "Mistral Vibe".into(),
+                bin: vibe_bin.clone(),
+                args: Vec::new(),
+                default_model: None,
+                client_meta: None,
+                registry: None,
+                stall: None,
+                error_log: None,
+            }),
+            Arc::new(crate::providers::zcode::ZcodeProvider {
+                node: fake_node,
+                dir: zcode_dir,
+                registry: None,
+            }),
+        ];
+        let store = crate::store::Store::open(dir.path()).unwrap();
+        let mgr = Manager::open_with(
+            store,
+            providers,
+            crate::lane::LaneConfig::default(),
+            Options::default(),
+        )
+        .unwrap();
+        let caps = mgr.capabilities().await;
+        let list = caps["providers"].as_array().unwrap();
+        let by_id = |id: &str| list.iter().find(|p| p["id"] == id).unwrap();
+        assert_eq!(by_id("mistral")["availabilityStatus"], "available");
+        assert_eq!(
+            by_id("mistral")["executablePath"],
+            mistral_bin.display().to_string()
+        );
+        assert_eq!(by_id("vibe")["availabilityStatus"], "available");
+        assert_eq!(
+            by_id("vibe")["executablePath"],
+            vibe_bin.display().to_string()
+        );
+        assert_eq!(by_id("zcode")["availabilityStatus"], "unsupported");
+        assert_eq!(
+            by_id("zcode")["executablePath"],
+            zcode_entry.display().to_string()
         );
     }
 }

@@ -6,17 +6,19 @@
 coordinator = "tetris"
 
 [hosts.tetris]
+# agentd runs here, so ~ is the coordinator's own shell to expand.
 local = true
 work_root = "~/lucina-work"
 max_runs = 2
 cargo_jobs = 1
 
 [hosts.surya]
-# Plain Debian aarch64 CLI worker.
+# Plain Debian aarch64 CLI worker. A remote work root must be an absolute path: nothing on
+# surya expands ~ for agentd, and a directory agentd cannot name it cannot clean up.
 ssh = "surya"
 probe = "surya:22"
 shell = ""
-work_root = "~/lucina-work"
+work_root = "/mnt/nezopt-nvme/surya-offload/lucina-work"
 max_runs = 2
 cargo_jobs = 1
 
@@ -25,6 +27,6 @@ cargo_jobs = 1
 ssh = "nezopt"
 probe = "nezopt:22"
 shell = ""
-work_root = "~/lucina-work"
+work_root = "/home/nez/lucina-work"
 max_runs = 2
 cargo_jobs = 2

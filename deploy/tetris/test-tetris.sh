@@ -41,13 +41,15 @@ mkfake() {
 }
 log=$scratch/log
 
-# The nine tetris runtimes (targets.tsv rows and pipeline recipes), and the one whose binary is not named after it.
+# The nine lucina-svc vault runtimes on tetris, plus lucina-agentd (user unit of login account `tetris`, added in a3c0dffd).
 names='lucina-diagnostics secretary-maps secretary-nclient lucina-proactive secretary-instagram secretary-pixiv lucina-rs secretary-server secretary-mcp'
+all_tetris_names="$names lucina-agentd"
 # The ten names the receiver takes: the nine runtimes plus lucimail, a command line tool with no row, no recipe and no unit.
 allow_names="$names lucimail"
 # The seven directories tetris-create lays out inside the vault (TM-C016 adds `mail`, for LuciMail's tokens and accounts).
 vault_dirs='data mail broker etc forward cache tmp'
 name_list() { for n in $names; do printf '%s\n' "$n"; done; }   # one per line, sorted by the caller
+all_tetris_list() { for n in $all_tetris_names; do printf '%s\n' "$n"; done; }
 binof() { # binof <unit> = the name cargo leaves in the release directory
     case $1 in
         lucina-rs) echo lucina ;;
@@ -240,15 +242,15 @@ awk -F'\t' '$1 == "secretary-mcp-tetris" { print $3 }' "$tsv" | tr ' ' '\n' | gr
 { cat "$scratch/mc_nezopt"; echo deploy/tetris; } | sort > "$scratch/mc_want"
 check 'targets.tsv: secretary-mcp-tetris reads exactly secretary-mcp paths plus deploy/tetris' cmp -s "$scratch/mc_tetris" "$scratch/mc_want"
 check 'pipeline.toml: secretary-mcp-tetris is the aarch64 zigbuild of the same package, never the p1 musl build' sh -c "b=\$(grep -A2 '^\[deploy\.secretary-mcp-tetris\]\$' '$pipeline'); printf '%s\n' \"\$b\" | grep -q -- 'cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.41 -p secretary-mcp' && ! printf '%s\n' \"\$b\" | grep -q 'musl'"
-check 'targets.tsv: exactly nine tetris rows, no more' [ "$(awk -F'\t' '$2 == "tetris" { n++ } END { print n+0 }' "$tsv")" -eq 9 ]
+check 'targets.tsv: exactly ten tetris rows (nine vault + lucina-agentd), no more' [ "$(awk -F'\t' '$2 == "tetris" { n++ } END { print n+0 }' "$tsv")" -eq 10 ]
 check 'targets.tsv: no tetris row is enabled' [ "$(awk -F'\t' '$2 == "tetris" && $4 == "enabled" { n++ } END { print n+0 }' "$tsv")" -eq 0 ]
-check 'targets.tsv: the tetris rows are only the nine names' [ "$(awk -F'\t' '$2 == "tetris" { sub(/-tetris$/, "", $1); print $1 }' "$tsv" | sort | tr '\n' ' ')" = "$(name_list | sort | tr '\n' ' ')" ]
+check 'targets.tsv: the tetris rows are only the ten names' [ "$(awk -F'\t' '$2 == "tetris" { sub(/-tetris$/, "", $1); print $1 }' "$tsv" | sort | tr '\n' ' ')" = "$(all_tetris_list | sort | tr '\n' ' ')" ]
 check 'targets.tsv: its comment says the parser change is in this branch and the installed binary is what gates the merge' sh -c "grep -q 'TM-C001, and that change is in this branch' '$tsv' && grep -qi 'before the merge' '$tsv' && ! grep -qi 'special-cases host' '$tsv'"
-check 'pipeline.toml: exactly nine tetris recipes' [ "$(grep -c '^\[deploy\..*-tetris\]$' "$pipeline")" -eq 9 ]
+check 'pipeline.toml: exactly ten tetris recipes (nine vault + lucina-agentd)' [ "$(grep -c '^\[deploy\..*-tetris\]$' "$pipeline")" -eq 10 ]
 check 'pipeline.toml: lucina-rs-tetris builds -p lucina-server (the package whose binary is lucina)' sh -c "grep -A2 '^\[deploy\.lucina-rs-tetris\]\$' '$pipeline' | grep -q -- '-p lucina-server'"
 check 'pipeline.toml: the two standalone crates build from their own manifest into the shared target' sh -c "for n in secretary-instagram secretary-pixiv; do grep -A2 \"^\\[deploy\\.\$n-tetris\\]\$\" '$pipeline' | grep -q -- \"--manifest-path crates/\$n/Cargo.toml\" || exit 1; grep -A2 \"^\\[deploy\\.\$n-tetris\\]\$\" '$pipeline' | grep -q -- '--target-dir' || exit 1; done"
 check 'pipeline.toml: no tetris recipe builds on tetris or pushes with scp' sh -c "! grep '^\(build\|install\) = ' '$pipeline' | grep 'tetris' | grep -q 'scp\|ssh tetris'"
-check 'install-binary.sh: every tetris recipe writes its marker after a successful build' sh -c "[ \$(grep -c '^build = .*built-from' '$pipeline') -eq 13 ] && [ \$(grep -A2 '^\\[deploy\\..*-tetris\\]\$' '$pipeline' | grep -c '^build = .*built-from') -eq 9 ]"
+check 'install-binary.sh: every tetris recipe writes its marker after a successful build' sh -c "[ \$(grep -c '^build = .*built-from' '$pipeline') -eq 14 ] && [ \$(grep -A2 '^\\[deploy\\..*-tetris\\]\$' '$pipeline' | grep -c '^build = .*built-from') -eq 10 ]"
 
 # -- install-binary.sh: a disabled row is refused and nothing is reached ----------------------------------------
 mkdir -p "$scratch/t/deploy/tetris" "$scratch/t/bin"

@@ -2,11 +2,12 @@
 # Lucina Agents may run Qoder work on besides nezopt. Absent file: no remote hosts.
 
 [hosts.s20]
-# The Samsung phone: Termux sshd on the tailnet, the tools inside a Debian proot.
+# The Samsung phone: Termux sshd on the tailnet, the tools inside a Debian proot. The work root
+# is the proot's own /root, spelled out: agentd is not on that machine and cannot expand ~ there.
 ssh = "s20"
 probe = "100.89.7.91:8022"
 shell = "proot-distro login debian -- bash -lc"
-work_root = "~/lucina-work"
+work_root = "/root/lucina-work"
 max_runs = 2
 cargo_jobs = 1
 
@@ -15,4 +16,4 @@ cargo_jobs = 1
 ssh = "surya"
 probe = "surya:22"
 shell = ""
-work_root = "~/lucina-work"
+work_root = "/home/tetris/lucina-work"
