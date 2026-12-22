@@ -2176,6 +2176,7 @@ async fn run_lane(bin: &Path, job: &WorkJob, run_dir: &Path) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::write_exec;
     // Only the scope test below needs it: a job's own id now comes from the ids store.
     use lucina_agents::work::new_id;
 
@@ -2956,17 +2957,14 @@ deep-codex = ["qoder", "codex-a"]
     /// as the answer that arrived a second earlier.
     #[tokio::test]
     async fn a_terminal_status_that_arrives_as_the_day_trips_is_stored_with_its_row() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         // A stand-in `lane` that answers five seconds into the call: the day of wall time the
         // run has been followed for trips while its last word is on its way.
         let lane = dir.path().join("lane");
-        std::fs::write(
+        write_exec(
             &lane,
             "#!/bin/sh\nsleep 5\ncat <<'EOF'\n{\"id\":\"wk-1\",\"state\":\"verified\",\"owner\":\"LA\",\"queue_position\":null,\"workspace\":\"/w\",\"final_lane\":\"qoder\",\"model\":null,\"attempts\":[{\"lane\":\"qoder\",\"outcome\":\"ok\",\"reason\":null,\"model_used\":null,\"duration_s\":1.0,\"before_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"after_head\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"changed_files\":[],\"looks\":[]}],\"dirty_files\":[],\"verify\":null,\"note\":null,\"runner_lost\":false}\nEOF\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&lane, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let m = manager_at(dir.path(), &lane, Duration::from_secs(1));
         let run = issued_run(&m);
         let at = |secs: i64| (chrono::Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339();
@@ -3267,16 +3265,13 @@ deep-codex = ["qoder", "codex-a"]
     /// the job keeps its state no longer and is not called lost once `lost_after` has passed.
     #[tokio::test]
     async fn a_stopped_lane_run_is_terminal_on_the_poll_that_reads_it() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         // A stand-in `lane` that only ever answers the status of a stopped run.
         let lane = dir.path().join("lane");
-        std::fs::write(
+        write_exec(
             &lane,
             "#!/bin/sh\ncat <<'EOF'\n{\"id\":\"wk-1\",\"state\":\"stopped\",\"owner\":\"LA\",\"queue_position\":null,\"workspace\":\"/w\",\"final_lane\":null,\"model\":null,\"attempts\":[],\"verify\":null,\"dirty_files\":[],\"note\":null,\"updated\":\"2026-12-01T12:00:00Z\",\"runner_lost\":false}\nEOF\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&lane, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         // The run is a minute old and `lost_after` is an hour: this end may not wait for it.
         let m = manager_at(dir.path(), &lane, Duration::from_secs(3600));
         let run = issued_run(&m);
@@ -3309,16 +3304,13 @@ deep-codex = ["qoder", "codex-a"]
     /// pass leaves the ended job alone (WORK-29).
     #[tokio::test]
     async fn a_dismissed_lane_run_ends_the_job_on_the_poll_that_reads_it() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         // A stand-in `lane` that only ever answers the status of a dismissed run.
         let lane = dir.path().join("lane");
-        std::fs::write(
+        write_exec(
             &lane,
             "#!/bin/sh\ncat <<'EOF'\n{\"id\":\"wk-1\",\"state\":\"dismissed\",\"owner\":\"LA\",\"queue_position\":null,\"workspace\":\"/w\",\"final_lane\":null,\"model\":null,\"attempts\":[],\"verify\":null,\"dirty_files\":[],\"note\":\"the owner dismissed the run\",\"updated\":\"2026-12-05T11:00:00Z\",\"runner_lost\":false}\nEOF\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&lane, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         // The run is a minute old and `lost_after` is an hour: this end may not wait for it.
         let m = manager_at(dir.path(), &lane, Duration::from_secs(3600));
         let run = issued_run(&m);
@@ -3368,16 +3360,13 @@ deep-codex = ["qoder", "codex-a"]
     /// `lane wait --help`).
     #[tokio::test]
     async fn a_lane_busy_hold_leaves_the_job_queued_and_asked_about_again() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         // A stand-in `lane` that only ever answers the status of a run the lane is holding.
         let lane = dir.path().join("lane");
-        std::fs::write(
+        write_exec(
             &lane,
             "#!/bin/sh\ncat <<'EOF'\n{\"id\":\"wk-1\",\"state\":\"lane_busy\",\"owner\":\"LA\",\"queue_position\":null,\"workspace\":\"/w\",\"final_lane\":null,\"model\":null,\"attempts\":[],\"verify\":null,\"dirty_files\":[],\"note\":\"the lane is busy until 2026-12-05T12:30:00Z\",\"updated\":\"2026-12-05T12:00:00Z\",\"runner_lost\":false}\nEOF\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&lane, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let m = manager_at(dir.path(), &lane, Duration::from_secs(3600));
         let run = issued_run(&m);
         let at = |secs: i64| (chrono::Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339();
