@@ -12,8 +12,10 @@
 #   the owner's protected paths live, and a deploy that reset it would silently widen the sweep;
 # - installs the service and the timer to ~/.config/systemd/user/, reloads, and enables the timer.
 #
-# Nothing is deleted by this script. The first thing the installed timer does is a sweep at 03:30;
-# to see the plan without waiting, run `lucinagarbagecollector scan`.
+# Nothing is deleted by this script, and nothing is swept yet either: `systemctl --user enable --now
+# <timer>` starts the timer's schedule, not the service, so the first sweep lands on the next 03:30
+# window (Persistent= only catches up a night this host has already missed once, never a brand-new
+# timer). To see the plan without waiting, run `lucinagarbagecollector scan`.
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 TARGET=${CARGO_TARGET_DIR:-$REPO/target}

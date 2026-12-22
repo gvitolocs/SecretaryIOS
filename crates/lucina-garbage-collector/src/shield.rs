@@ -186,11 +186,21 @@ impl ActiveShield {
 
     /// The one question a collector asks before it schedules anything.
     pub fn check_path(&self, candidate: &Path) -> ShieldDecision {
-        if fs::symlink_metadata(candidate)
+        let meta = fs::symlink_metadata(candidate);
+        if meta
+            .as_ref()
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false)
         {
             return ShieldDecision::Protected("candidate is a symlink".to_string());
+        }
+        // A directory that holds a `.git` entry is a repository root: history is not a candidate, even
+        // though the path is not itself under `.git`. (`carries_git_metadata` below catches a path that
+        // lies *inside* a `.git`; this catches the checkout that owns one.)
+        if meta.map(|m| m.is_dir()).unwrap_or(false)
+            && candidate.join(".git").symlink_metadata().is_ok()
+        {
+            return ShieldDecision::Protected("a git repository root".to_string());
         }
         let path = canonical_or_lexical(candidate);
         if carries_git_metadata(&path) {
@@ -376,12 +386,32 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let objects = dir.path().join("repo/.git/objects");
         fs::create_dir_all(&objects).expect("mkdir");
+        fs::create_dir_all(dir.path().join("repo/src")).expect("mkdir src");
         let shield = ActiveShield::empty();
         assert!(!shield
             .check_path(&dir.path().join("repo/.git"))
             .is_allowed());
         assert!(!shield.check_path(&objects).is_allowed());
+        // A directory that *owns* a `.git` is a repository root, not build output (finding N10): the
+        // checkout itself is off limits, not only the paths under its `.git`.
+        let repo = dir.path().join("repo");
+        let root = shield.check_path(&repo);
+        assert_eq!(root.reason(), Some("a git repository root"));
+        // But a sibling directory with no `.git` of its own is still fair game.
         assert!(shield.check_path(&dir.path().join("repo/src")).is_allowed());
+    }
+
+    #[test]
+    fn a_plain_directory_without_a_git_is_allowed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plain = dir.path().join("scratch/target");
+        fs::create_dir_all(&plain).expect("mkdir");
+        let shield = ActiveShield::empty();
+        assert!(
+            shield.check_path(&plain).is_allowed(),
+            "{:?}",
+            shield.check_path(&plain)
+        );
     }
 
     #[test]
@@ -473,11 +503,59 @@ mod tests {
         );
     }
 
+    /// The point of `from_proc` is that it reflects the processes actually running *now* — a fixture
+    /// cannot prove that, and the old test only asked whether `/proc` existed, which it always does here
+    /// and so asserted nothing. Instead: run a real child whose `cwd` is a fresh directory and confirm the
+    /// shield refuses to sweep that directory. The tautology is gone, and the live read is exercised.
     #[test]
-    fn reading_proc_never_fails_and_finds_the_test_process_itself() {
+    fn reading_proc_shields_a_real_childs_working_directory() {
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .current_dir(dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+
+        // The child must be in `/proc` with its cwd set before the shield can see it: poll rather than
+        // assume a scheduling order, but keep it short — `sleep` is already resident.
+        let mut seen = false;
+        let mut reason = String::new();
+        for _ in 0..100 {
+            let shield = ActiveShield::from_proc();
+            if let ShieldDecision::Protected(r) = shield.check_path(dir.path()) {
+                seen = true;
+                reason = r;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // Reap the child whatever the assertion below decides.
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(
+            seen,
+            "the shield never saw PID {pid} working in {}",
+            dir.path().display()
+        );
+        assert!(
+            reason.contains("live process"),
+            "unexpected reason: {reason}"
+        );
+    }
+
+    #[test]
+    fn reading_proc_never_fails() {
+        // Best-effort: a host without procfs, or a process that vanishes mid-read, must not raise. The
+        // call itself is the assertion — it returns a shield (possibly empty) and does not panic.
         let shield = ActiveShield::from_proc();
-        // /proc exists here, so at least one live path is expected; a host without procfs yields an
-        // empty shield rather than an error either way.
-        assert!(Path::new("/proc").exists() == !shield.active_paths().is_empty());
+        let _paths = shield.active_paths();
     }
 }

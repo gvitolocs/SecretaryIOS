@@ -2,8 +2,11 @@
 //!
 //! The collector does not run one schedule: a disk with room to spare is swept gently (a week of
 //! idle build output is left alone), and a disk at 90% is swept hard (yesterday's is fair game).
-//! The tier comes from `statvfs` on the filesystem that actually holds the candidate, so the NVMe
-//! working disk and the MyBook archive are judged by their own fullness.
+//! The tier is decided by the single fullest filesystem among the *configured working roots* — the
+//! scratch, worktree, agent-log, sccache and `/tmp` paths `scan` is pointed at — measured with
+//! `statvfs`. A root that shares a device with a mounted archive is left out, so the MyBook's own
+//! fullness does not drive the working disk's tier; `/` is measured only when no configured root
+//! resolves at all.
 
 use std::ffi::CString;
 use std::mem::MaybeUninit;

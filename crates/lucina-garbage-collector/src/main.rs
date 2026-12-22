@@ -17,7 +17,8 @@ use lucina_garbage_collector::history;
 use lucina_garbage_collector::pressure::human_bytes;
 use lucina_garbage_collector::shield::ActiveShield;
 use lucina_garbage_collector::{
-    clean, scan, status, Category, CleanReport, Config, ScanOutcome, StatusReport,
+    clean_with_shield_recheck, scan, status, Category, CleanReport, Config, ScanOutcome,
+    ShieldDecision, StatusReport,
 };
 
 #[derive(Parser)]
@@ -112,7 +113,19 @@ fn main() -> Result<()> {
             let (cfg, path) = load_config(config.as_deref())?;
             let only = parse_only(only.as_deref())?;
             let outcome = run_scan(&cfg, aggressive, only)?;
-            let report = clean(&outcome, &cfg, apply);
+            // Applying re-reads the shield from `/proc` before each destructive item and re-checks that
+            // the object is still a plain path it has not been modified since the scan: a build that
+            // started while the plan sat on screen must not have its tree deleted underneath it.
+            let report = if apply {
+                let recheck = |item_path: &std::path::Path| -> ShieldDecision {
+                    ActiveShield::from_proc()
+                        .with_protected(&cfg.protected_paths)
+                        .check_path(item_path)
+                };
+                clean_with_shield_recheck(&outcome, &cfg, true, Some(&recheck))
+            } else {
+                clean_with_shield_recheck(&outcome, &cfg, false, None)
+            };
             record_run(&cfg, &outcome, &report);
             if json {
                 println!(
@@ -160,21 +173,17 @@ fn main() -> Result<()> {
     }
 }
 
-/// The config, or the defaults for this home when there is no file yet.
+/// The config, or the defaults for this home when there is no file yet. A partial file is merged onto
+/// this home's defaults, so editing one key never resets the owner's roots or protected paths.
 fn load_config(override_path: Option<&std::path::Path>) -> Result<(Config, PathBuf)> {
     let home = home()?;
     let path = match override_path {
         Some(p) => p.to_path_buf(),
         None => Config::default_path(&home),
     };
-    let cfg = match Config::load(&path)? {
+    let cfg = match Config::load_for_home(&path, &home)? {
         Some(cfg) => cfg,
-        None => {
-            if path.exists() {
-                bail!("{} exists but is empty", path.display());
-            }
-            Config::default_for_home(&home)
-        }
+        None => Config::default_for_home(&home),
     };
     Ok((cfg, path))
 }
@@ -289,9 +298,18 @@ fn print_scan(outcome: &ScanOutcome, config_path: &std::path::Path) {
         println!("nothing to reclaim.");
         return;
     }
+    // A display copy grouped by category: the stored order is biggest-win-first (so JSON and the audit
+    // keep the ranking that matters), but printing that interleaves categories and repeats every header.
+    let mut shown: Vec<&lucina_garbage_collector::GcItem> = outcome.items.iter().collect();
+    shown.sort_by(|a, b| {
+        a.category
+            .cmp(&b.category)
+            .then_with(|| b.reclaimable_bytes().cmp(&a.reclaimable_bytes()))
+            .then_with(|| a.path.cmp(&b.path))
+    });
     let mut last = Category::StandaloneTargets;
     let mut first = true;
-    for item in &outcome.items {
+    for item in shown {
         if item.category != last || first {
             if !first {
                 println!();

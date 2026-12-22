@@ -99,6 +99,35 @@ comes_first() {
 no_line() { ! grep -q -- "$2" "$1"; }
 mentions() { [ -n "$(first_line "$1" "$2")" ]; }
 
+# The nightly sweep (LA-C171). Its unit lives one directory down, is a oneshot the timer owns, and is
+# enabled through the timer rather than started as a service — so `enable --now <timer>` schedules the
+# next 03:30 window and does not run a sweep during the deploy. Placed after the grep helpers it uses.
+printf 'lucinagarbagecollector: the nightly sweep unit and the clock that runs it\n'
+gcdir=$here/lucina-garbage-collector
+gcs=$gcdir/lucinagarbagecollector.service
+gct=$gcdir/lucinagarbagecollector.timer
+gci=$gcdir/install.sh
+check 'the collector is a oneshot' key_is "$gcs" Service Type oneshot
+# A oneshot that also carried Restart= would be lying about what happens when the sweep finishes.
+check 'a oneshot carries no Restart=' no_line "$gcs" '^Restart='
+check 'it runs the installed binary with clean --apply' \
+    key_is "$gcs" Service ExecStart '%h/.local/bin/lucinagarbagecollector clean --apply'
+# The host compiles for a living: the sweep has to sit behind every build, not just start after one.
+check 'it runs Nice=15' key_is "$gcs" Service Nice 15
+check 'and asks for idle IO' key_is "$gcs" Service IOSchedulingClass idle
+check 'its run has a ceiling' has_key "$gcs" Service TimeoutStartSec
+# The timer is what a deploy enables; its schedule is the only thing that makes the oneshot recur.
+check 'the timer fires on a calendar' has_key "$gct" Timer OnCalendar
+check 'with jitter, so a fleet misses the same NAS window' has_key "$gct" Timer RandomizedDelaySec
+check 'a missed night is caught up (Persistent)' key_is "$gct" Timer Persistent true
+check 'and it belongs to timers.target' key_is "$gct" Install WantedBy timers.target
+# enable --now starts a schedule, not a sweep: the deploy turns the timer on, and only the timer.
+# The pattern is literal source text ($NAME is the variable name in install.sh, not a shell expansion).
+# shellcheck disable=SC2016
+check 'the deploy enables the timer' mentions "$gci" 'enable --now "$NAME.timer"'
+check 'the unit says install.sh installs it, not a hand cp' \
+    grep -q '^#.*deploy/lucina-garbage-collector/install.sh' "$gcs"
+
 # An install script builds and installs, so no test runs one; what is checkable is that the unit file
 # is part of it, in the order systemd needs. Until JD-R016 finding 2 that was true of lucina-rs only,
 # and the keys above reached nezopt for one of the two services.
@@ -134,12 +163,17 @@ printf 'systemd-analyze --user verify (static: nothing is started or stopped)\n'
 if ! command -v systemd-analyze >/dev/null 2>&1; then
     printf '  no systemd-analyze on this host: the keys above are the check\n'
 else
-    for f in lucina-rs.service lucina-agentd.service lucina-rs-health.service lucina-rs-health.timer; do
+    # Each entry is a path under $here; the sweep's units live one directory down, so the loop carries
+    # the relative path and prints only the file name.
+    for rel in lucina-rs.service lucina-agentd.service lucina-rs-health.service lucina-rs-health.timer \
+        lucina-garbage-collector/lucinagarbagecollector.service \
+        lucina-garbage-collector/lucinagarbagecollector.timer; do
+        f=$(basename "$rel")
         # $verify_wait per file, because the verifier asks the user manager to resolve what the unit
         # references and a busy or half-there manager can leave it waiting: the gate gives the whole run
         # 5 minutes, and a hung check is not worth more than a fifth of that. A timeout is the same fact
         # as a missing bus, so it is answered the same way (JD-R016, "also").
-        out=$(timeout "$verify_wait" systemd-analyze --user verify "$here/$f" 2>&1) && rc=0 || rc=$?
+        out=$(timeout "$verify_wait" systemd-analyze --user verify "$here/$rel" 2>&1) && rc=0 || rc=$?
         if [ "$rc" = 0 ] && [ -z "$out" ]; then
             ok "$f verifies clean"
             continue
@@ -156,9 +190,11 @@ else
                 continue
                 ;;
         esac
-        # A binary this host has not installed is a host fact, not a defect in the unit file.
+        # A binary this host has not installed is a host fact, not a defect in the unit file. verify exits
+        # non-zero for it, so this is judged by what is left after those lines are dropped, not by rc: a
+        # real defect survives the filter and still fails below.
         rest=$(printf '%s\n' "$out" | grep -v 'is not executable' || true)
-        if [ "$rc" = 0 ] && [ -z "$rest" ]; then
+        if [ -n "$out" ] && [ -z "$rest" ]; then
             printf '  %s: verifies, apart from a binary this host has not installed\n' "$f"
             continue
         fi

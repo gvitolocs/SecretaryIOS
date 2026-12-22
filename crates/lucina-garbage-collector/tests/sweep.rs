@@ -292,7 +292,46 @@ fn the_shield_holds_back_what_a_live_process_or_a_protected_root_owns() {
     assert!(lane.is_dir(), "a protected lane checkout survives");
 }
 
-/// `scan` with `--only` is the one knob an owner uses first: one area, same rules.
+/// The redundant direct-child manifest probe that used to live in `artifacts_in` made a workspace
+/// member's `target` a candidate twice. `scan` dedups by path, so the member target is planned once and a
+/// single `--apply` pass removes it without tripping over a second, already-gone copy.
+#[test]
+fn a_nested_member_target_is_scanned_once_and_applies_clean() {
+    let s = Scratch::new();
+    let now = s.now();
+    let wt = s.home.join("Projects/.worktrees/Repo/branch/wt");
+    file_at(&wt.join("Cargo.toml"), 10 * DAY, now, b"[workspace]\n");
+    let sub = wt.join("sub");
+    file_at(&sub.join("Cargo.toml"), 10 * DAY, now, b"[package]\n");
+    file_at(&sub.join("src/main.rs"), 10 * DAY, now, b"fn main() {}\n");
+    cargo_target(&sub.join("target"), 10 * DAY, now);
+
+    let shield = s.shield(&[]);
+    let outcome = scan(
+        &s.cfg,
+        &shield,
+        false,
+        Some(Category::WorktreeArtifacts),
+        now,
+    )
+    .expect("scan");
+    let sub_target = sub.join("target");
+    let hits = outcome
+        .items
+        .iter()
+        .filter(|i| i.path == sub_target)
+        .count();
+    assert_eq!(
+        hits,
+        1,
+        "sub/target must be planned exactly once: {:?}",
+        paths(&outcome.items)
+    );
+
+    let report = clean(&outcome, &s.cfg, true);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(!sub_target.exists(), "and the apply pass removed it");
+}
 #[test]
 fn scan_can_narrow_to_one_area() {
     let s = Scratch::new();

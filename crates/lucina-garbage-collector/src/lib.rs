@@ -187,7 +187,9 @@ fn is_git_dir(entry: &walkdir::DirEntry) -> bool {
 
 // Orchestration -------------------------------------------------------------
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::process::Command;
 use std::time::{Instant, SystemTime};
 
@@ -202,6 +204,9 @@ pub struct ScanOutcome {
     pub worst_filesystem: PathBuf,
     pub policy: EffectivePolicy,
     pub items: Vec<GcItem>,
+    /// The instant the sweep was taken. `clean --apply` re-checks each destructive item against this, so
+    /// anything touched since the scan is skipped rather than removed.
+    pub scanned_at: SystemTime,
 }
 
 impl ScanOutcome {
@@ -259,6 +264,10 @@ pub fn scan(
     run(Category::Docker, collectors::docker);
     run(Category::Tmpfs, collectors::tmpfs);
     run(Category::SystemMaintenance, collectors::system_maintenance);
+    // The same tree can surface from two collectors (a `target` under a root that is both standalone and
+    // a worktree), so collapse by resolved path before ranking: a duplicate would be deleted twice and
+    // its bytes counted twice.
+    let mut items = dedup_by_path(items);
     // Biggest wins first: the report is read top-down, and a 12 GB target is the reason for the run.
     items.sort_by(|a, b| {
         b.reclaimable_bytes()
@@ -272,10 +281,32 @@ pub fn scan(
         worst_filesystem: worst,
         policy,
         items,
+        scanned_at: now,
     })
 }
 
+/// Keeps the first item seen for each filesystem location. `canonicalize` where the object exists so two
+/// spellings of one path collapse; otherwise a lexical compare of the path the collector produced.
+fn dedup_by_path(items: Vec<GcItem>) -> Vec<GcItem> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let key = fs::canonicalize(&item.path).unwrap_or_else(|_| item.path.clone());
+        if seen.insert(key) {
+            out.push(item);
+        }
+    }
+    out
+}
+
 /// The fullest filesystem among the places the sweep is pointed at.
+///
+/// Pressure is judged where the bytes are, so only the configured working roots are probed — not `/`
+/// by reflex, which on a host that runs its services off the working disk would report that disk's
+/// fullness even when the roots live elsewhere. A root that does not exist yet is asked of its nearest
+/// existing ancestor (an absent path still sits on a filesystem). Any root sharing a device with a
+/// mounted archive is skipped: filling the archive is not the working disk's problem. `/` is measured
+/// only as a last resort, when no configured root resolves at all.
 fn worst_pressure(cfg: &Config) -> Result<(PathBuf, DiskUsage)> {
     let mut roots: Vec<PathBuf> = Vec::new();
     roots.extend(cfg.standalone_target_roots.iter().cloned());
@@ -284,7 +315,15 @@ fn worst_pressure(cfg: &Config) -> Result<(PathBuf, DiskUsage)> {
     roots.push(cfg.bin_backup_dir.clone());
     roots.push(cfg.sccache_dir.clone());
     roots.push(cfg.tmp_dir.clone());
-    roots.push(PathBuf::from("/"));
+
+    // The archive volume, only when it is actually mounted: a path that resolves to the working disk
+    // because nothing is mounted there must not make us skip the working disk.
+    let archive_dev = cfg
+        .archive_root
+        .as_ref()
+        .filter(|r| r.is_dir())
+        .and_then(|r| fs::metadata(r).ok())
+        .map(|m| m.dev());
 
     let mut best: Option<(PathBuf, DiskUsage)> = None;
     for root in roots {
@@ -298,9 +337,10 @@ fn worst_pressure(cfg: &Config) -> Result<(PathBuf, DiskUsage)> {
         if !probe.exists() {
             continue;
         }
-        // Pressure on the archive volume is not the working disk's problem.
-        if cfg.archive_root.as_deref() == Some(probe.as_path()) {
-            continue;
+        if let Some(ad) = archive_dev {
+            if fs::metadata(&probe).map(|m| m.dev()).ok() == Some(ad) {
+                continue;
+            }
         }
         let Ok(usage) = DiskUsage::of(&probe) else {
             continue;
@@ -313,7 +353,16 @@ fn worst_pressure(cfg: &Config) -> Result<(PathBuf, DiskUsage)> {
             best = Some((probe, usage));
         }
     }
-    best.context("no filesystem to measure: every configured root is missing")
+    match best {
+        Some(found) => Ok(found),
+        None => {
+            let root = PathBuf::from("/");
+            let usage = DiskUsage::of(&root).context(
+                "no filesystem to measure: no configured root exists and even / is unreachable",
+            )?;
+            Ok((root, usage))
+        }
+    }
 }
 
 /// What a run did (or, in a dry run, would have done).
@@ -329,7 +378,26 @@ pub struct CleanReport {
 }
 
 /// Carries out the actionable items. With `apply == false` nothing is removed and nothing is run.
+///
+/// An applied run re-checks each destructive item against the filesystem as it stands now — a path that
+/// has become a symlink, or that was modified after the scan, is skipped rather than removed. To also
+/// re-read the live-process shield per item (the way `clean --apply` does on a real host), call
+/// [`clean_with_shield_recheck`].
 pub fn clean(outcome: &ScanOutcome, cfg: &Config, apply: bool) -> CleanReport {
+    clean_with_shield_recheck(outcome, cfg, apply, None)
+}
+
+/// [`clean`], plus an optional `shield_recheck` invoked for every destructive item just before it is
+/// acted on. The caller passes a closure answering [`ShieldDecision`] for the path *now* — on a real
+/// host, `ActiveShield::from_proc()` read fresh — and anything the fresh shield now protects is skipped
+/// and recorded in [`CleanReport::errors`] instead of deleted. The scan-time shield is a snapshot; this
+/// closes the window between planning an item and wiping it.
+pub fn clean_with_shield_recheck(
+    outcome: &ScanOutcome,
+    cfg: &Config,
+    apply: bool,
+    shield_recheck: Option<&dyn Fn(&Path) -> ShieldDecision>,
+) -> CleanReport {
     let started = Instant::now();
     let mut report = CleanReport {
         applied: apply,
@@ -344,6 +412,15 @@ pub fn clean(outcome: &ScanOutcome, cfg: &Config, apply: bool) -> CleanReport {
         if !item.actionable() {
             continue;
         }
+        if apply && item.action.is_destructive() {
+            if let Err(reason) = revalidate(item, cfg, outcome.scanned_at, shield_recheck) {
+                // A dry run reports the plan; only an applied run refuses an item that changed under it.
+                report
+                    .errors
+                    .push(format!("skipped {}: {reason}", item.path.display()));
+                continue;
+            }
+        }
         report.actions += 1;
         let gained = apply_item(item, cfg, apply, &mut report);
         report.bytes_reclaimed += gained;
@@ -356,6 +433,53 @@ pub fn clean(outcome: &ScanOutcome, cfg: &Config, apply: bool) -> CleanReport {
     }
     report.seconds = started.elapsed().as_secs();
     report
+}
+
+/// Re-examines a destructive item at apply time: still the plain file or directory the scan named, still
+/// outside the live-process shield, and untouched since the snapshot. Any failure to confirm returns the
+/// reason it must not be removed.
+fn revalidate(
+    item: &GcItem,
+    cfg: &Config,
+    scanned_at: SystemTime,
+    shield_recheck: Option<&dyn Fn(&Path) -> ShieldDecision>,
+) -> Result<(), String> {
+    let meta =
+        fs::symlink_metadata(&item.path).map_err(|e| format!("it is gone or unreadable ({e})"))?;
+    // The shield refused symlinks at scan time; if one appeared since, deleting it would follow it.
+    if meta.file_type().is_symlink() {
+        return Err("it has become a symlink".to_string());
+    }
+    let mtime = meta.modified().ok();
+    match item.action {
+        Action::DeleteDir if !meta.is_dir() => {
+            return Err("it is no longer a directory".to_string())
+        }
+        Action::DeleteFile if !meta.is_file() => return Err("it is no longer a file".to_string()),
+        Action::ArchiveFile if !meta.is_file() => {
+            return Err("it is no longer a regular file".to_string())
+        }
+        _ => {}
+    }
+    if let Some(recheck) = shield_recheck {
+        if let ShieldDecision::Protected(reason) = recheck(&item.path) {
+            return Err(format!("now held by a live process ({reason})"));
+        }
+    }
+    // Anything written since the scan means the object is live again — a build kicked off while the plan
+    // sat on screen. Fail closed: skip it and let the next sweep re-judge. A directory is surveyed inside
+    // (its own mtime moves less readily than a child's); a single file is judged by its own mtime, since
+    // there is nothing below it to walk.
+    let touched = match item.action {
+        Action::DeleteDir => {
+            collectors::touched_since(&item.path, scanned_at, cfg.touch_probe_max_stats)
+        }
+        _ => mtime.map(|m| m > scanned_at).unwrap_or(true),
+    };
+    if touched {
+        return Err("it was modified after the scan".to_string());
+    }
+    Ok(())
 }
 
 /// Bytes this item gives back. A dry run returns the estimate, an applied run returns it only once
@@ -405,30 +529,51 @@ fn remove_dir(path: &Path) -> Result<u64> {
     Ok(bytes)
 }
 
-/// Copy, verify the size, log it, then unlink. A file is only ever lost once its copy is proven.
+/// Copy to the archive atomically, verify, then unlink the source. A file is only ever lost once its
+/// proven copy is on disk and recorded in the manifest.
+///
+/// The source must be a regular file, and the destination is opened with `create_new` so an existing
+/// file *or* a planted symlink there is refused without a check-then-use race. The bytes are streamed,
+/// the destination fsynced, and the size plus the source's own mtime re-checked before a single byte of
+/// the source is removed. Any failure after the destination is created deletes that partial copy and
+/// leaves the source exactly where it was.
 fn archive_file(item: &GcItem, cfg: &Config) -> Result<u64> {
     let dest = item
         .dest
         .as_ref()
         .context("archive item carries no destination")?;
-    if dest.exists() {
-        anyhow::bail!("archive destination {} already exists", dest.display());
-    }
+
+    // Archiving through a symlink would copy (and then unlink) a target we do not own.
+    let src_meta = fs::symlink_metadata(&item.path)
+        .with_context(|| format!("inspecting {}", item.path.display()))?;
+    anyhow::ensure!(
+        src_meta.is_file(),
+        "{} is not a regular file: nothing archived",
+        item.path.display()
+    );
+    let source_len = src_meta.len();
+    let source_mtime = src_meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    fs::copy(&item.path, dest).with_context(|| format!("archiving {}", item.path.display()))?;
-    let copied = fs::metadata(dest)
-        .with_context(|| format!("statting {}", dest.display()))?
-        .len();
-    let source = fs::metadata(&item.path)
-        .with_context(|| format!("statting {}", item.path.display()))?
-        .len();
-    anyhow::ensure!(
-        copied == source,
-        "archive of {} is {copied} bytes against a {source}-byte source: source kept",
-        item.path.display()
-    );
+    // `create_new` fails on an existing path (file or symlink) before writing to it, so a pre-planted
+    // destination is refused rather than followed or clobbered.
+    let mut dest_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .with_context(|| format!("creating archive destination {}", dest.display()))?;
+
+    // From here the copy is ours: on any failure below, remove it and keep the source.
+    if let Err(e) = write_verified_copy(&mut dest_file, &item.path, source_len, source_mtime) {
+        drop(dest_file);
+        let _ = fs::remove_file(dest);
+        return Err(e);
+    }
+
+    // The manifest is the only record of where these bytes came from; fsync it before the source lives
+    // in one place only.
     let day_dir: PathBuf = dest
         .ancestors()
         .find(|p| {
@@ -448,20 +593,68 @@ fn archive_file(item: &GcItem, cfg: &Config) -> Result<u64> {
         history::RunRecord::now(),
         item.path.display(),
         dest.display(),
-        copied
+        source_len
     );
-    use std::io::Write;
+    if let Err(e) = append_manifest(&manifest, &line) {
+        drop(dest_file);
+        let _ = fs::remove_file(dest);
+        return Err(e);
+    }
+    drop(dest_file);
+
+    fs::remove_file(&item.path)
+        .with_context(|| format!("removing archived source {}", item.path.display()))?;
+    Ok(source_len)
+}
+
+/// Streams `source` into the freshly created `dest_file`, fsyncs it, and proves the copy matches the
+/// source — both that exactly `expected_len` bytes landed, and that the source was not rewritten (size
+/// or mtime changed) while it was being read.
+fn write_verified_copy(
+    dest_file: &mut fs::File,
+    source: &Path,
+    expected_len: u64,
+    expected_mtime: SystemTime,
+) -> Result<()> {
+    let mut src =
+        fs::File::open(source).with_context(|| format!("opening {}", source.display()))?;
+    let copied = std::io::copy(&mut src, dest_file)
+        .with_context(|| format!("archiving {}", source.display()))?;
+    dest_file
+        .sync_all()
+        .with_context(|| format!("syncing archive copy of {}", source.display()))?;
+    let dest_len = dest_file
+        .metadata()
+        .with_context(|| format!("statting archive copy of {}", source.display()))?
+        .len();
+    anyhow::ensure!(
+        copied == expected_len && dest_len == expected_len,
+        "archive of {} is {dest_len} bytes ({copied} written) against a {expected_len}-byte source: source kept",
+        source.display()
+    );
+    let after = fs::symlink_metadata(source)
+        .with_context(|| format!("re-statting {}", source.display()))?;
+    anyhow::ensure!(
+        after.len() == expected_len && after.modified().unwrap_or(expected_mtime) == expected_mtime,
+        "{} changed while it was being archived: source kept",
+        source.display()
+    );
+    Ok(())
+}
+
+/// Appends one manifest line and fsyncs it, so a power loss cannot lose the audit record of an archive
+/// whose source is already gone.
+fn append_manifest(manifest: &Path, line: &str) -> Result<()> {
     let mut log = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&manifest)
+        .open(manifest)
         .with_context(|| format!("opening {}", manifest.display()))?;
     log.write_all(line.as_bytes())
         .with_context(|| format!("appending to {}", manifest.display()))?;
-    drop(log);
-    fs::remove_file(&item.path)
-        .with_context(|| format!("removing archived source {}", item.path.display()))?;
-    Ok(copied)
+    log.sync_all()
+        .with_context(|| format!("syncing {}", manifest.display()))?;
+    Ok(())
 }
 
 fn run_command(item: &GcItem, report: &mut CleanReport) -> Result<u64> {
@@ -469,9 +662,13 @@ fn run_command(item: &GcItem, report: &mut CleanReport) -> Result<u64> {
         .command
         .as_ref()
         .context("external command item carries no argv")?;
+    // An empty argv would index out of bounds on `argv[0]`; there is nothing to run.
+    let Some((bin, args)) = argv.split_first() else {
+        anyhow::bail!("external command item carries an empty argv: nothing to run");
+    };
     report.commands.push(argv.join(" "));
-    let child = Command::new(&argv[0])
-        .args(&argv[1..])
+    let child = Command::new(bin)
+        .args(args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()

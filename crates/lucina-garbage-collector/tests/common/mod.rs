@@ -92,6 +92,16 @@ impl Scratch {
             worst_filesystem: self.home.join("scratch"),
             policy: self.policy(PressureTier::Normal, false),
             items,
+            scanned_at: self.now(),
+        }
+    }
+
+    /// The same, but with the scan stamped at a chosen instant — so a test can make an item look like it
+    /// was modified after the sweep planned it and watch `clean --apply` refuse it.
+    pub fn outcome_scanned_at(&self, items: Vec<GcItem>, scanned_at: SystemTime) -> ScanOutcome {
+        ScanOutcome {
+            scanned_at,
+            ..self.outcome(items)
         }
     }
 

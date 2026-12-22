@@ -5,13 +5,17 @@ mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
 use common::{cargo_target, file_at, paths, set_age, Scratch, DAY, HOUR};
-use lucina_garbage_collector::collectors::{agent_debris, build_caches, sccache_evictions, tmpfs};
+use lucina_garbage_collector::collectors::{
+    agent_debris, build_caches, sccache_evictions, standalone_targets, tmpfs,
+};
 use lucina_garbage_collector::config::TierOverrides;
-use lucina_garbage_collector::{clean, Action, PressureTier};
+use lucina_garbage_collector::{
+    clean, clean_with_shield_recheck, Action, Category, GcItem, PressureTier, ShieldDecision,
+};
 
 /// A sparse file: `sccache`'s budget is counted in apparent bytes, and so is the test.
 fn blob(path: &Path, gib: u64, age_hours: u64, now: SystemTime) {
@@ -355,6 +359,293 @@ fn a_fuller_disk_sweeps_harder() {
     );
     assert!(!s.policy(PressureTier::High, false).aggressive);
     assert!(s.policy(PressureTier::Normal, true).aggressive);
+}
+
+/// The scan is a snapshot; the delete is not. An item that was idle and free when the sweep planned it
+/// but has been touched (a build restarted) or opened by a live process before `--apply` reaches it must
+/// survive the run.
+#[test]
+fn an_item_that_turns_dirty_after_the_scan_survives_a_plain_clean() {
+    let s = Scratch::new();
+    let now = s.now();
+    cargo_target(&s.home.join("scratch/old/target"), 30 * DAY, now);
+    cargo_target(&s.home.join("scratch/keep/target"), 30 * DAY, now);
+
+    let shield = s.shield(&[]);
+    let policy = s.policy(PressureTier::Normal, false);
+    let items = standalone_targets(&s.ctx(&shield, &policy, now));
+    assert_eq!(items.len(), 2, "{items:?}");
+    let dirty = items
+        .iter()
+        .find(|i| i.path.ends_with("old/target"))
+        .expect("old target collected")
+        .path
+        .clone();
+    let idle = items
+        .iter()
+        .find(|i| i.path.ends_with("keep/target"))
+        .expect("keep target collected")
+        .path
+        .clone();
+
+    // A build restarts in `dirty`: its tree now trails the scan instant the outcome was stamped at.
+    set_age(&dirty, 0, now + Duration::from_secs(60));
+
+    let report = clean(&s.outcome_scanned_at(items, now), &s.cfg, true);
+    assert!(
+        dirty.is_dir(),
+        "an item written after the scan must not be deleted by clean --apply"
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("modified after the scan") && e.contains("old/target")),
+        "{:?}",
+        report.errors
+    );
+    // Freshness revalidation is a guard, not a blanket refusal: the genuinely idle target still goes.
+    assert!(!idle.exists(), "an untouched target is still reclaimed");
+    assert_eq!(report.actions, 1, "{report:?}");
+}
+
+/// The other half of the apply-time window: a process opens the item after the scan. Only a fresh shield
+/// re-check (`clean --apply` reads `/proc` again per item) can catch this, so it goes through
+/// `clean_with_shield_recheck`.
+#[test]
+fn an_item_shielded_after_the_scan_survives_the_apply() {
+    let s = Scratch::new();
+    let now = s.now();
+    cargo_target(&s.home.join("scratch/old/target"), 30 * DAY, now);
+    let shield = s.shield(&[]);
+    let policy = s.policy(PressureTier::Normal, false);
+    let items = standalone_targets(&s.ctx(&shield, &policy, now));
+    let held = items[0].path.clone();
+
+    // Nothing changed on disk; the re-check just reports a compiler opened it before the wipe.
+    let recheck = |path: &Path| -> ShieldDecision {
+        if path == held.as_path() {
+            ShieldDecision::Protected("a rustc has it open".to_string())
+        } else {
+            ShieldDecision::Allowed
+        }
+    };
+    let report = clean_with_shield_recheck(
+        &s.outcome_scanned_at(items, now),
+        &s.cfg,
+        true,
+        Some(&recheck),
+    );
+    assert!(held.is_dir(), "a path that turned busy must not be deleted");
+    assert_eq!(report.actions, 0, "nothing applied: {report:?}");
+    assert_eq!(report.bytes_reclaimed, 0, "{report:?}");
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("live process") && e.contains("rustc")),
+        "{:?}",
+        report.errors
+    );
+}
+
+/// The idle probe is fail-closed: a tree too large to survey inside the stat budget is treated as busy,
+/// so a target the collector could not finish reading is never collected — and never deleted.
+#[test]
+fn an_unfinishable_idle_probe_fails_closed() {
+    let mut s = Scratch::new();
+    let now = s.now();
+    let target = s.home.join("scratch/old/target");
+    cargo_target(&target, 30 * DAY, now);
+    let shield = s.shield(&[]);
+    let policy = s.policy(PressureTier::Normal, false);
+
+    // Two stats cannot even get past the first level of this target: the probe must answer "busy".
+    s.cfg.touch_probe_max_stats = 2;
+    let items = standalone_targets(&s.ctx(&shield, &policy, now));
+    assert!(
+        items.is_empty(),
+        "with no stat budget the target reads busy and is not collected: {items:?}"
+    );
+    assert!(target.is_dir(), "and it is certainly not deleted");
+
+    // The same tree with the shipped budget: idle enough to be a candidate after all.
+    s.cfg.touch_probe_max_stats = 50_000;
+    let items = standalone_targets(&s.ctx(&shield, &policy, now));
+    assert_eq!(paths(&items), vec![target.clone()], "{items:?}");
+}
+
+/// A pre-existing destination, or a symlink planted where the archive copy would go, is refused by the
+/// atomic `create_new` open: the source stays put, nothing is reclaimed, and no foreign file is touched.
+#[test]
+fn an_archive_never_clobbers_or_follows_the_destination() {
+    let s = Scratch::new();
+    let now = s.now();
+    let tmp = s.home.join("tmp");
+    let payload = vec![7u8; 4096];
+    file_at(&tmp.join("a.bin"), 48 * HOUR, now, &payload);
+    file_at(&tmp.join("b.bin"), 48 * HOUR, now, &payload);
+
+    let day = s
+        .home
+        .join("mnt/mybook/archive")
+        .join("lucinagc-20260101")
+        .join("tmp");
+    fs::create_dir_all(&day).expect("mkdir day");
+
+    // dest A is already a real file; dest B is a symlink to a bystander we must not overwrite or follow.
+    let bystander = s.home.join("bystander.bin");
+    fs::write(&bystander, b"do not touch").expect("bystander");
+    let dest_a = day.join("a.bin");
+    fs::write(&dest_a, b"existing").expect("pre-existing dest");
+    let dest_b = day.join("b.bin");
+    std::os::unix::fs::symlink(&bystander, &dest_b).expect("symlink dest");
+
+    let archive_item = |src: &Path, dest: PathBuf| GcItem {
+        category: Category::Tmpfs,
+        path: src.to_path_buf(),
+        bytes: payload.len() as u64,
+        action: Action::ArchiveFile,
+        reason: "large idle tmp file".to_string(),
+        protected_reason: None,
+        command: None,
+        dest: Some(dest),
+    };
+    let items = vec![
+        archive_item(&tmp.join("a.bin"), dest_a.clone()),
+        archive_item(&tmp.join("b.bin"), dest_b.clone()),
+    ];
+    let report = clean_with_shield_recheck(&s.outcome_scanned_at(items, now), &s.cfg, true, None);
+
+    assert_eq!(report.bytes_reclaimed, 0, "{report:?}");
+    assert!(
+        tmp.join("a.bin").exists() && tmp.join("b.bin").exists(),
+        "a refused archive keeps both sources"
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("archive destination") && e.contains("a.bin")),
+        "{:?}",
+        report.errors
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("archive destination") && e.contains("b.bin")),
+        "{:?}",
+        report.errors
+    );
+    assert_eq!(
+        fs::read(&dest_a).expect("read dest"),
+        b"existing",
+        "the pre-existing destination is untouched"
+    );
+    assert_eq!(
+        fs::read(&bystander).expect("read bystander"),
+        b"do not touch",
+        "the symlinked destination is neither followed nor overwritten"
+    );
+}
+
+/// An archive volume that cannot be written to must not cost the file: the copy cannot be made, so the
+/// source is left in place and the failure is reported rather than silently reclaiming nothing.
+#[test]
+fn an_unwritable_archive_volume_keeps_the_source() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let s = Scratch::new();
+    let now = s.now();
+    let tmp = s.home.join("tmp");
+    file_at(&tmp.join("big.bin"), 48 * HOUR, now, &vec![7u8; 4096]);
+
+    let archive = s.home.join("mnt/mybook/archive");
+    fs::set_permissions(&archive, fs::Permissions::from_mode(0o500)).expect("chmod read-only");
+
+    let dest = archive
+        .join("lucinagc-20260101")
+        .join("tmp")
+        .join("big.bin");
+    let items = vec![GcItem {
+        category: Category::Tmpfs,
+        path: tmp.join("big.bin"),
+        bytes: 4096,
+        action: Action::ArchiveFile,
+        reason: "large idle tmp file".to_string(),
+        protected_reason: None,
+        command: None,
+        dest: Some(dest),
+    }];
+    let report = clean_with_shield_recheck(&s.outcome_scanned_at(items, now), &s.cfg, true, None);
+
+    fs::set_permissions(&archive, fs::Permissions::from_mode(0o755)).expect("restore perms");
+
+    assert_eq!(report.bytes_reclaimed, 0, "{report:?}");
+    assert!(
+        !report.errors.is_empty(),
+        "an unwritable archive must be reported: {report:?}"
+    );
+    assert!(
+        tmp.join("big.bin").exists(),
+        "the source survives an archive it could not make"
+    );
+}
+
+/// A worktree whose root and a nested member both carry a `Cargo.toml` used to have the member's target
+/// counted twice (once by the direct-child probe, once by the walk). It is a single item now, and the
+/// dedup in `scan` means one apply pass finishes without tripping over a path it already removed.
+#[test]
+fn a_nested_manifest_member_target_is_counted_once() {
+    let s = Scratch::new();
+    let now = s.now();
+    let wt = s.home.join("Projects/.worktrees/Repo/branch/wt");
+    file_at(&wt.join("Cargo.toml"), 10 * DAY, now, b"[workspace]\n");
+    let sub = wt.join("sub");
+    file_at(&sub.join("Cargo.toml"), 10 * DAY, now, b"[package]\n");
+    file_at(&sub.join("src/main.rs"), 10 * DAY, now, b"fn main() {}\n");
+    cargo_target(&sub.join("target"), 10 * DAY, now);
+
+    let shield = s.shield(&[]);
+    let policy = s.policy(PressureTier::Normal, false);
+    let items =
+        lucina_garbage_collector::collectors::worktree_artifacts(&s.ctx(&shield, &policy, now));
+    let sub_target = sub.join("target");
+    let hits = items.iter().filter(|i| i.path == sub_target).count();
+    assert_eq!(
+        hits, 1,
+        "the member target is planned exactly once: {items:?}"
+    );
+
+    let report = clean(&s.outcome(items), &s.cfg, true);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(!sub_target.exists(), "and the single apply pass removed it");
+}
+
+/// An external-command item with no argv must fail as a report, not as a panic: there is nothing to run,
+/// and the sweep survives the whole run to say so.
+#[test]
+fn a_command_with_no_argv_is_reported_not_run() {
+    let s = Scratch::new();
+    let now = s.now();
+    let items = vec![GcItem {
+        category: Category::Docker,
+        path: s.home.join("var-lib-docker"),
+        bytes: 0,
+        action: Action::ExternalCommand,
+        reason: "would prune images".to_string(),
+        protected_reason: None,
+        command: Some(vec![]),
+        dest: None,
+    }];
+    let report = clean(&s.outcome_scanned_at(items, now), &s.cfg, true);
+    assert_eq!(report.bytes_reclaimed, 0, "{report:?}");
+    assert!(
+        report.errors.iter().any(|e| e.contains("empty argv")),
+        "an empty argv is a reported skip, not a crash: {:?}",
+        report.errors
+    );
 }
 
 fn standalone(

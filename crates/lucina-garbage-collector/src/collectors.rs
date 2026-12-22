@@ -77,9 +77,8 @@ impl<'a> ScanCtx<'a> {
 /// never descends into build output anyway ([`is_output_tree`] cuts those branches).
 const STANDALONE_MAX_DEPTH: usize = 3;
 const WORKTREE_MAX_DEPTH: usize = 6;
-/// How far inside a candidate the idleness probe goes, and how many objects it will stat.
+/// How far inside a candidate the idleness probe goes.
 const TOUCH_PROBE_DEPTH: usize = 2;
-const TOUCH_PROBE_STATS: usize = 20_000;
 
 fn item(
     category: Category,
@@ -171,11 +170,13 @@ fn dir_mtime(dir: &Path) -> Option<SystemTime> {
 /// Did anything at or below `dir` change at or after `since`?
 ///
 /// The probe answers "busy" as soon as it sees one newer object, so a live build is usually caught
-/// by the directory's own mtime; it stops at [`TOUCH_PROBE_DEPTH`] and after a bounded number of
-/// stats so a 40 GB `node_modules` does not cost a minute. Any failure to look is treated as busy.
-/// When the stat budget runs out with nothing newer found the answer is "idle": a *running* tool is
-/// additionally covered by the shield, which sees the descriptors it holds open.
-fn touched_since(dir: &Path, since: SystemTime) -> bool {
+/// by the directory's own mtime; it stops at [`TOUCH_PROBE_DEPTH`] and after `max_stats` objects so a
+/// 40 GB `node_modules` does not cost a minute. Any failure to look — a vanished entry, an unreadable
+/// directory, or the stat budget running out before the tree was fully surveyed — is treated as busy,
+/// never as idle: a candidate the probe could not finish reading is one the sweep refuses to delete.
+/// The same rule holds when the caller re-probes an item at apply time (`crate::clean`), so a build
+/// that starts after the scan makes the item read busy and it is skipped rather than removed.
+pub(crate) fn touched_since(dir: &Path, since: SystemTime, max_stats: usize) -> bool {
     let top = match dir.symlink_metadata() {
         Ok(m) => m,
         Err(_) => return true,
@@ -199,8 +200,10 @@ fn touched_since(dir: &Path, since: SystemTime) -> bool {
                 Err(_) => return true,
             };
             stats += 1;
-            if stats > TOUCH_PROBE_STATS {
-                return false;
+            if stats > max_stats {
+                // Out of budget with nothing newer seen yet: refuse to call this idle. A directory too
+                // big to finish reading is exactly the one a running tool may still be writing.
+                return true;
             }
             let meta = match entry.metadata() {
                 Ok(m) => m,
@@ -217,12 +220,12 @@ fn touched_since(dir: &Path, since: SystemTime) -> bool {
     false
 }
 
-/// Is `dir` idle: untouched for at least `hours` before `now`?
-fn idle_for(dir: &Path, hours: u64, now: SystemTime) -> bool {
+/// Is `dir` idle: untouched for at least `hours` before `now`, within a `max_stats`-object budget?
+fn idle_for(dir: &Path, hours: u64, now: SystemTime, max_stats: usize) -> bool {
     let since = now
         .checked_sub(Duration::from_secs(hours * 3600))
         .unwrap_or(UNIX_EPOCH);
-    !touched_since(dir, since)
+    !touched_since(dir, since, max_stats)
 }
 
 /// Names never descended into while hunting for build output: repository history is not a candidate
@@ -266,15 +269,6 @@ fn ownership_reason(meta: &fs::Metadata) -> Option<String> {
     }
 }
 
-/// Same filesystem as `root`, so a bind mount or a mounted MyBook under a scratch directory is not
-/// walked (or measured) as if it were local disk.
-fn on_same_fs(root: &Path, path: &Path) -> bool {
-    match (fs::metadata(root), fs::metadata(path)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev(),
-        _ => false,
-    }
-}
-
 /// The uid the sweep runs as: everything it acts on must be its own to remove.
 fn own_uid() -> u32 {
     // SAFETY: geteuid has no preconditions and cannot fail.
@@ -285,13 +279,52 @@ fn owned_by_us(meta: &fs::Metadata) -> bool {
     meta.uid() == own_uid()
 }
 
-/// Whether large `/tmp` files can be archived: the root exists (or can be created), and it is on
-/// other storage than `/tmp` — or the config says otherwise, which is what the tests use.
-fn archive_is_usable(cfg: &Config) -> bool {
+/// The device id of `path`'s nearest existing ancestor, so an absent or half-mounted root is still
+/// judged by the filesystem its directory actually sits on. `None` when nothing on the way up exists.
+fn dev_of_nearest_existing(path: &Path) -> Option<u64> {
+    let mut probe = path.to_path_buf();
+    loop {
+        if let Ok(meta) = fs::metadata(&probe) {
+            return Some(meta.dev());
+        }
+        if !probe.pop() {
+            return None;
+        }
+    }
+}
+
+/// Whether large `/tmp` files can be archived onto storage that is genuinely separate.
+///
+/// The archive only buys space if it lives on a different device than everything the sweep frees, so
+/// `root` is rejected when it shares a filesystem with `tmp_dir` *or* with any configured working
+/// root (`standalone_target_roots`, `worktree_roots`, `sccache_dir`, `bin_backup_dir`, `state_dir`).
+/// This is what stops an unmounted MyBook — where `~/mnt/mybook/archive` is just an empty directory on
+/// the NVMe — from being read as usable: its `st_dev` is the working disk's, so archiving would copy
+/// bytes onto the very filesystem they were freed from. `allow_same_fs_archive` is the test hook that
+/// skips the whole comparison.
+pub fn archive_is_usable(cfg: &Config) -> bool {
     let Some(root) = cfg.archive_root.as_ref().filter(|r| r.is_dir()) else {
         return false;
     };
-    cfg.allow_same_fs_archive || !on_same_fs(&cfg.tmp_dir, root)
+    if cfg.allow_same_fs_archive {
+        return true;
+    }
+    let Some(archive_dev) = dev_of_nearest_existing(root) else {
+        return false;
+    };
+    let mut working: Vec<PathBuf> = Vec::new();
+    working.extend(cfg.standalone_target_roots.iter().cloned());
+    working.extend(cfg.worktree_roots.iter().cloned());
+    working.push(cfg.sccache_dir.clone());
+    working.push(cfg.bin_backup_dir.clone());
+    working.push(cfg.state_dir.clone());
+    working.push(cfg.tmp_dir.clone());
+    for path in &working {
+        if dev_of_nearest_existing(path) == Some(archive_dev) {
+            return false;
+        }
+    }
+    true
 }
 
 // 1. Standalone cargo targets ------------------------------------------------
@@ -336,7 +369,7 @@ pub fn standalone_targets(ctx: &ScanCtx) -> Vec<GcItem> {
 fn stale_target_item(ctx: &ScanCtx, path: &Path, label: &str) -> Option<GcItem> {
     let meta = path.symlink_metadata().ok()?;
     let threshold = ctx.policy.stale_target_hours;
-    if !idle_for(path, threshold, ctx.now) {
+    if !idle_for(path, threshold, ctx.now, ctx.cfg.touch_probe_max_stats) {
         return None;
     }
     let last = dir_mtime(path).unwrap_or(UNIX_EPOCH);
@@ -386,7 +419,12 @@ pub fn worktree_artifacts(ctx: &ScanCtx) -> Vec<GcItem> {
                     continue;
                 };
                 if !meta.is_dir()
-                    || !idle_for(&artifact, ctx.policy.worktree_artifact_hours, ctx.now)
+                    || !idle_for(
+                        &artifact,
+                        ctx.policy.worktree_artifact_hours,
+                        ctx.now,
+                        ctx.cfg.touch_probe_max_stats,
+                    )
                 {
                     continue;
                 }
@@ -424,20 +462,10 @@ fn artifacts_in(dir: &Path) -> Vec<(PathBuf, &'static str)> {
 
     let mut found = Vec::new();
     if dir.join("Cargo.toml").is_file() {
+        // The top-level manifest's own `target`. A workspace member's `target` is not collected here:
+        // the caller's walk reaches the member directory within `WORKTREE_MAX_DEPTH` and applies this
+        // same rule to it, so naming it from the parent would add it twice.
         present(dir, &[("target", "cargo")], &mut found);
-        // A cargo workspace member builds into its own target next to its own manifest.
-        if let Ok(children) = fs::read_dir(dir) {
-            for child in children.flatten() {
-                if !child.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    continue;
-                }
-                let sub = child.path();
-                if sub.join("Cargo.toml").is_file() && sub.join("target").symlink_metadata().is_ok()
-                {
-                    found.push((sub.join("target"), "cargo"));
-                }
-            }
-        }
     }
     if dir.join("package.json").is_file() {
         present(
@@ -499,12 +527,14 @@ pub fn build_caches(ctx: &ScanCtx) -> Vec<GcItem> {
         ));
     }
     if ctx.policy.enable_uv && which("uv").is_some() {
-        let sub =
-            if ctx.policy.aggressive || ctx.policy.tier != crate::pressure::PressureTier::Normal {
-                "clean"
-            } else {
-                "prune"
-            };
+        // `clean` throws the whole cache away; `prune` only what the tool knows is unreferenced. The
+        // high tier is still a normal sweep, so only an aggressive one (the flag, or critical) wipes
+        // everything: pressure alone should not nuke a cache the owner is about to hit again.
+        let sub = if ctx.policy.aggressive {
+            "clean"
+        } else {
+            "prune"
+        };
         out.push(external(
             Category::BuildCaches,
             "uv",
@@ -679,7 +709,16 @@ fn rollback_backups(ctx: &ScanCtx) -> Vec<GcItem> {
         let Some((base, _)) = name.split_once(".bak-") else {
             continue;
         };
-        let Ok(meta) = entry.metadata() else { continue };
+        // A name that begins with `.bak-` has no binary before it: `base` is empty and the entry is a
+        // stray dotfile, not a rollback copy of anything.
+        if base.is_empty() {
+            continue;
+        }
+        // `symlink_metadata` so a link standing in for a backup is seen as a link: `is_file()` is false
+        // for it, and following it would group and later unlink a file we do not own.
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
         if !meta.is_file() {
             continue;
         }
@@ -751,8 +790,7 @@ pub fn docker(ctx: &ScanCtx) -> Vec<GcItem> {
         &["docker", "image", "prune", "-f"]
     };
     let reason = if ctx.policy.aggressive {
-        "dangling and unused images older than 168h (pressure: untagged images are rebuildable)"
-            .to_string()
+        "tagged and dangling images unused by any container for >168h".to_string()
     } else {
         "dangling images only: a tagged image may be what a container is about to start".to_string()
     };
@@ -920,4 +958,57 @@ pub fn system_maintenance(ctx: &ScanCtx) -> Vec<GcItem> {
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The unmounted-MyBook case: `~/mnt/mybook/archive` is a real (empty) directory, but because the
+    /// book is not mounted it lives on the same NVMe as a working root. `tmp_dir` is pointed at a path
+    /// on a genuinely different filesystem (`/proc` is procfs) so a check that only compared against
+    /// `tmp_dir` — the old behaviour — would wrongly call the archive usable.
+    #[test]
+    fn archive_sharing_a_working_root_device_is_not_usable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = Config::default_for_home(dir.path());
+        cfg.allow_same_fs_archive = false;
+        let archive = dir.path().join("mnt/mybook/archive");
+        let scratch = dir.path().join("scratch");
+        fs::create_dir_all(&archive).expect("archive dir");
+        fs::create_dir_all(&scratch).expect("scratch dir");
+        cfg.archive_root = Some(archive.clone());
+        cfg.standalone_target_roots = vec![scratch];
+        // A different filesystem than the tempdir, so it is not what trips the check.
+        cfg.tmp_dir = PathBuf::from("/proc/self/nonexistent-leaf");
+
+        assert!(
+            !archive_is_usable(&cfg),
+            "an archive on the working disk's device must read as unusable"
+        );
+    }
+
+    /// The same fixture, with the whole scratch tree removed from the working roots: now the archive's
+    /// device is not shared with any configured root, so it is usable again. Proves the check is the
+    /// shared-device test and not a blanket refusal.
+    #[test]
+    fn archive_on_its_own_device_is_usable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = Config::default_for_home(dir.path());
+        cfg.allow_same_fs_archive = false;
+        let archive = dir.path().join("mnt/mybook/archive");
+        fs::create_dir_all(&archive).expect("archive dir");
+        cfg.archive_root = Some(archive);
+        cfg.standalone_target_roots = vec![PathBuf::from("/proc/self/nonexistent-leaf")];
+        cfg.worktree_roots = vec![PathBuf::from("/proc/self/nonexistent-leaf")];
+        cfg.sccache_dir = PathBuf::from("/proc/self/nonexistent-leaf");
+        cfg.bin_backup_dir = PathBuf::from("/proc/self/nonexistent-leaf");
+        cfg.state_dir = PathBuf::from("/proc/self/nonexistent-leaf");
+        cfg.tmp_dir = PathBuf::from("/proc/self/nonexistent-leaf");
+
+        assert!(
+            archive_is_usable(&cfg),
+            "an archive sharing a device with nothing is usable"
+        );
+    }
 }
