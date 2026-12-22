@@ -1321,8 +1321,18 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap().to_string();
         assert!(probe(&addr, Duration::from_secs(2)).await);
-        drop(l);
-        assert!(!probe(&addr, Duration::from_secs(2)).await);
+        // The answer for a port nothing is listening on, taken on an address nobody can move a
+        // listener onto. `drop(l)` and probing `addr` was the flake here: closing an ephemeral
+        // listener returns that number to the pool, and `bind(0)` starts its search at a random
+        // offset, so it hands the very same port straight back out (measured on this host: the
+        // freed port came back among the next few binds). Another test of this binary holds or
+        // rebinds ephemeral ports the same way (`providers::control::stub`, the port probes of
+        // `terminals::scripts`), and so does the rest of the machine, so `probe` could find a live
+        // listener at `addr` and answer true. Port 1 cannot be bound by an unprivileged process
+        // (`ip_unprivileged_port_start` is 1024), so the connect is refused here the way it is
+        // refused on a port whose listener just closed — and refused in microseconds, not on the
+        // timeout, so this still says the probe is a TCP connect and not a request or a ping.
+        assert!(!probe("127.0.0.1:1", Duration::from_secs(2)).await);
         assert!(!probe("not an address", Duration::from_secs(2)).await);
     }
 
