@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use lucina_agents::envelope::{self, FinishReason, Message, Source, PERMISSION_HINT};
+use lucina_agents::envelope::{self, FinishReason, Message, PERMISSION_HINT, Source};
 use lucina_agents::permission_gate::Origin;
 use lucina_agents::timeline::NotificationLevel::Info;
 use lucina_agents::{AgentStatus, PermissionRequest};
@@ -40,8 +40,8 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    last_assistant_text, ActiveTurnBehavior, Agent, CreateRequest, Manager, ManagerError,
-    PARENT_LABEL,
+    ActiveTurnBehavior, Agent, CreateRequest, Manager, ManagerError, PARENT_LABEL,
+    last_assistant_text,
 };
 use crate::now_iso;
 use crate::store::Store;
@@ -1073,6 +1073,15 @@ impl Manager {
                 self.publish_state(a);
             }
         }
+        // The superseded chat keeps no peer reach of its own: its copy of the link goes, so the
+        // archived source can no longer read or message the peers that now belong to the
+        // continuation, even if it is ever unarchived (S4).
+        if let Some(a) = agents.get_mut(old_id) {
+            if a.record.labels.remove(PEERS_LABEL).is_some() {
+                self.persist(a);
+                self.publish_state(a);
+            }
+        }
     }
 
     /// The owner sends one chat's news to another: [`Manager::send_from_agent`] as if the
@@ -1098,11 +1107,7 @@ impl Manager {
             self.link_peer(caller, from_id, to_id)?;
         }
         let reply = include_last_reply
-            .then(|| {
-                self.lock()
-                    .get(from_id)
-                    .and_then(|a| last_assistant_text(&a.rows))
-            })
+            .then(|| self.last_assistant_message(from_id))
             .flatten();
         let said = message.trim();
         let mut text = String::new();
@@ -1121,8 +1126,9 @@ impl Manager {
             ));
         }
         // The reply hint is only true of a linked pair: a relay between two chats that were
-        // not linked stays a one-way message the owner carried.
-        if self.is_peer_of(from_id, to_id) {
+        // not linked stays a one-way message the owner carried (S7).
+        let linked = self.is_peer_of(from_id, to_id);
+        if linked {
             text.push_str(&format!(
                 "\n\n(You are linked with chat {from_id}; you can reply directly using send_agent_prompt.)"
             ));
@@ -1135,7 +1141,11 @@ impl Manager {
         self.note(
             from_id,
             Info,
-            format!("Sent message to peer chat {to_name}: {preview}"),
+            if linked {
+                format!("Sent message to peer chat {to_name}: {preview}")
+            } else {
+                format!("Relayed message to chat {to_name}: {preview}")
+            },
         );
         self.bump();
         Ok(message_id)

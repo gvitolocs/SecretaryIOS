@@ -46,9 +46,9 @@ use lucina_agents::{AgentSnapshot, AgentStatus, TimelineItem, TimelineRow};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    split_provider, ActiveTurnBehavior, BusEvent, Caller, CreateRequest, Manager, ManagerError,
-    CONTINUED_FROM_LABEL, CONTINUED_ON_LABEL, CONTINUED_PROVIDER_LABEL, DEPTH_LABEL,
-    MCP_TOKEN_LABEL, ORIGIN_LABEL, PARENT_LABEL, PEERS_LABEL,
+    ActiveTurnBehavior, BusEvent, CONTINUED_FROM_LABEL, CONTINUED_ON_LABEL,
+    CONTINUED_PROVIDER_LABEL, Caller, CreateRequest, DEPTH_LABEL, MCP_TOKEN_LABEL, Manager,
+    ManagerError, ORIGIN_LABEL, PARENT_LABEL, PEERS_LABEL, split_provider,
 };
 use crate::provider::Rewind;
 
@@ -156,7 +156,7 @@ pub struct ForkOutcome {
 
 /// `POST /agents/{id}/swap`: move the chat onto another model (module docs). Everything but
 /// the target provider and model defaults to what the swapped agent runs.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SwapRequest {
     /// Target provider (`provider` or `provider/model`). Defaults to the source's provider
@@ -185,6 +185,23 @@ pub struct SwapRequest {
 
 fn default_true() -> bool {
     true
+}
+
+/// The Rust default matches the wire default (`archive_source` is `default_true` in serde), so a
+/// caller that builds a `SwapRequest` in code and one that posts `{}` get the same behaviour.
+impl Default for SwapRequest {
+    fn default() -> Self {
+        Self {
+            provider: None,
+            model: None,
+            thinking_option_id: None,
+            mode_id: None,
+            prompt: None,
+            title: None,
+            archive_source: true,
+            allow_main_checkout: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -290,6 +307,10 @@ impl Manager {
         message_id: Option<&str>,
     ) -> Result<ForkContext, ManagerError> {
         self.require_owned(caller, id, "fork", true)?;
+        // A chat that has not run since a restart, or whose long timeline was given back to
+        // disk, holds no rows in RAM: read them back so the fork is made from the real history
+        // rather than an empty one (B1). The store read happens here, outside the agents lock.
+        self.hydrate(id);
         let agents = self.lock();
         let a = agents
             .get(id)
@@ -429,6 +450,30 @@ impl Manager {
         if busy {
             let _ = self.stop(id).await;
         }
+        // Keep the source closed to new prompts for the whole swap: while it reads the history,
+        // creates the continuation and archives the source, a prompt or a queued peer message
+        // that landed mid-flight would stay only in the archived chat and never reach the
+        // continuation. `archive` does not consult `rewinding`, so the hold may span it (S1).
+        {
+            let mut agents = self.lock();
+            let a = agents
+                .get_mut(id)
+                .ok_or_else(|| ManagerError::NotFound(id.to_string()))?;
+            if a.rewinding {
+                return Err(ManagerError::Invalid(
+                    "Agent is already rewinding or swapping".into(),
+                ));
+            }
+            a.rewinding = true;
+        }
+        let _hold = Hold {
+            manager: self.clone(),
+            id: id.to_string(),
+        };
+        // The history and the visible items come from RAM: make sure the stored timeline is read
+        // back first, so a swap of a chat that has not run since a restart carries its real
+        // conversation rather than an empty one (B1).
+        self.hydrate(id);
         let context = self.fork_context(caller, id, None, None)?;
         let (source, prior) = {
             let agents = self.lock();
@@ -504,6 +549,14 @@ impl Manager {
             ..CreateRequest::default()
         };
         self.prepare_create(caller, &mut create)?;
+        // When the swap honoured the owner's grant to run in a main checkout, the continuation's
+        // record says so too: a later quota hand-off or swap reads it back as permission, and
+        // without the stamp the owner's grant would quietly drop (S2).
+        if create.allow_main_checkout {
+            create
+                .labels
+                .insert(OWNER_OVERRIDE_LABEL.into(), "1".into());
+        }
         create
             .labels
             .insert(SWAPPED_FROM_LABEL.into(), source.id.clone());
@@ -586,8 +639,10 @@ impl Manager {
         if let Some(prompt) = req.prompt.filter(|p| !p.trim().is_empty()) {
             self.send(&new_id, &prompt, ActiveTurnBehavior::Interrupt)
                 .await?;
-            agent = self.snapshot(&new_id)?;
         }
+        // Re-read the continuation whether or not a prompt started it, so `SwapOutcome.agent`
+        // shows the post-append state instead of the idle snapshot taken at `create` (S9).
+        agent = self.snapshot(&new_id)?;
         tracing::info!(agent = %new_id, from = %id, items = context.item_count, archived_source, "agent.swap.complete");
         self.bump();
         Ok(SwapOutcome {

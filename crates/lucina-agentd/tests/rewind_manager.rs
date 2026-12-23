@@ -10,14 +10,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use lucina_agentd::lane::LaneConfig;
 use lucina_agentd::manager::{
-    ActiveTurnBehavior, Caller, CreateRequest, Manager, ManagerError, RewindRequest, SwapRequest,
-    PEERS_LABEL, SWAPPED_FROM_LABEL, SWAPPED_TO_LABEL,
+    ActiveTurnBehavior, Caller, CreateRequest, Manager, ManagerError, PEERS_LABEL, RewindRequest,
+    SWAPPED_FROM_LABEL, SWAPPED_TO_LABEL, SwapRequest,
 };
 use lucina_agentd::provider::{
     EventSink, Provider, ProviderError, ProviderInfo, Rewind, Session, SessionConfig,
 };
 use lucina_agentd::store::Store;
-use lucina_agents::rewind::{unsupported_message, RewindMode};
+use lucina_agents::rewind::{RewindMode, unsupported_message};
 use lucina_agents::types::{Capabilities, PersistenceHandle, RuntimeInfo};
 use lucina_agents::{AgentStatus, PermissionResponse, StreamEvent, TimelineItem};
 
@@ -544,7 +544,8 @@ async fn swap_carries_context_timeline_and_migrates_peers() {
     .await;
     m.link_peer(&owner(), &a_id, &c_id).unwrap();
 
-    // Swap A onto probe-b, asking the new model to continue with "now fix it".
+    // Swap A onto probe-b, asking the new model to continue with "now fix it". The default
+    // archives the source (`archive_source` now matches the wire default).
     let outcome = m
         .swap(
             &owner(),
@@ -552,7 +553,6 @@ async fn swap_carries_context_timeline_and_migrates_peers() {
             SwapRequest {
                 provider: Some("probe-b".into()),
                 prompt: Some("now fix it".into()),
-                archive_source: true,
                 ..SwapRequest::default()
             },
         )
@@ -615,12 +615,16 @@ async fn swap_carries_context_timeline_and_migrates_peers() {
         "the seed context reached the new model: it answered with the history and the prompt"
     );
 
-    // The peer link moved from A to B: C now points at the continuation, not at the archived
-    // chat. (`is_peer_of` stays true for A because one side's label is enough; C's own list is
-    // what the migration rewrites.)
+    // The peer link moved from A to B: C now points at the continuation, and the archived
+    // source keeps no peer reach of its own — its copy of the link is cut on the swap, so an
+    // unarchived A can no longer read or message C (S4).
     assert!(
         m.is_peer_of(&b_id, &c_id),
         "the swapped-in chat became C's peer"
+    );
+    assert!(
+        !m.is_peer_of(&a_id, &c_id),
+        "the superseded chat lost its peer reach"
     );
     let c_peers = m
         .snapshot(&c_id)
@@ -642,4 +646,110 @@ async fn swap_carries_context_timeline_and_migrates_peers() {
         !c_list.iter().any(|p| *p == a_id.as_str()),
         "C no longer names the archived chat: {c_peers}"
     );
+}
+
+/// B1: a swap of a chat whose history is not resident (a fresh daemon over the old store)
+/// must read the timeline back from SQLite, so the continuation carries the real conversation
+/// and the new model is seeded with it — not an empty chat archived behind a success.
+#[tokio::test]
+async fn swap_hydrates_non_resident_timeline_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(&dir, vec![Probe::new("probe-a", &RewindMode::ALL)]);
+    let a = m
+        .create(CreateRequest {
+            provider: "probe-a".into(),
+            cwd: "/tmp".into(),
+            prompt: Some("explain the bug".into()),
+            ..CreateRequest::default()
+        })
+        .await
+        .unwrap();
+    let a_id = a.id;
+    until("A idle", || {
+        m.snapshot(&a_id).unwrap().status == AgentStatus::Idle
+    })
+    .await;
+    assert!(
+        m.timeline(&a_id, 0, 0).unwrap().1.len() >= 2,
+        "the turn is stored before the restart"
+    );
+    m.shutdown().await;
+    drop(m);
+
+    // A fresh manager over the same store: the chat is restored closed with no resident rows,
+    // exactly the ordinary "move this old conversation to a better model" case.
+    let m = manager(
+        &dir,
+        vec![
+            Probe::new("probe-a", &RewindMode::ALL),
+            Probe::new("probe-b", &RewindMode::ALL),
+        ],
+    );
+    let outcome = m
+        .swap(
+            &owner(),
+            &a_id,
+            SwapRequest {
+                provider: Some("probe-b".into()),
+                prompt: Some("now fix it".into()),
+                ..SwapRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let b_id = outcome.agent.id;
+    until("B idle", || {
+        m.snapshot(&b_id).unwrap().status == AgentStatus::Idle
+    })
+    .await;
+
+    assert_eq!(outcome.swapped_from, a_id);
+    assert!(outcome.archived_source, "the pre-restart chat was archived");
+    assert!(
+        outcome.item_count >= 2,
+        "the swap read the stored timeline, not an empty resident one: {}",
+        outcome.item_count
+    );
+
+    // The continuation shows the carried history and its seeded answer reflects the prior turn.
+    let rows = m.timeline(&b_id, 0, 0).unwrap().1;
+    assert!(
+        rows.iter().any(|r| matches!(
+            &r.item,
+            TimelineItem::UserMessage { text, .. } if text.contains("explain the bug")
+        )),
+        "the pre-restart user turn carried over to the visible timeline: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|r| matches!(
+            &r.item,
+            TimelineItem::AssistantMessage { text, .. }
+                if text.contains("<chat-history-summary>") && text.contains("explain the bug")
+        )),
+        "probe-b was seeded with the pre-restart history: {rows:?}"
+    );
+}
+
+/// B3: a chat can't be swapped onto an external agent — the target must be a provider agentd runs.
+#[tokio::test]
+async fn swap_refuses_the_external_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(&dir, vec![Probe::new("probe-a", &RewindMode::ALL)]);
+    let (id, _) = two_prompts(&m, "probe-a").await;
+    let err = m
+        .swap(
+            &owner(),
+            &id,
+            SwapRequest {
+                provider: Some(lucina_agents::external::PROVIDER.into()),
+                ..SwapRequest::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ManagerError::Invalid(_)), "{err:?}");
+    // The refused swap left nothing held: the source takes prompts again.
+    m.send(&id, "still here", ActiveTurnBehavior::Interrupt)
+        .await
+        .unwrap();
 }

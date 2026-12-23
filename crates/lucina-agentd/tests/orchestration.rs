@@ -15,8 +15,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{Daemon, Run, LAGENT};
-use serde_json::{json, Value};
+use common::{Daemon, LAGENT, Run};
+use serde_json::{Value, json};
 
 const FAST: &str = "mock/e2e-fast-stream";
 
@@ -779,11 +779,13 @@ fn search_names_and_what_was_said() {
         None,
         None,
     );
-    assert!(v["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|r| r["agentId"] != b.as_str()));
+    assert!(
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["agentId"] != b.as_str())
+    );
     // The prompt index.
     let (_, p) = http(
         &d.socket(),
@@ -852,10 +854,12 @@ fn subscriptions_and_schedules_survive_a_restart() {
         agent_messages(&d, &parent)[0]["agentMessage"]["event"],
         "closed"
     );
-    assert!(agent_messages(&d, &parent)[0]["agentMessage"]["text"]
-        .as_str()
-        .unwrap()
-        .contains(&format!("Agent {child} (Long child) was closed.")));
+    assert!(
+        agent_messages(&d, &parent)[0]["agentMessage"]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("Agent {child} (Long child) was closed."))
+    );
     let again = d.json(&["schedule", "inspect", s["id"].as_str().unwrap()]);
     assert_eq!(again["status"], "active");
     assert_eq!(again["nextRunAt"], s["nextRunAt"]);
@@ -967,5 +971,159 @@ fn peer_chats_can_link_relay_and_message_each_other() {
         "{} {}",
         r.code,
         r.stderr
+    );
+}
+
+/// B3: linking, cutting and relaying between peers is the owner's alone — any non-owner caller
+/// (an agent's origin or an MCP token) is refused with 403 `NOT_OWNER`, before the pair is even
+/// inspected.
+#[test]
+fn only_the_owner_links_unlinks_and_relays() {
+    let d = Daemon::start();
+    let alpha = run_agent(&d, "alpha chat");
+    let beta = run_agent(&d, "beta chat");
+    for id in [&alpha, &beta] {
+        d.json(&["wait", id]);
+    }
+
+    let agent_origin = format!("agent:{alpha}");
+    let cases = [
+        (
+            "POST",
+            format!("/agents/{alpha}/peers"),
+            json!({"peerId": beta}),
+        ),
+        ("DELETE", format!("/agents/{alpha}/peers/{beta}"), json!({})),
+        (
+            "POST",
+            format!("/agents/{alpha}/relay"),
+            json!({"toId": beta, "message": "x"}),
+        ),
+    ];
+    for (method, path, body) in cases {
+        // Only an owner origin is trusted; an agent's origin (→ Unknown) and an MCP token are
+        // not, so both are refused before the pair is even looked at.
+        for who in [agent_origin.as_str(), "mcp:tok_x"] {
+            let (st, e) = http(&d.socket(), &method, &path, Some(who), Some(&body));
+            assert_eq!(
+                (st, e["error"]["code"].as_str()),
+                (403, Some("NOT_OWNER")),
+                "{who} {method} {path}: {e}"
+            );
+        }
+    }
+
+    // And it is only refused for non-owners: the owner's link succeeds.
+    let (st, _) = http(
+        &d.socket(),
+        "POST",
+        &format!("/agents/{alpha}/peers"),
+        None,
+        Some(&json!({"peerId": beta})),
+    );
+    assert_eq!(st, 200);
+}
+
+/// B3: peer *reads* (`may_read`, the surface the link widens) let the owner and a linked peer
+/// through, and turn away a caller that is neither — a stranger agent, or a non-owner over HTTP.
+#[test]
+fn peer_reads_need_the_owner_or_a_linked_peer() {
+    let d = Daemon::start();
+    let alpha = run_agent(&d, "alpha chat");
+    let beta = run_agent(&d, "beta chat");
+    let stranger = run_agent(&d, "stranger chat");
+    for id in [&alpha, &beta, &stranger] {
+        d.json(&["wait", id]);
+    }
+
+    // Before any link: an agent reads neither a would-be peer's nor an unrelated chat's peers
+    // listing — `list_peers` runs through `may_read`.
+    for who in [alpha.as_str(), stranger.as_str()] {
+        let r = as_agent(&d, who, &["peers", &beta, "--json"]);
+        assert!(
+            r.code == 1 && r.stderr.contains("NOT_YOUR_AGENT"),
+            "{who} peers of beta: {} {}",
+            r.code,
+            r.stderr
+        );
+    }
+    // A non-owner over HTTP cannot even read a stranger chat's prompts.
+    let (st, e) = http(
+        &d.socket(),
+        "GET",
+        &format!("/agents/{beta}/prompts"),
+        Some("agent:{alpha}"),
+        None,
+    );
+    assert_eq!(
+        (st, e["error"]["code"].as_str()),
+        (403, Some("PERMISSION_FORBIDDEN")),
+        "{e}"
+    );
+    // The owner reads freely.
+    let (st, _) = http(
+        &d.socket(),
+        "GET",
+        &format!("/agents/{beta}/peers"),
+        None,
+        None,
+    );
+    assert_eq!(st, 200);
+
+    // The owner links alpha and beta; now the linked peer reads, the stranger still cannot.
+    let (st, _) = http(
+        &d.socket(),
+        "POST",
+        &format!("/agents/{alpha}/peers"),
+        None,
+        Some(&json!({"peerId": beta})),
+    );
+    assert_eq!(st, 200);
+    let r = as_agent(&d, &alpha, &["peers", &beta, "--json"]);
+    assert_eq!(r.code, 0, "a linked peer reads its peer: {}", r.stderr);
+    let listed: Value = serde_json::from_str(&r.stdout).expect("peers json");
+    assert!(listed["peers"].as_array().is_some(), "{listed}");
+    let r = as_agent(&d, &stranger, &["peers", &beta, "--json"]);
+    assert!(
+        r.code == 1 && r.stderr.contains("NOT_YOUR_AGENT"),
+        "stranger peers of beta: {} {}",
+        r.code,
+        r.stderr
+    );
+}
+
+/// B3: `POST /agents/{id}/swap` reaches the daemon over HTTP and answers with the documented
+/// `{agent, swappedFrom, itemCount, archivedSource}`, archiving the source as one continuous chat.
+#[test]
+fn swap_over_http_returns_the_outcome() {
+    let d = Daemon::start();
+    let alpha = run_agent(&d, "swap me onto a better model");
+    d.json(&["wait", &alpha]);
+
+    let (st, v) = http(
+        &d.socket(),
+        "POST",
+        &format!("/agents/{alpha}/swap"),
+        None,
+        Some(&json!({"provider": FAST, "prompt": "and now summarize it"})),
+    );
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["swappedFrom"].as_str(), Some(alpha.as_str()), "{v}");
+    assert!(
+        v["itemCount"].as_u64().is_some_and(|n| n >= 2),
+        "the swap carried the source's turn: {v}"
+    );
+    assert_eq!(v["archivedSource"], json!(true), "{v}");
+    let new_id = v["agent"]["id"].as_str().expect("new agent id").to_string();
+    assert_ne!(new_id, alpha);
+    assert_eq!(v["agent"]["provider"].as_str(), Some("mock"), "{v}");
+
+    // The source is archived, pointing at the continuation.
+    let a_snap = snap(&d, &alpha);
+    assert!(!a_snap["archivedAt"].is_null(), "{a_snap}");
+    assert_eq!(
+        a_snap["labels"]["lucina.swapped-to"],
+        new_id.as_str(),
+        "{a_snap}"
     );
 }
