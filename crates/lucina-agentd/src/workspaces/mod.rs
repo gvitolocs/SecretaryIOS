@@ -23,6 +23,7 @@
 pub mod checkout;
 pub mod files;
 pub mod git;
+pub mod icons;
 mod names;
 pub mod procs;
 pub mod setup;

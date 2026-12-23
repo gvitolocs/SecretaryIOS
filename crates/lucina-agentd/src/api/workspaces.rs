@@ -46,7 +46,7 @@ use super::pipeline::allow_mcp;
 use super::{to_json, ApiError, ApiResult};
 use crate::manager::{Manager, ManagerError};
 use crate::peer::{origin, Peer};
-use crate::workspaces::{checkout, files, CreateWorkspace, WsError};
+use crate::workspaces::{checkout, files, icons, CreateWorkspace, WsError};
 
 pub fn routes() -> Router<Manager> {
     Router::new()
@@ -62,6 +62,7 @@ pub fn routes() -> Router<Manager> {
             "/projects/{id}/memory",
             get(project_memory).post(remember_project),
         )
+        .route("/projects/{id}/icon", get(project_icon))
         .route("/workspaces", get(list).post(create))
         .route("/workspaces/sweep", post(sweep))
         .route("/workspaces/{id}", get(inspect).patch(update))
@@ -184,9 +185,62 @@ fn project_view(p: &lucina_agents::workspace::ProjectRecord) -> Value {
 }
 
 async fn projects(State(m): State<Manager>) -> ApiResult {
-    to_json(
-        json!({"projects": m.workspaces().projects().iter().map(project_view).collect::<Vec<_>>()}),
-    )
+    let projects = m
+        .workspaces()
+        .projects()
+        .iter()
+        .map(|p| {
+            let mut v = project_view(p);
+            // Which projects carry a real icon, so a client skips a 404 round trip (TC-C036).
+            v["hasIcon"] = json!(icons::has_icon(std::path::Path::new(&p.root_path)));
+            v
+        })
+        .collect::<Vec<_>>();
+    to_json(json!({"projects": projects}))
+}
+
+/// `GET /projects/{id}/icon`: a project's real icon as raw image bytes, or a 404 when it has none.
+/// Owner-only, like the other project reads (TC-C036).
+async fn project_icon(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    owner_only(&m, &peer, &headers, "read a project icon")?;
+    let project = m
+        .workspaces()
+        .project(&id)
+        .filter(|p| p.archived_at.is_none())
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                "PROJECT_NOT_FOUND".into(),
+                format!("Project not found: {id}"),
+            )
+        })?;
+    let root = std::path::PathBuf::from(&project.root_path);
+    // The scan stats a bounded set of files and reads at most 2 MiB; keep it off the async runtime.
+    let icon = tokio::task::spawn_blocking(move || icons::read_icon(&root))
+        .await
+        .ok()
+        .flatten();
+    match icon {
+        Some((mime, bytes)) => Ok((
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "private, max-age=3600"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            Body::from(bytes),
+        )
+            .into_response()),
+        None => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "PROJECT_ICON_NOT_FOUND".into(),
+            "No project icon found".into(),
+        )),
+    }
 }
 
 #[derive(Deserialize)]
