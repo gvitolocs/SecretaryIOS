@@ -6,6 +6,7 @@
 //! | `claude` | Claude Code CLI, `--input-format stream-json --output-format stream-json` |
 //! | `codex` | `codex app-server` (JSON-RPC) |
 //! | `cursor`, `opencode`, `copilot`, and `[acp.<id>]` entries | ACP over stdio (`cursor-agent acp`, `opencode acp`, `copilot --acp`) |
+//! | `antigravity` (`agy`) | ACP over stdio (`agy acp --stdio --app-data-dir <profile>`), one Google account per profile directory: [`antigravity`] signs them in, switches between them and lists them |
 //! | `pi` | `pi --mode rpc` (JSON lines) |
 //! | `zcode` | the ZCode CLI (`zcode.cjs --json`), one process per turn |
 //! | `control` | Lucina control plane (`lucina-control`), HTTP (`LUCINA_CONTROL_URL`, else `lucina-control` on PATH → `127.0.0.1:32123`) |
@@ -29,6 +30,7 @@
 
 pub mod acp;
 mod acp_subagents;
+pub mod antigravity;
 pub mod auth;
 pub mod claude;
 pub mod claude_subagents;
@@ -110,6 +112,12 @@ pub fn installed(lanes: &LaneConfig, registry: &Registry) -> Vec<Arc<dyn Provide
             registry: Some(registry.clone()),
         }));
     }
+    if let Some(bin) = antigravity::find_bin() {
+        out.push(antigravity::AntigravityProvider::new(
+            bin,
+            Some(registry.clone()),
+        ));
+    }
     if let Some(provider) = control::ControlProvider::discover() {
         out.push(Arc::new(provider));
     }
@@ -154,6 +162,7 @@ mod tests {
                 default_model: None,
                 registry: None,
             }),
+            antigravity::AntigravityProvider::new(bin(), None),
             Arc::new(control::ControlProvider {
                 base_url: "http://127.0.0.1:9".into(),
             }),

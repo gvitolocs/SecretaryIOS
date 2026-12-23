@@ -2,10 +2,12 @@
 //! is signed in, and how to start a login. Served by `GET /providers/{id}/auth` and
 //! `POST /providers/{id}/auth/login` ([`crate::api::catalog`]).
 //!
-//! It covers `claude`, `codex`, `zcode`, `qoder` and `grokbuild`. Qoder (`qodercli`) and GrokBuild
-//! (`gbot`, Grok Bot) are discovered and signed in from here and are not session providers yet:
-//! agentd runs no agent on either until one speaks a transport end to end, which is a provider
-//! change with its own tests ([`crate::providers`]).
+//! It covers `claude`, `codex`, `zcode`, `qoder`, `grokbuild` and `antigravity`. Qoder (`qodercli`)
+//! and GrokBuild (`gbot`, Grok Bot) are discovered and signed in from here and are not session
+//! providers yet: agentd runs no agent on either until one speaks a transport end to end, which is a
+//! provider change with its own tests ([`crate::providers`]). Antigravity (`agy`) *is* a session
+//! provider ([`crate::providers::antigravity`]): this layer reports only whether the host's own
+//! profile has a session, and its multi-account sign-in, switching and listing are its own routes.
 //!
 //! **The redaction rule.** Nothing in this module reads, returns or logs a credential:
 //!
@@ -164,6 +166,28 @@ const BYOS: &[Byos] = &[
         login: &[],
         guidance: "GrokBuild signs in through the Grok Bot app on this host, or through \
                    `CURSOR_ACCESS_TOKEN` for `gbot`; neither login is started from here.",
+    },
+    Byos {
+        id: "antigravity",
+        label: "Antigravity CLI",
+        bins: &["agy", "~/.local/bin/agy"],
+        paths: &[],
+        // `antigravity-oauth-token` holds the account's token: it is only ever stat'ed. Its contents
+        // are never read, and the account's own sign-in state is per profile directory, which
+        // `GET /providers/antigravity/accounts` ([`crate::providers::antigravity`]) lists.
+        markers: &[(".gemini/antigravity-cli/antigravity-oauth-token", "oauth")],
+        flags: &[],
+        accounts: &[],
+        keys: &[],
+        login: &[],
+        guidance: "Antigravity signs in one Google account at a time, each under its own profile \
+                   directory: `POST /providers/antigravity/accounts/login` starts a sign-in and \
+                   answers with the Google link, \
+                   `POST /providers/antigravity/accounts/login/{loginId}/complete` finishes it with \
+                   the authorization code or callback URL, \
+                   `POST /providers/antigravity/accounts/switch` makes an account the active one, \
+                   `DELETE /providers/antigravity/accounts/{accountId}` removes one and \
+                   `GET /providers/antigravity/accounts` lists them all.",
     },
 ];
 
@@ -841,8 +865,15 @@ mod tests {
     }
 
     #[test]
-    fn the_five_byos_providers_are_known() {
-        let want = vec!["claude", "codex", "zcode", "qoder", "grokbuild"];
+    fn the_byos_providers_are_known() {
+        let want = vec![
+            "claude",
+            "codex",
+            "zcode",
+            "qoder",
+            "grokbuild",
+            "antigravity",
+        ];
         assert_eq!(provider_ids(), want);
         let home = Path::new("/no-home-for-this-test");
         assert!(check_auth_at("cursor", home, no_bin, no_key).is_none());

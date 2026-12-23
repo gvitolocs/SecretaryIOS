@@ -13,22 +13,32 @@
 //! | GET | `/catalog/drift` | | `{unknown, missing, skipped_hosts, discovered}` |
 //! | GET | `/catalog/graph` | | `{nodes, edges}` |
 //! | GET | `/catalog/events` | `?limit=` | health flips, newest last |
-//! | GET | `/providers/{id}/auth` | | one bring-your-own-subscription provider: `{provider, installed, signedIn, account, method, detail}` (`id` in `claude`, `codex`, `zcode`, `qoder`, `grokbuild`) |
+//! | GET | `/providers/{id}/auth` | | one bring-your-own-subscription provider: `{provider, installed, signedIn, account, method, detail}` (`id` in `claude`, `codex`, `zcode`, `qoder`, `grokbuild`, `antigravity`) |
 //! | POST | `/providers/{id}/auth/login` | | owner only: starts the provider's own login command, `{provider, method, authUrl, userCode, instructions}` |
+//! | GET | `/providers/antigravity/accounts` | | owner only: the Antigravity Google accounts on this host: `{provider, installed, activeId, accounts: [{id, label, email, appDataDir, signedIn, active, isDefault, addedAt}]}` |
+//! | POST | `/providers/antigravity/accounts/login` | | owner only: body `{label?, accountId?}`; starts a Google sign-in and answers `{loginId, accountId, label, authUrl, instructions}` |
+//! | POST | `/providers/antigravity/accounts/login/{loginId}/complete` | | owner only: body `{code}`; finishes that sign-in with the authorization code or callback URL, `{account, activeId, accounts}` |
+//! | POST | `/providers/antigravity/accounts/switch` | | owner only: body `{accountId}`; makes that account the one a run gets, `{provider, installed, activeId, accounts}` |
+//! | DELETE | `/providers/antigravity/accounts/{accountId}` | | owner only: removes an account and its profile directory, `{provider, installed, activeId, accounts}` |
 //!
 //! Errors: `CATALOG_UNAVAILABLE` (502) when the CLI is missing or fails, `CATALOG_NOT_FOUND`
 //! (404) for an unknown id, `CATALOG_BUSY` (409) while another live scan runs. The two provider
 //! auth routes answer `PROVIDER_AUTH_BAD_ID` (400), `PROVIDER_AUTH_UNKNOWN` (404) for a provider
-//! [`crate::providers::auth`] does not know, and `OWNER_ONLY` (403).
+//! [`crate::providers::auth`] does not know, and `OWNER_ONLY` (403). The Antigravity account routes
+//! answer `ANTIGRAVITY_BAD_REQUEST` (400), `ANTIGRAVITY_NOT_FOUND` (404), `ANTIGRAVITY_UNAVAILABLE`
+//! (502) when `agy` is missing or would not answer, `ANTIGRAVITY_INTERNAL` (500), and `OWNER_ONLY`
+//! (403) for all five.
 //!
 //! The auth pair says what a provider's sign-in looks like on this host and never a credential: see
-//! the redaction rule at the top of [`crate::providers::auth`].
+//! the redaction rule at the top of [`crate::providers::auth`]. The Antigravity accounts say which
+//! Google account a run uses and never a credential either: see the redaction rule at the top of
+//! [`crate::providers::antigravity`].
 
 use std::time::Duration;
 
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use lucina_agents::permission_gate::Origin;
 use serde::Deserialize;
@@ -37,6 +47,7 @@ use serde_json::{json, Value};
 use super::{to_json, ApiError, ApiResult};
 use crate::manager::Manager;
 use crate::peer::{origin, Peer};
+use crate::providers::antigravity;
 use crate::providers::auth;
 
 pub fn routes() -> Router<Manager> {
@@ -51,6 +62,23 @@ pub fn routes() -> Router<Manager> {
         .route("/catalog/events", get(events))
         .route("/providers/{id}/auth", get(provider_auth))
         .route("/providers/{id}/auth/login", post(provider_auth_login))
+        .route("/providers/antigravity/accounts", get(antigravity_accounts))
+        .route(
+            "/providers/antigravity/accounts/login",
+            post(antigravity_accounts_login),
+        )
+        .route(
+            "/providers/antigravity/accounts/login/{login_id}/complete",
+            post(antigravity_accounts_login_complete),
+        )
+        .route(
+            "/providers/antigravity/accounts/switch",
+            post(antigravity_accounts_switch),
+        )
+        .route(
+            "/providers/antigravity/accounts/{account_id}",
+            delete(antigravity_accounts_remove),
+        )
 }
 
 /// `LUCINA_CATALOG_BIN`, else `~/.local/bin/catalog`.
@@ -324,6 +352,110 @@ async fn provider_auth_login(
         .await
         .ok_or_else(|| auth_unknown(&id))?;
     to_json(start)
+}
+
+/// An Antigravity account request that was refused: which status it is, from the kind of refusal.
+fn account_error(e: antigravity::AccountError) -> ApiError {
+    let (status, code) = match &e {
+        antigravity::AccountError::BadRequest(_) => (
+            StatusCode::BAD_REQUEST,
+            "ANTIGRAVITY_BAD_REQUEST".to_string(),
+        ),
+        antigravity::AccountError::NotFound(_) => {
+            (StatusCode::NOT_FOUND, "ANTIGRAVITY_NOT_FOUND".to_string())
+        }
+        antigravity::AccountError::Unavailable(_) => (
+            StatusCode::BAD_GATEWAY,
+            "ANTIGRAVITY_UNAVAILABLE".to_string(),
+        ),
+        antigravity::AccountError::Internal(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "ANTIGRAVITY_INTERNAL".to_string(),
+        ),
+    };
+    ApiError(status, code, e.to_string())
+}
+
+/// The Google accounts on this host and the one a run gets. Owner only: it exposes the owner's
+/// Google email list, so a non-owner agent or MCP caller must not read it.
+async fn antigravity_accounts(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+) -> ApiResult {
+    owner_only(&m, &peer, &headers, "list Antigravity accounts")?;
+    to_json(antigravity::list_accounts().map_err(account_error)?)
+}
+
+/// Starts a Google sign-in for one Antigravity account and answers with the link to open. Owner
+/// only: an MCP token or a process an agent started cannot have a sign-in begun under the owner's
+/// Google accounts.
+async fn antigravity_accounts_login(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Json(req): Json<antigravity::StartAccountLoginRequest>,
+) -> ApiResult {
+    owner_only(&m, &peer, &headers, "start an Antigravity sign-in")?;
+    to_json(
+        antigravity::start_account_login(req)
+            .await
+            .map_err(account_error)?,
+    )
+}
+
+/// The authorization code or callback URL the owner pasted back.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CompleteAccountLogin {
+    code: String,
+}
+
+/// Finishes a sign-in the owner started, with what the Google sign-in landed on. Owner only, for the
+/// reason [`antigravity_accounts_login`] is.
+async fn antigravity_accounts_login_complete(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(login_id): Path<String>,
+    Json(body): Json<CompleteAccountLogin>,
+) -> ApiResult {
+    owner_only(&m, &peer, &headers, "finish an Antigravity sign-in")?;
+    to_json(
+        antigravity::complete_account_login(&login_id, &body.code)
+            .await
+            .map_err(account_error)?,
+    )
+}
+
+/// The account a run gets from the next session on. Owner only: it decides whose Google account an
+/// agent runs as.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SwitchAccount {
+    account_id: String,
+}
+
+async fn antigravity_accounts_switch(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Json(body): Json<SwitchAccount>,
+) -> ApiResult {
+    owner_only(&m, &peer, &headers, "switch the Antigravity account")?;
+    to_json(antigravity::switch_account(&body.account_id).map_err(account_error)?)
+}
+
+/// One account and its profile directory under `~/.gemini/`, gone. Owner only: it removes something
+/// of the owner's, and never the host's own profile.
+async fn antigravity_accounts_remove(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(account_id): Path<String>,
+) -> ApiResult {
+    owner_only(&m, &peer, &headers, "remove an Antigravity account")?;
+    to_json(antigravity::remove_account(&account_id).map_err(account_error)?)
 }
 
 #[cfg(test)]
