@@ -633,6 +633,12 @@ fn save_manifest(home: &Path, manifest: &Manifest) -> Result<(), AccountError> {
     file.flush()
         .map_err(|e| AccountError::Internal(format!("cannot write {}: {e}", tmp.display())))?;
     drop(file);
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+            AccountError::Internal(format!("cannot set permissions on {}: {e}", tmp.display()))
+        })?;
+    }
     std::fs::rename(&tmp, &path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         AccountError::Internal(format!("cannot install {}: {e}", path.display()))
@@ -778,12 +784,7 @@ fn trim_url(raw: &str) -> &str {
 /// hold a credential, so only an `https://` link whose host is `accounts.google.com`, whose length is
 /// bounded and whose query carries no credential, is ever returned.
 fn extract_google_oauth_url(text: &str) -> Option<String> {
-    for url in urls(text) {
-        if google_sign_in(&url) {
-            return Some(url);
-        }
-    }
-    None
+    urls(text).into_iter().find(|url| google_sign_in(url))
 }
 
 fn google_sign_in(url: &str) -> bool {
@@ -826,9 +827,15 @@ fn prune_pending() {
             .collect()
     };
     for id in stale {
-        if let Some(gone) = lock_pending().remove(&id) {
+        if let Some(mut gone) = lock_pending().remove(&id) {
             if let Some(ticks) = gone.ticks {
                 kill_tree(gone.pid, ticks);
+            }
+            let child = gone.child;
+            if tokio::runtime::Handle::try_current().is_ok() {
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                });
             }
         }
     }
@@ -924,6 +931,7 @@ pub async fn start_account_login(
     let Some(stdin) = child.stdin.take() else {
         if let Some(t) = ticks {
             kill_tree(pid, t);
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         }
         return Err(AccountError::Unavailable(
             "the Antigravity sign-in process has no input pipe".into(),
@@ -941,6 +949,7 @@ pub async fn start_account_login(
         drop(stdin);
         if let Some(t) = ticks {
             kill_tree(pid, t);
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         }
         return Err(AccountError::Unavailable(
             "agy acp --login did not print a Google sign-in URL in time".into(),
@@ -1076,6 +1085,7 @@ pub async fn complete_account_login(
         if let Some(t) = ticks {
             kill_tree(pid, t);
         }
+        let _ = tokio::time::timeout(Duration::from_secs(2), pending.child.wait()).await;
         return Err(AccountError::Unavailable(format!(
             "cannot hand the answer to `agy acp --login`: {e}"
         )));
@@ -1183,6 +1193,7 @@ async fn warm_auth_log(home: &Path, bin: &Path, app_data_dir: &str) {
     let Some(mut stdin) = child.stdin.take() else {
         if let Some(t) = ticks {
             kill_tree(pid, t);
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         }
         return;
     };
@@ -1614,7 +1625,9 @@ mod tests {
         assert!(valid_app_data_dir("antigravity-cli-acct-a"));
         assert!(!valid_app_data_dir("antigravity-cli-acct-"));
         assert!(!valid_app_data_dir("antigravity-cli-acct-_1a2b3c4d"));
-        assert!(!valid_app_data_dir("antigravity-cli-acct-1a2b3c4d5e6f"));
+        let too_long = format!("antigravity-cli-acct-{}", "a".repeat(33));
+        assert!(!valid_app_data_dir(&too_long));
+        assert!(valid_app_data_dir("antigravity-cli-acct-1a2b3c4d5e6f"));
         assert!(!valid_app_data_dir("/home/nez/.gemini/antigravity-cli"));
         assert!(!valid_app_data_dir("../antigravity-cli"));
         assert!(!valid_app_data_dir("antigravity-cli-acct-../../etc"));
@@ -1656,7 +1669,7 @@ mod tests {
 
         // A second account, signed in and listed.
         let second = entry("acct-1a2b3c4d", "antigravity-cli-acct-1a2b3c4d", "Work");
-        write_manifest(home, None, &[second.clone()]);
+        write_manifest(home, None, std::slice::from_ref(&second));
         write_profile(home, &second.app_data_dir, Some("work@example.com"));
         let two = list_accounts_at(home, true).unwrap();
         assert_eq!(two.accounts.len(), 2);

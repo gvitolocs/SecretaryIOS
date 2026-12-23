@@ -15,7 +15,7 @@
 //! | GET | `/catalog/events` | `?limit=` | health flips, newest last |
 //! | GET | `/providers/{id}/auth` | | one bring-your-own-subscription provider: `{provider, installed, signedIn, account, method, detail}` (`id` in `claude`, `codex`, `zcode`, `qoder`, `grokbuild`, `antigravity`) |
 //! | POST | `/providers/{id}/auth/login` | | owner only: starts the provider's own login command, `{provider, method, authUrl, userCode, instructions}` |
-//! | GET | `/providers/antigravity/accounts` | | the Antigravity Google accounts on this host: `{provider, installed, activeId, accounts: [{id, label, email, appDataDir, signedIn, active, isDefault, addedAt}]}` |
+//! | GET | `/providers/antigravity/accounts` | | owner only: the Antigravity Google accounts on this host: `{provider, installed, activeId, accounts: [{id, label, email, appDataDir, signedIn, active, isDefault, addedAt}]}` |
 //! | POST | `/providers/antigravity/accounts/login` | | owner only: body `{label?, accountId?}`; starts a Google sign-in and answers `{loginId, accountId, label, authUrl, instructions}` |
 //! | POST | `/providers/antigravity/accounts/login/{loginId}/complete` | | owner only: body `{code}`; finishes that sign-in with the authorization code or callback URL, `{account, activeId, accounts}` |
 //! | POST | `/providers/antigravity/accounts/switch` | | owner only: body `{accountId}`; makes that account the one a run gets, `{provider, installed, activeId, accounts}` |
@@ -27,7 +27,7 @@
 //! [`crate::providers::auth`] does not know, and `OWNER_ONLY` (403). The Antigravity account routes
 //! answer `ANTIGRAVITY_BAD_REQUEST` (400), `ANTIGRAVITY_NOT_FOUND` (404), `ANTIGRAVITY_UNAVAILABLE`
 //! (502) when `agy` is missing or would not answer, `ANTIGRAVITY_INTERNAL` (500), and `OWNER_ONLY`
-//! (403) for the four that change something.
+//! (403) for all five.
 //!
 //! The auth pair says what a provider's sign-in looks like on this host and never a credential: see
 //! the redaction rule at the top of [`crate::providers::auth`]. The Antigravity accounts say which
@@ -376,9 +376,14 @@ fn account_error(e: antigravity::AccountError) -> ApiError {
     ApiError(status, code, e.to_string())
 }
 
-/// The Google accounts on this host and the one a run gets. Read-only, and free of credentials by
-/// the rule at the top of [`crate::providers::antigravity`], so any caller may ask.
-async fn antigravity_accounts() -> ApiResult {
+/// The Google accounts on this host and the one a run gets. Owner only: it exposes the owner's
+/// Google email list, so a non-owner agent or MCP caller must not read it.
+async fn antigravity_accounts(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+) -> ApiResult {
+    owner_only(&m, &peer, &headers, "list Antigravity accounts")?;
     to_json(antigravity::list_accounts().map_err(account_error)?)
 }
 
