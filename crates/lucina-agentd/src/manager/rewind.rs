@@ -46,9 +46,9 @@ use lucina_agents::{AgentSnapshot, AgentStatus, TimelineItem, TimelineRow};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ActiveTurnBehavior, BusEvent, CONTINUED_FROM_LABEL, CONTINUED_ON_LABEL,
-    CONTINUED_PROVIDER_LABEL, Caller, CreateRequest, DEPTH_LABEL, MCP_TOKEN_LABEL, Manager,
-    ManagerError, ORIGIN_LABEL, PARENT_LABEL, PEERS_LABEL, split_provider,
+    split_provider, ActiveTurnBehavior, BusEvent, Caller, CreateRequest, Manager, ManagerError,
+    CONTINUED_FROM_LABEL, CONTINUED_ON_LABEL, CONTINUED_PROVIDER_LABEL, DEPTH_LABEL,
+    MCP_TOKEN_LABEL, ORIGIN_LABEL, PARENT_LABEL, PEERS_LABEL,
 };
 use crate::provider::Rewind;
 

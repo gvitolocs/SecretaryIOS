@@ -15,8 +15,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{Daemon, LAGENT, Run};
-use serde_json::{Value, json};
+use common::{Daemon, Run, LAGENT};
+use serde_json::{json, Value};
 
 const FAST: &str = "mock/e2e-fast-stream";
 
@@ -783,13 +783,11 @@ fn search_names_and_what_was_said() {
         None,
         None,
     );
-    assert!(
-        v["results"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|r| r["agentId"] != b.as_str())
-    );
+    assert!(v["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["agentId"] != b.as_str()));
     // The prompt index.
     let (_, p) = http(
         &d.socket(),
@@ -858,12 +856,10 @@ fn subscriptions_and_schedules_survive_a_restart() {
         agent_messages(&d, &parent)[0]["agentMessage"]["event"],
         "closed"
     );
-    assert!(
-        agent_messages(&d, &parent)[0]["agentMessage"]["text"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("Agent {child} (Long child) was closed."))
-    );
+    assert!(agent_messages(&d, &parent)[0]["agentMessage"]["text"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("Agent {child} (Long child) was closed.")));
     let again = d.json(&["schedule", "inspect", s["id"].as_str().unwrap()]);
     assert_eq!(again["status"], "active");
     assert_eq!(again["nextRunAt"], s["nextRunAt"]);
@@ -1008,7 +1004,7 @@ fn only_the_owner_links_unlinks_and_relays() {
         // Only an owner origin is trusted; an agent's origin (→ Unknown) and an MCP token are
         // not, so both are refused before the pair is even looked at.
         for who in [agent_origin.as_str(), "mcp:tok_x"] {
-            let (st, e) = http(&d.socket(), &method, &path, Some(who), Some(&body));
+            let (st, e) = http(&d.socket(), method, &path, Some(who), Some(&body));
             assert_eq!(
                 (st, e["error"]["code"].as_str()),
                 (403, Some("NOT_OWNER")),

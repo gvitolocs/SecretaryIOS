@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use lucina_agents::envelope::{self, FinishReason, Message, PERMISSION_HINT, Source};
+use lucina_agents::envelope::{self, FinishReason, Message, Source, PERMISSION_HINT};
 use lucina_agents::permission_gate::Origin;
 use lucina_agents::timeline::NotificationLevel::Info;
 use lucina_agents::{AgentStatus, PermissionRequest};
@@ -40,8 +40,8 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ActiveTurnBehavior, Agent, CreateRequest, Manager, ManagerError, PARENT_LABEL,
-    last_assistant_text,
+    last_assistant_text, ActiveTurnBehavior, Agent, CreateRequest, Manager, ManagerError,
+    PARENT_LABEL,
 };
 use crate::now_iso;
 use crate::store::Store;

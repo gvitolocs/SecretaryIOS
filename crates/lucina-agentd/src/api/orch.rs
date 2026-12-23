@@ -33,13 +33,13 @@ use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete as http_delete, get, post};
 use axum::{Json, Router};
-use lucina_agents::AgentStatus;
 use lucina_agents::schedule::Schedule;
 use lucina_agents::schedule::ScheduleStatus;
+use lucina_agents::AgentStatus;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
-use super::{ApiError, ApiResult, to_json, who};
+use super::{to_json, who, ApiError, ApiResult};
 use crate::manager::{Caller, Manager, ManagerError, ScheduleInput};
 use crate::peer::Peer;
 

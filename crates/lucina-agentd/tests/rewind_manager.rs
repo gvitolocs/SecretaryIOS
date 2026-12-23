@@ -10,14 +10,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use lucina_agentd::lane::LaneConfig;
 use lucina_agentd::manager::{
-    ActiveTurnBehavior, Caller, CreateRequest, Manager, ManagerError, PEERS_LABEL, RewindRequest,
-    SWAPPED_FROM_LABEL, SWAPPED_TO_LABEL, SwapRequest,
+    ActiveTurnBehavior, Caller, CreateRequest, Manager, ManagerError, RewindRequest, SwapRequest,
+    PEERS_LABEL, SWAPPED_FROM_LABEL, SWAPPED_TO_LABEL,
 };
 use lucina_agentd::provider::{
     EventSink, Provider, ProviderError, ProviderInfo, Rewind, Session, SessionConfig,
 };
 use lucina_agentd::store::Store;
-use lucina_agents::rewind::{RewindMode, unsupported_message};
+use lucina_agents::rewind::{unsupported_message, RewindMode};
 use lucina_agents::types::{Capabilities, PersistenceHandle, RuntimeInfo};
 use lucina_agents::{AgentStatus, PermissionResponse, StreamEvent, TimelineItem};
 
@@ -639,11 +639,11 @@ async fn swap_carries_context_timeline_and_migrates_peers() {
         .filter(|s| !s.is_empty())
         .collect();
     assert!(
-        c_list.iter().any(|p| *p == b_id.as_str()),
+        c_list.contains(&b_id.as_str()),
         "C's peers now name the continuation: {c_peers}"
     );
     assert!(
-        !c_list.iter().any(|p| *p == a_id.as_str()),
+        !c_list.contains(&a_id.as_str()),
         "C no longer names the archived chat: {c_peers}"
     );
 }
