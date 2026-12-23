@@ -31,7 +31,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -827,11 +827,11 @@ fn prune_pending() {
             .collect()
     };
     for id in stale {
-        if let Some(mut gone) = lock_pending().remove(&id) {
+        if let Some(gone) = lock_pending().remove(&id) {
             if let Some(ticks) = gone.ticks {
                 kill_tree(gone.pid, ticks);
             }
-            let child = gone.child;
+            let mut child = gone.child;
             if tokio::runtime::Handle::try_current().is_ok() {
                 tokio::spawn(async move {
                     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
