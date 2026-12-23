@@ -807,6 +807,31 @@ impl AcpProvider {
         }
     }
 
+    /// An agent built from its own parts instead of an [`AcpDef`]: a provider that wraps this one
+    /// ([`super::antigravity`]) runs the same JSON-RPC session, permissions, model selection and
+    /// subagent streaming, with arguments of its own that are built per session.
+    pub(crate) fn for_command(
+        id: &str,
+        label: &str,
+        bin: PathBuf,
+        args: Vec<String>,
+        default_model: Option<String>,
+        registry: Option<Registry>,
+        stall: Option<Duration>,
+    ) -> Self {
+        AcpProvider {
+            id: id.into(),
+            label: label.into(),
+            bin,
+            args,
+            default_model,
+            client_meta: None,
+            registry,
+            stall: stall_override().unwrap_or(stall).filter(|d| !d.is_zero()),
+            error_log: None,
+        }
+    }
+
     /// True when the model is passed on the command line (`--model {model}`), so it is
     /// already applied at launch and must not be set again over ACP.
     fn model_in_args(&self) -> bool {

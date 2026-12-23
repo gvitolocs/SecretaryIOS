@@ -1,0 +1,1825 @@
+//! Antigravity CLI (`agy`) as a first-class provider: the ACP agent `agy acp --stdio` speaks, run
+//! under the Google account the owner signed in, and the accounts themselves.
+//!
+//! [`AntigravityProvider`] is a thin wrapper over [`AcpProvider`]: it builds the launch
+//! arguments of a session from the profile directory of the account that is active *now*, read at
+//! session start, so a switch takes effect on the next session without a restart. Everything else —
+//! the JSON-RPC, the permissions, the model selection, the subagent streaming — is the one
+//! [`crate::providers::acp`] already runs and tests, reached through [`AcpProvider::for_command`].
+//!
+//! **Accounts.** `agy` keeps one profile per `--app-data-dir` under `~/.gemini/`, so a second Google
+//! account is a second profile directory (`~/.gemini/antigravity-cli-acct-<8 hex>`) named in
+//! `~/.config/lucina-agentd/antigravity-accounts.json` next to the address it is signed in as. A
+//! sign-in is `agy acp --app-data-dir <dir> --login`: its Google link is captured, shown to the
+//! owner, and the authorization code or callback URL they paste is written to the waiting process's
+//! own stdin. `GET /providers/antigravity/accounts` lists them and the
+//! `/providers/antigravity/accounts/…` routes ([`crate::api::catalog`]) start, finish, switch and
+//! remove one, each owner-only but the listing.
+//!
+//! **The redaction rule.** Nothing here reads a credential:
+//!
+//! - a profile's sign-in is the *existence* of `~/.gemini/<dir>/antigravity-oauth-token`, and its
+//!   contents are never read, parsed, returned or logged;
+//! - the address an account is called is read from the profile's own log (`cli.log`, not a
+//!   credential file): the last `applyAuthResult: email=` line of it, and only a value that reads
+//!   like an address ([`valid_email`]);
+//! - the only text of a sign-in command's output that reaches an answer is an `https://` link whose
+//!   host is `accounts.google.com` and whose query carries no credential
+//!   ([`extract_google_oauth_url`], [`SECRET_QUERY_KEYS`]). The PKCE authorization request the CLI
+//!   prints (`response_type=code`, `code_challenge`, `state`) is what the owner opens, and it holds
+//!   no credential, so it is never dropped for carrying one.
+
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use lucina_agents::types::{AgentMode, Capabilities, PersistenceHandle};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin};
+
+use crate::process::{kill_tree, resolve_program, start_ticks, Registry};
+use crate::provider::{
+    EventSink, ModelInfo, Provider, ProviderError, ProviderInfo, Session, SessionConfig,
+};
+use crate::providers::acp::AcpProvider;
+
+pub const ID: &str = "antigravity";
+pub const LABEL: &str = "Antigravity CLI";
+/// The host's own profile: what `agy` runs when no account is named, and the one account that is
+/// never removed from here.
+const DEFAULT_ACCOUNT_ID: &str = "default";
+/// What the host's own profile is called before its address is known.
+const DEFAULT_LABEL: &str = "Default";
+/// `agy` takes `--app-data-dir` as a *relative* name — it refuses an absolute one — and keeps the
+/// profile under `~/.gemini/<this>/`.
+const DEFAULT_APP_DATA_DIR: &str = "antigravity-cli";
+/// The prefix of a second account's profile directory.
+const ACCOUNT_DIR_PREFIX: &str = "antigravity-cli-acct-";
+/// The accounts and the active one, in the owner's config.
+const MANIFEST_REL: &str = ".config/lucina-agentd/antigravity-accounts.json";
+/// The model a run gets when it names none, and what the picker offers first.
+const DEFAULT_MODEL: &str = "gemini-4-neon-high";
+/// The mode a run gets when it names none.
+const DEFAULT_MODE_ID: &str = "default";
+/// The stall time of a session: an Antigravity turn that sends nothing for this long, with no tool
+/// call and no permission request open, counts as stalled.
+const STALL: Duration = Duration::from_secs(600);
+
+/// Where `agy` keeps its profiles.
+const GEMINI_DIR: &str = ".gemini";
+/// The file whose existence is a signed-in profile. Its contents are a token: never read.
+const TOKEN_FILE: &str = "antigravity-oauth-token";
+/// The profile's own log, where it states the account it signed in as. Not a credential file.
+const LOG_FILE: &str = "cli.log";
+/// The line of that log the signed-in address is read from.
+const AUTH_RESULT: &str = "applyAuthResult: email=";
+/// The only host a captured sign-in link may belong to.
+const GOOGLE_HOST: &str = "accounts.google.com";
+/// The labels a profile carries before its account is known, so the address may replace them.
+const GENERIC_LABELS: &[&str] = &["default", "google account"];
+/// The instructions that go with a sign-in link.
+const LOGIN_INSTRUCTIONS: &str = "Open the Google link in your browser, sign in to the Google \
+                                 account you want, then paste the authorization code or callback \
+                                 URL here.";
+
+/// The most of a profile's log read for the address it signed in as.
+const LOG_TAIL: u64 = 64 * 1024;
+/// The most of a sign-in command's output kept while the link is looked for.
+const OUTPUT_CAP: usize = 64 * 1024;
+/// How long a sign-in waits for the Google link.
+const LOGIN_CAPTURE: Duration = Duration::from_secs(15);
+/// How often the captured output is looked at while waiting.
+const POLL: Duration = Duration::from_millis(150);
+/// How long the pipes get to flush after the process is gone.
+const SETTLE: Duration = Duration::from_millis(50);
+/// How long a pasted answer gets to finish the sign-in.
+const CODE_WAIT: Duration = Duration::from_secs(30);
+/// How long a sign-in is waited for before it is ended.
+const PENDING_TTL: Duration = Duration::from_secs(600);
+/// At most this many sign-ins are held at once.
+const MAX_PENDING: usize = 4;
+/// How long a probe run gets to write the account into the profile's log.
+const PROBE: Duration = Duration::from_secs(6);
+/// How long `agy models` may take to answer.
+const MODELS_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a cached model list is used before a provider re-arms the background fetch.
+const MODELS_TTL: Duration = Duration::from_secs(300);
+/// At most this many models are advertised.
+const MODELS_MAX: usize = 64;
+/// An advertised model id is at most this many bytes.
+const MODEL_ID_MAX_BYTES: usize = 128;
+/// A label shown in the picker is at most this many characters.
+const MODEL_LABEL_MAX: usize = 128;
+/// The longest sign-in link accepted.
+const URL_MAX: usize = 2048;
+/// The longest answer a paste may be.
+const CODE_MAX: usize = 4096;
+/// The longest account label kept.
+const LABEL_MAX: usize = 96;
+/// The longest account id kept.
+const ID_MAX: usize = 64;
+/// The longest address kept.
+const EMAIL_MAX: usize = 128;
+
+/// A query or fragment key naming a credential, so a link that carries one is dropped rather than
+/// shown. The PKCE authorization request is not among them: `response_type=code` and
+/// `code_challenge` are what the owner opens, and neither is a credential.
+const SECRET_QUERY_KEYS: &[&str] = &[
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "client_secret",
+    "api_key",
+    "password",
+    "private_key",
+    "bearer",
+    "jwt",
+    "cookie",
+    "session",
+];
+
+/// What cannot be part of a link at all: anything outside printable ASCII, plus the quotes, brackets
+/// and punctuation a terminal prints around one.
+const URL_STOP: &str = "\"'`<>()[],;\\|";
+/// What a link may end with in a terminal's output, none of it part of the link.
+const URL_TRIM: &str = "..,;:!?'\"`)]}";
+
+/// One Google account on this host, as the listing and the picker show it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountEntry {
+    pub id: String,
+    pub label: String,
+    /// The address the profile's own log states, when it states one. Never a credential.
+    pub email: Option<String>,
+    /// The `--app-data-dir` the account runs under: a relative profile name, never a path.
+    pub app_data_dir: String,
+    /// Whether `~/.gemini/<app_data_dir>/antigravity-oauth-token` is there. Its contents are never
+    /// read: existence is the whole answer.
+    pub signed_in: bool,
+    pub active: bool,
+    pub is_default: bool,
+    pub added_at: Option<String>,
+}
+
+/// Every account on this host, and the one a run gets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountsSnapshot {
+    pub provider: String,
+    /// Whether `agy` is installed here.
+    pub installed: bool,
+    pub active_id: Option<String>,
+    pub accounts: Vec<AccountEntry>,
+}
+
+/// What a sign-in is started for: no account named, a fresh one is allocated; an account named, that
+/// one is signed into again under its own profile directory.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartAccountLoginRequest {
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
+}
+
+/// A sign-in that is waiting for the owner's answer, and the link to open for it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountLoginStart {
+    pub login_id: String,
+    pub account_id: String,
+    pub label: String,
+    pub auth_url: String,
+    pub instructions: String,
+}
+
+/// What a finished sign-in landed on.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountLoginComplete {
+    pub account: AccountEntry,
+    pub active_id: Option<String>,
+    pub accounts: Vec<AccountEntry>,
+}
+
+/// Why an account request was refused. Each maps to one status on the routes that answer for them.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum AccountError {
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("{0}")]
+    NotFound(String),
+    /// The CLI is not here, would not start, or did not answer in time.
+    #[error("{0}")]
+    Unavailable(String),
+    #[error("{0}")]
+    Internal(String),
+}
+
+/// The accounts the manifest lists, and which one is active. A file that is missing, unreadable or
+/// unparsable says nothing: the profiles on disk are still discovered, and nothing is overwritten
+/// until a sign-in, a switch or a removal writes it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Manifest {
+    #[serde(default)]
+    active_id: Option<String>,
+    #[serde(default)]
+    accounts: Vec<AccountEntry>,
+}
+
+/// A sign-in waiting for the owner's answer: its process, the pipe its answer goes to, and the
+/// profile it signs into.
+struct PendingLogin {
+    account_id: String,
+    label: String,
+    app_data_dir: String,
+    stdin: ChildStdin,
+    child: Child,
+    pid: u32,
+    ticks: Option<u64>,
+    created_at: Instant,
+}
+
+/// The sign-ins waiting for an answer, by login id. A daemon that ends leaves them to
+/// [`prune_pending`] and to the process group each one owns.
+static PENDING_LOGINS: OnceLock<Mutex<HashMap<String, PendingLogin>>> = OnceLock::new();
+
+fn pending() -> &'static Mutex<HashMap<String, PendingLogin>> {
+    PENDING_LOGINS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lock_pending() -> std::sync::MutexGuard<'static, HashMap<String, PendingLogin>> {
+    pending().lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The live Antigravity providers, so a sign-in or a switch can renew what they advertise: the model
+/// list belongs to the account that is signed in. Weak, so a provider that is gone is never kept
+/// alive by this.
+static PROVIDERS: OnceLock<Mutex<Vec<Weak<AntigravityProvider>>>> = OnceLock::new();
+
+fn providers() -> &'static Mutex<Vec<Weak<AntigravityProvider>>> {
+    PROVIDERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn register(provider: &Arc<AntigravityProvider>) {
+    let mut guard = providers().lock().unwrap_or_else(|p| p.into_inner());
+    guard.retain(|w| w.strong_count() > 0);
+    guard.push(Arc::downgrade(provider));
+}
+
+/// Renews the model list of every live provider: a sign-in or a switch changes the account the CLI
+/// runs as, and with it the models it answers with. Nothing is registered in a plain unit test, so
+/// this is a no-op there.
+fn refresh_registered_models() {
+    let live: Vec<Arc<AntigravityProvider>> = {
+        let guard = providers().lock().unwrap_or_else(|p| p.into_inner());
+        guard.iter().filter_map(Weak::upgrade).collect()
+    };
+    for provider in live {
+        kick_models(&provider.models, provider.bin.clone());
+    }
+}
+
+/// What `agy models` answered last, and when: a failed fetch keeps the last good list, and `info()`
+/// never waits for one.
+#[derive(Default)]
+struct ModelCacheState {
+    /// When the list was last fetched or tried, whatever came of it.
+    tried_at: Option<Instant>,
+    models: Vec<ModelInfo>,
+    fetching: bool,
+}
+
+fn lock_models(models: &Mutex<ModelCacheState>) -> std::sync::MutexGuard<'_, ModelCacheState> {
+    models.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Clears the cache's `fetching` flag when the fetch task is done with, however it got there: a task
+/// that dies before it records an outcome cannot otherwise leave the list unfetched for the life of
+/// the process.
+struct FetchGuard {
+    models: Arc<Mutex<ModelCacheState>>,
+}
+
+impl Drop for FetchGuard {
+    fn drop(&mut self) {
+        lock_models(&self.models).fetching = false;
+    }
+}
+
+/// Starts a background `agy models` fetch when the cached list is empty or older than
+/// [`MODELS_TTL`] and none is running. Returns at once: [`AntigravityProvider::info`] calls it, so a
+/// stale list is renewed by the asking itself.
+fn kick_models(models: &Arc<Mutex<ModelCacheState>>, bin: PathBuf) {
+    {
+        let mut st = lock_models(models);
+        if st.fetching || st.tried_at.is_some_and(|t| t.elapsed() < MODELS_TTL) {
+            return;
+        }
+        // With no runtime around (the CLI, a plain unit test) nothing can run in the background.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        st.fetching = true;
+    }
+    let models = Arc::clone(models);
+    tokio::spawn(async move {
+        // Whatever ends the task — its answer, a panic, a runtime taking it away — the fetch is over
+        // with, and the next ask can start a new one.
+        let _finished = FetchGuard {
+            models: models.clone(),
+        };
+        let fetched = fetch_models(&bin).await;
+        let mut st = lock_models(&models);
+        st.tried_at = Some(Instant::now());
+        if let Some(list) = fetched {
+            st.models = list;
+        }
+    });
+}
+
+/// The models `agy` answers with, or `None` when the CLI is not there, does not answer in time, or
+/// says nothing that can be read. Nothing of its output is kept beyond the parsed list.
+async fn fetch_models(bin: &Path) -> Option<Vec<ModelInfo>> {
+    let ran = tokio::time::timeout(MODELS_TIMEOUT, async {
+        tokio::process::Command::new(bin)
+            .arg("models")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env_clear()
+            .envs(crate::env::scrubbed_env(&[]))
+            .output()
+            .await
+    })
+    .await
+    .ok()?
+    .ok()?;
+    if !ran.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&ran.stdout).into_owned();
+    let models = parse_agy_models_output(&text);
+    (!models.is_empty()).then_some(models)
+}
+
+/// What the picker is offered: the CLI's list, with [`DEFAULT_MODEL`] first and the only default, so
+/// what a run asks for is what the picker says it gets.
+fn advertised(models: &Arc<Mutex<ModelCacheState>>) -> Vec<ModelInfo> {
+    let cached = lock_models(models).models.clone();
+    let mut out: Vec<ModelInfo> = cached
+        .iter()
+        .filter_map(|m| {
+            let id = m.id.trim();
+            model_id_ok(id).then(|| ModelInfo {
+                id: id.to_string(),
+                label: m.label.clone(),
+                description: m.description.clone(),
+                is_default: id == DEFAULT_MODEL,
+                is_selectable: true,
+                default_thinking_option_id: None,
+            })
+        })
+        .collect();
+    if !out.iter().any(|m| m.id == DEFAULT_MODEL) {
+        out.insert(
+            0,
+            ModelInfo {
+                id: DEFAULT_MODEL.into(),
+                label: DEFAULT_MODEL.into(),
+                description: None,
+                is_default: true,
+                is_selectable: true,
+                default_thinking_option_id: None,
+            },
+        );
+    }
+    for m in &mut out {
+        m.is_default = m.id == DEFAULT_MODEL;
+    }
+    out.truncate(MODELS_MAX);
+    out
+}
+
+/// An id `agy models` reports that can be advertised and handed to the agent as data: non-empty,
+/// bounded, and letters, digits and `. : _ - /`.
+fn model_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MODEL_ID_MAX_BYTES
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | ':' | '_' | '-' | '/'))
+}
+
+/// The models `agy models` lists, one per line as `<id><TAB><label>`: a line without a tab, an empty
+/// line and the CLI's own `Fetching …` notice are not models. [`DEFAULT_MODEL`] is the default; when
+/// the CLI does not list it, the first model it does list stands in.
+fn parse_agy_models_output(stdout: &str) -> Vec<ModelInfo> {
+    let mut out: Vec<ModelInfo> = Vec::new();
+    for raw in stdout.lines() {
+        if out.len() >= MODELS_MAX {
+            break;
+        }
+        let line = raw.trim_end();
+        if line.is_empty() || line.starts_with("Fetching") {
+            continue;
+        }
+        let Some((id, label)) = line.split_once('\t') else {
+            continue;
+        };
+        let id = id.trim();
+        if !model_id_ok(id) || out.iter().any(|m| m.id == id) {
+            continue;
+        }
+        let label = label.trim();
+        let shown: String = label
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MODEL_LABEL_MAX)
+            .collect();
+        out.push(ModelInfo {
+            id: id.to_string(),
+            label: if shown.is_empty() {
+                id.to_string()
+            } else {
+                shown
+            },
+            description: None,
+            is_default: id == DEFAULT_MODEL,
+            is_selectable: true,
+            default_thinking_option_id: None,
+        });
+    }
+    if !out.is_empty() && !out.iter().any(|m| m.is_default) {
+        out[0].is_default = true;
+    }
+    out
+}
+
+/// The Antigravity CLI, when it is installed.
+pub fn find_bin() -> Option<PathBuf> {
+    resolve_program("agy").or_else(|| resolve_program("~/.local/bin/agy"))
+}
+
+fn home_dir() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_default())
+}
+
+/// Where a profile's sign-in lives. Only its existence is ever asked: its contents are a token, and
+/// nothing here reads, parses, returns or logs them.
+fn token_path(home: &Path, app_data_dir: &str) -> PathBuf {
+    home.join(GEMINI_DIR).join(app_data_dir).join(TOKEN_FILE)
+}
+
+/// The profile directory of a run: the active account's, or the host's own when no account is. Read
+/// at session start, so a switch takes effect on the next session.
+pub fn active_app_data_dir() -> String {
+    active_app_data_dir_at(&home_dir())
+}
+
+/// [`active_app_data_dir`] for a given home.
+pub fn active_app_data_dir_at(home: &Path) -> String {
+    let Ok(snapshot) = list_accounts_at(home, true) else {
+        return DEFAULT_APP_DATA_DIR.into();
+    };
+    let active = snapshot.active_id.as_deref();
+    snapshot
+        .accounts
+        .iter()
+        .find(|e| Some(e.id.as_str()) == active)
+        .map(|e| e.app_data_dir.as_str())
+        .filter(|dir| valid_app_data_dir(dir))
+        .unwrap_or(DEFAULT_APP_DATA_DIR)
+        .to_string()
+}
+
+/// Every account on this host.
+pub fn list_accounts() -> Result<AccountsSnapshot, AccountError> {
+    list_accounts_at(&home_dir(), find_bin().is_some())
+}
+
+/// [`list_accounts`] from a home directory and an installed flag, so a test never reads the real
+/// `HOME` or `PATH`.
+pub fn list_accounts_at(home: &Path, has_bin: bool) -> Result<AccountsSnapshot, AccountError> {
+    if home.as_os_str().is_empty() {
+        return Err(AccountError::Internal(
+            "HOME is not set: no Antigravity profile can be found".into(),
+        ));
+    }
+    let (manifest_active, mut accounts) = discover(home);
+    let active_id = manifest_active
+        .filter(|id| accounts.iter().any(|e| &e.id == id))
+        .or_else(|| accounts.iter().find(|e| e.signed_in).map(|e| e.id.clone()))
+        .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_string());
+    for entry in &mut accounts {
+        entry.active = entry.id == active_id;
+    }
+    Ok(AccountsSnapshot {
+        provider: ID.into(),
+        installed: has_bin,
+        active_id: Some(active_id),
+        accounts,
+    })
+}
+
+/// The accounts of the manifest that are safe to keep, plus the host's own profile when its sign-in
+/// is there and the manifest does not list it. Each one's `signed_in`, address and label are read
+/// off the disk; `active` is resolved by the caller.
+fn discover(home: &Path) -> (Option<String>, Vec<AccountEntry>) {
+    let manifest = load_manifest(home);
+    let mut accounts: Vec<AccountEntry> = manifest
+        .accounts
+        .iter()
+        .filter(|e| keep(e))
+        .cloned()
+        .collect();
+    if !accounts.iter().any(|e| e.id == DEFAULT_ACCOUNT_ID)
+        && token_path(home, DEFAULT_APP_DATA_DIR).exists()
+    {
+        accounts.insert(
+            0,
+            AccountEntry {
+                id: DEFAULT_ACCOUNT_ID.into(),
+                label: DEFAULT_LABEL.into(),
+                email: None,
+                app_data_dir: DEFAULT_APP_DATA_DIR.into(),
+                signed_in: true,
+                active: false,
+                is_default: true,
+                added_at: None,
+            },
+        );
+    }
+    for entry in &mut accounts {
+        entry.signed_in = token_path(home, &entry.app_data_dir).exists();
+        if entry.email.is_none() && entry.signed_in {
+            if let Some(email) = discover_email(home, &entry.app_data_dir) {
+                entry.email = Some(email.clone());
+                if is_generic_label(&entry.label) {
+                    entry.label = email;
+                }
+            }
+        }
+        entry.is_default = entry.id == DEFAULT_ACCOUNT_ID;
+    }
+    (manifest.active_id.clone(), accounts)
+}
+
+/// Whether one manifest entry is safe to keep: an id that is not a path, and an `app_data_dir` that
+/// is a relative profile name `agy` accepts.
+fn keep(entry: &AccountEntry) -> bool {
+    safe_id(&entry.id) && valid_app_data_dir(&entry.app_data_dir)
+}
+
+fn load_manifest(home: &Path) -> Manifest {
+    let path = manifest_path(home);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Manifest::default();
+    };
+    match serde_json::from_str::<Manifest>(&text) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "unreadable Antigravity account manifest: the profiles on disk are still listed"
+            );
+            Manifest::default()
+        }
+    }
+}
+
+fn manifest_path(home: &Path) -> PathBuf {
+    home.join(MANIFEST_REL)
+}
+
+/// Writes the manifest, atomically and only to the owner: a half-written file would lose the list of
+/// accounts, and one the group could read would not be the daemon's to leave about.
+fn save_manifest(home: &Path, manifest: &Manifest) -> Result<(), AccountError> {
+    let path = manifest_path(home);
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .ok_or_else(|| AccountError::Internal("no directory for the account manifest".into()))?;
+    // This process's own temporary, renamed over the manifest: a reader sees either the old file or
+    // the new one, never a half-written one.
+    let tmp = dir.join(format!(
+        "antigravity-accounts.json.{}.tmp",
+        std::process::id()
+    ));
+    let body = serde_json::to_string_pretty(manifest)
+        .map_err(|e| AccountError::Internal(format!("cannot write the account manifest: {e}")))?;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| AccountError::Internal(format!("cannot create {}: {e}", dir.display())))?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| AccountError::Internal(format!("cannot write {}: {e}", tmp.display())))?;
+    file.write_all(body.as_bytes())
+        .map_err(|e| AccountError::Internal(format!("cannot write {}: {e}", tmp.display())))?;
+    file.flush()
+        .map_err(|e| AccountError::Internal(format!("cannot write {}: {e}", tmp.display())))?;
+    drop(file);
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        AccountError::Internal(format!("cannot install {}: {e}", path.display()))
+    })?;
+    Ok(())
+}
+
+/// The address a profile signed in as, out of its own log.
+fn discover_email(home: &Path, app_data_dir: &str) -> Option<String> {
+    let log = home.join(GEMINI_DIR).join(app_data_dir).join(LOG_FILE);
+    extract_email_from_log(&log_tail(&log)?)
+}
+
+/// The last [`LOG_TAIL`] bytes of a file: the account is stated near the end, and the log only ever
+/// grows.
+fn log_tail(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let from = meta.len().saturating_sub(LOG_TAIL);
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut buf = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(LOG_TAIL)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// The account a profile signed in as: the last `applyAuthResult: email=` line of its log that holds
+/// an address ([`valid_email`]). The log is not a credential file, and only the address is taken.
+fn extract_email_from_log(text: &str) -> Option<String> {
+    text.lines().rev().filter_map(email_of_line).next()
+}
+
+fn email_of_line(line: &str) -> Option<String> {
+    let rest = line.split_once(AUTH_RESULT)?.1;
+    let email = rest
+        .split([',', ' ', '\t', '"', '\'', '}', ']', ')', ';'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    valid_email(email).then(|| email.to_string())
+}
+
+/// Whether a value reads like an address rather than a credential or a key: bounded, holding exactly
+/// the shape of one, and nothing but printable ASCII — so no whitespace and no control character is
+/// ever carried back.
+fn valid_email(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= EMAIL_MAX
+        && value.contains('@')
+        && value.chars().all(|c| c.is_ascii_graphic())
+}
+
+fn is_generic_label(label: &str) -> bool {
+    GENERIC_LABELS.contains(&label.trim().to_ascii_lowercase().as_str())
+}
+
+/// Whether `agy` would take `name` as a profile directory: a relative name, either the host's own or
+/// `antigravity-cli-acct-` followed by 1 to 32 lowercase letters, digits and dashes
+/// (`^antigravity-cli-acct-[a-z0-9][a-z0-9-]{0,31}$`). An absolute path, a `/`, a `..` or anything
+/// else is refused: the name goes on a command line and names a directory under `~/.gemini/`.
+fn valid_app_data_dir(name: &str) -> bool {
+    name == DEFAULT_APP_DATA_DIR || is_account_profile(name)
+}
+
+fn is_account_profile(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(ACCOUNT_DIR_PREFIX) else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+        return false;
+    }
+    rest.len() <= 32 && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Whether `id` names an account without being a path: bounded, and letters, digits, `-` and `_` — so
+/// no `/`, no `.` and no `..` can come back as one.
+fn safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= ID_MAX
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// The label an account is called: what the owner asked for, cleaned and capped, or `fallback`.
+fn label_of(asked: Option<&str>, fallback: &str) -> String {
+    let cleaned: String = asked
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(LABEL_MAX)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Every `https://` link in `text`, in the order they appear, each cut at the first character that
+/// cannot be part of a link and trimmed of the punctuation a terminal prints after one.
+fn urls(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = text[from..].find("https://") {
+        let start = from + rel;
+        let end = text[start..]
+            .find(|c: char| !is_url_char(c))
+            .map_or(text.len(), |n| start + n);
+        from = end;
+        let cut = trim_url(&text[start..end]);
+        if !cut.is_empty() {
+            out.push(cut.to_string());
+        }
+    }
+    out
+}
+
+fn is_url_char(c: char) -> bool {
+    ('!'..='~').contains(&c) && !URL_STOP.contains(c)
+}
+
+fn trim_url(raw: &str) -> &str {
+    let keep = raw
+        .char_indices()
+        .rfind(|(_, c)| !URL_TRIM.contains(*c))
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or_default();
+    &raw[..keep]
+}
+
+/// The Google sign-in link out of a sign-in command's output, and nothing else of it: the output can
+/// hold a credential, so only an `https://` link whose host is `accounts.google.com`, whose length is
+/// bounded and whose query carries no credential, is ever returned.
+fn extract_google_oauth_url(text: &str) -> Option<String> {
+    for url in urls(text) {
+        if google_sign_in(&url) {
+            return Some(url);
+        }
+    }
+    None
+}
+
+fn google_sign_in(url: &str) -> bool {
+    if url.len() > URL_MAX {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    // A `user@` in front of the host is not Google's, and neither is a host that merely starts with
+    // Google's.
+    if authority.contains('@') {
+        return false;
+    }
+    let host = authority.split(':').next().unwrap_or(authority);
+    host.eq_ignore_ascii_case(GOOGLE_HOST) && !carries_secret(url)
+}
+
+/// Whether a link's query or fragment carries a credential under one of [`SECRET_QUERY_KEYS`].
+fn carries_secret(url: &str) -> bool {
+    let from = url.find(['?', '#']).unwrap_or(url.len());
+    url[from..]
+        .split(['?', '&', '#'])
+        .filter_map(|kv| kv.split_once('='))
+        .any(|(k, _)| SECRET_QUERY_KEYS.contains(&k.to_ascii_lowercase().as_str()))
+}
+
+/// Ends the sign-ins that waited longer than [`PENDING_TTL`]. Each one owns a process group, so the
+/// whole of it is signalled, by its number and its start time: a pid that was reused is never
+/// signalled through.
+fn prune_pending() {
+    let stale: Vec<String> = {
+        let guard = lock_pending();
+        let now = Instant::now();
+        guard
+            .iter()
+            .filter(|(_, p)| now.duration_since(p.created_at) >= PENDING_TTL)
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    for id in stale {
+        if let Some(gone) = lock_pending().remove(&id) {
+            if let Some(ticks) = gone.ticks {
+                kill_tree(gone.pid, ticks);
+            }
+        }
+    }
+}
+
+/// What a sign-in is started for, and the profile directory it runs under: an account named is signed
+/// into again under its own directory, and an account unnamed gets a fresh one.
+fn plan_account(
+    home: &Path,
+    req: StartAccountLoginRequest,
+) -> Result<(String, String, String), AccountError> {
+    let asked_label = req.label.as_deref();
+    let asked_id = req
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty());
+    if let Some(id) = asked_id {
+        if id == DEFAULT_ACCOUNT_ID {
+            let label = label_of(asked_label, DEFAULT_LABEL);
+            return Ok((
+                DEFAULT_ACCOUNT_ID.into(),
+                label,
+                DEFAULT_APP_DATA_DIR.into(),
+            ));
+        }
+        let manifest = load_manifest(home);
+        let entry = manifest
+            .accounts
+            .iter()
+            .find(|e| e.id == id && keep(e))
+            .ok_or_else(|| AccountError::NotFound(format!("no Antigravity account `{id}`")))?;
+        let label = label_of(asked_label, &entry.label);
+        return Ok((entry.id.clone(), label, entry.app_data_dir.clone()));
+    }
+    // A fresh profile per new account. `agy` refuses an absolute `--app-data-dir`, so the name is
+    // relative and shaped like `[a-z0-9][a-z0-9-]{0,31}`.
+    let full = uuid::Uuid::new_v4().simple().to_string();
+    let short = &full[..8];
+    let account_id = format!("acct-{short}");
+    let app_data_dir = format!("{ACCOUNT_DIR_PREFIX}{short}");
+    let fallback = format!("Google account ({short})");
+    let label = label_of(asked_label, &fallback);
+    Ok((account_id, label, app_data_dir))
+}
+
+/// Starts a sign-in for one Google account and answers with the link to open. The process outlives
+/// the answer on purpose: it waits for the owner's code on its own stdin, and its group is its own,
+/// so [`prune_pending`] can end the whole of it.
+pub async fn start_account_login(
+    req: StartAccountLoginRequest,
+) -> Result<AccountLoginStart, AccountError> {
+    prune_pending();
+    let home = home_dir();
+    if home.as_os_str().is_empty() {
+        return Err(AccountError::Internal(
+            "HOME is not set: no Antigravity profile can be signed into".into(),
+        ));
+    }
+    let Some(bin) = find_bin() else {
+        return Err(AccountError::Unavailable(
+            "the Antigravity CLI (`agy`) is not installed on this host".into(),
+        ));
+    };
+    let (account_id, label, app_data_dir) = plan_account(&home, req)?;
+    {
+        let guard = lock_pending();
+        if guard.len() >= MAX_PENDING {
+            return Err(AccountError::Unavailable(format!(
+                "{MAX_PENDING} Antigravity sign-ins are already waiting for an answer; finish one \
+                 before starting another"
+            )));
+        }
+    }
+    let mut child = tokio::process::Command::new(&bin)
+        .args(["acp", "--app-data-dir", &app_data_dir, "--login"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_clear()
+        .envs(crate::env::scrubbed_env(&[]))
+        .env("BROWSER", "/bin/false")
+        .env("DISPLAY", "")
+        .process_group(0)
+        .spawn()
+        .map_err(|e| {
+            AccountError::Unavailable(format!(
+                "cannot start `agy acp --app-data-dir {app_data_dir} --login`: {e}"
+            ))
+        })?;
+    let pid = child.id().unwrap_or_default();
+    let ticks = start_ticks(pid);
+    let Some(stdin) = child.stdin.take() else {
+        if let Some(t) = ticks {
+            kill_tree(pid, t);
+        }
+        return Err(AccountError::Unavailable(
+            "the Antigravity sign-in process has no input pipe".into(),
+        ));
+    };
+    let seen = Arc::new(Mutex::new(String::new()));
+    if let Some(out) = child.stdout.take() {
+        copy_output(out, seen.clone());
+    }
+    if let Some(err) = child.stderr.take() {
+        copy_output(err, seen.clone());
+    }
+    let auth_url = capture_login_url(&mut child, &seen).await;
+    let Some(auth_url) = auth_url else {
+        drop(stdin);
+        if let Some(t) = ticks {
+            kill_tree(pid, t);
+        }
+        return Err(AccountError::Unavailable(
+            "agy acp --login did not print a Google sign-in URL in time".into(),
+        ));
+    };
+    let login = uuid::Uuid::new_v4().simple().to_string();
+    let login_id = format!("agy_{}", &login[..12]);
+    lock_pending().insert(
+        login_id.clone(),
+        PendingLogin {
+            account_id: account_id.clone(),
+            label: label.clone(),
+            app_data_dir,
+            stdin,
+            child,
+            pid,
+            ticks,
+            created_at: Instant::now(),
+        },
+    );
+    Ok(AccountLoginStart {
+        login_id,
+        account_id,
+        label,
+        auth_url,
+        instructions: LOGIN_INSTRUCTIONS.into(),
+    })
+}
+
+/// Reads the sign-in process's output until it shows the Google link, until the process ends, or
+/// until [`LOGIN_CAPTURE`] has passed — whichever comes first. Nothing of the output is kept beyond
+/// the link.
+async fn capture_login_url(child: &mut Child, seen: &Arc<Mutex<String>>) -> Option<String> {
+    let until = tokio::time::Instant::now() + LOGIN_CAPTURE;
+    loop {
+        if let Some(url) = extract_google_oauth_url(&snapshot(seen)) {
+            return Some(url);
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                // The pipes may still hold what the process wrote before it ended.
+                tokio::time::sleep(SETTLE).await;
+                return extract_google_oauth_url(&snapshot(seen));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "the Antigravity sign-in process could not be polled");
+                return None;
+            }
+        }
+        if tokio::time::Instant::now() >= until {
+            return None;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// Copies one pipe of the sign-in process into `into`, up to [`OUTPUT_CAP`], until it closes: the
+/// process outlives the answer and waits for the owner, and a pipe it cannot write to would stop it.
+fn copy_output<R: AsyncRead + Unpin + Send + 'static>(mut read: R, into: Arc<Mutex<String>>) {
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            match read.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => append(&into, &buf[..n]),
+            }
+        }
+    });
+}
+
+fn append(into: &Mutex<String>, bytes: &[u8]) {
+    let mut kept = into.lock().unwrap_or_else(|p| p.into_inner());
+    for ch in String::from_utf8_lossy(bytes).chars() {
+        if kept.len() + ch.len_utf8() > OUTPUT_CAP {
+            return;
+        }
+        kept.push(ch);
+    }
+}
+
+fn snapshot(seen: &Mutex<String>) -> String {
+    seen.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// Hands the owner's answer to the waiting sign-in process: one line, then the pipe closed, so the
+/// CLI reads it as the end of what it waits for.
+async fn write_code(stdin: &mut ChildStdin, code: &str) -> std::io::Result<()> {
+    stdin.write_all(format!("{code}\n").as_bytes()).await?;
+    stdin.flush().await
+}
+
+/// Finishes a sign-in the owner started, with the authorization code or the callback URL they paste.
+/// The account is kept in the manifest and becomes the active one.
+pub async fn complete_account_login(
+    login_id: &str,
+    code_or_url: &str,
+) -> Result<AccountLoginComplete, AccountError> {
+    prune_pending();
+    let code = code_or_url.trim();
+    if code.is_empty() {
+        return Err(AccountError::BadRequest(
+            "paste the authorization code or the callback URL the Google sign-in landed on".into(),
+        ));
+    }
+    if code.len() > CODE_MAX || code.contains(['\r', '\n']) {
+        return Err(AccountError::BadRequest(
+            "the pasted answer is too long or holds a line break".into(),
+        ));
+    }
+    let home = home_dir();
+    if home.as_os_str().is_empty() {
+        return Err(AccountError::Internal(
+            "HOME is not set: no Antigravity profile can be signed into".into(),
+        ));
+    }
+    let Some(bin) = find_bin() else {
+        return Err(AccountError::Unavailable(
+            "the Antigravity CLI (`agy`) is not installed on this host".into(),
+        ));
+    };
+    let mut pending = lock_pending().remove(login_id.trim()).ok_or_else(|| {
+        AccountError::NotFound("Sign-in session expired or unknown; start a new sign-in".into())
+    })?;
+    let account_id = pending.account_id.clone();
+    let label = pending.label.clone();
+    let app_data_dir = pending.app_data_dir.clone();
+    let pid = pending.pid;
+    let ticks = pending.ticks;
+    let written = write_code(&mut pending.stdin, code).await;
+    drop(pending.stdin);
+    if let Err(e) = written {
+        if let Some(t) = ticks {
+            kill_tree(pid, t);
+        }
+        return Err(AccountError::Unavailable(format!(
+            "cannot hand the answer to `agy acp --login`: {e}"
+        )));
+    }
+    // The CLI ends when it has the account; the token on disk is what proves it did.
+    let waited = tokio::time::timeout(CODE_WAIT, pending.child.wait()).await;
+    if !matches!(&waited, Ok(Ok(_))) {
+        if let Some(t) = ticks {
+            kill_tree(pid, t);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), pending.child.wait()).await;
+        let why = match &waited {
+            Ok(Err(e)) => format!("`agy acp --login` could not finish: {e}"),
+            _ => "the Google sign-in did not finish in time".to_string(),
+        };
+        return Err(AccountError::Unavailable(format!(
+            "{why}; start a new sign-in and paste the answer again"
+        )));
+    }
+    if !token_path(&home, &app_data_dir).exists() {
+        return Err(AccountError::BadRequest(
+            "Google sign-in did not complete — check that you pasted the full authorization code \
+             or callback URL and try again."
+                .into(),
+        ));
+    }
+    let mut email = discover_email(&home, &app_data_dir);
+    if email.is_none() {
+        // The CLI states the account in its own log when a session runs, so one short run is what
+        // fills the address in. Nothing of that run's output is kept or returned.
+        warm_auth_log(&home, &bin, &app_data_dir).await;
+        email = discover_email(&home, &app_data_dir);
+    }
+    let mut manifest = load_manifest(&home);
+    let added_at = manifest
+        .accounts
+        .iter()
+        .find(|e| e.id == account_id)
+        .and_then(|e| e.added_at.clone())
+        .unwrap_or_else(crate::now_iso);
+    let generic = is_generic_label(&label);
+    // A profile that was labelled before its account was known is called by its address now.
+    let shown = match email.as_deref() {
+        Some(email) if generic => email.to_string(),
+        _ => label.clone(),
+    };
+    let entry = AccountEntry {
+        id: account_id.clone(),
+        label: shown,
+        email,
+        app_data_dir: app_data_dir.clone(),
+        signed_in: true,
+        active: true,
+        is_default: account_id == DEFAULT_ACCOUNT_ID,
+        added_at: Some(added_at),
+    };
+    match manifest.accounts.iter().position(|e| e.id == account_id) {
+        Some(at) => manifest.accounts[at] = entry.clone(),
+        None => manifest.accounts.push(entry.clone()),
+    }
+    manifest.active_id = Some(account_id.clone());
+    save_manifest(&home, &manifest)?;
+    refresh_registered_models();
+    let listing = list_accounts_at(&home, find_bin().is_some())?;
+    let account = listing
+        .accounts
+        .iter()
+        .find(|e| e.id == account_id)
+        .cloned()
+        .unwrap_or(entry);
+    Ok(AccountLoginComplete {
+        account,
+        active_id: listing.active_id,
+        accounts: listing.accounts,
+    })
+}
+
+/// Runs `agy acp --stdio` for a moment so the CLI writes the account it signed in as to the profile's
+/// log, which is where [`discover_email`] reads it from. The run ends as soon as the address is there
+/// or [`PROBE`] has passed; nothing of its output is kept.
+async fn warm_auth_log(home: &Path, bin: &Path, app_data_dir: &str) {
+    let Ok(mut child) = tokio::process::Command::new(bin)
+        .args(["acp", "--stdio", "--app-data-dir", app_data_dir])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_clear()
+        .envs(crate::env::scrubbed_env(&[]))
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+    else {
+        return;
+    };
+    let pid = child.id().unwrap_or_default();
+    let ticks = start_ticks(pid);
+    // Both pipes are read and dropped: a probe that fills one and is never read would block the CLI.
+    let drained = Arc::new(Mutex::new(String::new()));
+    if let Some(out) = child.stdout.take() {
+        copy_output(out, drained.clone());
+    }
+    if let Some(err) = child.stderr.take() {
+        copy_output(err, drained.clone());
+    }
+    let Some(mut stdin) = child.stdin.take() else {
+        if let Some(t) = ticks {
+            kill_tree(pid, t);
+        }
+        return;
+    };
+    // The two requests a session needs, and nothing else: the CLI states the account it signed in as
+    // once a session runs, and that is what fills the address in.
+    let requests = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+                "clientInfo": {"name": "lucina-agentd", "version": env!("CARGO_PKG_VERSION")},
+            },
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {"cwd": probe_cwd(), "mcpServers": []},
+        })
+        .to_string(),
+    ];
+    let written = write_lines(&mut stdin, &requests).await;
+    drop(stdin);
+    if let Err(e) = written {
+        tracing::debug!(
+            error = %e,
+            "the Antigravity probe run could not be handed its requests"
+        );
+    }
+    let until = tokio::time::Instant::now() + PROBE;
+    while tokio::time::Instant::now() < until {
+        if discover_email(home, app_data_dir).is_some() {
+            break;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+    if let Some(t) = ticks {
+        kill_tree(pid, t);
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+}
+
+/// Hands a run its requests, one JSON line each, then closes the pipe: an agent reads a line at a
+/// time and ends when the line stops coming.
+async fn write_lines(stdin: &mut ChildStdin, lines: &[String]) -> std::io::Result<()> {
+    for line in lines {
+        stdin.write_all(line.as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+    }
+    stdin.flush().await
+}
+
+/// A directory a probe session can run in: the owner's home, or wherever the daemon runs.
+fn probe_cwd() -> String {
+    let home = home_dir();
+    if !home.as_os_str().is_empty() && home.is_dir() {
+        return home.to_string_lossy().into_owned();
+    }
+    std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| ".".to_string())
+}
+
+/// Makes one account the active one: the profile directory a run gets from the next session on. An
+/// account with no sign-in on this host is refused rather than switched to.
+pub fn switch_account(account_id: &str) -> Result<AccountsSnapshot, AccountError> {
+    switch_account_at(&home_dir(), account_id)
+}
+
+/// [`switch_account`] for a given home.
+pub fn switch_account_at(home: &Path, account_id: &str) -> Result<AccountsSnapshot, AccountError> {
+    if home.as_os_str().is_empty() {
+        return Err(AccountError::Internal(
+            "HOME is not set: no Antigravity profile can be found".into(),
+        ));
+    }
+    let want = account_id.trim();
+    if want.is_empty() {
+        return Err(AccountError::BadRequest("no account id was given".into()));
+    }
+    let (_, accounts) = discover(home);
+    let entry = accounts
+        .iter()
+        .find(|e| e.id == want)
+        .ok_or_else(|| AccountError::NotFound(format!("no Antigravity account `{want}`")))?;
+    if !entry.signed_in {
+        return Err(AccountError::BadRequest(format!(
+            "`{want}` has no Google sign-in on this host; finish a sign-in for it first"
+        )));
+    }
+    let mut manifest = load_manifest(home);
+    manifest.active_id = Some(want.to_string());
+    save_manifest(home, &manifest)?;
+    list_accounts_at(home, find_bin().is_some())
+}
+
+/// Removes one account: its profile directory under `~/.gemini/`, and its place in the manifest. The
+/// host's own profile is never removed here, and neither is an account that is not an isolated one.
+pub fn remove_account(account_id: &str) -> Result<AccountsSnapshot, AccountError> {
+    remove_account_at(&home_dir(), account_id)
+}
+
+/// [`remove_account`] for a given home.
+pub fn remove_account_at(home: &Path, account_id: &str) -> Result<AccountsSnapshot, AccountError> {
+    if home.as_os_str().is_empty() {
+        return Err(AccountError::Internal(
+            "HOME is not set: no Antigravity profile can be found".into(),
+        ));
+    }
+    let want = account_id.trim();
+    if want.is_empty() {
+        return Err(AccountError::BadRequest("no account id was given".into()));
+    }
+    if want == DEFAULT_ACCOUNT_ID {
+        return Err(AccountError::BadRequest(
+            "The host default Antigravity profile cannot be deleted here; add or switch to another \
+             Google account instead."
+                .into(),
+        ));
+    }
+    let (_, accounts) = discover(home);
+    let entry = accounts
+        .iter()
+        .find(|e| e.id == want)
+        .ok_or_else(|| AccountError::NotFound(format!("no Antigravity account `{want}`")))?;
+    // Only an isolated profile directory is removed, never the host's own: the name has to be one
+    // `agy` would take, and hold no `/` and no `..`.
+    let isolated = entry
+        .app_data_dir
+        .strip_prefix(ACCOUNT_DIR_PREFIX)
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/') && !rest.contains(".."));
+    if !isolated {
+        return Err(AccountError::BadRequest(format!(
+            "`{want}` is not an isolated Antigravity profile, so it is not removed here"
+        )));
+    }
+    let profile = home.join(GEMINI_DIR).join(&entry.app_data_dir);
+    if profile.is_dir() {
+        std::fs::remove_dir_all(&profile).map_err(|e| {
+            AccountError::Internal(format!("cannot remove {}: {e}", profile.display()))
+        })?;
+    }
+    let mut manifest = load_manifest(home);
+    manifest.accounts.retain(|e| e.id != want);
+    if manifest.active_id.as_deref() == Some(want) {
+        manifest.active_id = None;
+    }
+    save_manifest(home, &manifest)?;
+    list_accounts_at(home, find_bin().is_some())
+}
+
+/// The Antigravity CLI as an ACP agent, under the account that is active now.
+pub struct AntigravityProvider {
+    pub bin: PathBuf,
+    pub registry: Option<Registry>,
+    /// What `agy models` answered last, refreshed off the request path.
+    models: Arc<Mutex<ModelCacheState>>,
+}
+
+impl AntigravityProvider {
+    /// The provider, with its first model list already being fetched: `lagent providers --json` right
+    /// after the daemon starts shows the real models, not only the default one.
+    pub fn new(bin: PathBuf, registry: Option<Registry>) -> Arc<Self> {
+        let provider = Arc::new(Self {
+            bin: bin.clone(),
+            registry,
+            models: Arc::new(Mutex::new(ModelCacheState::default())),
+        });
+        register(&provider);
+        kick_models(&provider.models, provider.bin.clone());
+        provider
+    }
+
+    /// The agent a session runs: [`AcpProvider`] itself, launched under the profile directory of the
+    /// account that is active now, read at session start.
+    fn agent(&self) -> AcpProvider {
+        let app_data_dir = active_app_data_dir();
+        AcpProvider::for_command(
+            ID,
+            LABEL,
+            self.bin.clone(),
+            vec![
+                "acp".into(),
+                "--stdio".into(),
+                "--app-data-dir".into(),
+                app_data_dir,
+            ],
+            Some(DEFAULT_MODEL.into()),
+            self.registry.clone(),
+            Some(STALL),
+        )
+    }
+}
+
+#[async_trait]
+impl Provider for AntigravityProvider {
+    fn executable_path(&self) -> Option<PathBuf> {
+        Some(self.bin.clone())
+    }
+
+    fn info(&self) -> ProviderInfo {
+        let stale = {
+            let st = lock_models(&self.models);
+            st.models.is_empty() || st.tried_at.is_some_and(|t| t.elapsed() > MODELS_TTL)
+        };
+        if stale {
+            kick_models(&self.models, self.bin.clone());
+        }
+        ProviderInfo {
+            id: ID.into(),
+            label: LABEL.into(),
+            default_mode_id: Some(DEFAULT_MODE_ID.into()),
+            modes: modes(),
+            models: advertised(&self.models),
+            capabilities: Capabilities {
+                supports_streaming: true,
+                supports_session_persistence: true,
+                supports_session_listing: Some(false),
+                supports_dynamic_modes: true,
+                supports_mcp_servers: true,
+                supports_reasoning_stream: true,
+                supports_tool_invocations: true,
+                supports_rewind_conversation: false,
+                supports_rewind_files: false,
+                supports_rewind_both: false,
+                extra: Default::default(),
+            },
+            echoes_user_message: false,
+        }
+    }
+
+    async fn create_session(
+        &self,
+        config: SessionConfig,
+        events: EventSink,
+    ) -> Result<Arc<dyn Session>, ProviderError> {
+        let agent = self.agent();
+        agent.create_session(config, events).await
+    }
+
+    async fn resume_session(
+        &self,
+        handle: &PersistenceHandle,
+        config: SessionConfig,
+        events: EventSink,
+    ) -> Result<Arc<dyn Session>, ProviderError> {
+        let agent = self.agent();
+        agent.resume_session(handle, config, events).await
+    }
+}
+
+/// The modes a run may ask for. An ACP agent reports its own at `session/new`; these are what the
+/// picker offers before a session exists, under the names `agy` answers to.
+fn modes() -> Vec<AgentMode> {
+    let mode = |id: &str, label: &str| AgentMode {
+        id: id.into(),
+        label: label.into(),
+        description: None,
+        icon: None,
+        color_tier: None,
+    };
+    vec![
+        mode(DEFAULT_MODE_ID, "Default"),
+        mode("accept-edits", "Accept edits"),
+        mode("auto", "Auto"),
+        mode("plan", "Plan"),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A signed-in profile, with the address its log states. The token's contents are a fake: only
+    /// its existence is ever read, and the tests below say so.
+    fn write_profile(home: &Path, app_data_dir: &str, email: Option<&str>) {
+        let dir = home.join(GEMINI_DIR).join(app_data_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(TOKEN_FILE), b"NOT-A-REAL-TOKEN\n").unwrap();
+        if let Some(email) = email {
+            std::fs::write(
+                dir.join(LOG_FILE),
+                format!("starting agy\napplyAuthResult: email={email}, authMethod=consumer\n"),
+            )
+            .unwrap();
+        }
+    }
+
+    fn entry(id: &str, app_data_dir: &str, label: &str) -> AccountEntry {
+        AccountEntry {
+            id: id.into(),
+            label: label.into(),
+            email: None,
+            app_data_dir: app_data_dir.into(),
+            signed_in: false,
+            active: false,
+            is_default: false,
+            added_at: None,
+        }
+    }
+
+    fn write_manifest(home: &Path, active_id: Option<&str>, accounts: &[AccountEntry]) {
+        let manifest = Manifest {
+            active_id: active_id.map(str::to_string),
+            accounts: accounts.to_vec(),
+        };
+        std::fs::create_dir_all(manifest_path(home).parent().expect("a manifest path")).unwrap();
+        std::fs::write(
+            manifest_path(home),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_google_sign_in_link_is_taken_and_anything_else_is_not() {
+        let ok =
+            "https://accounts.google.com/o/oauth2/auth?client_id=antigravity-cli&redirect_uri=\
+                  https%3A%2F%2Faccounts.google.com%2F&response_type=code&scope=email&state=9f3a&\
+                  code_challenge=abcDEF123&code_challenge_method=S256";
+        let got = extract_google_oauth_url(&format!("open {ok} in a browser\n"));
+        assert_eq!(got.as_deref(), Some(ok));
+        // A PKCE authorization request is what the owner opens: `response_type=code` and
+        // `code_challenge` are not credentials, so the link is never dropped for carrying one.
+        assert!(!carries_secret(ok));
+        assert!(carries_secret(
+            "https://accounts.google.com/o/oauth2/auth?access_token=NOTAREALTOKEN-0"
+        ));
+
+        for bad in [
+            "https://accounts.google.evil.test/o/oauth2/auth?response_type=code",
+            "https://evil.test/o/oauth2/auth?response_type=code",
+            "http://accounts.google.com/o/oauth2/auth?response_type=code",
+            "https://user@accounts.google.com/o/oauth2/auth",
+            "https://accounts.google.com/o/oauth2/auth?access_token=NOTAREALTOKEN-1",
+            "https://accounts.google.com/o/oauth2/auth?client_secret=NOTAREALTOKEN-2",
+            "https://accounts.google.com/o/oauth2/auth?refresh_token=NOTAREALTOKEN-3",
+        ] {
+            assert_eq!(
+                extract_google_oauth_url(bad),
+                None,
+                "{bad} is not a sign-in link to show"
+            );
+        }
+        // The CLI's own notice and a link to documentation are not the sign-in.
+        assert_eq!(
+            extract_google_oauth_url("Fetching models for the signed-in account\n"),
+            None
+        );
+        assert_eq!(
+            extract_google_oauth_url("see https://ai.google.dev/gemini-api/docs"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_sign_in_link_over_the_cap_is_not_shown() {
+        let tail = "x".repeat(URL_MAX);
+        let text =
+            format!("open https://accounts.google.com/o/oauth2/auth?state={tail} and sign in\n");
+        assert_eq!(extract_google_oauth_url(&text), None);
+    }
+
+    #[test]
+    fn the_signed_in_address_is_the_last_one_the_log_states() {
+        let text = "applyAuthResult: email=first@example.com, authMethod=consumer\n\
+                    something else\n\
+                    applyAuthResult: email=alice@example.com, authMethod=consumer\n";
+        assert_eq!(
+            extract_email_from_log(text),
+            Some("alice@example.com".to_string())
+        );
+        assert_eq!(extract_email_from_log("nothing about an account\n"), None);
+        // A value that is not an address is never carried back.
+        assert_eq!(
+            extract_email_from_log("applyAuthResult: email=NOTAREALTOKEN-8f3a9c2e\n"),
+            None
+        );
+        assert_eq!(
+            extract_email_from_log("applyAuthResult: email=two words@example.com\n"),
+            None,
+            "a value with whitespace in it is not carried back"
+        );
+    }
+
+    #[test]
+    fn the_models_of_the_cli_are_read_out() {
+        let out = "Fetching models for owner@example.com\n\
+                   gemini-4-neon-high\tGemini 4 Neon High\n\
+                   gemini-4-neon-low\tGemini 4 Neon Low\n\
+                   \n";
+        let models = parse_agy_models_output(out);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gemini-4-neon-high");
+        assert_eq!(models[0].label, "Gemini 4 Neon High");
+        assert!(
+            models[0].is_default,
+            "the default model is the one a run gets"
+        );
+        assert!(!models[1].is_default);
+        assert!(parse_agy_models_output("no tab here\n").is_empty());
+        assert!(parse_agy_models_output("").is_empty());
+    }
+
+    #[test]
+    fn the_first_model_stands_when_the_cli_lists_another_default() {
+        let models = parse_agy_models_output("gemini-4-neon-low\tGemini 4 Neon Low\n");
+        assert_eq!(models.len(), 1);
+        assert!(models[0].is_default);
+    }
+
+    #[test]
+    fn the_default_model_is_advertised_even_when_the_cli_does_not_list_it() {
+        let models = Arc::new(Mutex::new(ModelCacheState::default()));
+        let shown = advertised(&models);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].id, DEFAULT_MODEL);
+        assert!(shown[0].is_default);
+    }
+
+    #[test]
+    fn a_profile_directory_has_to_be_one_agy_would_take() {
+        assert!(valid_app_data_dir(DEFAULT_APP_DATA_DIR));
+        assert!(valid_app_data_dir("antigravity-cli-acct-1a2b3c4d"));
+        assert!(valid_app_data_dir("antigravity-cli-acct-a"));
+        assert!(!valid_app_data_dir("antigravity-cli-acct-"));
+        assert!(!valid_app_data_dir("antigravity-cli-acct-_1a2b3c4d"));
+        assert!(!valid_app_data_dir("antigravity-cli-acct-1a2b3c4d5e6f"));
+        assert!(!valid_app_data_dir("/home/nez/.gemini/antigravity-cli"));
+        assert!(!valid_app_data_dir("../antigravity-cli"));
+        assert!(!valid_app_data_dir("antigravity-cli-acct-../../etc"));
+        assert!(!valid_app_data_dir("antigravity"));
+        assert!(safe_id(DEFAULT_ACCOUNT_ID));
+        assert!(safe_id("acct-1a2b3c4d"));
+        assert!(!safe_id(""));
+        assert!(!safe_id(".."));
+        assert!(!safe_id("a b"));
+        assert!(!safe_id("Account"));
+    }
+
+    #[test]
+    fn accounts_are_discovered_switched_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+
+        let empty = list_accounts_at(home, false).unwrap();
+        assert!(empty.accounts.is_empty());
+        assert!(!empty.installed);
+        assert_eq!(empty.active_id.as_deref(), Some(DEFAULT_ACCOUNT_ID));
+
+        // The host's own profile, signed in, with the address its log states.
+        write_profile(home, DEFAULT_APP_DATA_DIR, Some("owner@example.com"));
+        let one = list_accounts_at(home, true).unwrap();
+        assert_eq!(one.accounts.len(), 1);
+        assert_eq!(one.accounts[0].id, DEFAULT_ACCOUNT_ID);
+        assert!(one.accounts[0].signed_in && one.accounts[0].is_default);
+        assert_eq!(one.accounts[0].email.as_deref(), Some("owner@example.com"));
+        assert_eq!(
+            one.accounts[0].label, "owner@example.com",
+            "the address replaces the label the profile was given"
+        );
+        assert_eq!(one.active_id.as_deref(), Some(DEFAULT_ACCOUNT_ID));
+        assert!(one.accounts[0].active);
+        assert_eq!(active_app_data_dir_at(home), DEFAULT_APP_DATA_DIR);
+        let json = serde_json::to_string(&one).unwrap();
+        assert!(!json.contains("NOT-A-REAL-TOKEN"), "{json}");
+
+        // A second account, signed in and listed.
+        let second = entry("acct-1a2b3c4d", "antigravity-cli-acct-1a2b3c4d", "Work");
+        write_manifest(home, None, &[second.clone()]);
+        write_profile(home, &second.app_data_dir, Some("work@example.com"));
+        let two = list_accounts_at(home, true).unwrap();
+        assert_eq!(two.accounts.len(), 2);
+        assert_eq!(two.active_id.as_deref(), Some(DEFAULT_ACCOUNT_ID));
+        assert_eq!(two.accounts[0].id, DEFAULT_ACCOUNT_ID);
+
+        let switched = switch_account_at(home, "acct-1a2b3c4d").unwrap();
+        assert_eq!(switched.active_id.as_deref(), Some("acct-1a2b3c4d"));
+        assert_eq!(
+            switched
+                .accounts
+                .iter()
+                .find(|e| e.id == "acct-1a2b3c4d")
+                .map(|e| e.active),
+            Some(true)
+        );
+        assert_eq!(
+            active_app_data_dir_at(home),
+            "antigravity-cli-acct-1a2b3c4d",
+            "a run gets the active account's profile"
+        );
+        assert_eq!(
+            load_manifest(home).active_id.as_deref(),
+            Some("acct-1a2b3c4d"),
+            "the switch is kept"
+        );
+
+        // An account with no sign-in on this host is not switched to.
+        let unsigned = entry(
+            "acct-00000000",
+            "antigravity-cli-acct-00000000",
+            "Not signed in",
+        );
+        write_manifest(
+            home,
+            Some("acct-1a2b3c4d"),
+            &[second.clone(), unsigned.clone()],
+        );
+        let refused = switch_account_at(home, "acct-00000000");
+        assert!(
+            matches!(refused, Err(AccountError::BadRequest(_))),
+            "{refused:?}"
+        );
+        assert!(list_accounts_at(home, true)
+            .unwrap()
+            .accounts
+            .iter()
+            .any(|e| e.id == "acct-00000000" && !e.signed_in));
+        // The host's own profile is never removed here, whatever else is on this host.
+        let kept = remove_account_at(home, DEFAULT_ACCOUNT_ID);
+        assert!(matches!(kept, Err(AccountError::BadRequest(_))), "{kept:?}");
+        assert!(token_path(home, DEFAULT_APP_DATA_DIR).exists());
+
+        // An unknown account is a 404, and an empty id a 400.
+        assert!(matches!(
+            switch_account_at(home, "acct-nosuch"),
+            Err(AccountError::NotFound(_))
+        ));
+        assert!(matches!(
+            remove_account_at(home, "  "),
+            Err(AccountError::BadRequest(_))
+        ));
+
+        // The isolated account goes, its directory with it, and the active one falls back.
+        let after = remove_account_at(home, "acct-1a2b3c4d").unwrap();
+        assert!(!home
+            .join(GEMINI_DIR)
+            .join("antigravity-cli-acct-1a2b3c4d")
+            .exists());
+        assert_eq!(after.accounts.len(), 2);
+        assert!(!after.accounts.iter().any(|e| e.id == "acct-1a2b3c4d"));
+        assert_eq!(after.active_id.as_deref(), Some(DEFAULT_ACCOUNT_ID));
+
+        // A manifest that cannot be read says nothing: the host's own profile, whose sign-in is on
+        // disk, is still listed.
+        std::fs::write(manifest_path(home), "not json at all").unwrap();
+        let still = list_accounts_at(home, true).unwrap();
+        assert_eq!(still.accounts.len(), 1);
+        assert_eq!(still.accounts[0].id, DEFAULT_ACCOUNT_ID);
+        assert_eq!(still.active_id.as_deref(), Some(DEFAULT_ACCOUNT_ID));
+    }
+
+    #[test]
+    fn a_profile_the_manifest_does_not_list_is_still_discovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        write_profile(home, DEFAULT_APP_DATA_DIR, None);
+        let listing = list_accounts_at(home, false).unwrap();
+        assert_eq!(listing.accounts.len(), 1);
+        assert_eq!(listing.accounts[0].label, DEFAULT_LABEL);
+        assert_eq!(listing.accounts[0].email, None);
+        assert!(listing.accounts[0].signed_in);
+        // Removing it is refused, and its directory is left alone.
+        let refused = remove_account_at(home, DEFAULT_ACCOUNT_ID);
+        assert!(matches!(refused, Err(AccountError::BadRequest(_))));
+        assert!(token_path(home, DEFAULT_APP_DATA_DIR).exists());
+    }
+
+    #[test]
+    fn an_account_that_is_not_the_host_profile_is_never_removed_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        write_profile(home, DEFAULT_APP_DATA_DIR, Some("owner@example.com"));
+        // An account named after the host's profile directory: it is not an isolated one, so its
+        // removal is refused rather than taking the host's sign-in away with it.
+        let same_dir = entry(
+            "clone",
+            "antigravity-cli",
+            "A second name for the host profile",
+        );
+        write_manifest(home, None, &[same_dir]);
+        let listing = list_accounts_at(home, true).unwrap();
+        assert_eq!(listing.accounts.len(), 2);
+        let refused = remove_account_at(home, "clone");
+        assert!(
+            matches!(refused, Err(AccountError::BadRequest(_))),
+            "{refused:?}"
+        );
+        assert!(token_path(home, DEFAULT_APP_DATA_DIR).exists());
+        assert!(home.join(GEMINI_DIR).join("antigravity-cli").is_dir());
+    }
+
+    #[test]
+    fn an_entry_that_is_not_safe_is_never_listed_or_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        write_profile(home, DEFAULT_APP_DATA_DIR, Some("owner@example.com"));
+        let unsafe_dir = entry(
+            "acct-ok12345",
+            "/etc/antigravity-cli",
+            "an absolute directory",
+        );
+        let unsafe_id = entry(
+            "../escape",
+            "antigravity-cli-acct-1a2b3c4d",
+            "an id that is a path",
+        );
+        write_manifest(home, None, &[unsafe_dir, unsafe_id]);
+        let listing = list_accounts_at(home, true).unwrap();
+        assert_eq!(
+            listing.accounts.len(),
+            1,
+            "only the host's own profile is listed: {:#?}",
+            listing.accounts
+        );
+        assert_eq!(
+            active_app_data_dir_at(home),
+            DEFAULT_APP_DATA_DIR,
+            "a run never gets a directory the manifest tried to name"
+        );
+    }
+
+    #[test]
+    fn a_label_is_cleaned_and_capped() {
+        assert_eq!(label_of(Some("  Work  "), "fallback"), "Work");
+        assert_eq!(label_of(Some(""), "fallback"), "fallback");
+        assert_eq!(label_of(None, "fallback"), "fallback");
+        let long = label_of(Some(&"x".repeat(200)), "fallback");
+        assert_eq!(long.len(), LABEL_MAX);
+        assert_eq!(
+            label_of(Some("a\u{7}b"), "fallback"),
+            "ab",
+            "a control character is not carried into a label"
+        );
+    }
+}
