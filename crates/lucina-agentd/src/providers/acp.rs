@@ -29,6 +29,19 @@
 //! a failed fetch keeps the last list, and a new run on a model the list does not carry is refused
 //! before the agent starts. The ask goes to this machine directly: no proxy from the environment,
 //! no redirect, and `localhost` pinned to the loopback addresses ([`models_client`]).
+//!
+//! A list entry carries what a picker shows beyond the id — `label`, the context window, whether it
+//! takes images, where its bytes live and how big they are, which one is the default, the reasoning
+//! effort it prefers, and the aliases it answers to ([`GatewayModel`]). A gateway that only answers
+//! `id` and `context_window` is read as it always was.
+//!
+//! **Reasoning effort**: a run's `thinking_option_id` reaches the agent twice — as `{effort}` on the
+//! launch command line and as `LUCINACODE_REASONING_EFFORT` in its environment, the way
+//! `deploy/lucina-agentd/lucinacode-acp.sh` builds the sampler settings of the turn. What the session
+//! was started with is what [`Session::runtime_info`] reports back. An effort outside the five the
+//! script knows (`xhigh` from a run rewound off Claude, say) is never put on LucinaCode's command
+//! line — the script would refuse it and crash the launch — so its `--effort` pair drops and only the
+//! environment carries it, where the script falls back to the gateway's own preference.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -65,7 +78,8 @@ pub struct AcpDef {
     pub id: &'static str,
     pub label: &'static str,
     pub bin: &'static str,
-    /// Arguments; `{model}` is replaced (and the pair dropped when there's no model).
+    /// Arguments; `{model}` and `{effort}` are replaced, and each pair is dropped when there is
+    /// no model or no effort to put there.
     pub args: &'static [&'static str],
     /// `clientCapabilities._meta` sent at `initialize`.
     pub client_meta: Option<&'static str>,
@@ -233,6 +247,19 @@ const MODELS_MAX_BYTES: usize = 256 * 1024;
 const MODELS_MAX: usize = 64;
 /// An advertised id is at most this many bytes, of these characters.
 const MODEL_ID_MAX_BYTES: usize = 128;
+/// A label or a tier shown in the picker is at most this many characters.
+const MODEL_TEXT_MAX_CHARS: usize = 128;
+/// At most this many aliases are kept for one model.
+const MODEL_ALIASES_MAX: usize = 32;
+
+/// How a reasoning effort reaches a start script's environment, next to `{effort}` on its command
+/// line. A script that does not read it is none the worse for having it.
+const REASONING_EFFORT_ENV: &str = "LUCINACODE_REASONING_EFFORT";
+/// An effort token handed to a child is at most this many bytes, of letters, digits, `_` and `-`.
+const EFFORT_MAX_BYTES: usize = 32;
+/// The reasoning efforts a gateway's `default_reasoning` may name, the same five
+/// `lucinacode-acp.sh` builds sampler settings for.
+const REASONING_EFFORTS: [&str; 5] = ["off", "low", "medium", "high", "max"];
 
 /// An id the gateway reports that can be advertised and handed to a start script as data:
 /// non-empty, bounded, and letters, digits, space and `. : _ - /`.
@@ -244,11 +271,103 @@ fn model_id_ok(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | ':' | '_' | '-' | '/'))
 }
 
-/// One model of a gateway's list.
-#[derive(Debug, Clone, PartialEq)]
+/// A reasoning effort that is safe to put on a child's command line and environment: non-empty,
+/// bounded, and letters, digits, `_` and `-`. Anything else is dropped, so the agent runs with the
+/// effort it would have used anyway. An effort is not limited to the five a gateway may name as its
+/// default: another agent's own scale is its business.
+fn reasoning_effort_ok(e: &str) -> bool {
+    !e.is_empty()
+        && e.len() <= EFFORT_MAX_BYTES
+        && e.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Gateway text shown in the picker: control characters stripped, trimmed, and cut at
+/// [`MODEL_TEXT_MAX_CHARS`] characters, so one long answer cannot fill a device's model list and no
+/// control or ANSI byte reaches a picker to be echoed back. `None` when nothing is left of it.
+fn model_text(raw: &str) -> Option<String> {
+    let t: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let t = t.trim();
+    if t.is_empty() {
+        return None;
+    }
+    Some(t.chars().take(MODEL_TEXT_MAX_CHARS).collect())
+}
+
+/// What the gateway says a model takes in, next to the window it was measured with.
+///
+/// A rich entry — one that carries a `label`, an `input`, a `storage_tier` or a `size_gib` — is read
+/// into one short line of what a person picks on: `128k · Vision · nvme · 32.1G`. An entry with
+/// nothing but `context_window` is said the way it always was (`context 122880 tokens`), because
+/// that is the only thing such a gateway reports.
+fn model_description(entry: &Value) -> Option<String> {
+    let window = entry["context_window"].as_u64();
+    let rich = ["label", "input", "storage_tier", "size_gib"]
+        .iter()
+        .any(|k| entry.get(*k).is_some_and(|v| !v.is_null()));
+    if !rich {
+        return window.map(|n| format!("context {n} tokens"));
+    }
+    let mut parts: Vec<String> = Vec::new();
+    match window {
+        // A window that divides by 1024 is a size, and said as one: 131072 is 128k.
+        Some(n) if n >= 1024 && n % 1024 == 0 => parts.push(format!("{}k", n / 1024)),
+        Some(n) => parts.push(format!("{n} tok")),
+        None => {}
+    }
+    if entry["input"]
+        .as_array()
+        .is_some_and(|kinds| kinds.iter().any(|k| k.as_str() == Some("image")))
+    {
+        parts.push("Vision".to_string());
+    }
+    if let Some(tier) = entry["storage_tier"].as_str().and_then(model_text) {
+        parts.push(tier);
+    }
+    if let Some(gib) = entry["size_gib"].as_f64() {
+        parts.push(format!("{gib:.1}G"));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// The aliases a model answers to: bounded ids, each once, at most [`MODEL_ALIASES_MAX`] of them.
+fn model_aliases(entry: &Value, id: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for alias in entry["aliases"].as_array().into_iter().flatten() {
+        if out.len() >= MODEL_ALIASES_MAX {
+            break;
+        }
+        let Some(a) = alias.as_str().filter(|a| model_id_ok(a)) else {
+            continue;
+        };
+        if a != id && !out.iter().any(|kept| kept == a) {
+            out.push(a.to_string());
+        }
+    }
+    out
+}
+
+/// The effort a gateway names for a model, when it names one of the five.
+fn default_reasoning(entry: &Value) -> Option<String> {
+    entry["default_reasoning"]
+        .as_str()
+        .map(str::trim)
+        .filter(|e| REASONING_EFFORTS.contains(e))
+        .map(str::to_string)
+}
+
+/// One model of a gateway's list, as far as it is worth showing.
+#[derive(Debug, Clone, PartialEq, Default)]
 struct GatewayModel {
     id: String,
+    /// What the gateway calls it, for the picker; `None` = the id stands.
+    label: Option<String>,
     description: Option<String>,
+    /// `default` on the entry: what a run gets when the agent names no `default_model` of its own.
+    is_default: bool,
+    default_thinking_option_id: Option<String>,
+    /// Other ids this model answers to.
+    aliases: Vec<String>,
 }
 
 /// What a `models_url` answered last.
@@ -353,11 +472,14 @@ impl ModelCache {
             .iter()
             .map(|m| ModelInfo {
                 id: m.id.clone(),
-                label: m.id.clone(),
+                label: m.label.clone().unwrap_or_else(|| m.id.clone()),
                 description: m.description.clone(),
-                is_default: self.default_model.as_deref() == Some(m.id.as_str()),
+                // The agent's own `default_model` wins; a gateway that marks a default of its own
+                // says so only when the agent named none.
+                is_default: self.default_model.as_deref() == Some(m.id.as_str())
+                    || (self.default_model.is_none() && m.is_default),
                 is_selectable: true,
-                default_thinking_option_id: None,
+                default_thinking_option_id: m.default_thinking_option_id.clone(),
             })
             .collect();
         if let Some(d) = &self.default_model {
@@ -378,15 +500,31 @@ impl ModelCache {
         out
     }
 
-    /// The ids a new run's model is judged against, or `None` when there is no gateway list to
-    /// judge against: an empty answer is no list, so it never refuses a run that offers nothing.
-    fn judged(&self) -> Option<Vec<String>> {
+    /// What a cached list says about the model a run asks for, or `None` when there is no gateway
+    /// list to judge against: an empty answer is no list, so it never refuses a run that offers
+    /// nothing. One read of the cache serves both halves, so a fetch landing in between cannot make
+    /// the judgement and the message disagree.
+    fn judged(&self) -> Option<Judgement> {
         let st = self.lock();
         if st.models.is_empty() {
             return None;
         }
-        Some(self.advertised_of(&st).into_iter().map(|m| m.id).collect())
+        let offered: Vec<String> = self.advertised_of(&st).into_iter().map(|m| m.id).collect();
+        // A model is offered under its id and under each alias the gateway answers it for.
+        let mut accepted = offered.clone();
+        for m in &st.models {
+            accepted.extend(m.aliases.iter().cloned());
+        }
+        Some(Judgement { accepted, offered })
     }
+}
+
+/// The cached list, as far as a run's model is judged by it: what it accepts and what a refusal
+/// offers. `accepted` carries the aliases too; `offered` the canonical ids alone.
+#[derive(Debug, PartialEq)]
+struct Judgement {
+    accepted: Vec<String>,
+    offered: Vec<String>,
 }
 
 /// Clears the cache's `fetching` flag when the fetch task is done with, however it got there: a
@@ -423,8 +561,9 @@ impl ModelSource {
     }
 
     /// A model outside the advertised list is refused before the agent starts. Only an agent with
-    /// a cached list judges models, and the list is read once for the whole check. The message
-    /// says which model and where the list came from.
+    /// a cached list judges models, and the list is read once for the whole check. A model is known
+    /// under its id or under any alias the gateway answers it for. The message says which model and
+    /// where the list came from, and offers the canonical ids.
     fn guard(&self, config: &SessionConfig) -> Result<(), ProviderError> {
         let Some(want) = config
             .model
@@ -433,18 +572,18 @@ impl ModelSource {
         else {
             return Ok(());
         };
-        let ids = match self.cache.judged() {
-            Some(ids) => ids,
+        let judgement = match self.cache.judged() {
+            Some(j) => j,
             None => return Ok(()),
         };
-        if ids.iter().any(|id| id == want) {
+        if judgement.accepted.iter().any(|id| id == want) {
             return Ok(());
         }
         Err(ProviderError::new(format!(
             "{}: cannot use model \"{want}\": it is not in the model list from {} (offered: {})",
             self.provider.id,
             self.cache.url,
-            ids.join(", ")
+            judgement.offered.join(", ")
         )))
     }
 }
@@ -577,7 +716,8 @@ async fn fetch_models_with(
     parse_models(&body)
 }
 
-/// The bounded ids of an answer, in the gateway's order, each once.
+/// The bounded ids of an answer, in the gateway's order, each once, with what the entry says beside
+/// the id ([`model_description`], [`model_aliases`]).
 fn parse_models(body: &[u8]) -> Result<Vec<GatewayModel>, String> {
     let value: Value =
         serde_json::from_slice(body).map_err(|e| format!("the model list is not JSON: {e}"))?;
@@ -597,9 +737,14 @@ fn parse_models(body: &[u8]) -> Result<Vec<GatewayModel>, String> {
         }
         out.push(GatewayModel {
             id: id.to_string(),
-            description: entry["context_window"]
-                .as_u64()
-                .map(|n| format!("context {n} tokens")),
+            label: entry["label"]
+                .as_str()
+                .or_else(|| entry["name"].as_str())
+                .and_then(model_text),
+            description: model_description(entry),
+            is_default: entry["default"].as_bool().unwrap_or(false),
+            default_thinking_option_id: default_reasoning(entry),
+            aliases: model_aliases(entry, id),
         });
     }
     Ok(out)
@@ -674,21 +819,47 @@ impl AcpProvider {
         model.filter(|_| !self.model_in_args())
     }
 
-    /// The launch arguments, with `--x {model}` dropped when there's no model.
-    fn launch_args(&self, model: Option<&str>) -> Vec<String> {
-        let mut out = Vec::new();
+    /// The launch arguments for a model alone: what `acp.toml` writes when it takes no effort.
+    pub fn launch_args(&self, model: Option<&str>) -> Vec<String> {
+        self.launch_args_for(model, None)
+    }
+
+    /// The launch arguments with both placeholders filled: `--x {model}` and `--y {effort}` each go
+    /// away as a pair when the value they stand for is missing, so a run that asked for no effort
+    /// never hands the agent an `--effort` with nothing after it.
+    ///
+    /// Only a literal `{model}`/`{effort}` in the slot after a word makes that word a flag to fill or
+    /// drop as a pair. Any other next word is plain data and passes through untouched — a start
+    /// command like `["--acp", "--stdio"]` is kept whole, not eaten two at a time.
+    fn launch_args_for(&self, model: Option<&str>, effort: Option<&str>) -> Vec<String> {
+        // LucinaCode's start script accepts only the five DSH efforts on its command line and refuses
+        // any other with exit 2. An out-of-range effort handed over by a run — a `xhigh` rewound from
+        // Claude, say — is kept out of `{effort}`, so its `--effort` pair drops and the run still
+        // launches: `LUCINACODE_REASONING_EFFORT` carries the same ask to the environment, where the
+        // script falls back to the gateway's own preference instead of crashing the launch.
+        let effort = match (self.id.as_str(), effort) {
+            ("lucinacode", Some(e)) if !REASONING_EFFORTS.contains(&e) => None,
+            (_, e) => e,
+        };
+        let mut out = Vec::with_capacity(self.args.len());
         let mut i = 0;
         while i < self.args.len() {
-            let a = &self.args[i];
-            if self.args.get(i + 1).map(String::as_str) == Some("{model}") {
-                if let Some(m) = model {
-                    out.push(a.clone());
-                    out.push(m.to_string());
+            // The value a placeholder on the command line stands for; `None` for a word that is not
+            // one of the two placeholders, so it is passed through as data.
+            let placeholder = match self.args.get(i + 1).map(String::as_str) {
+                Some("{model}") => Some(model),
+                Some("{effort}") => Some(effort),
+                _ => None,
+            };
+            if let Some(val) = placeholder {
+                if let Some(v) = val {
+                    out.push(self.args[i].clone());
+                    out.push(v.to_string());
                 }
                 i += 2;
                 continue;
             }
-            out.push(a.clone());
+            out.push(self.args[i].clone());
             i += 1;
         }
         out
@@ -702,12 +873,26 @@ impl AcpProvider {
     ) -> Result<Arc<dyn Session>, ProviderError> {
         crate::provider::check_start(&self.bin, &config)?;
         let model = config.model.clone().or_else(|| self.default_model.clone());
+        // The effort the run asked for, when it is a token a start script can take as data.
+        let effort = config
+            .thinking_option_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| reasoning_effort_ok(e));
+        // The same effort in the environment, for an agent whose script reads it instead of its
+        // arguments. A run that named the variable itself keeps its own value.
+        let mut env = config.env.clone();
+        if let Some(e) = effort {
+            if !env.iter().any(|(k, _)| k == REASONING_EFFORT_ENV) {
+                env.push((REASONING_EFFORT_ENV.to_string(), e.to_string()));
+            }
+        }
         let spec = crate::provider::with_remote(
             Spec {
                 program: self.bin.clone(),
-                args: self.launch_args(model.as_deref()),
+                args: self.launch_args_for(model.as_deref(), effort),
                 cwd: config.cwd.clone(),
-                env: config.env.clone(),
+                env,
                 env_remove: Vec::new(),
                 remote: None,
             },
@@ -753,6 +938,7 @@ impl AcpProvider {
             state: Arc::new(Mutex::new(State {
                 session_id: String::new(),
                 model: model.clone(),
+                thinking_option_id: effort.map(str::to_string),
                 mode: config.mode_id.clone(),
                 turn_id: None,
                 reply: String::new(),
@@ -1070,6 +1256,9 @@ struct OpenTool {
 struct State {
     session_id: String,
     model: Option<String>,
+    /// The reasoning effort the session was started with, when the run asked for one that was
+    /// usable. Reported back from [`Session::runtime_info`], so the client shows what the turn runs on.
+    thinking_option_id: Option<String>,
     mode: Option<String>,
     turn_id: Option<String>,
     /// The turn's assistant text so far (to spot quota replies).
@@ -1879,7 +2068,7 @@ impl Session for AcpSession {
             provider: self.provider.clone(),
             session_id: Some(st.session_id.clone()),
             model: st.model.clone(),
-            thinking_option_id: None,
+            thinking_option_id: st.thinking_option_id.clone(),
             mode_id: st.mode.clone(),
             extra: None,
         }
@@ -1920,6 +2109,161 @@ mod tests {
             p.launch_args(Some("composer-2.5")),
             ["--model", "composer-2.5", "acp"]
         );
+    }
+
+    /// An agent as `acp.toml` writes it: a program and its arguments, placeholders and all.
+    fn launcher(args: &[&str]) -> AcpProvider {
+        AcpProvider {
+            id: "lucinacode".into(),
+            label: "Local Models (LucinaCode)".into(),
+            bin: PathBuf::from("/nonexistent/lucinacode-acp"),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            default_model: None,
+            client_meta: None,
+            registry: None,
+            stall: None,
+            error_log: None,
+        }
+    }
+
+    #[test]
+    fn launch_args_fill_the_model_and_the_effort_as_pairs() {
+        let p = launcher(&["--model", "{model}", "--effort", "{effort}", "acp"]);
+        assert_eq!(
+            p.launch_args_for(Some("qwen4"), Some("high")),
+            ["--model", "qwen4", "--effort", "high", "acp"]
+        );
+        // A value that is missing takes its flag with it: the agent is never handed an `--effort`
+        // with the next flag after it, which it would read as its own name.
+        assert_eq!(
+            p.launch_args_for(Some("qwen4"), None),
+            ["--model", "qwen4", "acp"]
+        );
+        assert_eq!(
+            p.launch_args_for(None, Some("low")),
+            ["--effort", "low", "acp"]
+        );
+        assert_eq!(p.launch_args_for(None, None), ["acp"]);
+        // The model alone, as before this second placeholder existed.
+        assert_eq!(p.launch_args(Some("qwen4")), ["--model", "qwen4", "acp"]);
+        // An agent that takes no effort keeps the effort to itself: an argument that is not a
+        // placeholder is passed through as it stands.
+        let plain = launcher(&["--model", "{model}", "--acp"]);
+        assert_eq!(
+            plain.launch_args_for(Some("qwen4"), Some("max")),
+            ["--model", "qwen4", "--acp"]
+        );
+        assert_eq!(plain.launch_args_for(None, Some("max")), ["--acp"]);
+    }
+
+    #[test]
+    fn launch_args_only_split_on_a_literal_placeholder() {
+        // A plain start command carries no placeholder, so it passes through whole. The bug this
+        // guards: a word after a flag (`--stdio` after `--acp`) read as if it were that flag's
+        // value, so the two of them were dropped together and a run launched with neither.
+        let plain = launcher(&["--acp", "--stdio"]);
+        assert_eq!(plain.launch_args_for(None, None), ["--acp", "--stdio"]);
+        assert_eq!(plain.launch_args(Some("qwen")), ["--acp", "--stdio"]);
+
+        // A flag whose next word is a placeholder fills, or drops, as a pair.
+        let m = launcher(&["run", "--model", "{model}"]);
+        assert_eq!(
+            m.launch_args_for(Some("qwen"), None),
+            ["run", "--model", "qwen"]
+        );
+        assert_eq!(m.launch_args_for(None, None), ["run"]);
+
+        // Plain leading words survive a placeholder further along.
+        let both = launcher(&["--acp", "--stdio", "--model", "{model}"]);
+        assert_eq!(
+            both.launch_args_for(Some("qwen"), None),
+            ["--acp", "--stdio", "--model", "qwen"]
+        );
+
+        // Both placeholders: all four combinations of a present and a missing model and effort.
+        let pair = launcher(&["--model", "{model}", "--effort", "{effort}", "acp"]);
+        assert_eq!(
+            pair.launch_args_for(Some("qwen"), Some("high")),
+            ["--model", "qwen", "--effort", "high", "acp"]
+        );
+        assert_eq!(
+            pair.launch_args_for(Some("qwen"), None),
+            ["--model", "qwen", "acp"]
+        );
+        assert_eq!(
+            pair.launch_args_for(None, Some("low")),
+            ["--effort", "low", "acp"]
+        );
+        assert_eq!(pair.launch_args_for(None, None), ["acp"]);
+    }
+
+    #[test]
+    fn an_out_of_range_effort_is_kept_off_the_lucinacode_command_line() {
+        // LucinaCode's script refuses any effort outside the five on `--effort`, so agentd never puts
+        // one there: a `xhigh` rewound or handed off from Claude drops its `--effort` pair and travels
+        // only in `LUCINACODE_REASONING_EFFORT`, where the script falls back to the gateway's own
+        // preference instead of crashing the launch.
+        let p = launcher(&["--model", "{model}", "--effort", "{effort}", "acp"]);
+        assert_eq!(
+            p.launch_args_for(Some("qwen4"), Some("xhigh")),
+            ["--model", "qwen4", "acp"]
+        );
+        assert_eq!(p.launch_args(Some("qwen4")), ["--model", "qwen4", "acp"]);
+        // One of the five still goes on the command line.
+        assert_eq!(
+            p.launch_args_for(Some("qwen4"), Some("max")),
+            ["--model", "qwen4", "--effort", "max", "acp"]
+        );
+        // Another agent's effort scale is its own business: the guard is LucinaCode's, so a provider
+        // that is not LucinaCode still carries `xhigh` on its command line.
+        let other = AcpProvider {
+            id: "kimi".into(),
+            ..launcher(&["--effort", "{effort}", "acp"])
+        };
+        assert_eq!(
+            other.launch_args_for(None, Some("xhigh")),
+            ["--effort", "xhigh", "acp"]
+        );
+    }
+
+    #[test]
+    fn gateway_text_never_carries_a_control_byte() {
+        // A newline, a tab and an ANSI escape byte are stripped, so a hostile gateway label cannot
+        // split a picker line or inject escape sequences into a device's model list.
+        assert_eq!(
+            model_text("Qwen\u{1b}[31m 27B\u{0}").as_deref(),
+            Some("Qwen[31m 27B")
+        );
+        assert_eq!(model_text("  hi\tthere\n").as_deref(), Some("hithere"));
+        // Nothing but control characters and space is left: no label, so the id stands.
+        assert_eq!(model_text("\u{1b}\u{7}\n "), None);
+    }
+
+    #[test]
+    fn only_an_effort_that_is_data_is_carried() {
+        let max = "e".repeat(EFFORT_MAX_BYTES);
+        let over = "e".repeat(EFFORT_MAX_BYTES + 1);
+        for ok in ["off", "high", "think-hard", "x", max.as_str()] {
+            assert!(reasoning_effort_ok(ok), "{ok}");
+        }
+        // A token of another shape never reaches the child: it is passed as one argument after
+        // `--effort`, so anything the child could mistake for more than a value is dropped here.
+        for no in [
+            "",
+            over.as_str(),
+            "medium; rm -rf /",
+            "medium\nHIGH",
+            "--effort=high",
+            "$(hostname)",
+            "medium true",
+            "medium\x00",
+        ] {
+            assert!(!reasoning_effort_ok(no), "{no:?}");
+        }
+        // The five a gateway may name as its default are all usable efforts.
+        for e in REASONING_EFFORTS {
+            assert!(reasoning_effort_ok(e), "{e}");
+        }
     }
 
     fn opencode_options(current: &str) -> Vec<Value> {
@@ -2229,6 +2573,7 @@ mod tests {
             .map(|(id, window)| GatewayModel {
                 id: (*id).to_string(),
                 description: window.map(|n| format!("context {n} tokens")),
+                ..GatewayModel::default()
             })
             .collect()));
         cache
@@ -2250,6 +2595,11 @@ mod tests {
         assert_eq!(MODELS_MAX_BYTES, 256 * 1024);
         assert_eq!(MODELS_MAX, 64);
         assert_eq!(MODEL_ID_MAX_BYTES, 128);
+        assert_eq!(MODEL_TEXT_MAX_CHARS, 128);
+        assert_eq!(MODEL_ALIASES_MAX, 32);
+        assert_eq!(EFFORT_MAX_BYTES, 32);
+        assert_eq!(REASONING_EFFORT_ENV, "LUCINACODE_REASONING_EFFORT");
+        assert_eq!(REASONING_EFFORTS, ["off", "low", "medium", "high", "max"]);
     }
 
     #[test]
@@ -2436,11 +2786,13 @@ mod tests {
             vec![
                 GatewayModel {
                     id: "a".into(),
-                    description: Some("context 122880 tokens".into())
+                    description: Some("context 122880 tokens".into()),
+                    ..GatewayModel::default()
                 },
                 GatewayModel {
                     id: "b".into(),
-                    description: None
+                    description: None,
+                    ..GatewayModel::default()
                 }
             ]
         );
@@ -2480,6 +2832,246 @@ mod tests {
         assert!(!model_id_ok("qwen3.8:27b-q4-72k; rm -rf /"));
     }
 
+    /// A cache holding this parsed answer, as one fetch would have left it.
+    fn cached_from(default: Option<&str>, body: &Value) -> Arc<ModelCache> {
+        let (cache, _) = source_with("http://127.0.0.1:11436/v1/models", default);
+        cache.record(Ok(
+            parse_models(&body.to_string().into_bytes()).expect("a model list")
+        ));
+        cache
+    }
+
+    #[test]
+    fn the_rich_metadata_of_an_entry_is_read_out() {
+        // What the LucinaModel gateway answers today, beside the id.
+        let models = parse_models(
+            json!({"object":"list","data":[
+                {"id":"qwen4","object":"model","owned_by":"llamacpp",
+                 "label":"Qwen 4 35B-A3B","name":"Qwen 4 35B-A3B","key":"qwen4",
+                 "family":"qwen4","role":"coding","selectable":true,"default":false,
+                 "context_window":131072,"max_tokens":16384,"input":["text","image"],
+                 "reasoning_efforts":["off","low","medium","high","max"],"default_reasoning":"high",
+                 "size_gib":32.14,"storage_tier":"nvme+optane","lease_mb":21500,
+                 "aliases":["qwen4","qwen4:35b-a3b","qwen4-abliterated","qwen4; rm -rf /","qwen4"]},
+                {"id":"gemma-4:12b-it-qat","name":"Gemma 4 12B Vision","input":["text","image"],
+                 "size_gib":6.2,"default":true,"default_reasoning":"sideways"},
+                {"id":"qwen3.8:27b-q4-72k","context_window":122880}]})
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            models,
+            vec![
+                GatewayModel {
+                    id: "qwen4".into(),
+                    label: Some("Qwen 4 35B-A3B".into()),
+                    // One line of what a person picks on: window, modality, tier, weight.
+                    description: Some("128k · Vision · nvme+optane · 32.1G".into()),
+                    is_default: false,
+                    default_thinking_option_id: Some("high".into()),
+                    // The id itself is no alias of itself, and only a clean one is an alias.
+                    aliases: ["qwen4:35b-a3b".to_string(), "qwen4-abliterated".to_string()].into(),
+                },
+                GatewayModel {
+                    id: "gemma-4:12b-it-qat".into(),
+                    // No `label`, so the gateway's `name` stands for it.
+                    label: Some("Gemma 4 12B Vision".into()),
+                    // A window the gateway never gave is not invented.
+                    description: Some("Vision · 6.2G".into()),
+                    is_default: true,
+                    // An effort outside the five says nothing about the model.
+                    default_thinking_option_id: None,
+                    aliases: Vec::new(),
+                },
+                GatewayModel {
+                    id: "qwen3.8:27b-q4-72k".into(),
+                    label: None,
+                    description: Some("context 122880 tokens".into()),
+                    is_default: false,
+                    default_thinking_option_id: None,
+                    aliases: Vec::new(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_plain_entry_is_still_said_the_way_it_always_was() {
+        // Only an id and a window: the legacy wording, byte for byte, so a client that has grown
+        // used to it reads the same thing it read before.
+        for body in [
+            json!({"data":[{"id":"a","context_window":32768}]}),
+            // The rich keys, every one of them said as nothing: no more was said about the model
+            // than an older gateway says.
+            json!({"data":[{"id":"b","context_window":32768,"label":null,"input":null,
+                            "storage_tier":null,"size_gib":null}]}),
+        ] {
+            let models = parse_models(&body.to_string().into_bytes()).unwrap();
+            assert_eq!(
+                models[0].description.as_deref(),
+                Some("context 32768 tokens"),
+                "{body}"
+            );
+            assert_eq!(models[0].label, None, "{body}");
+            assert!(models[0].aliases.is_empty(), "{body}");
+        }
+        // A window that is not a whole number of kibibytes is said as tokens, and nothing else.
+        let odd = parse_models(
+            json!({"data":[{"id":"c","context_window":100000,"input":["text"]}]})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(odd[0].description.as_deref(), Some("100000 tok"));
+    }
+
+    #[test]
+    fn a_label_is_the_gateways_word_for_a_model_and_it_is_bounded() {
+        let long = "x".repeat(200);
+        let models = parse_models(
+            json!({"data":[
+                {"id":"a","name":"Qwen 3.8 27B"},
+                {"id":"b","label":"  Padded  "},
+                {"id":"c","label":long},
+                {"id":"d","label":"   "},
+                {"id":"e","label":7,"name":"The Name"}]})
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let label = |id: &str| {
+            models
+                .iter()
+                .find(|m| m.id == id)
+                .and_then(|m| m.label.clone())
+        };
+        assert_eq!(label("a").as_deref(), Some("Qwen 3.8 27B"));
+        assert_eq!(label("b").as_deref(), Some("Padded"));
+        assert_eq!(
+            label("c").map(|l| l.chars().count()),
+            Some(MODEL_TEXT_MAX_CHARS)
+        );
+        // Nothing left of it, and a label that is not text at all: the id stands, which is what
+        // the picker falls back to.
+        assert_eq!(label("d"), None);
+        assert_eq!(label("e").as_deref(), Some("The Name"));
+    }
+
+    #[test]
+    fn only_a_bounded_number_of_aliases_is_kept() {
+        let many = json!({"data":[{"id":"a",
+            "aliases": (0..100).map(|i| json!(format!("al{i}"))).collect::<Vec<Value>>()}]})
+        .to_string();
+        let models = parse_models(many.as_bytes()).unwrap();
+        assert_eq!(models[0].aliases.len(), MODEL_ALIASES_MAX);
+        assert_eq!(models[0].aliases.first().map(String::as_str), Some("al0"));
+    }
+
+    #[test]
+    fn the_picker_gets_the_label_the_default_and_the_effort() {
+        let cache = cached_from(
+            None,
+            &json!({"data":[
+                {"id":"qwen4","label":"Qwen 4 35B-A3B","context_window":131072,
+                 "input":["text","image"],"default":true,"default_reasoning":"high",
+                 "aliases":["qwen"]},
+                {"id":"qwen3.8:27b-q4-72k","context_window":122880}]}),
+        );
+        // A gateway that marks its own default says which run a person gets when the agent named
+        // no `default_model`.
+        assert_eq!(
+            serde_json::to_value(cache.advertised()).unwrap(),
+            json!([
+                {"id":"qwen4","label":"Qwen 4 35B-A3B",
+                 "description":"128k · Vision","isDefault":true,"isSelectable":true,
+                 "defaultThinkingOptionId":"high"},
+                {"id":"qwen3.8:27b-q4-72k","label":"qwen3.8:27b-q4-72k",
+                 "description":"context 122880 tokens",
+                 "isDefault":false,"isSelectable":true}])
+        );
+        // The agent's own default wins over the gateway's, and the gateway list keeps its order.
+        let named = cached_from(
+            Some("qwen3.8:27b-q4-72k"),
+            &json!({"data":[
+                {"id":"qwen4","label":"Qwen 4 35B-A3B","default":true,"default_reasoning":"high"},
+                {"id":"qwen3.8:27b-q4-72k","context_window":122880}]}),
+        );
+        let list = named.advertised();
+        assert_eq!(
+            list.iter()
+                .map(|m| (m.id.clone(), m.is_default))
+                .collect::<Vec<_>>(),
+            [
+                ("qwen4".to_string(), false),
+                ("qwen3.8:27b-q4-72k".to_string(), true)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_list_accepts_an_alias_and_offers_the_canonical_ids() {
+        let cache = cached_from(
+            None,
+            &json!({"data":[
+                {"id":"qwen4","context_window":131072,
+                 "aliases":["qwen4-35b","qwen 4","qwen4; rm -rf /"]},
+                {"id":"gemma-4:12b-it-qat","context_window":65536}]}),
+        );
+        let judged = cache.judged().expect("a list to judge against");
+        // What a refusal offers: the ids the gateway lists, never an alias.
+        assert_eq!(judged.offered, ["qwen4", "gemma-4:12b-it-qat"]);
+        // What a run may ask for: those ids and each clean alias beside them.
+        assert!(judged.accepted.iter().any(|a| a == "qwen 4"));
+        assert!(judged.accepted.iter().any(|a| a == "qwen4-35b"));
+        assert!(!judged.accepted.iter().any(|a| a.contains("rm -rf")));
+    }
+
+    #[tokio::test]
+    async fn a_model_asked_for_by_its_alias_starts() {
+        let gw = Gateway::serving(
+            json!({"data":[
+                {"id":"qwen4","context_window":131072,"aliases":["qwen 4","qwen4-35b"]},
+                {"id":"gemma-4:12b-it-qat","context_window":65536}]})
+            .to_string(),
+        )
+        .await;
+        let (_, provider) = source_with(&gw.url, Some("qwen4"));
+        // The list lands through the background fetch that asking arms. Polled well past the
+        // fetch's own 2 s limit, so a loaded machine cannot make it land too late.
+        for _ in 0..400 {
+            if advertised_ids(&provider).len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        // What a run on this model is answered with.
+        async fn ask(provider: &Arc<dyn Provider>, tx: &EventSink, model: &str) -> String {
+            provider
+                .create_session(
+                    SessionConfig {
+                        cwd: "/nonexistent-workspace".into(),
+                        model: Some(model.to_string()),
+                        ..SessionConfig::default()
+                    },
+                    tx.clone(),
+                )
+                .await
+                .err()
+                .expect("an absent program cannot start")
+                .to_string()
+        }
+        // An alias is the model the list carries: it is not refused for its model.
+        let e = ask(&provider, &tx, "qwen 4").await;
+        assert!(!e.contains("model list"), "{e}");
+        // An id the list carries under neither name is refused, and the refusal names the canonical
+        // ids rather than the alias a run could not have used anyway.
+        let e = ask(&provider, &tx, "qwen4; rm -rf /").await;
+        assert!(e.contains("model list") && e.contains(&gw.url), "{e}");
+        assert!(e.contains("offered: qwen4, gemma-4:12b-it-qat"), "{e}");
+    }
+
     #[tokio::test]
     async fn the_list_is_read_from_the_gateway_up_to_its_limits() {
         let ok = Gateway::serving(
@@ -2491,7 +3083,8 @@ mod tests {
             fetch_models(&ok.url).await.unwrap(),
             vec![GatewayModel {
                 id: "qwen3.8:27b-q4-72k".into(),
-                description: Some("context 122880 tokens".into())
+                description: Some("context 122880 tokens".into()),
+                ..GatewayModel::default()
             }]
         );
         // An answer over 256 KiB is refused while it is read, not after.
@@ -2566,6 +3159,7 @@ mod tests {
         cache.record(Ok(vec![GatewayModel {
             id: "a".into(),
             description: None,
+            ..GatewayModel::default()
         }]));
         cache.kick();
         assert!(
