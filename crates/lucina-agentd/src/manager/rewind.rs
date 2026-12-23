@@ -14,6 +14,10 @@
 //!   ([`lucina_agents::fork_context`], Paseo's attachment, 100,000 characters at most).
 //!   Without a prompt the new agent waits idle and the history goes ahead of the first
 //!   prompt it gets.
+//! - **Swap** is a fork that finishes the chat it came from: the new agent carries the
+//!   history *and* the old timeline's visible items, so the owner's chat list shows one
+//!   continuous conversation on another model ([`SWAPPED_FROM_LABEL`] / [`SWAPPED_TO_LABEL`]
+//!   tie the two together, and the old chat is archived). Its peer links move over with it.
 //!
 //! Who may do what (`Caller`):
 //!
@@ -36,12 +40,15 @@ use lucina_agents::external as ext;
 use lucina_agents::fork_context::{self, Boundary, ForkContext};
 use lucina_agents::rewind::{self as rw, RewindMode};
 use lucina_agents::timeline::Cursor;
-use lucina_agents::{AgentSnapshot, AgentStatus, TimelineItem};
+use lucina_agents::timeline::NotificationLevel::Info;
+use lucina_agents::worktree_guard::OWNER_OVERRIDE_LABEL;
+use lucina_agents::{AgentSnapshot, AgentStatus, TimelineItem, TimelineRow};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    split_provider, BusEvent, Caller, CreateRequest, Manager, ManagerError, MCP_TOKEN_LABEL,
-    PARENT_LABEL,
+    split_provider, ActiveTurnBehavior, BusEvent, Caller, CreateRequest, Manager, ManagerError,
+    CONTINUED_FROM_LABEL, CONTINUED_ON_LABEL, CONTINUED_PROVIDER_LABEL, DEPTH_LABEL,
+    MCP_TOKEN_LABEL, ORIGIN_LABEL, PARENT_LABEL, PEERS_LABEL,
 };
 use crate::provider::Rewind;
 
@@ -50,6 +57,28 @@ const GATE_WAIT: Duration = Duration::from_secs(30);
 
 /// The label a fork carries: the agent it was made from.
 pub const FORKED_LABEL: &str = "lucina.forked-from";
+
+/// The label a swap carries on the continuation: the agent it took the chat over from.
+pub const SWAPPED_FROM_LABEL: &str = "lucina.swapped-from";
+
+/// The label a swap carries on the agent it superseded: the continuation's id.
+pub const SWAPPED_TO_LABEL: &str = "lucina.swapped-to";
+
+/// The most of a swapped chat's visible timeline that goes onto the continuation: the tail
+/// of the conversation is what the owner looks at, and a chat longer than this is a history
+/// the seed context (100,000 characters) already carries.
+const MAX_SWAP_TIMELINE_ITEMS: usize = 400;
+
+/// What a swap copies over: the items a chat shows. A raw streamed chunk, a todo, a
+/// compaction or a plugin item is left to the history text.
+const SWAP_TIMELINE_KINDS: [&str; 6] = [
+    "user_message",
+    "assistant_message",
+    "tool_call",
+    "notification",
+    "error",
+    "reasoning",
+];
 
 /// `POST /agents/{id}/rewind`.
 #[derive(Debug, Clone, Deserialize)]
@@ -125,6 +154,100 @@ pub struct ForkOutcome {
     pub boundary_message_id: Option<String>,
 }
 
+/// `POST /agents/{id}/swap`: move the chat onto another model (module docs). Everything but
+/// the target provider and model defaults to what the swapped agent runs.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwapRequest {
+    /// Target provider (`provider` or `provider/model`). Defaults to the source's provider
+    /// if omitted.
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub thinking_option_id: Option<String>,
+    #[serde(default)]
+    pub mode_id: Option<String>,
+    /// Optional continuation prompt. If None/empty, the new agent waits idle with the full
+    /// seed context ready for its next message.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Archive the superseded source agent (default true so the chat list shows one
+    /// continuous chat).
+    #[serde(default = "default_true")]
+    pub archive_source: bool,
+    #[serde(default)]
+    pub allow_main_checkout: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// The Rust default matches the wire default (`archive_source` is `default_true` in serde), so a
+/// caller that builds a `SwapRequest` in code and one that posts `{}` get the same behaviour.
+impl Default for SwapRequest {
+    fn default() -> Self {
+        Self {
+            provider: None,
+            model: None,
+            thinking_option_id: None,
+            mode_id: None,
+            prompt: None,
+            title: None,
+            archive_source: true,
+            allow_main_checkout: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwapOutcome {
+    pub agent: AgentSnapshot,
+    pub swapped_from: String,
+    /// Timeline entries the history was made from.
+    pub item_count: usize,
+    /// Whether the superseded agent ended up archived.
+    pub archived_source: bool,
+}
+
+/// `provider/model`, or the provider alone when it picks its own model.
+fn model_of(provider: &str, model: Option<&str>) -> String {
+    match model {
+        Some(m) if !m.trim().is_empty() => format!("{provider}/{m}"),
+        _ => provider.to_string(),
+    }
+}
+
+/// The items a swapped chat's timeline shows, oldest first: what the projection leaves after
+/// the streamed chunks merged, capped at the last [`MAX_SWAP_TIMELINE_ITEMS`] of
+/// [`SWAP_TIMELINE_KINDS`].
+fn carried_timeline(rows: &[TimelineRow]) -> Vec<TimelineItem> {
+    let shows = |item: &TimelineItem| {
+        SWAP_TIMELINE_KINDS.contains(&item.kind())
+            && match item {
+                // An empty chunk merges into nothing: an empty bubble on the new chat.
+                TimelineItem::UserMessage { text, .. }
+                | TimelineItem::AssistantMessage { text, .. }
+                | TimelineItem::Reasoning { text } => !text.trim().is_empty(),
+                _ => true,
+            }
+    };
+    let mut items: Vec<TimelineItem> = lucina_agents::projection::project_rows(rows)
+        .into_iter()
+        .map(|entry| entry.item)
+        .filter(shows)
+        .rev()
+        .take(MAX_SWAP_TIMELINE_ITEMS)
+        .collect();
+    items.reverse();
+    items
+}
+
 /// Keeps the agent closed to new prompts while a rewind runs.
 struct Hold {
     manager: Manager,
@@ -184,6 +307,10 @@ impl Manager {
         message_id: Option<&str>,
     ) -> Result<ForkContext, ManagerError> {
         self.require_owned(caller, id, "fork", true)?;
+        // A chat that has not run since a restart, or whose long timeline was given back to
+        // disk, holds no rows in RAM: read them back so the fork is made from the real history
+        // rather than an empty one (B1). The store read happens here, outside the agents lock.
+        self.hydrate(id);
         let agents = self.lock();
         let a = agents
             .get(id)
@@ -297,6 +424,232 @@ impl Manager {
             item_count: context.item_count,
             boundary_cursor: context.boundary_cursor,
             boundary_message_id: context.boundary_message_id,
+        })
+    }
+
+    /// Move agent `id`'s chat onto another model, in one continuous thread (module docs):
+    /// the whole history as the seed context, the visible timeline carried over, the peer
+    /// links moved, and the run superseded. `req.prompt` is what the new model is asked
+    /// first; without one it waits idle for the owner's next message.
+    pub async fn swap(
+        &self,
+        caller: &Caller,
+        id: &str,
+        req: SwapRequest,
+    ) -> Result<SwapOutcome, ManagerError> {
+        self.require_owned(caller, id, "swap", true)?;
+        if self.lock().get(id).is_some_and(|a| a.chain_active) {
+            return Err(ManagerError::Busy(
+                "The agent is running a lane chain; wait for it".into(),
+            ));
+        }
+        // The old turn ends before the history is taken, so nothing is left out of it.
+        let busy = self.lock().get(id).is_some_and(|a| {
+            matches!(a.k.status, AgentStatus::Running | AgentStatus::Initializing)
+        });
+        if busy {
+            let _ = self.stop(id).await;
+        }
+        // Keep the source closed to new prompts for the whole swap: while it reads the history,
+        // creates the continuation and archives the source, a prompt or a queued peer message
+        // that landed mid-flight would stay only in the archived chat and never reach the
+        // continuation. `archive` does not consult `rewinding`, so the hold may span it (S1).
+        {
+            let mut agents = self.lock();
+            let a = agents
+                .get_mut(id)
+                .ok_or_else(|| ManagerError::NotFound(id.to_string()))?;
+            if a.rewinding {
+                return Err(ManagerError::Invalid(
+                    "Agent is already rewinding or swapping".into(),
+                ));
+            }
+            a.rewinding = true;
+        }
+        let _hold = Hold {
+            manager: self.clone(),
+            id: id.to_string(),
+        };
+        // The history and the visible items come from RAM: make sure the stored timeline is read
+        // back first, so a swap of a chat that has not run since a restart carries its real
+        // conversation rather than an empty one (B1).
+        self.hydrate(id);
+        let context = self.fork_context(caller, id, None, None)?;
+        let (source, prior) = {
+            let agents = self.lock();
+            let a = agents
+                .get(id)
+                .ok_or_else(|| ManagerError::NotFound(id.to_string()))?;
+            (a.record.clone(), carried_timeline(&a.rows))
+        };
+        let spec = req
+            .provider
+            .clone()
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or_else(|| source.provider.clone());
+        let (provider_id, embedded_model) = split_provider(&spec, None);
+        if provider_id == ext::PROVIDER {
+            return Err(ManagerError::Invalid(
+                "A chat can't be swapped onto an external agent: name a provider agentd runs"
+                    .into(),
+            ));
+        }
+        // A provider's models, modes and efforts are its own: only a swap that stays on the
+        // same one carries them over.
+        let same = provider_id == source.provider;
+        let inherit =
+            |own: Option<String>, theirs: Option<String>| own.or(if same { theirs } else { None });
+        let mut create = CreateRequest {
+            provider: provider_id,
+            model: req
+                .model
+                .filter(|m| !m.trim().is_empty())
+                .or(embedded_model)
+                .or_else(|| inherit(None, source.config.model.clone())),
+            cwd: source.cwd.clone(),
+            workspace_id: source.workspace_id.clone(),
+            // No prompt with the create: the carried timeline and the swap notice go on first,
+            // and the prompt is sent after them, so the chat reads history, notice, question.
+            // That turn is also where the seed context is delivered.
+            prompt: None,
+            title: req
+                .title
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| source.title.clone()),
+            mode_id: req.mode_id.or_else(|| {
+                caller
+                    .is_owner()
+                    .then(|| {
+                        inherit(
+                            None,
+                            source
+                                .last_mode_id
+                                .clone()
+                                .or_else(|| source.config.mode_id.clone()),
+                        )
+                    })
+                    .flatten()
+            }),
+            thinking_option_id: inherit(
+                req.thinking_option_id,
+                source.config.thinking_option_id.clone(),
+            ),
+            feature_values: if same {
+                source.config.feature_values.clone().unwrap_or_default()
+            } else {
+                Default::default()
+            },
+            // Whose word about the directory the old run had, the new one has too.
+            allow_main_checkout: caller.is_owner()
+                && (req.allow_main_checkout
+                    || source.labels.get(OWNER_OVERRIDE_LABEL).map(String::as_str) == Some("1")),
+            seed_context: Some(context.attachment.text.clone()),
+            // A swap counts toward the caps like a create, for whoever asked for it.
+            created_by: Some(caller.origin()),
+            ..CreateRequest::default()
+        };
+        self.prepare_create(caller, &mut create)?;
+        // When the swap honoured the owner's grant to run in a main checkout, the continuation's
+        // record says so too: a later quota hand-off or swap reads it back as permission, and
+        // without the stamp the owner's grant would quietly drop (S2).
+        if create.allow_main_checkout {
+            create
+                .labels
+                .insert(OWNER_OVERRIDE_LABEL.into(), "1".into());
+        }
+        create
+            .labels
+            .insert(SWAPPED_FROM_LABEL.into(), source.id.clone());
+        create
+            .labels
+            .insert(CONTINUED_FROM_LABEL.into(), source.id.clone());
+        create.labels.insert(FORKED_LABEL.into(), source.id.clone());
+        // The continuation takes the old chat's place in the tree — never its place as a
+        // child of itself, which is what an agent's own swap would otherwise make it, and
+        // what `archive` would then cascade over.
+        for key in [PARENT_LABEL, DEPTH_LABEL, ORIGIN_LABEL] {
+            match source.labels.get(key) {
+                Some(value) => {
+                    create.labels.insert(key.to_string(), value.clone());
+                }
+                None => {
+                    create.labels.remove(key);
+                }
+            }
+        }
+        if let Some(peers) = source
+            .labels
+            .get(PEERS_LABEL)
+            .filter(|p| !p.trim().is_empty())
+        {
+            create.labels.insert(PEERS_LABEL.into(), peers.clone());
+        }
+        let mut agent = self.create(create).await?;
+        let new_id = agent.id.clone();
+        tracing::info!(agent = %new_id, from = %id, provider = %agent.provider, "agent.swap.start");
+        let owed = {
+            let mut agents = self.lock();
+            let a = agents
+                .get_mut(&new_id)
+                .ok_or_else(|| ManagerError::NotFound(new_id.clone()))?;
+            for item in prior {
+                self.append(a, item, None);
+            }
+            self.append(
+                a,
+                TimelineItem::Notification {
+                    level: Info,
+                    message: format!(
+                        "Swapped model: {} → {} ({} context items carried over)",
+                        model_of(&source.provider, source.config.model.as_deref()),
+                        model_of(&agent.provider, agent.model.as_deref()),
+                        context.item_count
+                    ),
+                },
+                None,
+            );
+            self.sync_record(a);
+            self.publish_state(a);
+            self.take_pending(a)
+        };
+        self.write_back(&owed.0, owed.1, &owed.2);
+        {
+            let mut agents = self.lock();
+            if let Some(a) = agents.get_mut(&source.id) {
+                a.record
+                    .labels
+                    .insert(SWAPPED_TO_LABEL.into(), new_id.clone());
+                a.record
+                    .labels
+                    .insert(CONTINUED_ON_LABEL.into(), new_id.clone());
+                a.record
+                    .labels
+                    .insert(CONTINUED_PROVIDER_LABEL.into(), agent.provider.clone());
+                self.persist(a);
+                self.publish_state(a);
+            }
+        }
+        self.migrate_peer_links(&source.id, &new_id);
+        let mut archived_source = false;
+        if req.archive_source {
+            // Through the manager: the superseded run's session, terminals and queue slot go
+            // with it, and `lagent unarchive` still works on it.
+            archived_source = self.archive(&source.id).await.is_ok();
+        }
+        if let Some(prompt) = req.prompt.filter(|p| !p.trim().is_empty()) {
+            self.send(&new_id, &prompt, ActiveTurnBehavior::Interrupt)
+                .await?;
+        }
+        // Re-read the continuation whether or not a prompt started it, so `SwapOutcome.agent`
+        // shows the post-append state instead of the idle snapshot taken at `create` (S9).
+        agent = self.snapshot(&new_id)?;
+        tracing::info!(agent = %new_id, from = %id, items = context.item_count, archived_source, "agent.swap.complete");
+        self.bump();
+        Ok(SwapOutcome {
+            agent,
+            swapped_from: source.id,
+            item_count: context.item_count,
+            archived_source,
         })
     }
 

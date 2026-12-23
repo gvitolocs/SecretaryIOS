@@ -203,12 +203,28 @@ fn agent_tools() -> Vec<Value> {
         ),
         tool(
             "send_agent_prompt",
-            "Send a message to your subagent (or your parent). It is delivered after 2 quiet seconds; with notifyOnFinish you hear when the subagent's run ends.",
+            "Send a message to your subagent, your parent or a peer chat the owner linked you to. It is delivered after 2 quiet seconds; with notifyOnFinish you hear when the subagent's run ends.",
             json!({"agentId": id, "prompt": s("The message"), "notifyOnFinish": {"type": "boolean"}}),
             &["agentId", "prompt"],
         ),
-        tool("list_agents", "List agents (yours are marked as subagents).", json!({}), &[]),
-        tool("get_agent_status", "An agent's status, title and pending permission requests.", json!({"agentId": id}), &["agentId"]),
+        tool(
+            "list_peers",
+            "The chats the owner linked yours to: you may message each one with send_agent_prompt and read its activity with get_agent_activity.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "list_agents",
+            "List agents (yours are marked as subagents).",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "get_agent_status",
+            "An agent's status, title and pending permission requests.",
+            json!({"agentId": id}),
+            &["agentId"],
+        ),
         tool(
             "get_agent_activity",
             "An agent's recent activity as text. Its provider subagents (a Claude Task) show as one entry with what they did; pass subagentId for one's own activity.",
@@ -221,9 +237,24 @@ fn agent_tools() -> Vec<Value> {
             json!({"agentId": id, "timeoutSeconds": {"type": "integer"}}),
             &["agentId"],
         ),
-        tool("cancel_agent", "Interrupt your subagent's run.", json!({"agentId": id}), &["agentId"]),
-        tool("archive_agent", "Archive your subagent.", json!({"agentId": id}), &["agentId"]),
-        tool("detach_agent", "Make your subagent independent (it keeps running; you stop hearing about it).", json!({"agentId": id}), &["agentId"]),
+        tool(
+            "cancel_agent",
+            "Interrupt your subagent's run.",
+            json!({"agentId": id}),
+            &["agentId"],
+        ),
+        tool(
+            "archive_agent",
+            "Archive your subagent.",
+            json!({"agentId": id}),
+            &["agentId"],
+        ),
+        tool(
+            "detach_agent",
+            "Make your subagent independent (it keeps running; you stop hearing about it).",
+            json!({"agentId": id}),
+            &["agentId"],
+        ),
         tool(
             "create_heartbeat",
             "A recurring prompt to yourself (cron, 5 fields). Re-creating one with the same name replaces it.",
@@ -239,9 +270,24 @@ fn agent_tools() -> Vec<Value> {
                    "maxRuns": {"type": "integer"}, "expiresIn": s("e.g. 2h, 3d")}),
             &["prompt", "cron"],
         ),
-        tool("list_schedules", "All schedules and heartbeats (yours are marked).", json!({}), &[]),
-        tool("delete_schedule", "Delete a schedule or heartbeat you created.", json!({"id": s("Schedule id")}), &["id"]),
-        tool("delete_heartbeat", "Delete a heartbeat you created.", json!({"id": s("Schedule id")}), &["id"]),
+        tool(
+            "list_schedules",
+            "All schedules and heartbeats (yours are marked).",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "delete_schedule",
+            "Delete a schedule or heartbeat you created.",
+            json!({"id": s("Schedule id")}),
+            &["id"],
+        ),
+        tool(
+            "delete_heartbeat",
+            "Delete a heartbeat you created.",
+            json!({"id": s("Schedule id")}),
+            &["id"],
+        ),
         tool(
             "search_agents",
             "Search agents by title, workspace, branch or what was said.",
@@ -275,29 +321,54 @@ fn pipeline_tools() -> Vec<Value> {
             json!({"repo": s("Repo name or path part"), "limit": limit}),
             &[],
         ),
-        tool("job_show", "READ-ONLY: one pipeline job as the daemon keeps it: kind, state, spec, outcome.", json!({"id": job}), &["id"]),
+        tool(
+            "job_show",
+            "READ-ONLY: one pipeline job as the daemon keeps it: kind, state, spec, outcome.",
+            json!({"id": job}),
+            &["id"],
+        ),
         tool(
             "job_log",
             "READ-ONLY: the last lines of a job's log (default 200, 200 at most; the newest lines are what the cap keeps).",
             json!({"id": job, "lines": {"type": "integer", "description": "Last N lines (1..=200, default 200)"}}),
             &["id"],
         ),
-        tool("task_list", "READ-ONLY: the registered pipeline tasks — workspace, branch, owner, session.", json!({}), &[]),
+        tool(
+            "task_list",
+            "READ-ONLY: the registered pipeline tasks — workspace, branch, owner, session.",
+            json!({}),
+            &[],
+        ),
         tool(
             "work_list",
             "READ-ONLY: the `lane` work jobs, newest first. `state` is a work state (running, verified, ended_empty, ...); the daemon has no state filter, so it is applied here.",
             json!({"lead": s("Lead code, e.g. LA"), "state": s("One work state"), "limit": limit}),
             &[],
         ),
-        tool("work_show", "READ-ONLY: one work job: state, attempts, notes, ids.", json!({"id": s("Work job id, e.g. la-r023-ids-writer (lower case)")}), &["id"]),
+        tool(
+            "work_show",
+            "READ-ONLY: one work job: state, attempts, notes, ids.",
+            json!({"id": s("Work job id, e.g. la-r023-ids-writer (lower case)")}),
+            &["id"],
+        ),
         tool(
             "id_list",
             "READ-ONLY: the id ledger — runs, changes, versions, findings, leads, areas.",
             json!({"lead": s("Lead code, e.g. LA"), "kind": {"type": "string", "enum": ["run", "change", "version", "finding", "lead", "area"], "description": "One of the id kinds"}, "state": state, "limit": limit}),
             &[],
         ),
-        tool("id_show", "READ-ONLY: one id: its current view and every row it ever had.", json!({"id": ledger}), &["id"]),
-        tool("id_trace", "READ-ONLY: the chain an id belongs to: its runs, changes, versions and commits.", json!({"id": ledger}), &["id"]),
+        tool(
+            "id_show",
+            "READ-ONLY: one id: its current view and every row it ever had.",
+            json!({"id": ledger}),
+            &["id"],
+        ),
+        tool(
+            "id_trace",
+            "READ-ONLY: the chain an id belongs to: its runs, changes, versions and commits.",
+            json!({"id": ledger}),
+            &["id"],
+        ),
     ]
 }
 
@@ -344,15 +415,35 @@ fn err_text(e: ClientError) -> String {
     }
 }
 
+/// A peer chat the owner linked this one to.
+fn peer_line(p: &Value) -> String {
+    format!(
+        "- {} · {} · {} · {} · {}",
+        p["id"].as_str().unwrap_or(""),
+        p["status"].as_str().unwrap_or(""),
+        p["provider"].as_str().unwrap_or(""),
+        p["model"].as_str().unwrap_or("-"),
+        p["title"].as_str().unwrap_or("")
+    )
+}
+
 fn agent_line(a: &Value, me: Option<&str>) -> String {
     let child = me.is_some_and(|m| a["labels"]["lucina.parent-agent-id"].as_str() == Some(m));
+    let peer = me.is_some_and(|m| {
+        a["labels"]["lucina.peers"]
+            .as_str()
+            .unwrap_or_default()
+            .split(',')
+            .any(|id| id.trim() == m)
+    });
     format!(
-        "- {} · {} · {} · {}{}",
+        "- {} · {} · {} · {}{}{}",
         a["id"].as_str().unwrap_or(""),
         a["status"].as_str().unwrap_or(""),
         a["provider"].as_str().unwrap_or(""),
         a["title"].as_str().unwrap_or(""),
-        if child { " (your subagent)" } else { "" }
+        if child { " (your subagent)" } else { "" },
+        if peer { " [peer]" } else { "" }
     )
 }
 
@@ -772,6 +863,22 @@ async fn call(client: &Client, me: Option<&str>, name: &str, a: &Value) -> Resul
                 v["messageId"].as_str().unwrap_or("")
             ))
         }
+        "list_peers" => {
+            let me = me.ok_or("this agent was given no id, so it has no peers")?;
+            let v = client
+                .get(&format!("/agents/{me}/peers"))
+                .await
+                .map_err(e)?;
+            let peers = v["peers"].as_array().cloned().unwrap_or_default();
+            if peers.is_empty() {
+                return Ok("No peer chats are linked to this one.".into());
+            }
+            Ok(clip(format!(
+                "{} peer chat(s):\n{}",
+                peers.len(),
+                peers.iter().map(peer_line).collect::<Vec<_>>().join("\n")
+            )))
+        }
         "list_agents" => {
             let v = client.get("/agents/items").await.map_err(e)?;
             let items = v["agents"].as_array().cloned().unwrap_or_default();
@@ -1087,7 +1194,7 @@ mod tests {
         assert_eq!(duration_ms("3d"), Some(259_200_000));
         assert_eq!(duration_ms("x"), None);
         assert_eq!(urlencode("a b/ü"), "a%20b%2F%C3%BC");
-        assert_eq!(tools().len(), 15);
+        assert_eq!(tools().len(), 16);
     }
 
     #[test]
@@ -1107,10 +1214,10 @@ mod tests {
             .iter()
             .map(|n| n.as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 15);
+        assert_eq!(names.len(), 16);
         assert!(names.contains(&"create_agent") && names.contains(&"search_agents"));
         let approvals = s["tools"].as_object().unwrap();
-        assert_eq!(approvals.len(), 15);
+        assert_eq!(approvals.len(), 16);
         assert!(names
             .iter()
             .all(|n| approvals[*n] == json!({"approval_mode": "approve"})));
@@ -1124,6 +1231,7 @@ mod tests {
     const AGENT_TOOLS: &[&str] = &[
         "create_agent",
         "send_agent_prompt",
+        "list_peers",
         "list_agents",
         "get_agent_status",
         "get_agent_activity",
@@ -1194,7 +1302,11 @@ mod tests {
                     .trim_end()
                     .to_string();
                 recording.lock().unwrap().push(line);
-                let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", text.len(), text);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    text.len(),
+                    text
+                );
                 let _ = stream.write_all(reply.as_bytes());
                 let _ = stream.flush();
             }
