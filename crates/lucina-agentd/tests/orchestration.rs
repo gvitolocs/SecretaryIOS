@@ -20,6 +20,10 @@ use serde_json::{Value, json};
 
 const FAST: &str = "mock/e2e-fast-stream";
 
+fn scratch_cwd() -> String {
+    std::env::temp_dir().to_string_lossy().into_owned()
+}
+
 fn http(
     socket: &Path,
     method: &str,
@@ -205,7 +209,7 @@ fn schedules_belong_to_their_creator() {
         "--provider",
         FAST,
         "--cwd",
-        "/tmp",
+        scratch_cwd().as_str(),
         "--cron",
         "0 7 * * 1-5",
         "--name",
@@ -238,7 +242,7 @@ fn schedules_belong_to_their_creator() {
         "/schedules",
         Some("mcp:tok_a"),
         Some(
-            &json!({"cron": "* * * * *", "provider": FAST, "cwd": "/tmp", "prompt": "x", "modeId": "load-test"}),
+            &json!({"cron": "* * * * *", "provider": FAST, "cwd": scratch_cwd(), "prompt": "x", "modeId": "load-test"}),
         ),
     );
     assert_eq!(
@@ -327,7 +331,7 @@ fn schedules_belong_to_their_creator() {
         "--provider",
         FAST,
         "--cwd",
-        "/tmp",
+        scratch_cwd().as_str(),
         "--cron",
         "61 * * * *",
         "x",
@@ -345,7 +349,7 @@ fn schedules_belong_to_their_creator() {
         "--provider",
         FAST,
         "--cwd",
-        "/tmp",
+        scratch_cwd().as_str(),
         "--cron",
         "0 7 * * *",
         "--timezone",
@@ -368,7 +372,7 @@ fn schedules_run_new_agents_and_complete() {
         "--provider",
         FAST,
         "--cwd",
-        "/tmp",
+        scratch_cwd().as_str(),
         "--every",
         "1h",
         "--max-runs",
@@ -572,7 +576,7 @@ fn subagents_depth_limit_and_one_notice() {
             "--provider",
             FAST,
             "--cwd",
-            "/tmp",
+            scratch_cwd().as_str(),
             "--title",
             "Child task",
             "find the bug",
@@ -601,7 +605,7 @@ fn subagents_depth_limit_and_one_notice() {
             "--provider",
             FAST,
             "--cwd",
-            "/tmp",
+            scratch_cwd().as_str(),
             "grandchild",
             "--json",
         ],
@@ -716,7 +720,7 @@ fn search_names_and_what_was_said() {
         "--provider",
         FAST,
         "--cwd",
-        "/tmp",
+        scratch_cwd().as_str(),
         "--title",
         "Fix the scroll anchor",
         "investigate the flaky websocket reconnect",
@@ -816,7 +820,7 @@ fn subscriptions_and_schedules_survive_a_restart() {
             "--provider",
             "mock/ten-second-stream",
             "--cwd",
-            "/tmp",
+            scratch_cwd().as_str(),
             "--title",
             "Long child",
             "work slowly",
@@ -835,7 +839,7 @@ fn subscriptions_and_schedules_survive_a_restart() {
         "--provider",
         FAST,
         "--cwd",
-        "/tmp",
+        scratch_cwd().as_str(),
         "--cron",
         "0 3 * * *",
         "nightly",

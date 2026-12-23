@@ -234,7 +234,7 @@ async fn two_prompts(m: &Manager, provider: &str) -> (String, Vec<String>) {
     let snap = m
         .create(CreateRequest {
             provider: provider.into(),
-            cwd: "/tmp".into(),
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
             prompt: Some("first".into()),
             ..CreateRequest::default()
         })
@@ -518,7 +518,7 @@ async fn swap_carries_context_timeline_and_migrates_peers() {
     let a = m
         .create(CreateRequest {
             provider: "probe-a".into(),
-            cwd: "/tmp".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
             prompt: Some("explain the bug".into()),
             ..CreateRequest::default()
         })
@@ -532,7 +532,7 @@ async fn swap_carries_context_timeline_and_migrates_peers() {
     let c = m
         .create(CreateRequest {
             provider: "probe-a".into(),
-            cwd: "/tmp".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
             ..CreateRequest::default()
         })
         .await
@@ -658,7 +658,7 @@ async fn swap_hydrates_non_resident_timeline_after_restart() {
     let a = m
         .create(CreateRequest {
             provider: "probe-a".into(),
-            cwd: "/tmp".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
             prompt: Some("explain the bug".into()),
             ..CreateRequest::default()
         })
