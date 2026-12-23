@@ -278,7 +278,8 @@ fn model_id_ok(id: &str) -> bool {
 fn reasoning_effort_ok(e: &str) -> bool {
     !e.is_empty()
         && e.len() <= EFFORT_MAX_BYTES
-        && e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && e.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// Gateway text shown in the picker: control characters stripped, trimmed, and cut at
@@ -508,11 +509,7 @@ impl ModelCache {
         if st.models.is_empty() {
             return None;
         }
-        let offered: Vec<String> = self
-            .advertised_of(&st)
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
+        let offered: Vec<String> = self.advertised_of(&st).into_iter().map(|m| m.id).collect();
         // A model is offered under its id and under each alias the gateway answers it for.
         let mut accepted = offered.clone();
         for m in &st.models {
@@ -2142,7 +2139,10 @@ mod tests {
             p.launch_args_for(Some("qwen4"), None),
             ["--model", "qwen4", "acp"]
         );
-        assert_eq!(p.launch_args_for(None, Some("low")), ["--effort", "low", "acp"]);
+        assert_eq!(
+            p.launch_args_for(None, Some("low")),
+            ["--effort", "low", "acp"]
+        );
         assert_eq!(p.launch_args_for(None, None), ["acp"]);
         // The model alone, as before this second placeholder existed.
         assert_eq!(p.launch_args(Some("qwen4")), ["--model", "qwen4", "acp"]);
@@ -2167,7 +2167,10 @@ mod tests {
 
         // A flag whose next word is a placeholder fills, or drops, as a pair.
         let m = launcher(&["run", "--model", "{model}"]);
-        assert_eq!(m.launch_args_for(Some("qwen"), None), ["run", "--model", "qwen"]);
+        assert_eq!(
+            m.launch_args_for(Some("qwen"), None),
+            ["run", "--model", "qwen"]
+        );
         assert_eq!(m.launch_args_for(None, None), ["run"]);
 
         // Plain leading words survive a placeholder further along.
@@ -2183,8 +2186,14 @@ mod tests {
             pair.launch_args_for(Some("qwen"), Some("high")),
             ["--model", "qwen", "--effort", "high", "acp"]
         );
-        assert_eq!(pair.launch_args_for(Some("qwen"), None), ["--model", "qwen", "acp"]);
-        assert_eq!(pair.launch_args_for(None, Some("low")), ["--effort", "low", "acp"]);
+        assert_eq!(
+            pair.launch_args_for(Some("qwen"), None),
+            ["--model", "qwen", "acp"]
+        );
+        assert_eq!(
+            pair.launch_args_for(None, Some("low")),
+            ["--effort", "low", "acp"]
+        );
         assert_eq!(pair.launch_args_for(None, None), ["acp"]);
     }
 
@@ -2195,7 +2204,10 @@ mod tests {
         // only in `LUCINACODE_REASONING_EFFORT`, where the script falls back to the gateway's own
         // preference instead of crashing the launch.
         let p = launcher(&["--model", "{model}", "--effort", "{effort}", "acp"]);
-        assert_eq!(p.launch_args_for(Some("qwen4"), Some("xhigh")), ["--model", "qwen4", "acp"]);
+        assert_eq!(
+            p.launch_args_for(Some("qwen4"), Some("xhigh")),
+            ["--model", "qwen4", "acp"]
+        );
         assert_eq!(p.launch_args(Some("qwen4")), ["--model", "qwen4", "acp"]);
         // One of the five still goes on the command line.
         assert_eq!(
@@ -2218,7 +2230,10 @@ mod tests {
     fn gateway_text_never_carries_a_control_byte() {
         // A newline, a tab and an ANSI escape byte are stripped, so a hostile gateway label cannot
         // split a picker line or inject escape sequences into a device's model list.
-        assert_eq!(model_text("Qwen\u{1b}[31m 27B\u{0}").as_deref(), Some("Qwen[31m 27B"));
+        assert_eq!(
+            model_text("Qwen\u{1b}[31m 27B\u{0}").as_deref(),
+            Some("Qwen[31m 27B")
+        );
         assert_eq!(model_text("  hi\tthere\n").as_deref(), Some("hithere"));
         // Nothing but control characters and space is left: no label, so the id stands.
         assert_eq!(model_text("\u{1b}\u{7}\n "), None);
@@ -2820,8 +2835,9 @@ mod tests {
     /// A cache holding this parsed answer, as one fetch would have left it.
     fn cached_from(default: Option<&str>, body: &Value) -> Arc<ModelCache> {
         let (cache, _) = source_with("http://127.0.0.1:11436/v1/models", default);
-        cache.record(Ok(parse_models(&body.to_string().into_bytes())
-            .expect("a model list")));
+        cache.record(Ok(
+            parse_models(&body.to_string().into_bytes()).expect("a model list")
+        ));
         cache
     }
 
@@ -2840,8 +2856,8 @@ mod tests {
                 {"id":"gemma-4:12b-it-qat","name":"Gemma 4 12B Vision","input":["text","image"],
                  "size_gib":6.2,"default":true,"default_reasoning":"sideways"},
                 {"id":"qwen3.8:27b-q4-72k","context_window":122880}]})
-                .to_string()
-                .as_bytes(),
+            .to_string()
+            .as_bytes(),
         )
         .unwrap();
         assert_eq!(
@@ -2920,8 +2936,8 @@ mod tests {
                 {"id":"c","label":long},
                 {"id":"d","label":"   "},
                 {"id":"e","label":7,"name":"The Name"}]})
-                .to_string()
-                .as_bytes(),
+            .to_string()
+            .as_bytes(),
         )
         .unwrap();
         let label = |id: &str| {
@@ -2932,7 +2948,10 @@ mod tests {
         };
         assert_eq!(label("a").as_deref(), Some("Qwen 3.8 27B"));
         assert_eq!(label("b").as_deref(), Some("Padded"));
-        assert_eq!(label("c").map(|l| l.chars().count()), Some(MODEL_TEXT_MAX_CHARS));
+        assert_eq!(
+            label("c").map(|l| l.chars().count()),
+            Some(MODEL_TEXT_MAX_CHARS)
+        );
         // Nothing left of it, and a label that is not text at all: the id stands, which is what
         // the picker falls back to.
         assert_eq!(label("d"), None);
@@ -2943,7 +2962,7 @@ mod tests {
     fn only_a_bounded_number_of_aliases_is_kept() {
         let many = json!({"data":[{"id":"a",
             "aliases": (0..100).map(|i| json!(format!("al{i}"))).collect::<Vec<Value>>()}]})
-            .to_string();
+        .to_string();
         let models = parse_models(many.as_bytes()).unwrap();
         assert_eq!(models[0].aliases.len(), MODEL_ALIASES_MAX);
         assert_eq!(models[0].aliases.first().map(String::as_str), Some("al0"));
@@ -2983,7 +3002,10 @@ mod tests {
             list.iter()
                 .map(|m| (m.id.clone(), m.is_default))
                 .collect::<Vec<_>>(),
-            [("qwen4".to_string(), false), ("qwen3.8:27b-q4-72k".to_string(), true)]
+            [
+                ("qwen4".to_string(), false),
+                ("qwen3.8:27b-q4-72k".to_string(), true)
+            ]
         );
     }
 
@@ -3011,7 +3033,7 @@ mod tests {
             json!({"data":[
                 {"id":"qwen4","context_window":131072,"aliases":["qwen 4","qwen4-35b"]},
                 {"id":"gemma-4:12b-it-qat","context_window":65536}]})
-                .to_string(),
+            .to_string(),
         )
         .await;
         let (_, provider) = source_with(&gw.url, Some("qwen4"));

@@ -153,7 +153,10 @@ fn without_a_model_it_sizes_the_run_from_the_default_model() {
     assert_eq!(r.var("OC_CONTEXT_WINDOW").as_deref(), Some("122880"));
     assert_eq!(r.var("OC_COMPACT_BUFFER").as_deref(), Some("49152"));
     // What that model prefers, which is `medium` here.
-    assert_eq!(r.var("OC_EXTRA_BODY").as_deref(), Some(body("medium").as_str()));
+    assert_eq!(
+        r.var("OC_EXTRA_BODY").as_deref(),
+        Some(body("medium").as_str())
+    );
     let data = format!("{}/.local/share/lucinacode-acp", home.path().display());
     assert_eq!(r.var("OC_DATA").as_deref(), Some(data.as_str()));
 }
@@ -168,7 +171,10 @@ fn a_gateway_that_cannot_be_asked_leaves_todays_settings() {
     assert_eq!(r.args(), ["acp"]);
     assert_eq!(r.var("OC_CONTEXT_WINDOW").as_deref(), Some("81920"));
     assert_eq!(r.var("OC_COMPACT_BUFFER").as_deref(), Some("32768"));
-    assert_eq!(r.var("OC_EXTRA_BODY").as_deref(), Some(body("medium").as_str()));
+    assert_eq!(
+        r.var("OC_EXTRA_BODY").as_deref(),
+        Some(body("medium").as_str())
+    );
     // A gateway that accepts and never answers: the script waits for its own limit and goes on.
     let gw = Gateway::silent();
     let r = run(home.path(), &["--model", "qwen3.8:27b-32k"], Some(&gw.url));
@@ -197,9 +203,19 @@ fn a_model_takes_its_own_window_under_its_id_or_under_an_alias() {
         // The model is not in the gateway's list at all.
         ("qwen-tiny", models(), "81920", "32768"),
         // The answer is not a model list.
-        ("qwen3.8:27b-32k", "not a list".to_string(), "81920", "32768"),
+        (
+            "qwen3.8:27b-32k",
+            "not a list".to_string(),
+            "81920",
+            "32768",
+        ),
         // A window that is not a number says nothing.
-        ("qwen-x", json!({"data":[{"id":"qwen-x","context_window":"72k"}]}).to_string(), "81920", "32768"),
+        (
+            "qwen-x",
+            json!({"data":[{"id":"qwen-x","context_window":"72k"}]}).to_string(),
+            "81920",
+            "32768",
+        ),
         // An id with a space in it is plain data, and it is not in this list.
         ("qwen max 32b", models(), "81920", "32768"),
     ] {
@@ -208,16 +224,8 @@ fn a_model_takes_its_own_window_under_its_id_or_under_an_alias() {
         assert_eq!(r.code, 0, "{id}: {}", r.stderr);
         let openai = format!("openai/{id}");
         assert_eq!(r.var("OC_MODEL").as_deref(), Some(openai.as_str()), "{id}");
-        assert_eq!(
-            r.var("OC_CONTEXT_WINDOW").as_deref(),
-            Some(window),
-            "{id}"
-        );
-        assert_eq!(
-            r.var("OC_COMPACT_BUFFER").as_deref(),
-            Some(buffer),
-            "{id}"
-        );
+        assert_eq!(r.var("OC_CONTEXT_WINDOW").as_deref(), Some(window), "{id}");
+        assert_eq!(r.var("OC_COMPACT_BUFFER").as_deref(), Some(buffer), "{id}");
         // The other settings are the script's own.
         assert_eq!(
             r.var("OC_BASE_URL").as_deref(),
@@ -249,7 +257,10 @@ fn the_effort_of_the_run_is_the_effort_of_the_turn() {
     // What the model prefers, when nothing was asked of the effort.
     let r = run(home.path(), &["--model", "qwen3.8:27b-32k"], Some(&gw.url));
     assert_eq!(r.code, 0, "{}", r.stderr);
-    assert_eq!(r.var("OC_EXTRA_BODY").as_deref(), Some(body("off").as_str()));
+    assert_eq!(
+        r.var("OC_EXTRA_BODY").as_deref(),
+        Some(body("off").as_str())
+    );
 }
 
 #[test]
@@ -269,18 +280,33 @@ fn the_command_line_names_the_effort_over_the_environment_and_the_gateway() {
     // The environment, which is how agentd hands a run's choice over when the command line says
     // nothing.
     let r = asked(&["--model", "qwen3.8:27b-q4-72k"], "high");
-    assert_eq!(r.var("OC_EXTRA_BODY").as_deref(), Some(body("high").as_str()));
+    assert_eq!(
+        r.var("OC_EXTRA_BODY").as_deref(),
+        Some(body("high").as_str())
+    );
     // `--effort` over the environment.
-    let r = asked(&["--model", "qwen3.8:27b-q4-72k", "--effort", "low"], "high");
-    assert_eq!(r.var("OC_EXTRA_BODY").as_deref(), Some(body("low").as_str()));
+    let r = asked(
+        &["--model", "qwen3.8:27b-q4-72k", "--effort", "low"],
+        "high",
+    );
+    assert_eq!(
+        r.var("OC_EXTRA_BODY").as_deref(),
+        Some(body("low").as_str())
+    );
     // The environment over what the gateway prefers (`off` for this model).
     let r = asked(&["--model", "qwen3.8:27b-32k"], "max");
-    assert_eq!(r.var("OC_EXTRA_BODY").as_deref(), Some(body("max").as_str()));
+    assert_eq!(
+        r.var("OC_EXTRA_BODY").as_deref(),
+        Some(body("max").as_str())
+    );
     // And a gateway that says nothing about the effort leaves `medium`.
     let quiet = Gateway::serving(&json!({"data":[{"id":"a","context_window":65536}]}).to_string());
     let r = run(home.path(), &["--model", "a"], Some(&quiet.url));
     assert_eq!(r.code, 0, "{}", r.stderr);
-    assert_eq!(r.var("OC_EXTRA_BODY").as_deref(), Some(body("medium").as_str()));
+    assert_eq!(
+        r.var("OC_EXTRA_BODY").as_deref(),
+        Some(body("medium").as_str())
+    );
 }
 
 #[test]
@@ -383,7 +409,10 @@ fn an_environment_effort_falls_back_when_it_is_not_one_of_the_five() {
         ],
     );
     assert_eq!(r.code, 0, "{}", r.stderr);
-    assert_eq!(r.var("OC_EXTRA_BODY").as_deref(), Some(body("high").as_str()));
+    assert_eq!(
+        r.var("OC_EXTRA_BODY").as_deref(),
+        Some(body("high").as_str())
+    );
     let r = run_with(
         home.path(),
         &["--model", "qwen3.8:27b-q4-72k", "--effort", "low"],
@@ -393,7 +422,10 @@ fn an_environment_effort_falls_back_when_it_is_not_one_of_the_five() {
         ],
     );
     assert_eq!(r.code, 0, "{}", r.stderr);
-    assert_eq!(r.var("OC_EXTRA_BODY").as_deref(), Some(body("low").as_str()));
+    assert_eq!(
+        r.var("OC_EXTRA_BODY").as_deref(),
+        Some(body("low").as_str())
+    );
     // A preference the gateway itself states badly is not the operator's mistake: it is ignored,
     // and the turn runs on `medium`.
     let odd = Gateway::serving(
@@ -402,7 +434,10 @@ fn an_environment_effort_falls_back_when_it_is_not_one_of_the_five() {
     );
     let r = run(home.path(), &["--model", "a"], Some(&odd.url));
     assert_eq!(r.code, 0, "{}", r.stderr);
-    assert_eq!(r.var("OC_EXTRA_BODY").as_deref(), Some(body("medium").as_str()));
+    assert_eq!(
+        r.var("OC_EXTRA_BODY").as_deref(),
+        Some(body("medium").as_str())
+    );
     assert_eq!(r.var("OC_CONTEXT_WINDOW").as_deref(), Some("65536"));
 }
 
@@ -526,7 +561,7 @@ fn a_loopback_authority_smuggled_behind_user_info_is_not_asked() {
         .to_string();
     for url in [
         format!("http://localhost:80@127.0.0.1:{at}/v1/models"),
-        format!("http://127.0.0.1:80@evil.test/v1/models"),
+        "http://127.0.0.1:80@evil.test/v1/models".to_string(),
         format!("http://127.0.0.1:{at}?x=y/v1/models"),
     ] {
         let r = run(home.path(), &["--model", "qwen3.8:27b-32k"], Some(&url));
@@ -537,7 +572,11 @@ fn a_loopback_authority_smuggled_behind_user_info_is_not_asked() {
             r.stderr.replace('\n', " ")
         );
         // The base settings stand, and the run still starts.
-        assert_eq!(r.var("OC_CONTEXT_WINDOW").as_deref(), Some("81920"), "{url}");
+        assert_eq!(
+            r.var("OC_CONTEXT_WINDOW").as_deref(),
+            Some("81920"),
+            "{url}"
+        );
         assert_eq!(r.args(), ["acp"], "{url}");
     }
     // The gateway on the loopback port was never contacted: a user-info URL is refused before any ask.
@@ -566,8 +605,16 @@ fn a_window_that_is_not_a_plain_number_falls_back() {
             "{bad}: {}",
             r.stderr.replace('\n', " ")
         );
-        assert_eq!(r.var("OC_CONTEXT_WINDOW").as_deref(), Some("81920"), "{bad}");
-        assert_eq!(r.var("OC_COMPACT_BUFFER").as_deref(), Some("32768"), "{bad}");
+        assert_eq!(
+            r.var("OC_CONTEXT_WINDOW").as_deref(),
+            Some("81920"),
+            "{bad}"
+        );
+        assert_eq!(
+            r.var("OC_COMPACT_BUFFER").as_deref(),
+            Some("32768"),
+            "{bad}"
+        );
     }
     // A plain, large-enough window is still taken at its word (and capped).
     let ok = json!({"data":[{"id":"m","context_window":65536}]}).to_string();
