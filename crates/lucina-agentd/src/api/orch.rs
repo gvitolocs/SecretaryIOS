@@ -1,4 +1,5 @@
-//! Phase 6 routes: schedules and heartbeats, search, the prompt index, detach and usage.
+//! Phase 6 routes: schedules and heartbeats, search, the prompt index, detach, peer chats and
+//! usage.
 //!
 //! | Method | Path | Body / query | Returns |
 //! |---|---|---|---|
@@ -12,20 +13,25 @@
 //! | GET | `/agents/search` | `?q=&limit=&archived=` | `{query, results}` |
 //! | GET | `/agents/{id}/prompts` | | `{epoch, prompts: [{seq, timestamp, preview}]}` |
 //! | POST | `/agents/{id}/detach` | | snapshot |
+//! | GET | `/agents/{id}/peers` | | `{peers: [{id, shortId, title, status, provider, model, cwd}]}` |
+//! | POST | `/agents/{id}/peers` | `{peerId}` | `{peers}` |
+//! | DELETE | `/agents/{id}/peers/{peerId}` | | `{peers}` |
+//! | POST | `/agents/{id}/relay` | `{toId, message?, includeLastReply?, linkPeers?}` | `{messageId, fromId, toId}` |
 //! | GET | `/usage` | | `{providers, schedules, since}` |
 //!
 //! Changes to a schedule check its creator ([`Manager::may_change_schedule`]). Reading one
 //! checks it too: a caller sees the schedules it made, and the owner sees every one.
 //!
-//! Reads of one agent (`/agents/{id}/prompts`, `/agents/search`, `/usage`) go through
-//! [`Manager::may_read`]: an agent's own data is the owner's, the owner's, Lucina's own
-//! service's, and — for the rest — only what that caller started.
+//! Reads of one agent (`/agents/{id}/prompts`, `/agents/{id}/peers`, `/agents/search`,
+//! `/usage`) go through [`Manager::may_read`]: an agent's own data is the owner's, the owner's,
+//! Lucina's own service's, and — for the rest — only what that caller started. Linking, cutting
+//! and relaying between peers is the owner's (`manager/orch.rs`).
 
 use std::collections::BTreeMap;
 
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, post};
+use axum::routing::{delete as http_delete, get, post};
 use axum::{Json, Router};
 use lucina_agents::schedule::Schedule;
 use lucina_agents::schedule::ScheduleStatus;
@@ -68,6 +74,9 @@ pub fn routes() -> Router<Manager> {
         .route("/agents/search", get(search))
         .route("/agents/{id}/prompts", get(prompts))
         .route("/agents/{id}/detach", post(detach))
+        .route("/agents/{id}/peers", get(list_peers).post(link_peer))
+        .route("/agents/{id}/peers/{peer}", http_delete(unlink_peer))
+        .route("/agents/{id}/relay", post(relay))
         .route("/usage", get(usage))
 }
 
@@ -237,6 +246,107 @@ async fn detach(
     let id = m.resolve(&id)?;
     m.may_touch(&who(&m, &peer, &headers), &id)?;
     to_json(m.detach(&id)?)
+}
+
+/// The chats `id` is linked with (manager/orch.rs): both sides see the same link.
+async fn list_peers(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    let id = m.resolve(&id)?;
+    let peers = m.list_peers(&who(&m, &peer, &headers), &id)?;
+    to_json(json!({"peers": peers}))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LinkBody {
+    peer_id: Option<String>,
+}
+
+async fn link_peer(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<LinkBody>,
+) -> ApiResult {
+    let id = m.resolve(&id)?;
+    let peer_id = m.resolve(&required(body.peer_id, "peerId")?)?;
+    let peers = m.link_peer(&who(&m, &peer, &headers), &id, &peer_id)?;
+    to_json(json!({"peers": peers}))
+}
+
+async fn unlink_peer(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path((id, peer_id)): Path<(String, String)>,
+) -> ApiResult {
+    let id = m.resolve(&id)?;
+    let peer_id = m.resolve(&peer_id)?;
+    let peers = m.unlink_peer(&who(&m, &peer, &headers), &id, &peer_id)?;
+    to_json(json!({"peers": peers}))
+}
+
+/// What the owner carries from one chat to another: the message, optionally the last reply
+/// with it, and whether the two go on talking on their own afterwards.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelayBody {
+    #[serde(alias = "toAgentId")]
+    to_id: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default = "yes")]
+    include_last_reply: bool,
+    #[serde(default)]
+    link_peers: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A body field the call cannot do without.
+fn required(value: Option<String>, what: &str) -> Result<String, ApiError> {
+    value.filter(|v| !v.trim().is_empty()).ok_or_else(|| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST".into(),
+            format!("{what} is required"),
+        )
+    })
+}
+
+async fn relay(
+    State(m): State<Manager>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<RelayBody>,
+) -> ApiResult {
+    let from = m.resolve(&id)?;
+    let to = m.resolve(&required(body.to_id, "toId")?)?;
+    let caller = who(&m, &peer, &headers);
+    let message_id = m.relay_message(
+        &caller,
+        &from,
+        &to,
+        body.message.as_deref().unwrap_or_default(),
+        body.include_last_reply,
+        body.link_peers,
+    )?;
+    to_json(json!({
+        "messageId": message_id,
+        "fromId": from,
+        "toId": to,
+        "fromAgentId": from,
+        "toAgentId": to,
+        "linked": body.link_peers
+    }))
 }
 
 #[derive(Default)]

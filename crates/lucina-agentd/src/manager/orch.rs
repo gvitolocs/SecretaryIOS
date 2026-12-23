@@ -16,6 +16,10 @@
 //! - **Messages:** what an agent sends another is wrapped in a `<lucina-system
 //!   kind="agent-message">` envelope and delivered after 2 quiet seconds per
 //!   recipient, several in one prompt (Paseo `delivery.js`).
+//! - **Peers:** chats the owner linked ([`PEERS_LABEL`], both sides, at most [`MAX_PEERS`]
+//!   each) talk to each other: each may message the other and read its timeline, as it may
+//!   its own subagents and parent. The owner relays a message into a linked chat with
+//!   [`Manager::relay_message`], optionally carrying its own last reply with it.
 //! - **Notify on finish:** a parent subscribes to its child (by default when an agent
 //!   creates or prompts one). When the child finishes, errors, is closed or needs
 //!   permission, the parent gets one message with the child's last answer
@@ -24,18 +28,20 @@
 //!   "finished" to the owner's phone; permission pushes always go (only the owner
 //!   answers them).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use lucina_agents::envelope::{self, FinishReason, Message, Source, PERMISSION_HINT};
 use lucina_agents::permission_gate::Origin;
+use lucina_agents::timeline::NotificationLevel::Info;
 use lucina_agents::{AgentStatus, PermissionRequest};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    last_assistant_text, ActiveTurnBehavior, CreateRequest, Manager, ManagerError, PARENT_LABEL,
+    last_assistant_text, ActiveTurnBehavior, Agent, CreateRequest, Manager, ManagerError,
+    PARENT_LABEL,
 };
 use crate::now_iso;
 use crate::store::Store;
@@ -46,8 +52,15 @@ pub const DEPTH_LABEL: &str = "lucina.delegation-depth";
 pub const ORIGIN_LABEL: &str = "lucina.origin";
 /// The MCP token that started an agent (set by secretary-mcp); that token owns the agent.
 pub const MCP_TOKEN_LABEL: &str = "lucina.mcp-token";
+/// The peer chats this one talks to: agent ids, comma-separated, written on both sides by
+/// [`Manager::link_peer`] (module docs).
+pub const PEERS_LABEL: &str = "lucina.peers";
 /// Deepest delegation (lucina-delegate's `max_depth`, secretary-mcp's `MAX_DEPTH`).
 pub const MAX_DEPTH: u32 = 1;
+/// How many peer chats one agent is linked to.
+const MAX_PEERS: usize = 16;
+/// How much of a chat's last reply a relay carries to its peer.
+const MAX_RELAY_REPLY: usize = 8000;
 /// Paseo `schedule(2000, flush)`.
 pub const QUIET: Duration = Duration::from_secs(2);
 /// Providers with no permission prompts at all (as secretary-mcp's `UNSUPERVISED`).
@@ -174,6 +187,80 @@ fn depth_of(labels: &std::collections::BTreeMap<String, String>) -> u32 {
         .get(DEPTH_LABEL)
         .and_then(|d| d.parse().ok())
         .unwrap_or(0)
+}
+
+/// The ids a [`PEERS_LABEL`] names: trimmed, once each, never blank.
+fn parse_peers(labels: &BTreeMap<String, String>) -> Vec<String> {
+    let mut peers: Vec<String> = Vec::new();
+    for id in labels
+        .get(PEERS_LABEL)
+        .map(String::as_str)
+        .unwrap_or_default()
+        .split(',')
+    {
+        let id = id.trim();
+        if !id.is_empty() && !peers.iter().any(|p| p == id) {
+            peers.push(id.to_string());
+        }
+    }
+    peers
+}
+
+/// The other half of [`parse_peers`]: an empty list takes the label off.
+fn write_peers(labels: &mut BTreeMap<String, String>, peers: &[String]) {
+    if peers.is_empty() {
+        labels.remove(PEERS_LABEL);
+    } else {
+        labels.insert(PEERS_LABEL.into(), peers.join(","));
+    }
+}
+
+/// At most `max` characters of `text`, `…` when it was longer (a peer's last reply goes
+/// into one prompt, not into a page of it).
+fn clip(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (n, c) in text.chars().enumerate() {
+        if n >= max {
+            out.push('…');
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A chat as its peer sees it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerInfo {
+    pub id: String,
+    pub short_id: String,
+    pub title: Option<String>,
+    pub status: AgentStatus,
+    pub provider: String,
+    pub model: Option<String>,
+    pub cwd: String,
+}
+
+fn peer_info(a: &Agent) -> PeerInfo {
+    PeerInfo {
+        id: a.record.id.clone(),
+        short_id: a.record.short_id(),
+        title: a.record.title.clone(),
+        status: a.k.status,
+        provider: a.record.provider.clone(),
+        model: a.record.config.model.clone(),
+        cwd: a.record.cwd.clone(),
+    }
+}
+
+/// What a chat is called on a peer's timeline: its title, or its short id.
+fn chat_name(a: &Agent) -> String {
+    a.record
+        .title
+        .clone()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| a.record.short_id())
 }
 
 /// The MCP token id a caller presents (`mcp:<id>` from the origin header secretary-server
@@ -386,8 +473,9 @@ impl Manager {
 
     /// May `caller` read agent `id`'s private data — its timeline, prompts, permissions and
     /// provider subagents? What a run was told and what it said is the owner's: an agent
-    /// reads itself and its own children, an MCP token only the runs it started, and a
-    /// caller agentd cannot place (loopback TCP, an unknown origin) reads nothing.
+    /// reads itself, its own children and the peers it is linked to, an MCP token only the
+    /// runs it started, and a caller agentd cannot place (loopback TCP, an unknown origin)
+    /// reads nothing.
     pub fn may_read(&self, caller: &Caller, id: &str) -> Result<(), ManagerError> {
         match caller {
             Caller::Owner(_) | Caller::Service => Ok(()),
@@ -395,11 +483,13 @@ impl Manager {
                 "This caller cannot read agent {id}"
             ))),
             Caller::Agent(me) => {
-                if !me.is_empty() && (me == id || self.is_child_of(id, me)) {
+                if !me.is_empty()
+                    && (me == id || self.is_child_of(id, me) || self.is_peer_of(me, id))
+                {
                     Ok(())
                 } else {
                     Err(ManagerError::NotYourAgent(format!(
-                        "Agent {id} is neither this agent nor its subagent"
+                        "Agent {id} is neither this agent, its subagent nor a linked peer"
                     )))
                 }
             }
@@ -762,7 +852,8 @@ impl Manager {
         );
     }
 
-    /// May agent `from` message agent `to`? Its children and its parent.
+    /// May agent `from` message agent `to`? Its children, its parent, and the peer chats it
+    /// is linked with.
     pub fn may_message(&self, from: &str, to: &str) -> Result<(), ManagerError> {
         let agents = self.lock();
         let target = agents
@@ -771,13 +862,21 @@ impl Manager {
         let parent_of_from = agents
             .get(from)
             .and_then(|a| a.record.labels.get(PARENT_LABEL));
+        // Either side's label links them ([`Manager::is_peer_of`]; the lock is held here, so
+        // the link is read rather than asked for).
+        let links = |x: &str, y: &str| {
+            agents
+                .get(x)
+                .is_some_and(|a| parse_peers(&a.record.labels).iter().any(|p| p == y))
+        };
         if target.record.labels.get(PARENT_LABEL).map(String::as_str) == Some(from)
             || parent_of_from.map(String::as_str) == Some(to)
+            || (from != to && (links(from, to) || links(to, from)))
         {
             Ok(())
         } else {
             Err(ManagerError::NotYourAgent(format!(
-                "Agent {to} is neither a subagent nor the parent of this agent"
+                "Agent {to} is neither a subagent nor the parent of this agent, nor a linked peer"
             )))
         }
     }
@@ -787,6 +886,259 @@ impl Manager {
         self.lock()
             .get(child)
             .is_some_and(|a| a.record.labels.get(PARENT_LABEL).map(String::as_str) == Some(parent))
+    }
+
+    /// Whether `a` and `b` are linked as peers. One side's label is enough: a link the other
+    /// half lost (its record was rewritten, a peer list was truncated) still lets them talk.
+    pub fn is_peer_of(&self, a: &str, b: &str) -> bool {
+        if a.is_empty() || b.is_empty() || a == b {
+            return false;
+        }
+        let agents = self.lock();
+        let links = |x: &str, y: &str| {
+            agents
+                .get(x)
+                .is_some_and(|chat| parse_peers(&chat.record.labels).iter().any(|p| p == y))
+        };
+        links(a, b) || links(b, a)
+    }
+
+    /// The chats `id` is linked with, in link order. A peer that has gone (deleted, or never
+    /// existed) drops out of the listing; the label keeps its name for the other half.
+    pub fn list_peers(&self, caller: &Caller, id: &str) -> Result<Vec<PeerInfo>, ManagerError> {
+        self.may_read(caller, id)?;
+        Ok(self.peers_of(id))
+    }
+
+    fn peers_of(&self, id: &str) -> Vec<PeerInfo> {
+        let agents = self.lock();
+        let Some(a) = agents.get(id) else {
+            return Vec::new();
+        };
+        parse_peers(&a.record.labels)
+            .iter()
+            .filter_map(|p| agents.get(p))
+            .map(peer_info)
+            .collect()
+    }
+
+    /// The two chats a peer operation joins: they must exist, not be archived, and not be
+    /// one chat. Their names come back for the timeline notes.
+    fn check_pair(&self, a: &str, b: &str, what: &str) -> Result<(String, String), ManagerError> {
+        if a == b {
+            return Err(ManagerError::Invalid(format!(
+                "An agent can't {what} itself"
+            )));
+        }
+        let agents = self.lock();
+        let names = |id: &str| -> Result<String, ManagerError> {
+            let agent = agents
+                .get(id)
+                .ok_or_else(|| ManagerError::NotFound(id.to_string()))?;
+            if agent.record.archived_at.is_some() {
+                return Err(ManagerError::Invalid(format!(
+                    "Agent {id} is archived; unarchive it first"
+                )));
+            }
+            Ok(chat_name(agent))
+        };
+        Ok((names(a)?, names(b)?))
+    }
+
+    /// Link two chats as peers, on both sides (module docs). Idempotent: a pair already
+    /// linked stays as it is and says nothing new on their timelines.
+    pub fn link_peer(
+        &self,
+        caller: &Caller,
+        id: &str,
+        peer_id: &str,
+    ) -> Result<Vec<PeerInfo>, ManagerError> {
+        if !caller.is_owner() {
+            return Err(ManagerError::NotOwner(
+                "Only the owner links a chat to a peer".into(),
+            ));
+        }
+        let (name, peer_name) = self.check_pair(id, peer_id, "link with")?;
+        {
+            let agents = self.lock();
+            let full = |x: &str, y: &str| match agents.get(x) {
+                Some(a) => {
+                    let peers = parse_peers(&a.record.labels);
+                    !peers.iter().any(|p| p == y) && peers.len() >= MAX_PEERS
+                }
+                None => false,
+            };
+            if full(id, peer_id) || full(peer_id, id) {
+                return Err(ManagerError::Invalid(format!(
+                    "A chat is linked to at most {MAX_PEERS} peers"
+                )));
+            }
+        }
+        // Both halves go in under one lock, each written on its own: a HashMap hands out one
+        // mutable agent at a time.
+        let added = {
+            let mut agents = self.lock();
+            let mut add = |who: &str, other: &str| -> Result<bool, ManagerError> {
+                let a = agents
+                    .get_mut(who)
+                    .ok_or_else(|| ManagerError::NotFound(who.to_string()))?;
+                let mut peers = parse_peers(&a.record.labels);
+                if peers.iter().any(|p| p == other) {
+                    return Ok(false);
+                }
+                peers.push(other.to_string());
+                write_peers(&mut a.record.labels, &peers);
+                self.persist(a);
+                self.publish_state(a);
+                Ok(true)
+            };
+            let this_side = add(id, peer_id)?;
+            let that_side = add(peer_id, id)?;
+            this_side || that_side
+        };
+        if added {
+            self.note(
+                id,
+                Info,
+                format!("Linked peer chat {peer_name} ({peer_id})"),
+            );
+            self.note(peer_id, Info, format!("Linked peer chat {name} ({id})"));
+        }
+        self.bump();
+        Ok(self.peers_of(id))
+    }
+
+    /// Cut the link between two chats, on both sides. Unlinking a pair that isn't linked is
+    /// nothing: the listing is what it was.
+    pub fn unlink_peer(
+        &self,
+        caller: &Caller,
+        id: &str,
+        peer_id: &str,
+    ) -> Result<Vec<PeerInfo>, ManagerError> {
+        if !caller.is_owner() {
+            return Err(ManagerError::NotOwner(
+                "Only the owner unlinks a chat from its peer".into(),
+            ));
+        }
+        if id == peer_id {
+            return Err(ManagerError::Invalid(
+                "An agent can't unlink itself from itself".into(),
+            ));
+        }
+        {
+            let mut agents = self.lock();
+            let mut cut = |who: &str, other: &str| {
+                let Some(a) = agents.get_mut(who) else {
+                    return;
+                };
+                let linked = parse_peers(&a.record.labels);
+                let peers: Vec<String> = linked.iter().filter(|p| *p != other).cloned().collect();
+                if peers.len() == linked.len() {
+                    return;
+                }
+                write_peers(&mut a.record.labels, &peers);
+                self.persist(a);
+                self.publish_state(a);
+            };
+            cut(id, peer_id);
+            cut(peer_id, id);
+        }
+        self.bump();
+        Ok(self.peers_of(id))
+    }
+
+    /// A chat that was swapped for another one keeps its peers: every link that named
+    /// `old_id` names `new_id` instead, so a peer chat goes on talking to the same task on
+    /// its new model.
+    pub fn migrate_peer_links(&self, old_id: &str, new_id: &str) {
+        let mut agents = self.lock();
+        let linked: Vec<String> = agents
+            .values()
+            .filter(|a| a.record.id != new_id)
+            .filter(|a| parse_peers(&a.record.labels).iter().any(|p| p == old_id))
+            .map(|a| a.record.id.clone())
+            .collect();
+        for who in linked {
+            if let Some(a) = agents.get_mut(&who) {
+                let mut peers: Vec<String> = Vec::new();
+                for p in parse_peers(&a.record.labels) {
+                    let p = if p == old_id { new_id.to_string() } else { p };
+                    if p != who && !peers.contains(&p) {
+                        peers.push(p);
+                    }
+                }
+                write_peers(&mut a.record.labels, &peers);
+                self.persist(a);
+                self.publish_state(a);
+            }
+        }
+    }
+
+    /// The owner sends one chat's news to another: [`Manager::send_from_agent`] as if the
+    /// first had written it itself, its last reply along, and a line on its own timeline
+    /// saying what left. `link_peers` links the two first, so they go on talking on their
+    /// own afterwards.
+    pub fn relay_message(
+        &self,
+        caller: &Caller,
+        from_id: &str,
+        to_id: &str,
+        message: &str,
+        include_last_reply: bool,
+        link_peers: bool,
+    ) -> Result<String, ManagerError> {
+        if !caller.is_owner() {
+            return Err(ManagerError::NotOwner(
+                "Only the owner relays a message from one chat to another".into(),
+            ));
+        }
+        let (from_name, to_name) = self.check_pair(from_id, to_id, "relay from")?;
+        if link_peers {
+            self.link_peer(caller, from_id, to_id)?;
+        }
+        let reply = include_last_reply
+            .then(|| {
+                self.lock()
+                    .get(from_id)
+                    .and_then(|a| last_assistant_text(&a.rows))
+            })
+            .flatten();
+        let said = message.trim();
+        let mut text = String::new();
+        if let Some(reply) = reply.filter(|r| !r.trim().is_empty()) {
+            text.push_str(&format!(
+                "What I answered last in chat {from_name} ({from_id}):\n{}\n\n",
+                clip(&reply, MAX_RELAY_REPLY)
+            ));
+        }
+        if !said.is_empty() {
+            text.push_str(said);
+        }
+        if text.trim().is_empty() {
+            return Err(ManagerError::Invalid(
+                "Nothing to relay: no message, and this chat has no last reply".into(),
+            ));
+        }
+        // The reply hint is only true of a linked pair: a relay between two chats that were
+        // not linked stays a one-way message the owner carried.
+        if self.is_peer_of(from_id, to_id) {
+            text.push_str(&format!(
+                "\n\n(You are linked with chat {from_id}; you can reply directly using send_agent_prompt.)"
+            ));
+        }
+        let message_id = self.send_from_agent(from_id, to_id, &text, false)?;
+        let preview = match clip(said, 200).trim() {
+            "" => "its last reply".to_string(),
+            what => what.to_string(),
+        };
+        self.note(
+            from_id,
+            Info,
+            format!("Sent message to peer chat {to_name}: {preview}"),
+        );
+        self.bump();
+        Ok(message_id)
     }
 
     /// Watch the subscriptions: on every change, and every 5 s.

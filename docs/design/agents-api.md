@@ -104,6 +104,11 @@ The agent routes are agentd's routes, prefixed. The table below adds what phase 
 | POST | `/v1/agents/{id}/rewind` | **A16:** `{messageId, mode: conversation\|files\|both, allowMainCheckout?}` → `{agentId, messageId, mode, ok, epoch, removedRows}`; see "Rewind and fork" |
 | POST | `/v1/agents/{id}/fork-context` | **A16:** `{boundaryCursor?: {epoch, seq}, boundaryMessageId?}` → Paseo's `agent.fork_context.response` payload without the request id: `{agentId, attachment, itemCount, boundaryCursor, boundaryMessageId, error: null}` |
 | POST | `/v1/agents/{id}/fork` | **A16:** `{boundaryCursor?, boundaryMessageId?, prompt?, title?, provider?, model?, modeId?, thinkingOptionId?, cwd?, workspaceId?, labels?, idempotencyKey?, allowMainCheckout?}` → `{agent: snapshot, forkedFrom, itemCount, boundaryCursor, boundaryMessageId}` |
+| POST | `/v1/agents/{id}/swap` | **A16:** `{provider?, model?, title?, prompt?, modeId?, thinkingOptionId?, archiveSource?, allowMainCheckout?}` → `{agent: snapshot, swappedFrom, itemCount, archivedSource}`; see "Swap" |
+| GET | `/v1/agents/{id}/peers` | **A16:** `{peers: [{id, shortId, title, status, provider, model, cwd}]}`; see "Peer chats" |
+| POST | `/v1/agents/{id}/peers` | `{peerId}` → the same `{peers}` (the owner only) |
+| DELETE | `/v1/agents/{id}/peers/{peerId}` | → the same `{peers}` (the owner only) |
+| POST | `/v1/agents/{id}/relay` | `{toId, message?, includeLastReply? (default true), linkPeers?}` → `{messageId, fromId, toId}` (the owner only) |
 
 **External agents:** `POST /v1/agents` with `provider: "secretary-code"`, `external: true`, `host: "mac"` registers
 one. Its `ownerDeviceId` is the registering device. Sends, steers, stops and permission answers for it become

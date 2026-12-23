@@ -9,8 +9,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lucina_agentd::lane::LaneConfig;
-use lucina_agentd::manager::{ActiveTurnBehavior, Caller, CreateRequest, Manager, ManagerError, RewindRequest};
-use lucina_agentd::provider::{EventSink, Provider, ProviderError, ProviderInfo, Rewind, Session, SessionConfig};
+use lucina_agentd::manager::{
+    ActiveTurnBehavior, Caller, CreateRequest, Manager, ManagerError, RewindRequest, SwapRequest,
+    PEERS_LABEL, SWAPPED_FROM_LABEL, SWAPPED_TO_LABEL,
+};
+use lucina_agentd::provider::{
+    EventSink, Provider, ProviderError, ProviderInfo, Rewind, Session, SessionConfig,
+};
 use lucina_agentd::store::Store;
 use lucina_agents::rewind::{unsupported_message, RewindMode};
 use lucina_agents::types::{Capabilities, PersistenceHandle, RuntimeInfo};
@@ -52,14 +57,36 @@ impl Probe {
 #[async_trait]
 impl Provider for Probe {
     fn info(&self) -> ProviderInfo {
-        ProviderInfo { id: self.id.into(), label: "Probe".into(), default_mode_id: None, modes: Vec::new(), models: Vec::new(), capabilities: self.caps.clone(), echoes_user_message: false }
+        ProviderInfo {
+            id: self.id.into(),
+            label: "Probe".into(),
+            default_mode_id: None,
+            modes: Vec::new(),
+            models: Vec::new(),
+            capabilities: self.caps.clone(),
+            echoes_user_message: false,
+        }
     }
 
-    async fn create_session(&self, _config: SessionConfig, events: EventSink) -> Result<Arc<dyn Session>, ProviderError> {
-        Ok(Arc::new(ProbeSession { probe: self.clone(), events, running: Mutex::new(None), interrupts: Mutex::new(0) }))
+    async fn create_session(
+        &self,
+        _config: SessionConfig,
+        events: EventSink,
+    ) -> Result<Arc<dyn Session>, ProviderError> {
+        Ok(Arc::new(ProbeSession {
+            probe: self.clone(),
+            events,
+            running: Mutex::new(None),
+            interrupts: Mutex::new(0),
+        }))
     }
 
-    async fn resume_session(&self, _h: &PersistenceHandle, config: SessionConfig, events: EventSink) -> Result<Arc<dyn Session>, ProviderError> {
+    async fn resume_session(
+        &self,
+        _h: &PersistenceHandle,
+        config: SessionConfig,
+        events: EventSink,
+    ) -> Result<Arc<dyn Session>, ProviderError> {
         self.create_session(config, events).await
     }
 }
@@ -78,18 +105,32 @@ impl Session for ProbeSession {
     }
 
     /// "long" never ends by itself; anything else answers and completes.
-    async fn start_turn(&self, prompt: &str, _client_message_id: Option<String>) -> Result<String, ProviderError> {
+    async fn start_turn(
+        &self,
+        prompt: &str,
+        _client_message_id: Option<String>,
+    ) -> Result<String, ProviderError> {
         let turn = uuid::Uuid::new_v4().to_string();
-        let _ = self.events.send(StreamEvent::TurnStarted { provider: self.probe.id.into(), turn_id: Some(turn.clone()) });
+        let _ = self.events.send(StreamEvent::TurnStarted {
+            provider: self.probe.id.into(),
+            turn_id: Some(turn.clone()),
+        });
         if prompt.contains("long") {
             *self.running.lock().unwrap() = Some(turn.clone());
         } else {
             let _ = self.events.send(StreamEvent::Timeline {
                 provider: self.probe.id.into(),
-                item: TimelineItem::AssistantMessage { text: format!("re: {prompt}"), message_id: Some(format!("a-{turn}")) },
+                item: TimelineItem::AssistantMessage {
+                    text: format!("re: {prompt}"),
+                    message_id: Some(format!("a-{turn}")),
+                },
                 turn_id: Some(turn.clone()),
             });
-            let _ = self.events.send(StreamEvent::TurnCompleted { provider: self.probe.id.into(), turn_id: Some(turn.clone()), usage: None });
+            let _ = self.events.send(StreamEvent::TurnCompleted {
+                provider: self.probe.id.into(),
+                turn_id: Some(turn.clone()),
+                usage: None,
+            });
         }
         Ok(turn)
     }
@@ -101,12 +142,20 @@ impl Session for ProbeSession {
     async fn interrupt(&self) -> Result<(), ProviderError> {
         if let Some(turn) = self.running.lock().unwrap().take() {
             *self.interrupts.lock().unwrap() += 1;
-            let _ = self.events.send(StreamEvent::TurnCanceled { provider: self.probe.id.into(), turn_id: Some(turn), reason: "Interrupted".into() });
+            let _ = self.events.send(StreamEvent::TurnCanceled {
+                provider: self.probe.id.into(),
+                turn_id: Some(turn),
+                reason: "Interrupted".into(),
+            });
         }
         Ok(())
     }
 
-    async fn respond_permission(&self, _id: &str, _r: PermissionResponse) -> Result<(), ProviderError> {
+    async fn respond_permission(
+        &self,
+        _id: &str,
+        _r: PermissionResponse,
+    ) -> Result<(), ProviderError> {
         Ok(())
     }
 
@@ -118,18 +167,34 @@ impl Session for ProbeSession {
         if let Some(e) = self.probe.fail {
             return Err(ProviderError::new(e));
         }
-        self.probe.calls.lock().unwrap().push((rewind.mode, rewind.message_id.clone(), rewind.user_turn));
+        self.probe.calls.lock().unwrap().push((
+            rewind.mode,
+            rewind.message_id.clone(),
+            rewind.user_turn,
+        ));
         Ok(())
     }
 
     async fn close(&self) {}
 
     fn runtime_info(&self) -> RuntimeInfo {
-        RuntimeInfo { provider: self.probe.id.into(), session_id: Some("probe-session".into()), model: None, thinking_option_id: None, mode_id: None, extra: None }
+        RuntimeInfo {
+            provider: self.probe.id.into(),
+            session_id: Some("probe-session".into()),
+            model: None,
+            thinking_option_id: None,
+            mode_id: None,
+            extra: None,
+        }
     }
 
     fn persistence(&self) -> PersistenceHandle {
-        PersistenceHandle { provider: self.probe.id.into(), session_id: "probe-session".into(), native_handle: None, metadata: None }
+        PersistenceHandle {
+            provider: self.probe.id.into(),
+            session_id: "probe-session".into(),
+            native_handle: None,
+            metadata: None,
+        }
     }
 
     fn current_mode(&self) -> Option<String> {
@@ -142,8 +207,16 @@ fn owner() -> Caller {
 }
 
 fn manager(dir: &tempfile::TempDir, probes: Vec<Probe>) -> Manager {
-    let providers: Vec<Arc<dyn Provider>> = probes.into_iter().map(|p| Arc::new(p) as Arc<dyn Provider>).collect();
-    Manager::open(Store::open(&dir.path().join("state")).unwrap(), providers, LaneConfig::default()).unwrap()
+    let providers: Vec<Arc<dyn Provider>> = probes
+        .into_iter()
+        .map(|p| Arc::new(p) as Arc<dyn Provider>)
+        .collect();
+    Manager::open(
+        Store::open(&dir.path().join("state")).unwrap(),
+        providers,
+        LaneConfig::default(),
+    )
+    .unwrap()
 }
 
 async fn until(what: &str, f: impl Fn() -> bool) {
@@ -158,11 +231,28 @@ async fn until(what: &str, f: impl Fn() -> bool) {
 
 /// An agent with two answered prompts; returns its id and its user messages' ids.
 async fn two_prompts(m: &Manager, provider: &str) -> (String, Vec<String>) {
-    let snap = m.create(CreateRequest { provider: provider.into(), cwd: "/tmp".into(), prompt: Some("first".into()), ..CreateRequest::default() }).await.unwrap();
+    let snap = m
+        .create(CreateRequest {
+            provider: provider.into(),
+            cwd: "/tmp".into(),
+            prompt: Some("first".into()),
+            ..CreateRequest::default()
+        })
+        .await
+        .unwrap();
     let id = snap.id;
-    until("idle", || m.snapshot(&id).unwrap().status == AgentStatus::Idle).await;
-    m.send(&id, "second", ActiveTurnBehavior::Interrupt).await.unwrap();
-    until("idle again", || m.timeline(&id, 0, 0).unwrap().1.len() >= 4 && m.snapshot(&id).unwrap().status == AgentStatus::Idle).await;
+    until("idle", || {
+        m.snapshot(&id).unwrap().status == AgentStatus::Idle
+    })
+    .await;
+    m.send(&id, "second", ActiveTurnBehavior::Interrupt)
+        .await
+        .unwrap();
+    until("idle again", || {
+        m.timeline(&id, 0, 0).unwrap().1.len() >= 4
+            && m.snapshot(&id).unwrap().status == AgentStatus::Idle
+    })
+    .await;
     (id.clone(), user_ids(m, &id))
 }
 
@@ -179,7 +269,11 @@ fn user_ids(m: &Manager, id: &str) -> Vec<String> {
 }
 
 fn request(message_id: &str, mode: RewindMode) -> RewindRequest {
-    RewindRequest { message_id: message_id.into(), mode, allow_main_checkout: false }
+    RewindRequest {
+        message_id: message_id.into(),
+        mode,
+        allow_main_checkout: false,
+    }
 }
 
 /// Each capability flag opens its own mode and no other; a refusal says what Paseo says,
@@ -193,24 +287,54 @@ async fn each_flag_opens_only_its_mode() {
         let m = manager(&dir, vec![probe]);
         let (id, users) = two_prompts(&m, "probe").await;
         assert_eq!(users.len(), 2, "manager-recorded user messages carry ids");
-        m.send(&id, "a long one", ActiveTurnBehavior::Interrupt).await.unwrap();
-        until("running", || m.snapshot(&id).unwrap().status == AgentStatus::Running).await;
+        m.send(&id, "a long one", ActiveTurnBehavior::Interrupt)
+            .await
+            .unwrap();
+        until("running", || {
+            m.snapshot(&id).unwrap().status == AgentStatus::Running
+        })
+        .await;
         for mode in RewindMode::ALL.into_iter().filter(|m| *m != supported) {
-            let err = m.rewind(&owner(), &id, request(&users[1], mode)).await.unwrap_err();
+            let err = m
+                .rewind(&owner(), &id, request(&users[1], mode))
+                .await
+                .unwrap_err();
             assert!(matches!(err, ManagerError::RewindUnsupported(_)), "{err:?}");
             assert_eq!(err.code(), "REWIND_UNSUPPORTED");
-            assert_eq!(err.to_string(), format!("Provider does not support rewinding {}", mode.as_str()));
+            assert_eq!(
+                err.to_string(),
+                format!("Provider does not support rewinding {}", mode.as_str())
+            );
         }
-        assert_eq!(m.snapshot(&id).unwrap().status, AgentStatus::Running, "a refused rewind doesn't cancel the turn");
+        assert_eq!(
+            m.snapshot(&id).unwrap().status,
+            AgentStatus::Running,
+            "a refused rewind doesn't cancel the turn"
+        );
         assert!(calls.lock().unwrap().is_empty());
         let before = m.timeline(&id, 0, 0).unwrap().1.len();
-        let out = m.rewind(&owner(), &id, request(&users[1], supported)).await.unwrap();
+        let out = m
+            .rewind(&owner(), &id, request(&users[1], supported))
+            .await
+            .unwrap();
         assert!(out.ok);
-        assert_eq!(m.snapshot(&id).unwrap().status, AgentStatus::Idle, "the running turn was cancelled first");
-        assert_eq!(*calls.lock().unwrap(), vec![(supported, users[1].clone(), 1)], "the provider got the target and its place among the user messages");
+        assert_eq!(
+            m.snapshot(&id).unwrap().status,
+            AgentStatus::Idle,
+            "the running turn was cancelled first"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![(supported, users[1].clone(), 1)],
+            "the provider got the target and its place among the user messages"
+        );
         let rows = m.timeline(&id, 0, 0).unwrap().1;
         if supported == RewindMode::Files {
-            assert_eq!((out.removed_rows, rows.len() >= before), (0, true), "files mode keeps the conversation");
+            assert_eq!(
+                (out.removed_rows, rows.len() >= before),
+                (0, true),
+                "files mode keeps the conversation"
+            );
         } else {
             assert!(out.removed_rows > 0 && rows.len() < before);
             assert_eq!(user_ids(&m, &id), vec![users[0].clone()]);
@@ -227,8 +351,14 @@ async fn a_flag_without_an_implementation_is_a_provider_error() {
     let m = manager(&dir, vec![probe]);
     let (id, users) = two_prompts(&m, "probe").await;
     let before = m.timeline(&id, 0, 0).unwrap();
-    let err = m.rewind(&owner(), &id, request(&users[1], RewindMode::Both)).await.unwrap_err();
-    assert!(matches!(&err, ManagerError::Provider(msg) if msg == "Provider does not support rewinding both"), "{err:?}");
+    let err = m
+        .rewind(&owner(), &id, request(&users[1], RewindMode::Both))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, ManagerError::Provider(msg) if msg == "Provider does not support rewinding both"),
+        "{err:?}"
+    );
     assert_eq!(m.timeline(&id, 0, 0).unwrap().0, before.0, "same epoch");
     assert_eq!(m.timeline(&id, 0, 0).unwrap().1.len(), before.1.len());
 }
@@ -242,13 +372,21 @@ async fn a_failed_rewind_changes_nothing() {
     let m = manager(&dir, vec![probe]);
     let (id, users) = two_prompts(&m, "probe").await;
     let before = m.timeline(&id, 0, 0).unwrap();
-    let err = m.rewind(&owner(), &id, request(&users[0], RewindMode::Conversation)).await.unwrap_err();
-    assert!(matches!(&err, ManagerError::Provider(msg) if msg == "the transcript is gone"), "{err:?}");
+    let err = m
+        .rewind(&owner(), &id, request(&users[0], RewindMode::Conversation))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, ManagerError::Provider(msg) if msg == "the transcript is gone"),
+        "{err:?}"
+    );
     assert_eq!(err.code(), "PROVIDER_ERROR");
     let after = m.timeline(&id, 0, 0).unwrap();
     assert_eq!((after.0, after.1.len()), (before.0, before.1.len()));
     // And the agent takes prompts as before: nothing is left held.
-    m.send(&id, "still here", ActiveTurnBehavior::Interrupt).await.unwrap();
+    m.send(&id, "still here", ActiveTurnBehavior::Interrupt)
+        .await
+        .unwrap();
 }
 
 /// The target must be a user message of this agent; an unknown or assistant id is refused
@@ -271,14 +409,28 @@ async fn the_target_must_be_a_user_message() {
         })
         .unwrap();
     for bad in ["nope", assistant.as_str(), ""] {
-        let err = m.rewind(&owner(), &id, request(bad, RewindMode::Conversation)).await.unwrap_err();
-        assert!(matches!(err, ManagerError::RewindTargetNotFound(_)), "{bad:?}: {err:?}");
+        let err = m
+            .rewind(&owner(), &id, request(bad, RewindMode::Conversation))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ManagerError::RewindTargetNotFound(_)),
+            "{bad:?}: {err:?}"
+        );
         assert_eq!(err.code(), "REWIND_TARGET_NOT_FOUND");
     }
     assert!(calls.lock().unwrap().is_empty());
     // Another agent's message is not this agent's.
     let (_, other_users) = two_prompts(&m, "probe").await;
-    assert!(matches!(m.rewind(&owner(), &id, request(&other_users[0], RewindMode::Conversation)).await, Err(ManagerError::RewindTargetNotFound(_))));
+    assert!(matches!(
+        m.rewind(
+            &owner(),
+            &id,
+            request(&other_users[0], RewindMode::Conversation)
+        )
+        .await,
+        Err(ManagerError::RewindTargetNotFound(_))
+    ));
 }
 
 /// While the provider reverts, the agent takes no new prompt and no second rewind.
@@ -291,16 +443,27 @@ async fn a_rewind_holds_the_agent() {
     let (id, users) = two_prompts(&m, "probe").await;
     let rewinding = {
         let (m, id, target) = (m.clone(), id.clone(), users[1].clone());
-        tokio::spawn(async move { m.rewind(&owner(), &id, request(&target, RewindMode::Conversation)).await })
+        tokio::spawn(async move {
+            m.rewind(&owner(), &id, request(&target, RewindMode::Conversation))
+                .await
+        })
     };
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let busy = m.send(&id, "too soon", ActiveTurnBehavior::Interrupt).await.unwrap_err();
+    let busy = m
+        .send(&id, "too soon", ActiveTurnBehavior::Interrupt)
+        .await
+        .unwrap_err();
     assert!(matches!(busy, ManagerError::Busy(_)), "{busy:?}");
     assert_eq!(busy.code(), "AGENT_BUSY");
-    let again = m.rewind(&owner(), &id, request(&users[0], RewindMode::Conversation)).await.unwrap_err();
+    let again = m
+        .rewind(&owner(), &id, request(&users[0], RewindMode::Conversation))
+        .await
+        .unwrap_err();
     assert!(matches!(again, ManagerError::Busy(_)), "{again:?}");
     rewinding.await.unwrap().unwrap();
-    m.send(&id, "now", ActiveTurnBehavior::Interrupt).await.unwrap();
+    m.send(&id, "now", ActiveTurnBehavior::Interrupt)
+        .await
+        .unwrap();
 }
 
 /// The timeline a conversation rewind leaves is stored: a new daemon reads the same rows
@@ -311,7 +474,10 @@ async fn the_rewound_timeline_is_stored() {
     let m = manager(&dir, vec![Probe::new("probe", &RewindMode::ALL)]);
     let (id, users) = two_prompts(&m, "probe").await;
     let epoch = m.timeline(&id, 0, 0).unwrap().0;
-    let out = m.rewind(&owner(), &id, request(&users[1], RewindMode::Both)).await.unwrap();
+    let out = m
+        .rewind(&owner(), &id, request(&users[1], RewindMode::Both))
+        .await
+        .unwrap();
     assert_ne!(out.epoch, epoch);
     let rows = m.timeline(&id, 0, 0).unwrap().1;
     assert_eq!(rows.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 2]);
@@ -320,8 +486,160 @@ async fn the_rewound_timeline_is_stored() {
     let m = manager(&dir, vec![Probe::new("probe", &RewindMode::ALL)]);
     let (epoch_again, rows_again) = m.timeline(&id, 0, 0).unwrap();
     assert_eq!(epoch_again, out.epoch);
-    assert_eq!(rows_again.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 2]);
-    m.send(&id, "after the restart", ActiveTurnBehavior::Interrupt).await.unwrap();
-    until("the new answer", || m.timeline(&id, 0, 0).unwrap().1.len() == 4).await;
+    assert_eq!(
+        rows_again.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    m.send(&id, "after the restart", ActiveTurnBehavior::Interrupt)
+        .await
+        .unwrap();
+    until("the new answer", || {
+        m.timeline(&id, 0, 0).unwrap().1.len() == 4
+    })
+    .await;
     assert_eq!(m.timeline(&id, 0, 0).unwrap().1[2].seq, 3);
+}
+
+/// A swap is a fork that finishes the source chat: the new model carries the history *and*
+/// the visible timeline, is seeded with the history so its first answer reflects it, takes
+/// over the peer links, and the old chat is archived pointing at the continuation.
+#[tokio::test]
+async fn swap_carries_context_timeline_and_migrates_peers() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(
+        &dir,
+        vec![
+            Probe::new("probe-a", &RewindMode::ALL),
+            Probe::new("probe-b", &RewindMode::ALL),
+        ],
+    );
+
+    // Chat A on probe-a runs one turn; chat C stays on probe-a as the peer to migrate.
+    let a = m
+        .create(CreateRequest {
+            provider: "probe-a".into(),
+            cwd: "/tmp".into(),
+            prompt: Some("explain the bug".into()),
+            ..CreateRequest::default()
+        })
+        .await
+        .unwrap();
+    let a_id = a.id;
+    until("A idle", || {
+        m.snapshot(&a_id).unwrap().status == AgentStatus::Idle
+    })
+    .await;
+    let c = m
+        .create(CreateRequest {
+            provider: "probe-a".into(),
+            cwd: "/tmp".into(),
+            ..CreateRequest::default()
+        })
+        .await
+        .unwrap();
+    let c_id = c.id;
+    until("C idle", || {
+        m.snapshot(&c_id).unwrap().status == AgentStatus::Idle
+    })
+    .await;
+    m.link_peer(&owner(), &a_id, &c_id).unwrap();
+
+    // Swap A onto probe-b, asking the new model to continue with "now fix it".
+    let outcome = m
+        .swap(
+            &owner(),
+            &a_id,
+            SwapRequest {
+                provider: Some("probe-b".into()),
+                prompt: Some("now fix it".into()),
+                archive_source: true,
+                ..SwapRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let b_id = outcome.agent.id;
+    until("B idle", || {
+        m.snapshot(&b_id).unwrap().status == AgentStatus::Idle
+    })
+    .await;
+
+    assert_eq!(outcome.swapped_from, a_id);
+    assert!(outcome.archived_source, "the source chat was archived");
+    assert!(
+        outcome.item_count >= 2,
+        "the history carried A's turn: {}",
+        outcome.item_count
+    );
+
+    // The superseded chat is archived and points at the continuation.
+    let a_snap = m.snapshot(&a_id).unwrap();
+    assert!(a_snap.archived_at.is_some());
+    assert_eq!(
+        a_snap.labels.get(SWAPPED_TO_LABEL).map(String::as_str),
+        Some(b_id.as_str())
+    );
+
+    // The continuation carries the source's identity, runs on the new provider, and holds
+    // the history, the swap notice, and the new model's seeded answer.
+    let b_snap = m.snapshot(&b_id).unwrap();
+    assert_eq!(
+        b_snap.labels.get(SWAPPED_FROM_LABEL).map(String::as_str),
+        Some(a_id.as_str())
+    );
+    assert_eq!(b_snap.provider, "probe-b");
+
+    let rows = m.timeline(&b_id, 0, 0).unwrap().1;
+    let user_texts: Vec<String> = rows
+        .iter()
+        .filter_map(|r| match &r.item {
+            TimelineItem::UserMessage { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        user_texts.iter().any(|t| t.contains("explain the bug")),
+        "the source's visible history carried over: {user_texts:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|r| matches!(&r.item, TimelineItem::Notification { message, .. } if message.starts_with("Swapped model:"))),
+        "the swap notice is on the continuation's timeline"
+    );
+    assert!(
+        rows.iter().any(|r| matches!(
+            &r.item,
+            TimelineItem::AssistantMessage { text, .. }
+                if text.contains("re: ") && text.contains("<chat-history-summary>") && text.contains("now fix it")
+        )),
+        "the seed context reached the new model: it answered with the history and the prompt"
+    );
+
+    // The peer link moved from A to B: C now points at the continuation, not at the archived
+    // chat. (`is_peer_of` stays true for A because one side's label is enough; C's own list is
+    // what the migration rewrites.)
+    assert!(
+        m.is_peer_of(&b_id, &c_id),
+        "the swapped-in chat became C's peer"
+    );
+    let c_peers = m
+        .snapshot(&c_id)
+        .unwrap()
+        .labels
+        .get(PEERS_LABEL)
+        .cloned()
+        .unwrap_or_default();
+    let c_list: Vec<&str> = c_peers
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert!(
+        c_list.iter().any(|p| *p == b_id.as_str()),
+        "C's peers now name the continuation: {c_peers}"
+    );
+    assert!(
+        !c_list.iter().any(|p| *p == a_id.as_str()),
+        "C no longer names the archived chat: {c_peers}"
+    );
 }

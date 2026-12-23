@@ -55,7 +55,7 @@ pub use handoff::{
     CONTINUED_FROM_LABEL, CONTINUED_ON_LABEL, CONTINUED_PROVIDER_LABEL, HANDOFF_LABEL,
 };
 pub use ids::{ImportIds, NewId, StateId};
-pub use orch::{Caller, DEPTH_LABEL, MAX_DEPTH, MCP_TOKEN_LABEL, ORIGIN_LABEL};
+pub use orch::{Caller, DEPTH_LABEL, MAX_DEPTH, MCP_TOKEN_LABEL, ORIGIN_LABEL, PEERS_LABEL};
 pub use permissions::{
     ApprovalCandidate, ExternalRequest, PermissionView, Resolution, EXPIRED_MESSAGE,
 };
@@ -63,7 +63,10 @@ pub use pipeline::{
     AdoptTask, DeployRequest, LeaseRequest, MergeRequest, ReleaseRequest, StartTask, STALE_DAYS,
 };
 pub use provider_subagents::{Direction as SubagentDirection, SubagentTimeline};
-pub use rewind::{ForkOutcome, ForkRequest, RewindOutcome, RewindRequest};
+pub use rewind::{
+    ForkOutcome, ForkRequest, RewindOutcome, RewindRequest, SwapOutcome, SwapRequest,
+    SWAPPED_FROM_LABEL, SWAPPED_TO_LABEL,
+};
 pub use schedules::{owner_timezone, ScheduleInput, RUN_LABEL, SCHEDULE_LABEL};
 pub use search::{PromptEntry, SearchMatch, SearchResult};
 pub use work::{StartWork, WorkConfig, WorkList};

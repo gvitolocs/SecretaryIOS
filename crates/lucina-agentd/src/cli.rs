@@ -106,6 +106,16 @@ pub enum Command {
     Rewind(rewind::RewindArgs),
     /// Start a new agent from an agent's chat history (Lucina only)
     Fork(rewind::ForkArgs),
+    /// Move a chat onto another model as one continuous thread (Lucina only)
+    Swap(rewind::SwapArgs),
+    /// The chats an agent is linked with, both directions (Lucina only)
+    Peers(orch::PeersArgs),
+    /// Link two chats so they talk to each other (Lucina only)
+    LinkPeer(orch::LinkPeerArgs),
+    /// Cut the link between two chats (Lucina only)
+    UnlinkPeer(orch::UnlinkPeerArgs),
+    /// Carry one chat's news into another, optionally linking them (Lucina only)
+    Relay(orch::RelayArgs),
     /// Serve the agents' MCP tools on stdio (agentd attaches this to its agents)
     Mcp,
     /// Serve the Juno shell tool (`juno_bash`) on stdio, for CodeCor's Claude agents
@@ -1060,7 +1070,7 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
                             return Err(CmdError::new(
                                 "INVALID_PREAPPROVE",
                                 format!("Invalid --preapprove value: {g} (expected SERVER/TOOL)"),
-                            ))
+                            ));
                         }
                     }
                 }
@@ -1231,11 +1241,11 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
                     return Err(CmdError::new(
                         "CONFLICTING_PROMPT_INPUT",
                         "Provide exactly one of prompt argument, --prompt, or --prompt-file",
-                    ))
+                    ));
                 }
                 (Some(p), None) | (None, Some(p)) => p.clone(),
                 (None, None) => {
-                    return Err(CmdError::new("MISSING_PROMPT", "A prompt is required"))
+                    return Err(CmdError::new("MISSING_PROMPT", "A prompt is required"));
                 }
             };
             let agent = resolve(&client, &a.id).await?;
@@ -1278,7 +1288,14 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
             let agents = targets(&client, a).await?;
             if let [one] = agents.as_slice() {
                 if one["provider"] == SESSION_PROVIDER {
-                    return Err(CmdError::new("NOT_SUPERVISED", format!("{} is a Claude session on {}, not a run Lucina Agents supervises: it can't be stopped from here. `lagent send` leaves it a message.", s(&one["id"]).chars().take(7).collect::<String>(), s(&one["host"]))));
+                    return Err(CmdError::new(
+                        "NOT_SUPERVISED",
+                        format!(
+                            "{} is a Claude session on {}, not a run Lucina Agents supervises: it can't be stopped from here. `lagent send` leaves it a message.",
+                            s(&one["id"]).chars().take(7).collect::<String>(),
+                            s(&one["host"])
+                        ),
+                    ));
                 }
             }
             let mut stopped = Vec::new();
@@ -1330,8 +1347,12 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
             let result = match state["status"].as_str() {
                 Some("timeout") => {
                     let msg = match &label {
-                        Some(l) => format!("Agent did not finish within {l}. Run `lagent wait {id}` again to keep waiting."),
-                        None => format!("Agent wait timed out. Run `lagent wait {id}` again to keep waiting."),
+                        Some(l) => format!(
+                            "Agent did not finish within {l}. Run `lagent wait {id}` again to keep waiting."
+                        ),
+                        None => format!(
+                            "Agent wait timed out. Run `lagent wait {id}` again to keep waiting."
+                        ),
                     };
                     json!({"agentId": id, "status": "timeout", "message": with_recent(msg)})
                 }
@@ -1404,7 +1425,7 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
                 {
                     Ok(_) => deleted.push(Value::String(id)),
                     Err(e) if only && agent["provider"] == SESSION_PROVIDER => {
-                        return Err(CmdError::new("NOT_SUPERVISED", e.to_string()))
+                        return Err(CmdError::new("NOT_SUPERVISED", e.to_string()));
                     }
                     Err(e) => eprintln!(
                         "Warning: Failed to delete agent {}: {e}",
@@ -1622,6 +1643,11 @@ pub async fn run(cli: &Cli) -> Result<Output, CmdError> {
         Command::Detach { id } => orch::detach(&client, id).await,
         Command::Rewind(a) => rewind::rewind(&client, a).await,
         Command::Fork(a) => rewind::fork(&client, a).await,
+        Command::Swap(a) => rewind::swap(&client, a).await,
+        Command::Peers(a) => orch::peers(&client, a).await,
+        Command::LinkPeer(a) => orch::link_peer(&client, a).await,
+        Command::UnlinkPeer(a) => orch::unlink_peer(&client, a).await,
+        Command::Relay(a) => orch::relay(&client, a).await,
         Command::Mcp => {
             crate::mcp::serve(client)
                 .await

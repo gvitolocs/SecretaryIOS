@@ -197,10 +197,34 @@ fn thread_request(
 
 pub fn modes() -> Vec<AgentMode> {
     vec![
-        mode("auto", "Default Permissions", "Edit files and run commands with Codex's default approval flow.", "Shield", "moderate"),
-        mode("auto-review", "Auto-review", "Same workspace-write permissions as Default, but eligible `on-request` approvals are routed through the auto-reviewer subagent.", "ShieldCheck", "moderate"),
-        mode("read-only", "Read Only", "Read files and answer; every change needs approval.", "Eye", "safe"),
-        mode("full-access", "Full Access", "Edit files, run commands, and access the network without additional prompts.", "ShieldOff", "dangerous"),
+        mode(
+            "auto",
+            "Default Permissions",
+            "Edit files and run commands with Codex's default approval flow.",
+            "Shield",
+            "moderate",
+        ),
+        mode(
+            "auto-review",
+            "Auto-review",
+            "Same workspace-write permissions as Default, but eligible `on-request` approvals are routed through the auto-reviewer subagent.",
+            "ShieldCheck",
+            "moderate",
+        ),
+        mode(
+            "read-only",
+            "Read Only",
+            "Read files and answer; every change needs approval.",
+            "Eye",
+            "safe",
+        ),
+        mode(
+            "full-access",
+            "Full Access",
+            "Edit files, run commands, and access the network without additional prompts.",
+            "ShieldOff",
+            "dangerous",
+        ),
     ]
 }
 
@@ -995,7 +1019,7 @@ mod tests {
             server["tools"]["create_agent"],
             json!({"approval_mode": "approve"})
         );
-        assert_eq!(server["enabled_tools"].as_array().unwrap().len(), 15);
+        assert_eq!(server["enabled_tools"].as_array().unwrap().len(), 16);
         // Resume carries the same override and the thread id.
         let (method, p) = thread_request("/w", preset, None, Some("t9"), Some(cfg));
         assert_eq!((method, &p["threadId"]), ("thread/resume", &json!("t9")));
