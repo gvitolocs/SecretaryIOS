@@ -40,7 +40,9 @@ impl ClaudeCli {
         ];
         match job.isolation {
             // Fenced in by bubblewrap: it may work freely inside the sandbox.
-            Isolation::Bwrap => a.push("--dangerously-skip-permissions".into()),
+            // (`Locked` is fenced harder still; the API agents never run under it,
+            // but the arm keeps the match total.)
+            Isolation::Bwrap | Isolation::Locked => a.push("--dangerously-skip-permissions".into()),
             // Unfenced (tests, or isolation off): read-only tools only.
             Isolation::None => {
                 a.push("--allowedTools".into());

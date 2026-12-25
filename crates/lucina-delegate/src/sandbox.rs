@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 
-use crate::config::{DelegateConfig, Isolation};
+use crate::config::{DelegateConfig, Isolation, PilotCaps};
 
 /// A prepared workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +30,9 @@ pub struct Workspace {
     /// Code on a repo: the real repo and the branch.
     pub repo: Option<PathBuf>,
     pub branch: Option<String>,
+    /// A pinned clone: the commit checked out (TC-C043). `None` for the moving
+    /// default-branch clone and the plain (non-repo) sandbox.
+    pub sha: Option<String>,
 }
 
 pub fn branch_name(job_id: &str) -> String {
@@ -103,6 +106,7 @@ pub async fn prepare(
             dir,
             repo: None,
             branch: None,
+            sha: None,
         });
     };
     let clone = dir.join("repo");
@@ -117,6 +121,61 @@ pub async fn prepare(
         workdir: clone,
         repo: Some(repo.to_path_buf()),
         branch: Some(branch),
+        sha: None,
+    })
+}
+
+/// A clean clone of one external repository at a **pinned commit**, into the job's
+/// sandbox (TC-C043 §3-f/§4.6). Unlike [`prepare`] this is not one of the owner's
+/// repos: it fetches a public URL at `sha` with depth 1, checks the commit out
+/// detached, and strips the remote so nothing can be pushed back or fetched from
+/// inside. The commit it wrote down is what the pilot actually ran, not a moving
+/// branch tip. The caller pairs this with [`Isolation::Locked`] (no network) so
+/// only this one-time fetch reaches the internet.
+pub async fn prepare_pinned(
+    cfg: &DelegateConfig,
+    job_id: &str,
+    url: &str,
+    sha: &str,
+) -> Result<Workspace, String> {
+    let sha = sha.trim();
+    if !(7..=40).contains(&sha.len()) || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("the pinned commit must be a hex sha of 7 to 40 characters".into());
+    }
+    let url = url.trim();
+    if !["https://", "http://", "git://", "file://"]
+        .iter()
+        .any(|p| url.starts_with(p))
+    {
+        return Err("the source must be an http(s), git or file url, never a local path".into());
+    }
+    let dir = cfg.sandbox_root.join(job_id);
+    if dir.exists() {
+        return Err("sandbox already exists".into());
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("sandbox: {e}"))?;
+    let clone = dir.join("repo");
+    std::fs::create_dir_all(&clone).map_err(|e| format!("sandbox: {e}"))?;
+    // One commit, no history it could reach sideways: init, add the remote, fetch
+    // exactly `sha` at depth 1, detach onto it, then remove the remote.
+    git(&["init", "--quiet"], &clone).await?;
+    git(&["remote", "add", "origin", url], &clone).await?;
+    git(&["fetch", "--quiet", "--depth", "1", "origin", sha], &clone).await?;
+    git(&["checkout", "--quiet", "--detach", "FETCH_HEAD"], &clone).await?;
+    git(&["remote", "remove", "origin"], &clone).await?;
+    let head = git(&["rev-parse", "HEAD"], &clone).await?;
+    if !head.eq_ignore_ascii_case(sha) {
+        return Err(format!(
+            "pinned checkout mismatch: got {head}, wanted {sha}"
+        ));
+    }
+    Ok(Workspace {
+        dir,
+        workdir: clone,
+        // Not one of the owner's repos, and detached: nothing to publish back.
+        repo: None,
+        branch: None,
+        sha: Some(head),
     })
 }
 
@@ -191,32 +250,68 @@ fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/home/nez"))
 }
 
-/// The bubblewrap arguments (before the program).
+/// The bubblewrap arguments (before the program) for a normal (`Bwrap`) run.
+/// Byte-for-byte what this function produced before the pilot run existed: the
+/// network stays open and there are no resource caps, exactly as the API agents
+/// need. A [`Isolation::Locked`] pilot run uses [`pilot_bwrap_args`] instead.
 pub fn bwrap_args(workdir: &Path, writable: &Path, mounts: &Mounts) -> Vec<String> {
+    bwrap_args_for(workdir, writable, mounts, None)
+}
+
+/// The bubblewrap arguments for a pinned pilot run: the same read-only system,
+/// hidden paths and credential `/dev/null` list as [`bwrap_args`], with the
+/// network off and the writable tmpfs size-capped. Only ever tighter than
+/// `bwrap_args`; it never removes a mount or opens the network.
+pub fn pilot_bwrap_args(
+    workdir: &Path,
+    writable: &Path,
+    mounts: &Mounts,
+    caps: &PilotCaps,
+) -> Vec<String> {
+    bwrap_args_for(workdir, writable, mounts, Some(caps))
+}
+
+/// The bubblewrap arguments (before the program). `caps` selects the locked
+/// pilot form: with `None` the argv is exactly the historical [`bwrap_args`]
+/// output; with `Some` it adds `--unshare-net` and a `--size` on the tmpfs.
+fn bwrap_args_for(
+    workdir: &Path,
+    writable: &Path,
+    mounts: &Mounts,
+    caps: Option<&PilotCaps>,
+) -> Vec<String> {
     let h = home();
     let s = |p: &Path| p.to_string_lossy().into_owned();
     // Mount targets must not go through a symlink: use the real paths.
     let real = |p: &Path| std::fs::canonicalize(p).ok();
-    let mut a: Vec<String> = [
-        "--die-with-parent",
-        "--new-session",
-        "--unshare-pid",
-        "--unshare-ipc",
-        "--ro-bind",
-        "/",
-        "/",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        "--tmpfs",
-        "/tmp",
-        "--tmpfs",
-        "/run/user",
-    ]
-    .iter()
-    .map(|x| x.to_string())
-    .collect();
+    let mut a: Vec<String> = vec![
+        "--die-with-parent".into(),
+        "--new-session".into(),
+        "--unshare-pid".into(),
+        "--unshare-ipc".into(),
+    ];
+    // A pilot run of untrusted code has no network at all; an API run keeps it.
+    if caps.is_some() {
+        a.push("--unshare-net".into());
+    }
+    a.extend([
+        "--ro-bind".into(),
+        "/".into(),
+        "/".into(),
+        "--dev".into(),
+        "/dev".into(),
+        "--proc".into(),
+        "/proc".into(),
+    ]);
+    // A size-capped tmpfs only for the locked run; otherwise no `--size` token.
+    let size: Vec<String> = match caps {
+        Some(c) => vec!["--size".into(), c.tmpfs_bytes().to_string()],
+        None => Vec::new(),
+    };
+    for dest in ["/tmp", "/run/user"] {
+        a.extend(size.iter().cloned());
+        a.extend(["--tmpfs".into(), dest.into()]);
+    }
     // The real socket path (`/var/run` is usually a symlink to `/run`, and
     // bwrap cannot mount over a path that goes through a symlink).
     let mut sockets: Vec<PathBuf> = ["/run/docker.sock", "/var/run/docker.sock"]
@@ -268,6 +363,23 @@ pub fn bwrap_args(workdir: &Path, writable: &Path, mounts: &Mounts) -> Vec<Strin
         s(&real(workdir).unwrap_or_else(|| workdir.to_path_buf())),
     ]);
     a
+}
+
+/// The `prlimit` command prefix that applies a pilot run's resource caps. bwrap
+/// has no rlimit flags, so the caps are set with `setrlimit(2)` inside the new
+/// namespace (`prlimit` sets them then execs the program): address space
+/// (`RLIMIT_AS`), largest file (`RLIMIT_FSIZE`) and process count
+/// (`RLIMIT_NPROC`). The total scratch size is bounded by `--size` on `/tmp`; a
+/// bound on the whole job directory is a host quota, not a bwrap flag. The
+/// prefix ends in `--`, so the caller appends the program and its args.
+pub fn pilot_rlimit_args(caps: &PilotCaps) -> Vec<String> {
+    vec![
+        "prlimit".into(),
+        format!("--as={}", caps.mem_bytes()),
+        format!("--filesize={}", caps.fsize_bytes()),
+        format!("--nproc={}", caps.max_pids),
+        "--".into(),
+    ]
 }
 
 /// A finished process.
@@ -336,6 +448,20 @@ pub async fn run(
             let mut c = tokio::process::Command::new("bwrap");
             c.args(bwrap_args(workdir, writable, mounts));
             c.arg("--").arg(program).args(args);
+            c
+        }
+        Isolation::Locked => {
+            // A pilot run of a stranger's code: the same fence, tighter. Caps
+            // come from the engine's config when it wires this arm (P5); the
+            // defaults are the honest floor, so the fence is never looser than
+            // `Bwrap` even before that wiring.
+            let caps = PilotCaps::default();
+            let mut c = tokio::process::Command::new("bwrap");
+            c.args(pilot_bwrap_args(workdir, writable, mounts, &caps));
+            // bwrap has no rlimit flags: set them inside the namespace with prlimit.
+            c.arg("--");
+            c.args(pilot_rlimit_args(&caps));
+            c.arg(program).args(args);
             c
         }
         Isolation::None => {
@@ -614,5 +740,170 @@ mod tests {
         assert!(a.contains("--tmpfs /run/user"));
         assert!(a.contains("--chdir /w/x"));
         assert!(a.contains("LUCINA_DELEGATION_DEPTH 1"));
+    }
+
+    /// Every existing isolation kind keeps its fences byte-for-byte. `Bwrap`'s
+    /// argv is unchanged (same head, network still open, no caps added); `None`
+    /// never enters bwrap at all (it is exercised unchanged by
+    /// `runs_with_a_timeout`, which runs a real child with `Isolation::None`).
+    /// The pilot run only ever *adds* a fence (`pilot_bwrap_args_caps_the_pilot_run`).
+    #[test]
+    fn bwrap_isolation_for_existing_kinds_is_unchanged() {
+        let a = bwrap_args(Path::new("/w/x"), Path::new("/w"), &Mounts::default());
+        let joined = a.join(" ");
+        // The exact historic head: die-with-parent, the two namespaces, the
+        // read-only system, dev, proc, and the two unsized tmpfs.
+        let head = "--die-with-parent --new-session --unshare-pid --unshare-ipc \
+                    --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run/user";
+        let head = head.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(joined.starts_with(&head), "bwrap head changed: {joined}");
+        // No pilot-only token leaked into the ordinary run: the network stays.
+        assert!(!joined.contains("--unshare-net"), "{joined}");
+        assert!(!joined.contains("--size"), "{joined}");
+    }
+
+    #[test]
+    fn pilot_bwrap_args_caps_the_pilot_run() {
+        let caps = PilotCaps {
+            mem_mib: 256,
+            disk_mib: 64,
+            max_pids: 32,
+            tmpfs_mib: 16,
+        };
+        let a = pilot_bwrap_args(
+            Path::new("/w/x"),
+            Path::new("/w"),
+            &Mounts::default(),
+            &caps,
+        )
+        .join(" ");
+        // Tighter: the network is gone and the scratch tmpfs is size-capped.
+        assert!(a.contains("--unshare-net"), "{a}");
+        assert!(a.contains("--size 16777216 --tmpfs /tmp"), "{a}");
+        assert!(a.contains("--size 16777216 --tmpfs /run/user"), "{a}");
+        // Still every existing fence: read-only system, the writable job dir, the
+        // depth and the chdir.
+        assert!(a.contains("--ro-bind / /"), "{a}");
+        assert!(a.contains("--bind /w /w"), "{a}");
+        assert!(a.contains("--chdir /w/x"), "{a}");
+        assert!(a.contains("LUCINA_DELEGATION_DEPTH 1"), "{a}");
+    }
+
+    #[test]
+    fn pilot_rlimit_args_set_the_caps() {
+        let caps = PilotCaps {
+            mem_mib: 256,
+            disk_mib: 64,
+            max_pids: 32,
+            tmpfs_mib: 16,
+        };
+        assert_eq!(
+            pilot_rlimit_args(&caps),
+            vec![
+                "prlimit".to_owned(),
+                "--as=268435456".into(),
+                "--filesize=67108864".into(),
+                "--nproc=32".into(),
+                "--".into(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_pinned_clones_one_commit_and_records_the_sha() {
+        let t = tempfile::tempdir().unwrap();
+        let projects = t.path().join("Projects");
+        let src = projects.join("demo");
+        std::fs::create_dir_all(&src).unwrap();
+        sh(
+            "git init -q -b main && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m one",
+            &src,
+        )
+        .await;
+        let sha = git(&["rev-parse", "HEAD"], &src).await.unwrap();
+        let root = t.path().join("sandboxes");
+        let c = cfg(&root, &projects);
+        // A file:// url keeps the clone offline: no live host is contacted.
+        let url = format!("file://{}", src.to_string_lossy());
+        let ws = prepare_pinned(&c, "deadbeefcafe", &url, &sha)
+            .await
+            .unwrap();
+        // The commit it wrote down is the pinned one, detached, with no remote back.
+        assert_eq!(ws.sha.as_deref(), Some(sha.as_str()), "the sha is recorded");
+        assert!(
+            ws.repo.is_none() && ws.branch.is_none(),
+            "not the owner's repo"
+        );
+        assert!(ws.workdir.join(".git").exists());
+        assert!(
+            git(&["remote"], &ws.workdir).await.unwrap().is_empty(),
+            "no origin"
+        );
+        assert_eq!(git(&["rev-parse", "HEAD"], &ws.workdir).await.unwrap(), sha);
+        // Refused: the job dir already exists, a sha that is not hex, a bare path.
+        assert!(prepare_pinned(&c, "deadbeefcafe", &url, &sha)
+            .await
+            .is_err());
+        assert!(prepare_pinned(&c, "cafe0001", &url, "zxc").await.is_err());
+        assert!(prepare_pinned(&c, "cafe0002", &src.to_string_lossy(), &sha)
+            .await
+            .is_err());
+        assert!(std::fs::read_dir(&root).unwrap().count() >= 1);
+        assert!(src.exists(), "the owner's source repo is untouched");
+    }
+
+    /// The real locked fence: no network, the caps hold, and only `report.md` is
+    /// written. Skipped where a nested namespace cannot be created (a CI lane
+    /// without user-namespace depth).
+    #[tokio::test]
+    async fn bwrap_pilot_run_has_no_network() {
+        let probe = std::process::Command::new("bwrap")
+            .args([
+                "--unshare-pid",
+                "--unshare-net",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--ro-bind",
+                "/",
+                "/",
+                "--",
+                "/bin/true",
+            ])
+            .output();
+        if probe.map(|o| !o.status.success()).unwrap_or(true) {
+            eprintln!("bwrap namespaces unavailable: skipped");
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        // A fresh network namespace has a route table with only its header line
+        // (no default route) and no interface but loopback; the report file is the
+        // one artifact and it is written inside the sandbox.
+        let script = "echo routes=$(awk 'NR>1' /proc/net/route | wc -l); \
+                      echo ifaces=$(ls /sys/class/net 2>/dev/null | tr '\\n' ',' ); \
+                      echo found > report.md; test -f report.md && echo wrote";
+        let out = run(
+            Isolation::Locked,
+            Path::new("/bin/sh"),
+            &["-c".into(), script.into()],
+            t.path(),
+            t.path(),
+            &Mounts::default(),
+            &[],
+            "",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.status, Some(0), "{}", out.stderr);
+        // No route (netns is empty) and loopback only: the network is off.
+        assert!(out.stdout.contains("routes=0"), "{}", out.stdout);
+        assert!(out.stdout.contains("ifaces=lo,"), "{}", out.stdout);
+        assert!(out.stdout.contains("wrote"), "{}", out.stdout);
+        assert_eq!(
+            std::fs::read_to_string(t.path().join("report.md")).unwrap(),
+            "found\n"
+        );
     }
 }

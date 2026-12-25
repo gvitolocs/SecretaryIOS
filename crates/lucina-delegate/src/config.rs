@@ -20,10 +20,63 @@ fn home() -> PathBuf {
 #[serde(rename_all = "lowercase")]
 pub enum Isolation {
     /// bubblewrap: read-only system, the sandbox dir writable, other repos,
-    /// SSH keys, `~/.config`, systemd and docker hidden (default).
+    /// SSH keys, `~/.config`, systemd and docker hidden (default). Network stays
+    /// (the agents need their APIs).
     Bwrap,
+    /// bubblewrap **and tighter**: the same mounts, hidden paths and credential
+    /// `/dev/null` list as [`Isolation::Bwrap`], plus no network at all
+    /// (`--unshare-net`) and hard resource caps (a size-capped tmpfs and
+    /// `RLIMIT_AS`/`RLIMIT_FSIZE`/`RLIMIT_NPROC` set with `prlimit`). What a
+    /// pilot run of a stranger's repository gets (TC-C043): it may clone, read
+    /// and run the author's own test, but it cannot phone home, install, or run
+    /// away with the machine. Never chosen for an API agent (those need
+    /// network); only the pinned pilot run uses it.
+    Locked,
     /// No isolation (tests). Code tasks are refused in this mode.
     None,
+}
+
+/// Caps for an [`Isolation::Locked`] pilot run: a clean clone under a memory,
+/// disk and process limit with no network. A runaway guard for untrusted code,
+/// not a budget; ignored by [`Isolation::Bwrap`] and [`Isolation::None`]. Time
+/// is capped separately by [`DelegateConfig::timeout`] (the engine's
+/// `ajob.timeout`), so it is not repeated here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PilotCaps {
+    /// Address space per process (`RLIMIT_AS`), MiB.
+    pub mem_mib: u64,
+    /// Largest single file it may write (`RLIMIT_FSIZE`), MiB.
+    pub disk_mib: u64,
+    /// Most processes / PIDs it may have (`RLIMIT_NPROC`).
+    pub max_pids: u64,
+    /// Size of the tmpfs mounted over the sandbox's `/tmp` (`--size`), MiB.
+    pub tmpfs_mib: u64,
+}
+
+impl Default for PilotCaps {
+    fn default() -> Self {
+        // A small home server has room for exactly one cautious stranger: a few
+        // GiB, no fork bomb, a capped scratch tmpfs.
+        Self {
+            mem_mib: 8192,
+            disk_mib: 2048,
+            max_pids: 256,
+            tmpfs_mib: 512,
+        }
+    }
+}
+
+impl PilotCaps {
+    pub fn mem_bytes(&self) -> u64 {
+        self.mem_mib.saturating_mul(1 << 20)
+    }
+    pub fn fsize_bytes(&self) -> u64 {
+        self.disk_mib.saturating_mul(1 << 20)
+    }
+    pub fn tmpfs_bytes(&self) -> u64 {
+        self.tmpfs_mib.saturating_mul(1 << 20)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,6 +266,9 @@ pub struct DelegateConfig {
     /// Code tasks may name a repo only under these roots (it is cloned into the sandbox).
     pub allowed_repo_roots: Vec<PathBuf>,
     pub isolation: Isolation,
+    /// Caps applied only under [`Isolation::Locked`] (a pilot run). `Bwrap` and
+    /// `None` ignore this field, so existing runs are untouched.
+    pub pilot_caps: PilotCaps,
     /// Self-review: one JSON-mode model call before each delegation.
     pub judge: bool,
     pub judge_timeout_secs: u64,
@@ -237,6 +293,7 @@ impl Default for DelegateConfig {
             sandbox_root: home().join("scratch/lucina-delegate"),
             allowed_repo_roots: vec![home().join("Projects")],
             isolation: Isolation::Bwrap,
+            pilot_caps: PilotCaps::default(),
             judge: true,
             judge_timeout_secs: 25,
             state_path: None,
@@ -326,6 +383,20 @@ mod tests {
         assert_eq!(c.mistral.max_tokens, 2000);
         std::fs::write(&p, "nope = 1\n").unwrap();
         assert!(DelegateConfig::load(Some(&p), dir.path()).is_err());
+        // The pilot caps default; an old file with no `[pilot_caps]` keeps them,
+        // a set one overrides only the keys it names.
+        let d = PilotCaps::default();
+        std::fs::write(&p, "isolation = \"locked\"\n").unwrap();
+        let c = DelegateConfig::load(Some(&p), dir.path()).unwrap();
+        assert_eq!(c.isolation, Isolation::Locked);
+        assert_eq!(c.pilot_caps, d);
+        std::fs::write(&p, "[pilot_caps]\nmem_mib = 1024\n").unwrap();
+        let c = DelegateConfig::load(Some(&p), dir.path()).unwrap();
+        assert_eq!(c.pilot_caps.mem_mib, 1024);
+        assert_eq!(c.pilot_caps.tmpfs_mib, d.tmpfs_mib);
+        assert_eq!(c.pilot_caps.mem_bytes(), 1024 << 20);
+        std::fs::write(&p, "[pilot_caps]\nnope = 1\n").unwrap();
+        assert!(DelegateConfig::load(Some(&p), dir.path()).is_err());
     }
 
     #[test]
@@ -341,5 +412,9 @@ mod tests {
         assert_eq!(c.chatgpt.codex_model, d.chatgpt.codex_model);
         assert_eq!(c.grok.bot, d.grok.bot);
         assert_eq!(c.isolation, Isolation::Bwrap);
+        assert_eq!(
+            c.pilot_caps, d.pilot_caps,
+            "the example keeps the pilot caps"
+        );
     }
 }
