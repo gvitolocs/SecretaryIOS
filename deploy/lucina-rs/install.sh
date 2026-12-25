@@ -32,6 +32,16 @@ mkdir -p "$UNITS" /home/nez/Projects/Lucina/data/lucina-rs
 CATALOG=/home/nez/Projects/Lucina/data/shopping-catalog.v1.json
 install -m 0664 "$REPO/assets/catalog/catalog.v1.json" "$CATALOG.new"
 mv -f "$CATALOG.new" "$CATALOG"
+# The house facts sheet (crates/lucina-server/src/facts.rs) is host config, not repo content: the
+# tree keeps only its shape (deploy/facts/lucina-house.example.json) and the server reads
+# <data dir>/lucina-house.json. Seed it once, over nothing — the file the owner wrote, and every
+# model list `refresh` rewrote into it, must survive a deploy. LUCINA_HOUSE_FACTS_DIR names another
+# directory than the data dir.
+FACTS=/home/nez/Projects/Lucina/data/lucina-house.json
+if [ ! -e "$FACTS" ]; then
+  install -m 0600 "$REPO/deploy/facts/lucina-house.example.json" "$FACTS"
+  echo "install.sh: $FACTS is the invented example; replace its values with this house's before the sheet is trusted" >&2
+fi
 
 install -m 0644 "$REPO/deploy/lucina-rs.service" "$REPO/deploy/lucina-rs-health.service" "$REPO/deploy/lucina-rs-health.timer" "$UNITS/"
 # The watchdog and the maintenance marker are part of this deploy too: nezopt runs the copies in

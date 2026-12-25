@@ -112,9 +112,15 @@ runs beside it does not fail at once: the other job is denied and shows it as
 `budget: held …` in its own log.
 
 These machine facts (the card, this budget, the leases, the runtimes and the gateways) have one
-reviewed source, [`deploy/facts/lucina-house.json`](../deploy/facts/lucina-house.json); this section
-and `crates/lucina-server/src/device.rs` (`MACHINES`) are its two documented consumers, and a test
-(`cargo test -p lucina-server --lib facts`) keeps the device summary from drifting away from the file.
+reviewed source: `lucina-house.json` **in the server's data directory** — host config, so it is not
+repo content and `deploy/facts/lucina-house.example.json` is only its shape with invented values.
+`install.sh` copies that example into the data directory over nothing, and `LUCINA_HOUSE_FACTS_DIR`
+names another directory. `crates/lucina-server/src/facts.rs` reads it and `refresh` rewrites only a
+gateway's `models` and its `refreshed_at`, inside the file's own text; `house_facts` renders the sheet
+and says how old each list is, and the standing boundaries in its `## Boundaries` come from code, not
+from the file.
+This section and `crates/lucina-server/src/device.rs` (`MACHINES`) are its two documented consumers,
+and `cargo test -p lucina-server --lib facts` keeps the example a shape and the refresh honest.
 
 ## 4 · `~/bin/llama-server-qwen-proxy.py` — the gateway
 

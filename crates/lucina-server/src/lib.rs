@@ -636,16 +636,13 @@ impl AppState {
                 .expect("web_extract registers");
         }
         // The house facts sheet (§3-e): machines, runtimes, gateways, GPU budget,
-        // boundaries — read-only, the reviewed file is the single source.
+        // boundaries — read-only, and the owner's own house (F6: `NO_MCP_TOOLS`).
+        // The file is host config in the data directory, seeded by the installer;
+        // `LUCINA_HOUSE_FACTS_DIR` names another one (F1).
         if cfg.tools.allows("house_facts") {
-            let dir = std::env::var("LUCINA_HOUSE_FACTS_DIR")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|_| {
-                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/facts")
-                });
             registry
                 .register(Arc::new(lucina_tools::tools::house::HouseFactsTool {
-                    dir,
+                    dir: facts::facts_dir(&cfg.data_dir),
                 }))
                 .expect("house_facts registers");
         }
