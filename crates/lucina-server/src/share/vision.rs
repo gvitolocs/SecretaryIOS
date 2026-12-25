@@ -1084,13 +1084,6 @@ async fn qoder_look(st: &AppState, jpg: &Path, timing: &ShareTiming) -> Option<P
     let Some(qoder) = st.qoder.clone() else {
         return None;
     };
-    let copied = match PrivatePicture::copy(st, jpg).await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(error = %e, "the picture could not be copied for Qoder");
-            return None;
-        }
-    };
     // The subprocess is given a configuration home it owns alone, and none of the server's environment
     // (finding 2); a home that cannot be trusted keeps the picture on this machine.
     let Some(config_dir) = picture_config_dir(&st.cfg.data_dir) else {
@@ -1098,8 +1091,19 @@ async fn qoder_look(st: &AppState, jpg: &Path, timing: &ShareTiming) -> Option<P
     };
     let prompt = format!("{PROMPT}\n\n{QODER_CLOSE_INSTRUCTIONS}");
     let phase = timing.begin("vision_qoder", true);
+    // The copy is made inside the slot, not before it (finding 3): the first copy of a state removes
+    // everything the private directory holds, and a share read and a library read run in one state — so a
+    // copy that existed while the slot was somebody else's could be swept out from under its own call.
+    // One slot, one copy, one call, and the copy is gone before the slot is handed on.
     let answer = match st.share.picture_call.acquire().await {
         Ok(permit) => {
+            let copied = match PrivatePicture::copy(st, jpg).await {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(error = %e, "the picture could not be copied for Qoder");
+                    return None;
+                }
+            };
             let r = qoder
                 .read_picture(
                     &prompt,
@@ -1108,6 +1112,7 @@ async fn qoder_look(st: &AppState, jpg: &Path, timing: &ShareTiming) -> Option<P
                     st.cfg.share.vision_qoder_timeout,
                 )
                 .await;
+            drop(copied);
             drop(permit);
             r
         }
@@ -2532,6 +2537,58 @@ mod picture_tests {
             0,
             "the cloud reader ran with a configuration home somebody else planted"
         );
+    }
+
+    /// Finding 3: the copy belongs to the call, so it is made only once the call holds the one picture
+    /// slot. A copy made before the slot is a copy a sibling call's first sweep can delete out from under
+    /// it — and a share read and a library read do run in one state.
+    #[tokio::test]
+    async fn a_picture_is_copied_only_while_the_call_holds_the_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_reader().await;
+        let (cli, log) = fake_cli(dir.path(), "qodercli", &cli_line(QODER_ANSWER, "0"));
+        let st = app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let jpg = picture(dir.path());
+        let copies = dir.path().join("vision-qoder");
+        // Somebody else holds the only slot: this call may wait, and until it holds the slot there must be
+        // nothing in the private directory for a sweep to find.
+        let slot = st.share.picture_call.acquire().await.unwrap();
+        let reading = tokio::spawn({
+            let st = st.clone();
+            let jpg = jpg.clone();
+            let timing = ShareTiming::new("held-slot");
+            async move {
+                read_picture(
+                    &st,
+                    &jpg,
+                    &jpg,
+                    "what did I spend",
+                    "total.png",
+                    "TOTAL 12.50",
+                    true,
+                    true,
+                    &timing,
+                )
+                .await
+            }
+        });
+        for _ in 0..50 {
+            assert_eq!(
+                kept(&copies),
+                0,
+                "a picture was copied for a call that does not hold the slot"
+            );
+            assert_eq!(calls(&log), 0, "the cloud reader ran without the slot");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(slot);
+        let p = tokio::time::timeout(Duration::from_secs(20), reading)
+            .await
+            .expect("the call went on as soon as the slot came free")
+            .unwrap();
+        assert_eq!(p.reader, Reader::Qoder, "{:?}", p.warning);
+        assert_eq!(calls(&log), 1, "the picture was read twice for one call");
+        assert_eq!(kept(&copies), 0, "the copy outlived the call");
     }
 
     /// Every rule that marks a picture private, and the local reader alone for each of them: the fake

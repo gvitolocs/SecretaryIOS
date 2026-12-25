@@ -196,8 +196,9 @@ pub struct ShareRuntime {
     qoder_pictures_down: AtomicBool,
     /// Picture calls that timed out one after the other; the second one says Qoder cannot read here.
     qoder_picture_timeouts: AtomicUsize,
-    /// One Qoder picture call at a time: the copies of the private directory are pruned by age while a
-    /// call is in flight, and one bad call says nothing about the next one being asked in parallel.
+    /// One Qoder picture call at a time, and the copy is made inside that slot: the first copy of a state
+    /// sweeps the private directory clean, so no other call's copy may be in it (finding 3). One bad call
+    /// says nothing about the next one being asked in parallel.
     picture_call: Semaphore,
     /// This state's first picture copy has swept the directory of what an earlier run left behind.
     picture_swept: AtomicBool,
