@@ -2254,6 +2254,20 @@ fn reminder_question(message: &str) -> String {
     .to_owned()
 }
 
+/// The fall-through of a `schedule_reminder` turn that resolved to nothing, when the message asks
+/// something: the answer to *that* with the reminder offered in one clause, never the scheduling
+/// prompt. An empty answer (the model failed) still asks, so the turn is never a dead end either way.
+fn reminder_dead_end(message: &str, answer: &str) -> String {
+    if answer.trim().is_empty() {
+        return reminder_question(message);
+    }
+    let offer = match lucina_intent::calendar::guess_lang(message) {
+        "da" => "Skal jeg minde dig om noget ud af det, så sig hvad og hvornår.",
+        _ => "If you wanted a reminder out of that, tell me what and when and I'll set it.",
+    };
+    format!("{}\n\n{offer}", answer.trim())
+}
+
 /// The reminder write of a turn: the JSON planner's `schedule_reminder` and the voice fast path
 /// (`voice_fast`) both go through it.
 async fn create_turn_reminder(
@@ -2833,6 +2847,22 @@ async fn json_turn_planner(
         };
         // Never a dead end: he gets a question he can answer, and the next turn sees this one.
         let Some((text, due)) = resolved else {
+            // A message that only names a clock time inside a question is not an unfinished
+            // reminder: answer what he asked and offer the reminder as a clause (2026-12-25).
+            if lucina_intent::heuristics::looks_like_question(&t.message) {
+                let answer =
+                    t.st.planner
+                        .generate_reply(
+                            &t.input(memory, t.platform_label()),
+                            &t.extra_system,
+                            "",
+                            "reply",
+                        )
+                        .await
+                        .unwrap_or_default();
+                return Finish::reply(reminder_dead_end(&t.message, &answer), &action)
+                    .with("[reminder unclear: answered the question]", None);
+            }
             return Finish::reply(reminder_question(&t.message), &action)
                 .with("[reminder unclear: asked when]", None);
         };
@@ -4244,6 +4274,27 @@ mod tests {
         .unwrap();
         assert_eq!(due, "2026-10-21T17:00:00.000Z");
         assert!(resolve_reminder("boh", &json!({}), &o).is_none());
+    }
+
+    /// The 2026-12-25 consult message: a `schedule_reminder` turn that resolved to nothing answers
+    /// the question, with the reminder offered as a clause, instead of asking when.
+    #[test]
+    fn an_unresolved_reminder_that_asks_something_is_answered() {
+        let q = "is that the post you shared on iOS at 13:51 today?";
+        assert_eq!(
+            reminder_dead_end(
+                q,
+                "The README says MIT-NC and measures 35.5 GiB on a 48 GB card."
+            ),
+            "The README says MIT-NC and measures 35.5 GiB on a 48 GB card.\n\n\
+             If you wanted a reminder out of that, tell me what and when and I'll set it."
+        );
+        assert!(
+            reminder_dead_end("hvornår blev det delt?", "Kl 13:51 i dag.")
+                .contains("hvad og hvornår")
+        );
+        // Nothing came back from the model: the scheduling question remains, so it is never a dead end.
+        assert_eq!(reminder_dead_end(q, ""), reminder_question(q));
     }
 
     #[test]
