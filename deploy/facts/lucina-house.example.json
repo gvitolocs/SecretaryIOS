@@ -1,0 +1,101 @@
+{
+  "_note": "Example house facts sheet. Copy it to <data dir>/lucina-house.json (the installer does this once, never over an existing file) and edit the copy: that file is the one the server reads and refreshes. Every value here is invented. The three standing rules under boundaries are fixed in code: this file can describe them, never switch them off.",
+  "machines": [
+    {
+      "id": "server-a",
+      "owner": true,
+      "os": "Linux x86_64",
+      "gpu": { "vendor": "ACME", "model": "Widget GPU 24", "vram_mib": 24576, "stale": true },
+      "cpus": "Example 6-Core, 12 threads",
+      "ram_gib": 32,
+      "disks": [
+        { "tier": "hot", "path": "~/models/hot", "kind": "NVMe" },
+        { "tier": "warm", "path": "/mnt/example-fast", "kind": "SSD" },
+        { "tier": "cold", "path": "~/mnt/example-slow/models", "kind": "HDD" }
+      ],
+      "network": "the server this agent runs on; loopback gateway on 127.0.0.1:11436",
+      "always_on": ["example-agent", "example-maps", "example-media"],
+      "stale": false
+    },
+    {
+      "id": "desktop-b",
+      "owner": true,
+      "os": "Linux",
+      "gpu": null,
+      "cpus": null,
+      "ram_gib": null,
+      "disks": [],
+      "network": "the owner's desktop on the home LAN",
+      "always_on": [],
+      "stale": true
+    },
+    {
+      "id": "guest-c",
+      "owner": false,
+      "os": "Linux (browser host for the agent)",
+      "gpu": null,
+      "cpus": null,
+      "ram_gib": null,
+      "disks": [],
+      "network": "a machine that is not the owner's",
+      "always_on": [],
+      "stale": true
+    }
+  ],
+  "runtimes": [
+    {
+      "id": "llama-cpp-on-the-host",
+      "kind": "llama.cpp-vulkan",
+      "location": "host",
+      "container": null,
+      "models_alias": "GGUF weights served by the loopback gateway",
+      "stale": false
+    },
+    {
+      "id": "speech",
+      "kind": "whisper",
+      "location": "server-a",
+      "container": "speech-cpp",
+      "models_alias": "large-v3, read-only weights",
+      "stale": true
+    }
+  ],
+  "gateways": [
+    {
+      "id": "example-gateway",
+      "base_url": "http://127.0.0.1:11436",
+      "base_url_env": null,
+      "from": "GET /v1/models",
+      "refreshed_at": "2026-01-01T00:00:00Z",
+      "models": [
+        {
+          "id": "example-model-7b",
+          "size_gib": 4.2,
+          "context_window": 32768,
+          "storage_tier": "hot",
+          "default": true
+        }
+      ]
+    }
+  ],
+  "limits": {
+    "gpu_budget_mib": 8000,
+    "reserve_mib": 512,
+    "leases": {
+      "example-vision": 4000,
+      "example-prompter": 1200
+    }
+  },
+  "boundaries": {
+    "never_cost_money_without_owner": true,
+    "no_host_install_without_owner": true,
+    "nothing_public_without_owner": true,
+    "credentials": true,
+    "public_post": true,
+    "params": {
+      "never_cost_money_without_owner": { "impact": "the owner's money", "reversible": false },
+      "no_host_install_without_owner": { "impact": "a machine he uses", "reversible": true },
+      "nothing_public_without_owner": { "impact": "what the internet remembers", "reversible": false }
+    }
+  }
+}
