@@ -1,14 +1,19 @@
-//! The language models notebooks use: DeepSeek with Lucina's own key (default) or the local
-//! Qwen 3.8 27B behind the llama.cpp gateway. Both speak the OpenAI chat API, so both are a
-//! `lucina_llm::DeepSeek` client with its own base URL. Never a free or anonymous route:
-//! the owner's documents go only to these two.
+//! The language models notebooks use: the model Lucina's own turns run on, and the local Qwen 3.8 27B
+//! behind the llama.cpp gateway. Which model that is is the server's (`crates/lucina-server/src/notebooks.rs`
+//! hands this crate the model it answers with): with the default provider it is the free chain, so a
+//! notebook costs nothing, and the paid DeepSeek only comes back when `LUCINA_MODEL_PROVIDER` names it
+//! (TC-C038, finding 1).
+
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use lucina_llm::{ChatRequest, DeepSeek, Message as LlmMessage};
+use lucina_llm::{ChatModel, ChatRequest, Message as LlmMessage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Model {
+    /// The deployment's primary model: the free chain today, the paid DeepSeek when the owner named it.
+    /// The wire word stays `deepseek`, which is what the clients already send.
     #[default]
     Deepseek,
     Qwen,
@@ -72,10 +77,12 @@ pub trait Llm: Send + Sync {
     ) -> anyhow::Result<(String, String)>;
 }
 
-/// DeepSeek (Lucina's key) and, when configured, the local Qwen.
+/// The deployment's primary model and, when configured, the local Qwen.
 pub struct Clients {
-    pub deepseek: DeepSeek,
-    pub qwen: Option<DeepSeek>,
+    /// Whatever answers Lucina's own turns: the free chain unless the owner named a paid provider
+    /// (TC-C038, finding 1). `Model::Deepseek` selects this slot.
+    pub primary: Arc<dyn ChatModel>,
+    pub qwen: Option<Arc<dyn ChatModel>>,
 }
 
 /// Reasoning models may answer `<think>…</think>` first; that never reaches a user.
@@ -97,11 +104,11 @@ impl Llm for Clients {
         ask: Ask,
         on_delta: Option<Delta>,
     ) -> anyhow::Result<(String, String)> {
-        let client = match ask.model {
-            Model::Deepseek => &self.deepseek,
+        let client: &dyn ChatModel = match ask.model {
+            Model::Deepseek => &*self.primary,
             Model::Qwen => self
                 .qwen
-                .as_ref()
+                .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("the local model is not configured"))?,
         };
         let req = ChatRequest {
@@ -123,8 +130,8 @@ impl Llm for Clients {
             ..Default::default()
         };
         let resp = match on_delta {
-            Some(mut f) => client.stream(req, move |d| f(d)).await?,
-            None => client.chat(req).await?,
+            Some(mut f) => client.complete_streaming(req, &mut |d| f(d)).await?,
+            None => client.complete(req).await?,
         };
         Ok((strip_think(resp.message.text()), resp.model))
     }

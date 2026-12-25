@@ -126,8 +126,11 @@ with the matching HTTP status.
 
 ## Models
 
-- Chat, transformations and podcast scripts: DeepSeek with Lucina's own key (`DEEPSEEK_API_KEY_LUCINA`, the
-  lucina-llm client lucina-rs already uses), or the local Qwen 3.8 27B (`model: "qwen"`) through the gateway
-  (`127.0.0.1:11436`, under the GPU lease). Never a free or anonymous route: these are the owner's documents.
+- Chat, transformations and podcast scripts: the model Lucina's own turns run on (`LUCINA_MODEL_PROVIDER`,
+  `docs/design/qoder-provider.md` — the free chain today: Qoder, then Mistral, then the tailnet model), or the
+  local Qwen 3.8 27B (`model: "qwen"`) through the gateway (`127.0.0.1:11436`, under the GPU lease). The paid
+  DeepSeek answers a notebook only when the owner names it as the provider; nothing here reaches for his key
+  on its own (TC-C038, finding 1). The wire word for the first of these stays `deepseek`, which is what the
+  clients already send; it means "her primary model".
 - Embeddings: the local embedding model (see `crates/lucina-notebooks/README.md`).
 - Speech: kokoro on nezopt.

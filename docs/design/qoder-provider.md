@@ -20,10 +20,12 @@ Nothing free configured and no provider named means no turn model at all: the tu
 a failure that has nothing to do with one. `LUCINA_MODEL_PROVIDER=deepseek` also makes a turn model exist
 again, and it costs money: name it only when paying is the point.
 
-This is about *her turns*. The Notebooks pipeline builds its own DeepSeek client from the same config
-(`crates/lucina-server/src/notebooks.rs`, `docs/design/notebooks-api.md`) and is steered by `LUCINA_NOTEBOOKS`
-instead; the by-name `POST /try` route still asks whichever provider the request names, because that is what he
-asked it to do.
+This is about *her turns* — and about the Notebooks pipeline, which is handed the same model (`st.model`,
+`crates/lucina-server/src/notebooks.rs`): with the default provider a notebook ask runs on the free chain and
+spends nothing, and DeepSeek comes back to it only when `LUCINA_MODEL_PROVIDER` names it
+(`docs/design/notebooks-api.md`, "Models"). The pipeline is steered by `LUCINA_NOTEBOOKS`, which only turns it
+on or off; the by-name `POST /try` route still asks whichever provider the request names, because that is what
+he asked it to do — and a paid client is built for that request alone (`crates/lucina-server/src/model_try.rs`).
 
 The chain is `lucina_llm::FreeChain` (`crates/lucina-llm/src/chain.rs`): Qoder first, then the free
 providers that exist, in that order. A paid provider is never a leg of it, so a turn that runs on the

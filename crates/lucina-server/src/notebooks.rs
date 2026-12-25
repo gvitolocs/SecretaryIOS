@@ -7,7 +7,8 @@
 //!   Whisper; never Gemini or ZCode for a notebook), audio and video files through Whisper,
 //!   Office files and OCR from `share::extract`, files on Lucina's computer (copied from
 //!   the container with `docker cp`, or over ssh from another computer of hers);
-//! - models: DeepSeek with Lucina's key (`cfg.deepseek`) and the local Qwen gateway;
+//! - models: the one her turns run on (the free chain unless `LUCINA_MODEL_PROVIDER` names a paid one)
+//!   and the local Qwen gateway;
 //! - embeddings: `lucina-notebooks-embed.service` (EmbeddingGemma 2 on the CPU, :8897);
 //! - notes: secretary-server's Keep store (`LUCINA_SECRETARY_SERVER_URL`, service token);
 //! - speech: kokoro (:18880).
@@ -61,6 +62,13 @@ fn qwen_key() -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// The model a notebook ask runs on (TC-C038, finding 1): the one her turns run on, so opening a notebook
+/// with nothing set spends nothing. A paid client is never built here — the paid provider reaches a
+/// notebook only through `cfg.model_provider`, which is what put it in front of the turns.
+pub(crate) fn primary_client(st: &AppState) -> Arc<dyn lucina_llm::ChatModel> {
+    st.model.clone()
+}
+
 fn build(st: &AppState) -> anyhow::Result<Option<Notebooks>> {
     if env("LUCINA_NOTEBOOKS").as_deref() == Some("off") {
         return Ok(None);
@@ -68,16 +76,15 @@ fn build(st: &AppState) -> anyhow::Result<Option<Notebooks>> {
     let dir = env("LUCINA_NOTEBOOKS_DIR").map(PathBuf::from).unwrap_or_else(|| st.cfg.data_dir.join("notebooks"));
     let mut cfg = NbConfig::new(dir);
     cfg.ffmpeg = st.cfg.video.ffmpeg.clone();
-    let deepseek = DeepSeek::new(st.cfg.deepseek.clone())?;
-    let qwen = match qwen_key() {
-        Some(key) => Some(DeepSeek::new(DeepSeekConfig {
+    let qwen: Option<Arc<dyn lucina_llm::ChatModel>> = match qwen_key() {
+        Some(key) => Some(Arc::new(DeepSeek::new(DeepSeekConfig {
             base_url: env("LUCINA_NOTEBOOKS_QWEN_URL").unwrap_or_else(|| "http://127.0.0.1:11436/v1".into()),
             model: env("LUCINA_NOTEBOOKS_QWEN_MODEL").unwrap_or_else(|| "qwen3.8:27b-128k".into()),
             key: KeySource::Inline(key),
             // A cold start loads the model first.
             timeout: Duration::from_secs(600),
             ..DeepSeekConfig::default()
-        })?),
+        })?)),
         None => None,
     };
     let keep_url = env("LUCINA_SECRETARY_SERVER_URL").unwrap_or_else(|| "https://getsecretary.tech".into());
@@ -88,7 +95,7 @@ fn build(st: &AppState) -> anyhow::Result<Option<Notebooks>> {
             env("LUCINA_NOTEBOOKS_EMBED_URL").unwrap_or_else(|| "http://127.0.0.1:8897/v1/embeddings".into()),
             "embeddinggemma-2",
         ))),
-        llm: Arc::new(Clients { deepseek, qwen }),
+        llm: Arc::new(Clients { primary: primary_client(st), qwen }),
         keep: Arc::new(HttpKeep::new(keep_url, keep_token)),
         tts: Arc::new(Kokoro::new(env("LUCINA_NOTEBOOKS_TTS_URL").unwrap_or_else(|| "http://127.0.0.1:18880".into()))),
     };

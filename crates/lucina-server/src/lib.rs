@@ -314,7 +314,16 @@ impl AppState {
     /// Wire everything from the config. `model: None` uses the configured provider, which answers her
     /// turns through the free models unless the owner names one that costs (TC-C038).
     pub fn build(cfg: Config, model: Option<Arc<dyn ChatModel>>) -> anyhow::Result<Self> {
-        let deepseek = Arc::new(DeepSeek::new(cfg.deepseek.clone())?);
+        // The paid DeepSeek client is built only for a config that names it (TC-C038, finding 1): no turn,
+        // no notebook and no health poll builds one otherwise. `POST /try` builds its own when the owner
+        // names the provider to it, which is what that route is for (`model_try`).
+        let names_paid = matches!(
+            cfg.model_provider,
+            ModelProvider::DeepSeek | ModelProvider::Raffy
+        );
+        let deepseek: Option<Arc<DeepSeek>> = names_paid
+            .then(|| DeepSeek::new(cfg.deepseek.clone()).map(Arc::new))
+            .transpose()?;
         let mistral = Some(Arc::new(DeepSeek::new(cfg.mistral.clone())?)).filter(|m| m.has_key());
         if cfg.model_provider == ModelProvider::Mistral && mistral.is_none() {
             // Not DeepSeek: the owner named Mistral, and a turn does not reach for a paid provider he
@@ -356,7 +365,7 @@ impl AppState {
         let paid = match cfg.model_provider {
             ModelProvider::Qoder => None,
             ModelProvider::Mistral => mistral.clone(),
-            ModelProvider::DeepSeek | ModelProvider::Raffy => Some(deepseek.clone()),
+            ModelProvider::DeepSeek | ModelProvider::Raffy => deepseek.clone(),
         };
         // `answering` is the config of the HTTP model that really answers a turn, so the loopback label
         // and the health route name the one that talks; `None` when the free chain answers.
@@ -386,10 +395,11 @@ impl AppState {
                     )
                 }
                 // The chain answers: nothing costs, so the DeepSeek entry of the health route says what that
-                // provider holds (a key it is never asked to use) and keeps no usage of its own.
+                // provider holds (a key it is never asked to use) and keeps no usage of its own. Asked of the
+                // config, because this state has no paid client to ask (TC-C038, finding 1).
                 (None, _, None) => {
-                    let probe = deepseek.clone();
-                    (None, None, Box::new(move || probe.has_key()), None)
+                    let cfg = cfg.deepseek.clone();
+                    (None, None, Box::new(move || cfg.key_present()), None)
                 }
             };
         let model_is_local = answering.is_some_and(|a| lucina_llm::host_is_loopback(&a.base_url));
@@ -456,7 +466,7 @@ impl AppState {
             "turn model: which provider answers first, and which stand behind it"
         );
         let named_models = model_try::NamedModels {
-            deepseek: Arc::new(secrets::RedactingModel(deepseek)),
+            deepseek: deepseek.map(|d| Arc::new(secrets::RedactingModel(d)) as Arc<dyn ChatModel>),
             mistral: mistral.map(|m| Arc::new(secrets::RedactingModel(m)) as Arc<dyn ChatModel>),
             raffy: raffy.map(|m| Arc::new(secrets::RedactingModel(m)) as Arc<dyn ChatModel>),
             qoder: qoder.as_ref().map(|q| {
@@ -1368,6 +1378,46 @@ mod tests {
         assert!(
             matches!(e, lucina_llm::LlmError::NoModel),
             "the turn meets the plain phrase, not a paid answer: {e}"
+        );
+    }
+
+    /// TC-C038, finding 1: a default configuration with a paid key present holds no paid client and puts
+    /// no request on the paid host — not a turn, not a notebook ask, not the health route's key line.
+    #[tokio::test]
+    async fn the_default_config_never_reaches_the_paid_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = paid_fake().await;
+        let mut cfg = Config::for_data_dir(dir.path());
+        keyed(&mut cfg, &srv);
+        cfg.qoder.enabled = true;
+        cfg.qoder.bin = free_cli(dir.path());
+        cfg.qoder.cwd = dir.path().to_path_buf();
+        let st = AppState::build(cfg, None).unwrap();
+
+        // The client itself is not built, so no path can borrow it: `POST /try` makes one when the owner
+        // names the provider to it, and nothing else does.
+        assert!(
+            st.named_models.deepseek.is_none(),
+            "a default state holds a paid client"
+        );
+        // `/health` still says what that provider holds, asked of the config.
+        assert!(
+            (st.deepseek_has_key)(),
+            "the paid key is here, so the health route says so"
+        );
+
+        // The model a turn runs on, and the one the notebooks pipeline is handed.
+        for m in [st.model.clone(), crate::notebooks::primary_client(&st)] {
+            let r = m
+                .complete(lucina_llm::ChatRequest::default())
+                .await
+                .unwrap();
+            assert_eq!(r.message.text(), "ok", "the free CLI did not answer");
+            assert_eq!(r.model, "efficient");
+        }
+        assert!(
+            srv.requests().is_empty(),
+            "a path in the default configuration reached the paid host"
         );
     }
 

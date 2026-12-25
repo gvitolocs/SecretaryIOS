@@ -479,6 +479,19 @@ impl DeepSeekConfig {
             self.dialect.name()
         }
     }
+
+    /// Is a key here, asked of the config so no client has to exist to answer it (TC-C038, finding 1):
+    /// the default provider builds no paid client, yet `/health` still says what that provider holds.
+    /// Says only whether one is there — never what it is.
+    pub fn key_present(&self) -> bool {
+        match &self.key {
+            KeySource::Inline(k) => !clean_key(k).is_empty(),
+            KeySource::None => false,
+            KeySource::File(p) => {
+                std::fs::read_to_string(p).is_ok_and(|raw| !clean_key(&raw).is_empty())
+            }
+        }
+    }
 }
 
 impl Default for DeepSeekConfig {
@@ -694,9 +707,10 @@ impl DeepSeek {
         &self.cfg
     }
 
-    /// Is a key available right now (without revealing it)?
+    /// Is a key available right now (without revealing it)? One rule with
+    /// [`DeepSeekConfig::key_present`], which is the same question asked without a client.
     pub fn has_key(&self) -> bool {
-        self.api_key().is_some()
+        self.cfg.key_present()
     }
 
     fn api_key(&self) -> Option<String> {

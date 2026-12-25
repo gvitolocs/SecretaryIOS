@@ -17,9 +17,11 @@ use crate::api::ApiError;
 /// The longest answer one try may ask for.
 const MAX_TOKENS: u32 = 4096;
 
-/// The chat models a try can name, each behind the redactor. Mistral and raffy are here only when they have a key.
+/// The chat models a try can name, each behind the redactor. Mistral and raffy are here only when they have a
+/// key. DeepSeek is here only when the provider setting names it: otherwise this route builds it when the owner
+/// names it, which is the only thing that puts a paid client in this process (TC-C038, finding 1).
 pub struct NamedModels {
-    pub deepseek: Arc<dyn ChatModel>,
+    pub deepseek: Option<Arc<dyn ChatModel>>,
     pub mistral: Option<Arc<dyn ChatModel>>,
     /// The tailnet llama-server (`RAFFY_*`).
     pub raffy: Option<Arc<dyn ChatModel>>,
@@ -60,7 +62,15 @@ fn upstream_error(e: LlmError) -> ApiError {
 pub async fn handle(st: &crate::AppState, body: &Value) -> Result<Value, ApiError> {
     let provider = body["provider"].as_str().unwrap_or("mistral");
     let model = match provider {
-        "deepseek" => st.named_models.deepseek.clone(),
+        "deepseek" => match st.named_models.deepseek.clone() {
+            Some(m) => m,
+            // The owner named the paid provider to this route, which is the one thing that makes it exist:
+            // it is built for this request rather than kept from the start (TC-C038, finding 1).
+            None => Arc::new(crate::secrets::RedactingModel(Arc::new(
+                lucina_llm::DeepSeek::new(st.cfg.deepseek.clone())
+                    .map_err(|e| ApiError::new(500, "internal_error", e.to_string()))?,
+            ))) as Arc<dyn ChatModel>,
+        },
         "mistral" => st.named_models.mistral.clone().ok_or_else(|| {
             ApiError::new(
                 503,
