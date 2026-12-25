@@ -119,7 +119,7 @@ impl Subscriber for Hub {
 }
 
 /// The end of a capture: after the guard is dropped, this thread's events are nobody's again.
-struct Capture(Arc<Recorder>);
+struct Capture;
 
 impl Drop for Capture {
     fn drop(&mut self) {
@@ -140,7 +140,7 @@ async fn captured<F: std::future::Future>(f: F) -> (F::Output, Found) {
     let rec = Arc::new(Recorder::default());
     CAPTURES.with(|cs| cs.borrow_mut().push(rec.clone()));
     let out = {
-        let _guard = Capture(rec.clone());
+        let _guard = Capture;
         f.await
     };
     (out, rec.take())
