@@ -1,6 +1,7 @@
 import { Route } from "@solidjs/router";
 import { fireEvent, screen, waitFor } from "@solidjs/testing-library";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ChartUpIcon, PlugIcon, RemoteIcon } from "../components/Icons";
 import { stubFetch, type Call } from "../test/fetch";
 import { renderAt } from "../test/router";
 import PluginsView from "./Plugins";
@@ -46,6 +47,10 @@ const buttonOf = async (name: string) => {
   await waitFor(() => expect(rowOf(name)).toBeDefined());
   return rowOf(name)!.querySelector("button")!;
 };
+
+/** The picture a row carries, and the picture of a component of the app's own set. */
+const rowIcon = (name: string) => rowOf(name)?.querySelector(".pluginstore-icon svg")?.outerHTML;
+const svgOf = (Icon: () => unknown) => (Icon() as Element).outerHTML;
 
 /** The "+" of the header: the two manual ways in, tucked away. */
 async function openAddMenu() {
@@ -175,6 +180,42 @@ describe("Plugin store", () => {
     fireEvent.input(await screen.findByLabelText("Manifest URL"), { target: { value: "http://x.example/p.json" } });
     fireEvent.click(screen.getByRole("button", { name: "Install" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(/must be an https/);
+  });
+
+  it("draws a store plugin by the icon it names: the remote, the chart, and the plug otherwise", async () => {
+    renderStore((c) =>
+      listUrl(c)
+        ? ok({
+            ok: true,
+            plugins: [summary({ id: "vesta-remote", name: "TV remote", icon: "av.remote" }), summary()],
+            catalog: [catalogEntry({ icon: "chart" })],
+          })
+        : ok({ ok: true }),
+    );
+    await waitFor(() => expect(rowOf("Demo")).toBeDefined());
+    expect(rowIcon("TV remote")).toBe(svgOf(RemoteIcon));
+    expect(rowIcon("LucinaTrading")).toBe(svgOf(ChartUpIcon));
+    expect(rowIcon("Demo")).toBe(svgOf(PlugIcon));
+  });
+
+  it("draws the plug for a word the app does not know, and keeps the word off the page", async () => {
+    const nasty = '<img src=x onerror=alert(1)>';
+    renderStore((c) =>
+      listUrl(c)
+        ? ok({
+            ok: true,
+            plugins: [summary({ name: "Nasty", icon: nasty }), summary({ id: "wide", name: "Wide", icon: "a/remote.png" })],
+            catalog: [catalogEntry({ icon: "https://example.com/evil.svg" })],
+          })
+        : ok({ ok: true }),
+    );
+    await waitFor(() => expect(rowOf("Nasty")).toBeDefined());
+    expect(rowIcon("Nasty")).toBe(svgOf(PlugIcon));
+    expect(rowIcon("Wide")).toBe(svgOf(PlugIcon));
+    expect(rowIcon("LucinaTrading")).toBe(svgOf(PlugIcon));
+    expect(document.querySelector("img, script")).toBeNull();
+    expect(document.body.innerHTML).not.toContain("onerror");
+    expect(document.body.innerHTML).not.toContain("evil.svg");
   });
 
   it("removes an installed plugin from a press on its row, with one short line", async () => {
