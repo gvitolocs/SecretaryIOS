@@ -881,6 +881,7 @@ fn fetched_at() -> String {
 /// site hand-rolls its own character test beside it.
 fn path_label(s: &str) -> bool {
     !s.is_empty()
+        && s.chars().count() <= MAX_LABEL_CHARS
         && !s.contains("..")
         && s != "."
         && s.chars()
@@ -1306,6 +1307,17 @@ fn spdx_of(v: &Value) -> Option<String> {
     {
         return None;
     }
+    // The field is presented as "the licence's SPDX identifier" and P3/P4 match it
+    // as a licence fact, so it holds an identifier or nothing: a remote host that
+    // answers a sentence there is answered with `[SOURCE_NO_LICENSE]`, and the
+    // sentence is not laundered into the answer as an id.
+    if id.len() > MAX_SPDX_CHARS
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'))
+    {
+        return None;
+    }
     Some(id.to_owned())
 }
 
@@ -1493,8 +1505,8 @@ impl Provider for GitHub<'_> {
                     // GitHub answers `target_commitish` with a branch name as often
                     // as with a commit, so an id appears only when it is one.
                     "sha": commit_sha(&v["target_commitish"]),
-                    "name": v["name"],
-                    "published_at": v["published_at"],
+                    "name": name_field(&v["name"]),
+                    "published_at": name_field(&v["published_at"]),
                     "assets": assets,
                     "notes": v["body"].as_str().map(|b| b.chars().take(NOTES_CHARS).collect::<String>()),
                     "url": tag.map(|t| format!("{page}/releases/tag/{t}")).unwrap_or_else(|| format!("{page}/releases")),
@@ -1590,8 +1602,11 @@ impl Provider for GitHub<'_> {
                             }
                             Some(json!({
                                 "name": list_item(name),
-                                "kind": e["type"].as_str(),
-                                "size": e["size"],
+                                "kind": e["type"]
+                                    .as_str()
+                                    .filter(|t| matches!(*t, "file" | "dir" | "symlink"))
+                                    .map(list_item),
+                                "size": count_of(&e["size"]),
                             }))
                         })
                         .take(MAX_FILES)
@@ -1619,7 +1634,7 @@ impl Provider for GitHub<'_> {
                     "read": "file",
                     "repo": repo_name,
                     "path": echoed_path(&v),
-                    "size": v["size"],
+                    "size": count_of(&v["size"]),
                     "text": body,
                     "truncated": truncated,
                     "url": format!("{page}/blob/HEAD/{path}"),
@@ -1643,22 +1658,32 @@ impl GitHub<'_> {
             &format!("/{seg}/{login}/repos"),
             &[("sort", "created".to_owned()), ("per_page", "1".to_owned())],
         );
-        let (status, v) = self.dial.get_json(&url).await.ok()?;
+        let (status, v) = self.dial.get_json(&url).await?;
         if !(200..=299).contains(&status) {
-            return None;
+            // A 404 of an account that the search just listed is a missing listing,
+            // not a refusal; anything else the host said no to is.
+            return if status == 404 {
+                Ok(None)
+            } else {
+                Err(host_refused(status))
+            };
         }
-        let r0 = v.as_array()?.first()?;
-        let full = r0["full_name"].as_str().filter(|s| split_repo(s).is_ok())?;
-        Some(json!({
+        let Some(r0) = v.as_array().and_then(|a| a.first()) else {
+            return Ok(None);
+        };
+        let Some(full) = r0["full_name"].as_str().filter(|s| split_repo(s).is_ok()) else {
+            return Ok(None);
+        };
+        Ok(Some(json!({
             "full_name": full,
             "url": format!("{GITHUB_PAGE}/{full}"),
-            "description": r0["description"],
-            "stars": r0["stargazers_count"],
-            "created_at": r0["created_at"],
-            "pushed_at": r0["pushed_at"],
+            "description": name_field(&r0["description"]),
+            "stars": count_of(&r0["stargazers_count"]),
+            "created_at": name_field(&r0["created_at"]),
+            "pushed_at": name_field(&r0["pushed_at"]),
             "license": spdx_of(&r0["license"]["spdx_id"]),
             "read": READ_VERBS,
-        }))
+        })))
     }
 
     /// The head commit of the default branch: the version a pinned run tests. The
@@ -1694,11 +1719,11 @@ fn repo_hit(source_host: &str, it: &Value) -> Option<Value> {
         "kind": "repo",
         "name": full,
         "url": format!("{GITHUB_PAGE}/{full}"),
-        "description": it["description"],
-        "stars": it["stargazers_count"],
-        "language": it["language"],
+        "description": name_field(&it["description"]),
+        "stars": count_of(&it["stargazers_count"]),
+        "language": name_field(&it["language"]),
         "license": spdx_of(&it["license"]["spdx_id"]),
-        "pushed_at": it["pushed_at"],
+        "pushed_at": name_field(&it["pushed_at"]),
         "read": READ_VERBS,
         "source_host": source_host,
         "fetched_at": fetched_at(),
@@ -1734,7 +1759,7 @@ fn no_content(repo: &str, path: &str, size: &Value) -> ToolError {
         "SOURCE_NO_CONTENT",
         format!("the repository {repo} returned `{path}` without its content"),
     )
-    .with_context(json!({"tool": "resolve_source", "repo": repo, "size": size.clone()}))
+    .with_context(json!({"tool": "resolve_source", "repo": repo, "size": count_of(size)}))
     .with_expected("a file GitHub serves inline (up to 1 MB)")
     .with_hint("The entry exists; its body is not inlined. List the directory with read:\"file\" on its parent, or open the file with the browser tool.")
 }
@@ -1921,22 +1946,29 @@ impl Paper<'_> {
         if m.is_null() {
             return Err(not_found("paper", doi));
         }
+        // The DOI this call asked for and validated, not the one the record echoes:
+        // the field is an identifier and the provenance URL is built from it.
         Ok(json!({
             "source": "crossref",
             "kind": "paper",
-            "doi": m["DOI"],
-            "title": m["title"].as_array().and_then(|a| a.first()),
+            "doi": doi,
+            "title": m["title"].as_array().and_then(|a| a.first()).and_then(name_field),
             "authors": m["author"].as_array().map(|a| a.iter().filter_map(|x| {
                 let g = x["given"].as_str().unwrap_or("");
                 let f = x["family"].as_str().unwrap_or("");
                 let n = format!("{g} {f}").trim().to_owned();
-                (!n.is_empty()).then_some(n)
-            }).collect::<Vec<_>>()),
-            "publisher": m["publisher"],
-            "licence": m["license"].as_array().map(|a| a.iter().filter_map(|x| x["URL"].as_str().or_else(|| x["name"].as_str()).and_then(|s| link(&json!(s)))).collect::<Vec<_>>()),
-            "published": m["published"]["date-parts"],
-            // Built here from the validated DOI; Crossref's own `URL` is a string
-            // from the response and is not handed on as provenance.
+                (!n.is_empty()).then(|| list_item(&n))
+            }).take(MAX_AUTHORS).collect::<Vec<_>>()),
+            "publisher": name_field(&m["publisher"]),
+            // A licence is a name here. Crossref's `license[].URL` is a link the
+            // record chose — round 0's finding 9 class, a page's own target handed
+            // to the model as provenance — and the reader who wants the deed has
+            // `doi.org`, which this answer builds itself.
+            "licence": m["license"].as_array().map(|a| a.iter()
+                .filter_map(|x| x["name"].as_str().map(list_item))
+                .take(MAX_LICENCES)
+                .collect::<Vec<_>>()),
+            "published": published_of(&m["published"]),
             "url": format!("https://doi.org/{doi}"),
             "source_host": self.dial.host_of(self.crossref()),
             "fetched_at": fetched_at(),
@@ -1961,7 +1993,7 @@ impl Paper<'_> {
             "kind": "paper",
             "id": id,
             "url": url,
-            "title": title.trim().to_owned(),
+            "title": title.trim().chars().take(MAX_NAME_CHARS).collect::<String>(),
             "abstract": abstract_text.map(|s| s.chars().take(BODY_CHARS).collect::<String>()),
             "source_host": self.dial.host_of(self.arxiv()),
             "fetched_at": fetched_at(),
