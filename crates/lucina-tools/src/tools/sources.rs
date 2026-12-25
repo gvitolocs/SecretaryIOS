@@ -76,6 +76,13 @@ const LINK_HOSTS: &[&str] = &[
     "doi.org",
 ];
 
+/// The path segments that sit between a [`LINK_HOSTS`] name and the identifier in
+/// an ordinary pasted paper link. Stripped as text, the same as the host name is:
+/// none of them is a host, and none of them is dialled.
+const ID_PATH_PREFIXES: &[&str] = &["works/", "abs/", "pdf/", "doi/"];
+/// What the same links end with when the owner copied the browser's address.
+const ID_PATH_SUFFIXES: &[&str] = &[".pdf", ".html"];
+
 /// What the agent loop budgets for this tool (`Tool::time_limit`).
 const TIME_LIMIT: Duration = Duration::from_secs(20);
 /// One call's internal work: strictly under [`TIME_LIMIT`] so the tool's own
@@ -516,6 +523,31 @@ fn normalize_query(q: &str) -> String {
         match shorter {
             Some(rest) => s = rest.trim_end(),
             None => break,
+        }
+    }
+    s.trim().to_owned()
+}
+
+/// The last text step of a pasted paper link: what [`normalize_query`] leaves is
+/// `abs/2310.12345v2`, not `2310.12345v2`. Applied to the identifier only, and
+/// only as the [`ID_PATH_PREFIXES`] text, so a DOI's own slash is untouched.
+fn strip_id_path(s: &str) -> String {
+    let mut s = s.trim();
+    loop {
+        let rest = ID_PATH_PREFIXES
+            .iter()
+            .map(|p| strip_prefix_ci(s, p))
+            .find(|t| t.len() != s.len())
+            .unwrap_or(s);
+        if rest.len() == s.len() {
+            break;
+        }
+        s = rest.trim();
+    }
+    for suffix in ID_PATH_SUFFIXES {
+        if let Some(rest) = s.strip_suffix(suffix) {
+            s = rest;
+            break;
         }
     }
     s.trim().to_owned()
@@ -2100,17 +2132,20 @@ impl Paper<'_> {
 #[async_trait::async_trait]
 impl Provider for Paper<'_> {
     async fn resolve(&self, _what: What, query: &str, _limit: usize) -> Result<Value, ToolError> {
-        let doi = strip_prefix_ci(query, "doi:");
-        if is_doi(doi) {
-            return self.read_crossref(doi.trim()).await;
+        // `doi: 10.5061/…` with the space people type, and `arxiv.org/abs/…` down to
+        // its path, both arrive here: the prefixes are text and go before the test,
+        // so an ordinary pasted link is a read, not a dead end.
+        let doi = strip_id_path(strip_prefix_ci(query, "doi:").trim());
+        if is_doi(&doi) {
+            return self.read_crossref(&doi).await;
         }
-        let id = strip_prefix_ci(query, "arxiv:").trim();
-        if is_arxiv_id(id) {
-            return self.read_arxiv(id).await;
+        let id = strip_id_path(strip_prefix_ci(query, "arxiv:").trim());
+        if is_arxiv_id(&id) {
+            return self.read_arxiv(&id).await;
         }
         Err(ToolError::diag(
             "INVALID_ARG_VALUE",
-            format!("`{query}` is neither a DOI nor an arXiv id"),
+            format!("`{}` is neither a DOI nor an arXiv id", remote_ident(query)),
         )
         .with_context(json!({"tool": "resolve_source", "what": "paper"}))
         .with_expected("a DOI like 10.5061/... or an arXiv id like 2310.12345")
