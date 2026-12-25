@@ -247,9 +247,16 @@ mod tests {
         ];
         for house in [amd_no_gguf(), gpu_ready()] {
             for need in needs {
-                // Only a clone-and-read is plannable; a GPU need is blocked too,
-                // whatever the house can serve, because the fence has no device.
-                let allowed = matches!(need, Needs::DownloadOnly);
+                // An explicit table, not a predicate copied from the code under test:
+                // a `Needs` variant added later has to be listed here or this fails.
+                let allowed = match need {
+                    Needs::DownloadOnly => true,
+                    Needs::Gpu
+                    | Needs::HostInstall
+                    | Needs::PaidAccount
+                    | Needs::PublicPost
+                    | Needs::Credentials => false,
+                };
                 let r = safe_to_pilot(&need, &house);
                 assert_eq!(
                     r.is_ok(),
