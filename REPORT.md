@@ -1,290 +1,288 @@
-# TC-R143 / TC-C038 — Lucina answers with Qoder first, JEV picks the tier for a hard turn, no paid provider by default
+# LA-R261 / LA-C122 — a `lane` run that was dismissed ends its agentd work job (fixes WORK-29)
 
-Change: TC-C038. Lead: TC. Run: TC-R143.
-Branch `tc-c038-qoder-first`, base `2c4ba897`. Host nezopt, workspace
-`/home/nez/Projects/.worktrees/SecretaryIOS/tc-c038-qoder-first`; every build through `bq run --class long`,
-`TMPDIR=$HOME/scratch/tmp`. Two commits carry the change: `ecf90190` the model side (`crates/lucina-llm`) and
-`d398985b` the turn side (`crates/lucina-server`, the docs, and the two accessors `FreeChain::names` and
-`QoderFree::model_name` the server side needs); a later commit touches this file's wording alone.
-No secret was read or printed: this lane works with setting names only.
-This file is the repo-root `REPORT.md`, which carries one lane's report at a time; the version here replaced
-LA-C122's, and that text stays in git history.
+Change: LA-C122. Lead: LA. Run: LA-R261. Fixes: WORK-29.
+Branch `la-r261-work-dismissed`, base `933a469a` (`origin/main`). Files:
+`crates/lucina-agents/src/work.rs`, `crates/lucina-agentd/src/summary.rs`, two tests added to
+`crates/lucina-agentd/src/manager/work.rs`.
+Host nezopt, every build through `bq run --class long`, `TMPDIR=$HOME/scratch/tmp`.
 
-## The decision it implements
+## What was seen, and why the count was wrong
 
-Owner, verbatim: *"fix qoder being the first, otherwise decided by JEV if that's a difficult task."*
+Live on nezopt, 2026-12-05: `lagent work ls` held nine work jobs in state `running` whose lane
+state was `dismissed` — JD-R067, JD-R069, JD-R070, JD-R073, LA-R090, PH-R112, PH-R119, PH-R120,
+SD-R011 — each of them noted `unknown lane state: dismissed`. `GET /agents/summary` answered 29
+running, where `lane ls` has 17 running and 3 sessions make 20.
 
-Her turns ran on DeepSeek — a paid provider — with the free Qoder CLI as the thing that answered only when
-DeepSeek refused (`LUCINA_MODEL_PROVIDER` defaulted to `deepseek`). The free models were one leg deep, behind a
-wrapper, and nothing in the turn knew how hard the turn was. Now Qoder answers first,
-JEV says when a turn is hard, and a paid provider is reached only by a setting whose name says it costs.
+The cause is one missing word. `lane dismiss` closes a finished run that needs nothing further
+(`lane dismiss --help`: "Say a finished run needs nothing further, so `lane stale` stops listing
+it") and leaves the state word `dismissed`. `WorkState::from_lane` (`work.rs:117`) did not know it,
+and `apply_status` has exactly two arms for a state (`work.rs:464`): a word it knows moves the job,
+a word it does not leaves `job.state` as it was and writes `unknown lane state: {raw}` into the
+note (`work.rs:481`). So a running job stays running: `pollable` (`manager/work.rs:1899`) says
+a non-terminal job is worth asking, the next pass asks `lane`, `lane` says `dismissed` again, the
+note is rewritten and the state again does not move. Nine runs sat there, and the summary counted
+each one — `Run::from_job` (`summary.rs:70`) gives a job the state agentd holds for it.
 
-## 1. Qoder is the first choice for every purpose
+Nothing was seen live from this worktree: the nine runs are no longer in `lane ls --all` here and
+agentd's socket does not answer from the offload container. The numbers above are the card's.
 
-`LUCINA_MODEL_PROVIDER` gained `qoder`, the `#[default]` arm of the enum (`config.rs:18-27`, field
-`config.rs:277`); `Config::from_lookup` (`config.rs:485`) reads it at `config.rs:721-740`, where an unknown value
-warns and falls back to it (`config.rs:732-739`) — which is also the safe direction: a typo cannot spend money.
+## The change
 
-One model is built for a turn, in `AppState::build` (`lib.rs:315`), and every purpose that model serves —
-the agent, the composer, the summaries, the judges — goes through it. So making the turn's model free makes
-*every* purpose free; no purpose has its own paid path to re-open. With the default provider there is no paid
-primary at all: the free chain *is* the turn's model (`lib.rs:411-426`), and the DeepSeek entry of `/health`
-reports what that provider holds (a key nothing is asked to use) with no usage of its own. `Config::active_model`
-maps `Qoder` onto the DeepSeek shape (`config.rs:461`) because the route and the name still need one shape to
-describe; it does not make a call.
+**`from_lane("dismissed")` is `WorkState::Stopped`** (`work.rs:140`), and the variant's doc says so
+(`work.rs:107`): `lane stop` says `stopped`, `lane dismiss` says `dismissed`. It is not a new
+variant, because `Stopped` already is the end that means "a person ended it and its work is not
+taken": `is_terminal` (`work.rs:165`), `wait_exit_code` 10, and `run_state_for` writes the `failed`
+end row (`lucina-agents/src/ids.rs:956`) — an end, never a success. A sixteenth state would be a
+new word for the poller, the id ledger and `lagent work wait` to learn, and would buy no rule that
+`Stopped` does not already carry. It is also unexpressible on this card: `ALL: [WorkState; 15]`
+(`work.rs:780`) and `terminal_states_and_exit_codes` count the variants, and an existing test may
+not be edited.
 
-The CLI leg itself is unchanged in what it sends (`crates/lucina-llm/src/qoder.rs`): the same prompt over
-`qodercli -p`, asked with `--tools ""`, `--strict-mcp-config` with an empty `--mcp-config`, `--setting-sources
-user` and `--no-session-persistence` (`spawn_cli`, `qoder.rs:479-500`), and the credit guard in front of it.
+**The other two words of `lane`'s, from the coordinator's round 4.**
+`injection_reported` (`lane wait --help`, 10: "the worker reported instructions in its input that
+did not come from the brief … accept it with `--reviewed` or dismiss it") is `WorkState::EndedDirty`
+(`work.rs:132`), and `lane_busy` (12: "the lane was busy for a short hold and nothing was done or
+failed … run it again") is `WorkState::Queued` (`work.rs:122`). Both variants say what their word
+means now (`work.rs:89-90`, `work.rs:99-100`).
 
-## 2. What stands behind Qoder
+`EndedDirty` is the end this code already reserves for "the run is over and what it left waits for
+the lead" — `remote.rs:927` builds it from a patch nobody committed. It is terminal, `run_state_for`
+gives it the `failed` row (`ids.rs:950-956`) and `wait_exit_code` 7, so it is counted in neither
+running nor queued. `VerifyFailed` was the other candidate and is wrong: it says the work was
+checked and found bad, which is more than an injection report says, and it shares exit 1 with
+`failed`. `Stopped` says an owner ended it, which nobody did.
 
-`FreeChain` (`crates/lucina-llm/src/chain.rs:24`) holds the Qoder CLI leg first, then one leg per free HTTP
-provider that has a key, in the order the brief names: **mistral** (`mistral-small-latest`, the report agent),
-then **raffy** (the tailnet `qwen3-4b`). `FreeChain::complete` asks each leg in turn; a leg that
-errors — subprocess failure, timeout, quota, rate limit, 5xx — is passed over and the next is asked. A paid
-provider is never a leg of it: `free_legs` (`lib.rs:286`) returns only the keyed free clients, and it leaves out
-whichever of them the owner named as the primary, so a turn never asks the same model twice.
+`Queued` is the one state that already means "not ended, waiting, counts as queued":
+`is_terminal` false → `pollable` asks again and no `finish` runs; `run_state_for(Queued)` is `None`
+→ no end row and nothing against the worker; and because the word was read, lane's own note — the
+one that says until when — is the note the job carries. `EndedEmpty` was ruled out at once (8 is a
+worker outcome), and `Starting` would have made the run look like one agentd had not handed over.
 
-When nothing free answers, the chain returns the first leg's error, or `LlmError::NoKey` when no leg answered at
-all (`chain.rs:146`) — which is exactly what a keyless primary returned before, so the turn keeps the plain
-sentence it already has (`model_refusal_text`, `planner.rs:178-206`: "I can't reach my model right now." for a leg
-that failed, "I have no model key set up, so I can't answer." when nothing free is configured). Behaviour 4 asked
-for the today wording, and it needed no change.
+**The poller needs no change, and this is what the added test proves.** With the word known, one
+pass is enough: `poll_one` (`manager/work.rs:1515`) reads the status, `apply_status` gives the job
+`Stopped` and drops the `unknown lane state:` note in favour of `lane`'s own words (`work.rs:469`),
+then `job.state.is_terminal() && job.ended_at.is_none()` → `finish` (`manager/work.rs:1607`), which
+writes the end row through `run_state_for`. A job already ended is never moved back: the store is
+only overwritten for a job that matches `pollable(j) || j.state == WorkState::Lost`
+(`manager/work.rs:1622-1624`), and `pollable` is false for any terminal state, so the ended job is
+not asked about again either. `lane_busy` is the same path with the opposite outcome, and that test
+is new (below).
 
-Each leg is wrapped in its own `BusyWaitModel` (`lib.rs:292-299`), so a busy local gateway is retried inside its leg
-and one busy leg does not send the whole chain around again. The paid primary, when there is one, keeps the
-wrapper it had.
+**`dismissed` is added to the list of words that count nowhere** in `count`'s doc (`summary.rs:147`)
+— no counting logic moved for it. A `dismissed` row of `lane ls` never counted (the rule is
+"`state` exactly `running` or exactly `queued`", and `only_running_and_queued_count` already keeps
+an `r8 dismissed` row); a dismissed own job now arrives as `stopped`, which is already out.
 
-**Where "never the paid provider" is enforced:** the chain is built from free legs only — the CLI and the keyed
-free HTTP clients — and the provider the owner named is never one of them (`lib.rs:348`, `free_legs` at
-`lib.rs:286`). `FallbackModel::new(primary, chain, …)` (`lib.rs:414`) is the only place a paid model becomes the
-turn's model, and it exists only when `LUCINA_MODEL_PROVIDER` names one. Nothing else in the server asks a paid
-client for a turn.
+**A word nobody knows counts nowhere, and the answer says `partial`.** The second half of the fix,
+because the first half only fixes the one word: `lane_state_unknown` (`work.rs:607`) asks whether a
+job's last `lane` answer is a word `from_lane` does not know; `Run::from_job` then gives that job
+`unknown_lane_word` (`summary.rs:36,70`) instead of the state it carries — that state is agentd's
+guess from before the answer, not `lane`'s word — and `count` keeps such a run out of both totals
+and answers `partial: true` (`summary.rs:202,212`). `partial` already meant "this answer is short of
+the truth" for a `lane ls` that failed or printed lines nobody could read; a job whose state was
+answered in words nobody could read is the same case, and the sessions count and whatever `lane ls`
+did say stay real. `Manager::counts` builds every own job through `Run::from_job`
+(`manager/work.rs:1341-1348`), so `GET /agents/summary` and the `lagent ls` header carry the rule
+with no change of their own.
 
-## 3. JEV decides the tier
+## The seventeen words `lane` can print
 
-A third question joins `intent` and `tools`: purpose `difficulty`, one choice of the three words
-`simple` / `standard` / `hard` (`jev_route.rs:193-219`). It is asked **once per turn**, in the same `tokio::join!`
-as the intent question (`context.rs:221`), so it costs no extra round of waiting; it carries the same
-`intent_state(t, &recent)` and nothing more (`classify_intent` and `difficulty_questions` share it verbatim), and
-it inherits JEV's own timeout and the rule that no answer at all is an answer that changes nothing.
-`LUCINA_JEV_DIFFICULTY=off` stops the question (`jev_route.rs:230`), like its neighbours.
+`every_state_word_lane_can_print_is_one_from_lane_knows` (`work.rs:1881`) holds them in one const,
+and it is the check that would have caught WORK-29: with every word mapped, a state that arrives is
+never left standing as the state before it. The words are `lane`'s own, from the binary on this
+host (`~/.local/bin/lane`): the thirteen answers `lane wait --help` names by exit code (`verified`,
+`reported_done`, `failed`, `verify_failed`, `all_exhausted`, `dirty_after_quota`,
+`ended_with_jobs_queued`, `ended_dirty`, `ended_empty`, `lost`, `injection_reported`, `stopped`,
+`lane_busy`), the three unfinished ones `lane ls` prints (`prepared`, `queued`, `running`) and
+`dismissed` (`lane dismiss --help`: "Say a finished run needs nothing further, so `lane stale` stops
+listing it"). `summary::count`'s doc comment copies the same list (`summary.rs:145-155`).
 
-`tier_of` (`jev_route.rs:236`) turns that answer into a lane, and `context.rs:243` puts it on the turn's model:
+The test does more than loop the list: it says out loud what the two settled words must be —
+`injection_reported` terminal, no success, writing the row of an end; `lane_busy` not terminal, the
+state the count takes as queued, owing no id row. Nothing was mapped on the strength of the loop
+alone.
 
-| JEV answered | the turn runs on | `why` in the record |
-| --- | --- | --- |
-| `hard` at ≥ `LUCINA_JEV_HARD_MIN` (0.7) | the hard lane: `LUCINA_QODER_HARD_MODEL`, under `LUCINA_QODER_HARD_TIMEOUT_SECS` (180 s) | `jev_hard` |
-| `hard` below the threshold | the plain free lane | `hard_below_threshold` |
-| `simple` / `standard` | the plain free lane | `jev_simple` / `jev_standard` |
-| nothing, or the question off/unavailable | the plain free lane | `jev_unavailable` |
-| a word that is not one of the three | the plain free lane | `jev_unknown_answer` |
-| JEV was never consulted for this turn | the plain free lane | `not_asked` |
+## Tests
 
-Only `hard` above the threshold changes the lane (`Tier` is `Simple`/`Standard`/`Hard`, `qoder.rs:45`; `Standard`
-is what a plain turn runs on). Today exactly one free model is known (`efficient`), so `LUCINA_QODER_HARD_MODEL`
-defaults to it and `hard` buys the **longer deadline** — the branch the brief describes for "only one free model
-exists". When the CLI offers him another lane that costs no credits, `LUCINA_QODER_HARD_MODEL` is the one setting
-that puts the hard turns on it — a name read from `LUCINA_QODER_MODEL_FILE` stays the *plain* lane, because that
-file names what every turn runs on, not what a hard one does. Should that file name a lane that charges, `hard`
-does not follow it: the hard lane stays the free one, which is the direction the guard already points in. A paid
-name in `LUCINA_QODER_HARD_MODEL` is ignored
-(`qoder.rs:165-178`): the hard lane cannot be bought.
+Six tests, each written before the behaviour it asks for. `f7b874ec` holds the first three,
+`8e776c6a` the next two, `f785ef67` the two of round 4; the fixes are `59e95004` (`dismissed`),
+`281aaf09` (the unknown-word rule) and `1d8eeed9` (the two words of round 4).
 
-The tier rides on the Qoder leg as ambient per-turn state (`QoderFree::set_tier`, an `AtomicU8`, `qoder.rs:254`),
-set by `Inner::set_turn_tier` (`lib.rs:255`) from the classifier and cleared silently at the top of every turn by
-`Inner::clear_turn_tier` (`lib.rs:266`, called at `chat.rs:1038`), so a `hard` never leaks into the next turn.
-With two turns in flight the leg holds the last tier set — the same shape of limitation the intent cache already
-has, and it costs an answer being slightly early or late for the second turn's calls, never a paid call.
+- **`a_dismissed_lane_run_is_an_end_and_not_a_running_one`** (`work.rs:1982`) — `from_lane`
+  ("dismissed") is `Stopped`, terminal, never `running`/`queued`/`starting`, and the end's wait code
+  is 10. Red at f7b874ec, the one red line captured verbatim at the time:
 
-**The credit guard outranks the tier.** A response that reports credits spent (`credits > 0`) still latches
-`force_efficient`, and every later call then goes to the free `fallback_model` — `QODER_DEFAULT_MODEL`, the word
-`efficient`, which no setting changes (`qoder.rs:268`). The event is logged once and edge-triggered
-(`qoder.rs:666-675`), so an already-efficient client does not log again. The tier cannot push a turn onto a model
-that charges, and a lane the owner pinned with `LUCINA_QODER_MODEL` outranks the tier as it always did
-(`resolve_model`, `qoder.rs:262-278`).
+  ```
+  ---- work::tests::a_dismissed_lane_run_is_an_end_and_not_a_running_one stdout ----
+  thread 'work::tests::a_dismissed_lane_run_is_an_end_and_not_a_running_one' (2578) panicked at crates/lucina-agents/src/work.rs:1889:9:
+  assertion `left == right` failed: dismissed is an end, not a new state
+    left: None
+   right: Some(Stopped)
+  test result: FAILED. 52 passed; 1 failed; 0 ignored; 0 measured; 160 filtered out; finished in 0.03s
+  error: test failed, to rerun pass `-p lucina-agents --lib`
+  ```
 
-**Where the turn's record says JEV judged it hard.** Inside the file scope there are two places a turn is
-recorded, and the tier now appears in both: the per-turn log line (`jev_route.rs:252`,
-`event="tier" tier=hard why=jev_hard confidence=Some(0.9) model=<name>`) and the JEV intent sample
-(`jev_samples.rs:37`, which gains a `"tier"` key beside the intent it already keeps). The metadata row of a turn
-lives in `crates/lucina-store`, which this lane's file list does not include — see *Not done* below.
+- **`a_dismissed_lane_run_ends_the_job_on_the_poll_that_reads_it`**
+  (`manager/work.rs:3145`) — the poller, over a stand-in `lane` that only answers the status of a
+  dismissed run: a `Running` job with the unknown-state note ends on that very pass, its
+  `lane_state` is `dismissed`, the note is `lane`'s own, `ended_at` is set, `pollable` is false and
+  the id ledger's last row for the run is `failed`. A second pass leaves state, `ended_at` and note
+  untouched: an ended job is not moved back. Red at f7b874ec on the first assertion
+  (`kept.state.is_terminal()`) — with the word unknown, the poll leaves the job `Running`.
+- **`a_dismissed_lane_state_takes_an_own_job_out_of_the_running_count`** (`summary.rs:484`) — the
+  card's own numbers: one lane row plus one running job lane never listed is 2 running; after
+  `apply_status` reads `dismissed` it is 1, and the job is out of both totals. Red at f7b874ec on
+  `assert_eq!(job.state, WorkState::Stopped)` — `apply_status` left `Running`.
+- **`every_state_word_lane_can_print_is_one_from_lane_knows`** (`work.rs:1881`) — the seventeen
+  words above, each mapping to a `WorkState` whose `as_str` is not `suspended` (a word `lane` prints
+  is never one only agentd gives), and the two explicit readings: `injection_reported` terminal,
+  `run_state_for` → `failed`, wait code not 0; `lane_busy` not terminal, `== WorkState::Queued`,
+  `run_state_for` → `None`. Red at 8e776c6a on `dismissed` ("lane can print \"dismissed\", from_lane
+  does not know it") and at f785ef67 on the two of round 4.
+- **`a_job_whose_lane_word_is_unknown_counts_nowhere_and_says_the_answer_partial`**
+  (`summary.rs:528`) — the rule for a word that is on no list: the job keeps the state it had and
+  carries `unknown lane state: …`, so `count` must not take that state for `lane`'s answer. The job
+  is out of both totals, `partial` is true while it exists, and a job with a known word leaves
+  `partial` to `lane ls` alone. Red at 8e776c6a on the first count (`running` was 2) and on `partial`
+  (was false).
+- **`a_lane_busy_hold_leaves_the_job_queued_and_asked_about_again`** (`manager/work.rs:3204`) — the
+  poller on the retryable word: a `Running` job whose status says `lane_busy` comes out `Queued`,
+  unended, still `pollable`, still carrying lane's note ("… busy until …", `note_from_lane` true)
+  and the run's last id row is still `started`: no end row. A second pass finds the same job, still
+  unended, still one row. Red at f785ef67 on `assert_eq!(kept.state, WorkState::Queued)` — with the
+  word unknown the poll left it `Running` with the note `unknown lane state: lane_busy`.
 
-## 4. What the log says
+### The test this round had to move, and the ones it did not
 
-- **Once at start** (`lib.rs:450`): `provider=qoder first=<model> behind=["mistral", "raffy"] hard=<model|""> local=<bool>`
-  — which provider answers first and which stand behind it, in one line.
-- **Once per turn** (`jev_route.rs:252`): `event="tier"`, with the tier JEV gave, why, its confidence, and the
-  model that now answers.
-- **Nothing per call** about a provider that is not in use. `set_turn_tier` is silent, the classifier speaks, and
-  no call site logs a provider name. The two build lines that existed are the two that changed: the CLI's
-  (`lib.rs:339`) says `qoder free model: available` — it is not a fallback any more — and `lib.rs:321`, a named
-  `mistral` with no key, now says *the free models answer* instead of *DeepSeek answers*, because that is what
-  happens: a turn does not reach for a paid provider the owner did not name just because the one he named has no
-  key.
-- The payment rule logs once with the time it will be tried again (below).
+Item 5 of the card: no test that was in the tree before LA-C122 asserts either word is unknown.
+`every_lane_state_maps` (`work.rs:810`, from before this run) lists thirteen words and the ones it
+calls unknown (`sleeping`, `""`, `suspended`) — neither of the two is among them; and
+`apply_status_with_unknown_state` (`work.rs:998`) uses `hibernating`. Both were left exactly as they
+are, and both pass.
 
-## 5. The payment error rule
+One test of this run did stand in the way, and the coordinator should know it: round 2's
+`a_job_whose_lane_word_is_unknown_counts_nowhere_and_says_the_answer_partial` used
+`injection_reported` as its example of a word nobody reads. Once the word is mapped that test
+asserts the opposite of the change, so its example moved to `hibernating` — the same word the
+pre-existing unknown-state test uses, and one `lane` does not print. The rule it tests is untouched;
+what it lost is the concrete word, and that is a fair price for the mapping the coordinator decided.
+The word list itself now proves nothing is left unmapped, which is what round 4 asked for.
 
-`should_fallback` (`fallback.rs:35`) gives 402 its own cooldown: `PAYMENT_COOLDOWN = 24 h` (`fallback.rs:28`)
-instead of the 300 s an auth refusal gets, and `cooldown_for` (`fallback.rs:152`) is where that day is chosen — so
-an explicitly named paid primary that answers with a payment error stays out for a day, `in_cooldown`
-(`fallback.rs:165`) skipping it while the free models answer. Other errors keep the cooldowns they had.
-`record_fallback_trigger` (`fallback.rs:182`) says it once, on target `lucina_llm::payment`, with `primary`,
-`backup` and `retry_in_secs` — the time it will be tried again — and a second 402 inside an open payment window
-does not say it again; the `/health` snapshot carries `payment_cooldown` and `primary_down_for_secs`
-(`fallback.rs:68,81`) so the wait is readable without the log.
 
-## Settings
+Only the first red line was captured as output, and it is quoted verbatim. The red lines of the
+other five are not: when they were written `bq` refused new long jobs (`HELD: free disk 55 GiB … <
+60`, later `load … > 60`), the round that lost them also lost `/home/nez/scratch/` where the logs
+lived, and round 4 lets me run only the targeted tests on the final tree. What is stated for them
+above is the assertion that fails on the named commit, read from the code of that commit — not its
+output. The green runs are the commands below, from this tree.
 
-New, with defaults. Names follow their neighbours (`LUCINA_JEV_*_MIN`, `LUCINA_QODER_*`); read at call time like
-`LUCINA_JEV_TOOL_MIN`, so a run can be steered without a rebuild.
+## Checks (verbatim)
 
-| name | default | what it does |
-| --- | --- | --- |
-| `LUCINA_MODEL_PROVIDER` | `qoder` | the new default; `deepseek` and `raffy` put the paid DeepSeek first and `mistral` puts Mistral first when it has a key — only a named choice reaches a paid model |
-| `LUCINA_JEV_DIFFICULTY` | on | `off` stops the tier question; every turn then runs the plain free lane |
-| `LUCINA_JEV_HARD_MIN` | `0.7` | the confidence a `hard` needs to change the lane |
-| `LUCINA_QODER_HARD_MODEL` | `efficient` (`QODER_DEFAULT_MODEL`) | what `hard` runs on; a paid name is ignored |
-| `LUCINA_QODER_HARD_TIMEOUT_SECS` | `180` | the `hard` deadline, clamped to at least the plain one |
+```
+$ TMPDIR=$HOME/scratch/tmp bq run --class long -- cargo test -p lucina-agents --lib work
+   Compiling lucina-agents v0.1.0 (/home/nez/Projects/.worktrees/SecretaryIOS/la-r261-work-dismissed/crates/lucina-agents)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 11.16s
+     Running unittests src/lib.rs (target/debug/deps/lucina_agents-699299aad51ec90a)
+running 54 tests
+test work::tests::a_dismissed_lane_run_is_an_end_and_not_a_running_one ... ok
+test work::tests::every_state_word_lane_can_print_is_one_from_lane_knows ... ok
+… (the other 52 lines, each `… ok`)
+test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 160 filtered out; finished in 0.02s
+```
 
-Read as they were, unchanged: `LUCINA_QODER_MODEL`, `LUCINA_QODER_MODEL_FILE`, `LUCINA_QODER_BIN`,
-`LUCINA_QODER_TIMEOUT_SECS` (90), `LUCINA_QODER_FALLBACK`, `LUCINA_JEV_SAMPLES`, `LUCINA_JEV_INTENT_MIN`,
-`LUCINA_MODEL_BUSY_WAIT_MS` (90000). No new URL, host, socket or environment read exists beyond the five names above,
-and no key handling changed.
+(the two lines named are the whole point of the run; the other 52 passed as they did before)
 
-## Files
+```
+$ TMPDIR=$HOME/scratch/tmp bq run --class long -- cargo test -p lucina-agentd --lib summary
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.19s
+     Running unittests src/lib.rs (target/debug/deps/lucina_agentd-c3ae87fb6d5cbff5)
+running 16 tests
+test summary::tests::a_dismissed_lane_state_takes_an_own_job_out_of_the_running_count ... ok
+test summary::tests::a_job_whose_lane_word_is_unknown_counts_nowhere_and_says_the_answer_partial ... ok
+… (the other 14 lines, each `… ok`, among them `only_running_and_queued_count`,
+`own_jobs_count_by_their_state_and_lane_rows_win_the_id` and
+`a_job_becomes_a_run_wearing_lanes_own_words`: none of them moved)
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 422 filtered out; finished in 0.01s
+```
 
-**`crates/lucina-llm/`** (`ecf90190`, except the two accessors named above, which are in `d398985b`)
-- `src/chain.rs` — `FreeChain`, the free chain asked in order, legs wrapped, `names()` for the start line.
-- `src/qoder.rs` — `Tier`, the ambient tier, the hard model and hard deadline, the credit guard made
-  edge-triggered, `model_name()` for the log line.
-- `src/fallback.rs` — 402 → 24 h, `payment_cooldown`, one log line naming the retry time.
-- `src/lib.rs` — the new exports.
-- `tests/chain.rs` (new), `tests/qoder.rs`, `tests/fallback.rs`, `tests/support/mod.rs` — the chain's own tests,
-  the hard lane, the credit guard, the payment cooldown. Nothing here touches a real provider: the fakes are local
-  HTTP servers and fake `qodercli` scripts (POSIX `sh` for everything added here, python where the file already had
-  python — which is what the Verification section's 13 are).
+`--lib summary` cannot reach the poller test — `a_dismissed_lane_run_ends_the_job_on_the_poll_that_reads_it`
+lives in `manager::work::tests`, and no part of that name contains `summary` — so it was run by its
+own filter as well:
 
-**`crates/lucina-server/`** (`d398985b`)
-- `src/config.rs` — `ModelProvider::Qoder` as the default, its parse arm, `label()`, `active_model()`.
-- `src/jev_route.rs` — the `difficulty` question, `HARD_MIN`/`hard_min()`, `difficulty_enabled()`, `tier_of()`,
-  `log_turn_tier()`, `judge_difficulty()`, two tests.
-- `src/context.rs` — the tier is judged in the same join as the intent question, put on the model, and recorded.
-- `src/chat.rs` — `clear_turn_tier()` at the top of a turn; the "not asked" case in the sample line.
-- `src/lib.rs` — the chain and its legs (`free_legs`, `TurnPrimary`), the provider → primary mapping, the start
-  line, `Inner::{free, turn_model, turn_hard_model}`, `set_turn_tier`/`clear_turn_tier`, four tests.
-- `src/jev_samples.rs` — a `"tier"` key on the sample.
-- `src/api.rs` — `modelProvider` reports `qoder`; one test rewritten for the new default (below).
-- `src/busy_wait.rs` — one doc comment and one assertion message named the old default; the wording follows.
+```
+$ TMPDIR=$HOME/scratch/tmp bq run --class long -- cargo test -p lucina-agentd --lib a_dismissed
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.18s
+     Running unittests src/lib.rs (target/debug/deps/lucina_agentd-c3ae87fb6d5cbff5)
+running 2 tests
+test summary::tests::a_dismissed_lane_state_takes_an_own_job_out_of_the_running_count ... ok
+test manager::work::tests::a_dismissed_lane_run_ends_the_job_on_the_poll_that_reads_it ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 436 filtered out; finished in 0.05s
+```
 
-**fixtures**
-- `tests/common/mod.rs` — `harness_with` now sets `cfg.model_provider = DeepSeek` explicitly, with a comment saying
-  why. The harness has no CLI to run and wires a fake HTTP DeepSeek that 52 of the 55 integration suites answer
-  against; leaving it on the new default would have had all of them assert against a model that never answers. That
-  is a change to a shared fixture and it is deliberate, not a loosened expectation: what those suites test is what a
-  turn does once a model answers, and each now names the provider it tests. What the *default* does is tested where
-  the default is not overridden — the four new `lib.rs` tests build their own config, as does the rewritten
-  `api.rs` health test.
-- `tests/model_try.rs` — one assertion really was about the old default:
-  `raffy_reads_its_own_defaults_and_the_default_provider_is_qoder` (:245) builds a bare `Config::for_data_dir` and
-  used to assert `ModelProvider::DeepSeek`; the mandate of this change is that it now asserts `Qoder` (:259). The
-  other four `DeepSeek` assertions in the file (:69, :124, :263, :288) and its `modelProvider == "deepseek"` health
-  check (:272) were never about the default — they say a *named* provider is not moved by a key turning up, and they
-  still say that. Only two of their names, which ended `_deepseek_stays_the_default`, now end
-  `_the_named_provider_stays`, since with the harness naming its provider the old words were no longer true of what
-  they assert. One assertion there did encode the *old contract* and had to move with it:
-  `the_switch_moves_her_chat_to_mistral_only_with_a_key` (:149) ended with "the switch without a key: she keeps
-  working on DeepSeek", which is precisely what Behaviour 1 forbids — a turn reaching a paid provider the owner did
-  not name. It now asserts the new contract instead, and more strongly than before: the turn comes back
-  `LlmError::NoKey` (this harness has no CLI and no second free model) and the keyed, reachable DeepSeek fake
-  records **zero** requests. No golden file, parity fixture or baseline was touched.
+The first time that filter ran, the poller test died on its own setup rather than on an assertion:
+`tempfile::tempdir` asked for `$HOME/scratch/tmp`, which did not exist (the host wiped
+`/home/nez/scratch/` between rounds), and the answer was
+`called \`Result::unwrap()\` on an \`Err\` value: Custom { kind: NotFound, … path: "/home/nez/scratch/tmp/.tmpyJKQkY" … }`
+at `manager/work.rs:3147`. `mkdir -p $HOME/scratch/tmp` and the same command again is what is
+pasted above; that is also why the card puts `TMPDIR=$HOME/scratch/tmp` on every line.
 
-**docs**
-- `docs/design/qoder-provider.md` (new) — the provider table, what stands behind Qoder, the tier table, the credit
-  guard, the payment rule, the settings.
-- `docs/design/mistral-provider.md` — Mistral is now the chain's second leg, not a fallback; a mistral setting
-  without a key leaves the free models answering, not DeepSeek.
-- `docs/local-models.md` (Her turns row), `docs/design/message-delete.md` (§1.8: Qoder CLI row added, DeepSeek
-  labelled as no longer the default).
-- `REPORT.md` (this file) — the lane's report, outside the brief's file list on purpose.
+The rounds of this card give me the targeted test commands and nothing else — no
+`scripts/check-fast`, no other `bq` job — and `clippy -p lucina-agentd --all-targets` stops in
+`lucina-agents` on LA-C102's finding (`turn_watch.rs:83`, `clippy::question_mark`) before it reaches
+anything. The three files here are `rustfmt --edition 2021 --check` clean, and only they were
+formatted.
 
-## Not done, and why
+### Round 4, after the two new mappings (`1d8eeed9`)
 
-- **The tier is not on the turn's metadata row.** That row is built in `crates/lucina-store`, which the brief's
-  file list does not include. The tier is recorded per turn in the log and in the JEV sample file; a third place
-  needs its own lane.
-- **A tier for a paid primary.** When the owner names `deepseek`, `hard` cannot change the model (the paid primary
-  has one model) and does not lengthen its deadline: the longer deadline belongs to the Qoder hard lane. The
-  turn's line still says `tier=hard`, so the judgement is on the record either way.
-- **Notebooks still has its own paid client.** `notebooks.rs:71` builds a `DeepSeek` from `cfg.deepseek` for the
-  Notebooks pipeline — its module doc says so (`notebooks.rs:10`) — and that pipeline is not the turn's model: it is
-  a separate surface with its own settings (`LUCINA_NOTEBOOKS`, `LUCINA_NOTEBOOKS_QWEN_*`), outside this brief's file
-  list, so it is left as it is. Everything that runs *a turn* — the agent, the composer, the summaries, the judges —
-  goes through `st.model`, which is now free by default. If the owner wants Notebooks on the free models too, that is
-  the next lane, and it is one client and one setting wide.
-- **`deploy/`**: no file under `deploy/lucina-rs/` names `LUCINA_MODEL_PROVIDER` (grepped), so there was no deploy
-  default to change; nezopt's live setting is outside this workspace and untouched.
+```
+$ TMPDIR=$HOME/scratch/tmp bq run --class long -- cargo test -p lucina-agents --lib work
+   Compiling lucina-agents v0.1.0 (/home/nez/Projects/.worktrees/SecretaryIOS/la-r261-work-dismissed/crates/lucina-agents)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.50s
+     Running unittests src/lib.rs (target/debug/deps/lucina_agents-699299aad51ec90a)
+running 54 tests
+test work::tests::a_dismissed_lane_run_is_an_end_and_not_a_running_one ... ok
+test work::tests::every_state_word_lane_can_print_is_one_from_lane_knows ... ok
+… (the other 52 lines, each `… ok`: `every_lane_state_maps`, `terminal_states_and_exit_codes`,
+`apply_status_with_unknown_state` among them, none of them edited)
+test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 160 filtered out; finished in 0.03s
 
-## What proves it
+$ TMPDIR=$HOME/scratch/tmp bq run --class long -- bash -c "cargo test -p lucina-agentd --lib summary && cargo test -p lucina-agentd --lib lane_busy"
+   Compiling lucina-agents v0.1.0 (…/crates/lucina-agents)
+   Compiling lucina-agentd v0.1.0 (…/crates/lucina-agentd)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 53.46s
+     Running unittests src/lib.rs (target/debug/deps/lucina_agentd-c3ae87fb6d5cbff5)
+running 16 tests
+test summary::tests::a_job_whose_lane_word_is_unknown_counts_nowhere_and_says_the_answer_partial ... ok
+… (the other 15 lines, each `… ok`)
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 423 filtered out; finished in 0.01s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.18s
+     Running unittests src/lib.rs (target/debug/deps/lucina_agentd-c3ae87fb6d5cbff5)
+running 1 test
+test manager::work::tests::a_lane_busy_hold_leaves_the_job_queued_and_asked_about_again ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 438 filtered out; finished in 0.05s
+```
 
-Behaviour by behaviour, the test that says it:
+The `summary` filter re-ran the dismissed count test and the whole LA-C102 list with
+`injection_reported` now a known word, and `--lib lane_busy` is the round-4 poller test; the
+`a_dismissed` filter above it is the round-3 run, unchanged since.
 
-| the rule | the test |
-| --- | --- |
-| Qoder answers first, nothing else is asked | `lucina-llm/tests/chain.rs:qoder_answers_first_and_nothing_else_is_asked` |
-| a keyed, reachable paid provider is never asked by default | `lucina-server/src/lib.rs:a_keyed_paid_provider_is_not_asked_by_default`, `…the_free_cli_answers_and_the_paid_provider_is_not_asked` |
-| a failed Qoder walks mistral, then the tailnet model, in that order | `…/chain.rs:qoder_failure_walks_the_free_models_in_order` |
-| nothing free configured → the plain "no model" sentence, not a paid call | `…/chain.rs:an_empty_chain_reports_no_model`, `lib.rs:a_keyed_paid_provider_is_not_asked_by_default` |
-| only a sure `hard` changes the lane | `jev_route.rs:only_a_sure_hard_changes_the_lane` |
-| the new question is one choice of the three words, with intent's state | `jev_route.rs:the_difficulty_question_is_one_choice_of_three_words` |
-| `hard` = the hard model, under the longer deadline; a paid hard model refused | `lucina-llm/tests/qoder.rs:hard_tier_selects_the_hard_model`, `hard_tier_runs_under_the_longer_deadline`, `hard_model_setting_refuses_a_paid_lane`, `hard_timeout_is_clamped_and_never_below_the_plain_one` |
-| the credit guard outranks the tier and is logged once | `…/qoder.rs:credit_guard_outranks_the_hard_tier_and_logs_once` |
-| the tier is the turn's, not the process's | `…/chain.rs:the_tier_lands_on_the_qoder_leg`, `lib.rs:the_tier_lands_on_the_chain_and_a_test_model_has_none` |
-| 402 → 24 h, others unchanged, announced once with the retry time | `…/fallback.rs:a_payment_error_is_out_for_a_day_and_the_rest_are_not`, `paid_primary_402_stays_out_and_is_announced_once`, `auth_error_keeps_the_short_cooldown` |
-| `qoder` is the default and only a named value is paid | `config.rs:qoder_is_the_default_provider_and_only_a_named_value_is_paid` |
-| `/health` says `qoder` and has no `fallback` unless a paid provider is named | `api.rs:the_free_model_is_the_primary_and_a_named_paid_provider_keeps_a_fallback` |
+## Not done here, and why
 
-## Verification
-
-Ran on nezopt with `RUSTC_WRAPPER=` (the shared `sccache` server is wedged in this container: `Failed to send
-data to or receive data from server`, and `sccache --start-server` never returns — unrelated to these edits, so the
-wrapper is off for every build here).
-
-- `cargo test -p lucina-server --lib`: **944 passed, 0 failed, 3 ignored**.
-- `cargo test -p lucina-server --tests --no-fail-fast`: 57 suites, **1310 passed, 0 failed, 3 ignored** — the run
-  after every edit this lane made, fixtures and the `TurnPrimary` alias included. Two assertions had to move with
-  the new default, both in `tests/model_try.rs` and both named above (one was the old default, one the old
-  keyless-`mistral` contract); corrected rather than dropped, `--test model_try` alone then runs **12 passed,
-  0 failed**. No other suite reported a failure, so those two are the whole fallout of the new default.
-- `cargo test -p lucina-llm`: the lib **4 passed**, `deepseek.rs` **8**, `mistral.rs` **10**, `chain.rs` **8**,
-  `fallback.rs` **18** — each 0 failed; `tests/qoder.rs` is **20 passed, 13 failed**, and all
-  13 fail the same way, with `qodercli exit 76: lane shim: python is refused here` — every one of them drives a fake
-  written as `#!/usr/bin/env python3` (`qoder_py`, `tests/qoder.rs:45-56`), which this lane's sandbox refuses (a
-  probe script with that shebang exits 76 here). None of the 13 is a test this lane wrote: their names appear nowhere
-  in this change's diff of that file. Every test the lane did add — `hard_tier_selects_the_hard_model`,
-  `hard_tier_runs_under_the_longer_deadline`, `pinned_lane_beats_the_hard_tier`,
-  `credit_guard_outranks_the_hard_tier_and_logs_once`, `hard_model_setting_refuses_a_paid_lane`,
-  `hard_timeout_is_clamped_and_never_below_the_plain_one` — runs on a POSIX `sh` fake for exactly that reason, and
-  passes. A run on a host where the fakes may start python is the check that closes this gap, and it is the one
-  thing this lane could not do.
-- `cargo test -p lucina-jev`: passes. The crate is not modified by this change — the tier question rides on the
-  existing `Jev::decide(purpose, state, questions)` and `Question::choice`, so `lucina-jev` needed nothing.
-- `cargo clippy -p lucina-llm -p lucina-server --all-targets`: `lucina-llm` clean. My code produced one warning,
-  `type_complexity` on the four-tuple the build destructures (`lib.rs:362`), and it is fixed with a named
-  `TurnPrimary<'a>` alias (`lib.rs:276`) rather than an `#[allow]`. What is left in `lucina-server` is the trunk's
-  own `redundant closure` at `notebooks.rs:320`, and the other warnings clippy lists here
-  (`lucina-agentd`, `lucina-agents`, `secretary-server`) are in files this lane does not touch.
-- `cargo fmt --all -- --check` does not pass on this branch and did not before it: it wants to reflow **221 files**
-  across the workspace (36 in `lucina-agentd`, 30 in `lucina-agents`, 26 in `secretary-server`, 23 in
-  `lucina-server`, …) — the tree keeps hand-wrapped source. A `cargo fmt -p` pass here reformatted about twenty files
-  outside the brief's list — `decide.rs` alone moved 572 lines — and all of them were reverted, so this lane contains
-  no formatting change to code it did not write. Against that check, **one** file this lane touched is flagged:
-  `jev_samples.rs`, in two hunks whose long lines (`enabled()`'s `is_ok_and`, and the two `assert_eq!`/`collect`
-  lines in its test) are all pre-existing — the lines this change adds are formatted, and those three stay as the
-  file had them.
-- The live binary was not run: this workspace has no `qodercli` to call and no gateway to answer it. The default is
-  tested with a fake CLI script that replies with one JSON object and a fake HTTP provider that counts requests, and
-  the test that matters here — a `deepseek`-keyed config under the default provider never contacts it — passes
-  (`lib.rs:a_keyed_paid_provider_is_not_asked_by_default`, `…the_free_cli_answers_and_the_paid_provider_is_not_asked`).
+- **The nine jobs on nezopt.** Nothing here moves stored state: the next pass after agentd is built
+  with this change ends them (`apply_status` → `finish`), which is what the poller test covers.
+  agentd's socket does not answer from this container, so the live confirmation belongs to the
+  lead's verify on nezopt.
+- **A word of its own for an injection.** `lagent work ls` will show such a job as `ended_dirty`,
+  with `laneState: "injection_reported"` next to it, because `EndedDirty` is the state it is. If the
+  coordinator wants the word itself in the list — and `lane accept` treats it apart, refusing an
+  injection until `--reviewed "<note>"` answers it — that is a sixteenth `WorkState`, and it cannot
+  be done on this card: `ALL` (`work.rs:780`) and `terminal_states_and_exit_codes` (`work.rs:855`)
+  enumerate the variants and would both have to grow, and an existing test may not be edited.
+- **The wait codes are agentd's, and one of them no longer matches `lane`'s.** `lane wait --help`
+  says `stopped` is 11 and `injection_reported` is 10; `terminal_states_and_exit_codes` has asserted
+  `Stopped => 10` since before this run, so `lagent work wait` answers 10 for a stopped run and 7
+  (EndedDirty's code) for an injection. Nothing in the mapping depends on the code, and fixing the
+  table means editing that test. Reported, not touched.
+- **The gateway and the clients** are as LA-C102's report left them: `/v1/agents/summary` already
+  maps, and Juno, the desk and the phone still count list rows. This card changes what the route
+  says, not who reads it.
