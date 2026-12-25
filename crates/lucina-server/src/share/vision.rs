@@ -2984,6 +2984,35 @@ mod picture_tests {
         assert!(!phases.iter().any(|x| x == "vision_qoder"), "{phases:?}");
     }
 
+    /// Finding 6: the file that ships is the default a machine gets. A switch left written there sends
+    /// the owner's pictures to the cloud on any host that copies the template in.
+    #[test]
+    fn the_shipped_template_leaves_the_picture_switch_off() {
+        let template = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/lucina-rs/share.env.example"
+        );
+        let text = std::fs::read_to_string(template).expect("the share environment template");
+        let on = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with('#'))
+            .any(|l| {
+                let Some((name, value)) = l.split_once('=') else {
+                    return false;
+                };
+                name.trim() == "LUCINA_VISION_QODER"
+                    && matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "on" | "yes"
+                    )
+            });
+        assert!(
+            !on,
+            "the shipped template turns the cloud picture reader on for every host that installs it"
+        );
+    }
+
     /// The answer of the one call, split back into the two questions the local reader asks separately.
     #[test]
     fn the_one_call_answers_both_questions() {
