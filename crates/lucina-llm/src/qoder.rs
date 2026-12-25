@@ -9,11 +9,15 @@
 //! **Credit guard**: if the active lane model charges credits (`total_credits > 0`) and the owner
 //! has not pinned a model explicitly (`cfg.model.is_none()`), the first such response sets
 //! `force_efficient` so every subsequent call uses the free `fallback_model` instead.
+//!
+//! [`QoderFree::read_picture`] asks the free model about a picture: `qodercli` takes it as an
+//! attachment (`-p --attachment <file>`), and a reply that reports credits is refused, so a picture
+//! call never costs the owner anything.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -43,6 +47,14 @@ const OVERFLOW_SYSTEM_PROMPT: &str = concat!(
     "You have NO built-in CLI or MCP tools in this runtime; whenever you need to call a Lucina ",
     "tool listed in [System instructions], respond ONLY with ",
     r#"<lucina_tool_calls>{"tool_calls":[{"name":"<name>","arguments":{...}}]}</lucina_tool_calls>."#,
+);
+
+/// `--system-prompt` of [`QoderFree::read_picture`]: without one the model answers under the CLI's
+/// own coding-agent prompt, which comments on the attachment and wraps the reading in prose the
+/// share pipeline would then store as the picture's text.
+const PICTURE_SYSTEM_PROMPT: &str = concat!(
+    "You look at one attached picture for an assistant who cannot see it. Answer in plain text: ",
+    "no code fence, no preamble, no remark about the attachment. You have NO tools in this runtime.",
 );
 
 /// Monotonic counter so tool-call ids never collide across consecutive tool-calling rounds.
@@ -433,6 +445,151 @@ impl QoderFree {
             ))
         }
     }
+
+    /// The prompt-only `qodercli` run: `-p`, the answer as one JSON object, and every tool, hook,
+    /// MCP server and settings source off. `picture` hands it one file as an attachment
+    /// (`--attachment`); the prompt itself always rides in over stdin.
+    fn prompt_only(
+        &self,
+        model: &str,
+        system_prompt: Option<&str>,
+        picture: Option<&Path>,
+    ) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new(&self.cfg.bin);
+        cmd.current_dir(&self.cfg.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .arg("-p")
+            .arg("-m")
+            .arg(model)
+            .args(["--output-format", "json"])
+            .arg("--no-session-persistence")
+            .args(["--tools", ""]);
+        for tool in DISALLOWED_BUILTIN_TOOLS {
+            cmd.args(["--disallowed-tools", tool]);
+        }
+        cmd.args(["--setting-sources", ""])
+            .args(["--settings", r#"{"disableAllHooks":true}"#])
+            .args([
+                "--strict-mcp-config",
+                "--mcp-config",
+                r#"{"mcpServers":{}}"#,
+            ]);
+        if let Some(sys) = system_prompt {
+            cmd.args(["--system-prompt", sys]);
+        }
+        if let Some(picture) = picture {
+            cmd.arg("--attachment").arg(picture);
+        }
+        cmd
+    }
+
+    /// Ask the free model about a picture, in one call: the reading and the follow-up questions
+    /// whatever `prompt` asks for. Nothing of the picture is logged.
+    ///
+    /// The file is one the caller copied into a private directory and removes afterwards. The call
+    /// runs on [`QoderConfig::fallback_model`] — the free lane — whatever the chat lane is pinned to,
+    /// and a reply reporting credits is refused with [`LlmError::Status`] 402 (and latches
+    /// `force_efficient` like every other credit): reading a picture must never cost the owner.
+    pub async fn read_picture(
+        &self,
+        prompt: &str,
+        picture: &Path,
+        timeout: Duration,
+    ) -> Result<String, LlmError> {
+        if !self.cfg.is_available() {
+            return Err(LlmError::Transport("qodercli is not available".into()));
+        }
+        let started = std::time::Instant::now();
+        let model = self.cfg.fallback_model.clone();
+        let _ = tokio::fs::create_dir_all(&self.cfg.cwd).await;
+
+        let mut child = self
+            .prompt_only(&model, Some(PICTURE_SYSTEM_PROMPT), Some(picture))
+            .spawn()
+            .map_err(|e| LlmError::Transport(format!("qodercli spawn: {e}")))?;
+
+        {
+            use tokio::io::AsyncWriteExt;
+            if let Some(ref mut stdin) = child.stdin {
+                let _ = stdin.write_all(prompt.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+        }
+
+        let output = tokio::time::timeout(timeout, child.wait_with_output())
+            .await
+            .map_err(|_| LlmError::Timeout)?
+            .map_err(|e| LlmError::Transport(format!("qodercli wait: {e}")))?;
+        self.usage.calls.fetch_add(1, Ordering::Relaxed);
+
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let parsed = match Self::parse_json_stdout(&stdout) {
+            Some(v) => v,
+            None => {
+                self.usage.failures.fetch_add(1, Ordering::Relaxed);
+                return Err(if output.status.success() {
+                    LlmError::Decode("qodercli returned non-JSON output".into())
+                } else {
+                    Self::error_from_output(output.status, &stderr, "")
+                });
+            }
+        };
+        let result_text = parsed
+            .get("result")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let is_error = parsed
+            .get("is_error")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let credits = parsed
+            .get("total_credits")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+
+        if !output.status.success() || is_error {
+            self.usage.failures.fetch_add(1, Ordering::Relaxed);
+            return Err(Self::error_from_output(
+                output.status,
+                &stderr,
+                &result_text,
+            ));
+        }
+        if credits > 0.0 {
+            self.force_efficient.store(true, Ordering::Relaxed);
+            self.usage.failures.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                model = %model,
+                credits,
+                "qodercli picture call reported credits; refused, and the free model is pinned for later calls"
+            );
+            return Err(LlmError::Status {
+                status: 402,
+                body: format!("qodercli picture call cost {credits} credits"),
+            });
+        }
+        if result_text.trim().is_empty() {
+            self.usage.failures.fetch_add(1, Ordering::Relaxed);
+            return Err(LlmError::Decode(
+                "qodercli returned no picture reading".into(),
+            ));
+        }
+
+        tracing::info!(
+            provider = "qoder-free",
+            model = %model,
+            purpose = "share_picture",
+            ms = started.elapsed().as_millis() as u64,
+            credits,
+            "picture read"
+        );
+        Ok(result_text)
+    }
 }
 
 #[async_trait::async_trait]
@@ -451,31 +608,7 @@ impl ChatModel for QoderFree {
 
         let _ = tokio::fs::create_dir_all(&self.cfg.cwd).await;
 
-        let mut cmd = tokio::process::Command::new(&self.cfg.bin);
-        cmd.current_dir(&self.cfg.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .arg("-p")
-            .arg("-m")
-            .arg(&chosen_model)
-            .args(["--output-format", "json"])
-            .arg("--no-session-persistence")
-            .args(["--tools", ""]);
-        for tool in DISALLOWED_BUILTIN_TOOLS {
-            cmd.args(["--disallowed-tools", tool]);
-        }
-        cmd.args(["--setting-sources", ""])
-            .args(["--settings", r#"{"disableAllHooks":true}"#])
-            .args([
-                "--strict-mcp-config",
-                "--mcp-config",
-                r#"{"mcpServers":{}}"#,
-            ]);
-        if let Some(ref sys) = system_prompt {
-            cmd.args(["--system-prompt", sys]);
-        }
+        let mut cmd = self.prompt_only(&chosen_model, system_prompt.as_deref(), None);
 
         let mut child = cmd
             .spawn()
@@ -577,5 +710,120 @@ impl ChatModel for QoderFree {
             usage: None,
             model: chosen_model,
         })
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A fake `qodercli` (a `/bin/sh` script, never Python: the lane refuses Python) that answers
+    /// whatever `body` prints.
+    fn fake(dir: &Path, body: &str) -> QoderFree {
+        let bin = dir.join("qodercli");
+        std::fs::write(&bin, format!("#!/bin/sh\nset -e\n{body}\n")).unwrap();
+        std::fs::set_permissions(&bin, PermissionsExt::from_mode(0o755)).unwrap();
+        QoderFree::new(QoderConfig {
+            enabled: true,
+            bin,
+            model: None,
+            model_file: None,
+            fallback_model: "efficient".into(),
+            timeout: Duration::from_secs(30),
+            cwd: dir.join("empty-cwd"),
+        })
+    }
+
+    fn picture(dir: &Path) -> PathBuf {
+        let p = dir.join("shot.jpg");
+        std::fs::write(&p, b"a blue rectangle").unwrap();
+        p
+    }
+
+    /// Reports the attachment it was given, so the test proves the picture really arrives.
+    const ECHO_ATTACHMENT: &str = r#"
+att=""
+prev=""
+for a in "$@"; do
+    [ "$prev" = "--attachment" ] && att="$a"
+    prev="$a"
+done
+cat >/dev/null
+if [ -f "$att" ]; then body=$(cat "$att"); else body=NO_ATTACHMENT; fi
+printf '{"result":"%s","is_error":false,"total_credits":0}' "$body""#;
+
+    #[tokio::test]
+    async fn a_picture_reaches_the_cli_as_an_attachment() {
+        let d = tempfile::tempdir().unwrap();
+        let q = fake(d.path(), ECHO_ATTACHMENT);
+        let got = q
+            .read_picture(
+                "What is in this picture?",
+                &picture(d.path()),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            got, "a blue rectangle",
+            "the file named by --attachment is the picture"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_picture_call_that_costs_credits_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let q = fake(
+            d.path(),
+            r#"cat >/dev/null; echo '{"result":"read it","is_error":false,"total_credits":0.4}'"#,
+        );
+        let err = q
+            .read_picture("q", &picture(d.path()), Duration::from_secs(10))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, LlmError::Status { status, .. } if *status == 402),
+            "{err}"
+        );
+        assert!(q.force_efficient.load(Ordering::Relaxed));
+        assert_eq!(q.usage.failures.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn a_picture_call_times_out_at_the_callers_deadline() {
+        let d = tempfile::tempdir().unwrap();
+        let q = fake(
+            d.path(),
+            "cat >/dev/null; sleep 20; echo '{\"result\":\"late\"}'",
+        );
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            q.read_picture("q", &picture(d.path()), Duration::from_millis(200)),
+        )
+        .await
+        .expect("the picture timeout is the caller's, not the lane's 30 s")
+        .unwrap_err();
+        assert!(matches!(err, LlmError::Timeout), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_unusable_cli_refuses_the_picture() {
+        let d = tempfile::tempdir().unwrap();
+        let q = QoderFree::new(QoderConfig {
+            enabled: false,
+            bin: d.path().join("nope"),
+            model: None,
+            model_file: None,
+            fallback_model: "efficient".into(),
+            timeout: Duration::from_secs(30),
+            cwd: d.path().to_path_buf(),
+        });
+        assert!(!q.cfg.is_available());
+        let err = q
+            .read_picture("q", &picture(d.path()), Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LlmError::Transport(_)), "{err}");
     }
 }
