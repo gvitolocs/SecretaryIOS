@@ -1,0 +1,244 @@
+// Play on TV (TC-C049, PLAY-ON-TV-CONTRACT.md): a cast by reference. The app never sends the film or the photo
+// anywhere — it names one item of the media library and the screen fetches it from the media server itself, with
+// its own session, exactly as its own Film and Gallery apps do. So this module carries ids only.
+//
+// GET  /v1/screens              -> {screens: [{id, name, icon, plays, online}]}
+// POST /v1/screens/{id}/play    -> the screen's answer, passed through with its status; 502 when it does not answer,
+//                                  404 for an id that is not a screen.
+//
+// The list is read once and kept for the session: a page with thirty films asks once. Coming back to the app
+// refreshes it, so a TV that woke up or went away shows as it is before the owner presses anything.
+
+import { createEffect, createSignal, on } from "solid-js";
+import type { MessageKey, Params } from "../i18n";
+import { request, toApiError } from "./client";
+
+export type ScreenKind = "video" | "photo";
+/** Which library the item is in; the screen finds it there. */
+export type PlayScope = "films" | "gallery";
+
+/** One screen that declared `play-media` in its manifest. */
+export interface Screen {
+  id: string;
+  name: string;
+  icon: string | null;
+  plays: ScreenKind[];
+  online: boolean;
+}
+
+export interface PlayRequest {
+  kind: ScreenKind;
+  /** The media item's id, as the library gives it. Never bytes, never a token. */
+  item: string;
+  scope: PlayScope;
+  /** The album the owner is in, so next and previous stay inside it. */
+  album?: string;
+  /** Where to start a video; absent means the screen's own saved position, else the start. */
+  positionMs?: number;
+}
+
+/** What can go wrong: the contract's answers, plus ours when nothing answered at all. */
+export type PlayError = "bad_request" | "not_found" | "busy" | "unsupported" | "screen_unreachable";
+
+export type PlayResult =
+  | { ok: true; state: "playing" | "opening"; item: string }
+  | { ok: false; error: PlayError; message: string };
+
+/** The line near the button after a press: a key and its words, so the language may change under it. */
+export interface Notice {
+  key: MessageKey;
+  params?: Params;
+}
+
+/** Where a press opens the list of screens (`mode` is the app's own menu rule, from the caller). */
+export interface ScreenMenu {
+  x: number;
+  y: number;
+  mode: "popover" | "sheet";
+  title?: string;
+}
+
+const [screenList, setScreenList] = createSignal<Screen[]>([]);
+let cached: Screen[] | null = null;
+let inflight: Promise<Screen[]> | null = null;
+let watchingWake = false;
+
+function normalizeScreen(raw: unknown): Screen | null {
+  if (!raw || typeof raw !== "object") return null;
+  const s = raw as Record<string, unknown>;
+  if (typeof s.id !== "string" || !s.id) return null;
+  const plays = Array.isArray(s.plays) ? s.plays.filter((k): k is ScreenKind => k === "video" || k === "photo") : [];
+  return {
+    id: s.id,
+    name: typeof s.name === "string" && s.name ? s.name : s.id,
+    icon: typeof s.icon === "string" ? s.icon : null,
+    plays,
+    online: s.online === true,
+  };
+}
+
+/** The screens that can play `kind`: the awake ones first, an offline one still where its name can be read. */
+export function screensFor(kind: ScreenKind): Screen[] {
+  const matching = screenList().filter((s) => s.plays.includes(kind));
+  return [...matching.filter((s) => s.online), ...matching.filter((s) => !s.online)];
+}
+
+/** Every screen, as the last read gave them. */
+export const screens = screenList;
+
+function onWake(): void {
+  if (document.visibilityState === "visible") void listScreens(true);
+}
+
+/** The screens, from the cache when it has one; `refresh` reads the gateway again. */
+export function listScreens(refresh = false): Promise<Screen[]> {
+  if (!watchingWake && typeof document !== "undefined") {
+    watchingWake = true;
+    document.addEventListener("visibilitychange", onWake);
+  }
+  if (cached && !refresh) return Promise.resolve(cached);
+  if (inflight) return inflight;
+  inflight = (async () => {
+    let list: Screen[];
+    try {
+      const page = await request<{ screens?: unknown }>("GET", "/v1/screens");
+      list = (Array.isArray(page?.screens) ? page.screens : []).map(normalizeScreen).filter((s): s is Screen => !!s);
+      cached = list;
+    } catch {
+      // No route yet, or no way to it: keep what we knew and ask again next time rather than cache the failure.
+      list = cached ?? [];
+    }
+    setScreenList(list);
+    return list;
+  })().finally(() => {
+    inflight = null;
+  });
+  return inflight;
+}
+
+/** Ask a screen to play an item. A refusal comes back as a result, never as a thrown error to show. */
+export async function playOnScreen(id: string, req: PlayRequest): Promise<PlayResult> {
+  const body: Record<string, unknown> = { kind: req.kind, item: req.item, scope: req.scope };
+  if (req.album) body.album = req.album;
+  if (typeof req.positionMs === "number") body.positionMs = Math.max(0, Math.round(req.positionMs));
+  try {
+    const answer = await request<{ state?: unknown; item?: unknown }>("POST", `/v1/screens/${encodeURIComponent(id)}/play`, { body });
+    return {
+      ok: true,
+      state: answer?.state === "opening" ? "opening" : "playing",
+      item: typeof answer?.item === "string" ? answer.item : req.item,
+    };
+  } catch (e) {
+    const err = toApiError(e);
+    return { ok: false, ...failureOf(err), message: err.message };
+  }
+}
+
+/** The contract's answer, or the gateway's own, or no answer at all: the one word the caller asks for. */
+function failureOf(err: ReturnType<typeof toApiError>): { error: PlayError } {
+  const named = (err.body as { error?: unknown } | undefined)?.error;
+  const code = typeof named === "string" && named ? named : err.code;
+  if (code === "bad_request") return { error: "bad_request" };
+  if (code === "not_found" || err.status === 404) return { error: "not_found" };
+  if (code === "busy" || err.status === 409) return { error: "busy" };
+  if (code === "unsupported" || err.status === 415) return { error: "unsupported" };
+  return { error: "screen_unreachable" };
+}
+
+/** What the owner reads after pressing: one short line per answer of the contract. */
+export function noticeFor(result: PlayResult, name: string): Notice {
+  if (result.ok) {
+    return result.state === "opening"
+      ? { key: "screens.opening", params: { name } }
+      : { key: "screens.playing", params: { name } };
+  }
+  switch (result.error) {
+    case "bad_request":
+      return { key: "screens.badRequest" };
+    case "not_found":
+      return { key: "screens.notFound" };
+    case "busy":
+      return { key: "screens.busy" };
+    case "unsupported":
+      return { key: "screens.unsupported" };
+    default:
+      return { key: "screens.unreachable" };
+  }
+}
+
+export interface PlayOnTv {
+  /** The screens that play this item's kind. */
+  screens: () => Screen[];
+  /** Whether to show the button at all. */
+  available: () => boolean;
+  /** Nothing to press: no screen of this kind is awake. */
+  disabled: () => boolean;
+  busy: () => boolean;
+  picking: () => boolean;
+  notice: () => Notice | null;
+  /** The list of names, while it is open. */
+  menu: () => ScreenMenu | null;
+  /** The press itself: one screen plays at once, several open the list. `from` is the button. */
+  press: (from: HTMLElement | null | undefined, mode: "popover" | "sheet", title?: string) => void;
+  playOn: (screen: Screen) => Promise<void>;
+  close: () => void;
+  clear: () => void;
+}
+
+/**
+ * The button's state for one item: `item()` names what would be sent (null while there is nothing to cast),
+ * and `onCast` runs once the screen has taken it — the player uses it to pause itself.
+ */
+export function usePlayOnTv(item: () => PlayRequest | null, onCast?: (state: "playing" | "opening") => void): PlayOnTv {
+  const [notice, setNotice] = createSignal<Notice | null>(null);
+  const [menu, setMenu] = createSignal<ScreenMenu | null>(null);
+  const [busy, setBusy] = createSignal(false);
+  createEffect(() => void listScreens());
+  // Another item is another question: its answer is not the last one's.
+  createEffect(on(() => item()?.item, () => setNotice(null), { defer: true }));
+
+  const mine = () => screensFor(item()?.kind ?? "video");
+
+  const playOn = async (screen: Screen): Promise<void> => {
+    const req = item();
+    if (!req || !screen.online || busy()) return;
+    setMenu(null);
+    setBusy(true);
+    setNotice(null);
+    try {
+      const result = await playOnScreen(screen.id, req);
+      setNotice(noticeFor(result, screen.name));
+      if (result.ok) onCast?.(result.state);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return {
+    screens: mine,
+    available: () => !!item() && mine().length > 0,
+    disabled: () => !mine().some((s) => s.online),
+    busy,
+    picking: () => !!menu(),
+    notice,
+    menu,
+    press: (from, mode, title) => {
+      const list = mine();
+      if (!list.some((s) => s.online)) return;
+      if (list.length === 1) return void playOn(list[0]!);
+      if (menu()) return setMenu(null);
+      const box = from?.getBoundingClientRect();
+      setMenu({ x: box?.left ?? 0, y: (box?.bottom ?? 0) + 4, mode, title });
+    },
+    playOn,
+    close: () => setMenu(null),
+    clear: () => setNotice(null),
+  };
+}
+
+/** Tests: forget the cached list, so each one starts where the app does. */
+export function resetScreens(): void {
+  cached = null;
+  inflight = null;
+  setScreenList([]);
+}
