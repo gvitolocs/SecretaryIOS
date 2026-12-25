@@ -137,6 +137,7 @@ pub fn router(st: St) -> Router {
         .route("/watch/{username}", put(watch_put).delete(watch_delete))
         .route("/watch/{username}/new", get(watch_new))
         .route("/watch/{username}/opened", post(watch_opened))
+        .route("/backend", get(backend_state))
         .route("/badges", get(badges))
         .route("/archive/{username}", get(archive))
         .route_layer(middleware::from_fn_with_state(st.clone(), gateway));
@@ -270,6 +271,13 @@ async fn resign(State(st): State<St>, body: Bytes) -> Response {
 
 async fn watch_list(State(st): State<St>) -> Response {
     ok(st.service.watch_list())
+}
+
+/// What the backend last said about itself: `{state, since}` (TC-C052). The page answers carry the
+/// same object only when it is not `ok`; this route always answers it, so a client can ask once and
+/// learn that things are back to normal.
+async fn backend_state(State(st): State<St>) -> Response {
+    ok(st.service.backend_state_json())
 }
 
 #[derive(Deserialize, Default)]

@@ -26,7 +26,7 @@ use crate::cache::{ctype_for_ext, ext_for_ctype, DiskCache};
 use crate::media::{cache_key, inner_cdn_url, is_video_url, SignError, Signer};
 use crate::recent::{Recent, RecentEntry};
 use crate::store::{Feed, FeedKind, ProfileDoc, Store};
-use crate::upstream::{Upstream, UpstreamError};
+use crate::upstream::{BackendState, Upstream, UpstreamError};
 use crate::watch::{apply_not_found, apply_observation, Account, Change, Observation, WatchStore};
 
 /// The intervals the app offers, in hours.
@@ -704,6 +704,24 @@ impl Service {
         Some(v)
     }
 
+    /// What the backend last said about itself, for `GET /backend` (TC-C052). Always a state: the
+    /// apps ask this one to learn that it is `ok` again.
+    pub fn backend_state_json(&self) -> Value {
+        let (state, since) = self.up.backend_status();
+        json!({"state": state.as_str(), "since": since})
+    }
+
+    /// `backend: {state, since}` on an answer the store is holding up while the backend waits for
+    /// someone else. Nothing is added for a backend that answers, so every answer of a healthy
+    /// backend is byte for byte what it was (TC-C052).
+    fn with_backend(&self, v: Value) -> Value {
+        let (state, since) = self.up.backend_status();
+        match (state != BackendState::Ok, v.as_object()) {
+            (true, Some(_)) => json!({ **v, "backend": {"state": state.as_str(), "since": since} }),
+            _ => v,
+        }
+    }
+
     fn page_json(&self, page: &MediaPage) -> Value {
         json!({
             "items": page.items.iter().filter_map(|m| self.item_json(m)).collect::<Vec<_>>(),
@@ -721,12 +739,12 @@ impl Service {
             Some(m) if end < feed.items.len() => Some(disk_cursor(&m.id)),
             _ => feed.next_cursor.clone().filter(|c| !c.is_empty()),
         };
-        json!({
+        self.with_backend(json!({
             "items": slice.iter().filter_map(|m| self.item_json(m)).collect::<Vec<_>>(),
             "nextCursor": next,
             "updatedAt": feed.fetched_at,
             "refreshing": refreshing,
-        })
+        }))
     }
 
     /// Stories from the store: the ones up now first, then the expired ones that still have their
@@ -757,12 +775,12 @@ impl Service {
         let start = store_start(&ids, cursor, |id| *id);
         let end = (start + DISK_PAGE).min(items.len());
         let next = (end < items.len()).then(|| disk_cursor(ids[end - 1]));
-        json!({
+        self.with_backend(json!({
             "items": items.get(start..end).unwrap_or(&[]),
             "nextCursor": next,
             "updatedAt": feed.fetched_at,
             "refreshing": refreshing,
-        })
+        }))
     }
 
     /// Whether the file behind a backend media URL is on disk.
@@ -1307,14 +1325,14 @@ impl Service {
         let refreshing = self.refresh_behind(&username);
         Self::page_log("profile", on_disk, started, refreshing);
         let posts = self.store.feed(FeedKind::Posts, &username);
-        Ok(json!({
+        Ok(self.with_backend(json!({
             "profile": self.profile_json(profile),
             "posts": self.feed_page(&posts, None, refreshing),
             "highlights": self.highlights_json(&doc.highlights),
             "updatedAt": doc.fetched_at,
             "refreshing": refreshing,
             "gone": doc.gone,
-        }))
+        })))
     }
 
     /// Empty trays are unknown, including entries written by older versions. Retry them on
@@ -1495,10 +1513,10 @@ impl Service {
         if !doc.highlights.is_empty() || doc.highlights_at > 0 {
             let refreshing = self.refresh_behind(&username);
             Self::page_log("highlights", true, started, refreshing);
-            return Ok(json!({
+            return Ok(self.with_backend(json!({
                 "items": self.highlights_json(&doc.highlights),
                 "refreshing": refreshing,
-            }));
+            })));
         }
         let hs = self.fetch_highlights(&username).await?;
         self.store.update_profile(&username, |d| {
@@ -2599,11 +2617,13 @@ impl Service {
         Ok(body)
     }
 
-    /// One pass of the warmer: send queued notices, then refresh the account that is due.
+    /// One pass of the warmer: tell what the backend said about itself, send queued notices, then
+    /// refresh the account that is due.
     pub async fn watch_tick(&self) -> TickOutcome {
         if !self.cfg.watch.enabled {
             return TickOutcome::Disabled;
         }
+        self.tell_owner_about_the_backend();
         self.flush_notices().await;
         if self.warmer_paused().is_some() || self.up.blocked_for().is_some() {
             return TickOutcome::Paused;
@@ -2784,6 +2804,16 @@ impl Service {
             }
         }
         Ok(())
+    }
+
+    /// The backend's state, folded into the owner's notices: one when it has been waiting on him for
+    /// ten minutes, one when it is refreshing again, never a second of either for the same stretch
+    /// (TC-C052). The warmer's pass is where it is looked at, and [`Service::flush_notices`] sends
+    /// what that queues.
+    fn tell_owner_about_the_backend(&self) {
+        let (state, since) = self.up.backend_status();
+        self.watch
+            .note_backend(state.as_str(), since, chrono::Utc::now().timestamp());
     }
 
     async fn flush_notices(&self) {
