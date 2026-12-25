@@ -322,14 +322,21 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
             &ctx.effects(),
             with_secret_sentence(&t.share_note, &lang, &out.text),
         ),
-        Ok(_) => Finish::reply(
-            with_secret_sentence(
-                &t.share_note,
-                &lang,
-                "I read the share but couldn't produce a reply.",
-            ),
-            "share_error",
-        ),
+        Ok(out) => {
+            // The empty-text outcome is where the agent's own deadline lands
+            // (a cut loop returns no text): mark the turn over budget so the
+            // composer is skipped rather than given its 25 s after the fact.
+            let mut f = Finish::reply(
+                with_secret_sentence(
+                    &t.share_note,
+                    &lang,
+                    "I read the share but couldn't produce a reply.",
+                ),
+                "share_error",
+            );
+            f.over_budget = out.stop == agent::Stop::Deadline;
+            f
+        }
         Err(e) => {
             // What the provider wrote stays in the log: the owner is told the class of the failure, or
             // the one plain sentence for a failure that is not a known class. With the gateway's busy

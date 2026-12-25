@@ -245,6 +245,10 @@ pub struct Draft<'a> {
     pub action_result: &'a str,
     /// `false`: deterministic formatting only (job results).
     pub use_model: bool,
+    /// The turn already ran past its own budget (`agent::Stop::Deadline`): the
+    /// composer waits for nothing, so it is skipped, never timed out
+    /// (TC-C037 §2.10).
+    pub over_budget: bool,
 }
 
 /// Turn a finished reply into a v1 message. `None`: send it as plain text (empty, or v1 would cut it).
@@ -296,7 +300,11 @@ pub async fn compose(
         .collect();
 
     let mut message = None;
-    if d.use_model && !rich::is_conversational(&body) {
+    // The turn ran past its own budget, or the draft is final (job results):
+    // the model restyle is skipped, never left to time out (TC-C037 §2.10).
+    if d.over_budget || !d.use_model {
+        tracing::debug!(over_budget = d.over_budget, "rich compose skipped");
+    } else if !rich::is_conversational(&body) {
         message = compose_with_model(model, &body, d.user_text, lang, &preset, timeout).await;
     }
     let mut message = match message {
@@ -339,6 +347,7 @@ mod tests {
                 action: "reply",
                 action_result: "",
                 use_model: true,
+                over_budget: false,
             },
             Duration::from_secs(5),
         )
@@ -364,6 +373,7 @@ mod tests {
                 action: "reply",
                 action_result: "",
                 use_model: true,
+                over_budget: false,
             },
             Duration::from_secs(5),
         )
@@ -398,6 +408,7 @@ mod tests {
                 action: "reply",
                 action_result: "",
                 use_model: true,
+                over_budget: false,
             },
             Duration::from_secs(5),
         )
@@ -417,6 +428,7 @@ mod tests {
                 action: "reply",
                 action_result: "",
                 use_model: true,
+                over_budget: false,
             },
             Duration::from_secs(5),
         )
@@ -434,6 +446,7 @@ mod tests {
             action: "calendar_confirm",
             action_result: "[calendar event awaiting confirmation]",
             use_model: true,
+            over_budget: false,
         }, Duration::from_secs(5)).await.unwrap();
         assert_eq!(
             r.bubbles,
@@ -461,6 +474,7 @@ mod tests {
             action: "reply",
             action_result: "",
             use_model: true,
+            over_budget: false,
         }
     }
 
@@ -471,7 +485,9 @@ mod tests {
         for text in [code.as_str(), long.as_str()] {
             let s = ScriptedModel::new();
             let m = model(s);
-            assert!(compose(&m, draft(text), Duration::from_secs(5)).await.is_none());
+            assert!(compose(&m, draft(text), Duration::from_secs(5))
+                .await
+                .is_none());
         }
     }
 
@@ -491,8 +507,12 @@ mod tests {
     async fn a_composed_message_within_the_limits_is_kept() {
         let text = "Una frase qualsiasi che si ripete. ".repeat(40);
         let s = ScriptedModel::new();
-        s.push_text(r#"{"bubbles": ["Ecco"], "blocks": [{"type": "card", "title": "T", "body": "corto"}]}"#);
-        let r = compose(&model(s), draft(&text), Duration::from_secs(5)).await.unwrap();
+        s.push_text(
+            r#"{"bubbles": ["Ecco"], "blocks": [{"type": "card", "title": "T", "body": "corto"}]}"#,
+        );
+        let r = compose(&model(s), draft(&text), Duration::from_secs(5))
+            .await
+            .unwrap();
         assert_eq!(r.bubbles, ["Ecco"]);
         assert_eq!(r.blocks.len(), 1);
     }
@@ -514,5 +534,112 @@ mod tests {
         // Owner rule (2026-11-02): Italian is understood but never answered; the fallback is English.
         assert_eq!(guess_language("Lo aggiungo?", "aggiungi dentista"), "en");
         assert_eq!(guess_language("", ""), "en");
+    }
+
+    use std::sync::Mutex;
+    use tracing::field::{Field, Visit};
+    use tracing::{Event, Metadata, Subscriber};
+
+    /// Every `lucina_server::rich` line written while it runs.
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<String>>>);
+
+    impl Capture {
+        fn messages(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    struct Push(Arc<Mutex<Vec<String>>>);
+
+    impl Visit for Push {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0.lock().unwrap().push(format!("{value:?}"));
+            }
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            if field.name() == "message" {
+                self.0.lock().unwrap().push(value.to_string());
+            }
+        }
+    }
+
+    impl Subscriber for Capture {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &Event<'_>) {
+            // Any lucina-server event on this thread (the composer's own lines).
+            if !event.metadata().target().starts_with("lucina_server") {
+                return;
+            }
+            event.record(&mut Push(self.0.clone()));
+        }
+    }
+
+    /// A draft the composer must not re-ask a model about.
+    fn draft_final(over_budget: bool, use_model: bool) -> Draft<'static> {
+        Draft {
+            text: WALL,
+            user_text: "inventario",
+            action: "reply",
+            action_result: "",
+            use_model,
+            over_budget,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_over_budget_turn_skips_the_composer_instead_of_timing_it_out() {
+        let s = Arc::new(ScriptedModel::new());
+        // Even with an answer ready the model is not asked: the composer is
+        // skipped before the wait, so it can never reach the timeout branch.
+        s.push_text(r#"{"bubbles":["ricco"]}"#);
+        let m: Arc<dyn ChatModel> = s.clone();
+        let capture = Capture::default();
+        let guard = tracing::subscriber::set_default(capture.clone());
+        let r = compose(&m, draft_final(true, true), Duration::from_secs(5)).await;
+        drop(guard);
+        assert!(r.is_some(), "a deterministic message still goes out");
+        assert_eq!(
+            s.request_count(),
+            0,
+            "the over-budget turn never asks the model"
+        );
+        let msgs = capture.messages();
+        assert!(
+            msgs.iter().any(|m| m.contains("rich compose skipped")),
+            "the skip is recorded: {msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| m.contains("rich compose timed out")),
+            "a skip is never a timeout: {msgs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_final_draft_skips_the_composer_rather_than_calling_the_model() {
+        let s = Arc::new(ScriptedModel::new());
+        s.push_text(r#"{"bubbles":["ricco"]}"#);
+        let m: Arc<dyn ChatModel> = s.clone();
+        let capture = Capture::default();
+        let guard = tracing::subscriber::set_default(capture.clone());
+        let r = compose(&m, draft_final(false, false), Duration::from_secs(5)).await;
+        drop(guard);
+        assert!(r.is_some());
+        assert_eq!(s.request_count(), 0);
+        assert!(capture
+            .messages()
+            .iter()
+            .any(|m| m.contains("rich compose skipped")));
     }
 }

@@ -658,6 +658,9 @@ struct Finish {
     calendar_events: Vec<Value>,
     /// A calendar question the calendar answered: the reply is its agenda (crate::agenda).
     agenda: Option<crate::agenda::Agenda>,
+    /// The agent turn ran past its own deadline (`agent::Stop::Deadline`): the
+    /// rich composer is skipped, not timed out (TC-C037 §2.10).
+    over_budget: bool,
 }
 
 impl Finish {
@@ -674,6 +677,7 @@ impl Finish {
             blocks: Vec::new(),
             calendar_events: Vec::new(),
             agenda: None,
+            over_budget: false,
         }
     }
 
@@ -1424,6 +1428,7 @@ async fn run_turn_scoped(
                 && finish.action != au_turn::ACTION
                 && finish.action != callers_turn::ACTION
                 && finish.action != crate::jev_yesno::ACTION,
+            finish.over_budget,
             &finish.calendar_events,
             finish.agenda.as_ref(),
             is_mcp,
@@ -1620,6 +1625,9 @@ async fn rich_reply(
     action: &str,
     action_result: &str,
     use_model: bool,
+    // The turn already ran past its own budget (`agent::Stop::Deadline`): the
+    // composer is skipped, not timed out (TC-C037 §2.10).
+    over_budget: bool,
     calendar_events: &[Value],
     agenda: Option<&crate::agenda::Agenda>,
     mcp: bool,
@@ -1651,6 +1659,7 @@ async fn rich_reply(
         action,
         action_result,
         use_model,
+        over_budget,
     };
     match crate::rich::compose(&st.model, draft, st.cfg.rich_compose_timeout).await {
         Some(mut m) => {
@@ -3306,7 +3315,7 @@ fn spawn_job(st: AppState, job: Job, plan: Value, message: String, memory: Strin
                     (None, result.clone())
                 } else {
                     let (rich_msg, text, _) =
-                        rich_reply(&st, &result, &message, &action, "", false, &[], None, false)
+                        rich_reply(&st, &result, &message, &action, "", false, false, &[], None, false)
                             .await;
                     (rich_msg, text)
                 };
@@ -3921,7 +3930,27 @@ async fn tools_turn(
                 }
                 f
             }
-            Ok(_) | Err(_) => {
+            Ok(out) => {
+                // The loop ran out of its own time: skip the composer rather
+                // than spend its 25 s after the turn was already over budget.
+                let reply = st
+                    .planner
+                    .generate_reply(
+                        &t,
+                        &format!(
+                            "{SECRETARY_EXTRA_SYSTEM} {voice_system} {}",
+                            crate::capabilities::SUBLOOP_SCOPE_RULE
+                        ),
+                        "",
+                        "reply",
+                    )
+                    .await
+                    .unwrap_or_else(|e| fallback(&e));
+                let mut f = effects_to_finish(&ctx.effects(), reply);
+                f.over_budget = out.stop == agent::Stop::Deadline;
+                f
+            }
+            Err(_) => {
                 let reply = st
                     .planner
                     .generate_reply(
@@ -3957,6 +3986,7 @@ async fn tools_turn(
             && finish.action != au_turn::ACTION
             && finish.action != callers_turn::ACTION
             && finish.action != crate::jev_yesno::ACTION,
+        finish.over_budget,
         &finish.calendar_events,
         finish.agenda.as_ref(),
         mcp,
