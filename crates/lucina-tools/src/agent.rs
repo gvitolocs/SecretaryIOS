@@ -371,13 +371,13 @@ pub async fn execute(
             let err = ToolError::diag(
                 "TOOL_TIMEOUT",
                 format!(
-                    "tool `{name}` was cut off after {}s (its time budget for this call): it did not finish, and whatever it started on another machine may still complete.",
+                    "the CALL to `{name}` was cut off at {}s: that is this tool's own time budget, not the work's. Anything it started elsewhere (a delegation, a background job) keeps running and reports on its own — it did NOT time out, and nothing here says the task, research or job failed or was cut short.",
                     budget.as_secs()
                 ),
             )
             .with_context(context)
             .with_hint(format!(
-                "Retry `{name}` once with smaller or fewer arguments, or first read the result back (the matching get/list tool) to check whether the work already landed before calling it again."
+                "Never call the task or a running job \"timed out\": read the result back first (the matching get/list tool, or the delegation jobs tool) — the work may still be going or may already have landed. Reissue `{name}` with smaller or fewer arguments only if that shows nothing came back."
             ));
             (false, err.to_json())
         }
@@ -1352,12 +1352,17 @@ mod diag_tests {
         assert_eq!(out["code"], "TOOL_TIMEOUT");
         assert_eq!(out["context"]["tool"], "diag_hang");
         assert_eq!(out["context"]["action"], "wait");
+        let err = out["error"].as_str().unwrap();
+        assert!(err.contains("cut off"), "{err}");
+        // TC-C037 §2.5: a tool timeout must not read as "the task timed out".
+        assert!(err.contains("the CALL to"), "{err}");
+        assert!(err.contains("did NOT time out"), "{err}");
+        let hint = out["hint"].as_str().unwrap();
         assert!(
-            out["error"].as_str().unwrap().contains("cut off"),
-            "{}",
-            out["error"]
+            hint.contains("Never call the task or a running job"),
+            "{hint}"
         );
-        assert!(out["hint"].is_string());
+        assert!(hint.contains("read the result back first"), "{hint}");
     }
 
     #[tokio::test]
