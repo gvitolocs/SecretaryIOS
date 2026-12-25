@@ -2,11 +2,11 @@
 //! owner's note asks her to judge one. Pure text — no network, no tool, no model
 //! call.
 //!
-//! The share turn (`super::process_parts`) runs [`named_in_source`] over the joined
-//! content of a share and puts the one `[named in the source] …` line in *her message*:
-//! the part text keeps only what was read, so nothing derived from it is stored,
-//! indexed or summarised. [`candidate_sources`] is the same list as data, for the
-//! pieces that want it as data.
+//! The share turn (`super::share_message`, and `super::turn_message` for a file read
+//! outside a share job) runs [`named_in_source`] over the content she was given and puts
+//! the one `[named in the source] …` line in *her message*: the part text keeps only what
+//! was read, so nothing derived from it is stored, indexed or summarised.
+//! [`candidate_sources`] is the same list as data, for the pieces that want it as data.
 //!
 //! Piece P3 of TC-C037 (study §4.3). The rung ladder below is the names of the steps
 //! and their order; the ledger that records which were tried is the evaluation record,
