@@ -42,9 +42,10 @@ pub enum Isolation {
     None,
 }
 
-/// Caps for an [`Isolation::Locked`] pilot run: a clean clone under a memory,
-/// disk and process limit with no network. A runaway guard for untrusted code,
-/// not a budget; ignored by [`Isolation::Bwrap`] and [`Isolation::None`].
+/// Caps for an [`Isolation::Locked`] pilot run: a clean clone with no network, held
+/// down by a memory, process-count and CPU quota on its group, a per-file write limit
+/// and a total write bound. A runaway guard for untrusted code, not a budget; ignored
+/// by [`Isolation::Bwrap`] and [`Isolation::None`].
 /// Memory, the process count and CPU are applied to the run's systemd *scope* (as
 /// a group); the per-file and tmpfs limits are `RLIMIT_FSIZE` and a bwrap tmpfs,
 /// and the total the job directory may hold is a host-side supervisor. Time is

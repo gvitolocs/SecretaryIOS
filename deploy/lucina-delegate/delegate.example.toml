@@ -16,6 +16,8 @@ sandbox_root = "/home/nez/scratch/lucina-delegate"
 # work happens on branch lucina/<job>, which is fetched back; never main, never pushed).
 allowed_repo_roots = ["/home/nez/Projects"]
 # "bwrap" (bubblewrap) or "none" (tests only; code tasks are refused without bwrap).
+# Never "locked": that fence is picked per pinned pilot run by the code that starts one, and
+# the loader refuses it here — every API agent would lose its network and its own state dir.
 isolation = "bwrap"
 # Lucina's self-review before each call (one JSON-mode DeepSeek call).
 judge = true
@@ -76,3 +78,20 @@ openai_model = "gpt-5.5"
 openai_key_setting = "delegate.openai_api_key"
 # or: openai_key_file = "/home/nez/.config/lucina-rs/openai.key"
 timeout_secs = 900
+
+# The pinned pilot run's caps (TC-C043): what one fenced run of a stranger's repository may
+# use. They are applied by the pilot run itself, never selected by `isolation` above, and a
+# locked run is refused rather than started when no user manager is there to hold them.
+# mem_mib / max_pids / cpu_percent limit the run's whole process group (its transient systemd
+# scope: MemoryMax, TasksMax, CPUQuota; 200 is two cores' worth). disk_mib is the largest
+# single file it may write (RLIMIT_FSIZE). scratch_total_mib is the most its job directory may
+# hold in total: a host-side supervisor measures it every 250 ms, then stops the run and
+# deletes the directory, so the real total can exceed it by what one interval writes.
+# tmpfs_mib sizes the sandbox's /tmp and /run/user.
+[pilot_caps]
+mem_mib = 8192
+disk_mib = 2048
+max_pids = 256
+tmpfs_mib = 512
+scratch_total_mib = 2048
+cpu_percent = 200

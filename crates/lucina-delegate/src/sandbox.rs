@@ -11,6 +11,15 @@
 //!   (other repos), `~/scratch` (other jobs), `~/.ssh`, `~/.config`,
 //!   `~/secrets`, keyrings, the user's systemd and D-Bus, the docker socket.
 //!   Network stays (the agents need their APIs).
+//! - A **pinned pilot run** of a stranger's repository (`Isolation::Locked`,
+//!   TC-C043): `prepare_pinned` clones one full commit over `https` from a public host
+//!   into `<job>/repo` and leaves no remote behind. The fence is narrower than the one
+//!   above and the run is capped: no agent state directory and no caller environment
+//!   (an empty start plus PATH, LANG and HOME), no network, memory/PIDs/CPU limited on
+//!   the run's own transient systemd scope, an `RLIMIT_FSIZE` per file, and a host-side
+//!   supervisor stopping the run when its directory passes the total byte cap. Without
+//!   a user manager to hold those caps the run is refused, never started uncapped;
+//!   `pilot_command` builds the argv, and no API agent runs under this kind.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
