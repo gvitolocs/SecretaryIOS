@@ -1,0 +1,277 @@
+//! The exact argv of every isolation kind, from a **pinned synthetic HOME**, plus
+//! the one resource cap that can be proven without a namespace (TC-C043 findings 1,
+//! 4, 11, 13).
+//!
+//! The unit tests in `sandbox.rs` compare against a transcription of what the
+//! arguments were; this file pins them as a *literal*, which is what the first-round
+//! rule needs: for the two kinds that existed before this change the arguments, the
+//! mounts and the environment are this list, token for token, in this order. And for
+//! the locked kind the list is what a stranger's run really gets — no agent state
+//! directory, a cleared environment, no network.
+//!
+//! One test in this binary owns `HOME`, the way `tests/sandbox_parity.rs` does, so
+//! nothing else reads it concurrently.
+#![cfg(target_os = "linux")]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use lucina_delegate::config::PilotCaps;
+use lucina_delegate::sandbox::{bwrap_args, pilot_bwrap_args, pilot_command, Mounts};
+
+/// The home directories a run never sees, in the order `bwrap_args` hides them.
+const HIDDEN: [&str; 13] = [
+    "Projects",
+    "scratch",
+    ".ssh",
+    ".config",
+    "secrets",
+    ".local/share/keyrings",
+    ".infisical",
+    ".docker",
+    ".kube",
+    ".gnupg",
+    ".password-store",
+    ".aws",
+    "mnt",
+];
+
+/// The credential files `/dev/null` stands in for, in order.
+const CREDENTIALS: [&str; 4] = [".git-credentials", ".netrc", ".npmrc", ".pypirc"];
+
+/// The docker-socket binds are the one host-dependent part (`/var/run` is usually a
+/// symlink to `/run`); everything else here is fixed by the code.
+fn socket_binds() -> Vec<String> {
+    let mut sockets: Vec<PathBuf> = ["/run/docker.sock", "/var/run/docker.sock"]
+        .iter()
+        .filter_map(|s| std::fs::canonicalize(s).ok())
+        .collect();
+    sockets.sort();
+    sockets.dedup();
+    let mut a = Vec::new();
+    for s in sockets {
+        a.extend([
+            "--ro-bind".to_owned(),
+            "/dev/null".into(),
+            s.display().to_string(),
+        ]);
+    }
+    a
+}
+
+#[test]
+fn the_argv_of_every_isolation_kind_is_exact() {
+    let t = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(t.path()).unwrap();
+    std::env::set_var("HOME", &home);
+    let h = |p: &str| home.join(p).display().to_string();
+    let s = |p: &Path| p.display().to_string();
+    for d in HIDDEN {
+        std::fs::create_dir_all(home.join(d)).unwrap();
+    }
+    for f in CREDENTIALS {
+        std::fs::write(home.join(f), "marker").unwrap();
+    }
+    // The agent's own state: the ordinary run binds it, the locked run must not.
+    let agent = home.join(".claude");
+    let conf = agent.join("settings.json");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(&conf, "{}").unwrap();
+    std::fs::write(home.join(".claude.json"), "{}").unwrap();
+    let job = home.join("jobs/job-1");
+    let workdir = job.join("repo");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let head = |net: bool| -> Vec<String> {
+        let mut a = vec![
+            "--die-with-parent".into(),
+            "--new-session".into(),
+            "--unshare-pid".into(),
+            "--unshare-ipc".into(),
+        ];
+        if net {
+            a.push("--unshare-net".into());
+        }
+        a.extend([
+            "--ro-bind".into(),
+            "/".into(),
+            "/".into(),
+            "--dev".into(),
+            "/dev".into(),
+            "--proc".into(),
+            "/proc".into(),
+        ]);
+        a
+    };
+    let scratch = |size: Option<u64>| -> Vec<String> {
+        let mut a = Vec::new();
+        for dest in ["/tmp", "/run/user"] {
+            if let Some(n) = size {
+                a.extend(["--size".into(), n.to_string()]);
+            }
+            a.extend(["--tmpfs".into(), dest.into()]);
+        }
+        a
+    };
+    let hidden = || -> Vec<String> {
+        HIDDEN
+            .iter()
+            .flat_map(|d| ["--tmpfs".to_owned(), h(d)])
+            .collect()
+    };
+    let credentials = || -> Vec<String> {
+        CREDENTIALS
+            .iter()
+            .flat_map(|f| ["--ro-bind".to_owned(), "/dev/null".into(), h(f)])
+            .collect()
+    };
+
+    // ---- Isolation::Bwrap: unchanged, network open, agent state mounted in ----
+    let mounts = Mounts {
+        rw: vec![agent.clone()],
+        ro: vec![conf.clone()],
+    };
+    let mut want = head(false);
+    want.extend(scratch(None));
+    want.extend(socket_binds());
+    want.extend(hidden());
+    want.extend(credentials());
+    want.extend([
+        "--bind".into(),
+        s(&job),
+        s(&job),
+        "--bind".into(),
+        s(&agent),
+        s(&agent),
+        "--ro-bind".into(),
+        s(&conf),
+        s(&conf),
+        "--setenv".into(),
+        "LUCINA_DELEGATION_DEPTH".into(),
+        "1".into(),
+        "--chdir".into(),
+        s(&workdir),
+    ]);
+    assert_eq!(bwrap_args(&workdir, &job, &mounts), want);
+    // Without the agent's own state the same list simply has no agent binds; the
+    // read-only system, the hidden paths and the environment are still identical.
+    let mut plain = want.clone();
+    let i = plain.iter().position(|x| x == &s(&agent)).unwrap();
+    assert_eq!(plain[i - 1], "--bind", "the agent bind pair");
+    plain.drain((i - 1)..(i + 5));
+    assert_eq!(bwrap_args(&workdir, &job, &Mounts::default()), plain);
+
+    // ---- Isolation::Locked: only ever tighter, and it binds no agent state ----
+    let caps = PilotCaps {
+        mem_mib: 256,
+        disk_mib: 64,
+        max_pids: 32,
+        tmpfs_mib: 16,
+        scratch_total_mib: 48,
+        cpu_percent: 150,
+    };
+    let mut fence = head(true);
+    fence.extend(scratch(Some(16 * 1024 * 1024)));
+    fence.extend(socket_binds());
+    fence.extend(hidden());
+    fence.extend(credentials());
+    fence.extend([
+        "--bind".into(),
+        s(&job),
+        s(&job),
+        // Finding 11: nothing the delegate process carries survives this.
+        "--clearenv".into(),
+        "--setenv".into(),
+        "PATH".into(),
+        "/usr/local/bin:/usr/bin:/bin".into(),
+        "--setenv".into(),
+        "LANG".into(),
+        "C.UTF-8".into(),
+        // A HOME that is the job directory, so `~` cannot name the owner's home.
+        "--setenv".into(),
+        "HOME".into(),
+        s(&job),
+        "--setenv".into(),
+        "LUCINA_DELEGATION_DEPTH".into(),
+        "1".into(),
+        "--chdir".into(),
+        s(&workdir),
+    ]);
+    assert_eq!(pilot_bwrap_args(&workdir, &job, &mounts, &caps), fence);
+
+    // ---- The whole locked command: scope, fence, per-file cap, program ----
+    let mut full = vec![
+        "systemd-run".to_owned(),
+        "--user".into(),
+        "--scope".into(),
+        "-p".into(),
+        "MemoryMax=268435456".into(),
+        "-p".into(),
+        "TasksMax=32".into(),
+        "-p".into(),
+        "CPUQuota=150%".into(),
+        "--".into(),
+        "bwrap".into(),
+    ];
+    full.extend(fence);
+    full.extend([
+        "--".into(),
+        "prlimit".into(),
+        "--fsize=67108864".into(),
+        "--".into(),
+        "/bin/sh".into(),
+        "-c".into(),
+        "make test".into(),
+    ]);
+    let argv = pilot_command(
+        Path::new("/bin/sh"),
+        &["-c".into(), "make test".into()],
+        &workdir,
+        &job,
+        &mounts,
+        &caps,
+    );
+    assert_eq!(argv, full);
+    // The agent's own state appears nowhere in it, and the network is off.
+    let joined = argv.join(" ");
+    for p in [agent, conf, home.join(".claude.json")] {
+        assert!(
+            !joined.contains(&s(&p)),
+            "a locked run binds {}",
+            p.display()
+        );
+    }
+    assert!(joined.contains("--unshare-net"), "{joined}");
+}
+
+/// The per-file cap is real, not argv text: `prlimit --fsize` sets `RLIMIT_FSIZE`
+/// (in 512-byte blocks) for the program it execs. No namespace is needed for this,
+/// so it runs wherever `prlimit` is installed — which is exactly what the
+/// `--filesize` spelling would not have done.
+#[test]
+fn the_per_file_cap_is_applied_by_prlimit() {
+    let out = Command::new("prlimit")
+        .args([
+            "--fsize=1048576",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo $(ulimit -Sf) $(ulimit -Hf)",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output();
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("prlimit not installed: skipped ({e})");
+            return;
+        }
+    };
+    assert!(
+        out.status.success(),
+        "prlimit failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // 1 MiB in 512-byte blocks, soft and hard both set.
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "2048 2048");
+}

@@ -89,6 +89,264 @@ async fn git(args: &[&str], cwd: &Path) -> Result<String, String> {
     }
 }
 
+/// The transports `git` may use for the pinned clone: only `https`. Everything
+/// else (`file`, `ext`, `ssh`, …) is denied by `protocol.allow=never`, with
+/// `https` re-allowed explicitly, so no attacker-chosen URL reaches the host's
+/// filesystem, a helper program, or another protocol (TC-C043 findings 2/3). A
+/// test build re-allows `file` for the one offline source (see [`git_pinned`]).
+const GIT_PINNED_CONFIG: &[&str] = &[
+    // `-c` keys that must never be overridden: no credential helper, no hooks, no
+    // submodules, no sideways protocol, only https, and no automatic maintenance.
+    "credential.helper=",
+    "protocol.allow=never",
+    "protocol.https.allow=always",
+    "protocol.ext.allow=never",
+    "protocol.file.allow=never",
+    "protocol.ssh.allow=never",
+    "protocol.git.allow=never",
+    "core.hooksPath=/dev/null",
+    "submodule.recurse=false",
+    "fetch.recurseSubmodules=no",
+    "gc.auto=0",
+    "maintenance.auto=0",
+];
+
+/// Run one step of the pinned clone with every config attack surface closed.
+/// `git -c …` overrides come from [`GIT_PINNED_CONFIG`], with `protocol.file`
+/// flipped to `allow` only when `allow_local` is set (a test build's offline
+/// `file://` source); `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM` point at `/dev/null`
+/// so the host's gitconfig cannot rewrite the URL (`insteadOf`) or install a
+/// filter/helper, `GIT_ALLOW_PROTOCOL=https` is the transport pin at the
+/// environment layer too, a pinned `HOME` (the fresh clone dir) means nothing
+/// user-scoped is read, and the askpass / ssh-agent variables are removed so no
+/// prompt or agent can be reached. No shell is involved (args are passed
+/// directly), and a fresh, empty repo defines no filter program or attribute
+/// macro, so no content filter or hook can run.
+async fn git_pinned(cwd: &Path, allow_local: bool, sub: &[&str]) -> Result<String, String> {
+    let mut args: Vec<String> = Vec::new();
+    for kv in GIT_PINNED_CONFIG {
+        if allow_local && *kv == "protocol.file.allow=never" {
+            continue;
+        }
+        args.push("-c".into());
+        args.push((*kv).into());
+    }
+    if allow_local {
+        args.push("-c".into());
+        args.push("protocol.file.allow=always".into());
+    }
+    args.extend(sub.iter().map(|s| (*s).to_string()));
+    // `GIT_ALLOW_PROTOCOL` is a colon-separated list: the same pin as the `-c`
+    // protocol keys above, at the environment layer.
+    let protocol = if allow_local { "file:https" } else { "https" };
+    let out = tokio::process::Command::new("git")
+        .args(&args)
+        .current_dir(cwd)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_COUNT", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_SSH_COMMAND", "false")
+        .env("GIT_ALLOW_PROTOCOL", protocol)
+        .env("HOME", cwd)
+        .env_remove("SSH_AUTH_SOCK")
+        .env_remove("GPG_TTY")
+        .env_remove("GIT_ASKPASS")
+        .env_remove("VSCODE_GIT_ASKPASS_MAIN")
+        .env_remove("GIT_REDIRECT_STDERR")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| format!("git: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    } else {
+        Err(format!(
+            "git {}: {}",
+            sub.first().unwrap_or(&""),
+            String::from_utf8_lossy(&out.stderr)
+                .chars()
+                .take(300)
+                .collect::<String>()
+        ))
+    }
+}
+
+/// The public repository host and the public model hub the tree's source-lookup
+/// design names (§3-b): the *only* hosts a shipped pinned clone may fetch from.
+/// Closed on purpose — a new host is a code change, not configuration.
+pub const PINNED_SOURCE_HOSTS: &[&str] = &["github.com", "huggingface.co"];
+
+/// Validate a `https://` source URL for a pinned clone: exact scheme, the host on
+/// [`PINNED_SOURCE_HOSTS`], no port, no userinfo. Returns the host on success.
+fn check_pinned_url(url: &str) -> Result<String, String> {
+    let rest = url.strip_prefix("https://").ok_or_else(|| {
+        "a pinned clone fetches from an https:// public source host only".to_owned()
+    })?;
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| "a pinned clone needs a host after https://".to_owned())?;
+    if authority.contains('@') {
+        return Err("the pinned source must not carry userinfo".into());
+    }
+    if authority.contains(':') {
+        return Err("the pinned source must not name a port".into());
+    }
+    if authority.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return Err("the pinned source must be a named host, never a bare address".into());
+    }
+    let host = authority.to_ascii_lowercase();
+    if PINNED_SOURCE_HOSTS.contains(&host.as_str()) {
+        Ok(host)
+    } else {
+        Err(format!(
+            "the pinned source host {host} is not one of the public hosts"
+        ))
+    }
+}
+
+/// A clean clone of one external repository at a **pinned commit**, into the job's
+/// sandbox (TC-C043 §3-f/§4.6). Unlike [`prepare`] this is not one of the owner's
+/// repos: it fetches one of the public source hosts at `sha` with depth 1, checks
+/// the commit out detached, and strips the remote so nothing can be pushed back or
+/// fetched from inside. The commit it wrote down is what the pilot actually ran,
+/// not a moving branch tip. The caller pairs this with [`Isolation::Locked`] (no
+/// network) so only this one-time fetch reaches the internet.
+///
+/// Hardening (findings 2, 3, 7): the shipped form accepts only `https://` to a
+/// host on [`PINNED_SOURCE_HOSTS`], and every `git` step runs with no system or
+/// user configuration, no credential helper, no prompt, no URL rewriting, no
+/// content filter, no hook, no submodule and only the https transport. A failure
+/// after the directory is made removes it, so a bad pin neither leaks scratch nor
+/// poisons the job id (finding 9). The checked-out commit is compared with the
+/// full 40-character id, not a prefix (finding 7).
+/// The pin must be a full commit id, never a short one or a branch name
+/// (finding 7).
+fn check_pinned_sha(sha: &str) -> Result<String, String> {
+    let sha = sha.trim();
+    if sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        Ok(sha.to_owned())
+    } else {
+        Err("the pinned commit must be a full 40-character hex sha".into())
+    }
+}
+
+pub async fn prepare_pinned(
+    cfg: &DelegateConfig,
+    job_id: &str,
+    url: &str,
+    sha: &str,
+) -> Result<Workspace, String> {
+    check_job_id(job_id)?;
+    let sha = check_pinned_sha(sha)?;
+    let url = url.trim();
+    check_pinned_url(url)?;
+    prepare_pinned_at(cfg, job_id, url, &sha, false).await
+}
+
+/// A local `file://` pinned clone, **test builds only**: it exists so the offline
+/// fetch tests can run without reaching a live host. `prepare_pinned` (the shipped
+/// entry point) never reaches it, and it runs every `git` step just as hardened
+/// (only the `file` transport is re-allowed).
+#[cfg(test)]
+async fn prepare_pinned_local(
+    cfg: &DelegateConfig,
+    job_id: &str,
+    url: &str,
+    sha: &str,
+) -> Result<Workspace, String> {
+    check_job_id(job_id)?;
+    let sha = check_pinned_sha(sha)?;
+    let url = url.trim();
+    if !url.starts_with("file://") {
+        return Err("a test-only pinned clone takes a file:// source".into());
+    }
+    prepare_pinned_at(cfg, job_id, url, &sha, true).await
+}
+
+/// A job id is joined into `sandbox_root`, so it must be a single safe path
+/// component: hex characters and dashes only, never `..` or an absolute path
+/// (finding 10).
+fn check_job_id(job_id: &str) -> Result<(), String> {
+    let ok = !job_id.is_empty()
+        && job_id.len() <= 64
+        && job_id.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    if ok {
+        Ok(())
+    } else {
+        Err("the job id must be 1-64 hex characters or dashes".into())
+    }
+}
+
+async fn prepare_pinned_at(
+    cfg: &DelegateConfig,
+    job_id: &str,
+    url: &str,
+    sha: &str,
+    allow_local: bool,
+) -> Result<Workspace, String> {
+    let dir = cfg.sandbox_root.join(job_id);
+    if dir.exists() {
+        return Err("sandbox already exists".into());
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("sandbox: {e}"))?;
+    let clone = dir.join("repo");
+    let result = pinned_clone(&clone, url, sha, allow_local).await;
+    match result {
+        Ok(head) => Ok(Workspace {
+            dir,
+            workdir: clone,
+            // Not one of the owner's repos, and detached: nothing to publish back.
+            repo: None,
+            branch: None,
+            sha: Some(head),
+        }),
+        Err(e) => {
+            // Leave no half-built clone behind (finding 9): a failed pin must not
+            // hold the job id forever, nor keep fetched objects on the host.
+            let _ = std::fs::remove_dir_all(&dir);
+            Err(e)
+        }
+    }
+}
+
+/// The five hardened `git` steps that fetch exactly `sha` at depth 1, detach onto
+/// it and strip the remote. Returns the checked-out head (verified == sha in full).
+async fn pinned_clone(
+    clone: &Path,
+    url: &str,
+    sha: &str,
+    allow_local: bool,
+) -> Result<String, String> {
+    std::fs::create_dir_all(clone).map_err(|e| format!("sandbox: {e}"))?;
+    git_pinned(clone, allow_local, &["init", "--quiet"]).await?;
+    git_pinned(clone, allow_local, &["remote", "add", "origin", url]).await?;
+    git_pinned(
+        clone,
+        allow_local,
+        &["fetch", "--quiet", "--depth", "1", "origin", sha],
+    )
+    .await?;
+    git_pinned(
+        clone,
+        allow_local,
+        &["checkout", "--quiet", "--detach", "FETCH_HEAD"],
+    )
+    .await?;
+    git_pinned(clone, allow_local, &["remote", "remove", "origin"]).await?;
+    let head = git_pinned(clone, allow_local, &["rev-parse", "HEAD"]).await?;
+    // The commit the pilot ran, compared in full (finding 7).
+    if head.len() != 40 || !head.eq_ignore_ascii_case(sha) {
+        return Err(format!(
+            "pinned checkout mismatch: got {head}, wanted {sha}"
+        ));
+    }
+    Ok(head)
+}
+
 /// Make the job's directory (and the repo clone for code on a repo).
 pub async fn prepare(
     cfg: &DelegateConfig,
@@ -122,60 +380,6 @@ pub async fn prepare(
         repo: Some(repo.to_path_buf()),
         branch: Some(branch),
         sha: None,
-    })
-}
-
-/// A clean clone of one external repository at a **pinned commit**, into the job's
-/// sandbox (TC-C043 §3-f/§4.6). Unlike [`prepare`] this is not one of the owner's
-/// repos: it fetches a public URL at `sha` with depth 1, checks the commit out
-/// detached, and strips the remote so nothing can be pushed back or fetched from
-/// inside. The commit it wrote down is what the pilot actually ran, not a moving
-/// branch tip. The caller pairs this with [`Isolation::Locked`] (no network) so
-/// only this one-time fetch reaches the internet.
-pub async fn prepare_pinned(
-    cfg: &DelegateConfig,
-    job_id: &str,
-    url: &str,
-    sha: &str,
-) -> Result<Workspace, String> {
-    let sha = sha.trim();
-    if !(7..=40).contains(&sha.len()) || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err("the pinned commit must be a hex sha of 7 to 40 characters".into());
-    }
-    let url = url.trim();
-    if !["https://", "http://", "git://", "file://"]
-        .iter()
-        .any(|p| url.starts_with(p))
-    {
-        return Err("the source must be an http(s), git or file url, never a local path".into());
-    }
-    let dir = cfg.sandbox_root.join(job_id);
-    if dir.exists() {
-        return Err("sandbox already exists".into());
-    }
-    std::fs::create_dir_all(&dir).map_err(|e| format!("sandbox: {e}"))?;
-    let clone = dir.join("repo");
-    std::fs::create_dir_all(&clone).map_err(|e| format!("sandbox: {e}"))?;
-    // One commit, no history it could reach sideways: init, add the remote, fetch
-    // exactly `sha` at depth 1, detach onto it, then remove the remote.
-    git(&["init", "--quiet"], &clone).await?;
-    git(&["remote", "add", "origin", url], &clone).await?;
-    git(&["fetch", "--quiet", "--depth", "1", "origin", sha], &clone).await?;
-    git(&["checkout", "--quiet", "--detach", "FETCH_HEAD"], &clone).await?;
-    git(&["remote", "remove", "origin"], &clone).await?;
-    let head = git(&["rev-parse", "HEAD"], &clone).await?;
-    if !head.eq_ignore_ascii_case(sha) {
-        return Err(format!(
-            "pinned checkout mismatch: got {head}, wanted {sha}"
-        ));
-    }
-    Ok(Workspace {
-        dir,
-        workdir: clone,
-        // Not one of the owner's repos, and detached: nothing to publish back.
-        repo: None,
-        branch: None,
-        sha: Some(head),
     })
 }
 
@@ -260,8 +464,10 @@ pub fn bwrap_args(workdir: &Path, writable: &Path, mounts: &Mounts) -> Vec<Strin
 
 /// The bubblewrap arguments for a pinned pilot run: the same read-only system,
 /// hidden paths and credential `/dev/null` list as [`bwrap_args`], with the
-/// network off and the writable tmpfs size-capped. Only ever tighter than
-/// `bwrap_args`; it never removes a mount or opens the network.
+/// network off, the `/tmp` and `/run/user` tmpfs size-capped, **no agent state
+/// directory bound** (findings 1), and the environment cleared to a fixed minimal
+/// set (finding 11). Only ever tighter than `bwrap_args`: it never removes the
+/// read-only system mount or opens the network.
 pub fn pilot_bwrap_args(
     workdir: &Path,
     writable: &Path,
@@ -273,7 +479,8 @@ pub fn pilot_bwrap_args(
 
 /// The bubblewrap arguments (before the program). `caps` selects the locked
 /// pilot form: with `None` the argv is exactly the historical [`bwrap_args`]
-/// output; with `Some` it adds `--unshare-net` and a `--size` on the tmpfs.
+/// output; with `Some` it adds `--unshare-net`, a `--size` on the tmpfs, drops the
+/// agent's own state mounts and clears the environment to a fixed minimal set.
 fn bwrap_args_for(
     workdir: &Path,
     writable: &Path,
@@ -349,11 +556,31 @@ fn bwrap_args_for(
     }
     let w = real(writable).unwrap_or_else(|| writable.to_path_buf());
     a.extend(["--bind".into(), s(&w), s(&w)]);
-    for p in mounts.rw.iter().filter_map(|p| real(p)) {
-        a.extend(["--bind".into(), s(&p), s(&p)]);
+    // A locked pilot run binds none of an agent's own state directories, read-write
+    // or read-only (finding 1): it sees the read-only system, its job directory, and
+    // nothing of the home dir beyond the hidden list already applied above. Only an
+    // API run (`caps == None`) gets `mounts`; that path is byte-for-byte unchanged.
+    if caps.is_none() {
+        for p in mounts.rw.iter().filter_map(|p| real(p)) {
+            a.extend(["--bind".into(), s(&p), s(&p)]);
+        }
+        for p in mounts.ro.iter().filter_map(|p| real(p)) {
+            a.extend(["--ro-bind".into(), s(&p), s(&p)]);
+        }
     }
-    for p in mounts.ro.iter().filter_map(|p| real(p)) {
-        a.extend(["--ro-bind".into(), s(&p), s(&p)]);
+    // The untrusted run starts from an *empty* environment plus a fixed minimal set
+    // (finding 11): `--clearenv` drops everything the delegate/server process
+    // carries, and only PATH/LANG and a sandboxed HOME (the job dir, so `~` cannot
+    // name the real home) are set. The caller's env pairs are never forwarded here.
+    if caps.is_some() {
+        a.push("--clearenv".into());
+        for (k, v) in [
+            ("PATH", "/usr/local/bin:/usr/bin:/bin".to_string()),
+            ("LANG", "C.UTF-8".to_string()),
+            ("HOME", s(&w)),
+        ] {
+            a.extend(["--setenv".into(), k.into(), v]);
+        }
     }
     a.extend([
         "--setenv".into(),
@@ -365,21 +592,110 @@ fn bwrap_args_for(
     a
 }
 
-/// The `prlimit` command prefix that applies a pilot run's resource caps. bwrap
-/// has no rlimit flags, so the caps are set with `setrlimit(2)` inside the new
-/// namespace (`prlimit` sets them then execs the program): address space
-/// (`RLIMIT_AS`), largest file (`RLIMIT_FSIZE`) and process count
-/// (`RLIMIT_NPROC`). The total scratch size is bounded by `--size` on `/tmp`; a
-/// bound on the whole job directory is a host quota, not a bwrap flag. The
-/// prefix ends in `--`, so the caller appends the program and its args.
+/// The `prlimit` command prefix that applies the one **per-process** cap a pilot
+/// run keeps: the largest single file (`RLIMIT_FSIZE`; util-linux spells the option
+/// `--fsize` and sets soft and hard together — `--filesize` is not an option and
+/// would fail the run at spawn). bwrap has no rlimit flags, so the limit is set
+/// inside the new namespace (`prlimit` sets it then execs the program). The memory,
+/// process-count and CPU bounds are **not**
+/// here — they are cgroup limits enforced on the run as a group by the transient
+/// systemd scope in [`pilot_scope_args`], because an rlimit is per-process and a
+/// fork bomb escapes it (findings 5/6). The prefix ends in `--`, so the caller
+/// appends the program and its args.
 pub fn pilot_rlimit_args(caps: &PilotCaps) -> Vec<String> {
     vec![
         "prlimit".into(),
-        format!("--as={}", caps.mem_bytes()),
-        format!("--filesize={}", caps.fsize_bytes()),
-        format!("--nproc={}", caps.max_pids),
+        format!("--fsize={}", caps.fsize_bytes()),
         "--".into(),
     ]
+}
+
+/// The command prefix that puts a pilot run inside its own **transient scope of
+/// the user manager**, so the memory maximum, task maximum and CPU quota of
+/// `caps` are enforced on the whole process tree rather than per process
+/// (`MemoryMax`, `TasksMax`, `CPUQuota`). This is a group cgroup limit: an agent
+/// that forks many processes still shares one memory/PID budget (findings 5/6).
+/// The prefix ends in `--`, so the caller appends the sandbox command.
+pub fn pilot_scope_args(caps: &PilotCaps) -> Vec<String> {
+    vec![
+        "systemd-run".into(),
+        "--user".into(),
+        "--scope".into(),
+        "-p".into(),
+        format!("MemoryMax={}", caps.mem_bytes()),
+        "-p".into(),
+        format!("TasksMax={}", caps.max_pids),
+        "-p".into(),
+        format!("CPUQuota={}", caps.cpu_quota()),
+        "--".into(),
+    ]
+}
+
+/// Whether a transient scope of the user manager can be created here: the private
+/// socket of the user `systemd` must be reachable (`$XDG_RUNTIME_DIR/systemd/private`).
+/// A locked run never starts uncapped, so the caller refuses it when this is false
+/// (finding 5), and the tests that need a user manager skip the way the bubblewrap
+/// tests skip when bwrap is absent.
+pub fn pilot_scope_available() -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| PathBuf::from(d).join("systemd/private"))
+        .is_some_and(|p| {
+            std::fs::metadata(&p)
+                .map(|m| m.file_type().is_socket())
+                .unwrap_or(false)
+        })
+}
+
+/// Total size in bytes of everything under `dir` (following the tree, not
+/// symlinks). Used by the write-cap supervisor.
+pub fn dir_size_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(md) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if md.is_dir() {
+                stack.push(p);
+            } else {
+                total += md.len();
+            }
+        }
+    }
+    total
+}
+
+/// The whole command line a locked pilot run executes, in order:
+///
+/// `systemd-run --user --scope [-p MemoryMax=… -p TasksMax=… -p CPUQuota=…] --`
+/// `bwrap <pilot fence> -- prlimit --fsize=… -- <program> <args…>`
+///
+/// The group caps are the scope's, the network and the filesystem fence are
+/// bwrap's, the per-file cap is the rlimit. This is one function so the argv a
+/// pilot really runs is inspectable (and testable) without starting a process.
+pub fn pilot_command(
+    program: &Path,
+    args: &[String],
+    workdir: &Path,
+    writable: &Path,
+    mounts: &Mounts,
+    caps: &PilotCaps,
+) -> Vec<String> {
+    let mut a = pilot_scope_args(caps);
+    a.push("bwrap".into());
+    a.extend(pilot_bwrap_args(workdir, writable, mounts, caps));
+    a.push("--".into());
+    a.extend(pilot_rlimit_args(caps));
+    a.push(program.to_string_lossy().into_owned());
+    a.extend(args.iter().cloned());
+    a
 }
 
 /// A finished process.
@@ -431,6 +747,9 @@ impl Drop for GroupKill {
 /// Run `program args` (under bubblewrap unless isolation is off), feeding
 /// `stdin`, with a hard timeout that kills the whole process group. Dropping
 /// the future (a cancelled job) kills the group too.
+///
+/// An [`Isolation::Locked`] pilot run needs its caps, so it goes through
+/// [`run_with_caps`]; this entry point passes none and refuses the locked kind.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     isolation: Isolation,
@@ -443,6 +762,50 @@ pub async fn run(
     stdin: &str,
     timeout: Duration,
 ) -> Result<Output, String> {
+    run_with_caps(
+        isolation, program, args, workdir, writable, mounts, env, stdin, timeout, None,
+    )
+    .await
+}
+
+/// The same run with a pilot run's [`PilotCaps`] (findings 4, 5, 6).
+///
+/// `Bwrap` and `None` are exactly [`run`]: the arguments, mounts, environment and
+/// network rule are what they were before a locked kind existed, and `caps` is
+/// ignored for them.
+///
+/// `Locked` is the pinned pilot run of a stranger's code, and it is *only* ever
+/// the locked kind when the caller supplies caps:
+///
+/// - `systemd-run --user --scope -p MemoryMax -p TasksMax -p CPUQuota` puts the
+///   whole tree in its own transient scope, so memory, process count and CPU are
+///   enforced on the run **as a group** (findings 5/6). If the user manager is not
+///   reachable the run is refused: a locked run never starts uncapped.
+/// - inside it, `bwrap` with [`pilot_bwrap_args`] (network off, size-capped tmpfs,
+///   no agent state directories, a cleared environment), and
+/// - `prlimit --fsize` for the one per-process cap that stays an rlimit
+///   (the largest single file).
+/// - while it runs, the job directory is policed against
+///   [`PilotCaps::scratch_total_mib`]: past that cap the run is stopped and its
+///   job directory removed, and this returns `Err` (finding 4). The overshoot is
+///   bounded by the poll interval, not by a filesystem quota — see
+///   [`dir_size_bytes`].
+///
+/// A locked run given extra mounts is refused: it binds none of the agents' own
+/// state directories, so there is nothing legitimate to pass (finding 1).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with_caps(
+    isolation: Isolation,
+    program: &Path,
+    args: &[String],
+    workdir: &Path,
+    writable: &Path,
+    mounts: &Mounts,
+    env: &[(String, String)],
+    stdin: &str,
+    timeout: Duration,
+    caps: Option<&PilotCaps>,
+) -> Result<Output, String> {
     let mut cmd = match isolation {
         Isolation::Bwrap => {
             let mut c = tokio::process::Command::new("bwrap");
@@ -451,17 +814,32 @@ pub async fn run(
             c
         }
         Isolation::Locked => {
-            // A pilot run of a stranger's code: the same fence, tighter. Caps
-            // come from the engine's config when it wires this arm (P5); the
-            // defaults are the honest floor, so the fence is never looser than
-            // `Bwrap` even before that wiring.
-            let caps = PilotCaps::default();
-            let mut c = tokio::process::Command::new("bwrap");
-            c.args(pilot_bwrap_args(workdir, writable, mounts, &caps));
-            // bwrap has no rlimit flags: set them inside the namespace with prlimit.
-            c.arg("--");
-            c.args(pilot_rlimit_args(&caps));
-            c.arg(program).args(args);
+            // Refuse, rather than start, a locked run that is not fully fenced.
+            let Some(caps) = caps else {
+                return Err(
+                    "a locked pilot run must be given its resource caps: it never starts uncapped"
+                        .to_owned(),
+                );
+            };
+            if !mounts.rw.is_empty() || !mounts.ro.is_empty() {
+                return Err(
+                    "a locked pilot run binds no agent state directories: refusing a run given \
+                     extra mounts"
+                        .to_owned(),
+                );
+            }
+            if !pilot_scope_available() {
+                return Err(
+                    "no user manager to run the locked pilot in (systemd --user is not \
+                     reachable): refusing to start a locked run uncapped"
+                        .to_owned(),
+                );
+            }
+            // The group caps come from a transient scope of the user manager; the
+            // per-file one from `prlimit` inside the sandbox.
+            let argv = pilot_command(program, args, workdir, writable, mounts, caps);
+            let mut c = tokio::process::Command::new(&argv[0]);
+            c.args(&argv[1..]);
             c
         }
         Isolation::None => {
@@ -471,8 +849,15 @@ pub async fn run(
             c
         }
     };
-    for (k, v) in env {
-        cmd.env(k, v);
+    // The caller's environment pairs go to an API run only. A locked run starts
+    // from an empty environment plus the fixed minimal set bwrap sets, so nothing
+    // of what the delegate process carries is handed to it (finding 11); the
+    // launcher (`systemd-run`) still keeps the process environment it needs to
+    // reach the user manager.
+    if isolation != Isolation::Locked {
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
     }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -495,34 +880,119 @@ pub async fn run(
     let se = child.stderr.take();
     let out_task = tokio::spawn(read_all(so));
     let err_task = tokio::spawn(read_all(se));
-    let (status, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(s)) => {
-            // Ended on its own: never signal a pid that may be reused.
-            group.0 = None;
-            (s.code(), false)
-        }
-        Ok(Err(e)) => return Err(format!("wait: {e}")),
-        Err(_) => {
-            if let Some(pid) = group.0.take() {
-                // The whole group (bwrap or the agent and its children).
-                let _ = tokio::process::Command::new("kill")
-                    .args(["-KILL", "--", &format!("-{pid}")])
-                    .kill_on_drop(true)
-                    .status()
-                    .await;
-            }
-            let _ = child.kill().await;
-            (None, true)
-        }
+    // A locked run's total write bound is policed *while* it runs (finding 4).
+    let job_dir = std::fs::canonicalize(writable).unwrap_or_else(|_| writable.to_path_buf());
+    let police: Option<(&Path, u64)> = match (isolation, caps) {
+        (Isolation::Locked, Some(c)) => Some((&job_dir, c.total_disk_bytes())),
+        _ => None,
     };
+    let outcome = wait_run(&mut child, &mut group, police, timeout).await?;
     let stdout = out_task.await.unwrap_or_default();
     let stderr = err_task.await.unwrap_or_default();
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-        timed_out,
-    })
+    match outcome {
+        Outcome::Exited(status) => Ok(Output {
+            status,
+            stdout,
+            stderr,
+            timed_out: false,
+        }),
+        Outcome::TimedOut => Ok(Output {
+            status: None,
+            stdout,
+            stderr,
+            timed_out: true,
+        }),
+        Outcome::OverCap { dir, cap } => Err(format!(
+            "the pilot run passed its total write cap of {cap} bytes: it was stopped and its \
+             job directory {} removed",
+            dir.display()
+        )),
+    }
+}
+
+/// How a waited-for run ended.
+#[derive(Debug)]
+enum Outcome {
+    Exited(Option<i32>),
+    TimedOut,
+    /// Past its total write cap: the run was stopped and its job directory removed.
+    OverCap {
+        dir: PathBuf,
+        cap: u64,
+    },
+}
+
+/// How often a pilot run's job directory is measured against its total write cap.
+const WRITE_POLL: Duration = Duration::from_millis(250);
+
+/// Wait for a run. With `police` it also enforces a total write cap **while the run
+/// goes on** (finding 4): every [`WRITE_POLL`] the job directory — the pinned clone
+/// plus everything the run writes into it — is measured, and past `cap` the whole
+/// process group is killed and the directory removed.
+///
+/// Overshoot, stated plainly: this is a supervisor converging on a bound, not a
+/// filesystem quota, so between two polls the run can write past the cap by up to
+/// one poll interval of work, and the size is accounting of the directory tree.
+/// The exact bounds are the `--size` tmpfs inside bwrap and the per-file
+/// `RLIMIT_FSIZE`; this one is the total.
+async fn wait_run(
+    child: &mut tokio::process::Child,
+    group: &mut GroupKill,
+    police: Option<(&Path, u64)>,
+    timeout: Duration,
+) -> Result<Outcome, String> {
+    let Some((dir, cap)) = police else {
+        return Ok(match tokio::time::timeout(timeout, child.wait()).await {
+            Ok(Ok(s)) => {
+                // Ended on its own: never signal a pid that may be reused.
+                group.0 = None;
+                Outcome::Exited(s.code())
+            }
+            Ok(Err(e)) => return Err(format!("wait: {e}")),
+            Err(_) => {
+                stop_run(child, group).await;
+                Outcome::TimedOut
+            }
+        });
+    };
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            stop_run(child, group).await;
+            return Ok(Outcome::TimedOut);
+        }
+        match tokio::time::timeout(left.min(WRITE_POLL), child.wait()).await {
+            Ok(Ok(s)) => {
+                group.0 = None;
+                return Ok(Outcome::Exited(s.code()));
+            }
+            Ok(Err(e)) => return Err(format!("wait: {e}")),
+            // Not yet: check the write bound, then keep waiting.
+            Err(_) => {
+                if dir_size_bytes(dir) > cap {
+                    tracing::warn!(dir = %dir.display(), cap, "pilot run passed its total write cap; stopping it");
+                    stop_run(child, group).await;
+                    let dir = dir.to_path_buf();
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Ok(Outcome::OverCap { dir, cap });
+                }
+            }
+        }
+    }
+}
+
+/// Kill the run and everything in its process group (the `systemd-run`/`bwrap`
+/// tree, or the agent and its children).
+async fn stop_run(child: &mut tokio::process::Child, group: &mut GroupKill) {
+    if let Some(pid) = group.0.take() {
+        let _ = tokio::process::Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .kill_on_drop(true)
+            .status()
+            .await;
+    }
+    let _ = child.kill().await;
 }
 
 #[cfg(test)]
@@ -742,24 +1212,209 @@ mod tests {
         assert!(a.contains("LUCINA_DELEGATION_DEPTH 1"));
     }
 
-    /// Every existing isolation kind keeps its fences byte-for-byte. `Bwrap`'s
-    /// argv is unchanged (same head, network still open, no caps added); `None`
-    /// never enters bwrap at all (it is exercised unchanged by
-    /// `runs_with_a_timeout`, which runs a real child with `Isolation::None`).
-    /// The pilot run only ever *adds* a fence (`pilot_bwrap_args_caps_the_pilot_run`).
+    /// What [`bwrap_args`] produced on trunk (`2c4ba897`), transcribed here so the
+    /// first-round rule is checked by full equality and not by eye: for the two
+    /// kinds that existed before this change the arguments, the mounts and the
+    /// environment are this, token for token, in this order.
+    fn trunk_bwrap_args(workdir: &Path, writable: &Path, mounts: &Mounts) -> Vec<String> {
+        let h = home();
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let real = |p: &Path| std::fs::canonicalize(p).ok();
+        let mut a: Vec<String> = [
+            "--die-with-parent",
+            "--new-session",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--tmpfs",
+            "/run/user",
+        ]
+        .iter()
+        .map(|x| x.to_string())
+        .collect();
+        let mut sockets: Vec<PathBuf> = ["/run/docker.sock", "/var/run/docker.sock"]
+            .iter()
+            .filter_map(|s| std::fs::canonicalize(s).ok())
+            .collect();
+        sockets.sort();
+        sockets.dedup();
+        for sock in sockets {
+            a.extend(["--ro-bind".into(), "/dev/null".into(), s(&sock)]);
+        }
+        for hidden in [
+            "Projects",
+            "scratch",
+            ".ssh",
+            ".config",
+            "secrets",
+            ".local/share/keyrings",
+            ".infisical",
+            ".docker",
+            ".kube",
+            ".gnupg",
+            ".password-store",
+            ".aws",
+            "mnt",
+        ] {
+            if let Some(p) = real(&h.join(hidden)).filter(|p| p.is_dir()) {
+                a.extend(["--tmpfs".into(), s(&p)]);
+            }
+        }
+        for f in [".git-credentials", ".netrc", ".npmrc", ".pypirc"] {
+            if let Some(p) = real(&h.join(f)).filter(|p| p.is_file()) {
+                a.extend(["--ro-bind".into(), "/dev/null".into(), s(&p)]);
+            }
+        }
+        let w = real(writable).unwrap_or_else(|| writable.to_path_buf());
+        a.extend(["--bind".into(), s(&w), s(&w)]);
+        for p in mounts.rw.iter().filter_map(|p| real(p)) {
+            a.extend(["--bind".into(), s(&p), s(&p)]);
+        }
+        for p in mounts.ro.iter().filter_map(|p| real(p)) {
+            a.extend(["--ro-bind".into(), s(&p), s(&p)]);
+        }
+        a.extend([
+            "--setenv".into(),
+            "LUCINA_DELEGATION_DEPTH".into(),
+            "1".into(),
+            "--chdir".into(),
+            s(&real(workdir).unwrap_or_else(|| workdir.to_path_buf())),
+        ]);
+        a
+    }
+
+    /// The first-round rule: nothing about an existing isolation kind moved. The
+    /// `Bwrap` argv is identical to trunk's for an empty and a full mount list (the
+    /// network stays open, no `--size`, no `--clearenv`), and an `Isolation::None`
+    /// run still gets the caller's environment pairs.
     #[test]
     fn bwrap_isolation_for_existing_kinds_is_unchanged() {
-        let a = bwrap_args(Path::new("/w/x"), Path::new("/w"), &Mounts::default());
-        let joined = a.join(" ");
-        // The exact historic head: die-with-parent, the two namespaces, the
-        // read-only system, dev, proc, and the two unsized tmpfs.
-        let head = "--die-with-parent --new-session --unshare-pid --unshare-ipc \
-                    --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run/user";
-        let head = head.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(joined.starts_with(&head), "bwrap head changed: {joined}");
-        // No pilot-only token leaked into the ordinary run: the network stays.
-        assert!(!joined.contains("--unshare-net"), "{joined}");
-        assert!(!joined.contains("--size"), "{joined}");
+        let t = tempfile::tempdir().unwrap();
+        let agent = t.path().join("claude-state");
+        let conf = t.path().join("settings.json");
+        std::fs::create_dir(&agent).unwrap();
+        std::fs::write(&conf, "{}").unwrap();
+        let cases = [
+            Mounts::default(),
+            Mounts {
+                rw: vec![agent.clone()],
+                ro: vec![conf.clone()],
+            },
+            Mounts {
+                rw: vec![conf.clone()],
+                ro: vec![agent.clone(), t.path().join("gone")],
+            },
+        ];
+        for mounts in cases {
+            for (workdir, writable) in [
+                (Path::new("/w/x"), Path::new("/w")),
+                (t.path(), agent.as_path()),
+            ] {
+                let now = bwrap_args(workdir, writable, &mounts);
+                assert_eq!(
+                    now,
+                    trunk_bwrap_args(workdir, writable, &mounts),
+                    "the ordinary bwrap run changed"
+                );
+                // And explicitly: no pilot token anywhere.
+                let j = now.join(" ");
+                assert!(!j.contains("--unshare-net"), "{j}");
+                assert!(!j.contains("--size"), "{j}");
+                assert!(!j.contains("--clearenv"), "{j}");
+            }
+        }
+        let a = bwrap_args(Path::new("/w/x"), Path::new("/w"), &Mounts::default()).join(" ");
+        assert!(a.starts_with("--die-with-parent --new-session --unshare-pid --unshare-ipc --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run/user"), "{a}");
+        assert!(a.contains("--chdir /w/x") && a.contains("LUCINA_DELEGATION_DEPTH 1"));
+    }
+
+    /// The other half of the first-round rule, live: an unfenced run still runs the
+    /// program with the caller's environment and the depth marker (this is what the
+    /// API agents rely on), and still times out by killing its group.
+    #[tokio::test]
+    async fn an_unfenced_run_keeps_its_environment() {
+        let t = tempfile::tempdir().unwrap();
+        let out = run(
+            Isolation::None,
+            Path::new("sh"),
+            &[
+                "-c".into(),
+                "echo $LUCINA_PROBE-$LUCINA_DELEGATION_DEPTH".into(),
+            ],
+            t.path(),
+            t.path(),
+            &Mounts::default(),
+            &[("LUCINA_PROBE".to_owned(), "kept".to_owned())],
+            "",
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.stdout, "kept-1\n");
+    }
+
+    /// A locked run that is given an agent's own state directories is refused, and
+    /// a locked run without its caps is refused: it never starts uncapped and never
+    /// borrows another agent's home (findings 1, 6).
+    #[tokio::test]
+    async fn a_locked_run_is_refused_before_it_starts() {
+        async fn call(dir: &Path, m: &Mounts, c: Option<&PilotCaps>) -> Result<Output, String> {
+            run_with_caps(
+                Isolation::Locked,
+                Path::new("/bin/sh"),
+                &[],
+                dir,
+                dir,
+                m,
+                &[],
+                "",
+                Duration::from_secs(5),
+                c,
+            )
+            .await
+        }
+        let t = tempfile::tempdir().unwrap();
+        let caps = PilotCaps::default();
+        let e = call(t.path(), &Mounts::default(), None).await.unwrap_err();
+        assert!(e.contains("caps") && e.contains("uncapped"), "{e}");
+        // `run` (the entry point the API agents use) passes no caps either.
+        let e = run(
+            Isolation::Locked,
+            Path::new("/bin/sh"),
+            &[],
+            t.path(),
+            t.path(),
+            &Mounts::default(),
+            &[],
+            "",
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("uncapped"), "{e}");
+        let m = Mounts {
+            rw: vec![home().join(".claude")],
+            ro: vec![home().join(".claude.json")],
+        };
+        let e = call(t.path(), &m, Some(&caps)).await.unwrap_err();
+        assert!(e.contains("binds no agent state"), "{e}");
+        // With no user manager to hold the caps, even a clean locked run is refused
+        // rather than started. Where a user manager does run, the live fence is
+        // exercised by `bwrap_pilot_run_has_no_network` instead.
+        if !pilot_scope_available() {
+            let e = call(t.path(), &Mounts::default(), Some(&caps))
+                .await
+                .unwrap_err();
+            assert!(e.contains("user manager"), "{e}");
+        }
     }
 
     #[test]
@@ -769,14 +1424,21 @@ mod tests {
             disk_mib: 64,
             max_pids: 32,
             tmpfs_mib: 16,
+            scratch_total_mib: 48,
+            cpu_percent: 150,
         };
-        let a = pilot_bwrap_args(
-            Path::new("/w/x"),
-            Path::new("/w"),
-            &Mounts::default(),
-            &caps,
-        )
-        .join(" ");
+        // Finding 1: the agent's own state directories exist and are passed, and are
+        // still not bound anywhere.
+        let t = tempfile::tempdir().unwrap();
+        let agent = t.path().join("claude-state");
+        let conf = t.path().join("settings.json");
+        std::fs::create_dir(&agent).unwrap();
+        std::fs::write(&conf, "{}").unwrap();
+        let mounts = Mounts {
+            rw: vec![agent.clone()],
+            ro: vec![conf.clone()],
+        };
+        let a = pilot_bwrap_args(Path::new("/w/x"), Path::new("/w"), &mounts, &caps).join(" ");
         // Tighter: the network is gone and the scratch tmpfs is size-capped.
         assert!(a.contains("--unshare-net"), "{a}");
         assert!(a.contains("--size 16777216 --tmpfs /tmp"), "{a}");
@@ -787,25 +1449,346 @@ mod tests {
         assert!(a.contains("--bind /w /w"), "{a}");
         assert!(a.contains("--chdir /w/x"), "{a}");
         assert!(a.contains("LUCINA_DELEGATION_DEPTH 1"), "{a}");
+        // Nothing of an agent's state is mounted in, read-write or read-only.
+        for p in [agent, conf] {
+            let s = p.to_string_lossy().into_owned();
+            assert!(
+                !a.contains(&s),
+                "a locked run binds no agent state ({s}): {a}"
+            );
+        }
+        // Finding 11: an empty environment plus a fixed minimal set, with a HOME
+        // that is the job directory rather than the owner's home.
+        assert!(a.contains("--clearenv"), "{a}");
+        assert!(
+            a.contains("--setenv PATH /usr/local/bin:/usr/bin:/bin"),
+            "{a}"
+        );
+        assert!(a.contains("--setenv LANG C.UTF-8"), "{a}");
+        assert!(a.contains("--setenv HOME /w"), "{a}");
+        assert!(
+            !a.contains(format!("--setenv HOME {}", home().display()).as_str()),
+            "{a}"
+        );
     }
 
+    /// Findings 5/6: the memory, process and CPU bounds are group limits on the
+    /// run's own transient scope, and the values applied are the configured ones.
     #[test]
-    fn pilot_rlimit_args_set_the_caps() {
+    fn pilot_scope_args_apply_the_configured_group_caps() {
         let caps = PilotCaps {
             mem_mib: 256,
             disk_mib: 64,
             max_pids: 32,
             tmpfs_mib: 16,
+            scratch_total_mib: 48,
+            cpu_percent: 150,
+        };
+        assert_eq!(
+            pilot_scope_args(&caps),
+            vec![
+                "systemd-run".to_owned(),
+                "--user".into(),
+                "--scope".into(),
+                "-p".into(),
+                "MemoryMax=268435456".into(),
+                "-p".into(),
+                "TasksMax=32".into(),
+                "-p".into(),
+                "CPUQuota=150%".into(),
+                "--".into(),
+            ]
+        );
+        // Not silently the defaults.
+        assert_ne!(
+            pilot_scope_args(&caps),
+            pilot_scope_args(&PilotCaps::default())
+        );
+    }
+
+    /// Findings 5/6: the only cap left as a per-process rlimit is the largest
+    /// single file; an `RLIMIT_AS`/`RLIMIT_NPROC` pair would not bound the tree.
+    #[test]
+    fn pilot_rlimit_args_keeps_only_the_per_file_cap() {
+        let caps = PilotCaps {
+            mem_mib: 256,
+            disk_mib: 64,
+            max_pids: 32,
+            tmpfs_mib: 16,
+            scratch_total_mib: 48,
+            cpu_percent: 150,
         };
         assert_eq!(
             pilot_rlimit_args(&caps),
-            vec![
-                "prlimit".to_owned(),
-                "--as=268435456".into(),
-                "--filesize=67108864".into(),
-                "--nproc=32".into(),
-                "--".into(),
-            ]
+            vec!["prlimit".to_owned(), "--fsize=67108864".into(), "--".into()]
+        );
+    }
+
+    /// The command a locked run really executes, in order: scope, fence, rlimit,
+    /// program. This is the argv quoted in the TC-C043 fix report.
+    #[test]
+    fn the_locked_command_is_scope_then_bwrap_then_prlimit() {
+        let caps = PilotCaps {
+            mem_mib: 256,
+            disk_mib: 64,
+            max_pids: 32,
+            tmpfs_mib: 16,
+            scratch_total_mib: 48,
+            cpu_percent: 150,
+        };
+        let argv = pilot_command(
+            Path::new("/bin/sh"),
+            &["-c".into(), "make test".into()],
+            Path::new("/w/x"),
+            Path::new("/w"),
+            &Mounts::default(),
+            &caps,
+        );
+        let j: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let scope = pilot_scope_args(&caps);
+        assert_eq!(&j[..scope.len()], &scope[..], "the scope comes first");
+        assert_eq!(j[scope.len()], "bwrap", "inside it, bubblewrap");
+        assert!(j.ends_with(&[
+            "--",
+            "prlimit",
+            "--fsize=67108864",
+            "--",
+            "/bin/sh",
+            "-c",
+            "make test"
+        ]));
+        // One fence, no gaps: the network is off and the environment is cleared.
+        assert_eq!(j.iter().filter(|t| **t == "--unshare-net").count(), 1);
+        assert_eq!(j.iter().filter(|t| **t == "--clearenv").count(), 1);
+    }
+
+    /// Finding 4: the total write bound is enforced *while* the run goes on. A run
+    /// that writes past it is stopped and its job directory is removed — the bound
+    /// is not something measured after the fact.
+    #[tokio::test]
+    async fn the_write_cap_stops_the_run_and_removes_the_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let job = t.path().join("job");
+        std::fs::create_dir(&job).unwrap();
+        // The run writes 40 × 256 KiB, 50 ms apart, and marks *outside* the job
+        // directory when it finishes: a 1 MiB cap must cut it off long before that.
+        let done = t.path().join("DONE");
+        let script = format!(
+            "i=0; while [ $i -lt 40 ]; do dd if=/dev/zero of={}/f$i bs=262144 count=1 \
+             2>/dev/null; sleep 0.05; i=$((i+1)); done; echo finished > {}",
+            job.display(),
+            done.display()
+        );
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut group = GroupKill(pid);
+        let cap = 1u64 << 20;
+        let out = wait_run(
+            &mut child,
+            &mut group,
+            Some((job.as_path(), cap)),
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        let dir = match out {
+            Outcome::OverCap { dir, cap: c } => {
+                assert_eq!(c, cap);
+                dir
+            }
+            other => panic!("the run was not stopped by its write cap: {other:?}"),
+        };
+        assert_eq!(dir, job);
+        assert!(!job.exists(), "the job directory was not removed");
+        assert!(
+            !done.exists(),
+            "the run finished on its own: the cap was not enforced while it ran"
+        );
+        // Stopped, not merely disowned. Killing the whole *group* needs `kill(1)`,
+        // which a lane may refuse; there only the run's own pid can be checked.
+        if let Some(p) = pid {
+            let proc = Path::new("/proc").join(p.to_string());
+            let mut dead = false;
+            for _ in 0..40 {
+                dead = std::fs::read_to_string(proc.join("stat"))
+                    .map(|s| s.split_whitespace().nth(2) == Some("Z"))
+                    .unwrap_or(true);
+                if dead {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(dead, "the run survived its write cap");
+        }
+    }
+
+    /// [`dir_size_bytes`] adds the tree up, nested, and does not follow a symlink
+    /// out of the job directory.
+    #[test]
+    fn dir_size_counts_the_tree_not_a_symlink() {
+        let t = tempfile::tempdir().unwrap();
+        let outside = t.path().join("outside");
+        std::fs::write(&outside, vec![0u8; 64 << 10]).unwrap();
+        std::fs::create_dir(t.path().join("d")).unwrap();
+        std::fs::write(t.path().join("d/x"), vec![0u8; 1000]).unwrap();
+        std::os::unix::fs::symlink(&outside, t.path().join("d/link")).unwrap();
+        let job = t.path().join("d");
+        let n = dir_size_bytes(&job);
+        assert!(n >= 1000, "the file inside is counted: {n}");
+        assert!(n < 8192, "the symlink is not followed out: {n}");
+        assert_eq!(dir_size_bytes(&t.path().join("gone")), 0);
+    }
+
+    /// Findings 2/3/7/10: the shipped pin takes only a full 40-character commit id
+    /// over `https://` to a host on the closed list. Nothing else is fetched, and
+    /// nothing is left behind: a refused url or a failed fetch creates no directory
+    /// under the sandbox root.
+    #[tokio::test]
+    async fn the_shipped_pin_refuses_every_other_source() {
+        let t = tempfile::tempdir().unwrap();
+        let c = cfg(&t.path().join("sandboxes"), &t.path().join("Projects"));
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let bad: [(&str, &str); 10] = [
+            ("http://github.com/o/r", "https://"),
+            ("git://github.com/o/r", "https://"),
+            ("ssh://github.com/o/r", "https://"),
+            ("file:///home/nez/Projects/demo", "https://"),
+            ("/home/nez/Projects/demo", "https://"),
+            ("https://evil.example/o/r", "not one of the public hosts"),
+            (
+                "https://github.com.evil.example/o/r",
+                "not one of the public hosts",
+            ),
+            ("https://user@github.com/o/r", "userinfo"),
+            ("https://github.com:8080/o/r", "port"),
+            ("https://127.0.0.1/o/r", "bare address"),
+        ];
+        for (url, why) in bad {
+            let e = prepare_pinned(&c, "cafe0001", url, sha).await.unwrap_err();
+            assert!(e.contains(why), "{url}: {e}");
+            assert!(
+                !c.sandbox_root.join("cafe0001").exists(),
+                "left a dir for {url}"
+            );
+        }
+        // A short or non-hex pin is refused (finding 7), before any git runs.
+        for sha in ["0123456789abcdef0123456789abcdef0123456", "zzz", "", "main"] {
+            let e = prepare_pinned(&c, "cafe0002", "https://github.com/o/r", sha)
+                .await
+                .unwrap_err();
+            assert!(e.contains("40-character"), "{sha}: {e}");
+        }
+        // A job id that escapes the sandbox root is refused (finding 10).
+        let long = "d".repeat(65);
+        for id in ["", "../../etc/passwd", "a/b", "..", &long, "café", "job;1"] {
+            let e = prepare_pinned(&c, id, "https://github.com/o/r", sha)
+                .await
+                .unwrap_err();
+            assert!(e.contains("job id"), "{id:?}: {e}");
+        }
+        assert!(
+            std::fs::read_dir(&c.sandbox_root).is_err(),
+            "a refused pin made no directory at all"
+        );
+    }
+
+    /// Findings 3/9: every step of the clone runs with no system or user config, no
+    /// credential helper, no prompt, no hook, no submodule and no URL rewriting, and
+    /// a fetch that fails leaves no half-built clone holding the job id. The poisoned
+    /// host gitconfig rewrites the source url and names a helper that would create a
+    /// file: a clone that succeeds with no such file proves none of it was read.
+    #[tokio::test]
+    async fn the_pinned_clone_ignores_host_git_config_and_leaves_nothing_on_failure() {
+        struct Poison;
+        impl Drop for Poison {
+            fn drop(&mut self) {
+                std::env::remove_var("GIT_CONFIG_GLOBAL");
+                std::env::remove_var("GIT_CONFIG_SYSTEM");
+            }
+        }
+        let t = tempfile::tempdir().unwrap();
+        let projects = t.path().join("Projects");
+        let src = projects.join("demo");
+        std::fs::create_dir_all(&src).unwrap();
+        sh(
+            "git init -q -b main && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m one",
+            &src,
+        )
+        .await;
+        let sha = git(&["rev-parse", "HEAD"], &src).await.unwrap();
+        assert_eq!(sha.len(), 40, "a full commit id");
+        let g = t.path().join("gitconfig");
+        std::fs::write(
+            &g,
+            format!(
+                "[url \"file:///nonexistent/\"]\n\tinsteadOf = \"file://\"\n\
+                 [credential \"file://\"]\n\thelper = /bin/touch {}\n\
+                 [core]\n\thooksPath = {}\n\tfsmonitor = {}\n\
+                 [filter \"lfs\"]\n\tclean = /bin/touch {}\n\tsmudge = /bin/touch {}\n\
+                 [fetch]\n\trecurseSubmodules = yes\n",
+                t.path().join("ESCAPED").display(),
+                t.path().join("HOOKS").display(),
+                t.path().join("ESCAPED").display(),
+                t.path().join("ESCAPED").display(),
+                t.path().join("ESCAPED").display(),
+            ),
+        )
+        .unwrap();
+        std::env::set_var("GIT_CONFIG_GLOBAL", &g);
+        std::env::set_var("GIT_CONFIG_SYSTEM", &g);
+        let _poison = Poison;
+        let root = t.path().join("sandboxes");
+        let c = cfg(&root, &projects);
+        let url = format!("file://{}", src.display());
+        // Read: the host config is not consulted, so the url is not rewritten and no
+        // helper, filter, fsmonitor or hook program runs.
+        let ws = prepare_pinned_local(&c, "cafe0010", &url, &sha)
+            .await
+            .unwrap();
+        assert_eq!(ws.sha.as_deref(), Some(sha.as_str()));
+        assert!(
+            !t.path().join("ESCAPED").exists(),
+            "a host-configured helper, filter or fsmonitor ran"
+        );
+        let local = git(&["config", "--local", "--list"], &ws.workdir)
+            .await
+            .unwrap();
+        for bad in [
+            "helper",
+            "hookspath",
+            "insteadof",
+            "fsmonitor",
+            "origin",
+            "lfs",
+        ] {
+            assert!(
+                !local.to_lowercase().contains(bad),
+                "the clone carries {bad}: {local}"
+            );
+        }
+        // A pin that the source does not have: refused, and the job directory is gone
+        // rather than left half-built (finding 9).
+        let ghost = "ffffffffffffffffffffffffffffffffffffffff";
+        let e = prepare_pinned_local(&c, "cafe0011", &url, ghost)
+            .await
+            .unwrap_err();
+        assert!(e.contains("git"), "{e}");
+        assert!(
+            !root.join("cafe0011").exists(),
+            "a failed pin left a directory"
+        );
+        assert!(
+            root.join("cafe0010").exists(),
+            "the good pin keeps its directory"
         );
     }
 
@@ -823,9 +1806,10 @@ mod tests {
         let sha = git(&["rev-parse", "HEAD"], &src).await.unwrap();
         let root = t.path().join("sandboxes");
         let c = cfg(&root, &projects);
-        // A file:// url keeps the clone offline: no live host is contacted.
+        // A `file://` source keeps the clone offline; the shipped entry point takes
+        // one only in a test build (see `the_shipped_pin_refuses_every_other_source`).
         let url = format!("file://{}", src.to_string_lossy());
-        let ws = prepare_pinned(&c, "deadbeefcafe", &url, &sha)
+        let ws = prepare_pinned_local(&c, "deadbeefcafe", &url, &sha)
             .await
             .unwrap();
         // The commit it wrote down is the pinned one, detached, with no remote back.
@@ -840,23 +1824,30 @@ mod tests {
             "no origin"
         );
         assert_eq!(git(&["rev-parse", "HEAD"], &ws.workdir).await.unwrap(), sha);
-        // Refused: the job dir already exists, a sha that is not hex, a bare path.
-        assert!(prepare_pinned(&c, "deadbeefcafe", &url, &sha)
+        // A second pin on the same job id is refused (the dir exists), and a bare
+        // path is not a url.
+        let e = prepare_pinned_local(&c, "deadbeefcafe", &url, &sha)
             .await
-            .is_err());
-        assert!(prepare_pinned(&c, "cafe0001", &url, "zxc").await.is_err());
-        assert!(prepare_pinned(&c, "cafe0002", &src.to_string_lossy(), &sha)
-            .await
-            .is_err());
-        assert!(std::fs::read_dir(&root).unwrap().count() >= 1);
+            .unwrap_err();
+        assert!(e.contains("sandbox") || e.contains("already exists"), "{e}");
+        assert!(
+            prepare_pinned_local(&c, "cafe0002", &src.to_string_lossy(), &sha)
+                .await
+                .is_err()
+        );
         assert!(src.exists(), "the owner's source repo is untouched");
     }
 
-    /// The real locked fence: no network, the caps hold, and only `report.md` is
-    /// written. Skipped where a nested namespace cannot be created (a CI lane
-    /// without user-namespace depth).
+    /// The real locked fence: no network, an empty environment beyond the fixed
+    /// set, and only `report.md` written. Skipped where a nested namespace cannot be
+    /// created (a CI lane without user-namespace depth) or where there is no user
+    /// manager to hold the caps — the way the bwrap tests skip without bwrap.
     #[tokio::test]
     async fn bwrap_pilot_run_has_no_network() {
+        if !pilot_scope_available() {
+            eprintln!("no user manager for the pilot scope: skipped");
+            return;
+        }
         let probe = std::process::Command::new("bwrap")
             .args([
                 "--unshare-pid",
@@ -877,22 +1868,27 @@ mod tests {
             return;
         }
         let t = tempfile::tempdir().unwrap();
+        let caps = PilotCaps::default();
         // A fresh network namespace has a route table with only its header line
         // (no default route) and no interface but loopback; the report file is the
-        // one artifact and it is written inside the sandbox.
+        // one artifact and it is written inside the sandbox. The environment the run
+        // sees is the fixed minimal set only, so `SHOULD_BE_GONE` is empty and `HOME`
+        // is the job directory (finding 11).
         let script = "echo routes=$(awk 'NR>1' /proc/net/route | wc -l); \
                       echo ifaces=$(ls /sys/class/net 2>/dev/null | tr '\\n' ',' ); \
+                      echo secret=${SHOULD_BE_GONE-nothing}; echo home=$HOME; \
                       echo found > report.md; test -f report.md && echo wrote";
-        let out = run(
+        let out = run_with_caps(
             Isolation::Locked,
             Path::new("/bin/sh"),
             &["-c".into(), script.into()],
             t.path(),
             t.path(),
             &Mounts::default(),
-            &[],
+            &[("SHOULD_BE_GONE".to_owned(), "leaked".to_owned())],
             "",
             Duration::from_secs(30),
+            Some(&caps),
         )
         .await
         .unwrap();
@@ -900,6 +1896,12 @@ mod tests {
         // No route (netns is empty) and loopback only: the network is off.
         assert!(out.stdout.contains("routes=0"), "{}", out.stdout);
         assert!(out.stdout.contains("ifaces=lo,"), "{}", out.stdout);
+        assert!(out.stdout.contains("secret=nothing"), "{}", out.stdout);
+        assert!(
+            out.stdout.contains(&format!("home={}", t.path().display())),
+            "{}",
+            out.stdout
+        );
         assert!(out.stdout.contains("wrote"), "{}", out.stdout);
         assert_eq!(
             std::fs::read_to_string(t.path().join("report.md")).unwrap(),
