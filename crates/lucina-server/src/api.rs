@@ -2171,6 +2171,26 @@ mod tests {
         cfg
     }
 
+    /// TC-C038 moved the default provider to the free Qoder, so a bare config now runs Qoder as the
+    /// primary with no fallback to report. Naming a paid provider puts Qoder back in the fallback seat
+    /// the old default held, which is the fact this test is about.
+    #[tokio::test]
+    async fn health_reports_qoder_fallback_when_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = qoder_cfg(dir.path());
+        cfg.model_provider = crate::ModelProvider::DeepSeek;
+        let st = crate::AppState::build(cfg, None).unwrap();
+        let j = health_json(st).await;
+        let q = &j["qoder"];
+        assert_eq!(q["enabled"], serde_json::Value::Bool(true));
+        assert_eq!(q["available"], serde_json::Value::Bool(true));
+        assert_eq!(q["model"], "efficient");
+        assert!(!q["usage"].is_null(), "usage snapshot present");
+        assert!(!q["fallback"].is_null(), "fallback snapshot present");
+        assert_eq!(q["fallback"]["active"], serde_json::Value::Bool(false));
+        assert_eq!(q["fallback"]["backup"], "qoder-free");
+    }
+
     /// TC-C038: the free Qoder model answers her turns, so there is no paid primary to fall back from
     /// and the health route has no `fallback` at all. Naming a paid provider brings it back, with the
     /// free chain behind it under the name the chain really starts with.
