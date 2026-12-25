@@ -107,7 +107,9 @@ pub fn presence_block(st: &AppState, prompt: &str) -> String {
 /// whose answer the classifier consulted. Both paths that can answer a turn call this — [`classify`]
 /// from inside the turn's context building, and `chat` when a fast spoken route answers before that
 /// building gets there — and the turn's mark (`crate::voice::claim_sample`) makes the second call do
-/// nothing, so a turn keeps exactly one line (CO-C009).
+/// nothing, so a turn keeps exactly one line (CO-C009). `tier` is the word of the turn's difficulty
+/// judgement, which the same turn's one line also says (TC-C038); a route that answered without asking
+/// Jev keeps `"not_asked"`.
 pub fn record_jev_sample(
     st: &AppState,
     sample: bool,
@@ -115,6 +117,7 @@ pub fn record_jev_sample(
     user_text: &str,
     platform: &str,
     jev: &crate::voice::SharedIntent,
+    tier: &'static str,
 ) {
     if !sample {
         return;
@@ -138,6 +141,7 @@ pub fn record_jev_sample(
         platform,
         verdict,
         rule.map(|r| r.intent.as_str()),
+        tier,
     );
 }
 
@@ -210,16 +214,42 @@ pub async fn classify(
     // One Jev call per turn, shared by JEV-first, the tier-0 double-check and tier 1.
     let wants_jev = first || rule.as_ref().is_none_or(crate::jev_route::checks_tier0);
     // A spoken turn already asked Jev its intent questions at the start of the turn (`chat::voice_fast`):
-    // that verdict is used, not a second call.
-    let jev = if wants_jev {
-        match crate::voice::shared_intent().await {
-            Some(verdict) => verdict,
-            None => crate::jev_route::classify_intent(lucina_jev::shared(), &t).await,
-        }
+    // that verdict is used, not a second call. The difficulty question rides along beside it (TC-C038):
+    // one more question per turn, the same state and the same failure handling, and it decides which free
+    // model and whose deadline the turn runs on.
+    let (jev, hard) = if wants_jev {
+        tokio::join!(
+            async {
+                match crate::voice::shared_intent().await {
+                    Some(verdict) => verdict,
+                    None => crate::jev_route::classify_intent(lucina_jev::shared(), &t).await,
+                }
+            },
+            crate::jev_route::judge_difficulty(lucina_jev::shared(), &t)
+        )
     } else {
-        None
+        (None, None)
     };
-    record_jev_sample(st, sample, rule.as_ref(), user_text, platform, &jev);
+    // The turn's tier, said once (`jev_route`'s one line): what Jev answered, the model it chose, and why
+    // it did not when there was no answer.
+    let (tier, why, confidence) = match hard {
+        Some(a) => {
+            let (chosen, reason) = crate::jev_route::tier_of(Some(a), crate::jev_route::hard_min());
+            (chosen, reason, Some(a.1))
+        }
+        None if wants_jev => (lucina_llm::Tier::Standard, "jev_unavailable", None),
+        None => (lucina_llm::Tier::Standard, "not_asked", None),
+    };
+    st.set_turn_tier(tier, why, confidence);
+    record_jev_sample(
+        st,
+        sample,
+        rule.as_ref(),
+        user_text,
+        platform,
+        &jev,
+        tier.name(),
+    );
     let chat = |confidence: f64| {
         tier0::from_model_json(
             &serde_json::json!({"intent": "chat", "confidence": confidence,

@@ -65,6 +65,11 @@ impl FreeChain {
         self.legs().iter().skip(1).map(|l| l.name).collect()
     }
 
+    /// Every leg's name, in the order a turn asks them.
+    pub fn names(&self) -> Vec<&'static str> {
+        self.legs().iter().map(|l| l.name).collect()
+    }
+
     /// Sets the tier of the turn in flight on the Qoder leg; `false` when the chain has none.
     pub fn set_tier(&self, tier: Tier) -> bool {
         match self.qoder.as_ref() {

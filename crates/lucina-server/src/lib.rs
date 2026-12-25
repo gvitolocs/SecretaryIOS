@@ -141,6 +141,15 @@ pub struct Inner {
     pub qoder_usage: Option<Arc<UsageTotals>>,
     /// LS-C036: the fallback wrapper (present only when qoder is available and no test override was passed).
     pub fallback: Option<Arc<lucina_llm::FallbackModel>>,
+    /// The free models of TC-C038: the turn's model with the default provider, and the backup behind a
+    /// paid primary. `None` when a test injected its own model, or when nothing free is configured.
+    pub free: Option<Arc<lucina_llm::FreeChain>>,
+    /// The model a plain turn answers under, in the words its one line uses: the paid primary's name, or
+    /// the Qoder lane a turn JEV did not judge hard runs on.
+    pub turn_model: String,
+    /// What `hard` raises the turn's model to, or `None` when nothing does: a paid primary has no lanes
+    /// to choose between, and today `efficient` is the only free Qoder lane, so the tier buys the deadline.
+    pub turn_hard_model: Option<String>,
     pub deepseek_has_key: KeyProbe,
     pub grocery: Option<Arc<GroceryRepo>>,
     /// The grocery deals engine (`crate::deals`); `None` without home coordinates.
@@ -237,16 +246,80 @@ impl Inner {
             self.timeline.clone()
         }
     }
+
+    /// The tier JEV gave this turn, put on the model that runs it and said once (TC-C038): the free
+    /// chain's Qoder leg carries it, so `hard` runs on the hard lane under a longer deadline and
+    /// anything else on the plain one. `why` is what decided it (`jev_route::tier_of`), and the line
+    /// names the model that now answers. Every turn calls this, judged or not, so the tier of one turn
+    /// never outlives it; with two turns in flight at once the leg holds the last one set.
+    pub fn set_turn_tier(&self, tier: lucina_llm::Tier, why: &str, confidence: Option<f64>) {
+        let applied = self.free.as_ref().is_some_and(|f| f.set_tier(tier));
+        let model = match (applied, tier, self.turn_hard_model.as_deref()) {
+            (true, lucina_llm::Tier::Hard, Some(h)) => h.to_owned(),
+            _ => self.turn_model.clone(),
+        };
+        crate::jev_route::log_turn_tier(tier, why, confidence, &model);
+    }
+
+    /// The turn's lane back to the plain free one, without a line: every turn starts here, and only the
+    /// classifier's answer gets a line to say it (see [`Self::set_turn_tier`]).
+    pub fn clear_turn_tier(&self) {
+        if let Some(f) = self.free.as_ref() {
+            f.set_tier(lucina_llm::Tier::Standard);
+        }
+    }
+}
+
+/// What the config decides about who answers a turn: the paid primary when the owner named one, its usage
+/// totals, the probe for whether its key is present, and the config of the HTTP model that really talks —
+/// `None` when the free chain answers, which has no URL of its own.
+type TurnPrimary<'a> = (
+    Option<Arc<dyn ChatModel>>,
+    Option<Arc<UsageTotals>>,
+    KeyProbe,
+    Option<&'a lucina_llm::DeepSeekConfig>,
+);
+
+/// The chain's legs behind the Qoder CLI: every free HTTP provider that has a key, each under its own
+/// wait for a busy local gateway. The provider the owner named as the primary is left out, so a turn
+/// never asks the same model twice, and DeepSeek never joins the chain at all (TC-C038).
+fn free_legs(
+    cfg: &Config,
+    mistral: &Option<Arc<DeepSeek>>,
+    raffy: &Option<Arc<DeepSeek>>,
+) -> Vec<(&'static str, Arc<dyn ChatModel>)> {
+    let bound = busy_wait::bound_for(cfg.model_busy_wait, cfg.turn_deadline);
+    let leg = |name: &'static str, conf: &lucina_llm::DeepSeekConfig, m: &Arc<DeepSeek>| {
+        let waited = Arc::new(busy_wait::BusyWaitModel::new(
+            m.clone() as Arc<dyn ChatModel>,
+            lucina_llm::host_is_loopback(&conf.base_url),
+            bound,
+        ));
+        (name, waited as Arc<dyn ChatModel>)
+    };
+    let mut legs = Vec::new();
+    if cfg.model_provider != ModelProvider::Mistral {
+        if let Some(m) = mistral {
+            legs.push(leg("mistral", &cfg.mistral, m));
+        }
+    }
+    if let Some(m) = raffy {
+        legs.push(leg("raffy", &cfg.raffy, m));
+    }
+    legs
 }
 
 impl AppState {
-    /// Wire everything from the config. `model: None` uses the configured provider (DeepSeek by default).
+    /// Wire everything from the config. `model: None` uses the configured provider, which answers her
+    /// turns through the free models unless the owner names one that costs (TC-C038).
     pub fn build(cfg: Config, model: Option<Arc<dyn ChatModel>>) -> anyhow::Result<Self> {
         let deepseek = Arc::new(DeepSeek::new(cfg.deepseek.clone())?);
         let mistral = Some(Arc::new(DeepSeek::new(cfg.mistral.clone())?)).filter(|m| m.has_key());
         if cfg.model_provider == ModelProvider::Mistral && mistral.is_none() {
+            // Not DeepSeek: the owner named Mistral, and a turn does not reach for a paid provider he
+            // did not name just because the one he named has no key.
             tracing::error!(
-                "LUCINA_MODEL_PROVIDER=mistral but Mistral has no key: DeepSeek answers"
+                "LUCINA_MODEL_PROVIDER=mistral but Mistral has no key: the free models answer"
             );
         }
         let raffy = Some(Arc::new(DeepSeek::new(cfg.raffy.clone())?)).filter(|m| m.has_key());
@@ -258,83 +331,129 @@ impl AppState {
                 "LUCINA_MODEL_PROVIDER=raffy does not answer turns: the tailnet llama-server is reached by name, DeepSeek answers"
             );
         }
-        // `answering` is the config of the model that really answers (a mistral setting without a key
-        // leaves DeepSeek answering): whether that one is local is decided from its base URL.
         let has_test_override = model.is_some();
-        // LS-C036: construct the Qoder CLI free-model backup when available.
+        // LS-C036: the Qoder CLI free model, first of them today (TC-C038). A test config keeps the CLI off,
+        // so its chain has no leg of its own and a test never spawns the real binary.
         let qoder: Option<Arc<lucina_llm::QoderFree>> = if cfg.qoder.is_available() {
             let q = Arc::new(lucina_llm::QoderFree::new(cfg.qoder.clone()));
-            tracing::info!(model = %cfg.qoder.active_model_name(), "qoder free fallback: available");
+            tracing::info!(model = %cfg.qoder.active_model_name(), "qoder free model: available");
             Some(q)
         } else {
             None
         };
         let qoder_usage: Option<Arc<UsageTotals>> = qoder.as_ref().map(|q| q.usage.clone());
-        let (model, usage, has_key, answering): (
-            Arc<dyn ChatModel>,
-            Option<Arc<UsageTotals>>,
-            KeyProbe,
-            &lucina_llm::DeepSeekConfig,
-        ) = match (
-            model,
-            mistral
-                .clone()
-                .filter(|_| cfg.model_provider == ModelProvider::Mistral),
-        ) {
-            (Some(m), _) => (m, None, Box::new(|| true), cfg.active_model()),
-            (None, Some(m)) => {
-                let usage = m.usage.clone();
-                let probe = m.clone();
-                (
-                    m,
-                    Some(usage),
-                    Box::new(move || probe.has_key()),
-                    &cfg.mistral,
-                )
-            }
-            (None, None) => {
-                let usage = deepseek.usage.clone();
-                let probe = deepseek.clone();
-                (
-                    deepseek.clone(),
-                    Some(usage),
-                    Box::new(move || probe.has_key()),
-                    &cfg.deepseek,
-                )
-            }
-        };
-        let model_is_local = lucina_llm::host_is_loopback(&answering.base_url);
-        // The model is a sink: every prompt and reply goes through the redactor.
-        let model: Arc<dyn ChatModel> = Arc::new(secrets::RedactingModel(model));
-        // A local model that answers 503 "GPU is busy" is asked again for a bounded time, never past the turn
-        // (a remote model, other errors and a stream that has begun are left alone).
-        let model: Arc<dyn ChatModel> = Arc::new(busy_wait::BusyWaitModel::new(
-            model,
-            model_is_local,
-            busy_wait::bound_for(cfg.model_busy_wait, cfg.turn_deadline),
+        // The free models in the order a turn asks them (TC-C038): Qoder, then Mistral, then the tailnet
+        // model, each only when it is configured. The provider named as the primary is not a leg of the
+        // chain, so a turn never asks one model twice; a paid provider is never a leg at all.
+        let free = Arc::new(lucina_llm::FreeChain::new(
+            qoder.clone(),
+            free_legs(&cfg, &mistral, &raffy),
         ));
-        // LS-C036: wrap in FallbackModel when qoder is available and no test override was passed.
-        // The backup's RedactingModel ensures no secret can reach qodercli.
-        let fallback: Option<Arc<lucina_llm::FallbackModel>> =
-            match qoder.as_ref().filter(|_| !has_test_override) {
-                Some(q) => {
-                    let backup: Arc<dyn ChatModel> =
-                        Arc::new(secrets::RedactingModel(q.clone() as Arc<dyn ChatModel>));
-                    let fb = Arc::new(lucina_llm::FallbackModel::new(
-                        model.clone(),
-                        backup,
-                        cfg.active_model().model.clone(),
-                        "qoder-free".into(),
-                    ));
-                    Some(fb)
-                }
-                None => None,
-            };
-        let model: Arc<dyn ChatModel> = if let Some(ref fb) = fallback {
-            fb.clone() as Arc<dyn ChatModel>
-        } else {
-            model
+        // The model the owner named that costs, which answers her turns as the primary of a fallback and
+        // not otherwise: `mistral` is the report agent already, `raffy` is reached by name and never
+        // answers a turn, so those two settings leave DeepSeek answering, as they did before the chain.
+        let paid = match cfg.model_provider {
+            ModelProvider::Qoder => None,
+            ModelProvider::Mistral => mistral.clone(),
+            ModelProvider::DeepSeek | ModelProvider::Raffy => Some(deepseek.clone()),
         };
+        // `answering` is the config of the HTTP model that really answers a turn, so the loopback label
+        // and the health route name the one that talks; `None` when the free chain answers.
+        let (primary, usage, has_key, answering): TurnPrimary<'_> =
+            match (model, cfg.model_provider, paid) {
+                // A test's own model answers alone: no chain behind it, and the loopback label still comes
+                // from the config it was built with, which is what the GPU lease of that test expects.
+                (Some(m), _, _) => (Some(m), None, Box::new(|| true), Some(cfg.active_model())),
+                (None, ModelProvider::Mistral, Some(m)) => {
+                    let usage = m.usage.clone();
+                    let probe = m.clone();
+                    (
+                        Some(m),
+                        Some(usage),
+                        Box::new(move || probe.has_key()),
+                        Some(&cfg.mistral),
+                    )
+                }
+                (None, _, Some(m)) => {
+                    let usage = m.usage.clone();
+                    let probe = m.clone();
+                    (
+                        Some(m),
+                        Some(usage),
+                        Box::new(move || probe.has_key()),
+                        Some(&cfg.deepseek),
+                    )
+                }
+                // The chain answers: nothing costs, so the DeepSeek entry of the health route says what that
+                // provider holds (a key it is never asked to use) and keeps no usage of its own.
+                (None, _, None) => {
+                    let probe = deepseek.clone();
+                    (None, None, Box::new(move || probe.has_key()), None)
+                }
+            };
+        let model_is_local = answering.is_some_and(|a| lucina_llm::host_is_loopback(&a.base_url));
+        // The model is a sink: every prompt and reply goes through the redactor.
+        let primary: Option<Arc<dyn ChatModel>> =
+            primary.map(|m| Arc::new(secrets::RedactingModel(m)) as Arc<dyn ChatModel>);
+        // A local model that answers 503 "GPU is busy" is asked again for a bounded time, never past the
+        // turn (a remote model, other errors and a stream that has begun are left alone). The chain's own
+        // legs wait inside themselves, so one busy leg does not send the whole chain around again.
+        let primary: Option<Arc<dyn ChatModel>> = primary.map(|m| {
+            Arc::new(busy_wait::BusyWaitModel::new(
+                m,
+                model_is_local,
+                busy_wait::bound_for(cfg.model_busy_wait, cfg.turn_deadline),
+            )) as Arc<dyn ChatModel>
+        });
+        // The free chain stands behind a named paid primary (LS-C036); with the default provider it *is*
+        // the turn's model. Either way it is redacted here, once, so nothing unasked can reach a provider.
+        let chain: Arc<dyn ChatModel> = Arc::new(secrets::RedactingModel(free.clone()));
+        let (model, fallback): (Arc<dyn ChatModel>, Option<Arc<lucina_llm::FallbackModel>>) =
+            match (primary, has_test_override || free.is_empty()) {
+                (Some(p), false) => {
+                    let fb = Arc::new(lucina_llm::FallbackModel::new(
+                        p,
+                        chain,
+                        cfg.active_model().model.clone(),
+                        free.first_name().to_string(),
+                    ));
+                    let model: Arc<dyn ChatModel> = fb.clone();
+                    (model, Some(fb))
+                }
+                (Some(p), true) => (p, None),
+                (None, _) => (chain, None),
+            };
+        // What a turn answers under, and what a tier JEV called hard would change it to: the names the
+        // turn's one line says. A paid primary has no lanes to choose between, so `hard` names nothing.
+        let turn_model = if has_test_override {
+            "injected".to_string()
+        } else if let Some(a) = answering {
+            a.model.clone()
+        } else {
+            free.qoder()
+                .map(|q| q.model_name(lucina_llm::Tier::Standard))
+                .unwrap_or_else(|| free.first_name().to_string())
+        };
+        let turn_hard_model = match cfg.model_provider {
+            ModelProvider::Qoder if !has_test_override => {
+                free.qoder().map(|q| q.model_name(lucina_llm::Tier::Hard))
+            }
+            _ => None,
+        };
+        let behind: Vec<&'static str> = match cfg.model_provider {
+            ModelProvider::Qoder => free.behind(),
+            _ if has_test_override => Vec::new(),
+            _ => free.names(),
+        };
+        // One line at start, and nothing more about providers until a turn says otherwise (TC-C038).
+        tracing::info!(
+            provider = cfg.model_provider.label(),
+            first = %turn_model,
+            behind = ?behind,
+            hard = turn_hard_model.as_deref().unwrap_or(""),
+            local = model_is_local,
+            "turn model: which provider answers first, and which stand behind it"
+        );
         let named_models = model_try::NamedModels {
             deepseek: Arc::new(secrets::RedactingModel(deepseek)),
             mistral: mistral.map(|m| Arc::new(secrets::RedactingModel(m)) as Arc<dyn ChatModel>),
@@ -827,6 +946,9 @@ impl AppState {
             usage,
             qoder_usage,
             fallback,
+            free: (!has_test_override).then(|| free.clone()),
+            turn_model,
+            turn_hard_model,
             deepseek_has_key: has_key,
             grocery,
             deals,
@@ -1155,5 +1277,161 @@ mod tests {
                 "{name} registered while off"
             );
         }
+    }
+
+    /// A DeepSeek pointed at a fake that answers, keyed so nothing can excuse a call to it.
+    async fn paid_fake() -> fake::Fake {
+        let script: fake::Script = serde_json::from_value(serde_json::json!({
+            "default": {"content": "the paid provider answered"}
+        }))
+        .unwrap();
+        fake::spawn("127.0.0.1:0".parse().unwrap(), script, None)
+            .await
+            .unwrap()
+    }
+
+    fn keyed(cfg: &mut Config, srv: &fake::Fake) {
+        cfg.deepseek = lucina_llm::DeepSeekConfig {
+            base_url: srv.base_url.clone(),
+            key: lucina_llm::KeySource::Inline("fake-key".into()),
+            max_retries: 0,
+            ..Default::default()
+        };
+    }
+
+    /// The CLI, standing in for the free model: answers every call with `{"result": "ok", …}`.
+    fn free_cli(dir: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = dir.join("qodercli");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\ncat >/dev/null; echo '{\"result\":\"ok\",\"is_error\":false,\"total_credits\":0}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    /// TC-C038: a DeepSeek that is configured, keyed and reachable is still never asked under the
+    /// default provider. Nothing else free is set up here, so the turn is told plainly that no model
+    /// answered, and the paid server sees no request at all.
+    #[tokio::test]
+    async fn a_keyed_paid_provider_is_not_asked_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = paid_fake().await;
+        let mut cfg = Config::for_data_dir(dir.path());
+        keyed(&mut cfg, &srv);
+        let st = AppState::build(cfg, None).unwrap();
+        assert_eq!(st.cfg.model_provider, ModelProvider::Qoder);
+        assert!(
+            st.fallback.is_none(),
+            "no paid primary, so nothing to fall back from"
+        );
+        assert_eq!(st.turn_model, "none", "no free model is configured");
+        let e = st
+            .model
+            .complete(lucina_llm::ChatRequest::default())
+            .await
+            .unwrap_err();
+        assert!(
+            srv.requests().is_empty(),
+            "the paid provider answered this turn: {e}"
+        );
+        assert!(
+            matches!(e, lucina_llm::LlmError::NoKey),
+            "the turn meets the plain phrase, not a paid answer: {e}"
+        );
+    }
+
+    /// TC-C038: with the CLI there, it answers the turn and the paid provider — keyed, reachable,
+    /// scripted to answer — is never contacted. The tier of the turn goes to the CLI, which is where
+    /// `hard` would choose another lane.
+    #[tokio::test]
+    async fn the_free_cli_answers_and_the_paid_provider_is_not_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = paid_fake().await;
+        let mut cfg = Config::for_data_dir(dir.path());
+        keyed(&mut cfg, &srv);
+        cfg.qoder.enabled = true;
+        cfg.qoder.bin = free_cli(dir.path());
+        cfg.qoder.cwd = dir.path().to_path_buf();
+        let st = AppState::build(cfg, None).unwrap();
+        assert_eq!(st.turn_model, "efficient");
+        assert_eq!(st.turn_hard_model.as_deref(), Some("efficient"));
+        let r = st
+            .model
+            .complete(lucina_llm::ChatRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(r.message.text(), "ok");
+        assert_eq!(r.model, "efficient");
+        assert!(srv.requests().is_empty(), "the paid provider was asked");
+    }
+
+    /// TC-C038: naming a paid provider puts it first, with the free chain behind it, and the tier of a
+    /// turn has no lanes to choose between there: the paid model answers under its own name either way.
+    #[tokio::test]
+    async fn a_named_paid_provider_answers_with_the_free_chain_behind_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = paid_fake().await;
+        let mut cfg = Config::for_data_dir(dir.path());
+        keyed(&mut cfg, &srv);
+        cfg.model_provider = ModelProvider::DeepSeek;
+        cfg.qoder.enabled = true;
+        cfg.qoder.bin = free_cli(dir.path());
+        cfg.qoder.cwd = dir.path().to_path_buf();
+        let paid_name = cfg.deepseek.model.clone();
+        let st = AppState::build(cfg, None).unwrap();
+        assert!(
+            st.fallback.is_some(),
+            "the paid primary has the chain behind it"
+        );
+        assert_eq!(st.turn_model, paid_name);
+        assert_eq!(st.turn_hard_model, None, "a paid primary has no free lanes");
+        let r = st
+            .model
+            .complete(lucina_llm::ChatRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(r.message.text(), "the paid provider answered");
+        st.set_turn_tier(lucina_llm::Tier::Hard, "jev_hard", Some(0.9));
+        assert_eq!(
+            st.free.as_ref().unwrap().tier(),
+            lucina_llm::Tier::Hard,
+            "the tier rides on the chain that stands behind it"
+        );
+        st.clear_turn_tier();
+        assert_eq!(st.free.as_ref().unwrap().tier(), lucina_llm::Tier::Standard);
+    }
+
+    /// TC-C038: the tier a turn is given is the chain's Qoder leg's, and a state with no chain (a test's
+    /// own model) has nothing to put it on: setting it says nothing and changes nothing.
+    #[tokio::test]
+    async fn the_tier_lands_on_the_chain_and_a_test_model_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_data_dir(dir.path());
+        cfg.qoder.enabled = true;
+        cfg.qoder.bin = free_cli(dir.path());
+        cfg.qoder.cwd = dir.path().to_path_buf();
+        let st = AppState::build(cfg.clone(), None).unwrap();
+        st.set_turn_tier(lucina_llm::Tier::Hard, "jev_hard", Some(0.95));
+        assert_eq!(st.free.as_ref().unwrap().tier(), lucina_llm::Tier::Hard);
+        assert_eq!(
+            st.free.as_ref().unwrap().qoder().unwrap().tier(),
+            lucina_llm::Tier::Hard
+        );
+
+        let scripted = Arc::new(lucina_llm::ScriptedModel::new());
+        scripted.push_text("scripted answer");
+        let st = AppState::build(cfg, Some(scripted)).unwrap();
+        assert!(st.free.is_none(), "the test's model runs alone");
+        st.set_turn_tier(lucina_llm::Tier::Hard, "jev_hard", Some(0.95));
+        st.clear_turn_tier();
+        let r = st
+            .model
+            .complete(lucina_llm::ChatRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(r.message.text(), "scripted answer");
     }
 }

@@ -211,7 +211,7 @@ selectable on all three; nothing has to be released for it to appear.
 | Notebooks | `LUCINA_NOTEBOOKS_QWEN_MODEL`, `LUCINA_NOTEBOOKS_QWEN_URL` | same ([notebooks.rs:74-75](../crates/lucina-server/src/notebooks.rs), [design/notebooks-api.md](design/notebooks-api.md)) |
 | Vault ingest | `LUCINA_VAULT_INGEST_MODEL`, `LUCINA_VAULT_INGEST_QWEN_URL` | `qwen3.8:27b-q4-72k` ([design/vault-ingest.md](design/vault-ingest.md)) |
 | Vision, for a multimodal weight | `LUCINA_VISION_MODEL`, `LUCINA_VISION_MMPROJ` (gguf paths) | gemma-4-12b-it-qat ([docs/share.md](share.md), [deploy/lucina-rs/share.env.example](../deploy/lucina-rs/share.env.example)) |
-| Her turns | `LUCINA_MODEL_PROVIDER` with that provider's `*_MODEL` | DeepSeek; a local weight takes the turns only when he promotes it on purpose ([config.rs:703](../crates/lucina-server/src/config.rs)) |
+| Her turns | `LUCINA_MODEL_PROVIDER` with that provider's `*_MODEL` | the free Qoder CLI lane, the other free models behind it; DeepSeek answers only when he names it ([config.rs:721](../crates/lucina-server/src/config.rs), [design/qoder-provider.md](design/qoder-provider.md)) |
 
 Set the line, back it up first, then `systemctl --user restart lucina-rs` — the running service
 keeps the environment it started with.

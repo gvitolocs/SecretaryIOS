@@ -9,6 +9,10 @@
 //!   the same guards ([`lucina_intent::tier0::from_model_json`], misroute
 //!   checks, `should_use_full_plan`). A low-confidence answer asks DeepSeek
 //!   too; a Jev failure (quota, timeout, breaker) falls back to DeepSeek alone.
+//! - **Difficulty:** once per turn, beside the intent call, Jev says how hard the turn is
+//!   (`simple`/`standard`/`hard`, [`DIFFICULTY_OPTIONS`]). A sure `hard` (past [`HARD_MIN`]) runs the
+//!   turn on the strongest free Qoder model under a longer deadline; anything else, JEV down
+//!   included, is the plain free model. The turn's one `event="tier"` line says which ([`tier_of`]).
 //! - **Tools:** before the agent loop's first model call, Jev guesses the first
 //!   tool the request needs (or none), and a confident guess becomes a short
 //!   hint for the model. It never removes tools: a wrong guess costs nothing.
@@ -182,6 +186,96 @@ pub fn intent_json(d: &lucina_jev::Decision) -> Option<(Value, f64)> {
     tracing::info!(target: "lucina_jev::route", intent, confidence, reply_mode = ?v["reply_mode"],
         ms = d.elapsed_ms, "jev intent");
     Some((v, confidence))
+}
+
+/// How hard the turn is, JEV's word — the third purpose beside `intent` and `tools` (TC-C038). Only
+/// `hard` changes anything, and only above [`HARD_MIN`].
+pub const DIFFICULTY_OPTIONS: &[(&str, &str)] = &[
+    (
+        "simple",
+        "A greeting, a status check, a recall of something already known, a one-line answer, or a small change to a reminder or list: Lucina needs no plan and at most one short call.",
+    ),
+    (
+        "standard",
+        "An ordinary turn: one intent, a few tools in sequence, or an answer from what Lucina already has. The default when nothing makes the turn unusually large.",
+    ),
+    (
+        "hard",
+        "The turn needs several steps that depend on each other, a search across many sources, a long document or comparison, code, or a judgement whose cost of being wrong is high: an answer worth taking more time over.",
+    ),
+];
+
+/// The `difficulty` question, asked once per turn beside `intent`. Its state is [`intent_state`]'s
+/// and nothing more: the same facts, the same message.
+pub fn difficulty_questions() -> Vec<(&'static str, Question)> {
+    vec![(
+        "difficulty",
+        Question::choice(
+            "How much work does answering the user's latest message (the `message` field) need of Lucina, a personal assistant? Use the recent turns only to understand follow-ups.",
+            DIFFICULTY_OPTIONS.iter().copied(),
+        ),
+    )]
+}
+
+/// A `hard` answer buys the longer deadline from this confidence up (`LUCINA_JEV_HARD_MIN`).
+pub const HARD_MIN: f64 = 0.7;
+
+/// The hard-tier threshold (`LUCINA_JEV_HARD_MIN`).
+pub fn hard_min() -> f64 {
+    env_f64("LUCINA_JEV_HARD_MIN", HARD_MIN)
+}
+
+/// Is the `difficulty` question asked at all (`LUCINA_JEV_DIFFICULTY`)? On by default, like the other
+/// JEV questions: off, or JEV down, every turn runs on the free model at the plain deadline.
+pub fn difficulty_enabled() -> bool {
+    !switch_off(std::env::var("LUCINA_JEV_DIFFICULTY").ok().as_deref())
+}
+
+/// The tier from JEV's answer, and why: only a sure `hard` raises it, anything else is the free
+/// model at the plain deadline. Pure: the threshold is the caller's, like [`jev_first_min_from`].
+pub fn tier_of(answer: Option<(&str, f64)>, min: f64) -> (lucina_llm::Tier, &'static str) {
+    use lucina_llm::Tier;
+    let Some((name, confidence)) = answer else {
+        return (Tier::Standard, "jev_unavailable");
+    };
+    match name {
+        "hard" if confidence >= min => (Tier::Hard, "jev_hard"),
+        "hard" => (Tier::Standard, "hard_below_threshold"),
+        "simple" => (Tier::Simple, "jev_simple"),
+        "standard" => (Tier::Standard, "jev_standard"),
+        _ => (Tier::Standard, "jev_unknown_answer"),
+    }
+}
+
+/// The one line a turn gets about its tier: what JEV said, the model that answers it, and why.
+/// `model` is the name the turn runs under, from [`crate::Inner::set_turn_tier`].
+pub fn log_turn_tier(tier: lucina_llm::Tier, why: &str, confidence: Option<f64>, model: &str) {
+    tracing::info!(target: "lucina_jev::route", event = "tier", tier = tier.name(), why,
+        confidence = ?confidence, model, "jev tier");
+}
+
+/// JEV's judgement of the turn's difficulty: its answer with the confidence, or `None` when JEV is
+/// down, over quota or the question is off. Same state, timeout and failure handling as
+/// [`classify_intent`].
+pub async fn judge_difficulty(jev: &Jev, t: &TurnInput<'_>) -> Option<(&'static str, f64)> {
+    if !jev.available() || !difficulty_enabled() {
+        return None;
+    }
+    let recent: String = t.memory.chars().take(1500).collect();
+    let d = jev
+        .decide(
+            "difficulty",
+            intent_state(t, &recent),
+            &difficulty_questions(),
+        )
+        .await
+        .ok()?;
+    let (name, confidence) = d.choice("difficulty")?;
+    // An answer outside the options is no answer: the turn keeps the plain free model.
+    DIFFICULTY_OPTIONS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(n, _)| (*n, confidence))
 }
 
 /// Jev overrides a broad tier-0 rule from this confidence up (`LUCINA_JEV_OVERRIDE_MIN`).
@@ -1212,5 +1306,43 @@ mod tests {
         assert_eq!(c.intent, "list_reminders");
         assert_eq!(c.reply_mode, "direct");
         assert!((c.confidence - 0.9).abs() < 1e-9);
+    }
+
+    /// TC-C038: only a `hard` past the threshold raises the turn; every other answer, and no answer at
+    /// all, keeps the plain free model. The `why` is what the turn's one line says.
+    #[test]
+    fn only_a_sure_hard_changes_the_lane() {
+        use lucina_llm::Tier;
+        let t = |a: Option<(&str, f64)>| tier_of(a, HARD_MIN);
+        assert_eq!(t(None), (Tier::Standard, "jev_unavailable"));
+        assert_eq!(t(Some(("hard", 0.7))), (Tier::Hard, "jev_hard"));
+        assert_eq!(t(Some(("hard", 1.0))), (Tier::Hard, "jev_hard"));
+        assert_eq!(
+            t(Some(("hard", 0.69))),
+            (Tier::Standard, "hard_below_threshold")
+        );
+        assert_eq!(t(Some(("simple", 1.0))), (Tier::Simple, "jev_simple"));
+        assert_eq!(t(Some(("standard", 0.4))), (Tier::Standard, "jev_standard"));
+        assert_eq!(
+            t(Some(("something else", 1.0))),
+            (Tier::Standard, "jev_unknown_answer")
+        );
+    }
+
+    /// The third question beside `intent` and `tools`: one choice, the three words, and a threshold a
+    /// setting can move (`LUCINA_JEV_HARD_MIN`).
+    #[test]
+    fn the_difficulty_question_is_one_choice_of_three_words() {
+        let q = difficulty_questions();
+        assert_eq!(q.len(), 1, "one question per turn");
+        assert_eq!(q[0].0, "difficulty");
+        let words: Vec<&str> = DIFFICULTY_OPTIONS.iter().map(|(n, _)| *n).collect();
+        assert_eq!(words, ["simple", "standard", "hard"]);
+        assert!(DIFFICULTY_OPTIONS.iter().all(|(_, d)| !d.is_empty()));
+        assert_eq!(hard_min(), HARD_MIN, "unset, the default threshold answers");
+        assert!(
+            difficulty_enabled(),
+            "asked unless the owner switches it off"
+        );
     }
 }

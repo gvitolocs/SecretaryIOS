@@ -63,8 +63,9 @@ async fn root_health(h: &common::H) -> Value {
 }
 
 #[tokio::test]
-async fn no_key_means_no_mistral_and_deepseek_stays_the_default() {
+async fn no_key_means_no_mistral_and_the_named_provider_stays() {
     let h = harness(answer(), |_| {}).await;
+    // The harness names its provider (it wires a fake DeepSeek and has no CLI to run); a key alone never moves it.
     assert_eq!(h.state.cfg.model_provider, ModelProvider::DeepSeek);
     assert!(h.state.named_models.mistral.is_none());
     let (status, v) = post_try(&h, json!({"provider": "mistral", "prompt": "ciao"})).await;
@@ -172,9 +173,11 @@ async fn the_switch_moves_her_chat_to_mistral_only_with_a_key() {
     assert_eq!(reply.message.text(), "Da Mistral.");
     assert!(h.fake.requests().is_empty());
 
-    // The switch without a key: she keeps working on DeepSeek.
+    // The switch without a key: she does not reach for a paid provider the owner did not name (TC-C038). The
+    // free models answer instead, and this harness has no CLI and no second free provider, so the turn is told
+    // plainly that no model answered while the keyed DeepSeek fake never sees a request.
     let h = harness(answer(), |cfg| cfg.model_provider = ModelProvider::Mistral).await;
-    let reply = h
+    let e = h
         .state
         .model
         .complete(lucina_llm::ChatRequest {
@@ -183,8 +186,12 @@ async fn the_switch_moves_her_chat_to_mistral_only_with_a_key() {
             ..Default::default()
         })
         .await
-        .unwrap();
-    assert_eq!(reply.message.text(), "Risposta di prova.");
+        .unwrap_err();
+    assert!(matches!(e, lucina_llm::LlmError::NoKey), "{e}");
+    assert!(
+        h.fake.requests().is_empty(),
+        "a keyless Mistral sent the turn to the paid provider"
+    );
 }
 
 #[tokio::test]
@@ -235,7 +242,7 @@ async fn bad_requests_are_refused_before_any_call() {
 // ------------------------------------------------------------------ raffy
 
 #[test]
-fn raffy_reads_its_own_defaults_and_the_default_provider_stays_deepseek() {
+fn raffy_reads_its_own_defaults_and_the_default_provider_is_qoder() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config::for_data_dir(dir.path());
     assert_eq!(cfg.raffy.base_url, lucina_llm::RAFFY_BASE_URL);
@@ -246,11 +253,12 @@ fn raffy_reads_its_own_defaults_and_the_default_provider_stays_deepseek() {
         "no key ships with it"
     );
     assert_eq!(cfg.raffy.dialect, Dialect::DeepSeek);
-    assert_eq!(cfg.model_provider, ModelProvider::DeepSeek);
+    // TC-C038: an owner who set nothing gets the free model, not a paid provider.
+    assert_eq!(cfg.model_provider, ModelProvider::Qoder);
 }
 
 #[tokio::test]
-async fn raffy_without_a_key_is_503_no_key_and_deepseek_stays_the_default() {
+async fn raffy_without_a_key_is_503_no_key_and_the_named_provider_stays() {
     let h = harness(answer(), |_| {}).await;
     assert_eq!(h.state.cfg.model_provider, ModelProvider::DeepSeek);
     assert!(h.state.named_models.raffy.is_none());

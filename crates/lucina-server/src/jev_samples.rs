@@ -23,6 +23,7 @@ fn line(
     platform: &str,
     verdict: &(Value, f64),
     rule: Option<&str>,
+    tier: &str,
 ) -> String {
     json!({
         "ts": now.to_rfc3339(),
@@ -32,6 +33,8 @@ fn line(
         "model": verdict.0["model"],
         "platform": platform,
         "tier0": rule,
+        // Which lane JEV put this turn on (TC-C038): `simple`, `standard`, `hard`, or `not_asked`.
+        "tier": tier,
     })
     .to_string()
 }
@@ -56,12 +59,13 @@ pub fn record(
     platform: &str,
     verdict: &(Value, f64),
     rule: Option<&str>,
+    tier: &str,
 ) {
     if !enabled() {
         return;
     }
     let now = Utc::now();
-    let line = line(now, text, platform, verdict, rule);
+    let line = line(now, text, platform, verdict, rule, tier);
     let dir = data_dir.join("jev-cal");
     tokio::task::spawn_blocking(move || {
         if let Err(e) = append(&dir, now, &line) {
@@ -82,7 +86,12 @@ mod tests {
         let now = "2026-11-02T08:00:00Z".parse::<DateTime<Utc>>().unwrap();
         let verdict = (json!({"intent": "chat", "model": "jev-1.14.0"}), 0.91);
         for text in ["ciao", "e\ndue"] {
-            append(&dir, now, &line(now, text, "web", &verdict, Some("social_post"))).unwrap();
+            append(
+                &dir,
+                now,
+                &line(now, text, "web", &verdict, Some("social_post"), "hard"),
+            )
+            .unwrap();
         }
         let path = dir.join("samples-2026-11.jsonl");
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
@@ -95,12 +104,21 @@ mod tests {
         assert_eq!(rows[1]["model"], "jev-1.14.0");
         assert_eq!(rows[1]["platform"], "web");
         assert_eq!(rows[1]["tier0"], "social_post");
+        assert_eq!(rows[1]["tier"], "hard");
     }
 
     #[test]
     fn a_long_message_is_capped() {
         let now = Utc::now();
-        let row: Value = serde_json::from_str(&line(now, &"é".repeat(MAX_TEXT + 9), "web", &(json!({}), 0.5), None)).unwrap();
+        let row: Value = serde_json::from_str(&line(
+            now,
+            &"é".repeat(MAX_TEXT + 9),
+            "web",
+            &(json!({}), 0.5),
+            None,
+            "standard",
+        ))
+        .unwrap();
         assert_eq!(row["message"].as_str().unwrap().chars().count(), MAX_TEXT);
     }
 }

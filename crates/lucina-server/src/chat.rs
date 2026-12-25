@@ -923,6 +923,8 @@ impl Turn<'_> {
             text,
             self.planner_platform(),
             verdict,
+            // The fast route answers before the classifier, so no turn has been judged hard here.
+            "not_asked",
         );
     }
 
@@ -1030,6 +1032,10 @@ async fn run_turn_inner(
     reply_to: Option<String>,
     device_meta: Meta,
 ) -> Result<Value, ApiError> {
+    // A turn starts on the plain free lane (TC-C038): the tier is this turn's to raise, and a turn that
+    // never asks Jev (a fast spoken route, a turn that stops before the classifier) must not run on the
+    // one the turn before it left behind. Silent here; the classifier's line says what it decided.
+    st.clear_turn_tier();
     let owner_text = existing
         .as_ref()
         .map_or_else(|| message.clone(), |s| s.owner_text.clone());

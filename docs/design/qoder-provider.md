@@ -1,0 +1,78 @@
+# Qoder answers first (2026-12-25, TC-C038)
+
+Her turns run on the **free** models. The paid ones answer only when the owner names one.
+
+`LUCINA_MODEL_PROVIDER` picks who answers, and its default is now `qoder`:
+
+| Value | Who answers a turn | Behind it |
+| --- | --- | --- |
+| `qoder` (default) | the Qoder CLI's free lane (`crates/lucina-llm/src/qoder.rs`) | Mistral if configured, then the tailnet model if configured |
+| `deepseek` | DeepSeek | the free chain above |
+| `mistral` | Mistral, when it has a key | the free chain above |
+| `raffy` | DeepSeek: the tailnet llama-server is a by-name provider (`docs/design/mistral-provider.md`, "Trying a provider") | the free chain above |
+
+An unrecognised value logs a warning and is treated as `qoder`: a typo is not permission to pay. With
+`mistral` named but no key, the free chain answers — not DeepSeek, which the owner did not ask for.
+
+Nothing free configured and no provider named means no turn model at all: the turn says plainly that no
+model answered, which is what every-model-fails already looks like (`LlmError::NoKey`). Set
+`LUCINA_MODEL_PROVIDER=deepseek` to have the paid provider answer again.
+
+This is about *her turns*. The Notebooks pipeline builds its own DeepSeek client from the same config
+(`crates/lucina-server/src/notebooks.rs`, `docs/design/notebooks-api.md`) and is steered by `LUCINA_NOTEBOOKS`
+instead; the by-name `POST /try` route still asks whichever provider the request names, because that is what he
+asked it to do.
+
+The chain is `lucina_llm::FreeChain` (`crates/lucina-llm/src/chain.rs`): Qoder first, then the free
+providers that exist, in that order. A paid provider is never a leg of it, so a turn that runs on the
+chain cannot spend; a named paid primary is the *primary* of a `FallbackModel`, with the chain behind it.
+The Qoder CLI runs with no tools (`--tools ""`), an empty MCP config under `--strict-mcp-config`, user-level
+settings only (`--setting-sources user`) and no session persistence, so it cannot reach the owner's agentd
+environment. `LUCINA_QODER_FALLBACK=off` (or a test config) takes the CLI leg out.
+
+## JEV decides the tier of a hard turn
+
+JEV gets one new question per turn, `difficulty`, asked beside `intent` on the same state and with the
+same timeout and failure handling (`crates/lucina-server/src/jev_route.rs`). It answers `simple`,
+`standard` or `hard` with a confidence, and sends nothing the `intent` question does not already send.
+
+| Answer | The turn runs on |
+| --- | --- |
+| `simple`, `standard`, JEV down, the question off, an unknown word | the free Qoder model, the plain deadline |
+| `hard` at or above `LUCINA_JEV_HARD_MIN` (default `0.7`) | `LUCINA_QODER_HARD_MODEL` under `LUCINA_QODER_HARD_TIMEOUT_SECS` |
+
+`LUCINA_QODER_HARD_MODEL` defaults to `efficient` and a name from the paid list (`ultimate`,
+`performance`, `auto` — `paid_qoder_model`, the same list `lucina-agentd` calls `paid_only`) is ignored:
+today `efficient` is the only Qoder lane that costs no credits, so a hard turn buys the longer deadline
+rather than a stronger weight. `LUCINA_JEV_DIFFICULTY=off` stops the question; every turn then runs the
+plain free model. `LUCINA_QODER_TIMEOUT_SECS` (default 90) is the plain one; the hard one defaults to
+180 and is never below it.
+
+The credit guard outranks the tier: the first response that reports credits spent switches every later
+call to the free `fallback_model` and says so once (`lucina_llm::credits`). After that, `hard` buys the
+deadline only.
+
+## What is said about it
+
+One line at start (`turn model: which provider answers first…`): the provider, the model that answers,
+which stand behind it, the hard lane's name, and whether the model holds the card. One line per turn
+(`event="tier"`, target `lucina_jev::route`): the tier JEV gave, why, its confidence, and the model that
+now answers. Nothing is logged per call about a provider that is not in use; the JEV sample line
+(`docs/diagnostics.md`, `crates/lucina-server/src/jev_samples.rs`) carries the same tier word, and
+`/health` reports `modelProvider` with `qoder.{available, model, usage, fallback}`.
+
+## The payment error rule
+
+An explicitly chosen paid primary that answers **402** is out for 24 hours
+(`lucina_llm::PAYMENT_COOLDOWN`), not the 300 seconds an auth refusal gets: the credit is not coming
+back within a turn, and the free models answer meanwhile. The event is logged once, with how long it
+waits (`lucina_llm::payment`), and `/health`'s `qoder.fallback` snapshot says whether that cooldown is
+open (`payment_cooldown`). Other errors keep their cooldowns.
+
+## Settings
+
+`LUCINA_MODEL_PROVIDER`, `LUCINA_JEV_DIFFICULTY`, `LUCINA_JEV_HARD_MIN`, `LUCINA_QODER_FALLBACK`,
+`LUCINA_QODER_BIN`, `LUCINA_QODER_MODEL`, `LUCINA_QODER_MODEL_FILE`, `LUCINA_QODER_TIMEOUT_SECS`,
+`LUCINA_QODER_HARD_MODEL`, `LUCINA_QODER_HARD_TIMEOUT_SECS`. No new host, URL or secret: the free models
+are the ones already configured (`DEEPSEEK_*`, `MISTRAL_*`, `RAFFY_*`), and the CLI is the one
+`lucina-agentd` already runs.

@@ -277,6 +277,12 @@ impl QoderFree {
         self.cfg.active_model_name()
     }
 
+    /// The lane a turn of `tier` runs on, for the line that says what answered: the same decision
+    /// [`complete`](Self::complete) makes, with no request of its own to contradict it.
+    pub fn model_name(&self, tier: Tier) -> String {
+        self.resolve_model(&ChatRequest::default(), tier)
+    }
+
     /// Returns `(system_prompt, user_prompt)`.
     fn format_prompt(request: &ChatRequest) -> (Option<String>, String) {
         let mut system_prompt = request
