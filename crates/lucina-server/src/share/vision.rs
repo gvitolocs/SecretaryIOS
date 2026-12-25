@@ -3135,6 +3135,54 @@ mod picture_tests {
         );
     }
 
+    /// Finding 1 (second review): what a picture says about credits is a word in a picture, not a bill.
+    /// A screenshot of an end-credits screen keeps the cloud reader for the rest of the run, latches
+    /// nothing, and costs the next picture nothing.
+    #[tokio::test]
+    async fn a_screenshot_about_credits_is_not_a_bill() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_reader().await;
+        let answer = "CATEGORY: screenshot_other\nThe end credits of a film, and a billing address block.\nCLOSE READING:\nDirected by A. Director, billing: Via Roma 1";
+        let (cli, log) = fake_cli(dir.path(), "qodercli", &cli_line(answer, "0"));
+        let st = app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let jpg = picture(dir.path());
+        let p = read_picture(
+            &st,
+            &jpg,
+            &jpg,
+            "what film is this",
+            "credits.png",
+            "",
+            true,
+            true,
+            ShareTiming::silent(),
+        )
+        .await;
+        assert_eq!(
+            p.reader,
+            Reader::Qoder,
+            "a word inside the picture shut the cloud reader"
+        );
+        assert!(
+            !st.share.qoder_pictures_cost.load(Ordering::Relaxed),
+            "the picture's own words were taken as a cost"
+        );
+        let p = read_picture(
+            &st,
+            &jpg,
+            &jpg,
+            "",
+            "recipe.png",
+            "",
+            true,
+            true,
+            ShareTiming::silent(),
+        )
+        .await;
+        assert_eq!(p.reader, Reader::Qoder, "the next picture paid for it");
+        assert_eq!(calls(&log), 2);
+    }
+
     /// Finding 11: a share of many pictures pays a cloud reader that cannot answer once, not once per
     /// picture. A failure that will repeat keeps the rest of them home; one picture's bad luck does not.
     #[tokio::test]

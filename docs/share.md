@@ -272,7 +272,16 @@ local reader, and a failure that will repeat is paid once: the rest of that run 
 reader instead of asking again per picture. A call that did cost credits keeps every later picture home too,
 and that fact is written to `<share-dir>/qoder-picture-costs` so a restart does not offer the first picture
 to the cloud again. Being honest about it: the first such call is the one that reveals the cost, and the
-guard exists to make it exactly one. The reading has the same shape whoever produced it (`Vision: …`, then
+guard exists to make it exactly one. What ends the cloud reads is the tool's own numbers and the tool's own
+error output — never a word of the transcription, since a screenshot of an end-credits screen says "credits"
+and has cost nothing. The guard belongs to the picture reader alone; it never changes which model answers the
+owner's text turns. To lift it once the lane is known to be free, remove the marker and restart:
+
+```sh
+rm <share-dir>/qoder-picture-costs
+```
+
+The reading has the same shape whoever produced it (`Vision: …`, then
 the close reading when there is one, then `OCR text: …`), and the attachment record says who read it in its
 `reader` column: `qoder` or `local`, never why. Only the local reader takes the GPU lease, so a picture
 Qoder read costs the card nothing — which
