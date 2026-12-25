@@ -814,7 +814,14 @@ impl DeepSeek {
                     let wait = retry_after.unwrap_or_else(|| {
                         Duration::from_millis((base + jitter(base / 2 + 1)).min(10_000))
                     });
-                    tracing::warn!(provider = self.cfg.provider_label(), model, attempt = attempt + 1, wait_ms = wait.as_millis() as u64, error = err.code(), "model retry");
+                    tracing::warn!(
+                        provider = self.cfg.provider_label(),
+                        model,
+                        attempt = attempt + 1,
+                        wait_ms = wait.as_millis() as u64,
+                        error = err.code(),
+                        "model retry"
+                    );
                     tokio::time::sleep(wait).await;
                     attempt += 1;
                 }
