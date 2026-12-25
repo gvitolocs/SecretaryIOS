@@ -815,7 +815,8 @@ mod tests {
                 { "id": "qwen-gateway", "base_url": "http://127.0.0.1:11436",
                   "from": "GET /v1/models", "refreshed_at": "2026-01-01T00:00:00Z",
                   "models": [{ "id": "example-model-7b", "size_gib": 4.2, "context_window": 32768,
-                               "storage_tier": "hot", "default": true }] }
+                               "storage_tier": "hot", "default": true }] },
+                { "id": "env-gateway", "base_url_env": "LUCINA_EXAMPLE_URL", "models": [] }
             ],
             "limits": { "gpu_budget_mib": 8000, "reserve_mib": 512,
                         "leases": { "example-vision": 4000 } },
@@ -858,6 +859,21 @@ mod tests {
             "{md}"
         );
         assert!(md.contains("## Gateways"), "{md}");
+        // F12: a gateway named only in a setting says so plainly. The old line read
+        // "(from setting)", which implied a refresh this file never performs.
+        assert!(
+            md.contains("no pinned URL, named only in LUCINA_EXAMPLE_URL"),
+            "{md}"
+        );
+        assert!(!md.contains("(from setting)"), "{md}");
+        assert!(
+            house
+                .uncertainty()
+                .iter()
+                .any(|u| u.contains("env-gateway: no model list yet")),
+            "{:?}",
+            house.uncertainty()
+        );
         assert!(md.contains("## Limits"), "{md}");
         assert!(md.contains("## Boundaries"), "{md}");
         // the numbers a feasibility verdict is made of (F4), not just the id

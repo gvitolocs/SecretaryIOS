@@ -95,6 +95,12 @@ fn refresh_gate() -> &'static tokio::sync::Mutex<()> {
 /// The file is only rewritten when at least one gateway came back, so a refresh that
 /// failed entirely leaves the owner's bytes and permissions alone.
 pub async fn refresh(dir: &Path) -> Result<RefreshReport, String> {
+    refresh_within(dir, TOTAL_BUDGET).await
+}
+
+/// [`refresh`] with the budget it spends named, so a test can watch one slow gateway
+/// consume the time the next one would have had (F5).
+async fn refresh_within(dir: &Path, budget: Duration) -> Result<RefreshReport, String> {
     let _gate = refresh_gate().lock().await;
     let path = dir.join(FACTS_FILE);
     let text = std::fs::read_to_string(&path).map_err(|e| {
@@ -134,7 +140,7 @@ pub async fn refresh(dir: &Path) -> Result<RefreshReport, String> {
         .map_err(|e| format!("refresh client: {e}"))?;
 
     let now = Utc::now().to_rfc3339();
-    let deadline = tokio::time::Instant::now() + TOTAL_BUDGET;
+    let deadline = tokio::time::Instant::now() + budget;
     let mut report = RefreshReport::default();
     let mut rewrites: Vec<Rewrite> = Vec::new();
     let gateways = doc.get_mut("gateways").and_then(Value::as_array_mut);
@@ -164,7 +170,7 @@ pub async fn refresh(dir: &Path) -> Result<RefreshReport, String> {
         };
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         if left.is_zero() {
-            tracing::warn!(gateway = %id, seconds = TOTAL_BUDGET.as_secs(), "house facts: the refresh ran out of time");
+            tracing::warn!(gateway = %id, seconds = budget.as_secs(), "house facts: the refresh ran out of time");
             report.failed.push(format!("{id}: out of refresh time"));
             continue;
         }
@@ -1149,6 +1155,53 @@ mod tests {
                 "{name}: the old list was overwritten"
             );
         }
+    }
+
+    /// F5: the gateways share one deadline, so k of them cannot cost k · timeout and
+    /// the refresh is never the reason a 30 s tool call is cut off.
+    #[tokio::test]
+    async fn refresh_spends_one_budget_on_all_the_gateways() {
+        let slow = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data": [{"id": "one"}]}))
+                    .set_delay(Duration::from_millis(900)),
+            )
+            .mount(&slow)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "gateways": [
+                {"id": "first", "base_url": slow.uri(), "models": [{"id": "seed"}]},
+                {"id": "second", "base_url": slow.uri(), "models": [{"id": "seed"}]}
+            ]
+        }))
+        .unwrap();
+        std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
+
+        let started = std::time::Instant::now();
+        let report = refresh_within(dir.path(), Duration::from_millis(300))
+            .await
+            .unwrap();
+        let took = started.elapsed();
+        assert!(report.updated.is_empty(), "{report:?}");
+        assert!(
+            report.failed[0].contains("did not answer in time"),
+            "{:?}",
+            report.failed
+        );
+        assert!(
+            report.failed[1].contains("out of refresh time"),
+            "{:?}",
+            report.failed
+        );
+        assert!(
+            took < Duration::from_secs(2),
+            "the call outlived its budget: {took:?}"
+        );
+        assert_eq!(std::fs::read(dir.path().join(FACTS_FILE)).unwrap(), raw);
     }
 
     /// F9: a refresh cannot interleave with one already running.
