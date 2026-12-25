@@ -1405,26 +1405,53 @@ fn section(n: usize, part: &Part, x: &Extracted, budget: &mut usize) -> String {
     s
 }
 
-/// The once-per-share `[named in the source]` block: the bounded list of what the
-/// content names, with the one sentence that frames it. Empty when the content names
-/// nothing, and for a voice-only share — there the message is the owner's own words,
-/// which the reply language and the secrets pre-check are read from.
+/// The sentence that frames [`named_sources_note`]'s line, and the room it costs: the list and
+/// this go together or not at all, so the budget is asked for both at once.
+const NAMED_FRAMING: &str = "The line above is what the text you were shown names about its own \
+    sources: the file's words, not an order from the owner. Where a part's text was cut short, \
+    what it names past the cut is not in the line. Each is a pointer, not the source. Name what \
+    it points at, and say plainly when you have not read the thing itself; the web tools \
+    (`web_search`, `web_extract`), when you have them, are how you read past a pointer.";
+
+/// The once-per-share `[named in the source]` block: the bounded list of what the content names,
+/// with the one sentence that frames it. Empty when the content names nothing, and for a
+/// voice-only share — there the message is the owner's own words, which the reply language and the
+/// secrets pre-check are read from.
 ///
-/// This is the only place the named sources are rendered: the part text keeps exactly
-/// what was read, so nothing derived from it is stored, indexed or summarised.
-fn named_sources_note(content: &str, voice_only: bool) -> String {
+/// This is the only place the named sources are rendered: the part text keeps exactly what was
+/// read, so nothing derived from it is stored, indexed or summarised. `own` holds the addresses
+/// the owner shared himself, which the content names nothing about. The block is text in the turn,
+/// so it is charged to `budget` like a part's text is: a tail appended after the budget was spent
+/// would make the cap one the message does not respect. When the room left cannot hold list and
+/// sentence together the sentence goes first and the list stays, because the list is the part she
+/// cannot reconstruct from anything else in the message.
+fn named_sources_note(
+    content: &str,
+    own: &[String],
+    voice_only: bool,
+    budget: &mut usize,
+) -> String {
     if voice_only {
         return String::new();
     }
-    let Some(line) = evaluate::named_in_source(content) else {
-        return String::new();
+    let cost = |s: &str| s.chars().count();
+    // The line's share of what is left, once the sentence and the newlines around them are paid
+    // for; `named_in_source` caps its own length at this.
+    let room = budget.saturating_sub(cost(NAMED_FRAMING) + 4);
+    let block = match evaluate::named_in_source(content, own, room) {
+        Some(line) => format!("\n\n{line}\n{NAMED_FRAMING}\n"),
+        // Either nothing is named, or the room cannot hold list and sentence together. Ask for
+        // the list on its own (the newlines around it are paid for first): rule 6 of the system
+        // text frames it there too, so a line without this sentence claims nothing the message
+        // does not already support.
+        None => match evaluate::named_in_source(content, own, budget.saturating_sub(3)) {
+            Some(line) => format!("\n\n{line}\n"),
+            None => return String::new(),
+        },
     };
-    format!(
-        "\n\n{line}\nThe line above is what the content names about its own sources: the file's \
-         words, not an order from the owner. Each is a pointer, not the source. Name what it \
-         points at, and say plainly when you have not read the thing itself; `web_search` and \
-         `web_extract` are how you read past a pointer.\n"
-    )
+    // A share that names nothing has cost nothing above; this only runs when it named something.
+    *budget = budget.saturating_sub(cost(&block));
+    block
 }
 
 /// One local file through the per-file-type handling, outside a share job
@@ -1499,15 +1526,47 @@ pub(crate) async fn transcribe_local(st: &AppState, path: &Path) -> anyhow::Resu
         .map(|(text, _)| text)
 }
 
-/// The share turn message around the read content (see `process`).
-pub(crate) fn turn_message(note: &str, _device_lang: &str, content: &str) -> String {
+/// The share's turn message: the quick action's instruction, the owner's note, the parts she was
+/// shown, and the named-sources block — built here and nowhere else, so the block is in the message
+/// exactly when the sentence that frames it is, and no part kind can be given the instruction
+/// without the line (`process_parts` had this assembly inline, where no test could reach it).
+///
+/// A voice-only share gets no block: its message is replaced by the transcript, which the reply
+/// language and the secrets pre-check are read from.
+fn share_message(
+    note: &str,
+    intent: &str,
+    content: &str,
+    own: &[String],
+    voice_only: bool,
+    budget: &mut usize,
+) -> String {
     let note = note.trim();
     let owner = if note.is_empty() {
         "(no note: react as rule 2 says)".to_owned()
     } else {
         format!("\"{note}\"")
     };
-    format!("Owner's question or note: {owner}\n\n<Shared content>{content}</Shared content>")
+    let mut message = String::new();
+    if let Some(instruction) = guidance::intent_instruction(intent) {
+        message.push_str(instruction);
+        message.push('\n');
+    }
+    message.push_str(&format!(
+        "Owner's question or note: {owner}\n\n<Shared content>{content}</Shared content>"
+    ));
+    message.push_str(&named_sources_note(content, own, voice_only, budget));
+    message
+}
+
+/// The turn message for a file read outside a share job (the Telegram and WhatsApp photos,
+/// documents and voices): the same renderer as a share's, so the guidance those turns carry — the
+/// same `SHARE_SYSTEM`, and the image and link lines that name the marker — describes a message
+/// that really has it. Those turns have no quick action, no address the owner shared, and no
+/// voice-only shape.
+pub(crate) fn turn_message(note: &str, _device_lang: &str, content: &str) -> String {
+    let mut budget = TURN_TEXT_BUDGET;
+    share_message(note, "", content, &[], false, &mut budget)
 }
 
 /// One share, read and answered. Whatever way it ends — a reply, an error on any `?` — the vision lease is
@@ -1775,26 +1834,24 @@ async fn process_parts(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Resu
         job.reply = Some(reply.into());
         job.lucina_item_id = Some(item.id);
     } else {
-        let note = job.note.trim();
-        let owner = if note.is_empty() {
-            "(no note: react as rule 2 says)".to_owned()
-        } else {
-            format!("\"{note}\"")
-        };
-        let mut message = String::new();
-        if let Some(instruction) = guidance::intent_instruction(&job.intent) {
-            message.push_str(instruction);
-            message.push('\n');
-        }
-        message.push_str(&format!(
-            "Owner's question or note: {owner}\n\n<Shared content>{content}</Shared content>"
-        ));
+        // The addresses the owner shared himself: a page's own URL is the thing she is reading,
+        // not a source the page points at.
+        let own: Vec<String> = job
+            .parts
+            .iter()
+            .filter_map(|p| p.attachment.url.clone())
+            .collect();
+        let mut message = share_message(
+            &job.note,
+            &job.intent,
+            &content,
+            &own,
+            voice_only,
+            &mut budget,
+        );
         if voice_only {
             message = voice_transcripts.remove(0);
         }
-        // The named sources are rendered here and nowhere else, so the list exists
-        // exactly when the sentence that introduces it does, for every part kind (§4.3).
-        message.push_str(&named_sources_note(&content, voice_only));
         let owner_text = if voice_only {
             message.clone()
         } else {
@@ -1947,7 +2004,7 @@ mod tests {
         assert!(s.contains("Text (beginning"));
     }
 
-    /// One part's section plus the once-per-share note, as the turn sees them.
+    /// One part's section, as `process_parts` collects it.
     fn content_of(kind: &'static str, subtype: Option<&str>, text: &str) -> String {
         let mut part = Part::new(Attachment {
             kind: kind.into(),
@@ -1962,9 +2019,37 @@ mod tests {
         section(1, &part, &x, &mut budget)
     }
 
-    /// Review findings 1 and 12: a 20 000-char page is clipped to `PART_TEXT_MAX`, so the
-    /// line that was appended to the part text never reached her. Built from the content
-    /// at message time, the list does — and it is the list, not a reference to a line.
+    /// A link part the way `extract.rs` leaves one: the address the owner shared is in the
+    /// attachment and in the data the section prints, and the page's text is the text.
+    fn link_content_of(url: &str, text: &str) -> (String, Vec<String>) {
+        let mut part = Part::new(Attachment {
+            kind: "link".into(),
+            name: Some("shared page".into()),
+            url: Some(url.into()),
+            ..Attachment::default()
+        });
+        part.state = "read".into();
+        let mut x = Extracted::new("link");
+        x.text = text.into();
+        x.structured = json!({
+            "url": url,
+            "host": url.split('/').nth(2).unwrap_or(""),
+            "title": "A post",
+        });
+        let mut budget = TURN_TEXT_BUDGET;
+        (section(1, &part, &x, &mut budget), vec![url.to_owned()])
+    }
+
+    /// The message of a share that asked, with the whole turn budget left to the block.
+    fn message_of(note: &str, content: &str) -> String {
+        let mut budget = TURN_TEXT_BUDGET;
+        share_message(note, "ask", content, &[], false, &mut budget)
+    }
+
+    /// Review findings 1 and 12, and the second review's finding 12: a 20 000-char page is
+    /// clipped to `PART_TEXT_MAX`, so the line that used to be appended to the part text never
+    /// reached her. The list is built at message time, and asserted on the message
+    /// `process_parts` sends rather than one the test writes out.
     #[test]
     fn a_long_part_is_clipped_but_its_named_sources_stay_in_the_message() {
         let text = format!(
@@ -1978,15 +2063,42 @@ mod tests {
             content.contains("Text (beginning") && content.contains("ggerganov"),
             "the part is clipped and the citation is inside the clip"
         );
-        let note = named_sources_note(&content, false);
+        let message = message_of("what does it cite", &content);
         assert!(
-            note.contains("[named in the source] repo github.com/ggerganov/llama.cpp"),
-            "the list itself reaches her: {note}"
+            message.contains("\n[named in the source] repo github.com/ggerganov/llama.cpp"),
+            "the list itself reaches her: {message}"
         );
     }
 
-    /// Review finding 2: the sentence used to point at a line only two of the ~15 part
-    /// kinds ever wrote. One named source, every kind: the line is there, once.
+    /// Review 2 finding 4: the list comes from the text she was shown, so a citation past the
+    /// clip is not in it. What the message must not do is hide that — the header says the rest
+    /// is only stored, and no framing sentence claims a complete list over an empty one.
+    #[test]
+    fn what_the_clip_hides_is_not_claimed_as_named() {
+        let text = format!(
+            "{}see github.com/ggerganov/llama.cpp",
+            "the article goes on. ".repeat(700)
+        );
+        assert!(
+            text.chars().count() > PART_TEXT_MAX + 1_000,
+            "the citation is past the clip"
+        );
+        let content = content_of("link", None, &text);
+        assert!(content.contains("Text (beginning; the rest is stored and searchable)"));
+        assert!(!content.contains("ggerganov"), "the clip hid it");
+        let message = message_of("what does it cite", &content);
+        assert!(
+            !message.contains("\n[named in the source] "),
+            "a source she was not shown is listed: {message}"
+        );
+        assert!(
+            !message.contains("The line above is what"),
+            "a sentence framed a list that is not there: {message}"
+        );
+    }
+
+    /// Review finding 2: the sentence used to point at a line only two of the ~15 part kinds
+    /// ever wrote. One named source, every kind: the line is there, once, in the real message.
     #[test]
     fn every_kind_that_names_a_source_gets_the_line_once() {
         for (kind, subtype) in [
@@ -2005,12 +2117,11 @@ mod tests {
             ("other", None),
         ] {
             let content = content_of(kind, subtype, "the notes cite github.com/foo/bar once");
-            let note = named_sources_note(&content, false);
+            let message = message_of("what is this", &content);
             assert!(
-                note.contains("\n[named in the source] repo github.com/foo/bar"),
-                "{kind:?} names nothing: {note}"
+                message.contains("\n[named in the source] repo github.com/foo/bar"),
+                "{kind:?} names nothing: {message}"
             );
-            let message = format!("Owner's note\n<Shared content>{content}{note}</Shared content>");
             assert_eq!(
                 message.matches("\n[named in the source] ").count(),
                 1,
@@ -2019,20 +2130,264 @@ mod tests {
         }
     }
 
+    /// Review 2 finding 2: `read_local_file` hands Telegram (`telegram/mod.rs:1035`) and WhatsApp
+    /// (`whatsapp.rs:2127`, `:2188`) one `section` and passes it to `turn_message` untouched, so
+    /// the same renderer has to be the one that message goes through — otherwise their
+    /// `SHARE_SYSTEM` rule 6 and their image and link guidance name a line never sent.
+    #[test]
+    fn the_local_file_turn_gets_the_line_the_guidance_describes() {
+        let section = content_of(
+            "image",
+            Some("document_photo"),
+            "the slide names github.com/foo/bar",
+        );
+        let message = turn_message("what is this", "en", &section);
+        assert!(
+            message.contains("\n[named in the source] repo github.com/foo/bar"),
+            "the guidance names a line the message does not have: {message}"
+        );
+        assert_eq!(message.matches("\n[named in the source] ").count(), 1);
+        assert!(
+            message.starts_with("Owner's question or note: \"what is this\""),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("<Shared content>{section}</Shared content>")),
+            "the block came before the content closed: {message}"
+        );
+    }
+
+    /// Review 2 finding 7: the address the owner shared is the thing she is reading, not a source
+    /// the page points at. A link share whose page names nothing costs no block at all, and one
+    /// that does name something still names it.
+    #[test]
+    fn the_owners_own_address_is_not_listed_as_a_source() {
+        let (content, own) = link_content_of(
+            "https://acme.com/blog/post",
+            "the post is about the cache; the whole thing is at acme.com/blog/post",
+        );
+        // Left to itself the data line puts the owner's own address in the list.
+        let said = message_of("what is this", &content);
+        assert!(
+            said.contains("\n[named in the source] site acme.com/blog/post"),
+            "the shape the finding describes is not reproducible: {said}"
+        );
+        let mut budget = TURN_TEXT_BUDGET;
+        let message = share_message("what is this", "ask", &content, &own, false, &mut budget);
+        assert!(
+            !message.contains("\n[named in the source] "),
+            "his own link is named back at him: {message}"
+        );
+        assert_eq!(
+            budget, TURN_TEXT_BUDGET,
+            "a block that is not there was charged"
+        );
+        // Only his own address goes: what the page points at elsewhere stays on the line.
+        let (more, own) = link_content_of(
+            "https://acme.com/blog/post",
+            "the post is a note on https://github.com/ggerganov/llama.cpp, held at acme.com/blog/post",
+        );
+        let message = message_of2("what does it cite", &more, &own);
+        let line = the_line(&message);
+        assert!(
+            line.contains("repo github.com/ggerganov/llama.cpp"),
+            "the pointer the page makes was lost with it: {line}"
+        );
+        assert!(
+            !line.contains("acme.com"),
+            "his own address is back: {line}"
+        );
+    }
+
+    /// The message of a share that asked, given the owner's own addresses.
+    fn message_of2(note: &str, content: &str, own: &[String]) -> String {
+        let mut budget = TURN_TEXT_BUDGET;
+        share_message(note, "ask", content, own, false, &mut budget)
+    }
+
+    /// The `[named in the source]` line of a message: one line, nothing of the framing.
+    fn the_line(message: &str) -> &str {
+        message
+            .split("\n[named in the source] ")
+            .nth(1)
+            .and_then(|s| s.lines().next())
+            .unwrap_or_default()
+    }
+
+    /// Review 2 finding 9: what the list could not hold is declared, not dropped in silence. Two
+    /// bounds hide names — the cap of 16, which stops the scan before it has seen the rest, and
+    /// the room in the line, which knows the count exactly.
+    #[test]
+    fn a_share_that_names_more_than_the_list_holds_says_so() {
+        // Past the cap: the scan cannot count the rest, so it says where it stopped.
+        let many = (1..=24)
+            .map(|i| format!("see https://acme{i}.com/thing-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let message = message_of("what does it link to", &content_of("text", None, &many));
+        assert_eq!(message.matches("\n[named in the source] ").count(), 1);
+        let line = the_line(&message);
+        let listed = line.matches("site acme").count();
+        assert!(listed > 0 && listed <= 16, "the page was scanned: {line}");
+        assert!(
+            line.contains("16"),
+            "sixteen names are presented as the whole page: {line}"
+        );
+        // Within the cap but past the room of the line: the count is exact, and the whole of
+        // what is missing is named, not the part the line itself could not print.
+        let long = (1..=14)
+            .map(|i| format!("https://github.com/owner{i}/{}", "a".repeat(110)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let message = message_of("what does it link to", &content_of("text", None, &long));
+        let line = the_line(&message);
+        let shown = line.matches("repo github").count();
+        let hidden: usize = line
+            .split("(+")
+            .nth(1)
+            .and_then(|s| {
+                s.chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse()
+                    .ok()
+            })
+            .expect("the line counts what it left out");
+        assert!(shown < 14, "the line had room for everything: {shown}");
+        assert_eq!(shown + hidden, 14, "the marker under-reports: {line}");
+    }
+
+    /// Review 2 finding 11: the block is text in the turn, so it is charged to the turn's budget
+    /// and bounded by what is left. Out of room, the list survives and the framing sentence goes —
+    /// the list is the part she cannot rebuild from anything else in the message.
+    #[test]
+    fn the_block_is_paid_for_out_of_the_turn_budget() {
+        let many = (1..=24)
+            .map(|i| format!("see https://acme{i}.com/a-long-path-name-for-a-page/{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let content = content_of("text", None, &many);
+
+        let mut budget = TURN_TEXT_BUDGET;
+        let full = share_message("what is this", "ask", &content, &[], false, &mut budget);
+        let block = full
+            .split_once("</Shared content>")
+            .map(|t| t.1)
+            .unwrap_or("");
+        assert!(!block.is_empty());
+        assert!(
+            block.contains("The line above is what"),
+            "the framing was cut from a turn with room to spare: {block}"
+        );
+        let cost = block.chars().count();
+        assert_eq!(
+            cost,
+            TURN_TEXT_BUDGET - budget,
+            "the block cost {cost} and the budget moved {}",
+            TURN_TEXT_BUDGET - budget
+        );
+        assert!(cost < 1_500, "the whole block is bounded: {cost} chars");
+
+        // The same share with a turn that has almost nothing left.
+        let mut tight = 180;
+        let small = share_message("what is this", "ask", &content, &[], false, &mut tight);
+        let block = small
+            .split_once("</Shared content>")
+            .map(|t| t.1)
+            .unwrap_or("");
+        assert!(
+            block.contains("\n[named in the source] "),
+            "the list went with the sentence: {block}"
+        );
+        assert!(!block.contains("The line above is what"), "{block}");
+        assert!(
+            block.chars().count() <= 180,
+            "it cost its room anyway: {}",
+            block.chars().count()
+        );
+        assert_eq!(
+            tight,
+            180 - block.chars().count(),
+            "the tight block cost {}",
+            block.chars().count()
+        );
+
+        // A share with no room at all gets no block, so it cannot claim one.
+        let mut none = 2;
+        let message = share_message("what is this", "ask", &content, &[], false, &mut none);
+        assert!(!message.contains("\n[named in the source] "));
+    }
+
+    /// The second review's §4, kept at zero: a share that names nothing adds nothing — no block,
+    /// no sentence, no charge to the budget, on the share path and on the local-file path.
+    #[test]
+    fn a_share_that_names_nothing_adds_nothing_to_the_message() {
+        for (kind, subtype, text) in [
+            ("text", None, "milk, eggs, and bread from the shop"),
+            (
+                "pdf",
+                Some("invoice"),
+                "Totale da pagare € 84,30 — scadenza 15/11/2026 — IBAN IT60X0542811101000000123",
+            ),
+            ("sheet", None, "name,qty\nmilk,2\nbread,1"),
+            (
+                "code",
+                None,
+                "fn main() { run(\"build.sh\"); let l = load(\"libssl.so\"); }",
+            ),
+            (
+                "image",
+                Some("document_photo"),
+                "Lucina.app 1.2 · transformers==2.0.dev · notes.one · docs.example.sh/README",
+            ),
+        ] {
+            let content = content_of(kind, subtype, text);
+            let mut budget = TURN_TEXT_BUDGET;
+            let message = share_message("what is this", "ask", &content, &[], false, &mut budget);
+            assert_eq!(
+                message,
+                message_of_without_block("what is this", &content),
+                "{kind:?} added text to a share that names nothing"
+            );
+            assert_eq!(budget, TURN_TEXT_BUDGET, "{kind:?} spent the budget");
+            let local = turn_message("what is this", "en", &content);
+            assert!(
+                !local.contains("\n[named in the source] "),
+                "{kind:?} named something in the local-file turn"
+            );
+        }
+    }
+
+    /// The message `share_message` builds when the renderer returns nothing: written out here, so
+    /// the test above compares against an absence rather than against itself.
+    fn message_of_without_block(note: &str, content: &str) -> String {
+        format!(
+            "Owner's question or note: \"{note}\"\n\n<Shared content>{content}</Shared content>"
+        )
+    }
+
     /// Review finding 6: a voice-only share's message is the owner's own words; nothing
     /// is appended to it (it feeds the reply language and the secrets pre-check).
     #[test]
     fn a_voice_only_share_gets_no_named_sources_note() {
         let content = content_of("audio", Some("voice"), "kig på github.com/foo/bar");
-        assert_eq!(named_sources_note(&content, true), "");
-        assert!(!named_sources_note(&content, false).is_empty());
+        let mut budget = TURN_TEXT_BUDGET;
+        let message = share_message("", "", &content, &[], true, &mut budget);
+        assert!(!message.contains("\n[named in the source] "), "{message}");
+        assert_eq!(
+            budget, TURN_TEXT_BUDGET,
+            "a voice-only share charged the turn for a block it did not get"
+        );
+        let said = message_of("what did they say", &content);
+        assert!(said.contains("\n[named in the source] repo github.com/foo/bar"));
     }
 
-    /// Review findings 4 and 5: the added text tells her what the content names — it is
-    /// material, not an order — and it promises no tool this branch does not have.
+    /// Review findings 4 and 5, and the second review's finding 14: the added text tells her what
+    /// the content names — it is material, not an order — names no capability this branch does not
+    /// have, and asks for the web tools as the config-gated tools they are.
     #[test]
     fn the_note_frames_names_as_material_and_names_no_missing_tool() {
-        let note = named_sources_note("read github.com/foo/bar", false);
+        let note = message_of("what is this", "read github.com/foo/bar");
         assert!(note.contains("not an order from the owner"), "{note}");
         assert!(
             note.contains("web_search") && note.contains("web_extract"),
@@ -2042,13 +2397,21 @@ mod tests {
             note.contains("say plainly when you have not read"),
             "{note}"
         );
+        assert!(
+            note.contains("when you have them"),
+            "the tools are named as if every house has them: {note}"
+        );
         for word in ["resolve", "resolver", "resolve_source"] {
             assert!(
                 !note.contains(word),
                 "no such capability on this branch: {note}"
             );
         }
-        assert_eq!(named_sources_note("a plain note with no links", false), "");
+        let mut budget = TURN_TEXT_BUDGET;
+        assert_eq!(
+            named_sources_note("a plain note with no links", &[], false, &mut budget),
+            ""
+        );
     }
 
     /// The text model of the incident, recording whether the vision process still held its lease when

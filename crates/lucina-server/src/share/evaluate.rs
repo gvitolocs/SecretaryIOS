@@ -146,6 +146,18 @@ impl Candidate {
         }
         s
     }
+
+    /// The pointer with no kind word and no comment on it: how the line prints the address,
+    /// and how the owner's own address is recognised in it.
+    pub fn pointer(&self) -> String {
+        match (self.host.as_deref(), self.name.is_empty()) {
+            (Some(host), false) => format!("{host}/{}", self.name.trim_end_matches('/')),
+            (Some(host), true) => host.to_owned(),
+            (None, false) => self.name.clone(),
+            (None, true) => String::new(),
+        }
+        .to_ascii_lowercase()
+    }
 }
 
 /// Hosts whose path names a source directly, so a hit is worth chasing on its own and
@@ -207,8 +219,10 @@ const ARXIV_PATTERN: &str =
 /// DOI path segment (`j.cell.2024.0123`) is not read as one.
 const ARXIV_BARE_PATTERN: &str = r"\b(?P<id>\d{2}(?:0[1-9]|1[0-2])\.\d{4,5}(?:v\d+)?)\b";
 
-/// A bare DOI (`10.1234/zenodo.5678`); the URL host rule never matches `10.`.
-const DOI_PATTERN: &str = r#"\b10\.\d{4,9}/[^\s<>"'\)\]\},;]+"#;
+/// A bare DOI (`10.1234/zenodo.5678`); the URL host rule never matches `10.`. Its tail stops
+/// where the URL rule's does — a query, a fragment, markup and sentence punctuation are not
+/// part of the identifier — and what is left of a match after the class is trimmed here.
+const DOI_PATTERN: &str = r#"\b10\.\d{4,9}/[^\s<>"'\)\]\},;?#=&%]+"#;
 
 fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     // Every pattern is a literal in this file and covered by the tests.
@@ -260,17 +274,36 @@ fn stands_alone(text: &str, at: usize) -> bool {
 /// Pull the sources named in arbitrary extracted text out of it: hosts and
 /// owner/name-ish prefixes, model ids and paper ids. Order follows first appearance;
 /// nothing here reaches the network.
+#[allow(dead_code)] // P4 asks for the list itself; the note goes through [`scan`].
 pub fn candidate_sources(text: &str) -> Vec<Candidate> {
+    scan(text).candidates
+}
+
+/// What a scan of one text came to: the list, and how much of the text the list does not
+/// hold. Each rule stops work at `MAX_CANDIDATES`, so a long page can name more sources than
+/// the list has places — and a line that cannot say so presents its sixteen names as
+/// everything the content named.
+struct Scan {
+    candidates: Vec<Candidate>,
+    /// Distinct sources past the last one the list holds.
+    left_out: usize,
+    /// A rule gave up at its cap, so the count of what is missing is itself a floor.
+    open_ended: bool,
+}
+
+fn scan(text: &str) -> Scan {
     // Positions first, sorted last: the rule that found a candidate must not decide
-    // whether the text's own first-named source survives the cap.
+    // whether the text's own first-named source survives the cap, nor which of the shapes
+    // one source stands in is the one she is shown.
     let mut found: Vec<(usize, Candidate)> = Vec::new();
-    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut stopped = false;
 
     static URL: OnceLock<Regex> = OnceLock::new();
     let url = re(&URL, URL_PATTERN);
     let mut hits = 0;
     for caps in url.captures_iter(text) {
         if hits >= MAX_CANDIDATES {
+            stopped = true;
             break;
         }
         let Some(all) = caps.get(0) else { continue };
@@ -303,7 +336,7 @@ pub fn candidate_sources(text: &str) -> Vec<Candidate> {
             continue;
         }
         let host: String = host.chars().take(MAX_HOST).collect();
-        if push(&mut found, &mut seen, at, host, path, linked, all.as_str()) {
+        if push(&mut found, at, host, path, linked, all.as_str()) {
             hits += 1;
         }
     }
@@ -314,6 +347,7 @@ pub fn candidate_sources(text: &str) -> Vec<Candidate> {
     let mut hits = 0;
     for caps in arxiv.captures_iter(text) {
         if hits >= MAX_CANDIDATES {
+            stopped = true;
             break;
         }
         let (Some(id), Some(all)) = (caps.name("id"), caps.get(0)) else {
@@ -321,7 +355,6 @@ pub fn candidate_sources(text: &str) -> Vec<Candidate> {
         };
         if push_named(
             &mut found,
-            &mut seen,
             all.start(),
             None,
             SourceKind::Paper,
@@ -334,84 +367,156 @@ pub fn candidate_sources(text: &str) -> Vec<Candidate> {
         }
     }
 
-    // The same id with no word in front of it, which is what a screenshot of a paper
-    // or a listing shows.
-    static ARXIV_BARE: OnceLock<Regex> = OnceLock::new();
-    let bare = re(&ARXIV_BARE, ARXIV_BARE_PATTERN);
-    let mut hits = 0;
-    for m in bare.find_iter(text) {
-        if hits >= MAX_CANDIDATES {
-            break;
-        }
-        // Not the tail of a longer dotted token, and not the year of a date.
-        let before = m.start().checked_sub(1).map(|i| text.as_bytes()[i]);
-        if matches!(before, Some(b'0'..=b'9' | b'.' | b'/' | b'-'))
-            || text[m.end()..].starts_with('.')
-        {
-            continue;
-        }
-        if push_named(
-            &mut found,
-            &mut seen,
-            m.start(),
-            None,
-            SourceKind::Paper,
-            m.as_str(),
-            false,
-            true,
-            m.as_str(),
-        ) {
-            hits += 1;
+    // The same id with no word in front of it, which is what a screenshot of a paper or a
+    // listing shows. It fires only where the file also says what the number is: an invoice
+    // reference (`Ref. 0512.2024`) and a part number (`Part 1011.2024 rev B`) are dotted
+    // numbers of the same shape, and nothing in the text makes them a paper.
+    static PAPER_WORD: OnceLock<Regex> = OnceLock::new();
+    let ids_are_papers =
+        re(&PAPER_WORD, r"(?i)\b(arxiv|preprint|paper|doi|abs/|http)").is_match(text);
+    if ids_are_papers {
+        static ARXIV_BARE: OnceLock<Regex> = OnceLock::new();
+        let bare = re(&ARXIV_BARE, ARXIV_BARE_PATTERN);
+        let mut hits = 0;
+        for m in bare.find_iter(text) {
+            if hits >= MAX_CANDIDATES {
+                stopped = true;
+                break;
+            }
+            // Not the tail of a longer dotted token, and not the year of a date.
+            let before = m.start().checked_sub(1).map(|i| text.as_bytes()[i]);
+            if matches!(before, Some(b'0'..=b'9' | b'.' | b'/' | b'-'))
+                || text[m.end()..].starts_with('.')
+            {
+                continue;
+            }
+            if push_named(
+                &mut found,
+                m.start(),
+                None,
+                SourceKind::Paper,
+                m.as_str(),
+                false,
+                true,
+                m.as_str(),
+            ) {
+                hits += 1;
+            }
         }
     }
 
+    // A bare DOI carries its own shape: `10.` and a slash, which no invoice number has.
     static DOI: OnceLock<Regex> = OnceLock::new();
     let doi = re(&DOI, DOI_PATTERN);
     let mut hits = 0;
     for m in doi.find_iter(text) {
         if hits >= MAX_CANDIDATES {
+            stopped = true;
             break;
         }
+        // A sentence ends where it says so, and a query is not part of an identifier.
+        let id = m
+            .as_str()
+            .trim_end_matches(['.', ',', ';', ':', '!', '"', '\'']);
         if push_named(
             &mut found,
-            &mut seen,
             m.start(),
             None,
             SourceKind::Paper,
-            m.as_str(),
+            id,
             false,
             true,
-            m.as_str(),
+            id,
         ) {
             hits += 1;
         }
     }
 
     found.sort_by_key(|(pos, _)| *pos);
+    // One source appears once (decision (a)), on the key of the thing it names rather than
+    // the string that spelled it out.
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    found.retain(|(_, c)| seen.insert(dedup_key(c)));
+    let left_out = found.len().saturating_sub(MAX_CANDIDATES);
     found.truncate(MAX_CANDIDATES);
-    found.into_iter().map(|(_, c)| c).collect()
+    Scan {
+        candidates: found.into_iter().map(|(_, c)| c).collect(),
+        // Counted after the dedup that made one source one entry: what the list was not
+        // given, not a spelling it declined to repeat.
+        left_out,
+        open_ended: stopped,
+    }
 }
 
-/// The `[named in the source] …` line for a stretch of text, or `None` when it names
-/// nothing. Bounded three ways — the number of names, each name, the whole line — so
-/// one part cannot fill the turn with pointers.
-pub fn named_in_source(text: &str) -> Option<String> {
-    let head = "[named in the source] ";
-    let mut items: Vec<String> = Vec::new();
-    let mut len = head.chars().count();
-    for c in candidate_sources(text) {
-        let item = c.label();
-        let add = item.chars().count() + if items.is_empty() { 0 } else { 2 };
-        if len + add > MAX_LINE {
-            break;
-        }
-        len += add;
-        items.push(item);
-    }
+/// The `[named in the source]` line for a stretch of text, or `None` when it names nothing.
+/// Bounded four ways — the number of names, each name, the whole line, and the room the
+/// caller has left for it — so one part cannot fill the turn with pointers. What the bounds
+/// hid is counted on the line instead of vanishing: a short list that reads as the whole of
+/// what a page named is the one thing this line must not be. The addresses in `own` are the
+/// owner's own, which the content does not name about.
+pub fn named_in_source(text: &str, own: &[String], room: usize) -> Option<String> {
+    const HEAD: &str = "[named in the source] ";
+    let cap = MAX_LINE.min(room);
+    let skip: HashSet<String> = own.iter().flat_map(|u| own_shapes(u)).collect();
+    let scan = scan(text);
+    let items: Vec<String> = scan
+        .candidates
+        .iter()
+        .filter(|c| !skip.contains(&c.pointer()))
+        .map(|c| c.label())
+        .collect();
     if items.is_empty() {
         return None;
     }
-    Some(format!("{head}{}", items.join(", ")))
+    // What the text names that she is not given, whether the line's room or the list's cap
+    // hid it. A scan that gave up at its cap cannot count the rest, so its number is a floor.
+    let tail = |hidden: usize| -> String {
+        match (hidden, scan.open_ended) {
+            (0, false) => String::new(),
+            (0, true) => format!(" (no more than {MAX_CANDIDATES} names are listed)"),
+            (n, false) => format!(" (+{n} more)"),
+            (n, true) => format!(" (+{n} more, and no more than {MAX_CANDIDATES} are listed)"),
+        }
+    };
+    // Its room is taken before the first name, not left to overflow the cap afterwards.
+    let reserve = tail(items.len() + scan.left_out).chars().count();
+    let mut line = String::from(HEAD);
+    let mut kept = 0;
+    for item in &items {
+        let add = item.chars().count() + usize::from(kept > 0) * 2;
+        if line.chars().count() + add + reserve > cap {
+            break;
+        }
+        if kept > 0 {
+            line.push_str(", ");
+        }
+        line.push_str(item);
+        kept += 1;
+    }
+    if kept == 0 {
+        // No name fits the room she has left: say nothing rather than a bare marker.
+        return None;
+    }
+    line.push_str(&tail(items.len() - kept + scan.left_out));
+    Some(line)
+}
+
+/// The two shapes in which a candidate is the address the owner shared rather than something
+/// the page names: the pointer as the line prints it, and the bare host of that address.
+fn own_shapes(url: &str) -> [String; 2] {
+    let s = url.trim().to_ascii_lowercase();
+    let s = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .unwrap_or(&s);
+    let s = s.strip_prefix("www.").unwrap_or(s);
+    // A query and a fragment are never part of a pointer, so they do not tell one either.
+    let s = s.split(['?', '#']).next().unwrap_or("");
+    let full = s.trim_end_matches('/');
+    [
+        full.to_owned(),
+        full.split('/').next().unwrap_or("").to_owned(),
+    ]
 }
 
 /// Whether the owner's own note asks her to judge a source, not merely react to a
@@ -440,7 +545,6 @@ pub fn is_evaluation_request(note: &str) -> bool {
 /// whether one was added, which is how the caller bounds the work.
 fn push(
     found: &mut Vec<(usize, Candidate)>,
-    seen: &mut HashSet<(String, String)>,
     pos: usize,
     host: String,
     path: &str,
@@ -469,7 +573,6 @@ fn push(
     let (kind, named) = classify(&host, &segments);
     push_named(
         found,
-        seen,
         pos,
         Some(host),
         kind,
@@ -480,10 +583,10 @@ fn push(
     )
 }
 
-/// Append one candidate, deduplicated on (host, name) and clipped to a sane size.
+/// Append one candidate, clipped to a sane size. Whether it duplicates one already found is
+/// decided after the positions are sorted, so the text's first spelling is the one kept.
 fn push_named(
     found: &mut Vec<(usize, Candidate)>,
-    seen: &mut HashSet<(String, String)>,
     pos: usize,
     host: Option<String>,
     kind: SourceKind,
@@ -497,13 +600,6 @@ fn push_named(
     if name.is_empty() && !matches!(kind, SourceKind::Host) {
         return false;
     }
-    let id = (
-        host.as_deref().unwrap_or("").to_ascii_lowercase(),
-        name.to_ascii_lowercase(),
-    );
-    if !seen.insert(id) {
-        return false;
-    }
     found.push((
         pos,
         Candidate {
@@ -513,10 +609,48 @@ fn push_named(
             // A name clipped to `MAX_NAME` is a plausible one she cannot find: say so.
             truncated: truncated || full.chars().count() > MAX_NAME,
             linked,
-            as_shared: as_shared.to_owned(),
+            // The text as it stood is what a later piece compares against, so it is bounded
+            // like every other field: the name's length plus the address around it.
+            as_shared: as_shared.chars().take(MAX_NAME + 40).collect(),
         },
     ));
     true
+}
+
+/// The key one candidate shares with every other spelling of the source it names: the host
+/// and the name for a thing that sits on one, the identifier alone for a paper, since the
+/// file's two ways of writing one — the id itself and the hub's address for it — name one
+/// thing and one of sixteen places is not owed to both.
+fn dedup_key(c: &Candidate) -> (String, String) {
+    match c.kind {
+        SourceKind::Paper => (String::new(), paper_key(&c.name)),
+        _ => (
+            c.host.as_deref().unwrap_or("").to_ascii_lowercase(),
+            c.name.to_ascii_lowercase(),
+        ),
+    }
+}
+
+/// The key a paper is one source under: lower case, without the hub's own path word in
+/// front of the id and without the version that follows it — `arxiv.org/abs/2405.01234`,
+/// `2405.01234v1` and `10.1016/j.cell.2024.0123` each name one thing, however the file
+/// dressed it.
+fn paper_key(name: &str) -> String {
+    let mut s = name.to_ascii_lowercase();
+    for hub in ["abs/", "pdf/", "doi/"] {
+        if let Some(rest) = s.strip_prefix(hub) {
+            s = rest.to_owned();
+            break;
+        }
+    }
+    // A version is part of what she is shown, not part of the work it identifies.
+    if let Some(at) = s.rfind('v') {
+        let tail = &s[at + 1..];
+        if at > 0 && !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            s.truncate(at);
+        }
+    }
+    s
 }
 
 /// What a host's path segments name: a person, an organisation, a repository, a model or a
@@ -646,6 +780,17 @@ fn without<'a>(segments: &'a [&'a str], prefixes: &[&str]) -> &'a [&'a str] {
 mod tests {
     use super::*;
 
+    /// The line as a caller with nothing of the owner's in it and the whole of its own room
+    /// to spend would get it: what the findings below are about.
+    fn line_for(text: &str) -> Option<String> {
+        named_in_source(text, &[], MAX_LINE)
+    }
+
+    /// What she is shown, one label per source, in the order the line prints them.
+    fn labels(text: &str) -> Vec<String> {
+        candidate_sources(text).iter().map(|c| c.label()).collect()
+    }
+
     fn kinds(c: &[Candidate]) -> Vec<(SourceKind, Option<&str>, &str)> {
         c.iter()
             .map(|x| (x.kind, x.host.as_deref(), x.name.as_str()))
@@ -668,9 +813,7 @@ mod tests {
                     && one.truncated),
             "got {c:?}"
         );
-        assert!(named_in_source(text)
-            .unwrap()
-            .contains("named in the source"));
+        assert!(line_for(text).unwrap().contains("named in the source"));
     }
 
     #[test]
@@ -821,10 +964,13 @@ mod tests {
                 "https://docs.acme.com/users/manual",
                 "site docs.acme.com/users/manual",
             ),
-            ("https://github.com/search?q=llama+kv", "site github.com/search"),
+            (
+                "https://github.com/search?q=llama+kv",
+                "site github.com/search",
+            ),
         ] {
             assert_eq!(
-                named_in_source(text).unwrap_or_default(),
+                line_for(text).unwrap_or_default(),
                 format!("[named in the source] {label}"),
                 "the label claims a shape the text does not give: {text:?}"
             );
@@ -841,24 +987,108 @@ mod tests {
                 "model huggingface.co/meta-llama/Llama-3.1-8B",
             ),
             ("https://crates.io/crates/serde", "repo crates.io/serde"),
-            ("https://pypi.org/project/requests/", "repo pypi.org/requests"),
+            (
+                "https://pypi.org/project/requests/",
+                "repo pypi.org/requests",
+            ),
             (
                 "https://www.npmjs.com/package/left-pad",
                 "repo npmjs.com/left-pad",
             ),
         ] {
             assert_eq!(
-                named_in_source(text).unwrap_or_default(),
+                line_for(text).unwrap_or_default(),
                 format!("[named in the source] {label}"),
                 "a host whose own path says what it is lost the certain word: {text:?}"
             );
         }
     }
 
+    /// Review 2 finding 3: a paper page, a DOI footer and a citation line are the ordinary
+    /// shapes of an ordinary share, and the work behind them is one source — decision (a)
+    /// forbids naming it twice, and a second copy costs a slot of the sixteen.
+    #[test]
+    fn one_paper_is_named_once_however_the_file_writes_it() {
+        for (text, label) in [
+            (
+                "arXiv:2405.01234v1 [cs.CL] 12 May 2024\nhttps://arxiv.org/abs/2405.01234",
+                "paper 2405.01234v1",
+            ),
+            (
+                "https://doi.org/10.1016/j.cell.2024.0123",
+                "paper doi.org/10.1016/j.cell.2024.0123",
+            ),
+            (
+                "read the paper 2405.01234, then https://arxiv.org/pdf/2405.01234v1.pdf",
+                "paper 2405.01234",
+            ),
+            (
+                "10.1145/3292500.3330701 and https://doi.org/10.1145/3292500.3330701",
+                "paper 10.1145/3292500.3330701",
+            ),
+        ] {
+            assert_eq!(
+                line_for(text).unwrap_or_default(),
+                format!("[named in the source] {label}"),
+                "one paper listed twice: {text:?}"
+            );
+        }
+        // Two papers the file wrote in two shapes each are still two, not one.
+        assert_eq!(
+            candidate_sources("arXiv:1706.03762 https://arxiv.org/abs/2405.01234").len(),
+            2
+        );
+    }
+
+    /// Review 2 finding 13: every field of a candidate is bounded — including `as_shared`,
+    /// which nothing renders today and P4 writes into the job file.
+    #[test]
+    fn every_field_of_a_candidate_is_bounded() {
+        let huge = format!(
+            "https://{}com/{}",
+            "segment.".repeat(200),
+            "q".repeat(20_000)
+        );
+        let c = candidate_sources(&huge);
+        assert_eq!(c.len(), 1, "{c:?}");
+        for x in &c {
+            let host = x.host.clone().unwrap_or_default();
+            assert!(
+                host.chars().count() <= MAX_HOST,
+                "a {}-char host",
+                host.chars().count()
+            );
+            assert!(
+                x.name.chars().count() <= MAX_NAME,
+                "a {}-char name",
+                x.name.chars().count()
+            );
+            assert!(
+                x.as_shared.chars().count() <= MAX_NAME + 40,
+                "a {}-char as_shared",
+                x.as_shared.chars().count()
+            );
+            let back: Candidate = serde_json::from_str(&serde_json::to_string(x).unwrap()).unwrap();
+            assert_eq!(back, *x);
+        }
+        // A wall of them cannot break out of the line, with the fields kept whole.
+        let many = (0..40)
+            .map(|i| format!("https://h{i}.com/{}", "q".repeat(2000)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let line = line_for(&many).unwrap();
+        assert!(
+            line.chars().count() <= MAX_LINE,
+            "{} chars",
+            line.chars().count()
+        );
+        assert_eq!(line.matches("[named in the source]").count(), 1, "{line}");
+    }
+
     #[test]
     fn nothing_is_named_in_plain_prose() {
         assert!(candidate_sources("milk, eggs, and bread from the shop").is_empty());
-        assert!(named_in_source("a plain note with no links").is_none());
+        assert!(line_for("a plain note with no links").is_none());
     }
 
     #[test]
@@ -1036,6 +1266,233 @@ mod tests {
         }
     }
 
+    /// Review 2 finding 8: an identifier ends where it says so. The DOI rule had a wider tail
+    /// than the URL rule's path, so it carried a query and a sentence's stop into the name.
+    #[test]
+    fn an_identifier_stops_where_the_identifier_does() {
+        for (text, want) in [
+            (
+                "doi 10.1234/zenodo.5678?redirect=true",
+                "paper 10.1234/zenodo.5678",
+            ),
+            ("See 10.1234/abc.", "paper 10.1234/abc"),
+            (
+                "https://doi.org/10.1016/j.cell.2024.0123?ref=x",
+                "paper doi.org/10.1016/j.cell.2024.0123",
+            ),
+        ] {
+            assert_eq!(
+                labels(text).join(", "),
+                want,
+                "the tail is not part of the identifier: {text:?}"
+            );
+        }
+    }
+
+    /// Review 2 finding 10: `0512.2024` and `1011.2024` are an invoice reference and a part
+    /// number, and a bare arXiv id is only an id where the file says what the number is.
+    #[test]
+    fn a_dotted_number_is_an_id_only_next_to_a_word_that_says_so() {
+        for text in [
+            "Pago con transferencia — Ref. 0512.2024 — Total 1.234,56 €",
+            "Part 1011.2024 rev B",
+            "Reference 0612.2024 for the order of 0712.2024",
+        ] {
+            assert!(candidate_sources(text).is_empty(), "not a paper: {text:?}");
+        }
+        // Where the file does say so, the id is still caught with nothing else about.
+        assert_eq!(labels("the preprint is 2405.01234"), ["paper 2405.01234"]);
+        assert_eq!(labels("arxiv 2405.01234v2"), ["paper 2405.01234v2"]);
+        assert_eq!(labels("the paper is 2405.01234"), ["paper 2405.01234"]);
+    }
+
+    /// Review 2 finding 7: the address the owner shared himself is the thing she is reading, not
+    /// a source the page points at — and the exclusion takes that address and nothing else.
+    #[test]
+    fn the_address_the_owner_shared_is_not_one_of_his_sources() {
+        let page = "### 1. shared page — link\n\
+                    Data: {\"url\":\"https://acme.com/blog/post\",\"host\":\"acme.com\"}\n\
+                    Text:\nThe post is about the cache, at acme.com/blog/post\n";
+        let own = ["https://acme.com/blog/post".to_owned()];
+        assert!(
+            line_for(page).is_some(),
+            "the shape the finding describes is not reproducible"
+        );
+        assert_eq!(
+            named_in_source(page, &own, MAX_LINE),
+            None,
+            "his own address is named back at him"
+        );
+        let more = format!("{page} and https://github.com/ggerganov/llama.cpp\n");
+        let line =
+            named_in_source(&more, &own, MAX_LINE).expect("the pointer the page makes stays");
+        assert!(
+            line.contains("repo github.com/ggerganov/llama.cpp"),
+            "{line}"
+        );
+        assert!(
+            !line.contains("acme.com"),
+            "his own address is still there: {line}"
+        );
+    }
+
+    /// The second review's §5, end to end: the forty-eight inputs it traced by hand, with the
+    /// output the findings say is right. `&[]` is no line and zero characters; `&["…"]` is a row
+    /// whose point is that the list could not hold the page (checked on the line, not the labels).
+    #[test]
+    fn the_reviewed_inputs_come_out_as_the_second_review_worked_out() {
+        let twenty_links = "![build](https://img.shields.io/badge/license-MIT-green) \
+             [docs](https://docs.example.com/getting-started) \
+             [tweet](https://twitter.com/intent/tweet?text=hello) \
+             [chat](https://discord.gg/lucina) \
+             [paper](https://arxiv.org/abs/2405.01234) \
+             [blog](https://openai.com/index/gpt-4) \
+             [issue](https://linear.app/teamX/issue-12) \
+             [notion](https://notion.so/acme/specs) \
+             [shop](https://www.netto.dk/indkoeb) \
+             [license](https://opensource.org/licenses/Apache-2.0) \
+             [repo](https://github.com/openclaw/openclaw) \
+             [pkg](https://www.npmjs.com/package/left-pad) \
+             [crate](https://crates.io/crates/serde) \
+             [py](https://pypi.org/project/requests/) \
+             [hub](https://huggingface.co/datasets/openai/Fictional) \
+             [doi](https://doi.org/10.1016/j.cell.2024.0123) \
+             [k8s](https://registry.k8s.io/etcd) \
+             [acme](https://acme.io/pricing) \
+             [youtu](https://youtu.be/dQw4w9WgXcQ) \
+             [install](https://acme.dev/docs/install)";
+        let wall = (0..4_000)
+            .map(|i| format!("a{i}.sh lib-{i}.so notes{i}.one "))
+            .collect::<String>();
+
+        for (n, (input, want)) in [
+            (
+                "KV-cache is O(1) at 27 MB on a 35B model.\ngithub.com/Symbolia-Assur…\n27 MB / token",
+                &["org github.com/Symbolia-Assur… (cut short — a prefix to search)"][..],
+            ),
+            (
+                "weights at [github.com/foo…]",
+                &["org github.com/foo… (cut short — a prefix to search)"][..],
+            ),
+            (
+                "mirror at github.com/Symbolia-Assur...)",
+                &["org github.com/Symbolia-Assur… (cut short — a prefix to search)"][..],
+            ),
+            (
+                "https://github.com/ggerganov/llama.…",
+                &["repo github.com/ggerganov/llama… (cut short — a prefix to search)"][..],
+            ),
+            // 5: cut by the frame with no ellipsis. No extractor can see that, so the name is
+            // printed plain and the framing sentence is what tells her to search it.
+            (
+                "the README ends: github.com/ggerganov/llama",
+                &["repo github.com/ggerganov/llama"][..],
+            ),
+            ("read https://github.com/acme/app", &["repo github.com/acme/app"][..]),
+            ("https://www.youtube.com/watch?v=dQw4w9WgXcQ", &["site youtube.com/watch"][..]),
+            ("https://example.com/#/repo/foo", &["site example.com"][..]),
+            (
+                "https://gitlab.example.com:443/org/repo",
+                &["site gitlab.example.com/org/repo"][..],
+            ),
+            ("https://github.com/search?q=llama+kv", &["site github.com/search"][..]),
+            ("run build.sh then deploy.sh", &[]),
+            (
+                "error while loading shared libraries: libssl.so: cannot open shared object file",
+                &[],
+            ),
+            ("libc.so.6: version GLIBC_2.34 not found", &[]),
+            ("reopen Lucina.app and try again", &[]),
+            ("pip install transformers==2.0.dev", &[]),
+            ("docs.example.sh/README is stale", &[]),
+            (
+                "npm error 404 'left-pad' - GET https://registry.npmjs.org/left-pad",
+                &["site registry.npmjs.org/left-pad"][..],
+            ),
+            ("pull from registry.k8s.io/etcd:3.5.12", &["site registry.k8s.io"][..]),
+            ("https://linear.app/teamX/issue-12", &["site linear.app/teamX/issue-12"][..]),
+            ("https://notion.so/acme/specs", &["site notion.so/acme/specs"][..]),
+            ("join discord.gg/lucina", &["site discord.gg/lucina"][..]),
+            ("https://acme.io/pricing", &["site acme.io/pricing"][..]),
+            // 23: written out with a scheme, so it is an address and counts (finding 5's rule).
+            ("https://openclaw.ai", &["site openclaw.ai"][..]),
+            ("reply to clara.meyer@meyers-bureau.co please", &[]),
+            ("mail me at persona@gmail.com and cc dev@crates.io", &[]),
+            ("mailto:someone@github.com/whatever", &[]),
+            (
+                "From: Anna Berg <anna.berg@berg-consult.dk>\nBerg Consult — berg-consult.dk\n+45 12 34 56 78",
+                &[],
+            ),
+            ("-- Berg Consult · info@berg-consult.dk · web: berg-consult.dk", &[]),
+            (
+                "Attention Is All You Need\nnijuan@google.com\nCode: github.com/tensorflow/tensorflow\nPaper: 1706.03762",
+                &["repo github.com/tensorflow/tensorflow", "paper 1706.03762"][..],
+            ),
+            (
+                "arXiv:2405.01234v1 [cs.CL] 12 May 2024\nhttps://arxiv.org/abs/2405.01234",
+                &["paper 2405.01234v1"][..],
+            ),
+            (
+                "https://doi.org/10.1016/j.cell.2024.0123",
+                &["paper doi.org/10.1016/j.cell.2024.0123"][..],
+            ),
+            (
+                "[1] Vaswani et al., arXiv:1706.03762\n[2] doi 10.1145/3292500.3330701",
+                &["paper 1706.03762", "paper 10.1145/3292500.3330701"][..],
+            ),
+            ("openreview.net/forum?id=HyXj8bBFur", &["site openreview.net/forum"][..]),
+            (
+                "Fattura n. 2026/118\nP.IVA 12345678901\nwww.acme.it/prodotto/x.html\nTotale 1.234,56 €",
+                &["site acme.it/prodotto/x.html"][..],
+            ),
+            (
+                "Netto\n24-12-2026 14:32\nwww.netto.dk/indkoeb\nTotal 245,60 kr\nCVR 12345678",
+                &["site netto.dk/indkoeb"][..],
+            ),
+            ("Pago con transferencia — Ref. 0512.2024 — Total 1.234,56 €", &[]),
+            (
+                "Kan vi bruge det her? Ligger på github.com/lucina/app",
+                &["repo github.com/lucina/app"][..],
+            ),
+            ("Hvad tænker du overhovedet om det her? De siger, at det bliver godt.", &[]),
+            (
+                "https://huggingface.co/datasets/openai/Fictional",
+                &["site huggingface.co/openai/Fictional"][..],
+            ),
+            ("https://crates.io/crates/serde", &["repo crates.io/serde"][..]),
+            ("https://pypi.org/project/requests/", &["repo pypi.org/requests"][..]),
+            (twenty_links, &["…"][..]),
+            ("read ɡithub.com/foo", &[]),
+            ("read ſgithub.com/x", &[]),
+            ("https://gıthub.com/foo", &[]),
+            ("https://münchen.de/artikel", &[]),
+            ("github.com@evil.com/x", &["site github.com (mentioned, not a link)"][..]),
+            (wall.as_str(), &[]),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let got = labels(input);
+            if want.first() == Some(&"…") {
+                assert_eq!(got.len(), MAX_CANDIDATES, "row {}: {got:?}", n + 1);
+                let line = line_for(input).expect("a page of links names a list");
+                assert!(
+                    line.contains("(no more than 16 names are listed)"),
+                    "row {}: {} names read as the whole page: {line}",
+                    n + 1,
+                    got.len()
+                );
+                assert!(line.chars().count() <= MAX_LINE, "row {}: the line is bounded", n + 1);
+                continue;
+            }
+            let shown: Vec<&str> = got.iter().map(String::as_str).collect();
+            assert_eq!(shown, want.to_vec(), "row {} of §5: {input:?}", n + 1);
+            if want.is_empty() {
+                assert!(line_for(input).is_none(), "row {}: a line for nothing", n + 1);
+            }
+        }
+    }
+
     /// Review finding 9: a cut name stays a cut name when the ellipsis is followed by
     /// punctuation, and a clipped name is marked too.
     #[test]
@@ -1051,7 +1508,7 @@ mod tests {
                 "a cut name must be marked as cut: {text:?} → {c:?}"
             );
         }
-        let line = named_in_source("github.com/Symbolia-Assur…. See the paper").unwrap();
+        let line = line_for("github.com/Symbolia-Assur…. See the paper").unwrap();
         assert!(
             line.contains("cut short — a prefix to search"),
             "the rule's annotation is missing: {line}"
@@ -1083,7 +1540,7 @@ mod tests {
             "one long dotted token gave a {}-char host",
             host.chars().count()
         );
-        let line = named_in_source(&dotted).expect("a host is named");
+        let line = line_for(&dotted).expect("a host is named");
         assert!(
             line.chars().count() <= MAX_LINE,
             "the line is {} chars",
@@ -1094,7 +1551,7 @@ mod tests {
             .map(|i| format!("https://github.com/o{i}/r"))
             .collect::<Vec<_>>()
             .join(" ");
-        let line = named_in_source(&many).unwrap();
+        let line = line_for(&many).unwrap();
         assert!(
             line.chars().count() <= MAX_LINE,
             "40 hosts give {} chars",
@@ -1221,7 +1678,7 @@ mod tests {
                 let _ = x.label();
                 let _ = serde_json::to_string(x);
             }
-            let _ = named_in_source(text);
+            let _ = line_for(text);
         }
     }
 
@@ -1236,7 +1693,7 @@ mod tests {
             "read ﬆhub.com/foo",
         ] {
             assert!(candidate_sources(text).is_empty(), "not a host: {text:?}");
-            assert!(named_in_source(text).is_none(), "no line for {text:?}");
+            assert!(line_for(text).is_none(), "no line for {text:?}");
         }
         // The ordinary accents an owner's page does carry are untouched.
         assert_eq!(
