@@ -32,16 +32,14 @@ mkdir -p "$UNITS" /home/nez/Projects/Lucina/data/lucina-rs
 CATALOG=/home/nez/Projects/Lucina/data/shopping-catalog.v1.json
 install -m 0664 "$REPO/assets/catalog/catalog.v1.json" "$CATALOG.new"
 mv -f "$CATALOG.new" "$CATALOG"
-# The house facts sheet (crates/lucina-server/src/facts.rs) is host config, not repo content: the
-# tree keeps only its shape (deploy/facts/lucina-house.example.json) and the server reads
-# <data dir>/lucina-house.json. Seed it once, over nothing — the file the owner wrote, and every
-# model list `refresh` rewrote into it, must survive a deploy. LUCINA_HOUSE_FACTS_DIR names another
-# directory than the data dir.
-FACTS=/home/nez/Projects/Lucina/data/lucina-house.json
-if [ ! -e "$FACTS" ]; then
-  install -m 0600 "$REPO/deploy/facts/lucina-house.example.json" "$FACTS"
-  echo "install.sh: $FACTS is the invented example; replace its values with this house's before the sheet is trusted" >&2
-fi
+# The house facts sheet (crates/lucina-server/src/facts.rs) is host config, not repo content, and the
+# installer seeds NOTHING: deploy/facts/lucina-house.example.json is its shape with invented values,
+# kept in the tree as documentation only and copied nowhere. The owner writes <data dir>/lucina-house.json
+# himself (a copy of that example with its "example": true marker removed); until he does, house_facts says
+# plainly that this house's facts are not written yet rather than inventing a machine, and an example file
+# that somehow lands there (still marked "example") is read exactly like no file. facts_dir resolves the
+# directory as LUCINA_HOUSE_FACTS_DIR else LUCINA_DATA_DIR — so the data dir this script and the unit use
+# (lucina.env's LUCINA_DATA_DIR) must be where the owner keeps the sheet, or the server will not find it.
 
 install -m 0644 "$REPO/deploy/lucina-rs.service" "$REPO/deploy/lucina-rs-health.service" "$REPO/deploy/lucina-rs-health.timer" "$UNITS/"
 # The watchdog and the maintenance marker are part of this deploy too: nezopt runs the copies in

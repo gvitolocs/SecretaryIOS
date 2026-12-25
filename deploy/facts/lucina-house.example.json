@@ -1,5 +1,6 @@
 {
-  "_note": "Example house facts sheet. Copy it to <data dir>/lucina-house.json (the installer does this once, never over an existing file) and edit the copy: that file is the one the server reads and refreshes. Every value here is invented. The three standing rules under boundaries are fixed in code: this file can describe them, never switch them off.",
+  "example": true,
+  "_note": "Example house facts sheet — a SHAPE with invented values, kept in the tree as documentation only. The installer seeds nothing: you write your own <data dir>/lucina-house.json (a plain sheet with `\"example\": true` removed, or absent), and until you do the house_facts tool says the facts are not written yet. A file that still carries \"example\": true is read as if there were no facts file at all, so no invented machine here is ever shown as this house's. The three standing rules under boundaries are fixed in code: this file can describe them, never switch them off.",
   "machines": [
     {
       "id": "server-a",
