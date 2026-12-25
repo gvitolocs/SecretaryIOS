@@ -37,6 +37,7 @@ pub mod desk;
 pub mod device;
 pub mod discord;
 pub mod fake;
+pub mod facts;
 pub mod flaws;
 pub mod geocode;
 pub mod grocery_turn;
@@ -633,6 +634,20 @@ impl AppState {
                     allow_loopback: false,
                 }))
                 .expect("web_extract registers");
+        }
+        // The house facts sheet (§3-e): machines, runtimes, gateways, GPU budget,
+        // boundaries — read-only, the reviewed file is the single source.
+        if cfg.tools.allows("house_facts") {
+            let dir = std::env::var("LUCINA_HOUSE_FACTS_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| {
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/facts")
+                });
+            registry
+                .register(Arc::new(lucina_tools::tools::house::HouseFactsTool {
+                    dir,
+                }))
+                .expect("house_facts registers");
         }
         // Lucina's own computers (LUCINA_COMPUTER_USE_ENABLED=true, crate lucina_computer_use).
         // The Jev engine there words its typing and answers with her text model.

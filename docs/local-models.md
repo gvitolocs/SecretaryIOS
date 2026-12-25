@@ -111,6 +111,11 @@ the other holders on the card: `lucina-vision` 11,000 MiB
 runs beside it does not fail at once: the other job is denied and shows it as
 `budget: held …` in its own log.
 
+These machine facts (the card, this budget, the leases, the runtimes and the gateways) have one
+reviewed source, [`deploy/facts/lucina-house.json`](../deploy/facts/lucina-house.json); this section
+and `crates/lucina-server/src/device.rs` (`MACHINES`) are its two documented consumers, and a test
+(`cargo test -p lucina-server --lib facts`) keeps the device summary from drifting away from the file.
+
 ## 4 · `~/bin/llama-server-qwen-proxy.py` — the gateway
 
 `127.0.0.1:11436`, a systemd user unit (`llama-server-qwen-proxy.service`), one key bearer shared
