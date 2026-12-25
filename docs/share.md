@@ -242,14 +242,18 @@ picture, made before any reader starts, and logged in one line naming the reader
 the picture's content or its OCR text, so a reader of the log cannot list the private pictures.
 
 The rule is about where the picture came from before it is about what is in it. The cloud reader gets a
-picture only when the owner himself handed that picture over in the turn being answered — a share from his
-own app, or an attachment on his own chat message — when `LUCINA_VISION_QODER` is switched on, and when
+picture only when the owner himself handed that picture over in the turn being answered — a share sent from
+his own app, which is the one path that can say so — when `LUCINA_VISION_QODER` is switched on, and when
 nothing marks the picture private. Every other picture is read on this machine: one she opens herself from
-his library, drive, notebooks or media, one a messaging bridge saved (the sender's consent is not his to
-give), one sent by anybody who is not the owner, and a page of a scanned document unless that document is
-itself such a share. The origin travels with the read as `from_owner_share` on `extract::Reading`; every
-caller but `process_parts` passes `false`, and there is no default that means "handed over". When a fact
-needed for the decision is missing or a check could not run, the answer is the local reader.
+his library, drive, notebooks or media, one a messaging bridge saved — *whatever* bridge, and whoever sent
+it, since a picture that arrived through a bridge is not a picture the owner handed over in this turn, and
+the sender's consent is not his to give — one sent by anybody who is not the owner, and a page of a scanned
+document unless that document is itself such a share. The origin travels with the read as
+`from_owner_share` on `extract::Reading`; every caller but `process_parts` passes `false`, and there is no
+default that means "handed over". A bridge is never asked who sent a picture: no sender identity is threaded
+through the read, because the safe answer to "was this the owner, in this turn" is the one a saved attachment
+already gives. When a fact needed for the decision is missing or a check could not run, the answer is the
+local reader.
 
 What marks a picture private, once it is the owner's own share: text recognition that failed or was not
 available (the content rules could not run, which is a check that did not happen), the owner's own words
