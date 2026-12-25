@@ -900,24 +900,114 @@ fn names_a_personal_document(name: &str, ocr: &str) -> bool {
     PERSONAL_DOC_WORDS.iter().any(|w| text.contains(w))
 }
 
-/// A payment card (13–19 digits, with or without the groups a card prints them in), an IBAN, or a
-/// Danish personal number: the shapes [`lucina_secrets::redact`] does not know (it only knows token
-/// shapes and `password=…`), so a picture of a card or a bank line used to reach the cloud.
+/// A payment card, an IBAN or a Danish personal number: the shapes [`lucina_secrets::redact`] does not
+/// know (it only knows token shapes and `password=…`), so a picture of a card or a bank line used to
+/// reach the cloud. Each of the three is its own printed number, and each carries a checksum that says
+/// it is one — a shape alone is a timestamp, a phone number, a tracking code or a long constant, and
+/// those are the ordinary screenshots this change exists to send to the cloud reader.
 fn holds_account_data(ocr: &str) -> bool {
+    card_number(ocr) || iban_number(ocr) || personal_number(ocr)
+}
+
+/// 13–19 digits — ISO 13606's range for a payment card — printed plain or in the groups a card or a
+/// bank line writes them in, and passing the card's own checksum. A longer run is an id or a constant
+/// and stops being a candidate at its length, not at its checksum: a run of twenty digits has nineteen
+/// of them that pass by chance one time in ten.
+fn card_number(ocr: &str) -> bool {
     static PAN: OnceLock<Regex> = OnceLock::new();
-    static IBAN: OnceLock<Regex> = OnceLock::new();
-    static CPR: OnceLock<Regex> = OnceLock::new();
     let pan = PAN.get_or_init(|| Regex::new(r"\d(?:[ \t-]?\d){12,18}").expect("pan regex"));
+    let bytes = ocr.as_bytes();
+    pan.find_iter(ocr).any(|m| {
+        let (start, end) = (m.start(), m.end());
+        let inside_a_longer_run = (start > 0 && bytes[start - 1].is_ascii_digit())
+            || (end < bytes.len() && bytes[end].is_ascii_digit());
+        !inside_a_longer_run && passes_card_checksum(m.as_str())
+    })
+}
+
+/// The Luhn check a card number ends with: double every second digit from the right, and the total is
+/// a multiple of ten.
+fn passes_card_checksum(run: &str) -> bool {
+    let digits: Vec<u32> = run.chars().filter_map(|c| c.to_digit(10)).collect();
+    if !(13..=19).contains(&digits.len()) {
+        return false;
+    }
+    digits
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, d)| {
+            if i % 2 == 1 {
+                let doubled = d * 2;
+                if doubled > 9 {
+                    doubled - 9
+                } else {
+                    doubled
+                }
+            } else {
+                *d
+            }
+        })
+        .sum::<u32>()
+        % 10
+        == 0
+}
+
+/// An IBAN: the country's two letters, its two check digits and the account, and the whole thing read
+/// as one number leaves remainder 1 modulo 97 (ISO 13616's own check). A token shaped like one — a
+/// tracking number, an SKU, a coupon code, the `PA01…` format code of an Italian electronic invoice —
+/// almost never does.
+fn iban_number(ocr: &str) -> bool {
+    static IBAN: OnceLock<Regex> = OnceLock::new();
     let iban =
         IBAN.get_or_init(|| Regex::new(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b").expect("iban regex"));
-    let cpr = CPR.get_or_init(|| Regex::new(r"\b\d{6}[-\s]?\d{4}\b").expect("cpr regex"));
-    // A card is digits and the separators it prints them with, and nothing else may make the run; a run
-    // this long is not an amount or a date. The personal-number shape is loose on purpose: a ten-digit line
-    // that could be one is kept home even when it is a phone number, and the miss only costs a local read.
-    let digits = pan
-        .find_iter(ocr)
-        .any(|m| m.as_str().chars().filter(|c| c.is_ascii_digit()).count() >= 13);
-    digits || iban.is_match(ocr) || cpr.is_match(ocr)
+    iban.find_iter(ocr).any(|m| passes_iban_check(m.as_str()))
+}
+
+fn passes_iban_check(candidate: &str) -> bool {
+    let mut remainder: u32 = 0;
+    // Move the four leading characters to the end, letters to their two digits (A=10 … Z=35), and read
+    // the result as one decimal number; the digits are fed in one at a time so it never overflows.
+    let moved = candidate
+        .chars()
+        .skip(4)
+        .chain(candidate.chars().take(4))
+        .filter(|c| c.is_ascii_alphanumeric());
+    for c in moved {
+        for digit in c.to_digit(36).unwrap_or(0).to_string().chars() {
+            remainder = (remainder * 10 + digit.to_digit(10).unwrap_or(0)) % 97;
+        }
+    }
+    remainder == 1
+}
+
+/// A Danish personal number, in the form a paper prints it: six birth digits, a separator, four serial
+/// digits — and the six are a date that happened. A bare ten-digit run is a Unix timestamp or a phone
+/// number and is not kept for looking like one.
+fn personal_number(ocr: &str) -> bool {
+    static CPR: OnceLock<Regex> = OnceLock::new();
+    let cpr = CPR.get_or_init(|| Regex::new(r"\b\d{6}[-\s]\d{4}\b").expect("cpr regex"));
+    cpr.find_iter(ocr)
+        .any(|m| is_a_birth_date(&m.as_str()[..6]))
+}
+
+/// `ddmmyy`, day first, as the register writes it. The century is not in the number, so a 29 February
+/// is a date whoever the year is.
+fn is_a_birth_date(six: &str) -> bool {
+    let day: u32 = six[0..2].parse().unwrap_or(0);
+    let month: u32 = six[2..4].parse().unwrap_or(0);
+    let year: u32 = six[4..6].parse().unwrap_or(0);
+    if !(1..=12).contains(&month) {
+        return false;
+    }
+    let leap = year % 4 == 0;
+    let last = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    (1..=last).contains(&day)
 }
 
 /// How long a failed picture reader is left alone (finding 4). Long enough that the rest of a share's
@@ -2447,8 +2537,9 @@ mod picture_tests {
     };
     use super::{
         asks_to_keep_it, choose_reader, close_marker, holds_account_data, in_a_secret_tree,
-        names_a_personal_document, names_an_identity_paper, pictures_are_down, read_picture,
-        split_qoder, PrivatePicture, Reader, ShareTiming, PICTURES_DOWN_FOR, PROMPT,
+        is_a_birth_date, names_a_personal_document, names_an_identity_paper, passes_card_checksum,
+        passes_iban_check, pictures_are_down, read_picture, split_qoder, PrivatePicture, Reader,
+        ShareTiming, PICTURES_DOWN_FOR, PROMPT,
     };
     use crate::AppState;
     use lucina_llm::ScriptedModel;
@@ -3394,6 +3485,107 @@ printf '%s\n' '{{"result":"CATEGORY: receipt\nA red rectangle with the word TOTA
         // An ordinary receipt of his own spending still goes out.
         let go = choose_reader(&st, source, "", "kvittering.png", "Netto 12.50", true, true);
         assert_eq!(go.reader, Reader::Qoder);
+    }
+
+    /// The second review's table of ordinary screenshots: the numbers on them — a Unix timestamp, a
+    /// phone number, a tracking number, an invoice number, a long constant in source code — are shapes
+    /// the three account numbers share, and the account numbers all carry a checksum that ordinary
+    /// numbers fail. Each row here is one of the review's classes, and each one is read in the cloud.
+    #[test]
+    fn an_ordinary_number_is_not_an_account_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app_with_qoder(
+            &dir,
+            Path::new("/bin/false"),
+            "http://127.0.0.1:1",
+            true,
+            20,
+        );
+        let source = Path::new("/home/nez/photos/x.png");
+        let ordinary = [
+            // A news or shop page that prints its own update time as Unix seconds.
+            ("page.png", "Kurs 1 USD = 0,87 EUR. Oppdatert 1766025600"),
+            // The same instant in milliseconds, or any other thirteen-digit id.
+            ("chart.png", "Chart drawn at 1766025600000 ms"),
+            // A phone number in an address book.
+            ("contact.png", "Mario Rossi +39 3351234567"),
+            // A parcel's tracking number, in the shape of an IBAN.
+            ("parcel.png", "Sporforsendelse TR1234567890123456"),
+            // An order or invoice number, thirteen digits or more.
+            ("order.png", "Order 20260001234567 shipped"),
+            // A long decimal constant in a screenshot of source code.
+            ("screen.png", "let limit: u64 = 18446744073709551615;"),
+            // A coupon code or an SKU, in the shape of an IBAN.
+            ("shop.png", "Kupong AB12CD34EF56GH78"),
+            // The format code an Italian electronic invoice carries.
+            ("invoice.png", "Formato PA01ZG1000000000000000"),
+        ];
+        for (name, ocr) in ordinary {
+            assert!(
+                !holds_account_data(ocr),
+                "{name}: {ocr} is no account number"
+            );
+            let choice = choose_reader(&st, source, "", name, ocr, true, true);
+            assert_eq!(
+                choice.reader,
+                Reader::Qoder,
+                "{name}: {ocr} stayed home for {}",
+                choice.reason
+            );
+        }
+
+        // And the three shapes the rule exists for, each one passing its own checksum, still stay home.
+        let accounts = [
+            ("wallet.png", "4111 1111 1111 1111"),
+            ("mastercard.png", "5555555555554444"),
+            ("amex.png", "3782 822463 10005"),
+            ("thirteen.png", "4222222222222"),
+            ("unionpay.png", "6221261234567890129"),
+            ("dashline.png", "Account 4111-1111-1111-1111 exp 12/28"),
+            ("dk.png", "DK5000400440116243"),
+            ("de.png", "DE89370400440532013000"),
+            ("gb.png", "GB82WEST12345698765432"),
+            ("nl.png", "NL91ABNA0417164300"),
+            ("it.png", "IT60X0542811101000000123456"),
+            ("fr.png", "FR1420041010050500013M02606"),
+            ("cpr.png", "120790-1234"),
+            ("cprline.png", "Borger 010269 4599, flyttet"),
+        ];
+        for (name, ocr) in accounts {
+            assert!(
+                holds_account_data(ocr),
+                "{name}: {ocr} is an account number"
+            );
+            let choice = choose_reader(&st, source, "", name, ocr, true, true);
+            assert_eq!(
+                choice.reader,
+                Reader::Local,
+                "{name}: {ocr} went out to the cloud"
+            );
+        }
+        // A ten-digit run that is not even a date keeps nothing home: the shape alone was never enough.
+        assert!(!holds_account_data("1766025600"));
+        assert!(!holds_account_data("139999-1234"));
+    }
+
+    /// The checksums themselves, one row for each rule: the printed number passes, and the same shape
+    /// with one digit wrong does not.
+    #[test]
+    fn each_account_number_is_read_by_its_own_checksum() {
+        assert!(passes_card_checksum("4532015112830366"));
+        assert!(!passes_card_checksum("4532015112830367"));
+        // Only a card's length: twelve digits is an amount, twenty is an id.
+        assert!(!passes_card_checksum("411111111111"));
+        assert!(!passes_card_checksum("41111111111111"));
+        assert!(passes_card_checksum("6221261234567890129"));
+        assert!(passes_iban_check("DK5000400440116243"));
+        assert!(!passes_iban_check("DK5100400440116243"));
+        assert!(!passes_iban_check("PA01ZG1000000000000000"));
+        assert!(is_a_birth_date("290200"));
+        assert!(is_a_birth_date("301198"));
+        assert!(!is_a_birth_date("310221"));
+        assert!(!is_a_birth_date("121390"));
+        assert!(!is_a_birth_date("000790"));
     }
 
     /// Finding 6: the phrases the owner actually writes when he means this one stays here.

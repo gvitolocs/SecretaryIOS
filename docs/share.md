@@ -263,6 +263,15 @@ text or in its name, a payment card, IBAN or personal number in its text, a one-
 paper, or a bank, tax, payslip, medical, contract or travel paper. A private picture's bytes never leave the
 machine and nothing is handed to Qoder.
 
+The three numbers are each read by the checksum they carry, not by their shape alone: a run of 13 to 19
+digits counts as a card only when it passes the card's own Luhn check, an IBAN only when its digits leave
+remainder 1 modulo 97, and a personal number only in the printed form `ddmmyy-nnnn` (or the same with a
+space) with a birth date that happened. A shape without its checksum is some other number, and the ordinary
+screenshots this switch exists to speed up are full of them: a Unix timestamp in seconds or milliseconds,
+a phone number, a parcel tracking number, an order or invoice number, a coupon or SKU token, an Italian
+electronic-invoice format code, a long constant in a screenshot of source code. All of those go to the
+cloud reader; the card, the account and the personal number stay.
+
 The rules read text, so the honest residual is where there is no text to read. A picture that reached this
 machine as a document — a `.pdf`, `.doc`, `.ppt`, `.xls`, `.pages` name — and gave up nothing at all from
 text recognition is kept home: an empty reading from a page is a scan we could not check, not a page with
