@@ -23,34 +23,42 @@ pub enum Isolation {
     /// SSH keys, `~/.config`, systemd and docker hidden (default). Network stays
     /// (the agents need their APIs).
     Bwrap,
-    /// bubblewrap **and tighter**: the same read-only system, hidden paths and
-    /// credential `/dev/null` list as [`Isolation::Bwrap`], and nothing of the
-    /// home directory beyond them — it binds none of an agent's own state
-    /// directories (read-write or read-only) and starts from an empty environment
-    /// plus a fixed minimal set. Network is off entirely (`--unshare-net`).
-    /// Memory, the process count and CPU are enforced on the run as one transient
-    /// systemd *scope* of the user manager (`MemoryMax`/`TasksMax`/`CPUQuota` from
-    /// [`PilotCaps`]); the largest single file stays an `RLIMIT_FSIZE` (`prlimit`),
-    /// and the total bytes the run's directory may hold are bounded by a host-side
-    /// supervisor that stops the run and removes the directory. This is what a
-    /// pinned pilot run of a stranger's repository gets (TC-C043). It is **never
-    /// selected by configuration** — [`DelegateConfig::load`] refuses it, because
-    /// the fence is chosen per run by the code that starts a pinned pilot — and no
-    /// API agent runs under it (those need network and their own state dir).
+    /// The **pinned pilot** fence, tighter than [`Isolation::Bwrap`]: the run does not
+    /// see the host filesystem with pieces hidden — it sees a filesystem built for it.
+    /// Read-only it gets the system's program and library directories only (`/usr`, with
+    /// the merged-`/usr` symlinks recreated, never bound) and a closed allowlist of system
+    /// configuration files. It gets fresh `proc` and `dev` views of its own and one size-
+    /// capped tmpfs each for `/tmp` and `/dev/shm`; its job directory is `HOME` and the only
+    /// writable place. It does not get: any home directory, any other user's files, the
+    /// host's mounts, the host's system-information tree, the host's runtime directories or
+    /// sockets, or any variable from the server's environment (`--clearenv` plus a fixed
+    /// minimal set). Network is off entirely (`--unshare-net`), so nothing of the owner's is
+    /// readable inside it by construction and none of his can reach the report the run
+    /// writes. Memory, the process count, CPU and the wall clock are enforced on the run as
+    /// one transient systemd *scope* of the user manager (`MemoryMax`/`TasksMax`/`CPUQuota`
+    /// from [`PilotCaps`] and `RuntimeMaxSec` from the run timeout); the largest single file
+    /// stays an `RLIMIT_FSIZE` (`prlimit`), and the total bytes the job directory may hold
+    /// are bounded by a host-side supervisor that stops the run and removes the directory.
+    /// This is what a pinned pilot run of a stranger's repository gets (TC-C043). It is
+    /// **never selected by configuration** — [`DelegateConfig::load`] refuses it, because
+    /// the fence is chosen per run by the code that starts a pinned pilot — and no API agent
+    /// runs under it (those need network and their own state dir).
     Locked,
     /// No isolation (tests). Code tasks are refused in this mode.
     None,
 }
 
-/// Caps for an [`Isolation::Locked`] pilot run: a clean clone with no network, held
-/// down by a memory, process-count and CPU quota on its group, a per-file write limit
-/// and a total write bound. A runaway guard for untrusted code, not a budget; ignored
-/// by [`Isolation::Bwrap`] and [`Isolation::None`].
+/// Caps for an [`Isolation::Locked`] pilot run: a filesystem built for it and no network,
+/// held down by a memory, process-count and CPU quota on its group, a per-file write limit,
+/// size-capped tmpfses and a total write bound. A runaway guard for untrusted code, not a
+/// budget; ignored by [`Isolation::Bwrap`] and [`Isolation::None`].
 /// Memory, the process count and CPU are applied to the run's systemd *scope* (as
-/// a group); the per-file and tmpfs limits are `RLIMIT_FSIZE` and a bwrap tmpfs,
-/// and the total the job directory may hold is a host-side supervisor. Time is
-/// capped separately by [`DelegateConfig::timeout`] (the engine's `ajob.timeout`),
-/// so it is not repeated here.
+/// a group); the per-file limit is `RLIMIT_FSIZE`, the tmpfs sizes are the `--size`
+/// bwrap puts on the run's `/tmp` and `/dev/shm`, and the total the job directory may
+/// hold is a host-side supervisor. The scope also carries the run's wall clock as
+/// `RuntimeMaxSec`, set from [`DelegateConfig::timeout`] (the engine's `ajob.timeout`),
+/// so stopping the scope stops the run however it changed its own process group
+/// (findings 3 and 6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PilotCaps {
@@ -60,7 +68,7 @@ pub struct PilotCaps {
     pub disk_mib: u64,
     /// Most processes / PIDs in the run's scope (`TasksMax`).
     pub max_pids: u64,
-    /// Size of the tmpfs mounted over the sandbox's `/tmp` and `/run/user`, MiB.
+    /// Size of each tmpfs the locked run mounts over `/tmp` and `/dev/shm`, MiB.
     pub tmpfs_mib: u64,
     /// Total bytes the run's job directory may hold before the supervisor stops
     /// the run and removes the directory (the possible overshoot of one poll

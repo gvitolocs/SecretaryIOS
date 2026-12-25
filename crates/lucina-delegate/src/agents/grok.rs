@@ -339,12 +339,15 @@ mod tests {
     #[tokio::test]
     async fn the_locked_kind_is_refused() {
         let g = Grok::new(GrokConfig::default(), reqwest::Client::new(), None);
+        // A test-owned directory, never the shared `/tmp`: the run is refused before it
+        // touches it, but a test must not build a job in a location it does not own.
+        let t = tempfile::tempdir().unwrap();
         let job = AgentJob {
             job_id: "j".into(),
             kind: Kind::Research,
             prompt: "p".into(),
-            workdir: PathBuf::from("/tmp"),
-            writable: PathBuf::from("/tmp"),
+            workdir: t.path().to_path_buf(),
+            writable: t.path().to_path_buf(),
             timeout: Duration::from_secs(1),
             max_turns: 1,
             resume_session: None,
@@ -378,7 +381,11 @@ mod tests {
         ], "nextBeforeSeq": 10}});
         let (c, e) = thread_page(&v);
         assert!(c.is_none());
-        let bot: Vec<String> = e.iter().filter(|e| is_bot_entry(e)).map(entry_text).collect();
+        let bot: Vec<String> = e
+            .iter()
+            .filter(|e| is_bot_entry(e))
+            .map(entry_text)
+            .collect();
         assert_eq!(bot, vec!["pong"]);
     }
 

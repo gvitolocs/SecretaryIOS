@@ -15,9 +15,13 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use lucina_delegate::config::PilotCaps;
-use lucina_delegate::sandbox::{bwrap_args, pilot_bwrap_args, pilot_command, Mounts};
+use lucina_delegate::sandbox::{
+    bwrap_args, pilot_bwrap_args, pilot_command, Mounts, PILOT_ETC_RO, PILOT_SYSTEM_RO,
+    PILOT_SYSTEM_SYMLINKS,
+};
 
 /// The home directories a run never sees, in the order `bwrap_args` hides them.
 const HIDDEN: [&str; 13] = [
@@ -161,7 +165,11 @@ fn the_argv_of_every_isolation_kind_is_exact() {
     plain.drain((i - 1)..(i + 5));
     assert_eq!(bwrap_args(&workdir, &job, &Mounts::default()), plain);
 
-    // ---- Isolation::Locked: only ever tighter, and it binds no agent state ----
+    // ---- Isolation::Locked: a filesystem **built for the run**, not the host's with
+    // pieces hidden. There is no `--ro-bind / /`: only the system tree (if present) is
+    // bound read-only, the merged-`/usr` symlinks are recreated, the configuration
+    // allowlist is bound one file at a time (only those that exist), the run gets a fresh
+    // sized `/tmp` and `/dev/shm`, and its job directory is the only writable place.
     let caps = PilotCaps {
         mem_mib: 256,
         disk_mib: 64,
@@ -170,16 +178,55 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         scratch_total_mib: 48,
         cpu_percent: 150,
     };
-    let mut fence = head(true);
-    fence.extend(scratch(Some(16 * 1024 * 1024)));
-    fence.extend(socket_binds());
-    fence.extend(hidden());
-    fence.extend(credentials());
+    // The same existence filters the builder uses: a system directory bound only if it is
+    // a real directory, an allowlist file bound only if it resolves at all.
+    let real_dir = |p: &str| std::fs::canonicalize(p).is_ok_and(|x| x.is_dir());
+    let real_any = |p: &str| std::fs::canonicalize(p).is_ok();
+    let size = (16u64 * 1024 * 1024).to_string();
+    let mut fence: Vec<String> = vec![
+        "--die-with-parent".into(),
+        "--new-session".into(),
+        "--unshare-user".into(),
+        "--disable-userns".into(),
+        "--unshare-ipc".into(),
+        "--unshare-pid".into(),
+        "--unshare-uts".into(),
+        "--unshare-cgroup".into(),
+        "--unshare-net".into(),
+        "--cap-drop".into(),
+        "ALL".into(),
+    ];
+    for d in PILOT_SYSTEM_RO {
+        if real_dir(d) {
+            fence.extend(["--ro-bind".into(), (*d).into(), (*d).into()]);
+        }
+    }
+    for (target, link) in PILOT_SYSTEM_SYMLINKS {
+        fence.extend(["--symlink".into(), (*target).into(), (*link).into()]);
+    }
+    fence.extend([
+        "--proc".into(),
+        "/proc".into(),
+        "--dev".into(),
+        "/dev".into(),
+    ]);
+    fence.extend([
+        "--size".into(),
+        size.clone(),
+        "--tmpfs".into(),
+        "/dev/shm".into(),
+    ]);
+    for f in PILOT_ETC_RO {
+        if real_any(f) {
+            fence.extend(["--ro-bind".into(), (*f).into(), (*f).into()]);
+        }
+    }
+    fence.extend(["--size".into(), size, "--tmpfs".into(), "/tmp".into()]);
     fence.extend([
         "--bind".into(),
         s(&job),
         s(&job),
-        // Finding 11: nothing the delegate process carries survives this.
+        // Finding 11: an empty environment plus a fixed minimal set.
         "--clearenv".into(),
         "--setenv".into(),
         "PATH".into(),
@@ -198,18 +245,30 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         s(&workdir),
     ]);
     assert_eq!(pilot_bwrap_args(&workdir, &job, &mounts, &caps), fence);
+    // The rule above every other: a bind of the root appears nowhere in it.
+    let fence_joined = fence.join(" ");
+    assert!(!fence_joined.contains("--ro-bind / /"), "{fence_joined}");
+    assert!(
+        fence_joined.contains("/dev/shm"),
+        "sized shm: {fence_joined}"
+    );
 
     // ---- The whole locked command: scope, fence, per-file cap, program ----
     let mut full = vec![
         "systemd-run".to_owned(),
         "--user".into(),
         "--scope".into(),
+        // A unique unit so a stop reaches exactly this run, and its own wall clock so the
+        // scope, not the delegate, ends the run (finding 3).
+        "--unit=lucina-pilot-1-0.scope".into(),
         "-p".into(),
         "MemoryMax=268435456".into(),
         "-p".into(),
         "TasksMax=32".into(),
         "-p".into(),
         "CPUQuota=150%".into(),
+        "-p".into(),
+        "RuntimeMaxSec=120".into(),
         "--".into(),
         "bwrap".into(),
     ];
@@ -229,6 +288,8 @@ fn the_argv_of_every_isolation_kind_is_exact() {
         &workdir,
         &job,
         &mounts,
+        "lucina-pilot-1-0.scope",
+        Duration::from_secs(120),
         &caps,
     );
     assert_eq!(argv, full);
