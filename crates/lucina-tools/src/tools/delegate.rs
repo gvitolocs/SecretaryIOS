@@ -6,6 +6,8 @@
 //! answer; otherwise the answer arrives as a timeline card.
 //! `delegation_jobs` lists the recent jobs; `delegation_cancel` stops a running one ("stop them").
 
+use std::time::Duration;
+
 use lucina_delegate::engine::chat_result;
 use lucina_delegate::{AgentId, Kind, Origin, Request, StartOutcome};
 use schemars::JsonSchema;
@@ -13,6 +15,15 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{schema_for, Ctx, SideEffect, Tool, ToolError, ToolResult};
+
+/// The time budget of a tool that starts a delegation (`ask_*`, `delegate`):
+/// it must cover the self-review the engine runs *inside* `start()` (default
+/// `judge_timeout_secs` 25) and the inline wait for a quick answer
+/// (default `inline_wait_secs` 20), plus a margin, so the call returns its own
+/// "still running, it will post here" answer instead of being cut off by the
+/// 30 s default of the tool loop (TC-C037 §2.4). It is deliberately NOT the
+/// global `PER_TOOL_TIMEOUT`: the other tools keep their 30 s.
+pub const DELEGATION_TIME_LIMIT: Duration = Duration::from_secs(50);
 
 /// The delegation tools (never offered on Lucina MCP turns).
 pub const DELEGATION_TOOLS: &[&str] = &[
@@ -118,8 +129,9 @@ async fn run(
         resume_job: None,
     };
     let lang = lucina_delegate::types::guess_lang(&req.task);
-    // Leave the turn time to answer: wait at most 20 s here.
-    let wait = d.inline_wait().min(std::time::Duration::from_secs(20));
+    // The call must return inside its own `time_limit` so the tool loop never cuts it off: the
+    // self-review runs inside `start()`, so only the time still left after it goes to the wait.
+    let began = std::time::Instant::now();
     match d.start(req).await {
         StartOutcome::Refused(r) => Ok(json!({
             "status": "refused",
@@ -133,25 +145,30 @@ async fn run(
                 json!("You decided not to delegate (see why). Answer yourself if you can.");
             Ok(v)
         }
-        StartOutcome::Started(mut s) => match s.wait(wait).await {
-            Some(job) => {
-                let mut v = chat_result(&job);
-                v["instruction"] = json!(if job.fallback.is_some() {
-                    "Relay the answer and say plainly which agent answered and why the one asked did not (see fallback)."
-                } else if job.note_slug.is_some() {
-                    "Relay the answer briefly, say which agent gave it, and that the full answer is in Notes."
-                } else {
-                    "Relay the answer, saying which agent gave it."
-                });
-                Ok(v)
+        StartOutcome::Started(mut s) => {
+            // Leave the turn time to answer: wait at most 20 s, and never past this call's budget.
+            let left = DELEGATION_TIME_LIMIT.saturating_sub(began.elapsed());
+            let wait = d.inline_wait().min(Duration::from_secs(20)).min(left);
+            match s.wait(wait).await {
+                Some(job) => {
+                    let mut v = chat_result(&job);
+                    v["instruction"] = json!(if job.fallback.is_some() {
+                        "Relay the answer and say plainly which agent answered and why the one asked did not (see fallback)."
+                    } else if job.note_slug.is_some() {
+                        "Relay the answer briefly, say which agent gave it, and that the full answer is in Notes."
+                    } else {
+                        "Relay the answer, saying which agent gave it."
+                    });
+                    Ok(v)
+                }
+                None => {
+                    let mut v = chat_result(&s.job);
+                    v["status"] = json!("running");
+                    v["instruction"] = json!("Still working: tell the owner you asked this agent and the answer will appear in the chat when ready. Do not invent the answer.");
+                    Ok(v)
+                }
             }
-            None => {
-                let mut v = chat_result(&s.job);
-                v["status"] = json!("running");
-                v["instruction"] = json!("Still working: tell the owner you asked this agent and the answer will appear in the chat when ready. Do not invent the answer.");
-                Ok(v)
-            }
-        },
+        }
     }
 }
 
@@ -186,6 +203,9 @@ macro_rules! ask_tool {
             }
             fn side_effect(&self) -> SideEffect {
                 SideEffect::Delegate
+            }
+            fn time_limit(&self, _: &Value) -> Duration {
+                DELEGATION_TIME_LIMIT
             }
             fn summarize(&self, args: &Value) -> String {
                 summarize($name, args)
@@ -242,6 +262,9 @@ impl Tool for DelegateTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::Delegate
+    }
+    fn time_limit(&self, _: &Value) -> Duration {
+        DELEGATION_TIME_LIMIT
     }
     fn summarize(&self, args: &Value) -> String {
         summarize("delegate", args)
@@ -429,6 +452,32 @@ mod tests {
         }
     }
 
+    /// Answers only after the tool's inline wait has passed: the job is still running when the call
+    /// returns, which is the case the delegation time limit exists for (TC-C037 §2.4).
+    struct Slow;
+
+    #[async_trait::async_trait]
+    impl Agent for Slow {
+        fn id(&self) -> AgentId {
+            AgentId::Grok
+        }
+        fn supports(&self, k: Kind) -> bool {
+            k != Kind::Code
+        }
+        async fn backend(&self) -> Result<String, String> {
+            Ok("mock".into())
+        }
+        async fn run(&self, _: &AgentJob) -> Result<AgentReply, String> {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(AgentReply {
+                text: "too late for this call".into(),
+                session: None,
+                turns: 1,
+                backend: "mock".into(),
+            })
+        }
+    }
+
     fn ctx(dir: &std::path::Path, origin: crate::Origin) -> (Ctx, Arc<Mutex<Vec<String>>>) {
         let mut cfg = DelegateConfig::load(None, dir).unwrap();
         cfg.sandbox_root = dir.join("sb");
@@ -448,6 +497,74 @@ mod tests {
             Ctx::new(Arc::new(env), "web", "s1").with_origin(origin),
             seen,
         )
+    }
+
+    /// The self-review on, a very short inline wait and an agent that keeps
+    /// working: the call returns while the job runs (TC-C037 §2.4).
+    fn ctx_running(dir: &std::path::Path) -> Ctx {
+        let mut cfg = DelegateConfig::load(None, dir).unwrap();
+        cfg.sandbox_root = dir.join("sb");
+        cfg.isolation = lucina_delegate::config::Isolation::None;
+        cfg.judge = true;
+        cfg.inline_wait_secs = 1;
+        let judge = lucina_llm::ScriptedModel::new();
+        judge.push_text(
+            r#"{"goal":"g","risk":"low","reversible":true,"why":"ok","decision":"act"}"#,
+        );
+        let d = Delegator::new(
+            cfg,
+            vec![Arc::new(Slow)],
+            Some(Arc::new(judge)),
+            Arc::new(NullSink),
+            chrono_tz::Europe::Rome,
+        );
+        let mut env = ToolEnv::new(dir, chrono_tz::Europe::Rome);
+        env.delegator = Some(Arc::new(d));
+        Ctx::new(Arc::new(env), "web", "s1").with_origin(crate::Origin::Owner)
+    }
+
+    #[test]
+    fn a_call_that_starts_a_delegation_gets_the_wider_budget() {
+        // The ask-* tools and the router must outlast the inline judge and the
+        // start of the job; the read/cancel tools keep the loop's default.
+        for t in [
+            AskClaudeTool.time_limit(&json!({"task": "x"})),
+            AskGrokTool.time_limit(&json!({"task": "x"})),
+            AskChatgptTool.time_limit(&json!({"task": "x"})),
+            DelegateTool.time_limit(&json!({"task": "x", "kind": "research"})),
+        ] {
+            assert_eq!(t, DELEGATION_TIME_LIMIT);
+        }
+        assert!(DELEGATION_TIME_LIMIT > crate::agent::PER_TOOL_TIMEOUT);
+        assert_eq!(
+            DelegationJobsTool.time_limit(&json!({})),
+            crate::agent::PER_TOOL_TIMEOUT
+        );
+        assert_eq!(
+            DelegationCancelTool.time_limit(&json!({"job": "abcdef"})),
+            crate::agent::PER_TOOL_TIMEOUT
+        );
+    }
+
+    #[tokio::test]
+    async fn a_job_still_running_returns_the_wait_answer_not_a_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx_running(dir.path());
+        let out = AskGrokTool
+            .call(
+                json!({"task": "ultime notizie su Rust", "kind": "research"}),
+                &c,
+            )
+            .await
+            .expect("the call returns inside its own budget, never a tool timeout");
+        assert_eq!(out["status"], "running");
+        assert!(out["jobId"].as_str().is_some_and(|s| !s.is_empty()));
+        let instruction = out["instruction"].as_str().unwrap();
+        assert!(instruction.contains("appear in the chat"), "{instruction}");
+        assert!(!out.to_string().contains("TOOL_TIMEOUT"));
+        // The job is still owned by the delegator and posts its card later.
+        let jobs = DelegationJobsTool.call(json!({}), &c).await.unwrap();
+        assert_eq!(jobs["jobs"][0]["status"], "running");
     }
 
     #[tokio::test]
