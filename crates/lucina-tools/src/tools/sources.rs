@@ -433,14 +433,39 @@ impl Tool for ResolveSourceTool {
     /// The `what`/`read` being asked for, never the query: a summary is read by
     /// more than the turn that asked for it.
     fn summarize(&self, args: &Value) -> String {
-        let what = args.get("what").and_then(Value::as_str).unwrap_or("?");
-        match args.get("read").and_then(Value::as_str) {
-            Some(read) => format!("resolve_source {what} read {read}"),
-            None => format!("resolve_source {what}"),
+        // The agent loop writes this line to the owner's timeline *before* the
+        // registry validates the arguments, and nothing downstream clips it, so it is
+        // built from the tool's own words only: through the enums, a short value only,
+        // and `?` for anything that is not one of their variants. The `query` is not
+        // read here at all, because the query is content the agent just shared.
+        fn short(v: Option<&Value>) -> Option<&Value> {
+            v.filter(|v| v.is_string() && v.as_str().is_none_or(|s| s.len() <= 32))
+        }
+        let what = short(args.get("what"))
+            .and_then(|v| What::deserialize(v.clone()).ok())
+            .map(|w| w.as_str());
+        let read = short(args.get("read"))
+            .and_then(|v| Read::deserialize(v.clone()).ok())
+            .map(|r| r.as_str());
+        match (args.get("read"), read) {
+            (Some(_), None) => format!("resolve_source {} read ?", what.unwrap_or("?")),
+            (_, Some(read)) => format!("resolve_source {} read {read}", what.unwrap_or("?")),
+            (None, None) => format!("resolve_source {}", what.unwrap_or("?")),
         }
     }
 
-    async fn call(&self, args: Value, _ctx: &Ctx) -> ToolResult {
+    async fn call(&self, args: Value, ctx: &Ctx) -> ToolResult {
+        // One exit for every diagnostic this tool can produce: an error is a
+        // model-facing string like any other, and no future arm of `lookup` can forget
+        // it by returning a raw `ToolError` (finding 6).
+        self.lookup(args, ctx).await.map_err(remote_error)
+    }
+}
+
+impl ResolveSourceTool {
+    /// One lookup, from validated arguments to a bounded answer. Every diagnostic it
+    /// returns goes through [`remote_error`] at the exit of [`Tool::call`].
+    async fn lookup(&self, args: Value, _ctx: &Ctx) -> ToolResult {
         let a: ResolveArgs = super::args_for("resolve_source", args)?;
         // §4.2's headline input: the owner pasted a link that was cut off, so it
         // arrives as `github.com/Symbolia-Assur...`. Normalize it to the prefix
