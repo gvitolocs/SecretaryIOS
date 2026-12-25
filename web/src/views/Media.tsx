@@ -1,7 +1,9 @@
 import { A } from "@solidjs/router";
 import { createEffect, createMemo, createResource, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { formatTime, mediaApi, type MediaItem, type MediaKind, type SubtitleTrack } from "../api/player";
-import { BackIcon, CloseIcon, ExitFullscreenIcon, FilmIcon, FullscreenIcon, MicIcon, SearchIcon } from "../components/Icons";
+import { usePlayOnTv } from "../api/screens";
+import { ContextMenu, menuMode } from "../components/ContextMenu";
+import { BackIcon, CloseIcon, ExitFullscreenIcon, FilmIcon, FullscreenIcon, MicIcon, SearchIcon, TvIcon } from "../components/Icons";
 import { onFocusModeChange, setFocusMode } from "../lib/focusMode";
 import {
   Card,
@@ -180,6 +182,19 @@ export function Player() {
   onMount(() => onCleanup(attachElement(surface)));
   const item = () => media.current();
   const tracks = () => media.info()?.subtitles ?? [];
+  // "Play on TV" (TC-C049): the film from the second it is at. The screen takes it over from there, so once it has
+  // answered this player goes quiet — the owner is watching it on the other screen now, not on two at once.
+  const cast = usePlayOnTv(
+    () => {
+      const it = item();
+      if (!it || it.kind !== "video") return null;
+      const ms = Math.round(media.position() * 1000);
+      return { kind: "video", item: it.id, scope: "films", album: it.album, positionMs: ms > 0 ? ms : undefined };
+    },
+    () => {
+      if (media.playing()) toggle();
+    },
+  );
 
   // Full screen is "full tab" (owner, 2026-10-31): the video fills the page edge to edge, the player's header and
   // footer step aside and the controls float over the picture. Inside Secretary Code the shell's focus mode also
@@ -315,6 +330,20 @@ export function Player() {
           <span class="media-player__title">{item()?.title}</span>
           {subtitleSelect()}
           {speedSelect()}
+          <Show when={cast.available()}>
+            <button
+              type="button"
+              class="media-text-btn"
+              disabled={cast.disabled() || cast.busy()}
+              aria-haspopup={cast.screens().length > 1 ? "menu" : undefined}
+              aria-expanded={cast.screens().length > 1 ? cast.picking() : undefined}
+              onClick={(e) => cast.press(e.currentTarget, menuMode(), item()?.title)}
+            >
+              <TvIcon /> {t("screens.cast")}
+            </button>
+            <ContextMenu request={cast.menu()} actions={cast.rows(t("screens.offline"), <TvIcon />)} label={t("screens.choose")} onClose={cast.close} />
+            <Show when={cast.notice()}>{(notice) => <span class="media-muted">{t(notice().key, notice().params)}</span>}</Show>
+          </Show>
           <Show when={item()?.kind === "video"}>
             <button type="button" class="media-icon-btn" aria-label={t("media.fullScreen")} title={`${t("media.fullScreen")} (F)`} onClick={enterFull}>
               <FullscreenIcon />
