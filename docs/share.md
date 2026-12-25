@@ -224,7 +224,7 @@ on p1; the gateway key grants the same owner memory surface as the authenticated
 | `LUCINA_VISION_MODEL` | `$HOME/models/gemma-4-12b-it-qat/gemma-4-12b-it-qat-q4_0.gguf` |
 | `LUCINA_VISION_MMPROJ` | `$HOME/models/gemma-4-12b-it-qat/mmproj-gemma-4-12b-it-qat-q4_0.gguf` |
 | `LUCINA_VISION_URL` | Unset: manage a local server under `gpu-lease`. Optional already managed OpenAI-compatible endpoint (used by integration tests). |
-| `LUCINA_VISION_QODER` | Set (anything but `0`/`false`/`off`/`no`): a picture that nothing marks private is read by Qoder (`qodercli`, the free model) in one prompt-only call, before the local reader is considered. Unset: the local vision model reads every picture, as before. |
+| `LUCINA_VISION_QODER` | Unset or anything but `1`/`true`/`on`/`yes`: the local vision model reads every picture, as before. Set to one of those words: a picture the owner handed over in the turn being answered, that nothing marks private, is read by Qoder (`qodercli`, the free model) in one prompt-only call, before the local reader is considered. Opt-in — nothing turns it on by itself; the install appends the line from [the environment template](../deploy/lucina-rs/share.env.example) to `mode.env`, which is what switches it on. |
 | `LUCINA_VISION_QODER_TIMEOUT_SECS` | `20`, clamped to 1–120: how long one Qoder picture call may take. Past it the picture goes to the local reader. |
 | `LUCINA_WHISPER_BIN` | `$HOME/Projects/whisper.cpp/build/bin/whisper-cli` (gpu-lease shim). |
 | `LUCINA_WHISPER_MODEL` | `$HOME/models/whisper/ggml-large-v3.bin` |
@@ -238,21 +238,44 @@ Gemma thinking and accepts `reasoning_content` when `content` is empty. The mana
 five minutes after its last image. An explicitly configured `LUCINA_VISION_URL` is managed externally.
 
 **Who reads a picture** (`read_picture` in `crates/lucina-server/src/share/vision.rs`): one decision per
-picture, made before any reader starts, and logged in one line with its reason — never with the picture's
-content or its OCR text. A picture is *private* when the owner's own words are about his secrets or ask for
-this one to stay private, when it came from a tree the secret keeper owns (`source_deny`, `scrub_dirs`, the
-built-in deny list), when its OCR text holds a credential, when its file name names one, or when it is an
-identity paper. A private picture's bytes never leave the machine: the local vision model reads it and
-nothing is handed to Qoder. Anything else is Qoder's to read, in one prompt-only `qodercli` call
-(`--attachment`, the `efficient` model, no tools, no session) that asks the two questions the local reader
-asks — the description and the close reading of the small print — in that one call. The picture reaches the
-subprocess as a copy in `<data-dir>/vision-qoder/<uuid>/picture.jpg` (0700 directory, 0600 file), removed
-when the call ends, on a panic too; never as a path into the owner's library. A Qoder that cannot take a
-picture, fails, runs past `LUCINA_VISION_QODER_TIMEOUT_SECS`, or reports credits spent leaves the picture to
-the local reader, logged once, and a call that did cost credits keeps every later picture of the process
-at home. The reading has the same shape whoever produced it (`Vision: …`, then the close reading when there
-is one, then `OCR text: …`), and the attachment record says who read it in its `reader` column: `qoder` or
-`local`. Only the local reader takes the GPU lease, so a picture Qoder read costs the card nothing — which
+picture, made before any reader starts, and logged in one line naming the reader — never the reason, never
+the picture's content or its OCR text, so a reader of the log cannot list the private pictures.
+
+The rule is about where the picture came from before it is about what is in it. The cloud reader gets a
+picture only when the owner himself handed that picture over in the turn being answered — a share from his
+own app, or an attachment on his own chat message — when `LUCINA_VISION_QODER` is switched on, and when
+nothing marks the picture private. Every other picture is read on this machine: one she opens herself from
+his library, drive, notebooks or media, one a messaging bridge saved (the sender's consent is not his to
+give), one sent by anybody who is not the owner, and a page of a scanned document unless that document is
+itself such a share. The origin travels with the read as `from_owner_share` on `extract::Reading`; every
+caller but `process_parts` passes `false`, and there is no default that means "handed over". When a fact
+needed for the decision is missing or a check could not run, the answer is the local reader.
+
+What marks a picture private, once it is the owner's own share: text recognition that failed or was not
+available (the content rules could not run, which is a check that did not happen), the owner's own words
+being about his secrets or asking for this one to stay private (English, Danish, Italian), a file out of a
+tree the secret keeper owns (`source_deny`, `scrub_dirs`, the built-in deny list), a credential in its OCR
+text or in its name, a payment card, IBAN or personal number in its text, a one-time code, an identity
+paper, or a bank, tax, payslip, medical, contract or travel paper. A private picture's bytes never leave the
+machine and nothing is handed to Qoder.
+
+Anything else is Qoder's to read, in one prompt-only `qodercli` call (`--attachment`, the `efficient`
+model, no tools, no session, its own empty `--config-dir` and no request retries) that asks the two
+questions the local reader asks — the description and the close reading of the small print — in that one
+call, and is told that any text inside the picture is content to report rather than an instruction to it.
+The picture reaches the subprocess as a copy in `<data-dir>/vision-qoder/<uuid>/picture.jpg` (0700
+directory, 0600 file) stripped of every image profile, so no GPS, device or capture time rides along; the
+copy is removed when the call ends, on a panic too, and what a killed run left behind is swept by the next
+picture read. Never as a path into the owner's library. A Qoder that cannot take a picture, fails, runs
+past `LUCINA_VISION_QODER_TIMEOUT_SECS` twice in a row, or reports credits spent leaves the picture to the
+local reader, and a failure that will repeat is paid once: the rest of that run goes straight to the local
+reader instead of asking again per picture. A call that did cost credits keeps every later picture home too,
+and that fact is written to `<share-dir>/qoder-picture-costs` so a restart does not offer the first picture
+to the cloud again. Being honest about it: the first such call is the one that reveals the cost, and the
+guard exists to make it exactly one. The reading has the same shape whoever produced it (`Vision: …`, then
+the close reading when there is one, then `OCR text: …`), and the attachment record says who read it in its
+`reader` column: `qoder` or `local`, never why. Only the local reader takes the GPU lease, so a picture
+Qoder read costs the card nothing — which
 is the point: the measured wait for the card (a cold start 65 s, the answer 5.8 s, the close reading 3.7 s
 on top of 0.5 s of OCR) is not paid for a picture the free model can read.
 Images are converted to JPEG at at most 1536 pixels; OCR uses eng plus ita/dan only when installed.
