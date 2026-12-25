@@ -267,6 +267,17 @@ describe("the button's state", () => {
     expect(alone.menu()).toBeNull();
   });
 
+  it("names its rows the same way wherever the list is opened", async () => {
+    gateway({});
+    const cast = controller(() => REQ);
+    await vi.waitFor(() => expect(cast.available()).toBe(true));
+    expect(cast.rows("Offline").map((r) => [r.label, r.disabled])).toEqual([
+      ["Living Room TV", false],
+      ["Kitchen · Offline", true],
+    ]);
+    expect(cast.rows("Offline")[0]!.id).toBe("plug_chromecast");
+  });
+
   it("forgets the last answer when the item changes, as it does in a viewer that pages", async () => {
     gateway({ ok: true, state: "playing", item: "itm_up" });
     let cast!: ReturnType<typeof usePlayOnTv>;

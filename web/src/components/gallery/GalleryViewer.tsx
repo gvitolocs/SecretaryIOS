@@ -416,7 +416,7 @@ function ViewerBody(props: GalleryViewerProps & { onStackPick?: (stack: Stack, i
           disabled={cast.disabled() || cast.busy()}
           aria-haspopup={cast.screens().length > 1 ? "menu" : undefined}
           aria-expanded={cast.screens().length > 1 ? cast.picking() : undefined}
-          onClick={(e) => cast.press(e.currentTarget, menuMode(), item().title || item().origin.filename)}
+          onClick={(e) => cast.press(e.currentTarget, menuMode(), item().title || item().origin.filename || undefined)}
         >
           <TvIcon />
         </button>

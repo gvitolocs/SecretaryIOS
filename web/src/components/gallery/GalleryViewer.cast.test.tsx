@@ -7,7 +7,7 @@ import { resetScreens } from "../../api/screens";
 import { setLocale } from "../../i18n";
 import { setImageCoreForTests } from "../../lib/imageCore";
 import { details, galleryItem } from "../../test/galleryFixtures";
-import { stubFetch } from "../../test/fetch";
+import { stubFetch, type Call } from "../../test/fetch";
 import { GalleryViewer } from "./GalleryViewer";
 import { resetPhotoInfoCaches } from "./PhotoInfo";
 
@@ -64,7 +64,7 @@ async function castButton() {
   return within(bar).findByRole("button", { name: /Play on TV/ });
 }
 
-const playedOn = (calls: { url: string }[]) => calls.find((c) => c.url.startsWith("/v1/screens/"))!;
+const playedOn = (calls: Call[]) => calls.find((c) => c.url.startsWith("/v1/screens/"))!;
 
 beforeEach(() => {
   setLocale("en");
