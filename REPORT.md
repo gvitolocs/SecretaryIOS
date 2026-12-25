@@ -3,8 +3,9 @@
 Change: TC-C038. Lead: TC. Run: TC-R143.
 Branch `tc-c038-qoder-first`, base `2c4ba897`. Host nezopt, workspace
 `/home/nez/Projects/.worktrees/SecretaryIOS/tc-c038-qoder-first`; every build through `bq run --class long`,
-`TMPDIR=$HOME/scratch/tmp`. Two commits: the model side (`crates/lucina-llm`) and the turn side
-(`crates/lucina-server`, the docs). No secret was read or printed: this lane works with setting names only.
+`TMPDIR=$HOME/scratch/tmp`. Two commits: `ecf90190` the model side (`crates/lucina-llm`) and `d398985b` the turn
+side (`crates/lucina-server`, the docs, and the two accessors `FreeChain::names` and `QoderFree::model_name` the
+server side needs). No secret was read or printed: this lane works with setting names only.
 This file is the repo-root `REPORT.md`, which carries one lane's report at a time; the version here replaced
 LA-C122's, and that text stays in git history.
 
@@ -154,7 +155,7 @@ and no key handling changed.
 
 ## Files
 
-**`crates/lucina-llm/`** (commit 1)
+**`crates/lucina-llm/`** (`ecf90190`, except the two accessors named above, which are in `d398985b`)
 - `src/chain.rs` — `FreeChain`, the free chain asked in order, legs wrapped, `names()` for the start line.
 - `src/qoder.rs` — `Tier`, the ambient tier, the hard model and hard deadline, the credit guard made
   edge-triggered, `model_name()` for the log line.
@@ -165,7 +166,7 @@ and no key handling changed.
   HTTP servers and fake `qodercli` scripts (POSIX `sh` for everything added here, python where the file already had
   python — which is what the Verification section's 13 are).
 
-**`crates/lucina-server/`** (commit 2)
+**`crates/lucina-server/`** (`d398985b`)
 - `src/config.rs` — `ModelProvider::Qoder` as the default, its parse arm, `label()`, `active_model()`.
 - `src/jev_route.rs` — the `difficulty` question, `HARD_MIN`/`hard_min()`, `difficulty_enabled()`, `tier_of()`,
   `log_turn_tier()`, `judge_difficulty()`, two tests.
