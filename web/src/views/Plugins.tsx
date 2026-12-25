@@ -2,7 +2,8 @@ import { useNavigate } from "@solidjs/router";
 import { createResource, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import { toApiError } from "../api/client";
 import { listPlugins, removePlugin, type CatalogPlugin, type InstalledPlugin, type PluginsList } from "../api/plugins";
-import { AgentsIcon, BookIcon, BulbIcon, BubbleIcon, CheckCircleIcon, CodeIcon, ComputerIcon, DotsIcon, DriveIcon, FilmIcon, GamepadIcon, GridIcon, HangerIcon, InstagramIcon, LinkIcon, ListIcon, LockIcon, MicIcon, NoteIcon, NotebookIcon, PagesIcon, ParcelIcon, PhoneIcon, PixivIcon, PlugIcon, PulseIcon, QrIcon, SpeakerIcon, StoreIcon, TrashIcon } from "../components/Icons";
+import { AgentsIcon, BookIcon, BulbIcon, BubbleIcon, CheckCircleIcon, CodeIcon, ComputerIcon, DotsIcon, DriveIcon, FilmIcon, GamepadIcon, GridIcon, HangerIcon, InstagramIcon, LinkIcon, ListIcon, LockIcon, MicIcon, NoteIcon, NotebookIcon, PagesIcon, ParcelIcon, PhoneIcon, PixivIcon, PulseIcon, QrIcon, SpeakerIcon, StoreIcon, TrashIcon } from "../components/Icons";
+import { storePluginIcon } from "../components/pluginIcons";
 import { ContextMenu, menuMode, type MenuRequest } from "../components/ContextMenu";
 import { EmptyState, Page, PageGrid, PageHeader, useWide } from "../components/page";
 import { t } from "../i18n";
@@ -250,7 +251,7 @@ export default function PluginsView() {
           onClick={() => !gestures.held() && navigate(`/plugins/${plugin.id}`)}
         >
           <span class="plugin-icon">
-            <PlugIcon />
+            {storePluginIcon(plugin.icon)}
             <Show when={pluginOffline(plugin, catalog())}>
               <span class="plugin-dot" role="img" aria-label={t("plugins.offline")} />
             </Show>

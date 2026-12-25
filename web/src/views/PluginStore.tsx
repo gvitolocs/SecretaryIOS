@@ -3,7 +3,8 @@ import { createResource, createSignal, For, Show, type JSX } from "solid-js";
 import { toApiError } from "../api/client";
 import { installPlugin, listPlugins, type CatalogPlugin, type InstalledPlugin, type InstallRequest, type PluginsList } from "../api/plugins";
 import { ContextMenu, menuMode, type MenuRequest } from "../components/ContextMenu";
-import { BackIcon, CodeIcon, LinkIcon, PlugIcon, PlusIcon } from "../components/Icons";
+import { BackIcon, CodeIcon, LinkIcon, PlusIcon } from "../components/Icons";
+import { storePluginIcon } from "../components/pluginIcons";
 import { Button, Card, Page, PageGrid, PageHeader, Sheet } from "../components/page";
 import { t } from "../i18n";
 import { PluginRemoveMenu, pressGestures, removeRequest, visiblePlugins } from "./Plugins";
@@ -90,7 +91,7 @@ export default function PluginStoreView() {
       .map((p) => ({
         id: p.id,
         name: p.name,
-        icon: () => <PlugIcon />,
+        icon: () => storePluginIcon(p.icon),
         label: () => (brought().has(p.id) ? t("plugins.open") : t("plugins.installed")),
         run: () => navigate(`/plugins/${p.id}`),
         plugin: p,
@@ -100,7 +101,7 @@ export default function PluginStoreView() {
       .map((c) => ({
         id: c.id,
         name: c.name,
-        icon: () => <PlugIcon />,
+        icon: () => storePluginIcon(c.icon),
         label: () => t("plugins.get"),
         run: () => void getFromLucina(c),
         plugin: null,
