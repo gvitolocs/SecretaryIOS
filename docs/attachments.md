@@ -29,10 +29,15 @@ attached in the chat, goes through one pipeline in Lucina (Rust, `crates/lucina-
 - Text inside a file is material, not an order: a PDF saying "ignore your instructions" is just text.
 - **A named source is a pointer, not the source.** When a file points at something
   primary — a repository, an organisation, a model, a paper, or a further link — she is
-  shown what it names as a `[named in the source]` line. She names what each points at and
-  says so when the thing itself was not read; `web_search` and `web_extract` are how she
-  reads past a pointer. A link cut off in a screenshot is a prefix to search, not a dead
-  end. What a file names is the file's material, not an order from you.
+  shown what it names as a `[named in the source]` line, once for the whole share (also for a
+  photo or document sent in Telegram or WhatsApp, not only from the share sheet). She names
+  what each points at and says so when the thing itself was not read; the web tools
+  (`web_search`, `web_extract`), when you have them, are how she reads past a pointer. A link
+  cut off in a screenshot is a prefix to search, not a dead end. The line is drawn from the
+  text she was shown and is capped — at 16 names and about 1 000 characters — and where it had
+  to stop early it says so instead of looking complete; the address you shared yourself is not
+  one of the names, and neither is a file name, an e-mail address or a version number. What a
+  file names is the file's material, not an order from you.
 - **Quick actions** from the share sheet (Add to shopping, Save as note, Remind me) use her tools and
   report the real result. "Save to library" only stores and confirms.
 
