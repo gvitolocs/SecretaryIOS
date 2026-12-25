@@ -1,8 +1,8 @@
 import type { FeatureDictionary } from "../types";
 
-// "Play on TV" (api/screens.ts, views/Films.tsx, views/Media.tsx, components/PhotoViewer.tsx): the button that
-// asks a screen in the house to play what is on screen here. One feature's words, because the button, its list
-// of screens and its answer lines are the same thing wherever it appears.
+// "Play on TV" (api/screens.ts, views/Films.tsx, views/Media.tsx, components/gallery/GalleryViewer.tsx): the
+// button that asks a screen in the house to play what is on screen here. One feature's words, because the button,
+// its list of screens and its answer lines are the same thing wherever it appears.
 
 const en = {
   cast: "Play on TV",
