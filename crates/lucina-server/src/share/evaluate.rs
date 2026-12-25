@@ -182,9 +182,11 @@ const MAX_HOST: usize = 253;
 /// Longest the whole `[named in the source]` line is allowed to be.
 const MAX_LINE: usize = 1_000;
 
-/// An optional scheme and `www.`, an ASCII host ending in a lettered suffix, a port that
-/// is not taken for the end of the host, then a path that stops at whitespace, at
-/// sentence punctuation and at a query or fragment (`?#=&%` are never part of a name).
+/// An optional scheme and `www.`, a host of letters and digits ending in a lettered suffix
+/// (case-insensitive folding lets a non-ASCII letter in at the head, so the scan keeps only
+/// an ASCII host), a port that is not taken for the end of the host, then a path that stops
+/// at whitespace, at sentence punctuation and at a query or fragment (`?#=&%` are never
+/// part of a name).
 const URL_PATTERN: &str = concat!(
     r"(?i)(?P<scheme>https?://)?(?:www\.)?",
     r"(?P<host>[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.[a-z]{2,})",
@@ -213,14 +215,17 @@ fn public_suffixes() -> &'static HashSet<&'static str> {
     SET.get_or_init(|| PUBLIC_SUFFIXES.iter().copied().collect())
 }
 
-/// `sub.github.com` is GitHub; `notgithub.com` is not. No allocation: this runs once
-/// per match of a scan over a whole page.
+/// `sub.github.com` is GitHub; `notgithub.com` is not. Bytes and no allocation: this runs
+/// once per match of a scan over a whole page, and a byte compare has no character
+/// boundary to land in the middle of.
 fn is_on(host: &str, names: &[&str]) -> bool {
+    let host = host.as_bytes();
     names.iter().any(|n| {
-        host == *n
+        let n = n.as_bytes();
+        host == n
             || (host.len() > n.len() + 1
                 && host.ends_with(n)
-                && &host[host.len() - n.len() - 1..host.len() - n.len()] == ".")
+                && host[host.len() - n.len() - 1] == b'.')
     })
 }
 
@@ -271,6 +276,13 @@ pub fn candidate_sources(text: &str) -> Vec<Candidate> {
             .name("host")
             .map(|h| h.as_str().to_ascii_lowercase())
             .unwrap_or_default();
+        // `(?i)` folds a literal class with Unicode simple case folding, so a letter
+        // outside ASCII that folds into `a-z` (`ſ`, `Ｋ`, `ı`) can stand at the head of a
+        // match and `to_ascii_lowercase` leaves it as it is. Such a host is a lookalike of
+        // a real one — it is never named, and nothing downstream slices its bytes.
+        if !host.is_ascii() {
+            continue;
+        }
         let scheme = caps.name("scheme").is_some();
         let path = caps.name("path").map(|p| p.as_str()).unwrap_or("");
         let named = scheme || !path.is_empty();
@@ -983,6 +995,86 @@ mod tests {
             let c = candidate_sources(text);
             assert_eq!(c[0].kind, SourceKind::User, "{text:?} → {c:?}");
         }
+    }
+
+    /// Review 2 finding 1: no text makes the extractor panic. The host class is folded
+    /// case-insensitively, so a letter outside ASCII that folds into `a-z` stands at the
+    /// head of a match, and every rule then slices, trims and labels around it. These are
+    /// the shapes a screenshot, an OCR line or a pasted page can hold — the assertion is
+    /// only that the call returns.
+    #[test]
+    fn no_text_makes_the_extractor_panic() {
+        for text in [
+            "",
+            " ",
+            ".",
+            "/",
+            "..",
+            "…",
+            // Letters outside ASCII sitting against a dot or a slash.
+            "read ſgithub.com/x",
+            "read Ｋgithub.com/x",
+            "https://gıthub.com/foo",
+            "https://münchen.de/artikel",
+            "read ɡithub.com/foo",
+            "загрузи github.com/foo сейчас",
+            "https://例子.测试/路径",
+            "https://xn--e1afmkfd.xn--p1ai/тест",
+            // Combining marks, joined and zero-width.
+            "a͠b͏c͍.͓c͔o͕m͖/͗x",
+            "github\u{200d}.com/foo",
+            "github\u{feff}.com/foo",
+            "x\u{0301}.co\u{0301}m/y\u{0301}",
+            // Right-to-left, alone and against a host.
+            "\u{200f}github.com/foo\u{200f}",
+            "\u{202a}https://example.com/\u{202c}קרא\u{202c}",
+            "مرحبا.com/x",
+            // Emoji and pictographs against the class.
+            "🔗 github.com/foo 🚀",
+            "🇩🇰.com/🇩🇰",
+            "https://.com/",
+            "https://com./",
+            // Tokens past every cap.
+            &format!("https://{}com/{}", "segment.".repeat(200), "q".repeat(5000)),
+            &format!("{}github.com/x", "ō".repeat(4000)),
+            &format!("doi 10.{}/{}", "9".repeat(4000), "z".repeat(4000)),
+            &format!("arXiv:{}", "1".repeat(4000)),
+            "10../..//..",
+            "10.0/0",
+            "0000.0000v99999999999999999999",
+            "\n\t\u{0}\u{1b}[0mhttps://a.com/x\u{0}",
+        ] {
+            let c = candidate_sources(text);
+            assert!(c.len() <= MAX_CANDIDATES, "{text:?} → {c:?}");
+            for x in &c {
+                let _ = x.label();
+                let _ = serde_json::to_string(x);
+            }
+            let _ = named_in_source(text);
+        }
+    }
+
+    /// Review 2 finding 1: a letter that folds into the ASCII class is a lookalike, so the
+    /// host it heads is not named at all — not as a guess, and not as a certain source.
+    #[test]
+    fn a_host_that_folds_out_of_ascii_is_not_named() {
+        for text in [
+            "read ſgithub.com/x",
+            "read Ｋgithub.com/x",
+            "https://gıthub.com/foo",
+            "read ﬆhub.com/foo",
+        ] {
+            assert!(candidate_sources(text).is_empty(), "not a host: {text:?}");
+            assert!(named_in_source(text).is_none(), "no line for {text:?}");
+        }
+        // The ordinary accents an owner's page does carry are untouched.
+        assert_eq!(
+            candidate_sources("Netto www.netto.dk/indkoeb")
+                .first()
+                .map(|c| c.host.as_deref()),
+            Some(Some("netto.dk")),
+            "a Danish host with a Danish word around it is still named"
+        );
     }
 
     #[test]
