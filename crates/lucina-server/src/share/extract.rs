@@ -383,11 +383,6 @@ async fn image_close(
         }
         None => format!("Vision: {description}\nOCR text:\n{text}"),
     };
-    // A source named inside a screenshot was never seen as one (§2.2): the image's
-    // own text is scanned here so the truncated link reaches the turn as a candidate.
-    if let Some(named) = super::evaluate::named_in_source(&x.text) {
-        x.text.push_str(&named);
-    }
 }
 
 /// This much OCR text (a screenshot, a page) is worth answering from at once when the GPU is taken.
@@ -1034,10 +1029,6 @@ pub(super) async fn read(
                 x.title = Some(title.clone());
             }
             x.text = clip(&format!("{title}\n{text}"), MAX_TEXT);
-            // A fetched page may itself point elsewhere: name what it points at (§2.2).
-            if let Some(named) = super::evaluate::named_in_source(&x.text) {
-                x.text.push_str(&named);
-            }
             x.structured = serde_json::json!({
                 "url": url,
                 "host": reqwest::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_owned)),
@@ -1411,6 +1402,35 @@ mod tests {
             x.warnings
         );
         assert!(x.text.contains("Vision: a receipt photo"), "{}", x.text);
+    }
+
+    /// Review findings 1, 2, 10 and 12, at a production call site: what a part keeps is
+    /// only what was read. The named sources are rendered when the share's message is
+    /// built, so nothing derived is stored or indexed, and no clip can cut the list away.
+    #[tokio::test]
+    async fn an_image_part_keeps_only_what_was_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::AppState::build(crate::Config::for_data_dir(dir.path()), None).unwrap();
+        let mut x = Extracted::new("image");
+        image_close(
+            &st,
+            &mut x,
+            "a screenshot of a repository page",
+            "github.com/ggerganov/llama.cpp",
+            &dir.path().join("x.vision.jpg"),
+            ShareTiming::silent(),
+        )
+        .await;
+        assert!(
+            x.text.contains("github.com/ggerganov/llama.cpp"),
+            "the read text stays: {}",
+            x.text
+        );
+        assert!(
+            !x.text.contains("[named in the source]"),
+            "a derived line must not be folded into stored, indexed text: {}",
+            x.text
+        );
     }
 
     /// The release through a real call site: the read of a long document summarizes with the local text
