@@ -560,6 +560,12 @@ pub fn looks_like_generate_image(text: &str) -> bool {
         || re!(r"\b(comfyui|txt2img|image gen)\b", "i").test(&text)
 }
 
+/// A message about the reminders he already has rather than a new one: delete it, move it, correct
+/// it ("cancella i promemoria di oggi", "the reminder you sent was wrong").
+pub fn names_a_reminder_change(text: &str) -> bool {
+    re!(r"(?<![\p{L}\p{N}_])(?:cancel|delete|remove|clear|edit|change|move|snooze|postpone|wrong|cancella|elimina|rimuovi|sposta|modifica|rimanda|sbagliat[oaie]|slet|fjern|ændr|ændre|flyt|udsæt|forkert)(?![\p{L}\p{N}_])", "iu").test(text)
+}
+
 pub fn looks_like_reminder_list(text: &str) -> bool {
     let text = text.to_lowercase();
     if looks_like_travel_info(&text) {
@@ -571,7 +577,7 @@ pub fn looks_like_reminder_list(text: &str) -> bool {
         return false;
     }
     // "Cancella i promemoria di oggi", "the reminder you sent was wrong": not a list request.
-    if re!(r"(?<![\p{L}\p{N}_])(?:cancel|delete|remove|clear|edit|change|move|snooze|postpone|wrong|cancella|elimina|rimuovi|sposta|modifica|rimanda|sbagliat[oaie]|slet|fjern|ændr|ændre|flyt|udsæt|forkert)(?![\p{L}\p{N}_])", "iu").test(&text) {
+    if names_a_reminder_change(&text) {
         return false;
     }
     if re!(r"(plans?\s+for\s+(the\s+)?day|what(?:'s| is)\s+on\s+(today|oggi)|anything\s+scheduled|cosa\s+ho\s+(in\s+)?programma\s+(oggi|today|stasera)|agenda\s+(di\s+)?oggi|promemoria\s+(per\s+)?oggi|reminders?\s+(for\s+)?today|scheduled\s+(for\s+)?today|have\s+i\s+got\s+anything)", "i").test(&text) {
@@ -593,14 +599,42 @@ pub fn looks_like_reminder_list(text: &str) -> bool {
         && !re!(r"^(?:\d{4}-\d{2}-\d{2}|\d{1,2}\s+[a-z]+\s+\d{4})\s*[—–-]", "i").test(text.trim())
 }
 
-/// A text that asks something rather than asking for something done: a `?` anywhere, or a question
-/// word leading it. Auxiliaries are deliberately not question words here — "kan du minde mig om
-/// …" and "puoi dirmi …" are requests, and a request loses its reminder to no rule.
+/// A message that *names* a reminder, or a timer, in so many words: the explicit forms of
+/// [`looks_like_reminder_request`]. Kept apart because naming a reminder wins over any punctuation —
+/// "puoi ricordarmi alle 18:00 di pagare la bolletta?" is a request wearing a question mark, and
+/// losing it is worse than mis-guessing one (2026-12-25, TC-C044 review F1).
+pub fn names_a_reminder(text: &str) -> bool {
+    looks_like_timer(text)
+        || re!(
+            r"(remind me|set a reminder|schedule a reminder|ricordami|ricordarmi|avvisami|mi ricorda|mi ricordi (alle|di|che devo)|mandami un promemoria|promemoria (per|domani|alle)|husk(e)? at|(?<![\p{L}\p{N}_])påmind(?![\p{L}\p{N}_]))",
+            "i"
+        )
+        .test(text)
+        // A bare "promemoria" beside a clock time names a reminder whatever its punctuation; on its
+        // own the word also matches "cancella i promemoria di oggi", which is about the ones he has.
+        || (re!(r"(?<![\p{L}\p{N}_])promemoria(?![\p{L}\p{N}_])", "i").test(text)
+            && re!(r"\b(?:alle|at)\s+\d{1,2}[:.]\d{2}\b", "i").test(text)
+            && !names_a_reminder_change(text))
+}
+
+/// A text that asks something rather than asking for something done, in either of two shapes, each
+/// of which needs the other half of a question:
+/// - a `?` on a text that names no reminder (a named reminder is a request, [`names_a_reminder`]);
+/// - a question word opening a real question, i.e. followed within a clause by a copula or
+///   auxiliary: "when does the hub list it", not "when you get a chance, call the plumber". A
+///   leading wh-word alone opens a conditional or adverbial clause in English and Italian.
+///
+/// Bare auxiliaries are deliberately not question words — "kan du minde mig om det" and "puoi
+/// dirmi …" are requests, and Italian asks with intonation only, so it needs the `?`
+/// (`jev_yesno.rs:110`).
 pub fn looks_like_question(text: &str) -> bool {
+    if names_a_reminder(text) {
+        return false;
+    }
     text.contains('?')
         || re!(
-            r"^(?:who|what|whats|when|where|why|how|whether|which|chi|cosa|che|quale|quali|quanto|quanta|quando|perche'|perché|come|hvem|hvad|hva|hvornår|hvoår|hvorfor|hvordan|hvor)(?![\p{L}\p{N}_])",
-            "i"
+            r"^(?:who|what|whats|when|where|why|how|whether|which|chi|cosa|che|quale|quali|quanto|quanta|quando|perche'|perché|come|hvem|hvad|hva|hvornår|hvoår|hvorfor|hvordan|hvor)(?![\p{L}\p{N}_]).{0,20}?(?<![\p{L}\p{N}_])(?:is|are|was|were|does|did|do|can|could|hai|har|er|blev|è|sono|può)(?![\p{L}\p{N}_])",
+            "is"
         )
         .test(text.trim())
 }
@@ -618,19 +652,17 @@ pub fn looks_like_reminder_request(text: &str) -> bool {
     {
         return false;
     }
-    if looks_like_timer(text) {
-        return true;
-    }
-    if re!(r"(remind me|set a reminder|schedule a reminder|ricordami|avvisami|mi ricordi (alle|di|che devo)|mandami un promemoria|promemoria (per|domani|alle))", "i").test(text) {
+    if names_a_reminder(text) {
         return true;
     }
     if re!(r"\b(?:alle|at)\s+\d{1,2}[:.]\d{2}\b", "i").test(text) {
         // Bare times are useful for notes to self, but timestamps in reports
         // must not schedule reminders (including short reports).
+        // D5(i) relative clause ("take the pills that arrive at 18:00"): not built (TC-C044 report 2).
         let trimmed = text.trim();
         let starts_with_time = re!(r"^(?:alle|at)\s+\d{1,2}[:.]\d{2}\b", "i").test(trimmed);
         let report = re!(
-            r"(?<![\p{L}\p{N}_])(?:applied|fixed|did|done|was|were|happened|finished|started|restarted|deployed|added|returned|since|ho|abbiamo|hai|ha|è stato|sono stat[oi]|fatto|risolto|sistemato|applicato|finito|shared|posted|published|sent|said|wrote|asked|told|condivis[oa]|pubblicat[oa]|inviat[oa]|dett[oa]|scritt[oa]|chiest[oa]|var|blev|havde|sendte|skrev|spurgte)(?![\p{L}\p{N}_])",
+            r"(?<![\p{L}\p{N}_])(?:applied|fixed|did|done|was|were|happened|finished|started|restarted|deployed|added|returned|since|ho|abbiamo|hai|è stato|sono stat[oi]|fatto|risolto|sistemato|applicato|finito|shared|posted|published|sent|said|wrote|asked|told|ha (?:condivis|pubblicat|dett|scritt|mess|inviat)[oaie]|condivis[oa]|pubblicat[oa]|inviat[oa]|dett[oa]|scritt[oa]|chiest[oa]|var|blev|havde|sendte|skrev|spurgte)(?![\p{L}\p{N}_])",
             "i"
         )
         .test(text);
@@ -728,7 +760,12 @@ mod tests {
         assert!(!looks_like_reminder_request(
             "the model card he shared on iOS at 13:51 today"
         ));
-        // A question word leading it, with no report word to help.
+        // A question word opening a real question, with no report word to help: this is the case the
+        // new gate is for. `did` was already in the old report list, so the next line pins the shape
+        // but proves nothing about the gate (TC-C044 review F10).
+        assert!(!looks_like_reminder_request(
+            "when does the hub list it at 13:51"
+        ));
         assert!(!looks_like_reminder_request(
             "when did the hub list it at 13:51"
         ));
@@ -751,6 +788,96 @@ mod tests {
         assert!(looks_like_question("when does it close"));
         assert!(!looks_like_question("post the news at 18:00"));
         assert!(!looks_like_question("kan du minde mig om det"));
+    }
+
+    /// The messages TC-C044 review F1 lists as lost by the 2026-12-25 gate, all reminders again:
+    /// naming a reminder outranks the punctuation, a clause opener is not a question, and the
+    /// Italian *has* is not a report verb.
+    #[test]
+    fn a_reminder_that_names_itself_outranks_the_question_gate() {
+        for t in [
+            "puoi ricordarmi alle 18:00 di pagare la bolletta?",
+            "when you get a chance, call the plumber at 09:00",
+            "when the shop opens at 09:00, buy the stamps",
+            "come da accordi, pagare le bollette alle 18:00",
+            "quanto prima, comprare il pane alle 10:00",
+            "how about we leave at 07:30 tomorrow",
+            "Anna ha il dentista alle 17:00",
+            "Giulia ha scuola alle 08:00",
+            "kan du huske at ringe til tandlægen at 17:00?",
+            "quando puoi, paga il bollo alle 18:00",
+            "påmind mig om at ringe kl 09:00",
+        ] {
+            assert!(looks_like_reminder_request(t), "{t}");
+        }
+        // A question or report that merely contains a clock time stays out of the reminder rule.
+        for t in [
+            "is that the post you shared on iOS at 13:51 today?",
+            "che cosa è successo alle 18:00",
+            "hun var her at 17:30",
+        ] {
+            assert!(!looks_like_reminder_request(t), "{t}");
+        }
+    }
+
+    /// `names_a_reminder`: the explicit forms, including the Danish ones and a bare `promemoria`
+    /// beside a time — and not the messages that are about the reminders he already has.
+    #[test]
+    fn naming_a_reminder_beats_punctuation_and_word_order() {
+        for t in [
+            "ricordami alle 18:30 di chiamare la mamma",
+            "puoi ricordarmi alle 18:00 di pagare la bolletta?",
+            "mi ricordi alle 09:00 di firmare il foglio",
+            "kan du huske at ringe til tandlægen at 17:00?",
+            "påmind mig om at ringe kl 09:00",
+            "promemoria alle 18:00 di pagare la bolletta",
+            "Timer 20 minutes",
+        ] {
+            assert!(names_a_reminder(t), "{t}");
+        }
+        for t in [
+            "cancella i promemoria di oggi",
+            "non tutti i promemoria, solo quelli di oggi",
+            "the reminder you sent was wrong",
+            "is that the post you shared on iOS at 13:51 today?",
+        ] {
+            assert!(!names_a_reminder(t), "{t}");
+        }
+    }
+
+    /// `looks_like_question` asks for a question word *and* a verb after it: a wh-word alone opens a
+    /// conditional or adverbial clause in English and Italian, and Italian asks with intonation
+    /// only, so it needs the `?` (`jev_yesno.rs:110`).
+    #[test]
+    fn a_clause_opener_is_not_a_question() {
+        for t in [
+            "when you get a chance, call the plumber at 09:00",
+            "come da accordi, pagare le bollette alle 18:00",
+            "quando puoi, paga il bollo alle 18:00",
+            "how about we leave at 07:30 tomorrow",
+            "post the news at 18:00",
+            "kan du minde mig om det",
+        ] {
+            assert!(!looks_like_question(t), "{t}");
+        }
+        for t in [
+            "when does the hub list it at 13:51",
+            "che cosa è successo alle 18:00",
+            "is that the post you shared on iOS at 13:51 today?",
+            "hvad har jeg i kalenderen kl 09:00 i morgen",
+        ] {
+            assert!(looks_like_question(t), "{t}");
+        }
+        // A message that names a reminder is a request wearing question words, not a question.
+        assert!(!looks_like_question(
+            "promemoria alle 09:00 di chiamare il dentista?"
+        ));
+        assert!(!looks_like_question(
+            "alle 09:00 chiamare il dentista, rammi un promemoria?"
+        ));
+        assert!(!looks_like_question(
+            "puoi ricordarmi alle 18:00 di pagare la bolletta?"
+        ));
     }
 
     #[test]
