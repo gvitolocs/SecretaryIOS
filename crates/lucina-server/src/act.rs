@@ -240,20 +240,33 @@ pub fn brief(message: &str, device_channel: &str) -> String {
 }
 
 /// The pilot run's brief (TC-C043 §3-f/§4.6). A single clean clone of one external
-/// repository at a pinned commit, under [`lucina_delegate::config::Isolation::Locked`]
-/// (no network, capped memory/disk/PIDs), that runs only what the author ships and
-/// writes `report.md`. Unlike [`brief`] this is not a device request and names no
-/// machine: it is the one fenced test the evaluation may start on its own. The
-/// stop-and-report rule mirrors §3-f's brief ("do not install anything; if you need
-/// money, credentials or a network egress that is not a package fetch, stop and
-/// report") — under `Locked` even a package fetch has no network, so the honest
-/// instruction is to stop rather than try to route around the fence.
+/// repository at a pinned commit, under [`lucina_delegate::config::Isolation::Locked`],
+/// that runs only what the author ships and writes `report.md`. Unlike [`brief`] this is
+/// not a device request and names no machine: it is the one fenced test the evaluation may
+/// start on its own.
+///
+/// The text says what the fence really is, in the words `sandbox::pilot_command` builds it
+/// with: no network, no GPU device, no credentials or host git config, an empty start
+/// environment but PATH/LANG/HOME, memory/PIDs/CPU capped for the run as a *group*, a
+/// per-file size limit, and a total-bytes supervisor that stops the run and deletes its
+/// directory. Nothing is claimed that is not enforced (finding 4) — in particular
+/// `report.md` is the run's only artifact, and no wall-clock cap is named here because the
+/// timeout is the caller's, not the fence's.
+///
+/// The stop-and-report rule mirrors §3-f's brief ("do not install anything; if you need
+/// money, credentials or a network egress that is not a package fetch, stop and report") —
+/// under `Locked` even a package fetch has no network, so the honest instruction is to stop
+/// rather than try to route around the fence.
 pub fn pilot_brief(task: &str, url: &str, sha: &str) -> String {
     let mut out = String::new();
     out.push_str(
         "You are an agent Lucina started to test whether one claim about an external project is true. \
-         This is a pilot run: a single clean clone at a fixed commit, in a scratch directory with no \
-         network access and capped memory, disk and process count.\n\n",
+         This is a pilot run: a single clean clone at a fixed commit in a scratch directory, behind a \
+         fence. There is no network at all and no GPU device; no credential, no agent state and no host \
+         configuration is visible, and the environment starts empty apart from PATH, LANG and HOME. The \
+         run is capped as a whole in memory, process count and CPU, a single file cannot grow past its \
+         size limit, and if the run writes past its total byte budget it is stopped and its directory \
+         deleted.\n\n",
     );
     out.push_str("The claim to test:\n");
     out.push_str(task.trim());
@@ -262,8 +275,11 @@ pub fn pilot_brief(task: &str, url: &str, sha: &str) -> String {
          with no remote — read it, and run only what the author ships as a test or demo. Never assume the \
          clone is newer than `{sha}`; the commit you were given is the thing under test.\n\n"
     ));
-    out.push_str("Hard rules (the run is fenced in: no network, capped memory and disk):\n");
-    out.push_str("- Write your findings to `report.md` in the working directory; that file is the only artifact.\n");
+    out.push_str(
+        "Hard rules (what the fence actually holds you to: no network, no GPU, capped memory, \
+         processes, CPU and bytes written):\n",
+    );
+    out.push_str("- Write your findings to `report.md` in the working directory; that file is the run's only artifact.\n");
     out.push_str("- Do not install anything (no pip, npm, apt or other host packages) and change nothing outside the working directory.\n");
     out.push_str("- If you need money, a credential or a password, a network egress, or a host install to continue, STOP: write what blocked you and what would unblock it into `report.md`. Do not try to get around the fence.\n");
     out.push_str("- Never write into one of the owner's repositories (there is no remote here, and none should be added).\n");
@@ -758,6 +774,16 @@ mod tests {
         assert!(b.contains("no remote"), "nothing to push back to");
         assert!(b.contains("report.md"), "the artifact");
         assert!(b.contains("no network"), "the fence");
+        // Finding 4: the brief says what the fence enforces, in those words. Not a
+        // "disk" limit, which nothing applies as such.
+        assert!(b.contains("no GPU"), "no card in the fence (finding 8)");
+        assert!(
+            b.contains("memory, process count and CPU")
+                && b.contains("size limit")
+                && b.contains("total byte budget"),
+            "{b}"
+        );
+        assert!(!b.contains("capped memory, disk"), "no invented disk cap");
         assert!(b.contains("Do not install"), "no installs");
         assert!(b.contains("STOP"), "stop and report on a boundary");
         assert!(b.contains("Kill nothing you did not start"));

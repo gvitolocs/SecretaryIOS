@@ -386,9 +386,10 @@ pub fn spreadsheet_prompt(
 
 /// The pilot job's prompt path (TC-C043 §4.6): [`crate::act::pilot_brief`] for a
 /// pinned clone of `url` at `sha`, run through [`sanitize_task_prompt`] exactly
-/// like `agent_task` and `cursor_task` (`act.rs:337`, `bot_hospital_repair`). The
-/// source URL and the sha reach the model and the agent, so injected Unicode that
-/// could disguise an instruction must refuse the whole prompt, not slip through.
+/// like `agent_task` and `cursor_task` (`act.rs:337`, `bot_hospital_repair`). All
+/// three of its parts — the claim text, the URL and the sha — reach the model and
+/// the agent, so injected Unicode that could disguise an instruction must refuse the
+/// whole prompt, not slip through on one of them.
 pub fn pilot_prompt(task: &str, url: &str, sha: &str) -> Result<String, String> {
     sanitize_task_prompt(&crate::act::pilot_brief(task, url, sha))
 }
@@ -407,9 +408,10 @@ mod tests {
         .unwrap();
         assert!(p.contains("deadbeef") && p.contains("https://github.com/o/r"));
         assert!(p.contains("report.md") && p.contains("no network"));
-        // The prompt an agent runs with is sanitized like the other task jobs: a
-        // bidi control smuggled into the url (which alone reaches the prompt text)
-        // refuses the whole prompt, not just the url.
+        // The prompt an agent runs with is sanitized like the other task jobs: a bidi
+        // control smuggled into any of the three parts — the claim text, the url and
+        // the sha are all interpolated into it (`act::pilot_brief`) — refuses the
+        // whole prompt, not just that part.
         assert!(pilot_prompt("x", "https://github.com/o\u{202E}/r", "deadbeef").is_err());
     }
 
