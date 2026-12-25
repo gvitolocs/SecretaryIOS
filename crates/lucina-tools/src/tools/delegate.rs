@@ -765,10 +765,12 @@ mod tests {
         let instruction = v["instruction"].as_str().unwrap();
         assert!(instruction.contains("Grok"), "{instruction}");
         assert!(!v.to_string().contains("TOOL_TIMEOUT"));
-        // What the cut path said matches the store, and the job is still there to be read.
+        // What the cut path said matches the store, and the job is still there to be read:
+        // `delegation_jobs` names it by its short id.
         let jobs = DelegationJobsTool.call(json!({}), &c).await.unwrap();
         assert_eq!(jobs["jobs"][0]["status"], "running");
-        assert_eq!(jobs["jobs"][0]["jobId"], v["jobId"]);
+        let short = &v["jobId"].as_str().unwrap()[..8];
+        assert_eq!(jobs["jobs"][0]["id"].as_str(), Some(short));
     }
 
     #[tokio::test]

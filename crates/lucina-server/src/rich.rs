@@ -432,7 +432,14 @@ mod tests {
                 use_model: true,
                 over_budget: false,
             },
-            composer(Duration::from_secs(5)),
+            // What is under test here is the retry, so the draft is put on the long side of the
+            // attempt rule (a short one is formatted once, which
+            // `a_short_draft_is_offered_one_attempt_and_a_long_one_two` covers).
+            Composer {
+                timeout: Duration::from_secs(5),
+                turn_left: None,
+                one_attempt_under: 0,
+            },
         )
         .await
         .unwrap();
@@ -736,7 +743,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ChatModel for SlowModel {
-        async fn complete(&self, _: ChatRequest) -> Result<ChatResponse, LlmError> {
+        async fn complete(&self, _: ChatRequest) -> Result<lucina_llm::ChatResponse, LlmError> {
             tokio::time::sleep(Duration::from_secs(30)).await;
             Err(LlmError::Timeout)
         }
@@ -772,8 +779,12 @@ mod tests {
         // The lead's rule for review F4: the ordinary short reply is formatted once, and the
         // retry is kept for the long answer where a rejected draft costs the owner structure.
         // Both are still capped by the turn (`the_composer_fits_inside_the_turn_it_is_formatting`).
-        let short = "Una frase qualsiasi che si ripete. ".repeat(4);
-        let long = "Una frase qualsiasi che si ripete. ".repeat(120);
+        // Both drafts are structured (a heading and a list), so neither is the short sentence the
+        // composer skips on its own: only their length differs, one side of the setting each.
+        let head = "# Inventario\n";
+        let short = format!("{head}{}", "- voce di prova\n".repeat(18));
+        let long = format!("{head}{}", "- voce di prova\n".repeat(160));
+        assert!(short.chars().count() < 1500 && long.chars().count() >= 1500);
         for (text, want) in [(short.as_str(), 1usize), (long.as_str(), 2)] {
             let s = Arc::new(ScriptedModel::new());
             // Not a v1 object either time: the composer retries only where it may.

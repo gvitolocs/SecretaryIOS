@@ -705,7 +705,7 @@ impl Finish {
 /// budget, not the ordinary turn's, and a turn that has its answer never pays
 /// 2 × `rich_compose_timeout` for a richer version that runs past its time and fails
 /// (TC-C037 §2.10).
-pub(super) fn loop_clock(
+fn loop_clock(
     f: &mut Finish,
     out: &agent::AgentOutcome,
     began: Instant,
