@@ -144,6 +144,10 @@ pub struct Config {
     pub mcp_owner_clients: Vec<String>,
     /// `LUCINA_RICH_COMPOSE_TIMEOUT_MS` (25000): one JSON-mode compose call.
     pub rich_compose_timeout: Duration,
+    /// `LUCINA_RICH_COMPOSE_ONE_ATTEMPT_UNDER_CHARS` (1500): a draft shorter than this is the
+    /// ordinary short reply and the composer asks once; a longer one gets the retry
+    /// (TC-C037 §2.10, review F4). Every attempt is capped by what the turn has left.
+    pub rich_compose_one_attempt_under_chars: usize,
     /// `LUCINA_VOICE_FAST_MIN` (0.85): Jev's confidence from which a voice turn takes a fast intent
     /// (`chat::voice_fast`, docs/lucinavoice-protocol.md section 6).
     pub voice_fast_min: f64,
@@ -591,6 +595,11 @@ impl Config {
             rich_compose_timeout: Duration::from_millis(
                 num("LUCINA_RICH_COMPOSE_TIMEOUT_MS", 25_000).max(1000),
             ),
+            rich_compose_one_attempt_under_chars: num(
+                "LUCINA_RICH_COMPOSE_ONE_ATTEMPT_UNDER_CHARS",
+                1500,
+            )
+            .max(1) as usize,
             voice_fast_min: get("LUCINA_VOICE_FAST_MIN")
                 .and_then(|v| v.trim().parse::<f64>().ok())
                 .filter(|v| (0.0..=1.0).contains(v))

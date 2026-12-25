@@ -318,10 +318,16 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
     )
     .await
     {
-        Ok(out) if !out.text.trim().is_empty() => super::effects_to_finish(
-            &ctx.effects(),
-            with_secret_sentence(&t.share_note, &lang, &out.text),
-        ),
+        Ok(out) if !out.text.trim().is_empty() => {
+            let mut f = super::effects_to_finish(
+                &ctx.effects(),
+                with_secret_sentence(&t.share_note, &lang, &out.text),
+            );
+            // The composer's ceiling is this loop's own remaining budget: a share turn runs far
+            // longer than an ordinary one, so it is not bounded by `turn_deadline` (review F5).
+            t.note_loop(&mut f, &out, cfg.deadline);
+            f
+        }
         Ok(out) => {
             // The empty-text outcome is where the agent's own deadline lands
             // (a cut loop returns no text): mark the turn over budget so the
@@ -334,7 +340,7 @@ pub(super) async fn run(t: &Turn<'_>, memory: &str) -> Finish {
                 ),
                 "share_error",
             );
-            f.over_budget = out.stop == agent::Stop::Deadline;
+            t.note_loop(&mut f, &out, cfg.deadline);
             f
         }
         Err(e) => {

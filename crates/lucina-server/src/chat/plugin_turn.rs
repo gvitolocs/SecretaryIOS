@@ -174,6 +174,7 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
     {
         Ok(out) if !out.text.is_empty() => {
             let mut f = Finish::reply(out.text.clone(), PRIVATE_ACTION);
+            t.note_loop(&mut f, &out, cfg.deadline);
             let calls = out.records.len();
             // No names or ids in the memo of the turn either.
             f.action_result = format!("[plugins {calls} call(s)]");

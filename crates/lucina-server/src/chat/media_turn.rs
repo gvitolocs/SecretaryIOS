@@ -307,6 +307,9 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
     {
         Ok(out) if !out.text.is_empty() => {
             let mut f = Finish::reply(out.text.clone(), "media");
+            // The picture turn runs longer than an ordinary one: its composer's ceiling is this
+            // loop's own remaining budget (review F5).
+            t.note_loop(&mut f, &out, cfg.deadline);
             let found = out.records.iter().filter(|r| r.name == "media").count();
             f.action_result = format!("[media {found} call(s)]");
             let lang = crate::rich::guess_language(&out.text, &t.message);

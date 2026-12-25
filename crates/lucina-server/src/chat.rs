@@ -661,6 +661,9 @@ struct Finish {
     /// The agent turn ran past its own deadline (`agent::Stop::Deadline`): the
     /// rich composer is skipped, not timed out (TC-C037 §2.10).
     over_budget: bool,
+    /// What the agent loop had left of its own deadline when it ended (`None`: this reply
+    /// did not come out of a loop). The composer bounds itself by it (§2.10, review F4).
+    turn_left: Option<Duration>,
 }
 
 impl Finish {
@@ -678,6 +681,7 @@ impl Finish {
             calendar_events: Vec::new(),
             agenda: None,
             over_budget: false,
+            turn_left: None,
         }
     }
 
@@ -692,6 +696,24 @@ impl Finish {
         f.extra.insert("blockedAction".into(), json!(blocked));
         f
     }
+}
+
+/// What an agent loop leaves for the composer, said in the one place that reads it (reviews F4,
+/// F5): `over_budget` when the loop ran past its own deadline, and `turn_left` — what was still
+/// inside that same deadline — which is the ceiling of every composer attempt. A loop with a
+/// longer deadline of its own (a share turn, a media turn) therefore gets the ceiling of *its*
+/// budget, not the ordinary turn's, and a turn that has its answer never pays
+/// 2 × `rich_compose_timeout` for a richer version that runs past its time and fails
+/// (TC-C037 §2.10).
+pub(super) fn loop_clock(
+    f: &mut Finish,
+    out: &agent::AgentOutcome,
+    began: Instant,
+    budget: Duration,
+) {
+    let spent = began.elapsed();
+    f.over_budget = out.stop == agent::Stop::Deadline || spent > budget;
+    f.turn_left = Some(budget.saturating_sub(spent));
 }
 
 /// `action` does not run for this turn: an agent's consult turn gets a plain answer in Lucina's words
@@ -824,9 +846,17 @@ struct Turn<'a> {
     share_note: String,
     /// `None`: the Secretary app.
     origin: Option<Arc<ChannelOrigin>>,
+    /// When this turn began: every loop under it reads its clocks from here (see
+    /// [`loop_clock`], TC-C037 §2.10).
+    began: Instant,
 }
 
 impl Turn<'_> {
+    /// The turn's own clock for the composer, after one of its agent loops (review F5: every
+    /// loop that can reach the composer says so here, with the deadline it ran under).
+    pub(super) fn note_loop(&self, f: &mut Finish, out: &agent::AgentOutcome, budget: Duration) {
+        loop_clock(f, out, self.began, budget);
+    }
     /// The meta that marks this turn's items as an agent's (none for the owner's own turn).
     fn agent_mark(&self) -> Meta {
         self.mcp.as_ref().map_or_else(Meta::default, |m| Meta {
@@ -1245,6 +1275,7 @@ async fn run_turn_scoped(
         share,
         share_note,
         origin,
+        began: Instant::now(),
     };
     // Secrets first, without the model: a fixed refusal for reveal requests
     // (MCP included), status and audit for the owner.
@@ -1422,16 +1453,19 @@ async fn run_turn_scoped(
             &t.message,
             &finish.action,
             &finish.action_result,
-            // Secrets replies are fixed texts, AU Find, caller and Jev yes/no answers keep their wording: no model rewrite.
-            !voice_fast_turn
-                && !finish.action.starts_with("secrets_")
-                && finish.action != au_turn::ACTION
-                && finish.action != callers_turn::ACTION
-                && finish.action != crate::jev_yesno::ACTION,
-            finish.over_budget,
+            How {
+                // Secrets replies are fixed texts, AU Find, caller and Jev yes/no answers keep their wording: no model rewrite.
+                use_model: !voice_fast_turn
+                    && !finish.action.starts_with("secrets_")
+                    && finish.action != au_turn::ACTION
+                    && finish.action != callers_turn::ACTION
+                    && finish.action != crate::jev_yesno::ACTION,
+                over_budget: finish.over_budget,
+                mcp: is_mcp,
+                turn_left: finish.turn_left,
+            },
             &finish.calendar_events,
             finish.agenda.as_ref(),
-            is_mcp,
         )
         .await
     };
@@ -1612,6 +1646,22 @@ fn calendar_finish(o: crate::bridges::Outcome) -> Finish {
     f
 }
 
+/// What the composer may do with a settled reply (review F10: named fields, never a row of
+/// positional booleans a call site can swap in silence — swapping two of them changes the
+/// owner's formatting and nothing complains).
+#[derive(Clone, Copy, Default)]
+struct How {
+    /// `false`: deterministic formatting only (a job result, a fixed wording).
+    use_model: bool,
+    /// The turn is over its budget: the composer is skipped, not timed out (TC-C037 §2.10).
+    over_budget: bool,
+    /// An MCP caller reads text: no bubbles, nothing cut.
+    mcp: bool,
+    /// What the turn had left of its own deadline: the ceiling of every compose attempt
+    /// (`None`: this reply did not come out of a turn that has one).
+    turn_left: Option<Duration>,
+}
+
 /// `LUCINA_RICH_REPLIES=true`: the reply as Lucina message format v1, plus the
 /// plain fallback text (timeline, `reply`, MCP callers, old clients) and the
 /// text to remember (without the button hints). Calendar events the reply
@@ -1624,16 +1674,12 @@ async fn rich_reply(
     user_text: &str,
     action: &str,
     action_result: &str,
-    use_model: bool,
-    // The turn already ran past its own budget (`agent::Stop::Deadline`): the
-    // composer is skipped, not timed out (TC-C037 §2.10).
-    over_budget: bool,
+    how: How,
     calendar_events: &[Value],
     agenda: Option<&crate::agenda::Agenda>,
-    mcp: bool,
 ) -> (Option<lucina_store::rich::RichMessage>, String, String) {
     // An MCP client is an agent reading text: no bubbles, no buttons, nothing cut.
-    if !st.cfg.rich_replies || mcp {
+    if !st.cfg.rich_replies || how.mcp {
         return (None, reply.to_owned(), reply.to_owned());
     }
     // An agenda: one sentence and the event cards, no model rewrite, no wall of text.
@@ -1658,10 +1704,15 @@ async fn rich_reply(
         user_text,
         action,
         action_result,
-        use_model,
-        over_budget,
+        use_model: how.use_model,
+        over_budget: how.over_budget,
     };
-    match crate::rich::compose(&st.model, draft, st.cfg.rich_compose_timeout).await {
+    let composer = crate::rich::Composer {
+        timeout: st.cfg.rich_compose_timeout,
+        turn_left: how.turn_left,
+        one_attempt_under: st.cfg.rich_compose_one_attempt_under_chars,
+    };
+    match crate::rich::compose(&st.model, draft, composer).await {
         Some(mut m) => {
             let final_text = m.plain_text(false);
             crate::places::add_calendar_places(&mut m, calendar_events, &final_text);
@@ -3314,9 +3365,18 @@ fn spawn_job(st: AppState, job: Job, plan: Value, message: String, memory: Strin
                 let (rich_msg, text) = if origin.is_some() {
                     (None, result.clone())
                 } else {
-                    let (rich_msg, text, _) =
-                        rich_reply(&st, &result, &message, &action, "", false, false, &[], None, false)
-                            .await;
+                    let (rich_msg, text, _) = rich_reply(
+                        &st,
+                        &result,
+                        &message,
+                        &action,
+                        "",
+                        // A job result keeps its wording, and no turn's clock bounds it.
+                        How::default(),
+                        &[],
+                        None,
+                    )
+                    .await;
                     (rich_msg, text)
                 };
                 let item = record(text, rich_msg.as_ref());
@@ -3912,6 +3972,7 @@ async fn tools_turn(
             Message::system(system),
             Message::user(Prompts::user_block(USER_LABEL, &memory_context, &message)),
         ];
+        let began = Instant::now();
         match agent::run(
             st.model.as_ref(),
             &registry,
@@ -3924,7 +3985,11 @@ async fn tools_turn(
         .await
         {
             Ok(out) if !out.text.is_empty() => {
-                let mut f = effects_to_finish(&ctx.effects(), out.text);
+                // `out` is read again below for the loop's clocks, so the text is cloned, not moved.
+                let mut f = effects_to_finish(&ctx.effects(), out.text.clone());
+                // What the loop's clocks say about the composer, from the one place that reads
+                // them (TC-C037 §2.10, reviews F4, F5).
+                loop_clock(&mut f, &out, began, agent_cfg.deadline);
                 if meshy_turn::after_agent(&st, &out.records, &message).await {
                     meshy_turn::mark_pending(&st, &mut f, &message);
                 }
@@ -3947,7 +4012,7 @@ async fn tools_turn(
                     .await
                     .unwrap_or_else(|e| fallback(&e));
                 let mut f = effects_to_finish(&ctx.effects(), reply);
-                f.over_budget = out.stop == agent::Stop::Deadline;
+                loop_clock(&mut f, &out, began, agent_cfg.deadline);
                 f
             }
             Err(_) => {
@@ -3982,14 +4047,17 @@ async fn tools_turn(
         &finish.action,
         &finish.action_result,
         // Secrets replies are fixed texts, AU Find, caller and Jev yes/no answers keep their wording: no model rewrite.
-        !finish.action.starts_with("secrets_")
-            && finish.action != au_turn::ACTION
-            && finish.action != callers_turn::ACTION
-            && finish.action != crate::jev_yesno::ACTION,
-        finish.over_budget,
+        How {
+            use_model: !finish.action.starts_with("secrets_")
+                && finish.action != au_turn::ACTION
+                && finish.action != callers_turn::ACTION
+                && finish.action != crate::jev_yesno::ACTION,
+            over_budget: finish.over_budget,
+            mcp,
+            turn_left: finish.turn_left,
+        },
         &finish.calendar_events,
         finish.agenda.as_ref(),
-        mcp,
     )
     .await;
     // The tools' own blocks and buttons (a Juno screenshot, an AU map), as on the JSON planner: they
@@ -4027,6 +4095,7 @@ async fn tools_turn(
         share: false,
         share_note: String::new(),
         origin: None,
+        began: Instant::now(),
     };
     remember_turn(&st, &t2, &finish.action, &remembered, &finish.action_result);
     let lucina_item = turn.record_lucina(
@@ -4343,5 +4412,112 @@ mod tests {
             "Ok".into(),
         );
         assert_eq!(both.meta.unwrap().kind.as_deref(), Some("shopping"));
+    }
+}
+
+#[cfg(test)]
+/// The wiring review F6 asks for: a loop's stop, the facts it leaves on its answer, and what the
+/// composer then does. `rich_reply` itself needs a whole `AppState`, so these go from the same
+/// fields to `rich::compose` directly.
+mod composer_clock_tests {
+    use super::*;
+    use lucina_llm::{ChatModel, ScriptedModel};
+
+    fn outcome(stop: agent::Stop) -> agent::AgentOutcome {
+        agent::AgentOutcome {
+            text: String::new(),
+            rounds: 12,
+            records: Vec::new(),
+            stop,
+            messages: Vec::new(),
+        }
+    }
+
+    const DRAFT: &str = "**Canali**\n- Telegram\n- Discord";
+
+    /// A draft as the composer sees it, with the facts one loop left behind.
+    async fn composed(f: &Finish) -> usize {
+        let s = Arc::new(ScriptedModel::new());
+        s.push_text(r#"{"bubbles":["ricco"]}"#);
+        let m: Arc<dyn ChatModel> = s.clone();
+        let draft = crate::rich::Draft {
+            text: DRAFT,
+            user_text: "canali",
+            action: "reply",
+            action_result: "",
+            use_model: true,
+            over_budget: f.over_budget,
+        };
+        let composer = crate::rich::Composer {
+            timeout: Duration::from_secs(5),
+            turn_left: f.turn_left,
+            one_attempt_under: 1500,
+        };
+        assert!(
+            crate::rich::compose(&m, draft, composer).await.is_some(),
+            "the reply goes out either way"
+        );
+        s.request_count()
+    }
+
+    #[tokio::test]
+    async fn a_loop_cut_at_its_deadline_leaves_the_composer_nothing_to_spend() {
+        // The share of TC-C037 §2.10 in numbers: 210 s of its own 480 s gone, the loop stopped at
+        // its deadline. The fact travels with the answer, and the model is never asked (F4, F5, F6).
+        let mut f = Finish::reply(
+            "I read the share but couldn't produce a reply.",
+            "share_error",
+        );
+        let long_ago = Instant::now() - Duration::from_secs(210);
+        loop_clock(
+            &mut f,
+            &outcome(agent::Stop::Deadline),
+            long_ago,
+            Duration::from_secs(480),
+        );
+        assert!(f.over_budget, "a loop at its deadline is over budget");
+        let left = f.turn_left.expect("a loop always leaves its clock");
+        assert!(
+            left > Duration::from_secs(260) && left < Duration::from_secs(270),
+            "the share's own remainder, not an ordinary turn's: {left:?}"
+        );
+        assert_eq!(composed(&f).await, 0, "over budget: no composer call");
+    }
+
+    #[tokio::test]
+    async fn a_loop_that_answered_in_time_keeps_its_rich_reply() {
+        // The control that makes the test above mean something: the same draft, with time left,
+        // is still formatted.
+        let mut f = Finish::reply("Fatto.", "reply");
+        loop_clock(
+            &mut f,
+            &outcome(agent::Stop::Answered),
+            Instant::now(),
+            Duration::from_secs(90),
+        );
+        assert!(!f.over_budget);
+        assert!(f.turn_left.unwrap() > Duration::from_secs(80));
+        assert_eq!(
+            composed(&f).await,
+            1,
+            "a turn in time asks once for a short draft"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_loop_with_no_budget_left_stops_the_composer_without_a_deadline_stop() {
+        // The other way the owner runs out of time: the loop answered, but the turn's budget went
+        // with it (planner fallbacks and slow providers do this).
+        let mut f = Finish::reply("Fatto.", "reply");
+        let long_ago = Instant::now() - Duration::from_secs(91);
+        loop_clock(
+            &mut f,
+            &outcome(agent::Stop::MaxRounds),
+            long_ago,
+            Duration::from_secs(90),
+        );
+        assert!(f.over_budget);
+        assert_eq!(f.turn_left, Some(Duration::ZERO));
+        assert_eq!(composed(&f).await, 0);
     }
 }

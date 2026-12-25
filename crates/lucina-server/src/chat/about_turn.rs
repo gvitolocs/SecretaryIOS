@@ -117,10 +117,12 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
     {
         Ok(out) if !out.text.is_empty() => {
             tracing::info!(calls = out.records.len(), "about-me turn");
-            Some(Finish::reply(out.text.clone(), ACTION).with(
+            let mut f = Finish::reply(out.text.clone(), ACTION).with(
                 format!("[about me: {} call(s)]", out.records.len()),
                 Some(Meta::kind("about_turn")),
-            ))
+            );
+            t.note_loop(&mut f, &out, cfg.deadline);
+            Some(f)
         }
         Ok(_) => None,
         Err(e) => {

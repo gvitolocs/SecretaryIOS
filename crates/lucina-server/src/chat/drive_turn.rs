@@ -131,10 +131,12 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
     {
         Ok(out) if !out.text.is_empty() => {
             let used = out.records.iter().filter(|r| r.name == "drive").count();
-            Some(Finish::reply(out.text, "drive").with(
+            let mut f = Finish::reply(out.text.clone(), "drive").with(
                 format!("[drive: {used} call(s)]"),
                 Some(Meta::kind("drive")),
-            ))
+            );
+            t.note_loop(&mut f, &out, cfg.deadline);
+            Some(f)
         }
         Ok(_) | Err(_) => None,
     }

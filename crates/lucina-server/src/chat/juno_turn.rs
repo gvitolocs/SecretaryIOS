@@ -583,7 +583,11 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
     remember(&t.session, Some(turn), now);
     keep_loop(&t.session, &t.message, opening, &run);
     match run {
-        Ok(out) if !out.text.is_empty() => Some(effects_to_finish(&ctx.effects(), out.text)),
+        Ok(out) if !out.text.is_empty() => {
+            let mut f = effects_to_finish(&ctx.effects(), out.text.clone());
+            t.note_loop(&mut f, &out, cfg.deadline);
+            Some(f)
+        }
         _ => None,
     }
 }

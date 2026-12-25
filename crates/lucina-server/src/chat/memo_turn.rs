@@ -111,6 +111,7 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
     {
         Ok(out) if !out.text.is_empty() => {
             let mut f = Finish::reply(out.text.clone(), "memos");
+            t.note_loop(&mut f, &out, cfg.deadline);
             let calls = out.records.iter().filter(|r| r.name == "memos").count();
             f.action_result = format!("[memos {calls} call(s)]");
             Some(f)

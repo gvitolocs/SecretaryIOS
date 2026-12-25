@@ -351,6 +351,7 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
     {
         Ok(out) if !out.text.is_empty() => {
             let mut f = Finish::reply(out.text.clone(), "meshy");
+            t.note_loop(&mut f, &out, cfg.deadline);
             if after_agent(st, &out.records, &t.message).await {
                 mark_pending(st, &mut f, &t.message);
             }

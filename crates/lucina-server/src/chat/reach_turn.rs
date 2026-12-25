@@ -224,7 +224,7 @@ pub(super) async fn try_turn(
         Ok(out) if !out.text.is_empty() => {
             let calls: Vec<String> = out.records.iter().map(|x| x.name.clone()).collect();
             tracing::info!(tools = ?calls, target = ?target.map(|x| x.as_str()), "reach turn");
-            Some(Finish::reply(out.text.clone(), ACTION).with(
+            let mut f = Finish::reply(out.text.clone(), ACTION).with(
                 format!(
                     "[reach: {}]",
                     if calls.is_empty() {
@@ -234,7 +234,9 @@ pub(super) async fn try_turn(
                     }
                 ),
                 Some(Meta::kind("reach")),
-            ))
+            );
+            t.note_loop(&mut f, &out, cfg.deadline);
+            Some(f)
         }
         Ok(_) => None,
         Err(e) => {

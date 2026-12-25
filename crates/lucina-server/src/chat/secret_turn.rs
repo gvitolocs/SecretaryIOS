@@ -109,10 +109,12 @@ pub(super) async fn try_turn(t: &Turn<'_>, memory: &str) -> Option<Finish> {
         Ok(out) if !out.text.is_empty() => {
             let calls = out.records.len();
             tracing::info!(calls, "secret turn");
-            Some(Finish::reply(out.text.clone(), ACTION).with(
+            let mut f = Finish::reply(out.text.clone(), ACTION).with(
                 format!("[secret request: {calls} call(s)]"),
                 Some(Meta::kind("secret_turn")),
-            ))
+            );
+            t.note_loop(&mut f, &out, cfg.deadline);
+            Some(f)
         }
         Ok(_) => None,
         Err(e) => {

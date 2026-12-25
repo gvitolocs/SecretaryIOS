@@ -183,6 +183,7 @@ mod tests {
     fn turn<'a>(st: &'a AppState, message: &str, channel: &str, session: &str) -> Turn<'a> {
         Turn {
             st,
+            began: std::time::Instant::now(),
             message: message.into(),
             session: session.into(),
             channel: channel.into(),
