@@ -9,9 +9,13 @@
 //! another. The tier JEV gave the turn rides on the Qoder leg ([`QoderFree::set_tier`]), which is
 //! where it decides between the plain lane and the hard one.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use crate::{ChatModel, ChatRequest, ChatResponse, LlmError, QoderFree, Tier, UsageTotals};
+use crate::{
+    should_fallback, ChatModel, ChatRequest, ChatResponse, LlmError, QoderFree, Tier, UsageTotals,
+};
 
 /// One leg of the chain: the name it logs under, free of whatever the turn asked for.
 struct Leg {
@@ -24,6 +28,9 @@ struct Leg {
 pub struct FreeChain {
     qoder: Option<Arc<QoderFree>>,
     backups: Vec<(&'static str, Arc<dyn ChatModel>)>,
+    /// When each leg last failed, by its name: a leg that is down is not asked again until its
+    /// cooldown has run out ([`FreeChain::leg_is_down`]).
+    down: Arc<Mutex<HashMap<&'static str, Instant>>>,
 }
 
 impl std::fmt::Debug for FreeChain {
@@ -42,7 +49,11 @@ impl FreeChain {
         qoder: Option<Arc<QoderFree>>,
         backups: Vec<(&'static str, Arc<dyn ChatModel>)>,
     ) -> Self {
-        Self { qoder, backups }
+        Self {
+            qoder,
+            backups,
+            down: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     /// The CLI leg, so the server can hand it the turn's tier without wrapping it twice.
@@ -105,6 +116,73 @@ impl FreeChain {
         legs
     }
 
+    /// How long a failure of this class benches a leg, and `None` when it benches nothing: the same
+    /// classes and lengths [`should_fallback`] gives a paid primary, so the two rules cannot disagree
+    /// (TC-C038 review, finding 6). A leg that is merely missing or malformed (`Decode`) is asked again
+    /// on the next turn.
+    fn bench_for(err: &LlmError) -> Option<Duration> {
+        should_fallback(err)
+    }
+
+    /// Is this leg still in the window after its last failure?
+    pub fn leg_is_down(&self, name: &str) -> bool {
+        self.down
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .is_some_and(|until| Instant::now() < *until)
+    }
+
+    fn mark_down(&self, name: &'static str, err: &LlmError) {
+        let Some(cd) = Self::bench_for(err) else {
+            return;
+        };
+        self.down
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name, Instant::now() + cd);
+    }
+
+    /// Tests stand in for the window running out: forget that `name` failed.
+    #[doc(hidden)]
+    pub fn mark_leg_up(&self, name: &str) {
+        self.down
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
+    }
+
+    /// What the turn may ask now, in order: the legs nobody failed on a moment ago. When every leg is
+    /// still benched the first is asked anyway, so a model that came back is noticed on the next turn
+    /// rather than after a whole walk of skips.
+    fn legs_ready(&self) -> Vec<Leg> {
+        let all = self.legs();
+        let ready: Vec<Leg> = all
+            .iter()
+            .filter(|l| !self.leg_is_down(l.name))
+            .map(|l| Leg {
+                name: l.name,
+                model: l.model.clone(),
+            })
+            .collect();
+        if ready.is_empty() {
+            return all.into_iter().take(1).collect();
+        }
+        ready
+    }
+
+    /// Did this answer anything? A CLI that prints `{"result":""}` or a provider that answers an empty
+    /// message is not an answer: the turn must reach the leg behind it, or the plain sentence
+    /// (TC-C038 review, finding 6).
+    fn answered(r: &ChatResponse) -> bool {
+        !r.message.text().is_empty() || r.message.tool_calls.as_ref().is_some_and(|c| !c.is_empty())
+    }
+
+    /// The turn's own words for a leg that answered nothing: a failure of the answer, not of the call.
+    fn empty_answer(name: &str) -> LlmError {
+        LlmError::Decode(format!("{name} answered with no text"))
+    }
+
     /// A leg never sees the turn's model name: it belongs to whichever provider was asked for.
     fn plain(request: ChatRequest) -> ChatRequest {
         let mut req = request;
@@ -136,16 +214,21 @@ impl FreeChain {
 impl ChatModel for FreeChain {
     async fn complete(&self, request: ChatRequest) -> Result<ChatResponse, LlmError> {
         let request = Self::plain(request);
-        let legs = self.legs();
+        let legs = self.legs_ready();
         let mut first_err: Option<LlmError> = None;
         for (i, leg) in legs.iter().enumerate() {
+            let next = legs.get(i + 1).map(|l| l.name);
             match leg.model.complete(request.clone()).await {
-                Ok(r) => return Ok(r),
+                Ok(r) if Self::answered(&r) => return Ok(r),
+                Ok(_) => {
+                    let e = Self::empty_answer(leg.name);
+                    Self::report(&e, leg.name, next);
+                    first_err.get_or_insert(e);
+                }
                 Err(e) => {
-                    Self::report(&e, leg.name, legs.get(i + 1).map(|l| l.name));
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
+                    Self::report(&e, leg.name, next);
+                    self.mark_down(leg.name, &e);
+                    first_err.get_or_insert(e);
                 }
             }
         }
@@ -159,9 +242,10 @@ impl ChatModel for FreeChain {
         on_delta: &mut (dyn for<'s> FnMut(&'s str) + Send),
     ) -> Result<ChatResponse, LlmError> {
         let request = Self::plain(request);
-        let legs = self.legs();
+        let legs = self.legs_ready();
         let mut first_err: Option<LlmError> = None;
         for (i, leg) in legs.iter().enumerate() {
+            let next = legs.get(i + 1).map(|l| l.name);
             let mut emitted = false;
             let result = {
                 let mut forward = |d: &str| {
@@ -175,14 +259,22 @@ impl ChatModel for FreeChain {
                     .await
             };
             match result {
+                Ok(r) if Self::answered(&r) => return Ok(r),
+                // Silence from this leg is not the end of the turn: the leg behind it is asked, and an
+                // empty answer benches nothing, so the same leg may answer on the next turn.
+                Ok(_) if !emitted => {
+                    let e = Self::empty_answer(leg.name);
+                    Self::report(&e, leg.name, next);
+                    first_err.get_or_insert(e);
+                }
+                // The owner has already heard deltas, so the turn ends here even if the text was empty.
                 Ok(r) => return Ok(r),
                 // Text the owner has already heard cannot be taken back: stop and report it.
                 Err(e) if emitted => return Err(e),
                 Err(e) => {
-                    Self::report(&e, leg.name, legs.get(i + 1).map(|l| l.name));
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
+                    Self::report(&e, leg.name, next);
+                    self.mark_down(leg.name, &e);
+                    first_err.get_or_insert(e);
                 }
             }
         }

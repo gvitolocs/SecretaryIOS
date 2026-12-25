@@ -240,6 +240,7 @@ async fn a_failed_leg_logs_its_class_and_not_its_words() {
         support::with_log_lines(async { c.complete(req(Some("the-owner-secret"))).await }).await;
     assert_eq!(r.unwrap().message.text(), "from mistral");
     let logged = lines.join("\n");
+    assert!(!logged.is_empty(), "the failed leg was not logged at all");
     assert!(
         !logged.contains("apri la posta") && !logged.contains("bad request"),
         "a provider's words reached the log: {logged}"
@@ -247,6 +248,119 @@ async fn a_failed_leg_logs_its_class_and_not_its_words() {
     assert!(
         logged.contains("status-400"),
         "the line says nothing about what failed: {logged}"
+    );
+}
+
+/// A leg that prints an empty answer is not an answer: the turn reaches the leg behind it instead of
+/// the plain "I could not generate a reply." (TC-C038 review, finding 6).
+#[tokio::test]
+async fn an_empty_answer_walks_to_the_leg_behind_it() {
+    let d = tempfile::tempdir().unwrap();
+    let mistral = Arc::new(ScriptedModel::new());
+    mistral.push_text("from mistral");
+    let tailnet = Arc::new(ScriptedModel::new());
+    let c = chain(qoder(d.path(), ""), mistral.clone(), tailnet.clone());
+    let r = c.complete(req(None)).await.unwrap();
+    assert_eq!(r.message.text(), "from mistral");
+
+    // The same on the streaming path: silence from the first leg is not the end of the turn.
+    let d2 = tempfile::tempdir().unwrap();
+    let mistral = Arc::new(ScriptedModel::new());
+    mistral.push_text("streamed instead");
+    let mut got = String::new();
+    let r = chain(
+        qoder(d2.path(), ""),
+        mistral,
+        Arc::new(ScriptedModel::new()),
+    )
+    .complete_streaming(req(None), &mut |delta| got.push_str(delta))
+    .await
+    .unwrap();
+    assert_eq!(r.message.text(), "streamed instead");
+    assert_eq!(got, "streamed instead");
+}
+
+/// A leg that failed is not asked again while its window runs, and is asked again once it ends: the
+/// chain remembers like `FallbackModel` does, with that rule's kinds and lengths (finding 6).
+#[tokio::test]
+async fn a_leg_that_failed_is_skipped_until_its_window_ends() {
+    let broken = Arc::new(ScriptedModel::new());
+    broken.push(Err(LlmError::Timeout));
+    let good = Arc::new(ScriptedModel::new());
+    good.push_text("first turn");
+    good.push_text("second turn");
+    let c = FreeChain::new(
+        None,
+        vec![
+            ("broken", broken.clone() as Arc<dyn ChatModel>),
+            ("good", good.clone() as Arc<dyn ChatModel>),
+        ],
+    );
+
+    assert_eq!(
+        c.complete(req(None)).await.unwrap().message.text(),
+        "first turn"
+    );
+    assert_eq!(broken.request_count(), 1);
+    assert!(c.leg_is_down("broken"), "a timeout benches its leg");
+
+    assert_eq!(
+        c.complete(req(None)).await.unwrap().message.text(),
+        "second turn"
+    );
+    assert_eq!(
+        broken.request_count(),
+        1,
+        "the leg that just failed was asked again inside its window"
+    );
+
+    // The window runs out: the leg is asked again, so a model that came back is noticed.
+    c.mark_leg_up("broken");
+    assert!(!c.leg_is_down("broken"));
+    broken.push_text("the broken one recovered");
+    assert_eq!(
+        c.complete(req(None)).await.unwrap().message.text(),
+        "the broken one recovered"
+    );
+    assert_eq!(broken.request_count(), 2);
+}
+
+/// Only the classes `should_fallback` benches anything for: a leg whose answer was unreadable is
+/// asked again on the next turn, because nothing says it is down.
+#[tokio::test]
+async fn an_unreadable_answer_benches_nothing() {
+    let flaky = Arc::new(ScriptedModel::new());
+    flaky.push(Err(LlmError::Decode("not json".into())));
+    flaky.push_text("fine this time");
+    let c = FreeChain::new(None, vec![("flaky", flaky.clone() as Arc<dyn ChatModel>)]);
+    assert_eq!(
+        c.complete(req(None)).await.unwrap_err().code(),
+        "decode",
+        "one leg, and it failed"
+    );
+    assert!(!c.leg_is_down("flaky"));
+    assert_eq!(
+        c.complete(req(None)).await.unwrap().message.text(),
+        "fine this time"
+    );
+    assert_eq!(flaky.request_count(), 2);
+}
+
+/// Every leg benched is not an outage the turn sits out: the first leg is asked anyway, so a model
+/// that came back early is noticed on the next turn rather than after a whole walk of skips.
+#[tokio::test]
+async fn a_chain_with_nothing_fresh_still_asks_its_first_leg() {
+    let only = Arc::new(ScriptedModel::new());
+    only.push(Err(LlmError::Transport("refused".into())));
+    only.push(Err(LlmError::Transport("refused".into())));
+    let c = FreeChain::new(None, vec![("only", only.clone() as Arc<dyn ChatModel>)]);
+    c.complete(req(None)).await.unwrap_err();
+    assert!(c.leg_is_down("only"));
+    c.complete(req(None)).await.unwrap_err();
+    assert_eq!(
+        only.request_count(),
+        2,
+        "a benched-only leg is probed, not skipped forever"
     );
 }
 
