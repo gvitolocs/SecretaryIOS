@@ -3,8 +3,10 @@
 //!
 //! The single source is a small, reviewed file named `lucina-house.json`, which
 //! lives in the server's data directory (never in the tree: it is host config).
-//! `deploy/facts/lucina-house.example.json` is its shape with invented values,
-//! and the installer copies it into the data directory once, over nothing.
+//! `deploy/facts/lucina-house.example.json` is its shape with invented values, and
+//! the installer seeds nothing: the example is copied nowhere and read by no binary,
+//! and it carries `"example": true`, so a file still marked as the example is read
+//! exactly as if no facts file existed — no invented machine is ever shown as his.
 //! This module owns the model, the load and the markdown render, so the tool here
 //! (read-only) and the server's refresh (`crates/lucina-server/src/facts.rs`)
 //! share one definition. It holds machine and runtime facts only: no secret, no
@@ -29,6 +31,23 @@ pub const LIST_MAX_AGE_SECS: i64 = 3600;
 
 /// How many models of a gateway are named in the sheet.
 const SHOWN_MODELS: usize = 20;
+
+/// The whole sheet stays under this many characters so the agent loop's front clip
+/// (`agent.rs:MAX_TOOL_OUTPUT_CHARS`) can never eat the boundaries that lead it.
+const MAX_SHEET_CHARS: usize = 6000;
+
+/// Every top-level key the sheet reads. A key outside this list is a section the
+/// owner wrote that nobody reads, so [`House::load`] says so rather than letting a
+/// whole sheet go missing silently (N8). Names only — never the value at the key.
+const HOUSE_SECTIONS: &[&str] = &[
+    "machines",
+    "runtimes",
+    "gateways",
+    "limits",
+    "boundaries",
+    "example",
+    "_note",
+];
 
 /// The owner's standing rules: name and wording, in that order. They are code, not
 /// data — the file cannot add one, drop one, or answer for one. The `boundaries`
@@ -256,6 +275,11 @@ pub struct House {
     pub limits: Limits,
     #[serde(default)]
     pub boundaries: Boundaries,
+    /// Marks the file as the example template, not this house's facts. A file whose
+    /// `example` is `true` is read exactly as if no facts file were installed
+    /// ([`House::load`]), so an invented machine never reaches her as the owner's.
+    #[serde(default)]
+    pub example: bool,
     /// What the load met, never what the file says.
     #[serde(default, skip_deserializing)]
     pub state: LoadState,
@@ -333,7 +357,32 @@ impl House {
                 ..Default::default()
             };
         };
+        // The installer seeds nothing, but if a file still carrying the example
+        // marker somehow sits where the sheet is read, it is treated exactly like no
+        // facts file: no invented machine, card or budget is ever shown as his (N1).
+        if obj.get("example").and_then(Value::as_bool).unwrap_or(false) {
+            tracing::warn!(path = %path.display(), "house facts: the file is the example template, read as no facts file");
+            return House {
+                state: LoadState::Missing,
+                example: true,
+                problems: vec![format!(
+                    "`{FACTS_FILE}` here is the example template, not this house's facts; it is read as if no facts file were installed."
+                )],
+                ..Default::default()
+            };
+        }
         let mut problems = Vec::new();
+        // A top-level key nobody reads is a whole section that silently vanished
+        // from the sheet; name it (key only, never its value) so the owner can see
+        // a misnamed `machines`/`gateways` rather than an empty house (N8).
+        for key in obj.keys() {
+            if !HOUSE_SECTIONS.contains(&key.as_str()) {
+                tracing::warn!(section = %key, "house facts: the file has a section this sheet does not read");
+                problems.push(format!(
+                    "`{key}` is not a section this sheet reads; it was ignored."
+                ));
+            }
+        }
         let mut house = House {
             state: LoadState::Loaded,
             problems: Vec::new(),
@@ -404,6 +453,21 @@ impl House {
                 "boundaries.{name} says the rule is off; it is fixed in code and still applies"
             ));
         }
+        // The two booleans a later piece reads are not switches this file may turn
+        // off: a `false` is normalised to "not mine to decide" (`None`), warned, and
+        // named, so the sheet cannot quietly read as consent to skip a card (N4).
+        for (field, off) in [
+            ("credentials", &mut house.boundaries.credentials),
+            ("public_post", &mut house.boundaries.public_post),
+        ] {
+            if *off == Some(false) {
+                tracing::warn!(boundary = field, "house facts: the file turns a standing boundary off; it is fixed in code and this file cannot");
+                problems.push(format!(
+                    "boundaries.{field} says the boundary is off; it is fixed in code and the sheet ignores it."
+                ));
+                *off = None;
+            }
+        }
         house.problems = problems;
         house
     }
@@ -466,21 +530,29 @@ impl House {
         out
     }
 
-    /// The sheet as markdown, in the fixed order machine → GPU → runtime →
-    /// gateway → model, then limits, uncertainty and boundaries. The boundaries are
-    /// last and are in every output, missing file or broken one (F2), and a sheet
-    /// that could not be read says *which* kind of failure it was (F8).
+    /// The sheet as markdown. The boundaries lead every output — the agent loop
+    /// clips tool output from the front at 8000 chars, so the rules go first and the
+    /// whole answer is bounded (`MAX_SHEET_CHARS`) that no clip can remove them (N2).
+    /// Then the facts, in the fixed order machine → GPU → runtime → gateway → model,
+    /// then limits and uncertainty. A sheet that could not be read says *which* kind
+    /// of failure it was (F8), and a missing file is one plain sentence with no
+    /// invented facts behind it (N1).
     pub fn render_markdown(&self) -> String {
-        let mut s = String::from("# House facts\n\n");
+        let mut s = String::from("# House facts\n\n## Boundaries\n\n");
+        s.push_str(&render_boundaries());
+        s.push('\n');
         if self.state != LoadState::Loaded {
             s.push_str(state_words(self.state));
             s.push('\n');
-            for p in &self.problems {
-                s.push_str(&format!("- {p}\n"));
+            // A missing file (or one read as missing) is the plain sentence plus the
+            // rules — its one problem line would only restate it. Broken and unreadable
+            // sheets still show what went wrong, so the three kinds stay told apart (F8).
+            if self.state != LoadState::Missing {
+                for p in &self.problems {
+                    s.push_str(&format!("- {p}\n"));
+                }
             }
-            s.push_str("\n## Boundaries\n\n");
-            s.push_str(&render_boundaries());
-            return s;
+            return bound(s);
         }
         let has_limits = !self.limits.leases.is_empty()
             || self.limits.gpu_budget_mib.is_some()
@@ -646,10 +718,22 @@ impl House {
             }
             s.push('\n');
         }
-        s.push_str("## Boundaries\n\n");
-        s.push_str(&render_boundaries());
-        s
+        // The boundaries already lead this output; nothing may land after them at the
+        // tail where the agent's front clip would take them off (N2).
+        bound(s)
     }
+}
+
+/// Keep the whole sheet inside [`MAX_SHEET_CHARS`] so that the agent loop's front clip
+/// (which keeps the head and drops the tail) can never reach the boundaries that lead
+/// it. If a sheet still overflows, the tail is trimmed with a note, not the rules.
+fn bound(s: String) -> String {
+    if s.chars().count() <= MAX_SHEET_CHARS {
+        return s;
+    }
+    let note = "\n… the rest of this sheet was trimmed to fit; the rules above always stand.\n";
+    let head: String = s.chars().take(MAX_SHEET_CHARS - note.chars().count()).collect();
+    head + note
 }
 
 /// How the sheet opens when the file gave nothing at all: the three failures are
@@ -658,9 +742,8 @@ fn state_words(state: LoadState) -> &'static str {
     match state {
         LoadState::Loaded => "",
         LoadState::Missing => {
-            "There is no house facts file installed for this server, so the sheet names no \
-             machine, runtime or gateway. That is a **missing file**, not an unknown house: the \
-             house is simply not described here, and no machine or model fact is assumed.\n"
+            "This house's facts have not been written yet, so no feasibility claim can be made \
+             from them.\n"
         }
         LoadState::Unreadable => {
             "A house facts file is installed but this server **cannot read it**, so the sheet is \
@@ -928,11 +1011,11 @@ mod tests {
         .unwrap();
         let missing = out["markdown"].as_str().unwrap().to_owned();
         assert!(
-            missing.contains("no house facts file installed"),
+            missing.contains("have not been written yet"),
             "{missing}"
         );
         assert!(
-            missing.contains("a **missing file**, not an unknown house"),
+            missing.contains("no feasibility claim can be made"),
             "{missing}"
         );
         assert!(
@@ -941,6 +1024,20 @@ mod tests {
         );
         // not a guess: no machine fact leaks through when the file is gone
         assert!(!missing.contains("server-a"), "{missing}");
+
+        // N1: a copy of the example template sitting in the data dir — the shape the
+        // installer used to seed — is read exactly like no file: no invented machine,
+        // and the same one-sentence answer a missing file gives.
+        let seeded = tempfile::tempdir().unwrap();
+        let mut doc = fixture();
+        doc["example"] = json!(true);
+        written(seeded.path(), &doc);
+        let house = House::load(seeded.path());
+        assert_eq!(house.state, LoadState::Missing, "{:?}", house.state);
+        let seeded_md = house.render_markdown();
+        assert_eq!(seeded_md, missing, "an example file does not read as no file");
+        assert!(!seeded_md.contains("server-a"), "{seeded_md}");
+        assert!(!seeded_md.contains("ACME"), "{seeded_md}");
 
         let broken = tempfile::tempdir().unwrap();
         std::fs::write(broken.path().join(FACTS_FILE), "{\"machines\": [{\"id\"").unwrap();
@@ -984,7 +1081,10 @@ mod tests {
                     { "os": "Linux" },
                     { "id": "desktop-b", "owner": true }
                 ],
-                "gateways": []
+                "gateways": [],
+                // N8: a section named in the singular is not read, but it is not silent —
+                // the sheet names it so a whole populated section cannot vanish unnoticed.
+                "machine": [{ "id": "laptop-d" }]
             }),
         );
         let house = House::load(dir.path());
@@ -1003,6 +1103,20 @@ mod tests {
         assert!(
             house.problems.iter().any(|p| p.contains("has no id")),
             "{:?}",
+            house.problems
+        );
+        // N8: the un-read section is named (its key only, never its value)
+        assert!(
+            house
+                .problems
+                .iter()
+                .any(|p| p.contains("`machine` is not a section this sheet reads")),
+            "{:?}",
+            house.problems
+        );
+        assert!(
+            !house.problems.iter().any(|p| p.contains("laptop-d")),
+            "an unknown section must report its name, not its content: {:?}",
             house.problems
         );
         let md = house.render_markdown();
@@ -1074,6 +1188,45 @@ mod tests {
         );
     }
 
+    /// N2: the boundaries lead the sheet and the whole answer is bounded, so the
+    /// agent loop's front clip (it keeps the head, drops the tail at 8000 chars) can
+    /// never deliver a sheet whose rules were cut off — even one far past the cap.
+    #[test]
+    fn the_boundaries_lead_and_the_sheet_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = fixture();
+        // twelve gateways × the most models the sheet names, far past the bound.
+        doc["gateways"] = json!((0..12).map(|g| json!({
+            "id": format!("gw-{g}"),
+            "base_url": "http://127.0.0.1:11436",
+            "refreshed_at": "2026-01-01T00:00:00Z",
+            "models": (0..SHOWN_MODELS).map(|i| json!({
+                "id": format!("gw-{g}-model-{i}-with-a-longish-name"),
+                "size_gib": 17.2, "context_window": 73728, "storage_tier": "hot"
+            })).collect::<Vec<_>>()
+        })).collect::<Vec<_>>());
+        written(dir.path(), &doc);
+        let house = House::load(dir.path());
+        assert_eq!(house.state, LoadState::Loaded, "{:?}", house.problems);
+        let raw = house.render_markdown();
+        // the sheet overflowed the bound and was trimmed (so unbounded it would reach
+        // the agent loop past the 8000-char front clip that eats the tail)
+        assert!(raw.contains("trimmed to fit"), "{raw}");
+        assert!(
+            raw.chars().count() <= MAX_SHEET_CHARS,
+            "sheet is {} chars, over the bound",
+            raw.chars().count()
+        );
+        assert!(raw.chars().count() <= 8000);
+        // the rules lead: all three are inside the first short prefix, before any fact,
+        // so a front clip that keeps the head cannot remove them.
+        let head: String = raw.chars().take(600).collect();
+        for (_, text) in BOUNDARY_RULES {
+            assert!(head.contains(text), "{text} is not near the front:\n{head}");
+        }
+        assert!(raw.starts_with("# House facts\n\n## Boundaries"), "{raw}");
+    }
+
     /// F10: an empty sheet still gives the boundaries, and nothing else.
     #[test]
     fn an_empty_sheet_still_gives_the_boundaries() {
@@ -1131,5 +1284,36 @@ mod tests {
         assert!(house
             .render_markdown()
             .contains("Never spend the owner's money"));
+
+        // N4: `credentials`/`public_post` are not switches this file may turn off. A
+        // `false` here is normalised to `None` (not the owner's call to make) with a
+        // warning and a problem line, so a later piece reading the sheet cannot take a
+        // stray edit as consent to skip his card.
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = fixture();
+        doc["boundaries"] = json!({ "credentials": false, "public_post": false });
+        written(dir.path(), &doc);
+        let house = House::load(dir.path());
+        assert_eq!(
+            house.boundaries.credentials,
+            None,
+            "a false credential boundary survived as a switch"
+        );
+        assert_eq!(
+            house.boundaries.public_post,
+            None,
+            "a false public-post boundary survived as a switch"
+        );
+        for name in ["credentials", "public_post"] {
+            assert!(
+                house.problems.iter().any(
+                    |p| p.contains(&format!("boundaries.{name}"))
+                        && p.contains("fixed in code")
+                        && p.contains("the sheet ignores it")
+                ),
+                "no problem line for boundaries.{name}: {:?}",
+                house.problems
+            );
+        }
     }
 }
