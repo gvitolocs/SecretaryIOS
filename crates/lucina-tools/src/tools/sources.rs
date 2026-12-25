@@ -97,12 +97,17 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_BODY: usize = 3 * 1024 * 1024;
 /// Hand-followed redirects, each re-checked against [`ALLOWED_HOSTS`].
 const MAX_REDIRECTS: usize = 5;
-/// Candidates returned per lookup.
+/// Candidates returned per lookup. One call is `limit + 1` requests: the search
+/// that found the candidates, then one per candidate. [`HOST_BUDGET`] is what an
+/// idle host may spend on a call inside the window, so the largest `limit` here is
+/// exactly the largest one a call can finish with — the advertised range, the
+/// runtime clamp and the budget are the same number, not three that disagree.
 const DEFAULT_LIMIT: usize = 5;
-const MAX_LIMIT: usize = 10;
+const MAX_LIMIT: usize = HOST_BUDGET - 1;
 /// Requests to one host per [`HOST_WINDOW`] for the whole process. GitHub answers
 /// unauthenticated searches at 10/minute; a turn (12 rounds on a share) must not
-/// spend the limit of the machine, let alone of its host.
+/// spend the limit of the machine, let alone of its host. `MAX_LIMIT + 1` is what
+/// one call at the largest `limit` costs, so an idle host always serves one call.
 const HOST_BUDGET: usize = 8;
 const HOST_WINDOW: Duration = Duration::from_secs(60);
 /// Characters of README/file text kept (head+tail). Bounded so the whole answer
@@ -448,11 +453,8 @@ impl Tool for ResolveSourceTool {
                 )
                 .with_hint("Call resolve_source again with the name or prefix to look up."));
         }
-        let limit = a
-            .limit
-            .map(u8::into)
-            .unwrap_or(DEFAULT_LIMIT)
-            .clamp(1, MAX_LIMIT);
+        let asked = a.limit.map(u8::into).unwrap_or(DEFAULT_LIMIT);
+        let limit = asked.clamp(1, MAX_LIMIT);
         let bases = self.bases();
         // One call, one transport: one client per host, and at most one request
         // per candidate plus the search that found them.
@@ -480,10 +482,21 @@ impl Tool for ResolveSourceTool {
             )
             .with_hint("The public host is slow or unreachable right now: resolve it with the browser tool instead of retrying here.")
         })??;
-        // Nothing a remote host wrote enters the answer uncleaned, the answer is
-        // bounded as a whole, and the marker of what it is goes on last so the bound
-        // can never clip it: P4/P7 key their wording on this exact string.
-        let mut out = fit(remote_text(answer), MAX_ANSWER_CHARS);
+        // Nothing a remote host wrote enters the answer uncleaned; the answer is
+        // bounded as a whole so the loop can never clip it into a fragment; and the
+        // marker of what it is is written after the bound, as the tool's own write,
+        // so nothing can leave the answer without it: P4/P7 key their wording on this
+        // exact string. (Field order is serde_json's, which sorts keys; the guarantee
+        // is presence on every path, not position in the text.)
+        let mut out = remote_cleaned(answer);
+        // A caller who asked for more candidates than one call may spend is told
+        // what it got, in the field that carries the reason for every other cut.
+        if a.read.is_none() && limit != asked {
+            out["note"] = json!(format!(
+                "`limit` {asked} is more than one call may ask a source host for; this answer serves {limit}"
+            ));
+        }
+        let mut out = fit(out, MAX_ANSWER_CHARS - MATERIAL_COST);
         out["material"] = json!(MATERIAL);
         Ok(out)
     }
@@ -3041,6 +3054,180 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_limit_the_schema_promises_is_the_limit_one_call_can_spend() {
+        // Finding 2: `limit`, one call's own request cap and the host window were
+        // three numbers that did not agree. The largest call the schema advertised
+        // (10) cost 11 requests, so it was refused by the tool's own budget before a
+        // byte reached the host. They are one decision now.
+        assert_eq!(HOST_BUDGET, 8);
+        assert_eq!(MAX_LIMIT, 7, "the search plus one request per candidate");
+        assert!(
+            MAX_LIMIT + 1 <= HOST_BUDGET,
+            "an idle host always serves one call at the largest limit"
+        );
+        assert!(DEFAULT_LIMIT < MAX_LIMIT);
+        let schema = ResolveSourceTool::default().parameters();
+        assert_eq!(
+            schema["properties"]["limit"]["maximum"].as_u64(),
+            Some(MAX_LIMIT as u64),
+            "the promise and the budget name one number: {schema}"
+        );
+        let v = jsonschema::validator_for(&schema).unwrap();
+        assert!(v.is_valid(&json!({"what": "model", "query": "acme", "limit": MAX_LIMIT})));
+        assert!(!v.is_valid(&json!({"what": "model", "query": "acme", "limit": MAX_LIMIT + 1})));
+    }
+
+    #[tokio::test]
+    async fn one_call_at_the_largest_limit_is_served_by_an_idle_host() {
+        // Finding 2, the same agreement end to end: 7 candidates is 8 requests, and
+        // an idle window holds 8, so the call answers with 7 hits and is not partial.
+        let srv = MockServer::start().await;
+        let base = srv.uri().to_owned();
+        Mock::given(method("GET"))
+            .and(path("/api/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(
+                (0..MAX_LIMIT + 3)
+                    .map(|i| json!({"id": format!("acme/m{i}")}))
+                    .collect::<Vec<_>>()
+            )))
+            .mount(&srv)
+            .await;
+        for i in 0..MAX_LIMIT + 3 {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/models/acme/m{i}")))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({"id": format!("acme/m{i}")})),
+                )
+                .mount(&srv)
+                .await;
+        }
+        let t = tool(&base);
+        budget_reset();
+        let out = t
+            .call(
+                json!({"what": "model", "query": "acme", "limit": MAX_LIMIT}),
+                &held(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["hits"].as_array().unwrap().len(), MAX_LIMIT);
+        assert_eq!(
+            srv.received_requests().await.unwrap().len(),
+            MAX_LIMIT + 1,
+            "the whole call fits one window, so nothing was refused"
+        );
+        assert_eq!(out["partial"], Value::Null);
+        assert!(
+            out.get("note").is_none(),
+            "a limit inside the budget needs no apology: {}",
+            out["note"]
+        );
+        assert_eq!(out["material"], json!(MATERIAL));
+    }
+
+    #[tokio::test]
+    async fn a_budget_that_runs_out_mid_call_keeps_the_candidates_it_already_read() {
+        // Finding 2: the window emptied in the middle of a call used to answer with
+        // `[SOURCE_RATE_LIMIT]` and no hits at all, throwing away the candidates this
+        // call had already paid for. The kept ones are the answer, marked partial, and
+        // the note names the candidate that was not read.
+        let srv = MockServer::start().await;
+        let base = srv.uri().to_owned();
+        Mock::given(method("GET"))
+            .and(path("/spent"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"id": "acme/m0"},
+                {"id": "acme/m1"},
+                {"id": "acme/m2"}
+            ])))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/models/acme/m0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "acme/m0"})))
+            .mount(&srv)
+            .await;
+        // Two places left: the search and one detail. The second detail is refused and
+        // there the loop stops, so m1 never gets an answer.
+        let d = dial(&base, HOST_BUDGET);
+        budget_reset();
+        for _ in 0..HOST_BUDGET - 2 {
+            d.get_json(&format!("{base}/spent")).await.unwrap();
+        }
+        let out = tool(&base)
+            .call(
+                json!({"what": "model", "query": "acme", "limit": MAX_LIMIT}),
+                &held(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out["hits"].as_array().unwrap().len(),
+            1,
+            "the candidate that was read is in the answer"
+        );
+        assert_eq!(out["hits"][0]["id"], json!("acme/m0"));
+        assert_eq!(out["partial"], json!(true));
+        let note = out["note"].as_str().unwrap();
+        assert!(note.contains("acme/m1"), "it names what is missing: {note}");
+        assert!(note.contains("SOURCE_RATE_LIMIT"), "and why: {note}");
+        assert_eq!(out["material"], json!(MATERIAL));
+        assert_eq!(
+            srv.received_requests().await.unwrap().len(),
+            HOST_BUDGET,
+            "the refused request was never made"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_limit_above_what_one_call_may_spend_is_served_and_says_so() {
+        // Finding 2, the other side: the number is not refused, and it is not silently
+        // rounded either. What fits is answered and the note gives both numbers.
+        let srv = MockServer::start().await;
+        let base = srv.uri().to_owned();
+        Mock::given(method("GET"))
+            .and(path("/api/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(
+                (0..12)
+                    .map(|i| json!({"id": format!("acme/m{i}")}))
+                    .collect::<Vec<_>>()
+            )))
+            .mount(&srv)
+            .await;
+        for i in 0..12 {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/models/acme/m{i}")))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({"id": format!("acme/m{i}")})),
+                )
+                .mount(&srv)
+                .await;
+        }
+        let t = tool(&base);
+        budget_reset();
+        let out = t
+            .call(
+                json!({"what": "model", "query": "acme", "limit": 12}),
+                &held(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["hits"].as_array().unwrap().len(), MAX_LIMIT);
+        let note = out["note"].as_str().unwrap();
+        assert!(note.contains("12") && note.contains("7"), "{note}");
+        assert_eq!(
+            srv.received_requests().await.unwrap().len(),
+            HOST_BUDGET,
+            "the call spends the window it is allowed and no more"
+        );
+    }
+
     #[tokio::test]
     async fn the_process_wide_budget_refuses_the_next_request_in_the_window() {
         budget_reset();
@@ -3095,6 +3282,51 @@ mod tests {
         assert_eq!(e.code(), "SOURCE_RATE_LIMIT");
         assert!(e.0.contains("its own cap of 1 requests"), "{e}");
         assert_eq!(srv.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_two_url_redirect_cycle_is_stopped_per_call_not_per_hop() {
+        // Lead's decision (d) of round 1, as an input: `x → y → x` forever, from two
+        // listed hosts' names on one origin. The hop rule and the call's own request
+        // counter both apply to the chain, so the call stops in seconds and the host
+        // sees a handful of requests, not a loop.
+        let srv = MockServer::start().await;
+        let base = srv.uri().to_owned();
+        for (from, to) in [("loop-a", "loop-b"), ("loop-b", "loop-a")] {
+            Mock::given(method("GET"))
+                .and(path(format!("/{from}")))
+                .respond_with(
+                    ResponseTemplate::new(302).insert_header("location", format!("{base}/{to}")),
+                )
+                .mount(&srv)
+                .await;
+        }
+        // A cap well above the hop limit: what stops this call is the redirect rule,
+        // and the counter is what stops the next attempt from restarting the loop.
+        let e = dial(&base, 20)
+            .get_json(&format!("{base}/loop-a"))
+            .await
+            .unwrap_err();
+        let at = srv.received_requests().await.unwrap().len();
+        assert!(
+            matches!(e.code(), "SOURCE_TIMEOUT" | "UPSTREAM_UNAVAILABLE"),
+            "a cycle is an upstream failure, not a hit: {e}"
+        );
+        assert!(
+            e.0.contains("redirect") || e.0.contains("timed out"),
+            "and it says so: {e}"
+        );
+        assert!(at <= 20, "the loop sent {at} requests to the host");
+        budget_reset();
+        let e = dial(&base, 1)
+            .get_json(&format!("{base}/loop-a"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "SOURCE_RATE_LIMIT", "the cap is per call: {e}");
+        assert!(
+            e.0.contains("its own cap"),
+            "and it names the cap it stopped at: {e}"
+        );
     }
 
     #[tokio::test]
