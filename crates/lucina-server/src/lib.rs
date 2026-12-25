@@ -1168,9 +1168,7 @@ mod tests {
             "resolve_source is held by trusted_mcp_registry on purpose"
         );
         assert!(
-            st.owner_relay_mcp_registry
-                .get("resolve_source")
-                .is_some(),
+            st.owner_relay_mcp_registry.get("resolve_source").is_some(),
             "resolve_source is held by owner_relay_mcp_registry on purpose"
         );
     }
