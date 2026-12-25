@@ -7,6 +7,11 @@
 //!   gets a clean `429 rate_limited`. A background request (`api_get_low`) gives way to the
 //!   owner's, but only for `yield_max`, and the gate is never held across a retry's wait: the
 //!   owner never waits behind a refresh that is only sitting out a `Retry-After`.
+//! - **The backend's own state** ([`BackendState`], TC-C052): a `503` says what is wrong with it
+//!   (`state` in its JSON, or in its words for an older backend) and the service remembers it.
+//!   While the state is not `ok` nothing is retried at it: the owner's pages come from the store
+//!   and `GET /health` is asked at most once a `health_interval`, and only when health says ready
+//!   do requests go again. One log line per change, never one per request.
 //! - **Media** (Instagram CDN): only `*.cdninstagram.com` and `*.fbcdn.net`, https, no
 //!   redirects, a small concurrency and a spacing of its own (a CDN is not the rate-limited
 //!   API; one request per second would make a profile page take a minute). Streams to a file
@@ -45,6 +50,10 @@ pub struct UpstreamConfig {
     /// enough that an owner reloading a page keeps the lane, short enough that a refresh is not
     /// held off the wire for ever (IGB-02).
     pub yield_max: Duration,
+    /// How often the backend's `/health` is asked while its state is not `ok` (TC-C052). Requests
+    /// of their own are not sent meanwhile, so this is how long it takes the service to notice that
+    /// the backend can refresh again.
+    pub health_interval: Duration,
     pub max_image_bytes: u64,
     pub max_video_bytes: u64,
 }
@@ -65,6 +74,7 @@ impl Default for UpstreamConfig {
             backoff_cap: Duration::from_secs(30),
             default_block: Duration::from_secs(60),
             yield_max: Duration::from_secs(5),
+            health_interval: Duration::from_secs(60),
             max_image_bytes: 32 * 1024 * 1024,
             max_video_bytes: 256 * 1024 * 1024,
         }
@@ -87,6 +97,96 @@ pub enum UpstreamError {
     Forbidden,
     #[error("upstream sent something that is not an image or video")]
     NotMedia,
+}
+
+/// What the backend says about itself, and what the service makes of a `503` that says nothing
+/// (docs/instagram.md, "The backend's state").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendState {
+    /// It answers, and a refresh brings something.
+    Ok,
+    /// Its signed-in account is waiting for its holder to confirm it in the Instagram app.
+    NeedsAccountCheck,
+    /// Its sign-in is gone and only the holder can start it again.
+    SessionExpired,
+    /// It is being throttled by Instagram.
+    Throttled,
+    /// It has no signed-in account at all.
+    NoSession,
+    /// It refused without saying why: the service knows something is wrong, not what.
+    Unknown,
+}
+
+impl BackendState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BackendState::Ok => "ok",
+            BackendState::NeedsAccountCheck => "needs_account_check",
+            BackendState::SessionExpired => "session_expired",
+            BackendState::Throttled => "throttled",
+            BackendState::NoSession => "no_session",
+            BackendState::Unknown => "unknown",
+        }
+    }
+
+    fn parse(s: &str) -> Option<BackendState> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "ok" => BackendState::Ok,
+            "needs_account_check" => BackendState::NeedsAccountCheck,
+            "session_expired" => BackendState::SessionExpired,
+            "throttled" => BackendState::Throttled,
+            "no_session" => BackendState::NoSession,
+            "unknown" => BackendState::Unknown,
+            _ => return None,
+        })
+    }
+
+    /// The two states the owner can do something about, from here (TC-C052).
+    pub fn needs_owner(self) -> bool {
+        matches!(self, BackendState::NeedsAccountCheck | BackendState::SessionExpired)
+    }
+
+    /// What a refusal says about the backend: its `state` field, or for a backend that sends none,
+    /// the words it is known to use. Nothing recognisable is `Unknown`.
+    fn from_body(body: &str) -> (BackendState, Option<i64>) {
+        let said: Option<serde_json::Value> = serde_json::from_str(body).ok();
+        if let Some(v) = &said {
+            if let Some(s) = v.get("state").and_then(|s| s.as_str()).and_then(Self::parse) {
+                return (s, since_of(v));
+            }
+        }
+        let words = body.to_ascii_lowercase();
+        let s = if words.contains("challenge required") {
+            BackendState::NeedsAccountCheck
+        } else if words.contains("session expired") {
+            BackendState::SessionExpired
+        } else {
+            BackendState::Unknown
+        };
+        (s, said.as_ref().and_then(since_of))
+    }
+}
+
+/// `since` of an answer, in UTC seconds: a number, or the ISO-8601 text the backend sends.
+fn since_of(v: &serde_json::Value) -> Option<i64> {
+    let s = v.get("since")?;
+    if let Some(n) = s.as_i64() {
+        return Some(n);
+    }
+    let text = s.as_str()?.trim();
+    if let Ok(n) = text.parse::<i64>() {
+        return Some(n);
+    }
+    chrono::DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|d| d.timestamp())
+}
+
+/// When the backend entered the state it is in now.
+#[derive(Debug, Clone, Copy)]
+struct BackendStatus {
+    state: BackendState,
+    since: i64,
 }
 
 struct Limiter {
@@ -121,6 +221,11 @@ pub struct Upstream {
     /// never more than one in flight. Never held across a retry's wait (IGB-01).
     api_gate: Mutex<Instant>,
     blocked_until: std::sync::Mutex<Option<Instant>>,
+    /// What the backend last said about itself (TC-C052).
+    status: std::sync::Mutex<BackendStatus>,
+    /// The earliest next `/health` call: what keeps the asking to one per interval while the
+    /// backend is not answering, however many pages are open.
+    health_next: Mutex<Instant>,
     media_limiter: Limiter,
     media_slots: Semaphore,
     /// Requests from the owner that are waiting for (or holding) the API gate; the warmer yields
@@ -130,6 +235,9 @@ pub struct Upstream {
 }
 
 const MAX_JSON: usize = 8 * 1024 * 1024;
+
+/// How much of a refusal is read looking for its `state`.
+const MAX_REFUSAL: usize = 16 * 1024;
 
 /// How often a background request looks to see whether the owner is done.
 const YIELD_STEP: Duration = Duration::from_millis(100);
@@ -153,6 +261,18 @@ fn retry_after(resp: &reqwest::Response) -> Option<u64> {
         .ok()
 }
 
+/// A refusal's body, read looking for what it says (`state`), and cut off at `max` bytes.
+async fn body_text(resp: &mut reqwest::Response, max: usize) -> String {
+    let mut body: Vec<u8> = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if body.len() + chunk.len() > max {
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8_lossy(&body).into_owned()
+}
+
 impl Upstream {
     pub fn new(cfg: UpstreamConfig) -> anyhow::Result<Upstream> {
         let http = reqwest::Client::builder()
@@ -164,6 +284,11 @@ impl Upstream {
         Ok(Upstream {
             api_gate: Mutex::new(Instant::now()),
             blocked_until: std::sync::Mutex::new(None),
+            status: std::sync::Mutex::new(BackendStatus {
+                state: BackendState::Ok,
+                since: chrono::Utc::now().timestamp(),
+            }),
+            health_next: Mutex::new(Instant::now()),
             media_limiter: Limiter::new(cfg.media_interval),
             media_slots: Semaphore::new(cfg.media_concurrency.max(1)),
             users_waiting: AtomicUsize::new(0),
@@ -184,6 +309,82 @@ impl Upstream {
     fn block(&self, secs: u64) {
         let mut g = self.blocked_until.lock().unwrap_or_else(|e| e.into_inner());
         *g = Some(Instant::now() + Duration::from_secs(secs));
+    }
+
+    /// What the backend said about itself last, and when it entered that state (UTC seconds).
+    pub fn backend_status(&self) -> (BackendState, i64) {
+        let g = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        (g.state, g.since)
+    }
+
+    /// Move the backend to `state`. One log line when it changes, with the state and nothing of the
+    /// answer that said it; nothing when it is what it already was (TC-C052).
+    fn set_state(&self, state: BackendState, since: i64) {
+        let changed = {
+            let mut g = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            if g.state == state {
+                false
+            } else {
+                *g = BackendStatus { state, since };
+                true
+            }
+        };
+        if !changed {
+            return;
+        }
+        match state {
+            BackendState::Ok => tracing::info!(state = "ok", "instagram backend state"),
+            other => tracing::warn!(state = other.as_str(), "instagram backend state"),
+        }
+    }
+
+    /// May a request reach the backend now? While its state is not `ok` nothing is retried at it:
+    /// `GET /health` is asked at most once an interval and the request goes only when health says
+    /// ready (TC-C052). A caller that arrives inside that minute takes the same answer, so a storm
+    /// of page views costs one health call and no API calls at all.
+    async fn may_ask(&self) -> bool {
+        if self.backend_status().0 == BackendState::Ok {
+            return true;
+        }
+        let mine = {
+            let mut next = self.health_next.lock().await;
+            let now = Instant::now();
+            if now < *next {
+                false
+            } else {
+                *next = now + self.cfg.health_interval;
+                true
+            }
+        };
+        if !mine {
+            return false;
+        }
+        match self.health().await {
+            Some((state, since)) => {
+                self.set_state(
+                    state,
+                    since.unwrap_or_else(|| chrono::Utc::now().timestamp()),
+                );
+                state == BackendState::Ok
+            }
+            // A health this service cannot read (an older backend without the route, or an answer
+            // that names no state) is no reason to keep the owner's requests from the backend.
+            None => true,
+        }
+    }
+
+    /// `GET /health`: the state it names (with the moment it says it began), or `None` when the
+    /// answer names none.
+    async fn health(&self) -> Option<(BackendState, Option<i64>)> {
+        let url = format!("{}/health", self.cfg.base.trim_end_matches('/'));
+        let mut resp = self.http.get(&url).send().await.ok()?;
+        if !(200..300).contains(&resp.status().as_u16()) {
+            return None;
+        }
+        let said = BackendState::from_body(&body_text(&mut resp, MAX_REFUSAL).await);
+        // `unknown` is what an answer that says nothing recognisable becomes; a backend that cannot
+        // say what is wrong with it is not a reason to leave it unasked.
+        (said.0 != BackendState::Unknown).then_some(said)
     }
 
     /// `GET <base><path_and_query>` for the owner, the body as text. Owner requests go first:
@@ -220,6 +421,11 @@ impl Upstream {
     /// The request, and one log line with how long it took (the queue for the gate included):
     /// the backend is what makes a page slow, and the request log has only the route.
     async fn api_get_inner(&self, path_and_query: &str) -> Result<String, UpstreamError> {
+        // The backend is waiting for someone else: nothing is sent and nothing is logged here — the
+        // one line for the state change is the line for it, and the store answers the page (TC-C052).
+        if !self.may_ask().await {
+            return Err(UpstreamError::Status(503));
+        }
         let started = Instant::now();
         let mut attempts = 0u32;
         let r = self.api_call(path_and_query, &mut attempts).await;
@@ -256,6 +462,9 @@ impl Upstream {
             return Err(UpstreamError::RateLimited(s));
         }
         let url = format!("{}{}", self.cfg.base.trim_end_matches('/'), path_and_query);
+        // Whether the backend was well when this request started: one that starts while it is
+        // waiting for someone else spends no retries on it (TC-C052).
+        let was_well = self.backend_status().0 == BackendState::Ok;
         let mut attempt = 0u32;
         loop {
             // One attempt, one holding of the gate: the request and its body, never the wait for
@@ -289,13 +498,35 @@ impl Upstream {
                     }
                     body.extend_from_slice(&chunk);
                 }
-                return String::from_utf8(body).map_err(|_| UpstreamError::Network);
+                let text = String::from_utf8(body).map_err(|_| UpstreamError::Network)?;
+                // It answers: whatever it had to say about itself is over.
+                self.set_state(BackendState::Ok, chrono::Utc::now().timestamp());
+                return Ok(text);
+            }
+            let hinted = retry_after(&resp);
+            // A 503 is the backend saying what is wrong with it, and a state it names is worth more
+            // than a retry: it stands until its holder deals with it. One that says nothing the
+            // service can act on (`unknown`, or an `ok` that refused this once) keeps the ordinary
+            // 5xx policy (TC-C052).
+            if status == 503 {
+                let said = BackendState::from_body(&body_text(&mut resp, MAX_REFUSAL).await);
+                self.set_state(
+                    said.0,
+                    said.1.unwrap_or_else(|| chrono::Utc::now().timestamp()),
+                );
+                if !matches!(said.0, BackendState::Unknown | BackendState::Ok) {
+                    return Err(UpstreamError::Status(status));
+                }
             }
             let retryable = status == 429 || (500..600).contains(&status);
             if !retryable {
                 return Err(UpstreamError::Status(status));
             }
-            let hinted = retry_after(&resp);
+            // A request that started while the backend was already waiting for someone else spends
+            // no retry budget on it: one attempt, and the store answers the page (TC-C052).
+            if !was_well && self.backend_status().0 != BackendState::Ok {
+                return Err(UpstreamError::Status(status));
+            }
             if attempt < self.cfg.max_retries {
                 let backoff = self.cfg.backoff_base * 2u32.pow(attempt)
                     + Duration::from_millis(jitter_ms(
