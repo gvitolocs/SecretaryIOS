@@ -217,6 +217,17 @@ fn check_pinned_url(url: &str) -> Result<String, String> {
     }
 }
 
+/// The pin must be a full commit id, never a short one or a branch name: a prefix is
+/// ambiguous, and the checkout is compared against it in full (finding 7).
+fn check_pinned_sha(sha: &str) -> Result<String, String> {
+    let sha = sha.trim();
+    if sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        Ok(sha.to_owned())
+    } else {
+        Err("the pinned commit must be a full 40-character hex sha".into())
+    }
+}
+
 /// A clean clone of one external repository at a **pinned commit**, into the job's
 /// sandbox (TC-C043 §3-f/§4.6). Unlike [`prepare`] this is not one of the owner's
 /// repos: it fetches one of the public source hosts at `sha` with depth 1, checks
@@ -230,19 +241,8 @@ fn check_pinned_url(url: &str) -> Result<String, String> {
 /// user configuration, no credential helper, no prompt, no URL rewriting, no
 /// content filter, no hook, no submodule and only the https transport. A failure
 /// after the directory is made removes it, so a bad pin neither leaks scratch nor
-/// poisons the job id (finding 9). The checked-out commit is compared with the
-/// full 40-character id, not a prefix (finding 7).
-/// The pin must be a full commit id, never a short one or a branch name
-/// (finding 7).
-fn check_pinned_sha(sha: &str) -> Result<String, String> {
-    let sha = sha.trim();
-    if sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()) {
-        Ok(sha.to_owned())
-    } else {
-        Err("the pinned commit must be a full 40-character hex sha".into())
-    }
-}
-
+/// poisons the job id (finding 9). The checked-out commit is compared in full, and
+/// the id must be one (finding 7).
 pub async fn prepare_pinned(
     cfg: &DelegateConfig,
     job_id: &str,
