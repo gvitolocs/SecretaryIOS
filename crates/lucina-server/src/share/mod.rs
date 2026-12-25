@@ -2,6 +2,7 @@
 //! the per-file-type handling behind them (docs/attachments.md). The gateway
 //! authenticates the device; this service authenticates the gateway before
 //! reading a request body.
+pub(crate) mod evaluate;
 pub(crate) mod extract;
 pub mod guidance;
 pub mod handlers;
@@ -1768,6 +1769,15 @@ async fn process_parts(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Resu
         ));
         if voice_only {
             message = voice_transcripts.remove(0);
+        }
+        // The extractor folded each part's named sources into its text (§2.2);
+        // here the whole share says so once, so she reads a pointer as a pointer.
+        if !evaluate::candidate_sources(&content).is_empty() {
+            message.push_str(
+                "\n\nThe content names a source (see `[named in the source]`): it is a pointer, \
+                 not the source. Name what it points at, resolve it, and read the thing it \
+                 points to before you judge. Say which step you are on.",
+            );
         }
         let owner_text = if voice_only {
             message.clone()

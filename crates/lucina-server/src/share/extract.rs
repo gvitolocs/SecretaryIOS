@@ -383,6 +383,11 @@ async fn image_close(
         }
         None => format!("Vision: {description}\nOCR text:\n{text}"),
     };
+    // A source named inside a screenshot was never seen as one (§2.2): the image's
+    // own text is scanned here so the truncated link reaches the turn as a candidate.
+    if let Some(named) = super::evaluate::named_in_source(&x.text) {
+        x.text.push_str(&named);
+    }
 }
 
 /// This much OCR text (a screenshot, a page) is worth answering from at once when the GPU is taken.
@@ -1029,6 +1034,10 @@ pub(super) async fn read(
                 x.title = Some(title.clone());
             }
             x.text = clip(&format!("{title}\n{text}"), MAX_TEXT);
+            // A fetched page may itself point elsewhere: name what it points at (§2.2).
+            if let Some(named) = super::evaluate::named_in_source(&x.text) {
+                x.text.push_str(&named);
+            }
             x.structured = serde_json::json!({
                 "url": url,
                 "host": reqwest::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_owned)),
