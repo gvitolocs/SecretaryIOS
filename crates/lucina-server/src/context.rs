@@ -214,31 +214,30 @@ pub async fn classify(
     // One Jev call per turn, shared by JEV-first, the tier-0 double-check and tier 1.
     let wants_jev = first || rule.as_ref().is_none_or(crate::jev_route::checks_tier0);
     // A spoken turn already asked Jev its intent questions at the start of the turn (`chat::voice_fast`):
-    // that verdict is used, not a second call. The difficulty question rides along beside it (TC-C038):
-    // one more question per turn, the same state and the same failure handling, and it decides which free
-    // model and whose deadline the turn runs on.
-    let (jev, hard) = if wants_jev {
-        tokio::join!(
-            async {
-                match crate::voice::shared_intent().await {
-                    Some(verdict) => verdict,
-                    None => crate::jev_route::classify_intent(lucina_jev::shared(), &t).await,
-                }
-            },
-            crate::jev_route::judge_difficulty(lucina_jev::shared(), &t)
-        )
+    // that verdict is used, not a second call. The difficulty question is one of those questions
+    // (`jev_route::intent_questions`), so the turn's tier comes off the verdict this turn already made —
+    // one request per turn, and the spoken path's cap is the tier's cap too (TC-C038, finding 5).
+    let jev = if wants_jev {
+        match crate::voice::shared_intent().await {
+            Some(verdict) => verdict,
+            None => crate::jev_route::classify_intent(lucina_jev::shared(), &t).await,
+        }
     } else {
-        (None, None)
+        None
     };
-    // The turn's tier, said once (`jev_route`'s one line): what Jev answered, the model it chose, and why
-    // it did not when there was no answer.
-    let (tier, why, confidence) = match hard {
+    // The turn's tier, said once (`jev_route`'s one line): what Jev answered, the model it chose, and why it
+    // did not when there was no tier. A question the owner switched off is not an outage (finding 9), and a
+    // word outside the three is named by `tier_of`, which sees the answer as Jev gave it.
+    let (tier, why, confidence) = match jev.as_ref().and_then(|(v, _)| crate::jev_route::difficulty_of(v)) {
         Some(a) => {
             let (chosen, reason) = crate::jev_route::tier_of(Some(a), crate::jev_route::hard_min());
             (chosen, reason, Some(a.1))
         }
-        None if wants_jev => (lucina_llm::Tier::Standard, "jev_unavailable", None),
-        None => (lucina_llm::Tier::Standard, "not_asked", None),
+        None if !wants_jev => (lucina_llm::Tier::Standard, "not_asked", None),
+        None if !crate::jev_route::difficulty_enabled() => {
+            (lucina_llm::Tier::Standard, "difficulty_off", None)
+        }
+        None => (lucina_llm::Tier::Standard, "jev_unavailable", None),
     };
     st.set_turn_tier(tier, why, confidence);
     record_jev_sample(

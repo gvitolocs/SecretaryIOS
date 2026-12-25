@@ -36,14 +36,23 @@ environment. `LUCINA_QODER_FALLBACK=off` (or a test config) takes the CLI leg ou
 
 ## JEV decides the tier of a hard turn
 
-JEV gets one new question per turn, `difficulty`, asked beside `intent` on the same state and with the
-same timeout and failure handling (`crates/lucina-server/src/jev_route.rs`). It answers `simple`,
-`standard` or `hard` with a confidence, and sends nothing the `intent` question does not already send.
+JEV gets one new question, `difficulty`, and no new request: it is an entry of the turn's *intent* call
+(`jev_route::intent_questions`), on the same state, under the same timeout, breaker and the spoken path's own
+cap (`crates/lucina-server/src/jev_route.rs`). A turn asks JEV once. The word comes back with the intent
+verdict (`jev_route::difficulty_of`), sending nothing the `intent` question does not already send. The
+question offers the two answers a turn can act on — `standard` and `hard`: `simple` is not asked, because
+with one free lane there is nothing left for it to buy, and a word the turn cannot act on is only work for
+JEV. A turn that gets one anyway understands it: it is the plain model, logged as `jev_simple`.
 
 | Answer | The turn runs on |
 | --- | --- |
-| `simple`, `standard`, JEV down, the question off, an unknown word | the free Qoder model, the plain deadline |
+| `standard`, JEV down, the question off, an unknown word | the free Qoder model, the plain deadline |
+| `simple`, volunteered by JEV although it is not offered | the same: the plain model, the plain deadline |
 | `hard` at or above `LUCINA_JEV_HARD_MIN` (default `0.7`) | `LUCINA_QODER_HARD_MODEL` under `LUCINA_QODER_HARD_TIMEOUT_SECS` |
+
+The turn's line says which answer it was, truthfully: `why="jev_unknown_answer"` for a word outside the set
+(the set is checked once, in `tier_of`, on the word as JEV gave it), `why="difficulty_off"` when the owner
+switched the question out of the request, and `jev_unavailable` only when JEV really did not answer.
 
 The tier belongs to the turn, not to the model: `run_turn` opens the turn with its own `TurnTier` cell
 (`lucina_llm::with_turn_tier`), the classifier writes that cell, and the Qoder leg reads it when it picks a
