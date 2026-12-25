@@ -649,18 +649,11 @@ fn re(s: &str) -> regex::Regex {
     regex::Regex::new(s).expect("heuristic regex")
 }
 
-fn looks_like_timer(t: &str) -> bool {
-    lucina_store::parser::parse_relative(
-        t,
-        &lucina_store::parser::ParseOptions {
-            tz: chrono_tz::Europe::Rome,
-            default_hour: 9,
-            default_minute: 0,
-            now: Utc::now(),
-        },
-    )
-    .is_ok()
-}
+/// The single reminder-request predicate (TC-C044 F2): the copy that used to live
+/// here had no report list, no length cap and no question gate, so the planner
+/// guard and `looks_like_complex_request` answered a different question from
+/// tier-0 on the same message.
+pub use lucina_intent::heuristics::looks_like_reminder_request;
 
 pub fn looks_like_reminder_list(text: &str) -> bool {
     let at_time = re(r"(?i)(alle|at)\s+\d{1,2}[:.]\d{2}");
@@ -681,29 +674,6 @@ pub fn looks_like_reminder_list(text: &str) -> bool {
     re(r"(?i)(ci sono|quali|lista|elenco|mostra|vedi|hai|oggi|today|futuro|future|futuri|programmati|pending|scheduled|upcoming|quanti|for the day|list|show)").is_match(text)
         && !at_time.is_match(text)
         && !re(r"(?i)^(?:\d{4}-\d{2}-\d{2}|\d{1,2}\s+[a-z]+\s+\d{4})\s*[—–-]").is_match(text.trim())
-}
-
-pub fn looks_like_reminder_request(text: &str) -> bool {
-    if looks_like_reminder_list(text) {
-        return false;
-    }
-    // Events go in the calendar ("Mentor session 6 november at 12:30").
-    if lucina_intent::calendar::looks_like_event(text)
-        || lucina_intent::calendar::looks_like_dated_time(text)
-    {
-        return false;
-    }
-    if re(r"(?i)mi ricordi\s+(cosa|quando|perch|come|se|il motivo)").is_match(text)
-        || re(r"(?i)remind me\s+(what|why|when|whether)\b").is_match(text)
-    {
-        return false;
-    }
-    if looks_like_timer(text) {
-        return true;
-    }
-    re(r"(?i)(remind me|set a reminder|schedule a reminder|ricordami|avvisami|mi ricordi (alle|di|che devo)|mandami un promemoria|promemoria (per|domani|alle))").is_match(text)
-        || re(r"(?i)(?:alle|at)\s+\d{1,2}[:.]\d{2}").is_match(text)
-        || re(r"(?i)^(?:\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Za-z]+\s+\d{4})\s*[—–-]\s*.+").is_match(text.trim())
 }
 
 pub fn looks_like_vulnerable_support(text: &str) -> bool {
@@ -757,6 +727,32 @@ mod tests {
         assert!(!looks_like_reminder_request(
             "che tempo fa domani a Copenhagen?"
         ));
+    }
+
+    /// F2 and F7 (2026-12-25): the second copy of the predicate is gone, so the planner's guard and
+    /// `looks_like_complex_request` answer from the one tier-0 uses. A turn that names no reminder is
+    /// sorted here as it was on trunk — long, tool-ish, or plain — and the one shape the dedupe moves
+    /// is a clock time inside a report or a question, which stops making the turn a reminder request.
+    #[test]
+    fn an_ordinary_turn_keeps_the_complexity_it_had() {
+        for (t, want) in [
+            ("ciao", false),
+            ("che tempo fa domani a Copenhagen?", false),
+            ("quanto costa un volo per Roma?", false),
+            ("I feel so tired", false),
+            ("cosa c'è nella lista della spesa?", false),
+            ("controlla i log di lucina", false),
+            ("quali promemoria ho oggi?", true),
+            ("genera un'immagine di un drago", true),
+            ("aggiorna il foglio del peso", true),
+            ("riassumi https://example.com/articolo", true),
+            ("ricordami alle 18:30 di chiamare la mamma", true),
+            // The shape the dedupe changes: the copy here had no report list and no question gate.
+            ("is that the post you shared on iOS at 13:51 today?", false),
+            ("ha pubblicato il post alle 13:51", false),
+        ] {
+            assert_eq!(looks_like_complex_request(t, ""), want, "{t}");
+        }
     }
 
     /// TURN-40: the planner writes a whole task in words for the agent at the desktop, so its
