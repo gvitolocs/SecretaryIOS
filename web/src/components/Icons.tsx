@@ -859,25 +859,22 @@ export function DiceIcon() {
 
 // A store plugin's own picture (components/pluginIcons.tsx): these four are the ones the set lacked.
 
-/** A remote control: a narrow body, a direction ring with a dot in it, two buttons below. Not a phone. */
+/** A remote control: a body narrower than the phone's, a power dot in the rounded tip, two buttons below. */
 export function RemoteIcon() {
   return (
     <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
-      <rect x="7" y="2.5" width="10" height="19" rx="3" />
-      <circle cx="12" cy="8.4" r="3.1" />
-      <circle cx="10.1" cy="15" r="0.9" />
-      <circle cx="13.9" cy="15" r="0.9" />
-      <path d="M12 8.4h.01" />
+      <rect x="8.25" y="2.5" width="7.5" height="19" rx="3.5" />
+      <path d="M12 6.6h.01M12 12.6h.01M12 17.4h.01" />
     </svg>
   );
 }
 
-/** A television: a wide screen on a short stand. */
+/** A television: a 16:9 screen on a short A-frame stand with a foot wider than the computer's. */
 export function TvIcon() {
   return (
     <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
-      <rect x="2.5" y="4" width="19" height="12.5" rx="2.5" />
-      <path d="M5.5 20.5h13M8.5 20.5 12 16.5l3.5 4" />
+      <rect x="2.5" y="4" width="19" height="11" rx="2.5" />
+      <path d="M4.5 20.5h15M8.5 20.5 12 18l3.5 2.5" />
     </svg>
   );
 }

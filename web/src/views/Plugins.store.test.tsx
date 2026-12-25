@@ -1,7 +1,7 @@
 import { Route, Router } from "@solidjs/router";
 import { fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { PlugIcon, RemoteIcon } from "../components/Icons";
+import { FilmIcon, PlugIcon, RemoteIcon } from "../components/Icons";
 import { stubFetch, type Call } from "../test/fetch";
 import PluginsView from "./Plugins";
 import PluginStoreView from "./PluginStore";
@@ -47,7 +47,7 @@ describe("Plugins: installed store plugins", () => {
     vi.restoreAllMocks();
   });
 
-  it("wears the plugin's own icon, and the plug for a word the app does not know", async () => {
+  it("wears the plugin's own icon, the plug for a word the app does not know, a built-in its own", async () => {
     const nasty = '<img src=x onerror=alert(1)>';
     stubFetch((c) =>
       listUrl(c)
@@ -69,6 +69,7 @@ describe("Plugins: installed store plugins", () => {
     expect(tileIcon("vesta-remote")).toBe(svgOf(RemoteIcon));
     expect(tileIcon("wide")).toBe(svgOf(PlugIcon));
     expect(tileIcon("nasty")).toBe(svgOf(PlugIcon));
+    expect(tileIcon("films")).toBe(svgOf(FilmIcon));
     expect(document.querySelector("img, script")).toBeNull();
     expect(document.body.innerHTML).not.toContain("onerror");
   });

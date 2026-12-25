@@ -1,7 +1,7 @@
 import { Route } from "@solidjs/router";
 import { fireEvent, screen, waitFor } from "@solidjs/testing-library";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ChartUpIcon, PlugIcon, RemoteIcon } from "../components/Icons";
+import { ChartUpIcon, FilmIcon, PlugIcon, RemoteIcon } from "../components/Icons";
 import { stubFetch, type Call } from "../test/fetch";
 import { renderAt } from "../test/router";
 import PluginsView from "./Plugins";
@@ -182,7 +182,7 @@ describe("Plugin store", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(/must be an https/);
   });
 
-  it("draws a store plugin by the icon it names: the remote, the chart, and the plug otherwise", async () => {
+  it("draws a store plugin by the icon it names, and a built-in row with its own picture", async () => {
     renderStore((c) =>
       listUrl(c)
         ? ok({
@@ -196,6 +196,7 @@ describe("Plugin store", () => {
     expect(rowIcon("TV remote")).toBe(svgOf(RemoteIcon));
     expect(rowIcon("LucinaTrading")).toBe(svgOf(ChartUpIcon));
     expect(rowIcon("Demo")).toBe(svgOf(PlugIcon));
+    expect(rowIcon("Films")).toBe(svgOf(FilmIcon));
   });
 
   it("draws the plug for a word the app does not know, and keeps the word off the page", async () => {
