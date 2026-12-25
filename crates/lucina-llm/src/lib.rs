@@ -14,6 +14,10 @@
 //!
 //! [`ChatModel`] is the seam the agent loop uses; tests plug in a scripted
 //! model instead of the network.
+//!
+//! [`FreeChain`] is how the server asks the free models: Qoder first, the other
+//! free choices behind it, and a paid provider in the chain only when the owner
+//! named it as the primary.
 
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -25,11 +29,15 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod chain;
 mod fallback;
 mod qoder;
 
-pub use fallback::{should_fallback, FallbackModel, FallbackSnapshot};
-pub use qoder::{QoderConfig, QoderFree, QODER_DEFAULT_MODEL};
+pub use chain::FreeChain;
+pub use fallback::{should_fallback, FallbackModel, FallbackSnapshot, PAYMENT_COOLDOWN};
+pub use qoder::{
+    paid_qoder_model, QoderConfig, QoderFree, Tier, DEFAULT_HARD_TIMEOUT, QODER_DEFAULT_MODEL,
+};
 
 pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com/v1";
 pub const DEFAULT_MODEL: &str = "deepseek-flash";

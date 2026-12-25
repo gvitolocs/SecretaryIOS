@@ -1,18 +1,23 @@
-//! Qoder CLI (`qodercli`) as Lucina's free-model backup.
+//! Qoder CLI (`qodercli`) as Lucina's free model, and the one her turns ask first (TC-C038).
 //!
-//! When the primary chat model fails (out-of-credit, auth refusal, rate limit, 5xx, timeout,
-//! transport error or missing key) Lucina falls back here rather than telling the owner she
-//! cannot answer. The backup runs `qodercli` as a subprocess in prompt-only mode (`-p`), with
-//! all hooks, MCP servers, settings sources and tools disabled, so it can never touch the owner's
-//! agentd environment.
+//! It runs `qodercli` as a subprocess in prompt-only mode (`-p`), with all hooks, MCP servers,
+//! settings sources and tools disabled, so it can never touch the owner's agentd environment.
+//! Behind it stand the other free models ([`crate::FreeChain`]); a paid provider only answers when
+//! the owner names it (`LUCINA_MODEL_PROVIDER`).
 //!
 //! **Credit guard**: if the active lane model charges credits (`total_credits > 0`) and the owner
 //! has not pinned a model explicitly (`cfg.model.is_none()`), the first such response sets
-//! `force_efficient` so every subsequent call uses the free `fallback_model` instead.
+//! `force_efficient` so every subsequent call uses the free `fallback_model` instead. The guard
+//! outranks the tier below: once the lane has charged, nothing runs on it again.
+//!
+//! **Tier**: [`Tier::Hard`] is what JEV says of a turn it judges difficult (the server asks once per
+//! turn and calls [`QoderFree::set_tier`]). A hard turn runs on `hard_model` under a longer
+//! deadline; in this tree `efficient` is the only Qoder model that costs no credits, so the tier
+//! normally buys the deadline, not a stronger weight.
 
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +29,54 @@ use crate::{
 };
 
 pub const QODER_DEFAULT_MODEL: &str = "efficient";
+
+/// The Qoder models that cost credits (`lucina-agentd`'s `paid_only`, same list): none of them is
+/// ever picked for a turn, and a `LUCINA_QODER_HARD_MODEL` naming one is ignored.
+pub fn paid_qoder_model(m: &str) -> bool {
+    matches!(
+        m.trim().to_ascii_lowercase().as_str(),
+        "ultimate" | "performance" | "auto"
+    )
+}
+
+/// How hard JEV judged a turn (`lucina-jev`'s `difficulty` question), as the server sets it on the
+/// turn's model once per turn with [`QoderFree::set_tier`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tier {
+    Simple,
+    /// The tier of a turn JEV did not judge hard, and the one a model that never was asked runs on.
+    #[default]
+    Standard,
+    /// Hard above the confidence threshold: the strongest free Qoder model, under a longer deadline.
+    Hard,
+}
+
+impl Tier {
+    pub fn name(self) -> &'static str {
+        match self {
+            Tier::Simple => "simple",
+            Tier::Standard => "standard",
+            Tier::Hard => "hard",
+        }
+    }
+
+    fn from_byte(v: u8) -> Self {
+        match v {
+            1 => Tier::Simple,
+            2 => Tier::Hard,
+            _ => Tier::Standard,
+        }
+    }
+
+    /// `0` is `Standard`, so a fresh cell needs no write to mean it.
+    fn byte(self) -> u8 {
+        match self {
+            Tier::Standard => 0,
+            Tier::Simple => 1,
+            Tier::Hard => 2,
+        }
+    }
+}
 
 /// Linux caps a single argv string at 128 KiB (`MAX_ARG_STRLEN`); a 60+ tool turn can blow past
 /// that, so anything larger is sent over stdin instead of `--system-prompt`.
@@ -48,7 +101,7 @@ const OVERFLOW_SYSTEM_PROMPT: &str = concat!(
 /// Monotonic counter so tool-call ids never collide across consecutive tool-calling rounds.
 static NEXT_TOOL_CALL_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Configuration for the Qoder CLI free-model backup.
+/// Configuration for the Qoder CLI free model (`LUCINA_QODER_*`).
 #[derive(Debug, Clone)]
 pub struct QoderConfig {
     pub enabled: bool,
@@ -58,8 +111,23 @@ pub struct QoderConfig {
     /// Path to a file whose first non-empty line names the lane model (re-read every call).
     pub model_file: Option<PathBuf>,
     pub fallback_model: String,
+    /// `LUCINA_QODER_HARD_MODEL`: the model a turn JEV judged hard runs on. It has to cost no
+    /// credits, so a paid name falls back to [`QODER_DEFAULT_MODEL`]; today `efficient` is the only
+    /// free one, which is why the default is it and the tier's real gain is the deadline below.
+    pub hard_model: String,
     pub timeout: Duration,
+    /// `LUCINA_QODER_HARD_TIMEOUT_SECS`: the deadline of one call of a hard turn.
+    pub hard_timeout: Duration,
     pub cwd: PathBuf,
+}
+
+/// `LUCINA_QODER_HARD_TIMEOUT_SECS`' default: twice the plain one, for a turn JEV called hard.
+pub const DEFAULT_HARD_TIMEOUT: Duration = Duration::from_secs(180);
+
+impl Default for QoderConfig {
+    fn default() -> Self {
+        Self::from_lookup(&|_| None)
+    }
 }
 
 impl QoderConfig {
@@ -88,6 +156,26 @@ impl QoderConfig {
             .map(Duration::from_secs)
             .unwrap_or_else(|| Duration::from_secs(90))
             .clamp(Duration::from_secs(5), Duration::from_secs(300));
+        let hard_timeout = get("LUCINA_QODER_HARD_TIMEOUT_SECS")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_secs)
+            .unwrap_or(DEFAULT_HARD_TIMEOUT)
+            .clamp(Duration::from_secs(5), Duration::from_secs(600))
+            .max(timeout);
+        let hard_model = get("LUCINA_QODER_HARD_MODEL")
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty())
+            .filter(|m| {
+                let free = !paid_qoder_model(m);
+                if !free {
+                    tracing::warn!(
+                        model = %m,
+                        "LUCINA_QODER_HARD_MODEL costs credits: the free model answers hard turns"
+                    );
+                }
+                free
+            })
+            .unwrap_or_else(|| QODER_DEFAULT_MODEL.into());
         let cwd = std::env::temp_dir().join("lucina-qoder-empty");
         Self {
             enabled,
@@ -95,7 +183,9 @@ impl QoderConfig {
             model,
             model_file,
             fallback_model: QODER_DEFAULT_MODEL.into(),
+            hard_model,
             timeout,
+            hard_timeout,
             cwd,
         }
     }
@@ -121,18 +211,23 @@ impl QoderConfig {
     }
 }
 
-/// Qoder CLI free-model backup (implements [`ChatModel`]).
+/// Qoder CLI free model (implements [`ChatModel`]): the one Lucina's turns ask first.
 pub struct QoderFree {
     cfg: QoderConfig,
     pub usage: Arc<UsageTotals>,
     /// Latched to `true` once the lane model is found to charge credits; suppresses credit use
     /// for every subsequent call.
     force_efficient: AtomicBool,
+    /// The current turn's [`Tier`], written by the server once per turn (`Self::set_tier`).
+    tier: AtomicU8,
 }
 
 impl std::fmt::Debug for QoderFree {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("QoderFree").field("cfg", &self.cfg).finish()
+        f.debug_struct("QoderFree")
+            .field("cfg", &self.cfg)
+            .field("tier", &self.tier())
+            .finish()
     }
 }
 
@@ -142,15 +237,42 @@ impl QoderFree {
             cfg,
             usage: Arc::new(UsageTotals::default()),
             force_efficient: AtomicBool::new(false),
+            tier: AtomicU8::new(0),
         }
     }
 
-    fn resolve_model(&self, request: &ChatRequest) -> String {
+    pub fn config(&self) -> &QoderConfig {
+        &self.cfg
+    }
+
+    /// Is the CLI there to run at all? A chain skips a Qoder that is not.
+    pub fn available(&self) -> bool {
+        self.cfg.is_available()
+    }
+
+    /// What the turn in flight is worth: a hard turn gets `hard_model` and a longer deadline.
+    pub fn set_tier(&self, tier: Tier) {
+        self.tier.store(tier.byte(), Ordering::Relaxed);
+    }
+
+    pub fn tier(&self) -> Tier {
+        Tier::from_byte(self.tier.load(Ordering::Relaxed))
+    }
+
+    fn resolve_model(&self, request: &ChatRequest, tier: Tier) -> String {
         if let Some(m) = request.model.as_ref().filter(|m| !m.is_empty()) {
             return m.clone();
         }
+        // The credit guard outranks the tier: a lane that charged once is never run again.
         if self.force_efficient.load(Ordering::Relaxed) {
             return self.cfg.fallback_model.clone();
+        }
+        // A pinned lane is the owner's own choice: neither the tier nor the guard replaces it.
+        if self.cfg.model.is_some() {
+            return self.cfg.active_model_name();
+        }
+        if tier == Tier::Hard {
+            return self.cfg.hard_model.clone();
         }
         self.cfg.active_model_name()
     }
@@ -439,7 +561,13 @@ impl QoderFree {
 impl ChatModel for QoderFree {
     async fn complete(&self, request: ChatRequest) -> Result<ChatResponse, LlmError> {
         let started = std::time::Instant::now();
-        let chosen_model = self.resolve_model(&request);
+        let tier = self.tier();
+        let chosen_model = self.resolve_model(&request, tier);
+        let timeout = if tier == Tier::Hard {
+            self.cfg.hard_timeout
+        } else {
+            self.cfg.timeout
+        };
         let (system_prompt, prompt) = Self::format_prompt(&request);
         let (system_prompt, prompt) = match system_prompt {
             Some(sys) if sys.len() > MAX_SYSTEM_PROMPT_ARGV_BYTES => (
@@ -489,7 +617,7 @@ impl ChatModel for QoderFree {
             }
         }
 
-        let output = tokio::time::timeout(self.cfg.timeout, child.wait_with_output())
+        let output = tokio::time::timeout(timeout, child.wait_with_output())
             .await
             .map_err(|_| LlmError::Timeout)?
             .map_err(|e| LlmError::Transport(format!("qodercli wait: {e}")))?;
@@ -527,13 +655,18 @@ impl ChatModel for QoderFree {
         }
 
         // Credit guard: switch to the free fallback model once the lane charges credits and no
-        // explicit model override pins the lane.
-        if credits > 0.0 && chosen_model != self.cfg.fallback_model && self.cfg.model.is_none() {
-            self.force_efficient.store(true, Ordering::Relaxed);
+        // explicit model override pins the lane. The swap makes the switch edge-triggered, so the
+        // event is logged once even when every later response still reports credits.
+        if credits > 0.0
+            && chosen_model != self.cfg.fallback_model
+            && self.cfg.model.is_none()
+            && !self.force_efficient.swap(true, Ordering::Relaxed)
+        {
             tracing::warn!(
+                target: "lucina_llm::credits",
                 model = %chosen_model,
                 credits,
-                "qodercli used credits; switching to fallback model for subsequent calls"
+                "qodercli used credits; switching to the free model for subsequent calls"
             );
         }
 

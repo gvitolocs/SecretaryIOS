@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use lucina_llm::{
     ChatModel, ChatRequest, ChatResponse, FallbackModel, LlmError, Message, ScriptedModel,
+    PAYMENT_COOLDOWN,
 };
+
+mod support;
 
 fn req(model: Option<&str>) -> ChatRequest {
     ChatRequest {
@@ -26,6 +29,7 @@ fn fallback(primary: Arc<ScriptedModel>, backup: Arc<ScriptedModel>) -> Fallback
     )
     .with_cooldowns(
         Duration::from_millis(80),
+        Duration::from_millis(400),
         Duration::from_millis(40),
         Duration::from_millis(20),
     )
@@ -127,10 +131,10 @@ async fn cooldown_skips_primary_on_next_call() {
 async fn cooldown_expiry_reprobes_primary() {
     let primary = Arc::new(ScriptedModel::new());
     let backup = Arc::new(ScriptedModel::new());
-    // 402 triggers fatal cooldown (80 ms in tests).
+    // 401 triggers the fatal cooldown (80 ms in tests); a 402 now waits a day (TC-C038).
     primary.push(Err(LlmError::Status {
-        status: 402,
-        body: "no credit".into(),
+        status: 401,
+        body: "bad key".into(),
     }));
     backup.push_text("b1");
     // After cooldown: primary succeeds.
@@ -338,6 +342,115 @@ async fn streaming_error_after_delta_does_not_fall_back() {
         0,
         "backup must not be called after a delta was emitted"
     );
+}
+
+// ---------------------------------------------------------------- the payment rule (TC-C038)
+
+/// A 402 is not a blip: it keeps an explicitly chosen paid primary out for a day, and the other
+/// error kinds keep the cooldowns they always had.
+#[test]
+fn a_payment_error_is_out_for_a_day_and_the_rest_are_not() {
+    use lucina_llm::should_fallback;
+
+    let status = |code: u16| LlmError::Status {
+        status: code,
+        body: String::new(),
+    };
+    assert_eq!(should_fallback(&status(402)), Some(PAYMENT_COOLDOWN));
+    assert_eq!(PAYMENT_COOLDOWN, Duration::from_secs(24 * 60 * 60));
+    assert_eq!(
+        should_fallback(&status(401)),
+        Some(Duration::from_secs(300))
+    );
+    assert_eq!(
+        should_fallback(&status(403)),
+        Some(Duration::from_secs(300))
+    );
+    assert_eq!(
+        should_fallback(&LlmError::NoKey),
+        Some(Duration::from_secs(300))
+    );
+    assert_eq!(should_fallback(&status(429)), Some(Duration::from_secs(60)));
+    assert_eq!(should_fallback(&status(503)), Some(Duration::from_secs(60)));
+    assert_eq!(
+        should_fallback(&LlmError::Timeout),
+        Some(Duration::from_secs(30))
+    );
+    assert_eq!(
+        should_fallback(&LlmError::Transport("x".into())),
+        Some(Duration::from_secs(30))
+    );
+}
+
+/// Out for the whole window (not just the 24 s the other fallbacks get in this file's helper),
+/// announced once, and retried when the day is up — here the shortened window.
+#[tokio::test]
+async fn paid_primary_402_stays_out_and_is_announced_once() {
+    let primary = Arc::new(ScriptedModel::new());
+    let backup = Arc::new(ScriptedModel::new());
+    primary.push(Err(LlmError::Status {
+        status: 402,
+        body: "insufficient credits".into(),
+    }));
+    for i in 1..=3 {
+        backup.push_text(&format!("free answer {i}"));
+    }
+    let fb = fallback(primary.clone(), backup.clone());
+
+    let ((), announced) = support::with_target_count("lucina_llm::payment", async {
+        fb.complete(req(None)).await.unwrap();
+        // Past the fatal/status/transient windows this file's helper uses; still inside payment's.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        fb.complete(req(None)).await.unwrap();
+        fb.complete(req(None)).await.unwrap();
+    })
+    .await;
+
+    assert_eq!(announced, 1, "one line per outage, not one per call");
+    assert_eq!(
+        primary.request_count(),
+        1,
+        "the paid primary is skipped, not probed"
+    );
+    assert_eq!(backup.request_count(), 3);
+    let s = fb.snapshot();
+    assert!(s.active && s.payment_cooldown, "{s:?}");
+    assert!(
+        s.primary_down_for_secs.is_some(),
+        "the health route keeps the remaining time: {s:?}"
+    );
+
+    // The day is up (400 ms here): the primary is tried again, and an answer clears the state.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    primary.push_text("credits bought back");
+    assert_eq!(
+        fb.complete(req(None)).await.unwrap().message.text(),
+        "credits bought back"
+    );
+    assert!(!fb.snapshot().payment_cooldown);
+}
+
+/// A 401 is an auth refusal, not an empty wallet: it must not get the day-long treatment.
+#[tokio::test]
+async fn auth_error_keeps_the_short_cooldown() {
+    let primary = Arc::new(ScriptedModel::new());
+    let backup = Arc::new(ScriptedModel::new());
+    primary.push(Err(LlmError::Status {
+        status: 401,
+        body: "bad key".into(),
+    }));
+    backup.push_text("free answer");
+    backup.push_text("free answer again");
+    primary.push_text("key fixed");
+    let fb = fallback(primary.clone(), backup.clone());
+    fb.complete(req(None)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        fb.complete(req(None)).await.unwrap().message.text(),
+        "key fixed"
+    );
+    assert_eq!(primary.request_count(), 2);
+    assert!(!fb.snapshot().payment_cooldown);
 }
 
 // ---------------------------------------------------------------- snapshot

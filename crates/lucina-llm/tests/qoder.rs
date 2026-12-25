@@ -8,42 +8,71 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use lucina_llm::{
-    ChatModel, ChatRequest, FunctionCall, LlmError, Message, QoderConfig, QoderFree, Role, Tool,
-    ToolCall, QODER_DEFAULT_MODEL,
+    paid_qoder_model, ChatModel, ChatRequest, FunctionCall, LlmError, Message, QoderConfig,
+    QoderFree, Role, Tier, Tool, ToolCall, DEFAULT_HARD_TIMEOUT, QODER_DEFAULT_MODEL,
 };
 
+mod support;
+
 // ---------------------------------------------------------------- helpers
+
+/// The config every hermetic fake runs on: short deadlines, the free lane model for both tiers.
+fn cfg(dir: &Path, bin: std::path::PathBuf) -> QoderConfig {
+    QoderConfig {
+        enabled: true,
+        bin,
+        model: None,
+        model_file: None,
+        fallback_model: QODER_DEFAULT_MODEL.into(),
+        hard_model: QODER_DEFAULT_MODEL.into(),
+        timeout: Duration::from_secs(30),
+        hard_timeout: Duration::from_secs(60),
+        cwd: dir.to_path_buf(),
+    }
+}
 
 /// Write a script to `dir/qodercli`, make it executable, and return a `QoderFree` pointed at it.
 fn qoder(dir: &Path, body: &str) -> QoderFree {
     let bin = dir.join("qodercli");
     std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    QoderFree::new(QoderConfig {
-        enabled: true,
-        bin,
-        model: None,
-        model_file: None,
-        fallback_model: QODER_DEFAULT_MODEL.into(),
-        timeout: Duration::from_secs(30),
-        cwd: dir.to_path_buf(),
-    })
+    QoderFree::new(cfg(dir, bin))
 }
 
-/// Same but with a Python3 script.
+/// Same but with a Python3 script. The older fakes in this file are python; this lane's tool hook
+/// refuses them, which is an environment fact the TC-C038 report carries, not something the tier
+/// work changes — anything new here is written in `sh` so it runs.
 fn qoder_py(dir: &Path, body: &str) -> QoderFree {
     let bin = dir.join("qodercli");
     std::fs::write(&bin, format!("#!/usr/bin/env python3\n{body}\n")).unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    QoderFree::new(QoderConfig {
-        enabled: true,
-        bin,
-        model: None,
-        model_file: None,
-        fallback_model: QODER_DEFAULT_MODEL.into(),
-        timeout: Duration::from_secs(30),
-        cwd: dir.to_path_buf(),
-    })
+    QoderFree::new(cfg(dir, bin))
+}
+
+/// Write a POSIX `sh` fake at `dir/qodercli` and hand back the config that points at it, so a test
+/// can change one field (the tier's model, a deadline) without restating the rest.
+///
+/// `sh` and not the python the older fakes here use: this lane's tool hook refuses python, and a
+/// test that cannot run says nothing about the code it wraps.
+fn qoder_cfg_sh(dir: &Path, body: &str) -> QoderConfig {
+    let bin = dir.join("qodercli");
+    std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    cfg(dir, bin)
+}
+
+/// A fake body that answers with the lane model it was handed on `-m`, reporting `credits` spent.
+fn echo_model(credits: &str) -> String {
+    format!(
+        r#"cat >/dev/null
+model=unknown
+while [ $# -gt 0 ]; do
+    if [ "$1" = "-m" ]; then model="$2"; fi
+    shift
+done
+printf '{{"result":"%s","is_error":false,"total_credits":{credits}}}\n' "$model"
+"#
+    )
 }
 
 fn plain(text: &str) -> String {
@@ -564,13 +593,8 @@ sys.stdout.write(json.dumps({"result": model, "is_error": False, "total_credits"
     );
     let bin = d.path().join("qodercli");
     let mut cfg = QoderConfig {
-        enabled: true,
-        bin,
-        model: None,
         model_file: Some(mf.clone()),
-        fallback_model: QODER_DEFAULT_MODEL.into(),
-        timeout: Duration::from_secs(30),
-        cwd: d.path().to_path_buf(),
+        ..cfg(d.path(), bin)
     };
     let q = QoderFree::new(cfg.clone());
     let r = q
@@ -620,13 +644,8 @@ sys.stdout.write(json.dumps({"result": model, "is_error": False, "total_credits"
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let cfg = QoderConfig {
-        enabled: true,
-        bin,
-        model: None,
         model_file: Some(mf),
-        fallback_model: QODER_DEFAULT_MODEL.into(),
-        timeout: Duration::from_secs(30),
-        cwd: d.path().to_path_buf(),
+        ..cfg(d.path(), bin)
     };
     let q = QoderFree::new(cfg);
     let req = || ChatRequest {
@@ -638,6 +657,119 @@ sys.stdout.write(json.dumps({"result": model, "is_error": False, "total_credits"
     // First paying call sets force_efficient.
     let r2 = q.complete(req()).await.unwrap();
     assert_eq!(r2.message.text(), "efficient");
+}
+
+/// A charged lane outranks the tier: a turn JEV called hard still runs on the free model, and the
+/// switch is announced once rather than on every later response that still reports credits.
+#[tokio::test]
+async fn credit_guard_outranks_the_hard_tier_and_logs_once() {
+    let d = tempfile::tempdir().unwrap();
+    let mf = d.path().join("model");
+    std::fs::write(&mf, "premium-lane\n").unwrap();
+    let mut c = qoder_cfg_sh(d.path(), &echo_model("0.5"));
+    c.model_file = Some(mf);
+    c.hard_model = "premium-lane".into();
+    let q = QoderFree::new(c);
+    q.set_tier(Tier::Hard);
+    let req = || ChatRequest {
+        messages: vec![Message::user("hi")],
+        ..ChatRequest::default()
+    };
+
+    let (answers, logged) = support::with_target_count("lucina_llm::credits", async {
+        let first = q.complete(req()).await.unwrap();
+        let second = q.complete(req()).await.unwrap();
+        let third = q.complete(req()).await.unwrap();
+        [
+            first.message.text().to_string(),
+            second.message.text().to_string(),
+            third.message.text().to_string(),
+        ]
+    })
+    .await;
+
+    // The hard lane charged, so every call from then on is the free one — including the hard tier's.
+    assert_eq!(answers[0], "premium-lane");
+    assert_eq!(answers[1], "efficient");
+    assert_eq!(answers[2], "efficient", "the switch holds: {answers:?}");
+    assert_eq!(
+        logged, 1,
+        "the credit switch is reported once, not per call"
+    );
+}
+
+// ---------------------------------------------------------------- the turn's tier
+
+/// `Tier::Hard` picks `hard_model`; every other tier picks the lane it always picked.
+#[tokio::test]
+async fn hard_tier_selects_the_hard_model() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = qoder_cfg_sh(d.path(), &echo_model("0"));
+    c.hard_model = "stronger-free".into();
+    let q = QoderFree::new(c);
+    let req = || ChatRequest {
+        messages: vec![Message::user("hi")],
+        ..ChatRequest::default()
+    };
+
+    assert_eq!(q.tier(), Tier::Standard, "a fresh lane has not been judged");
+    assert_eq!(q.complete(req()).await.unwrap().message.text(), "efficient");
+    q.set_tier(Tier::Hard);
+    assert_eq!(
+        q.complete(req()).await.unwrap().message.text(),
+        "stronger-free"
+    );
+    q.set_tier(Tier::Simple);
+    assert_eq!(q.complete(req()).await.unwrap().message.text(), "efficient");
+}
+
+/// What the hard tier buys when there is only one free model: the longer deadline, not a bigger weight.
+#[tokio::test]
+async fn hard_tier_runs_under_the_longer_deadline() {
+    let d = tempfile::tempdir().unwrap();
+    let body = "cat >/dev/null; sleep 1; echo '{\"result\":\"late but fine\",\"is_error\":false,\"total_credits\":0}'";
+    let bin = d.path().join("qodercli");
+    std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let c = QoderConfig {
+        timeout: Duration::from_millis(300),
+        hard_timeout: Duration::from_secs(30),
+        ..cfg(d.path(), bin)
+    };
+    let req = || ChatRequest {
+        messages: vec![Message::user("hi")],
+        ..ChatRequest::default()
+    };
+
+    let q = QoderFree::new(c.clone());
+    let e = q.complete(req()).await.unwrap_err();
+    assert!(matches!(e, LlmError::Timeout), "{e}");
+
+    q.set_tier(Tier::Hard);
+    let r = q.complete(req()).await.unwrap();
+    assert_eq!(r.message.text(), "late but fine");
+}
+
+/// A pinned lane is the owner's own choice: neither the tier nor a request model replaces it here.
+#[tokio::test]
+async fn pinned_lane_beats_the_hard_tier() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = qoder_cfg_sh(d.path(), &echo_model("0"));
+    c.model = Some("pinned".into());
+    c.hard_model = "stronger-free".into();
+    let q = QoderFree::new(c);
+    q.set_tier(Tier::Hard);
+    assert_eq!(
+        q.complete(ChatRequest {
+            messages: vec![Message::user("hi")],
+            ..ChatRequest::default()
+        })
+        .await
+        .unwrap()
+        .message
+        .text(),
+        "pinned"
+    );
 }
 
 // ---------------------------------------------------------------- error mapping
@@ -717,14 +849,11 @@ async fn timeout_maps_to_llm_error_timeout() {
     let bin = d.path().join("qodercli");
     std::fs::write(&bin, "#!/bin/sh\ncat >/dev/null; sleep 10\n").unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The hard deadline is longer than the fake's sleep: only the standard one may cut this off.
     let cfg = QoderConfig {
-        enabled: true,
-        bin,
-        model: None,
-        model_file: None,
-        fallback_model: QODER_DEFAULT_MODEL.into(),
         timeout: Duration::from_secs(1),
-        cwd: d.path().to_path_buf(),
+        hard_timeout: Duration::from_secs(30),
+        ..cfg(d.path(), bin)
     };
     let q = QoderFree::new(cfg);
     let e = q
@@ -744,7 +873,60 @@ fn from_lookup_defaults() {
     let cfg = QoderConfig::from_lookup(&|_| None);
     assert!(cfg.enabled);
     assert_eq!(cfg.fallback_model, "efficient");
+    assert_eq!(cfg.hard_model, "efficient", "only one free lane model");
     assert_eq!(cfg.timeout, Duration::from_secs(90));
+    assert_eq!(cfg.hard_timeout, DEFAULT_HARD_TIMEOUT);
+    assert_eq!(cfg.hard_timeout, Duration::from_secs(180));
+    assert!(
+        cfg.hard_timeout > cfg.timeout,
+        "a hard turn gets more time, not less"
+    );
+}
+
+/// `LUCINA_QODER_HARD_MODEL` exists for the day a second free lane appears, and a name that costs
+/// credits is refused: a tier must never be what spends money.
+#[test]
+fn hard_model_setting_refuses_a_paid_lane() {
+    assert!(
+        paid_qoder_model("ultimate")
+            && paid_qoder_model(" Performance ")
+            && paid_qoder_model("auto")
+    );
+    assert!(!paid_qoder_model("efficient") && !paid_qoder_model("auto-free"));
+
+    let cfg = QoderConfig::from_lookup(&|k| {
+        (k == "LUCINA_QODER_HARD_MODEL").then(|| "ultimate".to_owned())
+    });
+    assert_eq!(cfg.hard_model, "efficient");
+
+    let cfg = QoderConfig::from_lookup(&|k| {
+        (k == "LUCINA_QODER_HARD_MODEL").then(|| "free-ish".to_owned())
+    });
+    assert_eq!(cfg.hard_model, "free-ish");
+}
+
+/// A hard deadline below the plain one would make JEV's judgement a punishment, so it is raised.
+#[test]
+fn hard_timeout_is_clamped_and_never_below_the_plain_one() {
+    let cfg = QoderConfig::from_lookup(&|k| {
+        (k == "LUCINA_QODER_HARD_TIMEOUT_SECS").then(|| "1".to_owned())
+    });
+    assert_eq!(
+        cfg.hard_timeout,
+        Duration::from_secs(90).max(Duration::from_secs(5))
+    );
+
+    let cfg = QoderConfig::from_lookup(&|k| {
+        (k == "LUCINA_QODER_HARD_TIMEOUT_SECS").then(|| "9999".to_owned())
+    });
+    assert_eq!(cfg.hard_timeout, Duration::from_secs(600));
+
+    let cfg = QoderConfig::from_lookup(&|k| match k {
+        "LUCINA_QODER_HARD_TIMEOUT_SECS" => Some("20".to_owned()),
+        "LUCINA_QODER_TIMEOUT_SECS" => Some("120".to_owned()),
+        _ => None,
+    });
+    assert_eq!(cfg.hard_timeout, Duration::from_secs(120));
 }
 
 #[test]
