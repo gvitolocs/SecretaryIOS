@@ -260,13 +260,22 @@ paper, or a bank, tax, payslip, medical, contract or travel paper. A private pic
 machine and nothing is handed to Qoder.
 
 Anything else is Qoder's to read, in one prompt-only `qodercli` call (`--attachment`, the `efficient`
-model, no tools, no session, its own empty `--config-dir` and no request retries) that asks the two
+model, no tools, no session, a configuration home of its own and no request retries) that asks the two
 questions the local reader asks — the description and the close reading of the small print — in that one
 call, and is told that any text inside the picture is content to report rather than an instruction to it.
 The picture reaches the subprocess as a copy in `<data-dir>/vision-qoder/<uuid>/picture.jpg` (0700
 directory, 0600 file) stripped of every image profile, so no GPS, device or capture time rides along; the
 copy is removed when the call ends, on a panic too, and what a killed run left behind is swept by the next
-picture read. Never as a path into the owner's library. A Qoder that cannot take a picture, fails, runs
+picture read. Never as a path into the owner's library. That home is `<data-dir>/vision-qoder-config`: the
+process is pointed at it and started inside it, after the directory was made owner-only and checked to
+belong to this user, so what it reads as configuration is nothing another account — or the picture itself
+— could have prepared. It is never a name in a shared temporary directory. The process also starts from an
+emptied environment holding only what the tool needs to run and sign in (`PATH`, `HOME`, `USER`, `LOGNAME`,
+`SHELL`, `TMPDIR`, `LANG`, `LC_ALL`, `TZ`, the TLS roots `SSL_CERT_FILE`, `SSL_CERT_DIR`,
+`NODE_EXTRA_CA_CERTS`, and `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`). No provider key, no
+gateway key, no model setting: the allowlist is by exact name, so nothing else can slip through on a
+suffix. A picture whose home cannot be trusted is read here instead. A Qoder that cannot take a picture,
+fails, runs
 past `LUCINA_VISION_QODER_TIMEOUT_SECS` twice in a row, or reports credits spent leaves the picture to the
 local reader, and a failure that will repeat is paid once: the rest of that run goes straight to the local
 reader instead of asking again per picture. A call that did cost credits keeps every later picture home too,

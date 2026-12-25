@@ -87,6 +87,45 @@ fn kill_process_group(pid: u32) {
 /// Monotonic counter so tool-call ids never collide across consecutive tool-calling rounds.
 static NEXT_TOOL_CALL_ID: AtomicU64 = AtomicU64::new(1);
 
+/// The names a picture subprocess may keep of the server's environment, and nothing else: it has to find
+/// and run the tool (`PATH`), know whose home it is standing in (`HOME`, `USER`, `LOGNAME`) and have a
+/// place for its own scratch (`TMPDIR`), read the machine's TLS roots and proxies the way the other local
+/// tools do (`SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, the four proxy names), and speak the
+/// owner's language and zone (`LANG`, `LC_ALL`, `TZ`) so a date it prints is not in some other zone's
+/// words. No provider key, no gateway key, no model configuration, no name the server happens to have
+/// been started with: a picture is read by a tool with a sign-in, not by one holding the server's secrets
+/// (finding 2). Names are matched exactly, so `*_API_KEY` shapes and anything `LUCINA_` are out by
+/// construction rather than by a pattern someone might get wrong.
+const PICTURE_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+];
+
+/// Start the picture subprocess from an emptied environment plus [`PICTURE_ENV`]. Only the picture call
+/// gets this: the text lane is the owner's own tool, run with his configuration, and is left as it was.
+fn keep_only_the_picture_environment(cmd: &mut tokio::process::Command) {
+    cmd.env_clear();
+    for name in PICTURE_ENV {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+}
+
 /// Configuration for the Qoder CLI free-model backup.
 #[derive(Debug, Clone)]
 pub struct QoderConfig {
@@ -486,12 +525,13 @@ impl QoderFree {
 
     /// The prompt-only `qodercli` run: `-p`, the answer as one JSON object, and every tool, hook,
     /// MCP server and settings source off. `picture` hands it one file as an attachment
-    /// (`--attachment`); the prompt itself always rides in over stdin.
+    /// (`--attachment`) together with the configuration home that call alone is given; the prompt itself
+    /// always rides in over stdin.
     fn prompt_only(
         &self,
         model: &str,
         system_prompt: Option<&str>,
-        picture: Option<&Path>,
+        picture: Option<(&Path, &Path)>,
     ) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new(&self.cfg.bin);
         cmd.current_dir(&self.cfg.cwd)
@@ -518,16 +558,19 @@ impl QoderFree {
         if let Some(sys) = system_prompt {
             cmd.args(["--system-prompt", sys]);
         }
-        if let Some(picture) = picture {
+        if let Some((picture, config_dir)) = picture {
             // A picture call is the one that must not wander off its own job: it reads no config of the
-            // owner's (an empty config directory of ours, not `~/.qoder` with his hooks and MCP servers),
-            // and it retries a hung request never — the caller has one bounded wait of its own, and
-            // retries behind it turn one slow answer into several.
-            let config_dir = self.cfg.cwd.to_string_lossy().into_owned();
-            cmd.args(["--config-dir", &config_dir])
+            // owner's (the private directory the caller made and verified, not `~/.qoder` with his hooks
+            // and MCP servers, and not a name in `/tmp` another account could have prepared), it retries
+            // a hung request never — the caller has one bounded wait of its own, and retries behind it
+            // turn one slow answer into several — and it inherits no environment but the names below.
+            let config = config_dir.to_string_lossy().into_owned();
+            cmd.current_dir(&config)
+                .args(["--config-dir", &config])
                 .args(["--max-model-request-retries", "0"])
                 .arg("--attachment")
                 .arg(picture);
+            keep_only_the_picture_environment(&mut cmd);
         }
         cmd
     }
@@ -551,14 +594,18 @@ impl QoderFree {
 
     /// whatever `prompt` asks for. Nothing of the picture is logged.
     ///
-    /// The file is one the caller copied into a private directory and removes afterwards. The call
-    /// runs on [`QoderConfig::fallback_model`] — the free lane — whatever the chat lane is pinned to,
-    /// and a reply reporting credits is refused with [`LlmError::Status`] 402 and latches the picture
-    /// guard: reading a picture must never cost the owner, and it never decides the text lane either.
+    /// The file is one the caller copied into a private directory and removes afterwards, and
+    /// `config_dir` is the caller's own verified configuration home for this call — this function never
+    /// invents a place in a shared temporary directory, and hands it over empty of everything but
+    /// [`PICTURE_ENV`]. The call runs on [`QoderConfig::fallback_model`] — the free lane — whatever the
+    /// chat lane is pinned to, and a reply reporting credits is refused with [`LlmError::Status`] 402 and
+    /// latches the picture guard: reading a picture must never cost the owner, and it never decides the
+    /// text lane either.
     pub async fn read_picture(
         &self,
         prompt: &str,
         picture: &Path,
+        config_dir: &Path,
         timeout: Duration,
     ) -> Result<String, LlmError> {
         if !self.cfg.is_available() {
@@ -572,9 +619,12 @@ impl QoderFree {
         }
         let started = std::time::Instant::now();
         let model = self.cfg.fallback_model.clone();
-        let _ = tokio::fs::create_dir_all(&self.cfg.cwd).await;
 
-        let mut builder = self.prompt_only(&model, Some(PICTURE_SYSTEM_PROMPT), Some(picture));
+        let mut builder = self.prompt_only(
+            &model,
+            Some(PICTURE_SYSTEM_PROMPT),
+            Some((picture, config_dir)),
+        );
         // Its own process group, so the timeout below can take the whole of it: a `qodercli` that hangs is
         // hung on a child of its own, and `kill_on_drop` reaches only the leader it spawned.
         builder.process_group(0);
@@ -827,6 +877,15 @@ mod picture_tests {
         p
     }
 
+    /// The configuration home a picture call is handed. The caller makes it and verifies it — so a test
+    /// can name it, and prove no other directory was used (finding 2).
+    fn configs(dir: &Path) -> PathBuf {
+        let d = dir.join("picture-config");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::set_permissions(&d, PermissionsExt::from_mode(0o700)).unwrap();
+        d
+    }
+
     /// Reports the attachment it was given, so the test proves the picture really arrives.
     const ECHO_ATTACHMENT: &str = r#"
 att=""
@@ -847,6 +906,7 @@ printf '{"result":"%s","is_error":false,"total_credits":0}' "$body""#;
             .read_picture(
                 "What is in this picture?",
                 &picture(d.path()),
+                &configs(d.path()),
                 Duration::from_secs(10),
             )
             .await
@@ -865,7 +925,12 @@ printf '{"result":"%s","is_error":false,"total_credits":0}' "$body""#;
             r#"cat >/dev/null; echo '{"result":"read it","is_error":false,"total_credits":0.4}'"#,
         );
         let err = q
-            .read_picture("q", &picture(d.path()), Duration::from_secs(10))
+            .read_picture(
+                "q",
+                &picture(d.path()),
+                &configs(d.path()),
+                Duration::from_secs(10),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -885,7 +950,12 @@ printf '{"result":"%s","is_error":false,"total_credits":0}' "$body""#;
         );
         let err = tokio::time::timeout(
             Duration::from_secs(2),
-            q.read_picture("q", &picture(d.path()), Duration::from_millis(200)),
+            q.read_picture(
+                "q",
+                &picture(d.path()),
+                &configs(d.path()),
+                Duration::from_millis(200),
+            ),
         )
         .await
         .expect("the picture timeout is the caller's, not the lane's 30 s")
@@ -907,35 +977,48 @@ printf '{"result":"%s","is_error":false,"total_credits":0}' "$body""#;
         });
         assert!(!q.cfg.is_available());
         let err = q
-            .read_picture("q", &picture(d.path()), Duration::from_secs(5))
+            .read_picture(
+                "q",
+                &picture(d.path()),
+                &configs(d.path()),
+                Duration::from_secs(5),
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, LlmError::Transport(_)), "{err}");
     }
 
-    /// Finding 13: the picture call is fenced in — an isolated config directory of ours, no retries
-    /// behind the caller's back — and the text path is left exactly as it was.
+    /// Finding 13 and finding 2: the picture call is fenced in — the private configuration home the caller
+    /// made and ran inside, no retries behind the caller's back — and the text path is left exactly as it
+    /// was.
     #[tokio::test]
     async fn a_picture_call_names_its_own_config_and_retries_nothing() {
         let d = tempfile::tempdir().unwrap();
         let log = d.path().join("argv");
+        let cfg = configs(d.path());
         let q = fake(
             d.path(),
             &format!(
-                r#"printf '%s\n' "$*" >> "{log}"{ECHO_ATTACHMENT}"#,
+                r#"printf '%s\n' "$*" >> "{log}"
+printf 'cwd: %s\n' "$(pwd)" >> "{log}"{ECHO_ATTACHMENT}"#,
                 log = log.display()
             ),
         );
-        q.read_picture("q", &picture(d.path()), Duration::from_secs(10))
+        q.read_picture("q", &picture(d.path()), &cfg, Duration::from_secs(10))
             .await
             .unwrap();
         let argv = std::fs::read_to_string(&log).unwrap();
         assert!(
-            argv.contains(&format!(
-                "--config-dir {}",
-                d.path().join("empty-cwd").display()
-            )),
+            argv.contains(&format!("--config-dir {}", cfg.display())),
             "the CLI would have read the owner's own config: {argv}"
+        );
+        assert!(
+            !argv.contains("empty-cwd"),
+            "the picture read its config from the shared directory the lane runs in: {argv}"
+        );
+        assert!(
+            argv.contains(&format!("cwd: {}", cfg.display())),
+            "the picture ran in some other directory: {argv}"
         );
         assert!(
             argv.contains("--max-model-request-retries 0"),
@@ -971,6 +1054,86 @@ cat >/dev/null; printf '{{"result":"ok","is_error":false,"total_credits":0}}'"#,
         );
     }
 
+    /// Finding 2: the process that reads a picture is not the server. It starts from an emptied
+    /// environment, so a key the server was handed never reaches it; what it keeps is what a tool needs
+    /// to run at all.
+    #[tokio::test]
+    async fn a_picture_carries_no_secret_of_the_server() {
+        let d = tempfile::tempdir().unwrap();
+        let dump = d.path().join("picture-env");
+        let q = fake(
+            d.path(),
+            &format!(
+                r#"cat >/dev/null; env > "{env}"; printf '{{"result":"ok","is_error":false,"total_credits":0}}'"#,
+                env = dump.display()
+            ),
+        );
+        std::env::set_var("LUCINA_SHARE_GATEWAY_KEY", "a-gateway-key");
+        std::env::set_var("DEEPSEEK_API_KEY", "a-provider-key");
+        std::env::set_var("LUCINA_VISION_MODEL", "a-model-path");
+        q.read_picture(
+            "q",
+            &picture(d.path()),
+            &configs(d.path()),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        let seen = std::fs::read_to_string(&dump).unwrap();
+        for name in [
+            "LUCINA_SHARE_GATEWAY_KEY",
+            "DEEPSEEK_API_KEY",
+            "LUCINA_VISION_MODEL",
+        ] {
+            assert!(
+                !seen.contains(&format!("{name}=")),
+                "the picture subprocess was handed {name}: {seen}"
+            );
+        }
+        assert!(
+            seen.contains("PATH="),
+            "the picture subprocess cannot even find a shell: {seen}"
+        );
+        std::env::remove_var("LUCINA_SHARE_GATEWAY_KEY");
+        std::env::remove_var("DEEPSEEK_API_KEY");
+        std::env::remove_var("LUCINA_VISION_MODEL");
+    }
+
+    /// The emptying belongs to the picture call alone: the owner's own text lane runs with the
+    /// environment it always ran with.
+    #[tokio::test]
+    async fn the_text_lane_keeps_its_environment() {
+        let d = tempfile::tempdir().unwrap();
+        let dump = d.path().join("text-env");
+        let q = fake(
+            d.path(),
+            &format!(
+                r#"cat >/dev/null; env > "{env}"; printf '{{"result":"ok","is_error":false,"total_credits":0}}'"#,
+                env = dump.display()
+            ),
+        );
+        std::env::set_var("LUCINA_QODER_KEEPS_THIS", "still-here");
+        q.complete(ChatRequest {
+            model: Some("efficient".to_owned()),
+            messages: vec![Message {
+                role: Role::User,
+                content: Some("hi".into()),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let seen = std::fs::read_to_string(&dump).unwrap();
+        assert!(
+            seen.contains("LUCINA_QODER_KEEPS_THIS=still-here"),
+            "the text lane lost the environment it needs to sign in: {seen}"
+        );
+        std::env::remove_var("LUCINA_QODER_KEEPS_THIS");
+    }
+
     /// Finding 8: a picture call that times out takes its whole process group with it — a `qodercli`
     /// waiting on a child of its own is not stopped by killing the leader alone.
     #[tokio::test]
@@ -986,7 +1149,12 @@ cat >/dev/null; printf '{{"result":"ok","is_error":false,"total_credits":0}}'"#,
         );
         let err = tokio::time::timeout(
             Duration::from_secs(5),
-            q.read_picture("q", &picture(d.path()), Duration::from_millis(400)),
+            q.read_picture(
+                "q",
+                &picture(d.path()),
+                &configs(d.path()),
+                Duration::from_millis(400),
+            ),
         )
         .await
         .expect("the call returns on its own timeout")
@@ -1013,7 +1181,12 @@ cat >/dev/null; printf '{{"result":"ok","is_error":false,"total_credits":0}}'"#,
             r#"cat >/dev/null; echo '{"result":"this needs credits","is_error":true,"total_credits":0}' >&2; printf '{"result":"this needs credits","is_error":true,"total_credits":0}'; exit 1"#,
         );
         let err = q
-            .read_picture("q", &picture(d.path()), Duration::from_secs(10))
+            .read_picture(
+                "q",
+                &picture(d.path()),
+                &configs(d.path()),
+                Duration::from_secs(10),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -1029,7 +1202,12 @@ cat >/dev/null; printf '{{"result":"ok","is_error":false,"total_credits":0}}'"#,
             "cat >/dev/null; echo 'qodercli: not enough credits left' >&2; exit 3",
         );
         let err = q
-            .read_picture("q", &picture(d.path()), Duration::from_secs(10))
+            .read_picture(
+                "q",
+                &picture(d.path()),
+                &configs(d.path()),
+                Duration::from_secs(10),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -1060,7 +1238,7 @@ cat >/dev/null; printf '{{"result":"ok","is_error":false,"total_credits":0}}'"#,
             );
             let q = fake(d.path(), &body);
             let got = q
-                .read_picture("q", &picture(d.path()), Duration::from_secs(10))
+                .read_picture("q", &picture(d.path()), &configs(d.path()), Duration::from_secs(10))
                 .await
                 .expect("a word inside the picture is not a cost");
             assert!(got.starts_with("CATEGORY:"), "{got}");
@@ -1078,7 +1256,12 @@ cat >/dev/null; printf '{{"result":"ok","is_error":false,"total_credits":0}}'"#,
             r#"cat >/dev/null; printf '%s\n' '{"result":"billing error: out of credits","is_error":true,"total_credits":0}'; exit 1"#,
         );
         let err = q
-            .read_picture("q", &picture(d.path()), Duration::from_secs(10))
+            .read_picture(
+                "q",
+                &picture(d.path()),
+                &configs(d.path()),
+                Duration::from_secs(10),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -1112,7 +1295,12 @@ cat >/dev/null; printf '{{"result":"ok","is_error":false,"total_credits":0}}'"#,
             cwd: d.path().join("empty-cwd"),
         });
         let err = q
-            .read_picture("q", &picture(d.path()), Duration::from_secs(10))
+            .read_picture(
+                "q",
+                &picture(d.path()),
+                &configs(d.path()),
+                Duration::from_secs(10),
+            )
             .await
             .unwrap_err();
         assert!(

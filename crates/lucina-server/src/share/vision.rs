@@ -1016,6 +1016,31 @@ impl Drop for PrivatePicture {
     }
 }
 
+/// Where the picture subprocess keeps its configuration: under the server's data directory, beside the
+/// picture copies and never inside one of them, so the sweep of a crashed run cannot take it away while
+/// the tool is using it.
+const PICTURE_CONFIG_DIR: &str = "vision-qoder-config";
+
+/// The picture call's own configuration home (finding 2): `qodercli` reads whatever directory it is
+/// pointed at, so it is pointed at one this process made for itself — owner-only, a real directory
+/// rather than a symlink somebody left there, and owned by the uid this server runs as. A shared
+/// temporary location is never it: another account on the machine could have prepared that name first,
+/// and hooks or MCP servers planted there would run as the server. `None` is a directory that cannot be
+/// trusted, and an untrusted home means the picture is read here instead: the failure is closed.
+fn picture_config_dir(data_dir: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = data_dir.join(PICTURE_CONFIG_DIR);
+    std::fs::create_dir_all(&dir).ok()?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    // SAFETY: a read of this process's own effective uid.
+    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
+        tracing::warn!("the picture call's configuration directory is not this process's own");
+        return None;
+    }
+    Some(dir)
+}
+
 /// The second half of the one Qoder call: the careful transcription, asked in the same message as the
 /// description so the picture is looked at once.
 const QODER_CLOSE_INSTRUCTIONS: &str = concat!(
@@ -1066,12 +1091,22 @@ async fn qoder_look(st: &AppState, jpg: &Path, timing: &ShareTiming) -> Option<P
             return None;
         }
     };
+    // The subprocess is given a configuration home it owns alone, and none of the server's environment
+    // (finding 2); a home that cannot be trusted keeps the picture on this machine.
+    let Some(config_dir) = picture_config_dir(&st.cfg.data_dir) else {
+        return None;
+    };
     let prompt = format!("{PROMPT}\n\n{QODER_CLOSE_INSTRUCTIONS}");
     let phase = timing.begin("vision_qoder", true);
     let answer = match st.share.picture_call.acquire().await {
         Ok(permit) => {
             let r = qoder
-                .read_picture(&prompt, &copied.file, st.cfg.share.vision_qoder_timeout)
+                .read_picture(
+                    &prompt,
+                    &copied.file,
+                    &config_dir,
+                    st.cfg.share.vision_qoder_timeout,
+                )
                 .await;
             drop(permit);
             r
@@ -1594,9 +1629,10 @@ pub(crate) mod test_support {
         mock
     }
 
-    /// A fake `qodercli`: logs its argv and what became of the picture it was handed, then prints `body`.
-    /// The lines `attachment: <path>` and `attachment bytes: <n>` are how a test proves the picture
-    /// reached it as a file that was there at the time, and where that file stood. A shell script,
+    /// A fake `qodercli`: logs its argv, the directory it was run in and what became of the picture it was
+    /// handed, then prints `body`. The lines `attachment: <path>` and `attachment bytes: <n>` are how a
+    /// test proves the picture reached it as a file that was there at the time, and where that file stood;
+    /// `cwd: <path>` proves which configuration home it was given (finding 2). A shell script,
     /// because a `/bin/sh` is the only interpreter a test may run here.
     pub(crate) fn fake_cli(dir: &Path, name: &str, body: &str) -> (PathBuf, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
@@ -1605,6 +1641,7 @@ pub(crate) mod test_support {
         let script = format!(
             r#"#!/bin/sh
 printf '%s\n' "$*" >> "{log}"
+printf 'cwd: %s\n' "$(pwd)" >> "{log}"
 att=""
 prev=""
 for a in "$@"; do
@@ -2387,6 +2424,113 @@ mod picture_tests {
             kept(&dir.path().join("vision-qoder")),
             0,
             "the copy outlived the call"
+        );
+    }
+
+    /// Finding 2: the picture subprocess is given a configuration home of its own — under the data
+    /// directory, owner-only, the one it actually runs in — and carries none of the server's secrets.
+    #[tokio::test]
+    async fn the_picture_call_gets_a_home_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_reader().await;
+        let seen_env = dir.path().join("picture-env");
+        let (cli, log) = fake_cli(
+            dir.path(),
+            "qodercli",
+            &format!(
+                "cat >/dev/null; env > \"{env}\"; {answer}",
+                env = seen_env.display(),
+                answer = cli_line(QODER_ANSWER, "0")
+            ),
+        );
+        let st = app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let home = dir.path().join("vision-qoder-config");
+        std::env::set_var("LUCINA_SHARE_GATEWAY_KEY", "a-gateway-key");
+        let jpg = picture(dir.path());
+        let timing = ShareTiming::new("private-home");
+        let p = read_picture(
+            &st,
+            &jpg,
+            &jpg,
+            "what did I spend",
+            "total.png",
+            "TOTAL 12.50",
+            true,
+            true,
+            &timing,
+        )
+        .await;
+        std::env::remove_var("LUCINA_SHARE_GATEWAY_KEY");
+        assert_eq!(p.reader, Reader::Qoder);
+        // Made here, under the data directory, and readable by nobody but this user.
+        let meta = std::fs::symlink_metadata(&home).expect("no configuration home was made");
+        assert!(
+            meta.is_dir(),
+            "the picture configuration home is not a directory"
+        );
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o700,
+            "any account on the machine may write the picture configuration home"
+        );
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            log.contains(&format!("--config-dir {}", home.display())),
+            "the CLI was pointed at some other configuration: {log}"
+        );
+        assert!(
+            log.contains(&format!("cwd: {}", home.display())),
+            "the CLI ran in some other directory: {log}"
+        );
+        assert!(
+            !log.contains("lucina-qoder-empty"),
+            "the picture read its configuration from the shared temporary directory: {log}"
+        );
+        let seen = std::fs::read_to_string(&seen_env).unwrap();
+        assert!(
+            !seen.contains("LUCINA_SHARE_GATEWAY_KEY="),
+            "the gateway key travelled with the picture: {seen}"
+        );
+        assert!(
+            seen.contains("PATH="),
+            "the picture subprocess kept nothing it needs to run: {seen}"
+        );
+    }
+
+    /// Finding 2, the closed half: a name planted at the configuration home is not trusted, and an
+    /// untrusted home means the picture is read on this machine instead.
+    #[tokio::test]
+    async fn a_planted_configuration_home_keeps_the_picture_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_reader().await;
+        let (cli, log) = fake_cli(dir.path(), "qodercli", &cli_line(QODER_ANSWER, "0"));
+        let st = app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let elsewhere = dir.path().join("somewhere-else");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join("vision-qoder-config")).unwrap();
+        let jpg = picture(dir.path());
+        let timing = ShareTiming::new("planted-home");
+        let p = read_picture(
+            &st,
+            &jpg,
+            &jpg,
+            "what did I spend",
+            "total.png",
+            "TOTAL 12.50",
+            true,
+            true,
+            &timing,
+        )
+        .await;
+        assert_eq!(
+            p.reader,
+            Reader::Local,
+            "a configuration directory the server does not own was used anyway"
+        );
+        assert_eq!(
+            calls(&log),
+            0,
+            "the cloud reader ran with a configuration home somebody else planted"
         );
     }
 
