@@ -659,42 +659,176 @@ sys.stdout.write(json.dumps({"result": model, "is_error": False, "total_credits"
     assert_eq!(r2.message.text(), "efficient");
 }
 
-/// A charged lane outranks the tier: a turn JEV called hard still runs on the free model, and the
-/// switch is announced once rather than on every later response that still reports credits.
+/// A charged lane outranks the tier and the pin alike: a lane whose name is on the paid list is never
+/// run, and one that charges without being on it is switched off after the single call that said so.
+/// Before TC-C038's fix this test proved the opposite — `answers[0]` was the paid lane, so the rule
+/// "a model that costs credits is never picked" held only after the first charge (finding 2).
 #[tokio::test]
 async fn credit_guard_outranks_the_hard_tier_and_logs_once() {
-    let d = tempfile::tempdir().unwrap();
-    let mf = d.path().join("model");
-    std::fs::write(&mf, "premium-lane\n").unwrap();
-    let mut c = qoder_cfg_sh(d.path(), &echo_model("0.5"));
-    c.model_file = Some(mf);
-    c.hard_model = "premium-lane".into();
-    let q = QoderFree::new(c);
-    q.set_tier(Tier::Hard);
     let req = || ChatRequest {
         messages: vec![Message::user("hi")],
         ..ChatRequest::default()
     };
 
+    // The hard tier's lane is a paid name: it is refused before the CLI is ever started.
+    let d = tempfile::tempdir().unwrap();
+    let mut c = qoder_cfg_sh(d.path(), &echo_model("0.5"));
+    c.hard_model = "ultimate".into();
+    let q = QoderFree::new(c);
+    q.set_tier(Tier::Hard);
     let (answers, logged) = support::with_target_count("lucina_llm::credits", async {
-        let first = q.complete(req()).await.unwrap();
-        let second = q.complete(req()).await.unwrap();
-        let third = q.complete(req()).await.unwrap();
-        [
-            first.message.text().to_string(),
-            second.message.text().to_string(),
-            third.message.text().to_string(),
-        ]
+        let mut v = Vec::new();
+        for _ in 0..3 {
+            v.push(q.complete(req()).await.unwrap().message.text().to_owned());
+        }
+        v
     })
     .await;
+    assert_eq!(
+        answers,
+        ["efficient", "efficient", "efficient"],
+        "a lane on the paid list ran"
+    );
+    assert_eq!(
+        logged, 0,
+        "nothing was asked of a paid lane, so the credit switch has nothing to report"
+    );
 
-    // The hard lane charged, so every call from then on is the free one — including the hard tier's.
+    // A lane the list does not know charges credits: one call learns it, and the pin does not save it.
+    let d = tempfile::tempdir().unwrap();
+    let mut c = qoder_cfg_sh(d.path(), &echo_model("0.5"));
+    c.model = Some("premium-lane".into());
+    let q = QoderFree::new(c);
+    let (answers, logged) = support::with_target_count("lucina_llm::credits", async {
+        let mut v = Vec::new();
+        for _ in 0..3 {
+            v.push(q.complete(req()).await.unwrap().message.text().to_owned());
+        }
+        v
+    })
+    .await;
     assert_eq!(answers[0], "premium-lane");
     assert_eq!(answers[1], "efficient");
     assert_eq!(answers[2], "efficient", "the switch holds: {answers:?}");
     assert_eq!(
         logged, 1,
         "the credit switch is reported once, not per call"
+    );
+}
+
+/// A name on the paid list is refused wherever it is written — the setting, the lane file, the hard
+/// tier's name, a request's own `model` — and each place says so once rather than on every turn
+/// (TC-C038 review, finding 2).
+#[tokio::test]
+async fn a_paid_lane_name_is_refused_wherever_it_is_written() {
+    let turn = |model: Option<&str>| ChatRequest {
+        model: model.map(str::to_owned),
+        messages: vec![Message::user("hi")],
+        ..ChatRequest::default()
+    };
+    let refused = |lines: &[String]| lines.iter().filter(|l| l.contains("costs credits")).count();
+
+    // 1. `LUCINA_QODER_MODEL`, asked three times so "once" is a fact and not a hope.
+    let d = tempfile::tempdir().unwrap();
+    let mut c = qoder_cfg_sh(d.path(), &echo_model("0"));
+    c.model = Some("ultimate".into());
+    let q = QoderFree::new(c);
+    let (answers, lines) = support::with_log_lines(async {
+        let mut v = Vec::new();
+        for _ in 0..3 {
+            v.push(
+                q.complete(turn(None))
+                    .await
+                    .unwrap()
+                    .message
+                    .text()
+                    .to_owned(),
+            );
+        }
+        v
+    })
+    .await;
+    assert_eq!(answers, ["efficient"; 3], "the setting's paid lane ran");
+    assert_eq!(refused(&lines), 1, "the refusal is said once: {lines:?}");
+
+    // 2. The lane file, which is re-read on every call.
+    let d = tempfile::tempdir().unwrap();
+    let mf = d.path().join("model");
+    std::fs::write(&mf, "performance\n").unwrap();
+    let mut c = qoder_cfg_sh(d.path(), &echo_model("0"));
+    c.model_file = Some(mf);
+    let q = QoderFree::new(c);
+    let (answers, lines) = support::with_log_lines(async {
+        let mut v = Vec::new();
+        for _ in 0..3 {
+            v.push(
+                q.complete(turn(None))
+                    .await
+                    .unwrap()
+                    .message
+                    .text()
+                    .to_owned(),
+            );
+        }
+        v
+    })
+    .await;
+    assert_eq!(answers, ["efficient"; 3], "the lane file's paid lane ran");
+    assert_eq!(
+        refused(&lines),
+        1,
+        "a lane file that stays paid is refused once, not per turn: {lines:?}"
+    );
+
+    // 3. The hard tier's name, on a config built by hand rather than from the settings.
+    let d = tempfile::tempdir().unwrap();
+    let mut c = qoder_cfg_sh(d.path(), &echo_model("0"));
+    c.hard_model = "auto".into();
+    let q = QoderFree::new(c);
+    q.set_tier(Tier::Hard);
+    let (answers, lines) = support::with_log_lines(async {
+        let mut v = Vec::new();
+        for _ in 0..3 {
+            v.push(
+                q.complete(turn(None))
+                    .await
+                    .unwrap()
+                    .message
+                    .text()
+                    .to_owned(),
+            );
+        }
+        v
+    })
+    .await;
+    assert_eq!(answers, ["efficient"; 3], "the hard tier's paid lane ran");
+    assert_eq!(
+        refused(&lines),
+        1,
+        "the hard lane's refusal is said once: {lines:?}"
+    );
+
+    // 4. A model name carried by the request itself.
+    let d = tempfile::tempdir().unwrap();
+    let c = qoder_cfg_sh(d.path(), &echo_model("0"));
+    let q = QoderFree::new(c);
+    let (answer, lines) = support::with_log_lines(async {
+        q.complete(turn(Some("ultimate")))
+            .await
+            .unwrap()
+            .message
+            .text()
+            .to_owned()
+    })
+    .await;
+    assert_eq!(
+        answer, "efficient",
+        "a request named a paid lane and it ran"
+    );
+    assert_eq!(
+        refused(&lines),
+        1,
+        "the request's refusal is said once: {lines:?}"
     );
 }
 

@@ -114,13 +114,11 @@ pub fn cli_mode(mode: &str) -> String {
     }
 }
 
-/// Whether `m` names a Qoder model that costs credits (`ultimate`, `performance`, `auto`).
+/// Whether `m` names a Qoder model that costs credits (`ultimate`, `performance`, `auto`): the same
+/// list the server's Qoder client filters with, so the two cannot disagree (TC-C038, finding 14).
 /// `auto-free` and [`FREE_MODEL`] are the free ones ([`crate::hosts::qoder_model`]).
 pub fn paid_only(m: &str) -> bool {
-    matches!(
-        m.trim().to_ascii_lowercase().as_str(),
-        "ultimate" | "performance" | "auto"
-    )
+    lucina_llm::paid_qoder_model(m)
 }
 
 /// The model of a call: the active free model, or the asked (or lane) model when it is a free

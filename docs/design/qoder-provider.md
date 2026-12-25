@@ -43,16 +43,22 @@ same timeout and failure handling (`crates/lucina-server/src/jev_route.rs`). It 
 | `simple`, `standard`, JEV down, the question off, an unknown word | the free Qoder model, the plain deadline |
 | `hard` at or above `LUCINA_JEV_HARD_MIN` (default `0.7`) | `LUCINA_QODER_HARD_MODEL` under `LUCINA_QODER_HARD_TIMEOUT_SECS` |
 
-`LUCINA_QODER_HARD_MODEL` defaults to `efficient` and a name from the paid list (`ultimate`,
-`performance`, `auto` — `paid_qoder_model`, the same list `lucina-agentd` calls `paid_only`) is ignored:
-today `efficient` is the only Qoder lane that costs no credits, so a hard turn buys the longer deadline
+`LUCINA_QODER_HARD_MODEL` defaults to `efficient`. A name from the paid list (`ultimate`, `performance`,
+`auto`) is never handed to the CLI at all — not from `LUCINA_QODER_MODEL`, not from the lane file, not from
+the hard tier's name, not from a request's own `model`: the refusal is one warning line per place that says
+which place, and the free model answers instead. The list is one function, `lucina_llm::paid_qoder_model`,
+and `lucina-agentd`'s `paid_only` calls it, so the daemon and the server cannot disagree about which lanes
+cost. (The agent loop's own rule is spelled differently: `crates/lucina-tools/src/tools/reach.rs` calls a
+DeepSeek model paid unless its name ends in `-free`.)
+
+Today `efficient` is the only Qoder lane that costs no credits, so a hard turn buys the longer deadline
 rather than a stronger weight. `LUCINA_JEV_DIFFICULTY=off` stops the question; every turn then runs the
 plain free model. `LUCINA_QODER_TIMEOUT_SECS` (default 90) is the plain one; the hard one defaults to
 180 and is never below it.
 
-The credit guard outranks the tier: the first response that reports credits spent switches every later
-call to the free `fallback_model` and says so once (`lucina_llm::credits`). After that, `hard` buys the
-deadline only.
+The credit guard outranks the tier and a pin alike: the first response that reports credits spent switches
+every later call to the free `fallback_model` and says so once (`lucina_llm::credits`). After that, `hard`
+buys the deadline only.
 
 ## What is said about it
 

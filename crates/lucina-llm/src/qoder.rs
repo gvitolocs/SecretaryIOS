@@ -5,10 +5,10 @@
 //! Behind it stand the other free models ([`crate::FreeChain`]); a paid provider only answers when
 //! the owner names it (`LUCINA_MODEL_PROVIDER`).
 //!
-//! **Credit guard**: if the active lane model charges credits (`total_credits > 0`) and the owner
-//! has not pinned a model explicitly (`cfg.model.is_none()`), the first such response sets
-//! `force_efficient` so every subsequent call uses the free `fallback_model` instead. The guard
-//! outranks the tier below: once the lane has charged, nothing runs on it again.
+//! **Credit guard**: if the active lane model charges credits (`total_credits > 0`), the first such
+//! response sets `force_efficient` so every subsequent call uses the free `fallback_model` instead —
+//! whatever named that lane, an explicit pin included (TC-C038 review, finding 2). The guard outranks
+//! the tier below: once the lane has charged, nothing runs on it again.
 //!
 //! **Tier**: [`Tier::Hard`] is what JEV says of a turn it judges difficult (the server asks once per
 //! turn and calls [`QoderFree::set_tier`]). A hard turn runs on `hard_model` under a longer
@@ -30,13 +30,28 @@ use crate::{
 
 pub const QODER_DEFAULT_MODEL: &str = "efficient";
 
-/// The Qoder models that cost credits (`lucina-agentd`'s `paid_only`, same list): none of them is
-/// ever picked for a turn, and a `LUCINA_QODER_HARD_MODEL` naming one is ignored.
+/// The Qoder models that cost credits. One list, one rule: `lucina-agentd`'s `paid_only` calls this
+/// function, and a name on it is never run — not from `LUCINA_QODER_MODEL`, not from the lane file, not
+/// from `LUCINA_QODER_HARD_MODEL`, not from a request (TC-C038 review, findings 2 and 14).
 pub fn paid_qoder_model(m: &str) -> bool {
     matches!(
         m.trim().to_ascii_lowercase().as_str(),
         "ultimate" | "performance" | "auto"
     )
+}
+
+/// Which paid lane names have been refused and said aloud already, by where the name came from: a lane
+/// file that still names one is read on every turn, and the owner needs to hear it once per place (and
+/// the place is what he has to fix).
+static REFUSED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn refused_once(name: &str, from: &str) -> bool {
+    REFUSED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(format!("{from}:{}", name.trim().to_ascii_lowercase()))
 }
 
 /// How hard JEV judged a turn (`lucina-jev`'s `difficulty` question), as the server sets it on the
@@ -106,7 +121,7 @@ static NEXT_TOOL_CALL_ID: AtomicU64 = AtomicU64::new(1);
 pub struct QoderConfig {
     pub enabled: bool,
     pub bin: PathBuf,
-    /// Explicit model override (pins the lane; suppresses the credit guard).
+    /// Explicit model override (pins the lane, when the name is a free one).
     pub model: Option<String>,
     /// Path to a file whose first non-empty line names the lane model (re-read every call).
     pub model_file: Option<PathBuf>,
@@ -165,16 +180,7 @@ impl QoderConfig {
         let hard_model = get("LUCINA_QODER_HARD_MODEL")
             .map(|m| m.trim().to_owned())
             .filter(|m| !m.is_empty())
-            .filter(|m| {
-                let free = !paid_qoder_model(m);
-                if !free {
-                    tracing::warn!(
-                        model = %m,
-                        "LUCINA_QODER_HARD_MODEL costs credits: the free model answers hard turns"
-                    );
-                }
-                free
-            })
+            .and_then(|m| Self::free_lane(&m, "LUCINA_QODER_HARD_MODEL"))
             .unwrap_or_else(|| QODER_DEFAULT_MODEL.into());
         let cwd = std::env::temp_dir().join("lucina-qoder-empty");
         Self {
@@ -194,16 +200,38 @@ impl QoderConfig {
         self.enabled && self.bin.is_file()
     }
 
+    /// The one filter every lane name passes: `Some(name)` when it is free to run, `None` when it costs
+    /// credits, with one warning the first time that name is refused. `from` is where the name came
+    /// from, so the line tells the owner which setting to fix (TC-C038 review, finding 2).
+    pub(crate) fn free_lane(name: &str, from: &str) -> Option<String> {
+        if !paid_qoder_model(name) {
+            return Some(name.trim().to_owned());
+        }
+        if refused_once(name, from) {
+            tracing::warn!(
+                model = %name.trim(),
+                from,
+                "this Qoder lane costs credits: the free model answers instead"
+            );
+        }
+        None
+    }
+
     /// The lane model name: explicit override, then the first non-empty line of `model_file`,
-    /// then `fallback_model`.
+    /// then `fallback_model`. A paid name at either of the first two is refused here, so the free
+    /// model is what the CLI is asked to run.
     pub fn active_model_name(&self) -> String {
         if let Some(m) = &self.model {
-            return m.clone();
+            if let Some(lane) = Self::free_lane(m, "LUCINA_QODER_MODEL") {
+                return lane;
+            }
         }
         if let Some(f) = &self.model_file {
             if let Ok(content) = std::fs::read_to_string(f) {
                 if let Some(line) = content.lines().map(str::trim).find(|l| !l.is_empty()) {
-                    return line.to_owned();
+                    if let Some(lane) = Self::free_lane(line, "the Qoder lane file") {
+                        return lane;
+                    }
                 }
             }
         }
@@ -260,19 +288,30 @@ impl QoderFree {
     }
 
     fn resolve_model(&self, request: &ChatRequest, tier: Tier) -> String {
-        if let Some(m) = request.model.as_ref().filter(|m| !m.is_empty()) {
-            return m.clone();
+        // A name carried by the request is a lane name like any other: a paid one is refused, not run.
+        if let Some(m) = request
+            .model
+            .as_ref()
+            .filter(|m| !m.is_empty())
+            .and_then(|m| QoderConfig::free_lane(m, "the request"))
+        {
+            return m;
         }
-        // The credit guard outranks the tier: a lane that charged once is never run again.
+        // The credit guard outranks the tier and every pin: a lane that charged once is never run again.
         if self.force_efficient.load(Ordering::Relaxed) {
             return self.cfg.fallback_model.clone();
         }
-        // A pinned lane is the owner's own choice: neither the tier nor the guard replaces it.
+        // A pinned free lane is the owner's own choice: the tier does not replace it.
         if self.cfg.model.is_some() {
             return self.cfg.active_model_name();
         }
         if tier == Tier::Hard {
-            return self.cfg.hard_model.clone();
+            // The hard lane passes the same filter as the other two, so a hand-built config cannot
+            // smuggle a paid name past it either.
+            if let Some(m) = QoderConfig::free_lane(&self.cfg.hard_model, "LUCINA_QODER_HARD_MODEL")
+            {
+                return m;
+            }
         }
         self.cfg.active_model_name()
     }
@@ -660,12 +699,11 @@ impl ChatModel for QoderFree {
             return Err(LlmError::Decode("qodercli returned non-JSON output".into()));
         }
 
-        // Credit guard: switch to the free fallback model once the lane charges credits and no
-        // explicit model override pins the lane. The swap makes the switch edge-triggered, so the
-        // event is logged once even when every later response still reports credits.
+        // Credit guard: the first response that reports credits switches the lane to the free
+        // `fallback_model`, whatever named it — a pin included. The swap makes the switch
+        // edge-triggered, so the event is logged once even when every later response still reports credits.
         if credits > 0.0
             && chosen_model != self.cfg.fallback_model
-            && self.cfg.model.is_none()
             && !self.force_efficient.swap(true, Ordering::Relaxed)
         {
             tracing::warn!(
