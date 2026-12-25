@@ -1214,6 +1214,30 @@ mod tests {
         );
     }
 
+    /// F12: a later piece can take a `House` with it — print it, write it, read it
+    /// back — which the old model could not, having neither `Debug` nor `Serialize`.
+    #[test]
+    fn a_server_side_house_is_printable_and_buildable() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            tree_facts().join("lucina-house.example.json"),
+            dir.path().join(FACTS_FILE),
+        )
+        .unwrap();
+        let house = load(dir.path());
+        let printed = format!("{house:?}");
+        assert!(printed.contains("server-a"), "{printed}");
+        let written = serde_json::to_value(&house).unwrap();
+        assert_eq!(written["machines"][0]["id"], "server-a");
+        assert!(
+            written["state"].is_string(),
+            "the load state travels: {written}"
+        );
+        let back: House = serde_json::from_value(written).unwrap();
+        assert_eq!(back.machines.len(), house.machines.len());
+        assert_eq!(back.gateways.len(), house.gateways.len());
+    }
+
     /// F1: a server whose data directory holds no sheet says the file is missing —
     /// it does not read a checkout that will not exist on the host.
     #[tokio::test]
