@@ -593,6 +593,18 @@ pub fn looks_like_reminder_list(text: &str) -> bool {
         && !re!(r"^(?:\d{4}-\d{2}-\d{2}|\d{1,2}\s+[a-z]+\s+\d{4})\s*[—–-]", "i").test(text.trim())
 }
 
+/// A text that asks something rather than asking for something done: a `?` anywhere, or a question
+/// word leading it. Auxiliaries are deliberately not question words here — "kan du minde mig om
+/// …" and "puoi dirmi …" are requests, and a request loses its reminder to no rule.
+pub fn looks_like_question(text: &str) -> bool {
+    text.contains('?')
+        || re!(
+            r"^(?:who|what|whats|when|where|why|how|whether|which|chi|cosa|che|quale|quali|quanto|quanta|quando|perche'|perché|come|hvem|hvad|hva|hvornår|hvoår|hvorfor|hvordan|hvor)(?![\p{L}\p{N}_])",
+            "i"
+        )
+        .test(text.trim())
+}
+
 pub fn looks_like_reminder_request(text: &str) -> bool {
     if looks_like_reminder_list(text) {
         return false;
@@ -618,11 +630,13 @@ pub fn looks_like_reminder_request(text: &str) -> bool {
         let trimmed = text.trim();
         let starts_with_time = re!(r"^(?:alle|at)\s+\d{1,2}[:.]\d{2}\b", "i").test(trimmed);
         let report = re!(
-            r"(?<![\p{L}\p{N}_])(?:applied|fixed|did|done|was|were|happened|finished|started|restarted|deployed|added|returned|since|ho|abbiamo|hai|è stato|sono stat[oi]|fatto|risolto|sistemato|applicato|finito)(?![\p{L}\p{N}_])",
+            r"(?<![\p{L}\p{N}_])(?:applied|fixed|did|done|was|were|happened|finished|started|restarted|deployed|added|returned|since|ho|abbiamo|hai|ha|è stato|sono stat[oi]|fatto|risolto|sistemato|applicato|finito|shared|posted|published|sent|said|wrote|asked|told|condivis[oa]|pubblicat[oa]|inviat[oa]|dett[oa]|scritt[oa]|chiest[oa]|var|blev|havde|sendte|skrev|spurgte)(?![\p{L}\p{N}_])",
             "i"
         )
         .test(text);
-        return starts_with_time || (utf16_len(text) <= 80 && !report);
+        // A clock time inside a question ("…shared on iOS at 13:51 today?") is when something
+        // happened, not when to act on it (2026-12-25: it made a consult message a reminder).
+        return starts_with_time || (utf16_len(text) <= 80 && !report && !looks_like_question(text));
     }
     re!(
         r"^(?:\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Za-z]+\s+\d{4})\s*[—–-]\s*.+",
@@ -700,6 +714,42 @@ mod tests {
             "mi ricordi cosa avevamo deciso?"
         ));
         assert_eq!(reminder_list_scope("promemoria per oggi"), "today");
+    }
+
+    #[test]
+    fn a_clock_time_inside_a_question_is_not_a_reminder_request() {
+        // 2026-12-25: this consult message became "I will schedule that reminder now." → "When is
+        // that?". The time is when the post landed, not a time to act on.
+        assert!(!looks_like_reminder_request(
+            "is that the post you shared on iOS at 13:51 today?"
+        ));
+        // The reporting verb alone is enough: a question mark is not required.
+        assert!(!looks_like_reminder_request(
+            "the model card he shared on iOS at 13:51 today"
+        ));
+        // A question word leading it, with no report word to help.
+        assert!(!looks_like_reminder_request(
+            "when did the hub list it at 13:51"
+        ));
+        // A long report was already out (the ≤80 rule).
+        assert!(!looks_like_reminder_request(&format!(
+            "{} the numbers were checked against the release and posted on iOS at 13:51 today",
+            "x".repeat(60)
+        )));
+        // The explicit forms keep their route.
+        assert!(looks_like_reminder_request("alle 08:00"));
+        assert!(looks_like_reminder_request("at 08:00 the pills"));
+        assert!(looks_like_reminder_request(
+            "remind me at 08:00 to call the dentist"
+        ));
+        assert!(looks_like_reminder_request("call the dentist at 09:00"));
+        assert!(looks_like_reminder_request(
+            "can you tell me about it at 09:00 to sign the paper"
+        ));
+        assert!(looks_like_question("is the licence MIT-NC?"));
+        assert!(looks_like_question("when does it close"));
+        assert!(!looks_like_question("post the news at 18:00"));
+        assert!(!looks_like_question("kan du minde mig om det"));
     }
 
     #[test]
