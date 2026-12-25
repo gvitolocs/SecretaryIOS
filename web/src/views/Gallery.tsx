@@ -886,6 +886,7 @@ export default function GalleryView(props: { trash?: boolean; archive?: boolean;
             }}
             onPeopleChanged={personId() ? () => void refetchPerson() : undefined}
             contextActions={viewerActions}
+            castAlbum={albumId()}
           />
         </Suspense>
       </Show>

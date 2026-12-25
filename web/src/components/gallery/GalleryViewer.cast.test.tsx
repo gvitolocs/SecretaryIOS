@@ -1,0 +1,147 @@
+import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
+import { createSignal } from "solid-js";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import * as api from "../../api/gallery";
+import type { GalleryItem } from "../../api/gallery";
+import { resetScreens } from "../../api/screens";
+import { setLocale } from "../../i18n";
+import { setImageCoreForTests } from "../../lib/imageCore";
+import { details, galleryItem } from "../../test/galleryFixtures";
+import { stubFetch } from "../../test/fetch";
+import { GalleryViewer } from "./GalleryViewer";
+import { resetPhotoInfoCaches } from "./PhotoInfo";
+
+// "in the film app or in the gallery I should have the button to play them on TV" (owner, TC-C049). The viewer's
+// controls carry it for a photo and for a video; the gateway's screen routes are faked here.
+
+vi.mock("../../api/gallery", async (original) => ({
+  ...(await original<typeof import("../../api/gallery")>()),
+  getDetails: vi.fn(),
+  patchItem: vi.fn(),
+  batch: vi.fn(),
+  listAlbums: vi.fn(),
+  listSources: vi.fn(),
+  createAlbum: vi.fn(),
+}));
+vi.mock("../../lib/jxl", () => ({ supportsJxl: () => Promise.resolve(false) }));
+
+const { getDetails, listAlbums, listSources } = vi.mocked(api);
+
+beforeAll(() => setImageCoreForTests(null));
+
+const LIVING = { id: "plug_chromecast", name: "Living Room TV", icon: null, plays: ["video", "photo"], online: true };
+const KITCHEN = { id: "plug_kitchen", name: "Kitchen", icon: null, plays: ["video", "photo"], online: false };
+const PHONE = { id: "plug_phone", name: "Phone in the rack", icon: null, plays: ["photo"], online: true };
+
+function serveCast(screens: unknown[], answer: { status?: number; body?: unknown } = { body: { ok: true, state: "playing", item: "a" } }) {
+  return stubFetch((call) => {
+    if (call.url === "/v1/screens") return { body: { screens } };
+    if (call.url.startsWith("/v1/screens/")) return answer;
+    return { status: 404, body: {} };
+  });
+}
+
+function open(items: GalleryItem[], castAlbum?: string) {
+  const [index, setIndex] = createSignal(0);
+  render(() => (
+    <GalleryViewer
+      items={items}
+      index={index()}
+      onIndex={setIndex}
+      onClose={() => {}}
+      onChanged={() => {}}
+      onRemoved={() => {}}
+      castAlbum={castAlbum}
+    />
+  ));
+}
+
+const toolbar = () => screen.getByRole("toolbar", { name: "Photo actions" });
+
+/** The viewer's cast button, once the screens are known. */
+async function castButton() {
+  const bar = toolbar();
+  return within(bar).findByRole("button", { name: /Play on TV/ });
+}
+
+const playedOn = (calls: { url: string }[]) => calls.find((c) => c.url.startsWith("/v1/screens/"))!;
+
+beforeEach(() => {
+  setLocale("en");
+  resetPhotoInfoCaches();
+  getDetails.mockImplementation(async (id) => details(galleryItem(id)));
+  listAlbums.mockResolvedValue([]);
+  listSources.mockResolvedValue({ sources: [], all: { photos: 0, videos: 0 } });
+});
+
+afterEach(() => resetScreens());
+
+describe("the viewer's Play on TV", () => {
+  it("is not in the controls while no screen can play", async () => {
+    serveCast([]);
+    open([galleryItem("a")]);
+    await waitFor(() => expect(toolbar()).toBeInTheDocument());
+    expect(await castButton().catch(() => null)).toBeNull();
+    expect(within(toolbar()).getByRole("button", { name: "Info" })).toBeInTheDocument();
+  });
+
+  it("sends the photo by id, in the album the owner is in", async () => {
+    const calls = serveCast([LIVING]);
+    open([galleryItem("a"), galleryItem("b")], "alb_1");
+    fireEvent.click(await castButton());
+    await waitFor(() => expect(calls.some((c) => c.url.startsWith("/v1/screens/"))).toBe(true));
+    expect(playedOn(calls).url).toBe("/v1/screens/plug_chromecast/play");
+    expect(playedOn(calls).body).toEqual({ kind: "photo", item: "a", scope: "gallery", album: "alb_1" });
+    expect(await screen.findByText("Playing on Living Room TV.")).toBeInTheDocument();
+  });
+
+  it("names a video as a video, and needs no album when the owner is not in one", async () => {
+    const calls = serveCast([LIVING]);
+    open([galleryItem("v", { kind: "video", mime: "video/mp4" })]);
+    fireEvent.click(await castButton());
+    await waitFor(() => expect(calls.some((c) => c.url.startsWith("/v1/screens/"))).toBe(true));
+    expect(playedOn(calls).body).toEqual({ kind: "video", item: "v", scope: "gallery" });
+  });
+
+  it("only shows for a screen that plays this kind", async () => {
+    serveCast([PHONE]);
+    open([galleryItem("v", { kind: "video", mime: "video/mp4" })]);
+    await waitFor(() => expect(toolbar()).toBeInTheDocument());
+    await new Promise((r) => setTimeout(r, 0));
+    expect(within(toolbar()).queryByRole("button", { name: /Play on TV/ })).toBeNull();
+  });
+
+  it("asks which screen when there are several, and will not pick a sleeping one", async () => {
+    const calls = serveCast([LIVING, KITCHEN, PHONE]);
+    open([galleryItem("a")], "alb_1");
+    const button = await castButton();
+    expect(button).toHaveAttribute("aria-haspopup", "menu");
+    fireEvent.click(button);
+    const menu = await screen.findByRole("menu", { name: "Choose a screen" });
+    expect(within(menu).getByRole("menuitem", { name: "Living Room TV" })).not.toBeDisabled();
+    const asleep = within(menu).getByRole("menuitem", { name: "Kitchen · Offline" });
+    expect(asleep).toBeDisabled();
+    fireEvent.click(asleep);
+    expect(screen.queryByText("Playing on Kitchen.")).toBeNull();
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Living Room TV" }));
+    expect(await screen.findByText("Playing on Living Room TV.")).toBeInTheDocument();
+    expect(playedOn(calls).body).toEqual({ kind: "photo", item: "a", scope: "gallery", album: "alb_1" });
+  });
+
+  // One line per answer of the contract (PLAY-ON-TV-CONTRACT.md), never the raw error.
+  for (const [answer, line] of [
+    [{ body: { ok: true, state: "opening", item: "a" } }, "Opening on Living Room TV."],
+    [{ status: 502, body: { ok: false, error: "screen_unreachable", message: "connection refused" } }, "The screen did not answer."],
+    [{ status: 415, body: { ok: false, error: "unsupported", message: "no such codec" } }, "It can't play this."],
+    [{ status: 409, body: { ok: false, error: "busy", message: "a call is on screen" } }, "The screen is busy."],
+    [{ status: 404, body: { ok: false, error: "not_found", message: "no such item" } }, "The screen can't find it."],
+    [{ status: 400, body: { ok: false, error: "bad_request", message: "kind must be video or photo" } }, "The screen did not take that."],
+  ] as const) {
+    it(`says "${line}" when the screen answers that`, async () => {
+      serveCast([LIVING], answer);
+      open([galleryItem("a")]);
+      fireEvent.click(await castButton());
+      expect(await screen.findByText(line)).toBeInTheDocument();
+    });
+  }
+});
