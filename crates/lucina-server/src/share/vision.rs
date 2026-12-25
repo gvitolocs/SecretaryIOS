@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -571,6 +571,415 @@ pub(crate) async fn read_text(
     result
 }
 
+/// Who read one picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reader {
+    /// Qoder, the free model, with the picture as an attachment of its one prompt-only call.
+    Qoder,
+    /// The vision model on this machine, with its lease of the graphics card.
+    Local,
+}
+
+impl Reader {
+    /// What the record says: `qoder` or `local`.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Reader::Qoder => "qoder",
+            Reader::Local => "local",
+        }
+    }
+}
+
+/// The reader of one picture and why, for the one log line of the decision.
+pub(crate) struct Choice {
+    pub(crate) reader: Reader,
+    pub(crate) reason: &'static str,
+}
+
+/// What one picture came back with. `close` is Qoder's answer to the careful transcription; the local
+/// reader's second look is still made by the caller, under the vision use this holds.
+pub(crate) struct Picture {
+    pub(crate) reader: Reader,
+    pub(crate) category: Option<String>,
+    pub(crate) description: String,
+    pub(crate) close: Option<String>,
+    /// What the owner is told when a reader could not answer, in today's words.
+    pub(crate) warning: Option<String>,
+    /// Up while the local reader has a look left: one use covers the description and the close reading,
+    /// so a lease release never takes the server in the gap between them (2 Nov 2026).
+    pub(crate) vision_use: Option<UseGuard>,
+}
+
+/// Whether anything marks this picture as one nobody but this machine may read. Every rule here is an
+/// existing rule of the secret keeper or a check of what the picture says; the reason is a name, never
+/// a word from the picture or the owner's message.
+fn privacy(
+    st: &AppState,
+    source: &Path,
+    note: &str,
+    name: &str,
+    ocr: &str,
+) -> Option<&'static str> {
+    if crate::owner_secrets::is_secret_command(note) || crate::owner_secrets::secret_talk(note) {
+        return Some("the owner's words are about his secrets");
+    }
+    if asks_to_keep_it(note) {
+        return Some("the owner asked for this one to stay private");
+    }
+    if in_a_secret_tree(st, source) {
+        return Some("it came from a tree the secret keeper owns");
+    }
+    if !lucina_secrets::redact::detect(ocr).is_empty()
+        || !lucina_secrets::labelled::detect(ocr).is_empty()
+    {
+        return Some("its text holds a credential");
+    }
+    if lucina_secrets::labelled::title_names_secret(name) {
+        return Some("its name names a credential");
+    }
+    if names_an_identity_paper(name, ocr) {
+        return Some("it is an identity paper");
+    }
+    None
+}
+
+/// Words the owner writes when he wants a share kept to himself (English, Danish, Italian — the
+/// languages his chats come in). A list, like `structured::looks_like_invoice`: no model, no guess.
+const KEEP_IT_WORDS: &[&[&str]] = &[
+    &["keep", "private"],
+    &["keep", "it", "private"],
+    &["keep", "this", "private"],
+    &["don't", "send", "this", "anywhere"],
+    &["do", "not", "send", "this", "anywhere"],
+    &["don't", "show", "anyone"],
+    &["just", "you", "and", "me"],
+    &["private", "photo"],
+    &["private", "picture"],
+    &["private", "file"],
+    &["fortrolig"],
+    &["hold", "det", "for", "dig"],
+    &["ikke", "send", "noget"],
+    &["riservato"],
+    &["privato"],
+    &["non", "condividere"],
+];
+
+/// Whether the owner's own message says this picture is not to be seen elsewhere.
+fn asks_to_keep_it(note: &str) -> bool {
+    let words: Vec<String> = note
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect();
+    KEEP_IT_WORDS.iter().any(|phrase| {
+        words
+            .windows(phrase.len())
+            .any(|w| w.iter().map(String::as_str).eq(phrase.iter().copied()))
+    })
+}
+
+/// The keeper's own deny lists, applied to where the file came from: `.ssh`, `secrets`, the keeper's
+/// tokens and the trees it scrubs are not places a picture of ours travels out of.
+fn in_a_secret_tree(st: &AppState, source: &Path) -> bool {
+    let text = source.to_string_lossy().to_ascii_lowercase();
+    let path = std::path::Path::new(&text);
+    let keep = &st.cfg.secret_keep;
+    let ours = keep.source_deny.iter().chain(keep.scrub_dirs.iter());
+    if ours
+        .map(|d| d.to_string_lossy().to_ascii_lowercase())
+        .filter(|d| !d.is_empty() && d != "/")
+        .any(|d| path.starts_with(d.as_str()))
+    {
+        return true;
+    }
+    if lucina_secrets::source_path::DENY_PREFIXES
+        .iter()
+        .any(|d| path.starts_with(d))
+    {
+        return true;
+    }
+    if path.components().any(|c| {
+        lucina_secrets::source_path::DENY_COMPONENTS.contains(
+            &c.as_os_str()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .as_str(),
+        )
+    }) {
+        return true;
+    }
+    let last = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    lucina_secrets::source_path::DENY_NAME_STARTS
+        .iter()
+        .any(|n| last.starts_with(n))
+        || lucina_secrets::source_path::DENY_CONTAINS
+            .iter()
+            .any(|n| text.contains(n))
+}
+
+/// Identity papers, named the way a picture of one names itself: the keeper keeps these on the machine.
+/// A new rule (nothing in the tree marked a document as an identity paper before TC-C039), and a list
+/// rather than a model, so the answer is the same every time the same words are in the picture.
+const IDENTITY_WORDS: &[&str] = &[
+    "identity card",
+    "identification card",
+    "passport",
+    "driver's license",
+    "drivers license",
+    "personnummer",
+    "personnr",
+    "cpr nummer",
+    "cpr nr",
+    "kørekort",
+    "legitimationskort",
+    "sundhedskort",
+    "codice fiscale",
+    "carta d'identità",
+    "carta di identità",
+    "patente",
+    "social security number",
+    "health insurance card",
+    "residence permit",
+    "visa",
+];
+
+fn names_an_identity_paper(name: &str, ocr: &str) -> bool {
+    // A file name hyphenates what a sentence writes apart: `codice-fiscale.png` names the same paper.
+    let text = format!("{name} {ocr}")
+        .to_lowercase()
+        .replace(['-', '_'], " ");
+    IDENTITY_WORDS.iter().any(|w| text.contains(w))
+}
+
+/// Who reads this picture, decided before any reader starts, and logged in one line: the reader and its
+/// reason, with no picture content and no OCR text in it.
+pub(crate) fn choose_reader(
+    st: &AppState,
+    source: &Path,
+    note: &str,
+    name: &str,
+    ocr: &str,
+) -> Choice {
+    let local = |reason: &'static str| Choice {
+        reader: Reader::Local,
+        reason,
+    };
+    let choice = if !st.cfg.share.vision_qoder {
+        local("the setting is off")
+    } else if st.share.qoder_pictures_cost.load(Ordering::Relaxed) {
+        local("a Qoder picture call cost credits")
+    } else if !st.cfg.qoder.is_available() {
+        local("qodercli is not here")
+    } else if let Some(rule) = privacy(st, source, note, name, ocr) {
+        local(rule)
+    } else {
+        Choice {
+            reader: Reader::Qoder,
+            reason: "nothing marks it private",
+        }
+    };
+    tracing::info!(
+        reader = choice.reader.label(),
+        reason = choice.reason,
+        "picture reader"
+    );
+    choice
+}
+
+/// The picture, copied where only this call may see it: a private directory under the data directory,
+/// removed with the guard — on success, on failure and on panic alike. Never `/tmp`, never a path into
+/// the owner's library, never a name that says what the file is.
+pub(crate) struct PrivatePicture {
+    dir: PathBuf,
+    file: PathBuf,
+}
+
+impl PrivatePicture {
+    async fn copy(st: &AppState, jpg: &Path) -> anyhow::Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = st.cfg.data_dir.join("vision-qoder");
+        tokio::fs::create_dir_all(&root).await?;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+        let dir = root.join(uuid::Uuid::new_v4().simple().to_string());
+        tokio::fs::create_dir(&dir).await?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        let file = dir.join("picture.jpg");
+        tokio::fs::copy(jpg, &file).await?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+        Ok(Self { dir, file })
+    }
+}
+
+impl Drop for PrivatePicture {
+    fn drop(&mut self) {
+        // Runs during an unwind too, which is the point: no picture of the owner's outlives the call
+        // that read it.
+        if let Err(e) = std::fs::remove_dir_all(&self.dir) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(error = %e, "the private picture copy was left behind");
+            }
+        }
+    }
+}
+
+/// The second half of the one Qoder call: the careful transcription, asked in the same message as the
+/// description so the picture is looked at once.
+const QODER_CLOSE_INSTRUCTIONS: &str = concat!(
+    "Then write one line exactly: CLOSE READING:\n",
+    "After that line, transcribe all the text in this image exactly as written, line by line, keeping ",
+    "each label with its value. Digits and letters matter: do not guess, and write [?] for a character ",
+    "you cannot read. Nothing else.",
+);
+
+/// The one-call answer split back into the two parts: (category, description, close reading). Without
+/// the marker line there is no close reading, and the whole answer is the description.
+fn split_qoder(answer: &str) -> (Option<String>, String, Option<String>) {
+    let mut head: Vec<&str> = Vec::new();
+    let mut close: Option<Vec<&str>> = None;
+    for line in answer.lines() {
+        let marker = line
+            .trim()
+            .trim_matches(['*', '#', ' '])
+            .eq_ignore_ascii_case("close reading:");
+        if marker {
+            close = Some(Vec::new());
+        } else if let Some(c) = close.as_mut() {
+            c.push(line);
+        } else {
+            head.push(line);
+        }
+    }
+    let (category, description) = split_category(&head.join("\n"));
+    let close = close
+        .map(|c| c.join("\n").trim().to_owned())
+        .filter(|c| !c.is_empty());
+    (category, description, close)
+}
+
+/// Qoder's look at one picture: the copy, the one call, both questions. `None` is every kind of not —
+/// the CLI cannot do it, it failed, it timed out, it spent credits — and the local reader's cue.
+async fn qoder_look(st: &AppState, jpg: &Path, timing: &ShareTiming) -> Option<Picture> {
+    let copied = match PrivatePicture::copy(st, jpg).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "the picture could not be copied for Qoder");
+            return None;
+        }
+    };
+    let prompt = format!("{PROMPT}\n\n{QODER_CLOSE_INSTRUCTIONS}");
+    let phase = timing.begin("vision_qoder", true);
+    let answer = lucina_llm::QoderFree::new(st.cfg.qoder.clone())
+        .read_picture(&prompt, &copied.file, st.cfg.share.vision_qoder_timeout)
+        .await;
+    // A picture call that cost credits is the last one: the guard outlives this CLI run.
+    if let Err(e) = &answer {
+        if matches!(e, lucina_llm::LlmError::Status { status, .. } if *status == 402) {
+            st.share.qoder_pictures_cost.store(true, Ordering::Relaxed);
+        }
+    }
+    // An answer with nothing described is no answer: the reading would be empty words.
+    let timed_out = matches!(answer, Err(lucina_llm::LlmError::Timeout));
+    let read = answer.as_deref().ok().and_then(|text| {
+        let (category, description, close) = split_qoder(text);
+        (!description.is_empty()).then_some(Picture {
+            reader: Reader::Qoder,
+            category,
+            description,
+            close,
+            warning: None,
+            vision_use: None,
+        })
+    });
+    phase.finish(
+        match &read {
+            Some(_) => Outcome::Ok,
+            None if timed_out => Outcome::Timeout,
+            None => Outcome::Error,
+        },
+        Sizes::chars(read.as_ref().map_or(0, |p| p.description.chars().count())),
+    );
+    read
+}
+
+/// Today's read of a picture, start to finish: the lease, the server coming up, the description. The
+/// careful second look is the caller's, under the vision use held here.
+async fn local_look(st: &AppState, jpg: &Path, ocr: &str, timing: &ShareTiming) -> Picture {
+    let vision_use = hold_use(st);
+    let phase = timing.begin("vision", true);
+    let cpu_too = ocr.chars().count() < super::extract::ENOUGH_OCR_CHARS;
+    let described = tokio::time::timeout(
+        st.cfg.share.vision_budget,
+        describe(st, jpg, cpu_too, timing),
+    )
+    .await;
+    let (category, description, warning) = match described {
+        Ok(Ok(answer)) => {
+            let (category, description) = split_category(&answer);
+            phase.finish(Outcome::Ok, Sizes::chars(answer.chars().count()));
+            (category, description, None)
+        }
+        Ok(Err(e)) => {
+            phase.finish(Outcome::Error, Sizes::NONE);
+            (
+                None,
+                String::new(),
+                Some(format!("vision could not read the image: {e}")),
+            )
+        }
+        Err(_) => {
+            phase.finish(Outcome::Timeout, Sizes::NONE);
+            tracing::warn!(
+                seconds = st.cfg.share.vision_budget.as_secs(),
+                "vision took too long; going on with the OCR text"
+            );
+            (
+                None,
+                String::new(),
+                Some("vision took too long, so only the OCR text was read".into()),
+            )
+        }
+    };
+    Picture {
+        reader: Reader::Local,
+        category,
+        description,
+        close: None,
+        warning,
+        vision_use: Some(vision_use),
+    }
+}
+
+/// Read one picture: one decision made before any reader starts, Qoder's single call when nothing
+/// marks it private, and the local reader as the fallback and as the only reader when the setting is
+/// off or the picture is private. A picture Qoder read never starts the local server and never takes
+/// the GPU lease; a private picture's bytes never leave this machine.
+pub(crate) async fn read_picture(
+    st: &AppState,
+    jpg: &Path,
+    source: &Path,
+    note: &str,
+    name: &str,
+    ocr: &str,
+    timing: &ShareTiming,
+) -> Picture {
+    let choice = choose_reader(st, source, note, name, ocr);
+    if choice.reader == Reader::Local {
+        return local_look(st, jpg, ocr, timing).await;
+    }
+    match qoder_look(st, jpg, timing).await {
+        Some(picture) => picture,
+        None => {
+            // Once per picture, and no content in it: the fallback is a fact the owner may ask about.
+            tracing::info!("qoder could not read the picture; the local vision model reads it");
+            local_look(st, jpg, ocr, timing).await
+        }
+    }
+}
+
 /// How long a lease release waits for vision uses in flight to finish. This is the model's own time, not
 /// the stop's: a request holds the server it is answering, and the release will not cut it off. On give-up
 /// the lease stays where it is, with one warning, and the caller goes on.
@@ -912,6 +1321,128 @@ pub(crate) mod test_support {
             let response = self.complete(request).await?;
             on_delta(response.message.text());
             Ok(response)
+        }
+    }
+
+    /// What the stand-in local reader answers: a category and a description, as the vision model does.
+    pub(crate) const LOCAL_ANSWER: &str = "CATEGORY: receipt\nA red rectangle on a white ground.";
+
+    /// Qoder's one-call answer: both questions, in the order the prompt asks them.
+    pub(crate) const QODER_ANSWER: &str =
+        "CATEGORY: receipt\nA red rectangle with the word TOTAL beside it.\nCLOSE READING:\nTOTAL 12.50";
+
+    /// The stand-in local reader: an endpoint that answers every vision request with [`LOCAL_ANSWER`].
+    pub(crate) async fn local_reader() -> wiremock::MockServer {
+        use wiremock::matchers::{method, path as url_path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(url_path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"content": LOCAL_ANSWER}}]
+            })))
+            .mount(&mock)
+            .await;
+        mock
+    }
+
+    /// A fake `qodercli`: logs its argv and what became of the picture it was handed, then prints `body`.
+    /// The lines `attachment: <path>` and `attachment bytes: <n>` are how a test proves the picture
+    /// reached it as a file that was there at the time, and where that file stood. A shell script,
+    /// because a `/bin/sh` is the only interpreter a test may run here.
+    pub(crate) fn fake_cli(dir: &Path, name: &str, body: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join(name);
+        let log = dir.join(format!("{name}.log"));
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "{log}"
+att=""
+prev=""
+for a in "$@"; do
+    [ "$prev" = "--attachment" ] && att="$a"
+    prev="$a"
+done
+if [ -n "$att" ]; then
+    printf 'attachment: %s\n' "$att" >> "{log}"
+    if [ -f "$att" ]; then
+        printf 'attachment bytes: %s\n' "$(wc -c < "$att" | tr -d ' ')" >> "{log}"
+    else
+        printf 'attachment missing\n' >> "{log}"
+    fi
+fi
+{body}
+"#,
+            log = log.display(),
+            body = body
+        );
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (bin, log)
+    }
+
+    /// The one JSON line the CLI prints for a reading, with the credits it says it cost.
+    pub(crate) fn cli_line(result: &str, credits: &str) -> String {
+        format!(
+            "printf '%s\\n' '{}'",
+            json!({"result": result, "is_error": false, "total_credits": credits.parse::<f64>().unwrap()})
+        )
+    }
+
+    /// An AppState with a fake `qodercli` as its Qoder and `local` as its reader of last resort: the two
+    /// settings of TC-C039 are the ones the caller names.
+    pub(crate) fn app_with_qoder(
+        dir: &tempfile::TempDir,
+        cli: &Path,
+        local: &str,
+        qoder: bool,
+        secs: u64,
+    ) -> AppState {
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.model_provider = crate::ModelProvider::DeepSeek;
+        for provider in [&mut cfg.deepseek, &mut cfg.mistral, &mut cfg.raffy] {
+            provider.base_url = "http://127.0.0.1:1/v1".into();
+        }
+        cfg.share.vision_url = Some(local.into());
+        cfg.share.vision_qoder = qoder;
+        cfg.share.vision_qoder_timeout = Duration::from_secs(secs);
+        // A test config never runs the real CLI; this one runs a script in its place.
+        cfg.qoder.enabled = true;
+        cfg.qoder.bin = cli.to_owned();
+        cfg.qoder.model = None;
+        cfg.qoder.model_file = None;
+        cfg.qoder.cwd = dir.path().join("qoder-cwd");
+        AppState::build(cfg, Some(std::sync::Arc::new(ScriptedModel::new()))).unwrap()
+    }
+
+    /// A picture drawn by the test: a red rectangle and a word, on white. Never one of the owner's.
+    pub(crate) fn picture(dir: &Path) -> PathBuf {
+        let file = dir.join("total.png");
+        let made = std::process::Command::new("convert")
+            .args(["-size", "90x60", "xc:white"])
+            .args(["-fill", "red", "-draw", "rectangle 10,10 40,40"])
+            .args([
+                "-fill",
+                "black",
+                "-pointsize",
+                "18",
+                "-annotate",
+                "+8+52",
+                "TOTAL",
+            ])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(made.success(), "the test picture was not made");
+        file
+    }
+
+    /// How many copies of a picture the private directory still holds.
+    pub(crate) fn kept(dir: &Path) -> usize {
+        match std::fs::read_dir(dir) {
+            Ok(entries) => entries.count(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => panic!("the private picture directory could not be read: {e}"),
         }
     }
 }
@@ -1501,5 +2032,501 @@ mod tests {
             !picture_holds_card(&st),
             "with a vision URL there is no lease of ours"
         );
+    }
+}
+
+/// TC-C039: who reads a picture. A fake `qodercli` (a `/bin/sh` script answering the way the CLI's
+/// `--output-format json` does) and a stand-in local endpoint: no live service and no real picture, only
+/// rectangles and words drawn by the test.
+#[cfg(test)]
+mod picture_tests {
+    use super::test_support::{
+        app_with_qoder, cli_line, fake_cli, kept, local_reader, picture, QODER_ANSWER,
+    };
+    use super::{
+        asks_to_keep_it, choose_reader, in_a_secret_tree, names_an_identity_paper, read_picture,
+        split_qoder, PrivatePicture, Reader, ShareTiming,
+    };
+    use crate::AppState;
+    use lucina_llm::ScriptedModel;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    /// Not private: Qoder reads it, in one call, from a copy it may read — and this machine's card, its
+    /// server and its endpoint are left alone.
+    #[tokio::test]
+    async fn a_picture_of_nothing_private_is_read_by_qoder_without_waking_the_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_reader().await;
+        let (cli, log) = fake_cli(dir.path(), "qodercli", &cli_line(QODER_ANSWER, "0"));
+        let st = app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let jpg = picture(dir.path());
+        let timing = ShareTiming::new("qoder-picture");
+        let p = read_picture(
+            &st,
+            &jpg,
+            &jpg,
+            "what did I spend",
+            "total.png",
+            "TOTAL 12.50",
+            &timing,
+        )
+        .await;
+        assert_eq!(p.reader, Reader::Qoder);
+        assert_eq!(p.reader.label(), "qoder");
+        assert_eq!(p.category.as_deref(), Some("receipt"));
+        assert_eq!(
+            p.description,
+            "A red rectangle with the word TOTAL beside it."
+        );
+        assert_eq!(
+            p.close.as_deref(),
+            Some("TOTAL 12.50"),
+            "both questions, one call"
+        );
+        assert!(p.warning.is_none(), "{:?}", p.warning);
+        assert!(
+            p.vision_use.is_none(),
+            "Qoder's read holds no use of the model"
+        );
+        assert!(st.share.vision_use.is_idle(), "no vision use was begun");
+        assert_eq!(
+            local.received_requests().await.unwrap().len(),
+            0,
+            "the local reader was never asked"
+        );
+        let phases = timing.phases();
+        assert!(phases.iter().any(|p| p == "vision_qoder"), "{phases:?}");
+        for woke in [
+            "vision",
+            "vision_start_lock",
+            "vision_spawn",
+            "gpu_lease",
+            "vision_ready",
+            "vision_request",
+            "close_reading",
+        ] {
+            assert!(
+                !phases.iter().any(|x| x == woke),
+                "{woke} ran for a picture Qoder read: {phases:?}"
+            );
+        }
+        // The picture reached the CLI as a file of its own, out of the private directory and nowhere else.
+        let log = std::fs::read_to_string(&log).unwrap();
+        let line = log
+            .lines()
+            .find(|l| l.starts_with("attachment: "))
+            .unwrap_or_default();
+        let given = line.trim_start_matches("attachment: ");
+        assert!(!given.is_empty(), "no picture was attached: {log}");
+        assert!(
+            Path::new(given).starts_with(dir.path().join("vision-qoder")),
+            "the picture went from somewhere else: {given}"
+        );
+        assert!(
+            log.contains(&format!(
+                "attachment bytes: {}",
+                std::fs::metadata(&jpg).unwrap().len()
+            )),
+            "the copy was not the picture: {log}"
+        );
+        assert_eq!(
+            kept(&dir.path().join("vision-qoder")),
+            0,
+            "the copy outlived the call"
+        );
+    }
+
+    /// Every rule that marks a picture private, and the local reader alone for each of them: the fake
+    /// Qoder is never run, so it receives nothing at all.
+    #[tokio::test]
+    async fn a_private_picture_is_read_here_and_never_sent_anywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_reader().await;
+        let (cli, log) = fake_cli(dir.path(), "qodercli", &cli_line(QODER_ANSWER, "0"));
+        let st = app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let jpg = picture(dir.path());
+        // The rules, each with what makes it hold: a message, a path, a name, the words in the picture.
+        let keeper = dir.path().join("secrets");
+        std::fs::create_dir_all(&keeper).unwrap();
+        let keeper_file = keeper.join("total.png");
+        let cases: [(&str, &str, &str, &str, &str); 6] = [
+            (
+                "keep this private",
+                "",
+                "total.png",
+                "TOTAL 12.50",
+                "the owner asked for this one to stay private",
+            ),
+            (
+                "here's my wifi password",
+                "",
+                "total.png",
+                "",
+                "the owner's words are about his secrets",
+            ),
+            (
+                "",
+                keeper_file.to_str().unwrap(),
+                "total.png",
+                "",
+                "it came from a tree the secret keeper owns",
+            ),
+            (
+                "",
+                "",
+                "total.png",
+                "sk-abcdefghijklmnop1234567890",
+                "its text holds a credential",
+            ),
+            (
+                "",
+                "",
+                "wifi password.png",
+                "",
+                "its name names a credential",
+            ),
+            ("", "", "passport-copy.png", "", "it is an identity paper"),
+        ];
+        let source = jpg.clone();
+        for (note, path, name, ocr, reason) in cases {
+            let from = if path.is_empty() {
+                source.as_path()
+            } else {
+                Path::new(path)
+            };
+            let choice = choose_reader(&st, from, note, name, ocr);
+            assert_eq!(choice.reader, Reader::Local, "{name}: {note}");
+            assert_eq!(choice.reason, reason, "{name}: {note}");
+            let before = kept(&dir.path().join("vision-qoder"));
+            let _ = std::fs::remove_file(&log);
+            let p = read_picture(&st, &jpg, from, note, name, ocr, ShareTiming::silent()).await;
+            assert_eq!(p.reader, Reader::Local, "{reason}");
+            assert_eq!(
+                p.description, "A red rectangle on a white ground.",
+                "{reason}"
+            );
+            assert!(
+                p.vision_use.is_some(),
+                "{reason}: the local read holds its use"
+            );
+            assert!(!log.exists(), "{reason}: the fake Qoder was run anyway");
+            assert_eq!(
+                kept(&dir.path().join("vision-qoder")),
+                before,
+                "{reason}: a copy was made for nothing"
+            );
+        }
+        assert_eq!(
+            local.received_requests().await.unwrap().len(),
+            6,
+            "each went to the local reader"
+        );
+    }
+
+    /// A picture is only ever sent as a copy of its own: private to this machine's user, named for
+    /// nothing, never the owner's own file.
+    #[tokio::test]
+    async fn the_picture_is_copied_before_it_is_handed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = app_with_qoder(
+            &dir,
+            Path::new("/bin/false"),
+            &local_reader().await.uri(),
+            true,
+            20,
+        );
+        let jpg = picture(dir.path());
+        let copied = PrivatePicture::copy(&st, &jpg).await.unwrap();
+        assert_ne!(copied.file, jpg);
+        assert_eq!(
+            std::fs::metadata(&copied.file).unwrap().len(),
+            std::fs::metadata(&jpg).unwrap().len()
+        );
+        assert_eq!(
+            copied.file.file_name().unwrap(),
+            "picture.jpg",
+            "the copy says nothing about the file"
+        );
+        assert_eq!(
+            std::fs::metadata(&copied.dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&copied.file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(copied.file.starts_with(dir.path().join("vision-qoder")));
+        let root = dir.path().join("vision-qoder");
+        drop(copied);
+        assert_eq!(kept(&root), 0, "the copy is the guard's to remove");
+    }
+
+    /// The copy goes with the call on every way out of it: the reading, the failure and the fall-over.
+    #[tokio::test]
+    async fn the_copy_is_gone_after_a_reading_a_failure_and_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_reader().await;
+        let root = dir.path().join("vision-qoder");
+        let jpg = picture(dir.path());
+
+        // A reading that answered.
+        let (cli, _) = fake_cli(dir.path(), "ok", &cli_line(QODER_ANSWER, "0"));
+        let st = app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let p = read_picture(&st, &jpg, &jpg, "", "total.png", "", ShareTiming::silent()).await;
+        assert_eq!(p.reader, Reader::Qoder);
+        assert_eq!(kept(&root), 0);
+
+        // A call that failed.
+        let (cli, _) = fake_cli(
+            dir.path(),
+            "bad",
+            "echo 'qodercli: no such option' >&2; exit 2",
+        );
+        let st = app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let p = read_picture(&st, &jpg, &jpg, "", "total.png", "", ShareTiming::silent()).await;
+        assert_eq!(p.reader, Reader::Local);
+        assert_eq!(kept(&root), 0);
+
+        // A reader that fell over while it held the copy: the guard runs on the way out of the panic.
+        let st2 = st.clone();
+        let jpg2 = jpg.clone();
+        let fallen = tokio::spawn(async move {
+            let _held = PrivatePicture::copy(&st2, &jpg2).await.unwrap();
+            assert_eq!(
+                kept(&st2.cfg.data_dir.join("vision-qoder")),
+                1,
+                "the copy is there while it is held"
+            );
+            panic!("the picture read fell over");
+        })
+        .await;
+        assert!(fallen.unwrap_err().is_panic());
+        assert_eq!(kept(&root), 0, "the copy went with the unwinding");
+    }
+
+    /// Every way Qoder cannot answer — it fails, it is too slow, it cannot take a picture here, it says it
+    /// cost credits — leaves the picture to the local reader, which is asked once for it.
+    #[tokio::test]
+    async fn a_qoder_that_cannot_answer_leaves_the_picture_to_the_local_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_reader().await;
+
+        // It cannot take a picture in this mode at all.
+        let (cli, log) = fake_cli(
+            dir.path(),
+            "no-picture",
+            "case \" $* \" in *\" --attachment \"*) echo 'qodercli: unknown option --attachment' >&2; exit 2;; esac\nprintf '%s\\n' '{}'",
+        );
+        let st = app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let p = read_picture(
+            &st,
+            &picture(dir.path()),
+            Path::new("/home/nez/photos/x.png"),
+            "",
+            "x.png",
+            "",
+            ShareTiming::silent(),
+        )
+        .await;
+        assert_eq!(p.reader, Reader::Local, "a CLI without pictures falls back");
+        assert_eq!(p.description, "A red rectangle on a white ground.");
+        assert!(log.exists(), "it was asked once, and found wanting");
+
+        // It answered with nothing.
+        let (cli, _) = fake_cli(
+            dir.path(),
+            "empty",
+            "printf '%s\\n' '{\"result\": \"\", \"is_error\": false, \"total_credits\": 0}'",
+        );
+        let st = app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let p = read_picture(
+            &st,
+            &picture(dir.path()),
+            Path::new("/home/nez/photos/x.png"),
+            "",
+            "x.png",
+            "",
+            ShareTiming::silent(),
+        )
+        .await;
+        assert_eq!(p.reader, Reader::Local, "an empty answer is no reading");
+
+        // It took too long: the setting's seconds, not the read's whole budget.
+        let (cli, _) = fake_cli(dir.path(), "slow", "sleep 5");
+        let st = app_with_qoder(&dir, &cli, &local.uri(), true, 1);
+        let started = std::time::Instant::now();
+        let timing = ShareTiming::new("qoder-picture-timeout");
+        let p = read_picture(
+            &st,
+            &picture(dir.path()),
+            Path::new("/home/nez/photos/x.png"),
+            "",
+            "x.png",
+            "",
+            &timing,
+        )
+        .await;
+        assert_eq!(p.reader, Reader::Local);
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "the call outlasted its own setting: {:?}",
+            started.elapsed()
+        );
+        let phases = timing.phases();
+        let outcome = phases.iter().any(|x| x == "vision_qoder");
+        assert!(outcome, "the wait was still measured: {phases:?}");
+
+        // It cost credits: refused, and no picture is offered to it again.
+        let (cli, log) = fake_cli(dir.path(), "credits", &cli_line(QODER_ANSWER, "0.02"));
+        let st = app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let timing = ShareTiming::new("qoder-picture-credits");
+        let p = read_picture(
+            &st,
+            &picture(dir.path()),
+            Path::new("/home/nez/photos/a.png"),
+            "",
+            "a.png",
+            "",
+            &timing,
+        )
+        .await;
+        assert_eq!(p.reader, Reader::Local, "a picture must never cost credits");
+        assert!(st.share.qoder_pictures_cost.load(Ordering::Relaxed));
+        assert_eq!(
+            choose_reader(&st, Path::new("/home/nez/photos/b.png"), "", "b.png", "").reason,
+            "a Qoder picture call cost credits"
+        );
+        let before = std::fs::read_to_string(&log).unwrap();
+        let p = read_picture(
+            &st,
+            &picture(dir.path()),
+            Path::new("/home/nez/photos/b.png"),
+            "",
+            "b.png",
+            "",
+            ShareTiming::silent(),
+        )
+        .await;
+        assert_eq!(p.reader, Reader::Local);
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            before,
+            "the guard kept the next picture home"
+        );
+    }
+
+    /// The setting off is today: the local reader every picture, and Qoder never asked.
+    #[tokio::test]
+    async fn the_setting_off_leaves_the_local_reader_as_the_only_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_reader().await;
+        let (cli, log) = fake_cli(dir.path(), "qodercli", &cli_line(QODER_ANSWER, "0"));
+        let st = app_with_qoder(&dir, &cli, &local.uri(), false, 20);
+        let jpg = picture(dir.path());
+        let choice = choose_reader(&st, &jpg, "what did I spend", "total.png", "TOTAL 12.50");
+        assert_eq!(choice.reader, Reader::Local);
+        assert_eq!(choice.reason, "the setting is off");
+        let timing = ShareTiming::new("qoder-picture-off");
+        let p = read_picture(&st, &jpg, &jpg, "", "total.png", "", &timing).await;
+        assert_eq!(p.reader, Reader::Local);
+        assert_eq!(p.description, "A red rectangle on a white ground.");
+        assert!(!log.exists(), "with the setting off Qoder is not run");
+        assert_eq!(local.received_requests().await.unwrap().len(), 1);
+        let phases = timing.phases();
+        assert!(phases.iter().any(|x| x == "vision"), "{phases:?}");
+        assert!(!phases.iter().any(|x| x == "vision_qoder"), "{phases:?}");
+    }
+
+    /// The answer of the one call, split back into the two questions the local reader asks separately.
+    #[test]
+    fn the_one_call_answers_both_questions() {
+        let (category, description, close) = split_qoder(QODER_ANSWER);
+        assert_eq!(category.as_deref(), Some("receipt"));
+        assert_eq!(
+            description,
+            "A red rectangle with the word TOTAL beside it."
+        );
+        assert_eq!(close.as_deref(), Some("TOTAL 12.50"));
+
+        // The marker written with the emphasis the models like.
+        let (_, description, close) = split_qoder("**CLOSE READING:**\nApt 4B\n");
+        assert_eq!(description, "");
+        assert_eq!(close.as_deref(), Some("Apt 4B"));
+
+        // No marker: the whole answer is the description, and the careful look is not lost, only absent.
+        let (category, description, close) = split_qoder("CATEGORY: photo\nA cat on a sofa.");
+        assert_eq!(category.as_deref(), Some("photo"));
+        assert_eq!(description, "A cat on a sofa.");
+        assert_eq!(close, None);
+
+        // A marker with nothing after it is no close reading.
+        let (_, description, close) = split_qoder("A cat.\nCLOSE READING:\n  ");
+        assert_eq!(description, "A cat.");
+        assert_eq!(close, None);
+    }
+
+    /// The two lists the new rules read: the owner's words about one picture, and an identity paper.
+    #[test]
+    fn the_owners_words_and_an_identity_paper_keep_a_picture_home() {
+        for note in [
+            "keep this private",
+            "Keep it private.",
+            "just you and me",
+            "det er fortrolig",
+            "hold det for dig",
+            "non condividere questo",
+        ] {
+            assert!(asks_to_keep_it(note), "{note}");
+        }
+        for note in [
+            "what did I spend here",
+            "the private beach we visited",
+            "add this to the list",
+        ] {
+            assert!(!asks_to_keep_it(note), "{note}");
+        }
+        assert!(names_an_identity_paper("passport-copy.png", ""));
+        assert!(names_an_identity_paper(
+            "foto.png",
+            "PASSPORT No. XV1234567"
+        ));
+        assert!(names_an_identity_paper("kørekort.jpg", ""));
+        assert!(names_an_identity_paper("codice-fiscale.png", ""));
+        assert!(!names_an_identity_paper("receipt.jpg", "Netto 12.50"));
+    }
+
+    /// The keeper's trees are the ones it owns: its deny list, the trees it scrubs, and the fixed lists
+    /// every reader of this machine already refuses.
+    #[test]
+    fn a_tree_the_keeper_owns_is_not_a_place_a_picture_travels_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.secret_keep.scrub_dirs = vec![dir.path().join("scan-me")];
+        cfg.secret_keep.source_deny = vec![dir.path().join("not-shared")];
+        let st = AppState::build(cfg, Some(std::sync::Arc::new(ScriptedModel::new()))).unwrap();
+        assert!(in_a_secret_tree(&st, &dir.path().join("not-shared/x.png")));
+        assert!(in_a_secret_tree(&st, &dir.path().join("scan-me/x.png")));
+        assert!(in_a_secret_tree(&st, Path::new("/home/nez/.ssh/id.png")));
+        assert!(in_a_secret_tree(
+            &st,
+            Path::new("/home/nez/Documents/secrets/x.png")
+        ));
+        assert!(in_a_secret_tree(
+            &st,
+            Path::new("/home/nez/photos/id_ed25519.png")
+        ));
+        assert!(in_a_secret_tree(&st, Path::new("/etc/ssl/x.png")));
+        assert!(!in_a_secret_tree(&st, &dir.path().join("photos/x.png")));
+        assert!(!in_a_secret_tree(
+            &st,
+            Path::new("/home/nez/Downloads/receipt.png")
+        ));
     }
 }

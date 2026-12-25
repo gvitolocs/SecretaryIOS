@@ -30,6 +30,8 @@ pub struct Extracted {
     pub structured: Value,
     /// What could not be read, said to the owner honestly.
     pub warnings: Vec<String>,
+    /// Who read a picture: `qoder` or `local`. `None` for every other kind of part.
+    pub reader: Option<String>,
 }
 
 impl Extracted {

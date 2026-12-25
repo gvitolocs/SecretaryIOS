@@ -30,6 +30,8 @@ pub struct Record {
     pub text: String,
     pub summary: Option<String>,
     pub structured: Value,
+    /// Who read it: `qoder` or `local`. Only a picture has one.
+    pub reader: Option<String>,
 }
 
 /// Opened on first use, so turns without shares never create the file.
@@ -63,11 +65,22 @@ impl Memory {
              CREATE TABLE IF NOT EXISTS attachments (
                  id TEXT PRIMARY KEY, share_id TEXT NOT NULL, media_id TEXT, item_id TEXT,
                  name TEXT NOT NULL, kind TEXT NOT NULL, subtype TEXT, created_at INTEGER NOT NULL,
-                 text TEXT NOT NULL, summary TEXT, structured TEXT NOT NULL);
+                 text TEXT NOT NULL, summary TEXT, structured TEXT NOT NULL, reader TEXT);
              CREATE INDEX IF NOT EXISTS attachments_created ON attachments (created_at);
              CREATE VIRTUAL TABLE IF NOT EXISTS attachments_fts USING fts5(
                  id UNINDEXED, name, text, summary, tokenize = 'unicode61 remove_diacritics 2');",
         )?;
+        // A memory written before Qoder read pictures has no reader column; the old rows keep `None`.
+        let has_reader: Option<String> = conn
+            .query_row(
+                "SELECT name FROM pragma_table_info('attachments') WHERE name = 'reader'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if has_reader.is_none() {
+            conn.execute_batch("ALTER TABLE attachments ADD COLUMN reader TEXT")?;
+        }
         Ok(conn)
     }
 
@@ -88,8 +101,8 @@ impl Memory {
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT OR REPLACE INTO attachments
-             (id, share_id, media_id, item_id, name, kind, subtype, created_at, text, summary, structured)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             (id, share_id, media_id, item_id, name, kind, subtype, created_at, text, summary, structured, reader)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 r.id,
                 r.share_id,
@@ -101,7 +114,8 @@ impl Memory {
                 r.created_at,
                 r.text,
                 r.summary,
-                r.structured.to_string()
+                r.structured.to_string(),
+                r.reader,
             ],
         )?;
         tx.execute("DELETE FROM attachments_fts WHERE id = ?1", params![r.id])?;
@@ -252,9 +266,8 @@ impl Memory {
     }
 }
 
-const COLUMNS: &str =
-    "id, share_id, media_id, item_id, name, kind, subtype, created_at, text, summary, structured";
-const PREFIXED: &str = "a.id, a.share_id, a.media_id, a.item_id, a.name, a.kind, a.subtype, a.created_at, a.text, a.summary, a.structured";
+const COLUMNS: &str = "id, share_id, media_id, item_id, name, kind, subtype, created_at, text, summary, structured, reader";
+const PREFIXED: &str = "a.id, a.share_id, a.media_id, a.item_id, a.name, a.kind, a.subtype, a.created_at, a.text, a.summary, a.structured, a.reader";
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Record> {
     Ok(Record {
@@ -269,6 +282,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Record> {
         text: r.get(8)?,
         summary: r.get(9)?,
         structured: serde_json::from_str(&r.get::<_, String>(10)?).unwrap_or(Value::Null),
+        reader: r.get(11)?,
     })
 }
 
@@ -499,6 +513,49 @@ mod tests {
         );
         assert_eq!(m.context_block("come stai oggi?", 12 * day), "");
         assert_eq!(m.get("a1").unwrap().unwrap().structured["total"], "84,30");
+    }
+
+    #[test]
+    fn the_reader_of_a_picture_survives_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("attachments.db");
+        // A memory written before Qoder read pictures: its table has no reader column at all.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE attachments (
+                 id TEXT PRIMARY KEY, share_id TEXT NOT NULL, media_id TEXT, item_id TEXT,
+                 name TEXT NOT NULL, kind TEXT NOT NULL, subtype TEXT, created_at INTEGER NOT NULL,
+                 text TEXT NOT NULL, summary TEXT, structured TEXT NOT NULL);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO attachments (id, share_id, name, kind, created_at, text, structured)
+                 VALUES ('old','s','note.pdf','pdf',5,'an old reading','{}')",
+                [],
+            )
+            .unwrap();
+        }
+        let m = Memory::open(&path).unwrap();
+        assert_eq!(
+            m.get("old").unwrap().unwrap().reader,
+            None,
+            "an old row simply has no reader"
+        );
+        m.put(&Record {
+            reader: Some("qoder".into()),
+            ..rec("a1", "IMG_1.jpg", "image", "A cat on a sofa", 9)
+        })
+        .unwrap();
+        assert_eq!(
+            m.get("a1").unwrap().unwrap().reader.as_deref(),
+            Some("qoder")
+        );
+        assert_eq!(
+            m.search("cat", None, None, 5).unwrap()[0].reader.as_deref(),
+            Some("qoder"),
+            "a search knows who read what it found"
+        );
     }
 
     #[test]

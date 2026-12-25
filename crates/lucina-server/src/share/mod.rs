@@ -65,6 +65,11 @@ pub struct ShareConfig {
     pub vision_url: Option<String>,
     /// How long one image may wait for vision (lease, cold load, the answer) before the read goes on with OCR.
     pub vision_budget: Duration,
+    /// Whether Qoder (the free model) reads a picture that is not private. Off: the local reader reads
+    /// every picture, as before TC-C039.
+    pub vision_qoder: bool,
+    /// How long one Qoder picture call may take before the local reader takes the picture instead.
+    pub vision_qoder_timeout: Duration,
     pub whisper: lucina_memo::transcribe::WhisperConfig,
     /// Whisper for short clips (voice notes and chat voice, at most `whisper_short_secs`): a small model with a
     /// small GPU lease that fits beside Qwen, a short wait for it, and the same small model on the CPU after.
@@ -144,6 +149,18 @@ impl ShareConfig {
                     .and_then(|v| v.trim().parse().ok())
                     .unwrap_or(360),
             ),
+            vision_qoder: !matches!(
+                get("LUCINA_VISION_QODER")
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("0") | Some("false") | Some("off") | Some("no")
+            ),
+            vision_qoder_timeout: Duration::from_secs(
+                get("LUCINA_VISION_QODER_TIMEOUT_SECS")
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(20)
+                    .clamp(1, 120),
+            ),
             whisper,
             whisper_short,
             whisper_short_secs,
@@ -168,6 +185,9 @@ pub struct ShareRuntime {
     vision_use: vision::UseCount,
     /// Vision servers this code ended and has not yet confirmed gone; a release waits for these.
     ending: Arc<vision::Ending>,
+    /// A Qoder picture call reported credits. From then on every picture goes to the local reader:
+    /// a picture must never cost the owner anything, and this outlives the one-shot CLI run.
+    qoder_pictures_cost: AtomicBool,
     /// What Lucina read from every share (opened on first use).
     pub memory: Arc<memory::Memory>,
 }
@@ -183,6 +203,7 @@ impl ShareRuntime {
             vision_start: Mutex::new(()),
             vision_use: vision::UseCount::default(),
             ending: Arc::default(),
+            qoder_pictures_cost: AtomicBool::new(false),
             memory: Arc::new(memory::Memory::new(cfg.dir.join("attachments.db"))),
         }
     }
@@ -1445,6 +1466,10 @@ pub(crate) async fn read_local_file(
                 on_device: None,
                 lang: "",
                 summarize: true,
+                // A file that arrives outside a share job comes with no message of its own here: the
+                // privacy of its picture is what the picture says, not what the owner wrote.
+                note: "",
+                source: Some(path),
                 timing: ShareTiming::silent(),
             },
         ),
@@ -1567,6 +1592,8 @@ async fn process_parts(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Resu
                     on_device: on_device.as_deref(),
                     lang: &lang,
                     summarize: true,
+                    note: &job.note,
+                    source: original.as_deref(),
                     timing: &timing,
                 },
             ),
@@ -1632,6 +1659,7 @@ async fn process_parts(st: &AppState, dir: &Path, job: &mut Job) -> anyhow::Resu
                 text: x.text.clone(),
                 summary: x.summary.clone(),
                 structured: x.structured.clone(),
+                reader: x.reader.clone(),
             };
             let memory = st.share.memory.clone();
             let memory_phase = timing.begin("memory", false);
@@ -1851,6 +1879,39 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn qoder_reads_pictures_until_the_setting_says_otherwise() {
+        let on =
+            ShareConfig::from_lookup(&|k: &str| (k == "HOME").then(|| "/home/test".to_string()));
+        assert!(on.vision_qoder, "the default is Qoder reading the picture");
+        assert_eq!(
+            on.vision_qoder_timeout,
+            std::time::Duration::from_secs(20),
+            "the owner waited 78 s for a picture once; a Qoder look is bounded"
+        );
+        for off in ["0", "false", "off", "NO", " off "] {
+            let c = ShareConfig::from_lookup(&|k: &str| {
+                (k == "LUCINA_VISION_QODER").then(|| off.to_owned())
+            });
+            assert!(!c.vision_qoder, "{off} turns Qoder picture reading off");
+        }
+        let slow = ShareConfig::from_lookup(&|k: &str| {
+            (k == "LUCINA_VISION_QODER_TIMEOUT_SECS").then(|| "45".to_owned())
+        });
+        assert_eq!(
+            slow.vision_qoder_timeout,
+            std::time::Duration::from_secs(45)
+        );
+        let silly = ShareConfig::from_lookup(&|k: &str| {
+            (k == "LUCINA_VISION_QODER_TIMEOUT_SECS").then(|| "9999".to_owned())
+        });
+        assert_eq!(
+            silly.vision_qoder_timeout,
+            std::time::Duration::from_secs(120),
+            "a typo cannot hold a share for hours"
+        );
+    }
+
     #[test]
     fn names_limits_and_wording() {
         for name in ["../../etc/passwd", "a\\b\n.jpg", "...", "", "/"] {

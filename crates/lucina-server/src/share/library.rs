@@ -52,6 +52,7 @@ fn from_record(r: memory::Record) -> Extracted {
         summary: r.summary,
         structured: r.structured,
         warnings: Vec::new(),
+        reader: r.reader,
     }
 }
 
@@ -132,6 +133,8 @@ impl DocumentReader for LibraryReader {
                 on_device: None,
                 lang: "en",
                 summarize: false,
+                note: req.question.unwrap_or(""),
+                source: Some(req.path),
                 timing: crate::share::ShareTiming::silent(),
             },
         )
@@ -151,6 +154,7 @@ impl DocumentReader for LibraryReader {
             text: x.text.clone(),
             summary: x.summary.clone(),
             structured: x.structured.clone(),
+            reader: x.reader.clone(),
         };
         if saw_nothing(x.kind, &x.text) {
             return Ok(render(&part, &x, req.question));
