@@ -3,9 +3,10 @@
 Change: TC-C038. Lead: TC. Run: TC-R143.
 Branch `tc-c038-qoder-first`, base `2c4ba897`. Host nezopt, workspace
 `/home/nez/Projects/.worktrees/SecretaryIOS/tc-c038-qoder-first`; every build through `bq run --class long`,
-`TMPDIR=$HOME/scratch/tmp`. Two commits: `ecf90190` the model side (`crates/lucina-llm`) and `d398985b` the turn
-side (`crates/lucina-server`, the docs, and the two accessors `FreeChain::names` and `QoderFree::model_name` the
-server side needs). No secret was read or printed: this lane works with setting names only.
+`TMPDIR=$HOME/scratch/tmp`. Two commits carry the change: `ecf90190` the model side (`crates/lucina-llm`) and
+`d398985b` the turn side (`crates/lucina-server`, the docs, and the two accessors `FreeChain::names` and
+`QoderFree::model_name` the server side needs); a later commit touches this file's wording alone.
+No secret was read or printed: this lane works with setting names only.
 This file is the repo-root `REPORT.md`, which carries one lane's report at a time; the version here replaced
 LA-C122's, and that text stays in git history.
 
