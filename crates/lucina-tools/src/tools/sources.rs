@@ -1629,8 +1629,19 @@ impl Provider for GitHub<'_> {
                 if let (Some(top), Some(first)) = (items.first(), hits.first_mut()) {
                     let login = top["login"].as_str().unwrap_or_default();
                     let is_org = top["type"].as_str() == Some("Organization");
-                    if let Some(repo) = self.newest_repo(login, is_org).await {
-                        first["newest_repo"] = repo;
+                    match self.newest_repo(login, is_org).await {
+                        Ok(Some(repo)) => first["newest_repo"] = repo,
+                        // A page that listed nothing is a fact about the account, and
+                        // the field stays out. A refusal is not: it is said, so that
+                        // "no repositories" and "the host said no" are two answers.
+                        Ok(None) => {}
+                        Err(e) => {
+                            first["newest_repo"] = json!(null);
+                            first["note"] = json!(format!(
+                                "the newest-repository read was refused by the host ({}); the account itself is confirmed",
+                                e.code()
+                            ));
+                        }
                     }
                 }
                 Ok(json!({"source": "github", "hits": hits}))
@@ -1862,9 +1873,13 @@ impl Provider for GitHub<'_> {
 
 impl GitHub<'_> {
     /// The newest repository of an org/user (GitHub sorts created-descending).
-    async fn newest_repo(&self, login: &str, is_org: bool) -> Option<Value> {
+    ///
+    /// It answers three different things apart, and they must not arrive as one:
+    /// `Ok(None)` is a page that listed nothing, `Err` is the host refusing, and
+    /// only the first is a fact about the account.
+    async fn newest_repo(&self, login: &str, is_org: bool) -> Result<Option<Value>, ToolError> {
         if !safe_label(login) {
-            return None;
+            return Ok(None);
         }
         let seg = if is_org { "orgs" } else { "users" };
         let url = build_url(
@@ -2868,6 +2883,332 @@ mod tests {
         );
         assert_eq!(again["partial"], json!(true), "and the cut is said");
         assert_eq!(again["material"], json!(MATERIAL));
+
+        // The shape that still overflows after every per-field cap: a lookup of seven
+        // candidates whose tag lists are each a page of long names. The bound is what
+        // keeps this out of the loop's clip, and it must shed decoration, not the
+        // candidates.
+        Mock::given(method("GET"))
+            .and(path("/api/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!((0..7).map(|i| json!({"id": format!("acme/m{i}")})).collect::<Vec<_>>()),
+            ))
+            .mount(&srv)
+            .await;
+        for i in 0..7 {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/models/acme/m{i}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": format!("acme/m{i}"),
+                    "tags": (0..64).map(|t| format!("base-{t}-{}", "q".repeat(100))).collect::<Vec<_>>(),
+                    "siblings": [{"rfilename": "model.safetensors"}],
+                })))
+                .mount(&srv)
+                .await;
+        }
+        budget_reset();
+        let many = tool(&base)
+            .call(
+                json!({"what": "model", "query": "acme", "limit": 7}),
+                &held(),
+            )
+            .await
+            .unwrap();
+        assert_bounded_whole_and_marked(&many, "seven hub details of 64 long tags each");
+        assert_eq!(many["partial"], json!(true), "it says it cut");
+        assert!(
+            many["hits"].as_array().unwrap().len() > 1,
+            "and it kept the substance: the candidates, not their decoration"
+        );
+        assert!(
+            many["hits"].as_array().unwrap().iter().all(|h| {
+                h["tags"].as_array().map_or(true, |t| {
+                    t.len() <= MAX_TAGS && serialized_len(t) <= MAX_TAGS * (MAX_LIST_ITEM + 6)
+                })
+            }),
+            "a hub tag list is a bounded list: {many}"
+        );
+    }
+
+    /// The three facts the bound must hold for, in every shape: the answer as the
+    /// model reads it is under one fixed size, it is complete valid JSON and not a
+    /// cut fragment, and it carries the mark that its text is remote material.
+    fn assert_bounded_whole_and_marked(out: &Value, shape: &str) {
+        let size = serialized_len(out);
+        assert!(
+            size <= MAX_ANSWER_CHARS,
+            "{shape}: {size} characters is over the bound of {MAX_ANSWER_CHARS}"
+        );
+        assert!(
+            size < 8_000,
+            "{shape}: {size} characters, so the agent loop would clip it"
+        );
+        let text = out.to_string();
+        let again: Value = serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("{shape}: the answer is not whole JSON ({e}): {text}"));
+        assert_eq!(again, *out, "{shape}: the answer is whole, not a fragment");
+        assert_eq!(
+            again["material"],
+            json!(MATERIAL),
+            "{shape}: nothing can leave the answer without its marker"
+        );
+        assert!(
+            text.contains("material"),
+            "{shape}: the marker is in the text the model reads"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_answer_shape_is_bounded_whole_and_marked() {
+        // Finding 1: the overflow is not exotic. An ordinary `model` lookup of a
+        // popular model, an ordinary README, a busy repository's tag list: each of
+        // these carries more than the answer may hold, and none of them may reach
+        // the model as the loop's broken fragment.
+        let srv = MockServer::start().await;
+        let base = srv.uri().to_owned();
+        let words =
+            |n: usize| -> String { (0..n).map(|i| format!("w{i:03} ")).collect::<String>() };
+        Mock::given(method("GET"))
+            .and(path("/search/repositories"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items": (0..10).map(|i| json!({
+                    "full_name": format!("acme/repo{i}"),
+                    "description": words(1_200),
+                    "stargazers_count": i,
+                    "license": {"spdx_id": "MIT", "name": words(60)},
+                })).collect::<Vec<_>>()
+            })))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/search/users"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items": (0..10).map(|i| json!({
+                    "login": format!("acme{i}"), "type": "Organization",
+                })).collect::<Vec<_>>()
+            })))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/orgs/acme0/repos"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"full_name": "acme0/thing", "description": words(1_500),
+                 "license": {"spdx_id": words(400)}}
+            ])))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!((0..10).map(|i| json!({"id": format!("acme/m{i}")})).collect::<Vec<_>>()),
+            ))
+            .mount(&srv)
+            .await;
+        for i in 0..10 {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/models/acme/m{i}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": format!("acme/m{}", words(200)),
+                    "cardData": {"license": words(500)},
+                    "tags": (0..64).map(|t| format!("tag{t}-{}", words(6))).collect::<Vec<_>>(),
+                    "siblings": (0..40).map(|f| json!({
+                        "rfilename": format!("f{f}-{}", words(30))
+                    })).collect::<Vec<_>>(),
+                    "downloads": words(400),
+                })))
+                .mount(&srv)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/thing/readme"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "name": "README.md", "path": "README.md",
+                "content": (0..400).map(|_| format!("## {}\n{}\n", "H".repeat(150), words(200))).collect::<String>(),
+            })))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/thing/contents/docs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(
+                (0..60).map(|i| json!({
+                    "name": format!("d{i}-{}", "n".repeat(400)),
+                    "path": format!("docs/d{i}"), "type": "file", "size": words(20),
+                })).collect::<Vec<_>>()
+            )))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/thing/releases/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "tag_name": format!("v1-{}", words(200)), "name": words(900),
+                "published_at": words(300), "target_commitish": "main",
+                "body": words(12_000),
+                "assets": (0..60).map(|i| json!({"name": format!("a{i}-{}", "x".repeat(500))}))
+                    .collect::<Vec<_>>(),
+            })))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/thing/git/ref/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(
+                (0..100).map(|i| json!({
+                    "ref": format!("refs/tags/t{i}-{}", "y".repeat(300)),
+                    "object": {"sha": "a".repeat(40)},
+                })).collect::<Vec<_>>()
+            )))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/thing/commits"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"sha": "b".repeat(40), "commit": {"committer": {"date": words(50)}}}
+            ])))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/works/10.5061/dryad.abc"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "message": {
+                    "DOI": "10.5061/dryad.abc",
+                    "title": [words(1_000)],
+                    "publisher": words(600),
+                    "author": (0..40).map(|i| json!({
+                        "given": format!("A{i}"), "family": words(60)
+                    })).collect::<Vec<_>>(),
+                    "license": (0..30).map(|i| json!({
+                        "URL": format!("https://paywall{i}.example/subscribe?{}", "q".repeat(3_000))
+                    })).collect::<Vec<_>>(),
+                }
+            })))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/abs/2310.12345"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "<h1>{}</h1>Abstract: {} Comments: {}",
+                words(600),
+                words(20_000),
+                words(2_000)
+            )))
+            .mount(&srv)
+            .await;
+
+        let t = tool(&base);
+        let shapes: &[(&str, Value)] = &[
+            (
+                "repo search",
+                json!({"what": "repo", "query": "acme", "limit": 10}),
+            ),
+            (
+                "org search",
+                json!({"what": "org", "query": "acme", "limit": 10}),
+            ),
+            (
+                "model lookup",
+                json!({"what": "model", "query": "acme", "limit": 5}),
+            ),
+            (
+                "readme",
+                json!({"what": "repo", "query": "acme/thing", "read": "readme"}),
+            ),
+            (
+                "directory",
+                json!({"what": "repo", "query": "acme/thing", "read": "file", "path": "docs"}),
+            ),
+            (
+                "release",
+                json!({"what": "repo", "query": "acme/thing", "read": "release"}),
+            ),
+            (
+                "tags",
+                json!({"what": "repo", "query": "acme/thing", "read": "tags"}),
+            ),
+            (
+                "crossref paper",
+                json!({"what": "paper", "query": "10.5061/dryad.abc"}),
+            ),
+            (
+                "arxiv paper",
+                json!({"what": "paper", "query": "arxiv:2310.12345"}),
+            ),
+        ];
+        for (shape, args) in shapes {
+            budget_reset();
+            let out = t
+                .call(args.clone(), &held())
+                .await
+                .unwrap_or_else(|e| panic!("{shape} -> {e}"));
+            assert_bounded_whole_and_marked(&out, shape);
+            // And a shape that really does overflow says so rather than pretending
+            // the tail was never there. (`tags` is not one of them any more: finding
+            // 3 caps the list at `MAX_TAGS`, so a crowded tag page is now a short
+            // answer — the bound belongs to the write, not only to `fit`.)
+            if *shape == "model lookup" {
+                assert_eq!(
+                    out["partial"],
+                    json!(true),
+                    "{shape}: five models with a 64-tag list each cannot fit, so it must say it cut"
+                );
+            }
+            // The oversized remote text is gone from the answer, not only counted out
+            // of it: no field carries a run of 300 characters of one letter.
+            let text = out.to_string();
+            for filler in ["y", "n", "u", "x"] {
+                assert!(
+                    !text.contains(&filler.repeat(300)),
+                    "{shape}: an unbounded remote string survived: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_that_cannot_be_trimmed_is_replaced_and_not_cut() {
+        // The guarantee, taken to its limit: every string in this value is a field
+        // the bound must not touch, so trimming cannot reach the budget. `fit` ends
+        // by substituting, and what it substitutes is complete JSON.
+        let huge = json!({"hits": (0..300)
+            .map(|i| json!({
+                "url": format!("https://x.test/{}", "u".repeat(2_000)),
+                "name": format!("n{i}-{}", "n".repeat(2_000)),
+            }))
+            .collect::<Vec<_>>()});
+        let out = fit(huge, MAX_ANSWER_CHARS);
+        let size = serialized_len(&out);
+        assert!(size <= MAX_ANSWER_CHARS, "{size} is over the bound");
+        let again: Value =
+            serde_json::from_str(&out.to_string()).expect("the substituted answer is whole JSON");
+        assert_eq!(again, out);
+        assert_eq!(out["partial"], json!(true), "and it says it cut");
+        assert!(
+            out["note"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("too large"),
+            "{out}"
+        );
+        // The last rung is reachable and it is bounded too, and what it says is
+        // complete JSON.
+        let stub = fit(
+            json!({"hits": (0..40).map(|_| json!({"url": "u".repeat(9_000)})).collect::<Vec<_>>()}),
+            120,
+        );
+        assert!(serialized_len(&stub) <= 120, "{stub}");
+        let again: Value = serde_json::from_str(&stub.to_string()).expect("whole JSON");
+        assert_eq!(again, stub);
+        assert_eq!(stub["partial"], json!(true));
+        // The marker is the tool's own write, and it survives the substitution: what
+        // the model reads carries it whatever a host answered. Position is serde_json's
+        // doing, not the tool's — `Map` is a `BTreeMap` and sorts its keys — so what is
+        // asserted is presence, and that the marker costs no more than the budget set
+        // aside for it.
+        let mut out = stub;
+        out["material"] = json!(MATERIAL);
+        assert_eq!(out["material"], json!(MATERIAL));
+        assert!(
+            serialized_len(&out) <= 120 + MATERIAL_COST,
+            "the marker is inside what was left for it: {out}"
+        );
     }
 
     #[test]
@@ -2881,6 +3222,17 @@ mod tests {
         assert!(out["hits"].as_array().unwrap().len() < 200);
         let small = json!({"a": "x", "list": [1, 2, 3]});
         assert_eq!(fit(small.clone(), 4000), small, "nothing to bound");
+        // The bound is counted on the serialized text, so escapes that cost two
+        // characters cannot make the answer longer than it was measured to be.
+        let nasty = json!({"hits": (0..400).map(|_| json!(format!("{}\u{7}\"\\", "é".repeat(40))))
+            .collect::<Vec<_>>()});
+        let out = fit(nasty, 2_000);
+        assert!(serialized_len(&out) <= 2_000, "{}", serialized_len(&out));
+        assert_eq!(
+            out["material"],
+            Value::Null,
+            "the marker is the tool's own write"
+        );
     }
 
     // -- `query` is a name, never a host or a path ---------------------------
@@ -2946,7 +3298,40 @@ mod tests {
         );
         assert_eq!(
             normalize_query("arxiv.org/abs/2310.12345v2"),
-            "abs/2310.12345v2"
+            "abs/2310.12345v2",
+            "normalize drops the host; the id alone is what the paper host reads"
+        );
+        assert_eq!(
+            strip_id_path(&normalize_query("arxiv.org/abs/2310.12345v2")),
+            "2310.12345v2",
+            "the id a pasted arXiv link carries, corrected from the shape this test used to pin"
+        );
+        assert_eq!(
+            strip_id_path(&normalize_query("https://arxiv.org/pdf/2310.12345v3.pdf")),
+            "2310.12345v3"
+        );
+        assert_eq!(
+            strip_id_path(&normalize_query("api.crossref.org/works/10.5061/dryad.abc")),
+            "10.5061/dryad.abc"
+        );
+        assert_eq!(strip_id_path("10.5061/dryad.abc"), "10.5061/dryad.abc");
+        assert_eq!(strip_id_path("10.5061/dryad.abc"), "10.5061/dryad.abc");
+        assert_eq!(
+            normalize_query("/openai"),
+            "/openai",
+            "a leading slash with no host stripped is the query, not a link"
+        );
+        assert_eq!(
+            normalize_query("huggingface.co/models/meta-llama/x"),
+            "models/meta-llama/x"
+        );
+        assert_eq!(
+            strip_prefix_ci(
+                &normalize_query("huggingface.co/models/meta-llama/x"),
+                "models/"
+            ),
+            "meta-llama/x",
+            "the hub search term is the model id, not the hub's page path"
         );
         assert_eq!(normalize_query("plain-name"), "plain-name");
         // A link to a page is not a name.
@@ -3009,6 +3394,93 @@ mod tests {
             t.summarize(&json!({"what": "org", "query": "x"})),
             "resolve_source org"
         );
+    }
+
+    #[tokio::test]
+    async fn every_ordinary_link_shape_to_a_supported_host_resolves() {
+        // Finding 4: the shapes an owner actually pastes. A cut link is a prefix, and
+        // a prefix of a paper or model page still names the paper or the model; a
+        // leading slash with no host behind it is not a link at all.
+        let srv = MockServer::start().await;
+        let base = srv.uri().to_owned();
+        Mock::given(method("GET"))
+            .and(path("/abs/2310.12345"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(
+                        "<h1>Attention</h1>Abstract: a long enough abstract body here.",
+                    )
+                    .insert_header("content-type", "text/html; charset=utf-8"),
+            )
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/works/10.5061/ds.2024.1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "message": {"DOI": "10.5061/ds.2024.1", "title": ["Dryad Notes"]}
+            })))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/models"))
+            .and(query_param("search", "meta-llama/Meta-Llama-3-8B"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!([{"id": "meta-llama/Meta-Llama-3-8B"}])),
+            )
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/models/meta-llama/Meta-Llama-3-8B"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id": "meta-llama/Meta-Llama-3-8B", "downloads": 100})),
+            )
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/search/repositories"))
+            .and(query_param("q", "/openai"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items": [{"full_name": "openai/whisper", "html_url": format!("{base}/openai/whisper")}]
+            })))
+            .mount(&srv)
+            .await;
+        let t = tool(&base);
+        let arx = t
+            .call(
+                json!({"what": "paper", "query": "arxiv.org/abs/2310.12345"}),
+                &held(),
+            )
+            .await
+            .expect("a pasted arxiv.org/abs/ link resolves");
+        assert_eq!(arx["source"], json!("arxiv"));
+        assert_eq!(arx["id"], json!("2310.12345"));
+        let doi = t
+            .call(
+                json!({"what": "paper", "query": "doi: 10.5061/ds.2024.1"}),
+                &held(),
+            )
+            .await
+            .expect("the space people type after `doi:`");
+        assert_eq!(doi["source"], json!("crossref"));
+        assert_eq!(doi["doi"], json!("10.5061/ds.2024.1"));
+        let model = t
+            .call(
+                json!({
+                    "what": "model",
+                    "query": "huggingface.co/models/meta-llama/Meta-Llama-3-8B"
+                }),
+                &held(),
+            )
+            .await
+            .expect("models/ is part of the link, not of the name");
+        assert_eq!(model["hits"][0]["id"], json!("meta-llama/Meta-Llama-3-8B"));
+        let repo = t
+            .call(json!({"what": "repo", "query": "/openai"}), &held())
+            .await
+            .expect("`/openai` is a search term, not a link with a missing name");
+        assert_eq!(repo["hits"][0]["name"], json!("openai/whisper"));
     }
 
     // -- one call, one client, a bounded number of requests ------------------
@@ -4337,10 +4809,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out["hits"][0]["login"], json!("acme-dev"));
+        // Finding 8: the match survives, and the answer says which of the two it is.
+        // An absent field used to mean "no repositories" and "the host refused".
+        assert_eq!(
+            out["hits"][0]["newest_repo"],
+            Value::Null,
+            "the enrichment was attempted and refused"
+        );
+        let note = out["hits"][0]["note"].as_str().unwrap();
+        assert!(
+            note.contains("UPSTREAM_UNAVAILABLE") && note.contains("account itself is confirmed"),
+            "{note}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_account_that_lists_no_repositories_is_a_fact_and_gets_no_note() {
+        // Finding 8's other side: a 200 with an empty list is the account's own answer,
+        // so the field stays out and nothing says the host refused.
+        let srv = MockServer::start().await;
+        let base = srv.uri().to_owned();
+        Mock::given(method("GET"))
+            .and(path("/search/users"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items": [{"login": "acme-dev", "type": "User"}]
+            })))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/users/acme-dev/repos"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&srv)
+            .await;
+        let out = tool(&base)
+            .call(json!({"what": "user", "query": "acme-dev"}), &held())
+            .await
+            .unwrap();
         assert!(
             out["hits"][0].get("newest_repo").is_none(),
             "best-effort, as the study says"
         );
+        assert!(out["hits"][0].get("note").is_none(), "{}", out["hits"][0]);
     }
 
     #[tokio::test]
