@@ -880,6 +880,53 @@ mod tests {
         ));
     }
 
+    /// F7 (2026-12-25): two more readers of the predicate live in this file. `looks_like_actionable`
+    /// and `looks_like_complex` take it as a term, so for a turn that is not a reminder request on
+    /// either side of this branch their answer cannot move — the same inputs through the same code.
+    /// These are those turns, read off the trunk dump of the same 440 messages, with fast chat on
+    /// (`looks_like_complex` returns `true` before it reads anything with fast chat off, which is the
+    /// nezopt setting and why the parity field does not move).
+    #[test]
+    fn an_ordinary_turn_keeps_the_actionability_it_had() {
+        let fast = Settings {
+            fast_chat: true,
+            ..Settings::default()
+        };
+        for (t, actionable, complex) in [
+            ("ciao", false, false),
+            ("che tempo fa domani a Copenhagen?", false, false),
+            ("quanto costa un volo per Roma?", false, false),
+            ("cosa c'è nella lista della spesa?", false, false),
+            ("controlla i log di lucina", false, false),
+            ("riassumi https://example.com/articolo", false, false),
+            ("pubblica la news", false, true),
+            ("genera un'immagine di un drago", false, true),
+            ("which model are you using?", false, true),
+            ("registra 82 kg", true, true),
+        ] {
+            assert!(
+                !looks_like_reminder_request(t),
+                "{t:?} is a reminder request, so its route is not this case"
+            );
+            assert_eq!(looks_like_actionable(t), actionable, "{t}");
+            assert_eq!(looks_like_complex(t, &fast), complex, "{t}");
+        }
+        // A real request carries both through the predicate; that is the term this change moves.
+        let named = "ricordami alle 18:30 di chiamare la mamma";
+        assert!(looks_like_reminder_request(named));
+        assert!(looks_like_actionable(named));
+        assert!(looks_like_complex(named, &fast));
+        // The one parity-corpus case whose decision this round changes. The two vetoes above the
+        // reminder term do not fire on it, so `actionable` and `complex` follow the predicate.
+        let moved = "aggiungi in calendario dentista domani alle 9:30 e cosa c è in lista?";
+        assert!(!looks_like_conversational_advice(moved));
+        assert!(!looks_like_education_or_study(moved));
+        assert!(!looks_like_reminder_request(moved));
+        assert!(!looks_like_actionable(moved));
+        assert!(!looks_like_complex(moved, &fast));
+        assert!(looks_like_complex(moved, &Settings::default()));
+    }
+
     #[test]
     fn travel_complex_and_recall() {
         assert!(looks_like_travel_info("voli per Roma a dicembre"));
