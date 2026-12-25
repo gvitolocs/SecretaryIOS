@@ -239,6 +239,38 @@ pub fn brief(message: &str, device_channel: &str) -> String {
     out
 }
 
+/// The pilot run's brief (TC-C043 §3-f/§4.6). A single clean clone of one external
+/// repository at a pinned commit, under [`lucina_delegate::config::Isolation::Locked`]
+/// (no network, capped memory/disk/PIDs), that runs only what the author ships and
+/// writes `report.md`. Unlike [`brief`] this is not a device request and names no
+/// machine: it is the one fenced test the evaluation may start on its own. The
+/// stop-and-report rule mirrors §3-f's brief ("do not install anything; if you need
+/// money, credentials or a network egress that is not a package fetch, stop and
+/// report") — under `Locked` even a package fetch has no network, so the honest
+/// instruction is to stop rather than try to route around the fence.
+pub fn pilot_brief(task: &str, url: &str, sha: &str) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "You are an agent Lucina started to test whether one claim about an external project is true. \
+         This is a pilot run: a single clean clone at a fixed commit, in a scratch directory with no \
+         network access and capped memory, disk and process count.\n\n",
+    );
+    out.push_str("The claim to test:\n");
+    out.push_str(task.trim());
+    out.push_str(&format!(
+        "\n\nThe source is already cloned for you from `{url}` at commit `{sha}`, checked out detached \
+         with no remote — read it, and run only what the author ships as a test or demo. Never assume the \
+         clone is newer than `{sha}`; the commit you were given is the thing under test.\n\n"
+    ));
+    out.push_str("Hard rules (the run is fenced in: no network, capped memory and disk):\n");
+    out.push_str("- Write your findings to `report.md` in the working directory; that file is the only artifact.\n");
+    out.push_str("- Do not install anything (no pip, npm, apt or other host packages) and change nothing outside the working directory.\n");
+    out.push_str("- If you need money, a credential or a password, a network egress, or a host install to continue, STOP: write what blocked you and what would unblock it into `report.md`. Do not try to get around the fence.\n");
+    out.push_str("- Never write into one of the owner's repositories (there is no remote here, and none should be added).\n");
+    out.push_str("- Kill nothing you did not start yourself.\n");
+    out
+}
+
 /// Start the agent, wait for it, and word what it did. `word` turns the agent's final message into
 /// the reply the owner reads. The agent is stopped when it overruns `timing.cap`.
 /// `Ok((reply, raw))`: the reply and the agent's own final message.
@@ -708,5 +740,30 @@ mod tests {
         assert!(b.contains("Kill nothing you did not start"));
         let mac = brief("apri Safari", "mac");
         assert!(mac.contains("Mac") && mac.contains("connected") && !mac.contains("dsi.sh"));
+    }
+
+    #[test]
+    fn pilot_brief_names_the_pin_the_fence_and_the_report_artifact() {
+        let b = pilot_brief(
+            "KV-cache is O(1) at 27 MB on a 35B model, under MIT-NC",
+            "https://github.com/Symbolia-Assured/x",
+            "deadbeefcafe0001",
+        );
+        assert!(b.contains("27 MB"), "the claim verbatim");
+        assert!(
+            b.contains("https://github.com/Symbolia-Assured/x"),
+            "the url"
+        );
+        assert!(b.contains("deadbeefcafe0001"), "the pinned commit");
+        assert!(b.contains("no remote"), "nothing to push back to");
+        assert!(b.contains("report.md"), "the artifact");
+        assert!(b.contains("no network"), "the fence");
+        assert!(b.contains("Do not install"), "no installs");
+        assert!(b.contains("STOP"), "stop and report on a boundary");
+        assert!(b.contains("Kill nothing you did not start"));
+        assert!(
+            !b.contains("lucina_decide") && !b.contains("He sent it from"),
+            "a pilot run is not a device request and does not go through the decisions tool"
+        );
     }
 }

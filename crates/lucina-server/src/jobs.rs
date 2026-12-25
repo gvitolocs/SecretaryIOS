@@ -384,9 +384,34 @@ pub fn spreadsheet_prompt(
     lines.join("\n")
 }
 
+/// The pilot job's prompt path (TC-C043 §4.6): [`crate::act::pilot_brief`] for a
+/// pinned clone of `url` at `sha`, run through [`sanitize_task_prompt`] exactly
+/// like `agent_task` and `cursor_task` (`act.rs:337`, `bot_hospital_repair`). The
+/// source URL and the sha reach the model and the agent, so injected Unicode that
+/// could disguise an instruction must refuse the whole prompt, not slip through.
+pub fn pilot_prompt(task: &str, url: &str, sha: &str) -> Result<String, String> {
+    sanitize_task_prompt(&crate::act::pilot_brief(task, url, sha))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pilot_prompt_is_the_pilot_brief_sanitized_like_every_task() {
+        let p = pilot_prompt(
+            "is the KV-cache claim real",
+            "https://github.com/o/r",
+            "deadbeef",
+        )
+        .unwrap();
+        assert!(p.contains("deadbeef") && p.contains("https://github.com/o/r"));
+        assert!(p.contains("report.md") && p.contains("no network"));
+        // The prompt an agent runs with is sanitized like the other task jobs: a
+        // bidi control smuggled into the url (which alone reaches the prompt text)
+        // refuses the whole prompt, not just the url.
+        assert!(pilot_prompt("x", "https://github.com/o\u{202E}/r", "deadbeef").is_err());
+    }
 
     #[test]
     fn blockers_and_sanitizer() {
