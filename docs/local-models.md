@@ -113,14 +113,23 @@ runs beside it does not fail at once: the other job is denied and shows it as
 
 These machine facts (the card, this budget, the leases, the runtimes and the gateways) have one
 reviewed source: `lucina-house.json` **in the server's data directory** — host config, so it is not
-repo content and `deploy/facts/lucina-house.example.json` is only its shape with invented values.
-`install.sh` copies that example into the data directory over nothing, and `LUCINA_HOUSE_FACTS_DIR`
-names another directory. `crates/lucina-server/src/facts.rs` reads it and `refresh` rewrites only a
-gateway's `models` and its `refreshed_at`, inside the file's own text; `house_facts` renders the sheet
-and says how old each list is, and the standing boundaries in its `## Boundaries` come from code, not
-from the file.
+repo content, and `deploy/facts/lucina-house.example.json` is only its shape with invented values.
+The installer **seeds nothing**: that example is copied nowhere and read by no binary, and it carries
+`"example": true` so that if one somehow lands in the data directory the server reads it as if no
+facts file existed and says this house's facts have not been written yet, rather than presenting an
+invented machine as the owner's. `LUCINA_HOUSE_FACTS_DIR` names another directory, but it must be the
+one `LUCINA_DATA_DIR` gives the unit or the server reads no file.
+`crates/lucina-server/src/facts.rs` reads the file and `refresh` rewrites only a gateway's `models`
+and its `refreshed_at`, inside the file's own text; `house_facts` renders the sheet and says how old
+each list is. The `## Boundaries` block leads every output and the whole answer is bounded, so no clip
+from the end can remove the owner's rules; those rules are constants in code, and a `false` written
+into the file's `boundaries` is read as "not mine to decide", never as a switch.
 This section and `crates/lucina-server/src/device.rs` (`MACHINES`) are its two documented consumers,
 and `cargo test -p lucina-server --lib facts` keeps the example a shape and the refresh honest.
+`the_installed_sheet_agrees_with_the_owner_machines` is the drift check between them: it reads the
+installed sheet and fails if a machine named in `MACHINES` is missing from it, and because the sheet is
+host config the operator runs it on `nezopt` (`cargo test -p lucina-server --lib facts -- installed_sheet`),
+beside the 2-minute health timer — where no sheet is installed it prints a skip and passes.
 
 ## 4 · `~/bin/llama-server-qwen-proxy.py` — the gateway
 
