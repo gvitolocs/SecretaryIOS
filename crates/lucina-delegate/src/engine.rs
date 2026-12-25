@@ -142,6 +142,33 @@ impl Drop for Claim {
     }
 }
 
+/// One reserved call of an agent's daily budget, given back when the `start()` that reserved it
+/// never committed a job (review F9): the future can be cut at any await — the delegation tool now
+/// waits as long as the turn can afford, and a judge that outlives it drops `start()` mid-way —
+/// and without this the call was burned on a job that does not exist, persisted, invisible to
+/// `delegation_jobs`. [`Reservation::commit`] is the point where the job becomes real.
+struct Reservation<'a> {
+    state: &'a StateStore,
+    agent: AgentId,
+    at: DateTime<Utc>,
+    committed: bool,
+}
+
+impl Reservation<'_> {
+    /// The job is stored: the call is spent, whether or not the answer ever arrives.
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.state.release(self.agent, self.at);
+        }
+    }
+}
+
 pub struct Delegator {
     cfg: DelegateConfig,
     agents: Vec<Arc<dyn Agent>>,
@@ -565,6 +592,13 @@ impl Delegator {
             }
             return refuse(Some(id), r);
         }
+        // Given back unless the job is stored below.
+        let mut reserved = Reservation {
+            state: &self.state,
+            agent: id,
+            at: now,
+            committed: false,
+        };
 
         // Lucina judges herself.
         let judgement = self.self_review(&req, id, &lang).await;
@@ -600,7 +634,7 @@ impl Delegator {
             undo: None,
         };
         let skip = |mut job: JobRecord, extra: Option<&str>| {
-            self.state.release(id, self.now());
+            // The reservation below gives the call back when this `start()` returns.
             job.status = JobStatus::Skipped;
             job.finished_at = Some(now_iso());
             if let (Some(e), Some(j)) = (extra, job.judgement.as_mut()) {
@@ -633,7 +667,6 @@ impl Delegator {
         let ws = match sandbox::prepare(&self.cfg, &job_id, repo.as_deref()).await {
             Ok(ws) => ws,
             Err(e) => {
-                self.state.release(id, self.now());
                 job.status = JobStatus::Error;
                 job.error = Some(e.clone());
                 job.finished_at = Some(now_iso());
@@ -681,6 +714,8 @@ impl Delegator {
             isolation: self.cfg.isolation,
         };
         self.store(&job);
+        // From here the call is spent: the job exists, whatever its task does next.
+        reserved.commit();
         tracing::info!(job = %job.id, agent = id.as_str(), backend = %job.backend, kind = req.kind.as_str(), decision = judgement.decision.as_str(), risk = judgement.risk.as_str(), "delegation started");
 
         let (tx, rx) = watch::channel(None);
@@ -1164,4 +1199,95 @@ pub fn chat_result(job: &JobRecord) -> Value {
         "why": job.judgement.as_ref().map(|j| j.why.clone()),
         "undo": job.undo,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::AgentReply;
+
+    /// The agent exists and answers instantly: the wait this test parks in is the self-review,
+    /// which `start()` runs *after* `state.reserve` and *before* the job is stored (review F9).
+    struct SlowToAnswer;
+
+    #[async_trait::async_trait]
+    impl Agent for SlowToAnswer {
+        fn id(&self) -> AgentId {
+            AgentId::Grok
+        }
+        fn supports(&self, _: Kind) -> bool {
+            true
+        }
+        async fn backend(&self) -> Result<String, String> {
+            Ok("slow".into())
+        }
+        async fn run(&self, _: &AgentJob) -> Result<AgentReply, String> {
+            unreachable!("this test never gets to run a job")
+        }
+    }
+
+    /// A judgement that never comes back: the gateway is slow, which is the state the incident
+    /// turn was in. The future waiting on it is what the hand-over's budget cuts.
+    struct SleepyJudge;
+
+    #[async_trait::async_trait]
+    impl lucina_llm::ChatModel for SleepyJudge {
+        async fn complete(
+            &self,
+            _: lucina_llm::ChatRequest,
+        ) -> Result<lucina_llm::ChatResponse, lucina_llm::LlmError> {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Err(lucina_llm::LlmError::Timeout)
+        }
+    }
+
+    fn world() -> (Arc<Delegator>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = DelegateConfig::load(None, dir.path()).unwrap();
+        cfg.sandbox_root = dir.path().join("sandboxes");
+        cfg.isolation = Isolation::None;
+        // The judge is on and never answers: the cut lands between the reservation and the job.
+        cfg.judge = true;
+        let d = Arc::new(Delegator::new(
+            cfg,
+            vec![Arc::new(SlowToAnswer) as Arc<dyn Agent>],
+            Some(Arc::new(SleepyJudge) as Arc<dyn ChatModel>),
+            Arc::new(NullSink),
+            chrono_tz::Europe::Rome,
+        ));
+        (d, dir)
+    }
+
+    /// Delegations counted today, as the owner's budget card and `delegation_status` read them.
+    async fn calls(d: &Delegator) -> i64 {
+        d.status().await["budget"]["totalCalls"]
+            .as_i64()
+            .unwrap_or(-1)
+    }
+
+    #[tokio::test]
+    async fn a_start_cut_before_the_job_exists_gives_its_reserved_call_back() {
+        let (d, _dir) = world();
+        let req = Request {
+            session_id: "secretary_app".into(),
+            ..Request::owner(Kind::Question, "what is the news")
+        };
+        let me = d.clone();
+        let running = tokio::spawn(async move { me.start(req).await });
+        // Parked inside the self-review: the call is reserved, no job exists yet.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            calls(&d).await,
+            1,
+            "the reservation is taken before the wait"
+        );
+        // The hand-over's budget runs out: exactly what the delegation tool now does to this future.
+        running.abort();
+        let _ = running.await;
+        assert_eq!(
+            calls(&d).await,
+            0,
+            "a hand-over that stored no job gives back the call it reserved (review F9)"
+        );
+    }
 }
