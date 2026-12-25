@@ -584,6 +584,9 @@ pub const OWNER_ONLY_TOOLS: &[&str] = &[
     // The owner's WhatsApp and Telegram senders: his own channels, never an MCP caller's.
     "whatsapp",
     "telegram",
+    // The house facts sheet: this server's machines, GPUs and gateways. It is the
+    // owner's own house, so he is the only one it is read for (TC-C040 F6).
+    "house_facts",
 ];
 
 /// The two owner-only tools a trusted owner relay does get: running and reading his Lucina Agents
@@ -635,6 +638,8 @@ pub const NO_MCP_TOOLS: &[&str] = &[
     "telegram",
     // Root commands (owner approval): never for a guarded MCP caller.
     "root_exec",
+    // The owner's house facts sheet (`OWNER_ONLY_TOOLS`).
+    "house_facts",
 ];
 
 /// Which tools are enabled.

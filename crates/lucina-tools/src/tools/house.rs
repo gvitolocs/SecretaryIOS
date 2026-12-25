@@ -1,30 +1,59 @@
 //! `house_facts`: the house facts sheet — the owner's machines, the local model
 //! runtimes and gateways, the GPU budget, and the standing boundaries.
 //!
-//! The single source is a small, reviewed file (`deploy/facts/lucina-house.json`
-//! on nezopt). This module owns the model, the load and the markdown render, so
-//! the tool here (read-only) and the server's refresh (`crates/lucina-server/src/
-//! facts.rs`) share one definition. It holds machine and runtime facts only: no
-//! secret, no person, no address that is not already in the tree.
+//! The single source is a small, reviewed file named `lucina-house.json`, which
+//! lives in the server's data directory (never in the tree: it is host config).
+//! `deploy/facts/lucina-house.example.json` is its shape with invented values,
+//! and the installer copies it into the data directory once, over nothing.
+//! This module owns the model, the load and the markdown render, so the tool here
+//! (read-only) and the server's refresh (`crates/lucina-server/src/facts.rs`)
+//! share one definition. It holds machine and runtime facts only: no secret, no
+//! person, no address the owner has not put there himself.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
 
 use crate::{schema_for, Ctx, SideEffect, Tool, ToolResult};
 
 /// The file name the house facts live under, inside the configured directory.
 pub const FACTS_FILE: &str = "lucina-house.json";
 
+/// A gateway's model list answers a verdict for this long; past it the sheet says
+/// how old the list is rather than letting a seed read as a live answer.
+pub const LIST_MAX_AGE_SECS: i64 = 3600;
+
+/// How many models of a gateway are named in the sheet.
+const SHOWN_MODELS: usize = 20;
+
+/// The owner's standing rules: name and wording, in that order. They are code, not
+/// data — the file cannot add one, drop one, or answer for one. The `boundaries`
+/// block holds only the parameters a decision card reads ([`Boundaries`]).
+pub const BOUNDARY_RULES: &[(&str, &str)] = &[
+    (
+        "never_cost_money_without_owner",
+        "Never spend the owner's money without his yes",
+    ),
+    (
+        "no_host_install_without_owner",
+        "No install or host change on his machines without his yes",
+    ),
+    (
+        "nothing_public_without_owner",
+        "Nothing public (no post, publish, upload or going live) without his yes",
+    ),
+];
+
 #[derive(Deserialize, JsonSchema)]
 struct Args {}
 
 /// A graphics card. `vram_mib` is what the host reports; `stale` marks a figure
 /// that is the last known one because the host could not be re-measured.
-#[derive(Deserialize, Default, Clone)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Gpu {
     pub vendor: Option<String>,
     pub model: Option<String>,
@@ -33,15 +62,17 @@ pub struct Gpu {
     pub stale: bool,
 }
 
-#[derive(Deserialize, Default, Clone)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Disk {
     pub tier: Option<String>,
     pub path: Option<String>,
     pub kind: Option<String>,
 }
 
-#[derive(Deserialize, Default, Clone)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Machine {
+    /// An entry without one reads as `machine-<n>` ([`House::load`]).
+    #[serde(default)]
     pub id: String,
     /// True for the owner's own machines — the ones `device.rs:MACHINES` names.
     #[serde(default)]
@@ -55,34 +86,82 @@ pub struct Machine {
     pub network: Option<String>,
     #[serde(default)]
     pub always_on: Vec<String>,
+    /// True when this machine's own figures (OS, CPUs, RAM, the always-on list)
+    /// are what the sheet last knew rather than a fresh read of the host. The GPU
+    /// carries its own flag; a sheet that says nothing here reads as confirmed,
+    /// and the next pieces decide from it.
+    #[serde(default)]
+    pub stale: bool,
 }
 
 /// A local inference runtime (llama.cpp over Vulkan, whisper.cpp, …).
-#[derive(Deserialize, Default, Clone)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Runtime {
+    #[serde(default)]
     pub id: String,
     pub kind: Option<String>,
-    /// `host`, or a container name.
+    /// `host`, or a machine name.
     pub location: Option<String>,
     pub container: Option<String>,
     pub models_alias: Option<String>,
+    /// As on [`Machine`], for the runtime and its model naming.
+    #[serde(default)]
+    pub stale: bool,
 }
 
-/// A model gateway. `models` is the live list: `refresh` rewrites only this
-/// sub-tree, so every other value in the file stays exactly as the owner set it.
-#[derive(Deserialize, Default, Clone)]
+/// A model gateway. `models` is the live list, and `refreshed_at` says when
+/// [`crate::facts::refresh`] last took it; the refresh rewrites those two members
+/// of this entry and no other byte of the file.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Gateway {
+    #[serde(default)]
     pub id: String,
-    /// Pinned base URL the refresh reads (`GET {base_url}/v1/models`).
+    /// Pinned loopback URL the refresh reads (`GET {base_url}/v1/models`).
     pub base_url: Option<String>,
-    /// Name — never value — of a setting that could hold the base URL.
+    /// Name — never value — of a setting that could hold the base URL. The refresh
+    /// does not read settings, so such a gateway is never refreshed; the sheet
+    /// says so instead of implying a fetch that will not happen.
     pub base_url_env: Option<String>,
     pub from: Option<String>,
+    /// RFC 3339, written by the refresh. Absent means the list was never fetched.
+    pub refreshed_at: Option<String>,
     #[serde(default)]
     pub models: Vec<Value>,
 }
 
-#[derive(Deserialize, Default, Clone)]
+impl Gateway {
+    /// When this list was fetched, or `None` when the file never said so in a form
+    /// that reads as a time.
+    pub fn refreshed(&self) -> Option<DateTime<Utc>> {
+        DateTime::parse_from_rfc3339(self.refreshed_at.as_deref()?)
+            .ok()
+            .map(|t| t.with_timezone(&Utc))
+    }
+
+    /// The age of the list in the sheet's own words.
+    fn age(&self) -> &'static str {
+        match self.refreshed() {
+            None => "never refreshed",
+            Some(t) => {
+                let secs = (Utc::now() - t).num_seconds().max(0);
+                if secs <= LIST_MAX_AGE_SECS {
+                    "fresh"
+                } else if secs < 86400 * 2 {
+                    "over an hour old"
+                } else {
+                    "days old"
+                }
+            }
+        }
+    }
+
+    fn fresh(&self) -> bool {
+        self.refreshed()
+            .is_some_and(|t| (Utc::now() - t).num_seconds() <= LIST_MAX_AGE_SECS)
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Limits {
     pub gpu_budget_mib: Option<u64>,
     pub reserve_mib: Option<u64>,
@@ -90,32 +169,82 @@ pub struct Limits {
     pub leases: BTreeMap<String, u64>,
 }
 
-fn yes() -> bool {
-    true
+/// What a decision card says about one standing rule (P8). A parameter, never a
+/// switch: reading it cannot weaken the rule it describes.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct BoundaryParam {
+    pub impact: Option<String>,
+    pub reversible: Option<bool>,
 }
 
-/// The owner's standing rules. They always render, even when the file is gone.
-#[derive(Deserialize, Clone)]
+/// The `boundaries` block of the file. The three rules themselves are
+/// [`BOUNDARY_RULES`]; what is left is what a card needs and what the sheet
+/// reports when the file disagrees with the code.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Boundaries {
-    #[serde(default = "yes")]
-    pub never_cost_money_without_owner: bool,
-    #[serde(default = "yes")]
-    pub no_host_install_without_owner: bool,
-    #[serde(default = "yes")]
-    pub nothing_public_without_owner: bool,
+    #[serde(default)]
+    pub never_cost_money_without_owner: Option<bool>,
+    #[serde(default)]
+    pub no_host_install_without_owner: Option<bool>,
+    #[serde(default)]
+    pub nothing_public_without_owner: Option<bool>,
+    /// Using one of the owner's credentials is his call (P4's `Needs`).
+    #[serde(default)]
+    pub credentials: Option<bool>,
+    /// A post that goes out publicly is his call.
+    #[serde(default)]
+    pub public_post: Option<bool>,
+    /// Per rule, keyed by the names in [`BOUNDARY_RULES`].
+    #[serde(default)]
+    pub params: BTreeMap<String, BoundaryParam>,
 }
 
-impl Default for Boundaries {
-    fn default() -> Self {
-        Self {
-            never_cost_money_without_owner: true,
-            no_host_install_without_owner: true,
-            nothing_public_without_owner: true,
-        }
+impl Boundaries {
+    /// The rules the file tried to switch off, by name (F2): the sheet reports the
+    /// attempt and renders the rule anyway.
+    pub fn refusals(&self) -> Vec<&'static str> {
+        let said = [
+            (
+                "never_cost_money_without_owner",
+                self.never_cost_money_without_owner,
+            ),
+            (
+                "no_host_install_without_owner",
+                self.no_host_install_without_owner,
+            ),
+            (
+                "nothing_public_without_owner",
+                self.nothing_public_without_owner,
+            ),
+        ];
+        said.into_iter()
+            .filter(|(name, v)| {
+                if *v == Some(false) {
+                    tracing::warn!(rule = *name, "house facts: the file tries to switch off a standing rule; the rule is fixed in code and still renders");
+                    return true;
+                }
+                false
+            })
+            .map(|(name, _)| name)
+            .collect()
     }
 }
 
-#[derive(Deserialize, Default, Clone)]
+/// How the last [`House::load`] went. The sheet names which one it was: a house
+/// with no installed file is not a house nobody knows about (F8).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum LoadState {
+    #[default]
+    Loaded,
+    /// Nothing is at `dir/lucina-house.json`.
+    Missing,
+    /// Something is there but this process cannot read it.
+    Unreadable,
+    /// It was read and is not house facts.
+    Malformed,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct House {
     #[serde(default)]
     pub machines: Vec<Machine>,
@@ -127,47 +256,186 @@ pub struct House {
     pub limits: Limits,
     #[serde(default)]
     pub boundaries: Boundaries,
-    /// Set by [`House::fallback`]: the file could not be read, so the render
-    /// gives one clear sentence and the boundaries only, never a guessed fact.
-    #[serde(default, skip)]
-    pub missing: bool,
+    /// What the load met, never what the file says.
+    #[serde(default, skip_deserializing)]
+    pub state: LoadState,
+    /// One line per thing wrong with the file: an entry that could not be read, an
+    /// id that was missing, a rule the file tried to switch off. Positions and
+    /// kinds only — never the file's text.
+    #[serde(default, skip_deserializing)]
+    pub problems: Vec<String>,
+}
+
+/// What a read error says about the file, without quoting it (F8). The server's
+/// refresh uses the same words for the same kinds of trouble.
+pub fn read_fault(e: &serde_json::Error) -> String {
+    let class = match e.classify() {
+        // A file that stops mid-value is not valid JSON either, and that is the
+        // words the owner needs for a truncated one.
+        serde_json::error::Category::Syntax | serde_json::error::Category::Eof => "not valid JSON",
+        serde_json::error::Category::Data => "a value has the wrong type or shape",
+        _ => "it could not be read",
+    };
+    match (e.line(), e.column()) {
+        (0, 0) => class.to_owned(),
+        (l, c) => format!("{class} near line {l}, column {c}"),
+    }
 }
 
 impl House {
-    /// Read `dir/lucina-house.json`.
-    pub fn load(dir: &Path) -> std::io::Result<House> {
-        let text = std::fs::read_to_string(dir.join(FACTS_FILE))?;
-        serde_json::from_str(&text)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
-    }
-
-    /// What to show when the file is unreadable: the boundaries, nothing else.
-    pub fn fallback() -> House {
-        House {
-            missing: true,
+    /// Read `dir/lucina-house.json`. It never fails and never guesses: an absent,
+    /// unreadable or broken file gives an empty sheet whose [`House::state`] says
+    /// which, one bad entry is dropped with a line in [`House::problems`] rather
+    /// than taking the sheet down with it, and every one of those cases is logged
+    /// once, with the path and no file content. The boundaries render in all of
+    /// them.
+    pub fn load(dir: &Path) -> House {
+        let path = dir.join(FACTS_FILE);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                let state = if e.kind() == std::io::ErrorKind::NotFound {
+                    LoadState::Missing
+                } else {
+                    LoadState::Unreadable
+                };
+                tracing::warn!(path = %path.display(), error = %e.kind(), "house facts: the file could not be read");
+                let problem = match state {
+                    LoadState::Missing => format!(
+                        "Nothing is at {} in the directory this server reads.",
+                        FACTS_FILE
+                    ),
+                    _ => format!("`{FACTS_FILE}` could not be read: {}.", e.kind()),
+                };
+                return House {
+                    state,
+                    problems: vec![problem],
+                    ..Default::default()
+                };
+            }
+        };
+        let doc: Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %read_fault(&e), "house facts: the file is not house facts");
+                return House {
+                    state: LoadState::Malformed,
+                    problems: vec![format!("The file is {}.", read_fault(&e))],
+                    ..Default::default()
+                };
+            }
+        };
+        let Some(obj) = doc.as_object().cloned() else {
+            tracing::warn!(path = %path.display(), "house facts: the file is not a JSON object");
+            return House {
+                state: LoadState::Malformed,
+                problems: vec!["The file is not one JSON object.".to_owned()],
+                ..Default::default()
+            };
+        };
+        let mut problems = Vec::new();
+        let mut house = House {
+            state: LoadState::Loaded,
+            problems: Vec::new(),
             ..Default::default()
+        };
+        for (i, v) in list(&obj, "machines", &mut problems)
+            .into_iter()
+            .enumerate()
+        {
+            match serde_json::from_value::<Machine>(v.clone()) {
+                Ok(mut m) => {
+                    fill_id(&mut m.id, "machine", i, &mut problems, "machines");
+                    house.machines.push(m);
+                }
+                Err(e) => skipped(&mut problems, "machines", i, &e),
+            }
         }
+        for (i, v) in list(&obj, "runtimes", &mut problems)
+            .into_iter()
+            .enumerate()
+        {
+            match serde_json::from_value::<Runtime>(v.clone()) {
+                Ok(mut r) => {
+                    fill_id(&mut r.id, "runtime", i, &mut problems, "runtimes");
+                    house.runtimes.push(r);
+                }
+                Err(e) => skipped(&mut problems, "runtimes", i, &e),
+            }
+        }
+        for (i, v) in list(&obj, "gateways", &mut problems)
+            .into_iter()
+            .enumerate()
+        {
+            match serde_json::from_value::<Gateway>(v.clone()) {
+                Ok(mut g) => {
+                    fill_id(&mut g.id, "gateway", i, &mut problems, "gateways");
+                    if g.refreshed_at.is_some() && g.refreshed().is_none() {
+                        problems.push(format!(
+                            "gateways[{i}] has a refreshed_at that does not read as a time; the list is treated as never refreshed"
+                        ));
+                    }
+                    house.gateways.push(g);
+                }
+                Err(e) => skipped(&mut problems, "gateways", i, &e),
+            }
+        }
+        for key in ["limits", "boundaries"] {
+            if let Some(v) = obj.get(key) {
+                if !v.is_object() {
+                    problems.push(format!("`{key}` is not an object; the defaults stand"));
+                }
+            }
+        }
+        if let Some(v) = obj.get("limits").filter(|v| v.is_object()) {
+            match serde_json::from_value::<Limits>(v.clone()) {
+                Ok(l) => house.limits = l,
+                Err(e) => skipped(&mut problems, "limits", 0, &e),
+            }
+        }
+        if let Some(v) = obj.get("boundaries").filter(|v| v.is_object()) {
+            match serde_json::from_value::<Boundaries>(v.clone()) {
+                Ok(b) => house.boundaries = b,
+                Err(e) => skipped(&mut problems, "boundaries", 0, &e),
+            }
+        }
+        for name in house.boundaries.refusals() {
+            problems.push(format!(
+                "boundaries.{name} says the rule is off; it is fixed in code and still applies"
+            ));
+        }
+        house.problems = problems;
+        house
     }
 
-    /// Values the sheet carries but has not confirmed on the live host, and
-    /// gateways whose model list was never fetched. The render turns these into
-    /// an uncertainty section, so a verdict built on them cannot read as fact.
+    /// Values the sheet carries but has not confirmed, and gateway lists that were
+    /// never fetched or have aged out (F5). The render puts these under
+    /// `## Uncertainty`, so a verdict built on them cannot read as fact.
     pub fn uncertainty(&self) -> Vec<String> {
         let mut out = Vec::new();
         for m in &self.machines {
             if let Some(g) = &m.gpu {
                 if g.stale {
-                    let name = match (g.vendor.as_deref(), g.model.as_deref()) {
-                        (Some(v), Some(mm)) => format!("{v} {mm}"),
-                        (Some(v), None) => v.to_string(),
-                        (None, Some(mm)) => mm.to_string(),
-                        (None, None) => "GPU".to_string(),
-                    };
                     out.push(format!(
                         "{} on {}: the GPU figure is stale (the host was not re-measured)",
-                        name, m.id
+                        gpu_name(g),
+                        m.id
                     ));
                 }
+            }
+            if m.stale {
+                out.push(format!(
+                    "{}: its OS, CPU, RAM and always-on list are the last the sheet knew, not a read of the host",
+                    m.id
+                ));
+            }
+        }
+        for r in &self.runtimes {
+            if r.stale {
+                out.push(format!(
+                    "runtime {}: the sheet has not confirmed this runtime on its host",
+                    r.id
+                ));
             }
         }
         for g in &self.gateways {
@@ -176,23 +444,56 @@ impl House {
                     "gateway {}: no model list yet (never refreshed, or unreachable)",
                     g.id
                 ));
+            } else if !g.fresh() {
+                out.push(format!(
+                    "gateway {}: its {} models are {} ({}); a model that came or went since is not in the sheet",
+                    g.id,
+                    g.models.len(),
+                    g.age(),
+                    match g.refreshed() {
+                        Some(t) => format!("last read {}", t.to_rfc3339()),
+                        None => "never read from the gateway".to_owned(),
+                    }
+                ));
             }
         }
+        if self.gateways.is_empty() {
+            out.push(
+                "no gateway is listed, so nothing here says what the local models are".to_owned(),
+            );
+        }
+        out.extend(self.problems.iter().cloned());
         out
     }
 
     /// The sheet as markdown, in the fixed order machine → GPU → runtime →
-    /// gateway → model, then uncertainty and boundaries.
+    /// gateway → model, then limits, uncertainty and boundaries. The boundaries are
+    /// last and are in every output, missing file or broken one (F2), and a sheet
+    /// that could not be read says *which* kind of failure it was (F8).
     pub fn render_markdown(&self) -> String {
         let mut s = String::from("# House facts\n\n");
-        if self.missing {
-            s.push_str(
-                "The house facts file could not be read, so only the owner's standing \
-                 boundaries are given here; no machine or model fact is assumed.\n\n",
-            );
-            s.push_str("## Boundaries\n\n");
-            s.push_str(&render_boundaries(&self.boundaries));
+        if self.state != LoadState::Loaded {
+            s.push_str(state_words(self.state));
+            s.push('\n');
+            for p in &self.problems {
+                s.push_str(&format!("- {p}\n"));
+            }
+            s.push_str("\n## Boundaries\n\n");
+            s.push_str(&render_boundaries());
             return s;
+        }
+        let has_limits = !self.limits.leases.is_empty()
+            || self.limits.gpu_budget_mib.is_some()
+            || self.limits.reserve_mib.is_some();
+        if self.machines.is_empty()
+            && self.runtimes.is_empty()
+            && self.gateways.is_empty()
+            && !has_limits
+        {
+            s.push_str(
+                "The sheet is installed and holds no fact: no machine, runtime, gateway or limit \
+                 is listed. Treat every hardware question it would answer as unasked.\n\n",
+            );
         }
         if !self.machines.is_empty() {
             s.push_str("## Machines\n\n");
@@ -208,18 +509,13 @@ impl House {
                 };
                 s.push_str(&format!("- **{}**{}{}\n", m.id, os, tag));
                 if let Some(g) = &m.gpu {
-                    let name = match (g.vendor.as_deref(), g.model.as_deref()) {
-                        (Some(v), Some(mm)) => format!("{v} {mm}"),
-                        (Some(v), None) => v.to_string(),
-                        (None, Some(mm)) => mm.to_string(),
-                        (None, None) => "GPU".to_string(),
-                    };
                     match g.vram_mib {
                         Some(v) => s.push_str(&format!(
-                            "  - GPU: {name}, {v} MiB{}\n",
+                            "  - GPU: {}, {v} MiB{}\n",
+                            gpu_name(g),
                             if g.stale { " (stale)" } else { "" }
                         )),
-                        None => s.push_str(&format!("  - GPU: {name}\n")),
+                        None => s.push_str(&format!("  - GPU: {}\n", gpu_name(g))),
                     }
                 }
                 if let Some(c) = &m.cpus {
@@ -232,11 +528,23 @@ impl House {
                     let disks = m
                         .disks
                         .iter()
-                        .map(|d| match (d.tier.as_deref(), d.path.as_deref()) {
-                            (Some(t), Some(p)) => format!("{t} {p}"),
-                            (None, Some(p)) => p.to_string(),
-                            (Some(t), None) => t.to_string(),
-                            (None, None) => "disk".to_string(),
+                        .map(|d| {
+                            let tier = d.tier.as_deref().unwrap_or("disk");
+                            let path = d.path.as_deref().unwrap_or("-");
+                            let kind = d
+                                .kind
+                                .as_deref()
+                                .map(|k| format!(" ({k})"))
+                                .unwrap_or_default();
+                            // docs/local-models.md §1: the cold store holds weights, it is not a
+                            // place a server may load from. A tier without that said is a lie by
+                            // omission in a feasibility sheet (F4).
+                            let note = if tier.eq_ignore_ascii_case("cold") {
+                                ", never a live load path"
+                            } else {
+                                ""
+                            };
+                            format!("{tier} {path}{kind}{note}")
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
@@ -248,6 +556,9 @@ impl House {
                 if !m.always_on.is_empty() {
                     s.push_str(&format!("  - Always on: {}\n", m.always_on.join(", ")));
                 }
+                if m.stale {
+                    s.push_str("  - These figures are the last known, not a fresh read\n");
+                }
             }
             s.push('\n');
         }
@@ -256,57 +567,77 @@ impl House {
             for r in &self.runtimes {
                 let at = r.location.as_deref().unwrap_or("host");
                 let kind = r.kind.as_deref().unwrap_or("runtime");
+                let where_ = match r.container.as_deref() {
+                    Some(c) => format!("{at}, in container {c}"),
+                    None => at.to_owned(),
+                };
                 let alias = r
                     .models_alias
                     .as_deref()
                     .map(|a| format!(" — {a}"))
                     .unwrap_or_default();
-                s.push_str(&format!("- **{}** ({kind} on {at}){alias}\n", r.id));
+                s.push_str(&format!("- **{}** ({kind} on {where_}){alias}\n", r.id));
             }
             s.push('\n');
         }
         if !self.gateways.is_empty() {
             s.push_str("## Gateways\n\n");
             for g in &self.gateways {
-                let url = g
-                    .base_url
-                    .as_deref()
-                    .or(g.base_url_env.as_deref().map(|_| "from setting"))
-                    .unwrap_or("no base URL");
+                let url = match g.base_url.as_deref() {
+                    Some(b) => b.to_owned(),
+                    None => match g.base_url_env.as_deref() {
+                        Some(name) => format!("no pinned URL, named only in {name}"),
+                        None => "no base URL".to_owned(),
+                    },
+                };
                 let from = g.from.as_deref().unwrap_or("model list");
                 s.push_str(&format!(
-                    "- **{}** ({url}, {from}): {}\n",
+                    "- **{}** ({url}, {from}): {} {}, list {}\n",
                     g.id,
-                    g.models.len()
+                    g.models.len(),
+                    if g.models.len() == 1 {
+                        "model"
+                    } else {
+                        "models"
+                    },
+                    g.age()
                 ));
-                for m in g.models.iter().take(20) {
-                    if let Some(id) = m.get("id").and_then(Value::as_str) {
-                        s.push_str(&format!("  - {id}\n"));
-                    }
+                for m in g.models.iter().take(SHOWN_MODELS) {
+                    s.push_str(&format!("  - {}\n", model_line(m)));
+                }
+                if g.models.len() > SHOWN_MODELS {
+                    s.push_str(&format!(
+                        "  - … and {} more not shown\n",
+                        g.models.len() - SHOWN_MODELS
+                    ));
                 }
             }
             s.push('\n');
         }
-        s.push_str("## Limits\n\n");
-        if let Some(b) = self.limits.gpu_budget_mib {
-            let reserve = self
-                .limits
-                .reserve_mib
-                .map(|r| format!(" (reserve {r} MiB)"))
-                .unwrap_or_default();
-            s.push_str(&format!("- GPU budget: {b} MiB{reserve}\n"));
+        if has_limits {
+            s.push_str("## Limits\n\n");
+            if let Some(b) = self.limits.gpu_budget_mib {
+                let reserve = self
+                    .limits
+                    .reserve_mib
+                    .map(|r| format!(" (reserve {r} MiB)"))
+                    .unwrap_or_default();
+                s.push_str(&format!("- GPU budget: {b} MiB{reserve}\n"));
+            } else if let Some(r) = self.limits.reserve_mib {
+                s.push_str(&format!("- Reserve: {r} MiB\n"));
+            }
+            if !self.limits.leases.is_empty() {
+                let leases = self
+                    .limits
+                    .leases
+                    .iter()
+                    .map(|(k, v)| format!("{k} {v} MiB"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                s.push_str(&format!("- Leases: {leases}\n"));
+            }
+            s.push('\n');
         }
-        if !self.limits.leases.is_empty() {
-            let leases = self
-                .limits
-                .leases
-                .iter()
-                .map(|(k, v)| format!("{k} {v} MiB"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            s.push_str(&format!("- Leases: {leases}\n"));
-        }
-        s.push('\n');
         let unc = self.uncertainty();
         if !unc.is_empty() {
             s.push_str("## Uncertainty\n\n");
@@ -316,27 +647,118 @@ impl House {
             s.push('\n');
         }
         s.push_str("## Boundaries\n\n");
-        s.push_str(&render_boundaries(&self.boundaries));
+        s.push_str(&render_boundaries());
         s
     }
 }
 
-fn render_boundaries(b: &Boundaries) -> String {
-    let on = |v: bool| if v { "yes" } else { "no" };
-    format!(
-        "- Never spend the owner's money without his yes: {}\n\
-         - No install or host change on his machines without his yes: {}\n\
-         - Nothing public (no post, publish, upload or going live) without his yes: {}\n",
-        on(b.never_cost_money_without_owner),
-        on(b.no_host_install_without_owner),
-        on(b.nothing_public_without_owner),
-    )
+/// How the sheet opens when the file gave nothing at all: the three failures are
+/// three different sentences, so a reader knows what to fix (F8).
+fn state_words(state: LoadState) -> &'static str {
+    match state {
+        LoadState::Loaded => "",
+        LoadState::Missing => {
+            "There is no house facts file installed for this server, so the sheet names no \
+             machine, runtime or gateway. That is a **missing file**, not an unknown house: the \
+             house is simply not described here, and no machine or model fact is assumed.\n"
+        }
+        LoadState::Unreadable => {
+            "A house facts file is installed but this server **cannot read it**, so the sheet is \
+             empty. That is a permission or path problem, not a missing file and not an unknown \
+             house; no machine or model fact is assumed.\n"
+        }
+        LoadState::Malformed => {
+            "A house facts file is installed but it **does not read as house facts**, so nothing \
+             in it could be used. That is a broken file, not a missing one and not an unknown \
+             house; no machine or model fact is assumed.\n"
+        }
+    }
 }
 
-/// The `house_facts` tool: read-only, renders the sheet for a turn.
+/// A top-level list, or a line about the value that is not one.
+fn list<'a>(doc: &'a Map<String, Value>, key: &str, problems: &mut Vec<String>) -> Vec<&'a Value> {
+    match doc.get(key) {
+        None => Vec::new(),
+        Some(Value::Array(a)) => a.iter().collect(),
+        Some(_) => {
+            problems.push(format!("`{key}` is not a list; it was skipped"));
+            Vec::new()
+        }
+    }
+}
+
+/// An entry with no id reads as `<kind>-<index>` rather than taking the sheet down
+/// with it (F8); the substitution is reported.
+fn fill_id(id: &mut String, kind: &str, i: usize, problems: &mut Vec<String>, key: &str) {
+    if id.trim().is_empty() {
+        *id = format!("{kind}-{i}");
+        problems.push(format!("{key}[{i}] has no id; the sheet calls it {id}"));
+        tracing::warn!(entry = format!("{key}[{i}]"), as_id = %id, "house facts: an entry has no id");
+    }
+}
+
+fn skipped(problems: &mut Vec<String>, key: &str, i: usize, e: &serde_json::Error) {
+    problems.push(format!("{key}[{i}] was skipped: {}", read_fault(e)));
+    tracing::warn!(entry = format!("{key}[{i}]"), error = %read_fault(e), "house facts: an entry could not be read");
+}
+
+fn gpu_name(g: &Gpu) -> String {
+    match (g.vendor.as_deref(), g.model.as_deref()) {
+        (Some(v), Some(m)) => format!("{v} {m}"),
+        (Some(v), None) => v.to_owned(),
+        (None, Some(m)) => m.to_owned(),
+        (None, None) => "GPU".to_owned(),
+    }
+}
+
+/// One model of a gateway: its id and the numbers a feasibility verdict is made
+/// of, so a turn can compare a weight against a card (F4).
+fn model_line(m: &Value) -> String {
+    let id = m.get("id").and_then(Value::as_str).unwrap_or("(no id)");
+    let mut bits: Vec<String> = Vec::new();
+    if let Some(s) = m.get("size_gib").and_then(Value::as_f64) {
+        bits.push(format!("{} GiB", trim_num(s)));
+    }
+    if let Some(c) = m.get("context_window").and_then(Value::as_f64) {
+        bits.push(format!("{} context", trim_num(c)));
+    }
+    if let Some(t) = m.get("storage_tier").and_then(Value::as_str) {
+        bits.push(format!("{t} tier"));
+    }
+    if m.get("default").and_then(Value::as_bool) == Some(true) {
+        bits.push("the default".to_owned());
+    }
+    if bits.is_empty() {
+        format!("**{id}**")
+    } else {
+        format!("**{id}** — {}", bits.join(", "))
+    }
+}
+
+fn trim_num(v: f64) -> String {
+    if v.fract() == 0.0 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+fn render_boundaries() -> String {
+    let mut s = String::from(
+        "These are rules, not settings: the facts file cannot add one or answer for one.\n",
+    );
+    for (_, text) in BOUNDARY_RULES {
+        s.push_str(&format!("- {text}.\n"));
+    }
+    s
+}
+
+/// The `house_facts` tool: read-only, renders the sheet for a turn. The name is in
+/// `OWNER_ONLY_TOOLS` and `NO_MCP_TOOLS`: the sheet is the owner's own house, so no
+/// MCP caller of Lucina's is offered it.
 pub struct HouseFactsTool {
     /// Directory holding [`FACTS_FILE`].
-    pub dir: PathBuf,
+    pub dir: std::path::PathBuf,
 }
 
 #[async_trait::async_trait]
@@ -354,7 +776,7 @@ impl Tool for HouseFactsTool {
         SideEffect::None
     }
     async fn call(&self, _args: Value, _ctx: &Ctx) -> ToolResult {
-        let house = House::load(&self.dir).unwrap_or_else(|_| House::fallback());
+        let house = House::load(&self.dir);
         Ok(json!({ "markdown": house.render_markdown() }))
     }
 }
@@ -362,7 +784,7 @@ impl Tool for HouseFactsTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ToolEnv;
+    use crate::{Registry, ToolEnv, ToolSelection};
     use std::sync::Arc;
 
     fn ctx() -> Ctx {
@@ -377,62 +799,321 @@ mod tests {
     fn fixture() -> Value {
         json!({
             "machines": [
-                { "id": "nezopt", "owner": true, "os": "Linux x86_64",
-                  "gpu": { "vendor": "AMD", "model": "RX 7900 XTX", "vram_mib": 24576, "stale": true },
-                  "cpus": "Ryzen 5 7600, 12 threads", "ram_gib": 61,
-                  "disks": [{ "tier": "hot", "path": "~/models/.nvme", "kind": "NVMe" }],
-                  "network": "home server", "always_on": ["lucina-rs"] },
-                { "id": "nespc", "owner": true, "os": "Ubuntu", "network": "Wi-Fi" }
+                { "id": "server-a", "owner": true, "os": "Linux x86_64",
+                  "gpu": { "vendor": "ACME", "model": "Widget GPU 24", "vram_mib": 24576, "stale": true },
+                  "cpus": "Example 6-Core, 12 threads", "ram_gib": 32,
+                  "disks": [{ "tier": "hot", "path": "~/models/hot", "kind": "NVMe" },
+                            { "tier": "cold", "path": "/elsewhere/weights", "kind": "HDD" }],
+                  "network": "home server", "always_on": ["example-agent"] },
+                { "id": "desktop-b", "owner": true, "os": "Linux", "network": "on the LAN", "stale": true }
             ],
             "runtimes": [
-                { "id": "llama-cpp-vulkan", "kind": "llama.cpp-vulkan", "location": "host" }
+                { "id": "speech", "kind": "whisper", "location": "server-a", "container": "speech-cpp",
+                  "models_alias": "large-v3", "stale": true }
             ],
             "gateways": [
                 { "id": "qwen-gateway", "base_url": "http://127.0.0.1:11436",
-                  "from": "GET /v1/models", "models": [{ "id": "qwen3.8:27b-q4-72k" }] }
+                  "from": "GET /v1/models", "refreshed_at": "2026-01-01T00:00:00Z",
+                  "models": [{ "id": "example-model-7b", "size_gib": 4.2, "context_window": 32768,
+                               "storage_tier": "hot", "default": true }] }
             ],
-            "limits": { "gpu_budget_mib": 24560, "reserve_mib": 1024,
-                        "leases": { "lucina-vision": 11000 } },
+            "limits": { "gpu_budget_mib": 8000, "reserve_mib": 512,
+                        "leases": { "example-vision": 4000 } },
             "boundaries": { "never_cost_money_without_owner": true,
                             "no_host_install_without_owner": true,
                             "nothing_public_without_owner": true }
         })
     }
 
+    fn written(dir: &Path, doc: &Value) {
+        std::fs::write(
+            dir.join(FACTS_FILE),
+            serde_json::to_vec_pretty(doc).unwrap(),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn parses_a_fixture_and_renders_it() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join(FACTS_FILE),
-            serde_json::to_vec_pretty(&fixture()).unwrap(),
-        )
-        .unwrap();
-        let house = House::load(dir.path()).unwrap();
+        written(dir.path(), &fixture());
+        let house = House::load(dir.path());
+        assert_eq!(
+            house.state,
+            LoadState::Loaded,
+            "{:?} {:?}",
+            house.state,
+            house.problems
+        );
+        assert!(house.problems.is_empty(), "{:?}", house.problems);
         let md = house.render_markdown();
-        assert!(md.contains("**nezopt**"), "{md}");
-        assert!(md.contains("RX 7900 XTX"), "{md}");
+        assert!(md.contains("**server-a**"), "{md}");
+        assert!(md.contains("Widget GPU 24"), "{md}");
         assert!(md.contains("## Runtimes"), "{md}");
+        assert!(md.contains("in container speech-cpp"), "{md}");
+        assert!(md.contains("(NVMe)"), "{md}");
+        // F4: a tier is not complete without what it forbids.
+        assert!(
+            md.contains("cold /elsewhere/weights (HDD), never a live load path"),
+            "{md}"
+        );
         assert!(md.contains("## Gateways"), "{md}");
         assert!(md.contains("## Limits"), "{md}");
         assert!(md.contains("## Boundaries"), "{md}");
+        // the numbers a feasibility verdict is made of (F4), not just the id
+        assert!(md.contains("4.2 GiB"), "{md}");
+        assert!(md.contains("32768 context"), "{md}");
+        assert!(md.contains("hot tier"), "{md}");
+        assert!(md.contains("the default"), "{md}");
         // a `stale` value must surface in the uncertainty section, not hide
         assert!(md.contains("## Uncertainty"), "{md}");
         assert!(md.contains("stale"), "{md}");
-        assert!(house.uncertainty().iter().any(|u| u.contains("nezopt")));
+        assert!(house.uncertainty().iter().any(|u| u.contains("server-a")));
     }
 
+    /// F2: the three rules are code. One edit to the file cannot flip one to "no".
+    #[test]
+    fn the_file_cannot_weaken_a_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = fixture();
+        doc["boundaries"] = json!({
+            "never_cost_money_without_owner": false,
+            "no_host_install_without_owner": false,
+            "nothing_public_without_owner": false
+        });
+        written(dir.path(), &doc);
+        let house = House::load(dir.path());
+        let md = house.render_markdown();
+        for (_, text) in BOUNDARY_RULES {
+            assert!(md.contains(text), "{text} missing from:\n{md}");
+            assert!(!md.contains(&format!("{text}: no")), "{md}");
+        }
+        assert!(!md.contains(": **no**"), "{md}");
+        // the attempt is reported, so the owner sees it instead of trusting the file
+        assert!(
+            house.problems.iter().any(
+                |p| p.contains("never_cost_money_without_owner") && p.contains("fixed in code")
+            ),
+            "{:?}",
+            house.problems
+        );
+        assert_eq!(house.problems.len(), 3, "{:?}", house.problems);
+    }
+
+    /// F8: three different files, three different answers.
     #[tokio::test]
-    async fn a_missing_file_gives_boundaries_and_no_guess() {
-        let dir = tempfile::tempdir().unwrap(); // empty: no facts file
-        let tool = HouseFactsTool {
-            dir: dir.path().to_path_buf(),
-        };
-        let out = tool.call(json!({}), &ctx()).await.unwrap();
-        let md = out["markdown"].as_str().unwrap();
-        assert!(md.contains("could not be read"), "{md}");
-        assert!(md.contains("Never spend the owner's money"), "{md}");
+    async fn a_missing_file_is_not_a_broken_file_is_not_an_empty_sheet() {
+        let empty = tempfile::tempdir().unwrap();
+        let out = HouseFactsTool {
+            dir: empty.path().to_path_buf(),
+        }
+        .call(json!({}), &ctx())
+        .await
+        .unwrap();
+        let missing = out["markdown"].as_str().unwrap().to_owned();
+        assert!(
+            missing.contains("no house facts file installed"),
+            "{missing}"
+        );
+        assert!(
+            missing.contains("a **missing file**, not an unknown house"),
+            "{missing}"
+        );
+        assert!(
+            missing.contains("Never spend the owner's money"),
+            "{missing}"
+        );
         // not a guess: no machine fact leaks through when the file is gone
-        assert!(!md.contains("nezopt"), "{md}");
-        assert!(!md.contains("RX 7900"), "{md}");
+        assert!(!missing.contains("server-a"), "{missing}");
+
+        let broken = tempfile::tempdir().unwrap();
+        std::fs::write(broken.path().join(FACTS_FILE), "{\"machines\": [{\"id\"").unwrap();
+        let out = HouseFactsTool {
+            dir: broken.path().to_path_buf(),
+        }
+        .call(json!({}), &ctx())
+        .await
+        .unwrap();
+        let malformed = out["markdown"].as_str().unwrap().to_owned();
+        assert!(
+            malformed.contains("does not read as house facts"),
+            "{malformed}"
+        );
+        assert!(malformed.contains("not a missing one"), "{malformed}");
+        assert!(malformed.contains("not valid JSON"), "{malformed}");
+        assert!(
+            malformed.contains("Never spend the owner's money"),
+            "{malformed}"
+        );
+
+        let unreadable = tempfile::tempdir().unwrap();
+        std::fs::create_dir(unreadable.path().join(FACTS_FILE)).unwrap();
+        let house = House::load(unreadable.path());
+        assert_eq!(house.state, LoadState::Unreadable, "{:?}", house.state);
+        let other = house.render_markdown();
+        assert!(other.contains("cannot read it"), "{other}");
+        assert!(other.contains("not a missing file"), "{other}");
+        assert_ne!(missing, malformed, "a missing file reads as a broken one");
+    }
+
+    /// F8: one bad entry costs that entry, not the sheet.
+    #[test]
+    fn one_bad_entry_does_not_collapse_the_sheet() {
+        let dir = tempfile::tempdir().unwrap();
+        written(
+            dir.path(),
+            &json!({
+                "machines": [
+                    { "id": "server-a", "owner": true, "ram_gib": "32" },
+                    { "os": "Linux" },
+                    { "id": "desktop-b", "owner": true }
+                ],
+                "gateways": []
+            }),
+        );
+        let house = House::load(dir.path());
+        assert_eq!(house.state, LoadState::Loaded, "{:?}", house.state);
+        let ids: Vec<&str> = house.machines.iter().map(|m| m.id.as_str()).collect();
+        // the string RAM is dropped with a line, the id-less machine reads as machine-1
+        assert_eq!(ids, vec!["machine-1", "desktop-b"], "{ids:?}");
+        assert!(
+            house
+                .problems
+                .iter()
+                .any(|p| p.contains("machines[0] was skipped")),
+            "{:?}",
+            house.problems
+        );
+        assert!(
+            house.problems.iter().any(|p| p.contains("has no id")),
+            "{:?}",
+            house.problems
+        );
+        let md = house.render_markdown();
+        // a 90 % readable sheet is still read: the two good entries render
+        assert!(md.contains("**machine-1**"), "{md}");
+        assert!(md.contains("**desktop-b**"), "{md}");
+        assert!(!md.contains("## Gateways"), "{md}");
+        assert!(md.contains("no gateway is listed"), "{md}");
+        // and the entry that broke is named, not silently dropped
+        assert!(md.contains("machines[0] was skipped"), "{md}");
+    }
+
+    /// F5: a seed list is never rendered as a live answer.
+    #[test]
+    fn the_sheet_says_how_old_a_gateway_list_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = fixture();
+        written(dir.path(), &doc);
+        let house = House::load(dir.path());
+        let md = house.render_markdown();
+        assert!(md.contains("list days old"), "{md}");
+        assert!(
+            house.uncertainty().iter().any(|u| u.contains("days old")),
+            "{:?}",
+            house.uncertainty()
+        );
+
+        doc["gateways"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("refreshed_at");
+        written(dir.path(), &doc);
+        let house = House::load(dir.path());
+        let md = house.render_markdown();
+        assert!(md.contains("list never refreshed"), "{md}");
+        assert!(
+            house
+                .uncertainty()
+                .iter()
+                .any(|u| u.contains("never read from the gateway")),
+            "{:?}",
+            house.uncertainty()
+        );
+
+        doc["gateways"][0]["refreshed_at"] = json!(Utc::now().to_rfc3339());
+        written(dir.path(), &doc);
+        let house = House::load(dir.path());
+        let md = house.render_markdown();
+        assert!(md.contains("list fresh"), "{md}");
+        assert!(
+            !house
+                .uncertainty()
+                .iter()
+                .any(|u| u.contains("qwen-gateway: its 1")),
+            "{:?}",
+            house.uncertainty()
+        );
+
+        doc["gateways"][0]["refreshed_at"] = json!("last tuesday");
+        written(dir.path(), &doc);
+        let house = House::load(dir.path());
+        assert!(
+            house
+                .problems
+                .iter()
+                .any(|p| p.contains("does not read as a time")),
+            "{:?}",
+            house.problems
+        );
+    }
+
+    /// F10: an empty sheet still gives the boundaries, and nothing else.
+    #[test]
+    fn an_empty_sheet_still_gives_the_boundaries() {
+        let md = House::default().render_markdown();
+        assert!(md.starts_with("# House facts"), "{md}");
+        assert!(md.contains("installed and holds no fact"), "{md}");
+        for (_, text) in BOUNDARY_RULES {
+            assert!(md.contains(text), "{md}");
+        }
+        assert!(!md.contains("## Machines"), "{md}");
+        assert!(!md.contains("## Limits"), "{md}");
+    }
+
+    /// F6: the sheet is the owner's own house, so no MCP caller is offered it.
+    #[test]
+    fn house_facts_is_the_owner_only_sheet() {
+        assert!(crate::OWNER_ONLY_TOOLS.contains(&"house_facts"));
+        assert!(crate::NO_MCP_TOOLS.contains(&"house_facts"));
+        assert!(crate::trusted_mcp_owner_only().contains(&"house_facts"));
+        // and the exclusion is applied like any other, on a registry that has it
+        let mut r = Registry::builtin(&ToolSelection::All);
+        r.register(Arc::new(HouseFactsTool {
+            dir: std::path::PathBuf::from("/nowhere"),
+        }))
+        .expect("house_facts registers");
+        assert!(r.get("house_facts").is_some());
+        assert!(r.without(crate::NO_MCP_TOOLS).get("house_facts").is_none());
+        assert!(r
+            .without(crate::OWNER_ONLY_TOOLS)
+            .get("house_facts")
+            .is_none());
+    }
+
+    /// F12: the P8 card parameters and the two `Needs` the study names are
+    /// readable off the sheet, and reading them cannot switch a rule off.
+    #[test]
+    fn the_file_carries_parameters_and_not_switches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = fixture();
+        doc["boundaries"] = json!({
+            "never_cost_money_without_owner": false,
+            "credentials": true,
+            "public_post": true,
+            "params": { "never_cost_money_without_owner": { "impact": "his money", "reversible": false } }
+        });
+        written(dir.path(), &doc);
+        let house = House::load(dir.path());
+        let b = &house.boundaries;
+        assert_eq!(b.credentials, Some(true));
+        assert_eq!(b.public_post, Some(true));
+        let p = &b.params["never_cost_money_without_owner"];
+        assert_eq!(p.impact.as_deref(), Some("his money"));
+        assert_eq!(p.reversible, Some(false));
+        // F2: and the rule still renders
+        assert!(house
+            .render_markdown()
+            .contains("Never spend the owner's money"));
     }
 }
