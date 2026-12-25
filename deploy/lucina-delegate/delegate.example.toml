@@ -82,12 +82,15 @@ timeout_secs = 900
 # The pinned pilot run's caps (TC-C043): what one fenced run of a stranger's repository may
 # use. They are applied by the pilot run itself, never selected by `isolation` above, and a
 # locked run is refused rather than started when no user manager is there to hold them.
-# mem_mib / max_pids / cpu_percent limit the run's whole process group (its transient systemd
-# scope: MemoryMax, TasksMax, CPUQuota; 200 is two cores' worth). disk_mib is the largest
-# single file it may write (RLIMIT_FSIZE). scratch_total_mib is the most its job directory may
-# hold in total: a host-side supervisor measures it every 250 ms, then stops the run and
-# deletes the directory, so the real total can exceed it by what one interval writes.
-# tmpfs_mib sizes the sandbox's /tmp and /run/user.
+# mem_mib / max_pids / cpu_percent limit the run's whole process group on its transient systemd
+# scope (MemoryMax, TasksMax, CPUQuota; 200 is two cores' worth). The scope is named uniquely per
+# run and carries the run's own wall clock (RuntimeMaxSec, from that run's timeout_secs), so
+# stopping the scope ends the run however it changed its own process group. disk_mib is the
+# largest single file it may write (RLIMIT_FSIZE). scratch_total_mib is the most its job directory
+# may hold in total: a host-side supervisor counts allocated blocks every 250 ms, and a run that
+# passes the bound or makes its directory unreadable to hide writes is stopped and its directory
+# deleted (a failed deletion is reported, not discarded), so the real total can exceed the cap by
+# what one interval writes. tmpfs_mib sizes each of the sandbox's /tmp and /dev/shm.
 [pilot_caps]
 mem_mib = 8192
 disk_mib = 2048
