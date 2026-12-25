@@ -70,12 +70,14 @@ impl Rung {
 }
 
 /// The shape of a named source: what a later lookup would be asked about (§3-b's
-/// `what`). `User` is a person's own page; text alone cannot tell a person from an
-/// organisation otherwise, so only an explicit profile path reads as one.
+/// `what`). `User` is a person's own page and `Host` is everything the text cannot see the
+/// shape of: text alone cannot tell a person from an organisation, or a shop page from a
+/// repository, so the certain words are reserved for the hosts whose path convention says
+/// which is which.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SourceKind {
-    /// A host on its own, with no path worth naming.
+    /// A host, with its path when the file gave one and nothing says what the path is.
     Host,
     /// An account or organisation (`github.com/<owner>`).
     Org,
@@ -161,16 +163,19 @@ const KNOWN_HOSTS: &[&str] = &[
     "npmjs.com",
 ];
 
-/// Public suffixes a host may end in. Deliberately no entry that is also a file
-/// extension or an ordinary word (`sh`, `so`, `app`, `ai`, `io`, `one`, `page`, `chat`,
-/// `tools`, `run`, `dev`, `me`, `co`, …): those made `build.sh`, `libssl.so` and
-/// `Lucina.app` read as primary sources. A two-letter code is only listed where the
-/// house actually reads that country's press, and never counts without a scheme or a
-/// path to go with it.
+/// The suffixes a host without a scheme may end in: the second lock in
+/// [`candidate_sources`]. What keeps `build.sh`, `libssl.so`, `Lucina.app`,
+/// `transformers==2.0.dev` and `notes.one` out is first that none of them carries a scheme
+/// or a path, so the file only mentioned it; what keeps `docs.example.sh/README` out is this
+/// list, because a bare `name.tld/path` is the shape of a file in a repository as often as
+/// of a site, and `.sh` is a script. An address the owner wrote out with a scheme is
+/// believed whatever its suffix, so a suffix missing here costs a mention, never a link.
+/// A two-letter code is listed only where the house actually reads that country's press.
 const PUBLIC_SUFFIXES: &[&str] = &[
     "com", "net", "org", "edu", "gov", "de", "dk", "se", "no", "nl", "pl", "ch", "at", "cz", "it",
     "fr", "es", "pt", "ie", "fi", "hu", "eu", "uk", "jp", "kr", "ru", "tr", "us", "ca", "mx", "br",
-    "in", "za", "au", "nz",
+    "in", "za", "au", "nz", "io", "co", "app", "dev", "ai", "me", "page", "link", "cloud", "tools",
+    "run", "chat", "one", "fm", "gg", "xyz", "so",
 ];
 
 /// How many candidates one share is allowed to name (the turn reads a short list).
@@ -229,7 +234,8 @@ fn is_on(host: &str, names: &[&str]) -> bool {
     })
 }
 
-/// The host's last label is a suffix the house accepts for a bare site.
+/// The host's last label is a suffix the house accepts for a site it wrote as a path, with
+/// no scheme to say it is one.
 fn ends_in_public_suffix(host: &str) -> bool {
     host.rsplit('.')
         .next()
@@ -285,15 +291,19 @@ pub fn candidate_sources(text: &str) -> Vec<Candidate> {
         }
         let scheme = caps.name("scheme").is_some();
         let path = caps.name("path").map(|p| p.as_str()).unwrap_or("");
-        let named = scheme || !path.is_empty();
-        // A host on the known list names a source even bare. Any other must carry a
-        // scheme or a path and end in a public suffix, so a file name (`engine.rs`,
-        // `mode.env`, `build.sh`, `lucina-rs.service`) is never mistaken for one.
-        if !is_on(&host, KNOWN_HOSTS) && !(named && ends_in_public_suffix(&host)) {
+        let linked = scheme || !path.is_empty();
+        // A host on the known list names a source even bare, and then it is a mention. Any
+        // other needs an address with it. A scheme is an address on its own: the owner wrote
+        // one out, and the host counts whatever its suffix (`https://research.google/brain`).
+        // A bare path needs a suffix from `PUBLIC_SUFFIXES`, because `docs.example.sh/README`
+        // and `notes.one/specs` are file paths as often as sites.
+        let counts =
+            is_on(&host, KNOWN_HOSTS) || scheme || (linked && ends_in_public_suffix(&host));
+        if !counts {
             continue;
         }
         let host: String = host.chars().take(MAX_HOST).collect();
-        if push(&mut found, &mut seen, at, host, path, named, all.as_str()) {
+        if push(&mut found, &mut seen, at, host, path, linked, all.as_str()) {
             hits += 1;
         }
     }
@@ -509,12 +519,19 @@ fn push_named(
     true
 }
 
-/// What a host's path segments name: a person, an org, a repo, a model or a paper.
+/// What a host's path segments name: a person, an organisation, a repository, a model or a
+/// paper. Text alone cannot see what a page *is* — `/watch` is a video, `/search` a search
+/// page, `/indkoeb` a shop — so a shape is claimed only where the host's own path convention
+/// makes it certain, and every other host keeps the name with the neutral word in front of
+/// it. The name is what she searches for; the word is a claim about what the file said.
 fn classify(host: &str, segments: &[&str]) -> (SourceKind, String) {
-    if let Some(name) = profile(segments) {
-        return (SourceKind::User, name.to_owned());
-    }
     if is_on(host, &["github.com", "gitlab.com", "bitbucket.org"]) {
+        if let Some(name) = profile(segments) {
+            return (SourceKind::User, name.to_owned());
+        }
+        if segments.first().is_some_and(|s| GIT_PAGES.contains(s)) {
+            return (SourceKind::Host, segments.join("/"));
+        }
         return match segments.len() {
             0 => (SourceKind::Host, String::new()),
             1 => (SourceKind::Org, segments[0].to_owned()),
@@ -522,9 +539,15 @@ fn classify(host: &str, segments: &[&str]) -> (SourceKind, String) {
         };
     }
     if is_on(host, &["huggingface.co"]) {
+        // Under the hub's own word the page is not a model, and the neutral word is the
+        // honest one; `meta-llama/Llama-3.1-8B` with no prefix is one by its convention.
+        let not_a_model = segments
+            .first()
+            .is_some_and(|s| *s == "datasets" || *s == "spaces");
         let s = without(segments, &["models", "datasets", "spaces", "organizations"]);
         return match s.len() {
             0 => (SourceKind::Host, String::new()),
+            _ if not_a_model => (SourceKind::Host, s.join("/")),
             1 => (SourceKind::Org, s[0].to_owned()),
             _ => (SourceKind::Model, format!("{}/{}", s[0], s[1])),
         };
@@ -535,7 +558,15 @@ fn classify(host: &str, segments: &[&str]) -> (SourceKind, String) {
         return (SourceKind::Paper, id);
     }
     if is_on(host, &["doi.org", "openreview.net"]) {
-        return (SourceKind::Paper, segments.join("/"));
+        // An identifier in the path is a paper; `/forum` and a listing are a page on the
+        // site, and the query that would carry the id is not part of a name.
+        let id = segments.first().is_some_and(|s| s.starts_with("10."));
+        let name = segments.join("/");
+        return if id {
+            (SourceKind::Paper, name)
+        } else {
+            (SourceKind::Host, name)
+        };
     }
     if is_on(host, &["pypi.org"]) {
         let s = without(segments, &["project"]);
@@ -555,16 +586,46 @@ fn classify(host: &str, segments: &[&str]) -> (SourceKind, String) {
             s.first().copied().unwrap_or("").to_owned(),
         );
     }
-    // Any other host: the first one or two path segments are the owner/name prefix.
-    match segments.len() {
-        0 => (SourceKind::Host, String::new()),
-        1 => (SourceKind::Org, segments[0].to_owned()),
-        _ => (SourceKind::Repo, format!("{}/{}", segments[0], segments[1])),
-    }
+    // Any other host: the name is its first one or two path segments, and nothing in the
+    // text says what they are — `youtube.com/watch` is a video, `registry.npmjs.org/left-pad`
+    // a package, `docs.acme.com/users/manual` a manual, `netto.dk/indkoeb` a shop.
+    let name = match segments.len() {
+        0 => String::new(),
+        1 => segments[0].to_owned(),
+        _ => format!("{}/{}", segments[0], segments[1]),
+    };
+    (SourceKind::Host, name)
 }
 
-/// A path that is a person's own page. Text alone cannot tell an organisation from a
-/// person, so only these two shapes read as a user.
+/// A first path segment that is a page of a git host's own, not somebody's account. Not
+/// exhaustive: an unlisted page only prints the certain word where it should not.
+const GIT_PAGES: &[&str] = &[
+    "about",
+    "collections",
+    "discussions",
+    "enterprise",
+    "events",
+    "features",
+    "issues",
+    "join",
+    "login",
+    "marketplace",
+    "orgs",
+    "packages",
+    "pricing",
+    "projects",
+    "pull",
+    "search",
+    "settings",
+    "sponsors",
+    "team",
+    "topics",
+    "trending",
+];
+
+/// A path that is a person's own page, on a host whose `/u/…` and `/users/…` are accounts.
+/// Text alone cannot tell an organisation from a person, so no other shape reads as one and
+/// no other host is asked.
 fn profile<'a>(segments: &'a [&'a str]) -> Option<&'a str> {
     match segments {
         [p, name, ..] if (*p == "u" || *p == "users") && !name.is_empty() => Some(*name),
@@ -703,8 +764,8 @@ mod tests {
         let c = candidate_sources("more at https://example.com/about soon");
         assert_eq!(
             kinds(&c),
-            vec![(SourceKind::Org, Some("example.com"), "about")],
-            "with an address the same host counts"
+            vec![(SourceKind::Host, Some("example.com"), "about")],
+            "with an address the same host counts, and a word for a shape the text never said"
         );
         assert!(c[0].linked);
         let c = candidate_sources("it is on github.com, that is all");
@@ -721,6 +782,77 @@ mod tests {
                 .contains("mentioned"),
             "a link is not a mention"
         );
+    }
+
+    /// Review 2 finding 6: the first word of a label is a claim about what the file pointed
+    /// at, and the rows the second review traced are a shop page, a video, a share button, a
+    /// forum page, a dataset and a package. Text cannot see those shapes, so they get the
+    /// neutral word around the same name; the hosts whose own path convention does say keep
+    /// theirs, and `/u/…` is a person only where that is what it means.
+    #[test]
+    fn a_kind_word_is_only_claimed_where_the_text_supports_it() {
+        for (text, label) in [
+            ("https://www.netto.dk/indkoeb", "site netto.dk/indkoeb"),
+            (
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "site youtube.com/watch",
+            ),
+            (
+                "https://drive.google.com/file/d/1xV/view",
+                "site drive.google.com/file/d",
+            ),
+            (
+                "https://twitter.com/intent/tweet?text=hello",
+                "site twitter.com/intent/tweet",
+            ),
+            (
+                "https://openreview.net/forum?id=HyXj8bBFur",
+                "site openreview.net/forum",
+            ),
+            (
+                "https://huggingface.co/datasets/openai/Fictional",
+                "site huggingface.co/openai/Fictional",
+            ),
+            (
+                "https://registry.npmjs.org/left-pad",
+                "site registry.npmjs.org/left-pad",
+            ),
+            (
+                "https://docs.acme.com/users/manual",
+                "site docs.acme.com/users/manual",
+            ),
+            ("https://github.com/search?q=llama+kv", "site github.com/search"),
+        ] {
+            assert_eq!(
+                named_in_source(text).unwrap_or_default(),
+                format!("[named in the source] {label}"),
+                "the label claims a shape the text does not give: {text:?}"
+            );
+        }
+        for (text, label) in [
+            (
+                "https://github.com/ggerganov/llama.cpp",
+                "repo github.com/ggerganov/llama.cpp",
+            ),
+            ("https://github.com/u/torvalds", "user github.com/torvalds"),
+            ("https://gitlab.com/users/gopher", "user gitlab.com/gopher"),
+            (
+                "https://huggingface.co/meta-llama/Llama-3.1-8B",
+                "model huggingface.co/meta-llama/Llama-3.1-8B",
+            ),
+            ("https://crates.io/crates/serde", "repo crates.io/serde"),
+            ("https://pypi.org/project/requests/", "repo pypi.org/requests"),
+            (
+                "https://www.npmjs.com/package/left-pad",
+                "repo npmjs.com/left-pad",
+            ),
+        ] {
+            assert_eq!(
+                named_in_source(text).unwrap_or_default(),
+                format!("[named in the source] {label}"),
+                "a host whose own path says what it is lost the certain word: {text:?}"
+            );
+        }
     }
 
     #[test]
@@ -807,7 +939,7 @@ mod tests {
         );
         assert_eq!(
             (c[1].kind, c[1].host.as_deref()),
-            (SourceKind::Org, Some("h0.com")),
+            (SourceKind::Host, Some("h0.com")),
             "then the mirrors in order: {c:?}"
         );
     }
@@ -840,11 +972,15 @@ mod tests {
             c[0].name, "org/repo",
             "a port is not the end of a host: {c:?}"
         );
+        // A README badge reaches the list as a site's path now that `.io` counts again
+        // (finding 5); what it must never reach it as is somebody's repository (finding 6).
+        let c = candidate_sources("img.shields.io/badge/license-MIT-green");
         assert_eq!(
-            candidate_sources("img.shields.io/badge/license-MIT-green").len(),
-            0,
-            "a README badge is not a repository"
+            c.iter().map(|x| x.kind).collect::<Vec<_>>(),
+            vec![SourceKind::Host],
+            "a README badge is not a repository: {c:?}"
         );
+        assert_eq!(c[0].label(), "site img.shields.io/badge/license-MIT-green");
     }
 
     /// Review finding 8: the country suffixes this house reads, with an address.
@@ -863,6 +999,41 @@ mod tests {
             candidate_sources("read pol.dk today").is_empty(),
             "a bare two-letter host is not a source"
         );
+    }
+
+    /// Review 2 finding 5: an address the owner wrote out names a source whatever its
+    /// suffix, and the suffix list is left to decide the bare shapes. The file names and
+    /// version strings of the first review stay out of the list.
+    #[test]
+    fn an_address_names_a_source_whatever_its_suffix() {
+        for text in [
+            "https://acme.io/pricing",
+            "https://linear.app/teamX/issue-12",
+            "https://acme.dev/docs/install",
+            "https://notion.so/acme/specs",
+            "join discord.gg/lucina",
+            "pull from registry.k8s.io/etcd:3.5.12",
+            "https://registry.k8s.io/etcd",
+            // A suffix no list in this file holds: the scheme is what says it is an address.
+            "https://research.google/brain",
+        ] {
+            let c = candidate_sources(text);
+            assert!(
+                !c.is_empty(),
+                "the owner's address names nothing: {text:?} → {c:?}"
+            );
+        }
+        for text in [
+            "run build.sh then deploy.sh",
+            "docs.example.sh/README is stale",
+            "the page notes.one is down again",
+            "reopen Lucina.app and try again",
+            "pip install transformers==2.0.dev",
+            "more at example.com soon",
+            "read pol.dk today",
+        ] {
+            assert!(candidate_sources(text).is_empty(), "not a source: {text:?}");
+        }
     }
 
     /// Review finding 9: a cut name stays a cut name when the ellipsis is followed by
