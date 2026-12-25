@@ -1002,101 +1002,295 @@ fn licence_name(v: &Value, spdx: &str) -> Option<String> {
 /// 8 000 serialized characters into `{"truncated":true,"partial":"…"}`, a broken
 /// fragment: so this tool sheds the tail of its own lists and trims its longest
 /// text until the answer fits, and says it did.
-fn fit(mut value: Value, budget: usize) -> Value {
-    let mut bounded = false;
-    for _ in 0..12 {
-        let size = value.to_string().chars().count();
+///
+/// The bound is guaranteed, not attempted: the loop runs until its helpers stop
+/// making the answer smaller, and if the answer is still over budget `guarded`
+/// substitutes a payload made only of fields this file writes. The answer a model
+/// reads is therefore always complete JSON under [`MAX_ANSWER_CHARS`], whatever a
+/// remote host returned.
+fn fit(value: Value, budget: usize) -> Value {
+    let mut value = value;
+    loop {
+        let size = serialized_len(&value);
         if size <= budget {
             break;
         }
         let over = size - budget;
-        if halve_longest_list(&mut value) {
-            bounded = true;
+        // Lists first: a truncated list is still the same answer, a truncated
+        // body is not. Provenance is never what gets shed to pay for prose.
+        if halve_longest_list(&mut value, budget) || trim_longest_text(&mut value, over) {
+            // Written here, not after the loop: the mark of a cut answer is part of
+            // the answer, so it has to be inside the budget that is measured, not
+            // sixteen characters past it.
+            value["partial"] = json!(true);
             continue;
         }
-        if trim_longest_text(&mut value, over) {
-            bounded = true;
-            continue;
-        }
-        break;
-    }
-    if bounded {
-        value["partial"] = json!(true);
+        return guarded(value, budget);
     }
     value
 }
 
-/// Largest string anywhere in `v`, in characters.
+/// The answer that always fits: the run's own verdict, the provenance of up to
+/// three hits with their remote bodies left out, and the reason. Built from the
+/// value `fit` could not bring under budget, so it needs no cleaning — and it is
+/// re-verified by the caller's own bound check.
+fn guarded(v: Value, budget: usize) -> Value {
+    let keep = |x: &Value| -> Option<Value> {
+        match x {
+            Value::String(s) => (!s.is_empty()).then(|| json!(short_field(s, MAX_FALLBACK_ITEM))),
+            Value::Number(n) => Some(json!(n.clone())),
+            Value::Bool(b) => Some(json!(b)),
+            _ => None,
+        }
+    };
+    let one = |it: &Value| {
+        let mut m = serde_json::Map::new();
+        for k in [
+            "kind",
+            "name",
+            "id",
+            "login",
+            "full_name",
+            "repo",
+            "source_host",
+            "url",
+            "license",
+            "licence",
+            "tag",
+            "sha",
+            "spdx_id",
+            "head_commit",
+        ] {
+            if let Some(x) = keep(&it[k]) {
+                m.insert(k.to_owned(), x);
+            }
+        }
+        Value::Object(m)
+    };
+    let mut out = serde_json::Map::new();
+    for k in [
+        "source",
+        "what",
+        "read",
+        "repo",
+        "dir",
+        "path",
+        "url",
+        "source_host",
+        "doi",
+        "id",
+    ] {
+        if let Some(x) = keep(&v[k]) {
+            out.insert(k.to_owned(), x);
+        }
+    }
+    out.insert(
+        "note".to_owned(),
+        json!("too large to send: the bodies and lists are left out, retry with a smaller `limit`"),
+    );
+    out.insert("partial".to_owned(), json!(true));
+    // The verdict stays a verdict: what the tool already counted survives.
+    for k in [
+        "tag_count",
+        "tags_shown",
+        "entry_count",
+        "file_count",
+        "has_gguf",
+        "truncated",
+        "chars",
+    ] {
+        if let Some(x) = keep(&v[k]) {
+            out.insert(k.to_owned(), x);
+        }
+    }
+    if let Value::Array(items) = &v["hits"] {
+        out.insert(
+            "hits".to_owned(),
+            json!(items.iter().take(3).map(one).collect::<Vec<_>>()),
+        );
+    }
+    let mut value = Value::Object(out);
+    // And the fallback is measured, not assumed: what is left when even it is too
+    // large for the budget is the reason alone.
+    while serialized_len(&value) > budget {
+        if let Some(items) = value["hits"].as_array_mut() {
+            if !items.is_empty() {
+                items.pop();
+                continue;
+            }
+        }
+        value = stub();
+        break;
+    }
+    value
+}
+
+/// The last rung of the bound: no payload, the reason, and the mark that says the
+/// answer was cut. Whatever a host returned, this fits.
+fn stub() -> Value {
+    json!({
+        "partial": true,
+        "note": "the answer was too large to send: retry with a smaller `limit`",
+    })
+}
+
+/// The first whole characters that serialize as `cap` or fewer, cut at a comma or
+/// a space rather than in the middle of a word.
+fn short_field(s: &str, cap: usize) -> String {
+    let cut = s.chars().take(cap).collect::<String>();
+    let end = cut
+        .rfind(|c: char| c == ',' || c == ' ')
+        .filter(|i| *i > cap / 2)
+        .unwrap_or(cut.len());
+    cut[..end].trim_end_matches([',', ' ']).to_owned()
+}
+
+/// `s` quoted and escaped exactly as serde_json writes a string. The bound is
+/// counted on this, so control characters and quotes — which cost two characters
+/// each — cannot make an answer longer than it was measured to be.
+fn json_str(s: &str) -> String {
+    serde_json::Value::String(s.to_owned()).to_string()
+}
+
+/// Largest trimmable string anywhere in `v`, in characters.
 fn longest_text(v: &Value) -> usize {
+    longest_text_from(v, true)
+}
+
+/// `root` is false inside an object: the value of a [`PROVENANCE_KEYS`] field is a
+/// link, an identifier or the reason, and never what this tool cuts to pay for a
+/// long body.
+fn longest_text_from(v: &Value, root: bool) -> usize {
     match v {
-        Value::String(s) => s.chars().count(),
-        Value::Array(a) => a.iter().map(longest_text).max().unwrap_or(0),
-        Value::Object(m) => m.values().map(longest_text).max().unwrap_or(0),
+        Value::String(s) if root => json_str(s).chars().count(),
+        Value::String(_) => 0,
+        Value::Array(a) => a
+            .iter()
+            .map(|x| longest_text_from(x, root))
+            .max()
+            .unwrap_or(0),
+        Value::Object(m) => m
+            .iter()
+            .map(|(k, x)| longest_text_from(x, root && !PROVENANCE_KEYS.contains(&k.as_str())))
+            .max()
+            .unwrap_or(0),
         _ => 0,
     }
 }
 
-/// Cut the longest string by `amount` characters (never below [`MIN_TEXT`]).
+/// Cut the longest trimmable string by `amount` characters (never below
+/// [`MIN_TEXT`]).
 fn trim_longest_text(v: &mut Value, amount: usize) -> bool {
     let target = longest_text(v);
     if target < MIN_TEXT {
         return false;
     }
-    trim_at(v, target, amount)
+    trim_at(v, target, amount, true)
 }
 
-fn trim_at(v: &mut Value, target: usize, amount: usize) -> bool {
+fn trim_at(v: &mut Value, target: usize, amount: usize, root: bool) -> bool {
     match v {
         Value::String(s) => {
-            if s.chars().count() != target {
+            let here = json_str(s).chars().count();
+            if !root || here != target {
                 return false;
             }
-            let keep = MIN_TEXT.max(target.saturating_sub(amount.max(target / 4)));
-            if keep >= target {
+            let want = MIN_TEXT.max(target.saturating_sub(amount.max(target / 4)));
+            // A string at the floor cannot give anything more. `+ 1` is the ellipsis
+            // this function appends, so `want + 1 == here` means the cut would leave
+            // the string exactly the length it was, and a pass that never shrinks the
+            // answer never reaches the bound.
+            if want + 1 >= here {
                 return false;
             }
-            *s = s.chars().take(keep).collect::<String>();
+            // The cut is counted in serialized characters, not in characters: `here`
+            // is what the string costs *inside JSON*, where one hostile character costs
+            // up to six. Taking `want` characters of an escape-heavy string can leave it
+            // exactly as long as it was, so the cut is walked back until it really is
+            // shorter than the string being replaced.
+            let chars: Vec<char> = s.chars().collect();
+            let mut keep = want.min(chars.len());
+            let cut = loop {
+                let head: String = chars[..keep].iter().collect();
+                if keep == 0 || json_str(&head).chars().count() + 1 < here {
+                    break head;
+                }
+                keep -= (keep / 4).max(1);
+            };
+            *s = cut;
             s.push('…');
             true
         }
-        Value::Array(a) => a.iter_mut().any(|x| trim_at(x, target, amount)),
-        Value::Object(m) => m.values_mut().any(|x| trim_at(x, target, amount)),
+        Value::Array(a) => a.iter_mut().any(|x| trim_at(x, target, amount, root)),
+        Value::Object(m) => m.iter_mut().any(|(k, x)| {
+            trim_at(
+                x,
+                target,
+                amount,
+                root && !PROVENANCE_KEYS.contains(&k.as_str()),
+            )
+        }),
         _ => false,
     }
 }
 
-/// Keep the first half of the longest list: the tail of a ranked answer is the
-/// least of it, and a whole answer beats a fragment.
-fn halve_longest_list(v: &mut Value) -> bool {
-    let target = longest_list(v);
+/// Keep the first half of the longest trimmable list: the tail of a ranked answer
+/// is the least of it, and a whole answer beats a fragment. `floor` is the budget
+/// counted on the *result*, so a list is never cut below what is left of it once
+/// the answer is under budget.
+fn halve_longest_list(v: &mut Value, floor: usize) -> bool {
+    let target = longest_list(v, floor);
     if target < 2 {
         return false;
     }
-    halve_at(v, target)
+    halve_at(v, target, (floor + 1) / 2)
 }
 
-fn longest_list(v: &Value) -> usize {
+fn longest_list(v: &Value, floor: usize) -> usize {
     match v {
-        // The length of the longest array anywhere below, so `halve_at` can find
-        // it: a nesting depth would never equal an array's own length.
-        Value::Array(a) => a.len().max(a.iter().map(longest_list).max().unwrap_or(0)),
-        Value::Object(m) => m.values().map(longest_list).max().unwrap_or(0),
+        // The length of the longest array below that is worth halving, so
+        // `halve_at` can find it: a nesting depth would never equal an array's own
+        // length. Half of a list whose items are larger than the whole budget
+        // would free nothing, so it is not a candidate.
+        Value::Array(a) => {
+            let here = if serialized_len(a) <= 2 * floor {
+                a.len()
+            } else {
+                0
+            };
+            here.max(a.iter().map(|x| longest_list(x, floor)).max().unwrap_or(0))
+        }
+        Value::Object(m) => m
+            .values()
+            .map(|x| longest_list(x, floor))
+            .max()
+            .unwrap_or(0),
         _ => 0,
     }
 }
 
-fn halve_at(v: &mut Value, target: usize) -> bool {
+fn halve_at(v: &mut Value, target: usize, floor: usize) -> bool {
     match v {
         Value::Array(a) => {
             if a.len() == target {
-                a.truncate((a.len() + 1) / 2);
+                let keep = ((a.len() + 1) / 2).max(floor);
+                if keep >= a.len() {
+                    return false;
+                }
+                a.truncate(keep);
                 return true;
             }
-            a.iter_mut().any(|x| halve_at(x, target))
+            a.iter_mut().any(|x| halve_at(x, target, floor))
         }
-        Value::Object(m) => m.values_mut().any(|x| halve_at(x, target)),
+        Value::Object(m) => m.values_mut().any(|x| halve_at(x, target, floor)),
         _ => false,
     }
+}
+
+/// What `v` costs the answer, in serialized characters. Everything passed here is
+/// a `Value` or a list of them, which always serialize.
+fn serialized_len<T: serde::Serialize + ?Sized>(v: &T) -> usize {
+    serde_json::to_string(v).unwrap_or_default().chars().count()
 }
 
 /// A licence GitHub or the hub could not classify is not a licence: `NOASSERTION`
@@ -1311,34 +1505,65 @@ impl Provider for GitHub<'_> {
             Read::Tags => {
                 let (status, v) = self.dial.get_json(&format!("{base}/git/ref/tags")).await?;
                 status_note(status, read_missing(read, query))?;
-                let tags: Vec<Value> = v
+                // What the host's page carried, in the host's own order: the tool
+                // shows the head of that page, and says both numbers. A caller that
+                // reads `tags[0]` as "the newest tag" is otherwise handed `0.1.0`.
+                let refs: Vec<&Value> = v
                     .as_array()
-                    .cloned()
-                    .unwrap_or_default()
+                    .map(|a| {
+                        a.iter()
+                            .filter(|r| {
+                                r["ref"]
+                                    .as_str()
+                                    .is_some_and(|s| s.starts_with("refs/tags/"))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let carried = refs.len();
+                let tags: Vec<Value> = refs
                     .iter()
                     .filter_map(|r| {
                         let name = r["ref"].as_str()?.strip_prefix("refs/tags/")?;
                         if !safe_ident(name) {
                             return None;
                         }
-                        Some(json!({"tag": name, "sha": commit_sha(&r["object"]["sha"])}))
+                        Some(
+                            json!({"tag": list_item(name), "sha": commit_sha(&r["object"]["sha"])}),
+                        )
                     })
                     .take(MAX_TAGS)
                     .collect();
-                // The pinned test run of another piece needs a commit to pin:
-                // the head of the default branch, from one more request.
-                let head = self.head_commit(&repo_name).await?;
+                // The head commit is the enrichment of this answer, not its subject:
+                // a refusal of the second request nulls it with a note, exactly as
+                // the newest-repository read does, and never destroys the tags.
+                let (head, mut notes) = match self.head_commit(&repo_name).await {
+                    Ok(h) => (h, Vec::new()),
+                    Err(e) => (
+                        json!({"sha": null, "date": null}),
+                        vec![format!(
+                            "the head-commit read was refused by the host ({}); head_commit is null",
+                            e.code()
+                        )],
+                    ),
+                };
+                notes.push(format!(
+                    "head_commit is the default branch's head, not a tag ref; tags are in the host's own ref order, not newest first; showing {} of {carried}",
+                    tags.len()
+                ));
                 Ok(json!({
                     "source": "github",
                     "read": "tags",
                     "repo": repo_name,
                     "tags": tags,
-                    "tag_count": tags.len(),
+                    "tags_shown": tags.len(),
+                    "tag_count": carried,
                     "head_commit": head["sha"],
                     "head_date": head["date"],
                     "url": format!("{page}/tags"),
                     "source_host": source_host,
                     "fetched_at": now,
+                    "note": notes.join("; "),
                 }))
             }
             Read::File => {
@@ -1603,23 +1828,33 @@ impl HuggingFace<'_> {
                     .collect()
             })
             .unwrap_or_default();
-        let tags: Vec<String> = v["tags"]
+        // A hub detail carries dozens of tags for a popular model. The list is
+        // bounded like every other remote list, and `has_gguf` — the fact that
+        // decides llama.cpp feasibility — is read from the whole of it, not from the
+        // part shown.
+        let all_tags: Vec<String> = v["tags"]
             .as_array()
             .map(|t| t.iter().filter_map(Value::as_str).map(list_item).collect())
             .unwrap_or_default();
+        let tags: Vec<String> = all_tags.iter().take(MAX_TAGS).cloned().collect();
         let has_gguf = files
             .iter()
             .any(|f| f.to_ascii_lowercase().ends_with(".gguf"))
-            || tags.iter().any(|t| t == "gguf");
+            || all_tags.iter().any(|t| t == "gguf");
         Ok(json!({
             "kind": "model",
-            "id": v["id"].as_str().unwrap_or(id),
+            // The id this call dialled and validated, not the one the body echoes:
+            // an answer whose `id` differs from the model that was read has broken
+            // the agreement between provenance and identity.
+            "id": id,
             "url": format!("https://huggingface.co/{id}"),
             "license": spdx_of(&v["cardData"]["license"]),
             "tags": tags,
+            "tags_shown": tags.len(),
+            "tag_count": all_tags.len(),
             "file_count": v["siblings"].as_array().map_or(0, |a| a.len()),
-            "downloads": v["downloads"],
-            "likes": v["likes"],
+            "downloads": count_of(&v["downloads"]),
+            "likes": count_of(&v["likes"]),
             "files": files,
             "has_gguf": has_gguf,
             "source_host": self.dial.host_of(self.api()),
@@ -3372,11 +3607,117 @@ mod tests {
             ]),
             "an unparseable object id is no sha claim, not a lost tag"
         );
-        assert_eq!(out["tag_count"], json!(2));
+        assert_eq!(out["tags_shown"], json!(2));
+        assert_eq!(out["tag_count"], json!(3), "the refs the page carried");
+        let note = out["note"].as_str().unwrap();
+        assert!(
+            note.contains("not newest first")
+                && note.contains("showing 2 of 3")
+                && note.contains("default branch's head"),
+            "the answer names its own order and what head_commit is: {note}"
+        );
         assert_eq!(out["head_commit"], json!(head));
         assert_eq!(out["head_date"], json!("2026-12-24T00:00:00Z"));
         assert_eq!(out["url"], json!("https://github.com/acme/thing/tags"));
         assert_eq!(srv.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_crowded_tag_page_counts_the_refs_not_the_rows_it_listed() {
+        // Finding 3: `tag_count` used to be `tags.len()`, so a repository with 300
+        // tags was answered with "10", a fact about this page, not about the source.
+        let srv = MockServer::start().await;
+        let base = srv.uri().to_owned();
+        let refs: Vec<Value> = (0..300)
+            .map(|i| {
+                json!({
+                    "ref": format!("refs/tags/0.{i}.0"),
+                    "object": {"sha": format!("{i:040x}")}
+                })
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/busy/git/ref/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(refs)))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/busy/commits"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!([{"sha": "f", "commit": {}}])),
+            )
+            .mount(&srv)
+            .await;
+        let out = tool(&base)
+            .call(
+                json!({"what": "repo", "query": "acme/busy", "read": "tags"}),
+                &held(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["tag_count"], json!(300));
+        assert_eq!(out["tags_shown"], json!(MAX_TAGS));
+        assert_eq!(out["tags"].as_array().unwrap().len(), MAX_TAGS);
+        assert_eq!(
+            out["tags"][0]["tag"],
+            json!("0.0.0"),
+            "the host's own first row, which is not the newest tag — the note says so"
+        );
+        assert!(
+            out["note"].as_str().unwrap().contains("showing 10 of 300"),
+            "{}",
+            out["note"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_head_commit_request_leaves_the_tags_and_says_which_part_failed() {
+        // Finding 3, second half: the window is at 7 of 8. The tags fit, the head
+        // commit does not, and before this fix the caller got an error and no tags.
+        let srv = MockServer::start().await;
+        let base = srv.uri().to_owned();
+        Mock::given(method("GET"))
+            .and(path("/spent"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/thing/git/ref/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"ref": "refs/tags/v1.2.3", "object": {"sha": "a"}}
+            ])))
+            .mount(&srv)
+            .await;
+        // Spend the window down to one free place. `dial` takes the dialing turn
+        // first, so the reset and the spend cannot touch another test's budget, and
+        // its own per-call cap is set above the spend so only the window bites.
+        let d = dial(&base, HOST_BUDGET);
+        budget_reset();
+        for _ in 0..HOST_BUDGET - 1 {
+            d.get_json(&format!("{base}/spent")).await.unwrap();
+        }
+        let out = tool(&base)
+            .call(
+                json!({"what": "repo", "query": "acme/thing", "read": "tags"}),
+                &held(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["tags"].as_array().unwrap().len(), 1);
+        assert_eq!(out["tags"][0]["tag"], json!("v1.2.3"));
+        assert_eq!(out["tags_shown"], json!(1));
+        assert_eq!(out["head_commit"], Value::Null);
+        assert_eq!(out["head_date"], Value::Null);
+        assert!(
+            out["note"].as_str().unwrap().contains("SOURCE_RATE_LIMIT"),
+            "the note names the refusal: {}",
+            out["note"]
+        );
+        assert_eq!(
+            srv.received_requests().await.unwrap().len(),
+            HOST_BUDGET,
+            "the refused commits request was never made"
+        );
     }
 
     #[tokio::test]
