@@ -23,14 +23,20 @@ pub enum Isolation {
     /// SSH keys, `~/.config`, systemd and docker hidden (default). Network stays
     /// (the agents need their APIs).
     Bwrap,
-    /// bubblewrap **and tighter**: the same mounts, hidden paths and credential
-    /// `/dev/null` list as [`Isolation::Bwrap`], plus no network at all
-    /// (`--unshare-net`) and hard resource caps (a size-capped tmpfs and
-    /// `RLIMIT_AS`/`RLIMIT_FSIZE`/`RLIMIT_NPROC` set with `prlimit`). What a
-    /// pilot run of a stranger's repository gets (TC-C043): it may clone, read
-    /// and run the author's own test, but it cannot phone home, install, or run
-    /// away with the machine. Never chosen for an API agent (those need
-    /// network); only the pinned pilot run uses it.
+    /// bubblewrap **and tighter**: the same read-only system, hidden paths and
+    /// credential `/dev/null` list as [`Isolation::Bwrap`], and nothing of the
+    /// home directory beyond them — it binds none of an agent's own state
+    /// directories (read-write or read-only) and starts from an empty environment
+    /// plus a fixed minimal set. Network is off entirely (`--unshare-net`).
+    /// Memory, the process count and CPU are enforced on the run as one transient
+    /// systemd *scope* of the user manager (`MemoryMax`/`TasksMax`/`CPUQuota` from
+    /// [`PilotCaps`]); the largest single file stays an `RLIMIT_FSIZE` (`prlimit`),
+    /// and the total bytes the run's directory may hold are bounded by a host-side
+    /// supervisor that stops the run and removes the directory. This is what a
+    /// pinned pilot run of a stranger's repository gets (TC-C043). It is **never
+    /// selected by configuration** — [`DelegateConfig::load`] refuses it, because
+    /// the fence is chosen per run by the code that starts a pinned pilot — and no
+    /// API agent runs under it (those need network and their own state dir).
     Locked,
     /// No isolation (tests). Code tasks are refused in this mode.
     None,
@@ -38,31 +44,43 @@ pub enum Isolation {
 
 /// Caps for an [`Isolation::Locked`] pilot run: a clean clone under a memory,
 /// disk and process limit with no network. A runaway guard for untrusted code,
-/// not a budget; ignored by [`Isolation::Bwrap`] and [`Isolation::None`]. Time
-/// is capped separately by [`DelegateConfig::timeout`] (the engine's
-/// `ajob.timeout`), so it is not repeated here.
+/// not a budget; ignored by [`Isolation::Bwrap`] and [`Isolation::None`].
+/// Memory, the process count and CPU are applied to the run's systemd *scope* (as
+/// a group); the per-file and tmpfs limits are `RLIMIT_FSIZE` and a bwrap tmpfs,
+/// and the total the job directory may hold is a host-side supervisor. Time is
+/// capped separately by [`DelegateConfig::timeout`] (the engine's `ajob.timeout`),
+/// so it is not repeated here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PilotCaps {
-    /// Address space per process (`RLIMIT_AS`), MiB.
+    /// Group memory ceiling for the run's scope (`MemoryMax`), MiB.
     pub mem_mib: u64,
     /// Largest single file it may write (`RLIMIT_FSIZE`), MiB.
     pub disk_mib: u64,
-    /// Most processes / PIDs it may have (`RLIMIT_NPROC`).
+    /// Most processes / PIDs in the run's scope (`TasksMax`).
     pub max_pids: u64,
-    /// Size of the tmpfs mounted over the sandbox's `/tmp` (`--size`), MiB.
+    /// Size of the tmpfs mounted over the sandbox's `/tmp` and `/run/user`, MiB.
     pub tmpfs_mib: u64,
+    /// Total bytes the run's job directory may hold before the supervisor stops
+    /// the run and removes the directory (the possible overshoot of one poll
+    /// interval is documented on the supervisor). MiB.
+    pub scratch_total_mib: u64,
+    /// `CPUQuota` for the run's scope: `100` is one core's worth, `200` two, and
+    /// so on. A runaway CPU burn is otherwise bounded only by the run's timeout.
+    pub cpu_percent: u64,
 }
 
 impl Default for PilotCaps {
     fn default() -> Self {
         // A small home server has room for exactly one cautious stranger: a few
-        // GiB, no fork bomb, a capped scratch tmpfs.
+        // GiB, no fork bomb, a capped scratch tmpfs, no CPU monopoly.
         Self {
             mem_mib: 8192,
             disk_mib: 2048,
             max_pids: 256,
             tmpfs_mib: 512,
+            scratch_total_mib: 2048,
+            cpu_percent: 200,
         }
     }
 }
@@ -76,6 +94,14 @@ impl PilotCaps {
     }
     pub fn tmpfs_bytes(&self) -> u64 {
         self.tmpfs_mib.saturating_mul(1 << 20)
+    }
+    /// The whole-run write ceiling the host supervisor enforces on the job dir.
+    pub fn total_disk_bytes(&self) -> u64 {
+        self.scratch_total_mib.saturating_mul(1 << 20)
+    }
+    /// The `CPUQuota=` value for the run's systemd scope.
+    pub fn cpu_quota(&self) -> String {
+        format!("{}%", self.cpu_percent)
     }
 }
 
@@ -266,7 +292,9 @@ pub struct DelegateConfig {
     /// Code tasks may name a repo only under these roots (it is cloned into the sandbox).
     pub allowed_repo_roots: Vec<PathBuf>,
     pub isolation: Isolation,
-    /// Caps applied only under [`Isolation::Locked`] (a pilot run). `Bwrap` and
+    /// Caps applied to an [`Isolation::Locked`] pilot run: the values here are the
+    /// ones the run's scope (`MemoryMax`/`TasksMax`/`CPUQuota`), the `RLIMIT_FSIZE`,
+    /// the tmpfs `--size` and the write-cap supervisor actually enforce. `Bwrap` and
     /// `None` ignore this field, so existing runs are untouched.
     pub pilot_caps: PilotCaps,
     /// Self-review: one JSON-mode model call before each delegation.
@@ -321,6 +349,16 @@ impl DelegateConfig {
             _ => DelegateConfig::default(),
         };
         cfg.max_depth = cfg.max_depth.min(1);
+        // `locked` is chosen per pinned pilot run by the code that starts one, never
+        // as the global setting: an owner who writes it here would silently cut the
+        // network from every API agent. Reject it with the reason and the valid values.
+        if cfg.isolation == Isolation::Locked {
+            return Err(
+                "isolation = \"locked\" is not a config setting: it is chosen per pinned \
+                 pilot run by the code that starts one. Use \"bwrap\" or \"none\" here."
+                    .to_owned(),
+            );
+        }
         let dir = data_dir.join("lucina-rs");
         cfg.state_path
             .get_or_insert_with(|| dir.join("delegate-state.json"));
@@ -386,15 +424,29 @@ mod tests {
         // The pilot caps default; an old file with no `[pilot_caps]` keeps them,
         // a set one overrides only the keys it names.
         let d = PilotCaps::default();
+        // `locked` is *not* a valid global setting (finding 12): it is chosen per
+        // pinned pilot run in code, so the loader refuses it with the reason.
         std::fs::write(&p, "isolation = \"locked\"\n").unwrap();
-        let c = DelegateConfig::load(Some(&p), dir.path()).unwrap();
-        assert_eq!(c.isolation, Isolation::Locked);
-        assert_eq!(c.pilot_caps, d);
+        let e = DelegateConfig::load(Some(&p), dir.path()).unwrap_err();
+        assert!(
+            e.contains("locked") && e.contains("pinned pilot run"),
+            "{e}"
+        );
+        assert!(e.contains("\"bwrap\"") && e.contains("\"none\""), "{e}");
+        // The `[pilot_caps]` table still loads on its own.
         std::fs::write(&p, "[pilot_caps]\nmem_mib = 1024\n").unwrap();
         let c = DelegateConfig::load(Some(&p), dir.path()).unwrap();
+        assert_eq!(
+            c.isolation,
+            Isolation::Bwrap,
+            "caps load without selecting locked"
+        );
         assert_eq!(c.pilot_caps.mem_mib, 1024);
         assert_eq!(c.pilot_caps.tmpfs_mib, d.tmpfs_mib);
+        assert_eq!(c.pilot_caps.cpu_percent, d.cpu_percent, "new keys default");
+        assert_eq!(c.pilot_caps.scratch_total_mib, d.scratch_total_mib);
         assert_eq!(c.pilot_caps.mem_bytes(), 1024 << 20);
+        assert_eq!(c.pilot_caps.cpu_quota(), format!("{}%", d.cpu_percent));
         std::fs::write(&p, "[pilot_caps]\nnope = 1\n").unwrap();
         assert!(DelegateConfig::load(Some(&p), dir.path()).is_err());
     }
