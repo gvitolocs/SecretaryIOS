@@ -637,8 +637,9 @@ impl AppState {
         }
         // The house facts sheet (§3-e): machines, runtimes, gateways, GPU budget,
         // boundaries — read-only, and the owner's own house (F6: `NO_MCP_TOOLS`).
-        // The file is host config in the data directory, seeded by the installer;
-        // `LUCINA_HOUSE_FACTS_DIR` names another one (F1).
+        // The file is host config the owner writes himself: `facts_dir` is the data
+        // directory unless `LUCINA_HOUSE_FACTS_DIR` names another, and the installer
+        // seeds nothing (N1, N6).
         if cfg.tools.allows("house_facts") {
             registry
                 .register(Arc::new(lucina_tools::tools::house::HouseFactsTool {
