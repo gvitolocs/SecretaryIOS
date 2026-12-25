@@ -2,17 +2,25 @@
 //!
 //! A pilot run is one fenced, pinned clone of a stranger's repository (§3-f): it
 //! is a clean clone at a fixed commit under [`lucina_delegate::config::Isolation::Locked`]
-//! — no network, capped memory/disk/PIDs — that runs only what the author ships as
-//! a test and writes `report.md`. The decision here is pure and total: given what
-//! the claim needs and what this house can run, it says either "start the pinned
-//! run" or "blocked, and this is what would unblock it". The model never gets to
-//! decide that alone (§3-f, missing point (3)).
+//! — no network, no agent state, group memory/PID/CPU caps, a per-file and a total
+//! byte cap — that runs the author's own test command. The decision here is pure
+//! and total: given what the claim needs and what this house can run, it says
+//! either "start the pinned run" or "blocked, and this is what would unblock it".
+//! The model never gets to decide that alone (§3-f, missing point (3)).
+//!
+//! What a pilot can prove is bounded by that fence, and the table below is written
+//! against the fence as it is actually built in `crates/lucina-delegate/src/sandbox.rs`:
+//! a claim about GPU behaviour cannot be tested here at all, because the locked run
+//! binds `--dev /dev` (no `/dev/dri`, no `/dev/kfd`, no `/dev/nvidia*`) and has no
+//! network to reach a served weight.
 //!
 //! The `House` facts are owned by piece P1 (`deploy/facts/lucina-house.json` +
 //! `crates/lucina-server/src/facts.rs`). This module does **not** depend on that
 //! crate module; it declares [`PilotHouse`], the narrow view of the house that
 //! `safe_to_pilot` actually reads, so the two can be built in parallel. The lead
 //! joins them with a `From<&House> for PilotHouse` (see the note on [`PilotHouse`]).
+
+use lucina_delegate::config::Isolation;
 
 /// What a pilot run would have to touch to check the claim. The caller picks this
 /// from the resolved source and the claim; `safe_to_pilot` never inspects the
@@ -54,12 +62,16 @@ pub struct PilotHouse {
 /// A pilot run that is allowed to start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PilotPlan {
-    /// Clone at a pinned commit, never the moving default branch.
-    pub pinned_clone: bool,
-    /// Network egress during the run. Always `false`: the honest target of a
-    /// pilot is no network at all (§3-f). `safe_to_pilot` never sets it `true`.
-    pub network: bool,
-    /// The artifact the run must write in its scratch dir.
+    /// The isolation the run must start under. This is not a choice to make:
+    /// `Locked` is the only kind a decision here can authorise, and it carries the
+    /// pinning, the network and the caps with it (`sandbox::prepare_pinned`,
+    /// `sandbox::pilot_command`). It replaces the old `pinned_clone`/`network`
+    /// booleans, which were `true`/`false` on every path and read like options.
+    pub isolation: Isolation,
+    /// The name the run's artifact must have in its job directory. Nothing reads it
+    /// back yet: the fenced `run` hands back stdout and stderr only, so this is the
+    /// agreed path P5 has to write and P7 has to parse, not a promise that a report
+    /// was collected.
     pub report: &'static str,
 }
 
@@ -67,7 +79,8 @@ pub struct PilotPlan {
 /// `Blocked::unblock` is the sentence the reply and the decision card show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Blocked {
-    /// A GPU run this house cannot serve yet.
+    /// A claim about GPU behaviour: no fence this piece ships can run it, so this is
+    /// never allowed, only explained. `unblock` says what the pilot would need.
     Gpu { unblock: &'static str },
     /// Needs a host install — the owner's call, never Lucina's.
     HostInstall,
@@ -80,8 +93,8 @@ pub enum Blocked {
 }
 
 impl Blocked {
-    /// What would let this run go ahead: an available weight, or the owner's
-    /// approval. Never a way to route around the fence.
+    /// What would let this run go ahead: a fence that can hold the claim's subject,
+    /// or the owner's approval. Never a way to route around the fence.
     pub fn unblock(&self) -> &str {
         match self {
             Blocked::Gpu { unblock } => unblock,
@@ -93,23 +106,29 @@ impl Blocked {
     }
 }
 
-/// The one plan a pilot run is ever allowed under: pinned clone, no network,
-/// `report.md` as the artifact. Isolation is never loosened by a decision here.
+/// The one plan a pilot run is ever allowed under: the locked fence, `report.md` as
+/// the artifact. Isolation is never loosened by a decision here.
 fn plan() -> PilotPlan {
     PilotPlan {
-        pinned_clone: true,
-        network: false,
+        isolation: Isolation::Locked,
         report: "report.md",
     }
 }
 
 /// Decide whether the claim may be tested with a fenced pilot run.
 ///
-/// `DownloadOnly` is always allowed (clone, read, run the author's own test with
-/// no network). `Gpu` is allowed only when this house can already serve the
-/// model; otherwise it is blocked naming what would unblock it. `HostInstall`,
-/// `PaidAccount`, `PublicPost` and `Credentials` are the owner's boundaries
-/// (§3-e, §3-h): they are never decided here, only surfaced as blocked.
+/// `DownloadOnly` is the only need that can be planned: clone, read, run the
+/// author's own command inside the locked fence. `Gpu` is **always blocked** — the
+/// fence this piece ships has no GPU device and no network, so a planned GPU pilot
+/// would fail for the wrong reason and its failure would be read as evidence about
+/// the claim. `HostInstall`, `PaidAccount`, `PublicPost` and `Credentials` are the
+/// owner's boundaries (§3-e, §3-h): they are never decided here, only surfaced as
+/// blocked.
+///
+/// `house` decides nothing about *whether* a pilot may start today — the answer to a
+/// GPU claim is no either way — but it changes the sentence the owner is shown: a
+/// house that cannot serve the weight needs two things, a house that can needs a
+/// different fence.
 ///
 /// Study signature was `safe_to_pilot(claim, house, needs)`; `claim` is dropped
 /// because the claim's whole effect on the decision is the `Needs` the caller
@@ -119,15 +138,20 @@ pub fn safe_to_pilot(needs: &Needs, house: &PilotHouse) -> Result<PilotPlan, Blo
     match needs {
         // A clone and a read is safe on its own: it is exactly what the fence is for.
         Needs::DownloadOnly => Ok(plan()),
-        Needs::Gpu => {
-            if house.gpu_can_run_model {
-                Ok(plan())
+        // Finding 8: `Isolation::Locked` binds `--dev /dev` and `--unshare-net`, so
+        // there is no card to run on and no gateway to fetch a weight through. A
+        // planned GPU pilot would fail on the fence and read as a verdict on the
+        // claim; the claim waits for a fence that can hold it.
+        Needs::Gpu => Err(Blocked::Gpu {
+            unblock: if house.gpu_can_run_model {
+                "a fence that binds the card: the locked pilot gets `--dev /dev` and no \
+                 network, so today no pilot run can reach a GPU — the claim needs a run \
+                 outside the fence, which is the owner's call"
             } else {
-                Err(Blocked::Gpu {
-                    unblock: "a weight this house can run (e.g. a GGUF that fits its GPU)",
-                })
-            }
-        }
+                "a weight this house can run (e.g. a GGUF that fits its GPU) *and* a fence \
+                 that binds the card: the locked pilot has no GPU device and no network"
+            },
+        }),
         // The four boundaries are the owner's, never Lucina's to cross in a pilot.
         Needs::HostInstall => Err(Blocked::HostInstall),
         Needs::PaidAccount => Err(Blocked::PaidAccount),
@@ -156,28 +180,41 @@ mod tests {
     }
 
     #[test]
-    fn download_only_is_always_allowed_and_never_network() {
+    fn download_only_is_allowed_and_the_plan_is_the_locked_fence() {
         for house in [amd_no_gguf(), gpu_ready()] {
             let p = safe_to_pilot(&Needs::DownloadOnly, &house).unwrap();
-            assert!(p.pinned_clone);
-            assert!(!p.network, "a pilot run never opens the network");
+            // The plan names the fence instead of restating its properties as options.
+            assert_eq!(p.isolation, Isolation::Locked);
             assert_eq!(p.report, "report.md");
         }
     }
 
+    /// Finding 8: the locked fence binds `--dev /dev` and `--unshare-net`, so it has
+    /// no GPU to run on. A plan for a GPU claim would be a promise the runner cannot
+    /// keep, and its failure would be read as a verdict on the owner's claim.
     #[test]
-    fn gpu_is_allowed_only_when_the_house_can_serve_it() {
-        // The subject turn: blocked until a GGUF exists.
+    fn gpu_is_blocked_even_where_the_house_can_serve_the_model() {
         let b = safe_to_pilot(&Needs::Gpu, &amd_no_gguf()).unwrap_err();
         assert!(matches!(b, Blocked::Gpu { .. }));
         assert!(
-            b.unblock().contains("weight this house can run"),
-            "names what unblocks it: {}",
+            b.unblock().contains("weight this house can run")
+                && b.unblock().contains("fence that binds the card"),
+            "names both things it needs: {}",
             b.unblock()
         );
-        // Once a serving weight exists, it is the same fence, still offline.
-        let p = safe_to_pilot(&Needs::Gpu, &gpu_ready()).unwrap();
-        assert!(!p.network && p.pinned_clone);
+        // A serving weight changes the sentence, never the answer.
+        let b = safe_to_pilot(&Needs::Gpu, &gpu_ready()).unwrap_err();
+        assert!(matches!(b, Blocked::Gpu { .. }));
+        assert!(
+            b.unblock().contains("no GPU device") || b.unblock().contains("`--dev /dev`"),
+            "{}",
+            b.unblock()
+        );
+        assert!(
+            !b.unblock().contains("weight this house can run"),
+            "this house already has one: {}",
+            b.unblock()
+        );
     }
 
     #[test]
@@ -196,7 +233,8 @@ mod tests {
     }
 
     /// The full `Needs × House` matrix (§4.6). Exactly the allowed/blocked split,
-    /// and every blocked cell states an unblock.
+    /// every blocked cell states an unblock, and every allowed cell names the one
+    /// fence — nothing here can plan its way to a looser kind.
     #[test]
     fn needs_by_house_matrix() {
         let needs = [
@@ -209,8 +247,9 @@ mod tests {
         ];
         for house in [amd_no_gguf(), gpu_ready()] {
             for need in needs {
-                let allowed = matches!(need, Needs::DownloadOnly)
-                    || (matches!(need, Needs::Gpu) && house.gpu_can_run_model);
+                // Only a clone-and-read is plannable; a GPU need is blocked too,
+                // whatever the house can serve, because the fence has no device.
+                let allowed = matches!(need, Needs::DownloadOnly);
                 let r = safe_to_pilot(&need, &house);
                 assert_eq!(
                     r.is_ok(),
@@ -219,7 +258,7 @@ mod tests {
                     house.gpu_can_run_model
                 );
                 match r {
-                    Ok(p) => assert!(!p.network, "{need:?} allowed with network on"),
+                    Ok(p) => assert_eq!(p.isolation, Isolation::Locked, "{need:?}"),
                     Err(b) => assert!(!b.unblock().is_empty(), "{need:?} blocked with no unblock"),
                 }
             }
