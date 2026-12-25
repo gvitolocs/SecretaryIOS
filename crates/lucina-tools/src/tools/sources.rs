@@ -2742,6 +2742,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_body_over_the_cap_is_refused_rather_than_quietly_cut() {
+        // The cap exists so a host cannot make this process hold an answer it will
+        // never show: the call says so, instead of answering from a prefix.
+        let srv = MockServer::start().await;
+        let base = srv.uri().to_owned();
+        Mock::given(method("GET"))
+            .and(path("/huge"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; MAX_BODY + 1_024]))
+            .mount(&srv)
+            .await;
+        let e = dial(&base, 4)
+            .get_text(&format!("{base}/huge"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "UPSTREAM_UNAVAILABLE");
+        assert!(e.0.contains("3 MB"), "the cap is named: {e}");
+    }
+
+    #[tokio::test]
     async fn the_clocks_are_ordered_and_a_stalled_fetch_times_out() {
         assert!(
             TIME_LIMIT > CALL_TIMEOUT && CALL_TIMEOUT > FETCH_TIMEOUT,
