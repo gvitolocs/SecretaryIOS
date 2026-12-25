@@ -112,15 +112,22 @@ impl FreeChain {
         req
     }
 
+    /// What one failed leg costs the owner: the leg's name, the error's class, and where the turn goes
+    /// next. Never `%err` — a provider body or a CLI's echo of the prompt would reach the log here, and
+    /// the redactor wraps the model, not the log statement (finding 12).
     fn report(err: &LlmError, from: &str, to: Option<&str>) {
         match to {
             Some(next) => tracing::warn!(
-                error = %err,
+                error = err.code(),
                 model = from,
                 next,
                 "free model failed; the next one answers"
             ),
-            None => tracing::warn!(error = %err, model = from, "no free model answered this turn"),
+            None => tracing::warn!(
+                error = err.code(),
+                model = from,
+                "no free model answered this turn"
+            ),
         }
     }
 }

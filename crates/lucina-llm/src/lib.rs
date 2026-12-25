@@ -350,6 +350,20 @@ impl LlmError {
             LlmError::NoKey | LlmError::Decode(_) => false,
         }
     }
+
+    /// The error's class alone (`"status-429"`, `"timeout"`, `"transport"`, …): what a log line says
+    /// about a failure. A provider's body and a CLI's own words ride inside [`LlmError::Status`] and
+    /// [`LlmError::Transport`], and the redactor does not pass through a log statement, so anything
+    /// printed goes through here (TC-C038 review, finding 12).
+    pub fn code(&self) -> String {
+        match self {
+            LlmError::Status { status, .. } => format!("status-{status}"),
+            LlmError::Timeout => "timeout".into(),
+            LlmError::Transport(_) => "transport".into(),
+            LlmError::Decode(_) => "decode".into(),
+            LlmError::NoKey => "no-key".into(),
+        }
+    }
 }
 
 /// What the agent loop needs from a model.
@@ -800,7 +814,7 @@ impl DeepSeek {
                     let wait = retry_after.unwrap_or_else(|| {
                         Duration::from_millis((base + jitter(base / 2 + 1)).min(10_000))
                     });
-                    tracing::warn!(provider = self.cfg.provider_label(), model, attempt = attempt + 1, wait_ms = wait.as_millis() as u64, error = %err, "model retry");
+                    tracing::warn!(provider = self.cfg.provider_label(), model, attempt = attempt + 1, wait_ms = wait.as_millis() as u64, error = err.code(), "model retry");
                     tokio::time::sleep(wait).await;
                     attempt += 1;
                 }

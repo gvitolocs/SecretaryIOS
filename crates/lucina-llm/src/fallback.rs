@@ -184,7 +184,7 @@ impl FallbackModel {
         let now = Instant::now();
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.primary_down_until = Some(now + cd);
-        s.last_reason = Some(err.to_string());
+        s.last_reason = Some(err.code());
         // One line per outage, not one per call: while a payment cooldown is open the next 402
         // would say the same thing, and the calls do not reach the primary in that time anyway.
         if Self::is_payment(err) && !s.payment.is_some_and(|until| now < until) {
@@ -193,7 +193,7 @@ impl FallbackModel {
                 target: "lucina_llm::payment",
                 primary = %self.primary_name,
                 backup = %self.backup_name,
-                error = %err,
+                error = err.code(),
                 retry_in_secs = cd.as_secs(),
                 "paid primary is out of credit: the free models answer until then"
             );
@@ -249,7 +249,7 @@ impl ChatModel for FallbackModel {
                     return Err(e);
                 }
                 tracing::warn!(
-                    error = %e,
+                    error = e.code(),
                     primary = %self.primary_name,
                     backup  = %self.backup_name,
                     "primary failed, routing to backup"
@@ -259,7 +259,7 @@ impl ChatModel for FallbackModel {
                     Ok(r) => Ok(r),
                     Err(be) => {
                         tracing::warn!(
-                            error = %be,
+                            error = be.code(),
                             backup = %self.backup_name,
                             "backup also failed"
                         );
@@ -300,7 +300,7 @@ impl ChatModel for FallbackModel {
                     return Err(e);
                 }
                 tracing::warn!(
-                    error = %e,
+                    error = e.code(),
                     primary = %self.primary_name,
                     backup  = %self.backup_name,
                     "primary streaming failed before any delta, routing to backup"

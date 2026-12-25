@@ -15,6 +15,8 @@ use lucina_llm::{
     ScriptedModel, Tier, QODER_DEFAULT_MODEL,
 };
 
+mod support;
+
 /// A fake `qodercli` that answers `from`, or fails like a quota error when `from` is `"broken"`.
 fn qoder(dir: &Path, from: &str) -> Arc<QoderFree> {
     let bin = dir.join("qodercli");
@@ -205,6 +207,47 @@ async fn the_tier_lands_on_the_qoder_leg() {
     let no_qoder = FreeChain::new(None, Vec::new());
     assert!(!no_qoder.set_tier(Tier::Hard), "nowhere to put it");
     assert_eq!(no_qoder.tier(), Tier::Standard);
+}
+
+/// A leg's failure is logged as its class, never as the provider's or the CLI's own words: a
+/// `qodercli` wrapper that echoes its stdin, or a body that quotes the owner, must not reach the log
+/// (TC-C038 review, finding 12).
+#[tokio::test]
+async fn a_failed_leg_logs_its_class_and_not_its_words() {
+    struct EchoesThePrompt;
+
+    #[async_trait::async_trait]
+    impl ChatModel for EchoesThePrompt {
+        async fn complete(&self, _: ChatRequest) -> Result<ChatResponse, LlmError> {
+            Err(LlmError::Status {
+                status: 400,
+                body: r#"{"error":"bad request","prompt":"the owner's words: apri la posta"}"#
+                    .into(),
+            })
+        }
+    }
+
+    let mistral = Arc::new(ScriptedModel::new());
+    mistral.push_text("from mistral");
+    let c = FreeChain::new(
+        None,
+        vec![
+            ("echoer", Arc::new(EchoesThePrompt) as Arc<dyn ChatModel>),
+            ("mistral", mistral as Arc<dyn ChatModel>),
+        ],
+    );
+    let (r, lines) =
+        support::with_log_lines(async { c.complete(req(Some("the-owner-secret"))).await }).await;
+    assert_eq!(r.unwrap().message.text(), "from mistral");
+    let logged = lines.join("\n");
+    assert!(
+        !logged.contains("apri la posta") && !logged.contains("bad request"),
+        "a provider's words reached the log: {logged}"
+    );
+    assert!(
+        logged.contains("status-400"),
+        "the line says nothing about what failed: {logged}"
+    );
 }
 
 #[tokio::test]
