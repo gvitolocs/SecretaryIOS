@@ -269,6 +269,23 @@ impl Inner {
         };
         crate::jev_route::log_turn_tier(tier, why, confidence, &model);
     }
+
+    /// The budget of the turn in flight (TC-C038 review, finding 4): a turn JEV judged hard gets the Qoder
+    /// hard deadline as well, because the two belong together — a 180 s CLI call inside a 90 s turn is
+    /// cancelled by the turn, so the extra time `hard` was supposed to buy never happens. One setting
+    /// decides it (`LUCINA_QODER_HARD_TIMEOUT_SECS`), and it bounds the turn rather than the reverse; a
+    /// state with no hard lane (a named paid primary, no CLI) never grows.
+    ///
+    /// Outside a turn, and for a turn nobody judged, it is `LUCINA_TURN_DEADLINE_MS`.
+    pub fn turn_deadline(&self) -> std::time::Duration {
+        let plain = self.cfg.turn_deadline;
+        match (self.turn_hard_model.as_deref(), lucina_llm::turn_tier()) {
+            (Some(_), Some(t)) if t.get() == lucina_llm::Tier::Hard => {
+                plain.max(self.cfg.qoder.hard_timeout)
+            }
+            _ => plain,
+        }
+    }
 }
 
 /// What the config decides about who answers a turn: the paid primary when the owner named one, its usage
@@ -1381,7 +1398,69 @@ mod tests {
         );
     }
 
-    /// TC-C038, finding 1: a default configuration with a paid key present holds no paid client and puts
+    /// TC-C038, finding 4: a hard turn gets time the turn actually has. The turn's budget and the CLI's hard
+    /// deadline move together, an ordinary turn keeps its own, and a state with no hard lane never grows.
+    #[tokio::test]
+    async fn a_hard_turn_gets_the_time_it_is_promised() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_data_dir(dir.path());
+        cfg.qoder.enabled = true;
+        cfg.qoder.bin = free_cli(dir.path());
+        cfg.qoder.cwd = dir.path().to_path_buf();
+        let st = AppState::build(cfg.clone(), None).unwrap();
+        // The two numbers the doc states, from one lookup each: the turn is the shorter of the pair, which
+        // is exactly why the turn has to be the one to move.
+        assert_eq!(st.cfg.turn_deadline, std::time::Duration::from_secs(90));
+        assert_eq!(
+            st.cfg.qoder.hard_timeout,
+            std::time::Duration::from_secs(180)
+        );
+        assert_eq!(st.turn_hard_model.as_deref(), Some("efficient"));
+
+        assert_eq!(
+            st.turn_deadline(),
+            std::time::Duration::from_secs(90),
+            "outside a turn there is no tier to price"
+        );
+        let judged = |tier: lucina_llm::Tier| {
+            let t = lucina_llm::TurnTier::new();
+            t.set(tier);
+            t
+        };
+        assert_eq!(
+            lucina_llm::with_turn_tier(judged(lucina_llm::Tier::Standard), async {
+                st.turn_deadline()
+            })
+            .await,
+            std::time::Duration::from_secs(90),
+            "a turn nobody judged hard buys no time"
+        );
+        let hard = lucina_llm::with_turn_tier(judged(lucina_llm::Tier::Hard), async {
+            st.turn_deadline()
+        })
+        .await;
+        assert!(
+            hard >= st.cfg.qoder.hard_timeout,
+            "the turn cancels the deadline it was raised for: {hard:?}"
+        );
+
+        // A named paid primary has no hard lane, so its turns never grow on a Qoder setting's account.
+        let mut cfg = cfg.clone();
+        cfg.model_provider = ModelProvider::DeepSeek;
+        let srv = paid_fake().await;
+        keyed(&mut cfg, &srv);
+        let st = AppState::build(cfg, None).unwrap();
+        assert_eq!(st.turn_hard_model, None);
+        assert_eq!(
+            lucina_llm::with_turn_tier(judged(lucina_llm::Tier::Hard), async {
+                st.turn_deadline()
+            })
+            .await,
+            st.cfg.turn_deadline
+        );
+    }
+
+    /// TC-C038: a default configuration with a paid key present holds no paid client and puts
     /// no request on the paid host — not a turn, not a notebook ask, not the health route's key line.
     #[tokio::test]
     async fn the_default_config_never_reaches_the_paid_host() {

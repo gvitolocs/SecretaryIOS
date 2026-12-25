@@ -60,8 +60,18 @@ DeepSeek model paid unless its name ends in `-free`.)
 
 Today `efficient` is the only Qoder lane that costs no credits, so a hard turn buys the longer deadline
 rather than a stronger weight. `LUCINA_JEV_DIFFICULTY=off` stops the question; every turn then runs the
-plain free model. `LUCINA_QODER_TIMEOUT_SECS` (default 90) is the plain one; the hard one defaults to
-180 and is never below it.
+plain free model. `LUCINA_QODER_TIMEOUT_SECS` (default 90) is the plain one; the hard one
+(`LUCINA_QODER_HARD_TIMEOUT_SECS`, default 180, bounded to 5..600 and never below the plain one) is the
+hard lane's.
+
+The turn's own budget moves with it: `Inner::turn_deadline` is `LUCINA_TURN_DEADLINE_MS` (default 90 s) for
+an ordinary turn and `max(LUCINA_TURN_DEADLINE_MS, LUCINA_QODER_HARD_TIMEOUT_SECS)` for one JEV judged hard.
+Without that the extra time is a number nobody can use — the agent loop cancelled the call at 90 s, the chain
+never reached its next leg, and the turn ended on its "time limit" outcome (`crates/lucina-server/src/chat.rs`,
+`chat/juno_turn.rs`). One setting prices the hard turn, and it bounds the turn rather than the reverse; a
+state with no hard lane (a named paid provider, or no `qodercli`) never grows on its account. A call that
+does run out of time leaves the chain's next leg its chance, and the turn its plain sentence: an empty
+answer is never what the owner reads.
 
 The credit guard outranks the tier and a pin alike: the first response that reports credits spent switches
 every later call to the free `fallback_model` and says so once (`lucina_llm::credits`). After that, `hard`
@@ -88,6 +98,7 @@ open (`payment_cooldown`). Other errors keep their cooldowns.
 
 `LUCINA_MODEL_PROVIDER`, `LUCINA_JEV_DIFFICULTY`, `LUCINA_JEV_HARD_MIN`, `LUCINA_QODER_FALLBACK`,
 `LUCINA_QODER_BIN`, `LUCINA_QODER_MODEL`, `LUCINA_QODER_MODEL_FILE`, `LUCINA_QODER_TIMEOUT_SECS`,
-`LUCINA_QODER_HARD_MODEL`, `LUCINA_QODER_HARD_TIMEOUT_SECS`. No new host, URL or secret: the free models
+`LUCINA_QODER_HARD_MODEL`, `LUCINA_QODER_HARD_TIMEOUT_SECS` (which also sets a hard turn's
+`LUCINA_TURN_DEADLINE_MS`, never shortening it). No new host, URL or secret: the free models
 are the ones already configured (`DEEPSEEK_*`, `MISTRAL_*`, `RAFFY_*`), and the CLI is the one
 `lucina-agentd` already runs.

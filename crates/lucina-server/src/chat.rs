@@ -3767,7 +3767,9 @@ async fn tools_turn(
         );
     };
     let agent_cfg = AgentConfig {
-        deadline: st.cfg.turn_deadline,
+        // The turn's own budget: longer when JEV judged it hard, so the hard lane's deadline is reachable
+        // inside the turn rather than cancelled by it (TC-C038 review, finding 4).
+        deadline: st.turn_deadline(),
         // Owner turns only: Jev's first-tool hint (TypeSafe; off without JEV_API_KEY).
         router: if mcp {
             None
