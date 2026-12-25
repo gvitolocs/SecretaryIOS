@@ -282,8 +282,9 @@ the picture's to write: a form headed "CLOSE READING:", or a screenshot of this 
 description early and pass off anything after it as small print transcribed.
 The picture reaches the subprocess as a copy in `<data-dir>/vision-qoder/<uuid>/picture.jpg` (0700
 directory, 0600 file) stripped of every image profile, so no GPS, device or capture time rides along; the
-copy is removed when the call ends, on a panic too, and what a killed run left behind is swept by the next
-picture read. Never as a path into the owner's library. That home is `<data-dir>/vision-qoder-config`: the
+copy is removed when the call ends, on a panic too. What a killed run left behind — a `SIGKILL` runs no
+cleanup — is swept when the server starts, rather than waiting for the next picture to be read. Never as a
+path into the owner's library. That home is `<data-dir>/vision-qoder-config`: the
 process is pointed at it and started inside it, after the directory was made owner-only and checked to
 belong to this user, so what it reads as configuration is nothing another account — or the picture itself
 — could have prepared. It is never a name in a shared temporary directory. The process also starts from an

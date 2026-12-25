@@ -1085,6 +1085,15 @@ impl Drop for PrivatePicture {
 /// the tool is using it.
 const PICTURE_CONFIG_DIR: &str = "vision-qoder-config";
 
+/// Take every picture copy that is on disk. Called once when the server is built (finding 9): a run that
+/// was killed — `SIGKILL`, an OOM, the cap — runs no `Drop`, and the bytes of the owner's picture would
+/// otherwise wait in the data directory for the next picture to be read. Nothing of ours can be in flight
+/// at a start, so this is safe to ask with no age at all; the copy-time sweep stays for a run that lives
+/// long enough to need it.
+pub(crate) fn sweep_picture_copies(data_dir: &Path) {
+    prune_copies(&data_dir.join("vision-qoder"), Duration::ZERO);
+}
+
 /// The picture call's own configuration home (finding 2): `qodercli` reads whatever directory it is
 /// pointed at, so it is pointed at one this process made for itself — owner-only, a real directory
 /// rather than a symlink somebody left there, and owned by the uid this server runs as. A shared
@@ -2394,6 +2403,37 @@ mod tests {
             !picture_holds_card(&st),
             "with a vision URL there is no lease of ours"
         );
+    }
+
+    /// Finding 9: a `SIGKILL` runs no `Drop`, so a picture copy of the owner's can sit in the data
+    /// directory across a restart. It is swept when the server starts, not the next time a picture
+    /// happens to be read.
+    #[test]
+    fn a_start_sweeps_what_a_killed_run_left_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vision-qoder");
+        let left = root.join("a1b2c3d4");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::write(left.join("picture.jpg"), b"a rectangle the test drew").unwrap();
+        assert_eq!(test_support::kept(&root), 1, "the leftover was not written");
+
+        let mut cfg = crate::Config::for_data_dir(dir.path());
+        cfg.model_provider = crate::ModelProvider::DeepSeek;
+        for provider in [&mut cfg.deepseek, &mut cfg.mistral, &mut cfg.raffy] {
+            provider.base_url = "http://127.0.0.1:1/v1".into();
+        }
+        let st = AppState::build(
+            cfg,
+            Some(std::sync::Arc::new(lucina_llm::ScriptedModel::new())),
+        )
+        .unwrap();
+        assert_eq!(
+            test_support::kept(&root),
+            0,
+            "a start left the owner's picture bytes on disk until the next read"
+        );
+        // A start that swept is a state that reads normally afterwards.
+        assert!(!st.share.qoder_pictures_cost.load(Ordering::Relaxed));
     }
 }
 

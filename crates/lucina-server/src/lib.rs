@@ -793,6 +793,9 @@ impl AppState {
         }
         // The owner's shared files: owner turns only, so added after the MCP registries.
         let share = crate::share::ShareRuntime::new(&cfg.share);
+        // A picture copy a killed run left in the data directory goes now, not at the next picture read:
+        // `Drop` never ran for the run that made it, and these are the owner's picture bytes (finding 9).
+        crate::share::vision::sweep_picture_copies(&cfg.data_dir);
         for tool in crate::share::tools::all(share.memory.clone()) {
             registry.register(tool).expect("attachment tools register");
         }
