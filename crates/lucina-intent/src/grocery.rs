@@ -619,6 +619,27 @@ mod tests {
         parse_grocery_intent(t).map(|g| g.intent)
     }
 
+    /// F7 (2026-12-25): the shopping parser reads the reminder predicate once, at the recall veto
+    /// above. A turn that is no reminder request — before this round and after it — is sorted the same
+    /// way, whether it reads as a recall, a purchase or a list.
+    #[test]
+    fn an_ordinary_turn_keeps_the_grocery_intent_it_had() {
+        const ORDINARY: &str = r#"
+ti ricordi quando abbiamo preso il pane?|-
+quanto pesavo prima?|-
+l'altra volta il latte era a 2 euro|-
+ho comprato il latte|grocery.purchase
+cosa c'è nella lista della spesa?|grocery.shopping_list.query
+aggiungi il latte alla lista della spesa|grocery.shopping_list.add
+vi mangler smør|grocery.shopping_list.add
+"#;
+        for line in ORDINARY.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let (t, want) = line.split_once('|').unwrap_or((line, ""));
+            let want = (want != "-").then_some(want);
+            assert_eq!(intent(t), want, "{t}");
+        }
+    }
+
     #[test]
     fn it_en_da_intents() {
         let g = parse_grocery_intent("aggiungi il latte alla lista della spesa").unwrap();
