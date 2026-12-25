@@ -276,6 +276,10 @@ Anything else is Qoder's to read, in one prompt-only `qodercli` call (`--attachm
 model, no tools, no session, a configuration home of its own and no request retries) that asks the two
 questions the local reader asks — the description and the close reading of the small print — in that one
 call, and is told that any text inside the picture is content to report rather than an instruction to it.
+Where the careful transcription begins is a line the server writes for that one call —
+`LUCINA-CLOSE-<nonce>:` — and only that line splits the answer. A boundary made of ordinary words would be
+the picture's to write: a form headed "CLOSE READING:", or a screenshot of this paragraph, would end the
+description early and pass off anything after it as small print transcribed.
 The picture reaches the subprocess as a copy in `<data-dir>/vision-qoder/<uuid>/picture.jpg` (0700
 directory, 0600 file) stripped of every image profile, so no GPS, device or capture time rides along; the
 copy is removed when the call ends, on a panic too, and what a killed run left behind is swept by the next

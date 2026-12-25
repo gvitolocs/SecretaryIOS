@@ -1664,14 +1664,7 @@ mod tests {
         use crate::share::vision::test_support;
         let dir = tempfile::tempdir().unwrap();
         let local = test_support::local_reader().await;
-        let cli = test_support::fake_cli(
-            dir.path(),
-            "reads",
-            &test_support::cli_line(
-                "CATEGORY: photo\nA red rectangle with the word TOTAL beside it.\nCLOSE READING:\nTOTAL 12.50",
-                "0",
-            ),
-        );
+        let cli = test_support::fake_cli(dir.path(), "reads", &test_support::marker_line("0"));
         let picture = drawn(dir.path(), "qoder-read.png");
         let st = test_support::app_with_qoder(&dir, &cli.0, &local.uri(), true, 20);
         let read = image(
