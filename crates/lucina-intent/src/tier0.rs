@@ -620,6 +620,41 @@ mod tests {
         );
     }
 
+    /// The `schedule_reminder` arm of `classify_tier0` and its plan, either side of the 2026-12-25
+    /// fix: the explicit forms are untouched, a clock time inside a question reaches no plan at all.
+    #[test]
+    fn the_reminder_rule_keeps_its_explicit_forms_and_loses_its_questions() {
+        for t in [
+            "alle 18:30 dentista",
+            "at 9:00 call mum",
+            "ricordami alle 17 di chiamare il dentista",
+        ] {
+            let c = classify_tier0(t, "", &s()).expect("routed");
+            assert_eq!(c.intent, "schedule_reminder", "{t}");
+            assert_eq!(
+                (c.confidence, c.needs_tools, c.reply_mode.as_str()),
+                (1.0, true, "direct"),
+                "{t}"
+            );
+            assert_eq!(
+                direct_plan(&c, t, "", &s()),
+                Some(json!({
+                    "action": "schedule_reminder",
+                    "text": "",
+                    "dueDate": "",
+                    "ack": "I will schedule that reminder now."
+                })),
+                "{t}"
+            );
+        }
+        for t in [
+            "is that the post you shared on iOS at 13:51 today?",
+            "the model card he shared on iOS at 13:51 today",
+        ] {
+            assert_ne!(intent(t).as_deref(), Some("schedule_reminder"), "{t}");
+        }
+    }
+
     #[test]
     fn plans_and_full_plan_rules() {
         let c = classify_tier0("quali promemoria ho oggi?", "", &s()).unwrap();

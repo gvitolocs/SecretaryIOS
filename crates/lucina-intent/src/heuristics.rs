@@ -636,7 +636,8 @@ pub fn looks_like_reminder_request(text: &str) -> bool {
         .test(text);
         // A clock time inside a question ("…shared on iOS at 13:51 today?") is when something
         // happened, not when to act on it (2026-12-25: it made a consult message a reminder).
-        return starts_with_time || (utf16_len(text) <= 80 && !report && !looks_like_question(text));
+        return starts_with_time
+            || (utf16_len(text) <= 80 && !report && !looks_like_question(text));
     }
     re!(
         r"^(?:\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Za-z]+\s+\d{4})\s*[—–-]\s*.+",
