@@ -224,6 +224,8 @@ on p1; the gateway key grants the same owner memory surface as the authenticated
 | `LUCINA_VISION_MODEL` | `$HOME/models/gemma-4-12b-it-qat/gemma-4-12b-it-qat-q4_0.gguf` |
 | `LUCINA_VISION_MMPROJ` | `$HOME/models/gemma-4-12b-it-qat/mmproj-gemma-4-12b-it-qat-q4_0.gguf` |
 | `LUCINA_VISION_URL` | Unset: manage a local server under `gpu-lease`. Optional already managed OpenAI-compatible endpoint (used by integration tests). |
+| `LUCINA_VISION_QODER` | Set (anything but `0`/`false`/`off`/`no`): a picture that nothing marks private is read by Qoder (`qodercli`, the free model) in one prompt-only call, before the local reader is considered. Unset: the local vision model reads every picture, as before. |
+| `LUCINA_VISION_QODER_TIMEOUT_SECS` | `20`, clamped to 1–120: how long one Qoder picture call may take. Past it the picture goes to the local reader. |
 | `LUCINA_WHISPER_BIN` | `$HOME/Projects/whisper.cpp/build/bin/whisper-cli` (gpu-lease shim). |
 | `LUCINA_WHISPER_MODEL` | `$HOME/models/whisper/ggml-large-v3.bin` |
 
@@ -234,6 +236,25 @@ Whisper reuses lucina-memo's library without changing its behaviour. Share-speci
 The managed vision server uses an 11 GB GPU lease (90 second wait), then CPU fallback. It disables
 Gemma thinking and accepts `reasoning_content` when `content` is empty. The managed process stops
 five minutes after its last image. An explicitly configured `LUCINA_VISION_URL` is managed externally.
+
+**Who reads a picture** (`read_picture` in `crates/lucina-server/src/share/vision.rs`): one decision per
+picture, made before any reader starts, and logged in one line with its reason — never with the picture's
+content or its OCR text. A picture is *private* when the owner's own words are about his secrets or ask for
+this one to stay private, when it came from a tree the secret keeper owns (`source_deny`, `scrub_dirs`, the
+built-in deny list), when its OCR text holds a credential, when its file name names one, or when it is an
+identity paper. A private picture's bytes never leave the machine: the local vision model reads it and
+nothing is handed to Qoder. Anything else is Qoder's to read, in one prompt-only `qodercli` call
+(`--attachment`, the `efficient` model, no tools, no session) that asks the two questions the local reader
+asks — the description and the close reading of the small print — in that one call. The picture reaches the
+subprocess as a copy in `<data-dir>/vision-qoder/<uuid>/picture.jpg` (0700 directory, 0600 file), removed
+when the call ends, on a panic too; never as a path into the owner's library. A Qoder that cannot take a
+picture, fails, runs past `LUCINA_VISION_QODER_TIMEOUT_SECS`, or reports credits spent leaves the picture to
+the local reader, logged once, and a call that did cost credits keeps every later picture of the process
+at home. The reading has the same shape whoever produced it (`Vision: …`, then the close reading when there
+is one, then `OCR text: …`), and the attachment record says who read it in its `reader` column: `qoder` or
+`local`. Only the local reader takes the GPU lease, so a picture Qoder read costs the card nothing — which
+is the point: the measured wait for the card (a cold start 65 s, the answer 5.8 s, the close reading 3.7 s
+on top of 0.5 s of OCR) is not paid for a picture the free model can read.
 Images are converted to JPEG at at most 1536 pixels; OCR uses eng plus ita/dan only when installed.
 PDF text is read with pure Rust; scanned PDFs use embedded DCTDecode images from the first five pages,
 with vision on the first extracted image. No external PDF renderer is needed. Office ZIP/XML extraction
