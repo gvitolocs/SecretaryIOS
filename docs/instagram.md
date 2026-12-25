@@ -279,6 +279,43 @@ Live curl checks against `100.107.164.33:8871` around 21:54–21:56 UTC (22:54�
 The gateway header was supplied to curl through stdin from the configured secret file;
 no secret or signed URL is included here. No deployment was performed.
 
+## The backend's state (2026-12-25)
+
+The backend answers `503` while it cannot refresh, and says why: `state` in its JSON body — `ok`,
+`needs_account_check`, `session_expired`, `throttled`, `no_session` — with `since` (UTC seconds; a
+number or a date). An older backend only has words, and "challenge required" reads as
+`needs_account_check` and "session expired" as `session_expired`; anything else the service cannot
+place is `unknown`. A request that answers sets the state back to `ok`. The service remembers the
+last thing it understood and logs **one line per change**, never one per request.
+
+While the state is not `ok` the service stops spending itself on the backend: a request makes one
+attempt instead of the usual three, the pages come from the store, and the only new request is
+`GET /health` on the address the service already has, **at most once a minute**
+(`UpstreamConfig::health_interval`). Real requests resume when health says the backend is ready. A
+`/health` this service cannot read is no reason to keep the owner's requests from the backend.
+
+| Route | `data` |
+|---|---|
+| `GET /backend` | `{state, since}` — always an answer, including `ok`, so a client can ask and learn it is well again |
+
+A page answer that already carries `refreshing` also carries `backend: {state, since}` while the
+state is not `ok`: the profile bundle (at its top and on `posts`), the posts/reels/stories/highlight
+pages and the highlight tray. For `ok` nothing is added, so those answers are what they were. iOS
+reads the same answers and needs no change to get the field; the web shows a quiet one-line banner on
+the Instagram screens while the state is not `ok` — what is wrong, since when, and that the pages
+shown are the saved ones — asked on entry and once a minute, so it disappears by itself.
+
+**The owner is told once.** A `needs_account_check` or `session_expired` that has stood ten minutes
+queues one notice through the same `watch.json` notices as the change notices: *"Instagram asks you to
+confirm the account in the Instagram app."* / *"The Instagram sign-in expired."* — and one more on
+recovery, *"Instagram is refreshing again."* The episode (state, `since`, whether it was told) is
+saved with the watch list, so one stretch of trouble tells once per kind even across a restart. A
+state that passes in under ten minutes says nothing, and `throttled`/`no_session`/`unknown` send no
+push (they are the banner's business, not the owner's).
+
+Not refreshing: **look at the backend's health** (`GET /v1/instagram/backend`, then the backend's own
+`/health`) before suspecting this service, its spacing or its store.
+
 ## Deploy (nezopt + p1)
 
 ```sh
