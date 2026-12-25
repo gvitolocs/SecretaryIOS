@@ -1032,10 +1032,11 @@ async fn run_turn_inner(
     reply_to: Option<String>,
     device_meta: Meta,
 ) -> Result<Value, ApiError> {
-    // A turn starts on the plain free lane (TC-C038): the tier is this turn's to raise, and a turn that
-    // never asks Jev (a fast spoken route, a turn that stops before the classifier) must not run on the
-    // one the turn before it left behind. Silent here; the classifier's line says what it decided.
-    st.clear_turn_tier();
+    // A turn starts on the plain free lane (TC-C038): the tier belongs to this turn's own cell, which
+    // `context::classify` raises when JEV says `hard`, so a turn that never asks Jev (a fast spoken
+    // route, a turn that stops before the classifier) cannot run on the one another turn was judged for.
+    // Nothing is cleared afterwards, because nothing outlives the scope (TC-C038 review, finding 3).
+    // Silent here; the classifier's line says what it decided.
     let owner_text = existing
         .as_ref()
         .map_or_else(|| message.clone(), |s| s.owner_text.clone());
@@ -1043,8 +1044,9 @@ async fn run_turn_inner(
         Some(o) => crate::planner::reply_language_line(&o.recent, &o.recent_key, &owner_text),
         None => crate::planner::reply_language_line(&st.recent, &session, &owner_text),
     };
-    crate::planner::TURN_LANG
-        .scope(
+    lucina_llm::with_turn_tier(
+        lucina_llm::TurnTier::new(),
+        crate::planner::TURN_LANG.scope(
             line,
             run_turn_scoped(
                 st,
@@ -1059,8 +1061,9 @@ async fn run_turn_inner(
                 reply_to,
                 device_meta,
             ),
-        )
-        .await
+        ),
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]

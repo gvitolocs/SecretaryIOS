@@ -6,15 +6,16 @@
 //! [`FallbackModel`](crate::FallbackModel), which the owner has to ask for by name.
 //!
 //! Every leg is called with `model: None`: a model name written for one provider must not reach
-//! another. The tier JEV gave the turn rides on the Qoder leg ([`QoderFree::set_tier`]), which is
-//! where it decides between the plain lane and the hard one.
+//! another. The tier JEV gave the turn rides on the turn itself ([`with_turn_tier`](crate::
+//! with_turn_tier)), which is where the Qoder leg reads it when it decides between the plain lane and
+//! the hard one.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::{
-    should_fallback, ChatModel, ChatRequest, ChatResponse, LlmError, QoderFree, Tier, UsageTotals,
+    should_fallback, ChatModel, ChatRequest, ChatResponse, LlmError, QoderFree, UsageTotals,
 };
 
 /// One leg of the chain: the name it logs under, free of whatever the turn asked for.
@@ -79,21 +80,6 @@ impl FreeChain {
     /// Every leg's name, in the order a turn asks them.
     pub fn names(&self) -> Vec<&'static str> {
         self.legs().iter().map(|l| l.name).collect()
-    }
-
-    /// Sets the tier of the turn in flight on the Qoder leg; `false` when the chain has none.
-    pub fn set_tier(&self, tier: Tier) -> bool {
-        match self.qoder.as_ref() {
-            Some(q) => {
-                q.set_tier(tier);
-                true
-            }
-            None => false,
-        }
-    }
-
-    pub fn tier(&self) -> Tier {
-        self.qoder.as_ref().map_or(Tier::Standard, |q| q.tier())
     }
 
     /// Usage totals of the model the chain asks first, for the health route.

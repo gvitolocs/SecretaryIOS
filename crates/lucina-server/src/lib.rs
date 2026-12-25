@@ -247,26 +247,27 @@ impl Inner {
         }
     }
 
-    /// The tier JEV gave this turn, put on the model that runs it and said once (TC-C038): the free
-    /// chain's Qoder leg carries it, so `hard` runs on the hard lane under a longer deadline and
-    /// anything else on the plain one. `why` is what decided it (`jev_route::tier_of`), and the line
-    /// names the model that now answers. Every turn calls this, judged or not, so the tier of one turn
-    /// never outlives it; with two turns in flight at once the leg holds the last one set.
+    /// The tier JEV gave this turn, written on the turn's own cell and said once (TC-C038): the Qoder leg
+    /// of the free chain reads it from the turn, so `hard` runs on the hard lane under a longer deadline and
+    /// anything else on the plain one. `why` is what decided it (`jev_route::tier_of`), and the line names
+    /// the model that now answers.
+    ///
+    /// The cell belongs to the turn, so a call outside one — the read-only `/jev/route` replay, a test —
+    /// has nothing to write and the tier is reported without being applied to any turn in flight
+    /// (TC-C038 review, finding 3).
     pub fn set_turn_tier(&self, tier: lucina_llm::Tier, why: &str, confidence: Option<f64>) {
-        let applied = self.free.as_ref().is_some_and(|f| f.set_tier(tier));
-        let model = match (applied, tier, self.turn_hard_model.as_deref()) {
-            (true, lucina_llm::Tier::Hard, Some(h)) => h.to_owned(),
+        if let Some(t) = lucina_llm::turn_tier() {
+            t.set(tier);
+        }
+        let model = match tier {
+            lucina_llm::Tier::Hard => self
+                .turn_hard_model
+                .as_deref()
+                .unwrap_or(&self.turn_model)
+                .to_owned(),
             _ => self.turn_model.clone(),
         };
         crate::jev_route::log_turn_tier(tier, why, confidence, &model);
-    }
-
-    /// The turn's lane back to the plain free one, without a line: every turn starts here, and only the
-    /// classifier's answer gets a line to say it (see [`Self::set_turn_tier`]).
-    pub fn clear_turn_tier(&self) {
-        if let Some(f) = self.free.as_ref() {
-            f.set_tier(lucina_llm::Tier::Standard);
-        }
     }
 }
 
@@ -1312,6 +1313,33 @@ mod tests {
         bin
     }
 
+    /// A `qodercli` that answers with the lane it was handed under `-m`, so a test can see which one ran.
+    /// `slow` holds it long enough for two turns to be in flight at once.
+    fn laned_cli(dir: &std::path::Path, slow: bool) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = dir.join("qodercli");
+        std::fs::write(
+            &bin,
+            format!(
+                concat!(
+                    "#!/bin/sh\n",
+                    "cat >/dev/null\n",
+                    "model=unknown\n",
+                    "while [ $# -gt 0 ]; do\n",
+                    "    [ \"$1\" = \"-m\" ] && model=\"$2\"\n",
+                    "    shift\n",
+                    "done\n",
+                    "{}\n",
+                    "printf '{{\"result\":\"%s\",\"is_error\":false,\"total_credits\":0}}' \"$model\"\n"
+                ),
+                if slow { "sleep 0.4" } else { "" }
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
     /// TC-C038: a DeepSeek that is configured, keyed and reachable is still never asked under the
     /// default provider. Nothing else free is set up here, so the turn is told plainly that no model
     /// answered, and the paid server sees no request at all.
@@ -1369,7 +1397,8 @@ mod tests {
     }
 
     /// TC-C038: naming a paid provider puts it first, with the free chain behind it, and the tier of a
-    /// turn has no lanes to choose between there: the paid model answers under its own name either way.
+    /// turn has no lanes to choose between there: the paid model answers under its own name, and the tier
+    /// stays on the turn that was judged for it.
     #[tokio::test]
     async fn a_named_paid_provider_answers_with_the_free_chain_behind_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1394,44 +1423,125 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.message.text(), "the paid provider answered");
-        st.set_turn_tier(lucina_llm::Tier::Hard, "jev_hard", Some(0.9));
+        let turn = lucina_llm::TurnTier::new();
+        let r = lucina_llm::with_turn_tier(turn.clone(), async {
+            st.set_turn_tier(lucina_llm::Tier::Hard, "jev_hard", Some(0.9));
+            st.model.complete(lucina_llm::ChatRequest::default()).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(r.message.text(), "the paid provider answered");
         assert_eq!(
-            st.free.as_ref().unwrap().tier(),
+            turn.get(),
             lucina_llm::Tier::Hard,
-            "the tier rides on the chain that stands behind it"
+            "the turn keeps the tier it was judged"
         );
-        st.clear_turn_tier();
-        assert_eq!(st.free.as_ref().unwrap().tier(), lucina_llm::Tier::Standard);
     }
 
-    /// TC-C038: the tier a turn is given is the chain's Qoder leg's, and a state with no chain (a test's
-    /// own model) has nothing to put it on: setting it says nothing and changes nothing.
+    /// TC-C038, finding 3: the tier is the turn's own cell, never the shared model's. A judgement made
+    /// outside a turn — the read-only `/jev/route` replay — lands nowhere, and the next turn starts plain.
     #[tokio::test]
-    async fn the_tier_lands_on_the_chain_and_a_test_model_has_none() {
+    async fn a_tier_judged_outside_a_turn_lands_nowhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_data_dir(dir.path());
+        cfg.qoder.enabled = true;
+        cfg.qoder.bin = laned_cli(dir.path(), false);
+        cfg.qoder.cwd = dir.path().to_path_buf();
+        cfg.qoder.hard_model = "the-hard-lane".into();
+        let st = AppState::build(cfg.clone(), None).unwrap();
+        assert!(
+            lucina_llm::turn_tier().is_none(),
+            "a server state is not a turn"
+        );
+
+        st.set_turn_tier(lucina_llm::Tier::Hard, "replay", Some(0.95));
+        let turn = lucina_llm::TurnTier::new();
+        let r = lucina_llm::with_turn_tier(
+            turn.clone(),
+            st.model.complete(lucina_llm::ChatRequest::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            r.model, "efficient",
+            "a replay's tier outlived the replay into the next turn"
+        );
+
+        // The same write inside a turn reaches that turn's own call: the classifier runs after the turn
+        // started, which is why this is a cell and not a value carried in.
+        let r = lucina_llm::with_turn_tier(turn.clone(), async {
+            st.set_turn_tier(lucina_llm::Tier::Hard, "jev_hard", Some(0.95));
+            st.model.complete(lucina_llm::ChatRequest::default()).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(r.model, "the-hard-lane");
+        assert_eq!(turn.get(), lucina_llm::Tier::Hard);
+
+        // And it ends with the turn: a call made outside one has no tier to read, so the lane this turn
+        // ran on cannot be the next one's starting point.
+        assert!(
+            lucina_llm::turn_tier().is_none(),
+            "the turn's tier outlived the turn"
+        );
+    }
+
+    /// TC-C038, finding 3: two turns in flight at once, judged differently. Each one's model call runs on
+    /// the lane its own verdict chose, and neither leaves a lane behind for the next.
+    #[tokio::test]
+    async fn two_turns_in_flight_keep_their_own_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_data_dir(dir.path());
+        cfg.qoder.enabled = true;
+        cfg.qoder.bin = laned_cli(dir.path(), true);
+        cfg.qoder.cwd = dir.path().to_path_buf();
+        cfg.qoder.hard_model = "the-hard-lane".into();
+        let st = AppState::build(cfg, None).unwrap();
+        assert_eq!(st.turn_hard_model.as_deref(), Some("the-hard-lane"));
+
+        let hard = lucina_llm::TurnTier::new();
+        let plain = lucina_llm::TurnTier::new();
+        let (a, b) = tokio::join!(
+            lucina_llm::with_turn_tier(hard.clone(), async {
+                st.set_turn_tier(lucina_llm::Tier::Hard, "jev_hard", Some(0.9));
+                st.model.complete(lucina_llm::ChatRequest::default()).await
+            }),
+            lucina_llm::with_turn_tier(plain.clone(), async {
+                st.set_turn_tier(lucina_llm::Tier::Standard, "not_hard", Some(0.9));
+                st.model.complete(lucina_llm::ChatRequest::default()).await
+            }),
+        );
+        assert_eq!(a.unwrap().model, "the-hard-lane");
+        assert_eq!(
+            b.unwrap().model,
+            "efficient",
+            "the turn judged plain ran on the turn judged hard"
+        );
+        assert_eq!(hard.get(), lucina_llm::Tier::Hard);
+        assert_eq!(plain.get(), lucina_llm::Tier::Standard);
+    }
+
+    /// TC-C038: a state with no chain — a test's own model — has no lanes to choose between: the tier is
+    /// still the turn's, and the call answers the same either way.
+    #[tokio::test]
+    async fn a_test_model_has_no_lanes_to_choose() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::for_data_dir(dir.path());
         cfg.qoder.enabled = true;
         cfg.qoder.bin = free_cli(dir.path());
         cfg.qoder.cwd = dir.path().to_path_buf();
-        let st = AppState::build(cfg.clone(), None).unwrap();
-        st.set_turn_tier(lucina_llm::Tier::Hard, "jev_hard", Some(0.95));
-        assert_eq!(st.free.as_ref().unwrap().tier(), lucina_llm::Tier::Hard);
-        assert_eq!(
-            st.free.as_ref().unwrap().qoder().unwrap().tier(),
-            lucina_llm::Tier::Hard
-        );
-
         let scripted = Arc::new(lucina_llm::ScriptedModel::new());
         scripted.push_text("scripted answer");
         let st = AppState::build(cfg, Some(scripted)).unwrap();
         assert!(st.free.is_none(), "the test's model runs alone");
-        st.set_turn_tier(lucina_llm::Tier::Hard, "jev_hard", Some(0.95));
-        st.clear_turn_tier();
-        let r = st
-            .model
-            .complete(lucina_llm::ChatRequest::default())
-            .await
-            .unwrap();
+        let turn = lucina_llm::TurnTier::new();
+        let r = lucina_llm::with_turn_tier(turn.clone(), async {
+            st.set_turn_tier(lucina_llm::Tier::Hard, "jev_hard", Some(0.95));
+            st.model.complete(lucina_llm::ChatRequest::default()).await
+        })
+        .await
+        .unwrap();
         assert_eq!(r.message.text(), "scripted answer");
+        assert_eq!(turn.get(), lucina_llm::Tier::Hard);
     }
 }

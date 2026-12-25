@@ -11,8 +11,8 @@
 //! the tier below: once the lane has charged, nothing runs on it again.
 //!
 //! **Tier**: [`Tier::Hard`] is what JEV says of a turn it judges difficult (the server asks once per
-//! turn and calls [`QoderFree::set_tier`]). A hard turn runs on `hard_model` under a longer
-//! deadline; in this tree `efficient` is the only Qoder model that costs no credits, so the tier
+//! turn and writes the answer into the turn's [`TurnTier`] cell). A hard turn runs on `hard_model` under
+//! a longer deadline; in this tree `efficient` is the only Qoder model that costs no credits, so the tier
 //! normally buys the deadline, not a stronger weight.
 
 use std::path::PathBuf;
@@ -54,8 +54,8 @@ fn refused_once(name: &str, from: &str) -> bool {
         .insert(format!("{from}:{}", name.trim().to_ascii_lowercase()))
 }
 
-/// How hard JEV judged a turn (`lucina-jev`'s `difficulty` question), as the server sets it on the
-/// turn's model once per turn with [`QoderFree::set_tier`].
+/// How hard JEV judged a turn (`lucina-jev`'s `difficulty` question), as the server writes it once per
+/// turn into the turn's [`TurnTier`] cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tier {
     Simple,
@@ -91,6 +91,50 @@ impl Tier {
             Tier::Hard => 2,
         }
     }
+}
+
+tokio::task_local! {
+    static TURN_TIER: TurnTier;
+}
+
+/// The tier of the turn in flight: a cell the turn's classifier writes and the model calls it makes read.
+///
+/// A cell rather than a value carried into the scope because the verdict arrives *after* the turn has
+/// started, and one turn is many calls deep. A cell on the shared client would do neither: the next
+/// classify would overwrite a turn already in flight, and a read-only route that judges a text would
+/// leave its tier on the model until some turn came along (TC-C038 review, finding 3).
+#[derive(Clone, Debug, Default)]
+pub struct TurnTier(Arc<AtomicU8>);
+
+impl TurnTier {
+    /// A turn's own cell, on the plain lane until its classifier says otherwise.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self) -> Tier {
+        Tier::from_byte(self.0.load(Ordering::Relaxed))
+    }
+
+    pub fn set(&self, tier: Tier) {
+        self.0.store(tier.byte(), Ordering::Relaxed);
+    }
+}
+
+/// Runs `fut` as one turn of this tier: every model call it makes, however deep and in whichever task it
+/// spawns, reads the tier from this cell rather than from the client. The scope's own type is tokio's and
+/// stays unnamed.
+pub fn with_turn_tier<F: std::future::Future>(
+    tier: TurnTier,
+    fut: F,
+) -> impl std::future::Future<Output = F::Output> {
+    TURN_TIER.scope(tier, fut)
+}
+
+/// The cell of the turn in flight, or `None` when this is not a turn: such a call runs on the plain free
+/// lane, and a verdict about it has nowhere to be written.
+pub fn turn_tier() -> Option<TurnTier> {
+    TURN_TIER.try_with(|t| t.clone()).ok()
 }
 
 /// Linux caps a single argv string at 128 KiB (`MAX_ARG_STRLEN`); a 60+ tool turn can blow past
@@ -246,16 +290,11 @@ pub struct QoderFree {
     /// Latched to `true` once the lane model is found to charge credits; suppresses credit use
     /// for every subsequent call.
     force_efficient: AtomicBool,
-    /// The current turn's [`Tier`], written by the server once per turn (`Self::set_tier`).
-    tier: AtomicU8,
 }
 
 impl std::fmt::Debug for QoderFree {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("QoderFree")
-            .field("cfg", &self.cfg)
-            .field("tier", &self.tier())
-            .finish()
+        f.debug_struct("QoderFree").field("cfg", &self.cfg).finish()
     }
 }
 
@@ -265,7 +304,6 @@ impl QoderFree {
             cfg,
             usage: Arc::new(UsageTotals::default()),
             force_efficient: AtomicBool::new(false),
-            tier: AtomicU8::new(0),
         }
     }
 
@@ -276,15 +314,6 @@ impl QoderFree {
     /// Is the CLI there to run at all? A chain skips a Qoder that is not.
     pub fn available(&self) -> bool {
         self.cfg.is_available()
-    }
-
-    /// What the turn in flight is worth: a hard turn gets `hard_model` and a longer deadline.
-    pub fn set_tier(&self, tier: Tier) {
-        self.tier.store(tier.byte(), Ordering::Relaxed);
-    }
-
-    pub fn tier(&self) -> Tier {
-        Tier::from_byte(self.tier.load(Ordering::Relaxed))
     }
 
     fn resolve_model(&self, request: &ChatRequest, tier: Tier) -> String {
@@ -606,7 +635,9 @@ impl QoderFree {
 impl ChatModel for QoderFree {
     async fn complete(&self, request: ChatRequest) -> Result<ChatResponse, LlmError> {
         let started = std::time::Instant::now();
-        let tier = self.tier();
+        // The turn's own tier, from the cell its classifier wrote: a call that is not part of a turn, or
+        // a turn nobody judged, runs on the plain lane.
+        let tier = turn_tier().map(|t| t.get()).unwrap_or_default();
         let chosen_model = self.resolve_model(&request, tier);
         let timeout = if tier == Tier::Hard {
             self.cfg.hard_timeout

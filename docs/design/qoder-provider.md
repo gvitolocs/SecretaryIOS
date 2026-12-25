@@ -43,6 +43,11 @@ same timeout and failure handling (`crates/lucina-server/src/jev_route.rs`). It 
 | `simple`, `standard`, JEV down, the question off, an unknown word | the free Qoder model, the plain deadline |
 | `hard` at or above `LUCINA_JEV_HARD_MIN` (default `0.7`) | `LUCINA_QODER_HARD_MODEL` under `LUCINA_QODER_HARD_TIMEOUT_SECS` |
 
+The tier belongs to the turn, not to the model: `run_turn` opens the turn with its own `TurnTier` cell
+(`lucina_llm::with_turn_tier`), the classifier writes that cell, and the Qoder leg reads it when it picks a
+lane. So two turns in flight keep their own lanes, a turn that stops before the classifier starts plain, and
+the read-only `POST /jev/route` replay — which judges a text without running a turn — sets nothing anywhere.
+
 `LUCINA_QODER_HARD_MODEL` defaults to `efficient`. A name from the paid list (`ultimate`, `performance`,
 `auto`) is never handed to the CLI at all — not from `LUCINA_QODER_MODEL`, not from the lane file, not from
 the hard tier's name, not from a request's own `model`: the refusal is one warning line per place that says

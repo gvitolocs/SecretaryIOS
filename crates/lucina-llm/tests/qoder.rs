@@ -8,8 +8,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use lucina_llm::{
-    paid_qoder_model, ChatModel, ChatRequest, FunctionCall, LlmError, Message, QoderConfig,
-    QoderFree, Role, Tier, Tool, ToolCall, DEFAULT_HARD_TIMEOUT, QODER_DEFAULT_MODEL,
+    paid_qoder_model, turn_tier, with_turn_tier, ChatModel, ChatRequest, FunctionCall, LlmError,
+    Message, QoderConfig, QoderFree, Role, Tier, Tool, ToolCall, TurnTier, DEFAULT_HARD_TIMEOUT,
+    QODER_DEFAULT_MODEL,
 };
 
 mod support;
@@ -77,6 +78,14 @@ printf '{{"result":"%s","is_error":false,"total_credits":{credits}}}\n' "$model"
 
 fn plain(text: &str) -> String {
     format!(r#"cat >/dev/null; echo '{{"result":"{text}","is_error":false,"total_credits":0}}'"#)
+}
+
+/// A turn judged so by JEV: the tier belongs to the turn, so a test says it here rather than putting it
+/// on the client (TC-C038 review, finding 3).
+fn judged(tier: Tier) -> TurnTier {
+    let t = TurnTier::new();
+    t.set(tier);
+    t
 }
 
 // ---------------------------------------------------------------- plain text
@@ -675,14 +684,18 @@ async fn credit_guard_outranks_the_hard_tier_and_logs_once() {
     let mut c = qoder_cfg_sh(d.path(), &echo_model("0.5"));
     c.hard_model = "ultimate".into();
     let q = QoderFree::new(c);
-    q.set_tier(Tier::Hard);
-    let (answers, logged) = support::with_target_count("lucina_llm::credits", async {
-        let mut v = Vec::new();
-        for _ in 0..3 {
-            v.push(q.complete(req()).await.unwrap().message.text().to_owned());
-        }
-        v
-    })
+    let hard = TurnTier::new();
+    hard.set(Tier::Hard);
+    let (answers, logged) = support::with_target_count(
+        "lucina_llm::credits",
+        with_turn_tier(hard, async {
+            let mut v = Vec::new();
+            for _ in 0..3 {
+                v.push(q.complete(req()).await.unwrap().message.text().to_owned());
+            }
+            v
+        }),
+    )
     .await;
     assert_eq!(
         answers,
@@ -785,8 +798,9 @@ async fn a_paid_lane_name_is_refused_wherever_it_is_written() {
     let mut c = qoder_cfg_sh(d.path(), &echo_model("0"));
     c.hard_model = "auto".into();
     let q = QoderFree::new(c);
-    q.set_tier(Tier::Hard);
-    let (answers, lines) = support::with_log_lines(async {
+    let hard = TurnTier::new();
+    hard.set(Tier::Hard);
+    let (answers, lines) = support::with_log_lines(with_turn_tier(hard, async {
         let mut v = Vec::new();
         for _ in 0..3 {
             v.push(
@@ -799,7 +813,7 @@ async fn a_paid_lane_name_is_refused_wherever_it_is_written() {
             );
         }
         v
-    })
+    }))
     .await;
     assert_eq!(answers, ["efficient"; 3], "the hard tier's paid lane ran");
     assert_eq!(
@@ -846,15 +860,46 @@ async fn hard_tier_selects_the_hard_model() {
         ..ChatRequest::default()
     };
 
-    assert_eq!(q.tier(), Tier::Standard, "a fresh lane has not been judged");
-    assert_eq!(q.complete(req()).await.unwrap().message.text(), "efficient");
-    q.set_tier(Tier::Hard);
-    assert_eq!(
-        q.complete(req()).await.unwrap().message.text(),
-        "stronger-free"
+    assert!(
+        turn_tier().is_none(),
+        "a call outside a turn has no tier to read, so none may be stored on the client"
     );
-    q.set_tier(Tier::Simple);
-    assert_eq!(q.complete(req()).await.unwrap().message.text(), "efficient");
+    assert_eq!(
+        with_turn_tier(TurnTier::new(), q.complete(req()))
+            .await
+            .unwrap()
+            .message
+            .text(),
+        "efficient",
+        "a turn nobody judged is on the plain lane"
+    );
+    assert_eq!(
+        with_turn_tier(judged(Tier::Hard), q.complete(req()))
+            .await
+            .unwrap()
+            .message
+            .text(),
+        "stronger-free",
+        "the turn judged hard runs on the hard lane"
+    );
+    assert_eq!(
+        with_turn_tier(judged(Tier::Simple), q.complete(req()))
+            .await
+            .unwrap()
+            .message
+            .text(),
+        "efficient",
+        "`simple` runs the plain lane"
+    );
+    assert_eq!(
+        with_turn_tier(TurnTier::new(), q.complete(req()))
+            .await
+            .unwrap()
+            .message
+            .text(),
+        "efficient",
+        "the hard turn above left nothing behind"
+    );
 }
 
 /// What the hard tier buys when there is only one free model: the longer deadline, not a bigger weight.
@@ -876,11 +921,14 @@ async fn hard_tier_runs_under_the_longer_deadline() {
     };
 
     let q = QoderFree::new(c.clone());
-    let e = q.complete(req()).await.unwrap_err();
+    let e = with_turn_tier(TurnTier::new(), q.complete(req()))
+        .await
+        .unwrap_err();
     assert!(matches!(e, LlmError::Timeout), "{e}");
 
-    q.set_tier(Tier::Hard);
-    let r = q.complete(req()).await.unwrap();
+    let r = with_turn_tier(judged(Tier::Hard), q.complete(req()))
+        .await
+        .unwrap();
     assert_eq!(r.message.text(), "late but fine");
 }
 
@@ -892,12 +940,14 @@ async fn pinned_lane_beats_the_hard_tier() {
     c.model = Some("pinned".into());
     c.hard_model = "stronger-free".into();
     let q = QoderFree::new(c);
-    q.set_tier(Tier::Hard);
     assert_eq!(
-        q.complete(ChatRequest {
-            messages: vec![Message::user("hi")],
-            ..ChatRequest::default()
-        })
+        with_turn_tier(
+            judged(Tier::Hard),
+            q.complete(ChatRequest {
+                messages: vec![Message::user("hi")],
+                ..ChatRequest::default()
+            })
+        )
         .await
         .unwrap()
         .message

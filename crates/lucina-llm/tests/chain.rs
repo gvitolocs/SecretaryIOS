@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lucina_llm::{
-    ChatModel, ChatRequest, ChatResponse, FreeChain, LlmError, Message, QoderConfig, QoderFree,
-    ScriptedModel, Tier, QODER_DEFAULT_MODEL,
+    turn_tier, with_turn_tier, ChatModel, ChatRequest, ChatResponse, FreeChain, LlmError, Message,
+    QoderConfig, QoderFree, ScriptedModel, Tier, TurnTier, QODER_DEFAULT_MODEL,
 };
 
 mod support;
@@ -193,28 +193,132 @@ async fn a_missing_cli_is_not_a_leg() {
     assert_eq!(c.behind(), Vec::<&str>::new());
 }
 
-/// The tier rides on the Qoder leg and is readable without a turn in flight.
+/// A `qodercli` that answers with the lane it was handed, so a test can see which one the turn ran on.
+fn qoder_lanes(dir: &Path, hard: &str) -> Arc<QoderFree> {
+    let bin = dir.join("qodercli");
+    std::fs::write(
+        &bin,
+        r#"#!/bin/sh
+cat >/dev/null
+model=unknown
+while [ $# -gt 0 ]; do
+    if [ "$1" = "-m" ]; then model="$2"; fi
+    shift
+done
+printf '{"result":"%s","is_error":false,"total_credits":0}\n' "$model"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    QoderFree::new(QoderConfig {
+        enabled: true,
+        bin,
+        model: None,
+        model_file: None,
+        fallback_model: QODER_DEFAULT_MODEL.into(),
+        hard_model: hard.into(),
+        timeout: Duration::from_secs(20),
+        hard_timeout: Duration::from_secs(40),
+        cwd: dir.to_path_buf(),
+    })
+    .into()
+}
+
+/// The tier belongs to the turn: the chain and its CLI leg hold none of their own, a call outside a turn
+/// runs the plain lane, and a call inside one runs the lane that turn was judged (TC-C038, finding 3).
 #[tokio::test]
-async fn the_tier_lands_on_the_qoder_leg() {
+async fn the_tier_lands_on_the_turn_and_not_on_the_chain() {
     let d = tempfile::tempdir().unwrap();
-    let q = qoder(d.path(), "ok");
+    let q = qoder_lanes(d.path(), "the-hard-lane");
     let c = chain(
         q.clone(),
         Arc::new(ScriptedModel::new()),
         Arc::new(ScriptedModel::new()),
     );
-    assert_eq!(c.tier(), Tier::Standard);
-    assert!(c.set_tier(Tier::Hard));
-    assert_eq!(c.tier(), Tier::Hard);
+
+    assert!(
+        turn_tier().is_none(),
+        "a chain is not a turn: it holds no tier of its own"
+    );
     assert_eq!(
-        q.tier(),
-        Tier::Hard,
-        "the CLI leg holds it, not the wrapper"
+        c.complete(req(None)).await.unwrap().message.text(),
+        QODER_DEFAULT_MODEL
     );
 
-    let no_qoder = FreeChain::new(None, Vec::new());
-    assert!(!no_qoder.set_tier(Tier::Hard), "nowhere to put it");
-    assert_eq!(no_qoder.tier(), Tier::Standard);
+    let hard = TurnTier::new();
+    hard.set(Tier::Hard);
+    let got = with_turn_tier(hard.clone(), c.complete(req(None)))
+        .await
+        .unwrap();
+    assert_eq!(got.message.text(), "the-hard-lane");
+    assert_eq!(hard.get(), Tier::Hard, "the turn keeps what it was given");
+}
+
+/// Two turns in flight at once, judged differently: each call gets its own tier, and neither one leaves
+/// a lane behind for the next (the process-global cell did exactly that).
+#[tokio::test]
+async fn two_turns_at_once_keep_their_own_tier() {
+    let d = tempfile::tempdir().unwrap();
+    // Slow enough that both calls are in flight when either is judged.
+    let bin = d.path().join("qodercli");
+    std::fs::write(
+        &bin,
+        r#"#!/bin/sh
+cat >/dev/null
+model=unknown
+while [ $# -gt 0 ]; do
+    if [ "$1" = "-m" ]; then model="$2"; fi
+    shift
+done
+sleep 0.5
+printf '{"result":"%s","is_error":false,"total_credits":0}\n' "$model"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let q: Arc<QoderFree> = QoderFree::new(QoderConfig {
+        enabled: true,
+        bin,
+        model: None,
+        model_file: None,
+        fallback_model: QODER_DEFAULT_MODEL.into(),
+        hard_model: "the-hard-lane".into(),
+        timeout: Duration::from_secs(20),
+        hard_timeout: Duration::from_secs(40),
+        cwd: d.path().to_path_buf(),
+    })
+    .into();
+    let c = chain(
+        q,
+        Arc::new(ScriptedModel::new()),
+        Arc::new(ScriptedModel::new()),
+    );
+
+    let hard = TurnTier::new();
+    let plain = TurnTier::new();
+    hard.set(Tier::Hard);
+    let (a, b) = tokio::join!(
+        with_turn_tier(hard.clone(), c.complete(req(None))),
+        with_turn_tier(plain.clone(), c.complete(req(None))),
+    );
+    assert_eq!(a.unwrap().message.text(), "the-hard-lane");
+    assert_eq!(
+        b.unwrap().message.text(),
+        QODER_DEFAULT_MODEL,
+        "the turn judged hard took the other turn's lane"
+    );
+    assert_eq!((hard.get(), plain.get()), (Tier::Hard, Tier::Standard));
+
+    // A third turn, judged after the two above, starts on the plain lane: nothing outlived them.
+    let third = TurnTier::new();
+    assert_eq!(
+        with_turn_tier(third.clone(), c.complete(req(None)))
+            .await
+            .unwrap()
+            .message
+            .text(),
+        QODER_DEFAULT_MODEL
+    );
 }
 
 /// A leg's failure is logged as its class, never as the provider's or the CLI's own words: a

@@ -779,7 +779,9 @@ async fn route(
             Ok(ok(job.public()))
         }
         // Routing diagnostics (calibration, drift): what tier 0, Jev and the live router make of a
-        // text. Reads only (no turn, no timeline, no memory); not forwarded by secretary-server.
+        // text. Reads only (no turn, no timeline, no memory); not forwarded by secretary-server. It
+        // judges the text the way a turn would and writes the tier nowhere: outside a turn there is no
+        // cell to write it on, so no later turn runs on the lane this replay was judged for.
         (Some("jev"), Some("route")) => {
             only(&["POST"])?;
             let body = read_json(body, MAX_BODY_BYTES).await?;
