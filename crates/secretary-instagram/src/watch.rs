@@ -248,6 +248,88 @@ pub struct Notice {
     pub at: i64,
 }
 
+/// How long the backend has to be waiting on its owner before he is told (TC-C052). A refusal that
+/// clears in a minute is not his business; one that has stood for ten is.
+pub const OWNER_NOTICE_SECS: i64 = 600;
+
+/// What the backend's state means for the owner: it needs him, or it is refreshing again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendAlert {
+    NeedsOwner,
+    Recovered,
+}
+
+impl BackendAlert {
+    pub fn text(&self, state: &str) -> String {
+        match self {
+            BackendAlert::NeedsOwner => match state {
+                "session_expired" => "The Instagram sign-in expired".to_string(),
+                _ => "Instagram asks you to confirm the account in the Instagram app".to_string(),
+            },
+            BackendAlert::Recovered => "Instagram is refreshing again".to_string(),
+        }
+    }
+}
+
+/// The stretch the backend has been waiting on its owner, and whether he was told about it. Kept in
+/// `watch.json`, so a restart does not tell him twice about the same thing (TC-C052).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BackendEpisode {
+    /// The state it waits on; `""` when nothing is pending.
+    pub state: String,
+    /// When that state began (UTC seconds), as the backend said or as we first heard it.
+    pub since: i64,
+    /// The owner was told about this stretch.
+    pub told: bool,
+}
+
+/// Fold what the backend says into the episode: `Some` when that means a notice now. At most one of
+/// each per stretch: the ten minutes are counted from `since`, and a state that only changes its
+/// name for the same problem does not tell again (TC-C052).
+pub fn note_backend_state(
+    ep: &mut BackendEpisode,
+    state: &str,
+    since: i64,
+    now: i64,
+) -> Option<BackendAlert> {
+    if state == "ok" {
+        let owed = ep.told;
+        *ep = BackendEpisode::default();
+        return owed.then_some(BackendAlert::Recovered);
+    }
+    if !backend_needs_owner(state) {
+        // throttled, no_session, unknown: the apps say it; it is not something the owner is asked
+        // to do, and it does not end a stretch that is waiting on him.
+        return None;
+    }
+    if ep.state != state || ep.since != since {
+        // The same problem under another name, or a backend that stamps every refusal with the
+        // clock: the stretch began when we first heard of it, not now.
+        let since = if backend_needs_owner(&ep.state) {
+            ep.since.min(since)
+        } else {
+            since
+        };
+        let told = ep.told;
+        *ep = BackendEpisode {
+            state: state.to_string(),
+            since,
+            told,
+        };
+    }
+    if ep.told || now - since < OWNER_NOTICE_SECS {
+        return None;
+    }
+    ep.told = true;
+    Some(BackendAlert::NeedsOwner)
+}
+
+/// The two states the owner can do something about.
+fn backend_needs_owner(state: &str) -> bool {
+    state == "needs_account_check" || state == "session_expired"
+}
+
 /// The owner's choices from the app (`/v1/instagram/watch-settings`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -264,6 +346,9 @@ struct State {
     notices: Vec<Notice>,
     #[serde(default)]
     settings: Settings,
+    /// The backend's stretch of waiting on its owner (TC-C052).
+    #[serde(default)]
+    backend: BackendEpisode,
 }
 
 #[derive(Debug)]
@@ -391,6 +476,27 @@ impl WatchStore {
                 at: now,
             })
         });
+    }
+
+    /// Fold the backend's state in and queue what it means for the owner: one notice when it has
+    /// been waiting on him for ten minutes, one when it is refreshing again, never a second of
+    /// either for the same stretch (TC-C052). Answers the alert queued, if any.
+    pub fn note_backend(&self, state: &str, since: i64, now: i64) -> Option<BackendAlert> {
+        self.with(|s| {
+            let alert = note_backend_state(&mut s.backend, state, since, now)?;
+            // It is about the service, not one account: the notice routes to the plugin's screen.
+            let (kind, stamp) = match alert {
+                BackendAlert::NeedsOwner => (state, s.backend.since),
+                BackendAlert::Recovered => ("ok", now),
+            };
+            s.notices.push(Notice {
+                key: format!("instagram:backend:{kind}:{stamp}"),
+                text: alert.text(state),
+                route: "/instagram".into(),
+                at: now,
+            });
+            Some(alert)
+        })
     }
 
     pub fn notices(&self) -> Vec<Notice> {
@@ -676,5 +782,122 @@ mod tests {
         assert!(fresh.list().is_empty());
         // Nothing is written while the state is unknown: the empty list stays in memory.
         assert!(!dir.path().join("other.json").exists());
+    }
+
+    // ---- the backend waiting on its owner (TC-C052) ---------------------------------------------------------
+
+    #[test]
+    fn the_owner_hears_of_a_refusal_only_once_it_has_stood_ten_minutes() {
+        let mut ep = BackendEpisode::default();
+        assert_eq!(note_backend_state(&mut ep, "needs_account_check", 1_000, 1_000), None);
+        assert_eq!(note_backend_state(&mut ep, "needs_account_check", 1_000, 1_599), None);
+        assert_eq!(
+            note_backend_state(&mut ep, "needs_account_check", 1_000, 1_600),
+            Some(BackendAlert::NeedsOwner)
+        );
+        assert_eq!(ep.told, true, "the minute it turns ten is the minute he is told");
+    }
+
+    #[test]
+    fn one_stretch_tells_once_and_the_end_of_it_once_more() {
+        let mut ep = BackendEpisode::default();
+        note_backend_state(&mut ep, "session_expired", 1_000, 1_700).unwrap();
+        // The same stretch, however often it is folded and however the backend stamps it.
+        assert_eq!(note_backend_state(&mut ep, "session_expired", 1_000, 5_000), None);
+        assert_eq!(note_backend_state(&mut ep, "session_expired", 4_000, 9_000), None);
+        // A different name for the same problem is the same stretch: no second notice.
+        assert_eq!(note_backend_state(&mut ep, "needs_account_check", 6_000, 9_000), None);
+        // Back to well: the one recovery notice.
+        assert_eq!(note_backend_state(&mut ep, "ok", 9_500, 9_500), Some(BackendAlert::Recovered));
+        assert_eq!(note_backend_state(&mut ep, "ok", 9_600, 9_600), None, "and no repeat");
+        // A new stretch tells again, once.
+        note_backend_state(&mut ep, "session_expired", 10_000, 11_000).unwrap();
+        assert_eq!(note_backend_state(&mut ep, "session_expired", 10_000, 12_000), None);
+    }
+
+    #[test]
+    fn a_stretch_keeps_the_earliest_time_it_was_heard_at() {
+        let mut ep = BackendEpisode::default();
+        // A backend that stamps every refusal with its clock must not postpone the notice for ever.
+        note_backend_state(&mut ep, "needs_account_check", 1_000, 1_100);
+        assert_eq!(note_backend_state(&mut ep, "session_expired", 9_000, 9_050), None);
+        assert_eq!(ep.since, 1_000);
+        assert_eq!(
+            note_backend_state(&mut ep, "session_expired", 9_100, 1_700),
+            Some(BackendAlert::NeedsOwner)
+        );
+    }
+
+    #[test]
+    fn a_state_that_is_not_the_owner_s_business_says_nothing() {
+        let mut ep = BackendEpisode::default();
+        for state in ["throttled", "no_session", "unknown"] {
+            assert_eq!(note_backend_state(&mut ep, state, 1_000, 99_000), None, "{state}");
+            assert_eq!(ep, BackendEpisode::default(), "{state} leaves nothing pending");
+        }
+        // It does not end a stretch that is waiting on him, and it owes no recovery notice.
+        note_backend_state(&mut ep, "needs_account_check", 1_000, 1_700).unwrap();
+        assert_eq!(note_backend_state(&mut ep, "throttled", 2_000, 2_000), None);
+        assert_eq!(ep.state, "needs_account_check");
+        assert_eq!(note_backend_state(&mut ep, "ok", 3_000, 3_000), Some(BackendAlert::Recovered));
+    }
+
+    #[test]
+    fn the_words_say_what_to_do() {
+        assert_eq!(
+            BackendAlert::NeedsOwner.text("needs_account_check"),
+            "Instagram asks you to confirm the account in the Instagram app"
+        );
+        assert_eq!(
+            BackendAlert::NeedsOwner.text("session_expired"),
+            "The Instagram sign-in expired"
+        );
+        assert_eq!(BackendAlert::Recovered.text("ok"), "Instagram is refreshing again");
+    }
+
+    #[test]
+    fn the_store_queues_one_notice_per_stretch_and_a_restart_remembers_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("watch.json");
+        let store = WatchStore::open(Some(p.clone())).unwrap();
+        assert!(store.note_backend("needs_account_check", 1_000, 1_000).is_none());
+        assert_eq!(store.notices().len(), 0, "ten minutes have not passed");
+        store.note_backend("needs_account_check", 1_000, 1_700).unwrap();
+        let told = store.notices();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].text, "Instagram asks you to confirm the account in the Instagram app");
+        assert_eq!(told[0].route, "/instagram");
+        assert_eq!(told[0].key, "instagram:backend:needs_account_check:1000");
+        assert_eq!(store.note_backend("needs_account_check", 1_000, 4_000), None);
+        assert_eq!(store.notices().len(), 1, "one per stretch");
+        // A restart does not tell him twice about the same stretch.
+        let again = WatchStore::open(Some(p.clone())).unwrap();
+        assert_eq!(again.notices().len(), 1, "the queue survives");
+        assert!(again.note_backend("needs_account_check", 1_000, 9_000).is_none());
+        assert_eq!(again.notices().len(), 1);
+        // And the recovery tells once, then is quiet.
+        again.note_backend("ok", 9_500, 9_500).unwrap();
+        assert_eq!(again.notices().len(), 2);
+        assert_eq!(again.notices()[1].text, "Instagram is refreshing again");
+        assert!(again.note_backend("ok", 9_600, 9_600).is_none());
+        assert_eq!(again.notices().len(), 2);
+    }
+
+    #[test]
+    fn a_watch_file_of_an_older_version_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("watch.json");
+        std::fs::write(
+            &p,
+            b"{\"accounts\":{\"natgeo\":{\"username\":\"natgeo\",\"autoSave\":true}}} ",
+        )
+        .unwrap();
+        let store = WatchStore::open(Some(p)).unwrap();
+        assert_eq!(store.list().len(), 1);
+        assert_eq!(store.note_backend("session_expired", 1_000, 1_000), None);
+        assert_eq!(
+            store.note_backend("session_expired", 1_000, 1_700),
+            Some(BackendAlert::NeedsOwner)
+        );
     }
 }
