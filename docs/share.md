@@ -263,6 +263,15 @@ text or in its name, a payment card, IBAN or personal number in its text, a one-
 paper, or a bank, tax, payslip, medical, contract or travel paper. A private picture's bytes never leave the
 machine and nothing is handed to Qoder.
 
+The rules read text, so the honest residual is where there is no text to read. A picture that reached this
+machine as a document — a `.pdf`, `.doc`, `.ppt`, `.xls`, `.pages` name — and gave up nothing at all from
+text recognition is kept home: an empty reading from a page is a scan we could not check, not a page with
+nothing on it. A *photograph* whose OCR finds no words is still just a photograph, and goes; which means a
+paper shot at an angle and named `IMG_4471.JPG` is decided by the cloud model's own care rather than by
+these rules, the same way a QR or barcode is decided by nobody at all — no decoder runs here, so a code
+drawn as squares carries no digits for a rule to match. That is the residual of reading pictures in the
+cloud at all, and it is why the origin, not the content, is the load-bearing rule.
+
 Anything else is Qoder's to read, in one prompt-only `qodercli` call (`--attachment`, the `efficient`
 model, no tools, no session, a configuration home of its own and no request retries) that asks the two
 questions the local reader asks — the description and the close reading of the small print — in that one

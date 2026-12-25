@@ -629,6 +629,14 @@ fn privacy(
     if !ocr_ok {
         return Some("the picture could not be read here");
     }
+    // Every rule below reads the text. A page of a document whose text recognition returned nothing at
+    // all is therefore a scan we could not check, not a page with nothing on it, and the empty string
+    // would answer "nothing marks it private" for the one picture type that is always about the owner
+    // (finding 7). A photograph with no words in it — a landscape, a plate of pasta — is not that, and
+    // still goes, which is what the switch is for.
+    if ocr.trim().is_empty() && names_a_document(name) {
+        return Some("the picture could not be read here");
+    }
     if crate::owner_secrets::is_secret_command(note) || crate::owner_secrets::secret_talk(note) {
         return Some("the owner's words are about his secrets");
     }
@@ -872,6 +880,18 @@ const PERSONAL_DOC_WORDS: &[&str] = &[
     "carta d'imbarco",
     "travel itinerary",
 ];
+
+/// The names a document is saved under, as opposed to the names a camera gives a photograph. Text
+/// recognition that comes back empty for one of these means the scan gave no text, not that the page holds
+/// none (finding 7).
+const DOCUMENT_SUFFIXES: &[&str] = &[
+    ".pdf", ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx", ".pages",
+];
+
+fn names_a_document(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    DOCUMENT_SUFFIXES.iter().any(|s| lower.ends_with(s))
+}
 
 fn names_a_personal_document(name: &str, ocr: &str) -> bool {
     let text = format!("{name} {ocr}")
@@ -3476,6 +3496,70 @@ mod picture_tests {
             choose_reader(&st, &jpg, "", "p9.png", "", true, true).reason,
             "Qoder cannot read pictures here"
         );
+    }
+
+    /// Finding 7: an OCR run that read nothing from a document is a check that did not happen, and every
+    /// content rule answers "nothing private" against an empty string. A photograph with no words in it is
+    /// not that, and still goes.
+    #[tokio::test]
+    async fn a_document_that_yielded_no_text_is_not_read_in_the_cloud() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_reader().await;
+        let (cli, log) = fake_cli(dir.path(), "qodercli", &cli_line(QODER_ANSWER, "0"));
+        let st = app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let jpg = picture(dir.path());
+        // A page of a document, photographed at an angle: text recognition exited 0 and said nothing.
+        let p = read_picture(
+            &st,
+            &jpg,
+            &jpg,
+            "what did I spend",
+            "scan001.pdf",
+            "",
+            true,
+            true,
+            ShareTiming::silent(),
+        )
+        .await;
+        assert_eq!(
+            p.reader,
+            Reader::Local,
+            "a scan whose text never arrived went to the cloud unread and unchecked"
+        );
+        assert_eq!(calls(&log), 0, "an unchecked document was offered to Qoder");
+        // The same empty reading on a picture that simply has no words: the switch is for this.
+        let p = read_picture(
+            &st,
+            &jpg,
+            &jpg,
+            "what is this",
+            "IMG_0411.jpg",
+            "",
+            true,
+            true,
+            ShareTiming::silent(),
+        )
+        .await;
+        assert_eq!(
+            p.reader,
+            Reader::Qoder,
+            "a textless photo was read as a document"
+        );
+        assert_eq!(calls(&log), 1);
+        // A document whose text did arrive is judged by that text, as it was.
+        let p = read_picture(
+            &st,
+            &jpg,
+            &jpg,
+            "what did I spend",
+            "scan002.pdf",
+            "TOTAL 12.50",
+            true,
+            true,
+            ShareTiming::silent(),
+        )
+        .await;
+        assert_eq!(p.reader, Reader::Qoder);
     }
 
     /// Finding 4: one failure that does not repeat is one picture's bad luck. A Transport — a CLI that
