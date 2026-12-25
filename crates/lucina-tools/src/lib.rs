@@ -362,6 +362,18 @@ pub struct Ctx {
     /// only then; otherwise they become proposals in Links. Off unless the caller says so.
     pub owner_turn: bool,
     effects: Mutex<Vec<Effect>>,
+    /// The call [`agent::execute`] is running now: the budget it was given, and what it
+    /// started that outlives it. `None` outside a loop call.
+    call: Mutex<CallState>,
+}
+
+/// What the tool loop tells a call, and what the call leaves behind for the cut path.
+#[derive(Default)]
+struct CallState {
+    budget: Option<Duration>,
+    /// A hand-over this call started (a delegation's job id): work that runs on after the
+    /// call itself is cut, and the only thing the cut path can report from the job store.
+    handover: Option<String>,
 }
 
 impl Ctx {
@@ -375,6 +387,7 @@ impl Ctx {
             confirmed: false,
             owner_turn: false,
             effects: Mutex::new(Vec::new()),
+            call: Mutex::new(CallState::default()),
         }
     }
 
@@ -393,6 +406,36 @@ impl Ctx {
     pub fn with_origin(mut self, origin: Origin) -> Self {
         self.origin = origin;
         self
+    }
+
+    /// [`agent::execute`] is starting a call: this is the time it was actually given, and
+    /// anything the previous call left behind stops counting (TC-C037 §2.4).
+    pub(crate) fn begin_call(&self, budget: Duration) {
+        *self.call.lock().unwrap_or_else(|e| e.into_inner()) = CallState {
+            budget: Some(budget),
+            handover: None,
+        };
+    }
+
+    /// The time the tool loop gave the call in flight. `None`: this call was not made
+    /// through [`agent::execute`], so nothing shorter that it must fit is known.
+    pub fn call_budget(&self) -> Option<Duration> {
+        self.call.lock().unwrap_or_else(|e| e.into_inner()).budget
+    }
+
+    /// This call started work that outlives it (a delegation's job id), so a path that lost
+    /// the call can report the work from the job store instead of from prose.
+    pub fn note_handover(&self, job_id: &str) {
+        self.call.lock().unwrap_or_else(|e| e.into_inner()).handover = Some(job_id.to_owned());
+    }
+
+    /// The hand-over of the call in flight, if it started one.
+    pub fn handover(&self) -> Option<String> {
+        self.call
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handover
+            .clone()
     }
 
     pub fn push_effect(&self, e: Effect) {
@@ -468,6 +511,18 @@ pub trait Tool: Send + Sync {
     /// machine, so a tool whose work takes minutes says so.
     fn time_limit(&self, _args: &Value) -> std::time::Duration {
         agent::PER_TOOL_TIMEOUT
+    }
+    /// The same limit, with the turn in hand: a tool whose work is bounded by live
+    /// configuration (the delegation engine) overrides this one instead of a constant.
+    fn call_time_limit(&self, args: &Value, _ctx: &Ctx) -> std::time::Duration {
+        self.time_limit(args)
+    }
+    /// The loop cut this call off. A tool that started work outliving the call reports it
+    /// here from the store it owns — `Some` is what the model gets instead of the cut, and
+    /// only for work this call really started. `None` (the default): nothing is known, so
+    /// the cut is said as a cut.
+    async fn after_cut(&self, _ctx: &Ctx) -> Option<Value> {
+        None
     }
     /// Declared money movement: such a tool is refused by the registry.
     fn moves_money(&self) -> bool {

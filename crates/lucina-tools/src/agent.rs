@@ -27,6 +27,9 @@ use crate::{is_denied_name, Ctx, Origin, Registry, ToolError};
 pub const MAX_ROUNDS: usize = 6;
 const MAX_TOOL_OUTPUT_CHARS: usize = 8000;
 pub const PER_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a cut call gets to say what it started ([`crate::Tool::after_cut`]) before the loop
+/// writes the plain cut instead. The turn's own deadline is never waited past for it.
+const CUT_ANSWER_GRACE: Duration = Duration::from_secs(1);
 /// The note of the request after the tool rounds, unless
 /// [`AgentConfig::last_round_note`] replaces it.
 pub const SUMMARY_NOTE: &str = "The tool rounds of this turn are used up. Answer now without calling tools: say plainly what was done and what was not, using only the tool results above.";
@@ -358,8 +361,11 @@ pub async fn execute(
             summary,
         );
     }
-    let limit = tool.time_limit(&args);
+    let limit = tool.call_time_limit(&args, ctx);
     let budget = timeout.min(limit);
+    // The call is told the budget it was really given (TC-C037 §2.4): a tool that waits for
+    // something plans inside this number, not inside a constant of its own.
+    ctx.begin_call(budget);
     let mut context = json!({"tool": name});
     if let Some(action) = args.get("action").and_then(Value::as_str) {
         context["action"] = json!(action);
@@ -368,24 +374,51 @@ pub async fn execute(
         Ok(Ok(v)) => (true, v),
         Ok(Err(e)) => (false, e.to_json()),
         Err(_) => {
-            let err = ToolError::diag(
-                "TOOL_TIMEOUT",
-                format!(
-                    "the CALL to `{name}` was cut off at {}s: that is this tool's own time budget, not the work's. Anything it started elsewhere (a delegation, a background job) keeps running and reports on its own — it did NOT time out, and nothing here says the task, research or job failed or was cut short.",
-                    budget.as_secs()
-                ),
-            )
-            .with_context(context)
-            .with_hint(format!(
-                "Never call the task or a running job \"timed out\": read the result back first (the matching get/list tool, or the delegation jobs tool) — the work may still be going or may already have landed. Reissue `{name}` with smaller or fewer arguments only if that shows nothing came back."
-            ));
-            (false, err.to_json())
+            // The call lost its race with the clock. If it had already handed work over
+            // somewhere, the tool can say so from the store that holds the work: that answer
+            // is the truth of the turn, and it is data, not a promise about the future.
+            match tokio::time::timeout(CUT_ANSWER_GRACE, tool.after_cut(ctx)).await {
+                Ok(Some(v)) => {
+                    tracing::warn!(
+                        tool = name,
+                        ms = budget.as_millis(),
+                        "tool cut; the tool's own report of what it started"
+                    );
+                    (true, v)
+                }
+                Ok(None) => (false, cut_diagnostic(name, budget, context)),
+                Err(_) => {
+                    tracing::warn!(
+                        tool = name,
+                        "the cut report of a tool itself went past its grace"
+                    );
+                    (false, cut_diagnostic(name, budget, context))
+                }
+            }
         }
     };
     // A tool result goes to the model, the timeline and Honcho: whatever a
     // tool or an upstream echoed back, no secret value leaves this point.
     lucina_secrets::redactor().redact_json(&mut output);
     (ok, output, summary)
+}
+
+/// The text of a call the loop cut off. It says only what this point knows: the call ended,
+/// and nothing here has looked at what it started (TC-C037 §2.5, D4).
+fn cut_diagnostic(name: &str, budget: Duration, context: Value) -> Value {
+    // Rounded up: a call cut with half a second left was not cut "at 0s".
+    let secs = budget.as_millis().div_ceil(1000);
+    ToolError::diag(
+        "TOOL_TIMEOUT",
+        format!(
+            "the CALL to `{name}` was cut off at its own budget of {secs}s. That is the time this call had, nothing about the work: what it did may have finished, may still be going, or may never have started, and anything it handed to another machine (a delegation, a background job) may still report on its own — this point does not know either way."
+        ),
+    )
+    .with_context(context)
+    .with_hint(
+        "Read the result back where it is kept before you say either way (`delegation_jobs` for an ask-* or delegate call, the matching get/list tool for a tool that has one). Where nothing can be read back, say plainly that this attempt did not finish and what you do instead. Never promise the owner an answer the read-back does not show.",
+    )
+    .to_json()
 }
 
 /// The AI-first error of a call to a tool that is not registered: an empty
@@ -1354,15 +1387,121 @@ mod diag_tests {
         assert_eq!(out["context"]["action"], "wait");
         let err = out["error"].as_str().unwrap();
         assert!(err.contains("cut off"), "{err}");
-        // TC-C037 §2.5: a tool timeout must not read as "the task timed out".
+        // TC-C037 §2.5: the text states only what this point knows. A call cut with 50 ms left
+        // was not cut "at 0s", and nothing here has looked at what the call started, so the
+        // sentence may not claim a job exists (or that it is still going).
         assert!(err.contains("the CALL to"), "{err}");
-        assert!(err.contains("did NOT time out"), "{err}");
-        let hint = out["hint"].as_str().unwrap();
+        assert!(err.contains("budget of 1s"), "{err}");
+        assert!(err.contains("does not know either way"), "{err}");
         assert!(
-            hint.contains("Never call the task or a running job"),
+            !err.contains("did NOT time out") && !err.contains("keeps running"),
+            "{err}"
+        );
+        // An ordinary tool (a web search, a device command) is covered too: the hint sends the
+        // model to the read-back, and never asks it to keep the owner in the dark.
+        let hint = out["hint"].as_str().unwrap();
+        assert!(hint.contains("Read the result back"), "{hint}");
+        assert!(hint.contains("delegation_jobs"), "{hint}");
+        assert!(hint.contains("the matching get/list tool"), "{hint}");
+        assert!(
+            !hint.contains("say nothing") && !hint.contains("do not tell the owner"),
             "{hint}"
         );
-        assert!(hint.contains("read the result back first"), "{hint}");
+    }
+
+    /// A tool that hands work to another machine and then hangs: when the loop cuts it, the
+    /// answer the model sees is the tool's own report of the started job, not the clock text
+    /// (TC-C037 §2.5, review F3).
+    struct HandsThenHangs;
+    #[async_trait::async_trait]
+    impl Tool for HandsThenHangs {
+        fn name(&self) -> &'static str {
+            "diag_handover"
+        }
+        fn description(&self) -> &'static str {
+            "starts a job, then never finishes"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn side_effect(&self) -> SideEffect {
+            SideEffect::None
+        }
+        async fn call(&self, _: Value, ctx: &Ctx) -> ToolResult {
+            ctx.note_handover("abcdef01");
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(json!({}))
+        }
+        async fn after_cut(&self, ctx: &Ctx) -> Option<Value> {
+            ctx.handover()
+                .map(|id| json!({"status": "running", "jobId": id}))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_call_reports_the_work_it_handed_over() {
+        let mut reg = Registry::new();
+        reg.register(Arc::new(HandsThenHangs)).unwrap();
+        let (ok, out, _) = execute(
+            &reg,
+            "diag_handover",
+            json!({}),
+            &ctx(),
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(ok, "the cut path answered with the job: {out}");
+        assert_eq!(out["status"], "running");
+        assert_eq!(out["jobId"], "abcdef01");
+        assert!(!out.to_string().contains("TOOL_TIMEOUT"), "{out}");
+    }
+
+    /// The budget a call is told is the one the loop really gave it: the smaller of what the
+    /// turn has left and what the tool asked for (review F1).
+    struct AsksForTen;
+    #[async_trait::async_trait]
+    impl Tool for AsksForTen {
+        fn name(&self) -> &'static str {
+            "diag_budget"
+        }
+        fn description(&self) -> &'static str {
+            "reports the budget it was given"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn side_effect(&self) -> SideEffect {
+            SideEffect::None
+        }
+        fn time_limit(&self, _: &Value) -> Duration {
+            Duration::from_secs(10)
+        }
+        async fn call(&self, _: Value, ctx: &Ctx) -> ToolResult {
+            Ok(json!({
+                "asked": 10_000,
+                "given": ctx.call_budget().map(|b| b.as_millis() as u64),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_is_told_the_budget_the_loop_gave_it() {
+        let mut reg = Registry::new();
+        reg.register(Arc::new(AsksForTen)).unwrap();
+        let (_, out, _) = execute(
+            &reg,
+            "diag_budget",
+            json!({}),
+            &ctx(),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            out["given"], 5_000,
+            "the turn's 5s binds, not the 10s asked for"
+        );
+        // Outside a loop call there is no budget to plan against, and the tool is told so.
+        assert_eq!(ctx().call_budget(), None);
     }
 
     #[tokio::test]
