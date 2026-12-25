@@ -599,10 +599,11 @@ pub fn looks_like_reminder_list(text: &str) -> bool {
         && !re!(r"^(?:\d{4}-\d{2}-\d{2}|\d{1,2}\s+[a-z]+\s+\d{4})\s*[—–-]", "i").test(text.trim())
 }
 
-/// A message that *names* a reminder, or a timer, in so many words: the explicit forms of
-/// [`looks_like_reminder_request`]. Kept apart because naming a reminder wins over any punctuation —
-/// "puoi ricordarmi alle 18:00 di pagare la bolletta?" is a request wearing a question mark, and
-/// losing it is worse than mis-guessing one (2026-12-25, TC-C044 review F1).
+/// A message that *names* a reminder, or a timer, or an appointment to put in the calendar, in so
+/// many words: the explicit forms of [`looks_like_reminder_request`]. Kept apart because naming a
+/// reminder wins over any punctuation — "puoi ricordarmi alle 18:00 di pagare la bolletta?" is a
+/// request wearing a question mark, and losing it is worse than mis-guessing one (2026-12-25,
+/// TC-C044 review F1).
 pub fn names_a_reminder(text: &str) -> bool {
     looks_like_timer(text)
         || re!(
@@ -615,6 +616,45 @@ pub fn names_a_reminder(text: &str) -> bool {
         || (re!(r"(?<![\p{L}\p{N}_])promemoria(?![\p{L}\p{N}_])", "i").test(text)
             && re!(r"\b(?:alle|at)\s+\d{1,2}[:.]\d{2}\b", "i").test(text)
             && !names_a_reminder_change(text))
+        // An appointment put in the calendar at an hour names one the same way: "aggiungi in
+        // calendario dentista domani alle 9:30 e cosa c'è in lista?" asks for the appointment and,
+        // after it, for the list. The second ask must not read the whole message as a question
+        // (2026-12-25, TC-C044 fix round 2).
+        || (names_a_calendar_add(text)
+            && re!(r"\b(?:alle|at)\s+\d{1,2}[:.]\d{2}\b", "i").test(text)
+            && !names_a_reminder_change(text)
+            && !looks_like_a_report(text))
+}
+
+/// An explicit put-it-in-the-calendar wording, in Italian, English or Danish: "aggiungi in
+/// calendario", "add dentist to my calendar", "sæt tandlæge i kalenderen". The calendar word alone is
+/// not one — "cosa ho in calendario domani?" asks about the calendar he already has.
+pub fn names_a_calendar_add(text: &str) -> bool {
+    re!(
+        r"(?<![\p{L}\p{N}_])(?:aggiungi|aggiunga|aggiungete|aggiungere|metti|metta|mettete|mettere|inserisci|inserisca|inserite|inserire)(?![\p{L}\p{N}_])[^.!?\n]{0,24}\b(?:in|al|nel|sul)\b\s+calendario\b",
+        "i"
+    )
+    .test(text)
+        || re!(
+            r"(?<![\p{L}\p{N}_])(?:add|put|place|insert)(?![\p{L}\p{N}_])[^.!?\n]{0,30}\b(?:to|in|into|on)\b\s+(?:the\s+|my\s+|our\s+)?calendar\b",
+            "i"
+        )
+        .test(text)
+        || re!(
+            r"(?<![\p{L}\p{N}_])(?:føj|tilføj|sæt|læg|indskriv)(?![\p{L}\p{N}_])[^.!?\n]{0,30}\b(?:i|til|på)\b\s+(?:min\s+|mit\s+)?kalenderen\b",
+            "i"
+        )
+        .test(text)
+}
+
+/// A past around a clock time: the message says when something happened ("he shared it at 13:51"),
+/// not when to act on it.
+fn looks_like_a_report(text: &str) -> bool {
+    re!(
+        r"(?<![\p{L}\p{N}_])(?:applied|fixed|did|done|was|were|happened|finished|started|restarted|deployed|added|returned|since|ho|abbiamo|hai|è stato|sono stat[oi]|fatto|risolto|sistemato|applicato|finito|shared|posted|published|sent|said|wrote|asked|told|ha (?:condivis|pubblicat|dett|scritt|mess|inviat)[oaie]|condivis[oa]|pubblicat[oa]|inviat[oa]|dett[oa]|scritt[oa]|chiest[oa]|var|blev|havde|sendte|skrev|spurgte)(?![\p{L}\p{N}_])",
+        "i"
+    )
+    .test(text)
 }
 
 /// A text that asks something rather than asking for something done, in either of two shapes, each
@@ -661,11 +701,7 @@ pub fn looks_like_reminder_request(text: &str) -> bool {
         // D5(i) relative clause ("take the pills that arrive at 18:00"): not built (TC-C044 report 2).
         let trimmed = text.trim();
         let starts_with_time = re!(r"^(?:alle|at)\s+\d{1,2}[:.]\d{2}\b", "i").test(trimmed);
-        let report = re!(
-            r"(?<![\p{L}\p{N}_])(?:applied|fixed|did|done|was|were|happened|finished|started|restarted|deployed|added|returned|since|ho|abbiamo|hai|è stato|sono stat[oi]|fatto|risolto|sistemato|applicato|finito|shared|posted|published|sent|said|wrote|asked|told|ha (?:condivis|pubblicat|dett|scritt|mess|inviat)[oaie]|condivis[oa]|pubblicat[oa]|inviat[oa]|dett[oa]|scritt[oa]|chiest[oa]|var|blev|havde|sendte|skrev|spurgte)(?![\p{L}\p{N}_])",
-            "i"
-        )
-        .test(text);
+        let report = looks_like_a_report(text);
         // A clock time inside a question ("…shared on iOS at 13:51 today?") is when something
         // happened, not when to act on it (2026-12-25: it made a consult message a reminder).
         return starts_with_time
@@ -916,15 +952,54 @@ mod tests {
         assert!(looks_like_reminder_request(named));
         assert!(looks_like_actionable(named));
         assert!(looks_like_complex(named, &fast));
-        // The one parity-corpus case whose decision this round changes. The two vetoes above the
-        // reminder term do not fire on it, so `actionable` and `complex` follow the predicate.
+        // The parity-corpus case of the last round's §4, a reminder request again: an explicit
+        // add-to-the-calendar hour with a second ask after it names a reminder, so the two vetoes
+        // above the reminder term and the question gate never read it, and both readers follow it.
         let moved = "aggiungi in calendario dentista domani alle 9:30 e cosa c è in lista?";
         assert!(!looks_like_conversational_advice(moved));
         assert!(!looks_like_education_or_study(moved));
-        assert!(!looks_like_reminder_request(moved));
-        assert!(!looks_like_actionable(moved));
-        assert!(!looks_like_complex(moved, &fast));
+        assert!(looks_like_reminder_request(moved));
+        assert!(looks_like_actionable(moved));
+        assert!(looks_like_complex(moved, &fast));
         assert!(looks_like_complex(moved, &Settings::default()));
+    }
+
+    /// TC-C044 fix round 2 (F5): the message the last round left diverging is a scheduling request —
+    /// it puts an appointment with an hour in the calendar and asks for the list after it — so its
+    /// calendar wording counts as naming a reminder and the question gate never reads it. A question
+    /// about the calendar he has, a past about one, and a calendar wording with no hour do not.
+    #[test]
+    fn an_appointment_put_in_the_calendar_names_a_reminder() {
+        for t in [
+            "aggiungi in calendario dentista domani alle 9:30 e cosa c'è in lista?",
+            "aggiungi in calendario dentista domani alle 9:30 e cosa c è in lista?",
+            "add the dentist to my calendar at 09:30, and what is on the list?",
+            "sæt tandlæge i kalenderen at 09:30, hvad ellers?",
+        ] {
+            assert!(names_a_calendar_add(t), "{t}");
+            assert!(names_a_reminder(t), "{t}");
+            assert!(!looks_like_question(t), "{t}");
+            assert!(looks_like_reminder_request(t), "{t}");
+        }
+        for t in [
+            // His calendar, not a new entry.
+            "cosa ho in calendario domani?",
+            "what's on my calendar this week?",
+            "hvad har jeg i kalenderen i morgen",
+            "cosa c è nella nota craftit-meeting e cosa ho domani in calendario?",
+            // He asks whether the appointment went in: a past, not a request.
+            "hai messo il dentista in calendario alle 9:30?",
+            // No hour: the calendar parser's, not a reminder.
+            "aggiungi in calendario",
+            "add to my calendar tomorrow",
+        ] {
+            assert!(!names_a_reminder(t), "{t}");
+            assert!(!looks_like_reminder_request(t), "{t}");
+        }
+        // A calendar wording next to an hour is still no reminder when it is about the entries he has.
+        assert!(!names_a_reminder(
+            "sposta l'appuntamento in calendario alle 9:30, ok?"
+        ));
     }
 
     #[test]
