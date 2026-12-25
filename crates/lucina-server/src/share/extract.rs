@@ -393,7 +393,8 @@ async fn image_close(
 
 /// This much OCR text (a screenshot, a page) is worth answering from at once when the GPU is taken.
 pub(super) const ENOUGH_OCR_CHARS: usize = 80;
-/// A ≤1536 px JPEG copy for vision and OCR.
+/// A ≤1536 px JPEG copy for vision and OCR. The copy carries no metadata of the original: no profile,
+/// no EXIF — what the cloud reader may receive is the picture, nothing beside it.
 async fn vision_jpeg(path: &Path) -> anyhow::Result<std::path::PathBuf> {
     let jpg = path.with_extension("vision.jpg");
     let input = path.to_str().context("invalid image path")?;
@@ -409,6 +410,8 @@ async fn vision_jpeg(path: &Path) -> anyhow::Result<std::path::PathBuf> {
             "white",
             "-alpha",
             "remove",
+            "+profile",
+            "*",
             "-quality",
             "85",
             output,
@@ -428,6 +431,8 @@ async fn vision_jpeg(path: &Path) -> anyhow::Result<std::path::PathBuf> {
                 "scale=w='min(1536,iw)':h='min(1536,ih)':force_original_aspect_ratio=decrease",
                 "-frames:v",
                 "1",
+                "-map_metadata",
+                "-1",
                 output,
             ],
         )
@@ -444,6 +449,7 @@ async fn image(
     source: Option<&Path>,
     note: &str,
     name: &str,
+    from_owner_share: bool,
     timing: &ShareTiming,
 ) -> anyhow::Result<Extracted> {
     let source = source.unwrap_or(path);
@@ -459,21 +465,32 @@ async fn image(
     // OCR first, it takes seconds: a busy GPU (a cold vision start, the lease) must not cost the
     // text. Vision has its own budget inside the read's limit, so a slow one only loses itself.
     let ocr_phase = timing.begin("ocr", true);
-    let text = match ocr(&jpg).await {
+    let (text, ocr_ok) = match ocr(&jpg).await {
         Ok(s) => {
             let text = s.trim().to_owned();
             ocr_phase.finish(Outcome::Ok, Sizes::chars(text.chars().count()));
-            text
+            (text, true)
         }
         Err(e) => {
             ocr_phase.finish(Outcome::Error, Sizes::NONE);
             x.warnings.push(format!("OCR failed: {e}"));
-            String::new()
+            (String::new(), false)
         }
     };
-    // One decision, made before any reader starts (see `vision::read_picture`): a private picture goes
-    // to the local model alone, anything else is Qoder's to read in one call.
-    let picture = super::vision::read_picture(st, &jpg, source, note, name, &text, timing).await;
+    // One decision, made before any reader starts (see `vision::read_picture`): only a picture the owner
+    // handed over, that nothing marks private and whose text could be read, is Qoder's to read in one call.
+    let picture = super::vision::read_picture(
+        st,
+        &jpg,
+        source,
+        note,
+        name,
+        &text,
+        from_owner_share,
+        ocr_ok,
+        timing,
+    )
+    .await;
     x.reader = Some(picture.reader.label().to_owned());
     x.subtype = picture.category;
     if let Some(w) = picture.warning {
@@ -532,7 +549,12 @@ async fn image(
     }
     Ok(x)
 }
-pub(crate) async fn pdf(st: &AppState, path: &Path) -> anyhow::Result<Extracted> {
+pub(crate) async fn pdf(
+    st: &AppState,
+    path: &Path,
+    note: &str,
+    from_owner_share: bool,
+) -> anyhow::Result<Extracted> {
     let path_owned = path.to_owned();
     let (text, pages, images) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let doc = lopdf::Document::load(&path_owned)?;
@@ -604,18 +626,22 @@ pub(crate) async fn pdf(st: &AppState, path: &Path) -> anyhow::Result<Extracted>
         tokio::fs::write(&img, bytes).await?;
         let page = if i == 0 {
             // The page read of a PDF is not an image share: it writes no timing lines of its own,
-            // the read of the whole file does. A scanned page has no message beside it, so its privacy
-            // is what the page itself says.
+            // the read of the whole file does. The owner's words and where the file came from ride
+            // along with the page, and the reader that read it is the file's reader.
             image(
                 st,
                 &img,
                 Some(path),
-                "",
+                note,
                 &path.file_name().unwrap_or_default().to_string_lossy(),
+                from_owner_share,
                 ShareTiming::silent(),
             )
             .await
-            .map(|p| p.text)
+            .map(|p| {
+                x.reader = p.reader;
+                p.text
+            })
         } else {
             ocr(&img).await
         };
@@ -974,6 +1000,12 @@ pub(super) struct Reading<'a> {
     /// A share's upload has no such path, and a work copy in the share directory says nothing about the
     /// trees the secret keeper owns: `None` leaves the path this read works on.
     pub source: Option<&'a Path>,
+    /// The origin fact (findings 1, 2 and 3): whether the owner himself handed this file's picture over
+    /// in the turn being answered. `true` only for a share from the owner's own app or chat (`process_parts`).
+    /// A picture read from the library, a drive file, a messaging bridge, a scanned page of a document
+    /// that is not itself such a share, or a notebook is `false`, and its bytes stay on this machine.
+    /// There is no default that means "handed over": a caller that does not set it stays local.
+    pub from_owner_share: bool,
     /// The collector of the share this read belongs to, or [`ShareTiming::silent`] for one that
     /// belongs to none.
     pub timing: &'a ShareTiming,
@@ -994,6 +1026,7 @@ pub(super) async fn read(
         summarize,
         note,
         source,
+        from_owner_share,
         timing,
     } = *reading;
     if let Some(text) = &part.text {
@@ -1080,8 +1113,8 @@ pub(super) async fn read(
         tokio::task::spawn_blocking(move || f(&path, &arg))
     };
     let mut x = match routed {
-        "image" => image(st, &path, source, note, &name, timing).await?,
-        "pdf" => pdf(st, &path).await?,
+        "image" => image(st, &path, source, note, &name, from_owner_share, timing).await?,
+        "pdf" => pdf(st, &path, note, from_owner_share).await?,
         "document" | "slides" => {
             let p = path.clone();
             let mut x = Extracted::new(routed);
@@ -1389,7 +1422,7 @@ mod tests {
         let path = dir.path().join("test.pdf");
         small_pdf(&path);
         let st = crate::AppState::build(crate::Config::for_data_dir(dir.path()), None).unwrap();
-        let x = pdf(&st, &path).await.unwrap();
+        let x = pdf(&st, &path, "", false).await.unwrap();
         assert!(x.text.contains("PDF, 1 pages"), "{}", x.text);
         assert!(x.text.contains("Hello PDF document"), "{}", x.text);
         assert_eq!(x.title.as_deref(), Some("Hello PDF document"));
@@ -1466,6 +1499,7 @@ mod tests {
                 summarize: true,
                 note: "",
                 source: None,
+                from_owner_share: false,
                 timing: ShareTiming::silent(),
             },
         )
@@ -1533,6 +1567,7 @@ mod tests {
             None,
             "",
             "one.png",
+            false,
             ShareTiming::silent(),
         )
         .await
@@ -1548,6 +1583,7 @@ mod tests {
             None,
             "",
             "two.png",
+            false,
             ShareTiming::silent(),
         )
         .await
@@ -1644,6 +1680,7 @@ mod tests {
             None,
             "",
             "receipt-photo.png",
+            true,
             ShareTiming::silent(),
         )
         .await
@@ -1677,6 +1714,7 @@ mod tests {
             None,
             "",
             "receipt-photo.png",
+            true,
             ShareTiming::silent(),
         )
         .await
@@ -1727,6 +1765,7 @@ mod tests {
             None,
             "keep this private",
             "holiday-photo.png",
+            true,
             ShareTiming::silent(),
         )
         .await
@@ -1738,5 +1777,164 @@ mod tests {
         );
         assert_eq!(test_support::kept(&dir.path().join("vision-qoder")), 0);
         assert!(read.text.starts_with("Vision: "), "{}", read.text);
+    }
+
+    /// A PDF whose only page is one JPEG: no text layer, so its read goes through the page-image path.
+    fn scanned_pdf(path: &Path, jpeg: &Path) {
+        use lopdf::{dictionary, Object, Stream};
+        let bytes = std::fs::read(jpeg).unwrap();
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let image = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image", "Filter" => "DCTDecode",
+                "Width" => 900, "Height" => 600, "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            bytes,
+        ));
+        let xobjects = doc.add_object(dictionary! { "Im1" => image });
+        let resources = doc.add_object(dictionary! { "XObject" => xobjects });
+        let contents = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Contents" => contents,
+            "Resources" => resources,
+            "MediaBox" => vec![0.into(), 0.into(), 900.into(), 600.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1,
+            }),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog);
+        doc.save(path).unwrap();
+    }
+
+    /// Finding 3: the owner's words and the origin of the file ride along into a scanned page, and the
+    /// reader that read it is the record's.
+    #[tokio::test]
+    async fn a_scanned_page_keeps_the_owners_words_the_origin_and_the_reader() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let local = test_support::local_reader().await;
+        let page = drawn(dir.path(), "page.jpg");
+
+        // His own share, and his own words about it: the page is read here, and says so.
+        let (cli, log) = test_support::fake_cli(
+            dir.path(),
+            "private",
+            &test_support::cli_line(test_support::QODER_ANSWER, "0"),
+        );
+        let st = test_support::app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let file = dir.path().join("holiday.pdf");
+        scanned_pdf(&file, &page);
+        let x = pdf(&st, &file, "keep this private", true).await.unwrap();
+        assert_eq!(
+            x.reader.as_deref(),
+            Some("local"),
+            "the page read threw the reader away"
+        );
+        assert!(!log.exists(), "the owner's words never reached the page");
+
+        // The same page of the same kind of share, with nothing to say about it: Qoder reads it.
+        let (cli, log) = test_support::fake_cli(
+            dir.path(),
+            "plain",
+            &test_support::cli_line(test_support::QODER_ANSWER, "0"),
+        );
+        let st = test_support::app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let file = dir.path().join("holiday2.pdf");
+        scanned_pdf(&file, &page);
+        let x = pdf(&st, &file, "what did I spend", true).await.unwrap();
+        assert_eq!(x.reader.as_deref(), Some("qoder"));
+        assert!(log.exists(), "a page of his own share was not offered");
+
+        // A page of a file that was not handed over — a notebook, a library document — stays home even
+        // with the very same words beside it.
+        let (cli, log) = test_support::fake_cli(
+            dir.path(),
+            "never",
+            &test_support::cli_line(test_support::QODER_ANSWER, "0"),
+        );
+        let st = test_support::app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let file = dir.path().join("holiday3.pdf");
+        scanned_pdf(&file, &page);
+        let x = pdf(&st, &file, "keep this private", false).await.unwrap();
+        assert_eq!(x.reader.as_deref(), Some("local"));
+        assert!(!log.exists(), "a page nobody handed over reached the cloud");
+    }
+
+    /// Finding 9: the copy that leaves carries the pixels and nothing else. A picture with a GPS block,
+    /// a device and a capture time is handed over with none of them.
+    #[tokio::test]
+    async fn the_copy_handed_to_the_cloud_carries_no_metadata() {
+        use crate::share::vision::test_support;
+        let dir = tempfile::tempdir().unwrap();
+        let local = test_support::local_reader().await;
+        let exif = dir.path().join("exif-report");
+        // The fake CLI is asked to write what the picture it received says about itself, out to a file
+        // of the test's, because the copy it reads is gone the moment the call ends.
+        let body = format!(
+            r#"if [ -n "$att" ] && [ -f "$att" ]; then exiftool -G1 -a -s "$att" > "{exif}" 2>&1; fi
+{line}"#,
+            exif = exif.display(),
+            line = test_support::cli_line(test_support::QODER_ANSWER, "0")
+        );
+        let (cli, _) = test_support::fake_cli(dir.path(), "qodercli", &body);
+        let st = test_support::app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let picture = drawn(dir.path(), "holiday.jpg");
+        let tagged = std::process::Command::new("exiftool")
+            .args([
+                "-overwrite_original",
+                "-GPSLatitude=55.6761",
+                "-GPSLongitude=12.5683",
+                "-GPSLatitudeRef=N",
+                "-GPSLongitudeRef=E",
+                "-Make=Nikon",
+                "-Model=D850",
+                "-DateTimeOriginal=2026:07:11 14:03:22",
+            ])
+            .arg(&picture)
+            .status()
+            .unwrap();
+        assert!(tagged.success(), "the test picture was not tagged");
+        let original = String::from_utf8_lossy(
+            &std::process::Command::new("exiftool")
+                .arg(&picture)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .into_owned();
+        assert!(
+            original.contains("GPS Latitude"),
+            "the picture the test made has no location to lose: {original}"
+        );
+
+        let x = image(
+            &st,
+            &picture,
+            None,
+            "",
+            "holiday.jpg",
+            true,
+            ShareTiming::silent(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(x.reader.as_deref(), Some("qoder"), "the cloud never saw it");
+        let sent = std::fs::read_to_string(&exif).unwrap();
+        for word in [
+            "GPS",
+            "Latitude",
+            "Longitude",
+            "Make",
+            "Model",
+            "DateTimeOriginal",
+        ] {
+            assert!(!sent.contains(word), "{word} rode along: {sent}");
+        }
     }
 }

@@ -249,7 +249,7 @@ impl Extractor for LucinaExtractor {
         if let Some(mut x) = ingest::basic_file(path, name).await? {
             // A scanned PDF has no text layer: OCR what the share pipeline can.
             if x.kind.as_deref() == Some("pdf") && x.text().chars().count() < 200 {
-                let ocr = crate::share::extract::pdf(&self.st, path).await?;
+                let ocr = crate::share::extract::pdf(&self.st, path, "", false).await?;
                 if ocr.text.trim().chars().count() > x.text().chars().count() {
                     x.parts = vec![Part { text: ocr.text, page: Some(1), start_s: None }];
                 }

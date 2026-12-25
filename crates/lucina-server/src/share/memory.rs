@@ -558,6 +558,52 @@ mod tests {
         );
     }
 
+    /// Finding 7: what the store says about a picture is who read it, never why. A picture kept home
+    /// because nobody handed it over, one kept home because a rule marked it private and one kept home
+    /// because the cloud could not answer are the same row — so `local` no longer names the private set,
+    /// and no column does either.
+    #[test]
+    fn a_stored_reading_never_tells_which_pictures_were_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("attachments.db");
+        let m = Memory::open(&db).unwrap();
+        for (id, name) in [
+            ("library", "IMG_kitchen.jpg"),
+            ("private", "holiday.jpg"),
+            ("fall-over", "receipt.jpg"),
+        ] {
+            m.put(&Record {
+                reader: Some("local".into()),
+                ..rec(id, name, "image", "A cat on a sofa", 9)
+            })
+            .unwrap();
+        }
+        m.put(&Record {
+            reader: Some("qoder".into()),
+            ..rec("went", "spesen.jpg", "image", "TOTAL 12.50", 10)
+        })
+        .unwrap();
+
+        // The three local readings carry nothing but the reader, and the reader is the same word.
+        let kept: Vec<Record> = m.search("cat", None, None, 5).unwrap();
+        assert_eq!(kept.len(), 3, "the local rows are one shape");
+        for r in &kept {
+            assert_eq!(r.reader.as_deref(), Some("local"), "{}", r.id);
+        }
+        // No column of the table names a privacy decision: only `reader`, which is now the default case.
+        let conn = Connection::open(&db).unwrap();
+        let stmt = conn.prepare("SELECT * FROM attachments LIMIT 1").unwrap();
+        let columns: Vec<String> = (0..stmt.column_count())
+            .map(|i| stmt.column_name(i).unwrap().to_owned())
+            .collect();
+        for word in ["reason", "private", "privacy", "secret", "rule", "why"] {
+            assert!(
+                !columns.iter().any(|c| c.contains(word)),
+                "the store can list the private pictures through `{word}`: {columns:?}"
+            );
+        }
+    }
+
     #[test]
     fn attachment_words() {
         for s in [
