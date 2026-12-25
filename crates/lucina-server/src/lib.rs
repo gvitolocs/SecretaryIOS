@@ -634,6 +634,13 @@ impl AppState {
                 }))
                 .expect("web_extract registers");
         }
+        if cfg.tools.allows("resolve_source") {
+            registry
+                .register(Arc::new(
+                    lucina_tools::tools::sources::ResolveSourceTool::default(),
+                ))
+                .expect("resolve_source registers");
+        }
         // Lucina's own computers (LUCINA_COMPUTER_USE_ENABLED=true, crate lucina_computer_use).
         // The Jev engine there words its typing and answers with her text model.
         lucina_computer_use::jev_drive::set_text_model(model.clone());
