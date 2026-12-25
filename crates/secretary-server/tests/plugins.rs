@@ -41,6 +41,8 @@ fn manifest() -> Value {
         "icon": "icon.png",
         "ui": "/ui/",
         "api": "/api",
+        "capabilities": ["play-media"],
+        "plays": ["video", "photo"],
     })
 }
 
@@ -84,6 +86,8 @@ async fn lucina(
             "version": manifest()["version"],
             "description": manifest()["description"],
             "icon": manifest()["icon"],
+            "capabilities": manifest()["capabilities"],
+            "plays": manifest()["plays"],
         }]}))
         .into_response();
     }
@@ -102,6 +106,34 @@ async fn lucina(
             "from-lucina=1; Path=/".parse().unwrap(),
         );
         return resp;
+    }
+    // TC-C048: a screen's play path. The item picks which of the contract's answers
+    // come back, so one screen can stand in for 200, 400, 404, 409 and 415.
+    if path.ends_with("/api/play") {
+        let sent: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let item = sent
+            .get("item")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let (code, resp) = match item.as_str() {
+            "want400" => (
+                400u16,
+                json!({"ok": false, "error": "bad_request", "message": "plugin says no"}),
+            ),
+            "want404" => (404, json!({"ok": false, "error": "not_found", "message": "no item"})),
+            "want409" => (409, json!({"ok": false, "error": "busy", "message": "busy"})),
+            "want415" => (
+                415,
+                json!({"ok": false, "error": "unsupported", "message": "cannot play"}),
+            ),
+            _ => (200, json!({"ok": true, "state": "playing", "item": item})),
+        };
+        return (
+            StatusCode::from_u16(code).unwrap(),
+            Json(resp),
+        )
+            .into_response();
     }
     if path.contains("/api/") {
         let sent: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -211,6 +243,63 @@ impl H {
             .as_array()
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Replace `plugins.json` with these records: the way to stand in for a plugin
+    /// installed before TC-C048, or one the mock has no manifest for. 0600, as the
+    /// store writes it.
+    fn seed(&self, records: &[Value]) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.data_dir.join("plugins.json");
+        std::fs::write(&path, serde_json::to_vec(records).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn read_plugins(&self) -> Vec<Value> {
+        let path = self.data_dir.join("plugins.json");
+        std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_else(|| serde_json::Value::Array(vec![]))
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    async fn screens(&self) -> Vec<Value> {
+        self.json(reqwest::Method::GET, "/v1/screens", None).await.1["screens"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    async fn play(&self, id: &str, body: Value) -> (StatusCode, Value) {
+        self.json(
+            reqwest::Method::POST,
+            &format!("/v1/screens/{id}/play"),
+            Some(body),
+        )
+        .await
+    }
+
+    /// How many play calls actually reached the fake plugin.
+    fn play_calls(&self) -> usize {
+        self.lucina
+            .calls()
+            .iter()
+            .filter(|(path, _, _)| path.ends_with("/api/play"))
+            .count()
+    }
+
+    /// The body of the last play call the fake plugin saw.
+    fn last_play_body(&self) -> Value {
+        self.lucina
+            .calls()
+            .iter()
+            .rev()
+            .find(|(path, _, _)| path.ends_with("/api/play"))
+            .map(|(_, _, body)| serde_json::from_str(body).unwrap_or(Value::Null))
+            .unwrap_or(Value::Null)
     }
 
     fn csp(headers: &HeaderMap) -> Option<String> {
@@ -673,5 +762,316 @@ async fn a_plugin_answer_cannot_run_on_the_gateways_origin() {
             "nosniff",
             "{path}"
         );
+    }
+}
+
+// -- TC-C048: Play on TV, the gateway's half ------------------------------------
+
+fn rec(id: &str, kind: &str, enabled: bool, caps: &[&str], plays: &[&str]) -> Value {
+    json!({
+        "id": id,
+        "name": id,
+        "version": "1",
+        "sourceKind": kind,
+        "capabilities": caps,
+        "plays": plays,
+        "enabled": enabled,
+        "installedAt": "2020-01-01T00:00:00Z",
+    })
+}
+
+fn ids_of(screens: &[Value]) -> Vec<&str> {
+    screens.iter().map(|s| s["id"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn screens_install_keeps_capabilities_and_plays() {
+    let h = harness(true).await;
+    let (status, body) = h.install(json!({"lucinaId": "lucina-trading"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["plugin"]["capabilities"], json!(["play-media"]));
+    assert_eq!(body["plugin"]["plays"], json!(["video", "photo"]));
+    // The manifest's oversized or odd values never get here, so nothing to drop.
+    assert_eq!(
+        h.read_plugins()
+            .into_iter()
+            .find(|r| r["id"] == "lucina-trading")
+            .unwrap()["capabilities"],
+        json!(["play-media"])
+    );
+}
+
+#[tokio::test]
+async fn screens_list_filters_and_learns_from_the_catalogue_once() {
+    let h = harness(true).await;
+    h.seed(&[
+        // A record from before TC-C048: no capabilities at all, to be learned.
+        json!({"id":"lucina-trading","name":"Trading","version":"1","sourceKind":"lucina","sourceUrl":"lucina://lucina-trading","enabled":true,"installedAt":"2020-01-01T00:00:00Z"}),
+        rec("tv2", "lucina", true, &["play-media"], &["video", "photo"]),
+        rec("web1", "manifest_url", true, &["play-media"], &["photo"]),
+        rec("off1", "lucina", false, &["play-media"], &["video"]),
+        rec("nocap", "lucina", true, &[], &[]),
+    ]);
+    let before = h.lucina.calls().len();
+    let screens = h.screens().await;
+    let ids = ids_of(&screens);
+    assert!(ids.contains(&"lucina-trading"), "learned its caps: {ids:?}");
+    assert!(ids.contains(&"tv2") && ids.contains(&"web1"), "{ids:?}");
+    assert!(!ids.contains(&"off1"), "a disabled plugin is not a screen: {ids:?}");
+    assert!(
+        !ids.contains(&"nocap"),
+        "no capabilities and the catalogue is silent: {ids:?}"
+    );
+
+    let get = |id: &str| {
+        screens
+            .iter()
+            .find(|s| s["id"] == json!(id))
+            .cloned()
+            .unwrap()
+    };
+    // online comes from the catalogue for a Lucina screen, present for a held one.
+    assert_eq!(get("lucina-trading")["online"], json!(true));
+    assert_eq!(get("lucina-trading")["plays"], json!(["video", "photo"]));
+    assert_eq!(get("web1")["online"], json!(true));
+    assert_eq!(get("tv2")["online"], json!(false), "installed but not online");
+
+    // Exactly one catalogue request for the whole list, never one per screen.
+    let calls = h.lucina.calls();
+    let catalog = calls[before..]
+        .iter()
+        .filter(|(p, _, _)| p == "GET /api/secretary/plugins")
+        .count();
+    assert_eq!(catalog, 1, "no extra request per screen");
+
+    // The stale record is written back once, and nothing else about it changes.
+    let trading = h
+        .read_plugins()
+        .into_iter()
+        .find(|r| r["id"] == "lucina-trading")
+        .unwrap();
+    assert_eq!(trading["capabilities"], json!(["play-media"]));
+    assert_eq!(trading["plays"], json!(["video", "photo"]));
+    assert_eq!(trading["name"], "Trading", "nothing else in the record changed");
+    assert_eq!(
+        h.read_plugins()
+            .into_iter()
+            .find(|r| r["id"] == "web1")
+            .unwrap()["plays"],
+        json!(["photo"]),
+        "the others are left alone"
+    );
+
+    // A second listing changes nothing on disk: it was learned once.
+    let snap = std::fs::read(h.data_dir.join("plugins.json")).unwrap();
+    let screens2 = h.screens().await;
+    assert_eq!(ids_of(&screens2), ids, "the screen is still there");
+    assert_eq!(
+        std::fs::read(h.data_dir.join("plugins.json")).unwrap(),
+        snap,
+        "not rewritten"
+    );
+}
+
+#[tokio::test]
+async fn screens_play_relays_exactly_the_contract_fields() {
+    let h = harness(true).await;
+    let (status, body) = h.install(json!({"lucinaId": "lucina-trading"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(h.play_calls(), 0);
+
+    let (status, ans) = h
+        .play(
+            "lucina-trading",
+            json!({"kind": "video", "item": "mid-1", "scope": "films"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ans}");
+    assert_eq!(ans["ok"], json!(true));
+    assert_eq!(ans["state"], "playing");
+    assert_eq!(ans["item"], "mid-1");
+    assert_eq!(h.play_calls(), 1);
+    let sent = h.last_play_body();
+    let mut keys: Vec<&str> = sent
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort();
+    assert_eq!(keys, ["item", "kind", "scope"], "only the fields it was sent");
+
+    // The optional fields ride along when present.
+    let (status, _) = h
+        .play(
+            "lucina-trading",
+            json!({"kind": "photo", "item": "p9", "scope": "gallery", "album": "Trip", "positionMs": 4200}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let sent = h.last_play_body();
+    let mut keys: Vec<&str> = sent.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(keys, ["album", "item", "kind", "positionMs", "scope"]);
+    assert_eq!(sent["positionMs"], 4200);
+    assert_eq!(sent["kind"], "photo");
+}
+
+#[tokio::test]
+async fn screens_play_passes_the_plugins_answers_through() {
+    let h = harness(true).await;
+    h.install(json!({"lucinaId": "lucina-trading"})).await;
+    for (item, want) in [
+        ("want400", 400u16),
+        ("want404", 404),
+        ("want409", 409),
+        ("want415", 415),
+    ] {
+        let (status, ans) = h
+            .play(
+                "lucina-trading",
+                json!({"kind": "video", "item": item, "scope": "films"}),
+            )
+            .await;
+        assert_eq!(status.as_u16(), want, "{item}: {ans}");
+        assert_eq!(ans["ok"], json!(false), "{item}");
+    }
+    assert_eq!(h.play_calls(), 4, "each one was relayed");
+}
+
+#[tokio::test]
+async fn screens_play_refuses_a_bad_body_before_relay() {
+    let h = harness(true).await;
+    h.install(json!({"lucinaId": "lucina-trading"})).await;
+    let long = "i".repeat(600);
+    let bad = vec![
+        json!({"kind": "audio", "item": "a", "scope": "films"}),
+        json!({"kind": "video", "item": "a", "scope": "music"}),
+        json!({"kind": "video", "scope": "films"}),
+        json!({"item": "a", "scope": "films"}),
+        json!({"kind": "video", "item": "a"}),
+        json!({"kind": "video", "item": "a", "scope": "films", "extra": 1}),
+        json!({"kind": "video", "item": 5, "scope": "films"}),
+        json!({"kind": "video", "item": "a", "scope": null}),
+        json!({"kind": "video", "item": "a", "scope": "films", "positionMs": 1.5}),
+        json!({"kind": "video", "item": "a", "scope": "films", "positionMs": -1}),
+        json!({"kind": "video", "item": "   ", "scope": "films"}),
+        json!({"kind": "video", "item": long, "scope": "films"}),
+    ];
+    for b in &bad {
+        let (status, _) = h.play("lucina-trading", b.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{b}");
+    }
+    assert_eq!(h.play_calls(), 0, "not one body got through to the plugin");
+}
+
+#[tokio::test]
+async fn screens_play_refuses_a_kind_it_does_not_play() {
+    let h = harness(true).await;
+    h.seed(&[rec("phototv", "lucina", true, &["play-media"], &["photo"])]);
+    let (status, ans) = h
+        .play("phototv", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{ans}");
+    assert_eq!(ans["error"], "unsupported");
+    assert_eq!(h.play_calls(), 0, "a kind it does not play never reaches it");
+
+    let (status, _) = h
+        .play("phototv", json!({"kind": "photo", "item": "mid", "scope": "gallery"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "a kind it does play relays");
+    assert_eq!(h.play_calls(), 1);
+}
+
+#[tokio::test]
+async fn screens_play_refuses_an_id_that_is_not_a_screen() {
+    let h = harness(true).await;
+    h.install(json!({"lucinaId": "lucina-trading"})).await;
+    h.seed(&[
+        rec("lucina-trading", "lucina", true, &["play-media"], &["video", "photo"]),
+        rec("plain", "lucina", true, &["cast"], &["video"]),
+    ]);
+    for id in ["nope", "plain"] {
+        let (status, ans) = h
+            .play(id, json!({"kind": "video", "item": "a", "scope": "films"}))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{id}: {ans}");
+        assert_eq!(ans["error"], "not_found", "{id}");
+    }
+    assert_eq!(h.play_calls(), 0);
+}
+
+#[tokio::test]
+async fn screens_play_502_when_the_screen_does_not_answer() {
+    let h = harness(false).await; // no Lucina: the relay cannot reach the plugin
+    h.seed(&[rec("tv", "lucina", true, &["play-media"], &["video"])]);
+    let (status, ans) = h
+        .play("tv", json!({"kind": "video", "item": "a", "scope": "films"}))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{ans}");
+    assert_eq!(ans["ok"], json!(false));
+    assert_eq!(ans["error"], "screen_unreachable");
+}
+
+#[tokio::test]
+async fn only_the_owner_apps_touch_screens() {
+    let h = harness(true).await;
+    let play_body = json!({"kind": "video", "item": "a", "scope": "films"});
+
+    // No device at all.
+    let r = h
+        .http
+        .get(format!("{}/v1/screens", h.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    let r = h
+        .http
+        .post(format!("{}/v1/screens/lucina-trading/play", h.base))
+        .json(&play_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // A test device: a real one, but not the owner's own.
+    let store = h.devices();
+    let (dev, token) = store.issue("probe").unwrap();
+    store.set_test(&dev.id, true).unwrap();
+    for (method, path) in [
+        (reqwest::Method::GET, "/v1/screens".to_owned()),
+        (
+            reqwest::Method::POST,
+            "/v1/screens/lucina-trading/play".to_owned(),
+        ),
+    ] {
+        let mut req = h.http.request(method.clone(), format!("{}{path}", h.base));
+        req = req.bearer_auth(&token);
+        if method == reqwest::Method::POST {
+            req = req.json(&play_body);
+        }
+        let r = req.send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{path}");
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "owner_only", "{path}");
+    }
+
+    // A service token is not a device.
+    for (method, path) in [
+        (reqwest::Method::GET, "/v1/screens".to_owned()),
+        (
+            reqwest::Method::POST,
+            "/v1/screens/lucina-trading/play".to_owned(),
+        ),
+    ] {
+        let mut req = h
+            .http
+            .request(method.clone(), format!("{}{path}", h.base))
+            .bearer_auth("svc_not_a_device_token");
+        if method == reqwest::Method::POST {
+            req = req.json(&play_body);
+        }
+        assert_eq!(req.send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
     }
 }

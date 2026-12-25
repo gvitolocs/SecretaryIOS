@@ -16,6 +16,15 @@
 //! [`owner_gate`] on every route, which also refuses a service token and a test
 //! device. Nothing that is not the owner can install, list or call a plugin.
 //!
+//! A plugin that can play media is a *screen* (TC-C048, the gateway's half of
+//! "Play on TV"). Its manifest declares `"capabilities": ["play-media"]` and a
+//! `"plays"` list; both are read at install, bounded to a short list of short
+//! lower-case words and kept on the record. `GET /v1/screens` lists the enabled
+//! ones and `POST /v1/screens/{id}/play` relays a cast request to that plugin's
+//! `play` API path through the same relay as `/v1/plugins/{id}/api/…`, so every
+//! guard of that relay applies unchanged. Both routes are the owner's alone,
+//! under the same gate as the rest of `/v1/plugins`.
+//!
 //! The sandbox. A UI answer is built here from an upstream's status, body and
 //! content type only — never its other headers, so nobody's `Set-Cookie` rides
 //! along — and carries [`SANDBOX_CSP`]. That policy also replaces the gateway's
@@ -30,7 +39,7 @@
 //! Inside Lucina's machine the rule is the opposite one — loopback only — and it
 //! lives in `lucina-server`'s `plugins.rs`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -78,6 +87,21 @@ pub const SANDBOX_CSP: &str = "sandbox allow-scripts allow-forms; default-src 'n
 /// framing and nothing the browser is free to guess a type for.
 pub const API_CSP: &str = "sandbox; default-src 'none'; frame-ancestors 'none'";
 
+// ------------------------------------------------------------------ screens
+
+/// The one capability that makes a plugin a screen (TC-C048).
+const CAP_PLAY_MEDIA: &str = "play-media";
+/// How many words a `capabilities`/`plays` list may hold. A short list.
+const MAX_WORDS: usize = 16;
+/// How long one such word may be. A short word.
+const MAX_WORD: usize = 32;
+/// The `item` id and the `album` name of a play request.
+const MAX_PLAY_FIELD: usize = 512;
+/// The largest start position (`positionMs`) we relay: a hundred years, in ms.
+const MAX_POSITION_MS: i64 = 100 * 366 * 24 * 60 * 60 * 1000;
+/// The play request body: a handful of short fields, never a large one.
+const MAX_PLAY_BODY: usize = 16 * 1024;
+
 // ------------------------------------------------------------------ the store
 
 /// One installed plugin.
@@ -91,6 +115,16 @@ pub struct InstalledPlugin {
     pub description: String,
     #[serde(default)]
     pub icon: Option<String>,
+    /// What this plugin says it can do, e.g. `["play-media"]`. Read from the
+    /// manifest at install, bounded (see [`word_list`]); an older record
+    /// installed before TC-C048 has none until it learns them (see
+    /// [`PluginStore::learn_capabilities`]).
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Which media kinds this plugin plays, e.g. `["video", "photo"]`. Bounded
+    /// like [`Self::capabilities`]; a `play` request's `kind` must be one of these.
+    #[serde(default)]
+    pub plays: Vec<String>,
     /// Where its page lives at the source: `/ui/` unless it says otherwise.
     #[serde(default = "default_ui_path")]
     pub ui_path: String,
@@ -128,6 +162,8 @@ impl InstalledPlugin {
             "version": self.version,
             "description": self.description,
             "icon": self.icon,
+            "capabilities": self.capabilities,
+            "plays": self.plays,
             "uiPath": self.ui_path,
             "apiPrefix": self.api_prefix,
             "sourceKind": self.source_kind,
@@ -256,6 +292,31 @@ impl PluginStore {
         })
     }
 
+    /// Fill in the two capability fields of a record that has none, through the same
+    /// locked, atomic write every other change uses. Used when `GET /v1/screens` finds
+    /// an installed record that predates TC-C048 and the catalogue names its
+    /// capabilities. Only these two fields are set, and only where they are still
+    /// empty; nothing else in the record is touched, so the write is a no-op once the
+    /// record already knows what it can do.
+    pub fn learn_capabilities(
+        &self,
+        id: &str,
+        capabilities: &[String],
+        plays: &[String],
+    ) -> Result<(), ApiError> {
+        self.mutate(|list| {
+            if let Some(p) = list.iter_mut().find(|p| p.id == id) {
+                if p.capabilities.is_empty() {
+                    p.capabilities = capabilities.to_vec();
+                }
+                if p.plays.is_empty() {
+                    p.plays = plays.to_vec();
+                }
+            }
+        })?;
+        Ok(())
+    }
+
     fn lucina(&self) -> Result<&Lucina, ApiError> {
         self.lucina.as_ref().ok_or_else(|| {
             ApiError::new(
@@ -331,6 +392,8 @@ impl PluginStore {
                     "version": p.get("version").and_then(Value::as_str),
                     "description": p.get("description").and_then(Value::as_str),
                     "icon": p.get("icon").and_then(Value::as_str),
+                    "capabilities": word_list(p.get("capabilities")),
+                    "plays": word_list(p.get("plays")),
                     "sourceKind": "lucina",
                     "online": p.get("online").and_then(Value::as_bool).unwrap_or(false),
                 }))
@@ -786,6 +849,39 @@ fn optional_text(m: &Value, key: &str, max: usize) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// One capability or play word: lower-case letters, digits and a dash, at most
+/// [`MAX_WORD`] of them. Anything else — upper case, a space, an underscore, a
+/// name too long, a non-string — is not a word and is dropped by [`word_list`].
+fn is_word(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_WORD
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// A manifest's `capabilities` or `plays`: an array, read to a bounded, deduped
+/// list of words. A value that is not an array is no list at all; an element that
+/// is not a word (wrong type, odd characters, too long) is dropped, and so is any
+/// word past [`MAX_WORDS`]. Nothing here is ever rejected outright — a manifest
+/// that overstates its capabilities simply stores fewer of them.
+fn word_list(v: Option<&Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(arr) = v.and_then(Value::as_array) {
+        for item in arr {
+            if out.len() >= MAX_WORDS {
+                break;
+            }
+            if let Some(s) = item.as_str() {
+                let s = s.trim();
+                if is_word(s) && !out.iter().any(|w| w == s) {
+                    out.push(s.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plugin(
     id: String,
@@ -800,6 +896,8 @@ fn plugin(
     InstalledPlugin {
         description: optional_text(m, "description", 500).unwrap_or_default(),
         icon: optional_text(m, "icon", 512),
+        capabilities: word_list(m.get("capabilities")),
+        plays: word_list(m.get("plays")),
         ui_path: sub_path(m.get("ui").and_then(Value::as_str), "/ui/", true),
         api_prefix: sub_path(m.get("api").and_then(Value::as_str), "/api", false),
         id,
@@ -1000,6 +1098,278 @@ fn enabled(st: &AppState, id: &str) -> Result<InstalledPlugin, ApiError> {
         .get(id)?
         .filter(|p| p.enabled)
         .ok_or_else(|| plugin_missing(id))
+}
+
+// ------------------------------------------------------------------ screens
+
+/// A screen's entry in `GET /v1/screens`, or `None` if this plugin is not one: it
+/// must declare `play-media`. `plays` is what it can play; `online` is supplied by
+/// the caller (the catalogue's `online` for a Lucina-hosted plugin, else `true`).
+fn screen_json(p: &InstalledPlugin, caps: &[String], plays: &[String], online: bool) -> Option<Value> {
+    caps.iter().any(|c| c == CAP_PLAY_MEDIA).then(|| {
+        json!({
+            "id": p.id,
+            "name": p.name,
+            "icon": p.icon,
+            "plays": plays,
+            "online": online,
+        })
+    })
+}
+
+/// What an installed record can learn from the catalogue: for a Lucina-hosted plugin
+/// whose record has no capabilities, the catalogue entry's own bounded `capabilities`
+/// and `plays`, when it names at least one. `None` means nothing to learn (the record
+/// already knows, it is not a Lucina plugin, or the catalogue is silent), so no write.
+fn learn_from(p: &InstalledPlugin, catalog: Option<&Value>) -> Option<(Vec<String>, Vec<String>)> {
+    if !p.via_lucina() || !p.capabilities.is_empty() {
+        return None;
+    }
+    let e = catalog?;
+    let caps = word_list(e.get("capabilities"));
+    // A screen is defined by the `play-media` capability: with none to name there is
+    // nothing worth writing, and the record would only be rewritten on every listing.
+    // `plays` rides along with the capabilities that make it a screen.
+    (!caps.is_empty()).then(|| (caps, word_list(e.get("plays"))))
+}
+
+/// `GET /v1/screens`, the pure part: which installed plugins are screens and what a
+/// stale record should be taught. The first output is the screens list; the second
+/// is the `(id, capabilities, plays)` the caller writes back once. One pass, one
+/// catalogue, no request per screen.
+fn screens_from(
+    installed: &[InstalledPlugin],
+    catalog: &[Value],
+) -> (Vec<Value>, Vec<(String, Vec<String>, Vec<String>)>) {
+    let by_id: BTreeMap<&str, &Value> = catalog
+        .iter()
+        .filter_map(|c| c.get("id").and_then(Value::as_str).map(|i| (i, c)))
+        .collect();
+    let mut screens = Vec::new();
+    let mut writes = Vec::new();
+    for p in installed {
+        let entry = by_id.get(p.id.as_str()).copied();
+        let (caps, plays) = match learn_from(p, entry) {
+            Some((ca, pl)) => {
+                writes.push((p.id.clone(), ca.clone(), pl.clone()));
+                (ca, pl)
+            }
+            None => (p.capabilities.clone(), p.plays.clone()),
+        };
+        if !p.enabled {
+            continue;
+        }
+        // A Lucina screen is online only when the catalogue says so; a plugin we hold
+        // ourselves (a manifest source) is installed and enabled, so it is there.
+        let online = if p.via_lucina() {
+            entry
+                .and_then(|e| e.get("online").and_then(Value::as_bool))
+                .unwrap_or(false)
+        } else {
+            true
+        };
+        if let Some(s) = screen_json(p, &caps, &plays, online) {
+            screens.push(s);
+        }
+    }
+    (screens, writes)
+}
+
+/// The one log line a play request gets: the screen's id, the kind, the status.
+/// Never the `item` id and never the body — this function has no way to see either.
+fn play_log(id: &str, kind: &str, status: StatusCode) -> String {
+    format!(
+        "screens: play screen={id} kind={kind} status={}",
+        status.as_u16()
+    )
+}
+
+/// A `POST /v1/screens/{id}/play` body, validated against the contract's table. The
+/// fields are what the table allows and nothing else (`deny_unknown_fields`); the
+/// closed sets and the bounds are checked here, and only the fields the owner
+/// actually sent come back out, so a plugin is handed exactly the contract's keys.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PlayRequest {
+    kind: String,
+    item: String,
+    scope: String,
+    #[serde(default)]
+    album: Option<String>,
+    #[serde(default)]
+    position_ms: Option<i64>,
+}
+
+/// Validate a play body → the canonical JSON to relay, or the reason it was refused.
+/// Types and the two closed sets come from serde and the checks below; a wrong type,
+/// an unknown field, a too-long name or a negative/fractional position is a refusal,
+/// not a relay.
+fn parse_play(body: &[u8]) -> Result<Value, String> {
+    let req: PlayRequest =
+        serde_json::from_slice(body).map_err(|_| "the body is not the play table".to_owned())?;
+    if req.kind != "video" && req.kind != "photo" {
+        return Err("kind must be video or photo".into());
+    }
+    if req.scope != "films" && req.scope != "gallery" {
+        return Err("scope must be films or gallery".into());
+    }
+    let item = bounded_text("item", &req.item, MAX_PLAY_FIELD)?;
+    let mut out = serde_json::Map::new();
+    out.insert("kind".into(), json!(req.kind));
+    out.insert("item".into(), json!(item));
+    out.insert("scope".into(), json!(req.scope));
+    // `album` and `positionMs` are absent unless sent; an empty album is the same as
+    // none, so it is dropped rather than relayed.
+    if let Some(album) = &req.album {
+        if !album.trim().is_empty() {
+            out.insert(
+                "album".into(),
+                json!(bounded_text("album", album, MAX_PLAY_FIELD)?),
+            );
+        }
+    }
+    if let Some(pos) = req.position_ms {
+        if pos < 0 || pos > MAX_POSITION_MS {
+            return Err("positionMs is out of range".into());
+        }
+        out.insert("positionMs".into(), json!(pos));
+    }
+    Ok(Value::Object(out))
+}
+
+/// A play field as text: not empty, within `max` characters, and no control
+/// characters — the same shape `text_field` holds, phrased for the refusal.
+fn bounded_text(field: &str, v: &str, max: usize) -> Result<String, String> {
+    let t = v.trim();
+    if t.is_empty() || t.chars().count() > max {
+        return Err(format!("{field}: 1-{max} characters"));
+    }
+    if t.chars().any(char::is_control) {
+        return Err(format!("{field}: no control characters"));
+    }
+    Ok(t.to_owned())
+}
+
+/// A play refusal, in the same shape a screen answers a bad request: `{ok:false,
+/// error, message}`, so the apps parse a refusal and the plugin's own error alike.
+fn screen_answer(status: StatusCode, error: &str, message: &str) -> Response {
+    (
+        status,
+        Json(json!({"ok": false, "error": error, "message": message})),
+    )
+        .into_response()
+}
+
+/// `GET /v1/screens`: the installed, enabled plugins that declare `play-media`. A
+/// Lucina-hosted record that predates TC-C048 learns its capabilities here from the
+/// same catalogue this call already fetches, and is written back once.
+async fn screens_list(
+    State(st): State<AppState>,
+    Extension(ident): Extension<Identity>,
+) -> Result<Json<Value>, ApiError> {
+    owner_gate(&st, &ident)?;
+    let installed = st.plugins.list()?;
+    let catalog = st.plugins.catalog().await;
+    let (screens, writes) = screens_from(&installed, &catalog);
+    for (id, caps, plays) in writes {
+        // A record that has since gained its capabilities needs no rewrite; the store
+        // only fills fields that are still empty.
+        st.plugins.learn_capabilities(&id, &caps, &plays)?;
+    }
+    Ok(Json(json!({"ok": true, "screens": screens})))
+}
+
+/// `POST /v1/screens/{id}/play`: validate the body against the table, refuse here
+/// anything that is not a screen or not a kind it plays, and otherwise relay it to
+/// the plugin's `play` API path through the `/v1/plugins/{id}/api/…` relay, so every
+/// guard of that relay applies. The screen's answer passes through with its status;
+/// a screen that does not answer is the contract's `502 screen_unreachable`.
+async fn screen_play(
+    State(st): State<AppState>,
+    Extension(ident): Extension<Identity>,
+    PathExtract(id): PathExtract<String>,
+    body: Body,
+) -> Result<Response, ApiError> {
+    owner_gate(&st, &ident)?;
+    let bytes = match axum::body::to_bytes(body, MAX_PLAY_BODY).await {
+        Ok(b) => b,
+        Err(_) => {
+            let resp = screen_answer(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "the play request is too large",
+            );
+            tracing::info!("{}", play_log(&id, "-", resp.status()));
+            return Ok(resp);
+        }
+    };
+    let canonical = match parse_play(&bytes) {
+        Ok(v) => v,
+        Err(why) => {
+            let resp = screen_answer(StatusCode::BAD_REQUEST, "bad_request", &why);
+            tracing::info!("{}", play_log(&id, "-", StatusCode::BAD_REQUEST));
+            return Ok(resp);
+        }
+    };
+    let kind = canonical["kind"].as_str().unwrap_or_default().to_owned();
+
+    // Is this id a screen, and does it play this kind? Both are refused here, before
+    // anything is relayed.
+    let plugin = match st.plugins.get(&id)? {
+        Some(p) if p.enabled && p.capabilities.iter().any(|c| c == CAP_PLAY_MEDIA) => p,
+        _ => {
+            let resp = screen_answer(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "no screen with that id plays media",
+            );
+            tracing::info!("{}", play_log(&id, &kind, StatusCode::NOT_FOUND));
+            return Ok(resp);
+        }
+    };
+    if !plugin.plays.iter().any(|k| k == &kind) {
+        let resp = screen_answer(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported",
+            "this screen does not play that kind",
+        );
+        tracing::info!(
+            "{}",
+            play_log(&id, &kind, StatusCode::UNSUPPORTED_MEDIA_TYPE)
+        );
+        return Ok(resp);
+    }
+
+    // Relay: the plugin's `play` path, with only its own content type and accept and
+    // none of the caller's headers. The plugin's status, body and type come back as is.
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+    let relayed = api(
+        st,
+        ident,
+        Method::POST,
+        Uri::from_static("/"),
+        headers,
+        id.clone(),
+        "play".to_owned(),
+        Body::from(canonical.to_string()),
+    )
+    .await;
+    let resp = match relayed {
+        Ok(r) => r,
+        // The relay could not get an answer at all: the contract's unreachable screen.
+        Err(e) => screen_answer(
+            StatusCode::BAD_GATEWAY,
+            "screen_unreachable",
+            &e.message,
+        ),
+    };
+    tracing::info!("{}", play_log(&id, &kind, resp.status()));
+    Ok(resp)
 }
 
 /// `GET /v1/plugins`: what is installed, and what Lucina offers next door.
@@ -1257,6 +1627,12 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/plugins/{id}/api", any(api_root))
         .route("/v1/plugins/{id}/api/", any(api_root))
         .route("/v1/plugins/{id}/api/{*rest}", any(api_rest))
+        // A play request is relayed through the same code, so its answer is the
+        // plugin's bytes and carries the same inert treatment.
+        .route(
+            "/v1/screens/{id}/play",
+            post(screen_play).layer(DefaultBodyLimit::max(MAX_PLAY_BODY)),
+        )
         // Every answer this relay gives, including a refusal of our own: a plugin's
         // bytes must not be a document on the gateway's origin.
         .route_layer(from_fn(inert_relay_answer));
@@ -1271,6 +1647,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/plugins/{id}/ui", get(ui_root))
         .route("/v1/plugins/{id}/ui/", get(ui_root))
         .route("/v1/plugins/{id}/ui/{*rest}", get(ui_rest))
+        .route("/v1/screens", get(screens_list))
         .merge(api)
 }
 
@@ -1729,5 +2106,216 @@ mod tests {
         }
         assert!(SANDBOX_CSP.contains("form-action 'none'"));
         assert!(!API_CSP.contains("allow-scripts"));
+    }
+
+    // -- screens (TC-C048) -----------------------------------------------------
+
+    /// A plugin built straight from capability words, for the pure screens tests.
+    fn screen_plugin(
+        id: &str,
+        kind: &str,
+        enabled: bool,
+        caps: &[&str],
+        plays: &[&str],
+    ) -> InstalledPlugin {
+        let m = json!({"capabilities": caps, "plays": plays});
+        let mut p = plugin(
+            id.into(),
+            "Screen".into(),
+            "1".into(),
+            &m,
+            kind,
+            None,
+            None,
+            None,
+        );
+        p.enabled = enabled;
+        p
+    }
+
+    #[test]
+    fn a_manifests_capabilities_are_bounded_and_stored() {
+        let m = json!({
+            "id": "tv", "name": "TV", "version": "1",
+            "capabilities": ["play-media", "Play Media", 5, "ok_x", "play-media", &"c".repeat(40), "cast"],
+            "plays": ["video", "photo", "VIDEO", true, "video"],
+        });
+        let p = plugin(
+            "tv".into(),
+            "TV".into(),
+            "1".into(),
+            &m,
+            "lucina",
+            None,
+            None,
+            None,
+        );
+        // A word only if lower-case letters, digits and a dash; dups and the rest dropped.
+        assert_eq!(p.capabilities, ["play-media", "cast"]);
+        assert_eq!(p.plays, ["video", "photo"]);
+        let s = p.summary();
+        assert_eq!(s["capabilities"], json!(["play-media", "cast"]));
+        assert_eq!(s["plays"], json!(["video", "photo"]));
+    }
+
+    #[test]
+    fn a_wrong_typed_or_huge_field_is_no_list() {
+        // Not an array at all, or an array past the length bound.
+        assert!(word_list(Some(&json!({"a": 1}))).is_empty());
+        assert!(word_list(Some(&json!("play-media"))).is_empty());
+        assert!(word_list(None).is_empty());
+        let many: Vec<String> = (0..MAX_WORDS + 10).map(|i| format!("c{i}")).collect();
+        assert_eq!(word_list(Some(&json!(many))).len(), MAX_WORDS);
+    }
+
+    #[test]
+    fn screens_are_the_enabled_play_media_plugins() {
+        let tv = screen_plugin("tv", "lucina", true, &["play-media"], &["video", "photo"]);
+        let note = screen_plugin("note", "bundle", true, &["cast"], &[]);
+        let off = screen_plugin("off", "lucina", false, &["play-media"], &["video"]);
+        let web = screen_plugin("web", "manifest_url", true, &["play-media"], &["photo"]);
+        let catalog = vec![
+            json!({"id": "tv", "online": true}),
+            json!({"id": "off", "online": true}),
+        ];
+        let (screens, writes) = screens_from(&[tv, note, off, web], &catalog);
+        let ids: Vec<&str> = screens
+            .iter()
+            .map(|s| s["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["tv", "web"], "only enabled play-media plugins");
+        assert!(writes.is_empty(), "these records already know their caps");
+        // A Lucina screen is online as the catalogue says; one we hold is present.
+        assert_eq!(screens[0]["online"], json!(true));
+        assert_eq!(screens[0]["plays"], json!(["video", "photo"]));
+        assert_eq!(screens[1]["online"], json!(true));
+        assert_eq!(screens[1]["id"], "web");
+    }
+
+    #[test]
+    fn a_lucina_screen_offline_is_listed_as_offline() {
+        let tv = screen_plugin("tv", "lucina", true, &["play-media"], &["video"]);
+        let (screens, _) = screens_from(&[tv], &[]);
+        assert_eq!(screens.len(), 1, "installed and play-media is a screen");
+        assert_eq!(screens[0]["online"], json!(false), "no catalogue entry, no online");
+    }
+
+    #[tokio::test]
+    async fn an_old_record_learns_its_capabilities_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), Some("t"));
+        // A record installed before the fields existed: no capabilities, no plays.
+        let old = plugin(
+            "tv".into(),
+            "TV".into(),
+            "1".into(),
+            &json!({}),
+            "lucina",
+            Some("lucina://tv".into()),
+            None,
+            None,
+        );
+        assert!(old.capabilities.is_empty() && old.plays.is_empty());
+        store.put(old).unwrap();
+
+        // Without the catalogue, it is not a screen and there is nothing to learn.
+        let (screens, writes) = screens_from(&store.list().unwrap(), &[]);
+        assert!(screens.is_empty() && writes.is_empty());
+
+        // The catalogue names them: it becomes a screen, and a write is due.
+        let cat = vec![json!({"id": "tv", "online": true, "capabilities": ["play-media"], "plays": ["video", "photo"]})];
+        let (screens, writes) = screens_from(&store.list().unwrap(), &cat);
+        assert_eq!(screens.len(), 1, "listed once the catalogue names its caps");
+        assert_eq!(screens[0]["plays"], json!(["video", "photo"]));
+        assert_eq!(writes, vec![("tv".to_owned(), vec!["play-media".to_owned()], vec!["video".to_owned(), "photo".to_owned()])]);
+
+        // The write goes through the store's own atomic write and touches nothing else.
+        for (id, caps, plays) in &writes {
+            store.learn_capabilities(id, caps, plays).unwrap();
+        }
+        let after = store.get("tv").unwrap().unwrap();
+        assert_eq!(after.capabilities, ["play-media"]);
+        assert_eq!(after.plays, ["video", "photo"]);
+        assert_eq!(after.name, "TV", "nothing else in the record changed");
+        assert!(after.via_lucina());
+
+        // Learned once: the next listing has nothing left to write.
+        let (screens, writes) = screens_from(&store.list().unwrap(), &cat);
+        assert!(writes.is_empty(), "not written a second time");
+        assert_eq!(screens.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn learn_never_overwrites_a_record_that_knows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), Some("t"));
+        store
+            .put(screen_plugin("tv", "lucina", true, &["cast"], &["photo"]))
+            .unwrap();
+        // Even if asked with other words, a non-empty record keeps its own.
+        store
+            .learn_capabilities("tv", &["play-media".into()], &["video".into()])
+            .unwrap();
+        let p = store.get("tv").unwrap().unwrap();
+        assert_eq!(p.capabilities, ["cast"]);
+        assert_eq!(p.plays, ["photo"]);
+    }
+
+    #[test]
+    fn the_play_body_is_validated_against_the_table() {
+        // The two ordinary shapes.
+        let min = parse_play(br#"{"kind":"video","item":"abc","scope":"films"}"#).unwrap();
+        assert_eq!(min["kind"], "video");
+        assert_eq!(min["item"], "abc");
+        assert_eq!(min["scope"], "films");
+        assert!(min.get("album").is_none() && min.get("positionMs").is_none());
+
+        let full = parse_play(
+            br#"{"kind":"photo","item":"x","scope":"gallery","album":"Trip","positionMs":1234}"#,
+        )
+        .unwrap();
+        assert_eq!(full["album"], "Trip");
+        assert_eq!(full["positionMs"], 1234);
+
+        // An empty album is the same as none; a zero position is kept.
+        let al = parse_play(br#"{"kind":"video","item":"a","scope":"films","album":"  ","positionMs":0}"#).unwrap();
+        assert!(al.get("album").is_none());
+        assert_eq!(al["positionMs"], 0);
+
+        // Each kind of bad body is refused, not relayed.
+        let long = "i".repeat(MAX_PLAY_FIELD + 1);
+        let bad = vec![
+            "{}".to_owned(),                                                     // missing everything
+            r#"{"kind":"audio","item":"a","scope":"films"}"#.into(),             // kind not in the set
+            r#"{"kind":"video","item":"a","scope":"music"}"#.into(),             // scope not in the set
+            r#"{"kind":"video","scope":"films"}"#.into(),                        // item missing
+            r#"{"item":"a","scope":"films"}"#.into(),                            // kind missing
+            r#"{"kind":"video","item":"a"}"#.into(),                             // scope missing
+            r#"{"kind":"video","item":"a","scope":"films","extra":1}"#.into(),    // unknown field
+            r#"{"kind":"video","item":5,"scope":"films"}"#.into(),               // item wrong type
+            r#"{"kind":"video","item":"a","scope":null}"#.into(),                // scope wrong type
+            r#"{"kind":"video","item":"a","scope":"films","positionMs":1.5}"#.into(), // not an integer
+            r#"{"kind":"video","item":"a","scope":"films","positionMs":-1}"#.into(),   // negative
+            r#"{"kind":"video","item":"   ","scope":"films"}"#.into(),           // blank item
+            format!(r#"{{"kind":"video","item":"{long}","scope":"films"}}"#),    // oversized item
+            r#"{"kind":["video"],"item":"a","scope":"films"}"#.into(),           // kind wrong type
+            "not json".into(),                                                   // not JSON at all
+        ];
+        for b in &bad {
+            assert!(parse_play(b.as_bytes()).is_err(), "refused: {b}");
+        }
+    }
+
+    #[test]
+    fn the_play_log_names_the_screen_kind_and_status_only() {
+        let line = play_log("lucina-tv", "video", StatusCode::OK);
+        assert!(line.contains("screen=lucina-tv"), "{line}");
+        assert!(line.contains("kind=video"), "{line}");
+        assert!(line.contains("status=200"), "{line}");
+        // The item id and the body are never in the line: play_log cannot see them.
+        let item = "ITEM-SECRET-9999";
+        assert!(!line.contains(item), "{line}");
+        assert!(!line.contains("positionMs"), "{line}");
+        assert!(!line.contains("album"), "{line}");
     }
 }
