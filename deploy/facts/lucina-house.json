@@ -1,0 +1,92 @@
+{
+  "machines": [
+    {
+      "id": "nezopt",
+      "owner": true,
+      "os": "Linux x86_64 (6.8.0-142)",
+      "gpu": { "vendor": "AMD", "model": "RX 7900 XTX", "vram_mib": 24576, "stale": true },
+      "cpus": "AMD Ryzen 5 7600 6-Core, 12 threads",
+      "ram_gib": 61,
+      "disks": [
+        { "tier": "hot", "path": "~/models/.nvme", "kind": "NVMe" },
+        { "tier": "warm", "path": "/mnt/optane", "kind": "Optane" },
+        { "tier": "cold", "path": "~/mnt/mybook/nezopt-offload/models", "kind": "HDD (My Book)" }
+      ],
+      "network": "home server this agent runs on; loopback gateway on 127.0.0.1:11436",
+      "always_on": [
+        "llama-server-qwen-proxy",
+        "lucina-rs",
+        "lucina-agentd",
+        "secretary-server",
+        "secretary-mcp",
+        "secretary-maps",
+        "lucina-media",
+        "lucina-presence",
+        "lucina-updates"
+      ]
+    },
+    {
+      "id": "nespc",
+      "owner": true,
+      "os": "Ubuntu",
+      "gpu": null,
+      "cpus": null,
+      "ram_gib": null,
+      "disks": [],
+      "network": "the owner's PC on Wi-Fi, nespc.fritz.box",
+      "always_on": []
+    },
+    {
+      "id": "tetris",
+      "owner": false,
+      "os": "Linux (browser host for Lucina)",
+      "gpu": null,
+      "cpus": null,
+      "ram_gib": null,
+      "disks": [],
+      "network": "Lucina's PC; runs the browser side",
+      "always_on": []
+    }
+  ],
+  "runtimes": [
+    {
+      "id": "llama-cpp-vulkan",
+      "kind": "llama.cpp-vulkan",
+      "location": "host",
+      "container": null,
+      "models_alias": "GGUF served on the RX 7900 XTX; models listed by qwen-gateway"
+    },
+    {
+      "id": "whisper-cpp",
+      "kind": "whisper",
+      "location": "host",
+      "container": null,
+      "models_alias": "whisper.cpp large-v3 on the RX 7900 XTX"
+    }
+  ],
+  "gateways": [
+    {
+      "id": "qwen-gateway",
+      "base_url": "http://127.0.0.1:11436",
+      "base_url_env": null,
+      "from": "GET /v1/models",
+      "models": [
+        { "id": "qwen3.8:27b-q4-72k", "default": true }
+      ]
+    }
+  ],
+  "limits": {
+    "gpu_budget_mib": 24560,
+    "reserve_mib": 1024,
+    "leases": {
+      "lucina-vision": 11000,
+      "prompter": 1200,
+      "media-prepare": 512
+    }
+  },
+  "boundaries": {
+    "never_cost_money_without_owner": true,
+    "no_host_install_without_owner": true,
+    "nothing_public_without_owner": true
+  }
+}
