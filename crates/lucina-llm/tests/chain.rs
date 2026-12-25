@@ -134,10 +134,18 @@ async fn an_empty_chain_reports_no_model() {
     assert!(c.is_empty());
     assert_eq!(c.first_name(), "none");
     let e = c.complete(req(None)).await.unwrap_err();
-    assert!(matches!(e, LlmError::NoKey), "{e}");
+    assert!(matches!(e, LlmError::NoModel), "{e}");
+    assert_eq!(e.code(), "no-model");
+    let said = e.to_string();
     assert!(
-        e.to_string().contains("no model API key"),
-        "the turn must say plainly that no model answered: {e}"
+        said.contains("qodercli")
+            && said.contains("LUCINA_QODER_FALLBACK")
+            && said.contains("MISTRAL_KEY_FILE"),
+        "the turn must name the free remedies it looked for: {said}"
+    );
+    assert!(
+        !said.contains("DEEPSEEK"),
+        "a turn that never wanted the paid provider sends the owner to its key: {said}"
     );
 }
 

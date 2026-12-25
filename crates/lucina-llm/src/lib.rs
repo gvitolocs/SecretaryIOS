@@ -332,6 +332,11 @@ impl ChatResponse {
 pub enum LlmError {
     #[error("no model API key (DEEPSEEK_KEY_FILE / DEEPSEEK_API_KEY, MISTRAL_KEY_FILE / MISTRAL_API_KEY)")]
     NoKey,
+    /// Nothing free can answer: no `qodercli` to run and no free HTTP model keyed. Kept apart from
+    /// [`NoKey`](Self::NoKey) because that one names a paid provider's variables, and an owner who has
+    /// configured nothing should be pointed at the free remedy (TC-C038 review, finding 7).
+    #[error("no free model here: no qodercli to run (LUCINA_QODER_FALLBACK=off takes it out) and MISTRAL_KEY_FILE / MISTRAL_API_KEY are unset")]
+    NoModel,
     #[error("model HTTP {status}: {body}")]
     Status { status: u16, body: String },
     #[error("model request timed out")]
@@ -347,7 +352,7 @@ impl LlmError {
         match self {
             LlmError::Status { status, .. } => *status == 429 || *status >= 500,
             LlmError::Timeout | LlmError::Transport(_) => true,
-            LlmError::NoKey | LlmError::Decode(_) => false,
+            LlmError::NoKey | LlmError::NoModel | LlmError::Decode(_) => false,
         }
     }
 
@@ -362,6 +367,7 @@ impl LlmError {
             LlmError::Transport(_) => "transport".into(),
             LlmError::Decode(_) => "decode".into(),
             LlmError::NoKey => "no-key".into(),
+            LlmError::NoModel => "no-model".into(),
         }
     }
 }

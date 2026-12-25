@@ -175,7 +175,8 @@ async fn the_switch_moves_her_chat_to_mistral_only_with_a_key() {
 
     // The switch without a key: she does not reach for a paid provider the owner did not name (TC-C038). The
     // free models answer instead, and this harness has no CLI and no second free provider, so the turn is told
-    // plainly that no model answered while the keyed DeepSeek fake never sees a request.
+    // plainly that no *free* model is set up — not that a key is missing — while the keyed DeepSeek fake never
+    // sees a request.
     let h = harness(answer(), |cfg| cfg.model_provider = ModelProvider::Mistral).await;
     let e = h
         .state
@@ -187,7 +188,11 @@ async fn the_switch_moves_her_chat_to_mistral_only_with_a_key() {
         })
         .await
         .unwrap_err();
-    assert!(matches!(e, lucina_llm::LlmError::NoKey), "{e}");
+    assert!(
+        matches!(e, lucina_llm::LlmError::NoModel),
+        "the turn meets the free-model sentence, not a paid key's: {e}"
+    );
+    assert!(!e.to_string().contains("DEEPSEEK"), "{e}");
     assert!(
         h.fake.requests().is_empty(),
         "a keyless Mistral sent the turn to the paid provider"

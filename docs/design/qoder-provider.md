@@ -14,9 +14,11 @@ Her turns run on the **free** models. The paid ones answer only when the owner n
 An unrecognised value logs a warning and is treated as `qoder`: a typo is not permission to pay. With
 `mistral` named but no key, the free chain answers — not DeepSeek, which the owner did not ask for.
 
-Nothing free configured and no provider named means no turn model at all: the turn says plainly that no
-model answered, which is what every-model-fails already looks like (`LlmError::NoKey`). Set
-`LUCINA_MODEL_PROVIDER=deepseek` to have the paid provider answer again.
+Nothing free configured and no provider named means no turn model at all: the turn then says she has no
+*free* model and names the free remedies — the `qodercli` to install, `MISTRAL_KEY_FILE` to set, and
+`LUCINA_QODER_FALLBACK` if it was turned off (`LlmError::NoModel`). She does not send him to a paid key for
+a failure that has nothing to do with one. `LUCINA_MODEL_PROVIDER=deepseek` also makes a turn model exist
+again, and it costs money: name it only when paying is the point.
 
 This is about *her turns*. The Notebooks pipeline builds its own DeepSeek client from the same config
 (`crates/lucina-server/src/notebooks.rs`, `docs/design/notebooks-api.md`) and is steered by `LUCINA_NOTEBOOKS`

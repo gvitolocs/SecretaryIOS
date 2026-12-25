@@ -50,6 +50,7 @@ fn upstream_error(e: LlmError) -> ApiError {
     let status = match &e {
         LlmError::Status { status: 429, .. } => 429,
         LlmError::NoKey => 503,
+        LlmError::NoModel => 503,
         LlmError::Timeout => 504,
         _ => 502,
     };

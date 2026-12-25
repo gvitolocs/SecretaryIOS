@@ -233,7 +233,7 @@ impl ChatModel for FreeChain {
             }
         }
         // The first failure is what the turn reports: the plain phrase for a chain nobody configured.
-        Err(first_err.unwrap_or(LlmError::NoKey))
+        Err(first_err.unwrap_or(LlmError::NoModel))
     }
 
     async fn complete_streaming(
@@ -278,6 +278,6 @@ impl ChatModel for FreeChain {
                 }
             }
         }
-        Err(first_err.unwrap_or(LlmError::NoKey))
+        Err(first_err.unwrap_or(LlmError::NoModel))
     }
 }

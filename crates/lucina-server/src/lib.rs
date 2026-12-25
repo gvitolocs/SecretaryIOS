@@ -1338,7 +1338,7 @@ mod tests {
             "the paid provider answered this turn: {e}"
         );
         assert!(
-            matches!(e, lucina_llm::LlmError::NoKey),
+            matches!(e, lucina_llm::LlmError::NoModel),
             "the turn meets the plain phrase, not a paid answer: {e}"
         );
     }

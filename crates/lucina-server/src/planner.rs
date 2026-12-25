@@ -198,6 +198,10 @@ pub fn model_refusal_text(err: &LlmError, lang: &str) -> Option<&'static str> {
             "I can't reach my model right now. Try again in a little while.",
             "Jeg kan ikke nå min model lige nu. Prøv igen om lidt.",
         ),
+        LlmError::NoModel => (
+            "No free model is set up here, so I can't answer. The qodercli is not installed, and no MISTRAL_KEY_FILE is set.",
+            "Der er ingen gratis model sat op her, så jeg kan ikke svare. qodercli er ikke installeret, og MISTRAL_KEY_FILE er ikke sat.",
+        ),
         LlmError::NoKey => (
             "I have no model key set up, so I can't answer.",
             "Jeg har ingen modelnøgle sat op, så jeg kan ikke svare.",
@@ -1456,6 +1460,25 @@ mod tests {
             assert_eq!(
                 model_error_text_with(&LlmError::NoKey, &en, card),
                 "I have no model key set up, so I can't answer."
+            );
+            // Nothing free is configured: the owner is sent to the free remedy, and no paid provider's
+            // variables are named at him (TC-C038 review, finding 7).
+            for line in [
+                model_error_text_with(&LlmError::NoModel, &en, card),
+                model_error_text_with(&LlmError::NoModel, &da, card),
+            ] {
+                assert!(line.contains("qodercli"), "{line}");
+                assert!(line.contains("MISTRAL_KEY_FILE"), "{line}");
+                assert!(!line.contains("DEEPSEEK"), "{line}");
+                assert!(!line.contains("key set up"), "{line}");
+            }
+            assert_eq!(
+                model_error_text_with(&LlmError::NoModel, &en, card),
+                "No free model is set up here, so I can't answer. The qodercli is not installed, and no MISTRAL_KEY_FILE is set."
+            );
+            assert_eq!(
+                model_error_text_with(&LlmError::NoModel, &da, card),
+                "Der er ingen gratis model sat op her, så jeg kan ikke svare. qodercli er ikke installeret, og MISTRAL_KEY_FILE er ikke sat."
             );
             assert_eq!(
                 model_error_text_with(&LlmError::Timeout, &da, card),
