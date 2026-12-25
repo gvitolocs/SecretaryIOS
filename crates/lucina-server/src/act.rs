@@ -246,12 +246,16 @@ pub fn brief(message: &str, device_channel: &str) -> String {
 /// start on its own.
 ///
 /// The text says what the fence really is, in the words `sandbox::pilot_command` builds it
-/// with: no network, no GPU device, no credentials or host git config, an empty start
-/// environment but PATH/LANG/HOME, memory/PIDs/CPU capped for the run as a *group*, a
-/// per-file size limit, and a total-bytes supervisor that stops the run and deletes its
-/// directory. Nothing is claimed that is not enforced (finding 4) — in particular
-/// `report.md` is the run's only artifact, and no wall-clock cap is named here because the
-/// timeout is the caller's, not the fence's.
+/// with: a filesystem built for the run (only the read-only program and library tree and a
+/// closed configuration allowlist; no home directory, host mount, system-information tree or
+/// server environment), no network, no GPU device, an empty start environment but
+/// PATH/LANG/HOME, memory/PIDs/CPU **and a wall clock** capped for the run as a *group* on
+/// its systemd scope (`MemoryMax`/`TasksMax`/`CPUQuota`/`RuntimeMaxSec`), a per-file size
+/// limit, and a total-bytes supervisor that stops the run and deletes its directory. Nothing
+/// is claimed that is not enforced (findings 4, 6, 11) — in particular `report.md` is the
+/// run's only artifact, and the run's lifetime belongs to its scope: it is ended by
+/// `RuntimeMaxSec` even if it `setsid`s out of its process group, and the fence is proven by
+/// a run of the real sandbox under `LUCINA_REQUIRE_FENCE=1`, not by skipping (findings 2, 3).
 ///
 /// The stop-and-report rule mirrors §3-f's brief ("do not install anything; if you need
 /// money, credentials or a network egress that is not a package fetch, stop and report") —
@@ -262,11 +266,13 @@ pub fn pilot_brief(task: &str, url: &str, sha: &str) -> String {
     out.push_str(
         "You are an agent Lucina started to test whether one claim about an external project is true. \
          This is a pilot run: a single clean clone at a fixed commit in a scratch directory, behind a \
-         fence. There is no network at all and no GPU device; no credential, no agent state and no host \
-         configuration is visible, and the environment starts empty apart from PATH, LANG and HOME. The \
-         run is capped as a whole in memory, process count and CPU, a single file cannot grow past its \
-         size limit, and if the run writes past its total byte budget it is stopped and its directory \
-         deleted.\n\n",
+         fence. There is no network at all and no GPU device. You see a filesystem built for this run \
+         alone: only the system's program and library directories read-only and a short allowlist of \
+         public configuration — no home directory, no host mount or system-information tree, and no \
+         variable from the server's environment apart from PATH, LANG and HOME. The run is capped as a \
+         whole in memory, process count and CPU and given a hard time limit; a single file cannot grow \
+         past its size limit, and if the run writes past its total byte budget it is stopped and its \
+         directory deleted.\n\n",
     );
     out.push_str("The claim to test:\n");
     out.push_str(task.trim());
@@ -276,8 +282,9 @@ pub fn pilot_brief(task: &str, url: &str, sha: &str) -> String {
          clone is newer than `{sha}`; the commit you were given is the thing under test.\n\n"
     ));
     out.push_str(
-        "Hard rules (what the fence actually holds you to: no network, no GPU, capped memory, \
-         processes, CPU and bytes written):\n",
+        "Hard rules (what the fence actually holds you to: no network, no GPU, a build-for-the-run \
+         filesystem with nothing of the owner's in it, capped memory, processes, CPU, time and bytes \
+         written):\n",
     );
     out.push_str("- Write your findings to `report.md` in the working directory; that file is the run's only artifact.\n");
     out.push_str("- Do not install anything (no pip, npm, apt or other host packages) and change nothing outside the working directory.\n");
@@ -787,6 +794,22 @@ mod tests {
         assert!(b.contains("Do not install"), "no installs");
         assert!(b.contains("STOP"), "stop and report on a boundary");
         assert!(b.contains("Kill nothing you did not start"));
+        // Findings 6/11: the brief names the caps the fence now really carries — a wall
+        // clock on the scope, and a filesystem built for the run rather than the host's
+        // with pieces hidden. Before this fix the brief claimed neither (and claimed host
+        // files merely "not visible").
+        assert!(
+            b.contains("hard time limit"),
+            "the wall clock is a cap (finding 6)"
+        );
+        assert!(
+            b.contains("filesystem built for this run"),
+            "the fence builds the run its own filesystem (finding 11)"
+        );
+        assert!(
+            !b.contains("no host configuration is visible"),
+            "no longer claims host files are merely hidden (finding 11)"
+        );
         assert!(
             !b.contains("lucina_decide") && !b.contains("He sent it from"),
             "a pilot run is not a device request and does not go through the decisions tool"

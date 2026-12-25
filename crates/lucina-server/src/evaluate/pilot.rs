@@ -2,11 +2,15 @@
 //!
 //! A pilot run is one fenced, pinned clone of a stranger's repository (§3-f): it
 //! is a clean clone at a fixed commit under [`lucina_delegate::config::Isolation::Locked`]
-//! — no network, no agent state, group memory/PID/CPU caps, a per-file and a total
-//! byte cap — that runs the author's own test command. The decision here is pure
-//! and total: given what the claim needs and what this house can run, it says
-//! either "start the pinned run" or "blocked, and this is what would unblock it".
-//! The model never gets to decide that alone (§3-f, missing point (3)).
+//! — a filesystem built for the run (no home directory, host mount or system-information
+//! tree, and no server environment apart from PATH/LANG/HOME), no network, group
+//! memory/PID/CPU **and wall-clock** caps on its systemd scope, a per-file and a total byte
+//! cap — that is instructed to run the author's own test command. The commit is what the
+//! clone fetched; whether the fenced run reached it is only known from what the run itself
+//! writes into `report.md`, which this piece does not collect (§3-f, missing point (3)). The
+//! decision here is pure and total: given what the claim needs and what this house can run,
+//! it says either "start the pinned run" or "blocked, and this is what would unblock it".
+//! The model never gets to decide that alone.
 //!
 //! What a pilot can prove is bounded by that fence, and the table below is written
 //! against the fence as it is actually built in `crates/lucina-delegate/src/sandbox.rs`:
