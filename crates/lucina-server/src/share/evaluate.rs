@@ -731,6 +731,35 @@ mod tests {
         assert!(candidate_sources(&many).len() <= MAX_CANDIDATES);
     }
 
+    /// Review finding 11: the cap bounds the work, not only the output. A page of 20 000
+    /// hosts stops at the list's length, and the names it keeps are the ones it met first.
+    #[test]
+    fn a_page_of_hosts_stops_at_the_list_and_keeps_the_earliest() {
+        let huge = (0..20_000)
+            .map(|i| format!("see https://host{i}.com/r "))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(huge.len() > 400_000, "the reviewed shape: a long page");
+        let c = candidate_sources(&huge);
+        assert_eq!(c.len(), MAX_CANDIDATES, "{c:?}");
+        assert_eq!(c[0].host.as_deref(), Some("host0.com"), "{c:?}");
+        assert_eq!(
+            c[MAX_CANDIDATES - 1].host.as_deref(),
+            Some("host15.com"),
+            "the list is the head of the text, not its tail"
+        );
+        // And a source the text led with survives a wall of hosts behind it.
+        let tail = format!("10.5281/zenodo.1234 then {}", huge);
+        let c = candidate_sources(&tail);
+        assert_eq!(c.len(), MAX_CANDIDATES, "{c:?}");
+        assert_eq!(
+            (c[0].kind, c[0].name.as_str()),
+            (SourceKind::Paper, "10.5281/zenodo.1234"),
+            "the doi the text led with is still first: {:?}",
+            &c[..2]
+        );
+    }
+
     /// Review finding 4: the domain half of an address is not something the file
     /// points at, however many rules would otherwise match it.
     #[test]
