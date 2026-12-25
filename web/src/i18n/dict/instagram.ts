@@ -102,6 +102,13 @@ const en = {
   mediaRetrying: "Can't load. Trying again…",
   storyExpired: "Expired",
   itemRemoved: "This item is no longer here.",
+  backendNeedsAccount: "Instagram asks you to confirm the account in the Instagram app.",
+  backendSessionExpired: "The Instagram sign-in expired.",
+  backendThrottled: "Instagram answers too slowly, so nothing is being refreshed.",
+  backendNoSession: "The Instagram service has no sign-in to refresh with.",
+  backendUnknown: "The Instagram service isn't answering, so nothing is being refreshed.",
+  backendSince: "Since {when}.",
+  backendSaved: "What is shown here is what was saved earlier.",
 };
 
 export const instagram: FeatureDictionary<typeof en> = {
@@ -205,6 +212,13 @@ export const instagram: FeatureDictionary<typeof en> = {
     mediaRetrying: "Impossibile caricare. Riprovo…",
     storyExpired: "Scaduta",
     itemRemoved: "Questo elemento non c'è più.",
+    backendNeedsAccount: "Instagram chiede di confermare l'account nell'app di Instagram.",
+    backendSessionExpired: "L'accesso a Instagram è scaduto.",
+    backendThrottled: "Instagram risponde troppo lentamente, quindi niente viene aggiornato.",
+    backendNoSession: "Il servizio Instagram non ha un accesso da usare per aggiornare.",
+    backendUnknown: "Il servizio Instagram non risponde, quindi niente viene aggiornato.",
+    backendSince: "Dal {when}.",
+    backendSaved: "Quello che vedi qui è ciò che è stato salvato prima.",
   },
   da: {
     title: "Instagram",
@@ -305,5 +319,12 @@ export const instagram: FeatureDictionary<typeof en> = {
     mediaRetrying: "Kan ikke indlæses. Prøver igen…",
     storyExpired: "Udløbet",
     itemRemoved: "Elementet er ikke her længere.",
+    backendNeedsAccount: "Instagram beder dig om at bekræfte kontoen i Instagram-appen.",
+    backendSessionExpired: "Login til Instagram er udløbet.",
+    backendThrottled: "Instagram svarer for langsomt, så intet bliver opdateret.",
+    backendNoSession: "Instagram-tjenesten har ikke noget login, den kan opdatere med.",
+    backendUnknown: "Instagram-tjenesten svarer ikke, så intet bliver opdateret.",
+    backendSince: "Siden {when}.",
+    backendSaved: "Det, du ser her, er det, der blev gemt tidligere.",
   },
 };
