@@ -2256,7 +2256,9 @@ fn reminder_question(message: &str) -> String {
 
 /// The fall-through of a `schedule_reminder` turn that resolved to nothing, when the message asks
 /// something: the answer to *that* with the reminder offered in one clause, never the scheduling
-/// prompt. An empty answer (the model failed) still asks, so the turn is never a dead end either way.
+/// prompt. A failed model call reaches this as the planner's stand-in "I could not generate a
+/// reply." (`planner.rs:511`), which is still an answer she can append the offer to; the empty case
+/// is the guard for a caller that passes one.
 fn reminder_dead_end(message: &str, answer: &str) -> String {
     if answer.trim().is_empty() {
         return reminder_question(message);
@@ -2849,15 +2851,20 @@ async fn json_turn_planner(
         let Some((text, due)) = resolved else {
             // A message that only names a clock time inside a question is not an unfinished
             // reminder: answer what he asked and offer the reminder as a clause (2026-12-25).
+            // A message that *names* a reminder is never answered away — [`looks_like_question`]
+            // excludes those, so the recoverable "what and when?" ask below stays theirs
+            // (2026-12-25, TC-C044 review F1d).
             if lucina_intent::heuristics::looks_like_question(&t.message) {
+                // The same clipped memory and the same short-reply instruction an ordinary chat
+                // answer gets: this call answers a question, it is not a report (F6, 2026-12-25).
+                let memory = lucina_store::recent::clip_memory_for_reply(memory, 1600);
+                let extra = format!(
+                    "Reply like a normal Telegram chat. One or two short sentences. No capability menus. {}",
+                    t.extra_system
+                );
                 let answer =
                     t.st.planner
-                        .generate_reply(
-                            &t.input(memory, t.platform_label()),
-                            &t.extra_system,
-                            "",
-                            "reply",
-                        )
+                        .generate_reply(&t.input(&memory, t.platform_label()), &extra, "", "reply")
                         .await
                         .unwrap_or_default();
                 return Finish::reply(reminder_dead_end(&t.message, &answer), &action)
@@ -4295,6 +4302,43 @@ mod tests {
         );
         // Nothing came back from the model: the scheduling question remains, so it is never a dead end.
         assert_eq!(reminder_dead_end(q, ""), reminder_question(q));
+    }
+
+    /// F1(d) and F6 (2026-12-25): the question gate that answers a consult turn never costs a message
+    /// that *names* a reminder its recoverable ask, and the stand-in a failed model call leaves behind
+    /// is never what the owner reads alone.
+    #[test]
+    fn a_reminder_asked_as_a_question_is_still_asked_about() {
+        for named in [
+            "ricordami alle 90:00 di pagare la bolletta?",
+            "mi ricordi alle 90:00 di firmare il foglio?",
+            "puoi ricordarmi alle 18:00 di pagare la bolletta?",
+        ] {
+            assert!(
+                lucina_intent::heuristics::looks_like_reminder_request(named),
+                "{named:?} is no longer a reminder request"
+            );
+            assert!(
+                !lucina_intent::heuristics::looks_like_question(named),
+                "{named:?} is read as a question, so the ask below would be answered away"
+            );
+        }
+        // The consult turn is the opposite shape: a question, and no reminder request at all.
+        let q = "is that the post you shared on iOS at 13:51 today?";
+        assert!(lucina_intent::heuristics::looks_like_question(q));
+        assert!(
+            !lucina_intent::heuristics::looks_like_reminder_request(q),
+            "the study's turn is a reminder request again"
+        );
+        // The planner's stand-in on a call that came back with no text is still an answer she appends
+        // the offer to: the turn is never left with a bare sentence and no way forward (F6).
+        let dead = reminder_dead_end(q, "I could not generate a reply.");
+        assert!(
+            dead.ends_with("tell me what and when and I'll set it."),
+            "{dead}"
+        );
+        // And with nothing at all to answer from, the recoverable ask is what remains.
+        assert_eq!(reminder_dead_end(q, "   "), reminder_question(q));
     }
 
     #[test]
