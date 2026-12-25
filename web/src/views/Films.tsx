@@ -1,7 +1,9 @@
 import { A, useNavigate, useParams } from "@solidjs/router";
 import { createEffect, createMemo, createResource, createSignal, For, onMount, Show } from "solid-js";
 import { formatTime, mediaApi, type MediaItem } from "../api/player";
-import { BackIcon, CheckIcon, RepeatIcon, SearchIcon } from "../components/Icons";
+import { usePlayOnTv } from "../api/screens";
+import { ContextMenu, menuMode } from "../components/ContextMenu";
+import { BackIcon, CheckIcon, RepeatIcon, SearchIcon, TvIcon } from "../components/Icons";
 import { Card, EmptyState, ErrorState, LoadingState, Page, PageGrid, PageHeader, useWide } from "../components/page";
 import { t } from "../i18n";
 import { continueItems, isFinished, media, playQueue, progressOf, ready, syncProgress } from "../state/media";
@@ -44,10 +46,12 @@ function playFilm(film: MediaItem, fromStart = false): void {
   media.setOpen(true);
 }
 
-function FilmCard(props: { film: MediaItem; remaining?: boolean }) {
+function FilmCard(props: { film: MediaItem; album?: string; remaining?: boolean }) {
   const progress = () => progressOf(props.film);
   const finished = () => isFinished(props.film);
   const name = () => splitTitle(props.film.title);
+  // "Play on TV" (TC-C049): the film's id and its folder, never the file.
+  const cast = usePlayOnTv(() => ({ kind: "video", item: props.film.id, scope: "films", album: props.album ?? props.film.album }));
   const detail = () => {
     const parts: string[] = [];
     const seconds = (props.film.duration_ms ?? 0) / 1000;
@@ -88,6 +92,22 @@ function FilmCard(props: { film: MediaItem; remaining?: boolean }) {
           <RepeatIcon />
         </button>
       </Show>
+      <Show when={cast.available()}>
+        <div class="media-tools">
+          <button
+            type="button"
+            class="media-text-btn"
+            disabled={cast.disabled() || cast.busy()}
+            aria-haspopup={cast.screens().length > 1 ? "menu" : undefined}
+            aria-expanded={cast.screens().length > 1 ? cast.picking() : undefined}
+            onClick={(e) => cast.press(e.currentTarget, menuMode(), name().name)}
+          >
+            <TvIcon /> {t("screens.cast")}
+          </button>
+          <ContextMenu request={cast.menu()} actions={cast.rows(t("screens.offline"), <TvIcon />)} label={t("screens.choose")} onClose={cast.close} />
+        </div>
+        <Show when={cast.notice()}>{(notice) => <p class="media-muted">{t(notice().key, notice().params)}</p>}</Show>
+      </Show>
     </div>
   );
 }
@@ -113,6 +133,12 @@ export default function FilmsView() {
     return all.map((f) => ({ ...f, films: f.films.filter((film) => film.title.toLowerCase().includes(q)) })).filter((f) => f.films.length > 0);
   });
   const resume = () => (query().trim() ? [] : continueItems(allFilms()));
+  /** The folder a film is in: the album a screen should stay inside when it plays it. */
+  const albumOf = createMemo(() => {
+    const byId = new Map<string, string>();
+    for (const folder of folders() ?? []) for (const film of folder.films) if (!byId.has(film.id)) byId.set(film.id, folder.id);
+    return byId;
+  });
 
   // `/films/play/<id>` (a film Lucina found): play it once the folders are in, then stay on /films.
   const params = useParams<{ id?: string }>();
@@ -146,7 +172,7 @@ export default function FilmsView() {
         <section class="films-section" aria-labelledby="films-continue">
           <h2 id="films-continue" class="media-section">{t("films.continue")}</h2>
           <div class={wide() ? "films-grid" : "films-row"}>
-            <For each={resume()}>{(film) => <FilmCard film={film} remaining />}</For>
+            <For each={resume()}>{(film) => <FilmCard film={film} album={albumOf().get(film.id)} remaining />}</For>
           </div>
         </section>
       </Show>
@@ -158,7 +184,7 @@ export default function FilmsView() {
               <span class="films-section__count">{folder.films.length}</span>
             </h2>
             <div class="films-grid">
-              <For each={folder.films}>{(film) => <FilmCard film={film} />}</For>
+              <For each={folder.films}>{(film) => <FilmCard film={film} album={folder.id} />}</For>
             </div>
           </section>
         )}
@@ -215,7 +241,7 @@ export default function FilmsView() {
               <Show when={resume().length > 0}>
                 <Card title={t("films.continue")}>
                   <div class="films-grid">
-                    <For each={resume()}>{(film) => <FilmCard film={film} remaining />}</For>
+                    <For each={resume()}>{(film) => <FilmCard film={film} album={albumOf().get(film.id)} remaining />}</For>
                   </div>
                 </Card>
               </Show>
@@ -223,7 +249,7 @@ export default function FilmsView() {
                 {(folder) => (
                   <Card title={folder.title} actions={folder.films.length}>
                     <div class="films-grid">
-                      <For each={folder.films}>{(film) => <FilmCard film={film} />}</For>
+                      <For each={folder.films}>{(film) => <FilmCard film={film} album={folder.id} />}</For>
                     </div>
                   </Card>
                 )}

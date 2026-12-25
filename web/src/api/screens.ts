@@ -9,7 +9,7 @@
 // The list is read once and kept for the session: a page with thirty films asks once. Coming back to the app
 // refreshes it, so a TV that woke up or went away shows as it is before the owner presses anything.
 
-import { createEffect, createSignal, on } from "solid-js";
+import { createEffect, createSignal, type JSX } from "solid-js";
 import type { MessageKey, Params } from "../i18n";
 import { request, toApiError } from "./client";
 
@@ -56,6 +56,15 @@ export interface ScreenMenu {
   y: number;
   mode: "popover" | "sheet";
   title?: string;
+}
+
+/** One row of that list, shaped for the app's `ContextMenu`. */
+export interface ScreenRow {
+  id: string;
+  label: string;
+  disabled: boolean;
+  icon?: JSX.Element;
+  run: () => void | Promise<void>;
 }
 
 const [screenList, setScreenList] = createSignal<Screen[]>([]);
@@ -178,6 +187,9 @@ export interface PlayOnTv {
   notice: () => Notice | null;
   /** The list of names, while it is open. */
   menu: () => ScreenMenu | null;
+  /** Its rows: an offline screen keeps its name with the word for it, and cannot be picked. `offline` is that word,
+   *  `icon` what each row carries — the names and the picking are here so every screen's list reads the same. */
+  rows: (offline: string, icon?: JSX.Element) => ScreenRow[];
   /** The press itself: one screen plays at once, several open the list. `from` is the button. */
   press: (from: HTMLElement | null | undefined, mode: "popover" | "sheet", title?: string) => void;
   playOn: (screen: Screen) => Promise<void>;
@@ -194,8 +206,14 @@ export function usePlayOnTv(item: () => PlayRequest | null, onCast?: (state: "pl
   const [menu, setMenu] = createSignal<ScreenMenu | null>(null);
   const [busy, setBusy] = createSignal(false);
   createEffect(() => void listScreens());
-  // Another item is another question: its answer is not the last one's.
-  createEffect(on(() => item()?.item, () => setNotice(null), { defer: true }));
+  // Another item is another question: its answer is not the last one's. The getter may read more than the id (the
+  // player reads its position), so this only speaks when the id itself changes.
+  let asked: string | null | undefined;
+  createEffect(() => {
+    const id = item()?.item ?? null;
+    if (asked !== undefined && id !== asked) setNotice(null);
+    asked = id;
+  });
 
   const mine = () => screensFor(item()?.kind ?? "video");
 
@@ -231,6 +249,14 @@ export function usePlayOnTv(item: () => PlayRequest | null, onCast?: (state: "pl
       setMenu({ x: box?.left ?? 0, y: (box?.bottom ?? 0) + 4, mode, title });
     },
     playOn,
+    rows: (offline, icon) =>
+      mine().map((s) => ({
+        id: s.id,
+        label: s.online ? s.name : `${s.name} · ${offline}`,
+        disabled: !s.online,
+        icon,
+        run: () => playOn(s),
+      })),
     close: () => setMenu(null),
     clear: () => setNotice(null),
   };
