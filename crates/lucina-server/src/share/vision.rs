@@ -900,6 +900,50 @@ fn holds_account_data(ocr: &str) -> bool {
     digits || iban.is_match(ocr) || cpr.is_match(ocr)
 }
 
+/// How long a failed picture reader is left alone (finding 4). Long enough that the rest of a share's
+/// pictures are not each paying a fresh failure of the same lane, short enough that a lane which comes
+/// back is used again the same day — which a flag was not: it ended the cloud reader for the whole
+/// uptime of the daemon, one 429 at a time.
+pub(crate) const PICTURES_DOWN_FOR: Duration = Duration::from_secs(15 * 60);
+
+/// The picture reader is out of the way: a repeatable failure happened, and it happened recently. Once the
+/// window has passed the reader is tried again from the beginning — the strikes start over, so a lane that
+/// came back is not condemned by its second failure alone.
+fn pictures_are_down(st: &AppState) -> bool {
+    let mut down = st
+        .share
+        .qoder_pictures_down
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(at) = *down else { return false };
+    if at.elapsed() < PICTURES_DOWN_FOR {
+        return true;
+    }
+    *down = None;
+    st.share.qoder_picture_failures.store(0, Ordering::Relaxed);
+    false
+}
+
+/// A picture call failed in a way the next one will very likely repeat. Counted, and the second one in a
+/// row opens [`PICTURES_DOWN_FOR`]; a call that answers closes the count. `class` names the kind of
+/// failure and nothing else — never the picture, never a word from it (finding 4).
+fn picture_failure(st: &AppState, class: &'static str) {
+    let strikes = st
+        .share
+        .qoder_picture_failures
+        .fetch_add(1, Ordering::Relaxed)
+        + 1;
+    if strikes >= 2 {
+        let mut down = st
+            .share
+            .qoder_pictures_down
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *down = Some(Instant::now());
+    }
+    tracing::info!(class, strikes, "qoder could not read the picture");
+}
+
 /// Who reads this picture, decided before any reader starts, and logged in one line: the reader alone,
 /// never the reason (the reason would let a reader of the log pick out the private pictures).
 /// `from_owner_share` is the origin fact: a picture only leaves this machine when the owner himself
@@ -921,7 +965,7 @@ pub(crate) fn choose_reader(
         local("the setting is off")
     } else if st.share.qoder_pictures_cost.load(Ordering::Relaxed) {
         local("a Qoder picture call cost credits")
-    } else if st.share.qoder_pictures_down.load(Ordering::Relaxed) {
+    } else if pictures_are_down(st) {
         local("Qoder cannot read pictures here")
     } else if !from_owner_share {
         local("it was not handed over in this turn")
@@ -1119,38 +1163,22 @@ async fn qoder_look(st: &AppState, jpg: &Path, timing: &ShareTiming) -> Option<P
         // The permit only closes on shutdown; a closed semaphore means stop paying the cloud again.
         Err(_) => return None,
     };
-    // Which failures repeat, and which are one picture's bad luck (finding 11). A repeatable one keeps
-    // the rest of the share home; a lone empty answer is retried for the next picture.
+    // Which failures repeat, and which are one picture's bad luck (findings 4 and 11). Two in a row of
+    // any kind take the cloud reader out of the way for a while, and only the *class* of the failure is
+    // recorded: its words are the CLI talking about a picture, and a picture's content never goes to the
+    // log.
     match &answer {
-        Err(lucina_llm::LlmError::Timeout) => {
-            // Two timeouts in a row is a picture reader that is not answering, not a slow one.
-            if st
-                .share
-                .qoder_picture_timeouts
-                .fetch_add(1, Ordering::Relaxed)
-                + 1
-                >= 2
-            {
-                st.share.qoder_pictures_down.store(true, Ordering::Relaxed);
-            }
-        }
-        Err(lucina_llm::LlmError::Status { status, .. }) => {
-            if *status == 402 {
-                // A picture call that cost credits is the last one, and it stays the last after a restart.
-                mark_pictures_cost(st);
-            } else {
-                // 429 (quota) and 401 (logged out) do not fix themselves between two pictures of one share.
-                st.share.qoder_pictures_down.store(true, Ordering::Relaxed);
-            }
-        }
-        // Cannot take a picture in this mode, not available, no key, or a spawn that failed: it will not
-        // change between two pictures of one share.
-        Err(lucina_llm::LlmError::Transport(_)) | Err(lucina_llm::LlmError::NoKey) => {
-            st.share.qoder_pictures_down.store(true, Ordering::Relaxed);
-        }
+        Err(lucina_llm::LlmError::Timeout) => picture_failure(st, "timeout"),
+        // A picture call that cost credits is the last one, and it stays the last after a restart.
+        Err(lucina_llm::LlmError::Status { status: 402, .. }) => mark_pictures_cost(st),
+        // 429 is quota and 401 is a sign-in: both usually pass, so each is a strike, not a verdict.
+        Err(lucina_llm::LlmError::Status { .. }) => picture_failure(st, "status"),
+        // Cannot take a picture in this mode, not available, no key, or a spawn that failed.
+        Err(lucina_llm::LlmError::Transport(_)) => picture_failure(st, "transport"),
+        Err(lucina_llm::LlmError::NoKey) => picture_failure(st, "no-key"),
         // A non-JSON or empty body: this picture is the local reader's, but the next may still go out.
         Err(lucina_llm::LlmError::Decode(_)) => {}
-        Ok(_) => st.share.qoder_picture_timeouts.store(0, Ordering::Relaxed),
+        Ok(_) => st.share.qoder_picture_failures.store(0, Ordering::Relaxed),
     }
     // An answer with nothing described is no answer: the reading would be empty words.
     let timed_out = matches!(answer, Err(lucina_llm::LlmError::Timeout));
@@ -2335,15 +2363,15 @@ mod picture_tests {
     };
     use super::{
         asks_to_keep_it, choose_reader, holds_account_data, in_a_secret_tree,
-        names_a_personal_document, names_an_identity_paper, read_picture, split_qoder,
-        PrivatePicture, Reader, ShareTiming, PROMPT,
+        names_a_personal_document, names_an_identity_paper, pictures_are_down, read_picture,
+        split_qoder, PrivatePicture, Reader, ShareTiming, PICTURES_DOWN_FOR, PROMPT,
     };
     use crate::AppState;
     use lucina_llm::ScriptedModel;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::sync::atomic::Ordering;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// Not private: Qoder reads it, in one call, from a copy it may read — and this machine's card, its
     /// server and its endpoint are left alone.
@@ -3331,7 +3359,7 @@ mod picture_tests {
         assert_eq!(p.reader, Reader::Local);
         assert!(!log2.exists(), "a restarted server asked the cloud anyway");
         assert!(
-            !st2.share.qoder_pictures_down.load(Ordering::Relaxed),
+            !pictures_are_down(&st2),
             "credits are the cost latch, not a \"cannot\" latch"
         );
     }
@@ -3384,10 +3412,10 @@ mod picture_tests {
         assert_eq!(calls(&log), 2);
     }
 
-    /// Finding 11: a share of many pictures pays a cloud reader that cannot answer once, not once per
-    /// picture. A failure that will repeat keeps the rest of them home; one picture's bad luck does not.
+    /// Finding 11 and finding 4: a share of many pictures pays a cloud reader that cannot answer twice,
+    /// not once per picture — and pays it for a while, not for the rest of the daemon's uptime.
     #[tokio::test]
-    async fn a_cloud_that_cannot_answer_is_not_asked_again_for_the_rest_of_the_share() {
+    async fn a_cloud_that_cannot_answer_is_paid_for_once_not_per_picture() {
         let dir = tempfile::tempdir().unwrap();
         let local = local_reader().await;
         let (cli, log) = fake_cli(
@@ -3413,18 +3441,140 @@ mod picture_tests {
             assert_eq!(p.reader, Reader::Local);
         }
         let asked = calls(&log);
-        assert_eq!(asked, 1, "a repeating failure was paid once per picture");
-        assert!(st.share.qoder_pictures_down.load(Ordering::Relaxed));
+        assert_eq!(asked, 2, "a repeating failure was paid once per picture");
+        assert!(pictures_are_down(&st));
         assert_eq!(
             choose_reader(&st, &jpg, "", "p9.png", "", true, true).reason,
             "Qoder cannot read pictures here"
         );
     }
 
-    /// Finding 11: two timeouts in a row are the same repeating failure. An empty answer is not — the
-    /// next picture is still tried.
+    /// Finding 4: one failure that does not repeat is one picture's bad luck. A Transport — a CLI that
+    /// refused, a lane that was briefly unreachable — used to end the cloud reader for the process.
     #[tokio::test]
-    async fn two_timeouts_in_a_row_end_the_cloud_reader_for_the_share() {
+    async fn one_transient_failure_is_not_the_end_of_the_cloud_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_reader().await;
+        let tries = dir.path().join("tries");
+        let body = format!(
+            "cat >/dev/null\nn=0\n[ -f \"{c}\" ] && n=$(cat \"{c}\")\nn=$((n+1))\nprintf '%s' \"$n\" > \"{c}\"\nif [ \"$n\" = 1 ]; then echo 'qodercli: this model cannot take pictures' >&2; exit 2; fi\n{answer}",
+            c = tries.display(),
+            answer = cli_line(QODER_ANSWER, "0")
+        );
+        let (cli, log) = fake_cli(dir.path(), "flaky", &body);
+        let st = app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let jpg = picture(dir.path());
+        // The first picture meets a refusal and is read here, as any failed picture is.
+        let p = read_picture(
+            &st,
+            &jpg,
+            &jpg,
+            "",
+            "a1.png",
+            "",
+            true,
+            true,
+            ShareTiming::silent(),
+        )
+        .await;
+        assert_eq!(p.reader, Reader::Local);
+        assert!(
+            !pictures_are_down(&st),
+            "one transient failure ended the cloud reader"
+        );
+        // The next picture is offered again, and this time it is answered there.
+        let p = read_picture(
+            &st,
+            &jpg,
+            &jpg,
+            "",
+            "a2.png",
+            "",
+            true,
+            true,
+            ShareTiming::silent(),
+        )
+        .await;
+        assert_eq!(
+            p.reader,
+            Reader::Qoder,
+            "a picture the cloud could read was never asked"
+        );
+        assert_eq!(calls(&log), 2);
+        assert_eq!(
+            st.share.qoder_picture_failures.load(Ordering::Relaxed),
+            0,
+            "a picture that answered left a strike behind"
+        );
+    }
+
+    /// Finding 4: the outage is a window, not a verdict. While it is open the picture is not offered;
+    /// when it has passed, the lane is tried again — and it starts with two strikes owed to it, not one.
+    #[tokio::test]
+    async fn the_picture_reader_is_asked_again_when_the_window_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_reader().await;
+        let (cli, log) = fake_cli(
+            dir.path(),
+            "outage",
+            "cat >/dev/null; echo 'qodercli: not signed in' >&2; exit 4",
+        );
+        let st = app_with_qoder(&dir, &cli, &local.uri(), true, 20);
+        let jpg = picture(dir.path());
+        for i in 0..3 {
+            let p = read_picture(
+                &st,
+                &jpg,
+                &jpg,
+                "",
+                &format!("w{i}.png"),
+                "",
+                true,
+                true,
+                ShareTiming::silent(),
+            )
+            .await;
+            assert_eq!(p.reader, Reader::Local);
+        }
+        assert_eq!(calls(&log), 2, "the window was paid for once per picture");
+        assert!(pictures_are_down(&st));
+        // The window has passed: the same lane, which still fails, is tried once more.
+        {
+            let mut down = st.share.qoder_pictures_down.lock().unwrap();
+            *down = Some(Instant::now() - PICTURES_DOWN_FOR - Duration::from_secs(60));
+        }
+        let p = read_picture(
+            &st,
+            &jpg,
+            &jpg,
+            "",
+            "w3.png",
+            "",
+            true,
+            true,
+            ShareTiming::silent(),
+        )
+        .await;
+        assert_eq!(
+            calls(&log),
+            3,
+            "the lane was never tried again after its window"
+        );
+        assert_eq!(
+            p.reader,
+            Reader::Local,
+            "a failure was counted as a reading"
+        );
+        assert!(
+            !pictures_are_down(&st),
+            "one failure after a passed window closed it again: a returning lane needs its two strikes"
+        );
+    }
+
+    /// Finding 11 and finding 4: two timeouts in a row are a repeating failure and open the window. An
+    /// empty answer is not — the next picture is still tried.
+    #[tokio::test]
+    async fn two_timeouts_in_a_row_take_the_cloud_reader_out_of_the_way() {
         let dir = tempfile::tempdir().unwrap();
         let local = local_reader().await;
         let (cli, log) = fake_cli(dir.path(), "slow", "cat >/dev/null; sleep 5");
@@ -3450,7 +3600,7 @@ mod picture_tests {
             2,
             "the third picture was offered to a reader that had already timed out twice"
         );
-        assert!(st.share.qoder_pictures_down.load(Ordering::Relaxed));
+        assert!(pictures_are_down(&st));
 
         // One picture answered with nothing: its own bad luck, and the next is still asked.
         let dir = tempfile::tempdir().unwrap();
@@ -3476,7 +3626,7 @@ mod picture_tests {
             assert_eq!(p.reader, Reader::Local);
         }
         assert_eq!(calls(&log), 2, "an empty answer latched the reader down");
-        assert!(!st.share.qoder_pictures_down.load(Ordering::Relaxed));
+        assert!(!pictures_are_down(&st));
     }
 
     /// Finding 12: the two markers the record is built from are the model's, not the picture's. A picture

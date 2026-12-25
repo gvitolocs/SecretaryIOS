@@ -190,12 +190,15 @@ pub struct ShareRuntime {
     /// A Qoder picture call reported credits. From then on every picture goes to the local reader:
     /// a picture must never cost the owner anything, and this outlives the one-shot CLI run.
     qoder_pictures_cost: AtomicBool,
-    /// A Qoder picture call failed in a way that repeats (it is not there, it cannot take a picture,
-    /// it is timed out twice, it answered wrong). The rest of the shares of this run go straight to
-    /// the local reader instead of paying that failure once per picture.
-    qoder_pictures_down: AtomicBool,
-    /// Picture calls that timed out one after the other; the second one says Qoder cannot read here.
-    qoder_picture_timeouts: AtomicUsize,
+    /// When the picture reader last failed in a way that repeats (it is not there, it cannot take a
+    /// picture, it timed out, it answered wrong). While that moment is young —
+    /// [`vision::PICTURES_DOWN_FOR`] — the local reader alone is asked, so one bad lane is paid once
+    /// rather than once per picture. A time and not a flag: a lane that comes back is used again, and the
+    /// outage is never the rest of the daemon's uptime (finding 4).
+    qoder_pictures_down: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Picture calls that failed one after the other, whichever way they failed; the second one in a row
+    /// opens the window above, and a picture that is answered closes the count.
+    qoder_picture_failures: AtomicUsize,
     /// One Qoder picture call at a time, and the copy is made inside that slot: the first copy of a state
     /// sweeps the private directory clean, so no other call's copy may be in it (finding 3). One bad call
     /// says nothing about the next one being asked in parallel.
@@ -221,8 +224,8 @@ impl ShareRuntime {
             vision_use: vision::UseCount::default(),
             ending: Arc::default(),
             qoder_pictures_cost: AtomicBool::new(costs.exists()),
-            qoder_pictures_down: AtomicBool::new(false),
-            qoder_picture_timeouts: AtomicUsize::new(0),
+            qoder_pictures_down: std::sync::Mutex::new(None),
+            qoder_picture_failures: AtomicUsize::new(0),
             picture_call: Semaphore::new(1),
             picture_swept: AtomicBool::new(false),
             memory: Arc::new(memory::Memory::new(cfg.dir.join("attachments.db"))),

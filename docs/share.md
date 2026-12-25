@@ -275,10 +275,13 @@ emptied environment holding only what the tool needs to run and sign in (`PATH`,
 `NODE_EXTRA_CA_CERTS`, and `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`). No provider key, no
 gateway key, no model setting: the allowlist is by exact name, so nothing else can slip through on a
 suffix. A picture whose home cannot be trusted is read here instead. A Qoder that cannot take a picture,
-fails, runs
-past `LUCINA_VISION_QODER_TIMEOUT_SECS` twice in a row, or reports credits spent leaves the picture to the
-local reader, and a failure that will repeat is paid once: the rest of that run goes straight to the local
-reader instead of asking again per picture. A call that did cost credits keeps every later picture home too,
+fails, runs past `LUCINA_VISION_QODER_TIMEOUT_SECS`, or reports credits spent leaves that picture to the
+local reader. Two failures in a row — of any kind, since one timeout, one 429 and one refusal all say the
+same thing about the lane — take the cloud reader out of the way for fifteen minutes rather than for the
+rest of the run: the outage is a window, paid for twice instead of once per picture, and a lane that comes
+back is used again with its two strikes reset. What the log records about a failed picture is the *class*
+of the failure (`timeout`, `status`, `transport`, `no-key`) and never a word of the answer, because the
+answer is the picture. A call that did cost credits keeps every later picture home too,
 and that fact is written to `<share-dir>/qoder-picture-costs` so a restart does not offer the first picture
 to the cloud again. Being honest about it: the first such call is the one that reveals the cost, and the
 guard exists to make it exactly one. What ends the cloud reads is the tool's own numbers and the tool's own
