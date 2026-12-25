@@ -4,26 +4,16 @@
 //! Kept hand-written on purpose — pulling `tracing-subscriber` in would touch `Cargo.lock`,
 //! which this change may not.
 
-use std::sync::{Arc, Mutex};
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tracing::field::{Field, Visit};
 use tracing::{Event, Subscriber};
 
 #[derive(Default)]
-struct Recorder {
-    targets: Mutex<Vec<&'static str>>,
-    lines: Mutex<Vec<String>>,
-}
-
-impl Recorder {
-    fn count(&self, target: &str) -> usize {
-        self.targets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|t| *t == &target)
-            .count()
-    }
+struct Found {
+    targets: Vec<&'static str>,
+    lines: Vec<String>,
 }
 
 /// One event rendered to `message field=value …`, which is what a log line the owner reads is.
@@ -61,9 +51,37 @@ impl Line {
     }
 }
 
-impl Subscriber for Recorder {
+#[derive(Default)]
+struct Recorder(Mutex<Found>);
+
+impl Recorder {
+    fn take(&self) -> Found {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+// The captures open on this thread, innermost last: the recorder an event emitted here lands in.
+thread_local! {
+    static CAPTURES: RefCell<Vec<Arc<Recorder>>> = RefCell::new(Vec::new());
+}
+
+/// The subscriber of the whole test binary: every event goes to the capture open on the thread that
+/// emitted it, and to none when that thread has none.
+///
+/// A thread-local default (`set_default`) cannot do this job: a callsite's interest is cached for the
+/// whole process by whichever subscriber happened to be current when that callsite first ran, so which
+/// lines a capture sees would depend on which other tests ran first and on which thread — a callsite
+/// cached as disabled is skipped before this thread's capture is ever asked. Being asked at every
+/// event, as here, is what makes a log-line test the same test on every run.
+struct Hub;
+
+impl Subscriber for Hub {
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
         true
+    }
+
+    fn register_callsite(&self, _: &tracing::Metadata<'_>) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
     }
 
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::Id {
@@ -75,16 +93,24 @@ impl Subscriber for Recorder {
     fn record_follows_from(&self, _: &tracing::Id, _: &tracing::Id) {}
 
     fn event(&self, event: &Event<'_>) {
-        let mut line = Line::default();
-        event.record(&mut line);
-        self.lines
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(line.finish());
-        self.targets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(event.metadata().target());
+        CAPTURES.with(|cs| {
+            let Some(rec) = cs.borrow().last().cloned() else {
+                return;
+            };
+            let mut line = Line::default();
+            event.record(&mut line);
+            let target = event.metadata().target();
+            rec.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .targets
+                .push(target);
+            rec.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .lines
+                .push(line.finish());
+        });
     }
 
     fn enter(&self, _: &tracing::Id) {}
@@ -92,33 +118,49 @@ impl Subscriber for Recorder {
     fn exit(&self, _: &tracing::Id) {}
 }
 
+/// The end of a capture: after the guard is dropped, this thread's events are nobody's again.
+struct Capture(Arc<Recorder>);
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        CAPTURES.with(|cs| {
+            cs.borrow_mut().pop();
+        });
+    }
+}
+
+/// Opens a capture on this thread for as long as the guard lives, runs `f`, then hands back what was
+/// logged. The capture belongs to this thread, so use it only in a single-threaded `#[tokio::test]`.
+async fn captured<F: std::future::Future>(f: F) -> (F::Output, Found) {
+    static HUB: OnceLock<()> = OnceLock::new();
+    HUB.get_or_init(|| {
+        tracing::subscriber::set_global_default(Hub)
+            .expect("a subscriber that is not the tests' capture is installed already")
+    });
+    let rec = Arc::new(Recorder::default());
+    CAPTURES.with(|cs| cs.borrow_mut().push(rec.clone()));
+    let out = {
+        let _guard = Capture(rec.clone());
+        f.await
+    };
+    (out, rec.take())
+}
+
 /// Runs `f` with a recording subscriber installed and returns its output with how many events
-/// carried `target`. The guard restores the previous subscriber when `f` finishes or panics, and
-/// it lives on the test thread, so use it only in a single-threaded `#[tokio::test]`.
+/// carried `target`.
+#[allow(dead_code)]
 pub async fn with_target_count<F: std::future::Future>(
     target: &'static str,
     f: F,
 ) -> (F::Output, usize) {
-    let rec = Arc::new(Recorder::default());
-    let out = {
-        let _guard = tracing::subscriber::set_default(rec.clone());
-        f.await
-    };
-    (out, rec.count(target))
+    let (out, found) = captured(f).await;
+    (out, found.targets.iter().filter(|t| *t == &target).count())
 }
 
 /// Runs `f` with a recording subscriber installed and returns its output with every line it logged,
 /// rendered as the owner would read it.
+#[allow(dead_code)]
 pub async fn with_log_lines<F: std::future::Future>(f: F) -> (F::Output, Vec<String>) {
-    let rec = Arc::new(Recorder::default());
-    let out = {
-        let _guard = tracing::subscriber::set_default(rec.clone());
-        f.await
-    };
-    let lines = rec
-        .lines
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    (out, lines)
+    let (out, found) = captured(f).await;
+    (out, found.lines)
 }
