@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::{api_key, has_key, responses, Agent, AgentJob, AgentReply};
+use super::{api_key, has_key, refuse_locked, responses, Agent, AgentJob, AgentReply};
 use crate::config::GrokConfig;
 use crate::types::{AgentId, Kind};
 
@@ -320,6 +320,7 @@ impl Agent for Grok {
     }
 
     async fn run(&self, job: &AgentJob) -> Result<AgentReply, String> {
+        refuse_locked("grok", job)?;
         match self.pick()? {
             "gbot" => self.run_gbot(job).await,
             _ => self.run_xai(job).await,
@@ -329,7 +330,29 @@ impl Agent for Grok {
 
 #[cfg(test)]
 mod tests {
+    use crate::config::Isolation;
+
     use super::*;
+
+    /// Finding 1: an API agent never runs under the locked pilot kind, and it is
+    /// refused before any bot, gateway or API is contacted.
+    #[tokio::test]
+    async fn the_locked_kind_is_refused() {
+        let g = Grok::new(GrokConfig::default(), reqwest::Client::new(), None);
+        let job = AgentJob {
+            job_id: "j".into(),
+            kind: Kind::Research,
+            prompt: "p".into(),
+            workdir: PathBuf::from("/tmp"),
+            writable: PathBuf::from("/tmp"),
+            timeout: Duration::from_secs(1),
+            max_turns: 1,
+            resume_session: None,
+            isolation: Isolation::Locked,
+        };
+        let e = g.run(&job).await.unwrap_err();
+        assert!(e.contains("locked") && e.contains("API agent"), "{e}");
+    }
 
     #[test]
     fn reads_gbot_threads() {

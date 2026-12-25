@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use super::{Agent, AgentJob, AgentReply};
+use super::{refuse_locked, Agent, AgentJob, AgentReply};
 use crate::config::{ClaudeConfig, Isolation};
 use crate::sandbox::{self, Mounts};
 use crate::types::{AgentId, Kind};
@@ -40,11 +40,12 @@ impl ClaudeCli {
         ];
         match job.isolation {
             // Fenced in by bubblewrap: it may work freely inside the sandbox.
-            // (`Locked` is fenced harder still; the API agents never run under it,
-            // but the arm keeps the match total.)
-            Isolation::Bwrap | Isolation::Locked => a.push("--dangerously-skip-permissions".into()),
-            // Unfenced (tests, or isolation off): read-only tools only.
-            Isolation::None => {
+            Isolation::Bwrap => a.push("--dangerously-skip-permissions".into()),
+            // Unfenced (tests, or isolation off): read-only tools only. Claude
+            // never runs a pinned pilot — `run` refuses the locked kind — and if it
+            // were ever called that way it gets the same read-only tool list, never
+            // a permission-skipping flag (finding 1).
+            Isolation::None | Isolation::Locked => {
                 a.push("--allowedTools".into());
                 a.push("Read Grep Glob WebSearch WebFetch".into());
             }
@@ -126,6 +127,7 @@ impl Agent for ClaudeCli {
     }
 
     async fn run(&self, job: &AgentJob) -> Result<AgentReply, String> {
+        refuse_locked("claude", job)?;
         let out = sandbox::run(
             job.isolation,
             &self.cfg.bin,
@@ -188,6 +190,18 @@ mod tests {
         let a = c.args(&job(Isolation::None)).join(" ");
         assert!(!a.contains("dangerously"));
         assert!(a.contains("--allowedTools Read Grep Glob WebSearch WebFetch"));
+    }
+
+    /// Finding 1: Claude is an API agent. It never runs under the locked pilot
+    /// kind, and it hands that fence no permission-skipping flag.
+    #[tokio::test]
+    async fn the_locked_kind_is_refused_and_unskipped() {
+        let c = ClaudeCli::new(ClaudeConfig::default());
+        let a = c.args(&job(Isolation::Locked)).join(" ");
+        assert!(!a.contains("--dangerously-skip-permissions"), "{a}");
+        assert!(a.contains("--allowedTools"), "{a}");
+        let e = c.run(&job(Isolation::Locked)).await.unwrap_err();
+        assert!(e.contains("locked") && e.contains("API agent"), "{e}");
     }
 
     #[test]
