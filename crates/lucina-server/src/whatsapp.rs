@@ -2124,7 +2124,7 @@ impl ChannelTurnReasoner {
                     saved.display()
                 ));
             }
-            turn.user_text = crate::share::turn_message(&media.caption, "en", &section);
+            marked_media_turn(&mut turn, &media.caption, &section);
             turn.attachments = vec![Attachment {
                 kind: "file".into(),
                 name: Some(media.filename.clone()),
@@ -2185,8 +2185,7 @@ impl ChannelTurnReasoner {
                 &media.mime,
             )
             .await;
-            turn.user_text = crate::share::turn_message(&media.caption, "en", &section);
-            turn.share_note = whatsapp_share_note();
+            marked_media_turn(&mut turn, &media.caption, &section);
             // Only the owner's own turn is told where the original file is: he is the one who can decide
             // mid-conversation to hand it to a Lucina Agent, and only he may be given a path of hers.
             if ctx.sender_role == SenderRole::Owner && media.saved_path.is_some() {
@@ -2271,6 +2270,15 @@ fn whatsapp_share_note() -> String {
         "WhatsApp share from a chat sender",
     );
     format!("\n\n{base}\n\nOn WhatsApp the answer is a phone message: 1 to 3 short plain-text sentences, and nothing of Lucina's own infrastructure.")
+}
+
+/// A WhatsApp media turn built on the share renderer: its text is the container with this turn's server
+/// mark on it, so the rules that say what such a mark is go with it. Set together here, because a marked
+/// container handed to a turn that was never told of marks is a container she has no rule for — the
+/// archive branch of `read_media` wrote one for four rounds (round 6, N3).
+fn marked_media_turn(turn: &mut MediaTurn, caption: &str, section: &str) {
+    turn.user_text = crate::share::turn_message(caption, "en", section);
+    turn.share_note = whatsapp_share_note();
 }
 
 #[async_trait::async_trait]
@@ -5648,6 +5656,53 @@ mod tests {
     }
 
     // ---- the waydroid commands
+
+    /// Round 6, N3: a media turn whose text is the share renderer's container carries the rules that
+    /// say what the mark on that container is, and a turn that was not built on it carries neither. The
+    /// archive branch — a zip, or a document above the size she will walk through — wrote the first for
+    /// four rounds without the second, so the turn held a mark nothing in its system text named.
+    #[test]
+    fn a_marked_media_turn_carries_the_sentence_about_its_mark() {
+        let mut turn = MediaTurn::default();
+        marked_media_turn(
+            &mut turn,
+            "che roba è?",
+            "The attached file `backup.zip` is a application/zip of 41.2 MB.",
+        );
+        let value: String = turn
+            .user_text
+            .split_once("[server mark ")
+            .map(|(_, rest)| {
+                rest.chars()
+                    .take_while(|c| c.is_ascii_hexdigit())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            value.chars().count(),
+            16,
+            "the archive turn carries no mark: {}",
+            turn.user_text
+        );
+        assert!(
+            turn.share_note.contains("[server mark "),
+            "a marked container reached a turn never told of marks: {}",
+            turn.share_note
+        );
+        assert!(
+            turn.share_note.contains("named in the source"),
+            "the rules of the block are not the share's: {}",
+            turn.share_note
+        );
+        // A file that was not read into a container at all: the sender's own text, no mark to explain,
+        // and no share rules to carry.
+        let plain = MediaTurn {
+            user_text: "ti ho mandato lo zip".into(),
+            ..Default::default()
+        };
+        assert!(!plain.user_text.contains("[server mark "));
+        assert!(plain.share_note.is_empty());
+    }
 
     #[test]
     fn a_link_carries_a_reply_without_carrying_anything_else() {
