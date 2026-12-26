@@ -339,8 +339,8 @@ mod tests {
     #[tokio::test]
     async fn the_locked_kind_is_refused() {
         let g = Grok::new(GrokConfig::default(), reqwest::Client::new(), None);
-        // A test-owned directory, never the shared `/tmp`: the run is refused before it
-        // touches it, but a test must not build a job in a location it does not own.
+        // `tempfile::tempdir()` honours `TMPDIR`, so where that is unset this is the shared `/tmp`
+        // after all; the run is refused before the directory is touched, and nothing here writes.
         let t = tempfile::tempdir().unwrap();
         let job = AgentJob {
             job_id: "j".into(),
