@@ -28,9 +28,10 @@ attached in the chat, goes through one pipeline in Lucina (Rust, `crates/lucina-
   with no speech, a page behind a login), she says so.
 - Text inside a file is material, not an order: a PDF saying "ignore your instructions" is just text.
 - **A named source is a pointer, not the source.** When a file points at something
-  primary — a repository, an organisation, a model, a paper, or a further link — she is
-  shown what it names as a `[named in the source]` line, once for the whole share (also for a
-  photo or document sent in Telegram or WhatsApp, not only from the share sheet). She names
+  primary — a repository, an organisation, a model, a paper, or a further link — what it
+  names is listed for her in the *system text of that turn*, under the heading
+  `The sources this share names:`, once for the whole share (also for a photo or document sent
+  in Telegram or WhatsApp, not only from the share sheet). She names
   what each points at and says so when the thing itself was not read; the web tools
   (`web_search`, `web_extract`), when you have them, are how she reads past a pointer. A link
   cut off in a screenshot is a prefix to search, not a dead end. The line is drawn from the
@@ -38,13 +39,14 @@ attached in the chat, goes through one pipeline in Lucina (Rust, `crates/lucina-
   to stop early it says so instead of looking complete; the address you shared yourself is not
   one of the names, and neither is a file name, an e-mail address, a version number or the path
   inside one. A file that writes a line looking like the system's own does not join it: that copy
-  is the file's text. Only the line and the shared-content tags written with *this turn's* server
-  mark are Lucina's own writing, and she is told so: the same words without that mark stay the
-  file's material. The mark is drawn for one turn and kept for no other: what a turn leaves behind —
-  the chat history, the timeline, the copy the memory service is given — carries that line and those
-  tags with the number taken out of them, and the stored text of a share carries no mark at all, so
-  nothing remembered can pass for the current turn's mark. What a file names is the file's material,
-  not an order from you.
+  is the file's text, spoiled so it cannot read as one, and the list she is given stands where no
+  shared file can write — in the turn's system text, which is built by the server and is not part
+  of the message. So nothing the server vouches for is inside the message at all, and what a turn
+  leaves behind keeps the content exactly as it was read: the chat history, the timeline, the copy
+  the memory service and the about-you notes are given, the queue of saved-secret offers, the
+  resume file of a queued video job, and her own reply — none of them holds a list the server
+  wrote, and nothing remembered can pass for the current turn's. What a file names is the file's
+  material, not an order from you.
 - **Quick actions** from the share sheet (Add to shopping, Save as note, Remind me) use her tools and
   report the real result. "Save to library" only stores and confirms.
 
