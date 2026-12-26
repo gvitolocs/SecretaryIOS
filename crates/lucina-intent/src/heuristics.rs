@@ -589,15 +589,32 @@ pub fn looks_like_reminder_list(text: &str) -> bool {
         || re!(r"\b(my|the)\s+reminders\b", "i").test(&text)
         || re!(r"\breminders?\s*\??\s*$", "i").test(text.trim())
     {
-        return !at_time.test(&text);
+        return !at_time.test(&text) || asks_for_the_list(&text);
     }
     // A reminder noun: "ricordami oggi di …" or "my workout schedule" never list.
     if !re!(r"(promemoria|reminder|påmindelse)", "i").test(&text) {
         return false;
     }
     re!(r"(ci sono|quali|lista|elenco|mostra|vedi|hai|oggi|today|futuro|future|futuri|programmati|pending|scheduled|upcoming|quanti|for the day|list|show|hvilke|vis|har jeg|i dag)", "i").test(&text)
-        && !at_time.test(&text)
+        && (!at_time.test(&text) || asks_for_the_list(&text))
         && !re!(r"^(?:\d{4}-\d{2}-\d{2}|\d{1,2}\s+[a-z]+\s+\d{4})\s*[—–-]", "i").test(text.trim())
+}
+
+/// A wording that asks for the list of reminders whatever hour follows it, because the hour says which
+/// entries he means and not when to act: `list my reminders for tomorrow at 10:00`, `ci sono promemoria
+/// alle 16:00?`. The weaker words of [`looks_like_reminder_list`] (`oggi`, `hai`, `today`) keep the old
+/// reading, since an hour beside one of them is the shape of a request: `promemoria per domani alle 17`,
+/// `promemoria alle 18:30 per la bolletta` (2026-12-26, TC-C044 review 3 finding 4).
+///
+/// The words are bounded on both sides: unbounded, `vis` is inside `avvisami`, and an `add a reminder at
+/// 09:00` would lose its reminder to a list reading it never had.
+fn asks_for_the_list(text: &str) -> bool {
+    re!(r"\b(?:list|show|see|display|get)\b.{0,24}\breminders?\b", "i").test(text)
+        || re!(
+            r"(?<![\p{L}\p{N}_])(?:ci sono|quali|quanti|lista|elenco|hvilke|vis)(?![\p{L}\p{N}_])",
+            "i"
+        )
+        .test(text)
 }
 
 /// A message that *names* a reminder, or a timer, or an appointment to put in the calendar, in so
@@ -1183,6 +1200,52 @@ mod tests {
         }
     }
 
+    /// TC-C044 review 3 finding 4: a question about the reminders he has carried an hour, and the hour
+    /// turned it into a request for a new one — `can you see the reminders at 09:00 today` and `list my
+    /// reminders for tomorrow at 10:00` were pinned as requests by the last round's table, which recorded
+    /// the tip instead of the rule, and `ci sono promemoria alle 16:00?` armed through `promemoria alle`
+    /// with no guard in front of it. In a question the hour says *which* entries he means, not when to
+    /// act, so the list reading stands beside it wherever the sentence asks for the list outright. The
+    /// weaker words of that predicate (`oggi`, `hai`, `today`, `mostra`) still yield to an hour, because
+    /// `promemoria per domani alle 17` asks for one and `quali promemoria ho oggi?` for a list.
+    #[test]
+    fn an_hour_in_a_question_about_the_list_does_not_ask_for_a_new_reminder() {
+        let s = Settings {
+            fast_chat: true,
+            ..Settings::default()
+        };
+        for t in [
+            "can you see the reminders at 09:00 today",
+            "list my reminders for tomorrow at 10:00",
+            "ci sono promemoria alle 16:00?",
+            "quali promemoria ho alle 9:00",
+        ] {
+            assert!(asks_for_the_list(t), "{t}");
+            assert!(looks_like_reminder_list(t), "{t}");
+            assert!(!looks_like_reminder_request(t), "{t}");
+            assert_eq!(
+                crate::tier0::classify_tier0(t, "", &s)
+                    .map(|c| c.intent)
+                    .as_deref(),
+                Some("list_reminders"),
+                "{t} must reach the list, not the classifier"
+            );
+        }
+        // An hour beside the weaker words is still a request, and a list word in a message that asks for
+        // an entry does not make it a list: `add a reminder at 09:00 to log the weight?` is the review's
+        // Table A row 3 and must keep arming.
+        for t in [
+            "promemoria per domani alle 17 di chiamare",
+            "promemoria alle 18:30 per la bolletta",
+            "mandami un promemoria alle 10:00 per la bolletta",
+            "add a reminder at 09:00 to log the weight?",
+            "aggiungi in calendario dentista domani alle 9:30 e cosa c è in lista?",
+        ] {
+            assert!(!looks_like_reminder_list(t), "{t}");
+            assert!(looks_like_reminder_request(t), "{t}");
+        }
+    }
+
     /// TC-C044 review 2 N4: the review's two tables — its 53 messages and its 77 more — as one table
     /// of 130 rows carrying the decision each row must get: `looks_like_reminder_request`, the switch
     /// every finding of this round moves. The expected value is the review's tip column — the tree's own
@@ -1262,8 +1325,8 @@ mod tests {
             (r"the report went out at 11:20 today", true),     // B8
             (r"what was the number you quoted at 14:00", false), // B9
             (r"he arrived at 22:00 but left again", true),     // B10
-            (r"can you see the reminders at 09:00 today", true), // B11
-            (r"list my reminders for tomorrow at 10:00", true), // B12
+            (r"can you see the reminders at 09:00 today", false), // B11
+            (r"list my reminders for tomorrow at 10:00", false), // B12
             (r"when does the shop close at 18:00", false),     // B13
             (r"at 06:00", true),                               // B14
             (r"2026-11-03 — renew the passport", true),        // B15
