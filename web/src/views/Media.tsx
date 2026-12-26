@@ -1,7 +1,9 @@
 import { A } from "@solidjs/router";
 import { createEffect, createMemo, createResource, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { formatTime, mediaApi, type MediaItem, type MediaKind, type SubtitleTrack } from "../api/player";
-import { BackIcon, CloseIcon, ExitFullscreenIcon, FilmIcon, FullscreenIcon, MicIcon, SearchIcon } from "../components/Icons";
+import { usePlayOnTv, type PlayScope } from "../api/screens";
+import { ContextMenu, menuMode } from "../components/ContextMenu";
+import { BackIcon, CloseIcon, ExitFullscreenIcon, FilmIcon, FullscreenIcon, MicIcon, SearchIcon, TvIcon } from "../components/Icons";
 import { onFocusModeChange, setFocusMode } from "../lib/focusMode";
 import {
   Card,
@@ -175,11 +177,32 @@ const typing = (e: KeyboardEvent) => {
   return !!el && (el.isContentEditable || ["INPUT", "SELECT", "TEXTAREA"].includes(el.tagName));
 };
 
-export function Player() {
+export function Player(props: { album?: string; scope?: PlayScope }) {
   let surface!: HTMLDivElement;
   onMount(() => onCleanup(attachElement(surface)));
   const item = () => media.current();
   const tracks = () => media.info()?.subtitles ?? [];
+  // "Play on TV" (TC-C049): the film from the second it is at. The screen takes it over from there, so once it has
+  // answered this player goes quiet — the owner is watching it on the other screen now, not on two at once. The
+  // reactive getter reads only the item (never the minute, which moves several times a second and would rebuild an
+  // open list of screens on every tick); the minute is handed to a factory read when the request is built.
+  // The library named is the item's own, never this page's for its sake: the same player serves /media/library (phone
+  // backups, the archive) and the Drive, whose items are not films, so a page states a library only for an item it
+  // knows — and where the item's library is not known, there is no button.
+  const cast = usePlayOnTv(
+    () => {
+      const it = item();
+      if (!it || it.kind !== "video" || !props.scope) return null;
+      return { kind: "video", item: it.id, scope: props.scope, album: props.album };
+    },
+    () => {
+      if (media.playing()) toggle();
+    },
+    () => {
+      const ms = Math.round(media.position() * 1000);
+      return ms > 0 ? ms : undefined;
+    },
+  );
 
   // Full screen is "full tab" (owner, 2026-10-31): the video fills the page edge to edge, the player's header and
   // footer step aside and the controls float over the picture. Inside Secretary Code the shell's focus mode also
@@ -315,6 +338,21 @@ export function Player() {
           <span class="media-player__title">{item()?.title}</span>
           {subtitleSelect()}
           {speedSelect()}
+          <Show when={cast.available()}>
+            <button
+              type="button"
+              class="media-text-btn"
+              disabled={cast.disabled() || cast.busy()}
+              aria-haspopup={cast.screens().length > 1 ? "menu" : undefined}
+              aria-expanded={cast.screens().length > 1 ? cast.picking() : undefined}
+              onClick={(e) => cast.press(e.currentTarget, menuMode(), item()?.title)}
+            >
+              <TvIcon /> {t("screens.cast")}
+            </button>
+            <ContextMenu request={cast.menu()} actions={cast.rows(t("screens.offline"), TvIcon)} label={t("screens.choose")} onClose={cast.close} />
+          </Show>
+          {/* Outside the guard above: a `not_a_screen` press re-reads the list, and the line must outlive the button it answers. */}
+          <Show when={cast.notice()}>{(notice) => <span class="media-muted">{t(notice().key, notice().params)}</span>}</Show>
           <Show when={item()?.kind === "video"}>
             <button type="button" class="media-icon-btn" aria-label={t("media.fullScreen")} title={`${t("media.fullScreen")} (F)`} onClick={enterFull}>
               <FullscreenIcon />

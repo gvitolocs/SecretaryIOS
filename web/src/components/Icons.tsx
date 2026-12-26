@@ -618,6 +618,16 @@ export function FilmIcon() {
   );
 }
 
+/** Play on TV: a wide round-cornered screen on a short stand (api/screens.ts). */
+export function TvIcon() {
+  return (
+    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="2.5" y="4" width="19" height="13" rx="2.5" />
+      <path d="M12 17v3.5M8.5 20.5h7" />
+    </svg>
+  );
+}
+
 export function FolderIcon() {
   return (
     <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
