@@ -1822,7 +1822,20 @@ mod tests {
     /// three MCP registries.
     #[tokio::test]
     async fn house_facts_is_not_offered_to_an_mcp_caller() {
+        // Review 4 F5: `AppState::build` resolves the sheet's directory from the process environment,
+        // and the tests of this module that move `LUCINA_HOUSE_FACTS_DIR` hold `env_lock` while they
+        // do. `cargo test` runs them all in threads of one process, so a registration built outside
+        // that lock is an unlocked `getenv` beside a `set_var` — the reason the call is `unsafe`. This
+        // takes the lock and holds the setting off for its own duration. The sheet asserted below is
+        // what a moved environment would break: the tool would read a directory it never asked for.
+        let _setting = without_the_setting();
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(FACTS_FILE),
+            serde_json::to_vec(&json!({ "machines": [{ "id": "the-data-dir-of-this-server", "owner": true }] }))
+                .unwrap(),
+        )
+        .unwrap();
         let mut cfg = crate::config::Config::for_data_dir(dir.path());
         cfg.tools = lucina_tools::ToolSelection::All;
         let st = crate::AppState::build(cfg, None).unwrap();
@@ -1841,6 +1854,26 @@ mod tests {
         assert!(
             st.owner_relay_mcp_registry.get("house_facts").is_none(),
             "house_facts leaks into owner_relay_mcp_registry"
+        );
+        let ctx = lucina_tools::Ctx::new(
+            std::sync::Arc::new(lucina_tools::ToolEnv::new(
+                dir.path(),
+                chrono_tz::Europe::Copenhagen,
+            )),
+            "web",
+            "test",
+        );
+        let out = st
+            .registry
+            .get("house_facts")
+            .unwrap()
+            .call(json!({}), &ctx)
+            .await
+            .unwrap();
+        let md = out["markdown"].as_str().unwrap();
+        assert!(
+            md.contains("**the-data-dir-of-this-server**"),
+            "the registered tool reads another directory than the one this server was built with:\n{md}"
         );
     }
 
@@ -1956,6 +1989,9 @@ mod tests {
     /// no tools gets no sheet, and a later moved hunk that dropped the check would fail.
     #[tokio::test]
     async fn a_narrow_tool_selection_drops_the_sheet() {
+        // Review 4 F5: building a registration is a read of `LUCINA_HOUSE_FACTS_DIR`, so it belongs
+        // inside the lock the tests that move that variable share — the module's own rule.
+        let _setting = without_the_setting();
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = crate::config::Config::for_data_dir(dir.path());
         cfg.tools = lucina_tools::ToolSelection::parse("none");
