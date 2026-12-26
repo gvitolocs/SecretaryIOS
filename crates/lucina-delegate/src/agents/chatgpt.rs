@@ -254,7 +254,10 @@ mod tests {
             "Your workspace is out of credits. Add credits to continue."
         );
         assert_eq!(
-            codex_error("2026 INFO x auth_retry_after_error=false\n", "thread error: boom"),
+            codex_error(
+                "2026 INFO x auth_retry_after_error=false\n",
+                "thread error: boom"
+            ),
             "thread error: boom"
         );
         assert_eq!(codex_error("2026 INFO x error=none\n", ""), "");

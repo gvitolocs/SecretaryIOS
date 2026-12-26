@@ -96,7 +96,10 @@ async fn a_pinned_clone_never_inherits_the_process_git_environment() {
     std::env::remove_var("LUCINA_ALLOW_LOCAL_PIN");
     let closed = prepare_pinned_local(&cfg, "cafe0040", &url, &sha, CloneBudget::default()).await;
     let e = closed.expect_err("a debug build may not copy a local repository unasked");
-    assert!(e.contains("LUCINA_ALLOW_LOCAL_PIN"), "the refusal names the gate: {e}");
+    assert!(
+        e.contains("LUCINA_ALLOW_LOCAL_PIN"),
+        "the refusal names the gate: {e}"
+    );
     assert!(
         !root.join("cafe0040").exists(),
         "the refusal still built a tree: {e}"

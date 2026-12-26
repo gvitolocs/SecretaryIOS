@@ -137,7 +137,12 @@ impl PilotCaps {
                 "MiB",
             ),
             ("pilot_caps.max_pids", self.max_pids, 1_000_000, "processes"),
-            ("pilot_caps.cpu_percent", self.cpu_percent, 100_000, "% of a core"),
+            (
+                "pilot_caps.cpu_percent",
+                self.cpu_percent,
+                100_000,
+                "% of a core",
+            ),
         ];
         for (name, value, max, unit) in fields {
             if value == 0 {
@@ -609,7 +614,9 @@ mod tests {
             );
         }
         if !doc.contains("root is then remounted") {
-            stale.push("the Locked block does not say the run's own root takes no writes".to_owned());
+            stale.push(
+                "the Locked block does not say the run's own root takes no writes".to_owned(),
+            );
         }
         if !doc.contains("What it does disclose") {
             stale.push(

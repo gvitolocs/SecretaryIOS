@@ -1266,7 +1266,9 @@ impl PilotTools {
 /// reports the same list from [`PilotTools::check`] in the refusal it gives the caller.
 #[cfg(test)]
 fn pilot_fence_pieces(host_path: &str, fence_path: &str) -> Vec<&'static str> {
-    PilotTools::check(host_path, fence_path).err().unwrap_or_default()
+    PilotTools::check(host_path, fence_path)
+        .err()
+        .unwrap_or_default()
 }
 
 /// The whole command line a locked pilot run executes, in order:
@@ -2423,7 +2425,8 @@ mod tests {
         // `TMPDIR` happens to be: a job directory under a path the fence covers must not pre-empt
         // the answer about *this host*. The path does not exist, so no test touches it.
         let under_tmp = Path::new("/tmp/lucina-refusal-probe");
-        let missing = pilot_fence_pieces(&std::env::var("PATH").unwrap_or_default(), GIT_PINNED_PATH);
+        let missing =
+            pilot_fence_pieces(&std::env::var("PATH").unwrap_or_default(), GIT_PINNED_PATH);
         let e = call(under_tmp, &Mounts::default(), Some(&caps))
             .await
             .unwrap_err();
@@ -2543,7 +2546,9 @@ mod tests {
         // bind of a device path. `tests/pilot_argv.rs` pins the same rule by reading every option
         // that takes a destination.
         assert!(
-            a.iter().skip(dev_ro + 2).all(|t| t != "/dev" && !t.starts_with("/dev/")),
+            a.iter()
+                .skip(dev_ro + 2)
+                .all(|t| t != "/dev" && !t.starts_with("/dev/")),
             "a path under /dev is named after the read-only remount of /dev: {a:?}"
         );
         // An empty temporary area with a size cap, and `/dev/shm` on a same-sized tmpfs so
@@ -2564,7 +2569,10 @@ mod tests {
             .windows(3)
             .position(|w| w == ["--bind", "/w", "/w"])
             .expect("the job directory is not bound");
-        assert!(ro > bind, "the root goes read-only before the job bind: {a:?}");
+        assert!(
+            ro > bind,
+            "the root goes read-only before the job bind: {a:?}"
+        );
         assert_eq!(
             a[ro + 2..]
                 .iter()
@@ -2828,11 +2836,7 @@ mod tests {
             "a SIGTERM after the deadline was read as the run's own failure"
         );
         assert!(ended_by_scope_clock(&reported_143, late, deadline));
-        assert!(ended_by_scope_clock(
-            &died_of_sigkill,
-            late,
-            deadline
-        ));
+        assert!(ended_by_scope_clock(&died_of_sigkill, late, deadline));
         // Before the deadline the scope cannot have fired: that is the run killing itself.
         assert!(
             !ended_by_scope_clock(&killed_by_term, Duration::from_secs(1), deadline),
@@ -2867,8 +2871,11 @@ mod tests {
             !resolves_in_path("prlimit", &here),
             "a file without an execute bit resolved as a tool"
         );
-        std::fs::set_permissions(t.path().join("prlimit"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
+        std::fs::set_permissions(
+            t.path().join("prlimit"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
         assert!(resolves_in_path("prlimit", &here));
         assert!(
             !resolves_in_path("prlimit", "/nonexistent-dir"),
@@ -2969,7 +2976,8 @@ mod tests {
         std::fs::set_permissions(second.join("bwrap"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
         let two = format!("{}:{}", bin.display(), second.display());
-        let chosen = PilotTools::resolve(&two, GIT_PINNED_PATH).expect("both directories hold a bwrap");
+        let chosen =
+            PilotTools::resolve(&two, GIT_PINNED_PATH).expect("both directories hold a bwrap");
         assert_eq!(
             chosen.bwrap,
             bin.join("bwrap"),
@@ -3000,9 +3008,10 @@ mod tests {
             "the fence builder is not the path that was found: {argv:?}"
         );
         assert!(
-            argv.windows(4).any(|w| w[2] == tools.prlimit.to_string_lossy()
-                && w[1] == "--"
-                && w[3].starts_with("--fsize=")),
+            argv.windows(4)
+                .any(|w| w[2] == tools.prlimit.to_string_lossy()
+                    && w[1] == "--"
+                    && w[3].starts_with("--fsize=")),
             "the per-file cap is not the path that was found: {argv:?}"
         );
         for bare in ["systemd-run", "bwrap", "prlimit", "systemctl"] {
@@ -3031,7 +3040,10 @@ mod tests {
             pilot_classic_dir_args("usr/bin", "/bin", &H::Dir),
             s(&["--ro-bind", "/bin", "/bin"])
         );
-        assert_eq!(pilot_classic_dir_args("usr/bin", "/bin", &H::Absent), s(&[]));
+        assert_eq!(
+            pilot_classic_dir_args("usr/bin", "/bin", &H::Absent),
+            s(&[])
+        );
         let t = tempfile::tempdir().unwrap();
         // How the host is read, on paths this test owns: the merged-`/usr` link is the one the
         // pinned target names, a real directory is a directory, and anything else — a link out of
@@ -3072,7 +3084,12 @@ mod tests {
             "a name the host does not have was taken for one it does"
         );
         // The builder asks the host for every name it carries, and the argv says the same thing.
-        let a = pilot_bwrap_args(t.path(), t.path(), &Mounts::default(), &PilotCaps::default());
+        let a = pilot_bwrap_args(
+            t.path(),
+            t.path(),
+            &Mounts::default(),
+            &PilotCaps::default(),
+        );
         let seen = |want: &[&str]| -> usize {
             a.windows(want.len())
                 .filter(|g| g.iter().map(String::as_str).eq(want.iter().copied()))
@@ -3167,11 +3184,7 @@ mod tests {
         };
         let run = |script: &str| {
             pilot_fence_refusal(
-                &[
-                    "/bin/sh".to_owned(),
-                    "-c".to_owned(),
-                    script.to_owned(),
-                ],
+                &["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()],
                 &tools,
                 "lucina-probe-test.scope",
             )
@@ -3303,12 +3316,12 @@ mod tests {
                 continue;
             }
             assert!(
-                e.contains("is not a path its fence holds") && e.contains(&program.display().to_string()),
+                e.contains("is not a path its fence holds")
+                    && e.contains(&program.display().to_string()),
                 "the run's program was not the answer: {e}"
             );
         }
     }
-
 
     /// A job directory that sits under a path the fence covers with a tmpfs is **refused before it
     /// starts**, with a reason that names the fence path. The paths are ones that do not exist:
@@ -3558,12 +3571,8 @@ mod tests {
         std::fs::write(&inner, vec![0u8; 1000]).unwrap();
         std::os::unix::fs::symlink(&outside, t.path().join("d/link")).unwrap();
         let job = t.path().join("d");
-        let blocks = |p: &std::path::Path| {
-            std::fs::metadata(p)
-                .unwrap()
-                .blocks()
-                .saturating_mul(512)
-        };
+        let blocks =
+            |p: &std::path::Path| std::fs::metadata(p).unwrap().blocks().saturating_mul(512);
         let cost = blocks(&inner);
         let escaped = blocks(&outside);
         let n = dir_size_bytes(&job).unwrap();
@@ -3679,21 +3688,15 @@ mod tests {
         let job = t.path().join("job");
         std::fs::create_dir_all(job.join("hidden")).unwrap();
         std::fs::write(job.join("hidden/f"), b"x").unwrap();
-        std::fs::set_permissions(
-            job.join("hidden"),
-            std::fs::Permissions::from_mode(0o000),
-        )
-        .unwrap();
+        std::fs::set_permissions(job.join("hidden"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
         assert_eq!(
             dir_size_bytes(&job),
             Err(()),
             "an unreadable directory was counted as nothing"
         );
-        std::fs::set_permissions(
-            job.join("hidden"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        std::fs::set_permissions(job.join("hidden"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
     }
 
     /// Findings 2/3/7/10: the walk charged only files, so a directory storm — `mkdir -p a{1..900000}`,
@@ -3712,7 +3715,10 @@ mod tests {
         for i in 0..2000 {
             std::fs::create_dir(wide.join(format!("d{i}"))).unwrap();
         }
-        let cost = std::fs::metadata(&wide).unwrap().blocks().saturating_mul(512);
+        let cost = std::fs::metadata(&wide)
+            .unwrap()
+            .blocks()
+            .saturating_mul(512);
         if cost == 0 {
             assert!(
                 !fence_required(),
@@ -4427,16 +4433,16 @@ mod tests {
             "setsid sh -c 'trap \"\" TERM; while :; do printf x >> {}; sleep 0.2; done' & sleep 30",
             probe.display()
         );
-        let tools = match PilotTools::check(&std::env::var("PATH").unwrap_or_default(), GIT_PINNED_PATH)
-        {
-            Ok(t) => t,
-            Err(missing) => {
-                let why = format!("no fence to scope here: {} is missing", missing.join(", "));
-                assert!(!fence_required(), "LUCINA_REQUIRE_FENCE=1 but {why}");
-                eprintln!("{why}: skipped");
-                return;
-            }
-        };
+        let tools =
+            match PilotTools::check(&std::env::var("PATH").unwrap_or_default(), GIT_PINNED_PATH) {
+                Ok(t) => t,
+                Err(missing) => {
+                    let why = format!("no fence to scope here: {} is missing", missing.join(", "));
+                    assert!(!fence_required(), "LUCINA_REQUIRE_FENCE=1 but {why}");
+                    eprintln!("{why}: skipped");
+                    return;
+                }
+            };
         // The scope argv is built by the product and handed over the way the product hands it over:
         // element 0 is the program, the rest its arguments. Passing the whole vector as the
         // *arguments* of a second `systemd-run` made the nested launcher die at once, which is the
