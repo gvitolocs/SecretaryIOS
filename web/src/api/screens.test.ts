@@ -171,7 +171,7 @@ describe("asking a screen to play", () => {
     [415, { ok: false, error: "unsupported", message: "no HEIC here" }, "unsupported"],
     [502, { ok: false, error: "screen_unreachable", message: "connection refused" }, "screen_unreachable"],
     // An id that is not a screen: the gateway's own 404, which names `not_a_screen`. The screen is gone, not the film.
-    [404, { ok: false, error: "not_a_screen", message: "no such plugin" }, "screen_unreachable"],
+    [404, { ok: false, error: "not_a_screen", message: "no such plugin" }, "not_a_screen"],
     // …and the same answer from a gateway that names nothing at all: still not the screen's own "the film is missing".
     [404, { ok: false, message: "Not found." }, "screen_unreachable"],
     // A 200 that never said `ok: true` — an empty body, or a proxy's page, with nothing of the contract in it.
@@ -190,7 +190,7 @@ describe("asking a screen to play", () => {
     const line = (n: ReturnType<typeof noticeFor>) => t(n.key, n.params);
     gateway({ ok: false, error: "not_a_screen", message: "no such item" }, 404);
     const gone = await playOnScreen("plug_chromecast", REQ);
-    expect(gone).toMatchObject({ ok: false, error: "screen_unreachable" });
+    expect(gone).toMatchObject({ ok: false, error: "not_a_screen" });
     expect(line(noticeFor(gone, "Living Room TV"))).toBe("The screen did not answer.");
     gateway({ ok: false, error: "not_found", message: "no such item" }, 404);
     const missing = await playOnScreen("plug_chromecast", REQ);
@@ -338,6 +338,25 @@ describe("the button's state", () => {
     expect(alone.disabled()).toBe(true);
     alone.press(null, "popover");
     expect(alone.menu()).toBeNull();
+  });
+
+  // A screen the owner uninstalled keeps its row in the remembered list until something reads the list again. The
+  // answer that proves it gone is the one that does it, and the line the owner reads is unchanged.
+  it("reads the list again when the gateway says that id is not a screen, so the row of a removed one goes", async () => {
+    let awake = [LIVING, KITCHEN];
+    stubFetch((call) =>
+      call.method === "GET"
+        ? { body: { screens: awake } }
+        : { status: 404, body: { ok: false, error: "not_a_screen", message: "no such plugin" } },
+    );
+    const cast = controller(() => REQ);
+    await vi.waitFor(() => expect(cast.screens().map((s) => s.id)).toEqual(["plug_chromecast", "plug_kitchen"]));
+    // The owner disables the Chromecast plugin while this page is open: nothing else has asked the gateway since, so
+    // the row is still there and still pickable — until a press is answered `not_a_screen`.
+    awake = [KITCHEN];
+    await cast.playOn(cast.screens()[0]!);
+    expect(cast.notice()).toEqual({ key: "screens.unreachable" });
+    await vi.waitFor(() => expect(cast.screens().map((s) => s.id)).toEqual(["plug_kitchen"]));
   });
 
   it("names its rows the same way wherever the list is opened", async () => {

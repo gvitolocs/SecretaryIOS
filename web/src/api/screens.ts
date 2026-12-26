@@ -7,7 +7,8 @@
 //                                  404 named not_a_screen for an id that is not a screen.
 //
 // The list is read once and kept for the session: a page with thirty films asks once. Coming back to the app
-// refreshes it, so a TV that woke up or went away shows as it is before the owner presses anything.
+// refreshes it, so a TV that woke up or went away shows as it is before the owner presses anything, and so does a
+// press the gateway answers `not_a_screen` — that answer says the list it was read from is out of date.
 
 import { createEffect, createSignal, type JSX } from "solid-js";
 import type { MessageKey, Params } from "../i18n";
@@ -37,8 +38,10 @@ export interface PlayRequest {
   positionMs?: number;
 }
 
-/** What can go wrong: the contract's answers, plus ours when nothing answered at all. */
-export type PlayError = "bad_request" | "not_found" | "busy" | "unsupported" | "screen_unreachable";
+/** What can go wrong: the contract's answers, plus ours when nothing answered at all. `not_a_screen` is the gateway's
+ *  "that id is not a screen" — it reads to the owner exactly as `screen_unreachable` does, and is kept apart because it
+ *  also says the remembered list of screens is out of date. */
+export type PlayError = "bad_request" | "not_found" | "busy" | "unsupported" | "screen_unreachable" | "not_a_screen";
 
 /** The code the gateway names for an id that is not a screen (`POST /v1/screens/{id}/play`, PLAY-ON-TV-CONTRACT.md).
  *  That answer is read from this code and from nothing else in the body: an unnamed 404, or a code that is not one of
@@ -181,7 +184,8 @@ function failureOf(err: FailureSource): { error: PlayError } {
   if (code === "bad_request") return { error: "bad_request" };
   // The gateway's "that id is not a screen" answers 404 with this code of the contract: the screen itself is gone, so
   // it reads as one that did not answer. This word, and not a sentence of the body, is what tells the two 404s apart.
-  if (code === NOT_A_SCREEN) return { error: "screen_unreachable" };
+  // It is kept as its own answer because it also says our list of screens was wrong: `playOn` reads the list again.
+  if (code === NOT_A_SCREEN) return { error: NOT_A_SCREEN };
   // Only the screen's own `not_found` may say the item is missing; a 404 naming no code of the contract is not an
   // answer from a screen at all, so it gets the same neutral line as the one above.
   if (code === "not_found") return { error: "not_found" };
@@ -206,6 +210,8 @@ export function noticeFor(result: PlayResult, name: string): Notice {
       return { key: "screens.busy" };
     case "unsupported":
       return { key: "screens.unsupported" };
+    // A screen the gateway no longer knows reads as one that did not answer; nothing here changed for the owner.
+    case "not_a_screen":
     default:
       return { key: "screens.unreachable" };
   }
@@ -272,6 +278,9 @@ export function usePlayOnTv(
     try {
       const result = await playOnScreen(screen.id, req);
       setNotice(noticeFor(result, screen.name));
+      // The gateway says that id is not a screen: our list is a lie, so it is dropped and read again — the row of a
+      // screen the owner uninstalled goes away by itself instead of waiting for the app to come back to the front.
+      if (!result.ok && result.error === NOT_A_SCREEN) void listScreens(true);
       if (result.ok) onCast?.(result.state);
     } finally {
       setBusy(false);
