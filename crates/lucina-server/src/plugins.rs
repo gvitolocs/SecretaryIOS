@@ -841,6 +841,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_manifest_that_overstates_itself_is_bounded_not_refused() {
+        // TC-C048 review F5: the bounds themselves. More words than a list may hold, a word
+        // longer than a word may be, and a `capabilities` that is not an array at all. The
+        // entry the gateway reads is shorter, and the probe is never an error.
+        let mut caps: Vec<Value> = (0..MAX_WORDS + 8).map(|i| json!(format!("c{i}"))).collect();
+        caps.push(json!("x".repeat(MAX_WORD + 1)));
+        caps.push(json!("c0"));
+        let manifest = json!({
+            "id": "p1", "name": "P", "version": "1",
+            "capabilities": caps,
+            "plays": "video",
+        })
+        .to_string();
+        let svc = Mock::spawn(&[("/plugin.json", manifest.as_str())]).await;
+        let reg = vec![svc.plugin("p1")];
+        let (status, body) =
+            read(call(&reg, Method::GET, "/api/secretary/plugins", Body::empty()).await).await;
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["plugins"][0]["online"], json!(true), "the manifest was read");
+        let words = v["plugins"][0]["capabilities"].as_array().unwrap();
+        assert_eq!(words.len(), MAX_WORDS, "truncated to the bound: {words:?}");
+        assert_eq!(words[0], json!("c0"), "in the manifest's order, dups dropped");
+        assert!(
+            words.iter().all(|w| w.as_str().unwrap().len() <= MAX_WORD),
+            "{words:?}"
+        );
+        assert_eq!(
+            v["plugins"][0]["plays"],
+            json!([]),
+            "a non-array is no list at all"
+        );
+    }
+
+    #[tokio::test]
     async fn ui_and_api_calls_reach_the_plugin() {
         let svc = Mock::spawn(&[
             ("/ui/", "<html><head></head><body>hi</body></html>"),
