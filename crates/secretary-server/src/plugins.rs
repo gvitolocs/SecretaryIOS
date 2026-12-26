@@ -109,18 +109,18 @@ const PLUGIN_UNAVAILABLE: &str = "plugin_unavailable";
 const SCREEN_QUIET: &str = "the screen is not answering";
 /// What a refusal of an id that is not an installed, enabled screen says.
 const NOT_A_SCREEN: &str = "no screen with that id plays media";
+
 /// The `error` codes of the two screens routes, each named once here. The first four are the
 /// refusals these handlers make themselves; the last three are what the machinery behind them
-/// answers with — no API to relay to, no such record, no way to Lucina — and reach a play request
+/// answers with — no API to relay to, no record, no way to Lucina — and reach a play request
 /// because it goes through `/v1/plugins/{id}/api…`. Each keeps the status and words it had there,
 /// only in this route's shape ([`screens_refusal`]), so the apps switch on one closed set: the
 /// unit test `the_screens_routes_answer_with_codes_from_one_closed_list` holds every answer of
 /// these routes to it. `internal` and `not_found` come from `error.rs` and are named there.
 const ERR_BAD_REQUEST: &str = "bad_request";
-/// The `error` code of a refusal of an id that is not an installed, enabled screen. A screen
-/// answers `404 not_found` when the *item* it was named is not in its library, and this refusal
-/// shared that status, that code and a free-text `message`, so a client had nothing to tell the
-/// two apart by. `message` is the contract's free text; this code is the distinction.
+/// An id that is not an installed, enabled screen. The screen's own `404 not_found` says the
+/// *item* is not there: they share a status, and `message` is free text, so this code is the
+/// only thing that tells them apart.
 const ERR_NOT_A_SCREEN: &str = "not_a_screen";
 const ERR_UNSUPPORTED: &str = "unsupported";
 const ERR_SCREEN_UNREACHABLE: &str = "screen_unreachable";
@@ -1152,20 +1152,21 @@ fn screen_json(p: &InstalledPlugin, online: bool) -> Option<Value> {
     })
 }
 
-/// What an installed record can learn from the catalogue: for a Lucina-hosted plugin
-/// whose record has no capabilities, the catalogue entry's own bounded `capabilities`
-/// and `plays`, when it names at least one. `None` means nothing to learn (the record
-/// already knows, it is not a Lucina plugin, or the catalogue is silent), so no write.
+/// What an installed record can learn from the catalogue: for a Lucina-hosted plugin, the entry's
+/// own bounded `capabilities` and `plays` for a field the record has none of — a record that knows
+/// it is a screen but not what it plays learns its kinds the same way an empty record learns both.
+/// `None` means there is nothing to learn and so nothing to write: the record holds both lists,
+/// it is not a Lucina plugin, or the catalogue names nothing it does not already hold. A record
+/// that would not change is never rewritten.
 fn learn_from(p: &InstalledPlugin, catalog: Option<&Value>) -> Option<(Vec<String>, Vec<String>)> {
-    if !p.via_lucina() || !p.capabilities.is_empty() {
+    if !p.via_lucina() || !(p.capabilities.is_empty() || p.plays.is_empty()) {
         return None;
     }
     let e = catalog?;
     let caps = word_list(e.get("capabilities"));
-    // A screen is defined by the `play-media` capability: with none to name there is
-    // nothing worth writing, and the record would only be rewritten on every listing.
-    // `plays` rides along with the capabilities that make it a screen.
-    (!caps.is_empty()).then(|| (caps, word_list(e.get("plays"))))
+    let plays = word_list(e.get("plays"));
+    let fills = |held: &[String], learned: &[String]| held.is_empty() && !learned.is_empty();
+    (fills(&p.capabilities, &caps) || fills(&p.plays, &plays)).then(|| (caps, plays))
 }
 
 /// The words a plugin is a screen by and plays: what its own record holds. `GET /v1/screens`
@@ -1177,10 +1178,10 @@ fn screen_words(p: &InstalledPlugin) -> (Vec<String>, Vec<String>) {
     (p.capabilities.clone(), p.plays.clone())
 }
 
-/// `GET /v1/screens`, the pure part: which installed plugins are screens and what a
-/// stale record should be taught. The first output is the screens list; the second
-/// is the `(id, capabilities, plays)` the caller writes back once. One pass, one
-/// catalogue, no request per screen.
+/// `GET /v1/screens`, the pure part: which installed plugins are screens and what a stale
+/// record should be taught. The first output is the screens list; the second is the
+/// `(id, capabilities, plays)` the caller writes back once. One pass, one catalogue, no
+/// request per screen.
 fn screens_from(
     installed: &[InstalledPlugin],
     catalog: &[Value],
@@ -1325,31 +1326,30 @@ fn screen_answer(status: StatusCode, error: &str, message: &str) -> Response {
 /// A failure of the store, the record or the relay behind these two routes, answered in the one
 /// shape every refusal of them has: the status and words it came with, and its code as the flat
 /// `error` string. `error.rs`'s nested `{"error":{"code":…}}` is what the gateway's other routes
-/// answer with; on these two the apps parse one shape and only one, so a failure behind the route
-/// stays readable by a client written to the contract.
+/// answer with; on these two the apps parse one shape and only one, so a relay that refuses is
+/// readable by a client written to the contract.
 fn screens_refusal(e: &ApiError) -> Response {
     screen_answer(e.status, &e.code, &e.message)
 }
 
-/// `GET /v1/screens`: the installed, enabled plugins that declare `play-media`. A
-/// Lucina-hosted record that predates TC-C048 learns its capabilities here from the same
-/// catalogue this call already fetches, and is written back once — before the list is built,
-/// because the list advertises the records and the play route reads the records too.
+/// `GET /v1/screens`: the installed, enabled plugins that declare `play-media`. A Lucina-hosted
+/// record that predates TC-C048, or one that knows its capabilities but not its kinds, learns them
+/// here from the same catalogue this call already fetches and is written back once — before the
+/// list is built, because the list advertises the records and the play route reads them too.
 async fn screens_list(
     State(st): State<AppState>,
     Extension(ident): Extension<Identity>,
 ) -> Result<Response, ApiError> {
     owner_gate(&st, &ident)?;
-    // A failure of the store is refused in this route's shape, not the gateway's nested one.
     let installed = match st.plugins.list() {
         Ok(installed) => installed,
         Err(e) => return Ok(screens_refusal(&e)),
     };
     let catalog = st.plugins.catalog().await;
     for (id, caps, plays) in screens_from(&installed, &catalog).1 {
-        // A record that has since gained its capabilities needs no rewrite; the store
-        // only fills fields that are still empty. And a store that cannot be written is
-        // not the listing's failure: this is logged once and the next listing tries again.
+        // A record that has gained its words needs no rewrite; the store only fills fields that
+        // are still empty. And a store that cannot be written is not the listing's failure: this
+        // is logged once and the next listing tries again.
         if let Err(e) = st.plugins.learn_capabilities(&id, &caps, &plays) {
             tracing::error!(
                 screen = %id,
@@ -1422,7 +1422,6 @@ async fn screen_play(
     // Is this id a screen, and does it play this kind? Both are refused here, before anything is
     // relayed, on the words of the stored record — the same ones `GET /v1/screens` advertised,
     // because it lists that record and nothing else. The id in the log line is the record's own.
-    // A failure of the store is this route's refusal, in this route's shape.
     let stored = match st.plugins.get(&id) {
         Ok(stored) => stored,
         Err(e) => return Ok(screens_refusal(&e)),
@@ -2484,7 +2483,7 @@ mod tests {
     /// flat body — never `error.rs`'s nested one, which a client of this route cannot parse.
     #[tokio::test]
     async fn the_screens_routes_answer_with_codes_from_one_closed_list() {
-        // The set as the apps see it: the seven named above, and the two `error.rs` owns.
+        // The set as the apps see it: the seven named here, and the two `error.rs` owns.
         const SCREEN_ERROR_CODES: &[&str] = &[
             ERR_BAD_REQUEST,
             ERR_NOT_A_SCREEN,

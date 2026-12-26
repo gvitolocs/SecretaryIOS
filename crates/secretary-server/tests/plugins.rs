@@ -1432,12 +1432,11 @@ async fn every_refusal_of_the_screens_routes_has_the_contract_shape() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{ans}");
     assert_flat(&ans, "not_a_screen", "a plugin that plays no media");
-    let (status, ans) = h
-        .play("tv", json!({"kind": "video", "scope": "films"}))
-        .await;
+    let (status, ans) = h.play("tv", json!({"kind": "video", "scope": "films"})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{ans}");
     assert_flat(&ans, "bad_request", "a body that does not fit the table");
-    // A screen that does not answer is the contract's 502, and says it flat too.
+    // A screen that does not answer, and one that answers 404 about its item: the two 404s
+    // and the 502, all three in the one shape.
     let h = harness(false).await;
     h.seed(&[rec("tv", "lucina", true, &["play-media"], &["video"])]);
     let (status, ans) = h
@@ -1610,6 +1609,51 @@ async fn an_unwritable_store_lists_no_screen_the_play_route_refuses() {
         .await;
     assert_eq!(status, StatusCode::OK, "{ans}");
     assert_eq!(h.play_calls(), 1, "{ans}");
+}
+
+/// N4: a record that knows it is a screen but not what it plays learns its kinds from the
+/// catalogue the same way an empty record learns both — otherwise the next version of the
+/// manifest sits unread and the screen refuses every kind until it is re-installed. The
+/// reviewer's steps 1–4, with their record: capabilities held, kinds none, the mock's catalogue
+/// naming `video` and `photo`.
+#[tokio::test]
+async fn a_screen_that_knows_no_kinds_learns_them_from_the_catalogue() {
+    let h = harness(true).await;
+    h.seed(&[rec("lucina-trading", "lucina", true, &["play-media"], &[])]);
+
+    // The state the finding is about: an online screen that refuses every kind.
+    let (status, ans) = h
+        .play("lucina-trading", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{ans}");
+    assert_eq!(ans["error"], "unsupported", "{ans}");
+    assert_eq!(h.play_calls(), 0, "a refusal was relayed");
+
+    // One listing is enough: the catalogue's kinds are written to the empty field, the
+    // capabilities the record holds are left alone, and the list shows what the store now says.
+    let screens = h.screens().await;
+    assert_eq!(ids_of(&screens), ["lucina-trading"], "{screens:?}");
+    assert_eq!(
+        screens[0]["plays"],
+        json!(["video", "photo"]),
+        "the empty field was filled, not skipped"
+    );
+    let stored = h.read_plugins()[0].clone();
+    assert_eq!(stored["plays"], json!(["video", "photo"]), "{stored}");
+    assert_eq!(stored["capabilities"], json!(["play-media"]), "{stored}");
+
+    // The gate agrees with the list on the same call: what it took to be refused now plays.
+    let (status, ans) = h
+        .play("lucina-trading", json!({"kind": "video", "item": "mid", "scope": "films"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ans}");
+    assert_eq!(h.play_calls(), 1, "{ans}");
+
+    // And it is learned once: a record that holds both lists is not rewritten on the next call.
+    let before = h.read_plugins();
+    let screens = h.screens().await;
+    assert_eq!(screens[0]["plays"], json!(["video", "photo"]), "{screens:?}");
+    assert_eq!(before, h.read_plugins(), "no write without a lesson");
 }
 
 /// F5: the 16 KiB a play request may be, asserted on the route rather than only in the unit
