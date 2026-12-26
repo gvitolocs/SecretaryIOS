@@ -9,7 +9,9 @@
 //! test below.
 //!
 //! A release build has no reachable `file://` clone path, so `prepare_pinned_local` (and this
-//! oracle) exists only under `debug_assertions` — exactly the seam decision TC-C043 keeps.
+//! oracle) exists only under `debug_assertions` — exactly the seam decision TC-C043 keeps. And a
+//! debug build has no *standing* one: the test opens it with `LUCINA_ALLOW_LOCAL_PIN=1` and asserts
+//! the refusal first, while the name is unset (finding 11).
 #![cfg(all(target_os = "linux", debug_assertions))]
 
 use std::path::Path;
@@ -87,6 +89,21 @@ async fn a_pinned_clone_never_inherits_the_process_git_environment() {
         ..DelegateConfig::default()
     };
     let url = format!("file://{}", src.display());
+    // Finding 11: first, before the gate is opened, the seam is **closed** — a debug build has no
+    // standing `file://` entry point, so this call is refused and refuses without reading or
+    // creating anything. It is refused even with a hostile environment in place, because the gate is
+    // checked ahead of every `git` step.
+    std::env::remove_var("LUCINA_ALLOW_LOCAL_PIN");
+    let closed = prepare_pinned_local(&cfg, "cafe0040", &url, &sha, CloneBudget::default()).await;
+    let e = closed.expect_err("a debug build may not copy a local repository unasked");
+    assert!(e.contains("LUCINA_ALLOW_LOCAL_PIN"), "the refusal names the gate: {e}");
+    assert!(
+        !root.join("cafe0040").exists(),
+        "the refusal still built a tree: {e}"
+    );
+    // This binary owns its process environment, so it opens the gate for the oracle below and the
+    // clone proceeds.
+    std::env::set_var("LUCINA_ALLOW_LOCAL_PIN", "1");
     let result = prepare_pinned_local(&cfg, "cafe0040", &url, &sha, CloneBudget::default()).await;
 
     // Clean the process before asserting, so a panic does not leave the poisoned names set.

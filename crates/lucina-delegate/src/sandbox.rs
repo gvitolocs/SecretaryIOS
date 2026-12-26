@@ -332,6 +332,11 @@ pub async fn prepare_pinned(
 /// fetch tests, and the integration binary that owns its process environment (finding 12), can
 /// run without reaching a live host. `prepare_pinned` (the shipped entry point) never reaches
 /// it, and it runs every `git` step just as hardened (only the `file` transport is re-allowed).
+///
+/// A debug build has no **standing** local-copy entry point either (finding 11): `file://` is
+/// reachable only while the process carries `LUCINA_ALLOW_LOCAL_PIN=1`, which each test that
+/// clones locally sets for itself. Without it the call is refused before any path is read, so a
+/// locally-run debug binary cannot be walked into copying an owner-readable repository.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub async fn prepare_pinned_local(
@@ -341,6 +346,12 @@ pub async fn prepare_pinned_local(
     sha: &str,
     budget: CloneBudget,
 ) -> Result<Workspace, String> {
+    if std::env::var("LUCINA_ALLOW_LOCAL_PIN").as_deref() != Ok("1") {
+        return Err(
+            "a local pinned clone needs LUCINA_ALLOW_LOCAL_PIN=1: no standing file:// entry point"
+                .into(),
+        );
+    }
     check_job_id(job_id)?;
     let sha = check_pinned_sha(sha)?;
     let url = url.trim();
@@ -1595,6 +1606,15 @@ async fn stop_run(child: &mut tokio::process::Child, group: &mut RunKill) {
 mod tests {
     use super::*;
 
+    /// Opens the `file://` seam of [`prepare_pinned_local`] for this process (finding 11). The gate
+    /// exists so a debug binary has no *standing* local-copy entry point; a test that clones locally
+    /// asks for it, once, and nothing else in this binary reads the name.
+    fn allow_local_pin() {
+        use std::sync::Once;
+        static OPENED: Once = Once::new();
+        OPENED.call_once(|| std::env::set_var("LUCINA_ALLOW_LOCAL_PIN", "1"));
+    }
+
     fn cfg(root: &Path, projects: &Path) -> DelegateConfig {
         DelegateConfig {
             sandbox_root: root.to_path_buf(),
@@ -2847,6 +2867,7 @@ mod tests {
     /// (finding 12). This test covers the parts that need no process-environment change.
     #[tokio::test]
     async fn the_pinned_clone_leaves_nothing_on_a_ghost_pin() {
+        allow_local_pin();
         let t = tempfile::tempdir().unwrap();
         let projects = t.path().join("Projects");
         let src = projects.join("demo");
@@ -2879,6 +2900,7 @@ mod tests {
     /// for the same id then succeeds instead of hitting "sandbox already exists".
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cancelled_pin_removes_the_tree_and_frees_the_job_id() {
+        allow_local_pin();
         let t = tempfile::tempdir().unwrap();
         let projects = t.path().join("Projects");
         let src = projects.join("demo");
@@ -2993,6 +3015,7 @@ mod tests {
 
     #[tokio::test]
     async fn prepare_pinned_clones_one_commit_and_records_the_sha() {
+        allow_local_pin();
         let t = tempfile::tempdir().unwrap();
         let projects = t.path().join("Projects");
         let src = projects.join("demo");
@@ -3047,6 +3070,7 @@ mod tests {
     /// the job id free (the tree is removed, findings 7/4 together).
     #[tokio::test(flavor = "multi_thread")]
     async fn the_clone_is_bounded_in_time_and_bytes() {
+        allow_local_pin();
         let t = tempfile::tempdir().unwrap();
         let projects = t.path().join("Projects");
         let src = projects.join("demo");
