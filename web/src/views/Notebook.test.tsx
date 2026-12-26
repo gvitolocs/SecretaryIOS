@@ -260,7 +260,7 @@ describe("the source reader", () => {
 });
 
 describe("chat", () => {
-  it("sends with DeepSeek by default, streams the reply, and shows its citations", async () => {
+  it("sends with the notebook's own model by default, streams the reply, and shows its citations", async () => {
     stubWide();
     const exchange = {
       user: message({ id: "mu", role: "user", text: "And validity?" }),
@@ -282,27 +282,54 @@ describe("chat", () => {
     // Both the question and the stored reply end up in the log, with the reply's chip.
     await waitFor(() => expect(chatCol.getAllByText("Validity is meaning", { exact: false }).length).toBeGreaterThan(0));
     const post = calls.find((c) => c.method === "POST" && c.path.endsWith("/messages"))!;
-    expect(post.body).toEqual({ text: "And validity?", model: "deepseek" });
+    expect(post.body).toEqual({ text: "And validity?", model: "" });
     expect(post.headers.accept).toContain("text/event-stream");
     await waitFor(() => expect(chatCol.getAllByRole("button", { name: "Citation 1: RM Class 2.pdf" })).toHaveLength(2));
     expect((box as HTMLTextAreaElement).value).toBe("");
   });
 
-  it("sends with the local model when it is chosen, and Enter sends while Shift+Enter does not", async () => {
+  it("sends on Enter while Shift+Enter does not, on the notebook's own route", async () => {
     stubWide();
     const exchange = { user: message({ id: "mu", role: "user", text: "Q" }), reply: message({ id: "mr", text: "A" }) };
     const { calls } = serve({ extra: (c) => (c.method === "POST" && c.path.endsWith("/messages") ? { body: exchange } : undefined) });
     await open();
     const chatCol = within(col("Chat"));
     await chatCol.findByText("What is reliability?");
-    fireEvent.change(chatCol.getByLabelText("Model"), { target: { value: "qwen" } });
     const box = chatCol.getByLabelText("Ask about your sources");
     fireEvent.input(box, { target: { value: "Q" } });
     fireEvent.keyDown(box, { key: "Enter", shiftKey: true });
     expect(calls.some((c) => c.method === "POST")).toBe(false);
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(calls.some((c) => c.method === "POST")).toBe(true));
-    expect(calls.find((c) => c.method === "POST")!.body).toEqual({ text: "Q", model: "qwen" });
+    expect(calls.find((c) => c.method === "POST")!.body).toEqual({ text: "Q", model: "" });
+  });
+
+  // The refusal is the server's, for a word the owner's provider setting did not name
+  // (`crates/lucina-notebooks/src/api.rs`); the stand-in answers it here the same way, so a page that still
+  // sent that word on the default route would fail this test (TC-C038, round 5, finding 1).
+  it("answers a question sent without touching the model choice", async () => {
+    stubWide();
+    const exchange = {
+      user: message({ id: "mu", role: "user", text: "And validity?" }),
+      reply: message({ id: "mr", text: "Validity is meaning", model: "qwen3.8:27b-128k" }),
+    };
+    serve({
+      extra: (c) =>
+        c.method === "POST" && c.path.endsWith("/messages")
+          ? c.body?.model === "deepseek"
+            ? { status: 400, body: { error: { code: "bad_request", message: "this Lucina does not answer with the paid DeepSeek" } } }
+            : { body: exchange }
+          : undefined,
+    });
+    await open();
+    const chatCol = within(col("Chat"));
+    await chatCol.findByText("What is reliability?");
+    const picker = chatCol.getByLabelText("Model");
+    expect(within(picker).getAllByRole("option").map((o) => o.textContent)).toEqual(["Local (Qwen)"]);
+    fireEvent.input(chatCol.getByLabelText("Ask about your sources"), { target: { value: "And validity?" } });
+    fireEvent.click(chatCol.getByRole("button", { name: "Send" }));
+    expect(await chatCol.findByText("Validity is meaning")).toBeInTheDocument();
+    expect(chatCol.queryByRole("alert")).toBeNull();
   });
 
   it("starts a chat on the first question when the notebook has none", async () => {

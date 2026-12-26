@@ -39,7 +39,9 @@ export function ChatColumn(props: {
   const [loading, setLoading] = createSignal(false);
   const [pending, setPending] = createSignal<{ user: string; reply: string } | null>(null);
   const [draft, setDraft] = createSignal("");
-  const [model, setModel] = createSignal<ChatModel>("deepseek");
+  /** The word a question is sent with: empty is the notebook's own route (this machine unless
+   * `LUCINA_NOTEBOOKS_MODEL` says otherwise). The paid word is only the owner's provider setting's to give. */
+  const [model, setModel] = createSignal("");
   const [error, setError] = createSignal<string | null>(null);
   const [saved, setSaved] = createSignal<Record<string, string>>({});
   let log: HTMLOListElement | undefined;
@@ -99,7 +101,7 @@ export function ChatColumn(props: {
         setActiveId(chat.id);
         id = chat.id;
       }
-      const exchange = await notebooksApi.sendMessage(id, { text, model: model() }, (piece) => {
+      const exchange = await notebooksApi.sendMessage(id, { text, model: model() as ChatModel }, (piece) => {
         setPending((p) => (p ? { ...p, reply: p.reply + piece } : p));
         toBottom();
       });
@@ -295,9 +297,8 @@ export function ChatColumn(props: {
           }}
         />
         <div class="nb-compose-row">
-          <select class="pg-input nb-model" aria-label={t("notebooks.model")} onChange={(e) => setModel(e.currentTarget.value as ChatModel)}>
-            <option value="deepseek" selected={model() === "deepseek"}>{t("notebooks.modelDeepseek")}</option>
-            <option value="qwen" selected={model() === "qwen"}>{t("notebooks.modelQwen")}</option>
+          <select class="pg-input nb-model" aria-label={t("notebooks.model")} onChange={(e) => setModel(e.currentTarget.value)}>
+            <option value="" selected={model() === ""}>{t("notebooks.modelQwen")}</option>
           </select>
           <Button type="submit" disabled={!draft().trim() || sending()}>
             <SendIcon /> {t("notebooks.send")}
