@@ -1002,6 +1002,32 @@ mod tests {
         NoSetting { had, _lock }
     }
 
+    /// [`env_lock`] held, `LUCINA_HOUSE_FACTS_DIR` set to `dir`, and the value the process came with
+    /// put back when the guard is dropped — including when an assertion fails and unwinds. The mirror
+    /// of [`without_the_setting`], for the case a getter-only test cannot see: an installation whose
+    /// owner uses the setting (review 4 F1). `dir` is always a directory the test made.
+    struct WithSetting {
+        had: Option<String>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for WithSetting {
+        fn drop(&mut self) {
+            match &self.had {
+                Some(v) => unsafe { std::env::set_var("LUCINA_HOUSE_FACTS_DIR", v) },
+                None => unsafe { std::env::remove_var("LUCINA_HOUSE_FACTS_DIR") },
+            }
+        }
+    }
+
+    fn with_the_setting(dir: &Path) -> WithSetting {
+        let _lock = env_lock();
+        let had = std::env::var("LUCINA_HOUSE_FACTS_DIR").ok();
+        // SAFETY: every test that reads or moves this variable holds `env_lock` while it does.
+        unsafe { std::env::set_var("LUCINA_HOUSE_FACTS_DIR", dir.as_os_str()) };
+        WithSetting { had, _lock }
+    }
+
     /// N8: an installation that sets nothing. The tool the registration builds and the refresh are
     /// handed the same `cfg.data_dir`, and with no `LUCINA_HOUSE_FACTS_DIR` in the process both
     /// reach `<data dir>/lucina-house.json`: the sheet the agent reads is the file the refresh
@@ -1057,6 +1083,88 @@ mod tests {
         assert!(
             extra.is_empty(),
             "the refresh left more than the sheet behind: {extra:?}"
+        );
+    }
+
+    /// N1, N6, N8 (review 4 F1): the mirror of the test above for the owner who uses the setting.
+    /// Five places read the process environment — [`facts_dir`], [`facts_file`], [`load`],
+    /// [`refresh`] and `HouseFactsTool::for_data_dir` — and every other test of this module hands a
+    /// getter, so a wrapper that stops asking it (`for_data_dir_from(|_| None, data_dir)`, one token
+    /// from what the line says) leaves the agent's reader on the data directory while the refresh
+    /// keeps writing the override, and nothing fails. Here all five must answer with one directory:
+    /// the one the setting names, which this test made and which no other run touches.
+    #[tokio::test]
+    async fn an_exported_setting_points_every_read_at_one_directory() {
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"id": "the-live-list-of-the-override"}]
+            })))
+            .mount(&srv)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data-dir");
+        let named = tmp.path().join("named-by-the-setting");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::create_dir(&named).unwrap();
+        let sheet = |who: &str| {
+            serde_json::to_vec(&json!({
+                "machines": [{ "id": who, "owner": true }],
+                "gateways": [{"id": "qwen", "base_url": srv.uri(), "models": [{"id": "seed"}]}]
+            }))
+            .unwrap()
+        };
+        std::fs::write(named.join(FACTS_FILE), sheet("the-sheet-of-the-override")).unwrap();
+        std::fs::write(data.join(FACTS_FILE), sheet("the-decoy-of-the-data-dir")).unwrap();
+        let decoy_before = std::fs::read(data.join(FACTS_FILE)).unwrap();
+
+        let _setting = with_the_setting(&named);
+
+        // The one decision, read every way the boundary offers it.
+        assert_eq!(facts_dir(&data), named, "facts_dir did not ask the environment");
+        assert_eq!(
+            facts_file(&data),
+            named.join(FACTS_FILE),
+            "facts_file did not ask the environment"
+        );
+        let tool = HouseFactsTool::for_data_dir(&data);
+        assert_eq!(
+            tool.dir(),
+            named.as_path(),
+            "the tool the registration builds was left on the data directory"
+        );
+        let house = load(&data);
+        assert_eq!(house.state, LoadState::Loaded, "{:?}", house.problems);
+        assert_eq!(
+            house.machines[0].id, "the-sheet-of-the-override",
+            "the read went to another directory than the setting named: {:?}",
+            house.machines
+        );
+
+        let report = refresh(&data).await.unwrap();
+        assert_eq!(report.updated, vec!["qwen".to_owned()], "{report:?}");
+        assert!(
+            std::fs::read_to_string(named.join(FACTS_FILE))
+                .unwrap()
+                .contains("the-live-list-of-the-override"),
+            "the write went somewhere other than the setting"
+        );
+        // And it is one file: what the tool of this server reads after the refresh is what the
+        // refresh wrote, and the decoy the setting overrode is still the owner's own bytes.
+        let house = House::load(tool.dir());
+        assert!(
+            house.gateways[0]
+                .models
+                .iter()
+                .any(|m| m.get("id").and_then(Value::as_str) == Some("the-live-list-of-the-override")),
+            "the agent reads another file than the one the refresh wrote: {:?}",
+            house.gateways
+        );
+        assert_eq!(
+            std::fs::read(data.join(FACTS_FILE)).unwrap(),
+            decoy_before,
+            "the refresh wrote the data directory the setting overrode"
         );
     }
 
