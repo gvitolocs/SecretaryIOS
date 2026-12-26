@@ -816,12 +816,13 @@ pub fn looks_like_reminder_request(text: &str) -> bool {
         // A note that opens with the hour it is about is the oldest shape in this branch and names no
         // entry he has: the move veto is read after it, so "at 16:00 change the battery" keeps its
         // reminder while "sposta il promemoria alle 10:00" loses it (2026-12-26, TC-C044 review 3
-        // finding 2). The other guards are read here as everywhere — `alle 09:00 ho già controllato` is a
-        // past action at a bare hour, which is the case the report filter has always existed for
-        // (review 3 Table B row 32).
+        // finding 2). Two of the guards are read here too — `alle 09:00 ho già controllato` is a past
+        // action at a bare hour, which is the case the report filter has always existed for, and a
+        // refusal is a refusal whatever order its parts come in (review 3 Table B row 32, finding 5).
+        // The cap is not one of them: a note to self runs on however long he wrote it, which is what
+        // `tests/agent_text.rs` pins with its 189-unit `at 9:00 call mum …` (2026-12-26, TC-C044 fix 4).
         if starts_with_time {
-            return utf16_len(text) <= 80
-                && !refuses_the_ask(text)
+            return !refuses_the_ask(text)
                 && !looks_like_a_report(text)
                 && !looks_like_reminder_list(text);
         }
@@ -1417,6 +1418,12 @@ mod tests {
         ] {
             assert!(!looks_like_reminder_request(t), "{t}");
         }
+        // And the short-circuit stays a shape rather than a licence to read every guard: it takes the
+        // refusal and the report, not the length, because a note to self runs on however long he wrote
+        // it — `tests/agent_text.rs` pins one of 189 units, and this is that row's shape.
+        let long_note = format!("at 9:00 {}", "call mum ".repeat(20));
+        assert!(utf16_len(&long_note) > 80);
+        assert!(looks_like_reminder_request(&long_note), "{long_note}");
     }
 
     /// TC-C044 review 3 finding 4: a question about the reminders he has carried an hour, and the hour
