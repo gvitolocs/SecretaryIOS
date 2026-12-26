@@ -186,8 +186,9 @@ export function Player(props: { album?: string; scope?: PlayScope }) {
   // answered this player goes quiet — the owner is watching it on the other screen now, not on two at once. The
   // reactive getter reads only the item (never the minute, which moves several times a second and would rebuild an
   // open list of screens on every tick); the minute is handed to a factory read when the request is built.
-  // The library the film is in comes from the page that opened this player: the same player serves /media/library
-  // (phone backups, the archive) and the Drive, whose items are not films. A page that does not say shows no button.
+  // The library named is the item's own, never this page's for its sake: the same player serves /media/library (phone
+  // backups, the archive) and the Drive, whose items are not films, so a page states a library only for an item it
+  // knows — and where the item's library is not known, there is no button.
   const cast = usePlayOnTv(
     () => {
       const it = item();

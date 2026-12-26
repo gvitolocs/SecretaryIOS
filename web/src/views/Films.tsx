@@ -141,6 +141,11 @@ export default function FilmsView() {
     return byId;
   });
 
+  /** The folder of the film the player is showing, when this page's library has it. The queue is the app's and not
+   *  this page's: a Drive file or a phone backup playing here is not a film, so the player is handed no library to
+   *  name and shows no Play on TV button rather than a wrong one. */
+  const playedFilm = createMemo(() => albumOf().get(media.current()?.id ?? ""));
+
   // `/films/play/<id>` (a film Lucina found): play it once the folders are in, then stay on /films.
   const params = useParams<{ id?: string }>();
   const navigate = useNavigate();
@@ -262,7 +267,7 @@ export default function FilmsView() {
 
       <MiniPlayer />
       <Show when={media.open() && media.current()}>
-        <Player album={albumOf().get(media.current()?.id ?? "")} scope="films" />
+        <Player album={playedFilm()} scope={playedFilm() ? "films" : undefined} />
       </Show>
     </div>
   );

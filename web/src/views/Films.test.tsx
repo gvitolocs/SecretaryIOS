@@ -1,8 +1,9 @@
 import { Route } from "@solidjs/router";
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { MediaItem } from "../api/player";
 import { resetScreens } from "../api/screens";
-import { playQueue } from "../state/media";
+import { media, playQueue } from "../state/media";
 import { stubFetch } from "../test/fetch";
 import { renderAt } from "../test/router";
 import { stubWide } from "../test/wide";
@@ -189,9 +190,43 @@ async function castButtonIn(album: string, film: RegExp) {
   return within(card).findByRole("button", { name: /Play on TV/ });
 }
 
+/** The queue, the film routes and the screens: the player of this page loads what it is handed, so its own `/play`
+ *  answer is served too. `screens` is what `GET /v1/screens` says while the test runs. */
+function serveQueue(screens: () => unknown[], answer: { status?: number; body?: unknown } = { body: { ok: true, state: "playing", item: "itm_up" } }) {
+  return stubFetch((call) => {
+    if (call.url === "/v1/media/albums?scope=films") return { body: { ok: true, albums: ALBUMS } };
+    if (call.url.startsWith("/v1/media/items") && call.url.endsWith("/play")) {
+      const id = decodeURIComponent(call.url.split("/")[4] ?? "");
+      return { body: { ok: true, id, kind: "video", title: id, mode: "direct", url: `/v1/media/f/1/${id}/file`, file_url: `/v1/media/f/1/${id}/file`, hls_url: null, poster_url: null, duration_ms: 5_400_000, subtitles: [], bitmap_subtitles: 0, expires_at: 0, progress: null, resume_ms: 0 } };
+    }
+    if (call.url.startsWith("/v1/media/items")) {
+      const album = new URLSearchParams(call.url.split("?")[1]).get("album") ?? "";
+      return { body: { ok: true, items: FILMS[album] ?? [], next_cursor: null } };
+    }
+    if (call.url.startsWith("/v1/media/progress")) return { body: { ok: true, entries: [], acks: [] } };
+    if (call.url === "/v1/screens") return { body: { screens: screens() } };
+    if (call.url.startsWith("/v1/screens/")) return answer;
+    return { status: 404, body: {} };
+  });
+}
+
+/** The queue another page filled — `/drive` and `/media/library` play through the same player. */
+const FOREIGN: MediaItem = { id: "itm_dji_clip", kind: "video", title: "DJI clip", duration_ms: 240_000 };
+const UP: MediaItem = { id: "itm_up", kind: "video", title: "Up - Dansk dub + Dansk subs", duration_ms: 5_400_000 };
+
+/** The queue of the app, from the real module: `playQueue` is mocked for this file's card clicks. */
+async function queueForReal(...items: MediaItem[]) {
+  const { playQueue: queue } = await vi.importActual<typeof import("../state/media")>("../state/media");
+  void queue(items, 0);
+  await waitFor(() => expect(media.current()?.id).toBe(items[0]?.id));
+}
+
 describe("Films · Play on TV", () => {
   beforeEach(() => resetScreens());
-  afterEach(() => resetScreens());
+  afterEach(() => {
+    media.setOpen(false);
+    resetScreens();
+  });
 
   it("shows nothing while no screen can play a film", async () => {
     const calls = serveCast([]);
@@ -274,5 +309,35 @@ describe("Films · Play on TV", () => {
     const rows = within(menu).getAllByRole("menuitem");
     expect(rows).toHaveLength(2);
     for (const row of rows) expect(row.querySelector(".cm-icon svg")).not.toBeNull();
+  });
+
+  // The Films page's player is the app's player, and the queue is the app's: a Drive file or a phone backup playing
+  // here is not a film. The library comes from the item, so a video this page's folders do not hold gets no button —
+  // one that named `films` for it answered "The screen can't find it." for a file that exists (finding M1).
+  it("shows the player no button for a video the film folders do not hold", async () => {
+    const calls = serveQueue(() => [LIVING]);
+    renderFilms();
+    await queueForReal(FOREIGN);
+    // A screen awake for a video is known by now: the page's own cards have their buttons.
+    await castButtonIn("Dansk film", /^Biler/);
+    fireEvent.click(screen.getByRole("button", { name: "Open player" }));
+    const player = await screen.findByRole("dialog", { name: FOREIGN.title });
+    expect(within(player).queryByRole("button", { name: /Play on TV/ })).toBeNull();
+    expect(calls.some((c) => c.url.startsWith("/v1/screens/"))).toBe(false);
+  });
+
+  // …and a film of this page's library keeps its button however the owner queued it, with the folder id the cards send.
+  it("sends the player the film's own library, however it was queued", async () => {
+    const calls = serveQueue(() => [LIVING]);
+    renderFilms();
+    await queueForReal(UP);
+    fireEvent.click(screen.getByRole("button", { name: "Open player" }));
+    const player = await screen.findByRole("dialog", { name: UP.title });
+    fireEvent.click(await within(player).findByRole("button", { name: /Play on TV/ }));
+    await waitFor(() => expect(calls.some((c) => c.url === "/v1/screens/plug_chromecast/play")).toBe(true));
+    expect(calls.find((c) => c.url === "/v1/screens/plug_chromecast/play")!.body).toEqual({
+      kind: "video", item: "itm_up", scope: "films", album: "alb_dansk",
+    });
+    expect(await within(player).findByText("Playing on Living Room TV.")).toBeInTheDocument();
   });
 });
