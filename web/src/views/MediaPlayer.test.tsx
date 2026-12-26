@@ -167,11 +167,9 @@ describe("the player's Play on TV", () => {
   it("is not in the controls when the page has not said where the film is", async () => {
     const calls = servePlayer();
     await playingFilm("alb_dansk", null);
-    // A screen that could play it is known, and still there is nothing to press: a button here would cast an id the
-    // screen is asked to find in the wrong library.
     await waitFor(() => expect(calls.some((c) => c.url === "/v1/screens")).toBe(true));
-    // The answer is in by now: with a screen awake for this film the only reason not to show the button is that the
-    // page never said where the film is.
+    // The answer is in by now, so a screen awake for this film is known — and still there is nothing to press: the
+    // button would cast an id the screen is asked to look up in the wrong library.
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(screen.queryByRole("button", { name: /Play on TV/ })).toBeNull();
     expect(screen.getByRole("dialog", { name: FILM.title })).toBeInTheDocument();
