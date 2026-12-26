@@ -4,7 +4,10 @@
 //! directory** — host config, so it is not tree content and no checkout path is
 //! ever a default of the shipped binary. [`facts_dir`] is the lookup
 //! (`LUCINA_HOUSE_FACTS_DIR`, else `cfg.data_dir`) and [`facts_file`] the one path both
-//! [`load`] and [`refresh`] resolve through (N6). The installer seeds nothing:
+//! [`load`] and [`refresh`] resolve through (N6). The environment is read at that boundary
+//! only: [`load_from`] and [`refresh_from`] take the lookup as a getter, so a test that hands
+//! them `|_| None` reads and writes its own tempdir whatever the shell exports (N1). The
+//! installer seeds nothing:
 //! `deploy/facts/lucina-house.example.json` (the shape with invented values) stays in the
 //! tree as documentation only, and a file that marks itself `"example"` where it lands is
 //! read exactly like no file (N1). §3-e.
@@ -74,9 +77,18 @@ fn facts_file_from(get: impl Fn(&str) -> Option<String>, data_dir: &Path) -> Pat
 /// module rather than on the tool crate: `facts::load(&cfg.data_dir)` (P4 needs it, and
 /// [`House`] carries `Debug` and `Serialize` so it can print and build one). The
 /// directory is resolved exactly as [`refresh`] resolves it, so the two halves read and
-/// write the same file (N6).
+/// write the same file (N6). This is the boundary that reads the environment; the tested
+/// core is [`load_from`] (N1).
 pub fn load(data_dir: &Path) -> House {
-    House::load(&facts_dir(data_dir))
+    load_from(|k| std::env::var(k).ok(), data_dir)
+}
+
+/// [`load`] with the environment handed in as a getter (N1). Every test goes through this
+/// with `|_| None`, so an exported `LUCINA_HOUSE_FACTS_DIR` cannot point a test at the
+/// owner's real sheet: the tested core resolves what it is given, never what the process
+/// holds.
+fn load_from(get: impl Fn(&str) -> Option<String>, data_dir: &Path) -> House {
+    House::load(&facts_dir_from(get, data_dir))
 }
 
 /// What one [`refresh`] did: which gateways came back, which did not, and what of an
@@ -110,16 +122,21 @@ fn refresh_gate() -> &'static tokio::sync::Mutex<()> {
 /// The file is only rewritten when at least one gateway came back, so a refresh that
 /// failed entirely leaves the owner's bytes and permissions alone.
 pub async fn refresh(data_dir: &Path) -> Result<RefreshReport, String> {
-    refresh_within(data_dir, TOTAL_BUDGET).await
+    refresh_from(|k| std::env::var(k).ok(), data_dir, TOTAL_BUDGET).await
 }
 
-/// [`refresh`] with the budget it spends named, so a test can watch one slow gateway
-/// consume the time the next one would have had (F5).
-async fn refresh_within(data_dir: &Path, budget: Duration) -> Result<RefreshReport, String> {
+/// [`refresh`] with the environment and the budget it spends handed in, so a test can watch
+/// one slow gateway consume the time the next one would have had without exporting anything
+/// (F5, N1).
+async fn refresh_from(
+    get: impl Fn(&str) -> Option<String>,
+    data_dir: &Path,
+    budget: Duration,
+) -> Result<RefreshReport, String> {
     let _gate = refresh_gate().lock().await;
     // N6: the write lands where [`facts_file`] says the sheet is — the same resolution
     // [`load`] uses — not in a directory a caller passed to mean something else.
-    let path = facts_file(data_dir);
+    let path = facts_file_from(get, data_dir);
     let text = std::fs::read_to_string(&path).map_err(|e| {
         tracing::warn!(path = %path.display(), error = %e.kind(), "house facts: the refresh has no file to rewrite");
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -681,7 +698,7 @@ mod tests {
         );
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
-        let house = load(dir.path());
+        let house = load_from(|_| None, dir.path());
         assert_eq!(
             house.state,
             LoadState::Missing,
@@ -790,6 +807,54 @@ mod tests {
         );
     }
 
+    /// N1: the tested core resolves from the getter it is handed, never from the process. A
+    /// shell that exports `LUCINA_HOUSE_FACTS_DIR` cannot make a test read the sheet of the
+    /// machine it runs on, and cannot make it write one either.
+    #[tokio::test]
+    async fn the_core_reads_the_directory_its_getter_names() {
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"data": [{"id": "from-the-getter"}]}),
+            ))
+            .mount(&srv)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data-dir");
+        let named = tmp.path().join("named-by-the-getter");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::create_dir(&named).unwrap();
+        // The sheet is where the getter points, and the passed data directory holds nothing.
+        std::fs::write(
+            named.join(FACTS_FILE),
+            serde_json::to_vec(&serde_json::json!({
+                "gateways": [{"id": "qwen", "base_url": srv.uri(), "models": [{"id": "seed"}]}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let get = |_| Some(named.display().to_string());
+
+        let house = load_from(get, &data);
+        assert_eq!(house.state, LoadState::Loaded, "{:?}", house.problems);
+        assert_eq!(house.gateways.len(), 1, "{:?}", house.gateways);
+
+        let report = refresh_from(get, &data, TOTAL_BUDGET).await.unwrap();
+        assert_eq!(report.updated, vec!["qwen".to_owned()], "{report:?}");
+        assert!(
+            std::fs::read_to_string(named.join(FACTS_FILE))
+                .unwrap()
+                .contains("from-the-getter"),
+            "the refresh did not write where its getter said"
+        );
+        assert!(
+            !data.join(FACTS_FILE).exists(),
+            "the core read or wrote the directory it was handed instead of the one its getter names"
+        );
+    }
+
     /// §3-e (iv) + F7: a wiremock gateway proves the refresh rewrites only the models
     /// of the entry it reached, and that it does it inside the file's own text — the
     /// owner's key order and every other byte stay where they were.
@@ -826,7 +891,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
 
-        let report = refresh(dir.path()).await.unwrap();
+        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET).await.unwrap();
         assert_eq!(report.updated, vec!["qwen".to_owned()], "{report:?}");
         assert!(report.failed.is_empty(), "{report:?}");
         assert!(report.notes.is_empty(), "{report:?}");
@@ -912,7 +977,7 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
 
-        let report = refresh(dir.path()).await.unwrap();
+        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET).await.unwrap();
         assert!(report.updated.is_empty(), "{report:?}");
         assert_eq!(report.failed.len(), 1, "{report:?}");
         assert!(report.failed[0].contains("HTTP 500"), "{:?}", report.failed);
@@ -939,7 +1004,7 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
 
-        let report = refresh(dir.path()).await.unwrap();
+        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET).await.unwrap();
         assert!(report.updated.is_empty(), "{report:?}");
         assert_eq!(report.failed.len(), 7, "{:?}", report.failed);
         for why in &report.failed {
@@ -979,7 +1044,7 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
 
-        let report = refresh(dir.path()).await.unwrap();
+        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET).await.unwrap();
         assert!(report.updated.is_empty(), "{report:?}");
         assert!(
             report.failed[0].contains("redirected"),
@@ -1015,7 +1080,7 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
 
-        let report = refresh(dir.path()).await.unwrap();
+        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET).await.unwrap();
         assert!(report.updated.is_empty(), "{report:?}");
         assert!(report.failed[0].contains("KiB"), "{:?}", report.failed);
         assert_eq!(std::fs::read(dir.path().join(FACTS_FILE)).unwrap(), raw);
@@ -1045,7 +1110,7 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
 
-        let report = refresh(dir.path()).await.unwrap();
+        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET).await.unwrap();
         assert!(report.updated.is_empty(), "{report:?}");
         assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
         assert!(
@@ -1086,7 +1151,7 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
 
-        let report = refresh(dir.path()).await.unwrap();
+        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET).await.unwrap();
         assert_eq!(report.updated, vec!["qwen".to_owned()], "{report:?}");
         let after = std::fs::read_to_string(dir.path().join(FACTS_FILE)).unwrap();
         for forbidden in [
@@ -1103,7 +1168,7 @@ mod tests {
                 "the file kept gateway prose ({forbidden}):\n{after}"
             );
         }
-        let house = load(dir.path());
+        let house = load_from(|_| None, dir.path());
         assert_eq!(house.gateways[0].models.len(), 1, "{after}");
         let m = &house.gateways[0].models[0];
         assert_eq!(m["id"], "good:model");
@@ -1151,8 +1216,8 @@ mod tests {
         )
         .unwrap();
 
-        refresh(dir.path()).await.unwrap();
-        let house = load(dir.path());
+        refresh_from(|_| None, dir.path(), TOTAL_BUDGET).await.unwrap();
+        let house = load_from(|_| None, dir.path());
         assert!(house.problems.is_empty(), "{:?}", house.problems);
         let md = house.render_markdown();
         assert!(md.contains("qwen3.8:27b-q4-72k"), "{md}");
@@ -1198,7 +1263,7 @@ mod tests {
     #[tokio::test]
     async fn refresh_tells_no_file_from_a_broken_one() {
         let gone = tempfile::tempdir().unwrap();
-        let err = refresh(gone.path()).await.unwrap_err();
+        let err = refresh_from(|_| None, gone.path(), TOTAL_BUDGET).await.unwrap_err();
         assert!(
             err.contains(&format!("no {FACTS_FILE} to refresh")),
             "{err}"
@@ -1206,7 +1271,7 @@ mod tests {
 
         let broken = tempfile::tempdir().unwrap();
         std::fs::write(broken.path().join(FACTS_FILE), "{\"gateways\": [").unwrap();
-        let err2 = refresh(broken.path()).await.unwrap_err();
+        let err2 = refresh_from(|_| None, broken.path(), TOTAL_BUDGET).await.unwrap_err();
         assert!(err2.contains("is not house facts"), "{err2}");
         assert!(err2.contains("not valid JSON"), "{err2}");
         assert_ne!(err, err2, "a missing file and a broken one read the same");
@@ -1227,7 +1292,7 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
 
-        let report = refresh(dir.path()).await.unwrap();
+        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET).await.unwrap();
         assert!(report.updated.is_empty(), "{report:?}");
         assert!(report.failed.is_empty(), "a gateway-less sheet was called a failure: {report:?}");
         assert!(report.notes.is_empty(), "{report:?}");
@@ -1256,7 +1321,7 @@ mod tests {
             .unwrap();
             std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
 
-            let report = refresh(dir.path()).await.unwrap();
+            let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET).await.unwrap();
             assert!(report.updated.is_empty(), "{name}: {report:?}");
             assert_eq!(report.failed.len(), 1, "{name}: {report:?}");
             assert_eq!(
@@ -1292,7 +1357,7 @@ mod tests {
         std::fs::write(dir.path().join(FACTS_FILE), &raw).unwrap();
 
         let started = std::time::Instant::now();
-        let report = refresh_within(dir.path(), Duration::from_millis(300))
+        let report = refresh_from(|_| None, dir.path(), Duration::from_millis(300))
             .await
             .unwrap();
         let took = started.elapsed();
@@ -1337,14 +1402,14 @@ mod tests {
         .unwrap();
 
         let held = refresh_gate().lock().await;
-        let ran = tokio::time::timeout(Duration::from_millis(150), refresh(dir.path())).await;
+        let ran = tokio::time::timeout(Duration::from_millis(150), refresh_from(|_| None, dir.path(), TOTAL_BUDGET)).await;
         assert!(
             ran.is_err(),
             "a refresh ran beside the one holding the gate"
         );
         drop(held);
 
-        let report = refresh(dir.path()).await.unwrap();
+        let report = refresh_from(|_| None, dir.path(), TOTAL_BUDGET).await.unwrap();
         assert_eq!(report.updated, vec!["qwen".to_owned()], "{report:?}");
         assert!(std::fs::read_to_string(dir.path().join(FACTS_FILE))
             .unwrap()
@@ -1391,7 +1456,7 @@ mod tests {
         doc.as_object_mut().unwrap().remove("example");
         std::fs::write(dir.path().join(FACTS_FILE), serde_json::to_vec(&doc).unwrap()).unwrap();
 
-        let house = load(dir.path());
+        let house = load_from(|_| None, dir.path());
         assert_eq!(house.state, LoadState::Loaded, "{:?}", house.problems);
         let printed = format!("{house:?}");
         assert!(printed.contains("server-a"), "{printed}");
@@ -1424,6 +1489,16 @@ mod tests {
             "test",
         );
         let tool = st.registry.get("house_facts").unwrap().clone();
+        // N1: the registration is the boundary that reads the environment, so this one test
+        // follows the setting instead of the tempdir. Where the shell points the sheet
+        // elsewhere the tool would answer from the host's own file: say so, and write nothing
+        // there (the sheets below are written into the tempdir either way).
+        if facts_dir(dir.path()) != dir.path() {
+            eprintln!(
+                "skipped: LUCINA_HOUSE_FACTS_DIR points the sheet outside this test's directory"
+            );
+            return;
+        }
         let sheet = || {
             let (tool, ctx) = (tool.clone(), &ctx);
             async move {
