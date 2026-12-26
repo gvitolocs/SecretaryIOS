@@ -10,7 +10,6 @@ mod common;
 use common::{harness, script};
 use lucina_server::{Config, ModelProvider, PlannerMode};
 use serde_json::{json, Value};
-use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -104,8 +103,7 @@ echo "$model" >> '@LOG@'
 echo "{\"result\":\"lane-is-$model\",\"is_error\":false,\"total_credits\":0}"
 "#
     .replace("@LOG@", &log.display().to_string());
-    std::fs::write(&bin, script).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    lucina_server::fake::write_exec(&bin, &script);
     bin
 }
 

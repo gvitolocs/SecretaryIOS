@@ -151,18 +151,15 @@ pub async fn handle(st: &crate::AppState, body: &Value) -> Result<Value, ApiErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     /// Returns a `Config` with a working fake `qodercli` in a temp dir.
     fn qoder_cfg(dir: &std::path::Path) -> crate::Config {
         let mut cfg = crate::Config::for_data_dir(dir);
         let bin = dir.join("qodercli");
-        std::fs::write(
+        crate::fake::write_exec(
             &bin,
             "#!/bin/sh\ncat >/dev/null; echo '{\"result\":\"qoder reply\",\"is_error\":false,\"total_credits\":0}'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         cfg.qoder.enabled = true;
         cfg.qoder.bin = bin;
         cfg.qoder.cwd = dir.to_path_buf();
@@ -217,12 +214,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = crate::Config::for_data_dir(dir.path());
         let bin = dir.path().join("qodercli");
-        std::fs::write(
+        crate::fake::write_exec(
             &bin,
             "#!/bin/sh\ncat >/dev/null; echo 'token for giuseppe@owner.example is Zp9qL2vX8rT5wY1u, file /home/nez/.qoder/cli' >&2; exit 3\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         cfg.qoder.enabled = true;
         cfg.qoder.bin = bin;
         cfg.qoder.cwd = dir.path().to_path_buf();

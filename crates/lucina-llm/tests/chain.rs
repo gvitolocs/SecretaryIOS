@@ -5,7 +5,6 @@
 //! builds a request for it, its `requests` list grows and the test fails. No network, no real
 //! `qodercli`.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,8 +25,7 @@ fn qoder(dir: &Path, from: &str) -> Arc<QoderFree> {
             r#"cat >/dev/null; echo '{{"result":"{text}","is_error":false,"total_credits":0}}'"#
         ),
     };
-    std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_exec(&bin, &format!("#!/bin/sh\n{body}\n"));
     QoderFree::new(QoderConfig {
         enabled: true,
         bin,
@@ -201,7 +199,7 @@ async fn a_missing_cli_is_not_a_leg() {
 /// does not hold is refused before the tier has said anything, so the list has to name it.
 fn qoder_lanes(dir: &Path, hard: &str, free: &[&str]) -> Arc<QoderFree> {
     let bin = dir.join("qodercli");
-    std::fs::write(
+    support::write_exec(
         &bin,
         r#"#!/bin/sh
 cat >/dev/null
@@ -212,9 +210,7 @@ while [ $# -gt 0 ]; do
 done
 printf '{"result":"%s","is_error":false,"total_credits":0}\n' "$model"
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     QoderFree::new(QoderConfig {
         enabled: true,
         bin,
@@ -291,7 +287,7 @@ async fn two_turns_at_once_keep_their_own_tier() {
     let d = tempfile::tempdir().unwrap();
     // Slow enough that both calls are in flight when either is judged.
     let bin = d.path().join("qodercli");
-    std::fs::write(
+    support::write_exec(
         &bin,
         r#"#!/bin/sh
 cat >/dev/null
@@ -303,9 +299,7 @@ done
 sleep 0.5
 printf '{"result":"%s","is_error":false,"total_credits":0}\n' "$model"
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let q: Arc<QoderFree> = QoderFree::new(QoderConfig {
         enabled: true,
         bin,
@@ -601,4 +595,44 @@ async fn streaming_text_already_heard_is_not_taken_back() {
     assert!(matches!(e, LlmError::Timeout), "{e}");
     assert_eq!(got, "half an answer ");
     assert_eq!(tailnet.request_count(), 0);
+}
+
+/// TC-C038, finding 7: a fake command-line tool in these tests comes through the agents daemon's helper
+/// (`support::write_exec`, `lucina_server::fake::write_exec`) and never through `fs::write` +
+/// `set_permissions`.
+///
+/// That pair leaves the name existing before it is runnable, and a spawn landing in the window is refused
+/// `ETXTBSY`: `TC-C038-FIX3-BRIEF.md:53-57` measured this binary red once in eight runs on the host, with no
+/// code at fault. A race is not something a test can assert, but which files still write a tool by hand is a
+/// fact about the tree, and it is one line here — the reason the helper exists is written beside it
+/// (`crates/lucina-agentd/src/testutil.rs:14-28`).
+#[test]
+fn a_fake_tool_is_never_made_runnable_by_hand() {
+    let me = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let server = [
+        "../../lucina-server/src/lib.rs",
+        "../../lucina-server/src/model_try.rs",
+        "../../lucina-server/src/api.rs",
+        "../../lucina-server/src/notebooks.rs",
+        "../../lucina-server/tests/qoder_default.rs",
+    ];
+    let mut by_hand = Vec::new();
+    let tests = std::fs::read_dir(me.join("tests"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path());
+    for f in tests.chain(server.iter().map(|p| me.join(p))) {
+        let Ok(src) = std::fs::read_to_string(&f) else {
+            continue; // a directory (`tests/support`), or a file this rule does not cover
+        };
+        // Only an execute bit is this finding: `tests/fallback.rs` sets `0o666` on a lock file, which is a
+        // mode test and never spawns. The needle is built here so this file's own line does not match it.
+        if src.contains(concat!("from_mode(0o", "7")) {
+            by_hand.push(f.to_string_lossy().into_owned());
+        }
+    }
+    assert!(
+        by_hand.is_empty(),
+        "a script made executable inside this process is one another thread's fork can find busy: {by_hand:?}"
+    );
 }

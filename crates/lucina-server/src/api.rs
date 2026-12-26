@@ -2174,14 +2174,11 @@ mod tests {
 
     /// The CLI built from a config that only has a fake `qodercli` to run.
     fn qoder_cfg(dir: &std::path::Path) -> crate::Config {
-        use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("qodercli");
-        std::fs::write(
+        crate::fake::write_exec(
             &bin,
             "#!/bin/sh\ncat >/dev/null; echo '{\"result\":\"ok\",\"is_error\":false,\"total_credits\":0}'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut cfg = crate::Config::for_data_dir(dir);
         cfg.qoder.enabled = true;
         cfg.qoder.bin = bin;

@@ -1391,25 +1391,21 @@ mod tests {
 
     /// The CLI, standing in for the free model: answers every call with `{"result": "ok", …}`.
     fn free_cli(dir: &std::path::Path) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
         let bin = dir.join("qodercli");
-        std::fs::write(
+        crate::fake::write_exec(
             &bin,
             "#!/bin/sh\ncat >/dev/null; echo '{\"result\":\"ok\",\"is_error\":false,\"total_credits\":0}'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         bin
     }
 
     /// A `qodercli` that answers with the lane it was handed under `-m`, so a test can see which one ran.
     /// `slow` holds it long enough for two turns to be in flight at once.
     fn laned_cli(dir: &std::path::Path, slow: bool) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
         let bin = dir.join("qodercli");
-        std::fs::write(
+        crate::fake::write_exec(
             &bin,
-            format!(
+            &format!(
                 concat!(
                     "#!/bin/sh\n",
                     "cat >/dev/null\n",
@@ -1423,9 +1419,7 @@ mod tests {
                 ),
                 if slow { "sleep 0.4" } else { "" }
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         bin
     }
 
@@ -1460,8 +1454,8 @@ mod tests {
         );
     }
 
-    /// TC-C038, finding 4: a hard turn gets time the turn actually has. The turn's budget and the CLI's hard
-    /// deadline move together, an ordinary turn keeps its own, and a state with no hard lane never grows.
+    /// TC-C038, findings 2 and 4: a hard turn gets time the turn actually has. The turn's budget and the CLI's
+    /// hard deadline move together, an ordinary turn keeps its own, and a state with no hard lane never grows.
     #[tokio::test]
     async fn a_hard_turn_gets_the_time_it_is_promised() {
         let dir = tempfile::tempdir().unwrap();
