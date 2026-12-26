@@ -30,8 +30,13 @@ const INLINE_WAIT_CAP: Duration = Duration::from_secs(20);
 /// Never below the loop's default: a code job also clones its sandbox inside `start()`.
 fn handover_limit(d: &lucina_delegate::Delegator) -> Duration {
     let cfg = d.config();
+    // Two attempts over the same timeout, not one: `judge::judge` retries when the first answer is
+    // invalid and only breaks on an error or a timeout, so a slow-and-invalid review followed by a
+    // timing-out one costs the call twice what one attempt is (§2.4, review N5). Asked for one, the
+    // call meets the loop's cut inside the second attempt — with the day's call and that agent's
+    // whole queue held until the reservation is given back.
     let judge = if cfg.judge {
-        Duration::from_secs(cfg.judge_timeout_secs)
+        Duration::from_secs(cfg.judge_timeout_secs * 2)
     } else {
         Duration::ZERO
     };
@@ -60,12 +65,21 @@ fn handover_answer(job: &lucina_delegate::types::JobRecord) -> Value {
         ));
         return v;
     }
-    v["instruction"] = json!(if job.fallback.is_some() {
+    v["instruction"] = json!(if job.error.is_some() {
+        // A job that did not finish is not an answer to relay: say it stopped, and why (review N8,
+        // §2.5's rule that the call reports only what the store really holds).
+        format!(
+            "Say plainly that {} did not finish this and why (see error). Do not invent the answer.",
+            job.agent.label()
+        )
+    } else if job.fallback.is_some() {
         "Relay the answer and say plainly which agent answered and why the one asked did not (see fallback)."
+            .to_owned()
     } else if job.note_slug.is_some() {
         "Relay the answer briefly, say which agent gave it, and that the full answer is in Notes."
+            .to_owned()
     } else {
-        "Relay the answer, saying which agent gave it."
+        "Relay the answer, saying which agent gave it.".to_owned()
     });
     v
 }
@@ -199,6 +213,12 @@ async fn run(
             // answer inside (TC-C037 §2.4, §2.5). Half the call's own time at most, so a turn
             // with two hand-overs still has the other half left for the next one and its answer.
             let given = ctx.call_budget().unwrap_or_else(|| handover_limit(&d));
+            // The turn, not just this call: what is left when the wait ends has to carry the
+            // answer this round writes *and* a second hand-over's own self-review. Three quarters
+            // of what the turn has left is the most a wait may take — the rest is not slack, it is
+            // the turn's last round (§2.4, review N6).
+            let turn = ctx.call_turn_left().unwrap_or(given);
+            let given = given.min(turn - turn / 4);
             let afford = given.saturating_sub(began.elapsed() + ANSWER_MARGIN);
             let wait = d
                 .inline_wait()
@@ -207,7 +227,11 @@ async fn run(
                 .min(given / 2);
             match s.wait(wait).await {
                 Some(job) => Ok(handover_answer(&job)),
-                None => Ok(handover_answer(&s.job)),
+                // The watch closed without a change: the job may have landed in that instant, so
+                // read it back rather than announce the snapshot from when it started (review N8).
+                None => Ok(handover_answer(
+                    &d.job(&s.job.id).unwrap_or_else(|| s.job.clone()),
+                )),
             }
         }
     }
@@ -606,6 +630,186 @@ mod tests {
         Ctx::new(Arc::new(env), "web", "s1").with_origin(crate::Origin::Owner)
     }
 
+    /// A self-review that takes real time before it answers: §2.4's incident measured 24.6 s of a
+    /// 90 s turn, and this is that ratio at a tenth of the scale.
+    struct SlowJudge(lucina_llm::ScriptedModel);
+
+    #[async_trait::async_trait]
+    impl lucina_llm::ChatModel for SlowJudge {
+        async fn complete(
+            &self,
+            r: lucina_llm::ChatRequest,
+        ) -> Result<lucina_llm::ChatResponse, lucina_llm::LlmError> {
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            lucina_llm::ChatModel::complete(&self.0, r).await
+        }
+    }
+
+    /// A host whose self-review is slow and whose agents never answer in time.
+    fn ctx_slow_judge(dir: &std::path::Path, inline_wait_secs: u64) -> Ctx {
+        let mut cfg = DelegateConfig::load(None, dir).unwrap();
+        cfg.sandbox_root = dir.join("sb");
+        cfg.isolation = lucina_delegate::config::Isolation::None;
+        cfg.judge = true;
+        cfg.inline_wait_secs = inline_wait_secs;
+        let judge = lucina_llm::ScriptedModel::new();
+        for _ in 0..4 {
+            judge.push_text(
+                r#"{"goal":"g","risk":"low","reversible":true,"why":"ok","decision":"act"}"#,
+            );
+        }
+        let d = Delegator::new(
+            cfg,
+            vec![
+                Arc::new(Slow(AgentId::Grok)),
+                Arc::new(Slow(AgentId::Claude)),
+            ],
+            Some(Arc::new(SlowJudge(judge))),
+            Arc::new(NullSink),
+            chrono_tz::Europe::Rome,
+        );
+        let mut env = ToolEnv::new(dir, chrono_tz::Europe::Rome);
+        env.delegator = Some(Arc::new(d));
+        Ctx::new(Arc::new(env), "web", "s1").with_origin(crate::Origin::Owner)
+    }
+
+    /// An agent the engine can reach and that fails: the job lands with an error and no answer.
+    struct Failing;
+
+    #[async_trait::async_trait]
+    impl Agent for Failing {
+        fn id(&self) -> AgentId {
+            AgentId::Grok
+        }
+        fn supports(&self, k: Kind) -> bool {
+            k != Kind::Code
+        }
+        async fn backend(&self) -> Result<String, String> {
+            Ok("mock".into())
+        }
+        async fn run(&self, _: &AgentJob) -> Result<AgentReply, String> {
+            Err("the agent is not answering".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_handover_limit_covers_both_self_review_attempts() {
+        // Review N5: `judge::judge` runs `for attempt in 0..2` with the whole timeout each time and
+        // breaks only on an error or a timeout, so a slow invalid first answer plus a second that
+        // times out is 2 × `judge_timeout_secs` inside `start()`. Asked for one attempt, the call
+        // meets the loop's cut in the middle of the second — the day's call and that agent's queue
+        // reserved until F9's guard gives them back.
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx_limit(dir.path(), 25, 20);
+        let limit = AskGrokTool.call_time_limit(&json!({"task": "x", "kind": "research"}), &c);
+        assert!(
+            limit >= Duration::from_secs(2 * 25 + 20),
+            "the limit is {limit:?}: it must outlast two self-review attempts and the wait",
+        );
+    }
+
+    #[tokio::test]
+    async fn two_handovers_with_a_slow_self_review_leave_the_turn_time_to_answer() {
+        // Review N6, the incident at a tenth of its scale (§2.4: 24.6 s of self-review in a 90 s
+        // turn, two hand-overs, the last round cut at 3 s): 2.5 s of self-review in a 12 s turn,
+        // asked twice. The wait plans from the turn and not only from its own call, so the round
+        // that writes the answer still has a quarter of the turn when the second hand-over returns.
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx_slow_judge(dir.path(), 20);
+        let model = lucina_llm::ScriptedModel::new();
+        model.push_calls(&[
+            (
+                "ask_grok",
+                json!({"task": "ultime notizie su Rust", "kind": "research"}),
+            ),
+            (
+                "ask_claude",
+                json!({"task": "verificalo", "kind": "research"}),
+            ),
+        ]);
+        model.push_text("ok");
+        let reg = Registry::builtin(&ToolSelection::All);
+        let pending = crate::pending::PendingStore::memory(crate::pending::DEFAULT_TTL);
+        let cfg = crate::agent::AgentConfig {
+            deadline: Duration::from_secs(12),
+            ..crate::agent::AgentConfig::default()
+        };
+        let began = std::time::Instant::now();
+        let out = crate::agent::run(
+            &model,
+            &reg,
+            vec![lucina_llm::Message::user("x")],
+            &c,
+            &pending,
+            &cfg,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        let took = began.elapsed();
+        assert_eq!(out.records.len(), 2, "both calls ran in the turn");
+        for rec in &out.records {
+            assert!(rec.ok, "{}: {}", rec.name, rec.output);
+            assert_eq!(rec.output["status"], "running", "{}", rec.name);
+            assert!(
+                !rec.output.to_string().contains("TOOL_TIMEOUT"),
+                "{}: {}",
+                rec.name,
+                rec.output
+            );
+        }
+        assert_ne!(out.stop, crate::agent::Stop::Deadline, "took {took:?}");
+        assert_eq!(out.text, "ok");
+        let left = cfg.deadline - took;
+        assert!(
+            left >= Duration::from_secs(3),
+            "the turn kept {left:?} for its answer, which is not enough to write one: took {took:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_handover_that_failed_is_not_an_answer_to_relay() {
+        // Review N8: the non-running branch kept the base's "Relay the answer, saying which agent
+        // gave it" for a job that answered nothing — reached from the wait's normal arm, from the
+        // cut path, and from any read of a job that failed.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = DelegateConfig::load(None, dir.path()).unwrap();
+        cfg.sandbox_root = dir.path().join("sb");
+        cfg.isolation = lucina_delegate::config::Isolation::None;
+        cfg.judge = false;
+        cfg.inline_wait_secs = 5;
+        let d = Delegator::new(
+            cfg,
+            vec![Arc::new(Failing)],
+            None,
+            Arc::new(NullSink),
+            chrono_tz::Europe::Rome,
+        );
+        let mut env = ToolEnv::new(dir.path(), chrono_tz::Europe::Rome);
+        env.delegator = Some(Arc::new(d));
+        let c = Ctx::new(Arc::new(env), "web", "s1").with_origin(crate::Origin::Owner);
+        let out = AskGrokTool
+            .call(
+                json!({"task": "chi ha vinto il girone?", "kind": "question"}),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["status"], "error", "{out}");
+        assert!(
+            out["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "the failure is in the output: {out}"
+        );
+        assert!(out["answer"].is_null(), "{out}");
+        let ins = out["instruction"].as_str().unwrap_or_default();
+        assert!(ins.contains("did not finish"), "{ins}");
+        assert!(ins.contains("Grok"), "{ins}");
+        assert!(
+            !ins.to_lowercase().contains("relay"),
+            "a failed job is not an answer to relay: {ins}"
+        );
+    }
+
     #[tokio::test]
     async fn the_handover_limit_follows_the_live_delegate_config() {
         // The ask-* tools and the router must outlast the self-review (which runs inside
@@ -621,14 +825,15 @@ mod tests {
             AskGrokTool.call_time_limit(&args, &short),
             crate::agent::PER_TOOL_TIMEOUT
         );
-        // 60 + 40 + the answer margin: a constant budget would cut this call mid-wait.
+        // 2 × 60 of self-review + 40 of wait + the answer margin: a constant budget would cut this
+        // call mid-wait, and one judge timeout would not cover a retry (review N5).
         assert_eq!(
             AskGrokTool.call_time_limit(&args, &long),
-            Duration::from_secs(105)
+            Duration::from_secs(165)
         );
         assert_eq!(
             DelegateTool.call_time_limit(&args, &long),
-            Duration::from_secs(105)
+            Duration::from_secs(165)
         );
         assert!(AskGrokTool.call_time_limit(&args, &long) > crate::agent::PER_TOOL_TIMEOUT);
         // Reading and cancelling stay quick: they answer from the job store.
@@ -746,7 +951,7 @@ mod tests {
         // true — the job is running and its answer is posted here (review F3).
         let dir = tempfile::tempdir().unwrap();
         let c = ctx_running(dir.path(), 20);
-        c.begin_call(Duration::from_secs(50));
+        c.begin_call(Duration::from_secs(50), Duration::from_secs(50));
         let cut = tokio::time::timeout(
             Duration::from_millis(1500),
             AskGrokTool.call(json!({"task": "ultime notizie su Rust"}), &c),

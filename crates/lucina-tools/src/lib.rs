@@ -371,6 +371,10 @@ pub struct Ctx {
 #[derive(Default)]
 struct CallState {
     budget: Option<Duration>,
+    /// What the turn had left when this call started: the loop's remaining time for it, which is
+    /// usually less than the call's own limit. A call that waits plans against this too, not only
+    /// against its own budget (TC-C037 §2.4, review N6).
+    turn_left: Option<Duration>,
     /// A hand-over this call started (a delegation's job id): work that runs on after the
     /// call itself is cut, and the only thing the cut path can report from the job store.
     handover: Option<String>,
@@ -408,11 +412,13 @@ impl Ctx {
         self
     }
 
-    /// [`agent::execute`] is starting a call: this is the time it was actually given, and
-    /// anything the previous call left behind stops counting (TC-C037 §2.4).
-    pub(crate) fn begin_call(&self, budget: Duration) {
+    /// [`agent::execute`] is starting a call: this is the time it was actually given, and what the
+    /// turn had left of its own deadline for it. Anything the previous call left behind stops
+    /// counting (TC-C037 §2.4, review N6).
+    pub(crate) fn begin_call(&self, budget: Duration, turn_left: Duration) {
         *self.call.lock().unwrap_or_else(|e| e.into_inner()) = CallState {
             budget: Some(budget),
+            turn_left: Some(turn_left),
             handover: None,
         };
     }
@@ -421,6 +427,15 @@ impl Ctx {
     /// through [`agent::execute`], so nothing shorter that it must fit is known.
     pub fn call_budget(&self) -> Option<Duration> {
         self.call.lock().unwrap_or_else(|e| e.into_inner()).budget
+    }
+
+    /// What the turn had left when this call began, which a call that waits shares with the rounds
+    /// that come after it. `None` with the same meaning as [`Ctx::call_budget`].
+    pub fn call_turn_left(&self) -> Option<Duration> {
+        self.call
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .turn_left
     }
 
     /// This call started work that outlives it (a delegation's job id), so a path that lost

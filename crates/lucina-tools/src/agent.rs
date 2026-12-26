@@ -363,9 +363,10 @@ pub async fn execute(
     }
     let limit = tool.call_time_limit(&args, ctx);
     let budget = timeout.min(limit);
-    // The call is told the budget it was really given (TC-C037 §2.4): a tool that waits for
-    // something plans inside this number, not inside a constant of its own.
-    ctx.begin_call(budget);
+    // The call is told the budget it was really given and what the turn has left of its deadline
+    // (TC-C037 §2.4, §2.5, review N6): a tool that waits for something plans inside these numbers,
+    // not inside constants of its own.
+    ctx.begin_call(budget, timeout);
     let began = Instant::now();
     let mut context = json!({"tool": name});
     if let Some(action) = args.get("action").and_then(Value::as_str) {
