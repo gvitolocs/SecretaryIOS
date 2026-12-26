@@ -1069,9 +1069,17 @@ mod tests {
         );
         assert_eq!(qoder_model_on(Some("efficient"), &[]), "efficient");
         // The command the remote host really runs carries the refused name and nothing else.
-        let cmd = run_cmd(&s20(), "la-r001-x", &qoder_model_on(Some("ultimate"), &[]), 600);
+        let cmd = run_cmd(
+            &s20(),
+            "la-r001-x",
+            &qoder_model_on(Some("ultimate"), &[]),
+            600,
+        );
         assert!(cmd.contains("-m 'efficient'"), "{cmd}");
-        assert!(!cmd.contains("ultimate"), "a paid lane reached the run: {cmd}");
+        assert!(
+            !cmd.contains("ultimate"),
+            "a paid lane reached the run: {cmd}"
+        );
         let a = qoder_args("efficient");
         let head: Vec<String> = [
             "-p",

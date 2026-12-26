@@ -64,7 +64,11 @@ fn upstream_error(e: LlmError) -> ApiError {
     // stderr ride inside `Status` and `Transport`, and this route answers a client directly. The class is
     // what a log line says too (`LlmError::code`).
     let code = e.code();
-    ApiError::new(status, &code, format!("{code}: the provider did not answer"))
+    ApiError::new(
+        status,
+        &code,
+        format!("{code}: the provider did not answer"),
+    )
 }
 
 pub async fn handle(st: &crate::AppState, body: &Value) -> Result<Value, ApiError> {

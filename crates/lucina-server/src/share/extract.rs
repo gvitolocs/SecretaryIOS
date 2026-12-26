@@ -477,7 +477,13 @@ async fn image(
     let vision = timing.begin("vision", true);
     let description = match tokio::time::timeout(
         st.cfg.share.vision_budget,
-        super::vision::describe(st, &jpg, text.chars().count() < ENOUGH_OCR_CHARS, timing, route),
+        super::vision::describe(
+            st,
+            &jpg,
+            text.chars().count() < ENOUGH_OCR_CHARS,
+            timing,
+            route,
+        ),
     )
     .await
     {
@@ -931,13 +937,16 @@ async fn video(
     // costs nothing per frame.
     let silent = ShareTiming::silent();
     for (i, frame) in frames.iter().enumerate() {
-        let described = match super::vision::describe(st, frame, true, silent, super::vision::Route::Share).await {
-            Ok(s) => {
-                chars += s.chars().count();
-                super::vision::split_category(&s).1
-            }
-            Err(e) => format!("could not be read: {e}"),
-        };
+        let described =
+            match super::vision::describe(st, frame, true, silent, super::vision::Route::Share)
+                .await
+            {
+                Ok(s) => {
+                    chars += s.chars().count();
+                    super::vision::split_category(&s).1
+                }
+                Err(e) => format!("could not be read: {e}"),
+            };
         x.text
             .push_str(&format!("\n## Frame {}\n{described}", i + 1));
     }
@@ -1105,7 +1114,16 @@ pub(super) async fn read(
         tokio::task::spawn_blocking(move || f(&path, &arg))
     };
     let mut x = match routed {
-        "image" => image(st, &path, timing, st.model.as_ref(), super::vision::Route::Share).await?,
+        "image" => {
+            image(
+                st,
+                &path,
+                timing,
+                st.model.as_ref(),
+                super::vision::Route::Share,
+            )
+            .await?
+        }
         "pdf" => pdf(st, &path, st.model.as_ref(), super::vision::Route::Share).await?,
         "document" | "slides" => {
             let p = path.clone();
@@ -1410,9 +1428,14 @@ mod tests {
         let path = dir.path().join("test.pdf");
         small_pdf(&path);
         let st = crate::AppState::build(crate::Config::for_data_dir(dir.path()), None).unwrap();
-        let x = pdf(&st, &path, st.model.as_ref(), crate::share::vision::Route::Share)
-            .await
-            .unwrap();
+        let x = pdf(
+            &st,
+            &path,
+            st.model.as_ref(),
+            crate::share::vision::Route::Share,
+        )
+        .await
+        .unwrap();
         assert!(x.text.contains("PDF, 1 pages"), "{}", x.text);
         assert!(x.text.contains("Hello PDF document"), "{}", x.text);
         assert_eq!(x.title.as_deref(), Some("Hello PDF document"));
@@ -1556,8 +1579,8 @@ mod tests {
             st.model.as_ref(),
             crate::share::vision::Route::Share,
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
         assert!(first.text.contains("A white square"), "{}", first.text);
         assert!(
             test_support::alive(pid),
@@ -1570,8 +1593,8 @@ mod tests {
             st.model.as_ref(),
             crate::share::vision::Route::Share,
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
         assert!(second.text.contains("A white square"), "{}", second.text);
         assert!(test_support::alive(pid));
         assert_eq!(

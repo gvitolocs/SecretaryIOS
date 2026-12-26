@@ -53,27 +53,45 @@ fn parses_every_answer_type() {
 fn refuses_unknown_options_missing_answers_and_bad_probabilities() {
     let mut v = answer();
     v["answers"]["intent"]["choice"] = json!("search");
-    assert!(matches!(parse_decision(&v, &questions()), Err(JevError::Malformed(_))));
+    assert!(matches!(
+        parse_decision(&v, &questions()),
+        Err(JevError::Malformed(_))
+    ));
 
     let mut v = answer();
     v["answers"].as_object_mut().unwrap().remove("greeting");
-    assert!(matches!(parse_decision(&v, &questions()), Err(JevError::Malformed(_))));
+    assert!(matches!(
+        parse_decision(&v, &questions()),
+        Err(JevError::Malformed(_))
+    ));
 
     let mut v = answer();
     v["answers"]["greeting"]["noul"] = json!(1.4);
-    assert!(matches!(parse_decision(&v, &questions()), Err(JevError::Malformed(_))));
+    assert!(matches!(
+        parse_decision(&v, &questions()),
+        Err(JevError::Malformed(_))
+    ));
 
     let mut v = answer();
     v["answers"]["intent"]["probabilities"] = json!({"reminder": 0.5, "chat": 0.2});
-    assert!(matches!(parse_decision(&v, &questions()), Err(JevError::Malformed(_))));
+    assert!(matches!(
+        parse_decision(&v, &questions()),
+        Err(JevError::Malformed(_))
+    ));
 
     let mut v = answer();
     v["answers"]["urgency"]["score"] = json!(3);
-    assert!(matches!(parse_decision(&v, &questions()), Err(JevError::Malformed(_))));
+    assert!(matches!(
+        parse_decision(&v, &questions()),
+        Err(JevError::Malformed(_))
+    ));
 
     let mut v = answer();
     v["answers"]["urgency"]["score"] = json!(2.6);
-    assert!(matches!(parse_decision(&v, &questions()), Err(JevError::Malformed(_))));
+    assert!(matches!(
+        parse_decision(&v, &questions()),
+        Err(JevError::Malformed(_))
+    ));
 }
 
 #[test]
@@ -227,12 +245,21 @@ async fn unconfigured_client_never_calls_out() {
 #[test]
 fn the_request_keeps_question_and_option_order() {
     let qs = vec![
-        ("zeta", Question::choice("Pick", [("open_app", "first"), ("back", "second \"quoted\"")])),
+        (
+            "zeta",
+            Question::choice(
+                "Pick",
+                [("open_app", "first"), ("back", "second \"quoted\"")],
+            ),
+        ),
         ("alpha", Question::noul("Done?")),
     ];
     let body = request_body("jev-1.14.0", json!({"task": "x"}), &qs);
     let v: Value = serde_json::from_str(&body).expect("valid JSON");
-    assert_eq!(v["questions"]["zeta"]["criteria"]["back"], "second \"quoted\"");
+    assert_eq!(
+        v["questions"]["zeta"]["criteria"]["back"],
+        "second \"quoted\""
+    );
     assert_eq!(v["model"], "jev-1.14.0");
     assert!(body.find("\"zeta\"").unwrap() < body.find("\"alpha\"").unwrap());
     assert!(body.find("\"open_app\"").unwrap() < body.find("\"back\"").unwrap());

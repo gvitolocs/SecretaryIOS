@@ -49,7 +49,10 @@ const SANDBOX_MAX: u64 = 200 * 1024 * 1024;
 static NOTEBOOKS: OnceLock<Option<Notebooks>> = OnceLock::new();
 
 fn env(k: &str) -> Option<String> {
-    std::env::var(k).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+    std::env::var(k)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
 }
 
 /// The gateway's address when the owner has not named one: this machine, where the model runs under the
@@ -97,7 +100,9 @@ fn local_client_on(
     // takes none, so a key file cannot be what decides whether the model is there (finding 1).
     .map(lucina_llm::DeepSeek::key_optional)
     .ok()?;
-    Some(Arc::new(LocalOnly { gateway: Arc::new(gateway) }))
+    Some(Arc::new(LocalOnly {
+        gateway: Arc::new(gateway),
+    }))
 }
 
 /// The gateway of this machine's own settings.
@@ -136,7 +141,10 @@ impl lucina_llm::ChatModel for LocalOnly {
 /// the notebook on the machine: a typo is not permission to send his documents out.
 pub(crate) fn keeps_documents_local(want: Option<&str>) -> bool {
     !matches!(
-        want.map(str::trim).filter(|w| !w.is_empty()).map(str::to_ascii_lowercase).as_deref(),
+        want.map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
         Some("turn" | "free" | "qoder" | "mistral" | "deepseek" | "paid")
     )
 }
@@ -185,14 +193,19 @@ impl lucina_llm::ChatModel for NothingHere {
 /// Whether the owner's setting put the paid provider in front of this server: the only thing that makes the
 /// wire word `deepseek` mean what it says (`crates/lucina-notebooks/src/api.rs`, TC-C038 finding 1).
 pub(crate) fn paid_provider_named(st: &AppState) -> bool {
-    matches!(st.cfg.model_provider, crate::config::ModelProvider::DeepSeek)
+    matches!(
+        st.cfg.model_provider,
+        crate::config::ModelProvider::DeepSeek
+    )
 }
 
 fn build(st: &AppState) -> anyhow::Result<Option<Notebooks>> {
     if env("LUCINA_NOTEBOOKS").as_deref() == Some("off") {
         return Ok(None);
     }
-    let dir = env("LUCINA_NOTEBOOKS_DIR").map(PathBuf::from).unwrap_or_else(|| st.cfg.data_dir.join("notebooks"));
+    let dir = env("LUCINA_NOTEBOOKS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| st.cfg.data_dir.join("notebooks"));
     let mut cfg = NbConfig::new(dir);
     cfg.ffmpeg = st.cfg.video.ffmpeg.clone();
     let qwen: Option<Arc<dyn lucina_llm::ChatModel>> = local_client();
@@ -200,14 +213,19 @@ fn build(st: &AppState) -> anyhow::Result<Option<Notebooks>> {
     // asks. They are the same client because they answer the same question, and a source that arrives without
     // words is not a licence to reach her turns' model (TC-C038, finding 1).
     let primary = primary_client(st, env("LUCINA_NOTEBOOKS_MODEL").as_deref(), qwen.clone());
-    let keep_url = env("LUCINA_SECRETARY_SERVER_URL").unwrap_or_else(|| "https://getsecretary.tech".into());
+    let keep_url =
+        env("LUCINA_SECRETARY_SERVER_URL").unwrap_or_else(|| "https://getsecretary.tech".into());
     let keep_token = env("LUCINA_SECRETARY_SERVICE_TOKEN_FILE").unwrap_or_default();
     let deps = Deps {
-        extractor: Arc::new(LucinaExtractor { st: st.clone(), model: primary.clone() }),
+        extractor: Arc::new(LucinaExtractor {
+            st: st.clone(),
+            model: primary.clone(),
+        }),
         // The embedding service is not part of this question: a notebook searches by word without
         // it, which is how `ask` finds its passages (`lucina_notebooks::search`).
         embedder: Some(Arc::new(HttpEmbedder::new(
-            env("LUCINA_NOTEBOOKS_EMBED_URL").unwrap_or_else(|| "http://127.0.0.1:8897/v1/embeddings".into()),
+            env("LUCINA_NOTEBOOKS_EMBED_URL")
+                .unwrap_or_else(|| "http://127.0.0.1:8897/v1/embeddings".into()),
             "embeddinggemma-2",
         ))),
         llm: Arc::new(Clients {
@@ -216,7 +234,9 @@ fn build(st: &AppState) -> anyhow::Result<Option<Notebooks>> {
             paid_named: paid_provider_named(st),
         }),
         keep: Arc::new(HttpKeep::new(keep_url, keep_token)),
-        tts: Arc::new(Kokoro::new(env("LUCINA_NOTEBOOKS_TTS_URL").unwrap_or_else(|| "http://127.0.0.1:18880".into()))),
+        tts: Arc::new(Kokoro::new(
+            env("LUCINA_NOTEBOOKS_TTS_URL").unwrap_or_else(|| "http://127.0.0.1:18880".into()),
+        )),
     };
     Ok(Some(Notebooks::open(cfg, deps)?))
 }
@@ -242,9 +262,16 @@ pub fn start(st: &AppState) {
 }
 
 /// `/api/secretary/notebooks/<rest>` → the crate's router.
-pub async fn route(st: &AppState, method: &Method, uri: &Uri, headers: &HeaderMap, body: Body) -> Response {
+pub async fn route(
+    st: &AppState,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Body,
+) -> Response {
     let Some(nb) = get(st) else {
-        return crate::api::ApiError::new(503, "unavailable", "Notebooks are not available").into_response();
+        return crate::api::ApiError::new(503, "unavailable", "Notebooks are not available")
+            .into_response();
     };
     let rest = uri.path().strip_prefix(PREFIX).unwrap_or("");
     let path = if rest.is_empty() { "/" } else { rest };
@@ -275,7 +302,9 @@ struct LucinaExtractor {
     model: Arc<dyn lucina_llm::ChatModel>,
 }
 
-const AV_EXT: [&str; 12] = ["mp3", "m4a", "wav", "ogg", "opus", "flac", "aac", "mp4", "mkv", "mov", "webm", "m4v"];
+const AV_EXT: [&str; 12] = [
+    "mp3", "m4a", "wav", "ogg", "opus", "flac", "aac", "mp4", "mkv", "mov", "webm", "m4v",
+];
 const OFFICE_EXT: [&str; 7] = ["docx", "pptx", "xlsx", "odt", "odp", "ods", "epub"];
 const IMAGE_EXT: [&str; 5] = ["png", "jpg", "jpeg", "webp", "tiff"];
 
@@ -284,21 +313,37 @@ impl LucinaExtractor {
         let cfg = &self.st.cfg.video;
         let meta = crate::video::fetch::metadata(cfg, url).await?;
         if meta.duration > cfg.max_duration.as_secs_f64() {
-            anyhow::bail!("the video is longer than {} minutes", cfg.max_duration.as_secs() / 60);
+            anyhow::bail!(
+                "the video is longer than {} minutes",
+                cfg.max_duration.as_secs() / 60
+            );
         }
         let files = crate::video::fetch::download(cfg, url, &meta, work).await?;
         let mut segs = Vec::new();
         if let Some(vtt) = &files.subtitles {
-            segs = crate::video::transcript::parse_vtt(&tokio::fs::read_to_string(vtt).await.unwrap_or_default());
+            segs = crate::video::transcript::parse_vtt(
+                &tokio::fs::read_to_string(vtt).await.unwrap_or_default(),
+            );
         }
         if segs.iter().map(|s| s.text.len()).sum::<usize>() < 200 {
-            segs = crate::video::transcript::whisper(cfg, &meta, &files.video, work).await?.segments;
+            segs = crate::video::transcript::whisper(cfg, &meta, &files.video, work)
+                .await?
+                .segments;
         }
         let mut parts = vec![Part {
-            text: format!("{}\n{}\n\n{}", meta.title, meta.channel, meta.description.chars().take(3000).collect::<String>()),
+            text: format!(
+                "{}\n{}\n\n{}",
+                meta.title,
+                meta.channel,
+                meta.description.chars().take(3000).collect::<String>()
+            ),
             ..Default::default()
         }];
-        parts.extend(segs.into_iter().map(|s| Part { text: s.text, page: None, start_s: Some(s.start) }));
+        parts.extend(segs.into_iter().map(|s| Part {
+            text: s.text,
+            page: None,
+            start_s: Some(s.start),
+        }));
         let _ = tokio::fs::remove_file(&files.video).await;
         Ok(Extracted {
             title: Some(meta.title.clone()),
@@ -328,16 +373,27 @@ impl LucinaExtractor {
         let secs = tokio::fs::metadata(&wav).await?.len() as f64 / 32_000.0;
         let dir = work.join("whisper");
         tokio::fs::create_dir_all(&dir).await?;
-        let t = lucina_memo::transcribe::transcribe_prompted(&cfg.whisper, &wav, &dir, secs, cfg.whisper.gpu_wait, "")
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let t = lucina_memo::transcribe::transcribe_prompted(
+            &cfg.whisper,
+            &wav,
+            &dir,
+            secs,
+            cfg.whisper.gpu_wait,
+            "",
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
         let _ = tokio::fs::remove_file(&wav).await;
         Ok(Extracted {
             kind: Some("audio".into()),
             parts: t
                 .segments
                 .into_iter()
-                .map(|s| Part { text: s.text.trim().to_owned(), page: None, start_s: Some(s.start) })
+                .map(|s| Part {
+                    text: s.text.trim().to_owned(),
+                    page: None,
+                    start_s: Some(s.start),
+                })
                 .filter(|p| !p.text.is_empty())
                 .collect(),
             duration_s: Some(secs),
@@ -370,7 +426,10 @@ impl Extractor for LucinaExtractor {
         Ok(Extracted {
             title: Some(title).filter(|t| !t.is_empty()),
             kind: Some("web".into()),
-            parts: vec![Part { text, ..Default::default() }],
+            parts: vec![Part {
+                text,
+                ..Default::default()
+            }],
             ..Default::default()
         })
     }
@@ -389,7 +448,11 @@ impl Extractor for LucinaExtractor {
                 )
                 .await?;
                 if ocr.text.trim().chars().count() > x.text().chars().count() {
-                    x.parts = vec![Part { text: ocr.text, page: Some(1), start_s: None }];
+                    x.parts = vec![Part {
+                        text: ocr.text,
+                        page: Some(1),
+                        start_s: None,
+                    }];
                 }
             }
             return Ok(x);
@@ -400,12 +463,27 @@ impl Extractor for LucinaExtractor {
         }
         if OFFICE_EXT.contains(&ext.as_str()) {
             let p = path.to_owned();
-            let text = tokio::task::spawn_blocking(move || crate::share::extract::document(&p)).await??;
-            return Ok(Extracted { kind: Some("file".into()), parts: vec![Part { text, ..Default::default() }], ..Default::default() });
+            let text =
+                tokio::task::spawn_blocking(move || crate::share::extract::document(&p)).await??;
+            return Ok(Extracted {
+                kind: Some("file".into()),
+                parts: vec![Part {
+                    text,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
         }
         if IMAGE_EXT.contains(&ext.as_str()) {
             let text = crate::share::extract::ocr(path).await?;
-            return Ok(Extracted { kind: Some("file".into()), parts: vec![Part { text, ..Default::default() }], ..Default::default() });
+            return Ok(Extracted {
+                kind: Some("file".into()),
+                parts: vec![Part {
+                    text,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
         }
         anyhow::bail!("Notebooks can't read .{ext} files yet")
     }
@@ -427,9 +505,16 @@ impl Extractor for LucinaExtractor {
         tokio::fs::create_dir_all(dest_dir).await?;
         let name = path.rsplit('/').next().unwrap_or("file");
         let dest = dest_dir.join(name);
-        let out = tokio::time::timeout(Duration::from_secs(300), computer.copy(path, &dest)?.output()).await??;
+        let out = tokio::time::timeout(
+            Duration::from_secs(300),
+            computer.copy(path, &dest)?.output(),
+        )
+        .await??;
         if !out.status.success() {
-            anyhow::bail!("copying from Lucina's computer failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+            anyhow::bail!(
+                "copying from Lucina's computer failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
         }
         Ok(dest)
     }
@@ -446,7 +531,14 @@ enum Computer {
 }
 
 /// The server's own key or nothing: no password prompt, and an unknown host key is refused.
-const SSH: [&str; 6] = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=yes"];
+const SSH: [&str; 6] = [
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=10",
+    "-o",
+    "StrictHostKeyChecking=yes",
+];
 
 /// Quoted for the shell at the other end: single quotes, with nothing else interpreted.
 fn quoted(s: &str) -> String {
@@ -466,11 +558,19 @@ impl Computer {
             ));
         };
         // A destination, never an option of ssh: one word of user, host, dot, dash.
-        if host.starts_with('-') || !host.chars().all(|c| c.is_ascii_alphanumeric() || "@.-_".contains(c)) {
+        if host.starts_with('-')
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "@.-_".contains(c))
+        {
             anyhow::bail!("LUCINA_NOTEBOOKS_SSH must be `user@host`, not {host:?}");
         }
         let home = look("LUCINA_NOTEBOOKS_HOME").unwrap_or_else(|| "/home/cua/".into());
-        let home = if home.ends_with('/') { home } else { format!("{home}/") };
+        let home = if home.ends_with('/') {
+            home
+        } else {
+            format!("{home}/")
+        };
         Ok(Self::Ssh { host, home })
     }
 
@@ -497,7 +597,9 @@ impl Computer {
             }
             Self::Ssh { host, .. } => {
                 let mut cmd = tokio::process::Command::new("ssh");
-                cmd.args(SSH).arg(host).arg(format!("stat -c '%s %F' -- {}", quoted(path)));
+                cmd.args(SSH)
+                    .arg(host)
+                    .arg(format!("stat -c '%s %F' -- {}", quoted(path)));
                 cmd
             }
         }
@@ -513,7 +615,9 @@ impl Computer {
             }
             Self::Ssh { host, .. } => {
                 let mut cmd = tokio::process::Command::new("ssh");
-                cmd.args(SSH).arg(host).arg(format!("cat -- {}", quoted(path)));
+                cmd.args(SSH)
+                    .arg(host)
+                    .arg(format!("cat -- {}", quoted(path)));
                 cmd.stdout(std::fs::File::create(dest)?);
                 Ok(cmd)
             }
@@ -527,7 +631,10 @@ mod computer_tests {
 
     #[test]
     fn her_container_is_the_default_and_its_home_is_cua_s() {
-        let c = Computer::from_lookup(|k| (k == "LUCINA_NOTEBOOKS_SANDBOX").then(|| "other-box".into())).unwrap();
+        let c = Computer::from_lookup(|k| {
+            (k == "LUCINA_NOTEBOOKS_SANDBOX").then(|| "other-box".into())
+        })
+        .unwrap();
         assert_eq!(c, Computer::Container("other-box".into()));
         assert_eq!(c.home(), "/home/cua/");
         assert_eq!(
@@ -535,7 +642,12 @@ mod computer_tests {
             Computer::Container("lucina-workspace".into())
         );
         assert!(c.holds("/home/cua/Documents/notes.pdf"));
-        for p in ["/etc/passwd", "/home/cua/../nez/.ssh/id_ed25519", "/home/cuax/file", "home/cua/file"] {
+        for p in [
+            "/etc/passwd",
+            "/home/cua/../nez/.ssh/id_ed25519",
+            "/home/cuax/file",
+            "home/cua/file",
+        ] {
             assert!(!c.holds(p), "{p}");
         }
     }
@@ -548,7 +660,13 @@ mod computer_tests {
             _ => None,
         })
         .unwrap();
-        assert_eq!(c, Computer::Ssh { host: "tetris@tetris".into(), home: "/home/tetris/".into() });
+        assert_eq!(
+            c,
+            Computer::Ssh {
+                host: "tetris@tetris".into(),
+                home: "/home/tetris/".into()
+            }
+        );
         assert!(c.holds("/home/tetris/Documents/notes.pdf"));
         // The container's home is not hers there.
         assert!(!c.holds("/home/cua/Documents/notes.pdf"));
@@ -567,7 +685,8 @@ mod computer_tests {
     fn a_destination_that_is_not_user_at_host_is_refused() {
         for bad in ["-oProxyCommand=evil", "a b", "u@h;rm", "u@h/x"] {
             assert!(
-                Computer::from_lookup(|k| (k == "LUCINA_NOTEBOOKS_SSH").then(|| bad.into())).is_err(),
+                Computer::from_lookup(|k| (k == "LUCINA_NOTEBOOKS_SSH").then(|| bad.into()))
+                    .is_err(),
                 "{bad:?}"
             );
         }
@@ -580,19 +699,35 @@ mod computer_tests {
 
     #[test]
     fn the_path_is_one_quoted_word_for_the_remote_shell() {
-        assert_eq!(quoted("/home/tetris/my notes.pdf"), "'/home/tetris/my notes.pdf'");
+        assert_eq!(
+            quoted("/home/tetris/my notes.pdf"),
+            "'/home/tetris/my notes.pdf'"
+        );
         assert_eq!(quoted("it's"), "'it'\\''s'");
         assert_eq!(quoted("a;rm -rf ~"), "'a;rm -rf ~'");
-        let c = Computer::from_lookup(|k| (k == "LUCINA_NOTEBOOKS_SSH").then(|| "u@h".into())).unwrap();
-        let said: Vec<String> = c.stat("it's").as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let c =
+            Computer::from_lookup(|k| (k == "LUCINA_NOTEBOOKS_SSH").then(|| "u@h".into())).unwrap();
+        let said: Vec<String> = c
+            .stat("it's")
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
         assert_eq!(said.last().unwrap(), "stat -c '%s %F' -- 'it'\\''s'");
         // The container route passes the path as it is: no shell reads it.
         let d = Computer::Container("box".into());
-        let said: Vec<String> = d.stat("it's").as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(said, ["exec", "box", "stat", "-c", "%s %F", "it's"].map(String::from));
+        let said: Vec<String> = d
+            .stat("it's")
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            said,
+            ["exec", "box", "stat", "-c", "%s %F", "it's"].map(String::from)
+        );
     }
 }
-
 
 /// Where a notebook's documents go (TC-C038, finding 1). These tests run the pipeline itself — a document
 /// ingested and a question asked, through the crate's own router — against fake servers standing for each
@@ -643,7 +778,13 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
 
     /// [`state`], with the owner's picture endpoint for *shares* (`LUCINA_VISION_URL`) written down as
     /// `share_vision`: the route a notebook's own pages are never read through (TC-C038, finding 2).
-    fn state_on(dir: &Path, cli: &Path, mistral: &str, paid: &str, share_vision: Option<&str>) -> AppState {
+    fn state_on(
+        dir: &Path,
+        cli: &Path,
+        mistral: &str,
+        paid: &str,
+        share_vision: Option<&str>,
+    ) -> AppState {
         let mut cfg = Config::for_data_dir(dir);
         cfg.share.vision_url = share_vision.map(str::to_owned);
         cfg.qoder.enabled = true;
@@ -678,7 +819,10 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         Notebooks::open(
             cfg,
             Deps {
-                extractor: Arc::new(LucinaExtractor { st: st.clone(), model: clients.primary.clone() }),
+                extractor: Arc::new(LucinaExtractor {
+                    st: st.clone(),
+                    model: clients.primary.clone(),
+                }),
                 // The embedding service is not part of this question: a notebook searches by word without
                 // it, which is how `ask` finds its passages (`lucina_notebooks::search`).
                 embedder: None,
@@ -690,7 +834,12 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         .unwrap()
     }
 
-    async fn call(nb: &Notebooks, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+    async fn call(
+        nb: &Notebooks,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
         let mut req = Request::builder().method(method).uri(path);
         let body = match body {
             Some(v) => {
@@ -704,8 +853,13 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             .await
             .unwrap();
         let status = resp.status();
-        let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
     }
 
     /// A document in and a question asked, with the ids the store has for them and the status the answer
@@ -775,16 +929,31 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         let (src, s, reply) = ingest_and_ask(&nb).await;
         assert_eq!(s, StatusCode::OK, "a notebook could not be asked: {reply}");
         assert!(
-            reply["reply"]["text"].as_str().unwrap_or_default().contains("the local gateway answered"),
+            reply["reply"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("the local gateway answered"),
             "a notebook did not run on its own machine: {reply}"
         );
         let (_, source) = call(&nb, "GET", &format!("/sources/{src}"), None).await;
-        assert_eq!(source["status"], "ready", "the ingest did not run: {source}");
+        assert_eq!(
+            source["status"], "ready",
+            "the ingest did not run: {source}"
+        );
 
-        assert!(!local.requests().is_empty(), "the local gateway was never asked");
+        assert!(
+            !local.requests().is_empty(),
+            "the local gateway was never asked"
+        );
         assert!(mistral.requests().is_empty(), "a notebook reached Mistral");
-        assert!(paid.requests().is_empty(), "a notebook reached the paid host");
-        assert!(!log.exists(), "a notebook ran the free CLI, which is a route off this machine");
+        assert!(
+            paid.requests().is_empty(),
+            "a notebook reached the paid host"
+        );
+        assert!(
+            !log.exists(),
+            "a notebook ran the free CLI, which is a route off this machine"
+        );
     }
 
     /// The gateway is not there: everything a notebook asks it for fails with the sentence about the local
@@ -809,7 +978,10 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             &paid.base_url,
         );
         let url = format!("http://{dead}/v1");
-        let gateway = local_client_on(&|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| url.clone()), None);
+        let gateway = local_client_on(
+            &|k| (k == "LUCINA_NOTEBOOKS_QWEN_URL").then(|| url.clone()),
+            None,
+        );
         let nb = pipeline(
             &st,
             Clients {
@@ -820,7 +992,11 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         );
 
         let (src, s, reply) = ingest_and_ask(&nb).await;
-        assert_ne!(s, StatusCode::OK, "a notebook answered with no gateway to answer with");
+        assert_ne!(
+            s,
+            StatusCode::OK,
+            "a notebook answered with no gateway to answer with"
+        );
         let message = reply["error"]["message"].as_str().unwrap_or_default();
         assert!(
             message.contains("the local model is not available"),
@@ -839,15 +1015,27 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             .and_then(|v| v.first())
             .cloned()
             .unwrap_or(Value::Null);
-        assert_eq!(insight["status"], "failed", "a transformation ran with no model: {insights}");
+        assert_eq!(
+            insight["status"], "failed",
+            "a transformation ran with no model: {insights}"
+        );
         assert!(
-            insight["error"].as_str().unwrap_or_default().contains("the local model is not available"),
+            insight["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("the local model is not available"),
             "the transformation failed for another reason: {insight}"
         );
 
         assert!(mistral.requests().is_empty(), "a notebook reached Mistral");
-        assert!(paid.requests().is_empty(), "a notebook reached the paid host");
-        assert!(!log.exists(), "a notebook ran the free CLI for want of a gateway");
+        assert!(
+            paid.requests().is_empty(),
+            "a notebook reached the paid host"
+        );
+        assert!(
+            !log.exists(),
+            "a notebook ran the free CLI for want of a gateway"
+        );
     }
 
     /// The setting that names a route off the machine is the owner's, and a word in a request body is not:
@@ -857,7 +1045,11 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
     async fn a_request_cannot_name_the_paid_route_the_owner_did_not_choose() {
         use lucina_notebooks::llm::Model;
         // The words, as the crate's router reads them.
-        assert_eq!(Model::parse(Some("deepseek"), false), None, "the paid word was accepted where it is not a route");
+        assert_eq!(
+            Model::parse(Some("deepseek"), false),
+            None,
+            "the paid word was accepted where it is not a route"
+        );
         assert_eq!(Model::parse(Some("deepseek"), true), Some(Model::Deepseek));
         for word in [None, Some(""), Some("default"), Some("qwen"), Some("local")] {
             assert!(
@@ -913,14 +1105,27 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             Some(json!({ "text": "hello", "model": "deepseek" })),
         )
         .await;
-        assert_eq!(s, StatusCode::BAD_REQUEST, "the paid word was not refused: {v}");
+        assert_eq!(
+            s,
+            StatusCode::BAD_REQUEST,
+            "the paid word was not refused: {v}"
+        );
         assert!(
-            v["error"]["message"].as_str().unwrap_or_default().contains("paid"),
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("paid"),
             "the refusal does not say what it refuses: {v}"
         );
         // A refused message reaches no model at all: not the gateway, and not a route by another name.
-        assert!(local.requests().is_empty(), "a refused request still handed its text to a model");
-        assert!(mistral.requests().is_empty() && paid.requests().is_empty(), "a refusal reached a cloud route");
+        assert!(
+            local.requests().is_empty(),
+            "a refused request still handed its text to a model"
+        );
+        assert!(
+            mistral.requests().is_empty() && paid.requests().is_empty(),
+            "a refusal reached a cloud route"
+        );
     }
 
     /// A one-page PDF whose only words are a short invoice: under the 200 characters that send
@@ -932,16 +1137,21 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         use lopdf::{dictionary, Object, Stream};
         let mut doc = lopdf::Document::with_version("1.5");
         let pages_id = doc.new_object_id();
-        let font = doc.add_object(dictionary! {"Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"});
+        let font = doc.add_object(
+            dictionary! {"Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"},
+        );
         let resources = doc.add_object(dictionary! {"Font" => dictionary! {"F1" => font}});
         let content = Content {
             operations: vec![
                 Operation::new("BT", vec![]),
                 Operation::new("Tf", vec!["F1".into(), 12.into()]),
                 Operation::new("Td", vec![20.into(), 100.into()]),
-                Operation::new("Tj", vec![Object::string_literal(
-                    "Fattura 2026/14 - totale da pagare EUR 84,30",
-                )]),
+                Operation::new(
+                    "Tj",
+                    vec![Object::string_literal(
+                        "Fattura 2026/14 - totale da pagare EUR 84,30",
+                    )],
+                ),
                 Operation::new("ET", vec![]),
             ],
         };
@@ -952,7 +1162,9 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         });
         doc.objects.insert(
             pages_id,
-            Object::Dictionary(dictionary! {"Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1}),
+            Object::Dictionary(
+                dictionary! {"Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1},
+            ),
         );
         let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages_id});
         doc.trailer.set("Root", catalog);
@@ -998,7 +1210,16 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         std::fs::create_dir_all(&files).unwrap();
         invoice_pdf(&files.join("passport.pdf"));
         nb.store()
-            .create_source(sid, "pdf", "passport", "upload:passport.pdf", "queued", "", Some("passport.pdf"), &[])
+            .create_source(
+                sid,
+                "pdf",
+                "passport",
+                "upload:passport.pdf",
+                "queued",
+                "",
+                Some("passport.pdf"),
+                &[],
+            )
             .unwrap();
         nb.store().link_source(&id, sid).unwrap();
         nb.drain().await;
@@ -1009,9 +1230,18 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             !local.requests().is_empty(),
             "the notebook's own model never read the document"
         );
-        assert!(!log.exists(), "a notebook's read ran qodercli, which is a route off this machine");
-        assert!(mistral.requests().is_empty(), "a notebook's read reached Mistral");
-        assert!(paid.requests().is_empty(), "a notebook's read reached the paid host");
+        assert!(
+            !log.exists(),
+            "a notebook's read ran qodercli, which is a route off this machine"
+        );
+        assert!(
+            mistral.requests().is_empty(),
+            "a notebook's read reached Mistral"
+        );
+        assert!(
+            paid.requests().is_empty(),
+            "a notebook's read reached the paid host"
+        );
     }
 
     /// A fake's address as a picture server is addressed: the root, since the client adds `/v1` itself.
@@ -1030,7 +1260,10 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             .args(["-size", "64x64", "xc:white"])
             .arg(&jpeg)
             .status();
-        assert!(made.is_ok_and(|s| s.success()), "the scan needs a real JPEG to hold");
+        assert!(
+            made.is_ok_and(|s| s.success()),
+            "the scan needs a real JPEG to hold"
+        );
         let mut doc = lopdf::Document::with_version("1.5");
         let pages_id = doc.new_object_id();
         let image = doc.add_object(Stream::new(
@@ -1048,7 +1281,17 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         let content = Content {
             operations: vec![
                 Operation::new("q", vec![]),
-                Operation::new("cm", vec![300.into(), 0.into(), 0.into(), 300.into(), 0.into(), 0.into()]),
+                Operation::new(
+                    "cm",
+                    vec![
+                        300.into(),
+                        0.into(),
+                        0.into(),
+                        300.into(),
+                        0.into(),
+                        0.into(),
+                    ],
+                ),
                 Operation::new("Do", vec![Object::Name(b"Im1".to_vec())]),
                 Operation::new("Q", vec![]),
             ],
@@ -1061,7 +1304,9 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         });
         doc.objects.insert(
             pages_id,
-            Object::Dictionary(dictionary! {"Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1}),
+            Object::Dictionary(
+                dictionary! {"Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1},
+            ),
         );
         let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages_id});
         doc.trailer.set("Root", catalog);
@@ -1077,7 +1322,16 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         std::fs::create_dir_all(&files).unwrap();
         scanned_pdf(&files.join("passport.pdf"), work);
         nb.store()
-            .create_source(sid, "pdf", "passport", "upload:passport.pdf", "queued", "", Some("passport.pdf"), &[])
+            .create_source(
+                sid,
+                "pdf",
+                "passport",
+                "upload:passport.pdf",
+                "queued",
+                "",
+                Some("passport.pdf"),
+                &[],
+            )
             .unwrap();
         nb.store().link_source(&id, sid).unwrap();
         sid.to_owned()
@@ -1109,7 +1363,8 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             None,
         );
         let (child, pid) = test_support::server_child();
-        test_support::hold_server_at(&st, child, Some(pid as i32), false, &at_root(&own_picture)).await;
+        test_support::hold_server_at(&st, child, Some(pid as i32), false, &at_root(&own_picture))
+            .await;
         let nb = pipeline(
             &st,
             Clients {
@@ -1122,18 +1377,35 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         nb.drain().await;
 
         let (_, source) = call(&nb, "GET", &format!("/sources/{sid}?text=1"), None).await;
-        assert_eq!(source["status"], "ready", "the scan did not get read: {source}");
+        assert_eq!(
+            source["status"], "ready",
+            "the scan did not get read: {source}"
+        );
         assert!(
-            source["text"].as_str().unwrap_or_default().contains("A white square on this machine"),
+            source["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("A white square on this machine"),
             "the page was not read by this machine's picture model: {}",
-            source["text"].as_str().unwrap_or_default().chars().take(200).collect::<String>()
+            source["text"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .take(200)
+                .collect::<String>()
         );
         assert!(
             share_picture.requests().is_empty(),
             "a notebook's page went to the endpoint the owner wrote for shares"
         );
-        assert!(mistral.requests().is_empty() && paid.requests().is_empty(), "a notebook reached a cloud route");
-        assert!(!log.exists(), "a notebook ran the free CLI, which is a route off this machine");
+        assert!(
+            mistral.requests().is_empty() && paid.requests().is_empty(),
+            "a notebook reached a cloud route"
+        );
+        assert!(
+            !log.exists(),
+            "a notebook ran the free CLI, which is a route off this machine"
+        );
     }
 
     /// The same scan with this machine's picture model standing but answering nothing: the source fails with
@@ -1165,7 +1437,14 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
             l.local_addr().unwrap()
         };
         let (child, pid) = test_support::server_child();
-        test_support::hold_server_at(&st, child, Some(pid as i32), false, &format!("http://{dead}")).await;
+        test_support::hold_server_at(
+            &st,
+            child,
+            Some(pid as i32),
+            false,
+            &format!("http://{dead}"),
+        )
+        .await;
         let nb = pipeline(
             &st,
             Clients {
@@ -1178,14 +1457,32 @@ printf '{"result":"the free chain answered","is_error":false,"total_credits":0}'
         nb.drain().await;
 
         let (_, source) = call(&nb, "GET", &format!("/sources/{sid}"), None).await;
-        assert_eq!(source["status"], "failed", "a scan was called read with no picture model: {source}");
+        assert_eq!(
+            source["status"], "failed",
+            "a scan was called read with no picture model: {source}"
+        );
         assert!(
-            source["error"].as_str().unwrap_or_default().contains("the local model is not available"),
+            source["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("the local model is not available"),
             "the read failed for another reason: {source}"
         );
-        assert!(share_picture.requests().is_empty(), "a notebook's page went to the endpoint the owner wrote for shares");
-        assert!(local.requests().is_empty(), "a source that was never read still sent its words to a model");
-        assert!(mistral.requests().is_empty() && paid.requests().is_empty(), "a notebook reached a cloud route");
-        assert!(!log.exists(), "a notebook ran the free CLI for want of its picture model");
+        assert!(
+            share_picture.requests().is_empty(),
+            "a notebook's page went to the endpoint the owner wrote for shares"
+        );
+        assert!(
+            local.requests().is_empty(),
+            "a source that was never read still sent its words to a model"
+        );
+        assert!(
+            mistral.requests().is_empty() && paid.requests().is_empty(),
+            "a notebook reached a cloud route"
+        );
+        assert!(
+            !log.exists(),
+            "a notebook ran the free CLI for want of its picture model"
+        );
     }
 }

@@ -226,11 +226,22 @@ async fn the_shipped_default_answers_from_the_cli_and_asks_jev_once() {
     let body = intent_calls[0];
     // Sorted, because the request keeps the order the questions were asked in (`intent_questions`'s), and
     // which of the five came first is not this finding's subject — that all five are in one body is.
-    let mut asked: Vec<String> = body["questions"].as_object().unwrap().keys().cloned().collect();
+    let mut asked: Vec<String> = body["questions"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
     asked.sort();
     assert_eq!(
         asked,
-        ["difficulty", "intent", "needs_memory", "needs_tools", "scope"],
+        [
+            "difficulty",
+            "intent",
+            "needs_memory",
+            "needs_tools",
+            "scope"
+        ],
         "one request carrying the five questions of the turn's intent call: {body}"
     );
     assert_eq!(body["state"]["message"], "zeph solo quay");

@@ -51,13 +51,22 @@ pub struct Turn {
 
 impl Turn {
     pub fn system(t: impl Into<String>) -> Self {
-        Self { role: Role::System, text: t.into() }
+        Self {
+            role: Role::System,
+            text: t.into(),
+        }
     }
     pub fn user(t: impl Into<String>) -> Self {
-        Self { role: Role::User, text: t.into() }
+        Self {
+            role: Role::User,
+            text: t.into(),
+        }
     }
     pub fn assistant(t: impl Into<String>) -> Self {
-        Self { role: Role::Assistant, text: t.into() }
+        Self {
+            role: Role::Assistant,
+            text: t.into(),
+        }
     }
 }
 
@@ -83,11 +92,8 @@ pub trait Llm: Send + Sync {
     }
 
     /// The answer text and the model's name. `on_delta` (when given) gets the text as it streams.
-    async fn complete(
-        &self,
-        ask: Ask,
-        on_delta: Option<Delta>,
-    ) -> anyhow::Result<(String, String)>;
+    async fn complete(&self, ask: Ask, on_delta: Option<Delta>)
+        -> anyhow::Result<(String, String)>;
 }
 
 /// The deployment's primary model and, when configured, the local Qwen.

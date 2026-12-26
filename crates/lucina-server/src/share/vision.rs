@@ -552,7 +552,9 @@ impl Route {
     /// The endpoint this route reads from without starting a server: the share's own, when the route is the
     /// share's and the owner named one.
     pub(crate) fn endpoint<'a>(self, st: &'a AppState) -> Option<&'a str> {
-        (self == Route::Share).then_some(st.cfg.share.vision_url.as_deref()).flatten()
+        (self == Route::Share)
+            .then_some(st.cfg.share.vision_url.as_deref())
+            .flatten()
     }
 
     /// Whether a picture this machine cannot read is the read's own failure rather than a warning.

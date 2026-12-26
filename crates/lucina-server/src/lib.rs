@@ -1621,7 +1621,10 @@ mod tests {
         let (text, _) = lucina_notebooks::llm::Llm::complete(&nb, ask, None)
             .await
             .unwrap();
-        assert_eq!(text, "the local gateway answered", "a notebook ask left the machine");
+        assert_eq!(
+            text, "the local gateway answered",
+            "a notebook ask left the machine"
+        );
         // And the route whose whole purpose is naming a provider: a body word is not the owner's setting, so
         // a try cannot build the paid client it would need (TC-C038, finding N1).
         let e = crate::model_try::handle(
@@ -1630,7 +1633,11 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(e.status.as_u16(), 403, "a default state tried the paid provider: {e:?}");
+        assert_eq!(
+            e.status.as_u16(),
+            403,
+            "a default state tried the paid provider: {e:?}"
+        );
         assert!(
             srv.requests().is_empty(),
             "a path in the default configuration reached the paid host"
@@ -1670,15 +1677,25 @@ mod tests {
             .complete(lucina_llm::ChatRequest::default())
             .await
             .unwrap();
-        assert_eq!(r.message.text(), "the local gateway answered", "a notebook left the machine by default");
-        assert!(paid.requests().is_empty(), "a notebook ask reached the paid host");
+        assert_eq!(
+            r.message.text(),
+            "the local gateway answered",
+            "a notebook left the machine by default"
+        );
+        assert!(
+            paid.requests().is_empty(),
+            "a notebook ask reached the paid host"
+        );
 
         // The owner named the route: her turns' model answers, which here is the free CLI.
         let r = crate::notebooks::primary_client(&st, Some("turn"), Some(here))
             .complete(lucina_llm::ChatRequest::default())
             .await
             .unwrap();
-        assert_eq!(r.model, "efficient", "a named cloud word did not reach the turn's model");
+        assert_eq!(
+            r.model, "efficient",
+            "a named cloud word did not reach the turn's model"
+        );
 
         // No gateway under a setting that keeps the notebook here: the call fails with the sentence, and no
         // cloud route answers for want of the local one.
@@ -1693,11 +1710,17 @@ mod tests {
 
         // The wire word, refused on a server that does not answer with the paid provider.
         assert_eq!(
-            lucina_notebooks::llm::Model::parse(Some("deepseek"), crate::notebooks::paid_provider_named(&st)),
+            lucina_notebooks::llm::Model::parse(
+                Some("deepseek"),
+                crate::notebooks::paid_provider_named(&st)
+            ),
             None,
             "the paid word was accepted as a selector the owner never chose"
         );
-        assert!(paid.requests().is_empty(), "a notebook ask reached the paid host");
+        assert!(
+            paid.requests().is_empty(),
+            "a notebook ask reached the paid host"
+        );
     }
 
     /// TC-C038, finding N2: `LUCINA_MODEL_PROVIDER=raffy` names the tailnet llama-server, which is free.
@@ -1727,11 +1750,21 @@ mod tests {
             matches!(e, lucina_llm::LlmError::NoModel),
             "no free model is set up here, and that is what the turn is told: {e}"
         );
-        assert!(srv.requests().is_empty(), "the tailnet setting paid for a turn");
-        let e = crate::model_try::handle(&st, &serde_json::json!({"provider": "deepseek", "prompt": "x"}))
-            .await
-            .unwrap_err();
-        assert_eq!(e.status.as_u16(), 403, "a try reached the paid provider: {e:?}");
+        assert!(
+            srv.requests().is_empty(),
+            "the tailnet setting paid for a turn"
+        );
+        let e = crate::model_try::handle(
+            &st,
+            &serde_json::json!({"provider": "deepseek", "prompt": "x"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            e.status.as_u16(),
+            403,
+            "a try reached the paid provider: {e:?}"
+        );
     }
 
     /// TC-C038: with the CLI there, it answers the turn and the paid provider — keyed, reachable,
@@ -1970,7 +2003,10 @@ mod tests {
             .find(|l| l.contains(r#"event="tier""#))
             .unwrap_or_else(|| panic!("no tier line: {text}"));
         assert!(line.contains("second-lane"), "{line}");
-        assert!(!line.contains("first-lane"), "the line names an old lane: {line}");
+        assert!(
+            !line.contains("first-lane"),
+            "the line names an old lane: {line}"
+        );
         // The call the line describes agrees with it, which is the whole point of asking the client.
         let r = st
             .model
@@ -2028,13 +2064,19 @@ mod tests {
             .unwrap_or_else(|| panic!("no start-up line: {text}"));
         // The leg that answers, named once, with only what stands behind it in the backup list.
         assert!(line.contains("first=efficient"), "{line}");
-        assert!(!line.contains(&tailnet_model), "{line} names a leg a turn does not ask");
+        assert!(
+            !line.contains(&tailnet_model),
+            "{line} names a leg a turn does not ask"
+        );
         let behind = behind_of(line);
         assert!(
             !behind.contains("qoder-free"),
             "the line lists the answering leg as its own backup: {line}"
         );
-        assert!(behind.contains("raffy"), "the tailnet leg is off the line: {line}");
+        assert!(
+            behind.contains("raffy"),
+            "the tailnet leg is off the line: {line}"
+        );
         // And the line agrees with the call: the CLI answers, and the tailnet model is never asked.
         let r = st
             .model

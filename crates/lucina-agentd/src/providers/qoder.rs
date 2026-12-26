@@ -69,7 +69,10 @@ fn lagent_binary() -> Option<PathBuf> {
 /// empty, or not on the free list. A paid value in the lane file is ignored, never run (B1), and so is
 /// a name nothing says is free (TC-C038 fix 3, N5).
 pub fn active_model() -> String {
-    active_model_on(std::env::var_os("HOME").as_deref(), &lucina_llm::listed_free_models())
+    active_model_on(
+        std::env::var_os("HOME").as_deref(),
+        &lucina_llm::listed_free_models(),
+    )
 }
 
 /// [`active_model`] for a given home and lane list: the file's trimmed value when the free list holds
@@ -931,7 +934,10 @@ mod tests {
         );
         // A name on the paid list stays refused even there.
         std::fs::write(&file, "ultimate\n").unwrap();
-        assert_eq!(active_model_on(Some(home), &["ultimate".to_owned()]), FREE_MODEL);
+        assert_eq!(
+            active_model_on(Some(home), &["ultimate".to_owned()]),
+            FREE_MODEL
+        );
     }
 
     #[test]

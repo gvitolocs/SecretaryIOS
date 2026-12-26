@@ -563,7 +563,10 @@ async fn the_payment_hold_is_the_owners_own_file() {
     backup.push_text("free");
     fb.complete(req(None)).await.unwrap();
     let mode = std::fs::metadata(&at).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "the billing state is readable by anyone: {mode:#o}");
+    assert_eq!(
+        mode, 0o600,
+        "the billing state is readable by anyone: {mode:#o}"
+    );
     // A `.tmp` left behind by an older build keeps the mode it already had — creating over one changes
     // nothing — so the write has to set the mode on the file it renames in.
     let stale_at = dir.path().join("hold-loose");
@@ -578,7 +581,10 @@ async fn the_payment_hold_is_the_owners_own_file() {
     backup.push_text("free");
     again.complete(req(None)).await.unwrap();
     let mode = std::fs::metadata(&stale_at).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "the stale temp file's loose mode came along: {mode:#o}");
+    assert_eq!(
+        mode, 0o600,
+        "the stale temp file's loose mode came along: {mode:#o}"
+    );
 
     // The other way a write fails: nothing to rename onto. The temp file it made has to leave with it.
     let blocked = dir.path().join("blocked");

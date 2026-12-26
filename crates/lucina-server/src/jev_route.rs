@@ -222,7 +222,10 @@ pub fn intent_json(d: &lucina_jev::Decision) -> Option<(Value, f64)> {
 /// the question offers — the parser drops such an answer and keeps the rest of the verdict (TC-C038,
 /// finding N3). [`tier_from_verdict`] is what decides a tier from a verdict, and it tells those apart.
 pub fn difficulty_of(v: &Value) -> Option<(&str, f64)> {
-    Some((v["difficulty"].as_str()?, v["difficulty_confidence"].as_f64()?))
+    Some((
+        v["difficulty"].as_str()?,
+        v["difficulty_confidence"].as_f64()?,
+    ))
 }
 
 /// What JEV is asked about the turn's difficulty (TC-C038). The question offers the two answers that
@@ -1400,7 +1403,13 @@ mod tests {
         let asked: Vec<&str> = intent_questions().iter().map(|(n, _)| *n).collect();
         assert_eq!(
             asked,
-            ["intent", "scope", "needs_memory", "needs_tools", "difficulty"],
+            [
+                "intent",
+                "scope",
+                "needs_memory",
+                "needs_tools",
+                "difficulty"
+            ],
             "the five questions of the turn's one JEV call"
         );
         let off: Vec<&str> = intent_questions_with(false)
@@ -1502,7 +1511,10 @@ mod tests {
         };
 
         // An answer that came decides the tier, and the confidence said is the tier's own, not the intent's.
-        assert_eq!(said(&word("hard", 0.9), true, true), ("hard", "jev_hard", Some(0.9)));
+        assert_eq!(
+            said(&word("hard", 0.9), true, true),
+            ("hard", "jev_hard", Some(0.9))
+        );
         // The answers `tier_of` already sorted keep their words through here: the threshold, a word outside
         // the two offered, and the `simple` nobody asks for any more.
         assert_eq!(

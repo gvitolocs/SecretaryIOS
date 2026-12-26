@@ -185,7 +185,9 @@ impl Question {
             } => {
                 let criteria: Vec<String> = options
                     .iter()
-                    .map(|(k, v)| format!("{}:{}", Value::from(k.as_str()), Value::from(v.as_str())))
+                    .map(|(k, v)| {
+                        format!("{}:{}", Value::from(k.as_str()), Value::from(v.as_str()))
+                    })
                     .collect();
                 format!(
                     "{{\"type\":\"choice\",\"instructions\":{},\"criteria\":{{{}}}}}",
@@ -311,7 +313,11 @@ impl Config {
     /// `JEV_API_KEY`, `LUCINA_JEV` (`off`/`0`/`false` disables), `LUCINA_JEV_URL`,
     /// `LUCINA_JEV_MODEL`, `LUCINA_JEV_TIMEOUT_MS`.
     pub fn from_lookup(get: &impl Fn(&str) -> Option<String>) -> Self {
-        let val = |k: &str| get(k).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        let val = |k: &str| {
+            get(k)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
         let enabled = !matches!(
             val("LUCINA_JEV").map(|v| v.to_ascii_lowercase()).as_deref(),
             Some("off" | "0" | "false" | "no")

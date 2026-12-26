@@ -13,8 +13,12 @@ use serde_json::{json, Value};
 const MAX_TEXT: usize = 4000;
 
 fn enabled() -> bool {
-    !std::env::var("LUCINA_JEV_SAMPLES")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    !std::env::var("LUCINA_JEV_SAMPLES").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    })
 }
 
 fn line(
@@ -99,9 +103,15 @@ mod tests {
             .unwrap();
         }
         let path = dir.join("samples-2026-11.jsonl");
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let body = std::fs::read_to_string(&path).unwrap();
-        let rows: Vec<Value> = body.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let rows: Vec<Value> = body
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1]["message"], "e\ndue");
         assert_eq!(rows[1]["intent"], "chat");
