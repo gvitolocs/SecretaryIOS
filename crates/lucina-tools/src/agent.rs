@@ -28,7 +28,8 @@ pub const MAX_ROUNDS: usize = 6;
 const MAX_TOOL_OUTPUT_CHARS: usize = 8000;
 pub const PER_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a cut call gets to say what it started ([`crate::Tool::after_cut`]) before the loop
-/// writes the plain cut instead. The turn's own deadline is never waited past for it.
+/// writes the plain cut instead. It is only ever the time the call itself has left, so a report
+/// that stalls cannot stretch one call past its own budget.
 const CUT_ANSWER_GRACE: Duration = Duration::from_secs(1);
 /// The note of the request after the tool rounds, unless
 /// [`AgentConfig::last_round_note`] replaces it.
