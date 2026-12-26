@@ -178,9 +178,11 @@ const KNOWN_HOSTS: &[&str] = &[
 /// The suffixes a host without a scheme may end in: the second lock in
 /// [`candidate_sources`]. What keeps `build.sh`, `libssl.so`, `Lucina.app`,
 /// `transformers==2.0.dev` and `notes.one` out is first that none of them carries a scheme
-/// or a path, so the file only mentioned it; what keeps `docs.example.sh/README` out is this
-/// list, because a bare `name.tld/path` is the shape of a file in a repository as often as
-/// of a site, and `.sh` is a script. An address the owner wrote out with a scheme is
+/// or a path, so the file only mentioned it, and that a host written without a scheme may not
+/// begin inside a path or after an `=` — `Lucina.app/Contents/MacOS` and `2.0.dev/docs` are a
+/// bundled binary and a version, however they are dressed. What keeps `docs.example.sh/README`
+/// out is this list, because a bare `name.tld/path` is the shape of a file in a repository as
+/// often as of a site, and `.sh` is a script. An address the owner wrote out with a scheme is
 /// believed whatever its suffix, so a suffix missing here costs a mention, never a link.
 /// A two-letter code is listed only where the house actually reads that country's press.
 const PUBLIC_SUFFIXES: &[&str] = &[
@@ -271,6 +273,76 @@ fn stands_alone(text: &str, at: usize) -> bool {
     }
 }
 
+/// Whether the words standing in front of a dotted number make it an identifier: a word that names
+/// one (`paper`, `arXiv`, `doi`, the hub's own `abs`) at the end of them, with at most two small
+/// connecting words between it and the number (`the paper is 2405.03762`). The walk stops at the
+/// first word that is neither, because that word is what the file says the number *is* — a stock
+/// number, an order, a reference — and an ordinary "paper" two sentences back says nothing of it.
+/// The cost, as the third review says to expect it: a bibliography whose header reads `arXiv` and
+/// whose entries are bare ids names none of them, because a heading is not a label on the line
+/// below it. A window of characters would have the same hole one line wider.
+fn id_is_a_paper(before: &str) -> bool {
+    const GATE: &[&str] = &["arxiv", "preprint", "paper", "doi", "abs", "http", "https"];
+    const LINK: &[&str] = &[
+        "is",
+        "are",
+        "at",
+        "id",
+        "no",
+        "n",
+        "the",
+        "a",
+        "this",
+        "that",
+        "of",
+        "to",
+        "as",
+        "in",
+        "for",
+        "see",
+        "be",
+        "its",
+        "it",
+        "url",
+        "link",
+        "identifier",
+    ];
+    let mut links = 0;
+    for word in before.split(|c: char| !c.is_ascii_alphanumeric()).rev() {
+        if word.is_empty() {
+            continue;
+        }
+        let word = word.to_ascii_lowercase();
+        if GATE.contains(&word.as_str()) {
+            return true;
+        }
+        if links >= 2 || !LINK.contains(&word.as_str()) {
+            return false;
+        }
+        links += 1;
+    }
+    false
+}
+
+/// Where a host written without a scheme may begin. A character that is not a path separator or
+/// an assignment means the text introduced it: a space, a quote, a bracket, the start of a line.
+/// A `/` means the match sits *inside* a path already, so what follows is one of its segments —
+/// except behind `//`, which is how an address is written with its protocol left out
+/// (`<img src="//cdn.acme.com/e.png">`). An `=` means the value of something.
+fn begins_an_address(text: &str, at: usize) -> bool {
+    // Bytes, and only ever read at a match start: an ASCII `/` or `=` cannot be the tail of a
+    // multi-byte character, whose continuation bytes are 0x80-0xBF.
+    let bytes = text.as_bytes();
+    let Some(&before) = at.checked_sub(1).and_then(|i| bytes.get(i)) else {
+        return true;
+    };
+    match before {
+        b'=' => false,
+        b'/' => matches!(at.checked_sub(2).and_then(|i| bytes.get(i)), Some(b'/')),
+        _ => true,
+    }
+}
+
 /// Pull the sources named in arbitrary extracted text out of it: hosts and
 /// owner/name-ish prefixes, model ids and paper ids. Order follows first appearance;
 /// nothing here reaches the network.
@@ -323,6 +395,14 @@ fn scan(text: &str) -> Scan {
             continue;
         }
         let scheme = caps.name("scheme").is_some();
+        // A host the file wrote as a bare path counts only when that path is its own beginning:
+        // the match may not start inside a path (`/Applications/Secretary.app/Contents`,
+        // `TZID=/mozilla.org/20050126_1/Europe`) or on the right of an assignment
+        // (`transformers==2.0.dev/docs`), because those are a file, a configuration value or the
+        // value of a parameter, and a path of one of those is not a site.
+        if !scheme && !begins_an_address(text, at) {
+            continue;
+        }
         let path = caps.name("path").map(|p| p.as_str()).unwrap_or("");
         let linked = scheme || !path.is_empty();
         // A host on the known list names a source even bare, and then it is a mention. Any
@@ -335,8 +415,16 @@ fn scan(text: &str) -> Scan {
         if !counts {
             continue;
         }
+        // Whether the line can print this address whole: a host longer than `MAX_HOST` is shortened
+        // (an absurd dotted token from bad OCR), and an address the character class stops inside —
+        // `www.netto.dk/tilbud/mælk-2024` holds no `Æ`, `/x/%C3%A9` stops at the percent — went on
+        // past what it carried. Both are a prefix of what the text said, and the marker says so.
+        // A query or a fragment does not: that text is no part of a name (finding 8), and a port or
+        // the sign of an address at all is not a cut one either.
+        let cut = host.chars().count() > MAX_HOST
+            || matches!(text[all.end()..].chars().next(), Some(c) if !c.is_ascii() || c == '%');
         let host: String = host.chars().take(MAX_HOST).collect();
-        if push(&mut found, at, host, path, linked, all.as_str()) {
+        if push(&mut found, at, host, path, linked, all.as_str(), cut) {
             hits += 1;
         }
     }
@@ -368,40 +456,40 @@ fn scan(text: &str) -> Scan {
     }
 
     // The same id with no word in front of it, which is what a screenshot of a paper or a
-    // listing shows. It fires only where the file also says what the number is: an invoice
-    // reference (`Ref. 0512.2024`) and a part number (`Part 1011.2024 rev B`) are dotted
-    // numbers of the same shape, and nothing in the text makes them a paper.
-    static PAPER_WORD: OnceLock<Regex> = OnceLock::new();
-    let ids_are_papers =
-        re(&PAPER_WORD, r"(?i)\b(arxiv|preprint|paper|doi|abs/|http)").is_match(text);
-    if ids_are_papers {
-        static ARXIV_BARE: OnceLock<Regex> = OnceLock::new();
-        let bare = re(&ARXIV_BARE, ARXIV_BARE_PATTERN);
-        let mut hits = 0;
-        for m in bare.find_iter(text) {
-            if hits >= MAX_CANDIDATES {
-                stopped = true;
-                break;
-            }
-            // Not the tail of a longer dotted token, and not the year of a date.
-            let before = m.start().checked_sub(1).map(|i| text.as_bytes()[i]);
-            if matches!(before, Some(b'0'..=b'9' | b'.' | b'/' | b'-'))
-                || text[m.end()..].starts_with('.')
-            {
-                continue;
-            }
-            if push_named(
-                &mut found,
-                m.start(),
-                None,
-                SourceKind::Paper,
-                m.as_str(),
-                false,
-                true,
-                m.as_str(),
-            ) {
-                hits += 1;
-            }
+    // listing shows. It fires only where the file says what the number is, and says it *of this
+    // number*: an invoice reference (`Ref. 0512.2024`) and a part number (`Part 1011.2024 rev B`)
+    // are dotted numbers of the same shape, and one ordinary "paper" earlier in a long part
+    // (`our paper catalogue — SKUs 2403.1987, 2205.0001`) is a sentence about the catalogue, not a
+    // licence for every quantity in it.
+    static ARXIV_BARE: OnceLock<Regex> = OnceLock::new();
+    let bare = re(&ARXIV_BARE, ARXIV_BARE_PATTERN);
+    let mut hits = 0;
+    for m in bare.find_iter(text) {
+        if hits >= MAX_CANDIDATES {
+            stopped = true;
+            break;
+        }
+        // Not the tail of a longer dotted token, and not the year of a date.
+        let before = m.start().checked_sub(1).map(|i| text.as_bytes()[i]);
+        if matches!(before, Some(b'0'..=b'9' | b'.' | b'/' | b'-'))
+            || text[m.end()..].starts_with('.')
+        {
+            continue;
+        }
+        if !id_is_a_paper(&text[..m.start()]) {
+            continue;
+        }
+        if push_named(
+            &mut found,
+            m.start(),
+            None,
+            SourceKind::Paper,
+            m.as_str(),
+            false,
+            true,
+            m.as_str(),
+        ) {
+            hits += 1;
         }
     }
 
@@ -448,6 +536,11 @@ fn scan(text: &str) -> Scan {
     }
 }
 
+/// The line the renderer writes, once per share. A part whose own text carries a line looking like
+/// it is neutralised where the message is built (`super::share_message`), so a file cannot put its
+/// own list where the system's stands.
+pub(crate) const MARKER: &str = "[named in the source] ";
+
 /// The `[named in the source]` line for a stretch of text, or `None` when it names nothing.
 /// Bounded four ways — the number of names, each name, the whole line, and the room the
 /// caller has left for it — so one part cannot fill the turn with pointers. What the bounds
@@ -455,14 +548,13 @@ fn scan(text: &str) -> Scan {
 /// what a page named is the one thing this line must not be. The addresses in `own` are the
 /// owner's own, which the content does not name about.
 pub fn named_in_source(text: &str, own: &[String], room: usize) -> Option<String> {
-    const HEAD: &str = "[named in the source] ";
     let cap = MAX_LINE.min(room);
-    let skip: HashSet<String> = own.iter().flat_map(|u| own_shapes(u)).collect();
+    let mine: Vec<[String; 2]> = own.iter().map(|u| own_shapes(u)).collect();
     let scan = scan(text);
     let items: Vec<String> = scan
         .candidates
         .iter()
-        .filter(|c| !skip.contains(&c.pointer()))
+        .filter(|c| !names_own_address(&c.pointer(), &mine))
         .map(|c| c.label())
         .collect();
     if items.is_empty() {
@@ -480,7 +572,7 @@ pub fn named_in_source(text: &str, own: &[String], room: usize) -> Option<String
     };
     // Its room is taken before the first name, not left to overflow the cap afterwards.
     let reserve = tail(items.len() + scan.left_out).chars().count();
-    let mut line = String::from(HEAD);
+    let mut line = String::from(MARKER);
     let mut kept = 0;
     for item in &items {
         let add = item.chars().count() + usize::from(kept > 0) * 2;
@@ -501,8 +593,29 @@ pub fn named_in_source(text: &str, own: &[String], room: usize) -> Option<String
     Some(line)
 }
 
+/// Whether a pointer is the address the owner shared himself rather than something the page points
+/// at. The comparison is between the addresses, not the spellings of them: the line prints at most
+/// two path segments and stops at a character it cannot read, so his own address comes back shorter
+/// than it was written — `…/wiki` out of `/wiki/Secretariat_(horse)`, `…/openclaw/openclaw` out of
+/// `…/openclaw/openclaw/blob/main/README.md` — and it is still the page he is reading, not a source
+/// the page names. A pointer the page makes elsewhere on the same host is a different address and
+/// stays.
+fn names_own_address(pointer: &str, own: &[[String; 2]]) -> bool {
+    own.iter().any(|[full, host]| {
+        pointer == host.as_str() || runs_into(pointer, full) || runs_into(full, pointer)
+    })
+}
+
+/// Whether one address runs on into the other along a path segment: the same place written with a
+/// page more, or with one less.
+fn runs_into(shorter: &str, longer: &str) -> bool {
+    longer.starts_with(shorter) && matches!(longer.as_bytes().get(shorter.len()), Some(b'/') | None)
+}
+
 /// The two shapes in which a candidate is the address the owner shared rather than something
-/// the page names: the pointer as the line prints it, and the bare host of that address.
+/// the page names: the pointer as the line prints it, and the bare host of that address, in that
+/// order — only the whole address is compared segment by segment ([`names_own_address`]), because
+/// the host alone is where the page's own pointers to elsewhere on it begin.
 fn own_shapes(url: &str) -> [String; 2] {
     let s = url.trim().to_ascii_lowercase();
     let s = s
@@ -542,7 +655,8 @@ pub fn is_evaluation_request(note: &str) -> bool {
 }
 
 /// Classify one host/path pair and append the candidate it names, if any. Returns
-/// whether one was added, which is how the caller bounds the work.
+/// whether one was added, which is how the caller bounds the work. `cut` says the address did not
+/// fit what the line prints, which is added to what the name class itself could not carry.
 fn push(
     found: &mut Vec<(usize, Candidate)>,
     pos: usize,
@@ -550,22 +664,28 @@ fn push(
     path: &str,
     linked: bool,
     as_shared: &str,
+    cut: bool,
 ) -> bool {
     let raw = path.trim_start_matches('/');
     // An ellipsis anywhere in it means the name was cut: `…Assur…. See the paper` ends
     // in punctuation, which a test on the last characters alone would miss.
-    let truncated = raw.contains("..") || raw.contains('…');
+    let mut truncated = cut || raw.contains("..") || raw.contains('…');
     let name = raw.trim_end_matches(['.', '…', '/']);
     let mut segments: Vec<&str> = Vec::new();
     for s in name.split('/').map(str::trim) {
         if s.is_empty() {
             continue;
         }
-        // A segment that is not a name ends the pointer, so nothing past it is kept.
+        // A segment that is not a name ends the pointer, so nothing past it is kept. That is a
+        // silent cut only when the segment holds a character the line could not write at all:
+        // `/acme/app:1.0` and `/@scope/pkg` stop at an ASCII delimiter of the address itself, which
+        // is where a pointer ends by its own rule, while `/tilbud/mælk-2024` had a page the line
+        // cannot spell and the name she is shown does not say so.
         if !s
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         {
+            truncated |= !s.is_ascii();
             break;
         }
         segments.push(s);
@@ -669,7 +789,13 @@ fn classify(host: &str, segments: &[&str]) -> (SourceKind, String) {
         return match segments.len() {
             0 => (SourceKind::Host, String::new()),
             1 => (SourceKind::Org, segments[0].to_owned()),
-            _ => (SourceKind::Repo, format!("{}/{}", segments[0], segments[1])),
+            // A clone URL carries the working copy's own suffix on the name: `lucina.git` is the
+            // repository `lucina`, and a pointer she is told to go and read must not end in a
+            // suffix the source does not have.
+            _ => (
+                SourceKind::Repo,
+                format!("{}/{}", segments[0], without_clone_suffix(segments[1])),
+            ),
         };
     }
     if is_on(host, &["huggingface.co"]) {
@@ -687,9 +813,18 @@ fn classify(host: &str, segments: &[&str]) -> (SourceKind, String) {
         };
     }
     if is_on(host, &["arxiv.org"]) {
+        // The hub's own word for a work (`/abs/…`, `/pdf/…`), or the shape of an identifier in the
+        // path. Anything else is a page of the site: `/about`, `/list/cs.CL/recent` is a listing,
+        // and a listing is not a work she is told to go and read. A bare `arxiv.org` with no path
+        // at all is the site named, not a paper without one.
+        let hub_word = segments.first().is_some_and(|s| *s == "abs" || *s == "pdf");
         let s = without(segments, &["abs", "pdf"]);
         let id = s.join("/").trim_end_matches(".pdf").to_owned();
-        return (SourceKind::Paper, id);
+        return if hub_word || is_arxiv_id(&id) {
+            (SourceKind::Paper, id)
+        } else {
+            (SourceKind::Host, segments.join("/"))
+        };
     }
     if is_on(host, &["doi.org", "openreview.net"]) {
         // An identifier in the path is a paper; `/forum` and a listing are a page on the
@@ -702,23 +837,30 @@ fn classify(host: &str, segments: &[&str]) -> (SourceKind, String) {
             (SourceKind::Host, name)
         };
     }
+    // The three package hosts name a work by their path convention and nothing else: with no path
+    // segment to hold a name, the bare host is the site it is (`hosted on crates.io`), the same
+    // reading `github.com` gets. A candidate with no name and a kind that is not `Host` is dropped,
+    // so a bare known host would otherwise vanish for no reason.
     if is_on(host, &["pypi.org"]) {
         let s = without(segments, &["project"]);
-        return (SourceKind::Repo, s.join("/"));
+        return match s.len() {
+            0 => (SourceKind::Host, String::new()),
+            _ => (SourceKind::Repo, s.join("/")),
+        };
     }
     if is_on(host, &["crates.io"]) {
         let s = without(segments, &["crates"]);
-        return (
-            SourceKind::Repo,
-            s.first().copied().unwrap_or("").to_owned(),
-        );
+        return match s.first() {
+            Some(name) => (SourceKind::Repo, (*name).to_owned()),
+            None => (SourceKind::Host, String::new()),
+        };
     }
     if is_on(host, &["npmjs.com"]) {
         let s = without(segments, &["package"]);
-        return (
-            SourceKind::Repo,
-            s.first().copied().unwrap_or("").to_owned(),
-        );
+        return match s.first() {
+            Some(name) => (SourceKind::Repo, (*name).to_owned()),
+            None => (SourceKind::Host, String::new()),
+        };
     }
     // Any other host: the name is its first one or two path segments, and nothing in the
     // text says what they are — `youtube.com/watch` is a video, `registry.npmjs.org/left-pad`
@@ -732,7 +874,9 @@ fn classify(host: &str, segments: &[&str]) -> (SourceKind, String) {
 }
 
 /// A first path segment that is a page of a git host's own, not somebody's account. Not
-/// exhaustive: an unlisted page only prints the certain word where it should not.
+/// exhaustive: an unlisted page only prints the certain word where it should not. `repos` is the
+/// root of the API's own paths (`api.github.com/repos/acme/lucina`), which is not a repository
+/// called `repos`, and `git` the host's version-control namespace.
 const GIT_PAGES: &[&str] = &[
     "about",
     "collections",
@@ -740,6 +884,7 @@ const GIT_PAGES: &[&str] = &[
     "enterprise",
     "events",
     "features",
+    "git",
     "issues",
     "join",
     "login",
@@ -749,6 +894,7 @@ const GIT_PAGES: &[&str] = &[
     "pricing",
     "projects",
     "pull",
+    "repos",
     "search",
     "settings",
     "sponsors",
@@ -756,6 +902,23 @@ const GIT_PAGES: &[&str] = &[
     "topics",
     "trending",
 ];
+
+/// The repository's own name, without the suffix a clone URL carries on it.
+fn without_clone_suffix(name: &str) -> String {
+    name.strip_suffix(".git").unwrap_or(name).to_owned()
+}
+
+/// The hub's two identifier shapes (`2405.01234`, `hep-th/9901001`) — the two [`ARXIV_PATTERN`]
+/// admits behind its name, so an arXiv path that is neither is a page of the site rather than a
+/// work written in a spelling the word rule would not have taken either.
+fn is_arxiv_id(id: &str) -> bool {
+    static ARXIV_ID: OnceLock<Regex> = OnceLock::new();
+    re(
+        &ARXIV_ID,
+        r"^(?:\d{4}\.\d{4,5}(?:v\d+)?|[a-z][a-z-]*(?:\.[A-Z]{2})?/\d{7}(?:v\d+)?)$",
+    )
+    .is_match(id)
+}
 
 /// A path that is a person's own page, on a host whose `/u/…` and `/users/…` are accounts.
 /// Text alone cannot tell an organisation from a person, so no other shape reads as one and
@@ -896,7 +1059,39 @@ mod tests {
         }
     }
 
-    /// Review finding 3/4: a bare host only counts when the list knows it, and then
+    /// Review 3 N1: only an address is a site. A file path, a configuration value and the value of
+    /// a parameter are the same shape as `host.tld/path` and are not one, and the second round's
+    /// restored suffix list made them read as sites. What an address the owner wrote out (with a
+    /// scheme) or a protocol-relative one (`//cdn.acme.com/e.png`) still counts.
+    #[test]
+    fn a_path_or_a_value_is_never_named_as_a_site() {
+        for text in [
+            // A screenshot of a crash report, and of a terminal with the binary's own path.
+            "2 lucina 0x10a2b3c40 + 0x1234 /Applications/Secretary.app/Contents/MacOS/secretary",
+            "./Lucina.app/Contents/MacOS/lucina",
+            // The legacy Mozilla timezone id an .ics property line carries verbatim.
+            "DTSTART;TZID=/mozilla.org/20050126_1/Europe/Rome",
+            // A version, with a path-shaped tail.
+            "pip install transformers==2.0.dev",
+            "transformers==2.0.dev/docs",
+        ] {
+            assert!(candidate_sources(text).is_empty(), "not a site: {text:?}");
+            assert!(line_for(text).is_none(), "a line for {text:?}");
+        }
+        // An address is still an address, however it was introduced or written.
+        assert_eq!(
+            labels("base_url=http://api.acme.io/v1"),
+            ["site api.acme.io/v1"],
+            "the owner wrote the scheme out"
+        );
+        assert_eq!(
+            labels("<img src=\"//cdn.acme.com/e.png\">"),
+            ["site cdn.acme.com/e.png"],
+            "a protocol-relative address begins at its own slashes"
+        );
+    }
+
+    /// Review 3/4: a bare host only counts when the list knows it, and then
     /// it is a mention, not a link she is told to chase.
     #[test]
     fn a_bare_host_is_a_mention_and_only_known_hosts_may_be_bare() {
@@ -1000,6 +1195,141 @@ mod tests {
                 line_for(text).unwrap_or_default(),
                 format!("[named in the source] {label}"),
                 "a host whose own path says what it is lost the certain word: {text:?}"
+            );
+        }
+    }
+
+    /// Review 3 N4: the hub's own word for a work, or the shape of an identifier, is what makes an
+    /// arXiv path a paper. `/about` is a page and `/list/cs.CL/recent` a listing, and a listing is
+    /// not a work she is told to go and read.
+    #[test]
+    fn arxiv_names_a_work_only_where_a_work_lives() {
+        for (text, label) in [
+            ("https://arxiv.org/about", "site arxiv.org/about"),
+            (
+                "https://arxiv.org/list/cs.CL/recent",
+                "site arxiv.org/list/cs.CL/recent",
+            ),
+            (
+                "https://arxiv.org/abs/2405.01234",
+                "paper arxiv.org/2405.01234",
+            ),
+            (
+                "https://arxiv.org/pdf/2405.01234v1.pdf",
+                "paper arxiv.org/2405.01234v1",
+            ),
+            // The id in the path is the shape the hub itself serves a work at.
+            ("https://arxiv.org/2405.01234", "paper arxiv.org/2405.01234"),
+        ] {
+            assert_eq!(
+                line_for(text).unwrap_or_default(),
+                format!("[named in the source] {label}"),
+                "a kind word the path does not carry: {text:?}"
+            );
+        }
+    }
+
+    /// Review 3 N8: a host the list knows names a source bare, and bare it is the *site* — the same
+    /// reading `github.com` has always had. Dropping a known host that carries no path loses it
+    /// entirely, because a candidate with no name and a word that is not `site` is not printed.
+    #[test]
+    fn a_known_host_without_a_path_names_the_site() {
+        for (text, host) in [
+            ("published on arxiv.org", "arxiv.org"),
+            ("hosted on crates.io", "crates.io"),
+            ("uploaded to pypi.org", "pypi.org"),
+            ("the package is on npmjs.com", "npmjs.com"),
+            ("more at huggingface.co soon", "huggingface.co"),
+        ] {
+            let c = candidate_sources(text);
+            assert_eq!(c.len(), 1, "the bare known host named nothing: {text:?}");
+            assert_eq!(c[0].kind, SourceKind::Host, "{c:?}");
+            assert!(c[0].name.is_empty(), "a path out of nothing: {c:?}");
+            assert_eq!(c[0].host.as_deref(), Some(host), "{c:?}");
+            assert!(
+                c[0].label().contains("mentioned, not a link"),
+                "a mention read as a link: {}",
+                c[0].label()
+            );
+        }
+        // With a path the same hosts keep the word their own convention gives.
+        assert_eq!(
+            labels("https://crates.io/crates/serde"),
+            ["repo crates.io/serde"]
+        );
+        assert_eq!(
+            labels("https://www.npmjs.com/package/left-pad"),
+            ["repo npmjs.com/left-pad"]
+        );
+    }
+
+    /// Review 3 N9: the git hosts' own path words, and the suffix a clone URL puts on a name.
+    #[test]
+    fn a_git_host_knows_the_rest_of_its_own_paths() {
+        assert_eq!(
+            labels("curl -s https://api.github.com/repos/acme/lucina"),
+            ["site api.github.com/repos/acme/lucina"],
+            "the root of the API is not a repository named repos"
+        );
+        assert_eq!(
+            labels("git clone https://github.com/acme/lucina.git"),
+            ["repo github.com/acme/lucina"],
+            "the working copy's own suffix is not part of the repository"
+        );
+        assert_eq!(
+            labels("origin = https://gitlab.com/acme/lucina.git"),
+            ["repo gitlab.com/acme/lucina"]
+        );
+        assert_eq!(
+            labels("git log at https://github.com/git/tools"),
+            ["site github.com/git/tools"],
+            "the host's own version-control namespace is a page"
+        );
+        // Another host keeps its segments as it had them: a directory called `repos` is a name,
+        // and the clone suffix on a thing that is not a git host's repository stays part of it.
+        assert_eq!(
+            labels("https://acme.com/repos/tool"),
+            ["site acme.com/repos/tool"]
+        );
+        assert_eq!(
+            labels("https://acme.com/tool.git"),
+            ["site acme.com/tool.git"]
+        );
+    }
+
+    /// Review 3 N7: a pointer the line cannot print whole says so, however it was cut — a host
+    /// shortened to `MAX_HOST`, and an address whose page holds a character the line could not write
+    /// (`/mælk`, `the%20manual`). What a pointer stops at by its own convention does not mark it: a
+    /// query and a fragment are no part of a name (finding 8), and an ASCII delimiter (`:1.0`,
+    /// `@scope`, `+`) ends a segment rather than cutting one — the second review's §5 rows 21 and 22
+    /// and this one's row 17 pin those without a marker.
+    #[test]
+    fn a_name_the_line_cannot_print_whole_says_so() {
+        let long_host = format!("https://{}.com/x", "a".repeat(300));
+        for text in [
+            "https://www.netto.dk/tilbud/mælk-2024",
+            "https://acme.com/mælk",
+            long_host.as_str(),
+            "https://acme.com/docs/the%20manual",
+        ] {
+            let label = labels(text).pop().unwrap_or_default();
+            assert!(
+                label.contains("(cut short"),
+                "a silent cut, so a whole name reads as this one: {text:?} → {label}"
+            );
+        }
+        for text in [
+            "https://www.netto.dk/indkoeb",
+            "https://acme.com/docs/manual",
+            "openreview.net/forum?id=HyXj8bBFur",
+            "https://acme.com/redirect?url=%2Fx",
+            "docker run registry.gitlab.com/acme/app:1.0",
+            "https://acme.com/a/b+c/d",
+        ] {
+            let label = labels(text).pop().unwrap_or_default();
+            assert!(
+                !label.contains("(cut short"),
+                "a name that is what the text said, marked as one that is not: {text:?} → {label}"
             );
         }
     }
@@ -1304,6 +1634,25 @@ mod tests {
         assert_eq!(labels("the preprint is 2405.01234"), ["paper 2405.01234"]);
         assert_eq!(labels("arxiv 2405.01234v2"), ["paper 2405.01234v2"]);
         assert_eq!(labels("the paper is 2405.01234"), ["paper 2405.01234"]);
+        assert_eq!(labels("Paper: 1706.03762"), ["paper 1706.03762"]);
+        // Review 3 N6: the word is read of the number, not of the part. One ordinary "paper" in a
+        // long text licenses nothing that follows it — the word standing in front of each of these
+        // says what the number is, and it is not an identifier.
+        for text in [
+            "printed from our paper catalogue — SKUs 2403.1987, 2205.0001, 2401.0002",
+            "the paper for the office lists 2403.1987 as item nine",
+            "a paper here, and much further down in the same part 2403.1987 is a stock number",
+        ] {
+            assert!(
+                candidate_sources(text).is_empty(),
+                "not an id of its own: {text:?}"
+            );
+        }
+        // A word two lines back is still too far: the number stands on its own line.
+        assert!(
+            candidate_sources("arXiv preprints\n\n2403.1987").is_empty(),
+            "a header is not a label"
+        );
     }
 
     /// Review 2 finding 7: the address the owner shared himself is the thing she is reading, not
@@ -1333,6 +1682,44 @@ mod tests {
         assert!(
             !line.contains("acme.com"),
             "his own address is still there: {line}"
+        );
+    }
+
+    /// Review 3 N3 (finding 7's remainder): the owner's own address is held out of the list as the
+    /// source it is, not as the string the page happened to write. The line prints a shallower
+    /// shape of it than the address he sent, because it keeps two path segments and stops at a
+    /// character it cannot read.
+    #[test]
+    fn his_own_address_is_not_listed_in_the_shape_the_line_prints() {
+        let deep = "https://github.com/openclaw/openclaw/blob/main/README.md".to_owned();
+        let page = "Star us at github.com/openclaw/openclaw";
+        assert!(
+            line_for(page).is_some(),
+            "the shape the finding describes is not reproducible"
+        );
+        assert_eq!(
+            named_in_source(page, &[deep], MAX_LINE),
+            None,
+            "the repository he linked is named back at him as one the page points at"
+        );
+
+        // His own article, printed by the line as the index that holds it.
+        let article = "https://en.wikipedia.org/wiki/Secretariat_(horse)".to_owned();
+        let same = "en.wikipedia.org/wiki/Secretariat_(horse)";
+        let c = candidate_sources(same);
+        assert_eq!(c[0].pointer(), "en.wikipedia.org/wiki", "{c:?}");
+        assert_eq!(
+            named_in_source(same, &[article], MAX_LINE),
+            None,
+            "his own page is listed as a source the page points at"
+        );
+
+        // Elsewhere on the same host is another address, and stays on the line.
+        let blog = "https://acme.com/blog/post".to_owned();
+        assert_eq!(
+            named_in_source("see acme.com/pricing", &[blog], MAX_LINE).as_deref(),
+            Some("[named in the source] site acme.com/pricing"),
+            "a pointer the page makes elsewhere was taken with his own"
         );
     }
 
@@ -1491,6 +1878,156 @@ mod tests {
                 assert!(line_for(input).is_none(), "row {}: a line for nothing", n + 1);
             }
         }
+    }
+
+    /// The third review's inputs (§5's new rows and N1–N9), as the code reads them now: what each
+    /// finding asks to change, and the rows that were right last round and had to stay right.
+    #[test]
+    fn the_reviewed_inputs_come_out_as_the_third_review_worked_out() {
+        let long_host = format!("https://{}.com/x", "a".repeat(300));
+        let cut = "… (cut short — a prefix to search)";
+        for (n, (input, want)) in [
+            // N1: a filesystem path, a configuration value, the value of a parameter.
+            (
+                "2 lucina 0x10a2b3c40 + 0x1234 /Applications/Secretary.app/Contents/MacOS/secretary",
+                &[][..],
+            ),
+            ("DTSTART;TZID=/mozilla.org/20050126_1/Europe/Rome", &[][..]),
+            ("./Lucina.app/Contents/MacOS/lucina", &[][..]),
+            ("pip install transformers==2.0.dev", &[][..]),
+            ("transformers==2.0.dev/docs", &[][..]),
+            ("C:\\Users\\jon\\Documents\\app.config\\logs.txt", &[][..]),
+            ("proxy_pass http://10.0.0.5:8080/;", &[][..]),
+            // …and an address is still one, however it was introduced.
+            ("base_url=http://api.acme.io/v1", &["site api.acme.io/v1"][..]),
+            (
+                "<a href=\"https://acme.com/pricing\">buy</a>",
+                &["site acme.com/pricing"][..],
+            ),
+            ("<img src=\"//cdn.acme.com/e.png\">", &["site cdn.acme.com/e.png"][..]),
+            // N9: the API's own root, and the suffix a clone URL carries.
+            (
+                "curl -s https://api.github.com/repos/acme/lucina",
+                &["site api.github.com/repos/acme/lucina"][..],
+            ),
+            (
+                "git clone https://github.com/acme/lucina.git",
+                &["repo github.com/acme/lucina"][..],
+            ),
+            ("origin git@github.com:acme/lucina.git (fetch)", &[][..]),
+            (
+                "docker run registry.gitlab.com/acme/app:1.0",
+                &["org registry.gitlab.com/acme"][..],
+            ),
+            (
+                "npm error 404 '@scope/pkg' - GET https://registry.npmjs.org/@scope/pkg",
+                &["site registry.npmjs.org"][..],
+            ),
+            ("https://www.youtube.com/watch?v=dQw4w9WgXcQ", &["site youtube.com/watch"][..]),
+            // N4: a page of the hub is not a work.
+            ("https://arxiv.org/about", &["site arxiv.org/about"][..]),
+            (
+                "https://arxiv.org/list/cs.CL/recent",
+                &["site arxiv.org/list/cs.CL/recent"][..],
+            ),
+            // N6: one ordinary word does not license every number after it.
+            (
+                "printed from our paper catalogue — SKUs 2403.1987, 2205.0001, 2401.0002",
+                &[][..],
+            ),
+            // N7: a name the line could not print whole.
+            (
+                "https://www.netto.dk/tilbud/mælk-2024",
+                &["site netto.dk/tilbud… (cut short — a prefix to search)"][..],
+            ),
+            // What was right last round and stays right.
+            ("Netto\n24-12-2026 14:32\nwww.netto.dk/indkoeb\nTotal 245,60 kr\nCVR 12345678", &[
+                "site netto.dk/indkoeb"
+            ][..]),
+            ("https://openclaw.ai", &["site openclaw.ai"][..]),
+            (
+                "![build](https://img.shields.io/badge/license-MIT-green)",
+                &["site img.shields.io/badge/license-MIT-green"][..],
+            ),
+            (
+                "KV-cache is O(1) at 27 MB on a 35B model.\ngithub.com/Symbolia-Assur…\n27 MB / token",
+                &["org github.com/Symbolia-Assur… (cut short — a prefix to search)"][..],
+            ),
+            ("read ɡithub.com/foo", &[][..]),
+            ("🎉 github.com/acme/x", &["repo github.com/acme/x"][..]),
+            ("\u{202E}https://acme.com/x", &["site acme.com/x"][..]),
+            ("github.com/\\u{202E}y", &["site github.com"][..]),
+            ("10.1016/j.cell.2024.0123?ref=menu", &["paper 10.1016/j.cell.2024.0123"][..]),
+            (
+                "Leggi tutto su repubblica.it/articolo/123",
+                &["site repubblica.it/articolo/123"][..],
+            ),
+            // N8: a known host names a source bare, and bare it is the site.
+            (
+                "it is on github.com, that is all",
+                &["site github.com (mentioned, not a link)"][..],
+            ),
+            (
+                "published on arxiv.org",
+                &["site arxiv.org (mentioned, not a link)"][..],
+            ),
+            (
+                "hosted on crates.io",
+                &["site crates.io (mentioned, not a link)"][..],
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let got = labels(input);
+            let shown: Vec<&str> = got.iter().map(String::as_str).collect();
+            assert_eq!(
+                shown,
+                want.to_vec(),
+                "row {} of the third §5: {input:?}",
+                n + 1
+            );
+            if want.is_empty() {
+                assert!(line_for(input).is_none(), "row {}: a line for nothing", n + 1);
+            }
+        }
+        // The one input whose host is a 300-character token is named with the marker on it, and the
+        // host itself is shorter than the text's.
+        let label = labels(&long_host).pop().unwrap_or_default();
+        assert!(
+            label.ends_with(cut),
+            "a host cut to MAX_HOST, unmarked: {label}"
+        );
+        assert!(
+            label.chars().count() < 300 + 20,
+            "the host was not shortened: {} chars",
+            label.chars().count()
+        );
+
+        // N3: the owner's own address is not a source the page points at, whatever shape either of
+        // them is written in.
+        let page = "Star us at github.com/openclaw/openclaw, or read \
+                    https://en.wikipedia.org/wiki/Secretariat_(horse)";
+        let own = [
+            "https://github.com/openclaw/openclaw/blob/main/README.md".to_owned(),
+            "https://en.wikipedia.org/wiki/Secretariat_(horse)".to_owned(),
+        ];
+        assert_eq!(
+            named_in_source(page, &own, MAX_LINE),
+            None,
+            "his own page, framed as something the page points at"
+        );
+        // Somewhere else on the same host is still a source of its own.
+        assert_eq!(
+            named_in_source(
+                "buy at acme.com/pricing; this page is https://acme.com/blog/post",
+                &["https://acme.com/blog/post".to_owned()],
+                MAX_LINE
+            )
+            .as_deref(),
+            Some("[named in the source] site acme.com/pricing"),
+            "the skip took the host and not the address"
+        );
     }
 
     /// Review finding 9: a cut name stays a cut name when the ellipsis is followed by
