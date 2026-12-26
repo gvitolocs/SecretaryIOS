@@ -1025,8 +1025,8 @@ fn build_url(base: &str, path: &str, query: &[(&str, String)]) -> String {
     };
     if !query.is_empty() {
         let mut pairs = url.query_pairs_mut();
-        for (k, v) in query {
-            pairs.append_pair(*k, v.as_str());
+        for &(k, ref v) in query {
+            pairs.append_pair(k, v.as_str());
         }
     }
     url.to_string()
@@ -1460,7 +1460,7 @@ fn stub() -> Value {
 fn short_field(s: &str, cap: usize) -> String {
     let cut = s.chars().take(cap).collect::<String>();
     let end = cut
-        .rfind(|c: char| c == ',' || c == ' ')
+        .rfind([',', ' '])
         .filter(|i| *i > cap / 2)
         .unwrap_or(cut.len());
     cut[..end].trim_end_matches([',', ' ']).to_owned()
@@ -1605,7 +1605,7 @@ fn halve_at(
     match v {
         Value::Array(a) => {
             if a.len() == target {
-                let keep = ((a.len() + 1) / 2).max(min_items);
+                let keep = a.len().div_ceil(2).max(min_items);
                 if keep >= a.len() {
                     return false;
                 }
@@ -3095,7 +3095,7 @@ mod tests {
         );
         assert!(
             many["hits"].as_array().unwrap().iter().all(|h| {
-                h["tags"].as_array().map_or(true, |t| {
+                h["tags"].as_array().is_none_or(|t| {
                     t.len() <= MAX_TAGS && serialized_len(t) <= MAX_TAGS * (MAX_LIST_ITEM + 6)
                 })
             }),
@@ -4023,7 +4023,7 @@ mod tests {
                 .contains("[secret:credential]"),
             "no credential-shaped line of this README was masked at the write, so the \
              bound was measured on text nobody reads: {}",
-            &out["readme"]["text"]
+            out["readme"]["text"]
         );
     }
 
@@ -4507,11 +4507,13 @@ mod tests {
         // byte reached the host. They are one decision now.
         assert_eq!(HOST_BUDGET, 8);
         assert_eq!(MAX_LIMIT, 7, "the search plus one request per candidate");
-        assert!(
-            MAX_LIMIT + 1 <= HOST_BUDGET,
-            "an idle host always serves one call at the largest limit"
-        );
-        assert!(DEFAULT_LIMIT < MAX_LIMIT);
+        const {
+            assert!(
+                MAX_LIMIT < HOST_BUDGET,
+                "an idle host always serves one call at the largest limit"
+            );
+        }
+        const { assert!(DEFAULT_LIMIT < MAX_LIMIT) };
         let schema = ResolveSourceTool::default().parameters();
         assert_eq!(
             schema["properties"]["limit"]["maximum"].as_u64(),
