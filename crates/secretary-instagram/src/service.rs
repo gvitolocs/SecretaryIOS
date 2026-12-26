@@ -312,6 +312,16 @@ pub struct WatchConfig {
     pub jitter: Duration,
     /// How long the warmer stays quiet after the backend said 429 (at least).
     pub pause: Duration,
+    /// How long a check that could not be made because the backend was not ready waits before it is
+    /// tried again. It stands beside `pause` (the rate-limit model) but is short: such a check is not
+    /// a whole interval's failure to write off, it is one to catch up on (TC-C052, fix 5).
+    pub backend_retry: Duration,
+    /// Least time between two catch-up checks while more than one account is overdue, so a backend that
+    /// comes back, a restart or a changed interval never checks its accounts back to back (default 5
+    /// minutes, never under 1). A single overdue account is a check on its own schedule and arms no gap;
+    /// while a catch-up is running, the same gate holds a lone one too — in a backlog the next account
+    /// due and the next one catching up are the same account (TC-C052, fix 5).
+    pub catch_up_gap: Duration,
     /// Auto-saved bytes per account per UTC day.
     pub daily_cap_bytes: u64,
     /// A newly watched account is first checked after 2 s plus up to this long.
@@ -325,6 +335,8 @@ impl Default for WatchConfig {
             interval: Duration::from_secs(23 * 3600),
             jitter: Duration::from_secs(30 * 60),
             pause: Duration::from_secs(30 * 60),
+            backend_retry: Duration::from_secs(300),
+            catch_up_gap: Duration::from_secs(300),
             daily_cap_bytes: 500 * 1024 * 1024,
             first_check_jitter: Duration::from_secs(8),
         }
@@ -402,6 +414,10 @@ pub struct Service {
     json_slots: Slots,
     /// The warmer does nothing until then (a 429 sets it).
     warmer_paused_until: std::sync::Mutex<Option<tokio::time::Instant>>,
+    /// When the warmer last worked off an account of a catch-up, in milliseconds (as the gap is, and
+    /// as [`crate::watch::next_catch_up`] measures it): with more than one overdue, at most one is
+    /// checked per `catch_up_gap`, so a burst never happens (TC-C052, fix 5).
+    catch_up_not_before: std::sync::Mutex<Option<i64>>,
     /// Wakes the warmer (a newly watched account).
     pub wake: Notify,
     /// Accounts and highlights being refreshed, and when each was last tried. Shared with the
@@ -612,6 +628,7 @@ impl Service {
             inflight: Slots::default(),
             json_slots: Slots::default(),
             warmer_paused_until: std::sync::Mutex::new(None),
+            catch_up_not_before: std::sync::Mutex::new(None),
             wake: Notify::new(),
             refreshes: Default::default(),
             mirror: Default::default(),
@@ -708,6 +725,10 @@ impl Service {
     /// apps ask this one to learn that it is `ok` again. When it is not `ok`, this is also where the
     /// web's minute poll re-asks the backend's health (capped like any other ask), so a recovery is
     /// learned here rather than only when a store entry goes stale (TC-C052, finding 6).
+    ///
+    /// It carries one watch field too: `catch_up`, how many watched accounts are overdue and waiting
+    /// to be caught up after the backend comes back (TC-C052, fix 5, point 5). A client that does not
+    /// read it ignores it, so no answer a client already parses changes shape.
     pub async fn backend_state_json(&self) -> Value {
         let (mut state, mut since) = self.up.backend_status();
         if state != BackendState::Ok {
@@ -716,7 +737,8 @@ impl Service {
             state = s;
             since = w;
         }
-        json!({"state": state.as_str(), "since": since})
+        let catch_up = self.watch.overdue_count(chrono::Utc::now().timestamp());
+        json!({"state": state.as_str(), "since": since, "catch_up": catch_up})
     }
 
     /// `backend: {state, since}` on an answer the store is holding up while the backend waits for
@@ -2646,8 +2668,28 @@ impl Service {
         if self.warmer_paused().is_some() || self.up.blocked_for().is_some() {
             return TickOutcome::Paused;
         }
-        let now = chrono::Utc::now().timestamp();
-        let Some(user) = self.watch.next_due(now) else {
+        // While the backend is not ready the warmer checks nothing and moves no schedule. The gate
+        // that stops the owner's requests — `api_get_inner` asking `may_ask`, which is false for any
+        // non-`ok` state (upstream.rs) — already refuses every account request, so a pass here would
+        // spend one to learn nothing and then push an account a whole interval ahead for a failure
+        // that is not the account's (TC-C052, fix 5, point 2).
+        if self.up.backend_status().0 != BackendState::Ok {
+            // The warmer would wait for the recovery for ever if only a page or the state route went
+            // and asked: this is the pass that learns the backend is ready again, and it is the same
+            // capped ask every other caller shares — one per health interval, whoever wakes how often.
+            self.up.refresh_backend_if_waiting().await;
+            return TickOutcome::Idle;
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let last_catch_up = *self
+            .catch_up_not_before
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some((user, catch_up)) = self.watch.catch_up(
+            now_ms,
+            last_catch_up,
+            self.cfg.watch.catch_up_gap.as_millis() as i64,
+        ) else {
             return TickOutcome::Idle;
         };
         let result = self.check_account(&user).await;
@@ -2659,9 +2701,26 @@ impl Service {
                     .update(&user, |a| a.status = Some("rate_limited".into()));
                 self.cfg.watch.pause.as_secs() as i64 + jitter(60) as i64
             }
+            // A check that could not be made because the backend was not ready, stood down, was
+            // unreachable or answered a server error: not a check to write off with a whole interval.
+            // Keep a short retry of its own, say why, and leave the last successful check untouched
+            // (`check_account` only moves it on an observation) (TC-C052, fix 5, point 1).
+            Err(e) if backend_caused(e) => {
+                self.watch.update(&user, |a| a.status = Some("backend_unavailable".into()));
+                self.cfg.watch.backend_retry.as_secs() as i64 + jitter(15) as i64
+            }
+            // A reason about the account itself (not found, private, a body that would not parse)
+            // keeps today's schedule.
             _ => self.next_interval(),
         };
         self.watch.update(&user, |a| a.next_due = now + wait);
+        // Work the overdue off a gap at a time: the check that was one of a burst arms the next one.
+        if catch_up {
+            *self
+                .catch_up_not_before
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(chrono::Utc::now().timestamp_millis());
+        }
         self.flush_notices().await;
         match result {
             Err(UpstreamError::RateLimited(_)) => TickOutcome::Paused,
@@ -2858,13 +2917,34 @@ impl Service {
         }
     }
 
-    /// How long the warmer may sleep: until the next account is due (at most 30 s).
+    /// How long the warmer may sleep: while the backend is not ready, the ordinary ceiling (a pass then
+    /// can only re-ask the capped health, so waking every second because a list is overdue achieves
+    /// nothing — and an outage lasts days); when a catch-up is spacing the overdue accounts a gap apart,
+    /// until the next one may be checked; else until the next account is due (at most 30 s) (TC-C052,
+    /// fix 5).
     fn until_next_due(&self) -> Duration {
-        let now = chrono::Utc::now().timestamp();
-        match self.watch.earliest_due() {
-            Some(due) => Duration::from_secs((due - now + 1).clamp(1, 30) as u64),
-            None => Duration::from_secs(30),
+        if self.up.backend_status().0 != BackendState::Ok {
+            return Duration::from_secs(30);
         }
+        let now = chrono::Utc::now().timestamp();
+        let due = self
+            .watch
+            .earliest_due()
+            .map(|d| d - now + 1)
+            .unwrap_or(30)
+            .clamp(1, 30);
+        let gate = *self
+            .catch_up_not_before
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = gate {
+            let opens = at + self.cfg.watch.catch_up_gap.as_millis() as i64
+                - chrono::Utc::now().timestamp_millis();
+            if opens > 0 && due <= 1 {
+                return Duration::from_millis(opens.max(1) as u64);
+            }
+        }
+        Duration::from_secs(due as u64)
     }
 
     /// The warmer's loop: a pass, then a short rest, until `stop` says so.
@@ -2923,6 +3003,19 @@ fn jitter(max: u64) -> u64 {
 fn random_offset(max: i64) -> i64 {
     let max = max.max(0);
     jitter(2 * max as u64 + 1) as i64 - max
+}
+
+/// Did this check fail because the backend could not answer, rather than because of the account?
+/// Not-ready / standing-down / a server error come back as `Status(5xx)` (a `503` refusal, and the
+/// `503` the gate returns when it will not let a request through at all); unreachable is `Network`. A
+/// `429` is its own case (the warmer's pause) and an account-level answer (`404`, private, an
+/// unparseable body) is not one of these (TC-C052, fix 5, point 1).
+fn backend_caused(e: &UpstreamError) -> bool {
+    match e {
+        UpstreamError::Network => true,
+        UpstreamError::Status(s) => (500..=599).contains(s),
+        _ => false,
+    }
 }
 
 #[derive(Debug)]

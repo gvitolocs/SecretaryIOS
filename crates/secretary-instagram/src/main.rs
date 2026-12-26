@@ -22,6 +22,8 @@
 //! | `INSTAGRAM_WATCH` | `1` | `0` turns the warmer off (no refreshes, no auto-save, no change notices) |
 //! | `INSTAGRAM_WATCH_INTERVAL_H` | `23` | hours between two checks of a watched account (1-23, ± 30 min of jitter); the owner's choice in the app (`/v1/instagram/watch-settings`) wins |
 //! | `INSTAGRAM_WATCH_PAUSE_SECS` | `1800` | the warmer's rest after the backend says 429 |
+//! | `INSTAGRAM_WATCH_RETRY_SECS` | `300` | the shorter retry a watched account waits when a check could not be made because the backend was not ready (never under 60) |
+//! | `INSTAGRAM_WATCH_CATCHUP_SECS` | `300` | least time between two catch-up checks of overdue accounts, so a backend coming back, a restart or a changed interval never checks them back to back (never under 60) |
 //! | `INSTAGRAM_WATCH_DAILY_MAX_BYTES` | `524288000` | auto-saved bytes per account per UTC day |
 //! | `INSTAGRAM_NOTIFY_URL` | unset | secretary-server's base URL, for the owner's change notices (`POST /v1/notify`) |
 //! | `INSTAGRAM_NOTIFY_TOKEN_FILE` | unset | the file with Lucina's `svc_…` service token (0600; from the broker, never in git) |
@@ -143,6 +145,10 @@ async fn main() -> anyhow::Result<()> {
         enabled: env("INSTAGRAM_WATCH").is_none_or(|v| v != "0"),
         interval: Duration::from_secs(interval_h * 3600),
         pause: secs("INSTAGRAM_WATCH_PAUSE_SECS", 1800),
+        // A check the backend could not answer is retried shortly, not a whole interval later.
+        backend_retry: secs("INSTAGRAM_WATCH_RETRY_SECS", 300).max(Duration::from_secs(60)),
+        // Overdue accounts are caught up a gap apart, never back to back. Never under a minute.
+        catch_up_gap: secs("INSTAGRAM_WATCH_CATCHUP_SECS", 300).max(Duration::from_secs(60)),
         ..Default::default()
     };
     if let Some(n) = env("INSTAGRAM_WATCH_DAILY_MAX_BYTES").and_then(|v| v.parse().ok()) {
