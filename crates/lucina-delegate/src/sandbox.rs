@@ -4394,6 +4394,14 @@ mod tests {
     /// Skipped where there is no user manager, failed there under `LUCINA_REQUIRE_FENCE=1`, so
     /// a green skip can never stand in for this proof (round 2's finding 2). The lead runs it on
     /// nezopt, next to [`bwrap_pilot_run_has_no_network`].
+    ///
+    /// Host failure 2 was this test, not the fence. On nezopt it reported "the scope's own clock did
+    /// not end the run within 20 s" while a bare `-p RuntimeMaxSec=2 sleep` run ended in 2 s with 143.
+    /// Two things in the test made its own wall unreachable: it handed `pilot_scope_args` (which ends
+    /// in `--`) a second `--` of its own, and it asked a scope whose payload contains a child that
+    /// ignores `SIGTERM` to be done 2 s after the clock, when a stopped-but-not-yet-killed unit is
+    /// retired only at the manager's `TimeoutStopSec`, 90 s by default. The argv is now the product's
+    /// (asserted below) and the stop is bounded here, where the question is the clock.
     #[tokio::test]
     async fn the_scope_carries_its_own_wall_clock() {
         if !pilot_scope_available() {
@@ -4440,49 +4448,90 @@ mod tests {
             !scope.iter().skip(1).any(|t| t == "systemd-run"),
             "the launcher is handed to itself as an argument: {scope:?}"
         );
-        scope.extend([
-            "/bin/sh".to_owned(),
-            "-c".to_owned(),
-            payload.clone(),
-        ]);
-        let mut child = tokio::process::Command::new(&scope[0])
+        // Host failure 2, the other half of the arithmetic. The clock fires at 2 s and the manager
+        // stops the unit: the payload shell and its `sleep` die on `SIGTERM`, but the `setsid` child
+        // that ignores it keeps the unit **stopping** until the manager's default `TimeoutStopSec`
+        // — 90 s — sends `SIGKILL`, and the launcher is only done when the unit is. So this test's
+        // 20 s wall was never reachable, on a fence that works perfectly, and running out of it is
+        // what the lead read as "the scope's own clock did not end the run". The stop is bounded
+        // here, in the argv *this test* builds, because the question is the clock, not the manager's
+        // patience: the product never waits for its scope (`stop_scope` is `--no-block`, and the
+        // delegate's own deadline ends the run it is watching), so it needs no such property and the
+        // shipped argv in `tests/pilot_argv.rs` is unchanged by this line.
+        let at = scope
+            .iter()
+            .position(|t| t == "--")
+            .expect("the scope names its separator");
+        scope.splice(
+            at..at,
+            ["-p".to_owned(), "TimeoutStopSec=2".to_owned()].into_iter(),
+        );
+        scope.extend(["/bin/sh".to_owned(), "-c".to_owned(), payload.clone()]);
+        // Where the properties end and the payload begins is the whole difference between a scope
+        // that is clocked and one whose payload starts with a stray option: after the separator the
+        // launcher reads a command, not a `Unit` property.
+        let sep = scope
+            .iter()
+            .position(|t| t == "--")
+            .expect("the scope names its separator");
+        assert!(
+            scope[..sep].iter().any(|t| t.starts_with("RuntimeMaxSec="))
+                && scope[..sep]
+                    .iter()
+                    .any(|t| t.starts_with("TimeoutStopSec=")),
+            "the clock, or the bound on the stop it triggers, is not a property of the scope: {scope:?}"
+        );
+        assert_eq!(
+            &scope[sep + 1..],
+            &["/bin/sh".to_owned(), "-c".to_owned(), payload.clone()][..],
+            "the payload does not begin where the scope's options end: {scope:?}"
+        );
+        // The launcher's own words go with every answer below, so a host that refuses a property is
+        // told apart from a host that ignored it (finding N3's rule, applied to the test).
+        let child = tokio::process::Command::new(&scope[0])
             .args(&scope[1..])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .expect("systemd-run runs wherever a user manager does");
-        let status = match tokio::time::timeout(Duration::from_secs(20), child.wait()).await {
-            Ok(Ok(s)) => s,
+        let out = match tokio::time::timeout(Duration::from_secs(20), child.wait_with_output()).await {
+            Ok(Ok(o)) => o,
             Ok(Err(e)) => {
                 stop_scope(&tools.systemctl, &unit);
                 panic!("waiting for the scope's process: {e}");
             }
             Err(_) => {
                 stop_scope(&tools.systemctl, &unit);
-                panic!("the scope's own clock did not end the run within 20 s");
+                panic!(
+                    "the scope's own clock did not end the run within 20 s: RuntimeMaxSec=2 with \
+                     TimeoutStopSec=2, so the launcher owed its answer to the manager's stop and \
+                     not to a 90 s default"
+                );
             }
         };
+        let status = out.status;
+        let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         // The scope is gone whatever the assertions below decide, and the detached child can
         // only have died with it if the beat stops.
         stop_scope(&tools.systemctl, &unit);
         let took = started.elapsed();
         // Long enough that the manager really ran the clock, short enough that `sleep 30` did
-        // not finish: a manager that refused the property exits at once, and that is the failure
-        // this test exists to catch.
+        // not finish: a manager that refused a property exits at once, and the tool's own words say
+        // which one. That is the failure this test exists to catch.
         assert!(
             took >= Duration::from_millis(1500),
-            "the scoped run ended after {took:?} with {status:?}: the user manager did not \
-             accept RuntimeMaxSec for a scope"
+            "the scoped run ended after {took:?} with {status:?} after {said:?}: the user manager \
+             refused a property of the clock or of the stop"
         );
         assert!(
             took < Duration::from_secs(20),
-            "nothing bounded the run: it was still alive after {took:?}"
+            "nothing bounded the run: it was still alive after {took:?} ({said:?})"
         );
         assert!(
             !status.success(),
-            "a run stopped by its own scope reported success: {status:?}"
+            "a run stopped by its own scope reported success: {status:?} ({said:?})"
         );
         let beats = std::fs::metadata(&probe).map(|m| m.len()).unwrap_or(0);
         assert!(beats > 0, "the detached child never ran: {payload}");
