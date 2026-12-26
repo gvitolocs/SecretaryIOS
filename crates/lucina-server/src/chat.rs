@@ -979,6 +979,19 @@ pub(crate) struct ShareTurn {
     pub timing: crate::share::ShareTiming,
 }
 
+/// The words that count as his own for this turn — what the reply language is scored on. A share
+/// carries its note. A file read on Telegram or WhatsApp is sent as the wrapper around the text
+/// (guidance, the file's own words, and the derived list of named sources), and the caption he wrote
+/// is what the channel recorded in the origin: that, not the wrapper, decides the language. A turn
+/// that recorded no caption is scored on the message, which for those turns is his own typing; a
+/// photo sent without one records an empty caption, and the language falls back to his recent
+/// messages, as it does for a bare link.
+fn owners_own_words(share_owner: Option<String>, message: &str, caption: Option<&str>) -> String {
+    share_owner
+        .or_else(|| caption.map(|c| c.to_owned()))
+        .unwrap_or_else(|| message.to_owned())
+}
+
 /// Share ingestion has already written the owner's timeline item (with its
 /// `replyTo`, which the turn quotes).
 pub(crate) async fn share_turn(
@@ -1030,9 +1043,13 @@ async fn run_turn_inner(
     reply_to: Option<String>,
     device_meta: Meta,
 ) -> Result<Value, ApiError> {
-    let owner_text = existing
-        .as_ref()
-        .map_or_else(|| message.clone(), |s| s.owner_text.clone());
+    // The language is his: the share's note, else the caption the channel recorded, never the wrapper
+    // text that a file turn is sent as (N2, third review).
+    let owner_text = owners_own_words(
+        existing.as_ref().map(|s| s.owner_text.clone()),
+        &message,
+        origin.as_ref().and_then(|o| o.timeline_text.as_deref()),
+    );
     let line = match &origin {
         Some(o) => crate::planner::reply_language_line(&o.recent, &o.recent_key, &owner_text),
         None => crate::planner::reply_language_line(&st.recent, &session, &owner_text),
@@ -4313,5 +4330,45 @@ mod tests {
             "Ok".into(),
         );
         assert_eq!(both.meta.unwrap().kind.as_deref(), Some("shopping"));
+    }
+
+    /// Third review, N2: a file read on Telegram or WhatsApp is sent as the wrapper text — the
+    /// guidance-shaped note, the file's own words, and the derived list of what it names. That last
+    /// part is 418 characters of English the owner never wrote, and scored as his words it answers a
+    /// Danish caption in English. His caption is the text; the wrapper is not.
+    #[test]
+    fn the_file_turn_s_wrapper_does_not_choose_the_reply_language() {
+        let caption = "Hvad tænker du overhovedet om det her?";
+        let section =
+            "Text from the image:\nNetto\n24-12-2026 14:32\nwww.netto.dk/indkoeb\nTotal 245,60 kr";
+        let message = crate::share::turn_message(caption, "en", section);
+        let recent = lucina_store::recent::RecentChat::new(None);
+        // The block is really there (finding 2's renderer), which is what the assertion below is about.
+        assert!(message.contains("\n[named in the source] "), "{message}");
+        // The message as such would be scored English: the derived framing outranks his one line.
+        let whole = crate::planner::reply_language_line(&recent, "s", &message);
+        assert!(
+            !whole.contains("Danish"),
+            "the wrapper on its own says: {whole}"
+        );
+        // With the caption as his words it is Danish, and the same recent history.
+        let own = owners_own_words(None, &message, Some(caption));
+        assert_eq!(own, caption);
+        assert!(
+            crate::planner::reply_language_line(&recent, "s", &own).contains("Danish"),
+            "{own}"
+        );
+        // A share carries its own note, and that stays the text whatever the channel recorded.
+        assert_eq!(
+            owners_own_words(Some("Grazie mille".into()), &message, Some(caption)),
+            "Grazie mille"
+        );
+        // A turn of his own words — a plain message, no caption recorded — is still scored whole.
+        assert_eq!(owners_own_words(None, "Hej", None), "Hej");
+        // A photo with no caption holds nothing of his: the language falls back to his history,
+        // which here is empty, and it is not the wrapper that decides either way.
+        assert_eq!(owners_own_words(None, &message, Some("")), "");
+        assert!(crate::planner::reply_language_line(&recent, "s", "")
+            .contains("Reply language: English"));
     }
 }
