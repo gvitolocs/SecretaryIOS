@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { resetScreens } from "../api/screens";
+import { resetScreens, type PlayScope } from "../api/screens";
 import type { MediaItem } from "../api/player";
 import { stubFetch } from "../test/fetch";
 import { media, mediaElement, playQueue, toggle } from "../state/media";
@@ -131,9 +131,10 @@ function servePlayer(answer: { status?: number; body?: unknown } = { body: { ok:
   });
 }
 
-/** The player with the film handed its folder id, playing at 1:36.5. `at` moves its minute (a `timeupdate`). */
-async function playingFilm(album = "alb_dansk") {
-  render(() => <Player album={album} />);
+/** The player with the film handed its folder id and its library — `null` is a page that does not say where the film
+ *  is. Playing at 1:36.5; `at` moves its minute (a `timeupdate`). */
+async function playingFilm(album = "alb_dansk", scope: PlayScope | null = "films") {
+  render(() => <Player album={album} scope={scope ?? undefined} />);
   void playQueue([FILM], 0);
   await waitFor(() => expect(media.current()?.id).toBe("itm_up"));
   let clock = 96.5;
@@ -145,16 +146,36 @@ async function playingFilm(album = "alb_dansk") {
 }
 
 describe("the player's Play on TV", () => {
+  beforeEach(() => resetScreens());
   afterEach(() => {
     resetScreens();
     vi.mocked(toggle).mockClear();
   });
 
   it("is not in the controls while no screen can play a film", async () => {
-    stubFetch((call) => (call.url === "/v1/screens" ? { body: { screens: [] } } : { status: 404, body: {} }));
+    const calls = stubFetch((call) => (call.url === "/v1/screens" ? { body: { screens: [] } } : { status: 404, body: {} }));
     await playingFilm();
+    // The empty answer came from the gateway: the app asked it and got nothing to show, rather than settling for a
+    // read a page before it had failed.
+    await waitFor(() => expect(calls.some((c) => c.url === "/v1/screens")).toBe(true));
     expect(screen.queryByRole("button", { name: /Play on TV/ })).toBeNull();
     expect(screen.getByRole("dialog", { name: FILM.title })).toBeInTheDocument();
+  });
+
+  // A page that does not say which library the item is in cannot have the button: the screen looks the id up in that
+  // library, and /media/library and /drive play items that are not films (finding N1).
+  it("is not in the controls when the page has not said where the film is", async () => {
+    const calls = servePlayer();
+    await playingFilm("alb_dansk", null);
+    // A screen that could play it is known, and still there is nothing to press: a button here would cast an id the
+    // screen is asked to find in the wrong library.
+    await waitFor(() => expect(calls.some((c) => c.url === "/v1/screens")).toBe(true));
+    // The answer is in by now: with a screen awake for this film the only reason not to show the button is that the
+    // page never said where the film is.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByRole("button", { name: /Play on TV/ })).toBeNull();
+    expect(screen.getByRole("dialog", { name: FILM.title })).toBeInTheDocument();
+    expect(calls.some((c) => c.url.startsWith("/v1/screens/"))).toBe(false);
   });
 
   it("sends where the film is and goes quiet once the screen has it", async () => {

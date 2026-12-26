@@ -1,7 +1,7 @@
 import { A } from "@solidjs/router";
 import { createEffect, createMemo, createResource, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { formatTime, mediaApi, type MediaItem, type MediaKind, type SubtitleTrack } from "../api/player";
-import { usePlayOnTv } from "../api/screens";
+import { usePlayOnTv, type PlayScope } from "../api/screens";
 import { ContextMenu, menuMode } from "../components/ContextMenu";
 import { BackIcon, CloseIcon, ExitFullscreenIcon, FilmIcon, FullscreenIcon, MicIcon, SearchIcon, TvIcon } from "../components/Icons";
 import { onFocusModeChange, setFocusMode } from "../lib/focusMode";
@@ -177,7 +177,7 @@ const typing = (e: KeyboardEvent) => {
   return !!el && (el.isContentEditable || ["INPUT", "SELECT", "TEXTAREA"].includes(el.tagName));
 };
 
-export function Player(props: { album?: string }) {
+export function Player(props: { album?: string; scope?: PlayScope }) {
   let surface!: HTMLDivElement;
   onMount(() => onCleanup(attachElement(surface)));
   const item = () => media.current();
@@ -186,11 +186,13 @@ export function Player(props: { album?: string }) {
   // answered this player goes quiet — the owner is watching it on the other screen now, not on two at once. The
   // reactive getter reads only the item (never the minute, which moves several times a second and would rebuild an
   // open list of screens on every tick); the minute is handed to a factory read when the request is built.
+  // The library the film is in comes from the page that opened this player: the same player serves /media/library
+  // (phone backups, the archive) and the Drive, whose items are not films. A page that does not say shows no button.
   const cast = usePlayOnTv(
     () => {
       const it = item();
-      if (!it || it.kind !== "video") return null;
-      return { kind: "video", item: it.id, scope: "films", album: props.album };
+      if (!it || it.kind !== "video" || !props.scope) return null;
+      return { kind: "video", item: it.id, scope: props.scope, album: props.album };
     },
     () => {
       if (media.playing()) toggle();

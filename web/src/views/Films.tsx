@@ -262,7 +262,7 @@ export default function FilmsView() {
 
       <MiniPlayer />
       <Show when={media.open() && media.current()}>
-        <Player album={albumOf().get(media.current()?.id ?? "")} />
+        <Player album={albumOf().get(media.current()?.id ?? "")} scope="films" />
       </Show>
     </div>
   );
